@@ -1,6 +1,6 @@
 # Agreed FileXplorer functionality
 
-Status: accepted interview answers through round 3. The final functional defaults in round 4 of [the design interview](design.md) remain pending. Visual design has not started.
+Status: accepted interview answers through round 4, including user corrections. Stronger recovery, synchronization for non-shell locations, and a few view-setting details remain open in [the design interview](design.md). Visual design has not started.
 
 ## Product and access
 
@@ -11,20 +11,28 @@ Status: accepted interview answers through round 3. The final functional default
 
 ## Tabs and listings
 
-- Independent open directory contexts are **tabs**, each with its own location, navigation history, and selection.
+- Independent open directory contexts are **tabs**, each owning both an explorer view and a terminal, with a shared current location, navigation history, and selection.
+- Directory changes in either the terminal or explorer change the current directory for both. Synchronization mechanics and behavior for locations without a shell remain to be settled; the earlier independent-directory proposal was rejected.
 - Support multiple tabs, bookmarks, explicit refresh, and more than one visible directory. Visual arrangement is deferred to the design examples.
 - Use list view throughout directory browsing; hidden entries are included, `.` and `..` are omitted.
 - Expose `ls -al` information: file type/mode, link count, owner/group, exact byte size, modification time, symbolic-link targets, and block totals where supplied by the backend.
 - Resolve owner/group names where possible while making numeric IDs available. Identify missing and synthetic metadata rather than inventing values or implying universal POSIX support.
 - Inspect inode, device, allocated blocks, and timestamps where available. Offer chmod, chown, symbolic-link creation, and hard-link creation only where supported and authorized.
+- Each listing column has a clickable header that sorts ascending/descending by that column.
+- View settings configure included fields and listing behavior, including size format, timezone, timestamp format, and grouping/sorting.
+- Size format supports exact bytes and approximate rounded units. The default is simplified units; decimal versus binary units and precise significant-figure defaults remain to be settled.
+- Timestamp display supports UTC and local conversion, custom strftime format strings, standard presets that set a format string, and a link to a strftime format generator. The default format is `%d/%m/%Y - %H:%M:%S`; the default timezone remains to be settled.
+- Sorting supports all entries together or directories/files separately, with either group first. Default: sort groups separately with directories first. Other earlier proposed defaults do not override this user choice.
 
 ## Operations and search
 
 - Multiple selection, copy, move, rename, confirmed permanent deletion, file/directory creation, checksums, opening, and sharing.
 - Queue inspectable jobs with progress, cancellation, recorded failures, and exact reporting of completed/partial work.
 - Resolve conflicts explicitly with replace, skip, or keep both. Never silently replace an existing file.
-- Cross-backend moves must verify successful copying before deleting source items; the precise verification default remains in round 4.
-- V1 does not require trash, pause/resume guarantees, or rollback of completed job items.
+- Cross-backend moves read back the destination and compare SHA-256 before deleting source items. Retain the source on mismatch or if it changed during copying. Ordinary copies check completion and byte count, with optional hash verification.
+- Attempt to preserve modification time and POSIX mode where supported, report metadata losses, and do not change ownership automatically. Offer SHA-256 and SHA-512 checksum actions.
+- Stronger session/transfer recovery is required; exact checkpoint, resume, retry, and terminal-restoration guarantees are being clarified. This revisits the earlier deferral of transfer resume. Trash and rollback of already completed items remain outside the accepted scope.
+- Preserve symbolic links as links during recursive copies rather than following them; fail explicitly when the destination cannot represent them. Normally copy hard-linked files independently unless explicitly creating a hard link.
 - Search recursively by filename with literal/glob/regex matching, metadata filters, optional text-content search, cancellation, streamed results, and complete location addresses. Do not follow links or recursively search archive contents by default; disclose remote-content download costs.
 
 ## Archives
@@ -32,6 +40,7 @@ Status: accepted interview answers through round 3. The final functional default
 - Browse and extract ZIP, 7z, TAR, TAR.GZ, and TAR.XZ.
 - Create ZIP and TAR variants, read/write encrypted ZIP, and extract encrypted 7z.
 - Explicitly account for temporary downloads needed for remote/seek-dependent archive access.
+- Reject archive paths escaping the destination, including escapes through links. Do not create device/socket/FIFO entries; report skipped unsupported entries and enforce configurable expansion/count limits. Nested archives may be opened explicitly without automatic recursive extraction.
 - RAR, multipart archives, direct modification of existing archives, and encrypted 7z creation are outside the agreed v1 scope.
 
 ## Editor
@@ -39,7 +48,8 @@ Status: accepted interview answers through round 3. The final functional default
 - Code/config editor with line numbers, syntax highlighting, literal/regex find and replace, go-to-line, undo/redo, encoding/newline controls, and explicit Save.
 - Edit local, provider-backed, and remote files; preserve encoding/newlines, retain recovery drafts, detect external changes, and never silently overwrite newer external edits.
 - Stage replacement and use atomic replacement where supported. Explicitly disclose backend limitations when saving cannot be atomic.
-- Binary files are read-only. Very large files use a viewer rather than unrestricted editing; specific defaults remain in round 4.
+- Binary files are read-only. Start with a configurable 16 MiB editing limit, stream larger files in a read-only viewer, and bound enormous-line handling.
+- Default to UTF-8; support UTF-16/BOM and a legacy-encoding selector. Preserve BOM, encoding, and newline style without automatic lossy decoding or normalization.
 
 ## Terminal
 
@@ -47,6 +57,13 @@ Status: accepted interview answers through round 3. The final functional default
 - Local sessions start in the active accessible filesystem directory when applicable. A remote URL or document URI is not a local working directory.
 - Local processes use FileXplorer's actual app identity and permissions; SSH uses the authenticated server identity.
 - A full Linux distribution and package manager are deferred.
+- Each tab pairs its terminal with the explorer and synchronizes the current location in both directions. Further synchronization and recovery decisions are pending.
+
+## Opening and temporary storage
+
+- Use the internal text viewer/editor and external Android apps for non-text formats via temporary URI grants.
+- Stage remote/archive/provider content when local bytes are needed, provide a clearable configurable cache, and obtain consent before large downloads. Measure and tune cache thresholds.
+- Bulk offline synchronization and a bundled media/PDF player are outside v1.
 
 ## Remote trust and privacy
 
@@ -55,6 +72,15 @@ Status: accepted interview answers through round 3. The final functional default
 - HTTPS WebDAV credentials using normal TLS validation and explicitly trusted private CAs.
 - Optional encrypted credential saving. No secrets in exported location addresses or logs.
 - No telemetry or unrelated background networking. Additional authentication mechanisms have not been requested.
+
+## Compatibility and verification
+
+- Native Android application without Google Play dependencies; Android 15+ ARM64 baseline, hardware-keyboard support, and accessibility support.
+- Verify app-visible storage/job behavior through a shared application-facing contract against local, document-provider, SFTP, SMB, and WebDAV fixtures, plus Android UI tests.
+- Cover 10,000-entry directories, long paths, files over 4 GiB, interruption, concurrent external edits, and large-file viewing; keep blocking work off the UI thread.
+- The user has authorized testing on the shared non-GrapheneOS Android device. Take exclusive use of the phone before testing.
+- Successful verification on the shared test device is sufficient for initial delivery. The user will test on their own GrapheneOS device. Automated real-GrapheneOS validation is not a release gate and must not be claimed.
+- Keep a stable private APK signing identity outside Git.
 
 ## Next stage
 

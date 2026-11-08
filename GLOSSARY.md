@@ -17,8 +17,8 @@ The complete identity of a browsable location: a local path, an endpoint-qualifi
 _Avoid_: Filesystem path when referring to a non-filesystem address
 
 **Tab**:
-An independent open directory context with its own current location and navigation history.
-_Avoid_: Directory session
+An independent directory context containing both an explorer view and a terminal, with a shared current location and its own navigation history and selection.
+_Avoid_: Directory session, explorer-only tab
 
 **Detailed listing**:
 A list of directory entries exposing the information expected from `ls -al`.
@@ -35,3 +35,7 @@ _Avoid_: Root shell when no root privileges are available
 **Job**:
 A queued or running file operation with inspectable progress and a recorded outcome, including completed items and failures.
 _Avoid_: Transaction when completion cannot be rolled back as a whole
+
+**View settings**:
+The selected listing fields and the rules used to format sizes and timestamps and to group and sort entries.
+_Avoid_: Theme when referring to listing behavior
