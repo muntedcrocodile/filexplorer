@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">FileXplorer</string>
+    <string name="foundation_status">FileXplorer foundation\n\nStorage, file jobs and live terminals are not connected yet.</string>
+</resources>

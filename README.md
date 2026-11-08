@@ -8,12 +8,13 @@ Every open directory must expose its full, exact path. Directory contents use a 
 
 ## Project status
 
-Functionality and UI decisions are agreed: dense B Wrap with a genuine live terminal, Termux-style extra keys, and disabled terminals for locations without shell access. The final specification is published and native Android implementation is in progress. HTML previews remain simulations.
+Functionality and UI decisions are agreed: dense B Wrap with a genuine live terminal, Termux-style extra keys, and disabled terminals for locations without shell access. The final specification is published. The first native slice builds an Android host and typed core contracts; backend IO, jobs, the real terminal, and the approved workspace UI remain to be integrated. HTML previews remain simulations.
 
 - [Design interview and requirements](docs/design.md)
 - [Agreed functionality](docs/functionality.md)
 - [V1 specification](docs/specifications/filexplorer-v1.md) — implementation issue #1
 - [Domain glossary](GLOSSARY.md)
+- [Foundation build and integration notes](docs/development.md)
 - [Interactive UI examples](docs/ui-examples/index.html) and [design rationale](docs/ui-examples/README.md)
 - UI review
 - [Dense Atlas iterations](docs/ui-examples/atlas-iterations/index.html)

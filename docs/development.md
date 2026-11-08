@@ -1,0 +1,132 @@
+# Foundation development notes
+
+This is the first implementation slice for issue #1, not completion of FileXplorer v1.
+The normative functionality, glossary, specification and ADRs remain unchanged. The
+native activity displays an honest foundation status; no backend or terminal is connected.
+
+## Build
+
+Use Bash and JDK 17. Install Android SDK `platforms;android-37.0` and
+`build-tools;36.0.0`; accept the SDK licenses locally. Supply your SDK through
+`ANDROID_HOME` or ignored `local.properties`. No SDK path is committed.
+
+```bash
+export ANDROID_HOME=/path/to/android-sdk
+./gradlew :app:assembleDebug :core:test --console=plain
+```
+
+The APK is `app/build/outputs/apk/debug/app-debug.apk`; JVM results are in
+`core/build/reports/tests/test/index.html`. Debug signing is for development only.
+Release signing and a stable private signing identity remain external to Git and are
+not configured in this slice. No Google Play dependencies or networking are present.
+
+The verified device-host paths are:
+
+```bash
+export ANDROID_HOME=/opt/toolchains/android-sdk
+export GRADLE_USER_HOME=/opt/toolchains/gradle-user-home
+./gradlew :app:assembleDebug :core:test --console=plain
+```
+
+The cached Gradle executable was at
+`$GRADLE_USER_HOME/wrapper/dists/gradle-9.5.1-all/3mo7ofu40rhxhyro6vr9xd6jp/gradle-9.5.1/bin/gradle`.
+The SDK manager is `$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager`, not on PATH.
+No phone, emulator, ADB, or GrapheneOS validation was performed for this slice.
+
+## Toolchain selection and pinning
+
+- Gradle **9.5.1**, official wrapper with distribution SHA-256 verification.
+- Android Gradle Plugin **9.2.1**, using built-in Kotlin for the Android module.
+- Kotlin/JVM compiler and standard library **2.4.21**, Java/JVM target **17**.
+- Compile/target SDK **37**, Build Tools **36.0.0**, minimum SDK **35** (Android 15).
+- Initial native ABI filter **arm64-v8a**. There is no JNI code yet: this APK's Kotlin
+  bytecode is architecture independent. The filter constrains future native libraries;
+  it does not prove ARM64 PTY/JNI behavior or prevent installation on other ABIs today.
+- JUnit **4.13.2** for host JVM behavior tests.
+
+The selected stable versions form a compatible intersection with the installed JDK
+and Gradle, rather than assuming installed tools are compatible. Official references:
+[AGP 9.2 compatibility and patch notes](https://developer.android.com/build/releases/agp-9-2-0-release-notes),
+[Kotlin's Gradle/AGP matrix](https://kotlinlang.org/docs/gradle-configure-project.html),
+[Gradle Java compatibility](https://docs.gradle.org/current/userguide/compatibility.html),
+and [Android built-in Kotlin](https://developer.android.com/build/migrate-to-built-in-kotlin).
+AGP 9.2 supports API 37, requires Gradle 9.4.1+ and JDK 17; Kotlin 2.4.21's
+matrix includes this AGP and Gradle pair. The root JVM plugin declaration also
+selects the shared Kotlin compiler used by AGP; generated locks record 2.4.21.
+
+Direct versions live in `gradle/libs.versions.toml`; SDK versions are explicit in
+`app/build.gradle.kts`. Dependency locks pin resolved buildscript/compiler and
+application/test configurations. After deliberate dependency changes, regenerate
+with `./gradlew :app:assembleDebug :core:test --write-locks`, review and commit the
+lock changes. Additional slices introducing release/test configurations should
+resolve and lock those configurations too. SDK packages themselves are local tooling.
+Gradle 9 rejects combining dependency locking with `failOnDynamicVersions`.
+
+## Contracts for subsequent workers
+
+All core source is under `core/src/main/kotlin/dev/muntedcrocodile/filexplorer/core/`.
+There are no production implementations of the IO interfaces yet.
+
+- **`FileWorkspace.kt`** is the ONE application-facing storage/operations facade.
+  Implement/adapt local, SAF, SFTP, SMB and WebDAV behind it and run future shared
+  fixture contracts through it. Ordered suspend callbacks stream listings/jobs with
+  backpressure; partial enumeration is distinct from successful empty enumeration.
+  Readers are bounded, closeable streams. Implementations must move blocking IO off
+  the UI thread and propagate cancellation. No coroutine runtime dependency is imposed.
+- **`Location.kt` / `Metadata.kt`** preserve endpoint/account IDs, SMB share identity,
+  absolute navigation spelling, opaque exact SAF URIs and archive container/member
+  identity. Never normalize a display string back into an operation handle. Backend
+  parent discovery enforces grant/server/archive boundaries. Metadata retains raw
+  reported/synthetic/unknown provenance, numeric IDs and explicit block units.
+  Synthetic modes do not grant chmod. Capabilities are location/access scoped.
+- **`Jobs.kt`** supplies requests, explicit permanent-delete consent, conflict decisions,
+  item/job states and durable checkpoint/phase evidence. Executors must validate raw
+  names by backend rules, never silently replace, preserve links as links, report
+  metadata losses and retain partial outcomes. Cross-backend moves require destination
+  read-back SHA-256 plus revalidated source identity before deletion. Size/mtime alone
+  is insufficient. Checkpoints are facts to revalidate, not authority to resume/delete.
+  Persistence, conflict token generation, journaling order and recovery are not implemented.
+- **`Navigation.kt`** supplies tab/shared-location/history/selection state and a pure
+  navigation reducer. Pending navigation does not move either view or clear selection.
+  Failures and stale/mismatched acknowledgements cannot commit. Same-context shell
+  reports require session identity and monotonic sequencing; SSH reports require explicit
+  validated mapping when the shell path changes. Cross-context coordination waits for
+  the old shell boundary before attaching a mapped destination or disabling Terminal.
+  `terminalProbed` rejects a shell mapped to another directory. Integrations must serialize
+  acknowledgements/cancellation/session handoff; the reducer is not shell authentication.
+- **`Terminal.kt`** separates real PTY transport/session ownership from native emulator
+  interop. `TerminalSessions` probes genuine availability; `TerminalEmulator` consumes
+  raw output and encodes direct logical input for current terminal modes. Composition
+  is overlay-only until commit. Advertise only supported TERM behavior. Session events
+  carry correlated safe-boundary/cwd reports; request methods queue integration work,
+  never command strings on stdin. Ordinary user input remains independent while pending.
+  The reference extra-key rows and next-key Ctrl/Alt latches are defined here. Native
+  View focus/IME retention, echo handling, real PTY signals/resize, VT behavior and real
+  OS/SSH acceptance remain to implement and prove; these interfaces are not that proof.
+- **`ViewSettings.kt`** supplies raw-value sorting, parent rows, hidden-entry defaults,
+  grouping, size/time formatting, global/override resolution and preset snapshots.
+  Unknown values sort last in either direction. Resolved principal names sort before
+  unresolved numeric IDs; numeric-only IDs and inode/device values sort numerically.
+  Bytes below the first decimal/binary unit remain exact; scaled units round to two
+  significant figures. Properties should keep the raw byte count.
+
+`StrftimeFormat.parse` is the only construction path (including private copy visibility).
+Supported directives are `%% %d %e %m %Y %y %H %I %M %S %p %a %A %b %B %j %u %w %z %Z %F %T %R`.
+Names use English; the caller supplies the actual local zone or selects UTC. Flags,
+modifiers, unsupported codes, empty formats and a trailing `%` fail visibly and retain
+the prior settings. The same formatter produces preview and actual timestamps. The
+requested generator link is exposed; generator output must still pass this validator.
+Persistence of settings/presets and safe display escaping of unusual names remain UI work.
+
+## Boundaries and validation
+
+The host is a platform `Activity`/`TextView`, without new visual design. Subsequent UI work
+must integrate the approved B Wrap and normative direct-terminal corrections; do not
+port the prototype's simulated command form or fixtures as production behavior.
+
+Host JVM tests exercise observable navigation, listing/formatting, settings and modifier
+behavior. They do not substitute for backend fixture contracts, recovery tests, Android
+UI tests, real PTY tests, or device validation. Remaining slices include all storage and
+protocol IO, permissions/grants, durable state/jobs, archive/editor/search/cache/open/share,
+real terminal/emulator integration, selected Wrap UI, accessibility/performance testing,
+and private signed delivery. No claim of production readiness or all 74 stories is made.

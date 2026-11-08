@@ -1,0 +1,20 @@
+.gradle/
+.kotlin/
+**/build/
+*.apk
+*.aab
+*.apks
+*.hprof
+local.properties
+.idea/
+*.iml
+.DS_Store
+captures/
+.externalNativeBuild/
+.cxx/
+# Signing material and machine-local configuration never belong in source control.
+*.jks
+*.keystore
+keystore.properties
+.env
+.env.*

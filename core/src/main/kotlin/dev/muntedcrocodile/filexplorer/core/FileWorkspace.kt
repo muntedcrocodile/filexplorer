@@ -1,0 +1,47 @@
+package dev.muntedcrocodile.filexplorer.core
+
+enum class FailureCode {
+    DENIED, NOT_FOUND, DISCONNECTED, UNSUPPORTED, CONFLICT, CHANGED,
+    REVOKED_GRANT, CANCELLED, INVALID_INPUT, AMBIGUOUS_OUTCOME, IO,
+}
+data class Failure(val code: FailureCode, val message: String, val location: Location? = null)
+sealed interface Outcome<out T> {
+    data class Success<T>(val value: T) : Outcome<T>
+    data class Failed(val failure: Failure) : Outcome<Nothing>
+}
+sealed interface ListingEvent {
+    data class Entries(val entries: List<DirectoryEntry>) : ListingEvent
+    data class Totals(val allocatedBlocks: Metadata<BlockCount>) : ListingEvent
+    /** A partial listing must not appear to be complete or empty. */
+    data class Incomplete(val failure: Failure) : ListingEvent
+}
+
+/** The single application-facing storage/operation seam. All UI, editor, archive and backend
+ * contract suites should consume this facade, not protocol clients or java.io.File directly.
+ * Implementations dispatch blocking IO off the UI thread and honour coroutine cancellation.
+ * Observer callbacks are ordered and provide backpressure; observers stop on cancellation.
+ * list returns Success only after complete enumeration; partial entries may precede Failed.
+ * Inputs retain original Location identity; display strings must never be parsed as handles.
+ * No implementation is registered in the foundation app.
+ */
+interface FileWorkspace {
+    suspend fun inspect(location: Location): Outcome<DirectoryEntry>
+    suspend fun capabilities(location: Location): Outcome<LocationCapabilities>
+    suspend fun parent(location: Location): Outcome<ParentNavigation>
+    suspend fun list(location: Location, emit: suspend (ListingEvent) -> Unit): Outcome<Unit>
+    /** Validate expected evidence before reading. Unsupported offset access fails explicitly. */
+    suspend fun openRead(location: Location, expected: ObjectEvidence?, offsetBytes: Long = 0): Outcome<ContentReader>
+    suspend fun submit(request: OperationRequest): Outcome<JobId>
+    /** Emits the current durable snapshot first, then changes until terminal state/cancellation. */
+    suspend fun observeJob(id: JobId, emit: suspend (JobSnapshot) -> Unit): Outcome<Unit>
+    suspend fun jobs(): Outcome<List<JobSnapshot>>
+    suspend fun controlJob(id: JobId, control: JobControl): Outcome<Unit>
+}
+
+/** Bounded streaming, no mandatory whole-file buffering. Caller must close on every exit.
+ * read fills at most length bytes, returns -1 at EOF; zero only for a zero length request.
+ */
+interface ContentReader : AutoCloseable {
+    suspend fun read(buffer: ByteArray, offset: Int = 0, length: Int = buffer.size - offset): Int
+    override fun close()
+}

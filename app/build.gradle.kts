@@ -1,0 +1,24 @@
+plugins { alias(libs.plugins.android.application) }
+
+android {
+    namespace = "dev.muntedcrocodile.filexplorer"
+    compileSdk = 37
+    buildToolsVersion = "36.0.0"
+    defaultConfig {
+        applicationId = "dev.muntedcrocodile.filexplorer"
+        minSdk = 35
+        targetSdk = 37
+        versionCode = 1
+        versionName = "0.1.0-foundation"
+        ndk { abiFilters += "arm64-v8a" }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
+dependencies {
+    implementation(project(":core"))
+    implementation(libs.kotlin.stdlib)
+}
