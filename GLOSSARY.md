@@ -29,8 +29,8 @@ A provider-backed location identified by a document URI, which may have no corre
 _Avoid_: Filesystem path when referring to a document URI
 
 **Embedded terminal**:
-An interactive command-line session used within FileXplorer.
-_Avoid_: Root shell when no root privileges are available
+A live interactive view of a real local or remote shell, where typing reaches the shell or its foreground program directly.
+_Avoid_: Command-and-send form, root shell when no root privileges are available
 
 **Job**:
 A queued or running file operation with inspectable progress and a recorded outcome, including completed items and failures.
@@ -44,9 +44,9 @@ _Avoid_: Theme when referring to listing behavior
 A named, saved collection of view settings that can be applied to a tab.
 _Avoid_: Theme when referring to saved listing behavior
 
-**Backend command mode**:
-A command interface operating on a tab's actual backend location when a native local or remote shell is unavailable.
-_Avoid_: POSIX shell, mounted filesystem when those capabilities are absent
+**Terminal availability**:
+Whether a tab's location can provide a real shell in the same accessible filesystem context; unavailable terminals are disabled.
+_Avoid_: Backend command mode, substitute interpreter
 
 **Transfer checkpoint**:
 A durable record of a job item's validated partial progress and phase, used to determine whether work can safely resume or must restart.

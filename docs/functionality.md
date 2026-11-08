@@ -1,6 +1,6 @@
 # Agreed FileXplorer functionality
 
-Status: functionality agreed through all six interview rounds, including user corrections. The next stage is multiple viewable UI examples for user decisions. See [the design interview](design.md) for the decision history.
+Status: functionality agreed, with B Wrap selected and a subsequent correction requiring genuine live terminal input and disabled terminals where real shells are unavailable. See [the design interview](design.md) for the decision history.
 
 ## Product and access
 
@@ -26,13 +26,14 @@ Status: functionality agreed through all six interview rounds, including user co
 
 ## Selected UI direction and requested refinements
 
-- Atlas is the preferred base; produce three further alternatives from it before choosing the final UI.
+- B Wrap from the dense Atlas iterations is the selected UI direction.
 - Use Ledger's dark/green colour treatment.
 - Prioritize information density: reduce row spacing and compact column content/widths so the list fits without horizontal table scrolling.
 - The first content at the very top of the app is the exact full location path/address. Each path segment is a clickable navigation control; endpoint/provider identity must stay truthful and complete.
 - Remove the back button; use the `..` list entry for parent navigation instead.
 - Keep Atlas's bottom navigation. Add Tabs as the far-left button, opening a left-side drawer containing all tabs; remove the space-consuming persistent top tab strip.
-- Reduce other top chrome so directory contents get substantially more vertical space. The exact presentation is being explored in the three requested variants.
+- Reduce other top chrome so directory contents get substantially more vertical space. Use Wrap's compact layout with fuller metadata values on wrapping lines.
+- The terminal is a directly typed live shell surface, with no separate command field or Send button. If a real shell is unavailable for the selected location, grey out and disable Terminal.
 
 ## Operations and search
 
@@ -65,12 +66,15 @@ Status: functionality agreed through all six interview rounds, including user co
 
 ## Terminal
 
-- Interactive Android system shell with packaged tools and multiple sessions, plus SSH sessions for remote servers.
+- A real interactive Android system shell connected to a PTY and terminal emulator, plus PTY-backed interactive SSH shell sessions. Each tab retains its own session; do not implement the terminal as repeated one-command execution or a command-and-send form.
+- Deliver keystrokes, input-method composition, paste, control characters, cursor/navigation keys, and resize events to the live terminal session. Support terminal output/escape sequences, scrollback, password entry without forced echo, and interaction with foreground terminal programs.
+- User input continues to reach running foreground programs. Only explorer-originated automatic directory requests wait for a safe shell boundary; do not freeze ordinary terminal input while a command runs.
+- Support ordinary shell features available in the chosen genuine shell, including pipes, redirection, scripts, history/completion, job control, and interactive programs. A terminal emulator does not itself supply extra command binaries.
 - Local sessions start in the active accessible filesystem directory when applicable. A remote URL or document URI is not a local working directory.
 - Local processes use FileXplorer's actual app identity and permissions; SSH uses the authenticated server identity.
 - A full Linux distribution and package manager are deferred.
 - Use the native Android shell for local locations and SSH for SFTP locations when shell access is separately allowed and the filesystem path mapping is valid.
-- For SMB/WebDAV/document/archive locations and SFTP-only servers, use an explicitly labeled **backend command mode** sharing the explorer's actual logical location. Support filesystem commands such as cd, pwd, ls, stat, cat, cp, mv, mkdir, rm, and checksums where allowed; do not imply arbitrary POSIX shell execution or a mounted filesystem. Existing archive mutation restrictions still apply.
+- Where a real local/SSH shell is unavailable or cannot represent the location faithfully—including ordinary SMB/WebDAV/document/archive locations and SFTP-only servers—grey out and disable Terminal and make the reason discoverable. Explorer operations remain available according to backend capabilities. Do not provide a substitute command interpreter, fabricated mount, or unrelated local shell for that location.
 - Each tab pairs its terminal with the explorer and synchronizes the current location in both directions under the confirmed-boundary rules above.
 - Retain and reattach still-live sessions across UI restarts while Android permits. Restore each tab's location and offer encrypted, opt-in shell history/transcript persistence, separate from diagnostics because terminal content may contain sensitive data.
 - If a local shell process dies, create a replacement shell without replaying arbitrary commands. Optionally reattach server-side tmux sessions over SSH when installed and permitted; do not install remote software automatically or claim survival of a server reboot.
@@ -97,7 +101,8 @@ Status: functionality agreed through all six interview rounds, including user co
 - The user has authorized testing on the shared non-GrapheneOS Android device. Take exclusive use of the phone before testing.
 - Successful verification on the shared test device is sufficient for initial delivery. The user will test on their own GrapheneOS device. Automated real-GrapheneOS validation is not a release gate and must not be claimed.
 - Keep a stable private APK signing identity outside Git.
+- Terminal acceptance covers real PTY input/output and resize, control keys, password echo behavior, a foreground interactive program, and directory synchronization while work is running; a simulated browser command form does not satisfy these tests.
 
 ## Next stage
 
-Hand this agreement to a designer to create multiple viewable UI examples. The user will make UI decisions before the final issue specification and implementation. Functionality is settled; visual design has not been selected.
+Update the chosen Wrap example to demonstrate direct terminal interaction and disabled terminal availability. Final specification and implementation follow the agreed UI and technical behavior; no further layout alternatives are requested.
