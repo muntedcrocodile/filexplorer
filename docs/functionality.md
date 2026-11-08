@@ -34,6 +34,7 @@ Status: functionality agreed, with B Wrap selected and a subsequent correction r
 - Keep Atlas's bottom navigation. Add Tabs as the far-left button, opening a left-side drawer containing all tabs; remove the space-consuming persistent top tab strip.
 - Reduce other top chrome so directory contents get substantially more vertical space. Use Wrap's compact layout with fuller metadata values on wrapping lines.
 - The terminal is a directly typed live shell surface, with no separate command field or Send button. If a real shell is unavailable for the selected location, grey out and disable Terminal.
+- The user explicitly approved the updated Wrap/direct-terminal/extra-key preview as the template for the full native implementation. Preserve that approved structure and interaction rather than returning to the earlier alternatives.
 
 ## Operations and search
 
