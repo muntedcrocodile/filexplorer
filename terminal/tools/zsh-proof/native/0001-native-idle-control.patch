@@ -1,0 +1,477 @@
+--- a/Src/zsh.mdd
++++ b/Src/zsh.mdd
+@@ -9,7 +9,7 @@
+ 
+ # autofeatures not specified because of alwayslink
+ 
+-objects="builtin.o compat.o cond.o context.o \
++objects="fx_control.o builtin.o compat.o cond.o context.o \
+ exec.o glob.o hashtable.o hashnameddir.o \
+ hist.o init.o input.o jobs.o lex.o linklist.o loop.o math.o \
+ mem.o module.o options.o params.o parse.o pattern.o prompt.o signals.o \
+--- a/Src/init.c
++++ b/Src/init.c
+@@ -1756,6 +1756,7 @@
+     fdtable_size = zopenmax();
+     fdtable = zshcalloc(fdtable_size*sizeof(*fdtable));
+     fdtable[0] = fdtable[1] = fdtable[2] = FDT_EXTERNAL;
++    fx_control_init(); /* consume native-only fd before importing environment */
+ 
+     createoptiontable();
+     /* sets emulation, LOGINSHELL, PRIVILEGED, ZLE, INTERACTIVE,
+--- a/Src/exec.c
++++ b/Src/exec.c
+@@ -328,6 +328,7 @@
+      */
+     queue_signals();
+     pid = fork();
++    if (!pid) fx_control_child(); /* before any child trap or shell code */
+     unqueue_signals();
+     if (pid == -1) {
+ 	zerr("fork failed: %e", errno);
+@@ -1077,6 +1078,8 @@
+ entersubsh(int flags, struct entersubsh_ret *retp)
+ {
+     int i, sig, monitor, job_control_ok;
++
++    fx_control_child(); /* also covers exec optimization without a fresh fork */
+ 
+     if (!(flags & ESUB_KEEPTRAP))
+ 	for (sig = 0; sig <= SIGCOUNT; sig++)
+--- a/Src/Modules/system.c
++++ b/Src/Modules/system.c
+@@ -118,6 +118,7 @@
+ 	}
+     }
+ 
++    if (fx_control_reserved(infd) || fx_control_reserved(outfd)) return 2;
+     inbuf = zhalloc(bufsize);
+ 
+ #if defined(HAVE_POLL) || defined(HAVE_SELECT)
+@@ -244,6 +245,8 @@
+ 	if (outfd < 0)
+ 	    return 1;
+     }
++
++    if (fx_control_reserved(outfd)) return 2;
+ 
+     /* -c: variable in which to store count of bytes written */
+     if (OPT_ISSET(ops, 'c')) {
+--- a/Src/Zle/zle_main.c
++++ b/Src/Zle/zle_main.c
+@@ -202,6 +202,25 @@
+  */
+ /**/
+ Watch_fd watch_fds;
++
++/* FileXplorer test-only native idle capability; never exposed to shell code. */
++static int fx_outer_depth, fx_idle_phase;
++static int fx_idle_ok(void) {
++    return fx_idle_phase && fx_outer_depth == 1 && !zle_recursive &&
++        !errflag && !retflag && !exit_pending &&
++        zlecontext == ZLCON_LINE_START && isfirstln && !zlell && !kungetct &&
++        !inbufct && !strin && !nwatch && !zmod.flags && !region_active &&
++        !(lastcmd & ZLE_MENUCMP) && !firstnode(bufstack) &&
++        !(timedfns && firstnode(timedfns));
++}
++static int fx_zle_service(void) {
++    int changed;
++    /* No trap/widget may change state between native eligibility and mutation. */
++    queue_signals();
++    changed = fx_control_service(SHTTY, fx_idle_ok());
++    unqueue_signals();
++    return changed;
++}
+ 
+ /* set up terminal */
+ 
+@@ -529,7 +548,7 @@
+      * timeouts may be external, so we may have both a permanent watched
+      * fd and a long-term timeout.
+      */
+-    if ((nwatch || tmout.tp != ZTM_NONE)) {
++    if ((nwatch || fx_control_fd() >= 0 || tmout.tp != ZTM_NONE)) {
+ #if defined(HAVE_SELECT) || defined(HAVE_POLL)
+ 	int i, errtry = 0, selret;
+ # ifdef HAVE_POLL
+@@ -562,7 +581,7 @@
+ 	    return 1;
+ # endif
+ # ifdef HAVE_POLL
+-	nfds = 1 + nwatch;
++	nfds = 2 + nwatch;
+ 	/* First pollfd is SHTTY, following are the nwatch fds */
+ 	fds = zalloc(sizeof(struct pollfd) * nfds);
+ 	fds[0].fd = SHTTY;
+@@ -571,6 +590,8 @@
+ 	 * Keep those fd's POLLIN...
+ 	 */
+ 	fds[0].events = POLLIN;
++        fds[nwatch+1].fd = fx_control_fd();
++        fds[nwatch+1].events = POLLIN;
+ 	for (i = 0; i < nwatch; i++) {
+ 	    fds[i+1].fd = watch_fds[i].fd;
+ 	    fds[i+1].events = POLLIN;
+@@ -658,6 +679,7 @@
+ 		    break;
+ 
+ 		case ZTM_FUNC:
++                    fx_idle_phase = 0; /* timed callbacks cannot retain authority */
+ 		    save_lastval = lastval;
+ 		    while (firstnode(timedfns)) {
+ 			Timedfn tfdat = (Timedfn)getdata(firstnode(timedfns));
+@@ -713,7 +735,13 @@
+ # endif
+ 		 )
+ 		break;
+-	    if (nwatch && !errtry) {
++	# ifdef HAVE_POLL
++    if (fds[nwatch+1].revents && fx_control_fd() >= 0) {
++        if (fx_zle_service()) zrefresh();
++        fds[nwatch+1].fd = fx_control_fd();
++    }
++# endif
++    if (nwatch && !errtry) {
+ 		/*
+ 		 * Copy the details of the watch fds in case the
+ 		 * user decides to delete one from inside the
+@@ -789,9 +817,12 @@
+ 
+ # ifdef HAVE_POLL
+ 		/* Function may have added or removed handlers */
+-		nfds = 1 + nwatch;
++		nfds = 2 + nwatch;
+ 		if (nfds > 1) {
+ 		    fds = zrealloc(fds, sizeof(struct pollfd) * nfds);
++            fds[nwatch+1].fd = fx_control_fd();
++            fds[nwatch+1].events = POLLIN;
++            fds[nwatch+1].revents = 0;
+ 		    for (i = 0; i < nwatch; i++) {
+ 			/*
+ 			 * This is imperfect because it assumes fds[] and
+@@ -844,6 +875,8 @@
+ #endif
+     }
+ 
++    fx_idle_phase = 0;
++    fx_control_input(); /* revoke before first raw key byte is consumed */
+     winch_unblock();
+     ret = read(SHTTY, cptr, 1);
+     winch_block();
+@@ -874,8 +907,10 @@
+     lastchar_wide_valid = 0;
+ #endif
+ 
+-    if (kungetct)
++    if (kungetct) {
++        fx_idle_phase = 0; fx_control_input();
+ 	ret = (unsigned char) kungetbuf[--kungetct];
++    }
+     else {
+ 	for (;;) {
+ 	    int q = queue_signal_level();
+@@ -1115,6 +1150,7 @@
+ #endif
+ 
+     pushheap();
++    ++fx_outer_depth;
+ 
+     /*
+      * A widget function may decide to exit the shell.
+@@ -1130,7 +1166,10 @@
+ 	reselectkeymap();
+ 	selectlocalmap(invicmdmode() && region_active && (km = openkeymap("visual"))
+ 	    ? km : NULL);
++        fx_idle_phase = 1;
++        if (fx_zle_service()) zrefresh();
+ 	bindk = getkeycmd();
++        fx_idle_phase = 0;
+ 	selectlocalmap(NULL);
+ 	if (bindk) {
+ 	    if (!zlell && isfirstln && !(zlereadflags & ZLRF_IGNOREEOF) &&
+@@ -1194,6 +1233,8 @@
+ 
+     }
+ 
++    --fx_outer_depth;
++    fx_idle_phase = 0;
+     popheap();
+ }
+ 
+@@ -1416,6 +1457,7 @@
+     Thingy save_bindk = bindk;
+     Thingy save_lbindk = lbindk;
+ 
++    fx_idle_phase = 0; /* every widget/callback enters without idle authority */
+     if (set_bindk)
+ 	bindk = func;
+     if (zlemetaline) {
+--- /dev/null
++++ b/Src/fx_control.c
+@@ -0,0 +1,244 @@
++/* SPDX-License-Identifier: Apache-2.0
++ * Original FileXplorer TEST-ONLY native control prototype for pinned zsh 5.9.2.
++ * No shell-visible authorizing builtin or script callback. Linux/Android poll.
++ */
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE 1
++#endif
++#include "zsh.mdh"
++#include "fx_control.pro"
++#include <sys/socket.h>
++#include <sys/ioctl.h>
++#include <poll.h>
++#include <stdint.h>
++#include <limits.h>
++
++static int fx_socket = -1, fx_started, fx_broken;
++static pid_t fx_owner, fx_peer;
++static uint64_t fx_epoch = 1, fx_high, fx_pending;
++static int fx_operation, fx_unknown, fx_force_unknown;
++static uint64_t fx_expected;
++static char fx_path[2049];
++
++/**/
++mod_export int
++fx_control_fd(void) { return getpid() == fx_owner ? fx_socket : -1; }
++
++/**/
++mod_export int
++fx_control_reserved(int fd) { return fd >= 0 && fd == fx_control_fd(); }
++
++/**/
++mod_export void
++fx_control_child(void)
++{
++    if (fx_socket >= 0) { zclose(fx_socket); fx_socket = -1; }
++    fx_pending = 0;
++}
++
++static void fx_report(const char *kind, uint64_t id, const char *path)
++{
++    char packet[8192];
++    int n;
++    if (fx_control_fd() < 0) return;
++    n = snprintf(packet, sizeof(packet), "%s|%llu|%llu|%s", kind,
++        (unsigned long long)id, (unsigned long long)fx_epoch, path ? path : "");
++    if (n < 0 || (size_t)n >= sizeof(packet) ||
++        send(fx_socket, packet, n, MSG_DONTWAIT | MSG_NOSIGNAL) != n) {
++        fx_broken = 1; fx_control_child(); /* Never block user input on reports. */
++    }
++}
++
++static void fx_pwd_report(const char *kind, uint64_t id)
++{
++    char raw[8192];
++    /* Report kernel cwd, never a script-assigned PWD parameter. Logical-path
++     * spelling/mapping is an explicit later app-integration responsibility. */
++    if (!getcwd(raw, sizeof(raw))) fx_report("CWD_UNKNOWN", id, "");
++    else fx_report(kind, id, raw);
++}
++
++/**/
++mod_export void
++fx_control_init(void)
++{
++#ifdef HAVE_POLL
++    char *text = getenv("FX_NATIVE_FD"), *end;
++    long original;
++    int type, yes = 1;
++    socklen_t size;
++    struct ucred peer;
++    if (!text) return;
++    original = strtol(text, &end, 10);
++    if (*end || original < 3 || original > INT_MAX) { unsetenv("FX_NATIVE_FD"); return; }
++    unsetenv("FX_NATIVE_FD");
++    fx_force_unknown = getenv("FX_TEST_TTY_UNKNOWN") != NULL;
++    unsetenv("FX_TEST_TTY_UNKNOWN");
++    size = sizeof(type);
++    if (getsockopt(original, SOL_SOCKET, SO_TYPE, &type, &size) || type != SOCK_SEQPACKET) { close(original); return; }
++    size = sizeof(peer);
++    if (getsockopt(original, SOL_SOCKET, SO_PEERCRED, &peer, &size) ||
++        peer.pid != getppid() || peer.uid != getuid()) { close(original); return; }
++    fx_socket = movefd((int)original);
++    if (fx_socket < 0) return;
++    fx_owner = getpid(); fx_peer = peer.pid;
++    if (fcntl(fx_socket, F_SETFD, FD_CLOEXEC) ||
++        setsockopt(fx_socket, SOL_SOCKET, SO_PASSCRED, &yes, sizeof(yes))) fx_control_child();
++#endif
++}
++
++/**/
++mod_export void
++fx_control_input(void)
++{
++    /* Called BEFORE consuming a tty or pushed byte. Old boundary epochs expire. */
++    if (fx_control_fd() < 0) return;
++    if (fx_epoch >= 999999999U) { fx_broken = 1; fx_control_child(); return; }
++    ++fx_epoch;
++}
++
++static int fx_number(const char *s, uint64_t *value)
++{
++    uint64_t result = 0;
++    if (!*s) return 0;
++    for (; *s; ++s) {
++        if (*s < '0' || *s > '9' || result > (999999999U - (*s - '0')) / 10) return 0;
++        result = result * 10 + (*s - '0');
++    }
++    *value = result;
++    return result > 0;
++}
++
++static int fx_hex(int c)
++{
++    if (c >= '0' && c <= '9') return c - '0';
++    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
++    return -1;
++}
++
++/* Returns true only after the currently readable native request queue is drained.
++ * No callbacks, eval, stdin reads, shell strings or user hooks are used here. */
++static int fx_drain(void)
++{
++    int batch;
++    for (batch = 0; batch < 64 && fx_control_fd() >= 0; ++batch) {
++        char packet[8192];
++        union { struct cmsghdr align; char data[CMSG_SPACE(sizeof(struct ucred)) + CMSG_SPACE(16 * sizeof(int))]; } ancillary;
++        struct iovec iov = { packet, sizeof(packet) - 1 };
++        struct msghdr msg;
++        struct cmsghdr *cm;
++        struct ucred *sender = NULL;
++        ssize_t n;
++        char *idtext, *body;
++        uint64_t id, expected = 0;
++        int operation, rights = 0;
++        char target[2049];
++        memset(&msg, 0, sizeof(msg));
++        msg.msg_iov = &iov; msg.msg_iovlen = 1;
++        msg.msg_control = ancillary.data; msg.msg_controllen = sizeof(ancillary);
++        n = recvmsg(fx_socket, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
++        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 1;
++        if (n < 0 && errno == EINTR) { --batch; continue; }
++        if (n < 0) { fx_control_child(); return 0; }
++        /* recvmsg installs SCM_RIGHTS descriptors even for rejected frames.
++         * Close every delivered right before any error/credential return. */
++        for (cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
++            if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
++                size_t i, count = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
++                int *fds = (int *)CMSG_DATA(cm);
++                rights = 1;
++                for (i = 0; i < count; ++i) close(fds[i]);
++            }
++            if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_CREDENTIALS &&
++                cm->cmsg_len == CMSG_LEN(sizeof(struct ucred))) sender = (struct ucred *)CMSG_DATA(cm);
++        }
++        if (n <= 0 || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) { fx_control_child(); return 0; }
++        if (rights) { fx_report("INVALID", 0, ""); continue; }
++        if (!sender || sender->pid != fx_peer || sender->uid != getuid()) {
++            fx_report("UNTRUSTED", 0, ""); continue;
++        }
++        if (memchr(packet, 0, n)) { fx_report("INVALID", 0, ""); continue; }
++        packet[n] = 0;
++        idtext = strchr(packet, '|');
++        if (!idtext) { fx_report("INVALID", 0, ""); continue; }
++        *idtext++ = 0; body = strchr(idtext, '|');
++        if (!body) { fx_report("INVALID", 0, ""); continue; }
++        *body++ = 0;
++        if (!fx_number(idtext, &id)) { fx_report("INVALID", 0, ""); continue; }
++        if (!strcmp(packet, "CANCEL")) {
++            if (id == fx_pending) { fx_pending = 0; fx_report("CANCELLED", id, ""); }
++            else fx_report("NOT_PENDING", id, "");
++            continue;
++        }
++        if (!strcmp(packet, "STATE")) { fx_pwd_report("STATE", id); continue; }
++        if (strcmp(packet, "NAV") && strcmp(packet, "BOUNDARY") && strcmp(packet, "CHECK")) {
++            fx_report("INVALID", id, ""); continue;
++        }
++        if (id <= fx_high) { fx_report("STALE", id, ""); continue; }
++        fx_high = id;
++        if (!strcmp(packet, "NAV")) {
++            size_t i, len = strlen(body);
++            int valid = len && len <= 4096 && !(len % 2);
++            for (i = 0; valid && i < len; i += 2) {
++                int a = fx_hex(body[i]), b = fx_hex(body[i+1]);
++                if (a < 0 || b < 0 || !(a | b)) valid = 0;
++                else target[i/2] = (char)((a << 4) | b);
++            }
++            if (!valid) { fx_report("INVALID", id, ""); continue; }
++            target[len/2] = 0;
++            if (target[0] != '/') { fx_report("INVALID", id, ""); continue; }
++            operation = 1;
++        } else {
++            operation = !strcmp(packet, "BOUNDARY") ? 2 : 3;
++            if (operation == 3 && !fx_number(body, &expected)) { fx_report("INVALID", id, ""); continue; }
++        }
++        if (fx_pending) fx_report("SUPERSEDED", fx_pending, "");
++        fx_operation = operation; fx_expected = expected;
++        if (operation == 1) strcpy(fx_path, target);
++        fx_pending = id; fx_unknown = 0;
++        fx_report("QUEUED", id, "");
++    }
++    /* Bounded work; do NOT apply before unread cancellations. Poll will resume. */
++    return 0;
++}
++
++/**/
++mod_export int
++fx_control_service(int tty, int eligible)
++{
++    struct pollfd p;
++    int saved_status;
++    uint64_t id;
++    if (fx_control_fd() < 0 || fx_broken) return 0;
++    if (!fx_started) { fx_started = 1; fx_report("READY", 0, "5.9.2-native1"); }
++    if (!fx_drain() || !fx_pending || !eligible) return 0;
++    /* Unknown readiness is a failure, never an empty-queue predicate. */
++    p.fd = tty; p.events = POLLIN; p.revents = 0;
++    if (fx_force_unknown || poll(&p, 1, 0) < 0 || (p.revents & (POLLERR|POLLHUP|POLLNVAL))) {
++        if (!fx_unknown) fx_report("UNKNOWN", fx_pending, "");
++        fx_unknown = 1; return 0;
++    }
++    if (p.revents & POLLIN) return 0; /* Ready user input wins. */
++    id = fx_pending; fx_pending = 0;
++    if (fx_operation == 2) { fx_pwd_report("BOUNDARY", id); return 0; }
++    if (fx_operation == 3) {
++        fx_pwd_report(fx_expected == fx_epoch ? "VALID" : "STALE_EPOCH", id);
++        return 0; /* A validation, NOT authority to switch an app context. */
++    }
++    {
++        struct options ops;
++        char *args[2];
++        int result;
++        memset(&ops, 0, sizeof(ops)); ops.ind['q'] = 1;
++        args[0] = metafy(fx_path, -1, META_DUP); args[1] = NULL;
++        saved_status = lastval;
++        queue_signals();
++        result = bin_cd("cd", args, &ops, BIN_CD); /* data; no parser or chpwd hooks */
++        zsfree(args[0]);
++        fx_control_input(); /* Cwd mutation also expires old boundary observations. */
++        fx_pwd_report(result ? "FAILED" : "APPLIED", id);
++        lastval = saved_status;
++        unqueue_signals();
++        return !result;
++    }
++}
+--- a/Src/builtin.c
++++ b/Src/builtin.c
+@@ -4700,6 +4700,10 @@
+ 	    }
+ 	}
+ 
++	if (fx_control_reserved(fdarg)) {
++            zwarnnam(name, "reserved native control descriptor");
++            return 1;
++        }
+ 	if ((fd = dup(fdarg)) < 0) {
+ 	    zwarnnam(name, "bad file number: %d", fdarg);
+ 	    return 1;
+@@ -6374,6 +6378,8 @@
+     } else
+ 	readfd = izle = 0;
+ 
++    if (fx_control_reserved(readfd)) return 1;
++
+     if (OPT_ISSET(ops,'s') && SHTTY != -1) {
+ 	struct ttyinfo ti;
+ 	gettyinfo(&ti);
