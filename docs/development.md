@@ -36,8 +36,10 @@ export PATH="$JAVA_HOME/bin:$PATH"
 ```
 
 The SDK manager is `$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager`, not on PATH.
-Device-host execution remains stopped; its tree is rollback only. No phone/ADB testing
-is authorized in this continuation. Instrumentation APK compilation is permitted
+Device-host implementation execution remains stopped; its tree is rollback only.
+Phone/ADB testing is gated on the fully integrated app, as authorized in
+[the implementation acceptance gate](implementation.md#real-android-acceptance-gate).
+Instrumentation APK compilation is permitted
 and does not establish Android runtime or GrapheneOS acceptance.
 
 ## Toolchain selection and pinning
