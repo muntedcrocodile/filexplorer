@@ -1,6 +1,6 @@
-# Foundation development notes
+# Development notes
 
-This is the first implementation slice for issue #1, not completion of FileXplorer v1.
+The foundation, storage, terminal and fixture slices do not complete FileXplorer v1.
 The normative functionality, glossary, specification and ADRs remain unchanged. The
 native activity displays an honest foundation status; no backend or terminal is connected.
 
@@ -20,18 +20,20 @@ The APK is `app/build/outputs/apk/debug/app-debug.apk`; JVM results are in
 Release signing and a stable private signing identity remain external to Git and are
 not configured in this slice. No Google Play dependencies or networking are present.
 
-The verified device-host paths are:
+The verified build-host toolchain paths are (require the root's `READY` marker):
 
 ```bash
-export ANDROID_HOME=/opt/toolchains/android-sdk
-export GRADLE_USER_HOME=/opt/toolchains/gradle-user-home
+export JAVA_HOME=/opt/toolchains/filexplorer-20261108/java-17-openjdk-amd64
+export ANDROID_HOME=/opt/toolchains/filexplorer-20261108/android-sdk
+export GRADLE_USER_HOME=/opt/toolchains/filexplorer-20261108/gradle-user-home
+export PATH="$JAVA_HOME/bin:$PATH"
 ./gradlew :app:assembleDebug :core:test --console=plain
 ```
 
-The cached Gradle executable was at
-`$GRADLE_USER_HOME/wrapper/dists/gradle-9.5.1-all/3mo7ofu40rhxhyro6vr9xd6jp/gradle-9.5.1/bin/gradle`.
 The SDK manager is `$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager`, not on PATH.
-No phone, emulator, ADB, or GrapheneOS validation was performed for this slice.
+Device-host execution remains stopped; its tree is rollback only. No phone/ADB testing
+is authorized in this continuation. Instrumentation APK compilation is permitted
+and does not establish Android runtime or GrapheneOS acceptance.
 
 ## Toolchain selection and pinning
 
@@ -66,7 +68,8 @@ Gradle 9 rejects combining dependency locking with `failOnDynamicVersions`.
 ## Contracts for subsequent workers
 
 All core source is under `core/src/main/kotlin/dev/muntedcrocodile/filexplorer/core/`.
-There are no production implementations of the IO interfaces yet.
+Storage and terminal implementations are described in their slice sections below;
+the foundation Activity still does not connect them to a working explorer.
 
 - **`FileWorkspace.kt`** is the ONE application-facing storage/operations facade.
   Implement/adapt local, SAF, SFTP, SMB and WebDAV behind it and run future shared
