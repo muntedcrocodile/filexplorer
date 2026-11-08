@@ -8,10 +8,12 @@ Every open directory must expose its full, exact path. Directory contents use a 
 
 ## Project status
 
-Functionality and test expectations are agreed through a documented interview. Multiple UI examples are being designed for review. Implementation follows the user's UI choices and publication of the final specification to this repository's issue tracker.
+Functionality and test expectations are agreed through a documented interview. Three interactive UI examples are ready for review. Implementation follows the user's UI choices and publication of the final specification to this repository's issue tracker.
 
 - [Design interview and requirements](docs/design.md)
 - [Agreed functionality](docs/functionality.md)
 - [Domain glossary](GLOSSARY.md)
+- [Interactive UI examples](docs/ui-examples/index.html) and [design rationale](docs/ui-examples/README.md)
+- UI review
 
 This repository is private under `muntedcrocodile`.
