@@ -39,9 +39,10 @@ No phone, emulator, ADB, or GrapheneOS validation was performed for this slice.
 - Android Gradle Plugin **9.2.1**, using built-in Kotlin for the Android module.
 - Kotlin/JVM compiler and standard library **2.4.21**, Java/JVM target **17**.
 - Compile/target SDK **37**, Build Tools **36.0.0**, minimum SDK **35** (Android 15).
-- Initial native ABI filter **arm64-v8a**. There is no JNI code yet: this APK's Kotlin
-  bytecode is architecture independent. The filter constrains future native libraries;
-  it does not prove ARM64 PTY/JNI behavior or prevent installation on other ABIs today.
+- Initial native ABI filter **arm64-v8a**. The foundation APK alone has architecture-independent Kotlin bytecode. The
+  separate terminal slice now adds ARM64 JNI; application integration must include
+  that library and validate the resulting APK/device behavior. The app ABI filter
+  alone does not prove ARM64 PTY/JNI behavior.
 - JUnit **4.13.2** for host JVM behavior tests.
 
 The selected stable versions form a compatible intersection with the installed JDK
@@ -146,3 +147,28 @@ and local symlink-directory browsing is not implemented. Do not treat this slice
 completion of file jobs or provider operations. The library pins coroutines 1.10.2;
 its Gradle dependency locks include host tests and instrumentation compilation.
 Device/GrapheneOS acceptance remains the parent's separate responsibility.
+## Local terminal engine slice
+
+The standalone `:terminal` Android library now supplies the local PTY, retained
+emulator/session owner and native View adapter. It is not connected to the
+foundation Activity. See [terminal integration and validation](../terminal/README.md)
+and [pinned component provenance](../terminal/THIRD_PARTY.md). In particular,
+authenticated shell cwd/safe-boundary synchronization remains **unmet v1
+acceptance**; this library must not be presented as completing shared navigation.
+The application still needs the approved workspace/extra-key strip integration,
+SSH transport and actual Android acceptance.
+
+On build-host after the checkpoint migration, use:
+
+```bash
+export JAVA_HOME=/opt/toolchains/filexplorer-20261108/java-17-openjdk-amd64
+export ANDROID_HOME=/opt/toolchains/filexplorer-20261108/android-sdk
+export GRADLE_USER_HOME=/opt/toolchains/filexplorer-20261108/gradle-user-home
+export PATH="$JAVA_HOME/bin:$PATH"
+```
+
+Wait for the toolchain root's `READY` marker before builds. The terminal library
+pins NDK 29.0.14206865 and CMake 3.22.1 and packages only ARM64 JNI. Its native
+linker options request 16-KiB alignment; verify final application APK packaging
+separately. No source-server execution or phone/ADB operation is needed for the
+host harness, JVM tests, lint or instrumentation APK compilation.
