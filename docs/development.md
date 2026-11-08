@@ -19,8 +19,11 @@ The APK is `app/build/outputs/apk/debug/app-debug.apk`; JVM results are in
 `core/build/reports/tests/test/index.html`. Debug signing is for development only.
 Release signing and a stable private signing identity remain external to Git and are
 not configured in this slice. No Google Play dependencies are present. The packaged
-SFTP library contributes INTERNET permission and requires explicit profiles/trust
-before use; the foundation Activity does not construct it or initiate connections.
+remote library contributes INTERNET permission and requires explicit profiles/trust
+before backend use; the foundation Activity does not construct those backends or
+initiate connections. WebDAV's OkHttp AndroidX Startup initializer remains in the
+app manifest; source audit identifies context setup rather than HTTP requests.
+Android runtime behavior is not established by that source/build check.
 
 The verified build-host toolchain paths are (require the root's `READY` marker):
 

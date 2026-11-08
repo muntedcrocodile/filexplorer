@@ -266,8 +266,14 @@ class WebDavStorageBackend(profiles: List<WebDavProfile>) : StorageBackend, Auto
         catch (e: CancellationException) { throw e }
         catch (_: Exception) { davReject(FailureCode.AMBIGUOUS_OUTCOME, "DAV created resource may exist; reconcile parent") }
     }
-    private fun <T> refused(location: Location): Outcome<T> = Outcome.Failed(Failure(FailureCode.UNSUPPORTED,
-        "DAV stage/output or identity-conditioned mutation is not implemented; ETag alone is not object identity", location))
+    private fun <T> refused(location: Location): Outcome<T> = try {
+        // Even unavailable operations must not reflect an invalid URI's query/userinfo.
+        val validated = remote(location)
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED,
+            "DAV stage/output or identity-conditioned mutation is not implemented; ETag alone is not object identity", validated))
+    } catch (e: Exception) {
+        Outcome.Failed(davFailure(e, false).copy(location = null))
+    }
     override suspend fun stage(parent: Location, operationId: String): Outcome<StagedObject> = refused(parent)
     override suspend fun openWrite(stage: StagedObject, resume: ResumePoint?): Outcome<ContentWriter> = refused(stage.location)
     override suspend fun rename(source: SourceObject, parent: Location, rawName: String, destination: DestinationExpectation, guarantee: MutationGuarantee): Outcome<MutationReceipt> = refused(source.location)

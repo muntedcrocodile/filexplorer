@@ -1,6 +1,10 @@
 # This is a Gradle generated file for dependency locking.
 # Manual edits can break the build and are not advised.
 # This file is expected to be part of source control.
+androidx.annotation:annotation-jvm:1.10.0=debugLintChecksClasspath,debugRuntimeClasspath,debugUnitTestRuntimeClasspath
+androidx.annotation:annotation:1.10.0=debugLintChecksClasspath,debugRuntimeClasspath,debugUnitTestRuntimeClasspath
+androidx.startup:startup-runtime:1.2.0=debugLintChecksClasspath,debugRuntimeClasspath,debugUnitTestRuntimeClasspath
+androidx.tracing:tracing:1.0.0=debugLintChecksClasspath,debugRuntimeClasspath,debugUnitTestRuntimeClasspath
 com.android.tools.analytics-library:protos:32.2.1=androidLintTool
 com.android.tools.analytics-library:shared:32.2.1=androidLintTool
 com.android.tools.analytics-library:tracker:32.2.1=androidLintTool
@@ -37,6 +41,10 @@ com.google.protobuf:protobuf-java:3.25.5=androidLintTool
 com.google.re2j:re2j:1.8=debugLintChecksClasspath,debugRuntimeClasspath,debugUnitTestRuntimeClasspath
 com.hierynomus:asn-one:0.6.0=debugLintChecksClasspath,debugRuntimeClasspath,debugUnitTestRuntimeClasspath
 com.hierynomus:sshj:0.41.2=debugLintChecksClasspath,debugRuntimeClasspath,debugUnitTestRuntimeClasspath
+com.squareup.okhttp3:okhttp-android:5.5.1=debugLintChecksClasspath,debugRuntimeClasspath,debugUnitTestRuntimeClasspath
+com.squareup.okhttp3:okhttp:5.5.1=debugLintChecksClasspath,debugRuntimeClasspath,debugUnitTestRuntimeClasspath
+com.squareup.okio:okio-jvm:3.18.1=debugLintChecksClasspath,debugRuntimeClasspath,debugUnitTestRuntimeClasspath
+com.squareup.okio:okio:3.18.1=debugLintChecksClasspath,debugRuntimeClasspath,debugUnitTestRuntimeClasspath
 com.sun.istack:istack-commons-runtime:3.0.8=androidLintTool
 com.sun.xml.fastinfoset:FastInfoset:1.2.16=androidLintTool
 commons-codec:commons-codec:1.17.1=androidLintTool
