@@ -1,0 +1,64 @@
+name: filexplorer-protocols
+x-image: &image
+  image: local/filexplorer-protocols:v1-${FIXTURE_UID:-1000}-${FIXTURE_GID:-1000}
+  build:
+    context: .
+    args:
+      FIXTURE_UID: ${FIXTURE_UID:-1000}
+      FIXTURE_GID: ${FIXTURE_GID:-1000}
+x-runtime: &runtime
+  <<: *image
+  restart: "no"
+  init: true
+  networks: [fixtures]
+  security_opt: [no-new-privileges:true]
+services:
+  ssh:
+    <<: *runtime
+    command: [ssh]
+    ports: ["127.0.0.1:22222:22"]
+    volumes:
+      - ./.state/data/ssh:/data
+      - ./.state/secrets/ssh:/secrets:ro
+      - ./.state/trust:/trust:ro
+  sftp-only:
+    <<: *runtime
+    command: [sftp-only]
+    ports: ["127.0.0.1:22223:22"]
+    volumes:
+      - ./.state/data/sftp-only:/data
+      - ./.state/secrets/sftp-only:/secrets:ro
+  smb:
+    <<: *runtime
+    command: [smb]
+    ports: ["127.0.0.1:24445:445"]
+    volumes:
+      - ./.state/data/smb:/data
+      - ./.state/secrets/smb:/secrets:ro
+  webdav:
+    <<: *runtime
+    command: [webdav]
+    ports: ["127.0.0.1:24443:443"]
+    volumes:
+      - ./.state/data/webdav:/data
+      - ./.state/secrets/webdav:/secrets:ro
+  setup:
+    <<: *image
+    profiles: [tools]
+    network_mode: none
+    entrypoint: [/bin/bash, /opt/fixture/scripts/setup.sh]
+    volumes: ["./.state:/state"]
+  client:
+    <<: *image
+    profiles: [tools]
+    networks: [fixtures]
+    entrypoint: [/bin/bash, /opt/fixture/scripts/smoke.sh]
+    volumes: ["./.state:/state"]
+networks:
+  fixtures:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.host_binding_ipv4: "127.0.0.1"
+    ipam:
+      config:
+        - subnet: ${FIXTURE_SUBNET:-10.254.246.0/28}
