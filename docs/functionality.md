@@ -1,6 +1,6 @@
 # Agreed FileXplorer functionality
 
-Status: accepted interview answers through round 5, including user corrections. Stronger recovery and synchronization details remain open in [the design interview](design.md). View settings are settled; visual design has not started.
+Status: functionality agreed through all six interview rounds, including user corrections. The next stage is multiple viewable UI examples for user decisions. See [the design interview](design.md) for the decision history.
 
 ## Product and access
 
@@ -12,7 +12,7 @@ Status: accepted interview answers through round 5, including user corrections. 
 ## Tabs and listings
 
 - Independent open directory contexts are **tabs**, each owning both an explorer view and a terminal, with a shared current location, navigation history, and selection.
-- Directory changes in either the terminal or explorer change the current directory for both. Synchronization mechanics and behavior for locations without a shell remain to be settled; the earlier independent-directory proposal was rejected.
+- Directory changes in either the terminal or explorer change the current directory for both. Explorer requests wait at the last confirmed shared location until shell integration acknowledges a safe boundary. Show pending navigation, never interrupt work automatically, and leave both views unchanged if the change fails. Shell reports update the explorer; unrelated child-process cwd does not redefine the parent shell's cwd.
 - Support multiple tabs, bookmarks, explicit refresh, and more than one visible directory. Visual arrangement is deferred to the design examples.
 - Use list view throughout directory browsing; hidden entries are included, `.` and `..` are omitted.
 - Expose `ls -al` information: file type/mode, link count, owner/group, exact byte size, modification time, symbolic-link targets, and block totals where supplied by the backend.
@@ -31,7 +31,9 @@ Status: accepted interview answers through round 5, including user corrections. 
 - Resolve conflicts explicitly with replace, skip, or keep both. Never silently replace an existing file.
 - Cross-backend moves read back the destination and compare SHA-256 before deleting source items. Retain the source on mismatch or if it changed during copying. Ordinary copies check completion and byte count, with optional hash verification.
 - Attempt to preserve modification time and POSIX mode where supported, report metadata losses, and do not change ownership automatically. Offer SHA-256 and SHA-512 checksum actions.
-- Stronger session/transfer recovery is required; exact checkpoint, resume, retry, and terminal-restoration guarantees are being clarified. This revisits the earlier deferral of transfer resume. Trash and rollback of already completed items remain outside the accepted scope.
+- Jobs have durable per-item checkpoints and phase journals, pause/resume controls, and automatic recovery of previously running work after restart, reboot, or network loss when Android permits execution and credentials are available.
+- Revalidate the source, destination, and retained bytes before recovering; resume at verified offsets where supported, otherwise restart only the unfinished item. Completed items remain complete and paused jobs remain paused.
+- Reconcile verification, publication, and source-deletion phases after crashes. Stop for changed files, new conflicts, or ambiguous outcomes; never delete a source when object identity is uncertain. Trash and rollback of already completed items remain outside the accepted scope.
 - Preserve symbolic links as links during recursive copies rather than following them; fail explicitly when the destination cannot represent them. Normally copy hard-linked files independently unless explicitly creating a hard link.
 - Search recursively by filename with literal/glob/regex matching, metadata filters, optional text-content search, cancellation, streamed results, and complete location addresses. Do not follow links or recursively search archive contents by default; disclose remote-content download costs.
 
@@ -57,7 +59,11 @@ Status: accepted interview answers through round 5, including user corrections. 
 - Local sessions start in the active accessible filesystem directory when applicable. A remote URL or document URI is not a local working directory.
 - Local processes use FileXplorer's actual app identity and permissions; SSH uses the authenticated server identity.
 - A full Linux distribution and package manager are deferred.
-- Each tab pairs its terminal with the explorer and synchronizes the current location in both directions. Further synchronization and recovery decisions are pending.
+- Use the native Android shell for local locations and SSH for SFTP locations when shell access is separately allowed and the filesystem path mapping is valid.
+- For SMB/WebDAV/document/archive locations and SFTP-only servers, use an explicitly labeled **backend command mode** sharing the explorer's actual logical location. Support filesystem commands such as cd, pwd, ls, stat, cat, cp, mv, mkdir, rm, and checksums where allowed; do not imply arbitrary POSIX shell execution or a mounted filesystem. Existing archive mutation restrictions still apply.
+- Each tab pairs its terminal with the explorer and synchronizes the current location in both directions under the confirmed-boundary rules above.
+- Retain and reattach still-live sessions across UI restarts while Android permits. Restore each tab's location and offer encrypted, opt-in shell history/transcript persistence, separate from diagnostics because terminal content may contain sensitive data.
+- If a local shell process dies, create a replacement shell without replaying arbitrary commands. Optionally reattach server-side tmux sessions over SSH when installed and permitted; do not install remote software automatically or claim survival of a server reboot.
 
 ## Opening and temporary storage
 
@@ -84,4 +90,4 @@ Status: accepted interview answers through round 5, including user corrections. 
 
 ## Next stage
 
-Finish the outstanding functional defaults, then hand this agreement to a designer to create multiple viewable UI examples. The user will make UI decisions before the final issue specification and implementation.
+Hand this agreement to a designer to create multiple viewable UI examples. The user will make UI decisions before the final issue specification and implementation. Functionality is settled; visual design has not been selected.

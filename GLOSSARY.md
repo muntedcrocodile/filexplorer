@@ -43,3 +43,11 @@ _Avoid_: Theme when referring to listing behavior
 **View preset**:
 A named, saved collection of view settings that can be applied to a tab.
 _Avoid_: Theme when referring to saved listing behavior
+
+**Backend command mode**:
+A command interface operating on a tab's actual backend location when a native local or remote shell is unavailable.
+_Avoid_: POSIX shell, mounted filesystem when those capabilities are absent
+
+**Transfer checkpoint**:
+A durable record of a job item's validated partial progress and phase, used to determine whether work can safely resume or must restart.
+_Avoid_: Completed transfer when only partial bytes are recorded
