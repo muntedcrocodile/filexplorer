@@ -13,6 +13,7 @@ import java.util.UUID
 internal class DiskBackend : StorageBackend by LocalStorageBackend() {
     override val id = "test-disk"
     var beforeRead: (suspend (Location, Long) -> Unit)? = null
+    var afterReadClose: (() -> Unit)? = null
     var afterPublish: (suspend (Location) -> Unit)? = null
     var beforeDelete: (suspend (SourceObject) -> Unit)? = null
     var afterDelete: (suspend () -> Unit)? = null
@@ -70,7 +71,7 @@ internal class DiskBackend : StorageBackend by LocalStorageBackend() {
                 val n = file.read(buffer, offset, length); if (n > 0) position += n
                 return n
             }
-            override fun close() = file.close()
+            override fun close() { file.close(); afterReadClose?.invoke() }
         }
     }
     override suspend fun openWrite(stage: StagedObject, resume: ResumePoint?): Outcome<ContentWriter> {

@@ -304,6 +304,47 @@ class DurableJobsTest {
             assertEquals(TransferPhase.VERIFYING, persisted.items.single().snapshot.checkpoint!!.phase)
         }
     }
+    @Test fun concurrentSubmissionJournalFailureStopsActiveFileWrites() = runBlocking {
+        Fixture().use { f ->
+            val source = f.source()
+            val reading = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val readerClosed = CompletableDeferred<Unit>()
+            f.disk.beforeRead = { location, offset ->
+                if (location == source.location && offset == 0L) { reading.complete(Unit); release.await() }
+            }
+            f.disk.afterReadClose = { readerClosed.complete(Unit) }
+            val diskJournal = FileJobJournal(f.journalDir)
+            val failOnce = java.util.concurrent.atomic.AtomicBoolean(true)
+            val journal = object : JobJournal by diskJournal {
+                override fun save(bytes: ByteArray) {
+                    val failingSubmission = JournalCodec.decode(bytes).any {
+                        (it.request as? OperationRequest.Create)?.rawName == "unaccepted"
+                    }
+                    if (failingSubmission && failOnce.compareAndSet(true, false))
+                        throw java.io.IOException("Transient failure during concurrent submission")
+                    diskJournal.save(bytes)
+                }
+            }
+            val engine = DurableJobEngine.open(f.registry, journal, JobPolicy(MutationGuarantee.CHECKED))
+            val workspace = f.workspace(engine)
+            try {
+                value(workspace.submit(OperationRequest.Move(listOf(source), f.dest)))
+                withTimeout(10_000) { reading.await() }
+                assertTrue(workspace.submit(OperationRequest.Create(f.dest, "unaccepted", CreationKind.EMPTY_FILE)) is Outcome.Failed)
+                release.complete(Unit)
+                withTimeout(10_000) { readerClosed.await() }
+                engine.shutdown()
+                assertTrue(Files.exists(f.disk.path(source.location)))
+                assertFalse(Files.exists(f.destination.resolve("unaccepted")))
+                Files.newDirectoryStream(f.destination).use { entries ->
+                    for (path in entries) assertEquals("No data writes after journal failure", 0L, Files.size(path))
+                }
+                assertEquals(0, f.disk.publications)
+                assertEquals(0, f.disk.deletions)
+            } finally { release.complete(Unit); engine.shutdown() }
+        }
+    }
     @Test fun conflictAndItsChoiceSurviveReconstructionWithChangedDestinationRejected() = runBlocking {
         Fixture().use { f ->
             val source = f.source(); val existing = f.destination.resolve("raw\nfile")

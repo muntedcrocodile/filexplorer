@@ -87,11 +87,15 @@ class DurableJobEngine private constructor(
         private val terminalJobs = setOf(JobState.COMPLETED, JobState.PARTIALLY_COMPLETED, JobState.FAILED, JobState.CANCELLED)
     }
     private fun commit() {
+        requireUsable()
         try { journal.save(JournalCodec.encode(records.values.toList())) }
         catch (e: Exception) { unusable = true; throw JournalFault(e) }
         snapshots.value = records.mapValues { it.value.snapshot() }
     }
     private class JournalFault(cause: Throwable) : IOException("Job persistence failed", cause)
+    private fun requireUsable() {
+        if (unusable) throw JournalFault(IOException("Job owner is closed or persistence failed; reopen journal"))
+    }
     private class Rejected(val failure: Failure) : Exception()
     private class Stop : Exception()
     private fun reject(code: FailureCode, message: String, location: Location? = null): Nothing = throw Rejected(Failure(code, message, location))
@@ -193,9 +197,9 @@ class DurableJobEngine private constructor(
     }
     private suspend fun running(job: WorkJob) {
         currentCoroutineContext().ensureActive()
-        mutex.withLock { if (job.state != JobState.RUNNING) throw Stop() }
+        mutex.withLock { requireUsable(); if (job.state != JobState.RUNNING) throw Stop() }
     }
-    private suspend fun change(action: () -> Unit) = mutex.withLock { action(); commit() }
+    private suspend fun change(action: () -> Unit) = mutex.withLock { requireUsable(); action(); commit() }
     private suspend fun phase(job: WorkJob, item: WorkItem, phase: TransferPhase, intent: String? = null) {
         change {
             if (phase != TransferPhase.FINISHED && job.state != JobState.RUNNING) throw Stop()
