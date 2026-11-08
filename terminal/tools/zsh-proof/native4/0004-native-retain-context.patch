@@ -1,0 +1,260 @@
+--- a/Src/fx_control.c
++++ b/Src/fx_control.c
+@@ -29,6 +29,18 @@
+ static unsigned fx_history_next;
+ static char fx_logical[2049], fx_last_physical[8192];
+ static int fx_have_cwd, fx_last_quality;
++/* Native4: one source ownership transition, never a cd or target attach. */
++static uint64_t fx_context = 1, fx_generation = 1;
++static int fx_retained;
++struct fx_retention {
++    uint64_t id, expected_context, expected_generation, expected_epoch, to;
++    uint64_t from, from_generation, to_generation, effect_epoch, after_sequence;
++    char session[17], packet[9000], logical[2049], physical[2049];
++    char actual_logical[2049], actual_physical[2049], body[9000];
++    const char *state;
++};
++static struct fx_retention fx_slot;
++static void fx_retain_stage(const char *, const char *);
+ 
+ 
+ /**/
+@@ -47,6 +59,8 @@
+     if (fx_audit_fd >= 0) { zclose(fx_audit_fd); fx_audit_fd = -1; }
+     fx_pending = fx_inflight = 0;
+     memset(fx_history, 0, sizeof(fx_history));
++    memset(&fx_slot, 0, sizeof(fx_slot));
++    fx_context = fx_generation = 0; fx_retained = 0;
+ }
+ 
+ /* Diagnostic-only oracle: bounded nonblocking pipe, never a query/reattach API. */
+@@ -81,6 +95,8 @@
+ {
+     /* Keep the owner's journal. Channel loss does NOT mean failure/rollback. */
+     fx_broken = 1;
++    if (fx_slot.id && fx_slot.state && !strcmp(fx_slot.state, "QUEUED"))
++        fx_retain_stage("NOT_ATTEMPTED_LOST", "CHANNEL_LOST");
+     if (fx_pending && fx_operation == 1) fx_record(fx_pending, "NOT_ATTEMPTED_LOST");
+     if (fx_inflight) fx_record(fx_inflight, "MUTATING_CHANNEL_LOST");
+     fx_audit(0, "CHANNEL_LOST");
+@@ -94,9 +110,11 @@
+     if (fx_control_fd() < 0) return 0;
+     if (fx_sequence >= 999999999U) { fx_drop(); return 0; }
+     ++fx_sequence;
+-    n = snprintf(packet, sizeof(packet), "%s|%llu|%016llx,%llu,%llu|%s", kind,
++    n = snprintf(packet, sizeof(packet), "%s|%llu|%016llx,%llu,%llu,%llu,%llu,%s|%s", kind,
+         (unsigned long long)id, (unsigned long long)fx_session,
+-        (unsigned long long)fx_epoch, (unsigned long long)fx_sequence, path ? path : "");
++        (unsigned long long)fx_epoch, (unsigned long long)fx_sequence,
++        (unsigned long long)fx_context, (unsigned long long)fx_generation,
++        fx_retained ? "RETAINED" : "ACTIVE", path ? path : "");
+     /* Fault seams are TEST ONLY and consumed before user environment import. */
+     if (id && !strcmp(kind, fx_fail_kind)) { fx_audit(id, fx_fail_errno == EAGAIN ? "REPORT_FAULT_EAGAIN" : "REPORT_FAULT_EIO"); errno = fx_fail_errno; fx_drop(); return 0; }
+     if (n < 0 || (size_t)n >= sizeof(packet)) { fx_audit(id, "REPORT_TOO_LARGE"); fx_drop(); return 0; }
+@@ -106,6 +124,8 @@
+         fx_drop(); return 0;
+     }
+     if (id && !strcmp(kind, "APPLIED")) fx_audit(id, "APPLIED_FRAME_QUEUED");
++    if (id && !strcmp(kind, "RETAIN_RESULT") && fx_slot.state && !strcmp(fx_slot.state, "COMMITTED"))
++        fx_audit(id, "RETAIN_FRAME_QUEUED");
+     return 1; /* Queued to kernel, not proof the application consumed it. */
+ }
+ 
+@@ -288,12 +308,132 @@
+ 
+ static int fx_token(const char *text, uint64_t *epoch)
+ {
+-    char sid[24], expected_sid[24], e[24], q[24], extra;
+-    uint64_t sequence;
+-    if (sscanf(text, "%23[^,],%23[^,],%23[^,]%c", sid, e, q, &extra) != 3 ||
+-        !fx_number(e, epoch) || !fx_number(q, &sequence) || sequence > fx_sequence) return 0;
++    char sid[24], expected_sid[24], e[24], q[24], c[24], g[24], role[24], extra;
++    uint64_t sequence, context, generation;
++    if (sscanf(text, "%23[^,],%23[^,],%23[^,],%23[^,],%23[^,],%23[^,]%c", sid, e, q, c, g, role, &extra) != 6 ||
++        !fx_number(e, epoch) || !fx_number(q, &sequence) || sequence > fx_sequence ||
++        !fx_number(c, &context) || !fx_number(g, &generation)) return 0;
+     snprintf(expected_sid, sizeof(expected_sid), "%016llx", (unsigned long long)fx_session);
+-    return !strcmp(sid, expected_sid) ? 1 : 2;
++    if (strcmp(sid, expected_sid)) return 2;
++    if (context != fx_context || generation != fx_generation ||
++        strcmp(role, fx_retained ? "RETAINED" : "ACTIVE")) return 3;
++    return 1;
++}
++
++static int fx_retain_path(const char *hex, char *out)
++{
++    size_t i, n = strlen(hex);
++    if (!n || n > 4096 || n % 2) return 0;
++    for (i = 0; i < n; i += 2) {
++        int a = fx_hex(hex[i]), b = fx_hex(hex[i+1]);
++        if (a < 0 || b < 0 || !(a | b)) return 0;
++        out[i/2] = (a << 4) | b;
++    }
++    out[n/2] = 0;
++    return out[0] == '/' && fx_utf8(out);
++}
++
++static void fx_retain_stage(const char *state, const char *reason)
++{
++    char logical[4097], physical[4097], audit[96];
++    fx_slot.state = state;
++    fx_encode(fx_slot.actual_logical, logical);
++    fx_encode(fx_slot.actual_physical, physical);
++    snprintf(fx_slot.body, sizeof(fx_slot.body), "%s,%s,%llu,%llu,%llu,%llu,%llu,%llu,%s,%s",
++        state, reason, (unsigned long long)fx_slot.from,
++        (unsigned long long)fx_slot.from_generation, (unsigned long long)fx_slot.to,
++        (unsigned long long)fx_slot.to_generation, (unsigned long long)fx_slot.effect_epoch,
++        (unsigned long long)fx_slot.after_sequence, logical, physical);
++    snprintf(audit, sizeof(audit), "RETAIN_%s", state);
++    fx_audit(fx_slot.id, audit); /* TEST ORACLE, never client authority. */
++}
++
++static void fx_retain_result(void)
++{
++    fx_report(!strcmp(fx_slot.state, "QUEUED") ? "RETAIN_QUEUED" : "RETAIN_RESULT",
++              fx_slot.id, fx_slot.body);
++}
++
++static void fx_retain_cancel(uint64_t id)
++{
++    if (!fx_slot.id || id != fx_slot.id) { fx_report("RETAIN_UNKNOWN", id, ""); return; }
++    if (!strcmp(fx_slot.state, "QUEUED")) {
++        if (fx_pending == id && fx_operation == 4) fx_pending = 0;
++        fx_retain_stage("CANCELLED", "CANCELLED_BEFORE_EFFECT");
++    }
++    if (!strcmp(fx_slot.state, "COMMITTED")) fx_report("RETAIN_TOO_LATE", id, fx_slot.body);
++    else fx_retain_result();
++}
++
++static void fx_retain_request(uint64_t id, const char *body)
++{
++    struct fx_retention candidate;
++    char copy[9000], *fields[7], *at;
++    unsigned i;
++    /* Exact duplicate is historical and checked before high-water/owner state. */
++    if (id == fx_slot.id) {
++        if (strcmp(body, fx_slot.packet)) fx_report("RETAIN_CONFLICT", id, "");
++        else fx_retain_result();
++        return;
++    }
++    if (id <= fx_high) { fx_report("RETAIN_STALE", id, ""); return; }
++    fx_high = id;
++    if (fx_slot.id) { fx_report("RETAIN_SLOT_BUSY", id, ""); return; }
++    if (fx_pending) { fx_report("RETAIN_BUSY", id, ""); return; }
++    if (strlen(body) >= sizeof(copy)) { fx_report("RETAIN_INVALID", id, ""); return; }
++    memset(&candidate, 0, sizeof(candidate));
++    strcpy(copy, body); at = copy;
++    for (i = 0; i < 7; ++i) {
++        char *comma;
++        fields[i] = at; comma = strchr(at, ',');
++        if (i < 6) {
++            if (!comma) { fx_report("RETAIN_INVALID", id, ""); return; }
++            *comma = 0; at = comma + 1;
++        } else if (comma) { fx_report("RETAIN_INVALID", id, ""); return; }
++    }
++    if (strlen(fields[0]) != 16) { fx_report("RETAIN_INVALID", id, ""); return; }
++    for (i = 0; i < 16; ++i) if (fx_hex(fields[0][i]) < 0) { fx_report("RETAIN_INVALID", id, ""); return; }
++    if (!fx_number(fields[1], &candidate.expected_context) ||
++        !fx_number(fields[2], &candidate.expected_generation) ||
++        !fx_number(fields[3], &candidate.expected_epoch) || !fx_number(fields[4], &candidate.to) ||
++        !fx_retain_path(fields[5], candidate.logical) || !fx_retain_path(fields[6], candidate.physical)) {
++        fx_report("RETAIN_INVALID", id, ""); return;
++    }
++    candidate.id = id; candidate.from = fx_context; candidate.from_generation = fx_generation;
++    strcpy(candidate.session, fields[0]); strcpy(candidate.packet, body);
++    fx_slot = candidate;
++    fx_pending = id; fx_operation = 4; fx_unknown = 0;
++    fx_retain_stage("QUEUED", "NO_EFFECT");
++    fx_retain_result();
++}
++
++static void fx_retain_effect(void)
++{
++    char sid[17], physical[8192];
++    const char *failure = NULL;
++    snprintf(sid, sizeof(sid), "%016llx", (unsigned long long)fx_session);
++    if (strcmp(sid, fx_slot.session)) failure = "STALE_SESSION";
++    else if (fx_retained || fx_slot.expected_context != fx_context ||
++             fx_slot.expected_generation != fx_generation || fx_slot.to == fx_context ||
++             fx_generation >= 999999999U) failure = "STALE_OWNER";
++    else if (fx_slot.expected_epoch != fx_epoch) failure = "STALE_EPOCH";
++    else if (fx_physical(physical, sizeof(physical)) != 1 || !fx_mapping(fx_logical, physical) ||
++             strcmp(fx_slot.logical, fx_logical) || strcmp(fx_slot.physical, physical)) failure = "MAPPING_UNKNOWN_OR_CHANGED";
++    if (failure) { fx_retain_stage("REJECTED", failure); fx_retain_result(); return; }
++    strcpy(fx_slot.actual_logical, fx_logical); strcpy(fx_slot.actual_physical, physical);
++    fx_slot.to_generation = fx_generation + 1; fx_slot.effect_epoch = fx_epoch;
++    fx_slot.after_sequence = fx_sequence;
++    /* LINEARIZATION: one serialized native effect under fx_zle_service signal
++     * deferral. No callbacks/reads/UI waits between owner change and journal. */
++    fx_context = fx_slot.to; fx_generation = fx_slot.to_generation; fx_retained = 1;
++    fx_retain_stage("COMMITTED", "OWNER_TRANSFERRED");
++    if (fx_pressure_after) {
++        char load[1025]; unsigned i;
++        memset(load, 'x', sizeof(load)-1); load[sizeof(load)-1] = 0;
++        for (i = 0; i < 64 && fx_control_fd() >= 0; ++i) fx_report("TEST_LOAD", fx_slot.id, load);
++    }
++    if (!fx_report("RETAIN_RESULT", fx_slot.id, fx_slot.body))
++        fx_audit(fx_slot.id, "RETAIN_COMMITTED_UNREPORTED");
+ }
+ 
+ /* Returns true only after the currently readable native request queue is drained.
+@@ -302,7 +442,7 @@
+ {
+     int batch;
+     for (batch = 0; batch < 64 && fx_control_fd() >= 0; ++batch) {
+-        char packet[8192];
++        char packet[20000];
+         union { struct cmsghdr align; char data[CMSG_SPACE(sizeof(struct ucred)) + CMSG_SPACE(16 * sizeof(int))]; } ancillary;
+         struct iovec iov = { packet, sizeof(packet) - 1 };
+         struct msghdr msg;
+@@ -345,7 +485,21 @@
+         if (!body) { fx_report("INVALID", 0, ""); continue; }
+         *body++ = 0;
+         if (!fx_number(idtext, &id)) { fx_report("INVALID", 0, ""); continue; }
++        if (!strcmp(packet, "RETAIN_CONTEXT")) { fx_retain_request(id, body); continue; }
++        if (!strcmp(packet, "RETAIN_CANCEL")) { fx_retain_cancel(id); continue; }
++        if (!strcmp(packet, "RETAIN_QUERY")) {
++            if (id == fx_slot.id) fx_retain_result(); else fx_report("RETAIN_UNKNOWN", id, "");
++            continue;
++        }
++        if (!strcmp(packet, "RETAIN_ACK")) {
++            if (id != fx_slot.id || !fx_slot.state) fx_report("RETAIN_UNKNOWN", id, "");
++            else if (!strcmp(fx_slot.state, "QUEUED")) fx_report("RETAIN_NOT_FINAL", id, "");
++            else if (strcmp(body, fx_slot.body)) fx_report("RETAIN_CONFLICT", id, "");
++            else if (fx_report("RETAIN_CONSUMED", id, fx_slot.body)) memset(&fx_slot, 0, sizeof(fx_slot));
++            continue;
++        }
+         if (!strcmp(packet, "CANCEL")) {
++            if (id == fx_pending && fx_operation == 4) { fx_retain_cancel(id); continue; }
+             if (id == fx_pending) { fx_pending = 0; fx_record(id, "CANCELLED_LOCAL"); fx_report("CANCELLED", id, ""); }
+             else fx_report("NOT_PENDING", id, "");
+             continue;
+@@ -383,9 +537,10 @@
+             operation = !strcmp(packet, "BOUNDARY") ? 2 : 3;
+             if (operation == 3) {
+                 int valid = fx_token(body, &expected);
+-                if (valid != 1) { fx_report(valid == 2 ? "STALE_SESSION" : "INVALID", id, ""); continue; }
++                if (valid != 1) { fx_report(valid == 2 ? "STALE_SESSION" : valid == 3 ? "STALE_OWNER" : "INVALID", id, ""); continue; }
+             }
+         }
++        if (fx_pending && fx_operation == 4) { fx_report("RETAIN_BUSY", id, ""); continue; }
+         if (fx_pending) {
+             fx_record(fx_pending, "SUPERSEDED_LOCAL");
+             if (!fx_report("SUPERSEDED", fx_pending, "")) {
+@@ -411,7 +566,7 @@
+     int saved_status;
+     uint64_t id;
+     if (fx_control_fd() < 0 || fx_broken) return 0;
+-    if (!fx_started) { fx_started = 1; fx_report("READY", 0, "5.9.2-native2"); }
++    if (!fx_started) { fx_started = 1; fx_report("READY", 0, "5.9.2-native4"); }
+     fx_observe("sample", 0, 0, 0);
+     if (!fx_drain() || !fx_pending || !eligible || fx_control_fd() < 0) return 0;
+     /* Unknown readiness is a failure, never an empty-queue predicate. */
+@@ -422,6 +577,7 @@
+     }
+     if (p.revents & POLLIN) return 0; /* Ready user input wins. */
+     id = fx_pending; fx_pending = 0;
++    if (fx_operation == 4) { fx_retain_effect(); return 0; }
+     if (fx_operation == 2) { fx_pwd_report("BOUNDARY", id); return 0; }
+     if (fx_operation == 3) {
+         fx_pwd_report(fx_expected == fx_epoch ? "VALID" : "STALE_EPOCH", id);
