@@ -8,12 +8,13 @@ Every open directory must expose its full, exact path. Directory contents use a 
 
 ## Project status
 
-Functionality and test expectations are agreed through a documented interview. Three interactive UI examples are ready for review. Implementation follows the user's UI choices and publication of the final specification to this repository's issue tracker.
+Functionality and test expectations are agreed through a documented interview. Atlas is the preferred UI base; three denser Atlas iterations are ready for review. Implementation follows the user's UI choices and publication of the final specification to this repository's issue tracker.
 
 - [Design interview and requirements](docs/design.md)
 - [Agreed functionality](docs/functionality.md)
 - [Domain glossary](GLOSSARY.md)
 - [Interactive UI examples](docs/ui-examples/index.html) and [design rationale](docs/ui-examples/README.md)
 - UI review
+- [Dense Atlas iterations](docs/ui-examples/atlas-iterations/index.html)
 
 This repository is private under `muntedcrocodile`.
