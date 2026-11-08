@@ -14,7 +14,7 @@ Status: functionality agreed through all six interview rounds, including user co
 - Independent open directory contexts are **tabs**, each owning both an explorer view and a terminal, with a shared current location, navigation history, and selection.
 - Directory changes in either the terminal or explorer change the current directory for both. Explorer requests wait at the last confirmed shared location until shell integration acknowledges a safe boundary. Show pending navigation, never interrupt work automatically, and leave both views unchanged if the change fails. Shell reports update the explorer; unrelated child-process cwd does not redefine the parent shell's cwd.
 - Support multiple tabs, bookmarks, explicit refresh, and more than one visible directory. Visual arrangement is deferred to the design examples.
-- Use list view throughout directory browsing; hidden entries are included, `.` and `..` are omitted.
+- Use list view throughout directory browsing; hidden entries are included, `.` is omitted, and `..` is an explicit parent-navigation entry. The user's first UI review introduced `..` in place of the back button, superseding the earlier decision to omit both dot entries.
 - Expose `ls -al` information: file type/mode, link count, owner/group, exact byte size, modification time, symbolic-link targets, and block totals where supplied by the backend.
 - Resolve owner/group names where possible while making numeric IDs available. Identify missing and synthetic metadata rather than inventing values or implying universal POSIX support.
 - Inspect inode, device, allocated blocks, and timestamps where available. Offer chmod, chown, symbolic-link creation, and hard-link creation only where supported and authorized.
@@ -23,6 +23,16 @@ Status: functionality agreed through all six interview rounds, including user co
 - Default size format: decimal kB/MB/GB at two significant figures. Allow binary KiB/MiB/GiB and exact bytes; properties retain exact bytes. For example, 1,500,000 bytes displays as 1.5 MB by default, but sorts by 1,500,000.
 - Default timestamp format: `%d/%m/%Y - %H:%M:%S`, converted to local time. Allow calendar time in UTC, validated custom strftime strings, presets that assign a format string, a sample output, and the requested generator link. Unsupported or invalid format codes produce a clear error rather than being silently reinterpreted. Unix epoch output is not an additional agreed requirement.
 - Sorting supports all entries together or directories/files separately, with either group first. Default: sort groups separately with directories first. Other earlier proposed defaults do not override this user choice.
+
+## Selected UI direction and requested refinements
+
+- Atlas is the preferred base; produce three further alternatives from it before choosing the final UI.
+- Use Ledger's dark/green colour treatment.
+- Prioritize information density: reduce row spacing and compact column content/widths so the list fits without horizontal table scrolling.
+- The first content at the very top of the app is the exact full location path/address. Each path segment is a clickable navigation control; endpoint/provider identity must stay truthful and complete.
+- Remove the back button; use the `..` list entry for parent navigation instead.
+- Keep Atlas's bottom navigation. Add Tabs as the far-left button, opening a left-side drawer containing all tabs; remove the space-consuming persistent top tab strip.
+- Reduce other top chrome so directory contents get substantially more vertical space. The exact presentation is being explored in the three requested variants.
 
 ## Operations and search
 
