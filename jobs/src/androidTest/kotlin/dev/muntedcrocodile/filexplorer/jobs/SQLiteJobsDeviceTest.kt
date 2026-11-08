@@ -43,4 +43,63 @@ class SQLiteJobsDeviceTest : InstrumentationTestCase() {
             assertEquals(expected, receipt.verification!!.digest.hex); assertTrue(receipt.sourceDeletionConfirmed)
         } finally { engine.shutdown(); root.deleteRecursively() }
     }
+    fun testDirectLocalOperationsPersistAndNeverFollowDeletedLink() = runBlocking {
+        val root = File(instrumentation.targetContext.cacheDir, "jobs-direct-${System.nanoTime()}").apply { mkdirs() }
+        val database = File(root, "jobs.sqlite")
+        val registry = BackendRegistry(listOf(LocalStorageBackend()))
+        var engine = DurableJobEngine.open(registry, SQLiteJobJournal(database), JobPolicy(MutationGuarantee.CHECKED))
+        var workspace: FileWorkspace = BackendFileWorkspace(registry, engine)
+        try {
+            val target = File(root, "target").apply { writeText("retain target bytes") }
+            suspend fun source(file: File) = SourceObject(location(file), value(workspace.inspect(location(file))).evidence)
+            val mode = value(workspace.submit(OperationRequest.SetMode(source(target), PosixMode(0x180))))
+            assertEquals(JobState.COMPLETED, completed(workspace, mode).state)
+            assertEquals(PosixMode(0x180), value(workspace.inspect(location(target))).metadata.mode.valueOrNull())
+            val metadata = value(workspace.inspect(location(target))).metadata
+            val owner = value(workspace.submit(OperationRequest.SetOwner(source(target), metadata.owner.valueOrNull(), metadata.group.valueOrNull())))
+            assertEquals(JobState.COMPLETED, completed(workspace, owner).state)
+            val link = File(root, "link")
+            val createLink = value(workspace.submit(OperationRequest.CreateLink(location(root), link.name, LinkTarget.Symbolic(target.name))))
+            assertEquals(JobState.COMPLETED, completed(workspace, createLink).state)
+            val destination = File(root, "renamed-link").apply { writeText("prior destination") }
+            val rename = value(workspace.submit(OperationRequest.Rename(source(link), destination.name)))
+            val conflict = completed(workspace, rename).conflicts.single()
+            value(workspace.controlJob(rename, JobControl.Resolve(conflict.id, ConflictResolution.Replace)))
+            assertEquals(JobState.COMPLETED, completed(workspace, rename).state)
+            val renamed = value(workspace.inspect(location(destination)))
+            assertEquals(EntryType.SYMBOLIC_LINK, renamed.metadata.type.valueOrNull())
+            val deletion = value(workspace.submit(OperationRequest.Delete(PermanentDeletionConsent(listOf(
+                SourceObject(renamed.location, renamed.evidence)), java.time.Instant.now()))))
+            assertEquals(JobState.COMPLETED, completed(workspace, deletion).state)
+            assertEquals("retain target bytes", target.readText())
+            engine.shutdown()
+            engine = DurableJobEngine.open(registry, SQLiteJobJournal(database))
+            workspace = BackendFileWorkspace(registry, engine)
+            for (id in listOf(mode, owner, createLink, rename, deletion)) assertEquals(JobState.COMPLETED, completed(workspace, id).state)
+            assertEquals("retain target bytes", target.readText())
+        } finally { engine.shutdown(); root.deleteRecursively() }
+    }
+    fun testCheckedNonAtomicEditorReplaceCopiesBytesWithoutConsumingEditorInput() = runBlocking {
+        val root = File(instrumentation.targetContext.cacheDir, "jobs-editor-${System.nanoTime()}").apply { mkdirs() }
+        val registry = BackendRegistry(listOf(LocalStorageBackend())); val database = File(root, "jobs.sqlite")
+        var engine = DurableJobEngine.open(registry, SQLiteJobJournal(database), JobPolicy(MutationGuarantee.CHECKED))
+        var workspace: FileWorkspace = BackendFileWorkspace(registry, engine)
+        try {
+            val target = File(root, "target").apply { writeText("old") }
+            android.system.Os.chmod(target.path, 0x120)
+            val bytes = byteArrayOf(0, 1, 42, 10, -1)
+            val input = File(root, "editor-input").apply { writeBytes(bytes) }
+            val original = SourceObject(location(target), value(workspace.inspect(location(target))).evidence)
+            assertTrue(workspace.submit(OperationRequest.ReplaceContent(original, location(input), true)) is Outcome.Failed)
+            val id = value(workspace.submit(OperationRequest.ReplaceContent(original, location(input), false)))
+            assertEquals(JobState.COMPLETED, completed(workspace, id).state)
+            assertTrue(bytes.contentEquals(target.readBytes())); assertTrue(bytes.contentEquals(input.readBytes()))
+            assertEquals(PosixMode(0x120), value(workspace.inspect(location(target))).metadata.mode.valueOrNull())
+            engine.shutdown()
+            engine = DurableJobEngine.open(registry, SQLiteJobJournal(database))
+            workspace = BackendFileWorkspace(registry, engine)
+            assertEquals(JobState.COMPLETED, completed(workspace, id).state)
+            assertTrue(bytes.contentEquals(target.readBytes())); assertTrue(bytes.contentEquals(input.readBytes()))
+        } finally { engine.shutdown(); root.deleteRecursively() }
+    }
 }

@@ -8,7 +8,8 @@ import java.security.MessageDigest
 
 internal data class WorkItem(var snapshot: ItemSnapshot, var stage: StagedObject? = null,
     var name: String? = null, var replacement: ObservedObject? = null, var intent: String? = null,
-    val abandoned: MutableList<StagedObject> = mutableListOf(), var durability: PublicationDurability = PublicationDurability.NOT_CONFIRMED)
+    val abandoned: MutableList<StagedObject> = mutableListOf(), var durability: PublicationDurability = PublicationDurability.NOT_CONFIRMED,
+    var result: ObservedObject? = null, var editorInput: ObservedObject? = null)
 internal data class WorkJob(val id: JobId, val request: OperationRequest, val guarantee: MutationGuarantee,
     var state: JobState, val items: MutableList<WorkItem>, val conflicts: MutableList<JobConflict> = mutableListOf(),
     val failures: MutableList<Failure> = mutableListOf()) {
@@ -19,7 +20,7 @@ internal data class WorkJob(val id: JobId, val request: OperationRequest, val gu
 internal object JournalCodec {
     fun encode(jobs: List<WorkJob>): ByteArray {
         val payload = ByteArrayOutputStream().also { bytes -> Out(DataOutputStream(bytes)).apply {
-            n(1); list(jobs) { job ->
+            n(2); list(jobs) { job ->
                 s(job.id.value); request(job.request); s(job.guarantee.name); s(job.state.name)
                 list(job.items) { item ->
                     val v = item.snapshot
@@ -30,6 +31,8 @@ internal object JournalCodec {
                     opt(item.name, ::s); opt(item.replacement, ::observed); opt(item.intent, ::s)
                     list(item.abandoned) { s(it.backendId); s(it.operationId); location(it.location); evidence(it.initialEvidence) }
                     s(item.durability.name)
+                    opt(item.result, ::observed)
+                    opt(item.editorInput, ::observed)
                 }
                 list(job.conflicts) { s(it.id.value); source(it.source); observed(it.destination) }
                 list(job.failures, ::failure)
@@ -43,14 +46,16 @@ internal object JournalCodec {
         val payload = bytes.copyOfRange(32, bytes.size)
         require(MessageDigest.isEqual(bytes.copyOfRange(0, 32), MessageDigest.getInstance("SHA-256").digest(payload))) { "Corrupt job journal" }
         return In(DataInputStream(ByteArrayInputStream(payload))).run {
-            require(n() == 1) { "Unsupported journal version" }
+            val version = n()
+            require(version in 1..2) { "Unsupported journal version" }
             val jobs = list {
                 val id = JobId(s()); val request = request(); val guarantee = MutationGuarantee.valueOf(s()); val state = JobState.valueOf(s())
                 val items = list {
                     val snapshot = ItemSnapshot(ItemId(s()), opt(::location), opt(::location), ItemState.valueOf(s()), l(), opt(::l),
                         opt(::checkpoint), list(::failure), list(::s), opt(::digest))
                     WorkItem(snapshot, opt { StagedObject(s(), s(), location(), evidence()) }, opt(::s), opt(::observed), opt(::s),
-                        list { StagedObject(s(), s(), location(), evidence()) }.toMutableList(), PublicationDurability.valueOf(s()))
+                        list { StagedObject(s(), s(), location(), evidence()) }.toMutableList(), PublicationDurability.valueOf(s()),
+                        if (version >= 2) opt(::observed) else null, if (version >= 2) opt(::observed) else null)
                 }.toMutableList()
                 WorkJob(id, request, guarantee, state, items,
                     list { JobConflict(ConflictId(s()), source(), observed()) }.toMutableList(), list(::failure).toMutableList())
@@ -80,6 +85,11 @@ internal object JournalCodec {
             is Location.Archive -> { n(3); location(v.container); s(v.memberPath) }
         } }
         fun source(v: SourceObject) { location(v.location); evidence(v.expected) }
+        fun principal(v: Principal) { opt(v.numericId, ::l); opt(v.name, ::s) }
+        fun link(v: LinkTarget) { when (v) {
+            is LinkTarget.Symbolic -> { n(0); s(v.rawTarget) }
+            is LinkTarget.Hard -> { n(1); source(v.source) }
+        } }
         fun observed(v: ObservedObject) { location(v.location); evidence(v.evidence) }
         fun digest(v: Digest) { s(v.algorithm.name); s(v.hex) }
         fun failure(v: Failure) { s(v.code.name); s(v.message); opt(v.location, ::location) }
@@ -89,7 +99,12 @@ internal object JournalCodec {
             is OperationRequest.Checksum -> { n(1); list(v.sources, ::source); s(v.algorithm.name) }
             is OperationRequest.Copy -> { n(2); list(v.sources, ::source); location(v.destinationDirectory); options(v.options) }
             is OperationRequest.Move -> { n(3); list(v.sources, ::source); location(v.destinationDirectory); options(v.options) }
-            else -> error("Unsupported request in journal")
+            is OperationRequest.Rename -> { n(4); source(v.source); s(v.newRawName) }
+            is OperationRequest.Delete -> { n(5); list(v.consent.sources, ::source); instant(v.consent.confirmedAt) }
+            is OperationRequest.SetMode -> { n(6); source(v.source); n(v.mode.bits) }
+            is OperationRequest.SetOwner -> { n(7); source(v.source); opt(v.owner, ::principal); opt(v.group, ::principal) }
+            is OperationRequest.CreateLink -> { n(8); location(v.parent); s(v.rawName); link(v.target) }
+            is OperationRequest.ReplaceContent -> { n(9); source(v.source); location(v.stagedContent); b(v.requireAtomic) }
         } }
         fun checkpoint(v: TransferCheckpoint) {
             s(v.itemId.value); observed(v.source); opt(v.destinationBefore, ::observed); opt(v.stagingObject, ::observed)
@@ -120,6 +135,10 @@ internal object JournalCodec {
             else -> error("Invalid location")
         } }
         fun source() = SourceObject(location(), evidence())
+        fun principal() = Principal(opt(::l), opt(::s))
+        fun link(): LinkTarget = when (n()) {
+            0 -> LinkTarget.Symbolic(s()); 1 -> LinkTarget.Hard(source()); else -> error("Invalid link target")
+        }
         fun observed() = ObservedObject(location(), evidence())
         fun digest() = Digest(ChecksumAlgorithm.valueOf(s()), s())
         fun failure() = Failure(FailureCode.valueOf(s()), s(), opt { location() })
@@ -129,6 +148,12 @@ internal object JournalCodec {
             1 -> OperationRequest.Checksum(list(::source), ChecksumAlgorithm.valueOf(s()))
             2 -> OperationRequest.Copy(list(::source), location(), options())
             3 -> OperationRequest.Move(list(::source), location(), options())
+            4 -> OperationRequest.Rename(source(), s())
+            5 -> OperationRequest.Delete(PermanentDeletionConsent(list(::source), instant()))
+            6 -> OperationRequest.SetMode(source(), PosixMode(n()))
+            7 -> OperationRequest.SetOwner(source(), opt(::principal), opt(::principal))
+            8 -> OperationRequest.CreateLink(location(), s(), link())
+            9 -> OperationRequest.ReplaceContent(source(), location(), b())
             else -> error("Invalid request")
         }
         fun checkpoint() = TransferCheckpoint(ItemId(s()), observed(), opt(::observed), opt(::observed), l(), opt(::digest), TransferPhase.valueOf(s()),

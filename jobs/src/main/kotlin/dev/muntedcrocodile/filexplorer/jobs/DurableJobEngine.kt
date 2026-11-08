@@ -117,12 +117,37 @@ class DurableJobEngine private constructor(
       catch (e: IOException) { Outcome.Failed(Failure(FailureCode.IO, "Job journal unavailable")) }
 
     override suspend fun submit(request: OperationRequest): Outcome<JobId> = port {
+        var editorInput: ObservedObject? = null
         val sources = when (request) {
             is OperationRequest.Copy -> request.sources
             is OperationRequest.Move -> request.sources
             is OperationRequest.Checksum -> request.sources.also { if (it.isEmpty()) reject(FailureCode.INVALID_INPUT, "Checksum sources required") }
+            is OperationRequest.Delete -> request.consent.sources.also {
+                if (it.isEmpty()) reject(FailureCode.INVALID_INPUT, "Deletion consent must identify at least one object")
+                if (request.consent.confirmedAt.isAfter(Instant.now())) reject(FailureCode.INVALID_INPUT, "Deletion consent is dated in the future")
+            }
+            is OperationRequest.Rename -> listOf(request.source)
+            is OperationRequest.SetMode -> listOf(request.source)
+            is OperationRequest.SetOwner -> listOf(request.source).also {
+                if (request.owner == null && request.group == null) reject(FailureCode.INVALID_INPUT, "Owner or group is required")
+                principalId(request.owner); principalId(request.group)
+            }
+            is OperationRequest.CreateLink -> when (val target = request.target) {
+                is LinkTarget.Hard -> listOf(target.source)
+                is LinkTarget.Symbolic -> emptyList()
+            }
             is OperationRequest.Create -> emptyList()
-            else -> reject(FailureCode.UNSUPPORTED, "This engine slice supports create, checksum and regular-file copy/move")
+            is OperationRequest.ReplaceContent -> {
+                if (request.requireAtomic) reject(FailureCode.UNSUPPORTED, "Guaranteed atomic editor replacement is not implemented; original retained", request.source.location)
+                if (request.stagedContent == request.source.location) reject(FailureCode.INVALID_INPUT, "Editor input must be separate from the original", request.source.location)
+                // Input is read-only, never claimed as engine-owned or deleted. Capture BEFORE queue acceptance.
+                val input = backend(request.stagedContent).inspect(request.stagedContent).value()
+                strong(input.evidence, input.evidence, input.location)
+                if (input.metadata.type.valueOrNull() != EntryType.REGULAR_FILE)
+                    reject(FailureCode.UNSUPPORTED, "Editor input must be a strongly identified regular file", input.location)
+                editorInput = ObservedObject(input.location, input.evidence)
+                listOf(request.source)
+            }
         }.toList()
         if (sources.size > 10_000) reject(FailureCode.INVALID_INPUT, "Too many items for bounded journal")
         if (sources.map { it.location }.distinct().size != sources.size) reject(FailureCode.INVALID_INPUT, "Duplicate source locations")
@@ -130,12 +155,13 @@ class DurableJobEngine private constructor(
             is OperationRequest.Copy -> request.copy(sources = sources)
             is OperationRequest.Move -> request.copy(sources = sources)
             is OperationRequest.Checksum -> request.copy(sources = sources)
+            is OperationRequest.Delete -> request.copy(consent = request.consent.copy(sources = sources))
             else -> request
         }
         val id = JobId(UUID.randomUUID().toString())
-        val items = (if (request is OperationRequest.Create) listOf<SourceObject?>(null) else sources).map {
+        val items = (if (sources.isEmpty()) listOf<SourceObject?>(null) else sources).map {
             WorkItem(ItemSnapshot(ItemId(UUID.randomUUID().toString()), it?.location, null, ItemState.PENDING, 0,
-                it?.expected?.sizeBytes?.valueOrNull(), null, emptyList(), emptyList()))
+                editorInput?.evidence?.sizeBytes?.valueOrNull() ?: it?.expected?.sizeBytes?.valueOrNull(), null, emptyList(), emptyList()), editorInput = editorInput)
         }.toMutableList()
         mutex.withLock {
             if (records.size >= 1000) reject(FailureCode.INVALID_INPUT, "Job history limit reached")
@@ -222,7 +248,12 @@ class DurableJobEngine private constructor(
                     is OperationRequest.Checksum -> checksum(job, item, request.sources[index], request.algorithm)
                     is OperationRequest.Copy -> transfer(job, item, request.sources[index], request.destinationDirectory, request.options, false)
                     is OperationRequest.Move -> transfer(job, item, request.sources[index], request.destinationDirectory, request.options, true)
-                    else -> error("Unsupported persisted request")
+                    is OperationRequest.Delete -> delete(job, item, request.consent.sources[index])
+                    is OperationRequest.Rename -> rename(job, item, request)
+                    is OperationRequest.SetMode -> setMode(job, item, request)
+                    is OperationRequest.SetOwner -> setOwner(job, item, request)
+                    is OperationRequest.CreateLink -> createLink(job, item, request)
+                    is OperationRequest.ReplaceContent -> replaceContent(job, item, request)
                 }
             } catch (e: Stop) { break }
               catch (e: JournalFault) { throw e }
@@ -255,6 +286,128 @@ class DurableJobEngine private constructor(
         running(job); change { item.intent = "CREATE" }
         val entry = backend(request.parent).create(request.parent, request.rawName, request.kind).value()
         change { item.intent = null; item.snapshot = item.snapshot.copy(destination = entry.location, state = ItemState.COMPLETED) }
+    }
+    /** Persist the exact direct-operation request and intent under the same owner guard as
+     * transfer phases. A lost reply remains unresolved on reopen, never guessed/replayed. */
+    private suspend fun beginDirect(job: WorkJob, item: WorkItem, intent: String) = change {
+        if (job.state != JobState.RUNNING) throw Stop()
+        item.intent = intent
+    }
+    private suspend fun finishDirect(item: WorkItem, result: DirectoryEntry? = null,
+        durability: PublicationDurability = PublicationDurability.NOT_CONFIRMED) = change {
+        item.result = result?.let { ObservedObject(it.location, it.evidence) }
+        item.durability = durability
+        item.intent = null
+        item.snapshot = item.snapshot.copy(destination = result?.location, state = ItemState.COMPLETED)
+    }
+    private fun sameIdentity(actual: DirectoryEntry, expected: SourceObject) {
+        if (expected.expected.objectToken == null || actual.evidence.objectToken != expected.expected.objectToken)
+            reject(FailureCode.AMBIGUOUS_OUTCOME, "Mutation returned a different object identity", actual.location)
+    }
+    private suspend fun delete(job: WorkJob, item: WorkItem, source: SourceObject) {
+        val entry = inspect(source) // exact evidence copied from the persisted permanent-deletion consent
+        when (entry.metadata.type.valueOrNull()) {
+            EntryType.REGULAR_FILE, EntryType.SYMBOLIC_LINK -> Unit
+            EntryType.DIRECTORY -> {
+                var nonempty = false
+                backend(source.location).list(source.location) { if (it is ListingEvent.Entries && it.entries.isNotEmpty()) nonempty = true }.value()
+                if (nonempty) reject(FailureCode.UNSUPPORTED, "Recursive deletion is not implemented; directory retained", source.location)
+            }
+            else -> reject(FailureCode.UNSUPPORTED, "Deletion requires a known regular file, link or empty directory", source.location)
+        }
+        beginDirect(job, item, "DELETE")
+        val receipt = backend(source.location).delete(source, job.guarantee).value()
+        if (receipt.guarantee != job.guarantee || receipt.observed != null)
+            reject(FailureCode.AMBIGUOUS_OUTCOME, "Deletion returned an unexpected receipt", source.location)
+        finishDirect(item)
+    }
+    private suspend fun rename(job: WorkJob, item: WorkItem, request: OperationRequest.Rename) {
+        inspect(request.source) // lstat-style evidence; do not read/follow the source link
+        val parent = when (val navigation = backend(request.source.location).parent(request.source.location).value()) {
+            is ParentNavigation.Available -> navigation.location
+            is ParentNavigation.Boundary -> reject(FailureCode.UNSUPPORTED, "Cannot rename a navigation boundary", request.source.location)
+        }
+        if (item.name == null) change { item.name = request.newRawName }
+        destination(job, item, request.source, parent)
+        beginDirect(job, item, "RENAME")
+        val expected = item.replacement?.let { DestinationExpectation.Existing(it.evidence) } ?: DestinationExpectation.Absent
+        val receipt = backend(request.source.location).rename(request.source, parent, item.name!!, expected, job.guarantee).value()
+        val result = receipt.observed ?: reject(FailureCode.AMBIGUOUS_OUTCOME, "Rename returned no observed destination", request.source.location)
+        if (receipt.guarantee != job.guarantee) reject(FailureCode.AMBIGUOUS_OUTCOME, "Rename changed the requested guarantee", result.location)
+        sameIdentity(result, request.source)
+        finishDirect(item, result, receipt.durability)
+    }
+    private fun principalId(principal: Principal?): Int? = principal?.let {
+        val id = it.numericId ?: reject(FailureCode.UNSUPPORTED, "A principal name is not a numeric ownership authorization")
+        if (id !in 0..Int.MAX_VALUE.toLong()) reject(FailureCode.UNSUPPORTED, "Backend owner/group ID is outside the supported range")
+        id.toInt()
+    }
+    private suspend fun metadataSource(job: WorkJob, source: SourceObject, capability: Capability): DirectoryEntry {
+        if (job.guarantee != MutationGuarantee.CHECKED)
+            reject(FailureCode.UNSUPPORTED, "Metadata SPI cannot conditionally compare a revision; explicit CHECKED policy required", source.location)
+        return inspect(source).also {
+            if (it.metadata.type.valueOrNull() !in setOf(EntryType.REGULAR_FILE, EntryType.DIRECTORY))
+                reject(FailureCode.UNSUPPORTED, "Metadata actions do not follow or modify symbolic links", source.location)
+            if (it.metadata.mode is Metadata.Synthetic || backend(source.location).capabilities(source.location).value()[capability] is CapabilitySupport.Unavailable)
+                reject(FailureCode.UNSUPPORTED, "Storage does not authorize this POSIX metadata action", source.location)
+        }
+    }
+    private suspend fun setMode(job: WorkJob, item: WorkItem, request: OperationRequest.SetMode) {
+        metadataSource(job, request.source, Capability.CHMOD)
+        beginDirect(job, item, "SET_MODE")
+        val result = backend(request.source.location).setMode(request.source, request.mode).value()
+        sameIdentity(result, request.source)
+        if (result.metadata.mode !is Metadata.Reported || result.metadata.mode.valueOrNull() != request.mode)
+            reject(FailureCode.AMBIGUOUS_OUTCOME, "Requested mode was not confirmed by storage", result.location)
+        finishDirect(item, result)
+    }
+    private suspend fun setOwner(job: WorkJob, item: WorkItem, request: OperationRequest.SetOwner) {
+        metadataSource(job, request.source, Capability.CHOWN)
+        val uid = principalId(request.owner); val gid = principalId(request.group)
+        beginDirect(job, item, "SET_OWNER")
+        val result = backend(request.source.location).setOwner(request.source, uid, gid).value()
+        sameIdentity(result, request.source)
+        if ((uid != null && (result.metadata.owner !is Metadata.Reported || result.metadata.owner.valueOrNull()?.numericId != uid.toLong())) ||
+            (gid != null && (result.metadata.group !is Metadata.Reported || result.metadata.group.valueOrNull()?.numericId != gid.toLong())))
+            reject(FailureCode.AMBIGUOUS_OUTCOME, "Requested numeric ownership was not confirmed by storage", result.location)
+        finishDirect(item, result)
+    }
+    private suspend fun createLink(job: WorkJob, item: WorkItem, request: OperationRequest.CreateLink) {
+        if (named(request.parent, request.rawName) != null) reject(FailureCode.CONFLICT, "Link destination exists; no implicit replacement", request.parent)
+        when (val target = request.target) {
+            is LinkTarget.Symbolic -> Unit // raw text, never interpreted as an operation address
+            is LinkTarget.Hard -> {
+                val source = inspect(target.source)
+                if (source.metadata.type.valueOrNull() !in setOf(EntryType.REGULAR_FILE, EntryType.SYMBOLIC_LINK))
+                    reject(FailureCode.UNSUPPORTED, "Hard links require a regular file or link object", target.source.location)
+            }
+        }
+        beginDirect(job, item, "CREATE_LINK")
+        val result = backend(request.parent).createLink(request.parent, request.rawName, request.target, job.guarantee).value()
+        when (val target = request.target) {
+            is LinkTarget.Hard -> sameIdentity(result, target.source)
+            is LinkTarget.Symbolic -> if (result.metadata.type.valueOrNull() != EntryType.SYMBOLIC_LINK ||
+                result.metadata.symlinkTarget.valueOrNull() != target.rawTarget)
+                reject(FailureCode.AMBIGUOUS_OUTCOME, "Created symbolic-link text/type was not confirmed", result.location)
+        }
+        finishDirect(item, result)
+    }
+    private suspend fun replaceContent(job: WorkJob, item: WorkItem, request: OperationRequest.ReplaceContent) {
+        if (request.requireAtomic) reject(FailureCode.UNSUPPORTED, "Guaranteed atomic editor replacement is not implemented", request.source.location)
+        val original = inspect(request.source)
+        if (original.metadata.type.valueOrNull() != EntryType.REGULAR_FILE)
+            reject(FailureCode.UNSUPPORTED, "Editor replacement does not follow links or replace directories", request.source.location)
+        val input = item.editorInput ?: reject(FailureCode.AMBIGUOUS_OUTCOME, "Editor input evidence was not captured", request.stagedContent)
+        val parent = when (val navigation = backend(original.location).parent(original.location).value()) {
+            is ParentNavigation.Available -> navigation.location
+            is ParentNavigation.Boundary -> reject(FailureCode.UNSUPPORTED, "Editor destination has no accessible parent", original.location)
+        }
+        change { item.name = original.rawName; item.replacement = ObservedObject(original.location, request.source.expected) }
+        // Original expected evidence is explicit replacement consent, never a blind overwrite.
+        // Hash both stage and final bytes; editor input remains untouched, including after failure.
+        transfer(job, item, SourceObject(input.location, input.evidence), parent,
+            TransferOptions(CopyVerification.SHA256_READ_BACK, preserveModificationTime = false, preservePosixMode = true),
+            move = false, metadataSource = original, verifyFinal = true)
     }
     private fun hash(algorithm: ChecksumAlgorithm = ChecksumAlgorithm.SHA256) = MessageDigest.getInstance(if (algorithm == ChecksumAlgorithm.SHA256) "SHA-256" else "SHA-512")
     private fun digest(hash: MessageDigest, algorithm: ChecksumAlgorithm = ChecksumAlgorithm.SHA256) = Digest(algorithm, hash.digest().joinToString("") { "%02x".format(it) })
@@ -298,7 +451,8 @@ class DurableJobEngine private constructor(
             throw Stop()
         }
     }
-    private suspend fun transfer(job: WorkJob, item: WorkItem, source: SourceObject, parent: Location, options: TransferOptions, move: Boolean) {
+    private suspend fun transfer(job: WorkJob, item: WorkItem, source: SourceObject, parent: Location, options: TransferOptions, move: Boolean,
+        metadataSource: DirectoryEntry? = null, verifyFinal: Boolean = false) {
         val entry = inspect(source)
         if (entry.metadata.type.valueOrNull() != EntryType.REGULAR_FILE)
             reject(FailureCode.UNSUPPORTED, "This transfer slice handles regular files only; links/directories are retained", source.location)
@@ -370,7 +524,7 @@ class DurableJobEngine private constructor(
             val receipt = readBack(job, observed, sourceDigest, count)
             change { item.snapshot = item.snapshot.copy(checkpoint = item.snapshot.checkpoint!!.copy(verification = receipt)) }
         }
-        preserve(job, item, entry, options)
+        preserve(job, item, metadataSource ?: entry, options)
         destination(job, item, source, parent)
         inspect(source)
         phase(job, item, TransferPhase.PUBLISHING, "PUBLISH")
@@ -392,6 +546,11 @@ class DurableJobEngine private constructor(
             val deletion = backend(source.location).delete(source, job.guarantee).value()
             if (deletion.guarantee != job.guarantee) reject(FailureCode.AMBIGUOUS_OUTCOME, "Backend returned a different deletion guarantee", source.location)
             change { item.intent = null; item.snapshot = item.snapshot.copy(checkpoint = item.snapshot.checkpoint!!.copy(sourceDeletionConfirmed = true)) }
+        } else if (verifyFinal) {
+            if (item.durability != PublicationDurability.DATA_AND_NAMESPACE_SYNCED)
+                reject(FailureCode.AMBIGUOUS_OUTCOME, "Editor publication durability was not confirmed; reconcile destination", published.location)
+            val verified = readBack(job, ObservedObject(published.location, published.evidence), sourceDigest, count)
+            change { item.result = verified.destination; item.snapshot = item.snapshot.copy(checkpoint = item.snapshot.checkpoint!!.copy(verification = verified)) }
         }
         // Backend may retain a hard-linked staging alias. Keep its identity; cleanup is separate journaled work.
         phase(job, item, TransferPhase.FINISHED)
