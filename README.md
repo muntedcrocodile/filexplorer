@@ -11,6 +11,7 @@ Every open directory must expose its full, exact path. Directory contents use a 
 Requirements are being developed through a documented design interview. Implementation starts after the requirements and test expectations are settled and the specification is published to this repository's issue tracker.
 
 - [Design interview and requirements](docs/design.md)
+- [Agreed functionality](docs/functionality.md)
 - [Domain glossary](GLOSSARY.md)
 
 This repository is private under `muntedcrocodile`.
