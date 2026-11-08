@@ -68,6 +68,7 @@ Status: functionality agreed, with B Wrap selected and a subsequent correction r
 
 - A real interactive Android system shell connected to a PTY and terminal emulator, plus PTY-backed interactive SSH shell sessions. Each tab retains its own session; do not implement the terminal as repeated one-command execution or a command-and-send form.
 - Deliver keystrokes, input-method composition, paste, control characters, cursor/navigation keys, and resize events to the live terminal session. Support terminal output/escape sequences, scrollback, password entry without forced echo, and interaction with foreground terminal programs.
+- Match the user's Termux reference with a compact two-row extra-key strip above the software keyboard: first row ESC, /, -, HOME, Up, END, PGUP; second row TAB, CTRL, ALT, Left, Down, Right, PGDN. Keep it inside the terminal workspace and usable while foreground programs run. Ctrl/Alt are stateful modifiers with visible active state and next-key behavior; all keys use the terminal's mode-aware input encoding rather than textual command substitution.
 - User input continues to reach running foreground programs. Only explorer-originated automatic directory requests wait for a safe shell boundary; do not freeze ordinary terminal input while a command runs.
 - Support ordinary shell features available in the chosen genuine shell, including pipes, redirection, scripts, history/completion, job control, and interactive programs. A terminal emulator does not itself supply extra command binaries.
 - Local sessions start in the active accessible filesystem directory when applicable. A remote URL or document URI is not a local working directory.
@@ -102,6 +103,7 @@ Status: functionality agreed, with B Wrap selected and a subsequent correction r
 - Successful verification on the shared test device is sufficient for initial delivery. The user will test on their own GrapheneOS device. Automated real-GrapheneOS validation is not a release gate and must not be claimed.
 - Keep a stable private APK signing identity outside Git.
 - Terminal acceptance covers real PTY input/output and resize, control keys, password echo behavior, a foreground interactive program, and directory synchronization while work is running; a simulated browser command form does not satisfy these tests.
+- Verify every on-screen extra key against a real terminal program, including Ctrl+C, Ctrl+D, Ctrl+Z, Ctrl+L, Alt combinations, Tab completion, Home/End, arrows, and PageUp/PageDown. Tapping an extra key must preserve terminal focus and keep the software keyboard/session active.
 
 ## Next stage
 
