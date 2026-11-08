@@ -39,3 +39,7 @@ _Avoid_: Transaction when completion cannot be rolled back as a whole
 **View settings**:
 The selected listing fields and the rules used to format sizes and timestamps and to group and sort entries.
 _Avoid_: Theme when referring to listing behavior
+
+**View preset**:
+A named, saved collection of view settings that can be applied to a tab.
+_Avoid_: Theme when referring to saved listing behavior

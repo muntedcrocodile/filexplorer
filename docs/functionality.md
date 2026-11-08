@@ -1,6 +1,6 @@
 # Agreed FileXplorer functionality
 
-Status: accepted interview answers through round 4, including user corrections. Stronger recovery, synchronization for non-shell locations, and a few view-setting details remain open in [the design interview](design.md). Visual design has not started.
+Status: accepted interview answers through round 5, including user corrections. Stronger recovery and synchronization details remain open in [the design interview](design.md). View settings are settled; visual design has not started.
 
 ## Product and access
 
@@ -19,9 +19,9 @@ Status: accepted interview answers through round 4, including user corrections. 
 - Resolve owner/group names where possible while making numeric IDs available. Identify missing and synthetic metadata rather than inventing values or implying universal POSIX support.
 - Inspect inode, device, allocated blocks, and timestamps where available. Offer chmod, chown, symbolic-link creation, and hard-link creation only where supported and authorized.
 - Each listing column has a clickable header that sorts ascending/descending by that column.
-- View settings configure included fields and listing behavior, including size format, timezone, timestamp format, and grouping/sorting.
-- Size format supports exact bytes and approximate rounded units. The default is simplified units; decimal versus binary units and precise significant-figure defaults remain to be settled.
-- Timestamp display supports UTC and local conversion, custom strftime format strings, standard presets that set a format string, and a link to a strftime format generator. The default format is `%d/%m/%Y - %H:%M:%S`; the default timezone remains to be settled.
+- View settings configure included fields and listing behavior, including size format, timezone, timestamp format, and grouping/sorting. Persist global defaults, per-tab overrides, and named saved view presets, with reset/inherit controls. Sorting uses underlying values rather than formatted strings, and optional column choices never remove the exact location address.
+- Default size format: decimal kB/MB/GB at two significant figures. Allow binary KiB/MiB/GiB and exact bytes; properties retain exact bytes. For example, 1,500,000 bytes displays as 1.5 MB by default, but sorts by 1,500,000.
+- Default timestamp format: `%d/%m/%Y - %H:%M:%S`, converted to local time. Allow calendar time in UTC, validated custom strftime strings, presets that assign a format string, a sample output, and the requested generator link. Unsupported or invalid format codes produce a clear error rather than being silently reinterpreted. Unix epoch output is not an additional agreed requirement.
 - Sorting supports all entries together or directories/files separately, with either group first. Default: sort groups separately with directories first. Other earlier proposed defaults do not override this user choice.
 
 ## Operations and search
