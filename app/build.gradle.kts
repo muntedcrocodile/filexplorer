@@ -24,6 +24,7 @@ dependencies {
     implementation(project(":core"))
     implementation(project(":storage"))
     implementation(project(":jobs"))
+    implementation(project(":editor"))
     implementation(project(":remote"))
     implementation(project(":terminal"))
     implementation(libs.kotlin.stdlib)
