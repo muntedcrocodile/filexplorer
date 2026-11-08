@@ -81,8 +81,9 @@ uniquely named notice/license assets are packaged independently and compared
 byte-for-byte against the **built test APK**, with all three BC license texts
 also checked in its merged Java resources. Consumer apps must retain these
 assets and configure equivalent resource merges; library settings do not control
-a separate app's packaging task. The production app does not yet depend on
-`:remote`; final app packaging and runtime acceptance remain integration work.
+a separate app's packaging task. Parent integration now includes `:remote` in the
+app's locked debug build and verified those assets and merged texts in its final
+APK. Runtime acceptance and release/R8 packaging remain outstanding.
 
 ## Licenses distributed as assets
 

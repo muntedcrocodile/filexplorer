@@ -18,7 +18,9 @@ export ANDROID_HOME=/path/to/android-sdk
 The APK is `app/build/outputs/apk/debug/app-debug.apk`; JVM results are in
 `core/build/reports/tests/test/index.html`. Debug signing is for development only.
 Release signing and a stable private signing identity remain external to Git and are
-not configured in this slice. No Google Play dependencies or networking are present.
+not configured in this slice. No Google Play dependencies are present. The packaged
+SFTP library contributes INTERNET permission and requires explicit profiles/trust
+before use; the foundation Activity does not construct it or initiate connections.
 
 The verified build-host toolchain paths are (require the root's `READY` marker):
 

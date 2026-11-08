@@ -16,12 +16,15 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+    packaging.resources.merges += setOf("META-INF/LICENSE.md", "META-INF/NOTICE.md")
+    packaging.resources.excludes += setOf("META-INF/versions/**", "META-INF/*.SF", "META-INF/*.RSA", "META-INF/*.DSA")
 }
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 dependencies {
     implementation(project(":core"))
     implementation(project(":storage"))
     implementation(project(":jobs"))
+    implementation(project(":remote"))
     implementation(project(":terminal"))
     implementation(libs.kotlin.stdlib)
 }
