@@ -107,4 +107,4 @@ Status: functionality agreed, with B Wrap selected and a subsequent correction r
 
 ## Next stage
 
-Update the chosen Wrap example to demonstrate direct terminal interaction and disabled terminal availability. Final specification and implementation follow the agreed UI and technical behavior; no further layout alternatives are requested.
+The selected Wrap example now demonstrates direct terminal interaction, the exact extra-key strip, and disabled terminal availability. The final specification is published as repository issue #1 and native Android implementation is in progress. Browser simulation does not satisfy the real PTY/device acceptance criteria; no further layout alternatives are requested.

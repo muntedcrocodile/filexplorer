@@ -8,7 +8,7 @@ Every open directory must expose its full, exact path. Directory contents use a 
 
 ## Project status
 
-Functionality and test expectations are agreed through a documented interview. Atlas is the preferred UI base; three denser Atlas iterations are ready for review. Implementation follows the user's UI choices and publication of the final specification to this repository's issue tracker.
+Functionality and UI decisions are agreed: dense B Wrap with a genuine live terminal, Termux-style extra keys, and disabled terminals for locations without shell access. The final specification is published and native Android implementation is in progress. HTML previews remain simulations.
 
 - [Design interview and requirements](docs/design.md)
 - [Agreed functionality](docs/functionality.md)
@@ -17,5 +17,6 @@ Functionality and test expectations are agreed through a documented interview. A
 - [Interactive UI examples](docs/ui-examples/index.html) and [design rationale](docs/ui-examples/README.md)
 - UI review
 - [Dense Atlas iterations](docs/ui-examples/atlas-iterations/index.html)
+- [Selected Wrap terminal preview](docs/ui-examples/wrap-terminal/index.html)
 
 This repository is private under `muntedcrocodile`.

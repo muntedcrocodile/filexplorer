@@ -1,0 +1,1786 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FileXplorer — B Wrap · direct terminal (simulated prototype)</title>
+<style>
+/* ---------- review canvas (transparent, no card/banner) ---------- */
+html,body{margin:0;padding:0;background:transparent}
+body{font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--foreground,#e6e6ea)}
+.canvas{max-width:960px;margin:0 auto;padding:6px 4px 14px}
+.strip{display:flex;flex-wrap:wrap;align-items:center;gap:5px;padding:4px 2px;font-size:12px;color:var(--muted-foreground,#9a9aa6)}
+.strip .sp{flex:1}
+.strip .sep{width:1px;height:16px;background:var(--border,#3a3a46)}
+.strip button{border:1px solid var(--border,#3a3a46);background:transparent;border-radius:7px;padding:3px 9px;color:var(--foreground,#e6e6ea);font-size:11.5px;cursor:pointer}
+/* active review buttons use fixed self-contained colors (dark green pill, light text) —
+   readable on both light and dark host themes; no host accent/primary variables involved */
+.strip button[aria-pressed="true"]{border-color:#2f8f6f;background:#14251f;color:#4ade80}
+.strip button[aria-pressed="true"]:hover{color:#6ee7b7}
+#rv-notes{padding:6px 4px;color:var(--muted-foreground,#9a9aa6);font-size:12px;max-width:900px}
+#rv-notes strong{color:var(--foreground,#e6e6ea)}
+#rv-notes em{color:var(--foreground,#e6e6ea)}
+.foot{padding:8px 4px;color:var(--muted-foreground,#9a9aa6);font-size:11px;max-width:900px}
+
+/* ---------- app surface (Ledger dark/green) ---------- */
+.app{
+  --bg:#0f1418;--panel:#161d23;--panel2:#1c242c;--fg:#e2e8ee;--muted:#7c8b98;
+  --border:#28333d;--accent:#059669;--accent-fg:#04281c;--warn:#f59e0b;--danger:#ef4444;
+  --sel:rgba(5,150,105,.14);--focus:#34d399;--rowline:rgba(40,51,61,.55);
+  position:relative;margin:4px auto;border-radius:14px;overflow:hidden;height:760px;
+  display:flex;flex-direction:column;background:var(--bg);color:var(--fg);
+  font-family:ui-monospace,"JetBrains Mono",Menlo,monospace;font-size:12px;
+  font-variant-numeric:tabular-nums;
+}
+.app[data-vp="phone"]{width:min(398px,100%)}
+.app[data-vp="wide"]{width:min(880px,100%)}
+.app button{font-family:inherit;cursor:pointer}
+.app button:focus-visible,.app a:focus-visible,.app input:focus-visible,.app select:focus-visible{
+  outline:2px solid var(--focus);outline-offset:1px}
+
+/* ---------- path-first header (the ONLY top chrome) ---------- */
+.ph{background:var(--panel);border-bottom:1px solid var(--border);padding:3px 8px 4px;flex:none}
+.ph-cap{display:flex;align-items:center;gap:6px;min-height:20px}
+.kind{font-size:9px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ph-cap .sp{flex:1}
+.ptools{display:flex;gap:2px}
+.pt{width:24px;height:20px;border:1px solid transparent;border-radius:5px;background:none;color:var(--muted);font-size:11.5px;padding:0;display:inline-flex;align-items:center;justify-content:center}
+.pt:hover{color:var(--fg);border-color:var(--border)}
+.pt[aria-pressed="true"]{color:var(--accent);border-color:var(--border);background:var(--sel)}
+.segs{display:flex;flex-wrap:wrap;align-items:baseline;column-gap:0;row-gap:0;font-size:11px;line-height:17px;padding-top:1px;overflow-wrap:anywhere;word-break:break-all}
+.seg{background:none;border:0;color:var(--fg);padding:0 2px;border-radius:3px;font:inherit;line-height:inherit;min-height:17px}
+.seg:hover{color:var(--accent);text-decoration:underline}
+.seg.cur{color:var(--accent);font-weight:700;cursor:default}
+.seg.cur:hover{text-decoration:none}
+.segb{background:none;border:0;color:var(--muted);padding:0 2px;font:inherit;line-height:inherit;cursor:default}
+.segb.nav{cursor:pointer}
+.segb.nav:hover{color:var(--accent)}
+.sep-s{color:var(--muted);opacity:.7}
+.chip{border:1px solid var(--border);color:var(--muted);border-radius:999px;font-size:8.5px;padding:0 6px;white-space:nowrap;background:none;cursor:pointer;flex:none}
+.chip:hover{color:var(--accent);border-color:var(--accent)}
+
+/* ---------- main / pages ---------- */
+.main{flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden}
+.pane{flex:1;display:flex;flex-direction:column;min-height:0;min-width:0}
+.page-scroll{flex:1;overflow:auto;padding:8px;min-height:0}
+.duo{flex:1;display:flex;flex-direction:column;min-height:0}
+.duo .pane{border-bottom:1px solid var(--border)}
+.app[data-vp="wide"] .duo{flex-direction:row}
+.app[data-vp="wide"] .duo .pane{border-bottom:0;border-right:1px solid var(--border)}
+.app[data-vp="wide"] .duo .pane:last-child{border-right:0}
+.pane-hd{display:flex;align-items:center;gap:4px;padding:2px 8px;background:var(--panel2);border-bottom:1px solid var(--border);flex:none;font-size:10px;color:var(--muted)}
+.pane-hd .sp{flex:1}
+.pbadge{background:var(--accent);color:var(--accent-fg);border-radius:3px;font-size:9px;font-weight:700;padding:0 4px}
+.ptab{background:none;border:1px solid var(--border);border-radius:5px;color:var(--muted);font-size:9.5px;padding:1px 6px;min-height:16px}
+.ptab[aria-pressed="true"]{color:var(--accent);border-color:var(--accent);background:var(--sel)}
+
+.bnr{display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:3px 8px;background:rgba(245,158,11,.09);color:var(--warn);font-size:10px;border-bottom:1px solid var(--border);flex:none}
+.bnr .mono{overflow-wrap:anywhere}
+.bnr .a-btn{margin-left:auto}
+.bnr button{background:none;border:1px solid var(--warn);color:var(--warn);border-radius:5px;padding:1px 7px;font-size:9.5px}
+
+.listing{flex:1;min-height:0;overflow:auto}
+table.list{width:100%;border-collapse:collapse;table-layout:auto}
+table.list th{position:sticky;top:0;z-index:2;background:var(--panel2);color:var(--muted);font-size:8.5px;text-transform:uppercase;letter-spacing:.05em;font-weight:600;text-align:left;padding:3px 5px;border-bottom:1px solid var(--border);white-space:nowrap}
+table.list td{padding:2px 5px;border-bottom:1px solid var(--rowline);font-size:10px;line-height:14px;vertical-align:top;min-width:0}
+.t-hdr{background:none;border:0;color:inherit;font:inherit;text-transform:inherit;letter-spacing:inherit;padding:0;display:inline-flex;gap:3px;align-items:center}
+.t-hdr:hover{color:var(--fg)}
+.arw{font-size:7.5px}
+tr.selrow{background:var(--sel)}
+tr.up td{color:var(--accent);background:rgba(5,150,105,.07);padding:3px 5px;font-size:10px}
+tr.up .lbl{color:var(--muted);font-size:9px}
+tr.bnd td{color:var(--muted);font-size:9px;padding:3px 5px;background:var(--panel)}
+.cnm{color:var(--fg);overflow-wrap:anywhere;word-break:break-word}
+.cnm.isdir{color:var(--accent);font-weight:600}
+.cnm.islink{color:var(--warn)}
+.cnm.hid{opacity:.82}
+.c-og{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.c-mode{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.vt{border:1px solid var(--border);border-radius:3px;padding:0 3px;font-size:7.5px;color:var(--muted);background:none}
+.vt[aria-pressed="true"]{color:var(--accent);background:var(--sel)}
+.mhwrap{display:inline-flex;gap:2px;align-items:center;white-space:nowrap}
+/* B · Wrap uses natural wrapping rows — no fixed table layout is needed;
+   long values wrap inside their cells and the table never scrolls horizontally */
+.tgt{color:var(--muted);font-size:9px}
+.badge-n{display:inline-block;border:1px solid var(--border);color:var(--muted);border-radius:999px;font-size:7.5px;padding:0 4px;margin-left:3px;vertical-align:1px;white-space:nowrap}
+.num{text-align:right;white-space:nowrap}
+.k{color:var(--muted)}
+.lnk{color:var(--muted)}
+.ctr{width:18px;text-align:center}
+td.ctr,th.ctr{padding-left:2px;padding-right:2px}
+input[type="checkbox"]{width:11px;height:11px;accent-color:var(--accent);margin:0}
+.detsel{background:none;border:0;color:var(--muted);font-size:11px;padding:0 2px;min-height:16px}
+.detsel:hover{color:var(--accent)}
+.c-meta{color:var(--muted);font-size:9px;line-height:13px;overflow-wrap:anywhere;word-break:break-word}
+.c-meta .msep{opacity:.55}
+.glyph{display:inline-block;width:10px;color:var(--muted);font-weight:700}
+.glyph.d{color:var(--accent)}
+.glyph.l{color:var(--warn)}
+.expb{background:none;border:0;color:var(--muted);font-size:10px;padding:0 3px;min-height:16px}
+.expb:hover{color:var(--accent)}
+.expb[aria-expanded="true"]{color:var(--accent)}
+tr.xrow td{background:var(--panel);border-bottom:1px solid var(--border);padding:3px 5px 4px 24px}
+.xline{font-size:9.5px;color:var(--fg);overflow-wrap:anywhere;word-break:break-word}
+.xline2{font-size:9px;color:var(--muted);overflow-wrap:anywhere;word-break:break-word;padding-top:1px}
+.sortcell{white-space:nowrap}
+.sortcell select{background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:4px;font-size:9px;padding:1px 2px;max-width:92px}
+
+/* selection bar */
+.selbar{display:flex;gap:4px;align-items:center;flex-wrap:wrap;padding:3px 8px;background:var(--panel2);border-top:1px solid var(--border);font-size:10px;flex:none}
+.selbar .n{color:var(--accent);font-weight:600}
+.a-btn{border:1px solid var(--border);background:var(--bg);color:var(--fg);border-radius:6px;padding:2px 8px;font-size:10px}
+.a-btn:hover{border-color:var(--accent);color:var(--accent)}
+.a-primary{border:0;background:var(--accent);color:var(--accent-fg);border-radius:6px;padding:3px 10px;font-weight:700;font-size:10px}
+.selbar .sp{flex:1}
+
+/* bottom navigation — far left is Tabs */
+.bnav{display:flex;border-top:1px solid var(--border);background:var(--panel);flex:none}
+.bnav button{flex:1;display:flex;gap:5px;align-items:center;justify-content:center;height:38px;background:none;border:0;border-right:1px solid var(--rowline);color:var(--muted);font-size:10px;padding:0 2px}
+.bnav button:last-child{border-right:0}
+.bnav button .ic{font-size:12px}
+.bnav button[aria-pressed="true"]{color:var(--accent);box-shadow:inset 0 2px 0 var(--accent)}
+.bnav button:hover{color:var(--fg)}
+.bnav .cnt{background:var(--accent);color:var(--accent-fg);border-radius:999px;font-size:8.5px;font-weight:700;padding:0 4px;min-width:13px;text-align:center}
+
+/* terminal — a directly typed shell surface: no visible input field, no send button.
+   The whole surface is the terminal; the only editable element is an invisible sink
+   that mirrors keystrokes/paste/composition into the rendered prompt line. */
+.page-term{flex:1;display:flex;flex-direction:column;min-height:0;position:relative}
+.term-hd{display:flex;align-items:center;gap:6px;padding:3px 8px;background:var(--panel2);border-bottom:1px solid var(--border);font-size:10px;color:var(--muted);flex:none}
+.term-hd .sp{flex:1}
+.term-out{flex:1;min-height:0;overflow:auto;margin:0;padding:6px 8px;font-size:10px;line-height:14px;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;color:var(--fg);cursor:text}
+.term-out .in{color:var(--accent);font-weight:600}
+.term-out .note{color:var(--muted);border:0;background:none;margin:0;padding:0}
+.term-out .err{color:var(--danger)}
+.term-live{display:inline;color:var(--fg)}
+.term-prompt{color:var(--accent);font-weight:600}
+.caret{background:var(--accent);color:var(--bg);animation:caretblink 1.1s steps(1,end) infinite}
+.caret.empty{display:inline-block;width:1ch}
+.term-live.composing{border-bottom:2px solid var(--focus)}
+@keyframes caretblink{0%,49%{opacity:1}50%,100%{opacity:0}}
+.term-sink{position:absolute;left:8px;bottom:80px;width:1px;height:1px;opacity:0;border:0;padding:0;background:transparent;color:transparent;caret-color:transparent;font-size:16px;resize:none;overflow:hidden}
+.term-keys{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));grid-template-rows:repeat(2,32px);gap:2px;padding:3px 4px;background:var(--panel);border-top:1px solid var(--border);flex:none}
+.term-keys button{min-width:0;border:1px solid var(--border);border-radius:5px;background:var(--bg);color:var(--fg);font-size:10px;padding:0;touch-action:manipulation}
+.term-keys button[aria-pressed="true"]{background:var(--sel);border-color:var(--accent);color:var(--focus)}
+.term-note{padding:3px 8px;border-top:1px solid var(--border);color:var(--muted);font-size:8.5px;flex:none}
+.term-na{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:16px;color:var(--muted);font-size:10px;text-align:center}
+.term-na .ic{font-size:20px;opacity:.7}
+.term-na .why{color:var(--fg);font-size:10.5px;max-width:34em;overflow-wrap:anywhere}
+/* disabled Terminal destination — greyed, not focusable, reason kept in title + drawer badge */
+.bnav button[disabled],.bnav button[aria-disabled="true"]{color:var(--border);cursor:not-allowed;opacity:.75}
+.bnav button[disabled]:hover,.bnav button[aria-disabled="true"]:hover{color:var(--border)}
+
+/* jobs / settings shared bits */
+.grp{border:1px solid var(--border);border-radius:8px;padding:6px 8px;margin:0 0 8px;background:var(--panel)}
+.grp h3{margin:0 0 5px;font-size:9.5px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);font-weight:600}
+.opt{display:flex;gap:6px;align-items:flex-start;padding:2px 0;font-size:10.5px;cursor:pointer}
+.opt .d{display:block;color:var(--muted);font-size:9px}
+.field{display:block;font-size:10px;color:var(--muted);padding:3px 0}
+.field input{width:100%;box-sizing:border-box;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--fg);font:inherit;font-size:11px;padding:4px 8px;margin-top:3px}
+.previewbox{border:1px solid var(--border);border-radius:6px;background:var(--bg);padding:4px 8px;font-size:10px;margin:4px 0}
+.previewbox.err{border-color:var(--danger);color:var(--danger)}
+.note{border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:6px;background:var(--panel2);padding:5px 8px;font-size:9.5px;color:var(--muted);margin:6px 0}
+.note.bad{border-left-color:var(--danger)}
+.note.info{border-left-color:var(--accent)}
+.note.warn{border-left-color:var(--warn)}
+.kv{width:100%;border-collapse:collapse;font-size:10.5px}
+.kv th{text-align:left;color:var(--muted);font-weight:400;padding:3px 8px 3px 0;vertical-align:top;width:38%;font-size:9.5px}
+.kv td{padding:3px 0;vertical-align:top;overflow-wrap:anywhere;word-break:break-word}
+
+/* jobs */
+.job{border:1px solid var(--border);border-radius:8px;background:var(--panel);padding:7px 9px;margin:0 0 8px;font-size:10px}
+.job h4{margin:0 0 3px;font-size:10.5px;overflow-wrap:anywhere;word-break:break-word;font-weight:600}
+.job .st{font-size:9px;margin-bottom:4px}
+.job .st.done{color:var(--accent)}
+.job .st.run{color:var(--warn)}
+.pbar{height:4px;border-radius:2px;background:var(--panel2);overflow:hidden;margin-bottom:5px}
+.pbar i{display:block;height:100%;background:var(--accent)}
+.pbar i.part{background:linear-gradient(90deg,var(--accent) 64%,var(--warn) 64%)}
+.itemrow{display:flex;gap:6px;padding:1px 0;font-size:9.5px}
+.itemrow .mono{overflow-wrap:anywhere}
+.phase{color:var(--muted);font-size:9px;padding:1px 0;border-top:1px dashed var(--rowline);margin-top:2px}
+.conflict{border:1px solid var(--warn);border-radius:6px;padding:4px 7px;margin-top:5px;font-size:9.5px;color:var(--warn)}
+.conflict .acts{display:flex;gap:4px;margin-top:4px;flex-wrap:wrap}
+.conflict button{background:none;border:1px solid var(--warn);color:var(--warn);border-radius:5px;padding:1px 7px;font-size:9px}
+.jobacts{display:flex;gap:5px;margin-top:7px;flex-wrap:wrap}
+
+/* drawer (left tabs drawer) */
+.scrim{position:absolute;inset:0;background:rgba(2,8,6,.55);z-index:30}
+.drawer{position:absolute;top:0;bottom:0;left:0;width:min(280px,86%);background:var(--panel);border-right:1px solid var(--border);z-index:31;display:flex;flex-direction:column;box-shadow:4px 0 16px rgba(0,0,0,.4)}
+.dw-hd{display:flex;align-items:center;gap:6px;padding:7px 10px;border-bottom:1px solid var(--border);font-size:11px}
+.dw-hd .sp{flex:1}
+.dw-hd .k{font-size:8.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+.dw-list{flex:1;overflow:auto;padding:4px 6px}
+.dwrow{display:block;width:100%;text-align:left;background:none;border:1px solid transparent;border-radius:8px;padding:5px 7px;margin:2px 0;color:var(--fg);font-size:10.5px}
+.dwrow:hover{border-color:var(--border);background:var(--panel2)}
+.dwrow[aria-current="true"]{border-color:var(--accent);background:var(--sel)}
+.dwrow .r1{display:flex;gap:5px;align-items:center}
+.dwrow .nm{font-weight:600;overflow-wrap:anywhere}
+.dwrow .be{border:1px solid var(--border);color:var(--muted);border-radius:999px;font-size:8px;padding:0 5px;white-space:nowrap}
+.dwrow .noshell{border:1px dashed var(--border);color:var(--muted);border-radius:999px;font-size:8px;padding:0 5px;white-space:nowrap}
+.dwrow .mark{color:var(--accent);font-size:9px}
+.dwrow .dual{background:var(--panel2);border:1px solid var(--border);border-radius:3px;font-size:8px;padding:0 4px;color:var(--accent)}
+.dwrow .p2{display:block;color:var(--muted);font-size:9px;padding-top:2px;overflow-wrap:anywhere;word-break:break-all}
+.dwrow .x{margin-left:auto;background:none;border:0;color:var(--muted);font-size:10px;padding:2px 4px}
+.dwrow .x:hover{color:var(--danger)}
+.dw-ft{border-top:1px solid var(--border);padding:6px 8px;display:flex;gap:6px}
+.dw-note{padding:5px 10px;color:var(--muted);font-size:8.5px;border-top:1px solid var(--border)}
+
+/* overlays */
+.ovl{position:absolute;inset:0;z-index:40;background:rgba(2,8,6,.6);display:flex;align-items:center;justify-content:center;padding:10px}
+.sheet{background:var(--panel);border:1px solid var(--border);border-radius:10px;width:min(560px,100%);max-height:100%;display:flex;flex-direction:column;box-shadow:0 8px 30px rgba(0,0,0,.5)}
+.sheet-hd{display:flex;align-items:center;gap:8px;padding:7px 10px;border-bottom:1px solid var(--border)}
+.sheet-hd h2{margin:0;font-size:11.5px;font-weight:600;overflow-wrap:anywhere}
+.sheet-hd .sp{flex:1}
+.sheet-bd{padding:8px 10px;overflow:auto;min-height:0}
+.sheet-ft{display:flex;gap:6px;flex-wrap:wrap;padding:7px 10px;border-top:1px solid var(--border)}
+.a-close{width:26px;height:26px;border-radius:6px;border:1px solid var(--border);background:none;color:var(--muted);font-size:11px}
+.editormodal{width:min(700px,100%);height:min(560px,100%)}
+.ed-head{display:flex;gap:5px;align-items:center;flex-wrap:wrap;font-size:10px;color:var(--muted)}
+.ed-head input[type="text"]{background:var(--bg);border:1px solid var(--border);border-radius:5px;color:var(--fg);font:inherit;font-size:10px;padding:3px 6px;width:110px}
+.ed-head input[type="number"]{background:var(--bg);border:1px solid var(--border);border-radius:5px;color:var(--fg);font:inherit;font-size:10px;padding:3px 6px;width:56px}
+.ed-bd{flex:1;min-height:0;overflow:auto;margin:6px 0;padding:6px 8px;background:var(--bg);border:1px solid var(--border);border-radius:6px;font-size:10px;line-height:15px;white-space:pre;overflow-wrap:normal}
+.ed-bd .ln{display:inline-block;width:26px;color:var(--muted);text-align:right;padding-right:8px;user-select:none}
+.ed-bd .st{color:var(--focus)}
+.ed-bd .cm{color:var(--muted)}
+.ed-bd .kw{color:var(--accent)}
+.ed-foot{display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:9.5px;color:var(--muted)}
+.ed-foot select{background:var(--bg);border:1px solid var(--border);border-radius:5px;color:var(--fg);font-size:9.5px;padding:2px 4px}
+.ed-foot .path{flex:1;min-width:120px;overflow-wrap:anywhere}
+.searchres{list-style:none;margin:0;padding:0;font-size:10px}
+.searchres li{padding:3px 0;border-bottom:1px solid var(--rowline)}
+.searchres .m{color:var(--fg);font-weight:600;display:block;overflow-wrap:anywhere}
+.searchres .p{color:var(--muted);display:block;font-size:9px;overflow-wrap:anywhere;word-break:break-all}
+.presetrow{display:flex;gap:6px;align-items:center;padding:3px 0;font-size:10px;flex-wrap:wrap}
+.presetrow .nm{font-weight:600}
+.presetrow .ov{color:var(--muted);font-size:9px;flex:1;min-width:100px;overflow-wrap:anywhere}
+.banner-warn{display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:4px 8px;background:rgba(245,158,11,.09);color:var(--warn);font-size:10px;border:1px solid var(--warn);border-radius:6px;margin:5px 0}
+.banner-warn button{background:none;border:1px solid var(--warn);color:var(--warn);border-radius:5px;padding:1px 7px;font-size:9px}
+
+/* toast */
+.toast{position:absolute;left:50%;bottom:50px;transform:translateX(-50%);background:var(--panel2);border:1px solid var(--accent);color:var(--fg);padding:5px 12px;border-radius:8px;font-size:10px;z-index:50;max-width:88%;box-shadow:0 4px 14px rgba(0,0,0,.5)}
+
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style>
+</head>
+<body>
+<div class="canvas">
+  <div class="strip" role="toolbar" aria-label="Prototype review controls">
+    <strong style="font-size:12px;color:var(--foreground,#e6e6ea)">B · Wrap — direct terminal</strong>
+    <span>· simulated prototype</span>
+    <span class="sp"></span>
+    <button id="vp-phone" aria-pressed="true">Phone 360</button>
+    <button id="vp-wide" aria-pressed="false">Wide</button>
+    <button id="notes-toggle" aria-expanded="false" aria-controls="rv-notes">Notes ▾</button>
+  </div>
+  <div id="rv-notes" hidden></div>
+  <div id="mount"></div>
+  <p class="foot">Interactive HTML review prototype — simulated state with synthetic fixtures. No real shell, SSH, SFTP, provider, archive, or filesystem is involved, and nothing here performs backend operations or spawns any process. The terminal is an interaction simulation only: production agreement requires a genuine PTY engine (see docs/adr/0005); this file demonstrates the interaction. The selected B Wrap design is shown alone; the earlier three-direction and three-iteration prototypes remain in <code>docs/ui-examples/</code>.</p>
+</div>
+<script>
+'use strict';
+/* ================= fixtures & rules (adapted from docs/ui-examples/index.html) ================= */
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const clone = o => JSON.parse(JSON.stringify(o));
+const pad2 = n => String(n).padStart(2, '0');
+
+const T = (y, mo, d, h, mi, s) => Date.UTC(y, mo - 1, d, h || 0, mi || 0, s || 0);
+
+function E(name, mode, nlink, uid, uname, gid, gname, size, mtime, extra) {
+  const o = Object.assign({
+    name, mode, nlink, uid, uname, gid, gname, size, mtime,
+    blocks: null, inode: null, dev: null, target: null, synthetic: false
+  }, extra || {});
+  if (o.ftype == null) o.ftype = mode ? mode[0] : 'f';
+  return o;
+}
+
+const ENTRIES = {
+  'local::/storage/emulated/0/Projects/filexplorer': [
+    E('src', 'drwxr-xr-x', 3, 10263, 'u0_a187', 1023, 'everybody', 32768, T(2026,11,3,8,40,12), { inode: 44121, dev: '259:12', blocks: 96 }),
+    E('docs', 'drwxr-xr-x', 2, 10263, 'u0_a187', 1023, 'everybody', 32768, T(2026,10,29,19,2,44), { inode: 44122, dev: '259:12', blocks: 96 }),
+    E('screenshots', 'drwxrwx---', 2, 10263, 'u0_a187', 1023, 'everybody', 32768, T(2026,10,2,11,15,3), { inode: 44130, dev: '259:12', blocks: 96 }),
+    E('.github', 'drwxr-xr-x', 2, 10263, 'u0_a187', 1023, 'everybody', 32768, T(2026,9,14,10,30,0), { inode: 44140, dev: '259:12', blocks: 96 }),
+    E('.gitignore', '-rw-r--r--', 1, 10263, 'u0_a187', 1023, 'everybody', 312, T(2026,8,21,16,44,51), { inode: 44151, dev: '259:12', blocks: 8 }),
+    E('README.md', '-rw-r--r--', 1, 10263, 'u0_a187', 1023, 'everybody', 18432, T(2026,11,6,21,58,31), { inode: 44152, dev: '259:12', blocks: 40 }),
+    E('CHANGELOG.md', '-rw-r--r--', 1, 10263, 'u0_a187', 1023, 'everybody', 9421, T(2026,11,1,9,12,0), { inode: 44153, dev: '259:12', blocks: 24 }),
+    E('build.gradle.kts', '-rw-r--r--', 1, 10263, 'u0_a187', 1023, 'everybody', 2417, T(2026,10,18,13,5,27), { inode: 44154, dev: '259:12', blocks: 8 }),
+    E('icon.svg', '-rw-r--r--', 1, 10263, 'u0_a187', 1023, 'everybody', 1203, T(2026,7,30,15,1,9), { inode: 44155, dev: '259:12', blocks: 8 }),
+    E('release-notes-draft-v2.4.1-with-very-long-filename-for-review.txt', '-rw-r--r--', 1, 10263, 'u0_a187', 1023, 'everybody', 503, T(2026,11,5,22,41,17), { inode: 44156, dev: '259:12', blocks: 8 }),
+    E('latest', 'lrwxrwxrwx', 1, 10263, 'u0_a187', 1023, 'everybody', 6, T(2026,10,9,7,33,29), { inode: 44160, dev: '259:12', target: 'v2.3.1' }),
+    E('v2.3.1', 'drwxr-xr-x', 2, 10263, 'u0_a187', 1023, 'everybody', 32768, T(2026,10,9,7,30,0), { inode: 44161, dev: '259:12', blocks: 96 })
+  ],
+  'local::/storage/emulated/0/Projects/filexplorer/src': [
+    E('main', 'drwxr-xr-x', 2, 10263, 'u0_a187', 1023, 'everybody', 32768, T(2026,11,3,8,40,12), { inode: 44201, dev: '259:12', blocks: 96 }),
+    E('test', 'drwxr-xr-x', 2, 10263, 'u0_a187', 1023, 'everybody', 32768, T(2026,11,2,17,20,55), { inode: 44202, dev: '259:12', blocks: 96 }),
+    E('FileXplorerApplication.kt', '-rw-r--r--', 1, 10263, 'u0_a187', 1023, 'everybody', 4812, T(2026,11,3,8,41,3), { inode: 44210, dev: '259:12', blocks: 16 }),
+    E('DirectorySyncEngine.kt', '-rw-r--r--', 1, 10263, 'u0_a187', 1023, 'everybody', 21874, T(2026,11,3,20,12,47), { inode: 44211, dev: '259:12', blocks: 56 })
+  ],
+  'local::/storage/emulated/0/Projects/filexplorer/docs': [
+    E('functionality.md', '-rw-r--r--', 1, 10263, 'u0_a187', 1023, 'everybody', 16785, T(2026,11,6,18,25,2), { inode: 44501, dev: '259:12', blocks: 40 }),
+    E('design.md', '-rw-r--r--', 1, 10263, 'u0_a187', 1023, 'everybody', 42310, T(2026,11,6,19,1,40), { inode: 44502, dev: '259:12', blocks: 88 }),
+    E('adr', 'drwxr-xr-x', 2, 10263, 'u0_a187', 1023, 'everybody', 32768, T(2026,11,4,10,11,8), { inode: 44503, dev: '259:12', blocks: 96 })
+  ],
+  'sftp::/srv/build/logs': [
+    E('nginx', 'drwxr-xr-x', 2, 0, 'root', 0, 'root', 4096, T(2026,11,6,23,55,10), { inode: 88201, dev: 'fd:01', blocks: 8 }),
+    E('traffic-2026-11-05.log', '-rw-r-----', 1, 0, 'root', 4, 'adm', 1286144000, T(2026,11,5,23,59,59), { inode: 88210, dev: 'fd:01', blocks: 2508000 }),
+    E('traffic-2026-11-04.log', '-rw-r-----', 1, 0, 'root', 4, 'adm', 1180028944, T(2026,11,4,23,59,58), { inode: 88211, dev: 'fd:01', blocks: 2304744 }),
+    E('summary.json', '-rw-r--r--', 1, 1001, null, 1001, null, 40231, T(2026,11,6,8,14,22), { inode: 88212, dev: 'fd:01', blocks: 80 }),
+    E('.rotation-state', '-rw-r--r--', 1, 0, 'root', 0, 'root', 87, T(2026,11,6,0,0,1), { inode: 88213, dev: 'fd:01', blocks: 8 }),
+    E('current-access.log', 'lrwxrwxrwx', 1, 0, 'root', 0, 'root', 34, T(2026,10,30,12,0,0), { inode: 88214, dev: 'fd:01', target: '/var/log/nginx/access.log' })
+  ],
+  'provider::content://com.android.externalstorage.documents/tree/primary%3ADocuments/document/primary%3ADocuments/Reports': [
+    E('Reports 2026', null, null, null, null, null, null, null, T(2026,11,2,14,3,30), { synthetic: true, ftype: 'd', note: 'Document provider: POSIX mode, owner, link count and blocks are not reported here; those fields stay blank rather than fabricated. Entry type is tracked internally for grouping.' }),
+    E('quarterly-summary.pdf', null, null, null, null, null, null, 2411520, T(2026,11,1,16,45,0), { synthetic: true, ftype: 'f', note: 'Document provider: size and mtime are reported by DocumentsContract; POSIX mode, owner and link count are not reported and stay blank.' }),
+    E('meter-readings.csv', null, null, null, null, null, null, 87240, T(2026,10,30,9,12,55), { synthetic: true, ftype: 'f', note: 'Document provider: size and mtime are reported by DocumentsContract; POSIX mode, owner and link count are not reported and stay blank.' }),
+    E('archive-2025.zip', null, null, null, null, null, null, 968394752, T(2026,1,12,11,0,0), { synthetic: true, ftype: 'f', note: 'Document provider: size and mtime are reported by DocumentsContract; POSIX mode, owner and link count are not reported and stay blank.' }),
+    E('untitled-scans (1).pdf', null, null, null, null, null, null, null, null, { synthetic: true, ftype: 'f', note: 'This provider entry reports neither size, mtime nor POSIX mode; all of those fields stay blank rather than fabricated.' })
+  ],
+  'archive::zip:///storage/emulated/0/backups/site-backup-2026-11-01.zip!src': [
+    E('main.py', '-rw-r--r--', 1, null, null, null, null, 5412, T(2026,10,31,20,15,0), { synthetic: true, note: 'Archive entry: POSIX metadata is synthesized from the archive record; uid/gid are not stored.' }),
+    E('utils', 'drwxr-xr-x', 1, null, null, null, null, 0, T(2026,10,31,20,14,44), { synthetic: true, note: 'Archive directory entry.' }),
+    E('README.md', '-rw-r--r--', 1, null, null, null, null, 2210, T(2026,10,20,8,0,0), { synthetic: true, note: 'Archive entry: metadata synthesized from ZIP record.' }),
+    E('data.csv', '-rw-r--r--', 1, null, null, null, null, 15837440, T(2026,10,30,23,59,59), { synthetic: true, note: 'Archive entry: deflate method, uncompressed size 15,837,440 B.' }),
+    E('build.sh', 'lrwxrwxrwx', 1, null, null, null, null, 9, T(2026,10,25,12,0,0), { synthetic: true, note: 'Link entry stored in archive as symlink record.', target: 'run.sh' })
+  ],
+  'archive::zip:///storage/emulated/0/backups/site-backup-2026-11-01.zip!src/utils': [
+    E('helpers.py', '-rw-r--r--', 1, null, null, null, null, 1203, T(2026,10,31,20,15,0), { synthetic: true, note: 'Archive entry.' }),
+    E('timeutil.py', '-rw-r--r--', 1, null, null, null, null, 844, T(2026,10,31,20,15,0), { synthetic: true, note: 'Archive entry.' })
+  ]
+};
+
+function genericEntries(t, dirName) {
+  const seed = [...dirName].reduce((a, c) => a + c.charCodeAt(0), 0);
+  if (t.backend === 'provider') {
+    return [
+      E('notes', null, null, null, null, null, null, null, T(2026, 10, 5 + seed % 20, 9, 0, 0), { synthetic: true, ftype: 'd', note: 'Provider entry: POSIX metadata is not reported; only size/mtime where available. Sample generated for this prototype.' }),
+      E('sample-' + (seed % 7) + '.dat', null, null, null, null, null, null, 1048576 * (1 + seed % 9), T(2026, 9, 10 + seed % 15, 12, 30, 0), { synthetic: true, ftype: 'f', note: 'Provider entry: POSIX metadata is not reported; only size/mtime where available. Sample generated for this prototype.' })
+    ];
+  }
+  if (t.backend === 'archive') {
+    return [
+      E('module' + (seed % 5) + '.py', '-rw-r--r--', 1, null, null, null, null, 1203 + seed, T(2026, 10, 20 + seed % 8, 12, 0, 0), { synthetic: true, note: 'Archive entry: metadata synthesized from the archive record. Sample generated for this prototype.' })
+    ];
+  }
+  return [
+    E('notes', 'drwxr-xr-x', 2, 10263, 'u0_a187', 1023, 'everybody', 32768, T(2026, 10, 5 + seed % 20, 9, 0, 0), { inode: 40000 + seed, dev: '259:12', blocks: 96, note: 'Sample subdirectory generated for this prototype; representative entries only.' }),
+    E('sample-' + (seed % 7) + '.dat', '-rw-r--r--', 1, 10263, 'u0_a187', 1023, 'everybody', 1048576 * (1 + seed % 9), T(2026, 9, 10 + seed % 15, 12, 30, 0), { inode: 40100 + seed, dev: '259:12', blocks: 2048, note: 'Sample entry generated for this prototype.' })
+  ];
+}
+
+/* Shell capability is a fixture, never inferred from file browsing access. */
+const BACKEND = {
+  local: {
+    label: 'Local storage', termKind: 'Android shell (native)', short: 'local', shell: true,
+    prompt: t => 'u0_a187@localhost:' + t.path + '$',
+    addrKind: 'absolute navigation path',
+    addr: t => t.path
+  },
+  sftp: {
+    label: 'SFTP remote', termKind: 'SSH session (separately authorized)', short: 'sftp', shell: true,
+    prompt: t => 'ada@buildhost.example.net:' + t.path + '$',
+    addrKind: 'endpoint-qualified server path',
+    addr: t => 'sftp://ada@buildhost.example.net:2222' + t.path
+  },
+  provider: {
+    label: 'Document provider', short: 'provider', shell: false,
+    noShellReason: 'Document providers expose no shell: the provider backend offers no command interpreter for this location, so Terminal is disabled. Explorer operations remain available according to backend capabilities.',
+    addrKind: 'exact document URI — no filesystem path exists',
+    addr: t => t.uri
+  },
+  archive: {
+    label: 'Archive', short: 'archive', shell: false,
+    noShellReason: 'Archives are container views, not filesystems: no command interpreter can run inside an archive member, so Terminal is disabled. Extract or browse instead — explorer operations remain available.',
+    addrKind: 'archive container + member path',
+    addr: t => t.archivePath + ' ! ' + t.path
+  }
+};
+
+const DEFAULTS = {
+  sizeFormat: 'decimal', tz: 'local', tsFormat: '%d/%m/%Y - %H:%M:%S',
+  grouping: 'dirsFirst', sortKey: 'name', sortDir: 'asc',
+  columns: { mode: true, nlink: true, owner: true, group: true, size: true, mtime: true }
+};
+const SUPPORTED_CODES = ['%d','%e','%m','%b','%B','%y','%Y','%H','%M','%S','%a','%A','%%'];
+const MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+const DAYS = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+const UNITS_DEC = ['kB','MB','GB','TB'], UNITS_BIN = ['KiB','MiB','GiB','TiB'];
+
+function validateFormat(fmt) {
+  if (fmt == null || fmt === '') return 'Empty format — type a strftime format, or use a preset.';
+  for (let i = 0; i < fmt.length; i++) {
+    if (fmt[i] !== '%') continue;
+    const nx = fmt[i + 1];
+    if (nx === undefined) return 'Dangling "%" at the end — a lone % is not a directive (use %% for a literal percent sign).';
+    if (!/[A-Za-z%]/.test(nx)) return 'Unsupported directive "%' + nx + '" — malformed or unsupported. Supported: ' + SUPPORTED_CODES.join(' ');
+    if (nx !== '%' && !SUPPORTED_CODES.includes('%' + nx)) return 'Unsupported directive "%' + nx + '" — it would be silently misread otherwise. Supported: ' + SUPPORTED_CODES.join(' ');
+    i++;
+  }
+  return null;
+}
+function strftime(d, fmt, utc) {
+  const g = k => utc ? d['getUTC' + k]() : d['get' + k]();
+  return fmt.replace(/%[A-Za-z%]/g, m => {
+    switch (m) {
+      case '%d': return pad2(g('Date'));
+      case '%e': return String(g('Date')).padStart(2, ' ');
+      case '%m': return pad2(g('Month') + 1);
+      case '%b': return MONTHS[g('Month')].slice(0, 3);
+      case '%B': return MONTHS[g('Month')];
+      case '%y': return String(g('FullYear') % 100).padStart(2, '0');
+      case '%Y': return String(g('FullYear'));
+      case '%H': return pad2(g('Hours'));
+      case '%M': return pad2(g('Minutes'));
+      case '%S': return pad2(g('Seconds'));
+      case '%a': return DAYS[g('Day')].slice(0, 3);
+      case '%A': return DAYS[g('Day')];
+      case '%%': return '%';
+      default: throw new Error('unsupported format code ' + m);
+    }
+  });
+}
+function tryStrftime(d, fmt, utc) {
+  const err = validateFormat(fmt);
+  if (err) return { ok: false, err };
+  try { return { ok: true, out: strftime(d, fmt, utc) }; }
+  catch (e) { return { ok: false, err: 'Invalid format: ' + e.message + '. Supported: ' + SUPPORTED_CODES.join(' ') }; }
+}
+function fmtSize(bytes, mode) {
+  if (mode === 'bytes') return bytes.toLocaleString('en-US') + ' B';
+  const base = mode === 'binary' ? 1024 : 1000;
+  const units = mode === 'binary' ? UNITS_BIN : UNITS_DEC;
+  if (bytes < base) return bytes + ' B';
+  let v = bytes, i = -1;
+  while (v >= base && i < units.length - 1) { v /= base; i++; }
+  return Number(v.toPrecision(2)) + ' ' + units[i];
+}
+function fmtMtime(ms, s) { return tryStrftime(new Date(ms), s.tsFormat, s.tz === 'utc').out; }
+/* B · Wrap shows the exact configured timestamp format in every listing row —
+   there is no compact listing timestamp in this design; the default setting stays
+   exactly %d/%m/%Y - %H:%M:%S and view settings always remain truthful. */
+function octal(mode) {
+  if (mode == null) return null;
+  let o = 0;
+  const bits = mode.slice(1);
+  for (let i = 0; i < 9; i++) if (bits[i] !== '-') o |= 1 << (8 - i);
+  return '0' + o.toString(8);
+}
+const ftypeOf = e => e.ftype || (e.mode ? e.mode[0] : 'f');
+
+function mkTab(id, name, backend, path, extra) {
+  return Object.assign({
+    id, name, backend, path,
+    uri: null, archivePath: null,
+    settings: clone(DEFAULTS), overridden: false,
+    hist: [], sel: new Set(), expanded: new Set(),
+    /* per-tab simulated terminal session: scrollback, live line buffer, caret,
+       typed history, busy-state stdin — each tab keeps its own session state */
+    term: BACKEND[backend].shell ? [{ t: 'note', s: 'Simulated ' + BACKEND[backend].termKind + ' — no real process. Type directly at the prompt; try help or cat access.log.' }] : [],
+    shellBusy: false, busyLabel: null, pending: null,
+    tline: '', tcaret: 0, tcomposing: false, thist: [], thidx: null, tdraft: '',
+    ctrl: false, alt: false, keyNote: '',
+    resolvedViaSymlink: null
+  }, extra || {});
+}
+
+const state = {
+  viewport: 'phone', activeTab: 'local', page: 'explore',
+  drawerOpen: false,
+  globals: clone(DEFAULTS),
+  tabs: [
+    mkTab('local', 'Projects', 'local', '/storage/emulated/0/Projects/filexplorer', { resolvedViaSymlink: '/storage/emulated/0/Projects/repos/filexplorer' }),
+    mkTab('sftp', 'buildhost', 'sftp', '/srv/build/logs'),
+    mkTab('sftp-only', 'SFTP only', 'sftp', '/srv/build/logs', { shellAvailable: false, noShellReason: 'SFTP-only fixture: SSH PTY/shell access is denied for this context. File browsing does not establish shell capability or a valid shell-path mapping.', term: [] }),
+    mkTab('provider', 'Reports', 'provider', '/Documents/Reports', { uri: 'content://com.android.externalstorage.documents/tree/primary%3ADocuments/document/primary%3ADocuments/Reports' }),
+    mkTab('archive', 'site-backup.zip', 'archive', 'src', { archivePath: 'zip:///storage/emulated/0/backups/site-backup-2026-11-01.zip' })
+  ],
+  presets: [
+    { name: 'Default', s: clone(DEFAULTS) },
+    { name: 'Archive triage', s: Object.assign(clone(DEFAULTS), { sizeFormat: 'binary', tz: 'utc', tsFormat: '%Y-%m-%d %H:%M:%S', grouping: 'merged', sortKey: 'size', sortDir: 'desc' }) },
+    { name: 'Names only', s: Object.assign(clone(DEFAULTS), { columns: { mode: false, nlink: false, owner: false, group: false, size: true, mtime: true } }) }
+  ],
+  overlay: null, toast: null, searchQ: 'traffic', presetName: '',
+  deleteTarget: null, deleteTab: null,
+  dualOn: false, dualTabs: { a: 'local', b: 'sftp' }
+};
+
+const cur = () => state.tabs.find(t => t.id === state.activeTab) || state.tabs[0];
+const canShell = t => BACKEND[t.backend].shell && t.shellAvailable !== false;
+const noShellReason = t => t.noShellReason || BACKEND[t.backend].noShellReason || 'No usable PTY shell is available for this location.';
+const atShellBoundary = t => !t.shellBusy && !t.tline && !t.tcomposing;
+const dirKey = t => t.backend + '::' + (t.backend === 'archive' ? t.archivePath + '!' + t.path : t.backend === 'provider' ? t.uri : t.path);
+const entriesFor = t => ENTRIES[dirKey(t)] || genericEntries(t, t.path.split('/').filter(Boolean).pop() || 'here');
+const joinsel = t => t.sel instanceof Set ? t.sel : new Set(t.sel);
+
+function visibleEntries(t) {
+  const s = t.settings, es = entriesFor(t).map(e => Object.assign({}, e));
+  const byName = (a, b) => a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1;
+  const numCmp = k => (a, b) => {
+    if (a[k] == null && b[k] == null) return byName(a, b);
+    if (a[k] == null) return 1;
+    if (b[k] == null) return -1;
+    return a[k] - b[k];
+  };
+  const cmp = {
+    name: byName,
+    mode: (a, b) => {
+      if (a.mode == null && b.mode == null) return byName(a, b);
+      if (a.mode == null) return 1;
+      if (b.mode == null) return -1;
+      return a.mode < b.mode ? -1 : a.mode > b.mode ? 1 : byName(a, b);
+    },
+    nlink: numCmp('nlink'),
+    owner: (a, b) => {
+      const av = a.uname != null ? a.uname : a.uid != null ? a.uid : null;
+      const bv = b.uname != null ? b.uname : b.uid != null ? b.uid : null;
+      if (av == null && bv == null) return byName(a, b);
+      if (av == null) return 1;
+      if (bv == null) return -1;
+      return String(av).localeCompare(String(bv));
+    },
+    group: (a, b) => {
+      const av = a.gname != null ? a.gname : a.gid != null ? a.gid : null;
+      const bv = b.gname != null ? b.gname : b.gid != null ? b.gid : null;
+      if (av == null && bv == null) return byName(a, b);
+      if (av == null) return 1;
+      if (bv == null) return -1;
+      return String(av).localeCompare(String(bv));
+    },
+    size: numCmp('size'),
+    mtime: numCmp('mtime')
+  }[s.sortKey];
+  es.sort((a, b) => {
+    const r = cmp(a, b);
+    return s.sortDir === 'asc' ? r : -r;
+  });
+  if (s.grouping !== 'merged') {
+    const dirs = es.filter(e => ftypeOf(e) === 'd'), rest = es.filter(e => ftypeOf(e) !== 'd');
+    return s.grouping === 'dirsFirst' ? dirs.concat(rest) : rest.concat(dirs);
+  }
+  return es;
+}
+
+function setLocation(t, np) {
+  t.path = np;
+  t.sel = new Set();
+  if (t.backend === 'provider') t.uri = 'content://com.android.externalstorage.documents/tree/primary%3ADocuments/document/primary%3ADocuments' + (np === '/' ? '' : np);
+}
+
+function syncLocation(t, newRel, via) {
+  const b = t.backend;
+  let np;
+  if (newRel === '..') {
+    const parts = t.path.split('/').filter(Boolean);
+    parts.pop();
+    if (b === 'archive') np = parts.join('/');
+    else np = t.path.startsWith('/') ? '/' + parts.join('/') : parts.join('/') || '.';
+  } else if (newRel === '' || newRel.startsWith('/')) {
+    np = newRel === '' && b !== 'archive' ? '/' : newRel;
+  } else {
+    const base = t.path === '/' || t.path === '' ? '' : t.path.endsWith('/') ? t.path : t.path + '/';
+    np = base + newRel;
+  }
+  if (t.hist[t.hist.length - 1] !== t.path) t.hist.push(t.path);
+  setLocation(t, np);
+  if (via === 'terminal') t.term.push({ t: 'note', s: 'Location confirmed — explorer follows to the same shared location.' });
+  if (via === 'explorer') t.term.push({ t: 'note', s: 'Navigation applied at acknowledged shell boundary; prompt moved to ' + (b === 'archive' ? t.archivePath + ' ! ' + np : np) });
+  return np;
+}
+
+function parentOf(t) {
+  const parts = t.path.split('/').filter(Boolean);
+  parts.pop();
+  if (t.backend === 'archive') return parts.join('/');
+  return t.path.startsWith('/') ? '/' + parts.join('/') : parts.join('/') || '/';
+}
+const canUp = t => t.backend === 'archive' ? t.path !== '' : t.path !== '/';
+const rootBoundary = t => ({
+  local: '▮ boundary — filesystem root (this device); no parent exists above it',
+  sftp: '▮ boundary — endpoint root of sftp://ada@buildhost.example.net:2222; no parent exists above it',
+  provider: '▮ boundary — document tree grant (primary%3ADocuments); navigation cannot leave the granted tree',
+  archive: '▮ boundary — archive container root (zip:///storage/emulated/0/backups/site-backup-2026-11-01.zip); the container’s parent on local storage is a different backend location and is not fabricated here'
+}[t.backend]);
+
+function navAbs(t, np, via) {
+  if (canShell(t) && !atShellBoundary(t)) { t.pending = np; return 'pending'; }
+  if (t.hist[t.hist.length - 1] !== t.path) t.hist.push(t.path);
+  setLocation(t, np);
+  t.term.push({ t: 'note', s: via === 'segment' ? 'Path segment navigation applied at the shell boundary — prompt moved to ' + (t.backend === 'archive' ? t.archivePath + ' ! ' + np : np) : 'Navigation applied at acknowledged shell boundary.' });
+  return 'moved';
+}
+function navTo(t, name, via) {
+  if (canShell(t) && !atShellBoundary(t)) {
+    const base = t.path === '/' || t.path === '' ? '' : t.path.endsWith('/') ? t.path : t.path + '/';
+    t.pending = base + name;
+    return 'pending';
+  }
+  syncLocation(t, name, via);
+  return 'moved';
+}
+
+const TERM_CMDS = ['cd', 'pwd', 'ls', 'clear', 'help', 'cat', 'echo', 'history'];
+
+function runCommand(t, line) {
+  if (!canShell(t)) return;
+  t.term.push({ t: 'in', s: BACKEND[t.backend].prompt(t) + ' ' + line });
+  if (line.trim()) t.thist.push(line);
+  t.thidx = null; t.tdraft = '';
+  const argv = line.trim().split(/\s+/);
+  const c = argv[0];
+  const be = BACKEND[t.backend];
+  if (c === 'cd') {
+    const arg = line.trim().slice(2).trim() || '~';
+    if (arg === '~') { t.term.push({ t: 'err', s: 'cd ~: no home mapping for ' + be.label.toLowerCase() + ' locations in this prototype.' }); return; }
+    if (arg === '..' && !canUp(t)) { t.term.push({ t: 'note', s: 'Already at the boundary — there is no parent above this location.' }); return; }
+    const absolute = arg.startsWith('/') ? arg : t.path + '/' + arg;
+    const segments = [];
+    for (const segment of absolute.split('/')) {
+      if (segment === '..') segments.pop();
+      else if (segment && segment !== '.') segments.push(segment);
+    }
+    syncLocation(t, '/' + segments.join('/'), 'terminal');
+    t.term.push({ t: 'out', s: 'pwd → ' + t.path });
+  } else if (c === 'pwd') {
+    t.term.push({ t: 'out', s: t.path });
+  } else if (c === 'ls') {
+    const es = entriesFor(t);
+    if (argv[1] === '-al' || argv[1] === '-la') {
+      const known = es.filter(e => e.blocks != null);
+      let total;
+      if (es.length && es.every(e => e.blocks != null)) total = 'total ' + es.reduce((a, e) => a + e.blocks, 0);
+      else if (!known.length) total = 'total — block counts are not reported by this backend, so no total is invented';
+      else total = 'total ' + known.reduce((a, e) => a + e.blocks, 0) + ' (partial — block count not reported for ' + (es.length - known.length) + ' of ' + es.length + ' entries)';
+      const body = es.map(e => {
+        const mode = e.mode == null ? 'unavailable'.padEnd(11) : e.mode.padEnd(11);
+        const nlink = e.nlink == null ? '?' : String(e.nlink);
+        const owner = (e.uname != null ? e.uname : e.uid != null ? String(e.uid) : '?').slice(0, 9).padEnd(9);
+        const grp = (e.gname != null ? e.gname : e.gid != null ? String(e.gid) : '?').slice(0, 9).padEnd(9);
+        const size = e.size == null ? '?' : String(e.size);
+        const dt = e.mtime == null ? null : new Date(e.mtime);
+        const ds = dt == null ? 'unavailable'.padStart(16) : (['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][dt.getUTCMonth()] + ' ' + pad2(dt.getUTCDate()) + ' ' + pad2(dt.getUTCHours()) + ':' + pad2(dt.getUTCMinutes())).padStart(16);
+        const nm = (e.target ? e.name + ' -> ' + e.target : e.name) + (ftypeOf(e) === 'd' ? '/' : '');
+        return mode + ' ' + nlink + ' ' + owner + ' ' + grp + ' ' + size.padStart(10) + ' ' + ds + ' ' + nm;
+      }).join('\n');
+      t.term.push({ t: 'out', s: total + '\n' + body + '\n(fields shown as ? or "unavailable" are genuinely absent from this backend — nothing is fabricated)' });
+    } else {
+      t.term.push({ t: 'out', s: es.map(e => e.name).join('  ') });
+    }
+  } else if (c === 'clear') {
+    t.term = [];
+  } else if (c === 'echo') {
+    t.term.push({ t: 'out', s: argv.slice(1).join(' ') });
+  } else if (c === 'history') {
+    t.term.push({ t: 'out', s: t.thist.map((h, i) => String(i + 1).padStart(3) + '  ' + h).join('\n') || '(history empty)' });
+  } else if (c === 'help') {
+    t.term.push({ t: 'out', s: 'Simulated commands: cd, pwd, ls [-al], echo, cat <file> (long-running demo), history, clear, help.\nKeys: Enter newline · ↑/↓ history · Tab completes · Ctrl-C interrupts · Ctrl-D EOF · Ctrl-Z suspend · Ctrl-L clears · Alt-B/F word movement · paste and IME composition type inline.\nA genuine shell (local PTY / SSH) is the production requirement — this prototype simulates a few commands only.' });
+  } else if (c === 'cat') {
+    if (!argv[1]) { t.term.push({ t: 'err', s: 'cat: missing operand (simulated demo: cat <file> streams for a while — Ctrl-C interrupts)' }); return; }
+    t.shellBusy = true; t.busyLabel = 'cat ' + argv.slice(1).join(' ');
+    t.term.push({ t: 'out', s: '[simulated foreground input demo — explorer navigation now waits for the next confirmed shell boundary; terminal input stays live and goes to the foreground program; Ctrl-C interrupts at a safe boundary]' });
+  } else if (c !== '') {
+    t.term.push({ t: 'note', s: c + ': not simulated in this prototype (interaction review only). A real ' + be.termKind.toLowerCase() + ' runs ordinary shell features — pipes, redirection, scripts, job control — via its genuine PTY.' });
+  }
+}
+
+function applyAtBoundary(t) {
+  if (!atShellBoundary(t) || t.pending === null) return;
+  const p = t.pending; t.pending = null;
+  syncLocation(t, p, 'explorer');
+  t.term.push({ t: 'note', s: 'Held explorer navigation applied after simulated shell acknowledgement.' });
+}
+function finishShell(t, note) {
+  t.shellBusy = false; t.busyLabel = null;
+  t.tline = ''; t.tcaret = 0; t.tcomposing = false; t.thidx = null; t.tdraft = '';
+  t.term.push({ t: 'note', s: note || '[foreground program finished — simulated shell boundary acknowledged]' });
+  applyAtBoundary(t);
+}
+function interruptShell(t) {
+  t.term.push({ t: 'out', s: t.tline + '^C' });
+  finishShell(t, '[simulated SIGINT → foreground exit → shell boundary acknowledged]');
+}
+
+/* ================= path-first header ================= */
+function pathShell(t) {
+  const be = BACKEND[t.backend];
+  let segs = [];
+  if (t.backend === 'local') {
+    if (t.path === '/') {
+      segs = [{ b: true, cur: true, label: '/', title: 'Filesystem root — boundary' }];
+    } else {
+      segs = [{ label: '/', nav: '/', title: 'Filesystem root' }];
+      const parts = t.path.split('/').filter(Boolean);
+      parts.forEach((p, i) => segs.push({ label: p, nav: '/' + parts.slice(0, i + 1).join('/'), cur: i === parts.length - 1 }));
+    }
+  } else if (t.backend === 'sftp') {
+    const EP = 'sftp://ada@buildhost.example.net:2222';
+    segs = [{ b: true, nav: '/', label: EP, title: 'Endpoint — click to browse the server root /' }];
+    if (t.path === '/') segs.push({ b: true, cur: true, label: '/', title: 'Endpoint root — boundary' });
+    else {
+      const parts = t.path.split('/').filter(Boolean);
+      parts.forEach((p, i) => segs.push({ label: p, nav: '/' + parts.slice(0, i + 1).join('/'), cur: i === parts.length - 1 }));
+    }
+  } else if (t.backend === 'provider') {
+    const PFX = 'content://com.android.externalstorage.documents/tree/primary%3ADocuments/document/primary%3ADocuments';
+    segs = [{ b: true, cur: t.path === '/', label: PFX, title: 'Document tree grant (primary%3ADocuments) — grant boundary; the tree root listing is reached from here' + (t.path === '/' ? '' : ' — click to open the tree root') }];
+    if (t.path !== '/') {
+      const parts = t.path.split('/').filter(Boolean);
+      parts.forEach((p, i) => segs.push({ label: p, nav: '/' + parts.slice(0, i + 1).join('/'), cur: i === parts.length - 1 }));
+    }
+  } else {
+    segs = [{ b: true, nav: '', cur: t.path === '', label: t.archivePath, title: 'Archive container — click to browse the container root' }];
+    segs.push({ sep: ' ! ' });
+    if (t.path === '') segs.push({ b: true, cur: true, label: '(container root)', title: 'Member root — container boundary' });
+    else {
+      const parts = t.path.split('/').filter(Boolean);
+      parts.forEach((p, i) => segs.push({ label: p, nav: parts.slice(0, i + 1).join('/'), cur: i === parts.length - 1 }));
+    }
+  }
+  const out = [];
+  segs.forEach((s, i) => {
+    if (s.sep) { out.push(`<span class="sep-s" aria-hidden="true">${esc(s.sep)}</span>`); return; }
+    const prev = segs[i - 1];
+    /* no extra separator when the previous item is itself a separator or already ends in one
+       (e.g. the local root “/”) — the rendered breadcrumb stays byte-identical to the exact address */
+    const noSep = prev && (prev.sep || String(prev.label || '').endsWith('/'));
+    const needSep = i > 0 && !noSep;
+    if (needSep) out.push('<span class="sep-s" aria-hidden="true">/</span>');
+    if (s.b) out.push(`<span class="segb${s.nav != null && !s.cur ? ' nav' : ''}" title="${esc(s.title || '')}" ${s.nav != null && !s.cur ? `data-act="seg" data-nav="${esc(s.nav)}" role="link" tabindex="0"` : ''}>${esc(s.label)}</span>`);
+    else if (s.cur) out.push(`<span class="seg cur" title="Current location">${esc(s.label)}</span>`);
+    else out.push(`<button type="button" class="seg" data-act="seg" data-nav="${esc(s.nav)}" title="Navigate to ${esc(s.nav)}">${esc(s.label)}</button>`);
+  });
+  const segsHtml = out.join('');
+  const chips = [];
+  if (t.backend === 'local' && t.resolvedViaSymlink)
+    chips.push(`<button type="button" class="chip" data-act="open-identity" data-tab="${esc(t.id)}" title="Resolved symlink path: ${esc(t.resolvedViaSymlink)} — opens the full location identity sheet">via symlink</button>`);
+  if (t.backend === 'provider')
+    chips.push(`<button type="button" class="chip" data-act="open-identity" data-tab="${esc(t.id)}" title="Display name: Reports — the URI above is the only identity; no filesystem path is fabricated">display name: Reports</button>`);
+  /* the exact clickable address is the FIRST app content; kind label, chips and tools come after */
+  return `<header class="ph">
+    <nav class="segs" aria-label="Exact location — every parent segment is a clickable navigation control">${segsHtml}</nav>
+    <div class="ph-cap">
+      <span class="kind">${esc(be.label)} · ${esc(be.addrKind)}</span>
+      ${chips.join('')}
+      <span class="sp"></span>
+      <span class="ptools">
+        <button type="button" class="pt" data-act="toggle-dual" aria-pressed="${state.dualOn}" title="Two-directory workspace (sample state)" aria-label="Toggle two-directory workspace sample state">▥</button>
+        <button type="button" class="pt" data-act="open-search" title="Recursive filename search" aria-label="Recursive filename search">⌕</button>
+        <button type="button" class="pt" data-act="refresh" title="Explicit refresh" aria-label="Refresh listing">⟳</button>
+        <button type="button" class="pt" data-act="open-identity" title="Full location identity" aria-label="Full location identity">ⓘ</button>
+      </span>
+    </div>
+  </header>`;
+}
+
+/* ================= selected Wrap listing ================= */
+function sortArrows(t, key) {
+  if (t.settings.sortKey !== key) return '';
+  return `<span class="arw" aria-hidden="true">${t.settings.sortDir === 'asc' ? '▲' : '▼'}</span>`;
+}
+function ariaSort(t, key) {
+  if (t.settings.sortKey !== key) return 'none';
+  return t.settings.sortDir === 'asc' ? 'ascending' : 'descending';
+}
+const SORTABLE = [['name','Name'],['size','Size'],['mtime','Modified'],['mode','Mode'],['nlink','Links'],['owner','Owner'],['group','Group']];
+
+function ownerGroup(t, e) {
+  const c = t.settings.columns;
+  const o = e.uname != null ? e.uname : e.uid != null ? 'uid' + e.uid : null;
+  const g = e.gname != null ? e.gname : e.gid != null ? 'gid' + e.gid : null;
+  const full = (e.uname != null ? e.uname : e.uid != null ? 'uid ' + e.uid + ' · name unavailable' : 'not reported') + ' : ' +
+               (e.gname != null ? e.gname : e.gid != null ? 'gid ' + e.gid + ' · name unavailable' : 'not reported');
+  if (!c.owner && !c.group) return null;
+  if (c.owner && c.group) {
+    const v = o == null && g == null ? '<span class="k">—</span>' : (o == null ? '<span class="k">?</span>' : esc(o)) + ':' + (g == null ? '<span class="k">?</span>' : esc(g));
+    return { html: v, title: full };
+  }
+  const one = c.owner ? o : g;
+  return { html: one == null ? '<span class="k">—</span>' : esc(one), title: full };
+}
+
+function nameCell(t, e) {
+  const isDir = ftypeOf(e) === 'd', isLink = ftypeOf(e) === 'l';
+  const cls = 'cnm' + (isDir ? ' isdir' : '') + (isLink ? ' islink' : '') + (e.name.startsWith('.') ? ' hid' : '');
+  let badges = '';
+  if (e.name.length > 34) badges += '<span class="badge-n">long name</span>';
+  if (e.synthetic) badges += '<span class="badge-n" title="Metadata synthesized from the backend record">synth.</span>';
+  const tgt = e.target ? ` <span class="tgt">→ ${esc(e.target)}</span>` : '';
+  return `<span class="${cls}" title="${esc(e.name)}">${esc(e.name)}${badges}</span>${tgt}`;
+}
+function sizeCell(t, e) {
+  if (!t.settings.columns.size) return '';
+  return `<td class="num" title="${e.size == null ? 'not reported by this backend' : e.size.toLocaleString('en-US') + ' bytes (exact; sorts by this value)'}">${e.size == null ? '<span class="k">—</span>' : esc(fmtSize(e.size, t.settings.sizeFormat))}</td>`;
+}
+/* --- B · Wrap: two-line full-value rows (the selected design) --- */
+function rowB(t, e, tabId) {
+  const s = t.settings, c = s.columns;
+  const isSel = t.sel.has(e.name);
+  const parts = [];
+  if (c.mode) parts.push(e.mode == null ? '<span class="k">mode unavailable</span>' : esc(e.mode) + ' <span class="k">(' + octal(e.mode) + ')</span>');
+  if (c.nlink) parts.push(e.nlink == null ? '<span class="k">links ?</span>' : e.nlink + ' link' + (e.nlink === 1 ? '' : 's'));
+  const og = ownerGroup(t, e);
+  if (og) parts.push(og.html);
+  if (c.mtime) parts.push(e.mtime == null ? '<span class="k">mtime unavailable</span>' : esc(fmtMtime(e.mtime, s)) + (s.tz === 'utc' ? ' UTC' : ''));
+  return `<tr data-row="1" data-name="${esc(e.name)}" data-tab="${esc(tabId)}" class="${isSel ? 'selrow' : ''}" aria-selected="${isSel}">
+    <td class="ctr"><input type="checkbox" data-act-sel="${esc(e.name)}" aria-label="Select ${esc(e.name)}" ${isSel ? 'checked' : ''}></td>
+    <td colspan="2">
+      <div>${nameCell(t, e)}</div>
+      <div class="c-meta">${parts.join(' <span class="msep">·</span> ')}</div>
+    </td>
+    ${sizeCell(t, e)}
+    <td class="ctr"><button type="button" class="detsel" data-act="detail" data-name="${esc(e.name)}" aria-label="Entry details for ${esc(e.name)}">≡</button></td>
+  </tr>`;
+}
+function headB(t, tabId) {
+  return `<tr>
+    <th class="ctr"><span class="t-hdr" aria-hidden="true">✓</span></th>
+    <th colspan="2" aria-sort="${ariaSort(t, 'name')}"><button type="button" class="t-hdr" data-act="sort" data-key="name" data-tab="${esc(tabId)}">Name${sortArrows(t, 'name')}</button></th>
+    <th aria-sort="${ariaSort(t, 'size')}"><button type="button" class="t-hdr" data-act="sort" data-key="size" data-tab="${esc(tabId)}" style="float:right">Size${sortArrows(t, 'size')}</button></th>
+    <th class="sortcell"><label style="display:flex;flex-direction:column;gap:1px"><span>Sort others</span>
+      <select data-act="sortsel" data-tab="${esc(tabId)}" aria-label="Sort by a field without a column">
+        ${SORTABLE.filter(x => !['name','size'].includes(x[0])).map(x => `<option value="${x[0]}" ${t.settings.sortKey === x[0] ? 'selected' : ''}>${x[1]}${t.settings.sortKey === x[0] ? (t.settings.sortDir === 'asc' ? ' ↑' : ' ↓') : ''}</option>`).join('')}
+      </select></label></th>
+  </tr>`;
+}
+
+function upRowHtml(t, cols) {
+  if (!canUp(t)) return '';
+  return `<tr class="up" data-up="1" data-tab="${esc(t.id)}" title="Parent directory — a navigation entry only. It is not a file: it is not selectable and is not eligible for copy/move/delete jobs.">
+    <td colspan="${cols}">↰ <strong>../</strong> <span class="lbl">parent directory — navigation entry (${esc(parentOf(t) === '' && t.backend === 'archive' ? 'container root' : parentOf(t) === '/' ? 'root' : parentOf(t))})</span></td>
+  </tr>`;
+}
+function boundaryRowHtml(t, cols) {
+  if (canUp(t)) return '';
+  return `<tr class="bnd"><td colspan="${cols}">${esc(rootBoundary(t))}</td></tr>`;
+}
+
+function listTable(t, tabId) {
+  const es = visibleEntries(t);
+  const rowsHtml = es.map(e => rowB(t, e, tabId)).join('');
+  return `<table class="list" aria-label="Directory listing — ${esc(t.name)} (full-value wrap)">
+    <thead>${headB(t, tabId)}</thead>
+    <tbody>
+      ${upRowHtml(t, 5)}
+      ${boundaryRowHtml(t, 5)}
+      ${rowsHtml}
+    </tbody>
+  </table>`;
+}
+
+function selBarInner(t) {
+  const n = t.sel.size;
+  if (!n) return '';
+  return `<div class="selbar" data-tab="${esc(t.id)}">
+    <span class="n">${n} selected</span>
+    <button type="button" class="a-btn" data-act="toast" data-msg="Copy staged as a queued, inspectable job (simulated)">Copy</button>
+    <button type="button" class="a-btn" data-act="toast" data-msg="Move staged as a queued job; cross-backend moves verify SHA-256 before deleting sources (simulated)">Move</button>
+    <button type="button" class="a-btn" data-act="open-delete">Delete…</button>
+    <button type="button" class="a-btn" data-act="toast" data-msg="SHA-256 / SHA-512 checksum action (simulated sample)">Checksums</button>
+    <span class="sp"></span>
+    <button type="button" class="a-btn" data-act="clear-sel">Clear</button>
+  </div>`;
+}
+
+function paneHtml(t, tag) {
+  const banners = [];
+  if (t.pending !== null) banners.push(`<div class="bnr"><span>Pending navigation → <span class="mono">${esc(t.pending)}</span> — held at the last confirmed shared location.</span>
+    <button type="button" data-act="apply-pending" data-tab="${esc(t.id)}" ${atShellBoundary(t) ? '' : 'disabled'}>Apply at boundary</button>
+    <button type="button" data-act="cancel-pending" data-tab="${esc(t.id)}">Cancel</button></div>`);
+  if (t.shellBusy && t.id === state.activeTab) banners.push(`<div class="bnr"><span>Command running: <span class="mono">${esc(t.busyLabel || '')}</span> — navigation waits for a confirmed shell boundary.</span>
+    <button type="button" data-act="busy" data-tab="${esc(t.id)}">Finish command</button></div>`);
+  const dualHd = state.dualOn ? `<div class="pane-hd"><span class="pbadge">${esc(tag)}</span>
+    ${state.tabs.map(x => `<button type="button" class="ptab" data-act="pane-tab" data-pane="${tag.toLowerCase()}" data-tab="${esc(x.id)}" aria-pressed="${x.id === t.id}">${esc(x.name)}·${esc(BACKEND[x.backend].short)}</button>`).join('')}
+    <span class="sp"></span><span>${esc(BACKEND[t.backend].label)}</span></div>` : '';
+  return `<section class="pane" aria-label="Explorer — ${esc(t.name)}${state.dualOn ? ' (pane ' + tag + ')' : ''}">
+    ${dualHd}
+    ${banners.join('')}
+    <div class="listing">${listTable(t, t.id)}</div>
+    ${selBarInner(t)}
+  </section>`;
+}
+
+function pageExplore(t) {
+  if (state.dualOn) {
+    const a = state.tabs.find(x => x.id === state.dualTabs.a) || state.tabs[0];
+    const b = state.tabs.find(x => x.id === state.dualTabs.b) || state.tabs[1];
+    return `<div class="duo" role="group" aria-label="Two-directory workspace sample state — each pane keeps its own tab, exact address, selection, sorting and view settings">${paneHtml(a, 'A')}${paneHtml(b, 'B')}</div>`;
+  }
+  return paneHtml(t, 'A');
+}
+
+const EXTRA_KEYS = [
+  ['Escape','ESC'], ['/','/'], ['-','-'], ['Home','HOME'], ['ArrowUp','↑'], ['End','END'], ['PageUp','PGUP'],
+  ['Tab','TAB'], ['Control','CTRL'], ['Alt','ALT'], ['ArrowLeft','←'], ['ArrowDown','↓'], ['ArrowRight','→'], ['PageDown','PGDN']
+];
+function terminalLines(t) {
+  return t.term.slice(-160).map(l => `<span class="${esc(l.t)}">${esc(l.s)}</span>`).join('\n') + (t.term.length ? '\n' : '');
+}
+function terminalLive(t) {
+  const before = t.tline.slice(0, t.tcaret);
+  const after = Array.from(t.tline.slice(t.tcaret));
+  const ch = after.shift();
+  return `<span class="term-prompt">${esc(t.shellBusy ? '› ' : BACKEND[t.backend].prompt(t) + ' ')}</span>${esc(before)}<span class="caret${ch ? '' : ' empty'}">${ch ? esc(ch) : ' '}</span>${esc(after.join(''))}`;
+}
+function pendingHtml(t) {
+  if (t.pending === null) return '';
+  return `<div class="bnr"><span>Pending navigation → <span class="mono">${esc(t.pending)}</span> — waiting for an acknowledged shell boundary; input stays live.</span>
+    <button type="button" data-act="apply-pending" ${atShellBoundary(t) ? '' : 'disabled'} title="Finish the foreground demo or clear/submit the unfinished line first">Apply at boundary</button>
+    <button type="button" data-act="cancel-pending">Cancel</button></div>`;
+}
+function terminalStatus(t) {
+  return pendingHtml(t) + (t.shellBusy ? `<div class="bnr"><span>Foreground demo: ${esc(t.busyLabel)} — type live input; Ctrl+C interrupts, Ctrl+D sends EOF, Ctrl+Z suspends.</span><button type="button" data-act="busy">Finish demo</button></div>` : '');
+}
+function pageTerm(t) {
+  if (!canShell(t)) return `<div class="term-na"><span>Terminal unavailable</span><span class="why">${esc(noShellReason(t))}</span></div>`;
+  return `<div class="page-term" data-terminal-tab="${esc(t.id)}" aria-label="Simulated terminal pane">
+    <div class="term-hd"><span>${esc(BACKEND[t.backend].termKind)} — simulated</span><span class="sp"></span>
+      <button type="button" class="pt" data-act="busy" title="Start or finish the foreground input demo" aria-label="Start or finish foreground demo">⏱</button></div>
+    <div class="term-status">${terminalStatus(t)}</div>
+    <div class="term-out" data-terminal-surface="1" role="log" aria-label="Terminal output and inline prompt" tabindex="0"><span class="term-transcript">${terminalLines(t)}</span><span class="term-live">${terminalLive(t)}</span></div>
+    <textarea class="term-sink" aria-label="Direct terminal input (simulation)" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="enter" wrap="off"></textarea>
+    <div class="term-note">Interaction simulation only · tap the terminal to type · <span class="term-key-note">${esc(t.keyNote || 'no actual shell or network')}</span></div>
+    <div class="term-keys" role="group" aria-label="Terminal extra keys">${EXTRA_KEYS.map(([key,label]) => `<button type="button" data-term-key="${key}" aria-label="${key}"${key === 'Control' || key === 'Alt' ? ' aria-pressed="false"' : ''}>${label}</button>`).join('')}</div>
+  </div>`;
+}
+
+/* ================= jobs / settings / search / editor / identity / details ================= */
+const JOBS = [
+  {
+    name: 'Move incident set → sftp://ada@buildhost.example.net:2222/srv/build/incidents-2026/',
+    st: 'interrupted — automatic recovery offered after the simulated restart', stc: 'warn',
+    p: 64, partial: true,
+    items: [
+      ['incident-report-2026.pdf', 'complete — SHA-256 verified before source deletion', 'done'],
+      ['traffic-2026-11-05.log', 'partial: 412 MB of 1.2 GiB at verified offset 432,541,888 (transfer checkpoint)', 'part'],
+      ['assets/', 'queued — not started', '']
+    ],
+    phases: [
+      '21:02 copying started; per-item checkpoints written',
+      '21:14 network lost — job interrupted; no source deleted',
+      '21:15 recovery prepared: revalidate source, destination, and retained bytes before resuming'
+    ],
+    conflict: null,
+    note: 'Cross-backend move: destination read-back and SHA-256 comparison happen before any source deletion. Symbolic links are preserved as links.'
+  },
+  {
+    name: 'Copy logs → /storage/emulated/0/backups/logs-2026-11/',
+    st: 'waiting for your decision', stc: 'warn',
+    p: 80, partial: false,
+    items: [['old-nginx.log', 'destination exists — explicit decision required', 'part']],
+    phases: ['09:05 copy running', '09:06 conflict detected — nothing replaced silently'],
+    conflict: ['old-nginx.log exists at the destination with different size (342,113 B vs 342,010 B)', ['Replace', 'Skip', 'Keep both']],
+    note: null
+  },
+  {
+    name: 'Checksum incident-report-2026.pdf (SHA-256)',
+    st: 'complete — 9d71 f0a3 …c41e · 2,411,520 bytes verified', stc: 'done',
+    p: 100, partial: false,
+    items: [['incident-report-2026.pdf', 'complete', 'done']],
+    phases: ['08:55 checksum computed and reported exactly'],
+    conflict: null, note: null
+  }
+];
+function jobsContent() {
+  return JOBS.map((j, i) => `<div class="job">
+    <h4>${esc(j.name)}</h4>
+    <div class="st ${j.stc === 'done' ? 'done' : 'run'}">${esc(j.st)}</div>
+    <div class="pbar" role="progressbar" aria-valuenow="${j.p}" aria-valuemin="0" aria-valuemax="100"><i class="${j.partial ? 'part' : ''}" style="width:${j.p}%"></i></div>
+    ${j.items.map(it => `<div class="itemrow"><span class="mono">${esc(it[0])}</span><span class="k">${esc(it[1])}</span></div>`).join('')}
+    ${j.phases.map(ph => `<div class="phase">journal — ${esc(ph)}</div>`).join('')}
+    ${j.note ? `<div class="note">${esc(j.note)}</div>` : ''}
+    ${j.conflict ? `<div class="conflict"><strong>Conflict:</strong> ${esc(j.conflict[0])}
+      <div class="acts">${j.conflict[1].map(a => `<button type="button" data-act="resolve-conflict" data-a="${esc(a)}">${esc(a)}</button>`).join('')}</div></div>` : ''}
+    <div class="jobacts">
+      ${j.stc === 'done' ? '' : `<button type="button" class="a-primary" data-act="job-resume">Resume — revalidate first</button>
+      <button type="button" class="a-btn" data-act="toast" data-msg="Paused — completed items stay complete, checkpoints retained (simulated)">Pause</button>`}
+      <button type="button" class="a-btn" data-act="toast" data-msg="Cancellation records completed and partial work exactly (simulated)">Cancel</button>
+    </div>
+  </div>`).join('') + `<div class="note">Recovery after restart, reboot, or network loss revalidates the source, destination, and retained bytes; it resumes at verified offsets where supported and otherwise restarts only the unfinished item. Paused jobs stay paused; completed items stay complete. Sources are never deleted while object identity is uncertain.</div>`;
+}
+
+function settingsContent() {
+  const t = cur(), s = t.settings;
+  const radio = (grp, val, on, label, d) =>
+    `<label class="opt"><input type="radio" name="${grp}" value="${val}" data-act-set="${grp}" ${on ? 'checked' : ''}>
+     <span>${label}<span class="d">${d}</span></span></label>`;
+  const chk = (key, label) =>
+    `<label class="opt"><input type="checkbox" data-act-col="${key}" ${s.columns[key] ? 'checked' : ''}><span>${label}</span></label>`;
+  const sample = tryStrftime(new Date(T(2026, 3, 4, 14, 22, 9)), s.tsFormat, s.tz === 'utc');
+  const vNote = 'Wrap shows this exact configured timestamp in every listing row.';
+  return `
+  ${t.overridden ? '<div class="note info">◆ This tab overrides the global defaults. Apply a preset or reset to return to them.</div>' : ''}
+  <div class="grp"><h3>Size format — default decimal, two significant figures</h3>
+    ${radio('sizeFormat', 'decimal', s.sizeFormat === 'decimal', 'Decimal kB/MB/GB', '1,500,000 B → 1.5 MB (default)')}
+    ${radio('sizeFormat', 'binary', s.sizeFormat === 'binary', 'Binary KiB/MiB/GiB', '1,500,000 B → 1.4 MiB')}
+    ${radio('sizeFormat', 'bytes', s.sizeFormat === 'bytes', 'Exact bytes', '1,500,000 B — properties always retain exact bytes')}
+  </div>
+  <div class="grp"><h3>Timestamps</h3>
+    ${radio('tz', 'local', s.tz === 'local', 'Local time', 'converted from the stored value')}
+    ${radio('tz', 'utc', s.tz === 'utc', 'Calendar time in UTC', 'converted for display')}
+    <label class="field"><span>Custom strftime format (validated — malformed, dangling and unsupported directives error clearly; the listing keeps the last valid format until a valid one is committed)</span>
+      <input type="text" value="${esc(s.tsFormat)}" data-act-input="tsFormat" aria-label="Custom strftime format">
+    </label>
+    <div class="previewbox ${sample.ok ? '' : 'err'}" data-previewbox="1">${sample.ok ? 'Sample: ' + esc(sample.out) + ' — applied to the same instant (04/03/2026 - 14:22:09 shape)' : esc(sample.err)}</div>
+    <p style="margin:5px 0"><a class="a-btn" href="https://strftime.net/" target="_blank" rel="noopener noreferrer">Open strftime format generator ↗</a></p>
+    <p class="k" style="font-size:9px;margin:4px 0 0">${esc(vNote)}</p>
+  </div>
+  <div class="grp"><h3>Grouping &amp; sorting — by underlying values, not formatted strings</h3>
+    ${radio('grouping', 'dirsFirst', s.grouping === 'dirsFirst', 'Directories first (default)', 'groups sorted separately')}
+    ${radio('grouping', 'filesFirst', s.grouping === 'filesFirst', 'Files first', 'groups sorted separately')}
+    ${radio('grouping', 'merged', s.grouping === 'merged', 'All entries together', 'single sorted run')}
+    <p class="k" style="font-size:9px;margin:4px 0 0">Column headers sort ascending/descending per column; sizes sort by exact bytes. Wrap sorts mode/links/owner/group/mtime with the “Sort others” selector in its header. The ../ parent entry stays pinned above the sorted list.</p>
+  </div>
+  <div class="grp"><h3>Included fields — the exact location address is never removable</h3>
+    ${chk('mode', 'Mode / permissions')} ${chk('nlink', 'Link count')} ${chk('owner', 'Owner')}
+    ${chk('group', 'Group')} ${chk('size', 'Size')} ${chk('mtime', 'Modified')}
+    <p class="k" style="font-size:9px;margin:4px 0 0">Toggles add/remove fields from the metadata line under each name. Every entry keeps full ls -al metadata in its detail view regardless.</p>
+  </div>
+  <div class="grp"><h3>Named view presets</h3>
+    ${state.presets.map((p, i) => `<div class="presetrow"><span class="nm">${esc(p.name)}</span><span class="ov">${esc(p.s.tsFormat)} · ${p.s.grouping === 'dirsFirst' ? 'dirs first' : p.s.grouping === 'merged' ? 'merged' : 'files first'} · ${p.s.sizeFormat}</span>
+      <button type="button" class="a-btn" data-act="apply-preset" data-i="${i}">Apply to tab</button></div>`).join('')}
+    <div style="display:flex;gap:5px;margin-top:6px">
+      <input type="text" data-act-input="presetName" placeholder="Preset name" aria-label="Preset name" style="flex:1;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--fg);font:inherit;font-size:10px;padding:4px 8px;min-width:0">
+      <button type="button" class="a-btn" data-act="save-preset">Save current as preset</button>
+    </div>
+  </div>
+  <div style="display:flex;gap:6px;flex-wrap:wrap"><button type="button" class="a-btn" data-act="reset-settings">Reset this tab to global defaults</button></div>`;
+}
+
+function identityContent(t) {
+  const be = BACKEND[t.backend];
+  const row = (k, v) => `<tr><th scope="row">${esc(k)}</th><td>${v == null || v === '' ? '—' : v}</td></tr>`;
+  let rows = '';
+  if (t.backend === 'local') {
+    rows = row('Kind', 'Local path (absolute navigation path)') +
+      row('Current location', esc(be.addr(t))) +
+      (t.resolvedViaSymlink ? row('Resolved symlink path (shown separately)', esc(t.resolvedViaSymlink)) : '') +
+      row('Note', 'No fabricated filesystem paths; the navigation path and resolved path are kept distinct.');
+  } else if (t.backend === 'sftp') {
+    rows = row('Kind', 'Endpoint-qualified server path') +
+      row('Full address', esc(be.addr(t))) +
+      row('Endpoint', 'ada@buildhost.example.net:2222 — host key verified') +
+      row('Server path', esc(t.path));
+  } else if (t.backend === 'provider') {
+    rows = row('Kind', 'Document location — labeled exact document URI') +
+      row('Document URI', esc(t.uri)) +
+      row('Display name', 'Reports') +
+      row('Filesystem path', 'none — the provider exposes no filesystem path; none is fabricated');
+  } else {
+    rows = row('Kind', 'Archive container + member path') +
+      row('Container', esc(t.archivePath)) +
+      row('Member path', esc(t.path)) +
+      row('Combined', esc(be.addr(t)));
+  }
+  return `<table class="kv">${rows}</table>
+  <div class="note info">The complete exact address is the first content of the app and stays visible as clickable segments — friendly labels never replace it, and view settings cannot remove it.</div>`;
+}
+
+function detailContent(o) {
+  const t = state.tabs.find(x => x.id === (o && o.tab)) || cur();
+  const e = entriesFor(t).find(x => x.name === (o && o.data)) || {};
+  const s = t.settings;
+  const row = (k, v) => `<tr><th scope="row">${esc(k)}</th><td>${v == null ? '—' : v}</td></tr>`;
+  let rows =
+    row('Name', esc(e.name)) +
+    row('Type', ftypeOf(e) === 'd' ? 'Directory' : ftypeOf(e) === 'l' ? 'Symbolic link' : 'File') +
+    row('Mode (full, incl. type char / octal)',
+      e.mode == null
+        ? '<span class="k">unavailable — this backend does not report a POSIX mode</span>'
+        : esc(e.mode) + ' / ' + octal(e.mode)) +
+    row('Link count', e.nlink == null ? 'not reported' : e.nlink) +
+    row('Owner', e.uname == null ? (e.uid == null ? 'not reported' : 'uid ' + e.uid + ' — name unresolvable here') : esc(e.uname) + (e.uid != null ? ' (uid ' + e.uid + ')' : '')) +
+    row('Group', e.gname == null ? (e.gid == null ? 'not reported' : 'gid ' + e.gid + ' — name unresolvable here') : esc(e.gname) + (e.gid != null ? ' (gid ' + e.gid + ')' : '')) +
+    row('Exact size', e.size == null ? 'not reported' : e.size.toLocaleString('en-US') + ' bytes') +
+    row('Displayed size', e.size == null ? '—' : esc(fmtSize(e.size, s.sizeFormat)) + ' (' + s.sizeFormat + ') — sorts by the exact value') +
+    row('Modified', e.mtime == null ? 'not reported' : esc(fmtMtime(e.mtime, s)) + '<br><span class="k">epoch ms: ' + e.mtime + '</span>') +
+    (e.inode != null ? row('Inode / device', e.inode + ' / ' + e.dev) : '') +
+    row('Allocated blocks', e.blocks != null ? e.blocks + ' × 512 B' : '<span class="k">not reported</span>') +
+    (e.target ? row('Symbolic link target', '→ ' + esc(e.target) + ' (accessible in the listing and here)') : '');
+  if (e.synthetic || e.note) rows += `<tr><th scope="row">Metadata honesty</th><td>${esc(e.note || 'Synthesized metadata is labeled as such.')}</td></tr>`;
+  return `<table class="kv">${rows}</table>`;
+}
+
+const EDITOR_LINES = [
+  '#!/system/bin/sh',
+  '# deploy.sh — build + push the APK to the test device (sample content)',
+  'set -eu',
+  '',
+  'APK="filexplorer-2.4.1-arm64.apk"',
+  'DEST="/data/local/tmp"',
+  '',
+  'echo "[1/3] assembling…"',
+  './gradlew assembleRelease --quiet',
+  '',
+  'echo "[2/3] signing with the private key (kept outside Git)"',
+  'apksigner sign --ks "$KEYSTORE" build/outputs/apk/release/"$APK"',
+  '',
+  'echo "[3/3] installing to the shared test device"',
+  'adb install -r build/outputs/apk/release/"$APK"',
+  'echo done.'
+];
+function editorContent() {
+  return `
+    <div class="ed-head">
+      <input type="text" value="deploy" aria-label="Find (literal or regex)">
+      <input type="text" value="publish" aria-label="Replace with">
+      <label style="display:flex;gap:4px;align-items:center"><input type="checkbox" style="accent-color:var(--accent)">.* regex</label>
+      <label style="display:flex;gap:4px;align-items:center">Go to line <input type="number" value="12" min="1"></label>
+      <button type="button" class="a-btn" data-act="toast" data-msg="Find next highlights the next match (simulated)">Find next</button>
+      <button type="button" class="a-btn" data-act="toast" data-msg="Undo/redo stack available (simulated)">Undo</button>
+    </div>
+    <div class="banner-warn"><span>External change detected — the file on disk is newer than your buffer (mtime 09:12 vs your edit 09:08). It is never silently overwritten.</span>
+      <button type="button" data-act="toast" data-msg="Reloaded the newer external version (simulated)">Reload</button>
+      <button type="button" data-act="toast" data-msg="Your buffer kept; saved as the newer version (simulated)">Keep mine</button></div>
+    <pre class="ed-bd">${EDITOR_LINES.map((l, i) => `<span class="ln">${i + 1}</span><span>${esc(l).replace(/("[^"]*")/g, '<span class="st">$1</span>').replace(/(^\s*#.*$)/, '<span class="cm">$1</span>').replace(/\b(set|echo|adb)\b/g, '<span class="kw">$1</span>')}</span>`).join('\n')}</pre>
+    <div class="ed-foot">
+      <select aria-label="Encoding"><option>UTF-8</option><option>UTF-16 LE (BOM)</option><option>ISO-8859-1 (legacy)</option></select>
+      <select aria-label="Newline style"><option>LF</option><option>CRLF</option><option>Original (LF)</option></select>
+      <span class="path">deploy.sh · representative editor state · 15 lines · saving stages replacement atomically where the backend supports it — limitations disclosed otherwise</span>
+      <button type="button" class="a-primary" data-act="toast" data-msg="Save: staged replacement written atomically (simulated — no file was touched)">Save</button>
+    </div>`;
+}
+
+const SEARCH_SAMPLES = [
+  ['local', '/storage/emulated/0/Projects/filexplorer/docs', 'meeting-notes-2026-11-03.md'],
+  ['sftp', 'sftp://ada@buildhost.example.net:2222/srv/build/logs', 'traffic-2026-11-05.log'],
+  ['sftp', 'sftp://ada@buildhost.example.net:2222/srv/build/logs', 'traffic-2026-11-04.log'],
+  ['local', '/storage/emulated/0/Projects/filexplorer', 'traffic-simulator.kts']
+];
+function searchResultsHtml() {
+  const q = state.searchQ || '';
+  const hits = SEARCH_SAMPLES.filter(x => x[2].toLowerCase().includes(q.toLowerCase()));
+  return `<ul class="searchres" id="search-res">${hits.map(h => `<li><span class="m">${esc(h[2])}</span><span class="p">${esc(h[0])}://${esc(h[1]).replace(/^[a-z]+:\/\//, '')}</span><span class="p">${esc(h[1] + '/' + h[2])}</span></li>`).join('') || '<li>No sample match — the live search streams results as found.</li>'}</ul>`;
+}
+function searchContent() {
+  const q = state.searchQ || '';
+  return `
+  <div class="grp"><h3>Match</h3>
+    <label class="field"><span>Query (typing here keeps focus and caret)</span><input type="text" value="${esc(q)}" data-act-input="searchQ" aria-label="Search query"></label>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;font-size:10.5px">
+      <label><input type="radio" name="mkind" checked style="accent-color:var(--accent)"> literal</label>
+      <label><input type="radio" name="mkind" style="accent-color:var(--accent)"> glob</label>
+      <label><input type="radio" name="mkind" style="accent-color:var(--accent)"> regex</label>
+    </div>
+  </div>
+  <div class="note info">Recursive search from the tab’s current location by filename with metadata filters and optional text-content search. Symbolic links are not followed and archives are not searched recursively by default. Remote results may require downloads — costs are disclosed first. Each result reports its complete location address.</div>
+  ${searchResultsHtml()}`;
+}
+
+/* ================= drawer (left tab drawer) ================= */
+function drawerHtml() {
+  if (!state.drawerOpen) return '';
+  const t = cur();
+  return `<div class="scrim" data-act="close-drawer"></div>
+  <aside class="drawer" role="dialog" aria-label="Open tabs — left drawer">
+    <div class="dw-hd"><span class="k">Open tabs</span><span class="sp"></span>
+      <button type="button" class="pt" data-act="close-drawer" aria-label="Close tab drawer">✕</button></div>
+    <div class="dw-list">
+      ${state.tabs.map(x => {
+        const addr = BACKEND[x.backend].addr(x);
+        return `<div class="dwrow" role="button" tabindex="0" data-act="tab" data-tab="${esc(x.id)}" aria-current="${x.id === t.id}">
+          <div class="r1">
+            <span class="nm">${esc(x.name)}</span>
+            <span class="be">${esc(BACKEND[x.backend].short)}</span>
+            ${x.overridden ? '<span class="mark" title="Per-tab view settings override">◆</span>' : ''}
+            ${state.dualOn ? (x.id === state.dualTabs.a ? '<span class="dual">pane A</span>' : x.id === state.dualTabs.b ? '<span class="dual">pane B</span>' : '') : ''}
+            <button type="button" class="x" data-act="close-tab" data-tab="${esc(x.id)}" aria-label="Close tab ${esc(x.name)}">✕</button>
+          </div>
+          <span class="p2">${esc(addr)}</span>${!canShell(x) ? `<span class="p2">Terminal unavailable: ${esc(noShellReason(x))}</span>` : ''}
+        </div>`;
+      }).join('')}
+    </div>
+    <div class="dw-note">Selecting a tab switches its own explorer + terminal location, history, selection and view settings. The terminal page stays bound to the active tab.</div>
+    <div class="dw-ft"><button type="button" class="a-btn" data-act="new-tab">+ New tab</button></div>
+  </aside>`;
+}
+
+/* ================= overlays / toast ================= */
+function overlayHtml() {
+  if (!state.overlay) return '';
+  const o = state.overlay;
+  let title = '', body = '', ft = '', cls = '';
+  if (o.type === 'settings') { title = 'View settings — tab “' + cur().name + '”'; body = settingsContent(); }
+  else if (o.type === 'jobs') { title = 'Jobs'; body = jobsContent(); }
+  else if (o.type === 'identity') { title = 'Location identity'; const it = state.tabs.find(x => x.id === o.tab) || cur(); body = identityContent(it) + (!canShell(it) ? `<div class="note">Terminal unavailable: ${esc(noShellReason(it))}</div>` : ''); }
+  else if (o.type === 'detail') {
+    title = 'Entry details'; body = detailContent(o);
+    ft = `<button type="button" class="a-btn" data-act="detail-checksum">Checksums (SHA-256 / SHA-512)</button>
+      <button type="button" class="a-btn" data-act="detail-chmod">chmod / chown…</button>
+      <button type="button" class="a-btn" data-act="detail-edit">Open in editor</button>`;
+  } else if (o.type === 'editor') {
+    return `<div class="ovl" data-overlay-bg="1"><div class="sheet editormodal" role="dialog" aria-label="Editor — representative state">
+      <div class="sheet-hd"><h2>Editor — deploy.sh (representative state)</h2><span class="sp"></span><button type="button" class="a-close" data-act="close" aria-label="Close editor">✕</button></div>
+      <div class="sheet-bd">${editorContent()}</div></div></div>`;
+  } else if (o.type === 'search') { title = 'Recursive filename search'; body = searchContent(); }
+  else if (o.type === 'confirm') {
+    title = 'Delete permanently';
+    body = `<p style="font-size:10.5px;margin:0 0 6px">The selected entries will be permanently deleted after confirmation. This cannot be undone.</p>
+      <div class="note bad">Explicit confirmation is required — deletion is never silent or automatic.</div>
+      <ul style="font-size:10px;padding-left:16px;margin:6px 0;overflow-wrap:anywhere">${[...(state.deleteTarget || [])].map(n => `<li>${esc(n)}</li>`).join('')}</ul>`;
+    ft = `<button type="button" class="a-primary" data-act="confirm-delete" style="background:var(--danger);color:#fff">Delete permanently</button>
+      <button type="button" class="a-btn" data-act="close">Cancel</button>`;
+  }
+  return `<div class="ovl" data-overlay-bg="1"><div class="sheet ${cls}" role="dialog" aria-label="${esc(title)}">
+    <div class="sheet-hd"><h2>${esc(title)}</h2><span class="sp"></span><button type="button" class="a-close" data-act="close" aria-label="Close">✕</button></div>
+    <div class="sheet-bd">${body}</div>
+    ${ft ? `<div class="sheet-ft">${ft}</div>` : ''}
+  </div></div>`;
+}
+function toastHtml() { return state.toast ? `<div class="toast" role="status">${esc(state.toast)}</div>` : ''; }
+
+/* ================= shell render ================= */
+function renderApp() {
+  const t = cur();
+  if (state.page === 'term' && !canShell(t)) state.page = 'explore';
+  const bnav = `<nav class="bnav" aria-label="Workspace navigation">
+    <button type="button" data-act="open-drawer" aria-pressed="${state.drawerOpen}" title="Open the left tab drawer"><span class="ic" aria-hidden="true">☰</span>Tabs</button>
+    <button type="button" data-act="dirpage" data-page="explore" aria-pressed="${state.page === 'explore'}"><span class="ic" aria-hidden="true">▦</span>Explore</button>
+    <button type="button" data-act="dirpage" data-page="term" aria-pressed="${state.page === 'term'}" aria-disabled="${!canShell(t)}" ${canShell(t) ? '' : 'disabled'} title="${canShell(t) ? 'Open simulated terminal' : esc(noShellReason(t))}"><span class="ic" aria-hidden="true">›_</span>Terminal</button>
+    <button type="button" data-act="dirpage" data-page="jobs" aria-pressed="${state.page === 'jobs'}"><span class="ic" aria-hidden="true">▤</span>Jobs<span class="cnt">2</span></button>
+    <button type="button" data-act="dirpage" data-page="settings" aria-pressed="${state.page === 'settings'}"><span class="ic" aria-hidden="true">⚙</span>View</button>
+  </nav>`;
+  const main =
+    state.page === 'explore' ? pageExplore(t) :
+    state.page === 'term' ? pageTerm(t) :
+    state.page === 'jobs' ? `<div class="page-scroll"><div style="max-width:640px">${jobsContent()}</div></div>` :
+    `<div class="page-scroll"><div style="max-width:560px">${settingsContent()}</div></div>`;
+  const html = `<div class="app" data-vp="${state.viewport}" data-layout="b-wrap">
+    ${pathShell(t)}
+    <main class="main">${main}</main>
+    ${bnav}
+    ${drawerHtml()}
+    ${overlayHtml()}
+    ${toastHtml()}
+  </div>`;
+  const mount = document.getElementById('mount');
+  const oldApp = mount.firstElementChild;
+  const terminal = oldApp && oldApp.querySelector('.page-term');
+  // Keep the live textarea and its ancestors attached, including during IME
+  // composition, toast expiry, foreground updates and viewport changes.
+  if (terminal && state.page === 'term' && terminal.dataset.terminalTab === t.id) {
+    const template = document.createElement('template'); template.innerHTML = html;
+    const next = template.content.firstElementChild;
+    oldApp.dataset.vp = state.viewport;
+    for (const child of [...oldApp.children]) if (!child.matches('main')) child.remove();
+    oldApp.prepend(next.querySelector('.ph'));
+    for (const child of [...next.children]) if (!child.matches('main')) oldApp.append(child);
+    updateTerminal(t, true);
+    if (document.activeElement === document.body) focusTerminal();
+  } else {
+    if (terminal) {
+      const previous = state.tabs.find(x => x.id === terminal.dataset.terminalTab);
+      if (previous) previous.tcomposing = false;
+    }
+    mount.innerHTML = html;
+    if (state.page === 'term') {
+      updateTerminal(t, true);
+      if (!state.overlay && !state.drawerOpen) focusTerminal();
+    }
+  }
+  document.getElementById('vp-phone').setAttribute('aria-pressed', String(state.viewport === 'phone'));
+  document.getElementById('vp-wide').setAttribute('aria-pressed', String(state.viewport === 'wide'));
+}
+
+let toastTimer = null;
+function toast(msg) {
+  state.toast = msg;
+  clearTimeout(toastTimer);
+  renderApp();
+  toastTimer = setTimeout(() => { state.toast = null; renderApp(); }, 3200);
+}
+function rerenderKeepingFocus() {
+  const a = document.activeElement;
+  const inp = a && a.getAttribute ? a.getAttribute('data-act-input') : null;
+  let pos = null;
+  if (a && typeof a.selectionStart === 'number') pos = { s: a.selectionStart, e: a.selectionEnd };
+  renderApp();
+  if (inp) {
+    const n = document.querySelector('[data-act-input="' + inp + '"]');
+    if (n) { n.focus(); try { if (pos) n.setSelectionRange(pos.s, pos.e); } catch (e) {} }
+  }
+}
+function refreshPreviewBoxes(t) {
+  const sample = tryStrftime(new Date(T(2026, 3, 4, 14, 22, 9)), t.settings.tsFormat, t.settings.tz === 'utc');
+  for (const box of document.querySelectorAll('[data-previewbox]')) {
+    box.classList.toggle('err', !sample.ok);
+    box.textContent = sample.ok ? 'Sample: ' + sample.out + ' — applied to the same instant (04/03/2026 - 14:22:09 shape)' : sample.err;
+  }
+}
+
+/* ================= direct terminal input (honest, bounded simulation) ================= */
+function terminalRoot() { return document.querySelector('.page-term'); }
+function focusTerminal() {
+  if (state.page !== 'term' || state.overlay || state.drawerOpen || !canShell(cur())) return;
+  const sink = document.querySelector('.term-sink');
+  if (sink && document.activeElement !== sink) sink.focus({ preventScroll: true });
+}
+function updateTerminal(t, syncSink = true, follow = false) {
+  const root = terminalRoot();
+  if (!root || root.dataset.terminalTab !== t.id) return;
+  const out = root.querySelector('.term-out');
+  const atBottom = out.scrollTop + out.clientHeight >= out.scrollHeight - 20;
+  const transcript = root.querySelector('.term-transcript');
+  const lines = terminalLines(t);
+  if (transcript.innerHTML !== lines) transcript.innerHTML = lines;
+  const live = root.querySelector('.term-live');
+  live.innerHTML = terminalLive(t);
+  live.classList.toggle('composing', t.tcomposing);
+  const status = root.querySelector('.term-status');
+  const statusHtml = terminalStatus(t);
+  if (status.innerHTML !== statusHtml) status.innerHTML = statusHtml;
+  root.querySelector('.term-key-note').textContent = t.keyNote || 'no actual shell or network';
+  for (const [key, active] of [['Control', t.ctrl], ['Alt', t.alt]]) {
+    root.querySelector(`[data-term-key="${key}"]`).setAttribute('aria-pressed', String(active));
+  }
+  const sink = root.querySelector('.term-sink');
+  if (syncSink && !t.tcomposing) {
+    if (sink.value !== t.tline) sink.value = t.tline;
+    if (sink.selectionStart !== t.tcaret || sink.selectionEnd !== t.tcaret) sink.setSelectionRange(t.tcaret, t.tcaret);
+  }
+  if (atBottom || follow) out.scrollTop = out.scrollHeight;
+}
+const prevChar = (s, i) => i - (Array.from(s.slice(0, i)).pop() || '').length;
+const nextChar = (s, i) => i + (Array.from(s.slice(i))[0] || '').length;
+function wordLeft(t) {
+  const m = t.tline.slice(0, t.tcaret).match(/\S+\s*$/);
+  t.tcaret = m ? t.tcaret - m[0].length : 0;
+}
+function wordRight(t) {
+  const m = t.tline.slice(t.tcaret).match(/^\s*\S+/);
+  t.tcaret = m ? t.tcaret + m[0].length : t.tline.length;
+}
+function insertTerminalText(t, text) {
+  // Committed text is shown immediately. Newlines are terminal Enter events,
+  // including pasted lines; there is no separate command form or Send action.
+  const parts = text.replace(/\r\n?/g, '\n').split('\n');
+  parts.forEach((part, i) => {
+    t.tline = t.tline.slice(0, t.tcaret) + part + t.tline.slice(t.tcaret);
+    t.tcaret += part.length;
+    if (i < parts.length - 1) enterTerminal(t);
+  });
+}
+function enterTerminal(t) {
+  const line = t.tline;
+  t.tline = ''; t.tcaret = 0; t.thidx = null;
+  if (t.shellBusy) t.term.push({ t: 'out', s: '[foreground received line] ' + line });
+  else { runCommand(t, line); applyAtBoundary(t); }
+}
+function completeTerminal(t) {
+  if (t.shellBusy) {
+    t.keyNote = 'foreground received TAB (simulated)'; return;
+  }
+  const left = t.tline.slice(0, t.tcaret);
+  const token = left.match(/[^\s]*$/)[0];
+  const command = !left.slice(0, left.length - token.length).trim();
+  const choices = command ? TERM_CMDS : entriesFor(t).map(e => e.name + (ftypeOf(e) === 'd' ? '/' : ''));
+  const matches = choices.filter(s => s.startsWith(token));
+  if (matches.length === 1) {
+    const add = matches[0].slice(token.length) + (command ? ' ' : '');
+    insertTerminalText(t, add);
+  } else if (matches.length > 1) t.term.push({ t: 'out', s: matches.join('  ') });
+  else t.keyNote = 'No fixture completion';
+}
+function terminalKey(t, key, physical = {}) {
+  if (!canShell(t) || state.page !== 'term' || state.overlay || state.drawerOpen) return;
+  delete t.compositionEcho;
+  if (key === 'Control' || key === 'Alt') {
+    if (key === 'Control') t.ctrl = !t.ctrl; else t.alt = !t.alt;
+    updateTerminal(t); return;
+  }
+  // Never replace a composing textarea's native buffer. Hardware IME events
+  // stay native; extra-key actions wait until composition has been committed.
+  if (t.tcomposing) { t.keyNote = 'Commit IME composition before using an extra key'; updateTerminal(t, false); return; }
+  const previousPath = t.path;
+  const ctrl = !!physical.ctrlKey || t.ctrl, alt = !!physical.altKey || t.alt;
+  t.ctrl = false; t.alt = false;
+  t.keyNote = (ctrl ? 'CTRL + ' : '') + (alt ? 'ALT + ' : '') + key + ' (simulated)';
+  const lower = key.toLowerCase();
+  if (ctrl) {
+    if (lower === 'c') {
+      if (t.shellBusy) interruptShell(t);
+      else {
+        t.term.push({ t: 'in', s: BACKEND[t.backend].prompt(t) + ' ' + t.tline + '^C' });
+        t.tline = ''; t.tcaret = 0; t.thidx = null; t.tdraft = ''; applyAtBoundary(t);
+      }
+    } else if (lower === 'd') {
+      if (t.shellBusy) finishShell(t, '[simulated EOF → foreground exit → shell boundary acknowledged]');
+      else if (t.tline) t.tline = t.tline.slice(0, t.tcaret) + t.tline.slice(nextChar(t.tline, t.tcaret));
+      else t.term.push({ t: 'note', s: '[simulated shell EOF; session kept open for review]' });
+    } else if (lower === 'z') {
+      if (t.shellBusy) finishShell(t, '[simulated foreground suspension → shell boundary acknowledged; no real job control]');
+      else t.keyNote = 'CTRL + Z: no foreground demo to suspend';
+    } else if (lower === 'l') t.term = [];
+    else if (lower === 'a' || key === 'Home') t.tcaret = 0;
+    else if (lower === 'e' || key === 'End') t.tcaret = t.tline.length;
+    else if (lower === 'u') { t.tline = t.tline.slice(t.tcaret); t.tcaret = 0; }
+    else if (lower === 'k') t.tline = t.tline.slice(0, t.tcaret);
+    else if (lower === 'w') { const end = t.tcaret; wordLeft(t); t.tline = t.tline.slice(0, t.tcaret) + t.tline.slice(end); }
+    else if (key === 'ArrowLeft') wordLeft(t);
+    else if (key === 'ArrowRight') wordRight(t);
+    else t.keyNote += ' — control key received; no further fixture action';
+  } else if (alt) {
+    if (lower === 'b' || key === 'ArrowLeft') wordLeft(t);
+    else if (lower === 'f' || key === 'ArrowRight') wordRight(t);
+    else t.keyNote += ' — ESC-prefixed key received; no further fixture action';
+  } else {
+    switch (key) {
+      case 'Enter': enterTerminal(t); break;
+      case 'Backspace': { const prev = prevChar(t.tline, t.tcaret); t.tline = t.tline.slice(0, prev) + t.tline.slice(t.tcaret); t.tcaret = prev; break; }
+      case 'Delete': t.tline = t.tline.slice(0, t.tcaret) + t.tline.slice(nextChar(t.tline, t.tcaret)); break;
+      case 'ArrowLeft': t.tcaret = prevChar(t.tline, t.tcaret); break;
+      case 'ArrowRight': t.tcaret = nextChar(t.tline, t.tcaret); break;
+      case 'Home': t.tcaret = 0; break;
+      case 'End': t.tcaret = t.tline.length; break;
+      case 'ArrowUp':
+      case 'ArrowDown':
+        if (t.shellBusy) { t.keyNote = key + ' received by foreground demo (simulated)'; break; }
+        if (!t.thist.length) break;
+        if (t.thidx === null) { t.tdraft = t.tline; t.thidx = t.thist.length; }
+        t.thidx = Math.max(0, Math.min(t.thist.length, t.thidx + (key === 'ArrowUp' ? -1 : 1)));
+        t.tline = t.thidx === t.thist.length ? t.tdraft : t.thist[t.thidx]; t.tcaret = t.tline.length;
+        break;
+      case 'Tab': completeTerminal(t); break;
+      case 'Escape': t.thidx = null; t.keyNote = 'ESC received (simulated)'; break;
+      case 'PageUp':
+      case 'PageDown': {
+        const out = document.querySelector('.term-out');
+        if (out) out.scrollTop += (key === 'PageUp' ? -1 : 1) * out.clientHeight * .8;
+        updateTerminal(t); return;
+      }
+      default: if (Array.from(key).length === 1) insertTerminalText(t, key);
+    }
+  }
+  // A cwd acknowledgement must update the exact header too, while preserving
+  // the existing sink. Ordinary edits update only output/caret/modifier state.
+  if (atShellBoundary(t)) applyAtBoundary(t);
+  if (t.path !== previousPath || key === 'Enter' || (ctrl && ['c','d','z'].includes(lower))) renderApp();
+  updateTerminal(t, true, true);
+}
+function terminalSession(sink) {
+  const root = sink.closest('.page-term');
+  return root && state.tabs.find(t => t.id === root.dataset.terminalTab);
+}
+function receiveNativeInput(sink) {
+  const t = terminalSession(sink);
+  if (!t || t.id !== state.activeTab || !canShell(t)) return;
+  const value = sink.value;
+  const caret = sink.selectionStart;
+  if (t.compositionEcho !== undefined) {
+    const echo = t.compositionEcho; delete t.compositionEcho;
+    if (value === echo && value !== t.tline) { updateTerminal(t, true); return; }
+  }
+  if (!t.tcomposing && (t.ctrl || t.alt) && value !== t.tline) {
+    const previous = t.tline;
+    let start = 0, tail = 0;
+    while (start < previous.length && start < value.length && previous[start] === value[start]) start++;
+    while (tail < previous.length - start && tail < value.length - start && previous[previous.length - 1 - tail] === value[value.length - 1 - tail]) tail++;
+    const inserted = value.slice(start, value.length - tail);
+    t.tline = previous.slice(0, start) + previous.slice(previous.length - tail); t.tcaret = start;
+    for (const ch of inserted) terminalKey(t, ch);
+    updateTerminal(t, true, true); return;
+  }
+  // Mirror the native buffer, rather than appending event.data: compositionend
+  // and its following input event can both report the same committed text.
+  if (!t.tcomposing && /[\r\n]/.test(value)) {
+    t.tline = ''; t.tcaret = 0;
+    insertTerminalText(t, value);
+    renderApp(); updateTerminal(t, true, true); return;
+  }
+  t.tline = value; t.tcaret = caret;
+  updateTerminal(t, false, true);
+}
+document.addEventListener('pointerdown', ev => {
+  if (ev.target.closest('[data-term-key]')) ev.preventDefault();
+});
+document.addEventListener('keydown', ev => {
+  if (!ev.target.matches('.term-sink')) return;
+  if (ev.isComposing || ev.keyCode === 229 || ev.getModifierState('AltGraph') || ev.metaKey) return;
+  delete cur().compositionEcho;
+  // Physical modifier presses do not toggle the on-screen one-shot latch.
+  if (['Control','Alt','Shift','Meta'].includes(ev.key)) return;
+  if ((ev.ctrlKey && ev.key.toLowerCase() === 'v') || (ev.shiftKey && ev.key === 'Insert')) return;
+  const special = ['Enter','Backspace','Delete','ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','Tab','Escape','PageUp','PageDown'];
+  if (special.includes(ev.key) || ev.ctrlKey || ev.altKey || cur().ctrl || cur().alt) {
+    ev.preventDefault(); terminalKey(cur(), ev.key, ev);
+  }
+  // Plain characters use native input only: no keydown + input duplication.
+});
+document.addEventListener('beforeinput', ev => {
+  if (!ev.target.matches('.term-sink') || ev.isComposing || cur().tcomposing) return;
+  const key = { insertLineBreak: 'Enter', insertParagraph: 'Enter', deleteContentBackward: 'Backspace', deleteContentForward: 'Delete' }[ev.inputType];
+  if (key && ev.cancelable) { ev.preventDefault(); terminalKey(cur(), key); }
+  else if ((cur().ctrl || cur().alt) && ev.data && ev.cancelable) {
+    ev.preventDefault(); for (const ch of ev.data) terminalKey(cur(), ch);
+  }
+});
+document.addEventListener('input', ev => {
+  if (ev.target.matches('.term-sink')) receiveNativeInput(ev.target);
+});
+document.addEventListener('compositionstart', ev => {
+  if (!ev.target.matches('.term-sink')) return;
+  const t = terminalSession(ev.target); if (!t) return;
+  delete t.compositionEcho;
+  t.compositionBase = { line: t.tline, caret: t.tcaret };
+  t.tcomposing = true; updateTerminal(t, false);
+});
+document.addEventListener('compositionend', ev => {
+  if (!ev.target.matches('.term-sink')) return;
+  const t = terminalSession(ev.target); if (!t) return;
+  const raw = ev.target.value;
+  t.tcomposing = false;
+  if ((t.ctrl || t.alt) && t.compositionBase) {
+    t.tline = t.compositionBase.line; t.tcaret = t.compositionBase.caret;
+  }
+  delete t.compositionBase;
+  receiveNativeInput(ev.target);
+  if (raw !== t.tline) t.compositionEcho = raw;
+});
+document.addEventListener('focusin', ev => {
+  if (ev.target.matches('[data-terminal-surface]')) focusTerminal();
+});
+
+/* ================= events ================= */
+document.addEventListener('click', ev => {
+  const el = ev.target;
+  const extra = el.closest('[data-term-key]');
+  if (extra) { terminalKey(cur(), extra.dataset.termKey); focusTerminal(); return; }
+  if (el.closest('[data-terminal-surface]')) { focusTerminal(); return; }
+  if (el.closest('[data-overlay-bg]') && !el.closest('.sheet')) { state.overlay = null; renderApp(); return; }
+  const selChk = el.closest('[data-act-sel]');
+  const btn = el.closest('[data-act]');
+  const rowEl = el.closest('[data-row]');
+  const tabCtx = el.closest('[data-tab]');
+  const t = tabCtx ? (state.tabs.find(x => x.id === tabCtx.getAttribute('data-tab')) || cur()) : cur();
+  if (selChk) {
+    const nm = selChk.getAttribute('data-act-sel');
+    selChk.checked ? t.sel.add(nm) : t.sel.delete(nm);
+    renderApp(); return;
+  }
+  if (rowEl && !btn && !selChk) {
+    const nm = rowEl.getAttribute('data-name');
+    const e = entriesFor(t).find(x => x.name === nm);
+    if (e && ftypeOf(e) === 'd') {
+      const r = navTo(t, nm, 'explorer');
+      if (r === 'pending') toast('Held as pending — the terminal has foreground work or an unfinished line; both views wait for the boundary.');
+    } else if (e) {
+      state.overlay = { type: 'detail', data: nm, tab: t.id };
+    }
+    renderApp(); return;
+  }
+  if (el.closest('[data-up]')) {
+    if (canShell(t) && !atShellBoundary(t)) { t.pending = parentOf(t); toast('Parent navigation held as pending — the terminal has foreground work or an unfinished line.'); }
+    else navAbs(t, parentOf(t), 'explorer');
+    renderApp(); return;
+  }
+  if (!btn) return;
+  const act = btn.getAttribute('data-act');
+  switch (act) {
+    case 'sort': {
+      const k = btn.getAttribute('data-key');
+      if (t.settings.sortKey === k) t.settings.sortDir = t.settings.sortDir === 'asc' ? 'desc' : 'asc';
+      else { t.settings.sortKey = k; t.settings.sortDir = 'asc'; }
+      t.overridden = true; renderApp(); break;
+    }
+    case 'sortsel': break; /* handled by change event */
+    case 'seg': {
+      const np = btn.getAttribute('data-nav');
+      const r = navAbs(t, np, 'segment');
+      if (r === 'pending') toast('Segment navigation held as pending — the terminal has foreground work or an unfinished line.');
+      renderApp(); break;
+    }
+    case 'toggle-dual': state.dualOn = !state.dualOn; renderApp(); break;
+    case 'pane-tab': state.dualTabs[btn.getAttribute('data-pane')] = btn.getAttribute('data-tab'); renderApp(); break;
+    case 'open-identity': state.overlay = { type: 'identity', tab: t.id }; renderApp(); break;
+    case 'refresh': toast('Explicit refresh re-read the listing from the backend (simulated)'); break;
+    case 'open-search': state.overlay = { type: 'search' }; state.searchQ = 'traffic'; renderApp(); break;
+    case 'open-delete': state.deleteTarget = [...t.sel]; state.deleteTab = t.id; state.overlay = { type: 'confirm' }; renderApp(); break;
+    case 'confirm-delete': {
+      const dt = state.tabs.find(x => x.id === (state.deleteTab || t.id));
+      if (dt) dt.sel = new Set();
+      state.overlay = null;
+      toast('Deletion queued as a confirmed, inspectable job (simulated — nothing was deleted)');
+      break;
+    }
+    case 'close': state.overlay = null; renderApp(); break;
+    case 'clear-sel': t.sel = new Set(); renderApp(); break;
+    case 'detail': state.overlay = { type: 'detail', data: btn.getAttribute('data-name'), tab: t.id }; renderApp(); break;
+    case 'detail-checksum': toast('SHA-256 / SHA-512 checksums computed and reported exactly (simulated sample)'); break;
+    case 'detail-chmod': toast('chmod / chown offered only where the backend supports and authorizes them (simulated)'); break;
+    case 'detail-edit': state.overlay = { type: 'editor' }; renderApp(); break;
+    case 'toggle-verbose': t.verbose = !t.verbose; renderApp(); break;
+    case 'expand': {
+      const nm = btn.getAttribute('data-name');
+      t.expanded.has(nm) ? t.expanded.delete(nm) : t.expanded.add(nm);
+      renderApp(); break;
+    }
+    case 'expand-all': {
+      const es = entriesFor(t);
+      const allOpen = es.length > 0 && es.every(e => t.expanded.has(e.name));
+      t.expanded = allOpen ? new Set() : new Set(es.map(e => e.name));
+      renderApp(); break;
+    }
+    case 'open-drawer': state.drawerOpen = true; renderApp(); break;
+    case 'close-drawer': state.drawerOpen = false; renderApp(); break;
+    case 'tab': {
+      state.activeTab = btn.getAttribute('data-tab');
+      state.drawerOpen = false; state.overlay = null;
+      renderApp(); break;
+    }
+    case 'close-tab': {
+      ev.stopPropagation();
+      if (state.tabs.length <= 1) { toast('The last open tab cannot be closed (simulated)'); break; }
+      const id = btn.getAttribute('data-tab');
+      const wasActive = id === state.activeTab;
+      state.tabs = state.tabs.filter(x => x.id !== id);
+      if (state.dualTabs.a === id) state.dualTabs.a = state.tabs[0].id;
+      if (state.dualTabs.b === id) state.dualTabs.b = state.tabs[state.tabs.length - 1].id;
+      if (wasActive) state.activeTab = state.tabs[0].id;
+      toast('Tab closed (simulated)'); renderApp(); break;
+    }
+    case 'new-tab': {
+      const id = 'tab' + Date.now();
+      state.tabs.push(mkTab(id, 'New tab', 'local', '/'));
+      state.activeTab = id;
+      state.drawerOpen = false;
+      toast('New local tab opened at / — sample entries only (simulated)');
+      renderApp(); break;
+    }
+    case 'dirpage':
+      if (btn.getAttribute('data-page') === 'term' && !canShell(t)) break;
+      state.page = btn.getAttribute('data-page'); renderApp(); break;
+    case 'busy':
+      if (!canShell(t)) break;
+      if (t.shellBusy) finishShell(t);
+      else if (atShellBoundary(t)) runCommand(t, 'cat access.log');
+      else { toast('Submit or clear the unfinished terminal line first.'); break; }
+      renderApp(); focusTerminal(); break;
+    case 'apply-pending':
+      applyAtBoundary(t); renderApp(); break;
+    case 'cancel-pending': t.pending = null; toast('Pending navigation cancelled — both views unchanged'); renderApp(); break;
+    case 'job-resume': toast('Resuming from the validated transfer checkpoint — revalidation runs first (simulated)'); break;
+    case 'resolve-conflict': toast('Decision recorded: ' + btn.getAttribute('data-a') + ' — never silently replaced (simulated)'); break;
+    case 'apply-preset': {
+      const p = state.presets[+btn.getAttribute('data-i')];
+      t.settings = clone(p.s); t.overridden = p.name !== 'Default';
+      toast('Preset "' + p.name + '" applied to this tab (the sample listing updates)');
+      renderApp(); break;
+    }
+    case 'save-preset': {
+      const nm = state.presetName || 'My preset';
+      state.presets.push({ name: nm + ' (' + state.presets.length + ')', s: clone(t.settings) });
+      toast('Saved view preset "' + nm + '" (simulated)'); renderApp(); break;
+    }
+    case 'reset-settings': t.settings = clone(state.globals); t.overridden = false; toast('Tab reset to global defaults'); renderApp(); break;
+    case 'toast': toast(btn.getAttribute('data-msg') || 'Simulated'); break;
+  }
+});
+
+document.addEventListener('keydown', ev => {
+  if (ev.target.matches('.term-sink') || ev.key !== 'Escape') return;
+  if (state.overlay) { state.overlay = null; renderApp(); return; }
+  if (state.drawerOpen) { state.drawerOpen = false; renderApp(); }
+});
+
+document.addEventListener('change', ev => {
+  const el = ev.target;
+  if (el.getAttribute && el.getAttribute('data-act') === 'sortsel') {
+    const ctx = el.closest('[data-tab]');
+    const t = ctx ? (state.tabs.find(x => x.id === ctx.getAttribute('data-tab')) || cur()) : cur();
+    t.settings.sortKey = el.value;
+    t.overridden = true;
+    renderApp();
+    return;
+  }
+  const bool = el.getAttribute && el.getAttribute('data-act-bool');
+  if (bool) {
+    const t = cur();
+    t.settings[bool] = el.checked;
+    t.overridden = true;
+    renderApp();
+  }
+});
+
+document.addEventListener('input', ev => {
+  const el = ev.target;
+  const set = el.getAttribute && el.getAttribute('data-act-set');
+  const t = cur();
+  if (set) {
+    if (set === 'tz') t.settings.tz = el.value;
+    else if (set === 'sizeFormat') t.settings.sizeFormat = el.value;
+    else if (set === 'grouping') t.settings.grouping = el.value;
+    t.overridden = true; renderApp(); return;
+  }
+  const col = el.getAttribute && el.getAttribute('data-act-col');
+  if (col) { t.settings.columns[col] = el.checked; t.overridden = true; renderApp(); return; }
+  const inp = el.getAttribute && el.getAttribute('data-act-input');
+  if (!inp) return;
+  if (inp === 'tsFormat') {
+    const v = el.value;
+    const err = validateFormat(v);
+    el.setCustomValidity(err || '');
+    if (err) {
+      for (const box of document.querySelectorAll('[data-previewbox]')) {
+        box.classList.add('err');
+        box.textContent = err + ' The listing keeps the last valid format: ' + t.settings.tsFormat;
+      }
+      return;
+    }
+    if (v !== t.settings.tsFormat) {
+      t.settings.tsFormat = v;
+      t.overridden = true; rerenderKeepingFocus();
+    }
+    else refreshPreviewBoxes(t);
+  } else if (inp === 'searchQ') {
+    state.searchQ = el.value;
+    const ul = document.getElementById('search-res');
+    if (ul) { ul.outerHTML = searchResultsHtml(); el.focus(); }
+  } else if (inp === 'presetName') { state.presetName = el.value; }
+});
+
+/* selected layout / viewport / notes controls */
+const WRAP_NOTE = '<strong>B · Wrap</strong> — full names and dense wrapping metadata; exact clickable addresses first, ../ parent row, Tabs drawer at bottom left, and the original full timestamp by default. Local and SSH-capable fixtures demonstrate direct simulated input. Provider, archive and SFTP-only contexts disable Terminal with a reason in the drawer and identity sheet. The two-row extra-key strip matches the supplied reference. Explorer navigation waits while a foreground program or unfinished line owns input. Jobs, recovery, settings, search, editor and detail states remain available. No real shell or filesystem operation runs here.';
+const notesEl = document.getElementById('rv-notes');
+document.getElementById('notes-toggle').onclick = e => {
+  const open = notesEl.hidden;
+  notesEl.hidden = !open;
+  e.currentTarget.setAttribute('aria-expanded', String(open));
+  e.currentTarget.textContent = open ? 'Notes ▴' : 'Notes ▾';
+  if (open) showNote();
+};
+function showNote() {
+  notesEl.hidden = false;
+  document.getElementById('notes-toggle').setAttribute('aria-expanded', 'true');
+  notesEl.innerHTML = WRAP_NOTE;
+}
+document.getElementById('vp-phone').onclick = () => { state.viewport = 'phone'; renderApp(); };
+document.getElementById('vp-wide').onclick = () => { state.viewport = 'wide'; renderApp(); };
+
+/* Optional geometry logging for a reviewer; no measurements are asserted here. */
+addEventListener('load', () => setTimeout(() => {
+  try {
+    const app = document.querySelector('.app');
+    if (!app) return;
+    const h = s => { const e = document.querySelector(s); return e ? +e.getBoundingClientRect().height.toFixed(1) : null; };
+    const overflow = [];
+    document.querySelectorAll('.main,.listing,.term-out,.sheet-bd,.dw-list,.segs,.duo').forEach(el => {
+      if (el.scrollWidth > el.clientWidth + 1) overflow.push(el.className || el.tagName);
+    });
+    const doc = document.documentElement;
+    const tb = document.querySelector('.list tbody');
+    let rowsVisible = null;
+    if (tb) {
+      const bot = app.getBoundingClientRect().bottom;
+      rowsVisible = [...tb.children].filter(tr => tr.getBoundingClientRect().top < bot).length;
+    }
+    console.log('[measure]', JSON.stringify({
+      layout: 'B Wrap', vp: state.viewport,
+      appWidth: +app.getBoundingClientRect().width.toFixed(0),
+      pathHeader: h('.ph'), listHead: h('.list thead'), firstRow: h('.list tbody tr'),
+      rowsVisible, docOverflowX: doc.scrollWidth > doc.clientWidth + 1, innerOverflowX: overflow
+    }));
+  } catch (e) { console.log('[measure] failed', e); }
+}, 250));
+
+renderApp();
+</script>
+</body>
+</html>
