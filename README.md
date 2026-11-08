@@ -12,6 +12,7 @@ Functionality and test expectations are agreed through a documented interview. A
 
 - [Design interview and requirements](docs/design.md)
 - [Agreed functionality](docs/functionality.md)
+- [V1 specification](docs/specifications/filexplorer-v1.md) — implementation issue #1
 - [Domain glossary](GLOSSARY.md)
 - [Interactive UI examples](docs/ui-examples/index.html) and [design rationale](docs/ui-examples/README.md)
 - UI review
