@@ -1,0 +1,393 @@
+--- a/Src/fx_control.c
++++ b/Src/fx_control.c
+@@ -12,6 +12,8 @@
+ #include <poll.h>
+ #include <stdint.h>
+ #include <limits.h>
++#include <sys/random.h>
++#include <sys/stat.h>
+ 
+ static int fx_socket = -1, fx_started, fx_broken;
+ static pid_t fx_owner, fx_peer;
+@@ -19,6 +21,15 @@
+ static int fx_operation, fx_unknown, fx_force_unknown;
+ static uint64_t fx_expected;
+ static char fx_path[2049];
++static int fx_audit_fd = -1, fx_fail_errno = EIO, fx_pressure_after;
++static char fx_fail_kind[24];
++static uint64_t fx_session, fx_sequence, fx_inflight;
++struct fx_outcome { uint64_t id, epoch, sequence; const char *state; char physical[2049]; };
++static struct fx_outcome fx_history[16];
++static unsigned fx_history_next;
++static char fx_logical[2049], fx_last_physical[8192];
++static int fx_have_cwd, fx_last_quality;
++
+ 
+ /**/
+ mod_export int
+@@ -26,36 +37,171 @@
+ 
+ /**/
+ mod_export int
+-fx_control_reserved(int fd) { return fd >= 0 && fd == fx_control_fd(); }
++fx_control_reserved(int fd) { return fd >= 0 && getpid() == fx_owner && (fd == fx_control_fd() || fd == fx_audit_fd); }
+ 
+ /**/
+ mod_export void
+ fx_control_child(void)
+ {
+     if (fx_socket >= 0) { zclose(fx_socket); fx_socket = -1; }
+-    fx_pending = 0;
++    if (fx_audit_fd >= 0) { zclose(fx_audit_fd); fx_audit_fd = -1; }
++    fx_pending = fx_inflight = 0;
++    memset(fx_history, 0, sizeof(fx_history));
++}
++
++/* Diagnostic-only oracle: bounded nonblocking pipe, never a query/reattach API. */
++static void fx_audit(uint64_t id, const char *state)
++{
++    char line[192];
++    int n;
++    if (getpid() != fx_owner || fx_audit_fd < 0) return;
++    n = snprintf(line, sizeof(line), "%016llx,%llu,%llu,%s,%llu\n",
++        (unsigned long long)fx_session, (unsigned long long)fx_sequence,
++        (unsigned long long)id, state, (unsigned long long)fx_epoch);
++    if (n > 0 && (size_t)n < sizeof(line)) { ssize_t ignored = write(fx_audit_fd, line, n); (void)ignored; }
++}
++
++static struct fx_outcome *fx_find(uint64_t id)
++{
++    unsigned i;
++    for (i = 0; i < 16; ++i) if (fx_history[i].id == id) return fx_history + i;
++    return NULL;
++}
++
++static void fx_record(uint64_t id, const char *state)
++{
++    struct fx_outcome *entry = fx_find(id);
++    if (!entry) { entry = fx_history + (fx_history_next++ % 16); memset(entry, 0, sizeof(*entry)); entry->id = id; }
++    entry->state = state; entry->epoch = fx_epoch; entry->sequence = fx_sequence;
++    if (!getcwd(entry->physical, sizeof(entry->physical))) entry->physical[0] = 0;
++    fx_audit(id, state);
++}
++
++static void fx_drop(void)
++{
++    /* Keep the owner's journal. Channel loss does NOT mean failure/rollback. */
++    fx_broken = 1;
++    if (fx_pending && fx_operation == 1) fx_record(fx_pending, "NOT_ATTEMPTED_LOST");
++    if (fx_inflight) fx_record(fx_inflight, "MUTATING_CHANNEL_LOST");
++    fx_audit(0, "CHANNEL_LOST");
++    if (fx_socket >= 0) { zclose(fx_socket); fx_socket = -1; }
+ }
+ 
+-static void fx_report(const char *kind, uint64_t id, const char *path)
++static int fx_report(const char *kind, uint64_t id, const char *path)
+ {
+-    char packet[8192];
++    char packet[20000];
+     int n;
++    if (fx_control_fd() < 0) return 0;
++    if (fx_sequence >= 999999999U) { fx_drop(); return 0; }
++    ++fx_sequence;
++    n = snprintf(packet, sizeof(packet), "%s|%llu|%016llx,%llu,%llu|%s", kind,
++        (unsigned long long)id, (unsigned long long)fx_session,
++        (unsigned long long)fx_epoch, (unsigned long long)fx_sequence, path ? path : "");
++    /* Fault seams are TEST ONLY and consumed before user environment import. */
++    if (id && !strcmp(kind, fx_fail_kind)) { fx_audit(id, fx_fail_errno == EAGAIN ? "REPORT_FAULT_EAGAIN" : "REPORT_FAULT_EIO"); errno = fx_fail_errno; fx_drop(); return 0; }
++    if (n < 0 || (size_t)n >= sizeof(packet)) { fx_audit(id, "REPORT_TOO_LARGE"); fx_drop(); return 0; }
++    if (send(fx_socket, packet, n, MSG_DONTWAIT | MSG_NOSIGNAL) != n) {
++        int saved = errno;
++        fx_audit(id, saved == EAGAIN || saved == EWOULDBLOCK ? "SEND_EAGAIN" : saved == EPIPE ? "SEND_EPIPE" : "SEND_ERROR");
++        fx_drop(); return 0;
++    }
++    if (id && !strcmp(kind, "APPLIED")) fx_audit(id, "APPLIED_FRAME_QUEUED");
++    return 1; /* Queued to kernel, not proof the application consumed it. */
++}
++
++static int fx_utf8(const char *text)
++{
++    const unsigned char *s = (const unsigned char *)text;
++    while (*s) {
++        unsigned c = *s++, cp, n, minimum;
++        if (c < 0x80) continue;
++        if (c >= 0xc2 && c <= 0xdf) { cp = c & 31; n = 1; minimum = 0x80; }
++        else if (c >= 0xe0 && c <= 0xef) { cp = c & 15; n = 2; minimum = 0x800; }
++        else if (c >= 0xf0 && c <= 0xf4) { cp = c & 7; n = 3; minimum = 0x10000; }
++        else return 0;
++        while (n--) { c = *s++; if (c < 0x80 || c > 0xbf) return 0; cp = (cp << 6) | (c & 63); }
++        if (cp < minimum || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return 0;
++    }
++    return 1;
++}
++
++static void fx_encode(const char *src, char *dst)
++{
++    static const char hex[] = "0123456789abcdef";
++    for (; *src; ++src) { unsigned c = (unsigned char)*src; *dst++ = hex[c >> 4]; *dst++ = hex[c & 15]; }
++    *dst = 0;
++}
++
++static int fx_physical(char *raw, size_t size)
++{
++    if (!getcwd(raw, size)) { raw[0] = 0; return 0; }
++    if (strlen(raw) > 2048) return 2;
++    return fx_utf8(raw) ? 1 : 3;
++}
++
++static int fx_mapping(const char *logical, const char *physical)
++{
++    struct stat actual, named;
++    char resolved[8192];
++    return *logical == '/' && strlen(logical) <= 2048 && fx_utf8(logical) &&
++        !stat(".", &actual) && !stat(logical, &named) &&
++        actual.st_dev == named.st_dev && actual.st_ino == named.st_ino &&
++        realpath(logical, resolved) && !strcmp(resolved, physical);
++}
++
++static void fx_cwd_report(const char *kind, uint64_t id, const char *reason, const char *physical, int quality)
++{
++    char logical_hex[4097], physical_hex[4097], body[8400];
++    const char *status = quality == 2 ? "TOO_LONG" : quality == 3 ? "UNREPRESENTABLE" : "UNKNOWN";
++    logical_hex[0] = physical_hex[0] = 0;
++    if (quality == 1) {
++        fx_encode(physical, physical_hex);
++        if (fx_mapping(fx_logical, physical)) { fx_encode(fx_logical, logical_hex); status = "KNOWN"; }
++        else { fx_logical[0] = 0; status = "PHYSICAL_ONLY"; }
++    } else fx_logical[0] = 0;
++    snprintf(body, sizeof(body), "%s,%s,%s,%s", reason, status, logical_hex, physical_hex);
++    fx_report(kind, id, body); /* CWD is an observation; never SAFE. */
++}
++
++static void fx_observe(const char *reason, int committed, int query, uint64_t id)
++{
++    char raw[8192];
++    int quality, changed;
+     if (fx_control_fd() < 0) return;
+-    n = snprintf(packet, sizeof(packet), "%s|%llu|%llu|%s", kind,
+-        (unsigned long long)id, (unsigned long long)fx_epoch, path ? path : "");
+-    if (n < 0 || (size_t)n >= sizeof(packet) ||
+-        send(fx_socket, packet, n, MSG_DONTWAIT | MSG_NOSIGNAL) != n) {
+-        fx_broken = 1; fx_control_child(); /* Never block user input on reports. */
++    quality = fx_physical(raw, sizeof(raw));
++    changed = !fx_have_cwd || quality != fx_last_quality || strcmp(raw, fx_last_physical);
++    /* Only startup/native cd commits may supply native logical spelling. */
++    if (committed || !fx_have_cwd) {
++        char *candidate = ztrdup(pwd ? pwd : "");
++        unmetafy(candidate, NULL);
++        if (quality == 1 && fx_mapping(candidate, raw)) strcpy(fx_logical, candidate);
++        else fx_logical[0] = 0;
++        zsfree(candidate);
++    } else if (changed || (quality == 1 && *fx_logical && !fx_mapping(fx_logical, raw))) {
++        fx_logical[0] = 0; changed = 1;
++    }
++    if (committed || changed) {
++        fx_control_input();
++        fx_cwd_report("CWD", fx_inflight, reason, raw, quality);
+     }
++    fx_have_cwd = 1; fx_last_quality = quality;
++    strcpy(fx_last_physical, raw);
++    if (query) fx_cwd_report("CWD_QUERY", id, "query", raw, quality);
++}
++
++/**/
++mod_export void
++fx_control_cwd(void)
++{
++    /* Called after native cwd/PWD update, BEFORE ordinary user chpwd hooks. */
++    fx_observe(fx_inflight ? "control_cd" : "shell_cd", 1, 0, 0);
+ }
+ 
+-static void fx_pwd_report(const char *kind, uint64_t id)
++static int fx_pwd_report(const char *kind, uint64_t id)
+ {
+     char raw[8192];
+-    /* Report kernel cwd, never a script-assigned PWD parameter. Logical-path
+-     * spelling/mapping is an explicit later app-integration responsibility. */
+-    if (!getcwd(raw, sizeof(raw))) fx_report("CWD_UNKNOWN", id, "");
+-    else fx_report(kind, id, raw);
++    if (fx_physical(raw, sizeof(raw)) != 1) return fx_report("CWD_UNKNOWN", id, "");
++    return fx_report(kind, id, raw);
+ }
+ 
+ /**/
+@@ -82,6 +228,30 @@
+     fx_socket = movefd((int)original);
+     if (fx_socket < 0) return;
+     fx_owner = getpid(); fx_peer = peer.pid;
++    if (getrandom(&fx_session, sizeof(fx_session), GRND_NONBLOCK) != sizeof(fx_session) || !fx_session) { fx_control_child(); return; }
++    {
++        struct stat st;
++        char *a = getenv("FX_TEST_AUDIT_FD"), *failure = getenv("FX_TEST_FAIL_REPORT");
++        if (a) {
++            long audit = strtol(a, &end, 10);
++            if (!*end && audit >= 3 && audit <= INT_MAX && !fstat(audit, &st) && S_ISFIFO(st.st_mode) &&
++                (fcntl(audit, F_GETFL) & O_ACCMODE) == O_WRONLY) {
++                int flags;
++                fx_audit_fd = movefd((int)audit);
++                flags = fx_audit_fd < 0 ? -1 : fcntl(fx_audit_fd, F_GETFL);
++                if (flags < 0 || fcntl(fx_audit_fd, F_SETFD, FD_CLOEXEC) ||
++                    fcntl(fx_audit_fd, F_SETFL, flags | O_NONBLOCK)) {
++                    if (fx_audit_fd >= 0) zclose(fx_audit_fd);
++                    fx_audit_fd = -1;
++                }
++            }
++        }
++        if (failure && strlen(failure) < sizeof(fx_fail_kind)) strcpy(fx_fail_kind, failure);
++        if (getenv("FX_TEST_FAIL_EAGAIN")) fx_fail_errno = EAGAIN;
++        fx_pressure_after = getenv("FX_TEST_PRESSURE_AFTER_MUTATION") != NULL;
++        unsetenv("FX_TEST_PRESSURE_AFTER_MUTATION");
++        unsetenv("FX_TEST_AUDIT_FD"); unsetenv("FX_TEST_FAIL_REPORT"); unsetenv("FX_TEST_FAIL_EAGAIN");
++    }
+     if (fcntl(fx_socket, F_SETFD, FD_CLOEXEC) ||
+         setsockopt(fx_socket, SOL_SOCKET, SO_PASSCRED, &yes, sizeof(yes))) fx_control_child();
+ #endif
+@@ -93,7 +263,7 @@
+ {
+     /* Called BEFORE consuming a tty or pushed byte. Old boundary epochs expire. */
+     if (fx_control_fd() < 0) return;
+-    if (fx_epoch >= 999999999U) { fx_broken = 1; fx_control_child(); return; }
++    if (fx_epoch >= 999999999U) { fx_drop(); return; }
+     ++fx_epoch;
+ }
+ 
+@@ -116,6 +286,16 @@
+     return -1;
+ }
+ 
++static int fx_token(const char *text, uint64_t *epoch)
++{
++    char sid[24], expected_sid[24], e[24], q[24], extra;
++    uint64_t sequence;
++    if (sscanf(text, "%23[^,],%23[^,],%23[^,]%c", sid, e, q, &extra) != 3 ||
++        !fx_number(e, epoch) || !fx_number(q, &sequence) || sequence > fx_sequence) return 0;
++    snprintf(expected_sid, sizeof(expected_sid), "%016llx", (unsigned long long)fx_session);
++    return !strcmp(sid, expected_sid) ? 1 : 2;
++}
++
+ /* Returns true only after the currently readable native request queue is drained.
+  * No callbacks, eval, stdin reads, shell strings or user hooks are used here. */
+ static int fx_drain(void)
+@@ -139,7 +319,7 @@
+         n = recvmsg(fx_socket, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 1;
+         if (n < 0 && errno == EINTR) { --batch; continue; }
+-        if (n < 0) { fx_control_child(); return 0; }
++        if (n < 0) { fx_drop(); return 0; }
+         /* recvmsg installs SCM_RIGHTS descriptors even for rejected frames.
+          * Close every delivered right before any error/credential return. */
+         for (cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
+@@ -152,7 +332,7 @@
+             if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_CREDENTIALS &&
+                 cm->cmsg_len == CMSG_LEN(sizeof(struct ucred))) sender = (struct ucred *)CMSG_DATA(cm);
+         }
+-        if (n <= 0 || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) { fx_control_child(); return 0; }
++        if (n <= 0 || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) { fx_drop(); return 0; }
+         if (rights) { fx_report("INVALID", 0, ""); continue; }
+         if (!sender || sender->pid != fx_peer || sender->uid != getuid()) {
+             fx_report("UNTRUSTED", 0, ""); continue;
+@@ -166,11 +346,22 @@
+         *body++ = 0;
+         if (!fx_number(idtext, &id)) { fx_report("INVALID", 0, ""); continue; }
+         if (!strcmp(packet, "CANCEL")) {
+-            if (id == fx_pending) { fx_pending = 0; fx_report("CANCELLED", id, ""); }
++            if (id == fx_pending) { fx_pending = 0; fx_record(id, "CANCELLED_LOCAL"); fx_report("CANCELLED", id, ""); }
+             else fx_report("NOT_PENDING", id, "");
+             continue;
+         }
+-        if (!strcmp(packet, "STATE")) { fx_pwd_report("STATE", id); continue; }
++        if (!strcmp(packet, "STATE")) { fx_observe("sample", 0, 0, 0); fx_pwd_report("STATE", id); continue; }
++        if (!strcmp(packet, "SNAPSHOT")) { fx_observe("query", 0, 1, id); continue; }
++        if (!strcmp(packet, "RESULT")) {
++            struct fx_outcome *entry = fx_find(id);
++            char body[4300], hex[4097];
++            if (!entry) { fx_report("OUTCOME_UNKNOWN", id, ""); continue; }
++            hex[0] = 0;
++            if (fx_utf8(entry->physical)) fx_encode(entry->physical, hex);
++            snprintf(body, sizeof(body), "%s,%llu,%llu,%s", entry->state,
++                (unsigned long long)entry->epoch, (unsigned long long)entry->sequence, hex);
++            fx_report("RESULT", id, body); continue;
++        }
+         if (strcmp(packet, "NAV") && strcmp(packet, "BOUNDARY") && strcmp(packet, "CHECK")) {
+             fx_report("INVALID", id, ""); continue;
+         }
+@@ -186,16 +377,26 @@
+             }
+             if (!valid) { fx_report("INVALID", id, ""); continue; }
+             target[len/2] = 0;
+-            if (target[0] != '/') { fx_report("INVALID", id, ""); continue; }
++            if (target[0] != '/' || !fx_utf8(target)) { fx_report("INVALID", id, ""); continue; }
+             operation = 1;
+         } else {
+             operation = !strcmp(packet, "BOUNDARY") ? 2 : 3;
+-            if (operation == 3 && !fx_number(body, &expected)) { fx_report("INVALID", id, ""); continue; }
++            if (operation == 3) {
++                int valid = fx_token(body, &expected);
++                if (valid != 1) { fx_report(valid == 2 ? "STALE_SESSION" : "INVALID", id, ""); continue; }
++            }
++        }
++        if (fx_pending) {
++            fx_record(fx_pending, "SUPERSEDED_LOCAL");
++            if (!fx_report("SUPERSEDED", fx_pending, "")) {
++                if (operation == 1) fx_record(id, "NOT_ATTEMPTED_LOST");
++                return 0; /* Do not install new pending work after channel loss. */
++            }
+         }
+-        if (fx_pending) fx_report("SUPERSEDED", fx_pending, "");
+         fx_operation = operation; fx_expected = expected;
+         if (operation == 1) strcpy(fx_path, target);
+         fx_pending = id; fx_unknown = 0;
++        if (operation == 1) fx_record(id, "QUEUED_LOCAL");
+         fx_report("QUEUED", id, "");
+     }
+     /* Bounded work; do NOT apply before unread cancellations. Poll will resume. */
+@@ -210,8 +411,9 @@
+     int saved_status;
+     uint64_t id;
+     if (fx_control_fd() < 0 || fx_broken) return 0;
+-    if (!fx_started) { fx_started = 1; fx_report("READY", 0, "5.9.2-native1"); }
+-    if (!fx_drain() || !fx_pending || !eligible) return 0;
++    if (!fx_started) { fx_started = 1; fx_report("READY", 0, "5.9.2-native2"); }
++    fx_observe("sample", 0, 0, 0);
++    if (!fx_drain() || !fx_pending || !eligible || fx_control_fd() < 0) return 0;
+     /* Unknown readiness is a failure, never an empty-queue predicate. */
+     p.fd = tty; p.events = POLLIN; p.revents = 0;
+     if (fx_force_unknown || poll(&p, 1, 0) < 0 || (p.revents & (POLLERR|POLLHUP|POLLNVAL))) {
+@@ -233,10 +435,26 @@
+         args[0] = metafy(fx_path, -1, META_DUP); args[1] = NULL;
+         saved_status = lastval;
+         queue_signals();
++        fx_inflight = id; fx_record(id, "MUTATING");
+         result = bin_cd("cd", args, &ops, BIN_CD); /* data; no parser or chpwd hooks */
+         zsfree(args[0]);
+         fx_control_input(); /* Cwd mutation also expires old boundary observations. */
+-        fx_pwd_report(result ? "FAILED" : "APPLIED", id);
++        fx_record(id, result ? "FAILED_LOCAL" : "APPLIED_LOCAL");
++        fx_inflight = 0;
++        if (fx_pressure_after && !result) {
++            /* TEST-ONLY bounded traffic generator, not an authorizing seam. */
++            char load[1025]; unsigned i;
++            memset(load, 'x', sizeof(load) - 1); load[sizeof(load) - 1] = 0;
++            for (i = 0; i < 64 && fx_control_fd() >= 0; ++i) fx_report("TEST_LOAD", id, load);
++        }
++        {
++            char physical[8192];
++            int known = fx_physical(physical, sizeof(physical)) == 1;
++            /* Local outcome survives unknown mapping. Empty address is explicit;
++             * never replace APPLIED/FAILED with a bare CWD_UNKNOWN frame. */
++            if (!fx_report(result ? "FAILED" : "APPLIED", id, known ? physical : ""))
++                fx_record(id, result ? "FAILED_UNREPORTED" : "APPLIED_UNREPORTED");
++        }
+         lastval = saved_status;
+         unqueue_signals();
+         return !result;
+--- a/Src/builtin.c
++++ b/Src/builtin.c
+@@ -1244,6 +1244,7 @@
+     setjobpwd();
+     pwd = new_pwd;
+     set_pwd_env();
++    fx_control_cwd(); /* observation only, before ordinary user hooks */
+ 
+     if (isset(INTERACTIVE) || isset(POSIXCD)) {
+ 	if (func != BIN_CD && isset(INTERACTIVE)) {
