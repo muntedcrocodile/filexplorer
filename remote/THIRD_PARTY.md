@@ -3,6 +3,8 @@
 This is the original SFTP dependency audit. The subsequent HTTPS transport graph,
 maintenance/security rationale, signatures and AndroidX initialization are audited
 separately in [WEBDAV-DEPENDENCIES.md](WEBDAV-DEPENDENCIES.md).
+The later SMBJ/MBassador pins, Android optional-class paths and packaged notices
+are audited in [SMB-DEPENDENCIES.md](SMB-DEPENDENCIES.md).
 
 ## Exact artifacts
 

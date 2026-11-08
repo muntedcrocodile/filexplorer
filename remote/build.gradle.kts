@@ -3,7 +3,10 @@ android {
     namespace = "dev.muntedcrocodile.filexplorer.remote"
     compileSdk = 37
     buildToolsVersion = "36.0.0"
-    defaultConfig { minSdk = 35 }
+    defaultConfig {
+        minSdk = 35
+        consumerProguardFiles("consumer-rules.pro")
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -24,6 +27,7 @@ dependencies {
     implementation(libs.kotlin.stdlib)
     implementation(libs.coroutines.core)
     implementation("com.hierynomus:sshj:0.41.2")
+    implementation("com.hierynomus:smbj:0.15.0")
     implementation("org.slf4j:slf4j-api:2.0.20")
     // Override SSHJ's historical defaults; lock the complete crypto set together.
     implementation("org.bouncycastle:bcprov-jdk18on:1.86")
@@ -33,6 +37,8 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:5.5.1")
     implementation("com.squareup.okio:okio:3.18.1")
     testImplementation(libs.junit)
+    // SMBJ declares this runtime-only; the compiled Android acceptance test imports @Handler.
+    androidTestImplementation("net.engio:mbassador:1.3.2")
     testRuntimeOnly("org.slf4j:slf4j-nop:2.0.20")
 }
 configurations.matching { it.name.contains("UnitTest") }.configureEach {
