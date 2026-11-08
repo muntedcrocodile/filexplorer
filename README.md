@@ -8,7 +8,7 @@ Every open directory must expose its full, exact path. Directory contents use a 
 
 ## Project status
 
-Requirements are being developed through a documented design interview. Implementation starts after the requirements and test expectations are settled and the specification is published to this repository's issue tracker.
+Functionality and test expectations are agreed through a documented interview. Multiple UI examples are being designed for review. Implementation follows the user's UI choices and publication of the final specification to this repository's issue tracker.
 
 - [Design interview and requirements](docs/design.md)
 - [Agreed functionality](docs/functionality.md)
