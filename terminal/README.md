@@ -101,3 +101,9 @@ locale; intentional ARM64-only ChromeOS ABI warning). Instrumentation APK compil
 but was not run. `llvm-readelf -l` reports `0x4000` for every JNI LOAD segment;
 `zipalign -c -P 16 -v 4` passes for the generated instrumentation APK. The actual
 integrated application APK still needs its own packaging and runtime acceptance.
+
+Follow-on evidence: [system mksh boundary feasibility](../docs/research/mksh-boundary-feasibility.md)
+records seven real-host counterexamples/observations, including mksh's limited
+parent-environment prompt hook. `tools/mksh_boundary_probe.py` is a negative host
+experiment, not a production hook. A packaged integrated shell requires a user
+decision and separate correctness/Android proof before changing shell selection.
