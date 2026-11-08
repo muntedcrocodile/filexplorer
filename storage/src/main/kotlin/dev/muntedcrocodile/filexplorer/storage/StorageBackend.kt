@@ -40,7 +40,12 @@ sealed interface DestinationExpectation {
     data object Absent : DestinationExpectation
     data class Existing(val expected: ObjectEvidence) : DestinationExpectation
 }
-data class MutationReceipt(val observed: DirectoryEntry?, val guarantee: MutationGuarantee)
+/** Separate from identity-race policy. SYNCED acknowledges successful required data and
+ * namespace sync for the observed destination, subject to filesystem/hardware guarantees;
+ * it is not absolute power-loss certification. Unknown backends MUST retain NOT_CONFIRMED. */
+enum class PublicationDurability { NOT_CONFIRMED, DATA_AND_NAMESPACE_SYNCED }
+data class MutationReceipt(val observed: DirectoryEntry?, val guarantee: MutationGuarantee,
+    val durability: PublicationDurability = PublicationDurability.NOT_CONFIRMED)
 /** Persist this and the latest inspect evidence after closing/flushing the writer. The initial
  * evidence becomes stale after writes. An operation ID is attribution, not authorization.
  */

@@ -222,6 +222,41 @@ class LocalStorageBackend(private val principalNames: PrincipalNames = AndroidPr
             is DestinationExpectation.Existing -> checkAt(p, expected.expected)
         }
     }
+    /** Called AFTER the namespace mutation, while both parent descriptors remain pinned.
+     * A failed sync/check is ambiguous, never permission for a move worker to delete source.
+     * Nonregular renames do not establish durability of an entire directory tree/link target.
+     */
+    private fun syncPublication(target: String, observed: DirectoryEntry, parents: List<String>): PublicationDurability {
+        if (observed.metadata.type.valueOrNull() != EntryType.REGULAR_FILE) return PublicationDurability.NOT_CONFIRMED
+        try {
+            val fd = openRegular(target, O_RDONLY)
+            try {
+                validateEvidence(evidence(Os.fstat(fd)), observed.evidence)
+                Os.fsync(fd)
+                for (parent in parents.distinct()) {
+                    val directory = Os.open(parent, O_RDONLY or O_NONBLOCK or O_CLOEXEC, 0)
+                    try {
+                        if (type(Os.fstat(directory)) != EntryType.DIRECTORY) unsupported("Pinned parent is not a directory")
+                        Os.fsync(directory)
+                    } finally { Os.close(directory) }
+                }
+                validateEvidence(evidence(Os.fstat(fd)), observed.evidence)
+                checkAt(target, observed.evidence)
+            } finally { Os.close(fd) }
+            return PublicationDurability.DATA_AND_NAMESPACE_SYNCED
+        } catch (e: Exception) {
+            fail(FailureCode.AMBIGUOUS_OUTCOME, "Publication changed namespace but sync/identity acknowledgement failed; reconcile")
+        }
+    }
+    private fun publicationReceipt(target: String, location: Location, expectedIdentity: String?, guarantee: MutationGuarantee,
+        parents: List<String>): MutationReceipt = try {
+        val observed = entry(location, Os.lstat(target))
+        if (expectedIdentity == null || observed.evidence.objectToken != expectedIdentity)
+            fail(FailureCode.AMBIGUOUS_OUTCOME, "Published identity changed; reconcile before cleanup")
+        MutationReceipt(observed, guarantee, syncPublication(target, observed, parents))
+    } catch (e: Exception) {
+        fail(FailureCode.AMBIGUOUS_OUTCOME, "Namespace changed but publication acknowledgement failed; reconcile")
+    }
     override suspend fun rename(source: SourceObject, parent: Location, rawName: String, destination: DestinationExpectation, guarantee: MutationGuarantee) = withContext(Dispatchers.IO) { guarded(source.location, true) {
         checked(guarantee); rawComponent(rawName)
         // rename(2) cannot enforce no-replace. Refuse instead of overwriting a concurrent arrival.
@@ -231,7 +266,7 @@ class LocalStorageBackend(private val principalNames: PrincipalNames = AndroidPr
             val a = child(from, File(sourcePath).name); val b = child(to, rawName)
             checkAt(a, source.expected); checkDestination(b, destination)
             Os.rename(a, b)
-            MutationReceipt(entry(local(child(path(parent), rawName)), Os.lstat(b)), guarantee)
+            publicationReceipt(b, local(child(path(parent), rawName)), source.expected.objectToken, guarantee, listOf(from, to))
         } }
     } }
     override suspend fun publish(stage: StagedObject, expected: ObjectEvidence, parent: Location, rawName: String, destination: DestinationExpectation, guarantee: MutationGuarantee): Outcome<MutationReceipt> {
@@ -247,10 +282,7 @@ class LocalStorageBackend(private val principalNames: PrincipalNames = AndroidPr
                 if (type(Os.lstat(a)) != EntryType.REGULAR_FILE) unsupported("No-replace publication supports regular staging files only")
                 // link(2) atomically fails EEXIST. Retain the staging name for journaled cleanup.
                 Os.link(a, b)
-                val published = entry(local(child(path(parent), rawName)), Os.lstat(b))
-                if (published.evidence.objectToken != expected.objectToken)
-                    fail(FailureCode.AMBIGUOUS_OUTCOME, "Published identity changed; reconcile before cleanup")
-                MutationReceipt(published, guarantee)
+                publicationReceipt(b, local(child(path(parent), rawName)), expected.objectToken, guarantee, listOf(from, to))
             } }
         } }
     }

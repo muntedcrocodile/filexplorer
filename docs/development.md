@@ -175,3 +175,15 @@ pins NDK 29.0.14206865 and CMake 3.22.1 and packages only ARM64 JNI. Its native
 linker options request 16-KiB alignment; verify final application APK packaging
 separately. No source-server execution or phone/ADB operation is needed for the
 host harness, JVM tests, lint or instrumentation APK compilation.
+
+## Durable jobs slice
+
+The `:jobs` library implements the storage `JobControlPort` for persisted create,
+checksum and regular-file copy/move work. It is not wired into the Activity.
+See [jobs integration, guarantees and remaining gaps](../jobs/README.md). Its host
+reconstruction tests reopen a real file journal; Android SQLite/local filesystem
+instrumentation is compiled separately and remains unexecuted. The scoped storage
+receipt extension separates acknowledged data/namespace sync from `CHECKED` race
+policy; move source deletion requires that acknowledgement as well as final
+SHA-256 read-back and source/destination revalidation. Other job types, full
+provider/SFTP mutations and Android execution remain unfinished normative scope.

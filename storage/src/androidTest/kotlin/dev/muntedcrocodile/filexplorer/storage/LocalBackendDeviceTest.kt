@@ -89,7 +89,23 @@ class LocalBackendDeviceTest : InstrumentationTestCase() {
         destination.delete()
         val receipt = value(backend.publish(stage, expected, location(directory), destination.name, DestinationExpectation.Absent, MutationGuarantee.CHECKED))
         assertEquals("prefix-tail", destination.readText()); assertNotNull(receipt.observed)
+        assertEquals(PublicationDurability.DATA_AND_NAMESPACE_SYNCED, receipt.durability)
         assertTrue(File((stage.location as Location.Local).navigationPath.value).exists()) // retained, journaled cleanup
+    }
+    fun testReplacementPublicationSyncsBothPinnedParentNamespaces() = runBlocking {
+        val stagingParent = File(directory, "staging").apply { mkdir() }
+        val outputParent = File(directory, "output").apply { mkdir() }
+        val stage = value(backend.stage(location(stagingParent), "replace-fixture"))
+        value(backend.openWrite(stage, null)).use { it.write("replacement".toByteArray()) }
+        val expected = value(backend.inspect(stage.location)).evidence
+        val destination = File(outputParent, "target").apply { writeText("old") }
+        val old = value(backend.inspect(location(destination)))
+        val receipt = value(backend.publish(stage, expected, location(outputParent), destination.name,
+            DestinationExpectation.Existing(old.evidence), MutationGuarantee.CHECKED))
+        assertEquals(PublicationDurability.DATA_AND_NAMESPACE_SYNCED, receipt.durability)
+        assertEquals(expected.objectToken, receipt.observed!!.evidence.objectToken)
+        assertEquals("replacement", destination.readText())
+        assertFalse(File((stage.location as Location.Local).navigationPath.value).exists())
     }
     fun testTenThousandEntriesStreamInBatchesAndCancellationStops() = runBlocking {
         repeat(10_000) { File(directory, "entry-$it").createNewFile() }
