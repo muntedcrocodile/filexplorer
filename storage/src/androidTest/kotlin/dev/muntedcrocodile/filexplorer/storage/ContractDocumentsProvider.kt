@@ -1,0 +1,85 @@
+package dev.muntedcrocodile.filexplorer.storage
+
+import android.database.Cursor
+import android.database.MatrixCursor
+import android.os.Bundle
+import android.os.CancellationSignal
+import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document as Doc
+import android.provider.DocumentsProvider
+import java.io.File
+import java.io.FileNotFoundException
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+/** Test-APK-only provider: opaque IDs, duplicate names, null metadata, virtual content and pipes. */
+class ContractDocumentsProvider : DocumentsProvider() {
+    companion object {
+        const val AUTHORITY = "dev.muntedcrocodile.filexplorer.storage.contract.documents"
+        const val ROOT = "root:opaque%/boundary"
+        const val FILE = "opaque/file:%2Fnot-a-path"
+        const val PIPE = "pipe:stream"
+        const val VIRTUAL = "virtual:no-bytes"
+        const val OUTSIDE = "outside:grant"
+    }
+    private data class Node(val name: String, val mime: String, val flags: Int, val file: File?)
+    private val nodes = ConcurrentHashMap<String, Node>()
+    override fun onCreate(): Boolean {
+        val storage = File(context!!.cacheDir, "contract-provider").apply { mkdirs() }
+        nodes[ROOT] = Node("grant root", Doc.MIME_TYPE_DIR, Doc.FLAG_DIR_SUPPORTS_CREATE, null)
+        nodes[FILE] = Node("duplicate\nname", "text/plain", Doc.FLAG_SUPPORTS_DELETE or Doc.FLAG_SUPPORTS_RENAME,
+            File(storage, "content").apply { writeText("abcdef") })
+        nodes[PIPE] = Node("duplicate\nname", "text/plain", 0, null)
+        nodes[VIRTUAL] = Node("virtual", "text/plain", Doc.FLAG_VIRTUAL_DOCUMENT, null)
+        nodes[OUTSIDE] = Node("outside", "text/plain", 0, null)
+        return true
+    }
+    override fun queryRoots(projection: Array<out String>?): Cursor = MatrixCursor(projection ?: arrayOf(DocumentsContract.Root.COLUMN_ROOT_ID)).apply {
+        val values = columnNames.map { if (it == DocumentsContract.Root.COLUMN_ROOT_ID) "fixture" else if (it == DocumentsContract.Root.COLUMN_DOCUMENT_ID) ROOT else null }
+        addRow(values)
+    }
+    private fun cursor(ids: List<String>, projection: Array<out String>?): Cursor {
+        val columns = projection ?: arrayOf(Doc.COLUMN_DOCUMENT_ID, Doc.COLUMN_DISPLAY_NAME, Doc.COLUMN_MIME_TYPE, Doc.COLUMN_FLAGS, Doc.COLUMN_SIZE, Doc.COLUMN_LAST_MODIFIED)
+        return MatrixCursor(columns).apply {
+            ids.forEach { id ->
+                val node = nodes[id] ?: throw FileNotFoundException()
+                addRow(columns.map { column -> when (column) {
+                    Doc.COLUMN_DOCUMENT_ID -> id; Doc.COLUMN_DISPLAY_NAME -> node.name; Doc.COLUMN_MIME_TYPE -> node.mime
+                    Doc.COLUMN_FLAGS -> node.flags; Doc.COLUMN_SIZE -> node.file?.length(); Doc.COLUMN_LAST_MODIFIED -> null
+                    else -> null
+                } })
+            }
+        }
+    }
+    override fun queryDocument(documentId: String, projection: Array<out String>?) = cursor(listOf(documentId), projection)
+    override fun queryChildDocuments(parentDocumentId: String, projection: Array<out String>?, sortOrder: String?): Cursor {
+        if (parentDocumentId != ROOT) throw FileNotFoundException()
+        return cursor(nodes.keys.filter { it != ROOT && it != OUTSIDE }.sorted(), projection)
+    }
+    override fun isChildDocument(parentDocumentId: String, documentId: String) = parentDocumentId == ROOT && documentId != OUTSIDE && nodes.containsKey(documentId)
+    override fun findDocumentPath(parentDocumentId: String?, childDocumentId: String): DocumentsContract.Path =
+        DocumentsContract.Path(null, if (childDocumentId == ROOT) listOf(ROOT) else listOf(ROOT, childDocumentId))
+    override fun createDocument(parentDocumentId: String, mimeType: String, displayName: String): String {
+        if (parentDocumentId != ROOT) throw FileNotFoundException()
+        val id = "new:${UUID.randomUUID()}"
+        val file = if (mimeType == Doc.MIME_TYPE_DIR) null else File(context!!.cacheDir, UUID.randomUUID().toString()).apply { createNewFile() }
+        nodes[id] = Node(displayName, mimeType, Doc.FLAG_SUPPORTS_WRITE or Doc.FLAG_SUPPORTS_DELETE or Doc.FLAG_SUPPORTS_RENAME, file)
+        return id
+    }
+    override fun openDocument(documentId: String, mode: String, signal: CancellationSignal?): ParcelFileDescriptor {
+        signal?.throwIfCanceled()
+        if (documentId == VIRTUAL) throw FileNotFoundException("Virtual")
+        if (documentId == PIPE) {
+            val pipe = ParcelFileDescriptor.createPipe()
+            Thread {
+                ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]).use { it.write("pipe-data".toByteArray()) }
+            }.start()
+            return pipe[0]
+        }
+        val node = nodes[documentId] ?: throw FileNotFoundException()
+        return ParcelFileDescriptor.open(node.file ?: throw FileNotFoundException(), ParcelFileDescriptor.parseMode(mode))
+    }
+    override fun deleteDocument(documentId: String) { error("Backend must refuse unversioned deletion before provider call") }
+    override fun renameDocument(documentId: String, displayName: String): String { error("Backend must refuse unversioned rename before provider call") }
+}

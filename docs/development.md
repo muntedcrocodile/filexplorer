@@ -130,3 +130,19 @@ UI tests, real PTY tests, or device validation. Remaining slices include all sto
 protocol IO, permissions/grants, durable state/jobs, archive/editor/search/cache/open/share,
 real terminal/emulator integration, selected Wrap UI, accessibility/performance testing,
 and private signed delivery. No claim of production readiness or all 74 stories is made.
+
+## Local/SAF backend slice
+
+The `:storage` Android library now supplies `BackendFileWorkspace`, the internal
+`StorageBackend`/`BackendRegistry` worker SPI, real local/document IO and
+`StorageAccess` grant helpers. This supersedes the foundation-only statement above
+that there are no production IO implementations; the Activity still has none wired
+in. Core model sources and the normative specification are unchanged.
+
+See [storage backend integration and limitations](storage-backends.md) for the exact
+SPI, durable-job injection, staging/recovery obligations and validation commands.
+In particular, generic SAF publish/rename/delete are refused even under `CHECKED`,
+and local symlink-directory browsing is not implemented. Do not treat this slice as
+completion of file jobs or provider operations. The library pins coroutines 1.10.2;
+its Gradle dependency locks include host tests and instrumentation compilation.
+Device/GrapheneOS acceptance remains the parent's separate responsibility.

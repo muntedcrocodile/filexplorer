@@ -1,0 +1,86 @@
+package dev.muntedcrocodile.filexplorer.storage
+
+import dev.muntedcrocodile.filexplorer.core.*
+import java.time.Instant
+
+/** INTERNAL worker SPI, not an application facade. Implementations must be cancellation aware.
+ * Names are raw single components, never display text. Evidence is issuer-specific and durable.
+ * Source links are never followed implicitly. Callers journal intent BEFORE every mutation.
+ */
+interface StorageBackend {
+    val id: String
+    fun accepts(location: Location): Boolean
+    suspend fun inspect(location: Location): Outcome<DirectoryEntry>
+    suspend fun capabilities(location: Location): Outcome<LocationCapabilities>
+    suspend fun parent(location: Location): Outcome<ParentNavigation>
+    suspend fun list(location: Location, emit: suspend (ListingEvent) -> Unit): Outcome<Unit>
+    suspend fun openRead(location: Location, expected: ObjectEvidence?, offset: Long): Outcome<ContentReader>
+    suspend fun create(parent: Location, rawName: String, kind: CreationKind): Outcome<DirectoryEntry>
+    suspend fun stage(parent: Location, operationId: String): Outcome<StagedObject>
+    /** Never truncate on reopen. Verify identity, revision, size AND retained prefix digest. */
+    suspend fun openWrite(stage: StagedObject, resume: ResumePoint?): Outcome<ContentWriter>
+    suspend fun rename(source: SourceObject, parent: Location, rawName: String,
+        destination: DestinationExpectation, guarantee: MutationGuarantee): Outcome<MutationReceipt>
+    suspend fun publish(stage: StagedObject, expected: ObjectEvidence, parent: Location, rawName: String,
+        destination: DestinationExpectation, guarantee: MutationGuarantee): Outcome<MutationReceipt>
+    suspend fun delete(source: SourceObject, guarantee: MutationGuarantee): Outcome<MutationReceipt>
+    suspend fun setMode(source: SourceObject, mode: PosixMode): Outcome<DirectoryEntry>
+    suspend fun setOwner(source: SourceObject, uid: Int?, gid: Int?): Outcome<DirectoryEntry>
+    suspend fun setModified(source: SourceObject, time: Instant): Outcome<DirectoryEntry>
+    suspend fun createLink(parent: Location, rawName: String, target: LinkTarget,
+        guarantee: MutationGuarantee = MutationGuarantee.CONDITIONAL): Outcome<DirectoryEntry>
+}
+
+/** CHECKED permits a disclosed race between final evidence check and pathname syscall.
+ * It must be an explicit policy choice. CONDITIONAL requires kernel/provider compare-and-act;
+ * unsupported implementations MUST refuse before mutation, never silently downgrade.
+ */
+enum class MutationGuarantee { CONDITIONAL, CHECKED }
+sealed interface DestinationExpectation {
+    data object Absent : DestinationExpectation
+    data class Existing(val expected: ObjectEvidence) : DestinationExpectation
+}
+data class MutationReceipt(val observed: DirectoryEntry?, val guarantee: MutationGuarantee)
+/** Persist this and the latest inspect evidence after closing/flushing the writer. The initial
+ * evidence becomes stale after writes. An operation ID is attribution, not authorization.
+ */
+data class StagedObject(val backendId: String, val operationId: String, val location: Location,
+    val initialEvidence: ObjectEvidence)
+data class ResumePoint(val expected: ObjectEvidence, val offset: Long, val prefixSha256: Digest) {
+    init { require(offset >= 0); require(prefixSha256.algorithm == ChecksumAlgorithm.SHA256) }
+}
+interface ContentWriter : AutoCloseable {
+    /** Writes exactly length or throws; no whole-file buffering. Serialize calls, close on exit. */
+    suspend fun write(buffer: ByteArray, offset: Int = 0, length: Int = buffer.size - offset)
+    /** Flushes storage where available and returns evidence for a durable checkpoint. */
+    suspend fun checkpoint(): ObjectEvidence
+    override fun close()
+}
+
+class BackendRegistry(backends: List<StorageBackend>) {
+    private val backends = backends.toList()
+    init { require(backends.map { it.id }.distinct().size == backends.size) }
+    fun resolve(location: Location): Outcome<StorageBackend> {
+        val matches = backends.filter { it.accepts(location) }
+        return when (matches.size) {
+            1 -> Outcome.Success(matches.single())
+            0 -> Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "No backend for location", location))
+            else -> Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Ambiguous backend registration", location))
+        }
+    }
+}
+
+/** Injectable durable engine port. No fake queue/IDs or successful no-op controls. */
+interface JobControlPort {
+    suspend fun submit(request: OperationRequest): Outcome<JobId>
+    suspend fun observe(id: JobId, emit: suspend (JobSnapshot) -> Unit): Outcome<Unit>
+    suspend fun jobs(): Outcome<List<JobSnapshot>>
+    suspend fun control(id: JobId, control: JobControl): Outcome<Unit>
+}
+object UnavailableJobs : JobControlPort {
+    private fun unavailable() = Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Durable job engine is not installed"))
+    override suspend fun submit(request: OperationRequest): Outcome<JobId> = unavailable()
+    override suspend fun observe(id: JobId, emit: suspend (JobSnapshot) -> Unit): Outcome<Unit> = unavailable()
+    override suspend fun jobs(): Outcome<List<JobSnapshot>> = unavailable()
+    override suspend fun control(id: JobId, control: JobControl): Outcome<Unit> = unavailable()
+}

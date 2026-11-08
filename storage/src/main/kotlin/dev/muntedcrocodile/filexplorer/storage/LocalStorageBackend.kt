@@ -1,0 +1,314 @@
+package dev.muntedcrocodile.filexplorer.storage
+
+import android.system.Os
+import android.system.OsConstants.*
+import android.system.StructStat
+import dev.muntedcrocodile.filexplorer.core.*
+import kotlinx.coroutines.*
+import java.io.File
+import java.io.FileDescriptor
+import java.math.BigInteger
+import java.nio.file.Files
+import java.nio.file.Paths
+import java.security.MessageDigest
+import java.time.Instant
+import java.util.UUID
+
+/** Android public-API implementation. Path mutations offer CHECKED only, never pretend that
+ * lstat + unlink/rename is a conditional syscall. Parents are pinned through /proc/self/fd.
+ * Object evidence is scoped to this boot, avoiding accidental inode reuse across reboots.
+ */
+class LocalStorageBackend(private val principalNames: PrincipalNames = AndroidPrincipalNames()) : StorageBackend {
+    override val id = "android-local-v1"
+    private val bootId by lazy { runCatching { File("/proc/sys/kernel/random/boot_id").readText().trim() }.getOrElse { "process-${UUID.randomUUID()}" } }
+    override fun accepts(location: Location) = location is Location.Local
+    private fun path(location: Location) = ((location as? Location.Local)?.navigationPath?.value
+        ?: fail(FailureCode.INVALID_INPUT, "Expected local location")).trimEnd('/').ifEmpty { "/" }
+    private fun local(path: String) = Location.Local(AbsolutePath(path))
+    private fun child(parent: String, name: String): String { rawComponent(name); return "${parent.trimEnd('/')}/$name" }
+    private fun instant(seconds: Long, nanos: Long) = Instant.ofEpochSecond(seconds, nanos)
+    private fun evidence(s: StructStat) = ObjectEvidence(
+        "$id:$bootId:${s.st_dev}:${s.st_ino}",
+        "${s.st_ctim.tv_sec}:${s.st_ctim.tv_nsec}:${s.st_mtim.tv_sec}:${s.st_mtim.tv_nsec}:${s.st_size}:${s.st_mode}:${s.st_uid}:${s.st_gid}:${s.st_nlink}",
+        Metadata.Reported(s.st_size.coerceAtLeast(0)), Metadata.Reported(instant(s.st_mtim.tv_sec, s.st_mtim.tv_nsec)),
+    )
+    private fun type(s: StructStat) = when (s.st_mode and S_IFMT) {
+        S_IFDIR -> EntryType.DIRECTORY; S_IFREG -> EntryType.REGULAR_FILE; S_IFLNK -> EntryType.SYMBOLIC_LINK
+        S_IFBLK -> EntryType.BLOCK_DEVICE; S_IFCHR -> EntryType.CHARACTER_DEVICE; S_IFIFO -> EntryType.FIFO
+        S_IFSOCK -> EntryType.SOCKET; else -> EntryType.OTHER
+    }
+    private fun emulated(path: String): Boolean {
+        val file = File(path)
+        val resolved = if (file.name in setOf("", ".", "..")) file.canonicalPath
+            else File(file.parentFile?.canonicalFile, file.name).path
+        return resolved == "/storage/emulated" || resolved.startsWith("/storage/emulated/") ||
+            resolved == "/mnt/runtime" || resolved.startsWith("/mnt/runtime/")
+    }
+    private fun entry(location: Location, s: StructStat = Os.lstat(path(location))): DirectoryEntry {
+        val p = path(location)
+        val synthetic = emulated(p)
+        fun <T> posix(value: T): Metadata<T> = if (synthetic)
+            Metadata.Synthetic(value, "Android emulated-storage access view; not underlying POSIX facts") else Metadata.Reported(value)
+        return DirectoryEntry(location, p.trimEnd('/').substringAfterLast('/').let { if (it in setOf("", ".", "..")) File(p).canonicalFile.name.ifEmpty { "/" } else it }, EntryMetadata(
+            type = Metadata.Reported(type(s)), mode = posix(PosixMode(s.st_mode and 0xFFF)),
+            linkCount = posix(s.st_nlink), owner = posix(Principal(s.st_uid.toLong(), principalNames.user(s.st_uid))),
+            group = posix(Principal(s.st_gid.toLong(), principalNames.group(s.st_gid))),
+            sizeBytes = if (s.st_size >= 0) Metadata.Reported(s.st_size) else unknown(),
+            modified = Metadata.Reported(instant(s.st_mtim.tv_sec, s.st_mtim.tv_nsec)),
+            accessed = Metadata.Reported(instant(s.st_atim.tv_sec, s.st_atim.tv_nsec)),
+            changed = Metadata.Reported(instant(s.st_ctim.tv_sec, s.st_ctim.tv_nsec)),
+            symlinkTarget = if (type(s) == EntryType.SYMBOLIC_LINK) Metadata.Reported(Os.readlink(p)) else unknown(),
+            resolvedLocalPath = runCatching { Metadata.Reported(AbsolutePath(File(p).canonicalPath)) }.getOrElse { unknown() },
+            inode = posix(BigInteger(java.lang.Long.toUnsignedString(s.st_ino))),
+            device = posix(BigInteger(java.lang.Long.toUnsignedString(s.st_dev))),
+            allocatedBlocks = if (s.st_blocks >= 0) Metadata.Reported(BlockCount(s.st_blocks, 512)) else unknown(),
+        ), evidence(s))
+    }
+    override suspend fun inspect(location: Location) = withContext(Dispatchers.IO) { guarded(location) { entry(location) } }
+    override suspend fun capabilities(location: Location) = withContext(Dispatchers.IO) { guarded(location) {
+        val p = path(location); val s = Os.lstat(p); val t = type(s)
+        val caps = mutableMapOf<Capability, CapabilitySupport>()
+        fun allow(vararg values: Capability) { values.forEach { caps[it] = CapabilitySupport.Supported } }
+        fun auth(vararg values: Capability) { values.forEach { caps[it] = CapabilitySupport.RequiresAuthorization("Kernel permissions are rechecked on execution") } }
+        if (t == EntryType.REGULAR_FILE && Os.access(p, R_OK)) allow(Capability.READ, Capability.SEEK_READ)
+        if (t == EntryType.REGULAR_FILE && Os.access(p, W_OK)) allow(Capability.WRITE, Capability.RESUME_WRITE)
+        if (t == EntryType.DIRECTORY) {
+            if (Os.access(p, R_OK or X_OK)) allow(Capability.LIST)
+            if (Os.access(p, W_OK or X_OK)) allow(Capability.CREATE_FILE, Capability.CREATE_DIRECTORY, Capability.SYMBOLIC_LINK)
+        }
+        if (!emulated(p)) { allow(Capability.POSIX_MODE); if (t != EntryType.SYMBOLIC_LINK) auth(Capability.CHMOD, Capability.CHOWN, Capability.SET_MODIFIED_TIME) }
+        caps[Capability.DELETE] = CapabilitySupport.Unavailable("Conditional identity-checked unlink unavailable; SPI offers explicit CHECKED policy")
+        caps[Capability.RENAME] = CapabilitySupport.Unavailable("Conditional identity-checked rename unavailable; SPI offers explicit CHECKED policy")
+        caps[Capability.ATOMIC_REPLACE] = CapabilitySupport.Unavailable("No public compare-and-replace syscall")
+        LocationCapabilities(caps)
+    } }
+    override suspend fun parent(location: Location) = withContext(Dispatchers.IO) { guarded(location) {
+        val p = path(location).trimEnd('/').ifEmpty { "/" }
+        if (p == "/") ParentNavigation.Boundary(BoundaryKind.FILESYSTEM_ROOT, "Filesystem root")
+        else {
+            // Keep symlink/.. navigation semantics; do not canonicalize the address.
+            val target = File(p).parent ?: "/"
+            if (!Os.access(target, X_OK)) ParentNavigation.Boundary(BoundaryKind.ACCESS_LIMIT, "Parent access denied")
+            else ParentNavigation.Available(local(target))
+        }
+    } }
+    override suspend fun list(location: Location, emit: suspend (ListingEvent) -> Unit): Outcome<Unit> = withContext(Dispatchers.IO) {
+        val result = guarded(location) {
+            val p = path(location)
+            if (type(Os.lstat(p)) != EntryType.DIRECTORY) unsupported("List requires a directory, not a symlink")
+            var total = 0L
+            Files.newDirectoryStream(Paths.get(p)).use { stream ->
+                val batch = ArrayList<DirectoryEntry>(128)
+                for (item in stream) {
+                    currentCoroutineContext().ensureActive()
+                    if (item != Paths.get(item.toString())) unsupported("Filename cannot be represented losslessly by the core String location model")
+                    val value = entry(local(child(p, item.fileName.toString())))
+                    total = Math.addExact(total, value.metadata.allocatedBlocks.valueOrNull()?.count ?: 0)
+                    batch += value
+                    if (batch.size == 128) { emit(ListingEvent.Entries(batch.toList())); batch.clear() }
+                }
+                if (batch.isNotEmpty()) emit(ListingEvent.Entries(batch.toList()))
+            }
+            emit(ListingEvent.Totals(Metadata.Reported(BlockCount(total, 512))))
+        }
+        if (result is Outcome.Failed) emit(ListingEvent.Incomplete(result.failure))
+        result
+    }
+    private fun openRegular(p: String, flags: Int): FileDescriptor {
+        // O_NONBLOCK prevents a swapped FIFO from blocking before fstat rejects it.
+        val fd = Os.open(p, flags or O_NOFOLLOW or O_CLOEXEC or O_NONBLOCK, 0)
+        try { if (type(Os.fstat(fd)) != EntryType.REGULAR_FILE) unsupported("Byte IO requires a regular file; links are preserved") }
+        catch (e: Exception) { Os.close(fd); throw e }
+        return fd
+    }
+    override suspend fun openRead(location: Location, expected: ObjectEvidence?, offset: Long): Outcome<ContentReader> = resourceIo {
+        guarded(location) {
+            if (offset < 0) fail(FailureCode.INVALID_INPUT, "Negative read offset")
+            val fd = openRegular(path(location), O_RDONLY)
+            try {
+                expected?.let { validateEvidence(evidence(Os.fstat(fd)), it) }
+                Os.lseek(fd, offset, SEEK_SET)
+                LocalReader(fd)
+            } catch (e: Exception) { Os.close(fd); throw e }
+        }
+    }
+    private class LocalReader(private val fd: FileDescriptor) : ContentReader {
+        @Volatile private var closed = false
+        override suspend fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            bounds(buffer, offset, length); check(!closed)
+            if (length == 0) return 0
+            return cancellableIo({ close() }) { Os.read(fd, buffer, offset, length).let { if (it == 0) -1 else it } }
+        }
+        @Synchronized override fun close() { if (!closed) { closed = true; Os.close(fd) } }
+    }
+    /** Pins the selected directory even if another process renames an ancestor. */
+    private inline fun <T> inParent(parent: Location, block: (String) -> T): T {
+        val fd = Os.open(path(parent), O_RDONLY or O_NONBLOCK or O_CLOEXEC, 0)
+        try {
+            if (type(Os.fstat(fd)) != EntryType.DIRECTORY) unsupported("Parent must be a directory")
+            // FileDescriptor has no public integer accessor. /proc resolution via dup PFD is public.
+            val parcel = android.os.ParcelFileDescriptor.dup(fd)
+            parcel.use { return block("/proc/self/fd/${it.fd}") }
+        } finally { Os.close(fd) }
+    }
+    override suspend fun create(parent: Location, rawName: String, kind: CreationKind) = withContext(Dispatchers.IO) { guarded(parent, true) {
+        rawComponent(rawName)
+        inParent(parent) { pinned ->
+            val target = child(pinned, rawName)
+            when (kind) {
+                CreationKind.EMPTY_FILE -> Os.close(Os.open(target, O_WRONLY or O_CREAT or O_EXCL or O_CLOEXEC or O_NOFOLLOW, 0x180))
+                CreationKind.DIRECTORY -> Os.mkdir(target, 0x1C0)
+            }
+            entry(local(child(path(parent), rawName)), Os.lstat(target))
+        }
+    } }
+    override suspend fun stage(parent: Location, operationId: String): Outcome<StagedObject> {
+        if (operationId.isBlank()) return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Operation ID required", parent))
+        return guarded(parent) {
+            val value = create(parent, ".filexplorer-${UUID.randomUUID()}.partial", CreationKind.EMPTY_FILE).get()
+            StagedObject(id, operationId, value.location, value.evidence)
+        }
+    }
+    override suspend fun openWrite(stage: StagedObject, resume: ResumePoint?) = resourceIo { guarded(stage.location) {
+        if (stage.backendId != id) fail(FailureCode.INVALID_INPUT, "Staging backend mismatch")
+        val fd = openRegular(path(stage.location), O_RDWR)
+        try {
+            val stat = Os.fstat(fd)
+            val expected = resume?.expected ?: stage.initialEvidence
+            validateEvidence(evidence(stat), expected)
+            if (stage.initialEvidence.objectToken != expected.objectToken) fail(FailureCode.CHANGED, "Staging identity changed")
+            val offset = resume?.offset ?: 0
+            if (stat.st_size != offset) fail(FailureCode.CHANGED, "Staging length differs from checkpoint")
+            if (resume != null) {
+                val hash = MessageDigest.getInstance("SHA-256"); val bytes = ByteArray(64 * 1024); var remaining = offset
+                while (remaining > 0) {
+                    currentCoroutineContext().ensureActive()
+                    val count = Os.read(fd, bytes, 0, minOf(bytes.size.toLong(), remaining).toInt())
+                    if (count <= 0) fail(FailureCode.CHANGED, "Retained prefix ended early")
+                    hash.update(bytes, 0, count); remaining -= count
+                }
+                if (hash.digest().joinToString("") { "%02x".format(it) } != resume.prefixSha256.hex)
+                    fail(FailureCode.CHANGED, "Retained prefix digest mismatch")
+                validateEvidence(evidence(Os.fstat(fd)), expected)
+            }
+            Os.lseek(fd, offset, SEEK_SET)
+            object : ContentWriter {
+                @Volatile private var closed = false
+                override suspend fun write(buffer: ByteArray, offset: Int, length: Int) {
+                    bounds(buffer, offset, length); check(!closed)
+                    var done = 0
+                    while (done < length) {
+                        currentCoroutineContext().ensureActive()
+                        val count = cancellableIo({ close() }) { Os.write(fd, buffer, offset + done, minOf(length - done, 64 * 1024)) }
+                        if (count <= 0) throw java.io.IOException("Write made no progress")
+                        done += count
+                    }
+                }
+                override suspend fun checkpoint(): ObjectEvidence = cancellableIo({ close() }) { Os.fsync(fd); evidence(Os.fstat(fd)) }
+                @Synchronized override fun close() { if (!closed) { closed = true; Os.close(fd) } }
+            }
+        } catch (e: Exception) { Os.close(fd); throw e }
+    } }
+    private fun checked(guarantee: MutationGuarantee) {
+        if (guarantee == MutationGuarantee.CONDITIONAL) unsupported("Android public API lacks conditional identity/version mutation")
+    }
+    private fun checkAt(p: String, expected: ObjectEvidence) { validateEvidence(evidence(Os.lstat(p)), expected) }
+    private fun checkDestination(p: String, expected: DestinationExpectation) {
+        when (expected) {
+            DestinationExpectation.Absent -> {
+                try { Os.lstat(p) } catch (e: android.system.ErrnoException) { if (e.errno == ENOENT) return else throw e }
+                fail(FailureCode.CONFLICT, "Destination exists")
+            }
+            is DestinationExpectation.Existing -> checkAt(p, expected.expected)
+        }
+    }
+    override suspend fun rename(source: SourceObject, parent: Location, rawName: String, destination: DestinationExpectation, guarantee: MutationGuarantee) = withContext(Dispatchers.IO) { guarded(source.location, true) {
+        checked(guarantee); rawComponent(rawName)
+        // rename(2) cannot enforce no-replace. Refuse instead of overwriting a concurrent arrival.
+        if (destination == DestinationExpectation.Absent) unsupported("No-replace rename requires renameat2 integration")
+        val sourcePath = path(source.location)
+        inParent(local(File(sourcePath).parent ?: "/")) { from -> inParent(parent) { to ->
+            val a = child(from, File(sourcePath).name); val b = child(to, rawName)
+            checkAt(a, source.expected); checkDestination(b, destination)
+            Os.rename(a, b)
+            MutationReceipt(entry(local(child(path(parent), rawName)), Os.lstat(b)), guarantee)
+        } }
+    } }
+    override suspend fun publish(stage: StagedObject, expected: ObjectEvidence, parent: Location, rawName: String, destination: DestinationExpectation, guarantee: MutationGuarantee): Outcome<MutationReceipt> {
+        if (stage.backendId != id || stage.initialEvidence.objectToken != expected.objectToken)
+            return Outcome.Failed(Failure(FailureCode.CHANGED, "Staging identity mismatch", stage.location))
+        if (destination is DestinationExpectation.Existing) return rename(SourceObject(stage.location, expected), parent, rawName, destination, guarantee)
+        return withContext(Dispatchers.IO) { guarded(stage.location, true) {
+            checked(guarantee); rawComponent(rawName)
+            val sourcePath = path(stage.location)
+            inParent(local(File(sourcePath).parent ?: "/")) { from -> inParent(parent) { to ->
+                val a = child(from, File(sourcePath).name); val b = child(to, rawName)
+                checkAt(a, expected)
+                if (type(Os.lstat(a)) != EntryType.REGULAR_FILE) unsupported("No-replace publication supports regular staging files only")
+                // link(2) atomically fails EEXIST. Retain the staging name for journaled cleanup.
+                Os.link(a, b)
+                val published = entry(local(child(path(parent), rawName)), Os.lstat(b))
+                if (published.evidence.objectToken != expected.objectToken)
+                    fail(FailureCode.AMBIGUOUS_OUTCOME, "Published identity changed; reconcile before cleanup")
+                MutationReceipt(published, guarantee)
+            } }
+        } }
+    }
+    override suspend fun delete(source: SourceObject, guarantee: MutationGuarantee) = withContext(Dispatchers.IO) { guarded(source.location, true) {
+        checked(guarantee)
+        val p = path(source.location)
+        if (p.trimEnd('/').isEmpty() || File(p).name in setOf(".", "..")) fail(FailureCode.INVALID_INPUT, "Cannot delete navigation boundary")
+        inParent(local(File(p).parent ?: "/")) { pinned ->
+            val target = child(pinned, File(p).name)
+            checkAt(target, source.expected)
+            Os.remove(target) // unlink for files/links; rmdir for empty directories
+        }
+        MutationReceipt(null, guarantee)
+    } }
+    private suspend fun metadataChange(source: SourceObject, action: (FileDescriptor) -> Unit) = withContext(Dispatchers.IO) { guarded(source.location, true) {
+        if (emulated(path(source.location))) unsupported("Emulated-storage POSIX facts are synthetic")
+        val fd = Os.open(path(source.location), O_RDONLY or O_NOFOLLOW or O_NONBLOCK or O_CLOEXEC, 0)
+        try {
+            val s = Os.fstat(fd)
+            if (type(s) !in setOf(EntryType.REGULAR_FILE, EntryType.DIRECTORY)) unsupported("Metadata action supports regular files/directories only")
+            validateEvidence(evidence(s), source.expected)
+            action(fd)
+            entry(source.location, Os.fstat(fd))
+        } finally { Os.close(fd) }
+    } }
+    override suspend fun setMode(source: SourceObject, mode: PosixMode) = metadataChange(source) { Os.fchmod(it, mode.bits) }
+    override suspend fun setOwner(source: SourceObject, uid: Int?, gid: Int?): Outcome<DirectoryEntry> {
+        if ((uid != null && uid < 0) || (gid != null && gid < 0) || (uid == null && gid == null))
+            return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Nonnegative owner/group ID required", source.location))
+        return metadataChange(source) { Os.fchown(it, uid ?: -1, gid ?: -1) }
+    }
+    override suspend fun setModified(source: SourceObject, time: Instant) = metadataChange(source) { fd ->
+        android.os.ParcelFileDescriptor.dup(fd).use { parcel ->
+            Files.setLastModifiedTime(Paths.get("/proc/self/fd/${parcel.fd}"), java.nio.file.attribute.FileTime.from(time))
+        }
+    }
+    override suspend fun createLink(parent: Location, rawName: String, target: LinkTarget, guarantee: MutationGuarantee) = withContext(Dispatchers.IO) { guarded(parent, true) {
+        rawComponent(rawName)
+        inParent(parent) { pinned ->
+            val dest = child(pinned, rawName)
+            when (target) {
+                is LinkTarget.Symbolic -> {
+                    if (target.rawTarget.isEmpty() || '\u0000' in target.rawTarget) fail(FailureCode.INVALID_INPUT, "Invalid symbolic link target")
+                    Os.symlink(target.rawTarget, dest)
+                }
+                is LinkTarget.Hard -> {
+                    checked(guarantee)
+                    val p = path(target.source.location)
+                    inParent(local(File(p).parent ?: "/")) { from ->
+                        val source = child(from, File(p).name)
+                        checkAt(source, target.source.expected)
+                        Os.link(source, dest)
+                        if (evidence(Os.lstat(dest)).objectToken != target.source.expected.objectToken)
+                            fail(FailureCode.AMBIGUOUS_OUTCOME, "Linked identity changed; reconcile destination")
+                    }
+                }
+            }
+            entry(local(child(path(parent), rawName)), Os.lstat(dest))
+        }
+    } }
+}
