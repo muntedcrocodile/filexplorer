@@ -1,10 +1,12 @@
 [versions]
+re2j = "1.8"
 agp = "9.2.1"
 kotlin = "2.4.21"
 coroutines = "1.10.2"
 junit = "4.13.2"
 
 [libraries]
+re2j = { module = "com.google.re2j:re2j", version.ref = "re2j" }
 kotlin-stdlib = { module = "org.jetbrains.kotlin:kotlin-stdlib", version.ref = "kotlin" }
 junit = { module = "junit:junit", version.ref = "junit" }
 coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }

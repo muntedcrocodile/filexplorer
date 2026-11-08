@@ -13,4 +13,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "FileXplorer"
-include(":core", ":app", ":storage", ":terminal", ":jobs", ":remote")
+include(":core", ":app", ":storage", ":terminal", ":jobs", ":remote", ":editor")
