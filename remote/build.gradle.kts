@@ -29,8 +29,16 @@ dependencies {
     implementation("org.bouncycastle:bcprov-jdk18on:1.86")
     implementation("org.bouncycastle:bcpkix-jdk18on:1.86")
     implementation("org.bouncycastle:bcutil-jdk18on:1.86")
+    // Gradle selects okhttp-android for production; host tests substitute only the JVM variant.
+    implementation("com.squareup.okhttp3:okhttp:5.5.1")
+    implementation("com.squareup.okio:okio:3.18.1")
     testImplementation(libs.junit)
     testRuntimeOnly("org.slf4j:slf4j-nop:2.0.20")
+}
+configurations.matching { it.name.contains("UnitTest") }.configureEach {
+    resolutionStrategy.dependencySubstitution {
+        substitute(module("com.squareup.okhttp3:okhttp")).using(module("com.squareup.okhttp3:okhttp-jvm:5.5.1"))
+    }
 }
 tasks.register("resolveRemoteDependencies") {
     description = "Resolve every remote configuration when updating reviewed dependency locks."

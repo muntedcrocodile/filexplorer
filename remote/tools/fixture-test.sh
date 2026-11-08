@@ -16,10 +16,12 @@ cleanup() {
     trap - EXIT
     "$fixture" scenario reset ssh >/dev/null || rc=1
     "$fixture" scenario reset sftp-only >/dev/null || rc=1
+    "$fixture" scenario reset webdav >/dev/null || rc=1
     "$fixture" stop || rc=1
     exit "$rc"
 }
 trap cleanup EXIT
 "$fixture" up
 "$fixture" scenario large-directory sftp-only >/dev/null
+"$fixture" scenario large-directory webdav >/dev/null
 ./gradlew :remote:testDebugUnitTest --rerun-tasks --console=plain "$@"

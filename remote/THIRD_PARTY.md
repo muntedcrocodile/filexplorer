@@ -1,5 +1,9 @@
 # Pinned protocol dependencies and Android evidence
 
+This is the original SFTP dependency audit. The subsequent HTTPS transport graph,
+maintenance/security rationale, signatures and AndroidX initialization are audited
+separately in [WEBDAV-DEPENDENCIES.md](WEBDAV-DEPENDENCIES.md).
+
 ## Exact artifacts
 
 The final graph uses `com.hierynomus:sshj:0.41.2`, `org.slf4j:slf4j-api:2.0.20`,
