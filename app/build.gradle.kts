@@ -17,7 +17,18 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     packaging.resources.merges += setOf("META-INF/LICENSE.md", "META-INF/NOTICE.md")
+    // The default service merge wins over excludes. Keep only the reviewed merge
+    // entries so the unused global smbfs provider can actually be excluded.
+    packaging.resources.merges.remove("/META-INF/services/**")
+    packaging.resources.merges.remove("META-INF/services/**")
+    packaging.resources.merges += setOf(
+        "META-INF/services/java.security.Provider",
+        "META-INF/services/kotlinx.coroutines.CoroutineExceptionHandler",
+        "META-INF/services/kotlinx.coroutines.internal.MainDispatcherFactory",
+    )
     packaging.resources.excludes += setOf("META-INF/versions/**", "META-INF/*.SF", "META-INF/*.RSA", "META-INF/*.DSA")
+    // SMB connections use the profile adapter, not automatic global smbfs discovery.
+    packaging.resources.excludes += "META-INF/services/java.nio.file.spi.FileSystemProvider"
 }
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 dependencies {
@@ -25,6 +36,7 @@ dependencies {
     implementation(project(":storage"))
     implementation(project(":jobs"))
     implementation(project(":editor"))
+    implementation(project(":search"))
     implementation(project(":remote"))
     implementation(project(":terminal"))
     implementation(libs.kotlin.stdlib)

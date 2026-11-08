@@ -44,6 +44,14 @@ and does not establish Android runtime or GrapheneOS acceptance.
 
 ## Toolchain selection and pinning
 
+The app disables automatic SMBJ NIO filesystem-provider discovery; SMB connections
+must use the profile adapter. Its packaging removes the broad default service merge
+and explicitly retains the reviewed coroutine/crypto merge entries before excluding
+`META-INF/services/java.nio.file.spi.FileSystemProvider`. Merge rules precede
+exclusions ([AOSP packaging rules](https://android.googlesource.com/platform/tools/base/+/studio-master-dev/build-system/gradle-core/src/main/java/com/android/build/gradle/internal/dsl/PackagingOptions.java)).
+New service-provider dependencies need packaging review. This removes registration,
+not library classes or required notices, and does not establish Android/R8 execution.
+
 - Gradle **9.5.1**, official wrapper with distribution SHA-256 verification.
 - Android Gradle Plugin **9.2.1**, using built-in Kotlin for the Android module.
 - Kotlin/JVM compiler and standard library **2.4.21**, Java/JVM target **17**.
