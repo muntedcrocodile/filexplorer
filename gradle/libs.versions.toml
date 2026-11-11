@@ -6,6 +6,12 @@ coroutines = "1.10.2"
 junit = "4.13.2"
 
 [libraries]
+archive-io = { module = "commons-io:commons-io", version = "2.20.0" }
+archive-lang = { module = "org.apache.commons:commons-lang3", version = "3.18.0" }
+archive-codec = { module = "commons-codec:commons-codec", version = "1.19.0" }
+archive-asm = { module = "org.ow2.asm:asm", version = "9.8" }
+archive-brotli = { module = "org.brotli:dec", version = "0.1.2" }
+archive-zstd = { module = "com.github.luben:zstd-jni", version = "1.5.7-4" }
 archive-compress = { module = "org.apache.commons:commons-compress", version = "1.28.0" }
 archive-zip4j = { module = "net.lingala.zip4j:zip4j", version = "2.11.6" }
 archive-xz = { module = "org.tukaani:xz", version = "1.12" }
