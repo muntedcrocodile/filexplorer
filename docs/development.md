@@ -3,7 +3,7 @@
 The integrated libraries do not complete FileXplorer v1. The functionality and
 specification remain authoritative; ADR-0007 records the user's packaged-zsh
 selection. The native Wrap activity now uses the retained local/SAF workspace,
-jobs, settings and explicit access flows. See the
+jobs, settings, the retained native editor/viewer, local same-shell terminal and explicit access flows. See the
 [application integration map](research/application-integration.md) for remaining flows.
 
 ## Build
@@ -40,13 +40,15 @@ is established. See [connection custody and recovery limits](../connections/READ
 `:workspace` is composed by the requested Application runtime. Retain its controller
 outside screen lifetimes, use its explicit scan handles/cancellation and await
 shutdown before replacing the store owner. It does not own the injected job engine
-or terminal sessions. All terminal states remain unavailable until real bridge
-integration; restoring a workspace triggers no listings, jobs or command replay.
+or terminal sessions. Android composition injects the Application-lifetime same-shell
+driver; explicit local enable resolves actual issuer capabilities. Unsupported contexts
+retain their original shell custody. Restoring a workspace triggers no listings, jobs or command replay.
 See [workspace integration and limits](../workspace/README.md).
 
 The app also packages `:archives`. Its private staging/materialization/creation
-services need an explicit application cache owner and caller consent; no archive
-screen, automatic extraction or job submission is registered. The app merges both
+services use an explicit application cache/admission owner and caller consent; the
+archive screen is still missing. Prepared file/tree outputs may be explicitly submitted
+through the real durable Copy facade, with retained ownership through unknown outcomes. The app merges both
 `.md` and `.txt` META-INF license/notice resources while retaining the existing
 service-discovery exclusion. Preserve all 12 archive-notices assets, the unique
 `META-INF/filexplorer-codec-modifications.txt` and four Apache NOTICE bodies.
@@ -65,8 +67,8 @@ construction. Uncertain archive submissions retain their private inputs; failed
 shutdown or persistence keeps ownership failed rather than permitting replacement.
 See [the application lifetime contract](../app/README.md). The all-files permission
 is now declared for the explicit UI settings flow; declaration is not a grant.
-The native Activity uses that requested runtime. Remote routing, live terminal
-workspace composition and platform continuation remain integration work.
+The native Activity uses that requested runtime, including the retained terminal facade
+across file-runtime reopen. Remote routing and platform continuation remain integration work.
 
 `:terminal` now depends on the source-built `:shell-runtime`. The app extracts its
 compressed native libraries through the installer and preserves the selected shell
@@ -74,10 +76,13 @@ executable's symbols. Execute only the immutable `nativeLibraryDir` executable;
 never copy an executable into writable app storage. The selected seven-module zsh
 includes audited basic completion without optional upstream Functions or compinit.
 Its private owner journal is under noBackupFilesDir. The bridge is same-shell only;
-the Activity still reports terminal integration unavailable until the workspace
-driver is connected. Neither source packaging nor host PTY evidence proves Android
-execution. See [bridge limits](research/terminal-production-bridge.md) and
-[completion selection](research/zsh-completion-selection.md).
+the driver and Activity now bind actual local leases/engines with the exact14-key strip.
+The separately authored standard-name terminal data is verified and deployed as private
+DATA ONLY for external programs; no executable is copied there. Neither source packaging
+nor host PTY/curses evidence proves Android execution. See [bridge limits](research/terminal-production-bridge.md) and
+[completion selection](research/zsh-completion-selection.md),
+[authored terminal data](../terminal/TERM-IMPLEMENTATION.md) and the
+[combined editor/package milestone](research/editor-terminfo-parent.json).
 
 During implementation, use the narrowest useful compile check and targeted tests
 for changed code. The maintainer owns broad integration/final validation at
