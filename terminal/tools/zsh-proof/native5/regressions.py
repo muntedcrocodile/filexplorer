@@ -26,7 +26,7 @@ class TokenAdapter:
 
 class CompatibilityShell(client.Shell):
     def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)  # asserts actual native4 READY
+        super().__init__(*args, **kwargs)  # asserts actual native5 READY
         self.sock = TokenAdapter(self.sock, self)
 
     def pump(self, *args, **kwargs):
