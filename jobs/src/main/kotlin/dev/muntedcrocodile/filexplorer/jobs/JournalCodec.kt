@@ -6,21 +6,30 @@ import java.io.*
 import java.time.Instant
 import java.security.MessageDigest
 
+internal data class DirectoryFinalMetadata(val mode: Metadata<PosixMode>, val modified: Metadata<Instant>,
+    val owner: Metadata<Principal>, val group: Metadata<Principal>)
 internal data class WorkItem(var snapshot: ItemSnapshot, var stage: StagedObject? = null,
     var name: String? = null, var replacement: ObservedObject? = null, var intent: String? = null,
     val abandoned: MutableList<StagedObject> = mutableListOf(), var durability: PublicationDurability = PublicationDurability.NOT_CONFIRMED,
-    var result: ObservedObject? = null, var editorInput: ObservedObject? = null)
+    var result: ObservedObject? = null, var editorInput: ObservedObject? = null,
+    var parentBinding: DirectoryBinding? = null, var sourceDirectoryEvidence: ObjectEvidence? = null,
+    var sourceDeleted: Boolean = false, var finalDirectory: ObservedObject? = null,
+    var finalDirectoryDurability: PublicationDurability = PublicationDurability.NOT_CONFIRMED, var finalDirectoryMetadata: DirectoryFinalMetadata? = null)
 internal data class WorkJob(val id: JobId, val request: OperationRequest, val guarantee: MutationGuarantee,
     var state: JobState, val items: MutableList<WorkItem>, val conflicts: MutableList<JobConflict> = mutableListOf(),
-    val failures: MutableList<Failure> = mutableListOf()) {
+    val failures: MutableList<Failure> = mutableListOf(), var binding: DirectoryBinding? = null, val plan: RecursivePlan? = null) {
     fun snapshot() = JobSnapshot(id, request, state, items.map { it.snapshot }, conflicts.toList(), failures.toList())
 }
 
 /** Versioned bounded binary records with a checksum. No Java object deserialization or display-address parsing. */
 internal object JournalCodec {
     fun encode(jobs: List<WorkJob>): ByteArray {
-        val payload = ByteArrayOutputStream().also { bytes -> Out(DataOutputStream(bytes)).apply {
-            n(2); list(jobs) { job ->
+        validate(jobs)
+        val payload = object : ByteArrayOutputStream() {
+            override fun write(b: Int) { require(count.toLong() + 33 <= 64L * 1024 * 1024); super.write(b) }
+            override fun write(b: ByteArray, off: Int, len: Int) { require(count.toLong() + len + 32 <= 64L * 1024 * 1024); super.write(b, off, len) }
+        }.also { bytes -> Out(DataOutputStream(bytes)).apply {
+            n(3); list(jobs) { job ->
                 s(job.id.value); request(job.request); s(job.guarantee.name); s(job.state.name)
                 list(job.items) { item ->
                     val v = item.snapshot
@@ -33,9 +42,13 @@ internal object JournalCodec {
                     s(item.durability.name)
                     opt(item.result, ::observed)
                     opt(item.editorInput, ::observed)
+                    opt(item.parentBinding, ::binding); opt(item.sourceDirectoryEvidence, ::evidence); b(item.sourceDeleted)
+                    opt(item.finalDirectory, ::observed); s(item.finalDirectoryDurability.name)
+                    opt(item.finalDirectoryMetadata) { metadata(it.mode) { n(it.bits) }; metadata(it.modified, ::instant); metadata(it.owner, ::principal); metadata(it.group, ::principal) }
                 }
                 list(job.conflicts) { s(it.id.value); source(it.source); observed(it.destination) }
                 list(job.failures, ::failure)
+                opt(job.binding, ::binding); opt(job.plan, ::plan)
             }
         } }.toByteArray()
         require(payload.size <= 64 * 1024 * 1024 - 32) { "Job journal size limit reached" }
@@ -47,21 +60,51 @@ internal object JournalCodec {
         require(MessageDigest.isEqual(bytes.copyOfRange(0, 32), MessageDigest.getInstance("SHA-256").digest(payload))) { "Corrupt job journal" }
         return In(DataInputStream(ByteArrayInputStream(payload))).run {
             val version = n()
-            require(version in 1..2) { "Unsupported journal version" }
+            require(version in 1..3) { "Unsupported journal version" }
             val jobs = list {
-                val id = JobId(s()); val request = request(); val guarantee = MutationGuarantee.valueOf(s()); val state = JobState.valueOf(s())
+                val id = JobId(s()); val request = request(version); val guarantee = MutationGuarantee.valueOf(s()); val state = JobState.valueOf(s())
                 val items = list {
                     val snapshot = ItemSnapshot(ItemId(s()), opt(::location), opt(::location), ItemState.valueOf(s()), l(), opt(::l),
                         opt(::checkpoint), list(::failure), list(::s), opt(::digest))
                     WorkItem(snapshot, opt { StagedObject(s(), s(), location(), evidence()) }, opt(::s), opt(::observed), opt(::s),
                         list { StagedObject(s(), s(), location(), evidence()) }.toMutableList(), PublicationDurability.valueOf(s()),
-                        if (version >= 2) opt(::observed) else null, if (version >= 2) opt(::observed) else null)
+                        if (version >= 2) opt(::observed) else null, if (version >= 2) opt(::observed) else null,
+                        if (version >= 3) opt(::binding) else null, if (version >= 3) opt(::evidence) else null,
+                        if (version >= 3) b() else false, if (version >= 3) opt(::observed) else null,
+                        if (version >= 3) PublicationDurability.valueOf(s()) else PublicationDurability.NOT_CONFIRMED,
+                        if (version >= 3) opt { DirectoryFinalMetadata(metadata { PosixMode(n()) }, metadata(::instant), metadata(::principal), metadata(::principal)) } else null)
                 }.toMutableList()
                 WorkJob(id, request, guarantee, state, items,
-                    list { JobConflict(ConflictId(s()), source(), observed()) }.toMutableList(), list(::failure).toMutableList())
+                    list { JobConflict(ConflictId(s()), source(), observed()) }.toMutableList(), list(::failure).toMutableList(),
+                    if (version >= 3) opt(::binding) else null, if (version >= 3) opt(::plan) else null)
             }
             require(input.available() == 0); require(jobs.map { it.id }.distinct().size == jobs.size)
+            validate(jobs)
             jobs
+        }
+    }
+    private fun validate(jobs: List<WorkJob>) {
+        require(jobs.size <= 1000 && jobs.map { it.id }.distinct().size == jobs.size)
+        for (job in jobs) {
+            require(job.items.size <= 100_000 && job.items.map { it.snapshot.id }.distinct().size == job.items.size)
+            require(job.items.all { it.snapshot.completedBytes >= 0 && (it.snapshot.totalBytes == null || it.snapshot.totalBytes!! >= 0) })
+            val plan = job.plan ?: continue
+            require(job.items.size == plan.nodes.size && plan.nodes.isNotEmpty())
+            require(plan.nodes.map { it.source.location }.distinct().size == plan.nodes.size)
+            for ((index, node) in plan.nodes.withIndex()) {
+                require(node.index == index && job.items[index].snapshot.source == node.source.location)
+                require(node.rawName.isNotEmpty() && node.rawName !in setOf(".", "..") && '\u0000' !in node.rawName)
+                require(node.source.expected.objectToken != null && node.source.expected.revisionToken != null)
+                require(node.type in setOf(EntryType.DIRECTORY, EntryType.REGULAR_FILE, EntryType.SYMBOLIC_LINK))
+                require((node.type == EntryType.SYMBOLIC_LINK) == (node.linkText != null))
+                if (node.parent == null) require(node.root == index) else {
+                    require(node.parent in 0 until index && plan.nodes[node.parent].type == EntryType.DIRECTORY)
+                    require(node.root == plan.nodes[node.parent].root)
+                }
+                var depth = 0; var parent = node.parent
+                while (parent != null) { depth++; parent = plan.nodes[parent].parent }
+                require(depth <= plan.limits.maxDepth)
+            }
         }
     }
     private class Out(val output: DataOutputStream) {
@@ -84,6 +127,14 @@ internal object JournalCodec {
             is Location.Remote -> { n(2); val e = v.endpoint; s(e.id.value); s(e.protocol.name); s(e.host); n(e.port); opt(e.share, ::s); s(v.path.value) }
             is Location.Archive -> { n(3); location(v.container); s(v.memberPath) }
         } }
+        fun binding(v: DirectoryBinding) { location(v.anchor.location); s(v.anchor.objectToken); list(v.descendants) { location(it.location); s(it.objectToken) } }
+        fun plan(v: RecursivePlan) {
+            n(v.limits.maxItems); n(v.limits.maxDepth); l(v.limits.maxBytes); n(v.limits.maxBatch); n(v.limits.maxTextUnits); l(v.knownBytes); n(v.unknownSizes)
+            list(v.nodes) { node ->
+                n(node.index); opt(node.parent, ::n); n(node.root); source(node.source); s(node.rawName); s(node.type.name)
+                metadata(node.mode) { n(it.bits) }; metadata(node.modified, ::instant); opt(node.linkText, ::s); metadata(node.owner, ::principal); metadata(node.group, ::principal)
+            }
+        }
         fun source(v: SourceObject) { location(v.location); evidence(v.expected) }
         fun principal(v: Principal) { opt(v.numericId, ::l); opt(v.name, ::s) }
         fun link(v: LinkTarget) { when (v) {
@@ -95,15 +146,15 @@ internal object JournalCodec {
         fun failure(v: Failure) { s(v.code.name); s(v.message); opt(v.location, ::location) }
         fun options(v: TransferOptions) { s(v.copyVerification.name); b(v.preserveModificationTime); b(v.preservePosixMode) }
         fun request(v: OperationRequest) { when (v) {
-            is OperationRequest.Create -> { n(0); location(v.parent); s(v.rawName); s(v.kind.name) }
+            is OperationRequest.Create -> { n(0); location(v.parent); s(v.rawName); s(v.kind.name); opt(v.expectedParent, ::binding) }
             is OperationRequest.Checksum -> { n(1); list(v.sources, ::source); s(v.algorithm.name) }
-            is OperationRequest.Copy -> { n(2); list(v.sources, ::source); location(v.destinationDirectory); options(v.options) }
-            is OperationRequest.Move -> { n(3); list(v.sources, ::source); location(v.destinationDirectory); options(v.options) }
-            is OperationRequest.Rename -> { n(4); source(v.source); s(v.newRawName) }
-            is OperationRequest.Delete -> { n(5); list(v.consent.sources, ::source); instant(v.consent.confirmedAt) }
+            is OperationRequest.Copy -> { n(2); list(v.sources, ::source); location(v.destinationDirectory); options(v.options); opt(v.expectedDestinationDirectory, ::binding) }
+            is OperationRequest.Move -> { n(3); list(v.sources, ::source); location(v.destinationDirectory); options(v.options); opt(v.expectedDestinationDirectory, ::binding) }
+            is OperationRequest.Rename -> { n(4); source(v.source); s(v.newRawName); opt(v.expectedParent, ::binding) }
+            is OperationRequest.Delete -> { n(5); list(v.consent.sources, ::source); instant(v.consent.confirmedAt); opt(v.consent.recursiveScope) { list(it, ::source) } }
             is OperationRequest.SetMode -> { n(6); source(v.source); n(v.mode.bits) }
             is OperationRequest.SetOwner -> { n(7); source(v.source); opt(v.owner, ::principal); opt(v.group, ::principal) }
-            is OperationRequest.CreateLink -> { n(8); location(v.parent); s(v.rawName); link(v.target) }
+            is OperationRequest.CreateLink -> { n(8); location(v.parent); s(v.rawName); link(v.target); opt(v.expectedParent, ::binding) }
             is OperationRequest.ReplaceContent -> { n(9); source(v.source); location(v.stagedContent); b(v.requireAtomic) }
         } }
         fun checkpoint(v: TransferCheckpoint) {
@@ -118,7 +169,7 @@ internal object JournalCodec {
         fun n() = input.readInt()
         fun l() = input.readLong()
         fun b() = input.readBoolean()
-        fun s(): String { val size = n(); require(size in 0..(1024 * 1024)); return CharArray(size) { input.readChar() }.concatToString() }
+        fun s(): String { val size = n(); require(size in 0..(1024 * 1024) && size <= input.available() / 2); return CharArray(size) { input.readChar() }.concatToString() }
         fun <T> opt(read: () -> T): T? = if (b()) read() else null
         fun <T> list(read: () -> T): List<T> { val count = n(); require(count in 0..100_000); return List(count) { read() } }
         fun instant() = Instant.ofEpochSecond(l(), n().toLong())
@@ -134,6 +185,14 @@ internal object JournalCodec {
             3 -> Location.Archive(locationAt(depth + 1), s())
             else -> error("Invalid location")
         } }
+        fun binding() = DirectoryBinding(DirectoryIdentity(location(), s()), list { DirectoryIdentity(location(), s()) })
+        fun plan(): RecursivePlan {
+            val limits = RecursiveJobLimits(n(), n(), l(), n(), n()); val bytes = l(); val unknown = n()
+            val nodes = list { PlannedNode(n(), opt(::n), n(), source(), s(), EntryType.valueOf(s()), metadata { PosixMode(n()) }, metadata(::instant), opt(::s), metadata(::principal), metadata(::principal)) }
+            require(nodes.size <= limits.maxItems && bytes in 0..limits.maxBytes && unknown in 0..nodes.size)
+            nodes.forEachIndexed { index, node -> require(node.index == index && (node.parent == null || node.parent in 0 until index) && node.root in 0..index) }
+            return RecursivePlan(nodes, limits, bytes, unknown)
+        }
         fun source() = SourceObject(location(), evidence())
         fun principal() = Principal(opt(::l), opt(::s))
         fun link(): LinkTarget = when (n()) {
@@ -143,16 +202,16 @@ internal object JournalCodec {
         fun digest() = Digest(ChecksumAlgorithm.valueOf(s()), s())
         fun failure() = Failure(FailureCode.valueOf(s()), s(), opt { location() })
         fun options() = TransferOptions(CopyVerification.valueOf(s()), b(), b())
-        fun request(): OperationRequest = when (n()) {
-            0 -> OperationRequest.Create(location(), s(), CreationKind.valueOf(s()))
+        fun request(version: Int): OperationRequest = when (n()) {
+            0 -> OperationRequest.Create(location(), s(), CreationKind.valueOf(s()), if (version >= 3) opt(::binding) else null)
             1 -> OperationRequest.Checksum(list(::source), ChecksumAlgorithm.valueOf(s()))
-            2 -> OperationRequest.Copy(list(::source), location(), options())
-            3 -> OperationRequest.Move(list(::source), location(), options())
-            4 -> OperationRequest.Rename(source(), s())
-            5 -> OperationRequest.Delete(PermanentDeletionConsent(list(::source), instant()))
+            2 -> OperationRequest.Copy(list(::source), location(), options(), if (version >= 3) opt(::binding) else null)
+            3 -> OperationRequest.Move(list(::source), location(), options(), if (version >= 3) opt(::binding) else null)
+            4 -> OperationRequest.Rename(source(), s(), if (version >= 3) opt(::binding) else null)
+            5 -> OperationRequest.Delete(PermanentDeletionConsent(list(::source), instant(), if (version >= 3) opt { list(::source) } else null))
             6 -> OperationRequest.SetMode(source(), PosixMode(n()))
             7 -> OperationRequest.SetOwner(source(), opt(::principal), opt(::principal))
-            8 -> OperationRequest.CreateLink(location(), s(), link())
+            8 -> OperationRequest.CreateLink(location(), s(), link(), if (version >= 3) opt(::binding) else null)
             9 -> OperationRequest.ReplaceContent(source(), location(), b())
             else -> error("Invalid request")
         }

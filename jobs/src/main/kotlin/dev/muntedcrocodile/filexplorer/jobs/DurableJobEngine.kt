@@ -14,7 +14,7 @@ import java.io.IOException
 
 /** Opting into CHECKED accepts the documented check-to-syscall race. This choice is persisted
  * at submit and is never changed on reconstruction. It does not supply missing backend evidence. */
-data class JobPolicy(val mutationGuarantee: MutationGuarantee = MutationGuarantee.CONDITIONAL)
+data class JobPolicy(val mutationGuarantee: MutationGuarantee = MutationGuarantee.CONDITIONAL, val recursiveLimits: RecursiveJobLimits = RecursiveJobLimits())
 
 /** Single-owner serial queue. Use open/shutdown from an IO context; FileWorkspace dispatches
  * port calls. User-content IO ONLY uses StorageBackend. No Android background-service promises. */
@@ -55,6 +55,17 @@ class DurableJobEngine private constructor(
                 val records = journal.load()?.let(JournalCodec::decode) ?: emptyList()
                 for (job in records) {
                     var uncertain = false
+                    val outputNeedsBinding = job.request is OperationRequest.Copy || job.request is OperationRequest.Move ||
+                        job.request is OperationRequest.Create || job.request is OperationRequest.CreateLink ||
+                        job.request is OperationRequest.Rename || job.request is OperationRequest.ReplaceContent
+                    if (outputNeedsBinding && job.binding == null) {
+                        for (item in job.items.filter { it.snapshot.state !in settledItems }) {
+                            uncertain = true
+                            item.snapshot = item.snapshot.copy(state = ItemState.NEEDS_ATTENTION,
+                                failures = item.snapshot.failures + Failure(FailureCode.AMBIGUOUS_OUTCOME, "Older unfinished output has no durable chosen-directory binding"))
+                        }
+                        if (uncertain) job.state = JobState.NEEDS_ATTENTION
+                    }
                     for (item in job.items) {
                         if (item.snapshot.state in settledItems) continue
                         if (item.intent != null || item.snapshot.checkpoint?.phase in setOf(TransferPhase.PUBLISHING, TransferPhase.DELETING_SOURCE)) {
@@ -115,17 +126,10 @@ class DurableJobEngine private constructor(
         Outcome.Success(action())
     } catch (e: Rejected) { Outcome.Failed(e.failure) }
       catch (e: IOException) { Outcome.Failed(Failure(FailureCode.IO, "Job journal unavailable")) }
+      catch (_: IllegalArgumentException) { Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Invalid job request or binding")) }
 
-    override suspend fun submit(request: OperationRequest): Outcome<JobId> = port {
-        val requestedBinding = when (request) {
-            is OperationRequest.Copy -> request.expectedDestinationDirectory
-            is OperationRequest.Move -> request.expectedDestinationDirectory
-            is OperationRequest.Create -> request.expectedParent
-            is OperationRequest.CreateLink -> request.expectedParent
-            is OperationRequest.Rename -> request.expectedParent
-            else -> null
-        }
-        if (requestedBinding != null) reject(FailureCode.UNSUPPORTED, "Bound-directory job executor is not installed yet")
+    override suspend fun submit(request: OperationRequest): Outcome<JobId> = port { submitFrozen(freezeRequest(request)) }
+    private suspend fun submitFrozen(request: OperationRequest): JobId {
         var editorInput: ObservedObject? = null
         val sources = when (request) {
             is OperationRequest.Copy -> request.sources
@@ -160,24 +164,60 @@ class DurableJobEngine private constructor(
         }.toList()
         if (sources.size > 10_000) reject(FailureCode.INVALID_INPUT, "Too many items for bounded journal")
         if (sources.map { it.location }.distinct().size != sources.size) reject(FailureCode.INVALID_INPUT, "Duplicate source locations")
+        val plan = try { when (request) {
+            is OperationRequest.Copy, is OperationRequest.Move -> RecursivePlanner(registry, policy.recursiveLimits).build(sources)
+            is OperationRequest.Delete -> request.consent.recursiveScope?.let { scope ->
+                if (scope.size > policy.recursiveLimits.maxItems || scope.map { it.location }.distinct().size != scope.size)
+                    reject(FailureCode.INVALID_INPUT, "Recursive consent has duplicate or excessive members")
+                val prepared = RecursivePlanner(registry, policy.recursiveLimits).build(sources)
+                if (prepared.nodes.map { it.source }.toSet() != scope.toSet())
+                    reject(FailureCode.CHANGED, "Recursive consent does not match exact complete tree membership")
+                prepared
+            }
+            else -> null
+        } } catch (e: PlanFailure) { throw Rejected(e.failure) }
+        val parent = when (request) {
+            is OperationRequest.Copy -> request.destinationDirectory
+            is OperationRequest.Move -> request.destinationDirectory
+            is OperationRequest.Create -> request.parent
+            is OperationRequest.CreateLink -> request.parent
+            is OperationRequest.Rename -> operationParent(request.source.location)
+            is OperationRequest.ReplaceContent -> operationParent(request.source.location)
+            else -> null
+        }
+        val explicit = when (request) {
+            is OperationRequest.Copy -> request.expectedDestinationDirectory
+            is OperationRequest.Move -> request.expectedDestinationDirectory
+            is OperationRequest.Create -> request.expectedParent
+            is OperationRequest.CreateLink -> request.expectedParent
+            is OperationRequest.Rename -> request.expectedParent
+            else -> null
+        }
+        val binding = parent?.let { captureBinding(it, explicit) }
+        if (binding != null && plan != null && plan.nodes.any { node -> node.type == EntryType.DIRECTORY &&
+                (node.source.location == binding.anchor.location || node.source.expected.objectToken == binding.anchor.objectToken) })
+            reject(FailureCode.INVALID_INPUT, "Destination cannot be inside a transferred source tree")
         val ownedRequest = when (request) {
-            is OperationRequest.Copy -> request.copy(sources = sources)
-            is OperationRequest.Move -> request.copy(sources = sources)
+            is OperationRequest.Copy -> request.copy(sources = sources, expectedDestinationDirectory = binding)
+            is OperationRequest.Move -> request.copy(sources = sources, expectedDestinationDirectory = binding)
+            is OperationRequest.Create -> request.copy(expectedParent = binding)
+            is OperationRequest.CreateLink -> request.copy(expectedParent = binding)
+            is OperationRequest.Rename -> request.copy(expectedParent = binding)
             is OperationRequest.Checksum -> request.copy(sources = sources)
-            is OperationRequest.Delete -> request.copy(consent = request.consent.copy(sources = sources))
+            is OperationRequest.Delete -> request.copy(consent = request.consent.copy(sources = sources, recursiveScope = request.consent.recursiveScope?.toList()))
             else -> request
         }
         val id = JobId(UUID.randomUUID().toString())
-        val items = (if (sources.isEmpty()) listOf<SourceObject?>(null) else sources).map {
+        val items = (plan?.nodes?.map { it.source } ?: if (sources.isEmpty()) listOf<SourceObject?>(null) else sources).map {
             WorkItem(ItemSnapshot(ItemId(UUID.randomUUID().toString()), it?.location, null, ItemState.PENDING, 0,
                 editorInput?.evidence?.sizeBytes?.valueOrNull() ?: it?.expected?.sizeBytes?.valueOrNull(), null, emptyList(), emptyList()), editorInput = editorInput)
         }.toMutableList()
         mutex.withLock {
             if (records.size >= 1000) reject(FailureCode.INVALID_INPUT, "Job history limit reached")
-            records[id] = WorkJob(id, ownedRequest, policy.mutationGuarantee, JobState.QUEUED, items)
+            records[id] = WorkJob(id, ownedRequest, policy.mutationGuarantee, JobState.QUEUED, items, binding = binding, plan = plan)
             commit()
         }
-        wake.trySend(Unit); id
+        wake.trySend(Unit); return id
     }
     override suspend fun jobs(): Outcome<List<JobSnapshot>> = port { mutex.withLock { records.values.map { it.snapshot() } } }
     override suspend fun observe(id: JobId, emit: suspend (JobSnapshot) -> Unit): Outcome<Unit> = port {
@@ -196,7 +236,7 @@ class DurableJobEngine private constructor(
                     job.items.filter { it.snapshot.state == ItemState.RUNNING }.forEach { it.snapshot = it.snapshot.copy(state = ItemState.PAUSED) }
                 }
                 JobControl.Resume -> {
-                    if (job.state != JobState.PAUSED) reject(FailureCode.INVALID_INPUT, "Only paused work can resume; uncertainty needs reconciliation")
+                    if (job.state != JobState.PAUSED || job.items.any { it.intent != null || it.snapshot.state == ItemState.NEEDS_ATTENTION }) reject(FailureCode.INVALID_INPUT, "Only safe paused work can resume; uncertainty needs reconciliation")
                     job.state = JobState.QUEUED
                 }
                 JobControl.Cancel -> {
@@ -215,7 +255,8 @@ class DurableJobEngine private constructor(
                             item.name = resolution.newRawName; item.replacement = null; item.snapshot = item.snapshot.copy(state = ItemState.PENDING)
                         }
                     }
-                    job.conflicts.remove(conflict); job.state = JobState.QUEUED
+                    job.conflicts.remove(conflict)
+                    job.state = if (job.items.any { it.intent != null }) JobState.NEEDS_ATTENTION else JobState.QUEUED
                 }
             }
             commit()
@@ -247,10 +288,11 @@ class DurableJobEngine private constructor(
         }
     }
     private suspend fun execute(job: WorkJob) {
-        for ((index, item) in job.items.withIndex()) {
+        if (job.plan != null) executeTree(job) else for ((index, item) in job.items.withIndex()) {
             try {
                 running(job)
                 if (item.snapshot.state in settledItems) continue
+                if (item.intent != null) reject(FailureCode.AMBIGUOUS_OUTCOME, "Unresolved mutation intent cannot be replayed", item.snapshot.source)
                 change { item.snapshot = item.snapshot.copy(state = ItemState.RUNNING) }
                 when (val request = job.request) {
                     is OperationRequest.Create -> create(job, item, request)
@@ -293,8 +335,10 @@ class DurableJobEngine private constructor(
         val existing = named(request.parent, request.rawName)
         if (existing != null) reject(FailureCode.CONFLICT, "Create destination already exists", existing.location)
         running(job); change { item.intent = "CREATE" }
-        val entry = backend(request.parent).create(request.parent, request.rawName, request.kind).value()
-        change { item.intent = null; item.snapshot = item.snapshot.copy(destination = entry.location, state = ItemState.COMPLETED) }
+        val receipt = backend(request.parent).create(outputBinding(job, item, request.parent), request.rawName, request.kind, job.guarantee).value()
+        val entry = receipt.observed ?: reject(FailureCode.AMBIGUOUS_OUTCOME, "Create returned no identity")
+        if (receipt.guarantee != job.guarantee) reject(FailureCode.AMBIGUOUS_OUTCOME, "Create returned a different guarantee")
+        finishDirect(item, entry, receipt.durability)
     }
     /** Persist the exact direct-operation request and intent under the same owner guard as
      * transfer phases. A lost reply remains unresolved on reopen, never guessed/replayed. */
@@ -319,16 +363,24 @@ class DurableJobEngine private constructor(
             EntryType.REGULAR_FILE, EntryType.SYMBOLIC_LINK -> Unit
             EntryType.DIRECTORY -> {
                 var nonempty = false
-                backend(source.location).list(source.location) { if (it is ListingEvent.Entries && it.entries.isNotEmpty()) nonempty = true }.value()
+                backend(source.location).list(source.location) { event -> when (event) {
+                    is ListingEvent.Entries -> if (event.entries.isNotEmpty()) nonempty = true
+                    is ListingEvent.Incomplete -> throw Rejected(event.failure)
+                    else -> Unit
+                } }.value()
                 if (nonempty) reject(FailureCode.UNSUPPORTED, "Recursive deletion is not implemented; directory retained", source.location)
             }
             else -> reject(FailureCode.UNSUPPORTED, "Deletion requires a known regular file, link or empty directory", source.location)
         }
+        checkSourceParent(job, item)
         beginDirect(job, item, "DELETE")
         val receipt = backend(source.location).delete(source, job.guarantee).value()
         if (receipt.guarantee != job.guarantee || receipt.observed != null)
             reject(FailureCode.AMBIGUOUS_OUTCOME, "Deletion returned an unexpected receipt", source.location)
-        finishDirect(item)
+        val parentProgress = sourceParentAfterDelete(job, item)
+        change { item.sourceDeleted = true; parentProgress?.let { it.first.sourceDirectoryEvidence = it.second } }
+        if (job.request is OperationRequest.Move) change { item.intent = null; item.snapshot = item.snapshot.copy(state = ItemState.COMPLETED) }
+        else finishDirect(item)
     }
     private suspend fun rename(job: WorkJob, item: WorkItem, request: OperationRequest.Rename) {
         inspect(request.source) // lstat-style evidence; do not read/follow the source link
@@ -340,7 +392,7 @@ class DurableJobEngine private constructor(
         destination(job, item, request.source, parent)
         beginDirect(job, item, "RENAME")
         val expected = item.replacement?.let { DestinationExpectation.Existing(it.evidence) } ?: DestinationExpectation.Absent
-        val receipt = backend(request.source.location).rename(request.source, parent, item.name!!, expected, job.guarantee).value()
+        val receipt = backend(request.source.location).rename(request.source, outputBinding(job, item, parent), item.name!!, expected, job.guarantee).value()
         val result = receipt.observed ?: reject(FailureCode.AMBIGUOUS_OUTCOME, "Rename returned no observed destination", request.source.location)
         if (receipt.guarantee != job.guarantee) reject(FailureCode.AMBIGUOUS_OUTCOME, "Rename changed the requested guarantee", result.location)
         sameIdentity(result, request.source)
@@ -392,14 +444,16 @@ class DurableJobEngine private constructor(
             }
         }
         beginDirect(job, item, "CREATE_LINK")
-        val result = backend(request.parent).createLink(request.parent, request.rawName, request.target, job.guarantee).value()
+        val receipt = backend(request.parent).createLink(outputBinding(job, item, request.parent), request.rawName, request.target, job.guarantee).value()
+        if (receipt.guarantee != job.guarantee) reject(FailureCode.AMBIGUOUS_OUTCOME, "Link returned a different guarantee")
+        val result = receipt.observed ?: reject(FailureCode.AMBIGUOUS_OUTCOME, "Link returned no identity")
         when (val target = request.target) {
             is LinkTarget.Hard -> sameIdentity(result, target.source)
             is LinkTarget.Symbolic -> if (result.metadata.type.valueOrNull() != EntryType.SYMBOLIC_LINK ||
                 result.metadata.symlinkTarget.valueOrNull() != target.rawTarget)
                 reject(FailureCode.AMBIGUOUS_OUTCOME, "Created symbolic-link text/type was not confirmed", result.location)
         }
-        finishDirect(item, result)
+        finishDirect(item, result, receipt.durability)
     }
     private suspend fun replaceContent(job: WorkJob, item: WorkItem, request: OperationRequest.ReplaceContent) {
         if (request.requireAtomic) reject(FailureCode.UNSUPPORTED, "Guaranteed atomic editor replacement is not implemented", request.source.location)
@@ -441,11 +495,21 @@ class DurableJobEngine private constructor(
     }
     private suspend fun named(parent: Location, name: String): DirectoryEntry? {
         val matches = mutableListOf<DirectoryEntry>()
-        backend(parent).list(parent) { if (it is ListingEvent.Entries) matches += it.entries.filter { entry -> entry.rawName == name } }.value()
+        var count = 0
+        backend(parent).list(parent) { event -> when (event) {
+            is ListingEvent.Incomplete -> throw Rejected(event.failure)
+            is ListingEvent.Entries -> {
+                count += event.entries.size
+                if (count > 100_000) reject(FailureCode.UNSUPPORTED, "Destination listing budget exhausted", parent)
+                matches += event.entries.filter { it.rawName == name }
+            }
+            else -> Unit
+        } }.value()
         if (matches.size > 1) reject(FailureCode.CONFLICT, "Multiple provider entries share destination name", parent)
         return matches.singleOrNull()
     }
     private suspend fun destination(job: WorkJob, item: WorkItem, source: SourceObject, parent: Location) {
+        outputBinding(job, item, parent)
         val existing = named(parent, item.name!!)
         if (existing?.location == source.location) reject(FailureCode.INVALID_INPUT, "Source and destination are the same location", source.location)
         val approved = item.replacement
@@ -474,7 +538,7 @@ class DurableJobEngine private constructor(
         }
         if (item.stage == null) {
             phase(job, item, TransferPhase.PREPARING, "STAGE")
-            val stage = dest.stage(parent, "${job.id.value}:${item.snapshot.id.value}").value()
+            val stage = dest.stage(outputBinding(job, item, parent), "${job.id.value}:${item.snapshot.id.value}", job.guarantee).value()
             change { item.stage = stage; item.intent = null; item.snapshot = item.snapshot.copy(checkpoint = item.snapshot.checkpoint!!.copy(
                 stagingObject = ObservedObject(stage.location, stage.initialEvidence), retainedBytes = 0, retainedPrefixDigest = null)) }
         }
@@ -485,7 +549,7 @@ class DurableJobEngine private constructor(
         if (writer is Outcome.Failed && writer.failure.code == FailureCode.UNSUPPORTED && resumed) {
             // Retain abandoned stage identities in the journal; never delete an unvalidated partial.
             change { item.abandoned += stage; item.stage = null; item.intent = "STAGE" }
-            stage = dest.stage(parent, "${job.id.value}:${item.snapshot.id.value}").value()
+            stage = dest.stage(outputBinding(job, item, parent), "${job.id.value}:${item.snapshot.id.value}", job.guarantee).value()
             change { item.stage = stage; item.intent = null; item.snapshot = item.snapshot.copy(completedBytes = 0, checkpoint = cp.copy(
                 retainedBytes = 0, retainedPrefixDigest = null, stagingObject = ObservedObject(stage.location, stage.initialEvidence))) }
             cp = item.snapshot.checkpoint!!; resumed = false
@@ -507,6 +571,10 @@ class DurableJobEngine private constructor(
                     running(job); val n = input.read(buffer); if (n < 0) break
                     running(job)
                     if (n == 0) reject(FailureCode.IO, "Reader made no progress")
+                    job.plan?.let { plan ->
+                        val others = job.items.filter { it !== item }.sumOf { it.snapshot.completedBytes }
+                        if (count > plan.limits.maxBytes - others - n) reject(FailureCode.UNSUPPORTED, "Actual transfer-byte budget exhausted", source.location)
+                    }
                     output.write(buffer, 0, n); hash.update(buffer, 0, n); count = Math.addExact(count, n.toLong())
                     val evidence = output.checkpoint()
                     change { item.snapshot = item.snapshot.copy(completedBytes = count, checkpoint = item.snapshot.checkpoint!!.copy(
@@ -538,7 +606,7 @@ class DurableJobEngine private constructor(
         inspect(source)
         phase(job, item, TransferPhase.PUBLISHING, "PUBLISH")
         val expectation = item.replacement?.let { DestinationExpectation.Existing(it.evidence) } ?: DestinationExpectation.Absent
-        val result = dest.publish(stage, item.snapshot.checkpoint!!.stagingObject!!.evidence, parent, item.name!!, expectation, job.guarantee).value()
+        val result = dest.publish(stage, item.snapshot.checkpoint!!.stagingObject!!.evidence, outputBinding(job, item, parent), item.name!!, expectation, job.guarantee).value()
         if (result.guarantee != job.guarantee) reject(FailureCode.AMBIGUOUS_OUTCOME, "Backend returned a different mutation guarantee", parent)
         val published = result.observed ?: reject(FailureCode.AMBIGUOUS_OUTCOME, "Publication returned no identity", parent)
         change { item.intent = null; item.durability = result.durability; item.snapshot = item.snapshot.copy(destination = published.location, checkpoint = item.snapshot.checkpoint!!.copy(
@@ -551,10 +619,15 @@ class DurableJobEngine private constructor(
             change { item.snapshot = item.snapshot.copy(checkpoint = item.snapshot.checkpoint!!.copy(verification = verified)) }
             inspect(source)
             strong(backend(published.location).inspect(published.location).value().evidence, verified.destination.evidence, published.location)
+            outputBinding(job, item, parent)
+            checkSourceParent(job, item)
+            strong(backend(published.location).inspect(published.location).value().evidence, verified.destination.evidence, published.location)
             phase(job, item, TransferPhase.DELETING_SOURCE, "DELETE_SOURCE")
             val deletion = backend(source.location).delete(source, job.guarantee).value()
             if (deletion.guarantee != job.guarantee) reject(FailureCode.AMBIGUOUS_OUTCOME, "Backend returned a different deletion guarantee", source.location)
-            change { item.intent = null; item.snapshot = item.snapshot.copy(checkpoint = item.snapshot.checkpoint!!.copy(sourceDeletionConfirmed = true)) }
+            val parentProgress = sourceParentAfterDelete(job, item)
+            change { item.intent = null; item.sourceDeleted = true; parentProgress?.let { it.first.sourceDirectoryEvidence = it.second }
+                item.snapshot = item.snapshot.copy(checkpoint = item.snapshot.checkpoint!!.copy(sourceDeletionConfirmed = true)) }
         } else if (verifyFinal) {
             if (item.durability != PublicationDurability.DATA_AND_NAMESPACE_SYNCED)
                 reject(FailureCode.AMBIGUOUS_OUTCOME, "Editor publication durability was not confirmed; reconcile destination", published.location)
@@ -574,6 +647,7 @@ class DurableJobEngine private constructor(
             while (true) {
                 running(job); val n = input.read(buffer); if (n < 0) break
                 if (n == 0) reject(FailureCode.IO, "Reader made no progress")
+                if (n > bytes - count) reject(FailureCode.CHANGED, "Destination exceeds expected read-back byte count", observed.location)
                 hash.update(buffer, 0, n); count = Math.addExact(count, n.toLong())
             }
         }
@@ -608,4 +682,287 @@ class DurableJobEngine private constructor(
             else change { item.snapshot = item.snapshot.copy(metadataLosses = item.snapshot.metadataLosses + "Modification time unavailable") }
         }
     }
+    private suspend fun operationParent(location: Location): Location = when (val parent = backend(location).parent(location).value()) {
+        is ParentNavigation.Available -> parent.location
+        is ParentNavigation.Boundary -> reject(FailureCode.UNSUPPORTED, "Operation has no accessible parent", location)
+    }
+    private suspend fun captureBinding(parent: Location, expected: DirectoryBinding?): DirectoryBinding {
+        val binding = expected?.copy(descendants = expected.descendants.toList()) ?: run {
+            val observed = backend(parent).inspect(parent).value()
+            if (observed.metadata.type.valueOrNull() != EntryType.DIRECTORY) reject(FailureCode.UNSUPPORTED, "Destination is not a directory", parent)
+            val token = observed.evidence.objectToken ?: reject(FailureCode.UNSUPPORTED, "Destination lacks stable directory identity", parent)
+            DirectoryBinding(DirectoryIdentity(parent, token))
+        }
+        if (binding.parent.location != parent) reject(FailureCode.CHANGED, "Chosen directory does not match request parent", parent)
+        validateBinding(binding)
+        return binding
+    }
+    private suspend fun validateBinding(binding: DirectoryBinding) {
+        val chain = listOf(binding.anchor) + binding.descendants
+        val owner = backend(binding.anchor.location).id
+        for ((index, expected) in chain.withIndex()) {
+            if (backend(expected.location).id != owner) reject(FailureCode.UNSUPPORTED, "Binding crosses backend ownership", expected.location)
+            val actual = backend(expected.location).inspect(expected.location).value()
+            if (actual.evidence.objectToken == null)
+                reject(FailureCode.UNSUPPORTED, "Binding requires a positively identified directory", expected.location)
+            if (actual.location != expected.location || actual.evidence.objectToken != expected.objectToken || actual.metadata.type.valueOrNull() != EntryType.DIRECTORY)
+                reject(FailureCode.CHANGED, "Chosen directory object changed", expected.location)
+            if (index > 0 && operationParent(expected.location) != chain[index - 1].location)
+                reject(FailureCode.CHANGED, "Binding does not have the exact direct parent relationship", expected.location)
+        }
+    }
+    private suspend fun outputBinding(job: WorkJob, item: WorkItem, parent: Location): DirectoryBinding {
+        val binding = item.parentBinding ?: job.binding ?: reject(FailureCode.AMBIGUOUS_OUTCOME, "No durable chosen output directory", parent)
+        if (binding.parent.location != parent) reject(FailureCode.CHANGED, "Output parent differs from durable binding", parent)
+        validateBinding(binding)
+        return binding
+    }
+    private fun plannedSource(job: WorkJob, node: PlannedNode): SourceObject =
+        if (node.type == EntryType.DIRECTORY) node.source.copy(expected = job.items[node.index].sourceDirectoryEvidence ?: node.source.expected) else node.source
+    private fun itemNode(job: WorkJob, item: WorkItem): PlannedNode? = job.plan?.nodes?.get(job.items.indexOf(item))
+    /** Validate exact remaining membership. Only a just-acknowledged known child deletion permits
+     * a new directory revision; a leaf's original expected evidence is NEVER refreshed. */
+    private suspend fun sourceDirectory(job: WorkJob, node: PlannedNode, deleting: WorkItem? = null): ObjectEvidence {
+        val source = plannedSource(job, node)
+        val before = backend(source.location).inspect(source.location).value()
+        if (before.evidence.objectToken != node.source.expected.objectToken || before.metadata.type.valueOrNull() != EntryType.DIRECTORY || before.metadata.mode != node.mode || before.metadata.owner != node.owner || before.metadata.group != node.group)
+            reject(FailureCode.CHANGED, "Planned directory identity/type/mode/ownership changed", source.location)
+        if (deleting == null) strong(before.evidence, source.expected, source.location)
+        val expected = job.plan!!.nodes.filter { it.parent == node.index && !job.items[it.index].sourceDeleted && job.items[it.index] !== deleting }
+            .associate { it.source.location to plannedSource(job, it).expected }
+        val seen = HashSet<Location>()
+        backend(source.location).list(source.location) { event -> when (event) {
+            is ListingEvent.Incomplete -> throw Rejected(event.failure)
+            is ListingEvent.Entries -> for (entry in event.entries) {
+                if (deleting == null) running(job) else { currentCoroutineContext().ensureActive(); mutex.withLock { requireUsable() } }
+                val evidence = expected[entry.location] ?: reject(FailureCode.CHANGED, "New or unplanned source child; consent not expanded", entry.location)
+                if (!seen.add(entry.location)) reject(FailureCode.CHANGED, "Duplicate source child", entry.location)
+                strong(entry.evidence, evidence, entry.location)
+            }
+            else -> Unit
+        } }.value()
+        if (seen != expected.keys) reject(FailureCode.CHANGED, "Planned source membership changed", source.location)
+        val after = backend(source.location).inspect(source.location).value()
+        strong(after.evidence, before.evidence, source.location)
+        return after.evidence
+    }
+    private suspend fun checkSourceParent(job: WorkJob, item: WorkItem) {
+        val node = itemNode(job, item) ?: return
+        node.parent?.let { sourceDirectory(job, job.plan!!.nodes[it]) }
+    }
+    private suspend fun sourceParentAfterDelete(job: WorkJob, item: WorkItem): Pair<WorkItem, ObjectEvidence>? {
+        val node = itemNode(job, item) ?: return null
+        val parent = node.parent ?: return null
+        return job.items[parent] to sourceDirectory(job, job.plan!!.nodes[parent], item)
+    }
+    private suspend fun executeTree(job: WorkJob) {
+        val plan = job.plan!!
+        suspend fun executeNode(node: PlannedNode) {
+            val item = job.items[node.index]
+            running(job)
+            if (item.snapshot.state == ItemState.SKIPPED) {
+                change { plan.nodes.filter { it.root == node.root && it.index > node.index }.filter { candidate ->
+                    var parent = candidate.parent
+                    while (parent != null && parent != node.index) parent = plan.nodes[parent].parent
+                    parent == node.index
+                }.forEach { child -> if (job.items[child.index].snapshot.state !in settledItems) job.items[child.index].snapshot = job.items[child.index].snapshot.copy(state = ItemState.SKIPPED) } }
+                return
+            }
+            if (item.snapshot.state == ItemState.COMPLETED || item.sourceDeleted) return
+            try {
+                if (item.intent != null) reject(FailureCode.AMBIGUOUS_OUTCOME, "Unresolved tree mutation intent cannot be replayed", node.source.location)
+                change { item.snapshot = item.snapshot.copy(state = ItemState.RUNNING) }
+                val source = plannedSource(job, node)
+                if (node.type == EntryType.DIRECTORY) sourceDirectory(job, node) else inspect(source)
+                if (job.request is OperationRequest.Delete) {
+                    for (child in plan.nodes.filter { it.parent == node.index }) executeNode(child)
+                    if (plan.nodes.any { it.parent == node.index && !job.items[it.index].sourceDeleted })
+                        reject(FailureCode.CHANGED, "Unfinished or retained descendant; directory deletion refused", source.location)
+                    delete(job, item, plannedSource(job, node))
+                    return
+                }
+                if (item.parentBinding == null) {
+                    val parentBinding = if (node.parent == null) job.binding!! else createdBinding(job.items[node.parent])
+                    change { item.parentBinding = parentBinding }
+                }
+                val parent = item.parentBinding!!.parent.location
+                val options = when (val request = job.request) { is OperationRequest.Copy -> request.options; is OperationRequest.Move -> request.options; else -> error("Not a tree transfer") }
+                val move = job.request is OperationRequest.Move
+                when (node.type) {
+                    EntryType.REGULAR_FILE -> transfer(job, item, source, parent, options, move)
+                    EntryType.SYMBOLIC_LINK -> transferLink(job, item, node, parent, options, move)
+                    EntryType.DIRECTORY -> {
+                        if (item.name == null) change { item.name = node.rawName }
+                        if (item.result == null) {
+                            destination(job, item, source, parent)
+                            if (item.replacement != null) reject(FailureCode.UNSUPPORTED, "Directory replacement/merge is not implemented; choose Skip or KeepBoth", parent)
+                            beginDirect(job, item, "CREATE_DIRECTORY")
+                            val receipt = backend(parent).create(outputBinding(job, item, parent), item.name!!, CreationKind.DIRECTORY, job.guarantee).value()
+                            val created = receipt.observed ?: reject(FailureCode.AMBIGUOUS_OUTCOME, "Created directory has no identity")
+                            if (receipt.guarantee != job.guarantee || created.metadata.type.valueOrNull() != EntryType.DIRECTORY || created.evidence.objectToken == null)
+                                reject(FailureCode.AMBIGUOUS_OUTCOME, "Created directory result is unconfirmed")
+                            change { item.intent = null; item.result = ObservedObject(created.location, created.evidence); item.durability = receipt.durability; item.snapshot = item.snapshot.copy(destination = created.location) }
+                        }
+                        validateBinding(createdBinding(item))
+                        for (child in plan.nodes.filter { it.parent == node.index }) executeNode(child)
+                        if (plan.nodes.any { it.parent == node.index && job.items[it.index].snapshot.state !in settledItems })
+                            reject(FailureCode.CHANGED, "Descendant needs attention; source directory retained", source.location)
+                        finalizeDirectory(job, item, node, options, move)
+                    }
+                    else -> reject(FailureCode.UNSUPPORTED, "Unsupported planned node")
+                }
+            } catch (e: Stop) { throw e }
+              catch (e: JournalFault) { throw e }
+              catch (e: CancellationException) { throw e }
+              catch (e: Exception) {
+                val failure = if (e is Rejected) e.failure else Failure(FailureCode.IO, "Recursive node IO failed", node.source.location)
+                change { item.snapshot = item.snapshot.copy(state = ItemState.NEEDS_ATTENTION, failures = item.snapshot.failures + failure) }
+            }
+        }
+        for (root in plan.nodes.filter { it.parent == null }) {
+            try { executeNode(root) } catch (_: Stop) { break }
+        }
+    }
+    private fun createdBinding(item: WorkItem): DirectoryBinding {
+        val parent = item.parentBinding ?: reject(FailureCode.AMBIGUOUS_OUTCOME, "Created directory has no saved parent")
+        val result = item.result ?: reject(FailureCode.AMBIGUOUS_OUTCOME, "Created directory has no saved identity")
+        val token = result.evidence.objectToken ?: reject(FailureCode.UNSUPPORTED, "Created directory has weak identity")
+        return parent.copy(descendants = parent.descendants + DirectoryIdentity(result.location, token))
+    }
+    private suspend fun transferLink(job: WorkJob, item: WorkItem, node: PlannedNode, parent: Location, options: TransferOptions, move: Boolean) {
+        val source = inspect(node.source)
+        if (source.metadata.type.valueOrNull() != EntryType.SYMBOLIC_LINK || source.metadata.symlinkTarget != Metadata.Reported(node.linkText))
+            reject(FailureCode.CHANGED, "Symbolic link text/type changed", node.source.location)
+        if (item.name == null) change { item.name = node.rawName }
+        destination(job, item, node.source, parent)
+        if (item.replacement != null) reject(FailureCode.UNSUPPORTED, "Symlink replacement publication is not implemented; choose Skip or KeepBoth")
+        beginDirect(job, item, "COPY_LINK")
+        val receipt = backend(parent).createLink(outputBinding(job, item, parent), item.name!!, LinkTarget.Symbolic(node.linkText!!), job.guarantee).value()
+        val created = receipt.observed ?: reject(FailureCode.AMBIGUOUS_OUTCOME, "Link result has no identity")
+        if (receipt.guarantee != job.guarantee || created.metadata.type.valueOrNull() != EntryType.SYMBOLIC_LINK || created.metadata.symlinkTarget != Metadata.Reported(node.linkText))
+            reject(FailureCode.AMBIGUOUS_OUTCOME, "Transferred link was not confirmed")
+        change { item.intent = null; item.result = ObservedObject(created.location, created.evidence); item.durability = receipt.durability; item.snapshot = item.snapshot.copy(destination = created.location) }
+        inspect(node.source)
+        if (options.preservePosixMode || options.preserveModificationTime) change {
+            item.snapshot = item.snapshot.copy(metadataLosses = item.snapshot.metadataLosses + "Symlink mode/mtime preservation is unsupported without following the link")
+        }
+        // There is no raw-link readback+durability contract equivalent to the required move gate.
+        if (move) reject(FailureCode.UNSUPPORTED, "Link copied; link move durability/readback unsupported; source retained", node.source.location)
+        finishDirect(item, created, receipt.durability)
+    }
+    private suspend fun finalizeDirectory(job: WorkJob, item: WorkItem, node: PlannedNode, options: TransferOptions, move: Boolean) {
+        val binding = createdBinding(item)
+        validateBinding(binding)
+        checkDestinationDirectory(job, node, item)
+        var current = backend(binding.parent.location).inspect(binding.parent.location).value()
+        if (current.evidence.objectToken != item.result!!.evidence.objectToken) reject(FailureCode.CHANGED, "Created directory was replaced")
+        suspend fun preserveDirectory(label: String, confirmed: (DirectoryEntry) -> Boolean, action: suspend (SourceObject) -> Outcome<DirectoryEntry>) {
+            if (job.guarantee != MutationGuarantee.CHECKED) {
+                change { item.snapshot = item.snapshot.copy(metadataLosses = item.snapshot.metadataLosses + "$label requires explicit CHECKED policy") }; return
+            }
+            beginDirect(job, item, "DIRECTORY_METADATA")
+            when (val result = action(SourceObject(current.location, current.evidence))) {
+                is Outcome.Success -> { sameIdentity(result.value, SourceObject(current.location, current.evidence));
+                    if (!confirmed(result.value)) reject(FailureCode.AMBIGUOUS_OUTCOME, "Directory metadata setter did not confirm requested value")
+                    current = result.value
+                    change { item.intent = null; item.result = ObservedObject(current.location, current.evidence) } }
+                is Outcome.Failed -> if (result.failure.code in setOf(FailureCode.UNSUPPORTED, FailureCode.DENIED))
+                    change { item.intent = null; item.snapshot = item.snapshot.copy(metadataLosses = item.snapshot.metadataLosses + label) }
+                    else throw Rejected(result.failure)
+            }
+        }
+        if (options.preserveModificationTime) (node.modified as? Metadata.Reported)?.let { time -> preserveDirectory("Directory mtime could not be preserved", { it.metadata.modified == Metadata.Reported(time.value) }) { backend(it.location).setModified(it, time.value) } }
+        if (options.preservePosixMode) (node.mode as? Metadata.Reported)?.let { mode -> preserveDirectory("Directory mode could not be preserved", { it.metadata.mode == Metadata.Reported(mode.value) }) { backend(it.location).setMode(it, mode.value) } }
+        if (options.preservePosixMode && node.mode !is Metadata.Reported) change {
+            item.snapshot = item.snapshot.copy(metadataLosses = item.snapshot.metadataLosses + "Directory mode unavailable or synthetic")
+        }
+        if (options.preserveModificationTime && node.modified !is Metadata.Reported) change {
+            item.snapshot = item.snapshot.copy(metadataLosses = item.snapshot.metadataLosses + "Directory modification time unavailable or synthetic")
+        }
+        // A new sync receipt is required AFTER children and final metadata; create's receipt is stale.
+        beginDirect(job, item, "SYNC_DIRECTORY")
+        when (val synced = backend(current.location).syncDirectory(binding)) {
+            is Outcome.Failed -> {
+                throw Rejected(synced.failure)
+            }
+            is Outcome.Success -> {
+                val result = synced.value.observed ?: reject(FailureCode.AMBIGUOUS_OUTCOME, "Directory sync has no observed identity")
+                if (result.location != current.location || result.metadata.type.valueOrNull() != EntryType.DIRECTORY ||
+                    result.metadata.mode != current.metadata.mode || result.metadata.modified != current.metadata.modified)
+                    reject(FailureCode.AMBIGUOUS_OUTCOME, "Synced directory is not the intended final state")
+                strong(result.evidence, current.evidence, current.location)
+                if (synced.value.durability != PublicationDurability.DATA_AND_NAMESPACE_SYNCED)
+                    reject(FailureCode.UNSUPPORTED, "Final directory durability not acknowledged; source retained")
+                change { item.intent = null; item.finalDirectory = ObservedObject(result.location, result.evidence); item.finalDirectoryDurability = synced.value.durability
+                    item.finalDirectoryMetadata = DirectoryFinalMetadata(result.metadata.mode, result.metadata.modified, result.metadata.owner, result.metadata.group) }
+            }
+        }
+        if (move) {
+            if (job.plan!!.nodes.any { it.parent == node.index && !job.items[it.index].sourceDeleted })
+                reject(FailureCode.CHANGED, "Skipped/retained child keeps source directory", node.source.location)
+            checkDestinationDirectory(job, node, item)
+            sourceDirectory(job, node)
+            delete(job, item, plannedSource(job, node))
+        } else change { item.snapshot = item.snapshot.copy(state = ItemState.COMPLETED) }
+    }
+
+    private suspend fun checkDestinationDirectory(job: WorkJob, node: PlannedNode, item: WorkItem) {
+        val binding = createdBinding(item); validateBinding(binding)
+        validateFinalDirectory(item)
+        val expected = HashMap<Location, Pair<ObjectEvidence, Boolean>>()
+        for (child in job.plan!!.nodes.filter { it.parent == node.index }) {
+            val work = job.items[child.index]
+            if (work.snapshot.state == ItemState.SKIPPED) continue
+            val observed = work.finalDirectory ?: work.result ?: work.snapshot.checkpoint?.publishedObject
+                ?: reject(FailureCode.AMBIGUOUS_OUTCOME, "Planned child has no confirmed destination")
+            expected[observed.location] = observed.evidence to true
+            for (stage in listOfNotNull(work.stage) + work.abandoned) expected[stage.location] = stage.initialEvidence to false
+        }
+        val seen = HashSet<Location>()
+        backend(binding.parent.location).list(binding.parent.location) { event -> when (event) {
+            is ListingEvent.Incomplete -> throw Rejected(event.failure)
+            is ListingEvent.Entries -> for (entry in event.entries) {
+                running(job)
+                val fact = expected[entry.location] ?: reject(FailureCode.CHANGED, "Unplanned destination child; directory retained", entry.location)
+                if (!seen.add(entry.location)) reject(FailureCode.CHANGED, "Duplicate destination child", entry.location)
+                if (fact.second) strong(entry.evidence, fact.first, entry.location)
+                else if (entry.evidence.objectToken != fact.first.objectToken) reject(FailureCode.CHANGED, "Owned retained stage was replaced", entry.location)
+            }
+            else -> Unit
+        } }.value()
+        // A backend may consume staging names on replacement; their absence is allowed, final
+        // planned outputs are required. Existing stages are never adopted or deleted by name.
+        if (expected.filter { it.value.second }.keys.any { it !in seen }) reject(FailureCode.CHANGED, "Completed destination child disappeared")
+        validateBinding(binding)
+        validateFinalDirectory(item)
+    }
+
+    private fun freezeRequest(request: OperationRequest): OperationRequest {
+        fun binding(value: DirectoryBinding?) = value?.copy(descendants = value.descendants.toList())
+        fun sources(values: List<SourceObject>): List<SourceObject> {
+            if (values.size > policy.recursiveLimits.maxItems) reject(FailureCode.INVALID_INPUT, "Request item budget exhausted")
+            return values.toList()
+        }
+        return when (request) {
+            is OperationRequest.Copy -> request.copy(sources = sources(request.sources), expectedDestinationDirectory = binding(request.expectedDestinationDirectory))
+            is OperationRequest.Move -> request.copy(sources = sources(request.sources), expectedDestinationDirectory = binding(request.expectedDestinationDirectory))
+            is OperationRequest.Checksum -> request.copy(sources = sources(request.sources))
+            is OperationRequest.Create -> request.copy(expectedParent = binding(request.expectedParent))
+            is OperationRequest.CreateLink -> request.copy(expectedParent = binding(request.expectedParent))
+            is OperationRequest.Rename -> request.copy(expectedParent = binding(request.expectedParent))
+            is OperationRequest.Delete -> request.copy(consent = request.consent.copy(sources = sources(request.consent.sources), recursiveScope = request.consent.recursiveScope?.let(::sources)))
+            else -> request
+        }
+    }
+
+    private suspend fun validateFinalDirectory(item: WorkItem) {
+        val final = item.finalDirectory ?: return
+        val metadata = item.finalDirectoryMetadata ?: reject(FailureCode.AMBIGUOUS_OUTCOME, "Final directory metadata acknowledgement is missing")
+        val actual = backend(final.location).inspect(final.location).value()
+        strong(actual.evidence, final.evidence, final.location)
+        if (actual.metadata.type.valueOrNull() != EntryType.DIRECTORY || actual.metadata.mode != metadata.mode ||
+            actual.metadata.modified != metadata.modified || actual.metadata.owner != metadata.owner || actual.metadata.group != metadata.group)
+            reject(FailureCode.CHANGED, "Directory metadata changed after final sync; source retained", final.location)
+    }
+
 }

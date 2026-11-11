@@ -28,4 +28,12 @@ class DirectoryBindingTest {
         val otherGrant = DirectoryIdentity(Location.Document("content://p/document/b", "content://p/tree/other"), "two")
         assertTrue(runCatching { DirectoryBinding(grant, listOf(otherGrant)) }.isFailure)
     }
+    @Test fun recursiveConsentNullIsNotWildcardAndEmptyMembershipIsInvalid() {
+        val root = SourceObject(Location.Local(AbsolutePath("/tree")), ObjectEvidence("directory", "revision"))
+        val ordinary = PermanentDeletionConsent(listOf(root), java.time.Instant.EPOCH)
+        assertNull(ordinary.recursiveScope)
+        assertTrue(runCatching { PermanentDeletionConsent(listOf(root), java.time.Instant.EPOCH, emptyList()) }.isFailure)
+        assertEquals(listOf(root), PermanentDeletionConsent(listOf(root), java.time.Instant.EPOCH, listOf(root)).recursiveScope)
+    }
+
 }

@@ -577,4 +577,61 @@ class WorkspaceTest {
         assertNull(c.tab(id).state.navigation.pending)
     } }
 
+    @Test fun chosenDestinationReplacementIsNotSilentlyAuthorizedByTransferOrRefresh() = runBlocking { fixture {
+        val from = Files.createDirectory(user.resolve("from")); Files.writeString(from.resolve("file"), "retained")
+        val to = Files.createDirectory(user.resolve("to")); val engine = DurableJobEngine.open(registry, FileJobJournal(root.resolve("jobs")))
+        try {
+            files = BackendFileWorkspace(registry, engine); val c = open(); val a = c.openTab(loc(from)).ok(); val b = c.openTab(loc(to)).ok()
+            c.select(a, ListingRow.Item(c.tab(a).listing.entries.single()), true).ok(); val identity = c.tab(b).listing.directoryIdentity
+            Files.move(to, user.resolve("old-to")); Files.createDirectory(to)
+            assertEquals(FailureCode.CHANGED, c.transferSelection(a, b, false).failure().code)
+            val scan = c.refresh(b).ok().await()
+            assertEquals(FailureCode.CHANGED, scan.listing.failures.single().code)
+            assertEquals(identity, c.tab(b).listing.directoryIdentity)
+            assertTrue(engine.jobs().ok().isEmpty()); assertEquals("retained", Files.readString(from.resolve("file")))
+        } finally { controller?.shutdown(); engine.shutdown() }
+    } }
+    @Test fun restoredDestinationNeedsExplicitRefreshBeforeTransferCanReachQueue() = runBlocking { fixture {
+        val from = Files.createDirectory(user.resolve("from")); Files.writeString(from.resolve("file"), "bytes")
+        val to = Files.createDirectory(user.resolve("to")); val engine = DurableJobEngine.open(registry, FileJobJournal(root.resolve("jobs")))
+        try {
+            files = BackendFileWorkspace(registry, engine); var c = open(); val a = c.openTab(loc(from)).ok(); val b = c.openTab(loc(to)).ok()
+            c.select(a, ListingRow.Item(c.tab(a).listing.entries.single()), true).ok(); c = reopen()
+            assertEquals(FailureCode.UNSUPPORTED, c.transferSelection(a, b, false).failure().code)
+            assertTrue(engine.jobs().ok().isEmpty()); c.refresh(b).ok().await()
+            val id = c.transferSelection(a, b, false).ok()
+            val request = engine.jobs().ok().first { it.id == id }.request as OperationRequest.Copy
+            assertEquals(c.tab(b).listing.directoryIdentity, request.expectedDestinationDirectory!!.anchor)
+            // Host fixture has no implemented bound output primitive; acceptance is not successful IO.
+        } finally { controller?.shutdown(); engine.shutdown() }
+    } }
+    @Test fun explicitRecursivePreviewIsOwnedAndConfirmationDelegatesExactMembership() = runBlocking { fixture {
+        val tree = Files.createDirectory(user.resolve("tree")); Files.writeString(tree.resolve("file"), "delete only confirmed tree")
+        val outside = Files.writeString(user.resolve("outside"), "retain"); Files.createSymbolicLink(tree.resolve("link"), java.nio.file.Paths.get("../outside"))
+        val engine = DurableJobEngine.open(registry, FileJobJournal(root.resolve("jobs")), JobPolicy(MutationGuarantee.CHECKED))
+        try {
+            files = BackendFileWorkspace(registry, engine); val c = open(); val id = c.openTab(loc(user)).ok()
+            c.select(id, ListingRow.Item(c.tab(id).listing.entries.first { it.rawName == "tree" }), true).ok()
+            val preview = c.prepareDelete(id, recursive = true).ok(); assertEquals(3, preview.recursiveScope!!.size)
+            assertTrue(engine.jobs().ok().isEmpty()); assertTrue(Files.exists(tree))
+            (preview.recursiveScope as MutableList).clear()
+            assertEquals(FailureCode.CHANGED, c.confirmPermanentDelete(preview).failure().code)
+            val confirmed = c.prepareDelete(id, recursive = true).ok(); val job = c.confirmPermanentDelete(confirmed).ok()
+            withTimeout(5000) { while (engine.jobs().ok().single().state in setOf(JobState.QUEUED, JobState.RUNNING)) delay(1) }
+            assertEquals(JobState.COMPLETED, engine.jobs().ok().first { it.id == job }.state)
+            assertFalse(Files.exists(tree)); assertEquals("retain", Files.readString(outside))
+        } finally { controller?.shutdown(); engine.shutdown() }
+    } }
+
+    @Test fun missingChosenDirectoryRefreshCannotForgetIdentityAndAdoptLaterReplacement() = runBlocking { fixture {
+        val target = Files.createDirectory(user.resolve("target")); val c = open(); val id = c.openTab(loc(target)).ok()
+        val identity = c.tab(id).listing.directoryIdentity
+        Files.move(target, user.resolve("old-target"))
+        assertEquals(FailureCode.NOT_FOUND, c.refresh(id).ok().await().listing.failures.single().code)
+        assertEquals(identity, c.tab(id).listing.directoryIdentity)
+        Files.createDirectory(target)
+        assertEquals(FailureCode.CHANGED, c.refresh(id).ok().await().listing.failures.single().code)
+        assertEquals(identity, c.tab(id).listing.directoryIdentity)
+    } }
+
 }

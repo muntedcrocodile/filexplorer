@@ -343,4 +343,183 @@ class LocalStorageBackend(private val principalNames: PrincipalNames = AndroidPr
             entry(local(child(path(parent), rawName)), Os.lstat(dest))
         }
     } }
+    private inner class BoundChain(val binding: DirectoryBinding) : AutoCloseable {
+        val directories = ArrayList<Pair<DirectoryIdentity, android.os.ParcelFileDescriptor>>()
+        var containing: Pair<DirectoryIdentity, android.os.ParcelFileDescriptor>? = null
+        private var anchorName: String? = null
+        val pinned: String get() = "/proc/self/fd/${directories.last().second.fd}"
+        private fun component(parent: DirectoryIdentity, child: DirectoryIdentity): String {
+            val prefix = path(parent.location).trimEnd('/') + "/"
+            val value = path(child.location)
+            if (!value.startsWith(prefix)) fail(FailureCode.INVALID_INPUT, "Binding is not a direct local child chain")
+            return value.removePrefix(prefix).also(::rawComponent)
+        }
+        private fun identity(stat: StructStat, expected: DirectoryIdentity) {
+            if (type(stat) != EntryType.DIRECTORY || evidence(stat).objectToken != expected.objectToken)
+                fail(FailureCode.CHANGED, "Chosen directory identity changed")
+        }
+        fun open() {
+            val chain = listOf(binding.anchor) + binding.descendants
+            for ((index, expected) in chain.withIndex()) {
+                val target = if (index == 0) path(expected.location) else child(pinned, component(chain[index - 1], expected))
+                val fd = Os.open(target, O_RDONLY or O_NOFOLLOW or O_NONBLOCK or O_CLOEXEC, 0)
+                try {
+                    identity(Os.fstat(fd), expected)
+                    directories += expected to android.os.ParcelFileDescriptor.dup(fd)
+                } finally { Os.close(fd) }
+            }
+            val anchor = path(binding.anchor.location)
+            if (anchor != "/") {
+                val slash = anchor.lastIndexOf('/')
+                val name = anchor.substring(slash + 1).also(::rawComponent)
+                val parent = anchor.substring(0, slash).ifEmpty { "/" }
+                val fd = Os.open(parent, O_RDONLY or O_NOFOLLOW or O_NONBLOCK or O_CLOEXEC, 0)
+                try {
+                    val stat = Os.fstat(fd)
+                    if (type(stat) != EntryType.DIRECTORY) unsupported("Anchor namespace parent must be a directory")
+                    containing = DirectoryIdentity(local(parent), evidence(stat).objectToken!!) to android.os.ParcelFileDescriptor.dup(fd)
+                    anchorName = name
+                } finally { Os.close(fd) }
+            }
+            validate()
+        }
+        fun validate() {
+            containing?.let { (expected, parcel) ->
+                identity(Os.fstat(parcel.fileDescriptor), expected)
+                identity(Os.lstat(path(expected.location)), expected)
+                identity(Os.lstat(child("/proc/self/fd/${parcel.fd}", anchorName!!)), binding.anchor)
+            }
+            for ((index, pair) in directories.withIndex()) {
+                val (expected, parcel) = pair
+                identity(Os.fstat(parcel.fileDescriptor), expected)
+                // Verify the original address AND the link relative to the pinned predecessor.
+                identity(Os.lstat(path(expected.location)), expected)
+                if (index > 0) {
+                    val previous = directories[index - 1]
+                    identity(Os.lstat(child("/proc/self/fd/${previous.second.fd}", component(previous.first, expected))), expected)
+                }
+            }
+        }
+        fun sync() { directories.forEach { Os.fsync(it.second.fileDescriptor) }; containing?.let { Os.fsync(it.second.fileDescriptor) } }
+        override fun close() { directories.asReversed().forEach { runCatching { it.second.close() } }; containing?.let { runCatching { it.second.close() } } }
+    }
+    /** No inspect-then-unbound fallback. All destination effects use the held final descriptor. */
+    private suspend fun <T> boundMutation(parent: DirectoryBinding, action: (BoundChain, () -> Unit) -> T): Outcome<T> =
+        withContext(Dispatchers.IO) { guarded(parent.parent.location, true) {
+            val owned = parent.copy(descendants = parent.descendants.toList())
+            if (owned.anchor.location !is Location.Local) fail(FailureCode.INVALID_INPUT, "Local directory binding required")
+            BoundChain(owned).use { chain ->
+                var effected = false
+                try {
+                    chain.open(); chain.validate()
+                    val result = action(chain) { effected = true }
+                    chain.validate()
+                    result
+                } catch (e: CancellationException) { throw e }
+                  catch (e: Exception) {
+                    if (effected) fail(FailureCode.AMBIGUOUS_OUTCOME, "Bound mutation occurred but destination lineage/sync/result is uncertain")
+                    if (e is android.system.ErrnoException && e.errno in setOf(ENOENT, ENOTDIR, ELOOP))
+                        fail(FailureCode.CHANGED, "Chosen directory path/lineage changed before effect")
+                    throw e
+                }
+            }
+        } }
+    override suspend fun syncDirectory(directory: DirectoryBinding): Outcome<MutationReceipt> = boundMutation(directory) { chain, effected ->
+        val observed = entry(directory.parent.location, Os.fstat(chain.directories.last().second.fileDescriptor))
+        effected(); chain.sync()
+        validateEvidence(evidence(Os.fstat(chain.directories.last().second.fileDescriptor)), observed.evidence)
+        chain.validate()
+        // CONDITIONAL describes only identity-bound fd sync; it grants no destructive authority.
+        MutationReceipt(observed, MutationGuarantee.CONDITIONAL, PublicationDurability.DATA_AND_NAMESPACE_SYNCED)
+    }
+    override suspend fun create(parent: DirectoryBinding, rawName: String, kind: CreationKind, guarantee: MutationGuarantee): Outcome<MutationReceipt> =
+        boundMutation(parent) { chain, effected ->
+            rawComponent(rawName)
+            if (kind == CreationKind.DIRECTORY) checked(guarantee) // mkdir->open association race is explicit CHECKED only
+            val target = child(chain.pinned, rawName)
+            val fd = when (kind) {
+                CreationKind.EMPTY_FILE -> Os.open(target, O_RDWR or O_CREAT or O_EXCL or O_CLOEXEC or O_NOFOLLOW, 0x180).also { effected() }
+                CreationKind.DIRECTORY -> {
+                    Os.mkdir(target, 0x1C0); effected() // EEXIST never opens/adopts the old object
+                    Os.open(target, O_RDONLY or O_NOFOLLOW or O_NONBLOCK or O_CLOEXEC, 0)
+                }
+            }
+            try {
+                val stat = Os.fstat(fd)
+                val expectedType = if (kind == CreationKind.DIRECTORY) EntryType.DIRECTORY else EntryType.REGULAR_FILE
+                if (type(stat) != expectedType) fail(FailureCode.AMBIGUOUS_OUTCOME, "Observed creation type differs")
+                // For files this is the O_EXCL-created fd, held throughout. mkdir cannot return
+                // an fd: CHECKED accepts the separate post-mkdir/pre-open association race.
+                val observed = entry(local(child(path(parent.parent.location), rawName)), stat)
+                checkAt(target, observed.evidence)
+                Os.fsync(fd); chain.sync()
+                validateEvidence(evidence(Os.fstat(fd)), observed.evidence); checkAt(target, observed.evidence)
+                MutationReceipt(observed, guarantee, PublicationDurability.DATA_AND_NAMESPACE_SYNCED)
+            } finally { Os.close(fd) }
+        }
+    override suspend fun stage(parent: DirectoryBinding, operationId: String, guarantee: MutationGuarantee): Outcome<StagedObject> {
+        if (operationId.isBlank()) return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Operation ID required"))
+        return when (val created = create(parent, ".filexplorer-${UUID.randomUUID()}.partial", CreationKind.EMPTY_FILE, guarantee)) {
+            is Outcome.Failed -> created
+            is Outcome.Success -> {
+                val value = created.value.observed ?: return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Stage created without evidence"))
+                Outcome.Success(StagedObject(id, operationId, value.location, value.evidence))
+            }
+        }
+    }
+    override suspend fun rename(source: SourceObject, parent: DirectoryBinding, rawName: String, destination: DestinationExpectation,
+        guarantee: MutationGuarantee): Outcome<MutationReceipt> = boundMutation(parent) { chain, effected ->
+        checked(guarantee); rawComponent(rawName)
+        if (destination == DestinationExpectation.Absent) unsupported("No-replace rename requires renameat2 integration")
+        val sourcePath = path(source.location)
+        inParent(local(File(sourcePath).parent ?: "/")) { from ->
+            val a = child(from, File(sourcePath).name); val b = child(chain.pinned, rawName)
+            checkAt(a, source.expected); checkDestination(b, destination); chain.validate()
+            Os.rename(a, b); effected()
+            publicationReceipt(b, local(child(path(parent.parent.location), rawName)), source.expected.objectToken, guarantee,
+                listOf(from, chain.pinned)).also { chain.sync() }
+        }
+    }
+    override suspend fun publish(stage: StagedObject, expected: ObjectEvidence, parent: DirectoryBinding, rawName: String,
+        destination: DestinationExpectation, guarantee: MutationGuarantee): Outcome<MutationReceipt> {
+        if (stage.backendId != id || stage.initialEvidence.objectToken != expected.objectToken)
+            return Outcome.Failed(Failure(FailureCode.CHANGED, "Staging identity mismatch", stage.location))
+        if (destination is DestinationExpectation.Existing) return rename(SourceObject(stage.location, expected), parent, rawName, destination, guarantee)
+        return boundMutation(parent) { chain, effected ->
+            checked(guarantee); rawComponent(rawName)
+            val sourcePath = path(stage.location)
+            inParent(local(File(sourcePath).parent ?: "/")) { from ->
+                val a = child(from, File(sourcePath).name); val b = child(chain.pinned, rawName)
+                checkAt(a, expected)
+                if (type(Os.lstat(a)) != EntryType.REGULAR_FILE) unsupported("No-replace publication supports regular staging files only")
+                chain.validate(); Os.link(a, b); effected()
+                publicationReceipt(b, local(child(path(parent.parent.location), rawName)), expected.objectToken, guarantee,
+                    listOf(from, chain.pinned)).also { chain.sync() }
+            }
+        }
+    }
+    override suspend fun createLink(parent: DirectoryBinding, rawName: String, target: LinkTarget,
+        guarantee: MutationGuarantee): Outcome<MutationReceipt> = boundMutation(parent) { chain, effected ->
+        rawComponent(rawName)
+        val dest = child(chain.pinned, rawName)
+        when (target) {
+            is LinkTarget.Symbolic -> {
+                if (target.rawTarget.isEmpty() || '\u0000' in target.rawTarget) fail(FailureCode.INVALID_INPUT, "Invalid symbolic link target")
+                Os.symlink(target.rawTarget, dest); effected()
+            }
+            is LinkTarget.Hard -> {
+                checked(guarantee)
+                val p = path(target.source.location)
+                inParent(local(File(p).parent ?: "/")) { from ->
+                    val source = child(from, File(p).name)
+                    checkAt(source, target.source.expected); chain.validate(); Os.link(source, dest); effected()
+                    if (evidence(Os.lstat(dest)).objectToken != target.source.expected.objectToken)
+                        fail(FailureCode.AMBIGUOUS_OUTCOME, "Linked identity changed; reconcile destination")
+                }
+            }
+        }
+        MutationReceipt(entry(local(child(path(parent.parent.location), rawName)), Os.lstat(dest)), guarantee)
+        // No symlink durability acknowledgement: a transfer must retain its source.
+    }
+
 }

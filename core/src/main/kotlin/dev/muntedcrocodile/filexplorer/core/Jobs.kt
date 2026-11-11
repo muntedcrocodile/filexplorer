@@ -38,8 +38,11 @@ sealed interface OperationRequest {
     data class ReplaceContent(val source: SourceObject, val stagedContent: Location, val requireAtomic: Boolean) : OperationRequest
 }
 enum class CreationKind { EMPTY_FILE, DIRECTORY }
-data class PermanentDeletionConsent(val sources: List<SourceObject>, val confirmedAt: Instant) {
-    init { require(sources.isNotEmpty()) }
+/** recursiveScope, when nonnull, is the explicitly confirmed COMPLETE tree membership including
+ * roots. Empty is invalid, never wildcard. Discovery cannot mint or expand consent. */
+data class PermanentDeletionConsent(val sources: List<SourceObject>, val confirmedAt: Instant,
+    val recursiveScope: List<SourceObject>? = null) {
+    init { require(sources.isNotEmpty()); require(recursiveScope == null || recursiveScope.isNotEmpty()) }
 }
 sealed interface LinkTarget {
     data class Symbolic(val rawTarget: String) : LinkTarget

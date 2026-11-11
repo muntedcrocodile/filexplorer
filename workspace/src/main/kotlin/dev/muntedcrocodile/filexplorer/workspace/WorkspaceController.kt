@@ -1,6 +1,7 @@
 package dev.muntedcrocodile.filexplorer.workspace
 
 import dev.muntedcrocodile.filexplorer.core.*
+import dev.muntedcrocodile.filexplorer.jobs.RecursiveDeletePreviewer
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
@@ -152,6 +153,7 @@ class WorkspaceController private constructor(
             NavigationRequestId(UUID.randomUUID().toString()).also { t = t.copy(state = TabNavigation.request(t.state, it, target).tab) }
         } else null
         val run = Run(UUID.randomUUID().toString(), id, target, request)
+        if (request == null) run.listing = run.listing.copy(directoryIdentity = t.listing.directoryIdentity)
         runs[id] = run
         mutable.value = replace(mutable.value, if (request == null) t.copy(listing = run.listing) else t.copy(navigationAttempt = run.listing))
         invalidate(id)
@@ -159,7 +161,7 @@ class WorkspaceController private constructor(
         // synchronous/blocked provider inspection must never run under this mutex.
         run.job = scope.launch(start = CoroutineStart.ATOMIC) {
             try {
-                val listing = enumerate(target, sink) { progress ->
+                val listing = enumerate(target, sink, run.listing.directoryIdentity) { progress ->
                     currentCoroutineContext().ensureActive()
                     mutex.withLock {
                         requireUsable(); if (runs[id] !== run) throw CancellationException("Superseded")
@@ -226,18 +228,21 @@ class WorkspaceController private constructor(
             failure.code == FailureCode.DENIED || failure.code == FailureCode.REVOKED_GRANT -> ListingStatus.DENIED
             else -> ListingStatus.FAILED }, failures = (listing.failures + failure).distinct())
 
-    private suspend fun enumerate(location: Location, sink: suspend (ListingEvent) -> Unit = {}, progress: suspend (DirectoryListing) -> Unit): DirectoryListing {
+    private suspend fun enumerate(location: Location, sink: suspend (ListingEvent) -> Unit = {}, expectedDirectory: DirectoryIdentity? = null, progress: suspend (DirectoryListing) -> Unit): DirectoryListing {
         currentCoroutineContext().ensureActive()
         val inspected = when (val inspected = files.inspect(location)) {
             is Outcome.Success -> inspected.value
-            is Outcome.Failed -> return failedListing(DirectoryListing(location), inspected.failure)
+            is Outcome.Failed -> return failedListing(DirectoryListing(location, directoryIdentity = expectedDirectory), inspected.failure)
         }
+        if (expectedDirectory != null && inspected.evidence.objectToken != expectedDirectory.objectToken)
+            return failedListing(DirectoryListing(location, directoryIdentity = expectedDirectory), Failure(FailureCode.CHANGED, "Chosen directory was replaced; explicitly open the new object", location))
         if (inspected.location != location || inspected.metadata.type.valueOrNull() != EntryType.DIRECTORY)
-            return failedListing(DirectoryListing(location), Failure(FailureCode.UNSUPPORTED, "Not a confirmed browsable directory", location))
+            return failedListing(DirectoryListing(location, directoryIdentity = expectedDirectory), Failure(FailureCode.UNSUPPORTED, "Not a confirmed browsable directory", location))
         val parent = files.parent(location)
         var listing = DirectoryListing(location, ListingStatus.LOADING,
             parent = (parent as? Outcome.Success)?.value ?: ParentNavigation.Boundary(BoundaryKind.ACCESS_LIMIT, "Backend did not establish a parent"),
-            parentFailure = (parent as? Outcome.Failed)?.failure)
+            parentFailure = (parent as? Outcome.Failed)?.failure,
+            directoryIdentity = inspected.evidence.objectToken?.takeIf { it.isNotBlank() }?.let { DirectoryIdentity(location, it) })
         progress(listing)
         val entries = ArrayList<DirectoryEntry>(); val seen = HashSet<Location>()
         val result = try { files.list(location) { event ->
@@ -340,11 +345,17 @@ class WorkspaceController private constructor(
         return t.selected.map { it.source }
     }
     suspend fun revalidateSelection(id: TabId): Outcome<List<SourceObject>> = guarded { validateSources(tab(id)) }
-    suspend fun prepareDelete(id: TabId): Outcome<DeletePreview> = guarded {
+    suspend fun prepareDelete(id: TabId, recursive: Boolean = false): Outcome<DeletePreview> = guarded {
         val sources = validateSources(tab(id))
         // Only one outstanding preview per tab; all previews vanish on restore/selection/navigation.
         invalidate(id)
-        DeletePreview(UUID.randomUUID().toString(), id, sources).also { previews[it.token] = it }
+        val scope = if (!recursive) null else when (val result = RecursiveDeletePreviewer(files).prepare(sources)) {
+            is Outcome.Success -> result.value.scope.toList()
+            is Outcome.Failed -> throw WorkspaceError(result.failure)
+        }
+        DeletePreview(UUID.randomUUID().toString(), id, sources.toList(), scope?.toList()).also {
+            previews[it.token] = it.copy(sources = it.sources.toList(), recursiveScope = it.recursiveScope?.toList())
+        }
     }
     /** Calling this API is explicit permanent-deletion confirmation for exactly the preview. */
     suspend fun confirmPermanentDelete(preview: DeletePreview): Outcome<JobId> = guarded {
@@ -352,15 +363,20 @@ class WorkspaceController private constructor(
         if (saved == null || saved != preview) fail(FailureCode.CHANGED, "Deletion preview expired or mismatched")
         val sources = validateSources(tab(preview.tab))
         if (sources != saved.sources) fail(FailureCode.CHANGED, "Selection changed after deletion preview")
-        when (val submitted = files.submit(OperationRequest.Delete(PermanentDeletionConsent(sources, Instant.now())))) {
+        when (val submitted = files.submit(OperationRequest.Delete(PermanentDeletionConsent(sources, Instant.now(), saved.recursiveScope?.toList())))) {
             is Outcome.Success -> submitted.value
             is Outcome.Failed -> throw WorkspaceError(submitted.failure)
         }
     }
     /** The destination is another tab's confirmed directory, never its pending target. */
     suspend fun transferSelection(from: TabId, to: TabId, move: Boolean, options: TransferOptions = TransferOptions()): Outcome<JobId> = guarded {
-        val sources = validateSources(tab(from)); val destination = tab(to).state.navigation.current
-        val request = if (move) OperationRequest.Move(sources, destination, options) else OperationRequest.Copy(sources, destination, options)
+        val sources = validateSources(tab(from)); val target = tab(to)
+        val destination = target.state.navigation.current
+        val identity = target.listing.directoryIdentity
+        if (target.listing.location != destination || target.listing.status != ListingStatus.COMPLETE || identity == null)
+            fail(FailureCode.UNSUPPORTED, "Refresh the chosen destination to obtain strong directory identity")
+        val binding = DirectoryBinding(identity)
+        val request = if (move) OperationRequest.Move(sources, destination, options, binding) else OperationRequest.Copy(sources, destination, options, binding)
         when (val submitted = files.submit(request)) { is Outcome.Success -> submitted.value; is Outcome.Failed -> throw WorkspaceError(submitted.failure) }
     }
     /** Stateless delegation: this controller has no fake queue, engine ownership or replay log.

@@ -29,6 +29,9 @@ interface StorageBackend {
     suspend fun setModified(source: SourceObject, time: Instant): Outcome<DirectoryEntry>
     suspend fun createLink(parent: Location, rawName: String, target: LinkTarget,
         guarantee: MutationGuarantee = MutationGuarantee.CONDITIONAL): Outcome<DirectoryEntry>
+    /** Identity-bound directory inode/metadata + relevant namespace sync, NOT recursive child data.
+     * No inspect-then-unbound fallback; unsupported implementations must retain unknown durability. */
+    suspend fun syncDirectory(directory: DirectoryBinding): Outcome<MutationReceipt> = boundUnavailable()
     /** Bound output primitives MUST validate/pin the chosen anchor and ordered direct chain
      * through the syscall and required sync. Never implement by inspect + unbound fallback.
      * Directory revisions are not identity. Failed post-effect lineage validation is ambiguous. */
@@ -46,6 +49,8 @@ interface StorageBackend {
 }
 
 /** CHECKED permits a disclosed race between final evidence check and pathname syscall.
+ * Specifically opted-in CHECKED directory creation also accepts the post-mkdir/pre-open
+ * observed-directory association race: sync acknowledges the observed inode, not attribution.
  * It must be an explicit policy choice. CONDITIONAL requires kernel/provider compare-and-act;
  * unsupported implementations MUST refuse before mutation, never silently downgrade.
  */

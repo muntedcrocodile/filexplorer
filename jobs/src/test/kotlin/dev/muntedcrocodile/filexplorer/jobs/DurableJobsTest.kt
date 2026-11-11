@@ -198,8 +198,8 @@ class DurableJobsTest {
         Fixture().use { f ->
             f.disk.weakEvidence = true; val source = f.source(); val engine = f.open(); val workspace = f.workspace(engine)
             try {
-                val id = value(workspace.submit(OperationRequest.Move(listOf(source), f.dest)))
-                assertEquals(JobState.NEEDS_ATTENTION, done(workspace, id).state)
+                val refused = workspace.submit(OperationRequest.Move(listOf(source), f.dest)) as Outcome.Failed
+                assertEquals(FailureCode.UNSUPPORTED, refused.failure.code); assertTrue(value(workspace.jobs()).isEmpty())
                 assertTrue(Files.exists(f.disk.path(source.location))); assertEquals(0, f.disk.publications); assertEquals(0, f.disk.deletions)
             } finally { engine.shutdown() }
         }

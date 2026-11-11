@@ -16,6 +16,7 @@ dependencies {
     api(project(":core"))
     implementation(libs.kotlin.stdlib)
     api(libs.coroutines.core)
+    implementation(project(":jobs"))
     testImplementation(project(":jobs"))
     testImplementation(project(":storage"))
     androidTestImplementation(project(":jobs"))

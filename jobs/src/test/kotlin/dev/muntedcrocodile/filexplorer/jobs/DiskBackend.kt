@@ -2,6 +2,8 @@ package dev.muntedcrocodile.filexplorer.jobs
 
 import dev.muntedcrocodile.filexplorer.core.*
 import dev.muntedcrocodile.filexplorer.storage.*
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.asContextElement
 import java.nio.file.*
 import java.nio.file.attribute.BasicFileAttributes
 import java.io.RandomAccessFile
@@ -12,6 +14,9 @@ import java.util.UUID
  * Does not establish Android Os/SAF behavior. Unsupported methods delegate to no-op-free SPI. */
 internal class DiskBackend : StorageBackend by LocalStorageBackend() {
     override val id = "test-disk"
+    var beforeList: (suspend (Location) -> Unit)? = null
+    var incompleteList = false
+    var listedDirectories = 0
     var beforeRead: (suspend (Location, Long) -> Unit)? = null
     var afterReadClose: (() -> Unit)? = null
     var afterPublish: (suspend (Location) -> Unit)? = null
@@ -21,32 +26,37 @@ internal class DiskBackend : StorageBackend by LocalStorageBackend() {
     var beforeMode: (suspend () -> Unit)? = null
     var afterDirect: (suspend (String) -> Unit)? = null
     var refuseMetadata = false
+    var supportModified = false
     var refuseResume = false
     var weakEvidence = false
+    var weakDirectoryEvidence = false
+    var sizeOverride: Long? = null
+    var unknownSize = false
     var confirmDurability = true
     var failPublicationSync = false
     var resumedWrites = 0
+    var inspections = 0
     var publications = 0
     var deletions = 0
     var renames = 0
     var modes = 0
     var owners = 0
     var links = 0
-    fun path(location: Location) = Paths.get((location as Location.Local).navigationPath.value)
-    fun location(path: Path) = Location.Local(AbsolutePath(path.toString()))
+    fun path(location: Location) = mapped(original(location))
+    fun location(path: Path) = Location.Local(AbsolutePath(unmap(path).toString()))
     private fun entry(location: Location): DirectoryEntry {
         val p = path(location)
         val a = Files.readAttributes(p, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-        val e = ObjectEvidence(if (weakEvidence) null else a.fileKey().toString(),
-            if (weakEvidence) null else "${Files.getAttribute(p, "unix:ctime", LinkOption.NOFOLLOW_LINKS)}:${a.size()}:${a.lastModifiedTime()}",
+        val e = ObjectEvidence(if (weakEvidence || (weakDirectoryEvidence && a.isDirectory)) null else a.fileKey().toString(),
+            if (weakEvidence || (weakDirectoryEvidence && a.isDirectory)) null else "${Files.getAttribute(p, "unix:ctime", LinkOption.NOFOLLOW_LINKS)}:${a.size()}:${a.lastModifiedTime()}",
             Metadata.Reported(a.size()), Metadata.Reported(a.lastModifiedTime().toInstant()))
-        return DirectoryEntry(location, p.fileName.toString(), EntryMetadata(type = Metadata.Reported(when {
+        return DirectoryEntry(location, original(location).fileName.toString(), EntryMetadata(type = Metadata.Reported(when {
             a.isSymbolicLink -> EntryType.SYMBOLIC_LINK; a.isDirectory -> EntryType.DIRECTORY; else -> EntryType.REGULAR_FILE
         }), mode = Metadata.Reported(PosixMode((Files.getAttribute(p, "unix:mode", LinkOption.NOFOLLOW_LINKS) as Int) and 0xFFF)),
             owner = Metadata.Reported(Principal((Files.getAttribute(p, "unix:uid", LinkOption.NOFOLLOW_LINKS) as Int).toLong(), null)),
             group = Metadata.Reported(Principal((Files.getAttribute(p, "unix:gid", LinkOption.NOFOLLOW_LINKS) as Int).toLong(), null)),
             symlinkTarget = if (a.isSymbolicLink) Metadata.Reported(Files.readSymbolicLink(p).toString()) else unknown(),
-            sizeBytes = e.sizeBytes, modified = e.modified), e)
+            sizeBytes = if (unknownSize) unknown() else sizeOverride?.let { Metadata.Reported(it) } ?: e.sizeBytes, modified = e.modified), e)
     }
     private fun validate(actual: ObjectEvidence, expected: ObjectEvidence) {
         check(actual.objectToken != null && expected.objectToken != null && actual.revisionToken != null && expected.revisionToken != null)
@@ -59,16 +69,26 @@ internal class DiskBackend : StorageBackend by LocalStorageBackend() {
         catch (e: DirectoryNotEmptyException) { Outcome.Failed(Failure(FailureCode.CONFLICT, "Directory is not empty")) }
         catch (e: NoSuchFileException) { Outcome.Failed(Failure(FailureCode.NOT_FOUND, "Disk object missing")) }
     override fun accepts(location: Location) = location is Location.Local
-    override suspend fun parent(location: Location): Outcome<ParentNavigation> = Outcome.Success(path(location).parent?.let {
+    override suspend fun parent(location: Location): Outcome<ParentNavigation> = Outcome.Success(original(location).parent?.let {
         ParentNavigation.Available(location(it))
     } ?: ParentNavigation.Boundary(BoundaryKind.FILESYSTEM_ROOT, "Fixture root"))
-    override suspend fun inspect(location: Location): Outcome<DirectoryEntry> = result { entry(location) }
+    override suspend fun inspect(location: Location): Outcome<DirectoryEntry> = result { inspections++; entry(location) }
     override suspend fun capabilities(location: Location) = Outcome.Success(LocationCapabilities(mapOf(Capability.RESUME_WRITE to
         if (refuseResume) CapabilitySupport.Unavailable("No resume") else CapabilitySupport.Supported,
         Capability.CHMOD to if (refuseMetadata) CapabilitySupport.Unavailable("No metadata mutation") else CapabilitySupport.Supported,
         Capability.CHOWN to if (refuseMetadata) CapabilitySupport.Unavailable("No metadata mutation") else CapabilitySupport.Supported)))
     override suspend fun list(location: Location, emit: suspend (ListingEvent) -> Unit): Outcome<Unit> {
-        Files.newDirectoryStream(path(location)).use { stream -> emit(ListingEvent.Entries(stream.map { entry(location(it)) })) }
+        beforeList?.invoke(location); listedDirectories++
+        Files.newDirectoryStream(path(location)).use { stream ->
+            val batch = ArrayList<DirectoryEntry>(128)
+            for (p in stream) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                batch += entry(location(p))
+                if (batch.size == 128) { emit(ListingEvent.Entries(batch.toList())); batch.clear() }
+            }
+            if (batch.isNotEmpty()) emit(ListingEvent.Entries(batch.toList()))
+        }
+        if (incompleteList) emit(ListingEvent.Incomplete(Failure(FailureCode.DENIED, "Injected incomplete enumeration")))
         return Outcome.Success(Unit)
     }
     override suspend fun create(parent: Location, rawName: String, kind: CreationKind) = result {
@@ -210,5 +230,131 @@ internal class DiskBackend : StorageBackend by LocalStorageBackend() {
         if (result is Outcome.Success) afterDirect?.invoke("CREATE_LINK")
         return result
     }
-    override suspend fun setModified(source: SourceObject, time: java.time.Instant): Outcome<DirectoryEntry> = Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Fixture does not set metadata"))
+    override suspend fun setModified(source: SourceObject, time: java.time.Instant): Outcome<DirectoryEntry> {
+        if (!supportModified) return Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Fixture does not set metadata"))
+        return result { validate(entry(source.location).evidence, source.expected); Files.setLastModifiedTime(path(source.location), java.nio.file.attribute.FileTime.from(time)); entry(source.location) }
+    }
+    private val boundPaths = ThreadLocal<List<Pair<Path, Path>>>()
+    private fun original(location: Location) = Paths.get((location as Location.Local).navigationPath.value)
+    private fun mapped(path: Path): Path {
+        val match = boundPaths.get()?.sortedByDescending { it.first.nameCount }?.firstOrNull { path.startsWith(it.first) }
+        return if (match == null) path else match.second.resolve(match.first.relativize(path))
+    }
+    private fun unmap(path: Path): Path {
+        val match = boundPaths.get()?.firstOrNull { path.startsWith(it.second) }
+        return if (match == null) path else match.first.resolve(match.second.relativize(path))
+    }
+    var beforeBoundEffect: (suspend () -> Unit)? = null
+    var afterBoundEffect: (suspend () -> Unit)? = null
+    var directorySyncs = 0
+    var confirmDirectoryDurability = true
+    var refuseDirectorySync = false
+    var failDirectorySync = false
+    /** Host-only real descriptor adapter. Private fixture dirs have exactly one held READ directory
+     * descriptor when discovered via procfs; otherwise refuse instead of guessing a descriptor.
+     * Every effect is routed through those held descriptors, not inspect-then-pathname fallback. */
+    private suspend fun <T> bound(binding: DirectoryBinding, effect: suspend () -> Outcome<T>): Outcome<T> {
+        val held = ArrayList<java.nio.channels.FileChannel>()
+        val paths = ArrayList<Pair<Path, Path>>()
+        fun token(path: Path) = Files.readAttributes(path, BasicFileAttributes::class.java).fileKey().toString()
+        fun checkChain() {
+            val chain = listOf(binding.anchor) + binding.descendants
+            chain.forEachIndexed { index, identity ->
+                val path = original(identity.location)
+                if (Files.isSymbolicLink(path) || !Files.isDirectory(path) || token(path) != identity.objectToken) throw BoundChanged()
+                if (index > 0 && path.parent != original(chain[index - 1].location)) throw BoundChanged()
+                if (token(paths[index].second) != identity.objectToken) throw BoundChanged()
+            }
+        }
+        var effected = false
+        try {
+            for ((index, identity) in (listOf(binding.anchor) + binding.descendants).withIndex()) {
+                val raw = original(identity.location)
+                val target = if (index == 0) raw else paths.last().second.resolve(raw.fileName)
+                val channel = java.nio.channels.FileChannel.open(target, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
+                held += channel
+                val matching = Files.newDirectoryStream(Paths.get("/proc/self/fd")).use { stream -> stream.filter { fd ->
+                    runCatching { Files.readAttributes(fd, BasicFileAttributes::class.java).isDirectory && token(fd) == identity.objectToken }.getOrDefault(false)
+                }.toList() }
+                check(matching.size == 1) { "Fixture cannot identify unique held descriptor" }
+                paths += raw to matching.single().resolve(".")
+            }
+            checkChain(); beforeBoundEffect?.invoke(); checkChain()
+            return kotlinx.coroutines.withContext(boundPaths.asContextElement(paths)) {
+                val result = effect()
+                effected = result is Outcome.Success || (result is Outcome.Failed && result.failure.code == FailureCode.AMBIGUOUS_OUTCOME)
+                afterBoundEffect?.invoke(); checkChain()
+                result
+            }
+        } catch (_: BoundChanged) { return Outcome.Failed(Failure(if (effected) FailureCode.AMBIGUOUS_OUTCOME else FailureCode.CHANGED, "Bound directory changed")) }
+          finally { held.asReversed().forEach { it.close() } }
+    }
+    private class BoundChanged : Exception()
+    var afterMkdirBeforeOpen: ((Location) -> Unit)? = null
+    var afterCreationFd: ((Location) -> Unit)? = null
+    override suspend fun create(parent: DirectoryBinding, rawName: String, kind: CreationKind, guarantee: MutationGuarantee): Outcome<MutationReceipt> {
+        if (kind == CreationKind.DIRECTORY && guarantee != MutationGuarantee.CHECKED)
+            return Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Directory mkdir/open association requires explicit CHECKED"))
+        return bound(parent) {
+            var mutated = false
+            try {
+                require(rawName.isNotEmpty() && '/' !in rawName && rawName !in setOf(".", ".."))
+                val target = path(parent.parent.location).resolve(rawName)
+                val location = location(target)
+                val channel = if (kind == CreationKind.DIRECTORY) {
+                    Files.createDirectory(target); mutated = true; afterMkdirBeforeOpen?.invoke(location)
+                    java.nio.channels.FileChannel.open(target, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
+                } else java.nio.channels.FileChannel.open(target, StandardOpenOption.CREATE_NEW, StandardOpenOption.READ, StandardOpenOption.WRITE).also { mutated = true }
+                channel.use {
+                    val observed = entry(location)
+                    val key = observed.evidence.objectToken
+                    val descriptors = Files.newDirectoryStream(Paths.get("/proc/self/fd")).use { stream -> stream.filter { fd ->
+                        runCatching { Files.readAttributes(fd, BasicFileAttributes::class.java).fileKey().toString() == key }.getOrDefault(false)
+                    }.toList() }
+                    check(descriptors.size == 1) { "Fixture cannot bind unique creation descriptor" }
+                    val held = descriptors.single()
+                    afterCreationFd?.invoke(location)
+                    if (Files.readAttributes(held, BasicFileAttributes::class.java).fileKey().toString() != entry(location).evidence.objectToken) throw BoundChanged()
+                    channel.force(true)
+                    for (directory in listOf(parent.anchor) + parent.descendants)
+                        java.nio.channels.FileChannel.open(path(directory.location), StandardOpenOption.READ).use { fd -> fd.force(true) }
+                    original(parent.anchor.location).parent?.let { namespace ->
+                        java.nio.channels.FileChannel.open(mapped(namespace), StandardOpenOption.READ).use { fd -> fd.force(true) }
+                    }
+                    validate(entry(location).evidence, observed.evidence)
+                    Outcome.Success(MutationReceipt(observed, guarantee, PublicationDurability.DATA_AND_NAMESPACE_SYNCED))
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+              catch (_: FileAlreadyExistsException) { Outcome.Failed(Failure(FailureCode.CONFLICT, "Destination exists")) }
+              catch (_: Exception) { Outcome.Failed(Failure(if (mutated) FailureCode.AMBIGUOUS_OUTCOME else FailureCode.IO, "Bound creation unconfirmed")) }
+        }
+    }
+    override suspend fun stage(parent: DirectoryBinding, operationId: String, guarantee: MutationGuarantee): Outcome<StagedObject> =
+        when (val result = create(parent, ".stage-${UUID.randomUUID()}", CreationKind.EMPTY_FILE, guarantee)) {
+            is Outcome.Failed -> result
+            is Outcome.Success -> Outcome.Success(StagedObject(id, operationId, result.value.observed!!.location, result.value.observed!!.evidence))
+        }
+    override suspend fun publish(stage: StagedObject, expected: ObjectEvidence, parent: DirectoryBinding, rawName: String,
+        destination: DestinationExpectation, guarantee: MutationGuarantee): Outcome<MutationReceipt> = bound(parent) { publish(stage, expected, parent.parent.location, rawName, destination, guarantee) }
+    override suspend fun rename(source: SourceObject, parent: DirectoryBinding, rawName: String,
+        destination: DestinationExpectation, guarantee: MutationGuarantee): Outcome<MutationReceipt> = bound(parent) { rename(source, parent.parent.location, rawName, destination, guarantee) }
+    override suspend fun createLink(parent: DirectoryBinding, rawName: String, target: LinkTarget, guarantee: MutationGuarantee): Outcome<MutationReceipt> = bound(parent) {
+        when (val result = createLink(parent.parent.location, rawName, target, guarantee)) {
+            is Outcome.Failed -> result
+            is Outcome.Success -> Outcome.Success(MutationReceipt(result.value, guarantee))
+        }
+    }
+    override suspend fun syncDirectory(directory: DirectoryBinding): Outcome<MutationReceipt> {
+        if (refuseDirectorySync) return Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Directory sync unavailable"))
+        return bound(directory) {
+            val actual = entry(directory.parent.location)
+            java.nio.channels.FileChannel.open(path(directory.parent.location), StandardOpenOption.READ).use { it.force(true) }
+            val namespaceParent = original(directory.parent.location).parent
+            if (namespaceParent != null) java.nio.channels.FileChannel.open(mapped(namespaceParent), StandardOpenOption.READ).use { it.force(true) }
+            directorySyncs++
+            if (failDirectorySync) Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Injected directory force failure"))
+            else Outcome.Success(MutationReceipt(actual, MutationGuarantee.CONDITIONAL, if (confirmDirectoryDurability) PublicationDurability.DATA_AND_NAMESPACE_SYNCED else PublicationDurability.NOT_CONFIRMED))
+        }
+    }
+
 }

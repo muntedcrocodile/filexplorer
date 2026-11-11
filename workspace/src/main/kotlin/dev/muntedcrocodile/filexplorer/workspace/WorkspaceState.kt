@@ -13,6 +13,7 @@ data class DirectoryListing(
     val parentFailure: Failure? = null,
     val totals: Metadata<BlockCount> = unknown(),
     val failures: List<Failure> = emptyList(),
+    val directoryIdentity: DirectoryIdentity? = null,
 )
 enum class SelectionValidity { UNVERIFIED, OBSERVED, VERIFIED, STALE }
 /** An address alone never selects its replacement. Evidence is captured, not refreshed in place. */
@@ -42,7 +43,7 @@ class ScanTask internal constructor(val id: String, private val result: Deferred
     suspend fun await(): ScanResult = result.await()
 }
 /** Ephemeral one-use consent preview; never persisted or automatically confirmed. */
-data class DeletePreview(val token: String, val tab: TabId, val sources: List<SourceObject>)
+data class DeletePreview(val token: String, val tab: TabId, val sources: List<SourceObject>, val recursiveScope: List<SourceObject>? = null)
 data class WorkspaceLimits(val maxEntries: Int = 100_000, val maxTabs: Int = 64, val maxHistory: Int = 4096,
     val maxSelection: Int = 10_000, val maxBookmarks: Int = 4096, val maxPresets: Int = 256) {
     init { require(maxEntries in 1..1_000_000 && maxTabs in 1..256 && maxHistory in 1..100_000 &&
