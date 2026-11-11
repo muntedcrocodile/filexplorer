@@ -628,11 +628,12 @@ class DurableJobEngine private constructor(
             val parentProgress = sourceParentAfterDelete(job, item)
             change { item.intent = null; item.sourceDeleted = true; parentProgress?.let { it.first.sourceDirectoryEvidence = it.second }
                 item.snapshot = item.snapshot.copy(checkpoint = item.snapshot.checkpoint!!.copy(sourceDeletionConfirmed = true)) }
-        } else if (verifyFinal) {
-            if (item.durability != PublicationDurability.DATA_AND_NAMESPACE_SYNCED)
+        } else if (verifyFinal || options.copyVerification == CopyVerification.SHA256_READ_BACK) {
+            if (verifyFinal && item.durability != PublicationDurability.DATA_AND_NAMESPACE_SYNCED)
                 reject(FailureCode.AMBIGUOUS_OUTCOME, "Editor publication durability was not confirmed; reconcile destination", published.location)
             val verified = readBack(job, ObservedObject(published.location, published.evidence), sourceDigest, count)
-            change { item.result = verified.destination; item.snapshot = item.snapshot.copy(checkpoint = item.snapshot.checkpoint!!.copy(verification = verified)) }
+            change { if (verifyFinal) item.result = verified.destination
+                item.snapshot = item.snapshot.copy(checkpoint = item.snapshot.checkpoint!!.copy(verification = verified)) }
         }
         // Backend may retain a hard-linked staging alias. Keep its identity; cleanup is separate journaled work.
         phase(job, item, TransferPhase.FINISHED)

@@ -66,6 +66,8 @@ class DurableJobsTest {
                 assertArrayEquals(bytes, Files.readAllBytes(f.disk.path(source.location)))
                 val cp = result.items.single().checkpoint!!
                 assertEquals(TransferPhase.FINISHED, cp.phase); assertEquals(sha(bytes), cp.verification!!.digest.hex)
+                assertEquals(cp.publishedObject, cp.verification!!.destination)
+                assertNotEquals(cp.stagingObject!!.location, cp.verification!!.destination.location)
                 assertFalse(cp.sourceDeletionConfirmed); assertTrue(result.items.single().metadataLosses.isNotEmpty())
             } finally { engine.shutdown() }
         }
@@ -277,6 +279,22 @@ class DurableJobsTest {
                 val id = value(workspace.submit(OperationRequest.Move(listOf(source), f.dest)))
                 assertEquals(JobState.NEEDS_ATTENTION, done(workspace, id).state)
                 assertTrue(Files.exists(f.disk.path(source.location))); assertEquals(0, f.disk.deletions)
+            } finally { engine.shutdown() }
+        }
+    }
+    @Test fun requestedCopyReadbackRefusesChangedPublishedBytesAfterValidStage() = runBlocking {
+        Fixture().use { f ->
+            val source = f.source()
+            val original = Files.readAllBytes(f.disk.path(source.location))
+            f.disk.afterPublish = { published -> Files.writeString(f.disk.path(published), "corrupt final destination") }
+            val engine = f.open(); val workspace = f.workspace(engine)
+            try {
+                val id = value(workspace.submit(OperationRequest.Copy(listOf(source), f.dest, TransferOptions(CopyVerification.SHA256_READ_BACK))))
+                val result = done(workspace, id)
+                assertEquals(JobState.NEEDS_ATTENTION, result.state)
+                assertNotEquals(TransferPhase.FINISHED, result.items.single().checkpoint!!.phase)
+                assertArrayEquals(original, Files.readAllBytes(f.disk.path(source.location)))
+                assertEquals(0, f.disk.deletions)
             } finally { engine.shutdown() }
         }
     }

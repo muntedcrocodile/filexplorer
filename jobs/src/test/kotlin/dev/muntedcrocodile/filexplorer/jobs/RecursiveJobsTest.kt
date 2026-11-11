@@ -54,6 +54,26 @@ class RecursiveJobsTest {
         assertEquals(time, Files.getLastModifiedTime(f.target.resolve("tree/sub"))); assertTrue(f.disk.directorySyncs >= 3)
         f.open(); assertEquals(JobState.COMPLETED, f.done(id).state)
     } }
+    @Test fun requestedRecursiveCopyHashesFinalPublishedLeavesAndPersistsTheirReceipts() = runBlocking { fixture { f ->
+        val tree = Files.createDirectory(f.source.resolve("tree"))
+        val sub = Files.createDirectory(tree.resolve("sub"))
+        Files.writeString(tree.resolve("first"), "first actual bytes")
+        Files.writeString(sub.resolve("second"), "second actual bytes")
+        val id = f.files.submit(OperationRequest.Copy(listOf(f.objectAt(tree)), f.loc(f.target),
+            options = TransferOptions(CopyVerification.SHA256_READ_BACK), expectedDestinationDirectory = f.binding())).ok()
+        fun verify(result: JobSnapshot) {
+            assertEquals(JobState.COMPLETED, result.state)
+            val leaves = result.items.mapNotNull { it.checkpoint }
+            assertEquals(2, leaves.size)
+            for (checkpoint in leaves) {
+                assertEquals(checkpoint.publishedObject, checkpoint.verification!!.destination)
+                assertNotEquals(checkpoint.stagingObject!!.location, checkpoint.verification!!.destination.location)
+            }
+        }
+        verify(f.done(id)); f.open(); verify(f.done(id))
+        assertEquals("first actual bytes", Files.readString(f.target.resolve("tree/first")))
+        assertEquals("second actual bytes", Files.readString(f.target.resolve("tree/sub/second")))
+    } }
     @Test fun directoryMoveUsesFinalRealDirectoryForceAndPerFileReadbackBeforeRemovingTree() = runBlocking { fixture { f ->
         val tree = Files.createDirectory(f.source.resolve("tree")); val sub = Files.createDirectory(tree.resolve("sub")); Files.createDirectory(tree.resolve("empty"))
         Files.writeString(sub.resolve("file"), "verified external bytes")
