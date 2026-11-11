@@ -32,6 +32,9 @@ android {
     packaging.resources.excludes += setOf("META-INF/versions/**", "META-INF/*.SF", "META-INF/*.RSA", "META-INF/*.DSA")
     // SMB connections use the profile adapter, not automatic global smbfs discovery.
     packaging.resources.excludes += "META-INF/services/java.nio.file.spi.FileSystemProvider"
+    // Execute the source-built shell from the installer-owned nativeLibraryDir.
+    packaging.jniLibs.useLegacyPackaging = true
+    packaging.jniLibs.keepDebugSymbols += "**/libfilexplorer_zsh.so"
 }
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 dependencies {

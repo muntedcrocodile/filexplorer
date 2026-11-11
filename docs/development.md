@@ -2,7 +2,8 @@
 
 The integrated libraries do not complete FileXplorer v1. The functionality and
 specification remain authoritative; ADR-0007 records the user's packaged-zsh
-selection. The native activity still displays the foundation status. See the
+selection. The native Wrap activity now uses the retained local/SAF workspace,
+jobs, settings and explicit access flows. See the
 [application integration map](research/application-integration.md) for remaining flows.
 
 ## Build
@@ -21,7 +22,7 @@ The APK is `app/build/outputs/apk/debug/app-debug.apk`; JVM results are in
 Release signing and a stable private signing identity remain external to Git and are
 not configured in this slice. No Google Play dependencies are present. The packaged
 remote library contributes INTERNET permission and requires explicit profiles/trust
-before backend use; the foundation Activity does not construct those backends or
+before backend use; the Activity does not construct those backends or
 initiate connections. WebDAV's OkHttp AndroidX Startup initializer remains in the
 app manifest; source audit identifies context setup rather than HTTP requests.
 Android runtime behavior is not established by that source/build check.
@@ -36,7 +37,7 @@ manufacturers do not apply `allowBackup=false` to device transfer
 No portable credential backup, key migration or actual backup/restore execution
 is established. See [connection custody and recovery limits](../connections/README.md).
 
-`:workspace` is also packaged without Activity composition. Retain its controller
+`:workspace` is composed by the requested Application runtime. Retain its controller
 outside screen lifetimes, use its explicit scan handles/cancellation and await
 shutdown before replacing the store owner. It does not own the injected job engine
 or terminal sessions. All terminal states remain unavailable until real bridge
@@ -64,8 +65,26 @@ construction. Uncertain archive submissions retain their private inputs; failed
 shutdown or persistence keeps ownership failed rather than permitting replacement.
 See [the application lifetime contract](../app/README.md). The all-files permission
 is now declared for the explicit UI settings flow; declaration is not a grant.
-Activity UI, remote routing, live terminal composition and platform continuation
-remain independent integration work.
+The native Activity uses that requested runtime. Remote routing, live terminal
+workspace composition and platform continuation remain integration work.
+
+`:terminal` now depends on the source-built `:shell-runtime`. The app extracts its
+compressed native libraries through the installer and preserves the selected shell
+executable's symbols. Execute only the immutable `nativeLibraryDir` executable;
+never copy an executable into writable app storage. The selected seven-module zsh
+includes audited basic completion without optional upstream Functions or compinit.
+Its private owner journal is under noBackupFilesDir. The bridge is same-shell only;
+the Activity still reports terminal integration unavailable until the workspace
+driver is connected. Neither source packaging nor host PTY evidence proves Android
+execution. See [bridge limits](research/terminal-production-bridge.md) and
+[completion selection](research/zsh-completion-selection.md).
+
+During implementation, use the narrowest useful compile check and targeted tests
+for changed code. The maintainer owns broad integration/final validation at
+meaningful milestones; workers should reuse relevant evidence rather than repeat
+those builds. Evidence applies only to the same relevant revision, task set and
+environment. Join equivalent in-flight checks, allow already-running checks to
+finish, and retain required final full validation and coverage.
 
 The verified build-host toolchain paths are (require the root's `READY` marker):
 

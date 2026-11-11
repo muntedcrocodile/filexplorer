@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Inspect actual terminal test APK and source bundle; never execute target code."""
-import hashlib,io,json,os,struct,subprocess,tarfile,zipfile
+import argparse,hashlib,io,json,os,struct,subprocess,tarfile,zipfile
 from pathlib import Path
 R=Path(__file__).resolve().parents[2];OUT=R/'terminal/build/production-evidence'
 def sha(data):return hashlib.sha256(data).hexdigest()
 def main():
+ global OUT
+ parser=argparse.ArgumentParser(description=__doc__)
+ parser.add_argument('--apk',type=Path,default=R/'terminal/build/outputs/apk/androidTest/debug/terminal-debug-androidTest.apk')
+ parser.add_argument('--output',type=Path,default=OUT)
+ args=parser.parse_args();OUT=args.output
  OUT.mkdir(parents=True,exist_ok=True)
  sdk=Path(os.environ['ANDROID_HOME']);llvm=sdk/'ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64'
- apk=R/'terminal/build/outputs/apk/androidTest/debug/terminal-debug-androidTest.apk'
+ apk=args.apk
  result=dict(test_apk_sha256=sha(apk.read_bytes()),android_execution='NONE; compilation/inspection only',native={},assets={})
  with zipfile.ZipFile(apk) as z:
   for name in ['lib/arm64-v8a/libfilexplorer_zsh.so','lib/arm64-v8a/libfilexplorer_pty.so']:
