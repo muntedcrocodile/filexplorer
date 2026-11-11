@@ -10,8 +10,11 @@ android {
         targetSdk = 37
         versionCode = 1
         versionName = "0.1.0-foundation"
+        testInstrumentationRunner = "android.test.InstrumentationTestRunner"
         ndk { abiFilters += "arm64-v8a" }
     }
+    useLibrary("android.test.runner")
+    useLibrary("android.test.base")
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -43,4 +46,6 @@ dependencies {
     implementation(project(":archives"))
     implementation(project(":terminal"))
     implementation(libs.kotlin.stdlib)
+    implementation(libs.coroutines.core)
+    testImplementation(libs.junit)
 }

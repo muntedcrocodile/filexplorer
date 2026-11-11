@@ -1,0 +1,125 @@
+package dev.muntedcrocodile.filexplorer.runtime
+
+import dev.muntedcrocodile.filexplorer.core.*
+import dev.muntedcrocodile.filexplorer.jobs.JobPolicy
+import dev.muntedcrocodile.filexplorer.editor.*
+import dev.muntedcrocodile.filexplorer.search.SearchService
+import dev.muntedcrocodile.filexplorer.connections.Connections
+import dev.muntedcrocodile.filexplorer.archives.ArchiveLimits
+import dev.muntedcrocodile.filexplorer.workspace.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+/** Configuration applies to NEW submissions. Existing journaled job guarantees never change. */
+data class RuntimeConfiguration(val jobs: JobPolicy = JobPolicy(), val editor: EditorLimits = EditorLimits(),
+    val workspace: WorkspaceLimits = WorkspaceLimits(), val archives: ArchiveLimits = ArchiveLimits())
+enum class RuntimePhase { CLOSED, OPENING, OPEN, STOPPING, FAILED }
+data class RuntimeStatus(val phase: RuntimePhase, val configuration: RuntimeConfiguration? = null, val failure: Failure? = null)
+class RuntimeUnavailable : IllegalStateException("Application runtime is unavailable")
+
+/** Borrow services only inside ApplicationRuntime.withServices. Do not retain raw services/readers
+ * beyond that operation; readers still require use/close. No terminal driver or remote route exists. */
+class RuntimeServices internal constructor(val files: FileWorkspace, val workspace: WorkspaceController,
+    val editor: EditorService, val search: SearchService, val archives: RuntimeArchives, val connections: Connections, val newJobPolicy: JobPolicy,
+    private val knownPolicy: (JobId) -> Outcome<JobPolicy>) {
+    /** Only actual IDs observed at admission in this runtime have a known policy here. Never
+     * relabel restored jobs with the current default: their guarantee remains journal-owned. */
+    fun submittedPolicy(id: JobId): Outcome<JobPolicy> = knownPolicy(id)
+    val terminal: TerminalAvailability = TerminalAvailability.Unavailable(ShellUnavailableReason.INTEGRATION_UNAVAILABLE, "Packaged zsh awaits genuine live owner/bridge integration")
+    val remoteBackends: CapabilitySupport = CapabilitySupport.Unavailable("Local and SAF only; prepared remote profiles require a future explicitly owned registry lifecycle")
+}
+internal class RetainedRuntimeFailure(val ownership: Any) : IllegalStateException("Runtime cleanup retained uncertain ownership")
+/** Coroutine stack recovery may wrap the cancellation while preserving it as cause. */
+internal fun retainedOwnership(failure: Throwable): RetainedRuntimeFailure? {
+    var current: Throwable? = failure
+    repeat(16) {
+        val value = current ?: return null
+        value.suppressed.filterIsInstance<RetainedRuntimeFailure>().firstOrNull()?.let { return it }
+        current = value.cause?.takeUnless { it === value }
+    }
+    return null
+}
+internal fun interface RuntimeAssembler { suspend fun assemble(configuration: RuntimeConfiguration): ApplicationRuntime }
+
+/** One owner per Application, independent of Activity collectors. Opening is explicitly requested:
+ * constructing this object starts no store, listing, command, download, client or job. */
+class ApplicationRuntimeOwner internal constructor(private val assembler: RuntimeAssembler) {
+    private val mutex = Mutex()
+    private val mutable = MutableStateFlow(RuntimeStatus(RuntimePhase.CLOSED))
+    val state: StateFlow<RuntimeStatus> = mutable.asStateFlow()
+    private var current: ApplicationRuntime? = null
+    private var retainedFailure: Throwable? = null
+    suspend fun open(configuration: RuntimeConfiguration = RuntimeConfiguration()): Outcome<ApplicationRuntime> = try {
+        withContext(Dispatchers.IO) { mutex.withLock {
+            if (mutable.value.phase == RuntimePhase.FAILED) return@withLock Outcome.Failed(mutable.value.failure!!)
+            current?.let {
+                return@withLock if (mutable.value.configuration == configuration) Outcome.Success(it)
+                else Outcome.Failed(Failure(FailureCode.CONFLICT, "Shutdown and await the current owner before choosing a new configuration"))
+            }
+            mutable.value = RuntimeStatus(RuntimePhase.OPENING, configuration)
+            try {
+                val runtime = assembler.assemble(configuration)
+                // Synchronous publication transfers ownership to this Application owner. A screen
+                // losing return delivery cannot orphan the now-inspectable owned instance.
+                current = runtime; mutable.value = RuntimeStatus(RuntimePhase.OPEN, configuration)
+                Outcome.Success(runtime)
+            } catch (e: CancellationException) {
+                if (retainedOwnership(e) != null) {
+                    retainedFailure = e
+                    mutable.value = RuntimeStatus(RuntimePhase.FAILED, configuration,
+                        Failure(FailureCode.IO, "Cancelled runtime opening retained uncertain ownership; replacement refused"))
+                } else mutable.value = RuntimeStatus(RuntimePhase.CLOSED)
+                throw e
+            }
+              catch (failureOwner: Throwable) {
+                retainedFailure = failureOwner
+                val failure = Failure(FailureCode.IO, "Private application runtime could not be opened; state retained")
+                mutable.value = RuntimeStatus(RuntimePhase.FAILED, configuration, failure); Outcome.Failed(failure)
+            }
+        } }
+    } catch (e: CancellationException) { throw e }
+    suspend fun shutdown(): Outcome<Unit> = withContext(NonCancellable + Dispatchers.IO) { mutex.withLock {
+        val runtime = current ?: return@withLock if (mutable.value.phase == RuntimePhase.FAILED) Outcome.Failed(mutable.value.failure!!) else Outcome.Success(Unit)
+        mutable.value = mutable.value.copy(phase = RuntimePhase.STOPPING)
+        try {
+            runtime.shutdown(); current = null; mutable.value = RuntimeStatus(RuntimePhase.CLOSED); Outcome.Success(Unit)
+        } catch (_: Throwable) {
+            val failure = Failure(FailureCode.IO, "Runtime shutdown needs attention; replacement refused")
+            mutable.value = RuntimeStatus(RuntimePhase.FAILED, failure = failure); Outcome.Failed(failure)
+        }
+    } }
+}
+
+class ApplicationRuntime internal constructor(private val services: RuntimeServices,
+    private val closeResources: suspend () -> Unit) {
+    private val operations = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mutex = Mutex()
+    private var closed = false
+    private var fullyClosed = false
+    private var shutdownFailed = false
+    private val shutdownMutex = Mutex()
+    /** Caller cancellation cancels and joins this operation; owner shutdown does the same for ALL
+     * operations. UI recreation alone does not close the owner or workspace-owned scans/jobs. */
+    suspend fun <T> withServices(action: suspend RuntimeServices.() -> T): T {
+        currentCoroutineContext().ensureActive()
+        val task = mutex.withLock {
+            if (closed) throw RuntimeUnavailable()
+            operations.async { action(services) }
+        }
+        try { return task.await() }
+        catch (failure: Throwable) { withContext(NonCancellable) { task.cancelAndJoin() }; throw failure }
+    }
+    internal suspend fun shutdown() = withContext(NonCancellable + Dispatchers.IO) {
+        shutdownMutex.withLock {
+            if (shutdownFailed) throw RuntimeUnavailable()
+            if (fullyClosed) return@withLock
+            mutex.withLock { closed = true; operations.cancel() }
+            try {
+                operations.coroutineContext[Job]!!.join()
+                closeResources(); fullyClosed = true
+            } catch (failure: Throwable) { shutdownFailed = true; throw failure }
+        }
+    }
+}
