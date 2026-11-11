@@ -1,0 +1,117 @@
+{
+  "status": "READ_ONLY_PROPOSAL; no production edit/build/test/fixture acquisition",
+  "source_origin": {
+    "version": "1:9.2p1-2+deb12u5",
+    "source_archive": "debian-security",
+    "release_sha256": "5cce9b7fe65540cd7cb6965708a8deb78128f57bbeec1b996677d4a1ba30f1d1",
+    "release_authentication": "Byte-identical to signature-verified H1 APT InRelease anchor; host gpgv absent, no fresh signature claim",
+    "sources_sha256": "e4640da8ac5febf4ff2dfa40c71f2e5c550e9f3af939e533d5fbe746d88b55bf",
+    "directory": "pool/updates/main/o/openssh",
+    "files": [
+      {
+        "name": "openssh_9.2p1-2+deb12u5.dsc",
+        "sha256": "0c25da4bb4351013d20a2850b3902c22565addfeb56386466d32c2e5f36b543e",
+        "size": 3258,
+        "url": "https://snapshot.debian.org/archive/debian-security/20250224T000000Z/pool/updates/main/o/openssh/openssh_9.2p1-2+deb12u5.dsc"
+      },
+      {
+        "name": "openssh_9.2p1.orig.tar.gz",
+        "sha256": "3f66dbf1655fb45f50e1c56da62ab01218c228807b21338d634ebcdf9d71cf46",
+        "size": 1852380,
+        "url": "https://snapshot.debian.org/archive/debian-security/20250224T000000Z/pool/updates/main/o/openssh/openssh_9.2p1.orig.tar.gz"
+      },
+      {
+        "name": "openssh_9.2p1.orig.tar.gz.asc",
+        "sha256": "7acc8e9502040972aeecb785fa3b6bb00c069cc01fbd7c214f8f7867033a6dbb",
+        "size": 833,
+        "url": "https://snapshot.debian.org/archive/debian-security/20250224T000000Z/pool/updates/main/o/openssh/openssh_9.2p1.orig.tar.gz.asc"
+      },
+      {
+        "name": "openssh_9.2p1-2+deb12u5.debian.tar.xz",
+        "sha256": "bbfadaa8e1e39bbeb9276ec8eb9fc5db795aa30a7f42e2153b52f388bf02d883",
+        "size": 196012,
+        "url": "https://snapshot.debian.org/archive/debian-security/20250224T000000Z/pool/updates/main/o/openssh/openssh_9.2p1-2+deb12u5.debian.tar.xz"
+      }
+    ]
+  },
+  "installed_binary": {
+    "path": "/usr/lib/openssh/sftp-server",
+    "package": "openssh-sftp-server",
+    "version": "1:9.2p1-2+deb12u5",
+    "sha256": "ea91e7a3ecdddc55aa3e4ad3b5b3a9710620a77a11e73d1d20f57a7c3931edd0",
+    "bytes": 207056,
+    "needed": [
+      "libc.so.6"
+    ],
+    "executed": false,
+    "copyright_sha256": "b6be93136b065505bf4fa315914a8c31c2a07865e7b5152dc1cbca324d86c860"
+  },
+  "inspected_upstream": {
+    "sftp-server.c": "30b060acff7f29ddc76042e8539ba96d16deb3fed34c90e3e006fdc0aac26755",
+    "sftp-common.h": "35125be4f85d6a4fc83bfb73e9d0835f287daf0a4f9a6a090e8a166a742e350a",
+    "platform-tracing.c": "c5be86fae8ee95ee99d4649d4a2688d6f3ff1633c7629df788608209b988361d",
+    "platform-pledge.c": "7b0905d6484e441537e8cd8fc959045342590ed017da43e69ec7ab935efa1520",
+    "LICENCE": "05c30446ba738934b3f1efa965b454c122ca26cc4b268e5ae6843f58ccd1b16d"
+  },
+  "debian": {
+    "copyright_sha256": "b6be93136b065505bf4fa315914a8c31c2a07865e7b5152dc1cbca324d86c860",
+    "patch_series_sha256": "2067c6d4ae3f0539fdd1bbbb491351c159b286917488fc5fc6b81a5652bd1886",
+    "patches_targeting_server_or_protocol_headers": []
+  },
+  "sshj": {
+    "version": "0.41.2",
+    "source_sha256": "8b26554252a381006682e3b1364888bfae99839ce2258dfdeecbb2c027e00d27",
+    "inspected": {
+      "net/schmizz/sshj/connection/channel/direct/SessionFactory.java": "2e758fa73e8c418e5146ad8a6e4e3a70c28404b5cb82120db7c6c575dcbb8325",
+      "com/hierynomus/sshj/common/RemoteAddressProvider.java": "250b618321ac106c67555d5a4e5451010922589263c8354eb0554fb28933cb3a",
+      "net/schmizz/sshj/connection/channel/direct/Session.java": "5ee4ddb7eed564eafecf48322038655d902d52121d7e938d5506fc3cc7000cce",
+      "net/schmizz/sshj/sftp/SFTPEngine.java": "d48a4954bede9478868fc1f2ac34bdebe6957f608d9529e978cb599ca0e8d4ff",
+      "net/schmizz/sshj/sftp/PacketReader.java": "a4ab7d9995e1c117180d2a5c7199967f6f90a4d714c031fe692a627fec297ed3",
+      "net/schmizz/sshj/common/Buffer.java": "46cc4487d71a51f5fa478a894bf2a82578ba449bd6573bb920b77793acbfe5f8",
+      "net/schmizz/sshj/sftp/Request.java": "44b94b72629985167560d630641f245eda1094d39c5e8fa96885e179a079b83a",
+      "net/schmizz/sshj/sftp/Response.java": "24ea30b2a05a270ee161dbf66ef40d2f7c83da1709250cd50431fb552a3af3c6",
+      "net/schmizz/sshj/sftp/SFTPClient.java": "6296c7815b74af5b52395185052d562db19234864e969ec300bc721713a02970"
+    },
+    "generic_packet_limit_bytes": 1073741824,
+    "first_request_id_after_init": 1
+  },
+  "proposed_wire": {
+    "private_name": "namespace-v1@filexplorer.invalid",
+    "name_bytes": 32,
+    "request_packet_bytes_excluding_length": 137,
+    "reply_packet_bytes_excluding_length": 213,
+    "startup_version_cap": 4096,
+    "startup_witness_cap": 512,
+    "required_validity_mask": 255,
+    "evidence_method": "PINNED_EXEC_FORK_INHERITANCE",
+    "independent_postexec_measurement": false
+  },
+  "main_at_inspection": "0000000000000000000000000000000000000000",
+  "main_input_hashes": {
+    "remote/src/main/kotlin/dev/muntedcrocodile/filexplorer/remote/SftpIo.kt": "4a2906ee3e4c66e1be0367355ef63eac6999ac40588b817429139505d990fd40",
+    "remote/src/main/kotlin/dev/muntedcrocodile/filexplorer/remote/SftpStorageBackend.kt": "6f7caaf18003870665482828fb4d5ae6e0ce3df0944aa77917409d5e9e6a6f68",
+    "remote/src/main/kotlin/dev/muntedcrocodile/filexplorer/remote/SftpProfile.kt": "3613c05b34b0477f95b721293a255553040a6340fac7ddbcd54a05c514c18b1c",
+    "connections/src/main/kotlin/dev/muntedcrocodile/filexplorer/connections/Model.kt": "76939fd639e04ba96f868283b8ee04af2cbdc4c1cacd36df97f4239cb93eb571",
+    "app/src/main/kotlin/dev/muntedcrocodile/filexplorer/runtime/RuntimeRemotes.kt": "e2a936af6ed6c64ea4eaf66e6c0c0212867c9b891112a0bbd2eef4c68db175f4"
+  },
+  "unchanged_h1_evidence": {
+    "commit": "cfa35a7d90a8d8f6f360fc9b9b3b13eb60e53e42",
+    "parent": "0000000",
+    "new_h2_coverage": false
+  },
+  "pending": [
+    "Exact H2 overlay/API coordination before any fixture use or production/shared edit",
+    "Actual prepared/holder membership and every SFTP client witness",
+    "Evidence method explicitly accepted or refuse; never relabel post-exec inspection",
+    "User SFTP file-port/no-follow question still pending",
+    "Standard raw requirement remains; modeB unadopted",
+    "No production namespace/owner/Available/tab commit; server custody/escapedwork separate"
+  ],
+  "proposed_fixture_negatives": {
+    "same_root": "helper and SFTP in own ssh container",
+    "foreign_root_namespace": "separate explicit overlay phase of existing sftp-only container; also foreign endpoint; NOT same-endpoint transition",
+    "stock": "default phase unmodified sftp-only",
+    "policy_generation": "admin-only snapshot replacement before NEW proxy, old helper remains retained",
+    "same_endpoint_chroot_transition": "UNRUN future gate; no proc mounts/privilege expansion/fake root fields"
+  }
+}
