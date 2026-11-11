@@ -28,6 +28,10 @@ _Avoid_: Filesystem path when referring to a non-filesystem address
 An independent directory context containing both an explorer view and a terminal, with a shared current location and its own navigation history and selection.
 _Avoid_: Directory session, explorer-only tab
 
+**Confirmed location**:
+A tab's location established by its latest accepted navigation result or parent-shell report. It describes that observation, without promising that the shell or filesystem cannot change afterward.
+_Avoid_: Instantaneous shell state when only an earlier observation is available
+
 **Detailed listing**:
 A list of directory entries exposing the information expected from `ls -al`.
 _Avoid_: Gallery, grid
@@ -39,6 +43,14 @@ _Avoid_: Filesystem path when referring to a document URI
 **Embedded terminal**:
 A live interactive view of a real local or remote shell, where typing reaches the shell or its foreground program directly.
 _Avoid_: Command-and-send form, root shell when no root privileges are available
+
+**Safe shell boundary**:
+A point at which the parent shell can apply an automatic directory request without consuming or interrupting unfinished user input. Ordinary foreground input remains available while such a request waits.
+_Avoid_: Apparent prompt, reusable idle permission
+
+**Retained shell context**:
+A still-owned shell context kept available while navigation, uncertain outcomes or unfinished work require it. Retention does not mean that the shell is idle or terminated.
+_Avoid_: Closed session, replacement shell
 
 **Job**:
 A queued or running file operation with inspectable progress and a recorded outcome, including completed items and failures.
