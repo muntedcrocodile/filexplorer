@@ -56,6 +56,17 @@ COPY/LZMA/LZMA2/AES. Other methods/graphs and durable multi-step extraction rema
 unfinished. The old reflection guard is diagnostic, not a fallback security path.
 See [archive limits](../archives/README.md) and [fork provenance](../archive-codecs/MODIFICATIONS.md).
 
+`FileXplorerApplication` now constructs a requested-only runtime owner and access
+port. Explicit opening composes the shared local/SAF facade, real SQLite jobs,
+workspace/editor/search, private archive retention and Connections under noBackup
+roots. No store, listing, grant, command or connection opens at Application
+construction. Uncertain archive submissions retain their private inputs; failed
+shutdown or persistence keeps ownership failed rather than permitting replacement.
+See [the application lifetime contract](../app/README.md). The all-files permission
+is now declared for the explicit UI settings flow; declaration is not a grant.
+Activity UI, remote routing, live terminal composition and platform continuation
+remain independent integration work.
+
 The verified build-host toolchain paths are (require the root's `READY` marker):
 
 ```bash

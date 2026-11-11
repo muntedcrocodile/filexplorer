@@ -42,7 +42,7 @@ class ApplicationCompositionDeviceTest : InstrumentationTestCase() {
         val grants = app.access.persistedGrants()
         assertEquals(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, app.access.allFilesSettingsIntent().action)
         assertEquals(Intent.ACTION_OPEN_DOCUMENT_TREE, app.access.treePickerIntent().action)
-        assertFalse(app.access.allFilesPermissionDeclared()) // permission/Activity request flow is a follow-on
+        assertTrue(app.access.allFilesPermissionDeclared()) // declaration is not an OS grant
         app.access.allFilesSignal() // actual OS signal, not a claim of exhaustive visibility
         assertEquals(grants, app.access.persistedGrants())
         assertEquals(RuntimePhase.CLOSED, app.runtime.state.value.phase)
