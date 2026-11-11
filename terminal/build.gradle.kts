@@ -33,6 +33,7 @@ dependencies {
     implementation(project(":shell-runtime"))
     implementation(libs.kotlin.stdlib)
     implementation(libs.coroutines.android)
+    testImplementation(project(":workspace"))
     testImplementation(libs.junit)
     androidTestImplementation(libs.junit)
 }

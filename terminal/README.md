@@ -119,3 +119,21 @@ assert installed executable and native7 behavior. Instrumentation is compiled/D8
 only. No phone/ADB/emulator or target execution is authorized here. Final app,
 GrapheneOS, IME/rotation/accessibility, TUI compatibility, recovery/close and signed
 release acceptance remain required.
+
+## Workspace same-shell follow-on
+
+`resumeAttachment(tab,lease,expected)` reissues a bootstrap token only for the exact
+surviving issuer claim/lease/tab/current mapping and original active/attached owner,
+without pending/UNKNOWN/input-unknown state. Old bootstrap tokens are invalidated;
+changed owner/generation requires explicit recovery. No new claim/PID restoration.
+Workspace's optional SameShellWorkspaceDriver now supplies actual local navigation;
+see workspace/README.md for the five-callback Application singleton constructor.
+App/Workspace composition remains parent-owned; no cross-context saga was added.
+
+CD now captures prior input generation at durable admission and dispatches only after
+all prior unencoded/queued/in-flight intents settle. InputActor serialization covers
+actual syscall completion rather than empty ticket maps. Prior UNKNOWN input refuses
+CD; later ordinary input remains independent. No actor/gate is held while waiting.
+Local pre-send cancel records explicit LOCAL_CANCELLED_BEFORE_SEND refusal/no native
+receipt or ACK, so cancel cannot be sent ahead of unsent REQUEST. Control loss stays
+UNKNOWN/no replay. RETAIN remains independent of this directory-only barrier.

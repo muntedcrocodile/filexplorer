@@ -10,30 +10,48 @@ import java.time.Instant
 import java.util.UUID
 
 /** Application-owned, non-visual controller. UI collectors do not own its lifetime. All user
- * content/operations go through FileWorkspace. This implementation deliberately never advertises
- * a terminal: native/authenticated live integration and shell-driven navigation remain absent. */
+ * content/operations go through FileWorkspace. Optional issuer-owned same-shell integration
+ * preserves terminal-absent behavior without injection; no cross-context saga. */
 class WorkspaceController private constructor(
     private val files: FileWorkspace, private val store: WorkspaceStore,
     private val limits: WorkspaceLimits, initial: WorkspaceRecord,
+    private val terminal: SameShellWorkspaceDriver? = null,
 ) {
     private val mutex = Mutex()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val mutable = MutableStateFlow(WorkspaceSnapshot(initial.tabs.map { it.restore() }, initial.active,
-        initial.visible, initial.bookmarks, initial.defaults, initial.presets))
+    private val mutable = MutableStateFlow(WorkspaceSnapshot(initial.tabs.map { it.restore().copy(heldTerminal = terminal?.heldSource(it.id, "Surviving source needs explicit resume")) }, initial.active,
+        initial.visible, initial.bookmarks, initial.defaults, initial.presets, retainedTerminals = terminal?.heldSources().orEmpty()))
     val state: StateFlow<WorkspaceSnapshot> = mutable.asStateFlow()
     private var closed = false
     private var opening = 0
+    private val terminalOpenings = mutableSetOf<TabId>()
     private val runs = mutableMapOf<TabId, Run>()
     private val previews = mutableMapOf<String, DeletePreview>()
     private class Run(val id: String, val tab: TabId, val target: Location, val navigation: NavigationRequestId?) {
         val completion = CompletableDeferred<ScanResult>()
+        var native = false
+        var locationCommitted = false
+        var cancelled = false
+        val directoryReady = CompletableDeferred<Unit>()
         lateinit var job: Job
         var listing = DirectoryListing(target, ListingStatus.LOADING)
+    }
+    init {
+        // Closed/held source display continues to follow its actual ordered driver custody.
+        // StateFlow is display only; authoritative observations still use owner event ingress.
+        if (terminal != null) scope.launch { terminal.custody.collect { sources -> mutex.withLock {
+            if (!closed && mutable.value.unavailable == null) {
+                val old = mutable.value; val byTab = sources.associateBy { it.tab }
+                val detached = sources.filter { source -> old.tabs.none { it.state.id == source.tab } || old.retainedTerminals.any { it.session == source.session } }
+                mutable.value = old.copy(tabs = old.tabs.map { t -> if (t.heldTerminal == null) t else t.copy(heldTerminal = byTab[t.state.id] ?: t.heldTerminal) },
+                    retainedTerminals = detached)
+            }
+        } } }
     }
     companion object {
         /** Transfers store ownership, including on failure. Restoration does no content IO,
          * command replay, listing, job submission or terminal attachment. Explicit refresh needed. */
-        suspend fun open(files: FileWorkspace, store: WorkspaceStore, limits: WorkspaceLimits = WorkspaceLimits()): Outcome<WorkspaceController> {
+        suspend fun open(files: FileWorkspace, store: WorkspaceStore, limits: WorkspaceLimits = WorkspaceLimits(), terminal: SameShellWorkspaceDriver? = null): Outcome<WorkspaceController> {
             var created: WorkspaceController? = null
             return try {
                 withContext(Dispatchers.IO) {
@@ -42,7 +60,7 @@ class WorkspaceController private constructor(
                     require(record.tabs.size <= limits.maxTabs && record.tabs.all {
                         it.history.size <= limits.maxHistory && it.selection.size <= limits.maxSelection
                     } && record.bookmarks.size <= limits.maxBookmarks && record.presets.size <= limits.maxPresets)
-                    WorkspaceController(files, store, limits, record).also { created = it }.let { Outcome.Success(it) }
+                    WorkspaceController(files, store, limits, record, terminal).also { created = it }.let { Outcome.Success(it) }
                 }
             } catch (e: CancellationException) {
                 created?.scope?.cancel(); withContext(NonCancellable + Dispatchers.IO) { store.close() }; throw e
@@ -112,13 +130,150 @@ class WorkspaceController private constructor(
           catch (_: Exception) { Outcome.Failed(Failure(FailureCode.IO, "Opening directory failed")) }
     }
 
+    /** Explicit bootstrap through the actual injected issuer, never caller-created Live. */
+    @OptIn(DelicateCoroutinesApi::class)
+    suspend fun enableTerminal(id: TabId, size: TerminalSize): Outcome<Unit> {
+        val driver = terminal ?: return Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "No terminal driver injected"))
+        val captured = guarded {
+            val t = tab(id)
+            if (id in terminalOpenings || t.state.navigation.pending != null || runs[id] != null || t.state.shell != ShellSessionState.Absent && t.state.shell != ShellSessionState.Starting)
+                fail(FailureCode.CONFLICT, "Tab already attached or has active navigation")
+            terminalOpenings.add(id)
+            t.state.navigation.current
+        }
+        if (captured is Outcome.Failed) return captured
+        val location = (captured as Outcome.Success).value
+        // Controller-owned operation survives cancellation of a UI awaiter.
+        return scope.async(start = CoroutineStart.ATOMIC) {
+            try {
+            val token = driver.attach(id, location, size, this@WorkspaceController, { terminalEvent(id, it) }, { terminalDeliveryLost(id, it) })
+            guarded {
+                val t = tab(id)
+                if (t.state.navigation.current != location || t.state.navigation.pending != null)
+                    fail(FailureCode.CHANGED, "Tab changed during bootstrap; source retained")
+                if (token is Outcome.Failed) {
+                    mutable.value = replace(mutable.value, t.copy(heldTerminal = driver.heldSource(id, "Attachment refused; actual source retained")))
+                    throw WorkspaceError(token.failure)
+                }
+                val attached = driver.attached(t.state, (token as Outcome.Success).value)
+                if (attached.shell !is ShellSessionState.Live) {
+                    mutable.value = replace(mutable.value, t.copy(heldTerminal = driver.heldSource(id, "Initial attachment refused; source retained")))
+                    fail(FailureCode.CHANGED, "Initial issuer token no longer applicable")
+                }
+                mutable.value = replace(mutable.value, t.copy(state = attached, heldTerminal = null)).let { it.copy(retainedTerminals = it.retainedTerminals.filterNot { held -> held.session == (attached.shell as ShellSessionState.Live).id }) }
+            }
+            } finally { withContext(NonCancellable) { mutex.withLock {
+                terminalOpenings.remove(id)
+                val held = driver.heldSource(id)
+                if (held != null && (closed || mutable.value.tabs.none { it.state.id == id })) {
+                    driver.detach(this@WorkspaceController, id, close = mutable.value.tabs.none { it.state.id == id })
+                    mutable.value = mutable.value.copy(retainedTerminals = (mutable.value.retainedTerminals + held).distinctBy { it.session })
+                }
+            } } }
+        }.await()
+    }
+
+    /** Local ingress failure is explicit workspace state, not a fabricated native event/cursor. */
+    private suspend fun terminalDeliveryLost(id: TabId, reason: String) = mutex.withLock {
+        val t = mutable.value.tabs.firstOrNull { it.state.id == id } ?: return@withLock
+        if (closed || mutable.value.unavailable != null) return@withLock
+        val driver = terminal ?: return@withLock
+        mutable.value = replace(mutable.value, t.terminalHeldState(reason, driver, id))
+        runs[id]?.takeIf { it.native && !it.locationCommitted }?.directoryReady?.completeExceptionally(
+            WorkspaceError(Failure(FailureCode.AMBIGUOUS_OUTCOME, reason)))
+    }
+    /** Invoked only by the injected driver's continuous authenticated ordered observer. */
+    private suspend fun terminalEvent(id: TabId, event: OwnerEvent): Boolean = mutex.withLock {
+        if (closed || mutable.value.unavailable != null) return@withLock false
+        val driver = terminal ?: return@withLock false
+        val t = mutable.value.tabs.firstOrNull { it.state.id == id } ?: return@withLock false
+        when (event) {
+            is OwnerEvent.Observed -> {
+                val observed = (driver.owner.resolve(event.token) as? Outcome.Success)?.value ?: return@withLock false
+                val reduced = driver.observed(t.state, event.token, t.heldTerminal != null)
+                if (observed.address is AddressEvidence.Unknown) {
+                    mutable.value = replace(mutable.value, t.copy(state = reduced).terminalHeldState("Native cwd mapping unknown; source retained", driver, id))
+                    return@withLock false
+                }
+                if (t.heldTerminal != null) {
+                    mutable.value = replace(mutable.value, t.copy(heldTerminal = driver.heldSource(id)))
+                    return@withLock false
+                }
+                val mappingChanged = observed.operationId == null && observed.address is AddressEvidence.Known &&
+                    (t.state.navigation.lastObservedShell?.address as? AddressEvidence.Known) != observed.address
+                val changed = mappingChanged || reduced.navigation.current != t.state.navigation.current || reduced.selection != t.state.selection ||
+                    reduced.navigation.pending != t.state.navigation.pending
+                if (changed) {
+                    if (reduced.navigation.history.size > limits.maxHistory) {
+                        mutable.value = replace(mutable.value, t.terminalHeldState("History capacity; actual shell cwd retained", driver, id))
+                        return@withLock false
+                    }
+                    val previousRequest = t.state.navigation.pending?.id
+                    persist(replace(mutable.value, t.copy(state = reduced, selected = if (reduced.selection != t.state.selection) emptyList() else t.selected,
+                        listing = DirectoryListing(reduced.navigation.current, ListingStatus.LOADING), navigationAttempt = null)))
+                    invalidate(id)
+                    if (previousRequest != null && reduced.navigation.pending == null) {
+                        driver.requestCancel(id); driver.accepted(id, previousRequest)
+                    }
+                    startLocked(id, reduced.navigation.current, false, {}, observed = true)
+                } else mutable.value = replace(mutable.value, t.copy(state = reduced))
+                false
+            }
+            is OwnerEvent.Directory -> {
+                val op = driver.operation(id) ?: return@withLock false
+                val request = op.request.navigation
+                val pending = t.state.navigation.pending
+                val status = event.status
+                if (status is DirectoryStatus.Final) {
+                    if (driver.owner.resolve(status.receipt, op.request) !is Outcome.Success) return@withLock false
+                    if (status.facts.effect == DirectoryEffect.APPLIED) {
+                        if (pending?.id != request) return@withLock op.accepted
+                        val reduced = driver.confirmed(t.state)
+                        if (reduced.navigation.pending != null) { driver.reconcile(id); return@withLock false }
+                        val run = runs[id]
+                        persist(replace(mutable.value, t.copy(state = reduced, selected = emptyList(),
+                            listing = DirectoryListing(reduced.navigation.current, ListingStatus.LOADING), navigationAttempt = null)))
+                        invalidate(id)
+                        if (run?.navigation == request) { run.locationCommitted = true; run.directoryReady.complete(Unit) }
+                        else startLocked(id, reduced.navigation.current, false, {}, observed = true)
+                        true
+                    } else {
+                        val failure = Failure(if (status.facts.effect == DirectoryEffect.CANCELLED) FailureCode.CANCELLED else FailureCode.IO,
+                            "Native directory outcome: ${status.facts.reason}", pending?.target)
+                        if (pending?.id == request) mutable.value = replace(mutable.value, t.copy(state = TabNavigation.failed(t.state, request, failure).tab))
+                        runs[id]?.takeIf { it.navigation == request }?.directoryReady?.completeExceptionally(WorkspaceError(failure))
+                        true
+                    }
+                } else if (status is DirectoryStatus.Refused) {
+                    val failure = Failure(if (status.reason == "LOCAL_CANCELLED_BEFORE_SEND") FailureCode.CANCELLED else FailureCode.CHANGED, "Directory submission refused: ${status.reason}", pending?.target)
+                    if (pending?.id == request) mutable.value = replace(mutable.value, t.copy(state = TabNavigation.failed(t.state, request, failure).tab))
+                    runs[id]?.takeIf { it.navigation == request }?.directoryReady?.completeExceptionally(WorkspaceError(failure))
+                    true
+                } else false
+            }
+            is OwnerEvent.ControlLost, is OwnerEvent.ParentExited, is OwnerEvent.InputUnknown -> {
+                val reason = when (event) { is OwnerEvent.ControlLost -> event.reason; is OwnerEvent.InputUnknown -> event.reason; else -> "Parent exited; descendant custody retained" }
+                mutable.value = replace(mutable.value, t.terminalHeldState(reason, driver, id))
+                runs[id]?.takeIf { it.native && !it.locationCommitted }?.directoryReady?.completeExceptionally(
+                    WorkspaceError(Failure(FailureCode.AMBIGUOUS_OUTCOME, reason)))
+                false
+            }
+            else -> false
+        }
+    }
+    private fun WorkspaceTab.terminalHeldState(reason: String, driver: SameShellWorkspaceDriver, id: TabId): WorkspaceTab = copy(
+        state = state.copy(terminal = TerminalAvailability.Unavailable(ShellUnavailableReason.INTEGRATION_UNAVAILABLE, reason)),
+        heldTerminal = driver.heldSource(id, reason))
+
     suspend fun closeTab(id: TabId): Outcome<Unit> = guarded {
         tab(id)
         val old = mutable.value; val remaining = old.tabs.filter { it.state.id != id }
         val visible = old.visible.filter { it != id }
         val active = if (old.active == id) visible.firstOrNull() ?: remaining.firstOrNull()?.state?.id else old.active
-        persist(old.copy(tabs = remaining, active = active, visible = if (visible.isEmpty() && active != null) listOf(active) else visible))
-        invalidate(id); runs.remove(id)?.job?.cancel()
+        val held = terminal?.heldSource(id, "Tab closed; original source/outcomes remain owned")
+        persist(old.copy(tabs = remaining, active = active, visible = if (visible.isEmpty() && active != null) listOf(active) else visible,
+            retainedTerminals = if (held == null) old.retainedTerminals else (old.retainedTerminals + held).distinctBy { it.session }))
+        invalidate(id); runs.remove(id)?.job?.cancel(); terminal?.detach(this, id, close = true)
         // No session/job cancellation: this owner has no authority to kill retained terminal work.
     }
     suspend fun show(active: TabId, visible: List<TabId>): Outcome<Unit> = guarded {
@@ -139,8 +294,13 @@ class WorkspaceController private constructor(
     }
     private suspend fun startScan(id: TabId, target: Location, navigation: Boolean, sink: suspend (ListingEvent) -> Unit): Outcome<ScanTask> = guarded { startLocked(id, target, navigation, sink) }
     @OptIn(DelicateCoroutinesApi::class)
-    private fun startLocked(id: TabId, target: Location, navigation: Boolean, sink: suspend (ListingEvent) -> Unit): ScanTask {
+    private fun startLocked(id: TabId, target: Location, navigation: Boolean, sink: suspend (ListingEvent) -> Unit, observed: Boolean = false): ScanTask {
         var t = tab(id)
+        if (!observed && (terminal?.pending(id) == true || t.state.navigation.pending != null && runs[id]?.native == true))
+            fail(FailureCode.CONFLICT, "Native navigation is pending/unconsumed/UNKNOWN; explicitly cancel and settle first")
+        if (navigation && terminal?.hasSource(id) == true && (target !is Location.Local || t.heldTerminal != null)) {
+            t = t.terminalHeldState("Unsupported destination; original source retained and input stays there", terminal, id)
+        }
         if (navigation && target != t.state.navigation.current && t.state.navigation.history.size >= limits.maxHistory)
             fail(FailureCode.INVALID_INPUT, "History limit reached")
         val oldRun = runs.remove(id); oldRun?.job?.cancel()
@@ -153,6 +313,7 @@ class WorkspaceController private constructor(
             NavigationRequestId(UUID.randomUUID().toString()).also { t = t.copy(state = TabNavigation.request(t.state, it, target).tab) }
         } else null
         val run = Run(UUID.randomUUID().toString(), id, target, request)
+        run.native = request != null && t.state.terminal is TerminalAvailability.Available && terminal != null
         if (request == null) run.listing = run.listing.copy(directoryIdentity = t.listing.directoryIdentity)
         runs[id] = run
         mutable.value = replace(mutable.value, if (request == null) t.copy(listing = run.listing) else t.copy(navigationAttempt = run.listing))
@@ -161,13 +322,30 @@ class WorkspaceController private constructor(
         // synchronous/blocked provider inspection must never run under this mutex.
         run.job = scope.launch(start = CoroutineStart.ATOMIC) {
             try {
+                if (run.native) {
+                    val admission = terminal!!.navigate(id, request!!, target)
+                    if (admission is Outcome.Failed) {
+                        mutex.withLock {
+                            if (runs[id] === run && !terminal.pending(id)) {
+                                val current = tab(id)
+                                mutable.value = replace(mutable.value, current.copy(state = TabNavigation.failed(current.state, request, admission.failure).tab))
+                            } else if (runs[id] === run) {
+                                mutable.value = replace(mutable.value, tab(id).terminalHeldState("Native admission outcome unknown; source retained", terminal, id))
+                            }
+                        }
+                        throw WorkspaceError(admission.failure)
+                    }
+                    if (run.cancelled) terminal.requestCancel(id)
+                    run.directoryReady.await()
+                    if (run.cancelled) throw CancellationException("Listing cancelled after native outcome")
+                }
                 val listing = enumerate(target, sink, run.listing.directoryIdentity) { progress ->
                     currentCoroutineContext().ensureActive()
                     mutex.withLock {
                         requireUsable(); if (runs[id] !== run) throw CancellationException("Superseded")
                         run.listing = progress
                         val current = tab(id)
-                        mutable.value = replace(mutable.value, if (request == null) current.copy(listing = progress) else current.copy(navigationAttempt = progress))
+                        mutable.value = replace(mutable.value, if (request == null || run.locationCommitted) current.copy(listing = progress) else current.copy(navigationAttempt = progress))
                     }
                 }
                 finish(run, listing)
@@ -191,13 +369,19 @@ class WorkspaceController private constructor(
                 if (!closed && mutable.value.unavailable == null && runs[run.tab] === run) {
                     val current = tab(run.tab)
                     val observedEntries = listing.entries.associateBy { it.location }
-                    val next = if (run.navigation != null) {
+                    val next = if (run.native) {
+                        committed = run.locationCommitted
+                        // UNKNOWN retains pending/held source. A successful CD cannot be rolled back
+                        // because enumeration or its caller was cancelled or denied.
+                        if (run.locationCommitted) current.copy(listing = listing, navigationAttempt = null)
+                        else current.copy(navigationAttempt = listing)
+                    } else if (run.navigation != null) {
                         if (listing.status == ListingStatus.COMPLETE) {
                             val confirmed = TabNavigation.explorerConfirmed(current.state, run.navigation, run.target).tab
                             if (confirmed.navigation.current != run.target || confirmed.navigation.pending != null)
                                 fail(FailureCode.CHANGED, "Stale navigation result")
                             committed = true
-                            current.copy(state = confirmed.copy(terminal = unavailableTerminal()), selected = emptyList(), listing = listing, navigationAttempt = null)
+                            current.copy(state = confirmed.copy(terminal = unavailableTerminal(), shell = if (current.heldTerminal != null) current.state.shell else confirmed.shell), selected = emptyList(), listing = listing, navigationAttempt = null)
                         } else current.copy(state = TabNavigation.failed(current.state, run.navigation,
                             listing.failures.firstOrNull() ?: Failure(FailureCode.IO, "Incomplete directory", run.target)).tab, navigationAttempt = listing)
                     } else current.copy(listing = listing, selected = current.selected.map { selected ->
@@ -220,7 +404,12 @@ class WorkspaceController private constructor(
             }
         }
     }
-    suspend fun cancelScan(id: TabId): Outcome<Unit> = guarded { tab(id); runs[id]?.job?.cancel() }
+    suspend fun cancelScan(id: TabId): Outcome<Unit> = guarded {
+        tab(id)
+        val run = runs[id]
+        if (run?.native == true && !run.locationCommitted) { run.cancelled = true; terminal?.requestCancel(id) }
+        else run?.job?.cancel()
+    }
 
     private fun failedListing(listing: DirectoryListing, failure: Failure) = listing.copy(
         status = when { failure.code == FailureCode.CANCELLED -> ListingStatus.CANCELLED
@@ -288,7 +477,7 @@ class WorkspaceController private constructor(
                 is ParentNavigation.Boundary -> Outcome.Failed(Failure(FailureCode.UNSUPPORTED, p.reason, current))
                 is ParentNavigation.Available -> guarded {
                     if (tab(id).state.navigation != navigation) fail(FailureCode.CHANGED, "Tab changed during parent lookup")
-                    startLocked(id, p.location, true) {}
+                    startLocked(id, p.location, true, {})
                 }
             }
         }
@@ -297,7 +486,7 @@ class WorkspaceController private constructor(
     suspend fun visitHistory(id: TabId, index: Int): Outcome<ScanTask> = guarded {
         val history = tab(id).state.navigation.history
         if (index !in history.indices) fail(FailureCode.INVALID_INPUT, "History entry not found")
-        startLocked(id, history[index], true) {}
+        startLocked(id, history[index], true, {})
     }
 
     suspend fun select(id: TabId, row: ListingRow, selected: Boolean): Outcome<Unit> = guarded {
@@ -405,7 +594,7 @@ class WorkspaceController private constructor(
     suspend fun removeBookmark(id: String): Outcome<Unit> = guarded { persist(mutable.value.copy(bookmarks = mutable.value.bookmarks.filter { it.id != id })) }
     suspend fun openBookmark(tab: TabId, id: String): Outcome<ScanTask> = guarded {
         val bookmark = mutable.value.bookmarks.find { it.id == id } ?: fail(FailureCode.NOT_FOUND, "Bookmark not found")
-        startLocked(tab, bookmark.location, true) {}
+        startLocked(tab, bookmark.location, true, {})
     }
     suspend fun setDefaults(settings: ViewSettings): Outcome<Unit> = guarded { persist(mutable.value.copy(defaults = settings)) }
     suspend fun setOverrides(id: TabId, overrides: ViewOverrides): Outcome<Unit> = guarded {
@@ -447,6 +636,7 @@ class WorkspaceController private constructor(
                         navigationAttempt = failedListing(run.listing, failure))
                 }
                 mutable.value = mutable.value.copy(tabs = tabs, unavailable = failure)
+                terminal?.detach(this@WorkspaceController)
                 scope.cancel()
             }
         }

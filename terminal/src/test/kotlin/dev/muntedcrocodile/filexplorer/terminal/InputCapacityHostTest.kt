@@ -23,6 +23,7 @@ class InputCapacityHostTest {
             override fun getApplicationInfo()=android.content.pm.ApplicationInfo().also { it.nativeLibraryDir=File(System.getProperty("filexplorer.host.fixture"),"installed-lib").path }
         }
         val owner = PackagedTerminalOwner(context,ui,scope,hostFixtureExecutable={ File(System.getProperty("filexplorer.host.fixture"),"installed-lib/libfilexplorer_zsh.so") })
+        val custody = HostPtyFixtureCustody(owner)
         try {
             val script = File(files,"consume.py")
             script.writeText("""import os,termios
@@ -36,6 +37,7 @@ try:
 finally: termios.tcsetattr(0,termios.TCSANOW,old)
 """)
             val lease=ok(owner.openLease(ShellBinding.Local(Location.Local(AbsolutePath(files.path))),TerminalSize(100,24,0,0)))
+            custody.capture()
             val session=ok(owner.session(lease));val engine=withContext(ui){owner.engine(session.id)!!}
             suspend fun text(marker:String)=withTimeout(8000){while(!withContext(ui){engine.emulator.screen.screen.transcriptText.lineSequence().any{it==marker}})delay(2)}
             withContext(ui){assertTrue(engine.send(TerminalInput.CommitText("/usr/bin/python3 '${script.path}'\r")))}
@@ -62,7 +64,7 @@ finally: termios.tcsetattr(0,termios.TCSANOW,old)
         } finally {
             // Host-test custody only. Keep production IO/reaper alive until explicit fixture
             // termination/reap finishes, including deliberate old-code timeout experiments.
-            try { withContext(NonCancellable + Dispatchers.IO) { terminateOwnedFixture(root) } }
+            try { withContext(NonCancellable + Dispatchers.IO) { terminateOwnedFixture(root); custody.close() } }
             finally { scope.cancel();ui.close();executor.shutdownNow() }
         }
     }

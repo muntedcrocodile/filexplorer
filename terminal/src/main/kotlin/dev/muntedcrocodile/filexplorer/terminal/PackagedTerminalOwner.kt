@@ -22,7 +22,8 @@ import dev.muntedcrocodile.filexplorer.terminal.NativeProtocol.Companion.hex
 internal class PackagedTerminalOwner(private val app: Context,
     private val ui: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + ui),
-    private val hostFixtureExecutable: (() -> File)? = null) : TerminalOwner {
+    private val hostFixtureExecutable: (() -> File)? = null,
+    private val hostBeforeInputWrite: (suspend () -> Unit)? = null) : TerminalOwner {
     private val gate = Any() // identity membership and input intent only; never disk/native waits
     private val opening = Mutex()
     private var journal: OwnerJournal? = null
@@ -51,6 +52,7 @@ internal class PackagedTerminalOwner(private val app: Context,
     private class Observed : ObservationToken
     private class Attachment : InitialAttachmentToken
     private class Commit : NavigationCommitToken
+    private enum class DispatchState { DIRECT, WAITING_INPUT, SENDING, SENT, LOCAL_REFUSED, UNKNOWN }
     private class Operation(val context: Owned, val id: Long, val kind: String, val payload: String,
         val directory: DirectoryRequestFacts?, val ownership: OwnerRequest?, val from: ShellOwner, val token: Any) {
         @Volatile var directoryStatus: DirectoryStatus = DirectoryStatus.Sent
@@ -59,6 +61,10 @@ internal class PackagedTerminalOwner(private val app: Context,
         @Volatile var consumed = false
         var ackSent = false
         var finalToken: Any? = null
+        // Directory only. Mutation dispatch never waits with actor/gate held.
+        var inputBarrier = 0L
+        @Volatile var dispatch = DispatchState.DIRECT // WAITING_INPUT -> SENDING -> SENT, or LOCAL_REFUSED/UNKNOWN
+        var dispatchFailure: String? = null
         fun settled() = directoryStatus is DirectoryStatus.Final || ownershipStatus is OwnershipStatus.Final ||
             directoryStatus is DirectoryStatus.Refused || ownershipStatus is OwnershipStatus.Refused
     }
@@ -76,6 +82,7 @@ internal class PackagedTerminalOwner(private val app: Context,
         @Volatile var outputEof = false
         val intent = AtomicLong()
         var claimedTab: TabId? = null
+        var claimedOwner: ShellOwner? = null
         var nextId = 0L
         var sentId = 0L
         var snapshotId = 900000000L
@@ -85,6 +92,8 @@ internal class PackagedTerminalOwner(private val app: Context,
         val inputOrder = ArrayDeque<Ticket>() // guarded by gate
         var inputBytes = 0
         var inputUnknown = false
+        var firstUnknownInput: Long? = null
+        var inFlightInput: Ticket? = null
         val inputActor = Mutex()
         val ledger = OwnerEventLedger()
         val output = Channel<ByteArray>(16)
@@ -299,7 +308,7 @@ internal class PackagedTerminalOwner(private val app: Context,
     }
     override fun beginInput(writer: InputWriter): Outcome<InputIntent> = synchronized(gate) {
         val w = writers[writer] ?: return denied("Unregistered writer")
-        if (!w.context.ready || w.context.handle == 0L || intents.size + tickets.size >= 128) return denied("Input owner/capacity unavailable")
+        if (!w.context.ready || w.context.handle == 0L || intents.size + tickets.size + contexts.count { it.inFlightInput != null } >= 128) return denied("Input owner/capacity unavailable")
         if (w.context.intent.get() == Long.MAX_VALUE) return denied("Input intent space exhausted")
         val generation = w.context.intent.incrementAndGet()
         val intent = Intent(w, generation, w.context.position!!.owner); intents[intent] = intent; w.context.intentOrder.add(intent); Outcome.Success(intent)
@@ -328,21 +337,28 @@ internal class PackagedTerminalOwner(private val app: Context,
             t.intent.writer.context.inputActor.withLock {
             val c = t.intent.writer.context
             val allowed = synchronized(gate) {
-                if (c.intentOrder.firstOrNull() !== t.intent || tickets[t] !== t) false else { c.intentOrder.removeFirst(); c.inputOrder.remove(t); tickets.remove(t); c.inputBytes -= t.bytes.size; true }
+                if (c.intentOrder.firstOrNull() !== t.intent || tickets[t] !== t) false else { c.intentOrder.removeFirst(); c.inputOrder.remove(t); tickets.remove(t); c.inFlightInput = t; true }
             }
             if (!allowed) return@withLock InputWriteOutcome.Refused(Failure(FailureCode.CONFLICT, "Original PTY FIFO order required"))
-            try { if (t.bytes.isNotEmpty()) NativeShell.write(c.handle, t.bytes, false); InputWriteOutcome.Written }
+            try {
+                if (hostFixtureExecutable != null) hostBeforeInputWrite?.invoke() // trusted host syscall-interleaving fixture only
+                if (t.bytes.isNotEmpty()) NativeShell.write(c.handle, t.bytes, false)
+                InputWriteOutcome.Written
+            }
             catch (failure: Exception) {
-                c.inputUnknown = true
+                synchronized(gate) {
+                    c.inputUnknown = true
+                    c.firstUnknownInput = minOf(c.firstUnknownInput ?: t.intent.generation, t.intent.generation)
+                }
                 try { store(OwnerJournal.Record("${c.id.value}:input", "INPUT_UNKNOWN", c.id.value, "", "UNKNOWN")) } catch (_: Exception) {}
                 c.ledger.lost { OwnerEvent.InputUnknown(it, c.id, "Write outcome unknown; bytes never replayed") }
                 InputWriteOutcome.Unknown("Write outcome unknown; bytes never replayed")
-            }
+            } finally { synchronized(gate) { c.inFlightInput = null; c.inputBytes -= t.bytes.size } }
         } }
     }
     override suspend fun releaseWriter(writer: InputWriter): Outcome<Unit> = synchronized(gate) {
         val w = writers[writer] ?: return denied("Foreign/released writer")
-        if (intents.values.any { it.writer === w } || tickets.values.any { it.intent.writer === w }) return denied("Writer has registered pending input")
+        if (intents.values.any { it.writer === w } || tickets.values.any { it.intent.writer === w } || w.context.inFlightInput?.intent?.writer === w) return denied("Writer has registered pending input")
         writers.remove(writer); Outcome.Success(Unit)
     }
     override suspend fun release(lease: SessionLease): Outcome<ReleaseDisposition> {
@@ -363,10 +379,12 @@ internal class PackagedTerminalOwner(private val app: Context,
             checkWire(accepting && c.ready && c.controlLive && !c.parentExited && journalFailure == null, "Live integration and durable journal required")
             checkWire(op.id > c.sentId && op.id in 1..899999999 && c.entries.size < 16, "Nonreused ID / outcome capacity")
             strictUtf8(op.payload, 14000); val frame = strictUtf8("${op.kind}|${op.id}|${op.payload}", 16384)
-            store(record(op, "ADMITTED")) // must precede syscall
+            if (op.directory != null) synchronized(gate) { op.inputBarrier = c.intent.get(); op.dispatch = DispatchState.WAITING_INPUT }
+            store(record(op, if (op.directory != null) "ADMITTED_INPUT:${op.inputBarrier}" else "ADMITTED")) // precedes syscall
             c.entries[op.id] = op; c.sentId = op.id; synchronized(gate) { c.nextId = maxOf(c.nextId, op.id) }
             synchronized(gate) { operations[op.token] = op }
-            NativeShell.write(c.handle, frame, true)
+            if (op.directory != null) scope.launch(Dispatchers.IO) { dispatchDirectory(c, op, frame) }
+            else NativeShell.write(c.handle, frame, true)
             Outcome.Success(op.token)
         } catch (failure: Exception) {
             if (c.entries[op.id] === op) {
@@ -374,6 +392,58 @@ internal class PackagedTerminalOwner(private val app: Context,
             } else failed(failure.message ?: "Operation admission failed")
         }
     } }
+    private fun priorInput(c: Owned, op: Operation): Int = synchronized(gate) {
+        when {
+            c.firstUnknownInput?.let { it <= op.inputBarrier } == true -> -1
+            c.intentOrder.any { it.generation <= op.inputBarrier } ||
+                c.inFlightInput?.intent?.generation?.let { it <= op.inputBarrier } == true -> 1
+            else -> 0
+        }
+    }
+    /** Actor held, but no input/registry lock across durable IO. This is LOCAL no-send,
+     * never a fabricated native CANCELLED/receipt. Local refusals use no native ACK. */
+    private suspend fun refuseUnsent(c: Owned, op: Operation, reason: String): Boolean {
+        if (op.dispatch != DispatchState.WAITING_INPUT || !c.controlLive) return false
+        store(record(op, "REFUSED", reason, true))
+        op.dispatch = DispatchState.LOCAL_REFUSED; op.body = reason; op.consumed = true
+        op.directoryStatus = DirectoryStatus.Refused(reason)
+        publish(c) { OwnerEvent.Directory(it, op.token as DirectoryOperationToken, op.directoryStatus) }
+        return true
+    }
+    private suspend fun dispatchDirectory(c: Owned, op: Operation, frame: ByteArray) {
+        try {
+            while (currentCoroutineContext().isActive) {
+                if (!c.controlLive || c.parentExited || op.dispatch != DispatchState.WAITING_INPUT) return
+                if (journalFailure != null) { c.actor.withLock { lost(c, "Owner journal uncertain before directory send") }; return }
+                val prior = priorInput(c, op)
+                if (prior < 0) { c.actor.withLock { refuseUnsent(c, op, "LOCAL_PRIOR_INPUT_UNKNOWN_NO_SEND") }; return }
+                if (prior > 0) { delay(2); continue }
+                // Serialize the final drain check with actual write completion (not just maps).
+                // These locks cover only bounded checks/control send, never an indefinite wait,
+                // disk force or UI roundtrip. New ordinary input remains independently live.
+                val result = c.actor.withLock dispatch@{
+                    if (!c.controlLive || c.parentExited || op.dispatch != DispatchState.WAITING_INPUT) return@dispatch 2
+                    if (journalFailure != null) { op.dispatch = DispatchState.UNKNOWN; op.dispatchFailure = "Owner journal uncertain before directory send"; return@dispatch -1 }
+                    // Never hold the input mutex while awaiting actor/journal work; never
+                    // wait for input while holding actor. Retry after both are immediately free.
+                    if (!c.inputActor.tryLock()) return@dispatch 0
+                    try {
+                    val recheck = priorInput(c, op)
+                    if (recheck != 0) return@dispatch 0
+                    op.dispatch = DispatchState.SENDING // cancel cannot pass this actor before REQUEST
+                    try {
+                        NativeShell.write(c.handle, frame, true); op.dispatch = DispatchState.SENT; 1
+                    } catch (failure: Exception) {
+                        op.dispatch = DispatchState.UNKNOWN; op.dispatchFailure = failure.message; -1
+                    }
+                    } finally { c.inputActor.unlock() }
+                }
+                if (result == 0) { delay(2); continue }
+                if (result < 0) c.actor.withLock { lost(c, op.dispatchFailure ?: "Directory dispatch unknown") }
+                return
+            }
+        } catch (failure: Exception) { c.actor.withLock { lost(c, failure.message ?: "Directory dispatch held/unknown") } }
+    }
     override suspend fun enqueue(lease: SessionLease, request: DirectoryRequestFacts): Outcome<DirectoryOperationToken> {
         val c = context(lease) ?: return denied("Foreign lease")
         if (c.entries.size >= 16 || request.nativeId <= c.sentId || request.nativeId !in 1..899999999) return denied("Outcome/identity capacity")
@@ -423,10 +493,30 @@ internal class PackagedTerminalOwner(private val app: Context,
                 store(OwnerJournal.Record("claim:${tab.value}", "TAB_CLAIM", c.id.value, "${c.startup},${obs.at.owner.context},${obs.at.owner.generation},${hex(known.logical.value)},${hex(known.physical.value)}", "CLAIM_ADMITTED"))
                 synchronized(gate) {
                     if (leases[lease] !== c) return@synchronized denied("Lease released during claim; metadata retained")
-                    val token = Attachment(); tabClaims[tab] = lease; c.claimedTab = tab
+                    val token = Attachment(); tabClaims[tab] = lease; c.claimedTab = tab; c.claimedOwner = obs.at.owner
                     attachments[token] = InitialAttachmentFacts(tab, lease, obs, ShellSessionState.Live(c.id, ShellBoundary.BUSY, obs.at.owner)); Outcome.Success(token)
                 }
             } catch (_: Exception) { failed("Initial claim journal unavailable; no token granted") }
+        }
+    }
+    /** Same in-process surviving claim only. Never makes a new claim or changes owner. */
+    suspend fun resumeAttachment(tab: TabId, lease: SessionLease, expected: Location): Outcome<InitialAttachmentToken> = withContext(Dispatchers.IO) {
+        val c = context(lease) ?: return@withContext denied("No surviving issuer lease")
+        c.actor.withLock {
+            synchronized(gate) {
+                val obs = c.observation ?: return@synchronized denied("No current mapping")
+                val known = obs.address as? AddressEvidence.Known ?: return@synchronized denied("Unknown mapping")
+                if (tabClaims[tab] !== lease || c.claimedTab != tab || leases[lease] !== c ||
+                    !c.ready || !c.controlLive || c.parentExited || journalFailure != null || c.inputUnknown || c.entries.isNotEmpty() ||
+                    c.position?.owner != obs.at.owner || obs.at.owner != c.claimedOwner ||
+                    obs.at.owner.role == OwnerRole.RETAINED || expected !is Location.Local || known.binding != ShellBinding.Local(expected))
+                    return@synchronized denied("Surviving exact tab/lease/owner/mapping required; unresolved work retained")
+                // Reissue, do not accumulate valid bootstrap capabilities across subscribers.
+                attachments.entries.removeAll { it.value.lease === lease }
+                val token = Attachment()
+                attachments[token] = InitialAttachmentFacts(tab, lease, obs, ShellSessionState.Live(c.id, ShellBoundary.BUSY, obs.at.owner))
+                Outcome.Success(token)
+            }
         }
     }
     override fun resolveInitial(token: InitialAttachmentToken, tab: TabId, expected: Location): Outcome<InitialAttachmentFacts> = synchronized(gate) {
@@ -451,7 +541,13 @@ internal class PackagedTerminalOwner(private val app: Context,
     private suspend fun command(token: Any, kind: String, body: String = ""): Outcome<Unit> = withContext(Dispatchers.IO) {
         val op = synchronized(gate) { operations[token] ?: receipts[token] } ?: return@withContext denied("Foreign/retired operation")
         op.context.actor.withLock {
-            try { checkWire(op.context.controlLive, "No request after channel loss"); checkWire(!op.consumed && !op.ackSent, "Native outcome slot already consumed/pending ACK"); store(record(op, "CANCEL_SUBMITTED")); NativeShell.write(op.context.handle, strictUtf8("$kind|${op.id}|$body", 16384), true); Outcome.Success(Unit) }
+            if (!op.context.controlLive) return@withLock failed("Control lost; outcome held, no further request")
+            if (op.directory != null && kind == "CD_CANCEL" && op.dispatch == DispatchState.WAITING_INPUT) {
+                try { refuseUnsent(op.context, op, "LOCAL_CANCELLED_BEFORE_SEND"); return@withLock Outcome.Success(Unit) }
+                catch (_: Exception) { lost(op.context, "Local cancellation journal uncertain"); return@withLock failed("Cancellation custody uncertain") }
+            }
+            if (op.consumed || op.ackSent || op.dispatch == DispatchState.LOCAL_REFUSED) return@withLock denied("Final already consumed/locally refused; no further send")
+            try { checkWire(op.context.controlLive, "No request after channel loss"); store(record(op, "CANCEL_SUBMITTED")); NativeShell.write(op.context.handle, strictUtf8("$kind|${op.id}|$body", 16384), true); Outcome.Success(Unit) }
             catch (failure: Exception) { lost(op.context, failure.message ?: "Control lost"); failed("Control outcome unknown") }
         }
     }
@@ -505,7 +601,7 @@ internal class PackagedTerminalOwner(private val app: Context,
         override val id: SessionId get() = c.id
         private val registered = mutableMapOf<InputOrigin, InputWriter>()
         fun releaseRegistered() { for (w in registered.values.toList()) {
-            synchronized(gate) { if (intents.values.none { it.writer === w } && tickets.values.none { it.intent.writer === w }) writers.remove(w) }
+            synchronized(gate) { if (intents.values.none { it.writer === w } && tickets.values.none { it.intent.writer === w } && c.inFlightInput?.intent?.writer !== w) writers.remove(w) }
         }; registered.clear() }
         fun registerAll() { for (origin in InputOrigin.entries) beginWriter(origin) }
         private fun beginWriter(origin: InputOrigin): InputWriter? = synchronized(gate) { registered[origin] ?: (registerWriter(c.lease, origin) as? Outcome.Success)?.value?.also { registered[origin] = it } }

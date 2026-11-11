@@ -9,6 +9,7 @@ internal fun failure(code: FailureCode, message: String) = Outcome.Failed(Failur
 /** Application identity owner. Activity/View detach never releases a live session. */
 class LocalTerminalSessions private constructor(private val owner: PackagedTerminalOwner) : TerminalOwner by owner {
     fun engine(id: SessionId): TerminalEngine? = owner.engine(id)
+    suspend fun resumeAttachment(tab: TabId, lease: SessionLease, expected: Location): Outcome<InitialAttachmentToken> = owner.resumeAttachment(tab, lease, expected)
     fun retainedSessions(): List<Pair<SessionId, ShellSessionState>> = owner.retainedSessions()
     fun latest(lease: SessionLease): Outcome<CwdObservation> = owner.latest(lease)
     fun nextNativeId(lease: SessionLease): Outcome<Long> = owner.nextNativeId(lease)

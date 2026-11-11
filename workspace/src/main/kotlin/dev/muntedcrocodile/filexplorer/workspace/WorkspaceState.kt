@@ -18,11 +18,15 @@ data class DirectoryListing(
 enum class SelectionValidity { UNVERIFIED, OBSERVED, VERIFIED, STALE }
 /** An address alone never selects its replacement. Evidence is captured, not refreshed in place. */
 data class SelectedObject(val source: SourceObject, val validity: SelectionValidity)
+/** In-memory custody only: actual original input owner, never persisted/restored as a capability. */
+data class HeldTerminalSource(val tab: TabId, val session: SessionId, val binding: ShellBinding, val owner: ShellOwner?,
+    val pending: NavigationRequestId?, val reason: String, val observedAt: NativePosition? = null)
 data class WorkspaceTab(
     val state: TabState,
     val selected: List<SelectedObject> = emptyList(),
     val listing: DirectoryListing = DirectoryListing(state.navigation.current),
     val navigationAttempt: DirectoryListing? = null,
+    val heldTerminal: HeldTerminalSource? = null,
 ) {
     fun rows(global: ViewSettings): List<ListingRow> = ListingView.rows(listing.entries, listing.parent, state.viewOverrides.resolve(global))
     fun isSelected(entry: DirectoryEntry): Boolean = selected.any {
@@ -36,6 +40,7 @@ data class WorkspaceSnapshot(
     val tabs: List<WorkspaceTab>, val active: TabId?, val visible: List<TabId>,
     val bookmarks: List<Bookmark>, val defaults: ViewSettings, val presets: List<ViewPreset>,
     val unavailable: Failure? = null,
+    val retainedTerminals: List<HeldTerminalSource> = emptyList(),
 )
 data class ScanResult(val listing: DirectoryListing, val navigationCommitted: Boolean, val failure: Failure? = null)
 /** Awaiting/collecting from a screen does not own the scan. Use controller.cancelScan explicitly. */
