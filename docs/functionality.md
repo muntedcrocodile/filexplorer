@@ -67,7 +67,7 @@ Status: functionality agreed, with B Wrap selected and a subsequent correction r
 
 ## Terminal
 
-- A real interactive Android system shell connected to a PTY and terminal emulator, plus PTY-backed interactive SSH shell sessions. Each tab retains its own session; do not implement the terminal as repeated one-command execution or a command-and-send form.
+- A real interactive packaged FOSS zsh shell with native synchronization integration, connected to a PTY and terminal emulator, plus PTY-backed interactive SSH shell sessions. Each tab retains its own session; do not implement the terminal as repeated one-command execution or a command-and-send form.
 - Deliver keystrokes, input-method composition, paste, control characters, cursor/navigation keys, and resize events to the live terminal session. Support terminal output/escape sequences, scrollback, password entry without forced echo, and interaction with foreground terminal programs.
 - Match the user's Termux reference with a compact two-row extra-key strip above the software keyboard: first row ESC, /, -, HOME, Up, END, PGUP; second row TAB, CTRL, ALT, Left, Down, Right, PGDN. Keep it inside the terminal workspace and usable while foreground programs run. Ctrl/Alt are stateful modifiers with visible active state and next-key behavior; all keys use the terminal's mode-aware input encoding rather than textual command substitution.
 - User input continues to reach running foreground programs. Only explorer-originated automatic directory requests wait for a safe shell boundary; do not freeze ordinary terminal input while a command runs.
@@ -75,7 +75,7 @@ Status: functionality agreed, with B Wrap selected and a subsequent correction r
 - Local sessions start in the active accessible filesystem directory when applicable. A remote URL or document URI is not a local working directory.
 - Local processes use FileXplorer's actual app identity and permissions; SSH uses the authenticated server identity.
 - A full Linux distribution and package manager are deferred.
-- Use the native Android shell for local locations and SSH for SFTP locations when shell access is separately allowed and the filesystem path mapping is valid.
+- Use the packaged FOSS zsh shell under the Android app identity for local locations, with an immutable installer-managed executable and applicable source/notices. Use SSH for SFTP locations when shell access is separately allowed and the filesystem path mapping is valid. This supplies a shell, not a Linux distribution, package manager or extra command suite; do not download executables into writable app-home storage or silently substitute an unrelated shell.
 - Where a real local/SSH shell is unavailable or cannot represent the location faithfully—including ordinary SMB/WebDAV/document/archive locations and SFTP-only servers—grey out and disable Terminal and make the reason discoverable. Explorer operations remain available according to backend capabilities. Do not provide a substitute command interpreter, fabricated mount, or unrelated local shell for that location.
 - Each tab pairs its terminal with the explorer and synchronizes the current location in both directions under the confirmed-boundary rules above.
 - Retain and reattach still-live sessions across UI restarts while Android permits. Restore each tab's location and offer encrypted, opt-in shell history/transcript persistence, separate from diagnostics because terminal content may contain sensitive data.
