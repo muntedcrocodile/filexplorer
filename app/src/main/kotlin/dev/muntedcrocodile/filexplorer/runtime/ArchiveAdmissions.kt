@@ -74,7 +74,7 @@ internal class ArchiveAdmissions(private val root: Path, private val fault: (Str
             }
             val writer = Writer(DataOutputStream(bounded))
             writer.run {
-                n(1); n(records.size)
+                n(2); n(records.size)
                 records.forEach { record ->
                     text(record.id); text(record.phase.name); text(record.attemptPolicy.name); opt(record.job) { text(it.value) }
                     require(record.request.sources.size == 1)
@@ -83,7 +83,9 @@ internal class ArchiveAdmissions(private val root: Path, private val fault: (Str
                     val binding = record.request.expectedDestinationDirectory ?: error("Explicit binding required")
                     require(binding.descendants.size <= 256); location(binding.anchor.location); text(binding.anchor.objectToken); n(binding.descendants.size)
                     binding.descendants.forEach { location(it.location); text(it.objectToken) }
-                    require(record.request.options == TransferOptions(CopyVerification.SHA256_READ_BACK, false, false))
+                    require(record.request.options.copyVerification == CopyVerification.SHA256_READ_BACK)
+                    writer.output.writeBoolean(record.request.options.preserveModificationTime)
+                    writer.output.writeBoolean(record.request.options.preservePosixMode)
                 }
             }
             val payload = output.toByteArray(); require(payload.size + 32 <= MAX)
@@ -92,14 +94,18 @@ internal class ArchiveAdmissions(private val root: Path, private val fault: (Str
         private fun decode(bytes: ByteArray): List<ArchiveAdmission> {
             val payload = bytes.copyOfRange(32, bytes.size)
             require(MessageDigest.isEqual(bytes.copyOfRange(0, 32), MessageDigest.getInstance("SHA-256").digest(payload)))
-            return Reader(DataInputStream(ByteArrayInputStream(payload))).run {
-                require(n() == 1); val count = n(); require(count in 0..32)
+            val input = DataInputStream(ByteArrayInputStream(payload))
+            val version = input.readInt(); require(version == 1 || version == 2)
+            return Reader(input, strictBooleans = version == 2).run {
+                val count = n(); require(count in 0..32)
                 List(count) {
                     val id = text(); UUID.fromString(id); val phase = AdmissionPhase.valueOf(text()); val policy = MutationGuarantee.valueOf(text()); val job = opt { JobId(text()) }
                     val source = SourceObject(location(), evidence()); require(source.location is Location.Local && source.expected.objectToken != null && source.expected.revisionToken != null)
                     val destination = location(); val anchor = DirectoryIdentity(location(), text()); val depth = n(); require(depth in 0..256)
                     val binding = DirectoryBinding(anchor, List(depth) { DirectoryIdentity(location(), text()) }); require(binding.parent.location == destination)
-                    ArchiveAdmission(id, OperationRequest.Copy(listOf(source), destination, TransferOptions(CopyVerification.SHA256_READ_BACK, false, false), binding), phase, job, policy)
+                    val options = if (version == 1) TransferOptions(CopyVerification.SHA256_READ_BACK, false, false)
+                        else TransferOptions(CopyVerification.SHA256_READ_BACK, boolean(), boolean())
+                    ArchiveAdmission(id, OperationRequest.Copy(listOf(source), destination, options, binding), phase, job, policy)
                 }.also { require(input.available() == 0 && it.map { r -> r.id }.distinct().size == it.size) }
             }
         }
@@ -118,10 +124,11 @@ internal class ArchiveAdmissions(private val root: Path, private val fault: (Str
                 is Location.Archive -> { n(3); location(v.container, depth + 1); text(v.memberPath) }
             } }
         }
-        private class Reader(val input: DataInputStream) {
+        private class Reader(val input: DataInputStream, val strictBooleans: Boolean) {
             fun n() = input.readInt()
             fun text(): String { val size = n(); require(size in 0..16384 && size <= input.available() / 2); return CharArray(size) { input.readChar() }.concatToString() }
-            fun <T> opt(read: () -> T): T? = if (input.readBoolean()) read() else null
+            fun boolean(): Boolean { if (!strictBooleans) return input.readBoolean(); val value = input.readUnsignedByte(); require(value == 0 || value == 1); return value == 1 }
+            fun <T> opt(read: () -> T): T? = if (boolean()) read() else null
             fun <T> metadata(read: () -> T): Metadata<T> = when (n()) { 0 -> Metadata.Reported(read()); 1 -> Metadata.Synthetic(read(), text()); 2 -> Metadata.Unknown(UnknownReason.valueOf(text())); else -> error("Invalid admission metadata") }
             fun evidence() = ObjectEvidence(opt(::text), opt(::text), metadata { input.readLong() }, metadata { Instant.ofEpochSecond(input.readLong(), n().toLong()) })
             fun location(depth: Int = 0): Location { require(depth < 16); return when (n()) {

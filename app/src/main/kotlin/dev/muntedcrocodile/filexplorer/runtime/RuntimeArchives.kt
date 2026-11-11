@@ -9,7 +9,7 @@ import java.nio.file.Path
 import java.util.UUID
 
 enum class OwnedArchiveKind { SESSION, OUTPUT }
-data class OwnedArchiveResource(val id: String, val kind: OwnedArchiveKind, val submissionHeld: Boolean)
+data class OwnedArchiveResource(val id: String, val kind: OwnedArchiveKind, val submissionHeld: Boolean, val cleanupId: ArchiveCleanupId? = null)
 
 /** Explicit archive acquisitions only. Unknown retained cache is not adopted or deleted.
  * Live outputs are identified by opaque handles; user-content IO remains FileWorkspace. */
@@ -22,7 +22,7 @@ class RuntimeArchives internal constructor(
     private val service = ArchiveService(files, root, limits)
     private val creator = ArchiveCreator(files, root, limits)
     private val sessions = linkedMapOf<String, ArchiveSession>()
-    private val outputs = linkedMapOf<String, PrivateArchiveOutput>()
+    private val outputs = linkedMapOf<String, PreparedArchiveOutput>()
     private val mutex = Mutex()
     private var closed = false
     private val observedJobs = mutableMapOf<String, JobId>()
@@ -35,22 +35,43 @@ class RuntimeArchives internal constructor(
         if (newWork && admissions.blocked) throw ArchiveException(ArchiveCode.JOB_GUARANTEE_GAP)
     }
     private fun mutable() { available(); if (admissions.poisoned) throw RuntimeUnavailable() }
+    private fun submissionHeld(id: String) = admissions.poisoned || id in protected || id in attempted || admissions.records.any { it.id == id }
     /** Registration transfers custody to the Application, before a cancellable handle delivery.
      * An enclosing withServices await may discard a returned ID too. Keep every live registration
      * discoverable until explicit release or owner shutdown, regardless of delivery outcome. */
     suspend fun ownedResources(): List<OwnedArchiveResource> = withContext(Dispatchers.IO) { mutex.withLock {
         available()
         sessions.keys.map { OwnedArchiveResource(it, OwnedArchiveKind.SESSION, false) } +
-            outputs.keys.map { id -> OwnedArchiveResource(id, OwnedArchiveKind.OUTPUT,
-                admissions.poisoned || id in protected || admissions.records.any { it.id == id }) }
+            outputs.map { (id, output) -> OwnedArchiveResource(id, OwnedArchiveKind.OUTPUT,
+                submissionHeld(id), (output as? PrivateExtractionTree)?.cleanupId) }
     } }
     suspend fun releaseUnsubmitted(id: String): Outcome<Unit> = withContext(NonCancellable + Dispatchers.IO) { mutex.withLock {
         mutable()
-        if (id in protected || admissions.records.any { it.id == id })
-            return@withLock Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Submitted output retained; reconcile its actual job"))
-        val output = outputs[id] ?: return@withLock Outcome.Failed(Failure(FailureCode.NOT_FOUND, "Owned unsubmitted output not found"))
+        releaseUnsubmittedLocked(id)
+    } }
+    private fun releaseUnsubmittedLocked(id: String): Outcome<Unit> {
+        if (submissionHeld(id))
+            return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Submitted output retained; reconcile its actual job"))
+        val output = outputs[id] ?: return Outcome.Failed(Failure(FailureCode.NOT_FOUND, "Owned unsubmitted output not found"))
         // A failed close keeps the concrete owner discoverable for explicit retry.
-        output.close(); outputs.remove(id); Outcome.Success(Unit)
+        output.close(); outputs.remove(id); return Outcome.Success(Unit)
+    }
+    /** These records remain readable even when admission persistence is poisoned. They describe
+     * actual process-owned cleanup, never adoption authority for a reconstructed cache path. */
+    suspend fun cleanupAttention(): List<RetainedArchiveCleanup> = withContext(Dispatchers.IO) { mutex.withLock {
+        available(); java.util.Collections.unmodifiableList(service.retainedCleanupFailures().toList())
+    } }
+    suspend fun retryCleanup(id: ArchiveCleanupId): Outcome<Unit> = withContext(NonCancellable + Dispatchers.IO) { mutex.withLock {
+        available()
+        val live = outputs.entries.singleOrNull { (_, value) -> (value as? PrivateExtractionTree)?.cleanupId == id }
+        // Do not expose a lower-level shortcut around the exact output's submission hold.
+        if (admissions.poisoned || live?.let { submissionHeld(it.key) } == true ||
+            (live == null && (admissions.records.isNotEmpty() || protected.isNotEmpty() || attempted.isNotEmpty())))
+            return@withLock Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Archive cleanup retained; reconcile its actual submission"))
+        if (service.retainedCleanupFailures().none { it.id == id })
+            return@withLock Outcome.Failed(Failure(FailureCode.NOT_FOUND, "Owned archive cleanup not found"))
+        if (live != null) releaseUnsubmittedLocked(live.key)
+        else { service.retryCleanup(id); Outcome.Success(Unit) }
     } }
     private fun copyPassword(password: CharArray?): CharArray? {
         if (password != null && password.size > 128) throw ArchiveException(ArchiveCode.LIMIT)
@@ -91,6 +112,31 @@ class RuntimeArchives internal constructor(
         available(true); check(sessions.size + outputs.size < 32)
         val output = (sessions[id] ?: throw RuntimeUnavailable()).materialize(member)
         val handle = UUID.randomUUID().toString(); outputs[handle] = output; handle
+    } }
+    suspend fun selectForExtraction(id: String, locations: List<Location.Archive>): ArchiveSelection {
+        val ownedLocations = locations.take(limits.entries + 1)
+        return withSession(id) { selectForExtraction(ownedLocations) }
+    }
+    suspend fun extract(id: String, selection: ArchiveSelection, outputName: String, options: ExtractionOptions = ExtractionOptions(), consent: ArchiveConsent): String {
+        val ownedOptions = options.copy()
+        return withContext(Dispatchers.IO) { mutex.withLock {
+            available(true); check(sessions.size + outputs.size < 32)
+            val output = (sessions[id] ?: throw RuntimeUnavailable()).extract(selection, outputName, ownedOptions, consent)
+            val handle = UUID.randomUUID().toString(); outputs[handle] = output; handle
+        } }
+    }
+    suspend fun extractAll(id: String, outputName: String, options: ExtractionOptions = ExtractionOptions(), consent: ArchiveConsent): String {
+        val ownedOptions = options.copy()
+        return withContext(Dispatchers.IO) { mutex.withLock {
+            available(true); check(sessions.size + outputs.size < 32)
+            val output = (sessions[id] ?: throw RuntimeUnavailable()).extractAll(outputName, ownedOptions, consent)
+            val handle = UUID.randomUUID().toString(); outputs[handle] = output; handle
+        } }
+    }
+    suspend fun extractionReport(id: String): ExtractionReport = withContext(Dispatchers.IO) { mutex.withLock {
+        available()
+        val output = outputs[id] ?: throw RuntimeUnavailable()
+        (output as? PrivateExtractionTree)?.report ?: throw ArchiveException(ArchiveCode.UNSUPPORTED)
     } }
     suspend fun closeSession(id: String) = withContext(Dispatchers.IO) { mutex.withLock { available(); sessions[id]?.let { it.close(); sessions.remove(id) }; Unit } }
     suspend fun create(inputs: List<CreationSource>, format: ArchiveFormat, outputName: String, consent: ArchiveConsent, password: CharArray? = null): String {
