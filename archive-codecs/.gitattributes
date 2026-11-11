@@ -1,0 +1,2 @@
+# Preserve signed source archive bytes, including the upstream CRLF manifest.
+upstream/** -text
