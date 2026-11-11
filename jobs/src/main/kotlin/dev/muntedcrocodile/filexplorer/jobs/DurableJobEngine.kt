@@ -118,7 +118,8 @@ class DurableJobEngine private constructor(
                     }
                     for (item in job.items) {
                         if (item.snapshot.state in settledItems) continue
-                        val interruptedStream = item.observedCreation?.method == ObservedCreationMethod.STREAMED_CREATE_IF_ABSENT &&
+                        val interruptedStream = (item.observedCreation?.method?.let { it != ObservedCreationMethod.SPLIT_FRESH } == true ||
+                            item.observedReplacementPlan?.method == ObservedReplacementMethod.OWNED_HANDLE) &&
                             (item.snapshot.state == ItemState.RUNNING || item.snapshot.completedBytes > 0 || item.snapshot.observedPathResult?.streamedBodyBytesWritten != null ||
                                 item.snapshot.checkpoint?.phase?.let { it != TransferPhase.PREPARING } == true)
                         if (interruptedStream || item.intent != null || (job.request.observedPathConsent() != null && item.observedOutput != null) || item.snapshot.checkpoint?.phase == TransferPhase.DELETING_SOURCE ||
