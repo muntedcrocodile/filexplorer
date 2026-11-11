@@ -16,7 +16,7 @@ internal class ObservedDiskBackend(val root: Path) : StorageBackend by LocalStor
     fun location(path: Path): Location = Location.Local(AbsolutePath(path.toString()))
     fun path(location: Location) = Paths.get((location as Location.Local).navigationPath.value)
     override fun accepts(location: Location) = location is Location.Local && path(location).startsWith(root)
-    var implemented = ObservedPathVerb.entries.toSet()
+    var implemented = ObservedPathVerb.entries.filterNot { it == ObservedPathVerb.CREATE_FILE_STREAM }.toSet()
     override fun observedPathCapabilities() = implemented
     var reportAccessTime = false
     var reportMode = false
@@ -98,6 +98,12 @@ internal class ObservedDiskBackend(val root: Path) : StorageBackend by LocalStor
             listOf(ObservedPathCheck.LOCAL_EXCLUSIVE_CREATE, ObservedPathCheck.ACTUAL_RETURNED_ADDRESS_AND_NAME) +
                 if (afterOwnDirectoryRead) listOf(ObservedPathCheck.READ_ACCESS_TIME_MAY_CHANGE) else emptyList()))
     }
+    override suspend fun createFileObserved(parent: ObservedPathDirectory, rawName: String, operationId: String,
+        maxDirectoryEntries: Int, afterOwnDirectoryRead: Boolean, interpretation: ObservedPathInterpretation,
+        retain: suspend (ObservedPathOutput) -> Unit): Outcome<ObservedPathMutationReceipt> =
+        if (interpretation == ObservedPathInterpretation.REPORTED_REGULAR_FILE)
+            createFileObserved(parent, rawName, operationId, maxDirectoryEntries, afterOwnDirectoryRead, retain)
+        else Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Host legacy fixture supports strict interpretation only"))
     override suspend fun openWriteObserved(output: ObservedPathOutput): Outcome<ObservedPathWriter> = result {
         if (ObservedPathVerb.WRITE_FRESH !in implemented || !fresh.remove(output.location, output)) reject(FailureCode.UNSUPPORTED)
         val source = ObservedPathSource(output.location, output.observed!!); file(source)

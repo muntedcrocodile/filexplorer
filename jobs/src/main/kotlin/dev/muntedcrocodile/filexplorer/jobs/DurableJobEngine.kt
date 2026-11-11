@@ -34,10 +34,10 @@ class DurableJobEngine private constructor(
     @Volatile private var journalCloseConfirmed = false
     private val shutdownMutex = Mutex()
     private var shutdownFailure: Throwable? = null
-    private data class AddressKey(val job: JobId, val item: ItemId, val backend: String, val operation: String, val location: Location)
+    private data class AddressKey(val job: JobId, val item: ItemId, val backend: String, val operation: String, val location: Location, val interpretation: ObservedPathInterpretation)
     private fun addressKeys() = buildSet {
         for (job in records.values) for (item in job.items) item.observedOutput?.let {
-            add(AddressKey(job.id, item.snapshot.id, it.backendId, it.operationId, it.location))
+            add(AddressKey(job.id, item.snapshot.id, it.backendId, it.operationId, it.location, it.interpretation))
         }
     }
     private var confirmedAddresses = addressKeys()
@@ -327,7 +327,7 @@ class DurableJobEngine private constructor(
                     else -> continue
                 }
                 if (found.size == limit) return@withLock Outcome.Success(ObservedPathCustodySnapshot(found.toList(), true))
-                found += ObservedPathCustody(job.id, item.snapshot.id, operation, output.backendId, output.operationId, output.location, output.observed)
+                found += ObservedPathCustody(job.id, item.snapshot.id, operation, output.backendId, output.operationId, output.location, output.observed, interpretation = output.interpretation)
             }
             Outcome.Success(ObservedPathCustodySnapshot(found.toList(), false))
         }
@@ -340,7 +340,7 @@ class DurableJobEngine private constructor(
             val found = ArrayList<ObservedPathCustody>(); var truncated = false
             scan@ for (job in records.values) for (item in job.items) {
                 val output = item.observedOutput ?: continue
-                if (AddressKey(job.id, item.snapshot.id, output.backendId, output.operationId, output.location) in confirmedAddresses) continue
+                if (AddressKey(job.id, item.snapshot.id, output.backendId, output.operationId, output.location, output.interpretation) in confirmedAddresses) continue
                 if (found.size == limit) { truncated = true; break@scan }
                 val operation = when (job.request) {
                     is OperationRequest.Copy -> ObservedPathCustodyOperation.COPY
@@ -349,7 +349,7 @@ class DurableJobEngine private constructor(
                     is OperationRequest.ReplaceContent -> ObservedPathCustodyOperation.REPLACE_CONTENT
                     else -> continue
                 }
-                found += ObservedPathCustody(job.id, item.snapshot.id, operation, output.backendId, output.operationId, output.location, output.observed)
+                found += ObservedPathCustody(job.id, item.snapshot.id, operation, output.backendId, output.operationId, output.location, output.observed, interpretation = output.interpretation)
             }
             Outcome.Success(JobOwnerCustodySnapshot(admissionEnabled && !unusable && !closing.get(), worker.isCompleted,
                 journalCloseConfirmed, ObservedPathCustodySnapshot(java.util.Collections.unmodifiableList(found), truncated)))

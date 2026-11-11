@@ -31,9 +31,21 @@ interface StorageBackend {
      * retained before additional suspension/query, even if cancellation wins result delivery.
      * Availability is implemented ports only; grants/auth/flags remain call-time checks. */
     fun observedPathCapabilities(): Set<ObservedPathVerb> = emptySet()
+    /** Availability only. Non-strict validation MUST use actual eligible protocol objects. */
+    fun observedPathInterpretations(): Set<ObservedPathInterpretation> = setOf(ObservedPathInterpretation.REPORTED_REGULAR_FILE)
+    suspend fun inspectObservedFile(source: ObservedPathSource, afterOwnRead: Boolean = false): Outcome<DirectoryEntry> = observedUnavailable()
+    suspend fun openCreateObserved(request: ObservedPathCreateRequest,
+        retain: suspend (ObservedPathOutput) -> Unit): Outcome<ObservedPathStreamWriter> = observedUnavailable()
     suspend fun openReadObserved(source: ObservedPathSource, offset: Long = 0): Outcome<ContentReader> = observedUnavailable()
     suspend fun createFileObserved(parent: ObservedPathDirectory, rawName: String, operationId: String, maxDirectoryEntries: Int, afterOwnDirectoryRead: Boolean = false,
         retain: suspend (ObservedPathOutput) -> Unit): Outcome<ObservedPathMutationReceipt> = observedUnavailable()
+    /** REQUIRED interpretation before effects. Legacy forwarding is strict ONLY. */
+    suspend fun createFileObserved(parent: ObservedPathDirectory, rawName: String, operationId: String,
+        maxDirectoryEntries: Int, afterOwnDirectoryRead: Boolean, interpretation: ObservedPathInterpretation,
+        retain: suspend (ObservedPathOutput) -> Unit): Outcome<ObservedPathMutationReceipt> =
+        if (interpretation == ObservedPathInterpretation.REPORTED_REGULAR_FILE)
+            createFileObserved(parent, rawName, operationId, maxDirectoryEntries, afterOwnDirectoryRead, retain)
+        else observedUnavailable()
     suspend fun openWriteObserved(output: ObservedPathOutput): Outcome<ObservedPathWriter> = observedUnavailable()
     suspend fun openReplaceObserved(source: ObservedPathSource): Outcome<ObservedPathWriter> = observedUnavailable()
     suspend fun renameObserved(source: ObservedPathSource, parent: ObservedPathDirectory, rawName: String,

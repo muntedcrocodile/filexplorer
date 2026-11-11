@@ -34,6 +34,15 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
     private fun consent(request: OperationRequest) = request.observedPathConsent() ?: error("Missing explicit observed consent")
     suspend fun prepare(request: OperationRequest): MutableList<WorkItem> {
         val c = consent(request)
+        if (c.sources.any { !it.interpretation.accepts(it.location) } || c.parent?.let { !c.outputInterpretation.accepts(it.location) } == true)
+            fail(FailureCode.INVALID_INPUT, "Interpretation belongs to another protocol/context")
+        if ((request is OperationRequest.Rename || request is OperationRequest.ReplaceContent) &&
+            c.sources.singleOrNull()?.interpretation != c.outputInterpretation)
+            fail(FailureCode.INVALID_INPUT, "Source/output interpretation must match for direct target mutation")
+        // Interim shared seam: never queue semantics the current executor cannot yet honor.
+        if (c.outputInterpretation != ObservedPathInterpretation.REPORTED_REGULAR_FILE ||
+            c.sources.any { it.interpretation != ObservedPathInterpretation.REPORTED_REGULAR_FILE })
+            fail(FailureCode.UNSUPPORTED, "Protocol interpretation executor not yet available; no effects")
         if (c.acceptedAt.isAfter(Instant.now())) fail(FailureCode.INVALID_INPUT, "Observed consent is dated in future")
         if (c.sources.size > c.limits.maxFiles || c.sources.map { it.location }.distinct().size != c.sources.size) fail(FailureCode.INVALID_INPUT, "Duplicate/excessive observed sources")
         val expectedSources: List<SourceObject>
@@ -91,7 +100,8 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
         if (request is OperationRequest.Copy && knownBytes > c.limits.maxBytes / 2) fail(FailureCode.UNSUPPORTED, "Source plus mandatory output readback exceeds chosen byte budget")
         return (if (c.sources.isEmpty()) listOf<ObservedPathSource?>(null) else c.sources).map { source ->
             WorkItem(ItemSnapshot(ItemId(UUID.randomUUID().toString()), source?.location, null, ItemState.PENDING, 0,
-                input?.evidence?.sizeBytes?.valueOrNull() ?: source?.expected?.evidence?.sizeBytes?.valueOrNull(), null, emptyList(), emptyList()), editorInput = input)
+                input?.evidence?.sizeBytes?.valueOrNull() ?: source?.expected?.evidence?.sizeBytes?.valueOrNull(), null, emptyList(), emptyList()), editorInput = input,
+                observedCreation = if (request is OperationRequest.Copy || request is OperationRequest.Create) ObservedCreationPlan(ObservedCreationMethod.SPLIT_FRESH) else null)
         }.toMutableList()
     }
     private fun parent(job: WorkJob): ObservedPathDirectory = job.observedParentProgress ?: consent(job.request).parent
@@ -213,6 +223,11 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
         return VerificationReceipt(ObservedObject(actual.location, actual.evidence), expected, count)
     }
     suspend fun execute(job: WorkJob, item: WorkItem, index: Int) {
+        val c = consent(job.request)
+        if (c.outputInterpretation != ObservedPathInterpretation.REPORTED_REGULAR_FILE ||
+            c.sources.any { it.interpretation != ObservedPathInterpretation.REPORTED_REGULAR_FILE } ||
+            item.observedCreation?.method == ObservedCreationMethod.STREAMED_CREATE_IF_ABSENT)
+            fail(FailureCode.UNSUPPORTED, "v6 executor pending; original choice retained without effects")
         when (val request = job.request) {
             is OperationRequest.Copy -> copy(job, item, consent(request).sources[index], request.options)
             is OperationRequest.Create -> copy(job, item, null, TransferOptions(CopyVerification.SHA256_READ_BACK, false, false), request.rawName)

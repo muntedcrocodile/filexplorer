@@ -8,7 +8,17 @@ data class PathObservation(val rawName: String, val evidence: ObjectEvidence, va
     init { require(rawName.isNotEmpty() && rawName !in setOf(".", "..") && '\u0000' !in rawName) }
     companion object { fun from(entry: DirectoryEntry) = PathObservation(entry.rawName, entry.evidence, entry.metadata) }
 }
-data class ObservedPathSource(val location: Location, val expected: PathObservation)
+/** Explicit interpretation only; never changes metadata provenance or supplies identity. */
+enum class ObservedPathInterpretation {
+    REPORTED_REGULAR_FILE, SMB_NON_REPARSE_DISK_FILE, DAV_NON_COLLECTION_REPRESENTATION;
+    fun accepts(location: Location): Boolean = when (this) {
+        REPORTED_REGULAR_FILE -> true
+        SMB_NON_REPARSE_DISK_FILE -> location is Location.Remote && location.endpoint.protocol == RemoteProtocol.SMB3
+        DAV_NON_COLLECTION_REPRESENTATION -> location is Location.Remote && location.endpoint.protocol == RemoteProtocol.HTTPS_WEBDAV
+    }
+}
+data class ObservedPathSource(val location: Location, val expected: PathObservation,
+    val interpretation: ObservedPathInterpretation = ObservedPathInterpretation.REPORTED_REGULAR_FILE)
 /** Exact location includes endpoint/account/share or document URI + persisted grant. */
 data class ObservedPathDirectory(val location: Location, val expected: PathObservation)
 /** maxBytes bounds total source/prehash/readback bytes; exhaustion is attention, never success. */
@@ -19,21 +29,24 @@ data class ObservedPathLimits(val maxFiles: Int = 128, val maxBytes: Long = 256L
 /** Explicit choice accepts affecting a replacement at this address despite available rechecks,
  * direct-new partial visibility and non-atomic writes. It grants no move-source deletion. */
 data class ObservedPathConsent(val sources: List<ObservedPathSource>, val parent: ObservedPathDirectory?,
-    val acceptedAt: Instant, val limits: ObservedPathLimits = ObservedPathLimits())
+    val acceptedAt: Instant, val limits: ObservedPathLimits = ObservedPathLimits(),
+    val outputInterpretation: ObservedPathInterpretation = ObservedPathInterpretation.REPORTED_REGULAR_FILE)
 enum class ObservedPathCheck {
     ORIGINAL_AVAILABLE_FACTS_BEFORE_EFFECT, ORIGINAL_AVAILABLE_FACTS_BEFORE_READ,
     ORIGINAL_AVAILABLE_FACTS_AFTER_READ, READ_ACCESS_TIME_MAY_CHANGE,
     EXACT_PARENT_OBSERVATION, GRANT_AND_ANCESTRY, COMPLETE_BOUNDED_NAME_SCAN,
     LOCAL_EXCLUSIVE_CREATE, PROVIDER_NEW_DOCUMENT, ACTUAL_RETURNED_ADDRESS_AND_NAME,
     DIRECT_NON_ATOMIC_WRITE, DESTINATION_SHA256_READ_BACK, DELETE_ACKNOWLEDGED, POST_DELETE_ADDRESS_ABSENT,
-    RENAME_ACKNOWLEDGED,
+    RENAME_ACKNOWLEDGED, SMB_NON_REPARSE_DISK_FILE_CHECKED, DAV_NON_COLLECTION_REPRESENTATION_CHECKED,
+    SINGLE_REQUEST_CONDITIONAL_CREATE,
 }
 /** This initial observed-path executor never claims confirmed publication durability. */
 enum class ObservedPathDurability { NOT_CONFIRMED }
 data class ObservedPathResult(val actual: ObservedPathSource?, val parentAfter: ObservedPathDirectory?,
     val checks: List<ObservedPathCheck>, val verification: VerificationReceipt? = null,
-    val durability: ObservedPathDurability = ObservedPathDurability.NOT_CONFIRMED, val observedReadBytes: Long = 0) {
-    init { require(observedReadBytes >= 0) }
+    val durability: ObservedPathDurability = ObservedPathDurability.NOT_CONFIRMED, val observedReadBytes: Long = 0,
+    val streamedBodyBytesWritten: Long? = null) {
+    init { require(observedReadBytes >= 0 && (streamedBodyBytesWritten == null || streamedBodyBytesWritten >= 0)) }
 }
 fun OperationRequest.observedPathConsent(): ObservedPathConsent? = when (this) {
     is OperationRequest.Copy -> observedPath
