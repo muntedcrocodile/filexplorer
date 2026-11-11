@@ -69,6 +69,12 @@ class StreamedViewer internal constructor(private val workspace: FileWorkspace, 
                 if (n < 0) { eof = true; break }; used += n
             }
             val first = prefix.copyOf(used)
+            // Budget exhaustion is not EOF. A proper BOM prefix cannot yet select a
+            // charset (or establish conflicting/unsupported encoding), even for an
+            // explicit choice. Withhold ambiguous prefix bytes instead of decoding
+            // them as text or reporting a false encoding error.
+            if (exhausted && byteOrderMarks.any { mark -> first.size < mark.size && first.indices.all { first[it] == mark[it] } })
+                throw SourceLimit()
             if (used == 4 && ((first[0] == 0xFF.toByte() && first[1] == 0xFE.toByte() && first[2] == 0.toByte() && first[3] == 0.toByte()) ||
                 (first[0] == 0.toByte() && first[1] == 0.toByte() && first[2] == 0xFE.toByte() && first[3] == 0xFF.toByte()))) fail(FailureCode.UNSUPPORTED, "UTF-32 viewing unsupported")
             val format = TextCodec.format(first, choice)
@@ -107,4 +113,11 @@ class StreamedViewer internal constructor(private val workspace: FileWorkspace, 
         }
         recheck()
     } } }
+    private companion object {
+        val byteOrderMarks = listOf(
+            byteArrayOf(0xef.toByte(), 0xbb.toByte(), 0xbf.toByte()),
+            byteArrayOf(0xff.toByte(), 0xfe.toByte()), byteArrayOf(0xfe.toByte(), 0xff.toByte()),
+            byteArrayOf(0, 0, 0xfe.toByte(), 0xff.toByte()), byteArrayOf(0xff.toByte(), 0xfe.toByte(), 0, 0),
+        )
+    }
 }

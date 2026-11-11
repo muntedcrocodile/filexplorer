@@ -43,6 +43,17 @@ class ViewerByteBudgetTest {
             }
         }
     }
+    @Test fun partialBomAtLimitNeverBecomesEncodingErrorOrDecodedText()=runBlocking{
+        val marks=listOf(byteArrayOf(0xef.toByte(),0xbb.toByte(),0xbf.toByte()),byteArrayOf(0xff.toByte(),0xfe.toByte()),
+            byteArrayOf(0xfe.toByte(),0xff.toByte()),byteArrayOf(0,0,0xfe.toByte(),0xff.toByte()),byteArrayOf(0xff.toByte(),0xfe.toByte(),0,0))
+        for(mark in marks)for(cap in 1 until mark.size)fixture(mark+byteArrayOf(65,0,0,0)){viewer,t->
+            val out=StringBuilder()
+            val result=viewer.text(maxSourceBytes=cap.toLong()){out.append(it.text)} as Outcome.Failed
+            assertEquals(FailureCode.UNSUPPORTED,result.failure.code)
+            assertTrue(result.failure.message.contains("byte limit"));assertEquals("",out.toString())
+            assertEquals(cap.toLong(),t.bytes);assertEquals(1,t.closed)
+        }
+    }
     @Test fun eofRequiresUnusedAllowanceAndLegacyEmitOverloadsStillWork()=runBlocking{fixture("abc".toByteArray()){viewer,t->
         assertTrue(viewer.text(maxSourceBytes=4){assertEquals("abc",it.text)} is Outcome.Success);assertEquals(3,t.bytes)
         val before=t.calls;assertTrue(viewer.bytes(4,{assertArrayEquals("abc".toByteArray(),it)}) is Outcome.Success);assertTrue(t.calls>before)
