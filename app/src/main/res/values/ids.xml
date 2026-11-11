@@ -1,0 +1,14 @@
+<resources>
+    <item name="workspace_root" type="id" />
+    <item name="exact_path" type="id" />
+    <item name="directory_list" type="id" />
+    <item name="bottom_tabs" type="id" />
+    <item name="bottom_explore" type="id" />
+    <item name="bottom_terminal" type="id" />
+    <item name="bottom_jobs" type="id" />
+    <item name="bottom_view" type="id" />
+    <item name="workspace_message" type="id" />
+    <item name="open_local" type="id" />
+    <item name="choose_tree" type="id" />
+    <item name="parent_control" type="id" />
+</resources>

@@ -1,25 +1,567 @@
 package dev.muntedcrocodile.filexplorer
 
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
-import android.view.ViewGroup
-import android.widget.TextView
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.DocumentsContract
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.method.LinkMovementMethod
+import android.text.style.ClickableSpan
+import android.view.*
+import android.widget.*
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
+import dev.muntedcrocodile.filexplorer.core.*
+import dev.muntedcrocodile.filexplorer.storage.MutationGuarantee
+import dev.muntedcrocodile.filexplorer.ui.*
+import dev.muntedcrocodile.filexplorer.workspace.*
+import kotlinx.coroutines.*
+import java.time.Instant
+import java.time.ZoneId
 
-/** Native host only. The approved Wrap workspace will be integrated in a later slice. */
+/** Native technical port of the approved Wrap reference. Views borrow the Application model;
+ * Activity destruction detaches observers and never closes jobs, stores or terminal sessions. */
+@Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
 class MainActivity : Activity() {
+    private val model get() = (application as FileXplorerApplication).screens
+    private val access get() = (application as FileXplorerApplication).access
+    private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val main = Handler(Looper.getMainLooper())
+    private val frames = LatestDelivery<ScreenSnapshot>({ callback -> main.post { if (!isDestroyed && !isFinishing) callback() } }, ::render)
+    private lateinit var root: FrameLayout
+    private lateinit var pageHost: LinearLayout
+    private lateinit var message: TextView
+    private lateinit var bottom: LinearLayout
+    private var snapshot = ScreenSnapshot()
+    private var bottomKey: Any? = null
+    private var displayedPage: WorkspacePage? = null
+    private var paneHost: LinearLayout? = null
+    private val panes = linkedMapOf<TabId, DirectoryPane>()
+    private var visibleIds: List<TabId> = emptyList()
+    private var jobRows: TextRows<JobSnapshot>? = null
+    private var jobEmpty: TextView? = null
+    private val dialogs = mutableSetOf<AlertDialog>()
+    private var drawer: View? = null
+    private val drawerBack = OnBackInvokedCallback { closeDrawer() }
+    private var settingsKey: Any? = null
+    private var deletionDialog: AlertDialog? = null
+    private var accessDialog: AlertDialog? = null
+    private var deletionToken: String? = null
+    private var attached = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(TextView(this).apply {
-            setText(R.string.foundation_status)
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
-            )
-            setOnApplyWindowInsetsListener { view, insets ->
-                val bars = insets.getInsets(android.view.WindowInsets.Type.systemBars())
-                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-                insets
-            }
-            requestApplyInsets()
-        })
+        theme.applyStyle(R.style.WrapTokens, true)
+        root = FrameLayout(this).apply { id = R.id.workspace_root; setBackgroundColor(color(R.color.wrap_bg)) }
+        val column = column(); pageHost = column(); column.weight(pageHost)
+        message = label(size = 10f, tone = R.color.wrap_warn).apply {
+            id = R.id.workspace_message; setOnClickListener { model.dismissMessage() }
+            contentDescription = "Workspace status. Tap to dismiss message."
+        }
+        column.full(message)
+        bottom = line(); bottom.setBackgroundColor(color(R.color.wrap_panel)); column.full(bottom)
+        root.full(column, ViewGroup.LayoutParams.MATCH_PARENT)
+        root.setOnApplyWindowInsetsListener { view, insets ->
+            val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom); insets
+        }
+        setContentView(root); root.requestApplyInsets()
+        io.launch { model.state.collect(frames::offer) }
     }
+    override fun onStart() { super.onStart(); if (!attached) { attached = true; model.attach() } }
+    override fun onStop() { if (attached) { attached = false; model.detach() }; super.onStop() }
+    override fun onDestroy() { closeDrawer(); frames.close(); io.cancel(); main.removeCallbacksAndMessages(null); dialogs.toList().forEach { it.dismiss() }; dialogs.clear(); super.onDestroy() }
+    private fun onMain(action: () -> Unit) { main.post { if (!isDestroyed && !isFinishing) action() } }
+    private fun action(value: ScreenAction) { model.dispatch(value) }
+    private fun active(): WorkspaceTab? = snapshot.workspace?.let { w -> w.tabs.find { it.state.id == w.active } }
+    private fun settings(tab: WorkspaceTab? = active()) = tab?.state?.viewOverrides?.resolve(snapshot.workspace?.defaults ?: ViewSettings()) ?: snapshot.workspace?.defaults ?: ViewSettings()
+    private fun render(next: ScreenSnapshot) {
+        snapshot = next
+        message.text = when {
+            next.failure != null -> "${next.failure.code}: ${next.failure.message}"
+            next.starting -> "Opening private application state on IO…"
+            next.busy > 0 -> "${next.busy} requested action(s) in progress · ${next.policy}"
+            next.notice != null -> next.notice
+            next.workspace?.unavailable != null -> "ATTENTION: ${next.workspace.unavailable?.message}"
+            else -> "${next.policy} new jobs · in-process only · Terminal unavailable"
+        }
+        if (displayedPage != next.page) {
+            displayedPage = next.page; pageHost.removeAllViews(); panes.clear(); visibleIds = emptyList(); settingsKey = null; jobRows = null
+            when (next.page) {
+                WorkspacePage.EXPLORE -> { paneHost = lineOrColumn(); pageHost.weight(paneHost!!) }
+                WorkspacePage.JOBS -> buildJobs()
+                WorkspacePage.VIEW -> Unit
+            }
+        }
+        when (next.page) {
+            WorkspacePage.EXPLORE -> renderExplorer()
+            WorkspacePage.JOBS -> {
+                jobRows?.update(next.jobs)
+                jobEmpty?.text = when {
+                    next.jobsFailure != null -> "Job snapshots unavailable: ${next.jobsFailure.code}; no empty queue claimed"
+                    !next.jobsLoaded -> "Waiting for actual durable queue snapshot…"
+                    else -> "Actual durable queue is empty"
+                }
+            }
+            WorkspacePage.VIEW -> {
+                val key = listOf(next.workspace?.active, next.workspace?.defaults, active()?.state?.viewOverrides, next.workspace?.presets, next.policy)
+                if (settingsKey != key) { settingsKey = key; buildSettings() }
+            }
+        }
+        renderBottom()
+        next.deletion?.let { if (deletionToken != it.token) showDelete(it) }
+        if (next.deletion == null) { deletionDialog?.dismiss(); deletionDialog = null; deletionToken = null }
+    }
+    private fun lineOrColumn() = column().apply { orientation = if (resources.configuration.screenWidthDp >= 600) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL }
+    private fun renderExplorer() {
+        val workspace = snapshot.workspace
+        val ids = workspace?.visible.orEmpty()
+        val host = paneHost ?: return
+        if (ids.isEmpty()) {
+            if (host.tag != "empty" || snapshot.opening != host.getTag(R.id.directory_list)) {
+                host.removeAllViews(); host.tag = "empty"; host.setTag(R.id.directory_list, snapshot.opening)
+                val empty = column(); empty.full(label("No directory confirmed", 11f, R.color.wrap_accent))
+                empty.full(openControls())
+                val opening = snapshot.opening
+                empty.full(label(if (opening == null) "Open an absolute local path or explicitly choose a document tree. Restored directories require Refresh. Access restrictions remain in force."
+                    else "${opening.status}: ${displayIdentity(opening.location)}\n${opening.entries.size} entries observed; ${opening.failures.joinToString { it.code.name }}", 10f, R.color.wrap_muted))
+                if (opening != null && opening.entries.isNotEmpty()) {
+                    empty.full(label("Unconfirmed observations · details only; no selection or job authority", 10f, R.color.wrap_warn))
+                    val rows = TextRows<DirectoryEntry>(this, { visible(it.rawName) }, { showDetails(it, ViewSettings()) }).apply { update(opening.entries) }
+                    empty.weight(ListView(this).apply { adapter = rows })
+                }
+                host.addView(empty, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            }
+            return
+        }
+        if (visibleIds != ids || host.tag == "empty") {
+            host.tag = null; host.removeAllViews(); visibleIds = ids.toList()
+            panes.keys.retainAll(ids.toSet())
+            ids.forEach { id ->
+                val pane = panes.getOrPut(id) { DirectoryPane(id) }
+                (pane.view.parent as? ViewGroup)?.removeView(pane.view)
+                val wide = host.orientation == LinearLayout.HORIZONTAL
+                host.addView(pane.view, LinearLayout.LayoutParams(if (wide) 0 else ViewGroup.LayoutParams.MATCH_PARENT, if (wide) ViewGroup.LayoutParams.MATCH_PARENT else 0, 1f))
+            }
+        }
+        workspace!!.tabs.filter { it.state.id in ids }.forEach { tab -> panes[tab.state.id]?.render(tab, workspace) }
+    }
+    private fun openControls() = WrapFlow(this).apply {
+        addView(control(getString(R.string.open_local)) { openLocal() }.apply { id = R.id.open_local })
+        addView(control(getString(R.string.choose_tree)) { chooseTree() }.apply { id = R.id.choose_tree })
+        addView(control(getString(R.string.access)) { showAccess() })
+        addView(control(getString(R.string.refresh)) { active()?.let { action(ScreenAction.Refresh(it.state.id)) } })
+    }
+    private fun renderBottom() {
+        val key = Triple(snapshot.page, snapshot.jobs.size, snapshot.jobsLoaded)
+        if (bottomKey == key) return
+        bottomKey = key
+        bottom.removeAllViews()
+        fun tab(text: String, id: Int, selected: Boolean = false, click: () -> Unit) {
+            bottom.addView(control(text, click).apply { this.id = id; setTextColor(color(if (selected) R.color.wrap_accent else R.color.wrap_muted)) }, LinearLayout.LayoutParams(0, dp(38), 1f))
+        }
+        tab(getString(R.string.tabs), R.id.bottom_tabs) { openDrawer() }
+        tab(getString(R.string.explore), R.id.bottom_explore, snapshot.page == WorkspacePage.EXPLORE) { model.page(WorkspacePage.EXPLORE) }
+        tab(getString(R.string.terminal), R.id.bottom_terminal) {}
+        bottom.findViewById<Button>(R.id.bottom_terminal).apply { isEnabled = false; contentDescription = getString(R.string.terminal_unavailable) }
+        tab("${getString(R.string.jobs)} ${if (snapshot.jobsLoaded) snapshot.jobs.size.toString() else "?"}", R.id.bottom_jobs, snapshot.page == WorkspacePage.JOBS) { model.page(WorkspacePage.JOBS) }
+        tab(getString(R.string.view_settings), R.id.bottom_view, snapshot.page == WorkspacePage.VIEW) { model.page(WorkspacePage.VIEW) }
+    }
+    private inner class DirectoryPane(private val id: TabId) {
+        val view = column()
+        private var tab: WorkspaceTab? = null
+        private val path = label(size = 11f, tone = R.color.wrap_accent).apply { this.id = R.id.exact_path; setTextIsSelectable(true); movementMethod = LinkMovementMethod.getInstance() }
+        private val tools = WrapFlow(this@MainActivity)
+        private val headers = WrapFlow(this@MainActivity)
+        private val status = label(size = 10f, tone = R.color.wrap_muted)
+        private val selection = WrapFlow(this@MainActivity)
+        private val adapter = DirectoryRows(this@MainActivity, ::activate, { row, value -> action(ScreenAction.Select(id, row, value)) }, { entry -> showDetails(entry, settings(tab)) })
+        private var pathGeneration = 0
+        private var observedParents: List<Ancestor> = emptyList()
+        private var headerKey: Any? = null
+        private var toolKey: Any? = null
+        private var selectionKey: Any? = null
+        init {
+            view.setBackgroundColor(color(R.color.wrap_bg)); view.full(path)
+            view.full(tools); view.full(status); view.full(headers)
+            view.weight(ListView(this@MainActivity).apply { this.id = R.id.directory_list; adapter = this@DirectoryPane.adapter; dividerHeight = dp(1); setBackgroundColor(color(R.color.wrap_bg)) })
+            view.full(selection)
+        }
+        private fun activate(row: ListingRow) {
+            when (row) {
+                is ListingRow.Parent -> action(ScreenAction.Parent(id))
+                is ListingRow.Item -> if (row.entry.metadata.type.valueOrNull() == EntryType.DIRECTORY) action(ScreenAction.Navigate(id, row.entry.location)) else showDetails(row.entry, settings(tab))
+            }
+        }
+        fun render(next: WorkspaceTab, workspace: WorkspaceSnapshot) {
+            val previous = tab; tab = next
+            val current = next.state.navigation.current; val effective = next.state.viewOverrides.resolve(workspace.defaults)
+            if (previous?.state?.navigation?.current != current) {
+                path.text = displayIdentity(current); path.contentDescription = "Exact location: ${displayIdentity(current)}"
+                val generation = ++pathGeneration
+                io.launch {
+                    val parents = try { model.ancestors(current) } catch (e: CancellationException) { throw e } catch (_: Exception) { emptyList() }
+                    onMain { if (generation == pathGeneration) { observedParents = parents; bindAddress(path, current, parents) } }
+                }
+            }
+            val newToolKey = listOf(workspace.active == id, current, next.listing.parent, workspace.visible)
+            if (toolKey != newToolKey) {
+                toolKey = newToolKey; tools.removeAllViews()
+                tools.addView(control(if (workspace.active == id) "● ACTIVE" else "Activate") { action(ScreenAction.Show(id, workspace.visible)) })
+                tools.addView(control("..") { action(ScreenAction.Parent(id)) }.apply {
+                    this.id = R.id.parent_control
+                    isEnabled = next.listing.parent is ParentNavigation.Available
+                    contentDescription = "Parent: ${next.listing.parent}"
+                })
+                tools.addView(control("↶") { tab?.let(::chooseHistory) }.apply { contentDescription = "History" })
+                tools.addView(control("⟳") { action(ScreenAction.Refresh(id)) }.apply { contentDescription = "Refresh directory" })
+                tools.addView(control("Stop") { action(ScreenAction.CancelScan(id)) })
+                tools.addView(control("☆") {
+                    val chosen = tab?.state?.navigation?.current ?: return@control
+                    prompt("Bookmark exact location", "Name") { action(ScreenAction.BookmarkCurrent(chosen, it)) }
+                }.apply { contentDescription = "Bookmark current location" })
+                tools.addView(control("+") { tab?.let(::newObject) }.apply { contentDescription = "Create empty file or directory" })
+                tools.addView(control("Ancestors") {
+                    val parents = observedParents.toList()
+                    if (parents.isEmpty()) model.notice("No accessible backend parent observed; use ../ for current boundary status")
+                    else choose("Backend ancestors (bounded to 64)", parents.map { displayIdentity(it.location) }) { action(ScreenAction.Navigate(id, parents[it].location)) }
+                })
+                tools.addView(control("Identity") { information("Location identity", "${displayIdentity(current)}\n\n${getString(R.string.terminal_unavailable)}\n${next.listing.parent}\nArchive hierarchy and remote routing remain unavailable in this runtime.") })
+            }
+            val attempt = next.navigationAttempt
+            status.text = "${next.listing.status} · ${next.listing.entries.size} observed · blocks ${metadata(next.listing.totals) { "${it.count} × ${it.unitBytes} B" }}" +
+                (if (next.listing.status == ListingStatus.UNLOADED) "\nRestored context; Refresh explicitly before browsing or choosing an output." else "") +
+                (if (attempt != null) "\nNavigation ${attempt.status}: ${displayIdentity(attempt.location)} · ${attempt.entries.size} unconfirmed observations" else "") +
+                (next.listing.failures + attempt?.failures.orEmpty() + listOfNotNull(next.listing.parentFailure)).joinToString("", "") { "\n${it.code}: ${it.message}" }
+            val key = listOf(effective.fields, effective.sort)
+            if (headerKey != key) {
+                headerKey = key; headers.removeAllViews(); headers.setBackgroundColor(color(R.color.wrap_panel2))
+                (listOf(ListingField.NAME) + effective.fields.filter { it != ListingField.NAME }).forEach { field ->
+                    headers.addView(control(field.name.lowercase() + if (effective.sort.field == field) if (effective.sort.direction == SortDirection.ASCENDING) " ↑" else " ↓" else "") {
+                        val actual = tab ?: return@control; val old = settings(actual)
+                        val direction = if (old.sort.field == field && old.sort.direction == SortDirection.ASCENDING) SortDirection.DESCENDING else SortDirection.ASCENDING
+                        action(ScreenAction.Sort(id, SortOrder(field, direction)))
+                    })
+                }
+            }
+            adapter.update(snapshot.rows[id].orEmpty(), next, effective)
+            val newSelectionKey = next.selected
+            if (selectionKey != newSelectionKey) {
+                selectionKey = newSelectionKey; selection.removeAllViews()
+                if (next.selected.isNotEmpty()) {
+                    selection.setBackgroundColor(color(R.color.wrap_panel2))
+                    selection.addView(label("${next.selected.size} selected"))
+                    selection.addView(control("Clear") { action(ScreenAction.Clear(id)) })
+                    selection.addView(control("Copy") { tab?.let { transfer(it, false) } })
+                    selection.addView(control("Move") { tab?.let { transfer(it, true) } })
+                    selection.addView(control("Delete") { tab?.let(::deletionOptions) })
+                    selection.addView(control("More") { tab?.let(::selectionMenu) })
+                }
+            }
+        }
+    }
+    private fun bindAddress(view: TextView, location: Location, parents: List<Ancestor>) {
+        val raw = identity(location); val text = SpannableString(displayIdentity(location))
+        if (location is Location.Local) {
+            var start = 0
+            parents.mapNotNull { it.location as? Location.Local }.reversed().forEach { parent ->
+                val prefix = parent.navigationPath.value
+                if ((prefix == "/" || raw.startsWith(prefix.trimEnd('/') + "/")) && raw.startsWith(prefix)) {
+                    val end = visible(prefix).length
+                    if (end > start) { text.setSpan(object : ClickableSpan() { override fun onClick(widget: View) { activeFor(view)?.let { action(ScreenAction.Navigate(it, parent)) } } }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE); start = end }
+                }
+            }
+        }
+        view.text = text
+        view.setOnLongClickListener { if (parents.isNotEmpty()) choose("Observed ancestors (backend handles)", parents.map { displayIdentity(it.location) }) { index -> activeFor(view)?.let { action(ScreenAction.Navigate(it, parents[index].location)) } }; true }
+        // Opaque document IDs have no lexical ancestors. Their actual parent is the ../ row;
+        // the observed-ancestor chooser never splits a URI into invented IO handles.
+    }
+    private fun activeFor(view: TextView): TabId? = panes.entries.firstOrNull { (_, pane) -> view.parent === pane.view }?.key
+    private fun openLocal() {
+        closeDrawer()
+        prompt(getString(R.string.open_local), "Absolute path", "/") { path ->
+            try { action(ScreenAction.Open(Location.Local(AbsolutePath(path)))) }
+            catch (_: IllegalArgumentException) { model.report(Failure(FailureCode.INVALID_INPUT, "Enter an absolute path without NUL; spelling is preserved")) }
+        }
+    }
+    private fun chooseTree() { closeDrawer(); accessDialog?.dismiss(); try { startActivityForResult(access.treePickerIntent(), TREE_REQUEST) } catch (_: Exception) { model.report(Failure(FailureCode.UNSUPPORTED, "Document tree picker unavailable")) } }
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == TREE_REQUEST && resultCode == RESULT_OK) {
+            val exact = data?.data?.toString(); val flags = data?.flags ?: 0
+            if (exact == null) { model.report(Failure(FailureCode.INVALID_INPUT, "Picker returned no URI")); return }
+            io.launch { when (val result = access.acceptPickerResult(exact, flags)) {
+                is Outcome.Success -> action(ScreenAction.Open(result.value))
+                is Outcome.Failed -> model.report(result.failure)
+            } }
+        }
+        if (requestCode == SETTINGS_REQUEST) {
+            model.notice("All-files settings returned; visibility remains platform-restricted.")
+            showAccess()
+        }
+    }
+    private fun showAccess() { closeDrawer(); accessDialog?.dismiss(); io.launch {
+        try {
+            val declared = access.allFilesPermissionDeclared(); val signal = access.allFilesSignal(); val grants = access.persistedGrants()
+            onMain {
+                val content = column()
+                content.full(label("All-files declared: $declared\nOS all-files signal: $signal\nStorage Scopes, protected paths and provider restrictions still apply; this is not an exhaustive-visibility claim.", 11f))
+                content.full(control("Open all-files settings") { try { startActivityForResult(access.allFilesSettingsIntent(), SETTINGS_REQUEST) } catch (_: Exception) { model.report(Failure(FailureCode.UNSUPPORTED, "All-files settings unavailable")) } })
+                content.full(control(getString(R.string.choose_tree)) { chooseTree() })
+                content.full(control("Open shared storage (actual OS path)") { accessDialog?.dismiss(); action(ScreenAction.Open(Location.Local(AbsolutePath(Environment.getExternalStorageDirectory().absolutePath)))) })
+                content.full(label("Persisted grants (${grants.size}) · no grant is obtained automatically"))
+                val list = ListView(this@MainActivity)
+                list.adapter = TextRows<dev.muntedcrocodile.filexplorer.storage.StorageAccess.PersistedGrant>(this@MainActivity,
+                    { "${visible(it.exactUri)}\nread=${it.read} write=${it.write}" }, { grant ->
+                        choose("Exact persisted grant", listOf("Open grant", "Revoke grant")) { option ->
+                            if (option == 0) {
+                                try {
+                                    val uri = Uri.parse(grant.exactUri)
+                                    val document = if (DocumentsContract.isTreeUri(uri)) DocumentsContract.buildDocumentUriUsingTree(uri, DocumentsContract.getTreeDocumentId(uri)) else uri
+                                    accessDialog?.dismiss(); action(ScreenAction.Open(Location.Document(document.toString(), grant.exactUri)))
+                                } catch (_: Exception) { model.report(Failure(FailureCode.INVALID_INPUT, "Persisted URI cannot identify a document root")) }
+                            } else confirm("Revoke this exact grant?", visible(grant.exactUri)) {
+                                io.launch { when (val revoked = access.revokeGrant(grant.exactUri)) {
+                                    is Outcome.Success -> { model.notice("Grant revoked; cached listings may be stale. Refresh explicitly."); onMain { showAccess() } }
+                                    is Outcome.Failed -> model.report(revoked.failure)
+                                } }
+                            }
+                        }
+                    }).apply { update(grants) }
+                content.full(list, dp(240))
+                accessDialog = AlertDialog.Builder(this@MainActivity).setTitle("Storage access").setView(content).setNegativeButton("Close", null).create().let(::showDialog)
+            }
+        } catch (e: CancellationException) { throw e } catch (_: Exception) { model.report(Failure(FailureCode.IO, "Platform access status unavailable")) }
+    } }
+    private data class DrawerItem(val tab: WorkspaceTab? = null, val bookmark: Bookmark? = null)
+    private fun openDrawer() {
+        closeDrawer()
+        val overlay = FrameLayout(this).apply { setBackgroundColor(0x88000000.toInt()); setOnClickListener { closeDrawer() } }
+        val content = column().apply { setBackgroundColor(color(R.color.wrap_panel)); isClickable = true }
+        content.full(label("Tabs · hold a row for split / close / remove", 11f, R.color.wrap_accent)); content.full(openControls())
+        val w = snapshot.workspace
+        val items = w?.tabs.orEmpty().map { DrawerItem(tab = it) } + w?.bookmarks.orEmpty().map { DrawerItem(bookmark = it) }
+        val adapter = TextRows<DrawerItem>(this, { item -> item.tab?.let { "${if (it.state.id == w?.active) "● " else ""}${displayIdentity(it.state.navigation.current)}\n${it.listing.status} · Terminal unavailable" }
+            ?: "☆ ${visible(item.bookmark!!.name)}\n${displayIdentity(item.bookmark.location)}" }, { item ->
+            closeDrawer()
+            item.tab?.let { tab -> action(ScreenAction.Show(tab.state.id, listOf(tab.state.id))); model.page(WorkspacePage.EXPLORE) }
+                ?: item.bookmark?.let { bookmark -> active()?.let { action(ScreenAction.Navigate(it.state.id, bookmark.location)) } ?: action(ScreenAction.Open(bookmark.location)) }
+        }).apply { update(items) }
+        content.weight(ListView(this).apply {
+            this.adapter = adapter
+            setOnItemLongClickListener { _, _, position, _ ->
+                val item = adapter.getItem(position)
+                if (item.tab != null) choose("Tab", listOf("Show beside active tab", "Close tab")) {
+                    closeDrawer(); if (it == 1) action(ScreenAction.Close(item.tab.state.id))
+                    else { val current = active()?.state?.id ?: item.tab.state.id; action(ScreenAction.Show(current, listOf(current, item.tab.state.id).distinct())) }
+                } else confirm("Remove bookmark?", visible(item.bookmark!!.name)) { action(ScreenAction.RemoveBookmark(item.bookmark.id)); closeDrawer() }
+                true
+            }
+        })
+        overlay.addView(content, FrameLayout.LayoutParams(minOf(dp(320), resources.displayMetrics.widthPixels - dp(28)), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START))
+        root.full(overlay, ViewGroup.LayoutParams.MATCH_PARENT); drawer = overlay
+        onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, drawerBack)
+    }
+    private fun closeDrawer() { drawer?.let { root.removeView(it); onBackInvokedDispatcher.unregisterOnBackInvokedCallback(drawerBack) }; drawer = null }
+    private fun chooseHistory(tab: WorkspaceTab) {
+        val history = tab.state.navigation.history.toList()
+        choose("Exact history", history.map { displayIdentity(it) }) { action(ScreenAction.History(tab.state.id, it)) }
+    }
+    private fun sources(tab: WorkspaceTab) = tab.selected.map { it.source }
+    private fun boundParent(tab: WorkspaceTab): DirectoryIdentity? {
+        val identity = tab.listing.directoryIdentity
+        if (tab.listing.status != ListingStatus.COMPLETE || tab.state.navigation.pending != null || identity?.location != tab.state.navigation.current) {
+            model.report(Failure(FailureCode.UNSUPPORTED, "Refresh and confirm the chosen directory before creating/renaming/output")); return null
+        }
+        return identity
+    }
+    private fun newObject(tab: WorkspaceTab) {
+        val parent = boundParent(tab) ?: return
+        choose("Create in ${displayIdentity(parent.location)}", listOf("Empty file", "Directory")) { kind ->
+            prompt("Create · ${snapshot.policy} (no automatic downgrade)", "Raw single name") { name -> action(ScreenAction.Create(parent, name, if (kind == 0) CreationKind.EMPTY_FILE else CreationKind.DIRECTORY)) }
+        }
+    }
+    private fun transfer(tab: WorkspaceTab, move: Boolean) {
+        val sources = sources(tab)
+        val choices = snapshot.workspace?.tabs.orEmpty().filter { it.state.id != tab.state.id && it.listing.status == ListingStatus.COMPLETE && it.listing.directoryIdentity != null && it.state.navigation.pending == null }
+        if (choices.isEmpty()) { model.report(Failure(FailureCode.UNSUPPORTED, "Open and Refresh another destination tab first; weak or unloaded destinations cannot authorize output")); return }
+        val targets = choices.map { it.listing.directoryIdentity!! }
+        choose("${if (move) "Move" else "Copy"} to earlier chosen directory", targets.map { displayIdentity(it.location) }) { index ->
+            val destination = targets[index]
+            val content = column(); content.full(label("${sources.size} exact source object(s)\n${displayIdentity(destination.location)}\n${snapshot.policy}: unsupported guarantees refuse. Move retains source unless identity, read-back SHA256 and durability checks pass."))
+            val hash = CheckBox(this).apply { text = "Read-back SHA256"; isChecked = move; isEnabled = !move }
+            val mode = CheckBox(this).apply { text = "Preserve mode where supported"; isChecked = true }
+            val modified = CheckBox(this).apply { text = "Preserve modification time where supported"; isChecked = true }
+            content.full(hash); content.full(mode); content.full(modified)
+            AlertDialog.Builder(this).setTitle(if (move) "Confirm move" else "Confirm copy").setView(content).setNegativeButton("Cancel", null).setPositiveButton("Queue") { _, _ ->
+                action(ScreenAction.Transfer(tab.state.id, sources, destination, move, TransferOptions(if (hash.isChecked) CopyVerification.SHA256_READ_BACK else CopyVerification.BYTE_COUNT, modified.isChecked, mode.isChecked)))
+            }.create().let(::showDialog)
+        }
+    }
+    private fun selectionMenu(tab: WorkspaceTab) {
+        val sources = sources(tab)
+        choose("Selected objects", listOf("Details", "Rename one object", "SHA256", "SHA512")) { option -> when (option) {
+            0 -> information("Exact selected objects", sources.joinToString("\n\n") { displayIdentity(it.location) } + "\n\nSelection is revalidated before destructive consent and submission.")
+            1 -> {
+                if (sources.size != 1) { model.report(Failure(FailureCode.INVALID_INPUT, "Select exactly one object for rename")); return@choose }
+                val parent = boundParent(tab) ?: return@choose
+                prompt("Rename · ${snapshot.policy}", "New raw single name") { action(ScreenAction.Rename(tab.state.id, sources, parent, it)) }
+            }
+            2, 3 -> action(ScreenAction.Checksum(tab.state.id, sources, if (option == 2) ChecksumAlgorithm.SHA256 else ChecksumAlgorithm.SHA512))
+        } }
+    }
+    private fun deletionOptions(tab: WorkspaceTab) {
+        val sources = sources(tab)
+        choose("Prepare permanent deletion preview", listOf("Selected objects; directories must be empty", "Complete bounded recursive membership (links are leaves)")) {
+            action(ScreenAction.PreviewDelete(tab.state.id, sources, it == 1))
+        }
+    }
+    private fun showDelete(preview: DeletePreview) {
+        deletionDialog?.dismiss(); deletionToken = preview.token
+        val members = preview.recursiveScope ?: preview.sources
+        val content = column(); content.full(label("PERMANENT · ${members.size} exact member(s)\nNo trash or rollback. Includes roots; symlinks are not followed. New/unplanned members or changed evidence refuse. ${snapshot.policy} never upgrades unsupported guarantees.", 11f, R.color.wrap_danger))
+        content.full(ListView(this).apply { adapter = TextRows<SourceObject>(this@MainActivity, { displayIdentity(it.location) }, {}).apply { update(members) } }, dp(280))
+        deletionDialog = AlertDialog.Builder(this).setTitle("Confirm exact deletion membership").setView(content)
+            .setNegativeButton("Cancel") { _, _ -> action(ScreenAction.DismissDelete) }
+            .setPositiveButton("Delete permanently (${members.size})") { _, _ -> action(ScreenAction.ConfirmDelete(preview)) }
+            .setOnCancelListener { action(ScreenAction.DismissDelete) }.create().let(::showDialog)
+    }
+    private fun showDetails(entry: DirectoryEntry, settings: ViewSettings) = information("Object details", details(entry, settings))
+    private fun buildJobs() {
+        pageHost.full(label("Actual durable jobs · pause/resume/cancel/conflicts", 11f, R.color.wrap_accent))
+        pageHost.full(label("Tap a job for evidence/results and controls. Source retained on uncertainty; results never imply unsupported success.", 10f, R.color.wrap_muted))
+        val adapter = TextRows<JobSnapshot>(this, { job ->
+            "${operationName(job.request)} · ${job.state}\n${job.id.value}\n${job.items.count { it.state == ItemState.COMPLETED }}/${job.items.size} completed · ${job.conflicts.size} conflicts · ${job.failures.size + job.items.sumOf { it.failures.size }} failure(s)"
+        }, ::jobMenu)
+        jobRows = adapter; adapter.update(snapshot.jobs)
+        pageHost.weight(ListView(this).apply { this.adapter = adapter; emptyView = label("Waiting for actual queue snapshot…").also { jobEmpty = it; pageHost.full(it) } })
+    }
+    private fun jobMenu(job: JobSnapshot) {
+        choose("${operationName(job.request)} · ${job.state}", listOf("Details / retained results", "Pause", "Resume", "Cancel", "Resolve exact conflict")) { choice -> when (choice) {
+            0 -> {
+                val content = column()
+                content.full(label("${job.id.value} · ${job.state}\nPolicy is journal-owned; current default does not relabel restored work.\n${job.failures.joinToString { it.code.name }}"))
+                content.full(ListView(this).apply {
+                    adapter = TextRows<ItemSnapshot>(this@MainActivity, { item -> buildString {
+                        append("${item.state} ${item.completedBytes}/${item.totalBytes ?: "?"} B\n")
+                        item.source?.let { append("Source: ${displayIdentity(it)}\n") }
+                        item.destination?.let { append("Destination: ${displayIdentity(it)}\n") }
+                        item.checksum?.let { append("${it.algorithm}: ${it.hex}\n") }
+                        item.failures.forEach { append("${it.code}: ${it.message}\n") }
+                        item.metadataLosses.forEach { append("Metadata loss: $it\n") }
+                    } }, {}).apply { update(job.items) }
+                }, dp(340))
+                AlertDialog.Builder(this).setTitle("Retained job results").setView(content).setPositiveButton("Close", null).create().let(::showDialog)
+            }
+            1 -> action(ScreenAction.Control(job.id, JobControl.Pause))
+            2 -> action(ScreenAction.Control(job.id, JobControl.Resume))
+            3 -> confirm("Cancel actual job?", "Completed items remain; uncertain effects need reconciliation.") { action(ScreenAction.Control(job.id, JobControl.Cancel)) }
+            4 -> if (job.conflicts.isEmpty()) model.notice("No outstanding conflict in this snapshot") else {
+                val conflicts = job.conflicts.toList()
+                choose("Observed destination conflict", conflicts.map { displayIdentity(it.destination.location) }) { index ->
+                    val conflict = conflicts[index]
+                    choose("Explicit choice for ${displayIdentity(conflict.destination.location)}", listOf("Replace observed destination", "Skip", "Keep both with explicit new name")) { resolution -> when (resolution) {
+                        0 -> confirm("Replace this observed destination?", displayIdentity(conflict.destination.location)) { action(ScreenAction.Control(job.id, JobControl.Resolve(conflict.id, ConflictResolution.Replace))) }
+                        1 -> action(ScreenAction.Control(job.id, JobControl.Resolve(conflict.id, ConflictResolution.Skip)))
+                        2 -> prompt("Keep both", "New raw name") { action(ScreenAction.Control(job.id, JobControl.Resolve(conflict.id, ConflictResolution.KeepBoth(it)))) }
+                    } }
+                }
+            }
+        } }
+    }
+    private fun buildSettings() {
+        pageHost.removeAllViews()
+        val content = column(); pageHost.weight(ScrollView(this).apply { addView(content) })
+        content.full(label("View · defaults / overrides / presets", 11f, R.color.wrap_accent))
+        val current = active(); val effective = settings(current)
+        val global = CheckBox(this).apply { text = "Edit global defaults"; isChecked = current == null }
+        content.full(global)
+        var displayed = effective
+        val size = Spinner(this); val grouping = Spinner(this); val timezone = Spinner(this)
+        fun <T> options(spinner: Spinner, values: List<T>) { spinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, values.map { it.toString() }) }
+        options(size, SizeFormat.entries); options(grouping, Grouping.entries); options(timezone, TimezoneSetting.entries)
+        content.full(label("Sizes")); content.full(size); content.full(label("Grouping (sorting uses raw values)")); content.full(grouping); content.full(label("Timezone")); content.full(timezone)
+        val hidden = CheckBox(this).apply { text = "Show hidden entries" }; content.full(hidden)
+        val fields = effective.fields.toMutableSet(); fields.add(ListingField.NAME)
+        val fieldsButton = control("Visible metadata fields") {
+            val values = ListingField.entries
+            AlertDialog.Builder(this).setTitle("Fields; Name always displayed in this screen").setMultiChoiceItems(values.map { it.name }.toTypedArray(), values.map { it in fields }.toBooleanArray()) { dialog, index, checked ->
+                if (checked) fields.add(values[index]) else if (values[index] != ListingField.NAME) fields.remove(values[index])
+                else (dialog as AlertDialog).listView.setItemChecked(index, true)
+            }.setPositiveButton("Done", null).create().let(::showDialog)
+        }; content.full(fieldsButton)
+        val pattern = EditText(this).apply { hint = "strftime"; filters = arrayOf(android.text.InputFilter.LengthFilter(2048)); maxLines = 4 }; content.full(pattern)
+        val sample = label(size = 10f, tone = R.color.wrap_muted); content.full(sample)
+        fun fill(value: ViewSettings) {
+            displayed = value; size.setSelection(value.sizeFormat.ordinal); grouping.setSelection(value.grouping.ordinal); timezone.setSelection(value.timezone.ordinal)
+            hidden.isChecked = value.showHidden; fields.clear(); fields.addAll(value.fields); fields.add(ListingField.NAME); pattern.setText(value.timestampFormat.pattern)
+            sample.text = "Sample: ${value.formatTimestamp(Instant.now(), ZoneId.systemDefault())}"
+        }
+        fill(effective)
+        global.setOnCheckedChangeListener { _, checked -> fill(if (checked) snapshot.workspace?.defaults ?: ViewSettings() else effective) }
+        content.full(control("Validate sample") {
+            when (val parsed = StrftimeFormat.parse(pattern.text.toString())) {
+                is Outcome.Failed -> pattern.error = parsed.failure.message
+                is Outcome.Success -> { pattern.error = null; sample.text = displayed.copy(timestampFormat = parsed.value, timezone = TimezoneSetting.entries[timezone.selectedItemPosition]).formatTimestamp(Instant.now(), ZoneId.systemDefault()) }
+            }
+        })
+        content.full(control("Apply settings") {
+            when (val parsed = StrftimeFormat.parse(pattern.text.toString())) {
+                is Outcome.Failed -> { pattern.error = parsed.failure.message; model.report(parsed.failure) }
+                is Outcome.Success -> {
+                    val settings = displayed.copy(fields = fields.toSet(), sizeFormat = SizeFormat.entries[size.selectedItemPosition], grouping = Grouping.entries[grouping.selectedItemPosition], timezone = TimezoneSetting.entries[timezone.selectedItemPosition], showHidden = hidden.isChecked, timestampFormat = parsed.value)
+                    if (global.isChecked || current == null) action(ScreenAction.Defaults(settings)) else action(ScreenAction.Overrides(current.state.id, settings))
+                }
+            }
+        })
+        content.full(control("strftime generator (external browser)") { try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(StrftimeFormat.GENERATOR_URL))) } catch (_: Exception) { model.notice("No external browser available") } })
+        current?.let { tab -> content.full(control("Reset tab to inherited defaults") { action(ScreenAction.Reset(tab.state.id)) }) }
+        content.full(control("Save named preset from current confirmed settings") { prompt("Save preset", "Name") { action(ScreenAction.PresetSave(it, if (global.isChecked) null else current?.state?.id)) } })
+        content.full(control("Apply / remove named preset") {
+            val presets = snapshot.workspace?.presets.orEmpty().toList()
+            if (presets.isEmpty()) { model.notice("No persisted presets"); return@control }
+            choose("Named presets", presets.map { it.name }) { index ->
+                choose(presets[index].name, listOf("Apply to active tab", "Remove preset")) { option ->
+                    if (option == 1) action(ScreenAction.PresetRemove(presets[index].name)) else current?.let { action(ScreenAction.PresetApply(it.state.id, presets[index].name)) }
+                }
+            }
+        })
+        content.full(control("New-job mutation policy: ${snapshot.policy}") { choosePolicy() })
+        content.full(control(getString(R.string.access)) { showAccess() })
+        content.full(label("${getString(R.string.terminal_unavailable)}\nEditor, recursive search, connection clients, archive hierarchy and external open/share screens are follow-on integrations. The user tests GrapheneOS; shared real-phone acceptance is the initial release gate.", 10f, R.color.wrap_muted))
+    }
+    private fun choosePolicy() {
+        val values = MutationGuarantee.entries; var choice = snapshot.policy.ordinal
+        AlertDialog.Builder(this).setTitle("Explicit policy for NEW jobs").setMessage("CONDITIONAL is strict by default; unsupported primitives refuse. CHECKED accepts that another process can replace a pathname between an identity check and an operation. For new directories, it can observe a replacement between directory creation and opening it. It does not waive data/namespace durability or source-retention requirements. Changing policy awaits runtime shutdown/reopen; old jobs keep their persisted policy and restored destinations need explicit Refresh. No automatic retry or non-atomic editor save is enabled.")
+            .setSingleChoiceItems(values.map { it.name }.toTypedArray(), choice) { _, index -> choice = index }
+            .setNegativeButton("Cancel", null).setPositiveButton("Use selected policy") { _, _ -> model.choosePolicy(values[choice]) }.create().let(::showDialog)
+    }
+    private fun showDialog(dialog: AlertDialog): AlertDialog {
+        dialogs += dialog
+        dialog.setOnDismissListener { dialogs -= dialog }
+        dialog.show()
+        return dialog
+    }
+    private fun information(title: String, text: String) {
+        val view = label(text).apply { setTextIsSelectable(true) }
+        AlertDialog.Builder(this).setTitle(title).setView(ScrollView(this).apply { addView(view) }).setPositiveButton("Close", null).create().let(::showDialog)
+    }
+    private fun choose(title: String, choices: List<String>, selected: (Int) -> Unit) {
+        AlertDialog.Builder(this).setTitle(title).setItems(choices.toTypedArray()) { _, index -> selected(index) }.setNegativeButton("Cancel", null).create().let(::showDialog)
+    }
+    private fun confirm(title: String, text: String, confirmed: () -> Unit) {
+        AlertDialog.Builder(this).setTitle(title).setMessage(text).setNegativeButton("Cancel", null).setPositiveButton("Confirm") { _, _ -> confirmed() }.create().let(::showDialog)
+    }
+    private fun prompt(title: String, hint: String, initial: String = "", entered: (String) -> Unit) {
+        val input = EditText(this).apply { this.hint = hint; setText(initial); filters = arrayOf(android.text.InputFilter.LengthFilter(16384)); maxLines = 5 }
+        AlertDialog.Builder(this).setTitle(title).setView(input).setNegativeButton("Cancel", null).setPositiveButton("Continue") { _, _ -> entered(input.text.toString()) }.create().let(::showDialog)
+    }
+    companion object { private const val TREE_REQUEST = 310; private const val SETTINGS_REQUEST = 311 }
 }

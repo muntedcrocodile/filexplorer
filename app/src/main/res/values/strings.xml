@@ -1,4 +1,13 @@
 <resources>
     <string name="app_name">FileXplorer</string>
-    <string name="foundation_status">FileXplorer foundation\n\nStorage, file jobs and live terminals are not connected yet.</string>
+    <string name="tabs">Tabs</string>
+    <string name="explore">Explore</string>
+    <string name="terminal">Terminal</string>
+    <string name="jobs">Jobs</string>
+    <string name="view_settings">View</string>
+    <string name="open_local">Open local…</string>
+    <string name="choose_tree">Choose tree…</string>
+    <string name="access">Access</string>
+    <string name="refresh">Refresh</string>
+    <string name="terminal_unavailable">Terminal unavailable: a live shell cannot serve this location yet.</string>
 </resources>

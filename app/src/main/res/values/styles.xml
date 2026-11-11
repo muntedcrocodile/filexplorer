@@ -1,0 +1,12 @@
+<resources>
+    <style name="WrapTokens">
+        <item name="android:colorAccent">@color/wrap_accent</item>
+        <item name="android:windowBackground">@color/wrap_bg</item>
+        <item name="android:colorBackground">@color/wrap_bg</item>
+        <item name="android:textColorPrimary">@color/wrap_fg</item>
+        <item name="android:textColorSecondary">@color/wrap_muted</item>
+        <item name="android:fontFamily">monospace</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+</resources>
