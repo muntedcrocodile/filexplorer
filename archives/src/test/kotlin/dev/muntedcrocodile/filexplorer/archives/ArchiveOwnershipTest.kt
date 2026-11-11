@@ -15,7 +15,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.CoroutineContext
 
 /** Gate the caller's actual return dispatch, after real IO and owner construction completed. */
-private class DeliveryDispatcher : CoroutineDispatcher() {
+internal class DeliveryDispatcher : CoroutineDispatcher() {
     private val queue = LinkedBlockingQueue<Runnable>()
     private val wake = Runnable {}
     override fun dispatch(context: CoroutineContext, block: Runnable) { queue.put(block) }
@@ -62,14 +62,15 @@ class ArchiveOwnershipTest {
             try { privateDirectory(cache); fail("Live-owner cap disappeared") } catch (e: ArchiveException) { assertEquals(ArchiveCode.LIMIT, e.code) }
         } finally { acquired.forEach(CacheQuota::remove) }
     }
-    private suspend fun cancelledDelivery(baseline: Set<Path>, acquire: suspend () -> AutoCloseable) = coroutineScope {
+    private suspend fun cancelledDelivery(baseline: Set<Path>, releaseAcquisition: suspend () -> Unit, acquire: suspend () -> AutoCloseable) = coroutineScope {
         val dispatcher = DeliveryDispatcher()
         var delivered = false
         var cancelled: CancellationException? = null
         val job = launch(dispatcher) {
             try { acquire().use { delivered = true } } catch (e: CancellationException) { cancelled = e; throw e }
         }
-        dispatcher.next().run() // start call; real acquisition now runs on IO
+        dispatcher.next().run() // must return while the real acquisition is still gated
+        releaseAcquisition() // only now can IO complete and queue return delivery
         val returnDelivery = dispatcher.next() // IO has completed; hold result before delivery
         assertEquals(baseline.size + 1, ownedPaths().size)
         val reason = CancellationException("Controlled discarded owner")
@@ -84,7 +85,11 @@ class ArchiveOwnershipTest {
     }
     @Test fun cancelledOpenReturnReleasesSnapshotAndQuota() = runBlocking<Unit> {
         val source = archive()
-        cancelledDelivery(emptySet()) { open(source) }
+        val entered = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>()
+        val blocked = blockedReads(entered, release)
+        cancelledDelivery(emptySet(), releaseAcquisition = { withTimeout(5000) { entered.await() }; release.complete(Unit) }) {
+            ArchiveService(blocked, cache).open(source.location, source.expected, ArchiveFormat.ZIP, ArchiveConsent.EXPLICIT_STAGING)
+        }
         open(source).use { assertEquals("file", member(it).location.memberPath) }
         assertTrue(ownedPaths().isEmpty())
     }
@@ -92,7 +97,14 @@ class ArchiveOwnershipTest {
         open(archive()).use { session ->
             val member = member(session)
             val baseline = ownedPaths()
-            cancelledDelivery(baseline) { session.materialize(member) }
+            val entered = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>()
+            // The actual listing callback holds the same mutex materialize needs. This
+            // forces the first caller dispatch to suspend even if private IO is instant.
+            val listing = launch(start = CoroutineStart.UNDISPATCHED) {
+                session.list { entered.complete(Unit); release.await() }
+            }
+            entered.await()
+            cancelledDelivery(baseline, releaseAcquisition = { release.complete(Unit); listing.join() }) { session.materialize(member) }
             session.materialize(member).use { assertNotNull(it.source().expected.objectToken) }
             assertEquals(baseline, ownedPaths())
         }
@@ -100,7 +112,11 @@ class ArchiveOwnershipTest {
     @Test fun cancelledCreateReturnReleasesCompletedOutputAndQuota() = runBlocking<Unit> {
         val source = input()
         val create: suspend () -> PrivateArchiveOutput = { ArchiveCreator(workspace, cache).create(listOf(CreationSource("file", source)), ArchiveFormat.ZIP, "output.zip", ArchiveConsent.EXPLICIT_STAGING) }
-        cancelledDelivery(emptySet(), create)
+        val entered = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>()
+        val blocked = blockedReads(entered, release)
+        cancelledDelivery(emptySet(), releaseAcquisition = { withTimeout(5000) { entered.await() }; release.complete(Unit) }) {
+            ArchiveCreator(blocked, cache).create(listOf(CreationSource("file", source)), ArchiveFormat.ZIP, "output.zip", ArchiveConsent.EXPLICIT_STAGING)
+        }
         create().use { assertNotNull(it.source().expected.revisionToken) }
         assertTrue(ownedPaths().isEmpty())
     }
