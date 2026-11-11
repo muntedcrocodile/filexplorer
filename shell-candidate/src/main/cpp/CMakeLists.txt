@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(candidate_probe C)
+add_library(candidate_probe SHARED candidate_probe.c)
+target_compile_options(candidate_probe PRIVATE -Wall -Wextra -Werror -O2)
+target_link_options(candidate_probe PRIVATE "-Wl,-Map,${CMAKE_CURRENT_BINARY_DIR}/candidate-probe-link.map" -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)

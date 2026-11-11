@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 FileXplorer contributors
+# Original minimal candidate-only ANSI terminal description. No copied entries,
+# no use= inheritance. Limited proof capability; not xterm compatibility.
+filexplorer-candidate|FileXplorer packaging proof terminal,
+ am, cols#80, lines#24,
+ bel=^G, cr=^M, cud1=^J, cub1=^H,
+ clear=\E[H\E[2J, el=\E[K, cup=\E[%i%p1%d;%p2%dH,
+ sgr0=\E[0m,

@@ -1,0 +1,22 @@
+{
+  "authorship": "Original FileXplorer contributors, 2026; Apache-2.0. Descriptive choices and text authored here, not copied from terminfo.src.",
+  "source_of_facts": "Control-code meanings independently checked against existing terminal/src/main/java/com/termux/terminal/TerminalEmulator.java, processCodePoint and doCsi; no emulator implementation copied. ANSI/ECMA-48 byte conventions, not historical terminfo annotations or inheritance.",
+  "name": "filexplorer-candidate",
+  "capabilities": {
+    "am": "Autowrap; emulator wrap-around default at 80 columns tested",
+    "cols#80": "Fixture default TIOCSWINSZ columns, not a device display assertion",
+    "lines#24": "Fixture default TIOCSWINSZ rows, not a device display assertion",
+    "bel": "07; processCodePoint BEL calls onBell",
+    "cr": "0d; processCodePoint CR sets column zero",
+    "cud1": "0a; processCodePoint LF advances line without CR",
+    "cub1": "08; processCodePoint BS decrements column",
+    "clear": "1b 5b 48 1b 5b 32 4a; CSI H home then CSI 2J erase display",
+    "el": "1b 5b 4b; CSI K erase from cursor to line end",
+    "cup": "1b 5b ROW ; COLUMN H, one based; terminfo %i increments zero-based inputs",
+    "sgr0": "1b 5b 30 6d; CSI 0m restores default foreground/background/effects"
+  },
+  "use_inheritance": [],
+  "host_test": "tools/EmulatorDataTest.java executes these facts against the actual existing emulator; source-rebuilt authored-only host shell/JNI PTY uses the same minimal selection",
+  "android_test_status": "PackagedShellTest Java/D8 compiled only: installed nativeLibraryDir path, actual PTY/control, cwd, native ownership, builtin read and raw foreground byte path. Device and actual emulator integration still unrun.",
+  "limitations": "Not xterm/TUI/SSH compatibility, no full keyboard capability table, no alternate-screen, mouse or bracketed-paste promise from this entry. Production TERM and shell unchanged. Original65 remain uncleared/excluded."
+}
