@@ -7,6 +7,7 @@ import java.nio.CharBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction.REPORT
 
+internal class InvalidContentReadCount : Exception()
 internal class ContentProblem(val issue: SearchIssueCode, val failureCode: FailureCode) : Exception()
 internal fun strong(actual: ObjectEvidence, expected: ObjectEvidence) {
     if (actual.objectToken == null || actual.revisionToken == null || expected.objectToken == null || expected.revisionToken == null)
@@ -27,10 +28,15 @@ internal class ContentScanner(private val workspace: FileWorkspace) {
         for (i in 1 until needle.length) { var j = prefix[i - 1]; while (j > 0 && needle[i] != needle[j]) j = prefix[j - 1]; if (needle[i] == needle[j]) j++; prefix[i] = j }
         var found: Long? = null; var chars = 0L; var matched = 0
         workspace.openRead(entry.location, entry.evidence, 0).get().use { reader ->
+            suspend fun checked(buffer: ByteArray, offset: Int, length: Int): Int {
+                val count = read(reader, buffer, offset, length)
+                if (count < -1 || count > length || count == 0) throw InvalidContentReadCount()
+                return count
+            }
             val first = ByteArray(4); var used = 0; var eof = false
             while (used < first.size) {
                 currentCoroutineContext().ensureActive()
-                val n = read(reader, first, used, first.size - used)
+                val n = checked(first, used, first.size - used)
                 if (n < 0) { eof = true; break }; if (n == 0) throw ContentProblem(SearchIssueCode.CONTENT_READ, FailureCode.IO); used += n
             }
             if (used == 4 && ((first[0] == 0xFF.toByte() && first[1] == 0xFE.toByte() && first[2] == 0.toByte() && first[3] == 0.toByte()) ||
@@ -68,7 +74,7 @@ internal class ContentScanner(private val workspace: FileWorkspace) {
                 if (found != null || (eof && decoded.isUnderflow)) break
                 if (decoded.isUnderflow && !eof) {
                     if (!input.hasRemaining()) throw ContentProblem(SearchIssueCode.CONTENT_ENCODING, FailureCode.UNSUPPORTED)
-                    val count = read(reader, input.array(), input.position(), input.remaining())
+                    val count = checked(input.array(), input.position(), input.remaining())
                     if (count < 0) eof = true else if (count == 0) throw ContentProblem(SearchIssueCode.CONTENT_READ, FailureCode.IO) else input.position(input.position() + count)
                 }
             }

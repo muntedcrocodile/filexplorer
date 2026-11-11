@@ -7,14 +7,39 @@ import java.util.ArrayDeque
 /** Serial breadth-first live traversal. No protocol clients, user-file paths or mutable global queue.
  * Success carries a summary: complete=false is never an exhaustive no-match. Cancellation propagates. */
 class SearchService(private val workspace: FileWorkspace) {
-    suspend fun search(request: SearchRequest, emit: suspend (SearchEvent) -> Unit): Outcome<SearchSummary> = withContext(Dispatchers.IO) {
+    /** Own mutable caller sets before the first dispatch; both entry points use the same snapshot. */
+    private fun frozen(request: SearchRequest): SearchRequest {
+        val types = request.filters.types?.let { supplied ->
+            val copy = linkedSetOf<EntryType>(); val iterator = supplied.iterator(); var count = 0
+            while (iterator.hasNext()) { require(count++ < EntryType.entries.size); val type = iterator.next(); require(type in EntryType.entries); copy += type }
+            java.util.Collections.unmodifiableSet(copy)
+        }
+        val name = when (val value = request.name) { is NameQuery.Literal -> value.copy(); is NameQuery.Glob -> value.copy(); is NameQuery.Regex -> value.copy() }
+        val content = request.content?.let { it.copy(permission = when (val permission = it.permission) {
+            ContentPermission.LocalOnly -> permission; is ContentPermission.AllowRemoteCost -> permission.copy()
+        }) }
+        return request.copy(name = name, filters = request.filters.copy(types = types), content = content, limits = request.limits.copy())
+    }
+    suspend fun search(request: SearchRequest, emit: suspend (SearchEvent) -> Unit): Outcome<SearchSummary> {
+        val owned = try { frozen(request) } catch (_: IllegalArgumentException) { return invalid() }
+            catch (_: java.util.ConcurrentModificationException) { return invalid() }
+        return searchOwned(null, owned, emit)
+    }
+    /** A chosen root observation, NOT a held/atomic directory binding or immutable tree snapshot. */
+    suspend fun search(root: SourceObject, request: SearchRequest, emit: suspend (SearchEvent) -> Unit): Outcome<SearchSummary> {
+        val selected = root.copy()
+        val owned = try { frozen(request) } catch (_: IllegalArgumentException) { return invalid() }
+            catch (_: java.util.ConcurrentModificationException) { return invalid() }
+        if (selected.location != owned.root) return invalid()
+        return searchOwned(selected, owned, emit)
+    }
+    private fun invalid() = Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Invalid search query or limits"))
+    private suspend fun searchOwned(root: SourceObject?, owned: SearchRequest, emit: suspend (SearchEvent) -> Unit): Outcome<SearchSummary> = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
         try {
-            val owned = request.copy(filters = request.filters.copy(types = request.filters.types?.toSet()))
-            val run = Run(owned, NameMatcher(owned.name), emit)
-            Outcome.Success(run.execute())
+            Outcome.Success(Run(owned, NameMatcher(owned.name), emit, root).execute())
         } catch (e: SearchRejected) { Outcome.Failed(Failure(e.failure.code, "Search query or workspace operation unavailable", e.failure.location)) }
-          catch (e: IllegalArgumentException) { Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Invalid search query or limits")) }
+          catch (e: IllegalArgumentException) { invalid() }
           catch (e: ConsumerFailure) { throw e.cause!! }
     }
     private class Stop : Exception()
@@ -23,7 +48,7 @@ class SearchService(private val workspace: FileWorkspace) {
     private suspend fun <T> call(location: Location, action: suspend () -> Outcome<T>): Outcome<T> = try { action() }
         catch (e: java.io.IOException) { Outcome.Failed(Failure(FailureCode.IO, "Workspace IO failed", location)) }
         catch (e: SecurityException) { Outcome.Failed(Failure(FailureCode.DENIED, "Workspace access denied", location)) }
-    private inner class Run(val request: SearchRequest, val matcher: NameMatcher, val sink: suspend (SearchEvent) -> Unit) {
+    private inner class Run(val request: SearchRequest, val matcher: NameMatcher, val sink: suspend (SearchEvent) -> Unit, val selectedRoot: SourceObject?) {
         val limits = request.limits
         val queue = ArrayDeque<Pending>()
         val addresses = HashSet<Location>(); val identities = HashSet<String>()
@@ -71,12 +96,19 @@ class SearchService(private val workspace: FileWorkspace) {
             if (expected.objectToken != null && expected.revisionToken != null)
                 actual.objectToken != expected.objectToken || actual.revisionToken != expected.revisionToken
             else actual != expected
+        fun directoryChanged(location: Location, actual: ObjectEvidence, expected: ObjectEvidence): Boolean =
+            if (selectedRoot != null && location == selectedRoot.location) actual != expected else changed(actual, expected)
         suspend fun execute(): SearchSummary {
             if (request.root is Location.Archive) issue(SearchIssueCode.INVALID_ROOT, request.root)
             else when (val root = call(request.root) { workspace.inspect(request.root) }) {
                 is Outcome.Failed -> issue(SearchIssueCode.ACCESS_OR_LISTING, request.root, root.failure)
-                is Outcome.Success -> if (root.value.location == request.root && root.value.metadata.type is Metadata.Reported && root.value.metadata.type.valueOrNull() == EntryType.DIRECTORY)
-                    enqueue(root.value, 0) else issue(SearchIssueCode.INVALID_ROOT, request.root)
+                is Outcome.Success -> {
+                    if (selectedRoot != null && (root.value.location != selectedRoot.location || root.value.evidence != selectedRoot.expected))
+                        throw SearchRejected(Failure(FailureCode.CHANGED, "Chosen search root changed", request.root))
+                    if (root.value.location == request.root && root.value.metadata.type is Metadata.Reported && root.value.metadata.type.valueOrNull() == EntryType.DIRECTORY)
+                        enqueue(if (selectedRoot == null) root.value else root.value.copy(evidence = selectedRoot.expected), 0)
+                    else issue(SearchIssueCode.INVALID_ROOT, request.root)
+                }
             }
             while (queue.isNotEmpty() && !stopped) {
                 currentCoroutineContext().ensureActive(); yield()
@@ -85,7 +117,7 @@ class SearchService(private val workspace: FileWorkspace) {
                     is Outcome.Failed -> { issue(SearchIssueCode.ACCESS_OR_LISTING, directory.location, result.failure); continue }
                     is Outcome.Success -> result.value
                 }
-                if (current.location != directory.location || current.metadata.type !is Metadata.Reported || current.metadata.type.valueOrNull() != EntryType.DIRECTORY || changed(current.evidence, directory.evidence)) {
+                if (current.location != directory.location || current.metadata.type !is Metadata.Reported || current.metadata.type.valueOrNull() != EntryType.DIRECTORY || directoryChanged(directory.location, current.evidence, directory.evidence)) {
                     issue(SearchIssueCode.CHANGED_SOURCE, directory.location); continue
                 }
                 directories++
@@ -108,7 +140,7 @@ class SearchService(private val workspace: FileWorkspace) {
                 } catch (e: Stop) { }
                 when (val after = call(directory.location) { workspace.inspect(directory.location) }) {
                     is Outcome.Failed -> issue(SearchIssueCode.ACCESS_OR_LISTING, directory.location, after.failure)
-                    is Outcome.Success -> if (after.value.location != directory.location || changed(after.value.evidence, directory.evidence)) issue(SearchIssueCode.CHANGED_SOURCE, directory.location)
+                    is Outcome.Success -> if (after.value.location != directory.location || directoryChanged(directory.location, after.value.evidence, directory.evidence)) issue(SearchIssueCode.CHANGED_SOURCE, directory.location)
                 }
             }
             return summary().also { event(SearchEvent.Finished(it)) }
@@ -163,14 +195,17 @@ class SearchService(private val workspace: FileWorkspace) {
                     val allowed = minOf(length.toLong(), query.maxBytesPerFile - fileBytes, query.maxTotalBytes - contentBytes, remoteRemaining).toInt()
                     if (allowed <= 0) throw ContentProblem(SearchIssueCode.CONTENT_BUDGET, FailureCode.UNSUPPORTED)
                     val count = reader.read(buffer, offset, allowed)
+                    if (count < -1 || count > allowed || count == 0) throw InvalidContentReadCount()
                     if (count > 0) {
                         fileBytes += count; contentBytes += count; if (remote) remoteBytes += count
                         event(SearchEvent.ContentProgress(entry.location, fileBytes, contentBytes, remoteBytes))
                     }
-                    if (count > allowed) throw ContentProblem(SearchIssueCode.CONTENT_READ, FailureCode.IO)
                     count
                 }
                 offset?.let { ContentMatch(it, fileBytes, if (remote) fileBytes else 0, verified) }
+            } catch (_: InvalidContentReadCount) {
+                stopped = true
+                issue(SearchIssueCode.CONTENT_READ, entry.location, Failure(FailureCode.IO, "Content reader contract violation; traversal stopped", entry.location)); null
             } catch (e: ContentProblem) { issue(e.issue, entry.location, Failure(e.failureCode, "Content search incomplete", entry.location)); null }
               catch (e: SearchRejected) { issue(if (e.failure.code == FailureCode.CHANGED) SearchIssueCode.CHANGED_SOURCE else SearchIssueCode.CONTENT_READ, entry.location, e.failure); null }
               catch (e: java.nio.charset.CharacterCodingException) { issue(SearchIssueCode.CONTENT_ENCODING, entry.location); null }
