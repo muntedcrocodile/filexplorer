@@ -190,8 +190,10 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
     private suspend fun read(job: WorkJob, item: WorkItem, input: ContentReader, buffer: ByteArray): Int {
         running(job); val left = remaining(job)
         if (left <= 0) fail(FailureCode.UNSUPPORTED, "Observed byte budget exhausted before EOF proof; not successful completion")
-        val n = input.read(buffer, 0, minOf(buffer.size.toLong(), left).toInt())
-        if (n == 0) fail(FailureCode.IO, "Observed reader made no progress")
+        val requested = minOf(buffer.size.toLong(), left).toInt()
+        val n = input.read(buffer, 0, requested)
+        if (n < -1 || n == 0 || n > requested)
+            fail(FailureCode.IO, "Observed reader returned an invalid count; EOF and byte accounting not established")
         if (n > 0) countRead(job, item, n)
         return n
     }
