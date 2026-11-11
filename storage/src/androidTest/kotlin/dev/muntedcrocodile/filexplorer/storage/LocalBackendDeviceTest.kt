@@ -113,4 +113,36 @@ class LocalBackendDeviceTest : InstrumentationTestCase() {
         value(workspace.list(location(directory)) { if (it is ListingEvent.Entries) { count += it.entries.size; largest = maxOf(largest, it.entries.size) } })
         assertEquals(10_000, count); assertTrue(largest <= 128)
     }
+    /** Public-API libc JNI path. Sources compiled only; parent owns later real-device gate. */
+    fun testBoundNoReplaceRenameAndUtf8ReceiptPreserveIdentityAndCheckedPolicy() = runBlocking {
+        val file = File(directory, "source β🙂").apply { writeText("actual native rename bytes") }
+        val source = value(backend.inspect(location(file))).let { SourceObject(it.location, it.evidence) }
+        val parent = value(backend.inspect(location(directory))).let { DirectoryBinding(DirectoryIdentity(it.location, it.evidence.objectToken!!)) }
+        val refused = backend.rename(source, parent, "conditional", DestinationExpectation.Absent, MutationGuarantee.CONDITIONAL)
+        assertEquals(FailureCode.UNSUPPORTED, (refused as Outcome.Failed).failure.code); assertTrue(file.exists())
+        val receipt = value(backend.rename(source, parent, "renamed β🙂", DestinationExpectation.Absent, MutationGuarantee.CHECKED))
+        assertEquals(MutationGuarantee.CHECKED, receipt.guarantee)
+        assertEquals(source.expected.objectToken, receipt.observed!!.evidence.objectToken)
+        assertEquals(PublicationDurability.DATA_AND_NAMESPACE_SYNCED, receipt.durability)
+        assertEquals("actual native rename bytes", File(directory, "renamed β🙂").readText()); assertFalse(file.exists())
+        assertEquals(receipt.observed!!.evidence, value(backend.inspect(receipt.observed!!.location)).evidence)
+    }
+    fun testAbsentRenameCannotReplaceExistingNameAndRenamesDirectoryOrLinkWithoutFollowing() = runBlocking {
+        suspend fun source(file: File) = value(backend.inspect(location(file))).let { SourceObject(it.location, it.evidence) }
+        val original = File(directory, "original").apply { writeText("retain original") }
+        val destination = File(directory, "existing").apply { writeText("retain existing") }
+        val parent = value(backend.inspect(location(directory))).let { DirectoryBinding(DirectoryIdentity(it.location, it.evidence.objectToken!!)) }
+        assertEquals(FailureCode.CONFLICT, (backend.rename(source(original), parent, destination.name, DestinationExpectation.Absent, MutationGuarantee.CHECKED) as Outcome.Failed).failure.code)
+        assertEquals("retain original", original.readText()); assertEquals("retain existing", destination.readText())
+        val tree = File(directory, "tree").apply { mkdir() }; File(tree, "child").writeText("child")
+        val moved = value(backend.rename(source(tree), parent, "renamed-tree", DestinationExpectation.Absent, MutationGuarantee.CHECKED))
+        assertEquals(PublicationDurability.NOT_CONFIRMED, moved.durability) // not recursive file-data certification
+        assertEquals("child", File(directory, "renamed-tree/child").readText())
+        val link = File(directory, "link"); Os.symlink("existing", link.path)
+        val renamed = value(backend.rename(source(link), parent, "renamed-link", DestinationExpectation.Absent, MutationGuarantee.CHECKED))
+        assertEquals("existing", Os.readlink(File(directory, "renamed-link").path))
+        assertEquals(EntryType.SYMBOLIC_LINK, renamed.observed!!.metadata.type.valueOrNull())
+        assertEquals(PublicationDurability.NOT_CONFIRMED, renamed.durability); assertEquals("retain existing", destination.readText())
+    }
+
 }

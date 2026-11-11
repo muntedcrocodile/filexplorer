@@ -257,18 +257,21 @@ class LocalStorageBackend(private val principalNames: PrincipalNames = AndroidPr
     } catch (e: Exception) {
         fail(FailureCode.AMBIGUOUS_OUTCOME, "Namespace changed but publication acknowledgement failed; reconcile")
     }
-    override suspend fun rename(source: SourceObject, parent: Location, rawName: String, destination: DestinationExpectation, guarantee: MutationGuarantee) = withContext(Dispatchers.IO) { guarded(source.location, true) {
-        checked(guarantee); rawComponent(rawName)
-        // rename(2) cannot enforce no-replace. Refuse instead of overwriting a concurrent arrival.
-        if (destination == DestinationExpectation.Absent) unsupported("No-replace rename requires renameat2 integration")
-        val sourcePath = path(source.location)
-        inParent(local(File(sourcePath).parent ?: "/")) { from -> inParent(parent) { to ->
-            val a = child(from, File(sourcePath).name); val b = child(to, rawName)
-            checkAt(a, source.expected); checkDestination(b, destination)
-            Os.rename(a, b)
-            publicationReceipt(b, local(child(path(parent), rawName)), source.expected.objectToken, guarantee, listOf(from, to))
-        } }
-    } }
+    override suspend fun rename(source: SourceObject, parent: Location, rawName: String,
+        destination: DestinationExpectation, guarantee: MutationGuarantee): Outcome<MutationReceipt> = withContext(Dispatchers.IO) {
+        renameAdmission(guarantee)?.let { return@withContext it }
+        // Legacy direct callers choose now; queued jobs supply their earlier persisted binding.
+        // Both paths execute the SAME bound primitive, with no unbound syscall fallback.
+        when (val selected = guarded(parent) {
+            checked(guarantee); rawComponent(rawName)
+            val observed = entry(parent)
+            if (observed.metadata.type.valueOrNull() != EntryType.DIRECTORY) unsupported("Rename parent must be a directory")
+            DirectoryBinding(DirectoryIdentity(parent, observed.evidence.objectToken!!))
+        }) {
+            is Outcome.Failed -> selected
+            is Outcome.Success -> rename(source, selected.value, rawName, destination, guarantee)
+        }
+    }
     override suspend fun publish(stage: StagedObject, expected: ObjectEvidence, parent: Location, rawName: String, destination: DestinationExpectation, guarantee: MutationGuarantee): Outcome<MutationReceipt> {
         if (stage.backendId != id || stage.initialEvidence.objectToken != expected.objectToken)
             return Outcome.Failed(Failure(FailureCode.CHANGED, "Staging identity mismatch", stage.location))
@@ -343,7 +346,7 @@ class LocalStorageBackend(private val principalNames: PrincipalNames = AndroidPr
             entry(local(child(path(parent), rawName)), Os.lstat(dest))
         }
     } }
-    private inner class BoundChain(val binding: DirectoryBinding) : AutoCloseable {
+    private inner class BoundChain(val binding: DirectoryBinding, private val strictCleanup: Boolean = false) : AutoCloseable {
         val directories = ArrayList<Pair<DirectoryIdentity, android.os.ParcelFileDescriptor>>()
         var containing: Pair<DirectoryIdentity, android.os.ParcelFileDescriptor>? = null
         private var anchorName: String? = null
@@ -365,8 +368,10 @@ class LocalStorageBackend(private val principalNames: PrincipalNames = AndroidPr
                 val fd = Os.open(target, O_RDONLY or O_NOFOLLOW or O_NONBLOCK or O_CLOEXEC, 0)
                 try {
                     identity(Os.fstat(fd), expected)
-                    directories += expected to android.os.ParcelFileDescriptor.dup(fd)
-                } finally { Os.close(fd) }
+                    val parcel = android.os.ParcelFileDescriptor.dup(fd)
+                    try { directories += expected to parcel }
+                    catch (failure: Throwable) { closeAcquired(parcel, failure); throw failure }
+                } finally { closeAcquired(fd) }
             }
             val anchor = path(binding.anchor.location)
             if (anchor != "/") {
@@ -377,9 +382,11 @@ class LocalStorageBackend(private val principalNames: PrincipalNames = AndroidPr
                 try {
                     val stat = Os.fstat(fd)
                     if (type(stat) != EntryType.DIRECTORY) unsupported("Anchor namespace parent must be a directory")
-                    containing = DirectoryIdentity(local(parent), evidence(stat).objectToken!!) to android.os.ParcelFileDescriptor.dup(fd)
+                    val parcel = android.os.ParcelFileDescriptor.dup(fd)
+                    try { containing = DirectoryIdentity(local(parent), evidence(stat).objectToken!!) to parcel }
+                    catch (failure: Throwable) { closeAcquired(parcel, failure); throw failure }
                     anchorName = name
-                } finally { Os.close(fd) }
+                } finally { closeAcquired(fd) }
             }
             validate()
         }
@@ -401,29 +408,53 @@ class LocalStorageBackend(private val principalNames: PrincipalNames = AndroidPr
             }
         }
         fun sync() { directories.forEach { Os.fsync(it.second.fileDescriptor) }; containing?.let { Os.fsync(it.second.fileDescriptor) } }
-        override fun close() { directories.asReversed().forEach { runCatching { it.second.close() } }; containing?.let { runCatching { it.second.close() } } }
+        override fun close() {
+            var failed = false
+            for (parcel in directories.asReversed().map { it.second } + listOfNotNull(containing?.second)) {
+                try { parcel.close() } catch (_: Exception) { retainedRenamePins += parcel; failed = true }
+            }
+            if (failed && strictCleanup) throw PinCloseFailure()
+        }
+    }
+    private fun renameAdmission(guarantee: MutationGuarantee): Outcome.Failed? = when {
+        guarantee == MutationGuarantee.CONDITIONAL -> Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Source identity/version-conditioned rename unavailable"))
+        retainedRenamePins.isNotEmpty() -> Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Pinned descriptor cleanup remains uncertain; new rename refused in this process"))
+        else -> null
+    }
+    private class PinCloseFailure : java.io.IOException("Pinned directory cleanup uncertain")
+    private fun closeAcquired(fd: FileDescriptor) {
+        try { Os.close(fd) } catch (_: Exception) { retainedRenamePins += fd; throw PinCloseFailure() }
+    }
+    private fun closeAcquired(parcel: android.os.ParcelFileDescriptor, primary: Throwable) {
+        try { parcel.close() } catch (_: Exception) { retainedRenamePins += parcel; primary.addSuppressed(PinCloseFailure()) }
+    }
+    private companion object {
+        // Failed closes are never retried by integer FD (which may already be reused). Retain the
+        // owner until process exit rather than orphaning uncertain ownership or masking success.
+        val retainedRenamePins = java.util.concurrent.ConcurrentLinkedQueue<Any>()
     }
     /** No inspect-then-unbound fallback. All destination effects use the held final descriptor. */
-    private suspend fun <T> boundMutation(parent: DirectoryBinding, action: (BoundChain, () -> Unit) -> T): Outcome<T> =
-        withContext(Dispatchers.IO) { guarded(parent.parent.location, true) {
-            val owned = parent.copy(descendants = parent.descendants.toList())
-            if (owned.anchor.location !is Location.Local) fail(FailureCode.INVALID_INPUT, "Local directory binding required")
-            BoundChain(owned).use { chain ->
-                var effected = false
-                try {
-                    chain.open(); chain.validate()
-                    val result = action(chain) { effected = true }
-                    chain.validate()
-                    result
-                } catch (e: CancellationException) { throw e }
-                  catch (e: Exception) {
-                    if (effected) fail(FailureCode.AMBIGUOUS_OUTCOME, "Bound mutation occurred but destination lineage/sync/result is uncertain")
-                    if (e is android.system.ErrnoException && e.errno in setOf(ENOENT, ENOTDIR, ELOOP))
-                        fail(FailureCode.CHANGED, "Chosen directory path/lineage changed before effect")
-                    throw e
-                }
+    private suspend fun <T> boundMutation(parent: DirectoryBinding, strictCleanup: Boolean = false,
+        action: (BoundChain, () -> Unit) -> T): Outcome<T> = withContext(Dispatchers.IO) { guarded(parent.parent.location, true) {
+        val owned = parent.copy(descendants = parent.descendants.toList())
+        if (owned.anchor.location !is Location.Local) fail(FailureCode.INVALID_INPUT, "Local directory binding required")
+        var effected = false
+        try {
+            BoundChain(owned, strictCleanup).use { chain ->
+                chain.open(); chain.validate()
+                val result = action(chain) { effected = true }
+                chain.validate()
+                result
             }
-        } }
+        } catch (e: CancellationException) { throw e }
+          catch (e: Exception) {
+            if (effected || e is PinCloseFailure || e.suppressed.any { it is PinCloseFailure })
+                fail(FailureCode.AMBIGUOUS_OUTCOME, "Bound mutation/cleanup occurred but lineage/sync/result is uncertain")
+            if (e is android.system.ErrnoException && e.errno in setOf(ENOENT, ENOTDIR, ELOOP))
+                fail(FailureCode.CHANGED, "Chosen directory path/lineage changed before effect")
+            throw e
+        }
+    } }
     override suspend fun syncDirectory(directory: DirectoryBinding): Outcome<MutationReceipt> = boundMutation(directory) { chain, effected ->
         val observed = entry(directory.parent.location, Os.fstat(chain.directories.last().second.fileDescriptor))
         effected(); chain.sync()
@@ -468,16 +499,30 @@ class LocalStorageBackend(private val principalNames: PrincipalNames = AndroidPr
         }
     }
     override suspend fun rename(source: SourceObject, parent: DirectoryBinding, rawName: String, destination: DestinationExpectation,
-        guarantee: MutationGuarantee): Outcome<MutationReceipt> = boundMutation(parent) { chain, effected ->
+        guarantee: MutationGuarantee): Outcome<MutationReceipt> = renameAdmission(guarantee) ?: boundMutation(parent, strictCleanup = true) { chain, effected ->
         checked(guarantee); rawComponent(rawName)
-        if (destination == DestinationExpectation.Absent) unsupported("No-replace rename requires renameat2 integration")
         val sourcePath = path(source.location)
-        inParent(local(File(sourcePath).parent ?: "/")) { from ->
-            val a = child(from, File(sourcePath).name); val b = child(chain.pinned, rawName)
-            checkAt(a, source.expected); checkDestination(b, destination); chain.validate()
-            Os.rename(a, b); effected()
-            publicationReceipt(b, local(child(path(parent.parent.location), rawName)), source.expected.objectToken, guarantee,
-                listOf(from, chain.pinned)).also { chain.sync() }
+        val sourceName = File(sourcePath).name.also(::rawComponent)
+        val sourceParent = local(File(sourcePath).parent ?: "/")
+        val sourceStat = Os.lstat(path(sourceParent))
+        if (type(sourceStat) != EntryType.DIRECTORY) unsupported("Source parent must be a directory, not a link")
+        val fromBinding = DirectoryBinding(DirectoryIdentity(sourceParent, evidence(sourceStat).objectToken!!))
+        BoundChain(fromBinding, strictCleanup = true).use { from ->
+            from.open()
+            val a = child(from.pinned, sourceName); val b = child(chain.pinned, rawName)
+            checkAt(a, source.expected); checkDestination(b, destination)
+            from.validate(); chain.validate()
+            if (destination == DestinationExpectation.Absent) {
+                // Actual owned PFD integers, live through the entire syscall + sync + validation.
+                // Kernel absence is atomic; source name/version remains explicitly CHECKED.
+                NativeNoReplace.rename(from.directories.last().second.fd, sourceName, chain.directories.last().second.fd, rawName)
+            } else Os.rename(a, b)
+            effected()
+            val receipt = publicationReceipt(b, local(child(path(parent.parent.location), rawName)), source.expected.objectToken,
+                guarantee, listOf(from.pinned, chain.pinned))
+            from.sync(); chain.sync(); from.validate(); chain.validate()
+            checkAt(b, receipt.observed!!.evidence)
+            receipt
         }
     }
     override suspend fun publish(stage: StagedObject, expected: ObjectEvidence, parent: DirectoryBinding, rawName: String,

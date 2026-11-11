@@ -22,6 +22,8 @@ internal class DiskBackend : StorageBackend by LocalStorageBackend() {
     var afterPublish: (suspend (Location) -> Unit)? = null
     var beforeDelete: (suspend (SourceObject) -> Unit)? = null
     var afterDelete: (suspend () -> Unit)? = null
+    var nativeNoReplaceHelper: Path? = null
+    var beforeNoReplace: (() -> Unit)? = null
     var beforeRename: (suspend () -> Unit)? = null
     var beforeMode: (suspend () -> Unit)? = null
     var afterDirect: (suspend (String) -> Unit)? = null
@@ -173,19 +175,48 @@ internal class DiskBackend : StorageBackend by LocalStorageBackend() {
     override suspend fun rename(source: SourceObject, parent: Location, rawName: String, destination: DestinationExpectation,
         guarantee: MutationGuarantee): Outcome<MutationReceipt> {
         beforeRename?.invoke()
-        if (guarantee != MutationGuarantee.CHECKED || destination !is DestinationExpectation.Existing)
+        if (guarantee != MutationGuarantee.CHECKED || (destination == DestinationExpectation.Absent && nativeNoReplaceHelper == null))
             return Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Fixture has no conditional/no-replace rename"))
+        if (destination == DestinationExpectation.Absent) return nativeRename(source, parent, rawName, guarantee)
         val result = result {
             require(rawName.isNotEmpty() && '/' !in rawName && rawName !in setOf(".", ".."))
             val target = path(parent).resolve(rawName)
             validate(entry(source.location).evidence, source.expected)
-            validate(entry(location(target)).evidence, destination.expected)
+            validate(entry(location(target)).evidence, (destination as DestinationExpectation.Existing).expected)
             Files.move(path(source.location), target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             renames++
             MutationReceipt(entry(location(target)), guarantee) // no durability claim for this direct fixture operation
         }
         if (result is Outcome.Success) afterDirect?.invoke("RENAME")
         return result
+    }
+    /** Optional actual production-C primitive for the bounded native rename regression suite.
+     * Other fixture tests retain their original explicit unsupported capability. */
+    private suspend fun nativeRename(source: SourceObject, parent: Location, rawName: String, guarantee: MutationGuarantee): Outcome<MutationReceipt> {
+        val helper = nativeNoReplaceHelper!!
+        require(Files.isExecutable(helper)) { "Prepare storage:compileNoReplaceHost before native jobs tests" }
+        require(rawName.isNotEmpty() && '/' !in rawName && '\u0000' !in rawName && rawName !in setOf(".", ".."))
+        val from = path(source.location); val to = path(parent).resolve(rawName)
+        try { validate(entry(source.location).evidence, source.expected) }
+        catch (_: Changed) { return Outcome.Failed(Failure(FailureCode.CHANGED, "Source changed before native rename")) }
+        beforeNoReplace?.invoke() // precise check-to-syscall boundary; CHECKED cannot stop this race
+        fun external(path: Path) = path.toString().replace("/proc/self/fd/", "/proc/${ProcessHandle.current().pid()}/fd/")
+        val process = ProcessBuilder(helper.toString(), external(from.parent), from.fileName.toString(), external(path(parent)), rawName).start()
+        if (!process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)) {
+            process.destroyForcibly(); return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Native fixture reply uncertain"))
+        }
+        val reply = process.inputStream.use { String(it.readNBytes(32), Charsets.US_ASCII).trim().toIntOrNull() }
+        val code = if (process.exitValue() != 0) FailureCode.AMBIGUOUS_OUTCOME else when (reply) {
+            0 -> null; 1 -> FailureCode.CONFLICT; 2 -> FailureCode.UNSUPPORTED; 3 -> FailureCode.DENIED
+            4 -> FailureCode.CHANGED; 5 -> FailureCode.INVALID_INPUT; else -> FailureCode.AMBIGUOUS_OUTCOME
+        }
+        if (code != null) return Outcome.Failed(Failure(code, "Actual native rename refused or uncertain"))
+        renames++
+        val observed = entry(location(to))
+        if (observed.evidence.objectToken != source.expected.objectToken)
+            return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Actual renamed identity differs from approved source"))
+        afterDirect?.invoke("RENAME")
+        return Outcome.Success(MutationReceipt(observed, guarantee)) // No durability claim from this host adapter.
     }
     override suspend fun setMode(source: SourceObject, mode: PosixMode): Outcome<DirectoryEntry> {
         beforeMode?.invoke()
