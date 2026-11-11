@@ -23,6 +23,7 @@ fun jobCustodyPresentation(inspection: ApplicationJobInspection): JobCustodyPres
 fun observedJobResultText(result: ObservedPathResult): String = buildString {
     append("OBSERVED_PATH · NON-SNAPSHOT · durability ${result.durability}\n")
     append("Observed content reads: ${result.observedReadBytes} B; not wire/provider cost.\n")
+    result.streamedBodyBytesWritten?.let { append("Completed request-body sink writes: $it B; not server persistence or wire overhead.\n") }
     append("Performed checks: ${result.checks.joinToString { it.name }}\n")
     result.verification?.let {
         append("Stream/read-back ${it.digest.algorithm}: ${it.digest.hex} · ${it.readBackBytes} B\n")

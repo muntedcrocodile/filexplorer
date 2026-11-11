@@ -78,6 +78,12 @@ internal class RuntimeObservedDiskBackend(val root: Path) : StorageBackend by Lo
             override fun close() = channel.close()
         }
     }
+    override suspend fun createFileObserved(parent: ObservedPathDirectory, rawName: String, operationId: String, maxDirectoryEntries: Int,
+        afterOwnDirectoryRead: Boolean, interpretation: ObservedPathInterpretation,
+        retain: suspend (ObservedPathOutput) -> Unit): Outcome<ObservedPathMutationReceipt> =
+        if (interpretation == ObservedPathInterpretation.REPORTED_REGULAR_FILE)
+            createFileObserved(parent, rawName, operationId, maxDirectoryEntries, afterOwnDirectoryRead, retain)
+        else Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Legacy fixture supports strict interpretation only"))
     override suspend fun createFileObserved(parent: ObservedPathDirectory, rawName: String, operationId: String, maxDirectoryEntries: Int, afterOwnDirectoryRead: Boolean,
         retain: suspend (ObservedPathOutput) -> Unit): Outcome<ObservedPathMutationReceipt> = result {
         if (ObservedPathVerb.CREATE_FILE !in implemented) reject(FailureCode.UNSUPPORTED)

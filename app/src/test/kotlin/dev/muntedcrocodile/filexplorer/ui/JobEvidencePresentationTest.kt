@@ -37,5 +37,8 @@ class JobEvidencePresentationTest {
         assertTrue(text.contains("Stream/read-back SHA256: ${digest.hex}"))
         assertTrue(text.contains("/line\\nname"))
         assertTrue(text.contains("does not establish an immutable source version or confirmed durability"))
+        assertFalse(text.contains("request-body sink writes")) // unavailable is not zero
+        val streamed = observedJobResultText(result.copy(streamedBodyBytesWritten = 5))
+        assertTrue(streamed.contains("Completed request-body sink writes: 5 B; not server persistence or wire overhead"))
     }
 }
