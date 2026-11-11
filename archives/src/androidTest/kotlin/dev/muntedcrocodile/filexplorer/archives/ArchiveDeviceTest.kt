@@ -1,6 +1,10 @@
 package dev.muntedcrocodile.filexplorer.archives
 
 import android.test.InstrumentationTestCase
+import dev.muntedcrocodile.filexplorer.core.*
+import dev.muntedcrocodile.filexplorer.storage.*
+import kotlinx.coroutines.runBlocking
+import java.nio.file.attribute.PosixFilePermissions
 import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.security.Security
@@ -26,4 +30,30 @@ class ArchiveDeviceTest:InstrumentationTestCase() {
    assertEquals(providers,Security.getProviders().map{it.name})
   }finally{Files.deleteIfExists(path)}
  }
+ fun testExplicitWorkspaceWithActualAndroidLocalEvidence()=runBlocking<Unit> {
+  val providers=Security.getProviders().map{it.name}
+  val root=Files.createTempDirectory(instrumentation.targetContext.cacheDir.toPath(),"archive-workspace-device-")
+  try {
+   val cache=Files.createDirectory(root.resolve("owned"),PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
+   val path=Files.write(root.resolve("input"),"actual Android bytes".toByteArray())
+   val base:FileWorkspace=BackendFileWorkspace(BackendRegistry(listOf(LocalStorageBackend())))
+   val location=Location.Local(AbsolutePath(path.toString()))
+   val observed=(base.inspect(location) as Outcome.Success).value
+   ArchiveCreator(base,cache).create(listOf(CreationSource("dir/.café 雪",SourceObject(location,observed.evidence))),ArchiveFormat.ZIP,"created.zip",ArchiveConsent.EXPLICIT_STAGING).use { output ->
+    val source=output.source()
+    ArchiveService(base,cache).open(source.location,source.expected,ArchiveFormat.ZIP,ArchiveConsent.EXPLICIT_STAGING).use { session ->
+     val w=session.workspace();val rows=mutableListOf<DirectoryEntry>()
+     assertTrue(w.list(w.root){if(it is ListingEvent.Entries)rows.addAll(it.entries)} is Outcome.Success)
+     assertTrue(rows.single().metadata.type is Metadata.Synthetic)
+     val directory=rows.single().location;rows.clear()
+     assertTrue(w.list(directory){if(it is ListingEvent.Entries)rows.addAll(it.entries)} is Outcome.Success)
+     val member=rows.single();assertEquals(".café 雪",member.rawName);assertNull(member.evidence.objectToken)
+     val reader=(w.openRead(member.location,member.evidence,7) as Outcome.Success).value
+     reader.use {val buffer=ByteArray(64);val n=it.read(buffer);assertEquals("Android bytes",String(buffer,0,n));assertEquals(-1,it.read(buffer))}
+    }
+   }
+   assertEquals(providers,Security.getProviders().map{it.name})
+  }finally{Files.walk(root).use{it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists)}}
+ }
+
 }

@@ -147,6 +147,15 @@ class ArchiveSession internal constructor(private val workspace:FileWorkspace,pr
   }
   indexed=rows.toList()
  }
+ /** Borrowed facade for this explicitly opened snapshot. It never opens other containers. */
+ suspend fun workspace():ArchiveWorkspace=withContext(Dispatchers.IO){mutex.withLock {
+  budget.bind(currentCoroutineContext()[Job]);check()
+  ArchiveWorkspace.build(this@ArchiveSession,workspace,indexed,budget)
+ } }
+ internal suspend fun validateOpen()=mutex.withLock {budget.bind(currentCoroutineContext()[Job]);check()}
+ // Delivered readers own their separate output even after session close, but still charge
+ // this snapshot's deadline/work budget. No additional archive decode occurs while reading.
+ internal suspend fun readerWork(bytes:Long)=mutex.withLock {budget.bind(currentCoroutineContext()[Job]);budget.check(bytes)}
  suspend fun list(emit:suspend(ArchiveMember)->Unit)=mutex.withLock {budget.bind(currentCoroutineContext()[Job]);check();for(member in indexed){check();emit(member)}}
  suspend fun materialize(member:ArchiveMember,rawOutputName:String=member.location.memberPath.removeSuffix("/").substringAfterLast('/')):PrivateArchiveOutput=ownedArchiveIo {mutex.withLock {
   budget.bind(currentCoroutineContext()[Job]);check();if(indexed.getOrNull(member.ordinal)!==member||!member.supported||member.directory)reject(ArchiveCode.UNSUPPORTED)
