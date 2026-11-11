@@ -73,4 +73,40 @@ class ArchiveDeviceTest:InstrumentationTestCase() {
   assertEquals(providers,Security.getProviders().map{it.name})
  }
 
+ fun testActualAndroidOwnedExtractionTreeAndBoundCopyPreparation()=runBlocking<Unit> {
+  val providers=Security.getProviders().map{it.name}
+  val root=Files.createTempDirectory(instrumentation.targetContext.cacheDir.toPath(),"archive-tree-device-")
+  try {
+   val cache=Files.createDirectory(root.resolve("owned"),PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
+   val destination=Files.createDirectory(root.resolve("chosen"))
+   val input=Files.write(root.resolve("input"),"Android tree café 雪".toByteArray())
+   val workspace:FileWorkspace=BackendFileWorkspace(BackendRegistry(listOf(LocalStorageBackend())))
+   suspend fun observed(path:java.nio.file.Path)=(workspace.inspect(Location.Local(AbsolutePath(path.toString()))) as Outcome.Success).value
+   val source=observed(input);val parent=observed(destination)
+   val binding=DirectoryBinding(DirectoryIdentity(parent.location,parent.evidence.objectToken!!))
+   val service=ArchiveService(workspace,cache)
+   ArchiveCreator(workspace,cache).create(listOf(CreationSource("dir/.café 雪",SourceObject(source.location,source.evidence))),ArchiveFormat.ZIP,"created.zip",ArchiveConsent.EXPLICIT_STAGING).use{archive->
+    val opened=archive.source()
+    service.open(opened.location,opened.expected,ArchiveFormat.ZIP,ArchiveConsent.EXPLICIT_STAGING).use{session->
+     session.extractAll("new-output",consent=ArchiveConsent.EXPLICIT_STAGING).use{tree->
+      val staged=tree.source();val entry=(workspace.inspect(staged.location) as Outcome.Success).value
+      assertEquals(EntryType.DIRECTORY,entry.metadata.type.valueOrNull());assertNotNull(staged.expected.objectToken);assertNotNull(staged.expected.revisionToken)
+      val file=Location.Local(AbsolutePath((staged.location as Location.Local).navigationPath.value+"/dir/.café 雪"))
+      val current=(workspace.inspect(file) as Outcome.Success).value
+      (workspace.openRead(file,current.evidence,0) as Outcome.Success).value.use{reader->
+       val b=ByteArray(128);val n=reader.read(b);assertEquals("Android tree café 雪",String(b,0,n));assertEquals(-1,reader.read(b))
+      }
+      val request=tree.prepareCopy(parent.location,binding)
+      assertEquals(listOf(staged),request.sources);assertEquals(binding,request.expectedDestinationDirectory)
+      assertEquals(CopyVerification.SHA256_READ_BACK,request.options.copyVerification)
+      assertFalse(Files.exists(destination.resolve("new-output")))
+      assertEquals(64,tree.report.entries.single{!it.directory}.sha256!!.length)
+     }
+     assertTrue(service.retainedCleanupFailures().isEmpty());assertEquals(0,PrivateTreeDescriptors.count())
+    }
+   }
+   assertEquals(0L,Files.list(cache).use{it.count()});assertEquals(providers,Security.getProviders().map{it.name})
+  }finally{Files.walk(root).use{it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists)}}
+ }
+
 }

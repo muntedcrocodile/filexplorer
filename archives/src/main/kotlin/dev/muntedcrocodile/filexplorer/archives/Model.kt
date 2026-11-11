@@ -8,7 +8,7 @@ import java.nio.file.attribute.PosixFilePermissions
 
 enum class ArchiveFormat { ZIP, SEVEN_Z, TAR, TAR_GZ, TAR_XZ }
 enum class ArchiveConsent { EXPLICIT_STAGING, EXPLICIT_UNVERSIONED_STAGING }
-enum class ArchiveCode { INVALID, UNSAFE, LIMIT, UNSUPPORTED, CORRUPT_OR_PASSWORD, CLOSED, SOURCE_FAILED, JOB_GUARANTEE_GAP }
+enum class ArchiveCode { INVALID, UNSAFE, LIMIT, UNSUPPORTED, CORRUPT_OR_PASSWORD, CLOSED, SOURCE_FAILED, JOB_GUARANTEE_GAP, PRIVATE_IO, ATTENTION }
 class ArchiveException(val code: ArchiveCode) : IOException("Archive service: ${code.name}")
 internal fun reject(code:ArchiveCode):Nothing=throw ArchiveException(code)
 data class ArchiveLimits(val compressedBytes:Long=256L*1024*1024,val memberBytes:Long=128L*1024*1024,
@@ -17,7 +17,7 @@ data class ArchiveLimits(val compressedBytes:Long=256L*1024*1024,val memberBytes
  init { require(compressedBytes in 1..(1024L*1024*1024) && memberBytes in 1..expandedBytes && expandedBytes <= 2L*1024*1024*1024 && entries in 1..10000 && depth in 1..128 && ratio in 1..10000 && milliseconds in 1..600000 && workBytes>0 && decoderMemoryKiB in 1024..65536 && kdfByteRounds in 1..(256L*1024*1024) && cacheBytes in 1..(4L*1024*1024*1024)) }
 }
 @ConsistentCopyVisibility
-data class ArchiveMember internal constructor(val ordinal:Int,val location:Location.Archive,val directory:Boolean,val size:Long,val supported:Boolean)
+data class ArchiveMember internal constructor(val ordinal:Int,val location:Location.Archive,val directory:Boolean,val size:Long,val supported:Boolean,val metadata:EntryMetadata=EntryMetadata())
 data class ArchiveAcquisition(val location:Location,val expected:ObjectEvidence?)
 internal class Budget private constructor(private val shared:Shared,private val job:Job?) {
  constructor(limits:ArchiveLimits,job:Job?):this(Shared(limits),job)
@@ -83,6 +83,7 @@ internal object CacheQuota {
   if(n<0||n>entry.maximum-total)reject(ArchiveCode.LIMIT)
   entry.bytes+=n
  }
+ @Synchronized fun releaseTree(directory:Path) { owned.remove(directory) }
  @Synchronized fun remove(directory:Path) {
   if(directory in owned) {
    try {

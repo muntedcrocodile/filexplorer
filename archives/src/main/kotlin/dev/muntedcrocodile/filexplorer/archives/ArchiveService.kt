@@ -16,7 +16,11 @@ import java.util.zip.GZIPInputStream
 import org.tukaani.xz.XZInputStream
 
 /** Caller owns the dedicated app-private cache parent. No raw user-path access. */
-class ArchiveService(private val workspace:FileWorkspace,private val cacheParent:Path,private val limits:ArchiveLimits=ArchiveLimits()) {
+class ArchiveService private constructor(private val workspace:FileWorkspace,private val cacheParent:Path,private val limits:ArchiveLimits,private val trees:PrivateTreeFactory,marker:Unit) {
+ constructor(workspace:FileWorkspace,cacheParent:Path,limits:ArchiveLimits=ArchiveLimits()):this(workspace,cacheParent,limits,AndroidPrivateTrees,Unit)
+ internal constructor(workspace:FileWorkspace,cacheParent:Path,limits:ArchiveLimits,trees:PrivateTreeFactory):this(workspace,cacheParent,limits,trees,Unit)
+ fun retainedCleanupFailures():List<RetainedArchiveCleanup> = ExtractionOwners.failures(cacheParent)
+ suspend fun retryCleanup(id:ArchiveCleanupId)=withContext(NonCancellable+Dispatchers.IO){ExtractionOwners.retry(cacheParent,id)}
  suspend fun open(container:Location,expected:ObjectEvidence?,format:ArchiveFormat,consent:ArchiveConsent,password:CharArray?=null):ArchiveSession {
   val pass=ownedPassword(password)
   try { return ownedArchiveIo {
@@ -32,7 +36,7 @@ class ArchiveService(private val workspace:FileWorkspace,private val cacheParent
    }
    if(expected!=null&&workspace.inspect(container).value().evidence!=expected)reject(ArchiveCode.SOURCE_FAILED)
    budget.check()
-   val session=ArchiveSession(workspace,directory,file,container,expected,format,pass,budget.forOperation(null))
+   val session=ArchiveSession(workspace,directory,file,container,expected,format,pass,budget.forOperation(null),trees)
    try{session.index(budget);session}catch(e:Throwable){cleanupAfterFailure(e){session.close()};throw e}
   }catch(e:Throwable){cleanupAfterFailure(e){CacheQuota.remove(directory)};archiveFailure(e)}
   } } catch(e:Throwable){pass?.fill('\u0000');throw e}
@@ -40,17 +44,17 @@ class ArchiveService(private val workspace:FileWorkspace,private val cacheParent
 }
 
 class ArchiveSession internal constructor(private val workspace:FileWorkspace,private val directory:Path,private val file:Path,
- container:Location,expected:ObjectEvidence?,val format:ArchiveFormat,private val password:CharArray?,private val budget:Budget):AutoCloseable {
+ container:Location,expected:ObjectEvidence?,val format:ArchiveFormat,private val password:CharArray?,private val budget:Budget,private val trees:PrivateTreeFactory=AndroidPrivateTrees):AutoCloseable {
  private var acquisitions=listOf(ArchiveAcquisition(container,expected))
  val acquisitionChain:List<ArchiveAcquisition> get()=acquisitions.toList()
  private var displayContainer=container
  val container:Location get()=displayContainer
  private val mutex=Mutex();@Volatile private var closed=false
- private var indexed=listOf<ArchiveMember>();private var expanded=0L
+ private var indexed=listOf<ArchiveMember>();private var expanded=0L;private var expandedPoisoned=false
  private val indexKeys=java.util.TreeMap<String,Boolean>();private var declaredTotal=0L
  private val compressed=Files.size(file)
  private fun check(operation:Budget=budget){if(closed)reject(ArchiveCode.CLOSED);operation.check()}
- private fun add(rows:MutableList<ArchiveMember>,name:String,dir:Boolean,size:Long,supported:Boolean) {
+ private fun add(rows:MutableList<ArchiveMember>,name:String,dir:Boolean,size:Long,supported:Boolean,mode:Metadata<PosixMode> = unknown(),modified:Metadata<java.time.Instant> = unknown()) {
   check();safeName(name,budget.limits)
   if((!dir&&name.endsWith('/'))||(dir&&size!=0L))reject(ArchiveCode.UNSAFE)
   if(rows.size>=budget.limits.entries||size<0||size>budget.limits.memberBytes)reject(ArchiveCode.LIMIT)
@@ -63,7 +67,7 @@ class ArchiveSession internal constructor(private val workspace:FileWorkspace,pr
   while(slash>=0){if(indexKeys[key.substring(0,slash)]==false)reject(ArchiveCode.UNSAFE);slash=key.indexOf('/',slash+1)}
   if(size>budget.limits.expandedBytes-declaredTotal||declaredTotal+size>maxOf(1L,compressed)*budget.limits.ratio)reject(ArchiveCode.LIMIT)
   indexKeys[key]=dir;declaredTotal+=size
-  rows.add(ArchiveMember(rows.size,Location.Archive(container,name),dir,size,supported))
+  rows.add(ArchiveMember(rows.size,Location.Archive(container,name),dir,size,supported,EntryMetadata(mode=mode,modified=modified)))
  }
  private fun zipPreflight() {
   FileChannel.open(file).use { ch ->
@@ -137,7 +141,11 @@ class ArchiveSession internal constructor(private val workspace:FileWorkspace,pr
       if(raw!=e.name||raw!=headers[i].fileName)reject(ArchiveCode.UNSAFE)
       if(e.compressedSize<0||e.size>maxOf(1L,e.compressedSize)*budget.limits.ratio)reject(ArchiveCode.LIMIT)
       val type=e.unixMode and 0xf000
-      operation.check();add(rows,raw,e.isDirectory||type==0x4000,e.size,!e.isUnixSymlink&&type in setOf(0,0x8000,0x4000))
+      val mode=if(e.platform==org.apache.commons.compress.archivers.zip.ZipArchiveEntry.PLATFORM_UNIX&&e.unixMode!=0)Metadata.Reported(PosixMode(e.unixMode and 0xfff))else unknown()
+      val extended=(e.getExtraField(org.apache.commons.compress.archivers.zip.X000A_NTFS.HEADER_ID) as? org.apache.commons.compress.archivers.zip.X000A_NTFS)?.modifyFileTime
+       ?: (e.getExtraField(org.apache.commons.compress.archivers.zip.X5455_ExtendedTimestamp.HEADER_ID) as? org.apache.commons.compress.archivers.zip.X5455_ExtendedTimestamp)?.modifyFileTime
+      val modified=extended?.let{Metadata.Reported(it.toInstant())}?:if(e.time!=-1L)Metadata.Synthetic(java.time.Instant.ofEpochMilli(e.time),"ZIP DOS local timestamp interpreted by library in ${java.time.ZoneId.systemDefault().id}; original zone/precision unavailable")else unknown()
+      operation.check();add(rows,raw,e.isDirectory||type==0x4000,e.size,!e.isUnixSymlink&&type in setOf(0,0x8000,0x4000),mode,modified)
      }
     }
    }
@@ -145,11 +153,36 @@ class ArchiveSession internal constructor(private val workspace:FileWorkspace,pr
     val attributes=if(e.hasWindowsAttributes) e.windowsAttributes else 0
     val unix=(attributes ushr 16) and 0xf000
     if(e.name?.contains('\ufffd')==true)reject(ArchiveCode.UNSAFE)
-    operation.check();add(rows,e.name?:reject(ArchiveCode.UNSAFE),e.isDirectory,e.size,!e.isAntiItem&&attributes and 0x400==0&&unix in setOf(0,0x8000,0x4000))
+    val mode=if(e.hasWindowsAttributes&&unix!=0)Metadata.Reported(PosixMode((attributes ushr 16) and 0xfff))else unknown()
+    val modified=if(e.hasLastModifiedDate)Metadata.Reported(e.lastModifiedTime.toInstant())else unknown()
+    operation.check();add(rows,e.name?:reject(ArchiveCode.UNSAFE),e.isDirectory,e.size,!e.isAntiItem&&attributes and 0x400==0&&unix in setOf(0,0x8000,0x4000),mode,modified)
    } }
-   else -> tar(operation).use { t ->while(true){check();val e=t.nextEntry?:break;operation.check();add(rows,e.name,e.isDirectory,e.size,e.linkFlag.toInt() in setOf(0,48,53))};t.verifyEnd() }
+   else -> tar(operation).use { t ->while(true){check();val e=t.nextEntry?:break;operation.check();add(rows,e.name,e.isDirectory,e.size,e.linkFlag.toInt() in setOf(0,48,53),Metadata.Reported(PosixMode(e.mode and 0xfff)),Metadata.Reported(e.lastModifiedTime.toInstant()))};t.verifyEnd() }
   }
   indexed=rows.toList()
+ }
+ suspend fun selectForExtraction(locations:List<Location.Archive>):ArchiveSelection {
+  val frozen=locations.take(budget.limits.entries+1)
+  if(frozen.isEmpty()||frozen.size>budget.limits.entries||frozen.distinct().size!=frozen.size)reject(ArchiveCode.INVALID)
+  return withContext(Dispatchers.IO){mutex.withLock {
+   val operation=budget.forOperation(currentCoroutineContext()[Job]);check(operation)
+   ArchiveWorkspace.build(this@ArchiveSession,workspace,indexed,operation).selection(frozen)
+  }}
+ }
+ suspend fun extract(selection:ArchiveSelection,outputName:String,options:ExtractionOptions=ExtractionOptions(),consent:ArchiveConsent):PrivateExtractionTree {
+  val frozen=options.copy()
+  if(selection.issuer!==this)reject(ArchiveCode.INVALID)
+  return stageExtraction(this,selection,outputName,frozen,consent)
+ }
+ suspend fun extractAll(outputName:String,options:ExtractionOptions=ExtractionOptions(),consent:ArchiveConsent):PrivateExtractionTree {
+  val frozen=options.copy()
+  val selection=selectForExtraction(listOf(Location.Archive(container,"")))
+  return extract(selection,outputName,frozen,consent)
+ }
+ internal suspend fun extractionContext(selection:ArchiveSelection):ExtractionContext=mutex.withLock {
+  val operation=budget.forOperation(currentCoroutineContext()[Job]);check(operation)
+  if(selection.issuer!==this)reject(ArchiveCode.INVALID)
+  ExtractionContext(workspace,directory.parent,operation,trees,acquisitions.toList())
  }
  /** Borrowed facade for this explicitly opened snapshot. It never opens other containers. */
  suspend fun workspace():ArchiveWorkspace=withContext(Dispatchers.IO){mutex.withLock {
@@ -165,6 +198,10 @@ class ArchiveSession internal constructor(private val workspace:FileWorkspace,pr
  suspend fun materialize(member:ArchiveMember,rawOutputName:String=member.location.memberPath.removeSuffix("/").substringAfterLast('/')):PrivateArchiveOutput=ownedArchiveIo {mutex.withLock {
   val operation=budget.forOperation(currentCoroutineContext()[Job]);check(operation);if(indexed.getOrNull(member.ordinal)!==member||!member.supported||member.directory)reject(ArchiveCode.UNSUPPORTED)
   if(rawOutputName.endsWith('/')||safeName(rawOutputName,budget.limits).size!=1)reject(ArchiveCode.UNSAFE)
+  if(expandedPoisoned||member.size>budget.limits.expandedBytes-expanded)reject(ArchiveCode.LIMIT)
+  // Reserve the declared output BEFORE decode. Failed/short/cancelled attempts do not
+  // refund it; an over-declared stream poisons future attempts rather than replaying work.
+  expanded+=member.size
   val parent=privateDirectory(directory.parent,budget.limits.cacheBytes)
   try {
    val output=privateFile(parent,rawOutputName)
@@ -175,9 +212,10 @@ class ArchiveSession internal constructor(private val workspace:FileWorkspace,pr
    }
    stream.use { input ->Files.newOutputStream(output).use { out ->val b=ByteArray(65536);var nbytes=0L
     while(true){check(operation);val n=input.read(b);if(n<0)break;if(n==0)reject(ArchiveCode.CORRUPT_OR_PASSWORD);nbytes+=n;operation.check(n.toLong())
-     if(nbytes>member.size||nbytes>budget.limits.memberBytes||nbytes>budget.limits.expandedBytes-expanded||nbytes>maxOf(1L,compressed)*budget.limits.ratio)reject(ArchiveCode.LIMIT)
+     if(nbytes>member.size){expandedPoisoned=true;expanded=budget.limits.expandedBytes;reject(ArchiveCode.LIMIT)}
+     if(nbytes>budget.limits.memberBytes||nbytes>maxOf(1L,compressed)*budget.limits.ratio)reject(ArchiveCode.LIMIT)
      CacheQuota.reserve(parent,n.toLong());out.write(b,0,n)
-    };if(nbytes!=member.size)reject(ArchiveCode.CORRUPT_OR_PASSWORD);expanded+=nbytes
+    };if(nbytes!=member.size)reject(ArchiveCode.CORRUPT_OR_PASSWORD)
    } }
    syncPrivate(output);PrivateArchiveOutput(workspace,parent,output)
   }catch(e:Throwable){cleanupAfterFailure(e){CacheQuota.remove(parent)};archiveFailure(e)}
@@ -191,7 +229,7 @@ class ArchiveSession internal constructor(private val workspace:FileWorkspace,pr
   try {
    output=materialize(member,"nested.container")
    val source=output.source()
-   child=ArchiveService(workspace,directory.parent,budget.limits).open(source.location,source.expected,nestedFormat,consent,pass)
+   child=ArchiveService(workspace,directory.parent,budget.limits,trees).open(source.location,source.expected,nestedFormat,consent,pass)
    child.displayContainer=member.location
    child.acquisitions=acquisitions+child.acquisitions
    child.indexed=child.indexed.map{it.copy(location=Location.Archive(member.location,it.location.memberPath))}
@@ -212,9 +250,9 @@ class ArchiveSession internal constructor(private val workspace:FileWorkspace,pr
 
 /** Completed regular bytes owned by private cache, NEVER an archive identity token.
  * Keep alive until the caller has reconciled/finished any submitted real facade job. */
-class PrivateArchiveOutput internal constructor(private val workspace:FileWorkspace,private val directory:Path,private val file:Path):AutoCloseable {
+class PrivateArchiveOutput internal constructor(private val workspace:FileWorkspace,private val directory:Path,private val file:Path):PreparedArchiveOutput {
  @Volatile private var closed=false
- suspend fun source():SourceObject {
+ override suspend fun source():SourceObject {
   if(closed)reject(ArchiveCode.CLOSED)
   val location=Location.Local(AbsolutePath(file.toAbsolutePath().toString()))
   val actual=workspace.inspect(location).value()
@@ -224,7 +262,7 @@ class PrivateArchiveOutput internal constructor(private val workspace:FileWorksp
  /** Caller-selected real job policy/conflicts stay in existing facade; no CHECKED downgrade.
   * Explicit earlier-chosen binding is required and copied. The interim jobs executor
   * refuses bound requests until its coordinated implementation is available. */
- suspend fun prepareCopy(destination:Location,binding:DirectoryBinding):OperationRequest.Copy {
+ override suspend fun prepareCopy(destination:Location,binding:DirectoryBinding):OperationRequest.Copy {
   if(destination is Location.Archive)reject(ArchiveCode.UNSUPPORTED)
   if(binding.parent.location!=destination)reject(ArchiveCode.JOB_GUARANTEE_GAP)
   val ownedBinding=binding.copy(descendants=binding.descendants.toList())

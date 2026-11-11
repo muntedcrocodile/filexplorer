@@ -35,7 +35,7 @@ class ArchiveWorkspace private constructor(
                 else -> Metadata.Reported(EntryType.REGULAR_FILE)
             }
             val size = actual?.let { Metadata.Reported(it.size) } ?: unknown<Long>()
-            return DirectoryEntry(location, rawName, EntryMetadata(type = type, sizeBytes = size), ObjectEvidence(null, null, size))
+            return DirectoryEntry(location, rawName, (actual?.metadata?:EntryMetadata()).copy(type = type, sizeBytes = size), ObjectEvidence(null, null, size))
         }
     }
 
@@ -72,6 +72,19 @@ class ArchiveWorkspace private constructor(
             collect(root)
             return ArchiveWorkspace(session, delegate, indexed, root)
         }
+    }
+
+    internal fun selection(locations:List<Location.Archive>):ArchiveSelection {
+        val chosen=LinkedHashSet<Node>()
+        fun add(node:Node){if(node!==rootNode)chosen.add(node);if(node.directory)node.children.values.forEach(::add)}
+        for(location in locations)add(nodes[location]?:reject(ArchiveCode.INVALID))
+        for(node in chosen.toList()){var parent=node.parent;while(parent!=null&&parent!==rootNode){chosen.add(parent);parent=parent.parent}}
+        val selected=chosen.map { node ->
+            var parent=node.parent;var unsupported:Location.Archive?=null
+            while(parent!=null&&parent!==rootNode){if(parent.member?.supported==false)unsupported=parent.location;parent=parent.parent}
+            ExtractionNode(node.location,node.location.memberPath.removeSuffix("/").split('/'),node.member,unsupported)
+        }
+        return ArchiveSelection(session,selected,locations)
     }
 
     private fun failure(code: FailureCode, message: String) = Outcome.Failed(Failure(code, message))
