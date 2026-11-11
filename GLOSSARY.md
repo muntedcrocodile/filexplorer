@@ -44,6 +44,10 @@ _Avoid_: Command-and-send form, root shell when no root privileges are available
 A queued or running file operation with inspectable progress and a recorded outcome, including completed items and failures.
 _Avoid_: Transaction when completion cannot be rolled back as a whole
 
+**Permanent deletion consent**:
+Explicit confirmation to permanently delete exactly the identified objects, including any explicitly enumerated descendants. It does not include objects appearing later.
+_Avoid_: Blanket recursive permission, trash operation
+
 **View settings**:
 The selected listing fields and the rules used to format sizes and timestamps and to group and sort entries.
 _Avoid_: Theme when referring to listing behavior
