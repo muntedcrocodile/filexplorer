@@ -56,8 +56,14 @@ internal suspend fun <T> blocking(cancel: () -> Unit, action: () -> T): T = susp
     })
 }
 
-internal class SftpConnection(private val profile: SftpProfile, private val released: (SftpConnection) -> Unit) : AutoCloseable {
-    private val socket = Socket()
+internal class SftpConnection private constructor(private val profile: SftpProfile, private val released: (SftpConnection) -> Unit,
+                                                private val requiredWitness:SftpNamespaceOwner.Required?) : AutoCloseable {
+    constructor(profile:SftpProfile,released:(SftpConnection)->Unit):this(profile,released,null)
+    companion object {
+        internal fun witnessed(profile:SftpProfile,released:(SftpConnection)->Unit,required:SftpNamespaceOwner.Required)=SftpConnection(profile,released,required)
+    }
+    private val socket:Socket = if(requiredWitness==null) Socket() else requiredWitness.newSocket()
+    @Volatile private var optInClose:String?=null
     private val closed = AtomicBoolean()
     val isClosed: Boolean get() = closed.get()
     private val trustRejected = AtomicBoolean()
@@ -65,6 +71,7 @@ internal class SftpConnection(private val profile: SftpProfile, private val rele
     lateinit var sftp: SFTPClient
         private set
     init {
+        requiredWitness?.attach(this,socket as OwnedSshSocket)
         // This SSHJ config disables BC registration, using the platform JCA selection.
         // It does NOT remove/replace any process security provider.
         val config = DefaultSecurityProviderConfig()
@@ -105,11 +112,13 @@ internal class SftpConnection(private val profile: SftpProfile, private val rele
         })
     }
     fun connect() {
+        requiredWitness?.beforeConnect(this)
         try { ssh.connect(profile.endpoint.host, profile.endpoint.port) }
         catch (_: Exception) {
             if (trustRejected.get()) reject(FailureCode.DENIED, "SFTP host key not approved")
             reject(FailureCode.DISCONNECTED, "SFTP connection or secure negotiation failed")
         }
+        requiredWitness?.beforeConnect(this)
         try {
             profile.credentials.acquire().use { credential ->
                 when (credential) {
@@ -130,15 +139,40 @@ internal class SftpConnection(private val profile: SftpProfile, private val rele
                 }
             }
         } catch (_: Exception) { reject(FailureCode.DENIED, "SFTP authentication or private key unlock failed") }
-        sftp = ssh.newSFTPClient()
-        sftp.sftpEngine.timeoutMs = profile.timeoutMillis
-        if (sftp.sftpEngine.operativeProtocolVersion != 3) unsupported("Only negotiated SFTP v3 is supported")
+        if(requiredWitness==null) {
+            sftp = ssh.newSFTPClient()
+            sftp.sftpEngine.timeoutMs = profile.timeoutMillis
+            if (sftp.sftpEngine.operativeProtocolVersion != 3) unsupported("Only negotiated SFTP v3 is supported")
+        } else {
+            sftp=requiredWitness.start(ssh,this,profile.timeoutMillis)
+        }
     }
     suspend fun <T> io(mutation: Boolean = false, action: () -> T): T = try {
         blocking({ close() }) { check(!closed.get()); action() }
     } catch (e: CancellationException) { throw e
-    } catch (e: Exception) { throw SftpIoException(safeFailure(e, mutation)) }
+    } catch (e: Exception) {
+        if(requiredWitness!=null&&(socket as OwnedSshSocket).outputRevoked())requiredWitness.lost()
+        throw SftpIoException(safeFailure(e, mutation))
+    }
     override fun close() {
+        if(requiredWitness!=null){
+            if(!closed.compareAndSet(false,true)) {
+                if(optInClose=="DONE")return
+                reject(FailureCode.AMBIGUOUS_OUTCOME,"Witnessed SFTP close remains held; no retry")
+            }
+            optInClose="IN_PROGRESS"
+            try {
+                check(requiredWitness.close(this))
+                optInClose="DONE";released(this)
+            } catch(_:Exception) {
+                optInClose="FAILED"
+                reject(FailureCode.AMBIGUOUS_OUTCOME,"Witnessed SFTP close remains held; no retry")
+            } finally {
+                // Revocation preceded raw close; no library cleanup if that close failed.
+                if((socket as OwnedSshSocket).rawCloseConfirmed())runCatching{ssh.close()}
+            }
+            return
+        }
         if (closed.compareAndSet(false, true)) {
             try { socket.close() } finally {
                 // Socket closure invalidates every server handle, even if CLOSE cannot be sent.
