@@ -72,7 +72,7 @@ class TerminalEngine(val session: TerminalSession, initialSize: TerminalSize, sc
             lastFailure = Failure(FailureCode.IO, "Terminal input buffer is full; input was not sent"); changed(); return false
         }
         val result = registered?.encodeInput(intent, bytes)
-        if (result !is Outcome.Success) { lastFailure = (result as? Outcome.Failed)?.failure ?: Failure(FailureCode.DENIED, "Registered input required"); changed(); return false }
+        if (result !is Outcome.Success) { registered?.abandonInput(intent); lastFailure = (result as? Outcome.Failed)?.failure ?: Failure(FailureCode.DENIED, "Registered input required"); changed(); return false }
         pendingBytes.addAndGet(bytes.size); pendingItems.incrementAndGet()
         if (input.trySend(PendingInput(result.value, bytes.size)).isFailure) {
             pendingBytes.addAndGet(-bytes.size); pendingItems.decrementAndGet()
