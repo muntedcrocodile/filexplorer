@@ -29,7 +29,7 @@ data class SmbProperties(val fileIndex: Long, val attributes: Long, val changeTi
 
 /** SMB3-only adapter. It cannot supply durable source identity/revision, publication or
  * namespace durability. Existing jobs must retain sources and refuse those operations. */
-class SmbStorageBackend(profiles: List<SmbProfile>) : StorageBackend, AutoCloseable {
+class SmbStorageBackend(profiles: List<SmbProfile>, private val observedLimits: ObservedRemoteLimits = ObservedRemoteLimits()) : StorageBackend, AutoCloseable {
     override val id = "smb3-v1"
     private val profiles = profiles.associateBy { it.endpoint.id }
     private val lock = Any()
@@ -346,6 +346,200 @@ class SmbStorageBackend(profiles: List<SmbProfile>) : StorageBackend, AutoClosea
     override suspend fun setOwner(source: SourceObject, uid: Int?, gid: Int?) = noMutation(source.location)
     override suspend fun setModified(source: SourceObject, time: Instant) = noMutation(source.location)
     override suspend fun createLink(parent: Location, rawName: String, target: LinkTarget, guarantee: MutationGuarantee) = noMutation(parent)
+    private suspend fun <T> observedSmbOutcome(mutation: Boolean = false, action: suspend () -> T): Outcome<T> = smbOutcome(mutation) {
+        try { action() } catch (e: SftpIoException) { throw SmbIoException(e.failure) }
+    }
+    override fun observedPathInterpretations() = setOf(ObservedPathInterpretation.SMB_NON_REPARSE_DISK_FILE)
+    override fun observedPathCapabilities() = setOf(ObservedPathVerb.READ, ObservedPathVerb.CREATE_FILE_OWNED, ObservedPathVerb.REPLACE_FILE_OWNED, ObservedPathVerb.RENAME, ObservedPathVerb.DELETE)
+    private val observedKind = ObservedPathInterpretation.SMB_NON_REPARSE_DISK_FILE
+    private var observedWriters = 0
+    private fun observedLocation(location: Location) = remote(location).also { observedPath(it, observedLimits, it.path.value == "/") }
+    private fun heldAncestors(c: SmbConnection, loc: Location.Remote, budget: ObservedRemoteBudget): List<DiskEntry> {
+        val held = ArrayList<DiskEntry>()
+        try {
+            val parts = SmbNames.parts(loc)
+            for (path in listOf("") + parts.dropLast(1).indices.map { parts.take(it + 1).joinToString("\\") }) {
+                budget.metadata()
+                val h = c.share.openDirectory(path, readAttrs, EnumSet.noneOf(FileAttributes::class.java), sharedRead, SMB2CreateDisposition.FILE_OPEN, noFollow)
+                held += h; budget.metadata()
+                val a = attrs(h).basicInformation.fileAttributes
+                if (reparse(a) || !directory(a)) smbUnsupported("Observed SMB ancestor is reparse/non-directory")
+            }
+            return held
+        } catch (failure: Throwable) { held.asReversed().forEach { runCatching { it.close() } }; throw failure }
+    }
+    private fun ordinary(file: DiskEntry, loc: Location.Remote, budget: ObservedRemoteBudget, source: ObservedPathSource? = null, afterRead: Boolean = false): DirectoryEntry {
+        budget.metadata(); val a = attrs(file)
+        if (reparse(a.basicInformation.fileAttributes) || directory(a.basicInformation.fileAttributes) || file !is File) smbUnsupported("Observed SMB handle is reparse/directory, never a byte file")
+        val e = entry(loc, a); source?.let { observedCheck(e, it, afterRead) }; return e
+    }
+    private fun observedNames(c: SmbConnection, loc: Location.Remote, max: Int, budget: ObservedRemoteBudget): Set<String> {
+        budget.metadata()
+        c.share.openDirectory(SmbNames.parts(loc).joinToString("\\"), readAttrs + AccessMask.FILE_LIST_DIRECTORY, EnumSet.noneOf(FileAttributes::class.java), sharedRead, SMB2CreateDisposition.FILE_OPEN, noFollow).use { dir ->
+            budget.metadata(); val a = attrs(dir).basicInformation.fileAttributes
+            if (reparse(a) || !directory(a)) smbUnsupported("SMB scan requires ordinary directory")
+            val names = HashSet<String>(); var pages = 0
+            while (true) {
+                budget.metadata(); val tree = c.share.treeConnect
+                val flags = if (pages++ == 0) setOf(SMB2QueryDirectoryRequest.SMB2QueryDirectoryFlags.SMB2_RESTART_SCANS) else emptySet()
+                val req = SMB2QueryDirectoryRequest(tree.negotiatedProtocol.dialect, tree.session.sessionId, tree.treeId, dir.fileId, FileInformationClass.FileDirectoryInformation, flags, 0, null, 65536)
+                val r = tree.session.send<SMB2QueryDirectoryResponse>(req).get(profiles.getValue(loc.endpoint.id).timeoutMillis.toLong(), TimeUnit.MILLISECONDS)
+                if (r.header.statusCode == NtStatus.STATUS_NO_MORE_FILES.value) return names
+                if (r.header.statusCode != NtStatus.STATUS_SUCCESS.value) smbReject(FailureCode.IO, "Observed SMB scan incomplete")
+                val entries = SmbDirectoryPage.decode(r.outputBuffer)
+                if (entries.isEmpty()) smbReject(FailureCode.IO, "Observed SMB scan made no progress")
+                for (e in entries) if (e.fileName !in setOf(".", "..")) {
+                    if (!names.add(e.fileName) || names.size > max) smbUnsupported("Observed SMB name scan duplicate/over budget")
+                }
+            }
+        }
+    }
+    override suspend fun inspectObservedFile(source: ObservedPathSource, afterOwnRead: Boolean) = observedSmbOutcome {
+        observedKind(source, observedKind); val loc = observedLocation(source.location); val c = connection(loc)
+        try { observedIo(c::close) {
+            c.connect(); val budget = ObservedRemoteBudget(observedLimits); val held = heldAncestors(c, loc, budget)
+            try { budget.metadata(); open(c, loc).use { ordinary(it, loc, budget, source, afterOwnRead) } }
+            finally { held.asReversed().forEach { it.close() } }
+        } } finally { c.close() }
+    }
+    override suspend fun openReadObserved(source: ObservedPathSource, offset: Long) = observedSmbOutcome {
+        observedKind(source, observedKind); require(offset >= 0); val loc = observedLocation(source.location); val c = connection(loc)
+        try { observedIo(c::close) {
+            c.connect(); val budget = ObservedRemoteBudget(observedLimits); val held = heldAncestors(c, loc, budget)
+            budget.metadata(); val file = open(c, loc, true)
+            ordinary(file, loc, budget, source)
+            object : ContentReader {
+                var at = offset
+                override suspend fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    checkBounds(buffer, offset, length); if (length == 0) return 0
+                    return observedIo(c::close) {
+                        val requested = budget.readRequest(minOf(length, 32768))
+                        val n = (file as File).read(buffer, at, offset, requested)
+                        if (n !in 1..requested && n != -1) smbReject(FailureCode.IO, "Invalid observed SMB read count")
+                        if (n > 0) { budget.data(n); at = Math.addExact(at, n.toLong()) }; n
+                    }
+                }
+                override fun close() { try { file.close(); held.asReversed().forEach { it.close() } } finally { c.close() } }
+            }
+        } } catch (failure: Throwable) { c.close(); throw failure }
+    }
+    override suspend fun openCreateObserved(request: ObservedPathCreateRequest, retain: suspend (ObservedPathOutput) -> Unit) = smbObservedWriter(request, null, retain)
+    override suspend fun openReplaceOwnedObserved(request: ObservedPathReplaceRequest, retain: suspend (ObservedPathOutput) -> Unit): Outcome<ObservedPathStreamWriter> =
+        smbObservedWriter(ObservedPathCreateRequest(request.parent, request.source.expected.rawName, request.operationId, request.source.interpretation,
+            request.maxDirectoryEntries, request.maxPayloadBytes, request.afterOwnDirectoryRead), request.source, retain)
+    private suspend fun smbObservedWriter(request: ObservedPathCreateRequest, replacing: ObservedPathSource?, retain: suspend (ObservedPathOutput) -> Unit): Outcome<ObservedPathStreamWriter> = observedSmbOutcome {
+        if (request.interpretation != observedKind) smbUnsupported("Explicit SMB non-reparse interpretation required")
+        val p = observedLocation(request.parent.location); val loc = SmbNames.child(p, request.rawName); observedLocation(loc)
+        replacing?.let { observedKind(it, observedKind); if (it.location != loc) smbReject(FailureCode.INVALID_INPUT, "Replacement differs from chosen parent/name") }
+        synchronized(lock) { if (observedWriters >= observedLimits.maxLiveWriters) smbUnsupported("SMB owned writer bound reached"); observedWriters++ }
+        val c = try { connection(loc) } catch (e: Throwable) { synchronized(lock) { observedWriters-- }; throw e }
+        try { observedIo(c::close) {
+            c.connect(); val budget = ObservedRemoteBudget(observedLimits); val held = heldAncestors(c, loc, budget)
+            val parentHandle = held.last()
+            fun checkParent(afterRead: Boolean): DirectoryEntry {
+                budget.metadata(); return entry(p, attrs(parentHandle)).also { observedCheck(it, ObservedPathSource(p, request.parent.expected), afterRead) }
+            }
+            checkParent(request.afterOwnDirectoryRead)
+            val names = observedNames(c, p, request.maxDirectoryEntries, budget); checkParent(true)
+            if (replacing == null && request.rawName in names) smbReject(FailureCode.CONFLICT, "SMB destination exists")
+            fun openFile(create: Boolean): File {
+                budget.metadata()
+                return c.share.openFile(SmbNames.parts(loc).joinToString("\\"), readAttrs + AccessMask.FILE_WRITE_DATA + AccessMask.FILE_READ_DATA,
+                    setOf(FileAttributes.FILE_ATTRIBUTE_NORMAL), sharedRead, if (create) SMB2CreateDisposition.FILE_CREATE else SMB2CreateDisposition.FILE_OPEN,
+                    noFollow + SMB2CreateOptions.FILE_NON_DIRECTORY_FILE)
+            }
+            var file: File? = if (replacing != null) openFile(false).also { ordinary(it, loc, budget, replacing) } else null
+            object : RemoteObservedWriter() {
+                override fun classify(error: Exception) = if (error is SftpIoException) error.failure else smbFailure(error, true)
+                var started = false; var count = 0L
+                val cap = minOf(request.maxPayloadBytes, observedLimits.maxPayloadBytes)
+                override fun abortTransport() { c.close() }
+                suspend fun start() {
+                    if (started) return
+                    checkParent(true)
+                    if (replacing == null) {
+                        file = openFile(true); effectAcknowledged = true
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { retain(ObservedPathOutput(id, request.operationId, loc, interpretation = observedKind)) }
+                        ordinary(file!!, loc, budget)
+                    } else {
+                        ordinary(file!!, loc, budget, replacing)
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { retain(ObservedPathOutput(id, request.operationId, loc, replacing.expected, observedKind)) }
+                        budget.metadata(); effectAcknowledged = true; file!!.setLength(0)
+                    }
+                    started = true
+                }
+                override suspend fun writeOwned(buffer: ByteArray, offset: Int, length: Int) {
+                    if (length.toLong() > cap - count) smbUnsupported("Original SMB upload cap exhausted")
+                    start(); var n = 0
+                    while (n < length) {
+                        val part = minOf(length - n, 32768); budget.request(); budget.data(part)
+                        if (file!!.write(buffer, count, offset + n, part) != part.toLong()) smbReject(FailureCode.AMBIGUOUS_OUTCOME, "Observed SMB short write")
+                        n += part; count += part
+                    }
+                }
+                override suspend fun finishOwned(): ObservedPathMutationReceipt {
+                    start(); budget.metadata(); file!!.flush()
+                    val final = ordinary(file!!, loc, budget)
+                    file!!.close(); file = null
+                    // Held ancestry remains live through final namespace observation.
+                    budget.metadata(); open(c, loc).use { ordinary(it, loc, budget, ObservedPathSource(loc, PathObservation.from(final), observedKind), true) }
+                    budget.metadata(); val parentAfter = entry(p, attrs(parentHandle))
+                    return ObservedPathMutationReceipt(ObservedPathResult(ObservedPathSource(loc, PathObservation.from(final), observedKind), ObservedPathDirectory(p, PathObservation.from(parentAfter)),
+                        listOf(ObservedPathCheck.ORIGINAL_AVAILABLE_FACTS_BEFORE_EFFECT, ObservedPathCheck.EXACT_PARENT_OBSERVATION, ObservedPathCheck.COMPLETE_BOUNDED_NAME_SCAN,
+                            ObservedPathCheck.READ_ACCESS_TIME_MAY_CHANGE, ObservedPathCheck.SMB_NON_REPARSE_DISK_FILE_CHECKED, ObservedPathCheck.DIRECT_NON_ATOMIC_WRITE) +
+                            if (replacing == null) listOf(ObservedPathCheck.OWNED_EXCLUSIVE_FILE_CREATE) else emptyList()))
+                }
+                override suspend fun closeOwned() {
+                    try { if (!c.isClosed) { file?.close(); held.asReversed().forEach { it.close() } }; file = null } finally { c.close() }
+                }
+                override fun closedConfirmed() { synchronized(lock) { observedWriters-- } }
+            }
+        } } catch (failure: Throwable) { c.close(); synchronized(lock) { observedWriters-- }; throw failure }
+    }
+    override suspend fun renameObserved(source: ObservedPathSource, parent: ObservedPathDirectory, rawName: String, destination: ObservedPathDestinationExpectation,
+        maxDirectoryEntries: Int, afterOwnDirectoryRead: Boolean, retain: suspend (Location) -> Unit) = observedSmbOutcome(true) {
+        observedKind(source, observedKind)
+        // Existing replacement cannot be held against delete while also atomically renamed over.
+        if (destination !is ObservedPathDestinationExpectation.Absent) smbUnsupported("SMB observed rename currently requires absent destination")
+        val loc = observedLocation(source.location); val p = observedLocation(parent.location); observedParent(loc, p)
+        val target = SmbNames.child(p, rawName); val c = connection(loc)
+        try { observedIo(c::close) {
+            c.connect(); val b = ObservedRemoteBudget(observedLimits); val held = heldAncestors(c, loc, b)
+            try {
+                b.metadata(); val before = entry(p, attrs(held.last())); observedCheck(before, ObservedPathSource(p, parent.expected), afterOwnDirectoryRead)
+                val names = observedNames(c, p, maxDirectoryEntries, b)
+                b.metadata(); observedCheck(entry(p, attrs(held.last())), ObservedPathSource(p, parent.expected), true)
+                if (rawName in names) smbReject(FailureCode.CONFLICT, "SMB rename destination exists")
+                b.metadata(); c.share.openFile(SmbNames.parts(loc).joinToString("\\"), readAttrs + AccessMask.DELETE, EnumSet.noneOf(FileAttributes::class.java), sharedRead,
+                    SMB2CreateDisposition.FILE_OPEN, noFollow + SMB2CreateOptions.FILE_NON_DIRECTORY_FILE).use { f ->
+                    ordinary(f, loc, b, source)
+                    b.metadata(); f.rename(SmbNames.parts(target).joinToString("\\"), false)
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { retain(target) }
+                    val final = ordinary(f, target, b)
+                    b.metadata(); val after = entry(p, attrs(held.last()))
+                    ObservedPathMutationReceipt(ObservedPathResult(ObservedPathSource(target, PathObservation.from(final), observedKind), ObservedPathDirectory(p, PathObservation.from(after)),
+                        listOf(ObservedPathCheck.ORIGINAL_AVAILABLE_FACTS_BEFORE_EFFECT, ObservedPathCheck.EXACT_PARENT_OBSERVATION, ObservedPathCheck.COMPLETE_BOUNDED_NAME_SCAN,
+                            ObservedPathCheck.READ_ACCESS_TIME_MAY_CHANGE, ObservedPathCheck.SMB_NON_REPARSE_DISK_FILE_CHECKED, ObservedPathCheck.RENAME_ACKNOWLEDGED)))
+                }
+            } finally { held.asReversed().forEach { it.close() } }
+        } } finally { c.close() }
+    }
+    override suspend fun deleteObserved(source: ObservedPathSource, maxDirectoryEntries: Int) = observedSmbOutcome(true) {
+        observedKind(source, observedKind); require(maxDirectoryEntries in 1..100_000)
+        val loc = observedLocation(source.location); val c = connection(loc)
+        try { observedIo(c::close) {
+            c.connect(); val b = ObservedRemoteBudget(observedLimits); val held = heldAncestors(c, loc, b)
+            try {
+                b.metadata(); val f = c.share.openFile(SmbNames.parts(loc).joinToString("\\"), readAttrs + AccessMask.DELETE, EnumSet.noneOf(FileAttributes::class.java), sharedRead,
+                    SMB2CreateDisposition.FILE_OPEN, noFollow + SMB2CreateOptions.FILE_NON_DIRECTORY_FILE)
+                try { ordinary(f, loc, b, source); b.metadata(); f.deleteOnClose() } finally { f.close() }
+                try { b.metadata(); open(c, loc).use { smbReject(FailureCode.AMBIGUOUS_OUTCOME, "SMB deleted address still occupied") } }
+                catch (e: Exception) { if (smbFailure(e, false).code != FailureCode.NOT_FOUND) throw e }
+                ObservedPathMutationReceipt(ObservedPathResult(null, null, listOf(ObservedPathCheck.ORIGINAL_AVAILABLE_FACTS_BEFORE_EFFECT,
+                    ObservedPathCheck.SMB_NON_REPARSE_DISK_FILE_CHECKED, ObservedPathCheck.DELETE_ACKNOWLEDGED, ObservedPathCheck.POST_DELETE_ADDRESS_ABSENT)))
+            } finally { held.asReversed().forEach { it.close() } }
+        } } finally { c.close() }
+    }
     override fun close() {
         val all = synchronized(lock) { closed = true; stages.clear(); connections.toList() }
         all.forEach { it.close() }

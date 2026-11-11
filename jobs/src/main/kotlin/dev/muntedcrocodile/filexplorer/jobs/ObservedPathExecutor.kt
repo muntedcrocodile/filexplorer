@@ -46,10 +46,22 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
         return if (interpretation == ObservedPathInterpretation.DAV_NON_COLLECTION_REPRESENTATION) {
             need(location, ObservedPathVerb.CREATE_FILE_STREAM)
             ObservedCreationPlan(ObservedCreationMethod.STREAMED_CREATE_IF_ABSENT, limit)
+        } else if (interpretation in ownedKinds) {
+            need(location, ObservedPathVerb.CREATE_FILE_OWNED)
+            ObservedCreationPlan(ObservedCreationMethod.OWNED_HANDLE_CREATE_IF_ABSENT, limit)
         } else {
             need(location, ObservedPathVerb.CREATE_FILE, ObservedPathVerb.WRITE_FRESH)
             ObservedCreationPlan(ObservedCreationMethod.SPLIT_FRESH)
         }
+    }
+    private val ownedKinds = setOf(ObservedPathInterpretation.SFTP_PATH_RESOLUTION, ObservedPathInterpretation.SMB_NON_REPARSE_DISK_FILE)
+    private fun replacementPlan(kind: ObservedPathInterpretation, cap: Long) =
+        if (kind in ownedKinds) ObservedReplacementPlan(ObservedReplacementMethod.OWNED_HANDLE, cap)
+        else ObservedReplacementPlan(ObservedReplacementMethod.LEGACY_DIRECT)
+    private fun replacementVerb(item: WorkItem): ObservedPathVerb = when (item.observedReplacementPlan?.method) {
+        ObservedReplacementMethod.LEGACY_DIRECT -> ObservedPathVerb.REPLACE_FILE
+        ObservedReplacementMethod.OWNED_HANDLE -> ObservedPathVerb.REPLACE_FILE_OWNED
+        null -> fail(FailureCode.AMBIGUOUS_OUTCOME, "Original replacement method missing; no capability inference")
     }
     private fun raw(name: String) { if (name.isEmpty() || name in setOf(".", "..") || '\u0000' in name) fail(FailureCode.INVALID_INPUT, "Invalid raw file name") }
     private suspend fun parentOf(location: Location) = (backend(location).parent(location).get() as? ParentNavigation.Available)?.location
@@ -57,8 +69,6 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
     private fun consent(request: OperationRequest) = request.observedPathConsent() ?: error("Missing explicit observed consent")
     suspend fun prepare(request: OperationRequest): MutableList<WorkItem> {
         val c = consent(request)
-        if (c.outputInterpretation == ObservedPathInterpretation.SFTP_PATH_RESOLUTION || c.sources.any { it.interpretation == ObservedPathInterpretation.SFTP_PATH_RESOLUTION })
-            fail(FailureCode.UNSUPPORTED, "SFTP interpretation executor not yet implemented")
         if (c.sources.any { !it.interpretation.accepts(it.location) } || c.parent?.let { !c.outputInterpretation.accepts(it.location) } == true)
             fail(FailureCode.INVALID_INPUT, "Interpretation belongs to another protocol/context")
         if ((request is OperationRequest.Rename || request is OperationRequest.ReplaceContent) &&
@@ -70,6 +80,8 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
         val outputParent: Location?
         var input: ObservedObject? = null
         var creationPlan: ObservedCreationPlan? = null
+        if ((request is OperationRequest.Delete || request is OperationRequest.Rename) && c.sources.any { it.interpretation == ObservedPathInterpretation.SFTP_PATH_RESOLUTION })
+            fail(FailureCode.UNSUPPORTED, "SFTP path-resolution choice grants only regular-file reads/writes")
         if (request is OperationRequest.Delete && c.outputInterpretation != ObservedPathInterpretation.REPORTED_REGULAR_FILE)
             fail(FailureCode.INVALID_INPUT, "Delete has no output interpretation")
         if ((request is OperationRequest.Delete || request is OperationRequest.Rename || request is OperationRequest.ReplaceContent) &&
@@ -101,7 +113,7 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
             is OperationRequest.ReplaceContent -> {
                 if (request.requireAtomic) fail(FailureCode.UNSUPPORTED, "Atomic editor save remains unsupported independently of observed consent")
                 expectedSources = listOf(request.source); outputParent = parentOf(request.source.location)
-                need(request.source.location, ObservedPathVerb.REPLACE_FILE, ObservedPathVerb.READ)
+                need(request.source.location, if (c.outputInterpretation in ownedKinds) ObservedPathVerb.REPLACE_FILE_OWNED else ObservedPathVerb.REPLACE_FILE, ObservedPathVerb.READ)
                 val actual = backend(request.stagedContent).inspect(request.stagedContent).get()
                 if (actual.evidence.objectToken == null || actual.evidence.revisionToken == null || actual.metadata.type != Metadata.Reported(EntryType.REGULAR_FILE))
                     fail(FailureCode.UNSUPPORTED, "Immutable editor input still requires strong object/version evidence")
@@ -129,7 +141,7 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
             WorkItem(ItemSnapshot(ItemId(UUID.randomUUID().toString()), source?.location, null, ItemState.PENDING, 0,
                 input?.evidence?.sizeBytes?.valueOrNull() ?: source?.expected?.evidence?.sizeBytes?.valueOrNull(), null, emptyList(), emptyList()), editorInput = input,
                 observedCreation = creationPlan, observedReplacementPlan = if (request is OperationRequest.Copy || request is OperationRequest.ReplaceContent)
-                    ObservedReplacementPlan(ObservedReplacementMethod.LEGACY_DIRECT) else null)
+                    replacementPlan(c.outputInterpretation, c.limits.maxBytes) else null)
         }.toMutableList()
     }
     private fun parent(job: WorkJob): ObservedPathDirectory = job.observedParentProgress ?: consent(job.request).parent
@@ -287,13 +299,12 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
     }
     suspend fun execute(job: WorkJob, item: WorkItem, index: Int) {
         val c = consent(job.request)
-        if (c.outputInterpretation == ObservedPathInterpretation.SFTP_PATH_RESOLUTION || c.sources.any { it.interpretation == ObservedPathInterpretation.SFTP_PATH_RESOLUTION } ||
-            item.observedCreation?.method == ObservedCreationMethod.OWNED_HANDLE_CREATE_IF_ABSENT || item.observedReplacementPlan?.method == ObservedReplacementMethod.OWNED_HANDLE)
-            fail(FailureCode.UNSUPPORTED, "Saved v7 owned/interpretation method not yet implemented; no effects")
         if (c.sources.any { !it.interpretation.accepts(it.location) } || c.parent?.let { !c.outputInterpretation.accepts(it.location) } == true)
             fail(FailureCode.UNSUPPORTED, "Saved interpretation context is invalid")
         if ((job.request is OperationRequest.Rename || job.request is OperationRequest.ReplaceContent) && c.sources.single().interpretation != c.outputInterpretation)
             fail(FailureCode.UNSUPPORTED, "Saved direct-mutation interpretations differ")
+        if ((job.request is OperationRequest.Delete || job.request is OperationRequest.Rename) && c.sources.any { it.interpretation == ObservedPathInterpretation.SFTP_PATH_RESOLUTION })
+            fail(FailureCode.UNSUPPORTED, "SFTP path-resolution destructive operations are outside consent")
         if ((job.request is OperationRequest.Delete || job.request is OperationRequest.Rename || job.request is OperationRequest.ReplaceContent) &&
             c.sources.any { it.interpretation == ObservedPathInterpretation.DAV_NON_COLLECTION_REPRESENTATION })
             fail(FailureCode.UNSUPPORTED, "DAV destructive file-kind exclusion unavailable")
@@ -339,23 +350,26 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
         if (outputKind !in dest.observedPathInterpretations() || !outputKind.accepts(chosen.location)) fail(FailureCode.UNSUPPORTED, "Saved output interpretation unavailable")
         need(chosen.location, ObservedPathVerb.READ)
         when (plan.method) {
-            ObservedCreationMethod.OWNED_HANDLE_CREATE_IF_ABSENT -> fail(FailureCode.UNSUPPORTED, "Owned create executor not implemented")
+            ObservedCreationMethod.OWNED_HANDLE_CREATE_IF_ABSENT -> need(chosen.location, ObservedPathVerb.CREATE_FILE_OWNED)
             ObservedCreationMethod.SPLIT_FRESH -> need(chosen.location, ObservedPathVerb.CREATE_FILE, ObservedPathVerb.WRITE_FRESH)
             ObservedCreationMethod.STREAMED_CREATE_IF_ABSENT -> need(chosen.location, ObservedPathVerb.CREATE_FILE_STREAM)
         }
         source?.let { need(it.location, ObservedPathVerb.READ); file(it) }
         val replacement = if (source != null) destination(job, item, source, name) else { if (named(job, name) != null) fail(FailureCode.CONFLICT, "Empty-file output already exists"); null }
         source?.let { checkpoint(item, ObservedObject(it.location, it.expected.evidence), replacement?.let { target -> ObservedObject(target.location, target.expected.evidence) }) }
-        if (replacement == null && plan.method == ObservedCreationMethod.STREAMED_CREATE_IF_ABSENT) {
+        if (replacement == null && plan.method != ObservedCreationMethod.SPLIT_FRESH) {
             streamCopy(job, item, source, options, name, plan); return
         }
         if (replacement != null) {
             if (outputKind == ObservedPathInterpretation.DAV_NON_COLLECTION_REPRESENTATION) fail(FailureCode.UNSUPPORTED, "DAV existing-target write is not authorized by streamed creation")
-            need(replacement.location, ObservedPathVerb.REPLACE_FILE)
+            need(replacement.location, replacementVerb(item))
             if (replacement.location == source!!.location || (backend(source.location).id == backend(replacement.location).id &&
                     (source.expected.evidence.objectToken == null || replacement.expected.evidence.objectToken == null || source.expected.evidence.objectToken == replacement.expected.evidence.objectToken)))
                 fail(FailureCode.UNSUPPORTED, "Copy replacement cannot rule out a source alias with available observations; source retained")
             file(replacement)
+            if (item.observedReplacementPlan?.method == ObservedReplacementMethod.OWNED_HANDLE) {
+                streamCopy(job, item, source, options, name, plan, replacement); return
+            }
             intent(job, item, "OBS_OPEN_TRUNCATE")
         } else {
             intent(job, item, "OBS_CREATE")
@@ -417,14 +431,16 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
         complete(item)
     }
     private suspend fun streamCopy(job: WorkJob, item: WorkItem, source: ObservedPathSource?, options: TransferOptions,
-        name: String, plan: ObservedCreationPlan) {
+        name: String, plan: ObservedCreationPlan, replacing: ObservedPathSource? = null) {
         val c = consent(job.request)
-        if (c.outputInterpretation != ObservedPathInterpretation.DAV_NON_COLLECTION_REPRESENTATION)
-            fail(FailureCode.UNSUPPORTED, "Saved streaming method is not valid for this interpretation")
-        val cap = plan.maxPayloadBytes ?: fail(FailureCode.AMBIGUOUS_OUTCOME, "Original upload limit missing")
+        val owned = replacing != null || plan.method == ObservedCreationMethod.OWNED_HANDLE_CREATE_IF_ABSENT
+        if (if (owned) c.outputInterpretation !in ownedKinds else c.outputInterpretation != ObservedPathInterpretation.DAV_NON_COLLECTION_REPRESENTATION)
+            fail(FailureCode.UNSUPPORTED, "Saved owned/streaming method is not valid for this interpretation")
+        val cap = (if (replacing == null) plan.maxPayloadBytes else item.observedReplacementPlan?.maxPayloadBytes) ?: fail(FailureCode.AMBIGUOUS_OUTCOME, "Original upload limit missing")
         if (cap > c.limits.maxBytes) fail(FailureCode.INVALID_INPUT, "Upload cap exceeds original choice")
         val chosen = checkedParent(job, true); val port = backend(chosen.location)
-        intent(job, item, "OBS_STREAM_CREATE_IF_ABSENT")
+        val verb = if (replacing != null) ObservedPathVerb.REPLACE_FILE_OWNED else if (owned) ObservedPathVerb.CREATE_FILE_OWNED else ObservedPathVerb.CREATE_FILE_STREAM
+        intent(job, item, if (replacing != null) "OBS_OWNED_REPLACE" else if (owned) "OBS_OWNED_CREATE_IF_ABSENT" else "OBS_STREAM_CREATE_IF_ABSENT")
         val request = ObservedPathCreateRequest(chosen, name, "${job.id.value}:${item.snapshot.id.value}", c.outputInterpretation,
             c.limits.maxDirectoryEntries, cap, job.observedParentRead)
         var lease: ObservedStreamOwnership.Lease? = null
@@ -435,34 +451,38 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
             // No effects allowed during open. Publish ownership in the IO context BEFORE
             // cancellation can discard delivery back to this worker.
             withContext(Dispatchers.IO) {
-                val writer = port.openCreateObserved(request) { output(job, item, it) }.get()
+                val writer = if (replacing == null) port.openCreateObserved(request) { output(job, item, it) }.get()
+                    else port.openReplaceOwnedObserved(ObservedPathReplaceRequest(replacing, chosen, request.operationId, request.maxDirectoryEntries,
+                        cap, job.observedParentRead)) { output(job, item, it) }.get()
                 lease = streams.register(writer, job.id)
             }
             val writer = lease!!.writer
             running(job); phase(item, TransferPhase.COPYING)
             save { item.snapshot = item.snapshot.copy(metadataLosses = item.snapshot.metadataLosses +
-                "Stream progress counts request-body sink accepted bytes, not wire transfer or persistence") }
-            need(chosen.location, ObservedPathVerb.READ, ObservedPathVerb.CREATE_FILE_STREAM)
+                if (owned) "Owned remote progress counts acknowledged application payload, not wire transfer, snapshot or persistence" else "Stream progress counts request-body sink accepted bytes, not wire transfer or persistence") }
+            need(chosen.location, ObservedPathVerb.READ, verb)
             source?.let { need(it.location, ObservedPathVerb.READ); file(it) }
             if (source != null) backend(source.location).openReadObserved(source).get().use { input ->
                 val buffer = ByteArray(65536)
                 while (true) {
                     val n = read(job, item, input, buffer); if (n < 0) break
                     if (n.toLong() > cap - count) fail(FailureCode.UNSUPPORTED, "Original streamed upload cap exhausted")
-                    need(chosen.location, ObservedPathVerb.READ, ObservedPathVerb.CREATE_FILE_STREAM)
+                    need(chosen.location, ObservedPathVerb.READ, verb)
                     running(job); writer.write(buffer, 0, n); hash.update(buffer, 0, n); count += n
                     save { item.snapshot = item.snapshot.copy(completedBytes = count, checkpoint = item.snapshot.checkpoint?.copy(retainedBytes = count)) }
                 }
             }
             source?.let { file(it, afterRead = true) }
-            need(chosen.location, ObservedPathVerb.READ, ObservedPathVerb.CREATE_FILE_STREAM)
+            need(chosen.location, ObservedPathVerb.READ, verb)
             result = writer.finish().result
             running(job)
             val actual = result.actual ?: fail(FailureCode.AMBIGUOUS_OUTCOME, "Stream acknowledgement omitted observed output")
-            if (result.streamedBodyBytesWritten != count || ObservedPathCheck.SINGLE_REQUEST_CONDITIONAL_CREATE !in result.checks ||
+            if ((if (owned) result.streamedBodyBytesWritten != null || (replacing == null && ObservedPathCheck.OWNED_EXCLUSIVE_FILE_CREATE !in result.checks)
+                else result.streamedBodyBytesWritten != count || ObservedPathCheck.SINGLE_REQUEST_CONDITIONAL_CREATE !in result.checks) ||
                 actual.interpretation != c.outputInterpretation || actual.expected.rawName != name ||
                 actual.location != item.observedOutput?.location || !port.accepts(actual.location) || parentOf(actual.location) != chosen.location)
-                fail(FailureCode.AMBIGUOUS_OUTCOME, "Stream result/count/name/context does not match retained actual creation")
+                fail(FailureCode.AMBIGUOUS_OUTCOME, "Owned/stream result/count/name/context does not match retained actual output")
+            replacing?.let { observedWriteResultMismatch(DirectoryEntry(actual.location, actual.expected.rawName, actual.expected.metadata, actual.expected.evidence), it)?.let { failure -> throw ObservedPathFailure(failure) } }
         } catch (failure: Throwable) {
             primary = failure
             // An output request aborted by JobControl.Cancel can cancel its own await
@@ -485,6 +505,49 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
         running(job)
         finishCopy(job, item, source, options, name, result, digest(hash), count)
     }
+    private suspend fun ownedReplace(job: WorkJob, item: WorkItem, target: ObservedPathSource, input: ObservedObject,
+        hash: MessageDigest, progress: suspend (Int) -> Unit): ObservedPathResult {
+        val c = consent(job.request); val plan = item.observedReplacementPlan ?: fail(FailureCode.AMBIGUOUS_OUTCOME, "Replacement plan missing")
+        val cap = plan.maxPayloadBytes ?: fail(FailureCode.AMBIGUOUS_OUTCOME, "Original upload cap missing")
+        if (cap > c.limits.maxBytes || target.interpretation !in ownedKinds) fail(FailureCode.UNSUPPORTED, "Saved replacement plan does not match consent")
+        intent(job, item, "OBS_OWNED_REPLACE")
+        var lease: ObservedStreamOwnership.Lease? = null; var primary: Throwable? = null
+        try {
+            val chosen = checkedParent(job)
+            withContext(Dispatchers.IO) {
+                val writer = backend(target.location).openReplaceOwnedObserved(ObservedPathReplaceRequest(target, chosen,
+                    "${job.id.value}:${item.snapshot.id.value}", c.limits.maxDirectoryEntries, cap, job.observedParentRead)) { output(job, item, it) }.get()
+                lease = streams.register(writer, job.id)
+            }
+            var count = 0L
+            strongInput(input); file(target); need(target.location, ObservedPathVerb.READ, ObservedPathVerb.REPLACE_FILE_OWNED)
+            backend(input.location).openRead(input.location, input.evidence, 0).get().use { reader ->
+                val buffer = ByteArray(65536)
+                while (true) {
+                    val n = read(job, item, reader, buffer); if (n < 0) break
+                    if (n.toLong() > cap - count) fail(FailureCode.UNSUPPORTED, "Original replacement upload cap exhausted")
+                    need(target.location, ObservedPathVerb.READ, ObservedPathVerb.REPLACE_FILE_OWNED); running(job)
+                    lease!!.writer.write(buffer, 0, n); hash.update(buffer, 0, n); count += n; progress(n)
+                }
+            }
+            strongInput(input)
+            val result = lease!!.writer.finish().result
+            if (result.streamedBodyBytesWritten != null || result.actual?.location != target.location ||
+                item.observedOutput?.location != target.location || result.actual?.interpretation != target.interpretation)
+                fail(FailureCode.AMBIGUOUS_OUTCOME, "Owned replacement acknowledgement differs from retained original address")
+            running(job); return result
+        } catch (failure: Throwable) {
+            primary = failure
+            if (failure is CancellationException && currentCoroutineContext().isActive) {
+                try { running(job) } catch (stop: Throwable) { primary = stop; throw stop }
+            }
+            throw failure
+        } finally {
+            lease?.let { try { streams.close(it) } catch (failure: Throwable) {
+                if (primary == null) throw failure else primary!!.addSuppressed(IllegalStateException("Owned replacement join unconfirmed"))
+            } }
+        }
+    }
     private suspend fun strongInput(input: ObservedObject): DirectoryEntry = backend(input.location).inspect(input.location).get().also {
         if (input.evidence.objectToken == null || input.evidence.revisionToken == null || it.evidence.objectToken != input.evidence.objectToken || it.evidence.revisionToken != input.evidence.revisionToken)
             fail(FailureCode.CHANGED, "Immutable editor input changed; never refreshed or deleted")
@@ -492,7 +555,7 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
     private suspend fun replace(job: WorkJob, item: WorkItem, request: OperationRequest.ReplaceContent) {
         if (request.requireAtomic) fail(FailureCode.UNSUPPORTED, "Atomic save is unsupported")
         val target = consent(request).sources.single(); val input = item.editorInput ?: fail(FailureCode.AMBIGUOUS_OUTCOME, "Captured immutable editor input missing")
-        need(target.location, ObservedPathVerb.REPLACE_FILE, ObservedPathVerb.READ); checkedParent(job); file(target); strongInput(input)
+        need(target.location, replacementVerb(item), ObservedPathVerb.READ); checkedParent(job); file(target); strongInput(input)
         val original = MessageDigest.getInstance("SHA-256"); var size = 0L
         backend(input.location).openRead(input.location, input.evidence, 0).get().use { reader ->
             val buffer = ByteArray(65536); while (true) { val n = read(job, item, reader, buffer); if (n < 0) break; original.update(buffer, 0, n); size += n }
@@ -503,7 +566,12 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
         intent(job, item, "OBS_OPEN_TRUNCATE")
         phase(item, TransferPhase.COPYING)
         var count = 0L; val copied = MessageDigest.getInstance("SHA-256")
-        val result = backend(target.location).openReplaceObserved(target).get().use { writer ->
+        val result = if (item.observedReplacementPlan?.method == ObservedReplacementMethod.OWNED_HANDLE) {
+            ownedReplace(job, item, target, input, copied) { n ->
+                count += n
+                save { item.snapshot = item.snapshot.copy(completedBytes = count, checkpoint = item.snapshot.checkpoint?.copy(retainedBytes = count)) }
+            }
+        } else backend(target.location).openReplaceObserved(target).get().use { writer ->
             backend(input.location).openRead(input.location, input.evidence, 0).get().use { reader ->
                 val buffer = ByteArray(65536); while (true) { val n = read(job, item, reader, buffer); if (n < 0) break
                     running(job); writer.write(buffer, 0, n); copied.update(buffer, 0, n); count += n

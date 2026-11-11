@@ -247,7 +247,7 @@ class DocumentStorageBackend(private val resolver: ContentResolver) : StorageBac
     override suspend fun setModified(source: SourceObject, time: Instant): Outcome<DirectoryEntry> = noPosix(source.location)
     override suspend fun createLink(parent: Location, rawName: String, target: LinkTarget, guarantee: MutationGuarantee): Outcome<DirectoryEntry> = noPosix(parent)
     private fun noPosix(location: Location) = Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Document API has no POSIX/link/time setter", location))
-    override fun observedPathCapabilities() = ObservedPathVerb.entries.toSet()
+    override fun observedPathCapabilities() = setOf(ObservedPathVerb.READ, ObservedPathVerb.CREATE_FILE, ObservedPathVerb.WRITE_FRESH, ObservedPathVerb.REPLACE_FILE, ObservedPathVerb.RENAME, ObservedPathVerb.DELETE)
     private val observedFreshDocs = ConcurrentHashMap<Location, ObservedPathOutput>()
     private suspend fun observedFile(source: ObservedPathSource, write: Boolean = false): Row {
         val loc = document(source.location); authorize(loc, write)

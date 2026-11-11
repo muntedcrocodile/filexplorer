@@ -28,7 +28,8 @@ internal fun checkObserved(actual: DirectoryEntry, expected: ObservedPathSource,
 }
 
 /** Frozen input, not a created-file receipt. Read budgets remain separately enforced by jobs.
- * maxPayloadBytes bounds this upload's actual request-body bytes, not wire or persisted bytes. */
+ * maxPayloadBytes bounds this upload's application payload (HTTP body where applicable),
+ * not encrypted-wire or persisted bytes. Only HTTP writers report an exact body-sink count. */
 data class ObservedPathCreateRequest(val parent: ObservedPathDirectory, val rawName: String,
     val operationId: String, val interpretation: ObservedPathInterpretation,
     val maxDirectoryEntries: Int, val maxPayloadBytes: Long, val afterOwnDirectoryRead: Boolean = false) {

@@ -15,7 +15,8 @@ class ObservedStreamJobsTest {
         val root = Files.createTempDirectory("observed-stream-")
         val user = Files.createDirectory(root.resolve("user")); val input = Files.createDirectory(user.resolve("input")); val output = Files.createDirectory(user.resolve("output"))
         val local = ObservedDiskBackend(user); val remote = InterpretedDiskBackend(user, protocol)
-        val registry = BackendRegistry(listOf(local, remote)); val journalPath = root.resolve("journal")
+        val ownedRemote = if (protocol == RemoteProtocol.SMB3) OwnedInterpretedDiskBackend(remote) else null
+        val registry = BackendRegistry(listOf(local, ownedRemote ?: remote)); val journalPath = root.resolve("journal")
         var disk = FileJobJournal(journalPath); var failSave = false; var closed = 0; var queued: ByteArray? = null
         val journal = object : JobJournal {
             override fun load() = disk.load()
@@ -68,12 +69,13 @@ class ObservedStreamJobsTest {
         assertTrue(f.remote.live.isEmpty()); assertEquals(1, f.remote.creates)
         f.reopen(); assertEquals(JobState.COMPLETED, f.done(id).state); assertEquals(request, f.done(id).request); assertEquals(1, f.remote.creates)
     } }
-    @Test fun explicitSmbSplitUsesNewPortAndSyntheticInspectionWithoutAndroidOrStream() = runBlocking { fixture(RemoteProtocol.SMB3) { f ->
+    @Test fun explicitSmbOwnedCreateUsesJoinedPortAndSyntheticInspectionWithoutAndroidOrHttpCounter() = runBlocking { fixture(RemoteProtocol.SMB3) { f ->
         val path = Files.writeString(f.input.resolve("source"), "actual non-directory bytes")
         val source = f.source(path, true); val id = f.engine.submit(f.request(source)).ok()
         val job = f.done(id); assertEquals(JobState.COMPLETED, job.state)
         assertTrue(f.remote.eligibleInspections > 0); assertEquals(0, f.remote.streamOpens)
-        assertEquals(ObservedCreationPlan(ObservedCreationMethod.SPLIT_FRESH), f.saved(id).items.single().observedCreation)
+        assertEquals(ObservedCreationPlan(ObservedCreationMethod.OWNED_HANDLE_CREATE_IF_ABSENT, 1000), f.saved(id).items.single().observedCreation)
+        assertEquals(1, f.ownedRemote!!.creates); assertNull(job.items.single().observedPathResult!!.streamedBodyBytesWritten)
         assertTrue(job.request.observedPathConsent()!!.sources.single().expected.metadata.type is Metadata.Synthetic)
         assertEquals(f.remote.kind, job.items.single().observedPathResult!!.actual!!.interpretation)
         assertEquals("actual non-directory bytes", Files.readString(f.output.resolve("source")))

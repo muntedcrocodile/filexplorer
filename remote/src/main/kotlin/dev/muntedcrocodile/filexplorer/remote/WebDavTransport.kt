@@ -61,20 +61,22 @@ internal class DavTransport(val profile: WebDavProfile) : AutoCloseable {
         // Default hostname verification, no global trust store or security-provider edits.
         client = builder.build()
     }
-    fun request(location: Location.Remote, method: String, headers: Map<String, String> = emptyMap(), data: ByteArray? = null): DavCall {
+    fun request(location: Location.Remote, method: String, headers: Map<String, String> = emptyMap(), data: ByteArray? = null): DavCall =
+        requestBody(location, method, headers, if (method in setOf("PUT", "MKCOL")) object : RequestBody() {
+            private val bytes = data ?: byteArrayOf()
+            override fun contentType(): MediaType? = null
+            override fun contentLength() = bytes.size.toLong()
+            override fun isOneShot() = true
+            override fun writeTo(sink: BufferedSink) { sink.write(bytes) }
+        } else data?.toRequestBody())
+    /** Observed streaming only: one-shot caller body, no spool or placeholder. */
+    fun requestBody(location: Location.Remote, method: String, headers: Map<String, String>, body: RequestBody?): DavCall {
         val url = DavPaths.url(profile, location.path.value)
         val builder = Request.Builder().url(url).header("Accept-Encoding", "identity").header("Cache-Control", "no-store")
         profile.credentials.acquire().use {
             builder.header("Authorization", Credentials.basic(it.username, String(it.password), Charsets.UTF_8))
         }
         headers.forEach { (name, value) -> builder.header(name, value) }
-        val body = if (method in setOf("PUT", "MKCOL")) object : RequestBody() {
-            private val bytes = data ?: byteArrayOf()
-            override fun contentType(): MediaType? = null
-            override fun contentLength() = bytes.size.toLong()
-            override fun isOneShot() = true // Also prevents response-triggered 503/Retry-After replay.
-            override fun writeTo(sink: BufferedSink) { sink.write(bytes) }
-        } else data?.toRequestBody()
         builder.method(method, body)
         synchronized(lock) {
             if (closed) davReject(FailureCode.DISCONNECTED, "DAV backend closed")
@@ -91,6 +93,15 @@ internal class DavTransport(val profile: WebDavProfile) : AutoCloseable {
 internal class DavCall(private val call: Call, private val release: (Call) -> Unit) : AutoCloseable {
     @Volatile private var response: Response? = null
     private var closed = false
+    suspend fun executeJoined(): Response = observedIo({ close() }) { executeBlocking() }
+    private fun executeBlocking(): Response {
+        val result = call.execute()
+        synchronized(this) {
+            if (closed) { result.close(); davReject(FailureCode.DISCONNECTED, "DAV call cancelled") }
+            response = result
+        }
+        return result
+    }
     suspend fun execute(mutation: Boolean = false): Response = io(mutation) {
         val result = call.execute()
         synchronized(this) {

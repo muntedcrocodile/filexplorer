@@ -623,7 +623,7 @@ class LocalStorageBackend(private val principalNames: PrincipalNames = AndroidPr
         // No symlink durability acknowledgement: a transfer must retain its source.
     }
 
-    override fun observedPathCapabilities() = ObservedPathVerb.entries.toSet()
+    override fun observedPathCapabilities() = setOf(ObservedPathVerb.READ, ObservedPathVerb.CREATE_FILE, ObservedPathVerb.WRITE_FRESH, ObservedPathVerb.REPLACE_FILE, ObservedPathVerb.RENAME, ObservedPathVerb.DELETE)
     private fun observedAdmission() { if (retainedRenamePins.isNotEmpty()) fail(FailureCode.AMBIGUOUS_OUTCOME, "Prior descriptor ownership uncertain; observed mutation refused") }
     private fun observedEncoding(value: String) {
         try { Charsets.UTF_8.newEncoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)

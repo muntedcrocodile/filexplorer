@@ -16,7 +16,7 @@ internal class ObservedDiskBackend(val root: Path) : StorageBackend by LocalStor
     fun location(path: Path): Location = Location.Local(AbsolutePath(path.toString()))
     fun path(location: Location) = Paths.get((location as Location.Local).navigationPath.value)
     override fun accepts(location: Location) = location is Location.Local && path(location).startsWith(root)
-    var implemented = ObservedPathVerb.entries.filterNot { it == ObservedPathVerb.CREATE_FILE_STREAM }.toSet()
+    var implemented = setOf(ObservedPathVerb.READ, ObservedPathVerb.CREATE_FILE, ObservedPathVerb.WRITE_FRESH, ObservedPathVerb.REPLACE_FILE, ObservedPathVerb.RENAME, ObservedPathVerb.DELETE)
     override fun observedPathCapabilities() = implemented
     var reportAccessTime = false
     var reportMode = false
