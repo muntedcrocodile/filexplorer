@@ -191,4 +191,22 @@ class NativeRenameHostTest {
         failure(FailureCode.CHANGED) { from.validate() } // post-effect failure => AMBIGUOUS in backend, never success.
     }
 
+    @Test fun cleanupRejectsMissingCurrentAliasOrPublicationRevisionBeforeAnyPlatformIo() = kotlinx.coroutines.runBlocking {
+        val backend = LocalStorageBackend()
+        val stage = StagedObject(backend.id, "valid-owned-stage", Location.Local(AbsolutePath("/guard/stage")), ObjectEvidence("original-inode", "creation-revision"))
+        val parent = DirectoryBinding(DirectoryIdentity(Location.Local(AbsolutePath("/guard")), "original-parent"))
+        val good = ObjectEvidence("original-inode", "current-after-link")
+        val missingRevision = good.copy(revisionToken = null)
+        val cases = listOf(missingRevision to good, good to missingRevision, missingRevision to missingRevision,
+            good.copy(objectToken = null) to good, good to good.copy(objectToken = null))
+        for ((alias, publication) in cases) {
+            val result = backend.cleanupPublishedStage(stage, alias, SourceObject(Location.Local(AbsolutePath("/guard/published")), publication), parent, MutationGuarantee.CHECKED)
+            assertEquals(FailureCode.UNSUPPORTED, (result as Outcome.Failed).failure.code)
+            assertTrue(result.failure.message.contains("Strong current alias"))
+        }
+        val conditional = backend.cleanupPublishedStage(stage, missingRevision, SourceObject(Location.Local(AbsolutePath("/guard/published")), missingRevision), parent, MutationGuarantee.CONDITIONAL)
+        assertEquals(FailureCode.UNSUPPORTED, (conditional as Outcome.Failed).failure.code)
+        assertTrue(conditional.failure.message.contains("Source identity/version"))
+    }
+
 }

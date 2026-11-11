@@ -568,7 +568,10 @@ class LocalStorageBackend(private val principalNames: PrincipalNames = AndroidPr
     }
     override suspend fun cleanupPublishedStage(stage: StagedObject, expectedAlias: ObjectEvidence, published: SourceObject,
         parent: DirectoryBinding, guarantee: MutationGuarantee): Outcome<MutationReceipt> =
-        renameAdmission(guarantee) ?: boundMutation(parent, strictCleanup = true) { chain, effected ->
+        renameAdmission(guarantee) ?: if (expectedAlias.objectToken.isNullOrBlank() || expectedAlias.revisionToken.isNullOrBlank() ||
+            published.expected.objectToken.isNullOrBlank() || published.expected.revisionToken.isNullOrBlank())
+            Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Strong current alias and publication identity/revision required", stage.location))
+        else boundMutation(parent, strictCleanup = true) { chain, effected ->
             val name = stageName(stage, parent)
             val targetName = File(path(published.location)).name.also(::rawComponent)
             if (name == targetName || path(published.location) != child(path(parent.parent.location), targetName))
