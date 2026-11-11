@@ -117,6 +117,15 @@ class DurableJobEngine private constructor(
       catch (e: IOException) { Outcome.Failed(Failure(FailureCode.IO, "Job journal unavailable")) }
 
     override suspend fun submit(request: OperationRequest): Outcome<JobId> = port {
+        val requestedBinding = when (request) {
+            is OperationRequest.Copy -> request.expectedDestinationDirectory
+            is OperationRequest.Move -> request.expectedDestinationDirectory
+            is OperationRequest.Create -> request.expectedParent
+            is OperationRequest.CreateLink -> request.expectedParent
+            is OperationRequest.Rename -> request.expectedParent
+            else -> null
+        }
+        if (requestedBinding != null) reject(FailureCode.UNSUPPORTED, "Bound-directory job executor is not installed yet")
         var editorInput: ObservedObject? = null
         val sources = when (request) {
             is OperationRequest.Copy -> request.sources

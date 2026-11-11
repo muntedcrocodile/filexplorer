@@ -16,21 +16,23 @@ data class TransferOptions(
 )
 enum class ChecksumAlgorithm { SHA256, SHA512 }
 sealed interface OperationRequest {
-    data class Copy(val sources: List<SourceObject>, val destinationDirectory: Location, val options: TransferOptions = TransferOptions()) : OperationRequest {
+    data class Copy(val sources: List<SourceObject>, val destinationDirectory: Location, val options: TransferOptions = TransferOptions(),
+        val expectedDestinationDirectory: DirectoryBinding? = null) : OperationRequest {
         init { require(sources.isNotEmpty()) }
     }
     /** Cross-backend moves ALWAYS require destination read-back SHA-256 and unchanged,
      * positively identified source before deletion, independent of copyVerification. */
-    data class Move(val sources: List<SourceObject>, val destinationDirectory: Location, val options: TransferOptions = TransferOptions()) : OperationRequest {
+    data class Move(val sources: List<SourceObject>, val destinationDirectory: Location, val options: TransferOptions = TransferOptions(),
+        val expectedDestinationDirectory: DirectoryBinding? = null) : OperationRequest {
         init { require(sources.isNotEmpty()) }
     }
-    data class Rename(val source: SourceObject, val newRawName: String) : OperationRequest
+    data class Rename(val source: SourceObject, val newRawName: String, val expectedParent: DirectoryBinding? = null) : OperationRequest
     /** UI must obtain explicit permanent-deletion confirmation for exactly these objects. */
     data class Delete(val consent: PermanentDeletionConsent) : OperationRequest
-    data class Create(val parent: Location, val rawName: String, val kind: CreationKind) : OperationRequest
+    data class Create(val parent: Location, val rawName: String, val kind: CreationKind, val expectedParent: DirectoryBinding? = null) : OperationRequest
     data class SetMode(val source: SourceObject, val mode: PosixMode) : OperationRequest
     data class SetOwner(val source: SourceObject, val owner: Principal?, val group: Principal?) : OperationRequest
-    data class CreateLink(val parent: Location, val rawName: String, val target: LinkTarget) : OperationRequest
+    data class CreateLink(val parent: Location, val rawName: String, val target: LinkTarget, val expectedParent: DirectoryBinding? = null) : OperationRequest
     data class Checksum(val sources: List<SourceObject>, val algorithm: ChecksumAlgorithm) : OperationRequest
     /** Editor supplies durable staged bytes and expected version, never a blind overwrite. */
     data class ReplaceContent(val source: SourceObject, val stagedContent: Location, val requireAtomic: Boolean) : OperationRequest

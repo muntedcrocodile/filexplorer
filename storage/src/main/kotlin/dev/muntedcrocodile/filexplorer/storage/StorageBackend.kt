@@ -29,6 +29,20 @@ interface StorageBackend {
     suspend fun setModified(source: SourceObject, time: Instant): Outcome<DirectoryEntry>
     suspend fun createLink(parent: Location, rawName: String, target: LinkTarget,
         guarantee: MutationGuarantee = MutationGuarantee.CONDITIONAL): Outcome<DirectoryEntry>
+    /** Bound output primitives MUST validate/pin the chosen anchor and ordered direct chain
+     * through the syscall and required sync. Never implement by inspect + unbound fallback.
+     * Directory revisions are not identity. Failed post-effect lineage validation is ambiguous. */
+    suspend fun create(parent: DirectoryBinding, rawName: String, kind: CreationKind,
+        guarantee: MutationGuarantee = MutationGuarantee.CONDITIONAL): Outcome<MutationReceipt> = boundUnavailable()
+    suspend fun stage(parent: DirectoryBinding, operationId: String,
+        guarantee: MutationGuarantee = MutationGuarantee.CONDITIONAL): Outcome<StagedObject> = boundUnavailable()
+    suspend fun publish(stage: StagedObject, expected: ObjectEvidence, parent: DirectoryBinding, rawName: String,
+        destination: DestinationExpectation, guarantee: MutationGuarantee): Outcome<MutationReceipt> = boundUnavailable()
+    suspend fun rename(source: SourceObject, parent: DirectoryBinding, rawName: String,
+        destination: DestinationExpectation, guarantee: MutationGuarantee): Outcome<MutationReceipt> = boundUnavailable()
+    suspend fun createLink(parent: DirectoryBinding, rawName: String, target: LinkTarget,
+        guarantee: MutationGuarantee = MutationGuarantee.CONDITIONAL): Outcome<MutationReceipt> = boundUnavailable()
+
 }
 
 /** CHECKED permits a disclosed race between final evidence check and pathname syscall.
@@ -89,3 +103,5 @@ object UnavailableJobs : JobControlPort {
     override suspend fun jobs(): Outcome<List<JobSnapshot>> = unavailable()
     override suspend fun control(id: JobId, control: JobControl): Outcome<Unit> = unavailable()
 }
+
+private fun boundUnavailable() = Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Backend cannot enforce chosen directory binding"))
