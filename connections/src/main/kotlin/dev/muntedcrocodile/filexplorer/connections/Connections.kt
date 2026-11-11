@@ -122,6 +122,16 @@ class Connections private constructor(private val disk: PrivateState, private va
  * Bytes may change during an unversioned read; no immutable source claim is made. */
 object PrivateKeyImport {
  enum class Intent { EXPLICIT_USER_IMPORT }
+ /** New source-bound calling boundary. Legacy Location overload below remains unchanged. */
+ suspend fun read(workspace: FileWorkspace, source: SourceObject, intent: Intent,
+  consent: ConnectionImportConsent, evidence: ImportEvidenceChoice = ImportEvidenceChoice.STRONG_SOURCE): ConnectionResult<ImportedConnectionBytes> {
+  require(intent == Intent.EXPLICIT_USER_IMPORT)
+  return BoundConnectionImport.read(workspace,source,consent,evidence,ConnectionImportKind.PRIVATE_KEY)
+ }
+ fun supplied(bytes: ByteArray, intent: Intent): ConnectionResult<ImportedConnectionBytes> {
+  require(intent == Intent.EXPLICIT_USER_IMPORT)
+  return BoundConnectionImport.supplied(bytes,ConnectionImportKind.PRIVATE_KEY)
+ }
  suspend fun read(workspace: FileWorkspace, location: Location, intent: Intent): ConnectionResult<ByteArray> {
   require(intent == Intent.EXPLICIT_USER_IMPORT)
   val opened = workspace.openRead(location,null)

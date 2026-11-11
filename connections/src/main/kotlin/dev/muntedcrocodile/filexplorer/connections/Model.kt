@@ -8,7 +8,7 @@ import java.security.cert.CertificateFactory
 import java.util.UUID
 
 /** Safe errors never retain library exceptions, paths, addresses or credential text. */
-enum class ConnectionCode { INVALID, NOT_FOUND, CONFLICT, CORRUPT, UNKNOWN_SCHEMA, LOCKED, KEY_UNAVAILABLE, AUTHENTICATION_FAILED, RECOVERY_REQUIRED, IO, AMBIGUOUS, CLOSED }
+enum class ConnectionCode { INVALID, NOT_FOUND, CONFLICT, CORRUPT, UNKNOWN_SCHEMA, LOCKED, KEY_UNAVAILABLE, AUTHENTICATION_FAILED, RECOVERY_REQUIRED, IO, AMBIGUOUS, CLOSED, LIMIT, CHANGED, UNSUPPORTED }
 class ConnectionException(val code: ConnectionCode) : IOException("Connection service: ${code.name}")
 internal fun fail(code: ConnectionCode): Nothing = throw ConnectionException(code)
 sealed interface ConnectionResult<out T> {

@@ -11,6 +11,7 @@ class FileXplorerApplication : Application() {
     val screens by lazy { WorkspaceScreenModel(runtime) }
     val editorScreens by lazy { dev.muntedcrocodile.filexplorer.editor.EditorScreenModel(runtime) }
     val searchScreens by lazy { dev.muntedcrocodile.filexplorer.search.SearchScreenModel(runtime) }
+    val connectionScreens by lazy { dev.muntedcrocodile.filexplorer.connections.ConnectionScreenModel(runtime) }
     lateinit var access: PlatformAccess; private set
     override fun onCreate() {
         super.onCreate()
