@@ -76,11 +76,13 @@ Parent must add app manifest `android:extractNativeLibs="true"` and Gradle
 Installed-path/package UID/digest checks are production checks; the host fixture
 constructor is an explicitly trusted test seam, not installed-path proof.
 
-This checkpoint selects five modules and **does not implement v1 Tab completion**:
-`zsh/compctl`/`zsh/complete` are missing. The immediate audited follow-on adds a
-separate completion selection and re-runs safe-gate tests; original proofs remain
-immutable. TERM is the one authored Apache2 `filexplorer-candidate` entry, not full
-xterm/TUI/SSH compatibility. All65 historical entries remain excluded and uncleared.
+The production completion variant adds audited `zsh/compctl` and `zsh/complete`
+to the original five modules. Basic filename, quoted-space/Unicode, PATH-command
+and builtin completion plus default interactive history are host-tested under
+`-d -f -i`; no optional Functions, compinit, command-specific completion suite or
+database is shipped. Original five-module proofs/artifacts remain immutable.
+TERM is the one authored Apache2 `filexplorer-candidate` entry, not full xterm/TUI/
+SSH compatibility. All65 historical entries remain excluded and uncleared.
 See `THIRD_PARTY.md`, packaged notices and source obligations.
 
 ## Unfinished integration and acceptance

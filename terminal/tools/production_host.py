@@ -6,9 +6,10 @@ from pathlib import Path
 R=Path(__file__).resolve().parents[2];OUT=R/'terminal/build/production-host'
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def main():
- p=argparse.ArgumentParser();p.add_argument('--shell',type=Path,required=True);a=p.parse_args()
- expected=json.loads((R/'docs/research/zsh-native7-inputs.json').read_text())['host_binary_sha256']
- assert sha(a.shell)==expected,'Use exact verified source-built native7 HOST shell'
+ p=argparse.ArgumentParser();p.add_argument('--shell',type=Path,required=True);p.add_argument('--variant',choices=['native7','completion'],default='native7');a=p.parse_args()
+ inventory=R/('docs/research/zsh-completion-evidence/host-inputs.json' if a.variant=='completion' else 'docs/research/zsh-native7-inputs.json')
+ expected=json.loads(inventory.read_text())['host_binary_sha256']
+ assert sha(a.shell)==expected,'Use exact inventoried source-built HOST variant'
  OUT.mkdir(parents=True,exist_ok=True);lib=OUT/'installed-lib';lib.mkdir(exist_ok=True)
  exe=lib/'libfilexplorer_zsh.so'
  if exe.exists():exe.chmod(0o755)

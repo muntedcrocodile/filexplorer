@@ -31,7 +31,7 @@ def main():
  OUT.mkdir(parents=True,exist_ok=True);CACHE.mkdir(exist_ok=True)
  ztar=fetch('zsh-5.9.2.tar.xz','https://www.zsh.org/pub/zsh-5.9.2.tar.xz','36fa734374b44783582cec09bcd67822e2f992c779ec1624ab5596df078d2f81')
  ntar=fetch('ncurses-6.6.tar.gz','https://invisible-island.net/archives/ncurses/ncurses-6.6.tar.gz','355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11')
- recipe=[p for p in (MOD/'src').rglob('*') if p.is_file()]+[p for p in (MOD/'tools').glob('*') if p.is_file()]+[MOD/'build.gradle.kts',ROOT/'terminal/tools/zsh-proof/select_modules.py',NDK/'source.properties',LLVM/'clang_source_info.md']
+ recipe=[p for p in (MOD/'src').rglob('*') if p.is_file()]+[p for p in (MOD/'tools').glob('*') if p.is_file()]+[MOD/'build.gradle.kts',ROOT/'terminal/tools/packaged-shell/select_modules.py',NDK/'source.properties',LLVM/'clang_source_info.md']
  for folder in (ROOT/'terminal/tools/zsh-proof').glob('native*'):
   if folder.is_dir():recipe += [p for p in folder.glob('*') if p.suffix=='.patch' or p.name in ('source-lock.json','apply_patch.py')]
  recipe += [Path(__file__), ROOT/'shell-runtime/build.gradle.kts']
@@ -56,7 +56,7 @@ def main():
  run(['make','-j4'],nb,env);run(['make','install.libs','install.includes'],nb,env)
  flags=f'-pie -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -Wl,-Map,{OUT}/zsh-link.map'
  run([zs/'configure','--host=aarch64-linux-android','--build=x86_64-pc-linux-gnu','--disable-dynamic','--disable-dynamic-nss','--disable-gdbm','--disable-pcre','--enable-etcdir=/nonexistent/filexplorer-candidate','--enable-fndir=/nonexistent/filexplorer-candidate/functions',f'CPPFLAGS=-I{prefix}/include -I{prefix}/include/ncursesw',f'LIBS={prefix}/lib/libtinfow.a','CFLAGS=-O2 -fPIE -MMD',f'LDFLAGS={flags}'],zs,env)
- run(['python3',ROOT/'terminal/tools/zsh-proof/select_modules.py',zs/'config.modules'],ROOT)
+ run(['python3',ROOT/'terminal/tools/packaged-shell/select_modules.py',zs/'config.modules'],ROOT)
  run(['make','-j4'],zs,env)
  lib=prefix/'lib/libtinfow.a';fallback=nb/'ncurses/fallback.c'
  assert 'filexplorer-candidate' in fallback.read_text() and 'xterm-256color' not in fallback.read_text() and 'vt100' not in fallback.read_text()
@@ -75,6 +75,8 @@ def main():
  sources={}
  base=json.loads((ROOT/'docs/research/zsh-native6-inputs.json').read_text())
  for item in base['inputs']:sources['zsh/'+item['path']]=zs/item['path']
+ for name in ['compctl.c','complete.c','compcore.c','compmatch.c','compresult.c','compctl.mdd','complete.mdd']:
+  sources['zsh/Src/Zle/'+name]=zs/'Src/Zle'/name
  members=subprocess.check_output([str(LLVM/'bin/llvm-ar'),'t',str(lib)],text=True).splitlines()
  for member in members:
   candidates=list(nb.rglob(Path(member).stem+'.c')) or list((ns/'ncurses').rglob(Path(member).stem+'.c'))
@@ -90,7 +92,7 @@ def main():
  for p in (MOD/'tools').glob('*'):
   if p.is_file():sources['recipe/candidate/'+p.name]=p
  sources['recipe/candidate/build.gradle.kts']=MOD/'build.gradle.kts'
- sources['recipe/select_modules.py']=ROOT/'terminal/tools/zsh-proof/select_modules.py'
+ sources['recipe/select_modules.py']=ROOT/'terminal/tools/packaged-shell/select_modules.py'
  sources['recipe/zsh-native6-inputs.json']=ROOT/'docs/research/zsh-native6-inputs.json'
  for p in (MOD/'src').rglob('*'):
   if p.is_file():sources['candidate/'+str(p.relative_to(MOD))]=p
@@ -111,7 +113,8 @@ def main():
  dossier=dict(original_source_sha256=original['source_sha256'],original_entries=original['entry_closure'],selection='ALL65_EXCLUDED_NOT_CLEARED',replacement='original Apache2 filexplorer-candidate, no use= inheritance',database_reads=False)
  (assets/'terminfo-exclusion.json').write_text(json.dumps(dossier,indent=2)+'\n')
  (assets/'SOURCE-AND-OBLIGATIONS.txt').write_text('''SOURCE-BUILT PACKAGED ZSH NATIVE7. User-selected under ADR0007; Android runtime acceptance remains required.
-Selected zsh main/zle/zleparameter/parameter/system; no optional functions/completions.
+Selected zsh main/zle/zleparameter/parameter/system/complete/compctl; no optional Functions or completion database.
+Basic builtin/PATH/filename completion is compiled; no compinit/command-specific function suite is shipped.
 Full selected source and embedded per-file licenses are in selected-source.tar.
 Zsh permissive licence and individual Spencer/ISC/BSD notices remain applicable.
 Ncurses MIT-style copying/non-endorsement notices apply to code/generators.
@@ -137,7 +140,9 @@ Before distribution review compiler source mapping/notice scope and complete And
   p=LLVM/'sysroot/usr/lib/aarch64-linux-android/35'/name
   sdk_objects[str(p.relative_to(NDK))]=sha(p)
  (assets/'sdk-static-objects.json').write_text(json.dumps(dict(objects=sdk_objects,source_provenance='Full bundled NDK/sysroot notices and clang_source_info/toolchain manifest; BSD CRT has no written-source-offer requirement. LLVM runtime licence/exception applies to any actually linked builtin members, see linker map.',builtin_archive_members_present='libclang_rt.builtins' in (OUT/'zsh-link.map').read_text()),indent=2)+'\n')
- inv=dict(recipe=stamp,binary_sha256=sha(target/'libfilexplorer_zsh.so'),ncurses_archive_sha256=sha(lib),fallback_sha256=sha(fallback),terminfo_sha256=sha(MOD/'tools/candidate.terminfo'),source_archive_sha256=sha(assets/'selected-source.tar'),zsh_archive_sha256=sha(ztar),ncurses_source_archive_sha256=sha(ntar),modules=base['modules'],upstream_functions=[],selected_c_count=51+len(members),terminfo_entries=['filexplorer-candidate'],excluded_original_entries=len(original['entry_closure']),use_database=False,ndk='29.0.14206865',api=35,clang=subprocess.check_output([str(LLVM/'bin/clang'),'--version'],text=True),host_tic=subprocess.check_output(['tic','-V'],text=True))
+ compiled={str(p.relative_to(zs)):sha(p) for p in (zs/'Src').rglob('*.c') if p.with_suffix('.o').is_file()}
+ assert len(compiled)==56
+ inv=dict(compiled_zsh_inputs=compiled,recipe=stamp,binary_sha256=sha(target/'libfilexplorer_zsh.so'),ncurses_archive_sha256=sha(lib),fallback_sha256=sha(fallback),terminfo_sha256=sha(MOD/'tools/candidate.terminfo'),source_archive_sha256=sha(assets/'selected-source.tar'),zsh_archive_sha256=sha(ztar),ncurses_source_archive_sha256=sha(ntar),modules=base['modules']+['zsh/complete','zsh/compctl'],upstream_functions=[],selected_c_count=56+len(members),terminfo_entries=['filexplorer-candidate'],excluded_original_entries=len(original['entry_closure']),use_database=False,ndk='29.0.14206865',api=35,clang=subprocess.check_output([str(LLVM/'bin/clang'),'--version'],text=True),host_tic=subprocess.check_output(['tic','-V'],text=True))
  (assets/'inventory.json').write_text(json.dumps(inv,indent=2)+'\n');marker.write_text(json.dumps(dict(recipe=stamp,assets={str(p.relative_to(OUT/'assets')):sha(p) for p in (OUT/'assets').rglob('*') if p.is_file()})))
  print('Built source-verified native7 runtime:',inv['binary_sha256'])
 if __name__=='__main__':main()

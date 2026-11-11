@@ -34,3 +34,9 @@ filexplorer-candidate entry; all historical65 entries remain excluded, not clear
 The production owner executes only its verified installer-managed nativeLibraryDir
 path. The old system-shell JNI spawn entry refuses; there is no unrelated fallback.
 Minimal TERM is not full TUI/SSH compatibility acceptance.
+
+Completion variant: statically selected zsh/compctl and zsh/complete add five
+unchanged upstream C files plus comp.h/compctl.h and module declarations. Falstad
+(compctl/headers) and Wischnowsky (complete/core/match/result) permissive notices
+are retained verbatim in source and SELECTED-SOURCE-NOTICES. No optional Functions
+or completion database is copied. See docs/research/zsh-completion-selection.md.
