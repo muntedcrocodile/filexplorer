@@ -31,6 +31,12 @@ interface FileWorkspace {
     suspend fun list(location: Location, emit: suspend (ListingEvent) -> Unit): Outcome<Unit>
     /** Validate expected evidence before reading. Unsupported offset access fails explicitly. */
     suspend fun openRead(location: Location, expected: ObjectEvidence?, offsetBytes: Long = 0): Outcome<ContentReader>
+    /** Explicit owned read only. Default refuses without IO/callback; never forwards legacy
+     * openRead. The nonsuspending callback accepts the actual opening holder BEFORE backend
+     * IO/cancellable delivery. Outcome carries no naked reader; discarded replies leave the
+     * registered concrete owner inspectable until acknowledged close/join. */
+    suspend fun openReadObserved(request: ObservedReadRequest, retain: (OwnedObservedRead) -> Unit): Outcome<Unit> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Owned observed read is not implemented"))
     suspend fun submit(request: OperationRequest): Outcome<JobId>
     /** Emits the current durable snapshot first, then changes until terminal state/cancellation. */
     suspend fun observeJob(id: JobId, emit: suspend (JobSnapshot) -> Unit): Outcome<Unit>
