@@ -143,7 +143,14 @@ class TerminalNavigationIngress(private val navigation: NavigationAuthority, pri
             live.owner != facts.source || pending.sourceOwner != facts.source || facts.target != pending.target ||
             pending.sourceIntentGeneration?.let { it != facts.sourceIntentGeneration } == true) return NavigationTransition(tab)
         val observation = facts.lastObserved
-        if (observation?.at?.owner == live.owner && observation.at.sequence <= tab.navigation.lastShellSequence) return NavigationTransition(tab)
+        if (observation?.at?.owner == live.owner) {
+            if (observation.at.sequence < tab.navigation.lastShellSequence) return NavigationTransition(tab)
+            // Native CD reports CWD before its final outcome. Resolving the final
+            // may reuse that exact tagged observation, never a conflicting peer
+            // at the same cursor or a stale observation behind newer evidence.
+            if (observation.at.sequence == tab.navigation.lastShellSequence &&
+                (observation.operationId == null || observation != tab.navigation.lastObservedShell)) return NavigationTransition(tab)
+        }
         when (val terminal = facts.terminal) {
             is TerminalAvailability.Available -> {
                 val next = facts.shell as? ShellSessionState.Live ?: return NavigationTransition(tab)
@@ -174,11 +181,14 @@ class TerminalNavigationIngress(private val navigation: NavigationAuthority, pri
             binding is ShellBinding.Ssh && known.binding is ShellBinding.Ssh && binding.directory.endpoint == known.binding.directory.endpoint
         if (!sameContext) return NavigationTransition(tab)
         val changed = actual != tab.navigation.current
+        val previous = tab.navigation.lastObservedShell?.address as? AddressEvidence.Known
+        val mappingChanged = previous != null && previous != known
+        if (!changed && !mappingChanged) return NavigationTransition(recorded.copy(terminal = TerminalAvailability.Available(known.binding)))
         val cancelled = tab.navigation.pending?.let { listOf(NavigationEffect.CancelPending(it)) } ?: emptyList()
         return NavigationTransition(recorded.copy(terminal = TerminalAvailability.Available(known.binding),
             navigation = recorded.navigation.copy(current = actual, pending = null,
                 history = if (changed) tab.navigation.history + actual else tab.navigation.history),
-            selection = if (changed) Selection() else tab.selection), cancelled)
+            selection = Selection()), cancelled)
     }
     private fun directory(binding: ShellBinding): Location = when (binding) {
         is ShellBinding.Local -> binding.directory

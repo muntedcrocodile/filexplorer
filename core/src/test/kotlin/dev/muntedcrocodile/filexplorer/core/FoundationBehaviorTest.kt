@@ -329,4 +329,67 @@ class FoundationBehaviorTest {
         assertEquals(2L, seen.navigation.lastObservedShell!!.at.sequence)
     }
 
+    @Test fun `unchanged untagged observations retain queued navigation and selection`() {
+        val pending = TabNavigation.request(tab(), request, local("/next")).tab
+        val issuer = Issuer(); val ingress = TerminalNavigationIngress(issuer, issuer)
+        val path = AbsolutePath("/storage")
+        var current = pending
+        for (sequence in 1L..2L) {
+            val token = object : ObservationToken {}
+            issuer.observations[token] = CwdObservation(NativePosition(ownerFacts, sequence, sequence + 1),
+                AddressEvidence.Known(path, path, ShellBinding.Local(local("/storage"))))
+            val result = ingress.observed(current, token)
+            assertEquals(pending.navigation.pending, result.tab.navigation.pending)
+            assertEquals(pending.navigation.history, result.tab.navigation.history)
+            assertEquals(pending.selection, result.tab.selection)
+            assertEquals(pending.shell, result.tab.shell)
+            assertTrue(result.effects.isEmpty())
+            current = result.tab
+        }
+        assertEquals(2L, current.navigation.lastShellSequence)
+    }
+
+    @Test fun `final CD authority can commit the exact tagged observation already delivered`() {
+        val pending = TabNavigation.request(tab(), request, local("/next")).tab
+        val issuer = Issuer(); val ingress = TerminalNavigationIngress(issuer, issuer)
+        val path = AbsolutePath("/next"); val binding = ShellBinding.Local(local("/next"))
+        val observation = CwdObservation(NativePosition(ownerFacts, 2, 7), AddressEvidence.Known(path, path, binding), 1)
+        val observedToken = object : ObservationToken {}; issuer.observations[observedToken] = observation
+        val seen = ingress.observed(pending, observedToken).tab
+        assertEquals(pending.navigation.current, seen.navigation.current)
+        val final = object : NavigationCommitToken {}
+        val facts = NavigationCommitFacts(pending.id, request, ownerFacts, local("/next"),
+            TerminalAvailability.Available(binding), pending.shell, observation, 0)
+        issuer.commits[final] = facts.copy(lastObserved = observation.copy(operationId = 99))
+        assertEquals(seen, ingress.confirmed(seen, final).tab)
+        issuer.commits[final] = facts
+        val committed = ingress.confirmed(seen, final).tab
+        assertEquals(local("/next"), committed.navigation.current)
+        assertNull(committed.navigation.pending)
+        assertTrue(committed.selection.locations.isEmpty())
+        assertEquals(ShellBoundary.BUSY, (committed.shell as ShellSessionState.Live).boundary)
+        assertEquals(committed, ingress.confirmed(committed, final).tab)
+        val newer = object : ObservationToken {}
+        issuer.observations[newer] = observation.copy(at = NativePosition(ownerFacts, 3, 8))
+        val advanced = ingress.observed(seen, newer).tab
+        assertEquals(advanced, ingress.confirmed(advanced, final).tab)
+    }
+
+    @Test fun `changed physical mapping at the same address invalidates pending authority`() {
+        val path = AbsolutePath("/storage"); val binding = ShellBinding.Local(local("/storage"))
+        val before = CwdObservation(NativePosition(ownerFacts, 1, 1),
+            AddressEvidence.Known(path, AbsolutePath("/physical-before"), binding))
+        val initial = tab().copy(navigation = tab().navigation.copy(lastShellSequence = 1, lastObservedShell = before))
+        val pending = TabNavigation.request(initial, request, local("/next")).tab
+        val issuer = Issuer(); val token = object : ObservationToken {}
+        issuer.observations[token] = CwdObservation(NativePosition(ownerFacts, 2, 2),
+            AddressEvidence.Known(path, AbsolutePath("/physical-after"), binding))
+        val result = TerminalNavigationIngress(issuer, issuer).observed(pending, token)
+        assertEquals(initial.navigation.current, result.tab.navigation.current)
+        assertEquals(initial.navigation.history, result.tab.navigation.history)
+        assertNull(result.tab.navigation.pending)
+        assertTrue(result.tab.selection.locations.isEmpty())
+        assertTrue(result.effects.single() is NavigationEffect.CancelPending)
+    }
+
 }
