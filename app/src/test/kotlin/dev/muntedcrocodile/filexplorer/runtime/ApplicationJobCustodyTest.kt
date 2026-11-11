@@ -123,8 +123,12 @@ class ApplicationJobCustodyTest {
     } }
     @Test fun multipleActualMatchingAdmissionsRemainUnknownRatherThanChooseOne() = runBlocking { fixture { f ->
         f.open(); val request = f.request()
+        val entered = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>()
+        // Hold the first actual create before namespace mutation. Otherwise its own effect
+        // can correctly stale the second request before that admission is attempted.
+        f.backend.beforeCreate = { entered.complete(Unit); release.await() }
         f.custody.hold(f.lease, "ambiguous", request, emptySet()) { fail("Not a unique admission") }.ok()
-        f.engine!!.submit(request).ok(); f.engine!!.submit(request).ok()
+        f.engine!!.submit(request).ok(); entered.await(); f.engine!!.submit(request).ok()
         assertTrue(f.custody.reconcile(f.lease, "ambiguous") is Outcome.Failed)
         assertEquals(1, f.custody.inspect().ok().pendingAdmissions)
     } }
