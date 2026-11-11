@@ -50,7 +50,7 @@ internal class DiskBackend : StorageBackend by LocalStorageBackend() {
         val p = path(location)
         val a = Files.readAttributes(p, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
         val e = ObjectEvidence(if (weakEvidence || (weakDirectoryEvidence && a.isDirectory)) null else a.fileKey().toString(),
-            if (weakEvidence || (weakDirectoryEvidence && a.isDirectory)) null else "${Files.getAttribute(p, "unix:ctime", LinkOption.NOFOLLOW_LINKS)}:${a.size()}:${a.lastModifiedTime()}",
+            if (weakEvidence || (weakDirectoryEvidence && a.isDirectory)) null else "${Files.getAttribute(p, "unix:ctime", LinkOption.NOFOLLOW_LINKS)}:${a.size()}:${a.lastModifiedTime()}:${Files.getAttribute(p, "unix:nlink", LinkOption.NOFOLLOW_LINKS)}",
             Metadata.Reported(a.size()), Metadata.Reported(a.lastModifiedTime().toInstant()))
         return DirectoryEntry(location, original(location).fileName.toString(), EntryMetadata(type = Metadata.Reported(when {
             a.isSymbolicLink -> EntryType.SYMBOLIC_LINK; a.isDirectory -> EntryType.DIRECTORY; else -> EntryType.REGULAR_FILE

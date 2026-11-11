@@ -175,7 +175,11 @@ class DurableJobsTest {
                 val id = value(workspace.submit(OperationRequest.Move(listOf(source), f.dest)))
                 val result = done(workspace, id)
                 assertEquals(JobState.NEEDS_ATTENTION, result.state)
-                assertNotNull(result.items.single().checkpoint!!.verification)
+                val checkpoint = result.items.single().checkpoint!!
+                // An early changed-source check may stop before final destination readback.
+                // Any retained verification must identify the final object, never the stage.
+                checkpoint.verification?.let { assertEquals(checkpoint.publishedObject, it.destination) }
+                assertFalse(checkpoint.sourceDeletionConfirmed)
                 assertEquals("external edit", Files.readString(f.disk.path(source.location))); assertEquals(0, f.disk.deletions)
             } finally { engine.shutdown() }
         }
