@@ -33,6 +33,9 @@ internal class SecretConnectionField(context:Context,private val bound:Int,maske
  override fun onProvideAutofillStructure(structure:ViewStructure,flags:Int)=withoutText(structure)
  override fun onProvideContentCaptureStructure(structure:ViewStructure,flags:Int)=withoutText(structure)
  override fun onProvideStructure(structure:ViewStructure)=withoutText(structure)
+ // TextView's save implementation can capture text/selection. This field deliberately
+ // supplies no saved state, including to a direct caller, as well as disabling dispatch.
+ @android.annotation.SuppressLint("MissingSuperCall")
  override fun onSaveInstanceState():Parcelable=BaseSavedState.EMPTY_STATE
  override fun dispatchSaveInstanceState(container:SparseArray<Parcelable>){}
  override fun onCreateInputConnection(outAttrs:EditorInfo):InputConnection?=super.onCreateInputConnection(outAttrs)?.also{
