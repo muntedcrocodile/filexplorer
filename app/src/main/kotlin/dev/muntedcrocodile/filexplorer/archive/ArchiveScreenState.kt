@@ -25,13 +25,26 @@ data class ArchiveBrowseSnapshot(val session:String,val format:ArchiveFormat,val
     val acquisitions:List<ArchiveAcquisition> = emptyList(),val parentSession:String?=null)
 data class ArchiveSelectionSnapshot(val id:ArchiveSelectionHandle,val session:String,val locations:List<Location.Archive>)
 enum class ArchivePreviewFormat { UTF8,HEX }
-data class ArchivePreview(val row:ArchiveRowHandle,val format:ArchivePreviewFormat,val observedBytes:Int,val text:String,val complete:Boolean)
+data class ArchivePreview(val row:ArchiveRowHandle,val location:Location.Archive,val format:ArchivePreviewFormat,val observedBytes:Int,val text:String,val complete:Boolean)
 data class ArchiveReaderAttention(val id:ArchiveReaderCleanupHandle,val session:String,val member:Location.Archive)
-data class ArchiveScreenSnapshot(val id:ArchiveScreenHandle,val limits:ArchiveLimits,val policy:MutationGuarantee,
+data class ArchiveForm(val format:ArchiveFormat=ArchiveFormat.ZIP,val creationFormat:ArchiveFormat=ArchiveFormat.ZIP,
+    val outputName:String="new.zip",val extractionName:String="extracted",val unversioned:Boolean=false,
+    val unsupported:UnsupportedExtractionPolicy=UnsupportedExtractionPolicy.REJECT,
+    val metadata:ExtractionMetadataPolicy=ExtractionMetadataPolicy.REPORT_LOSSES,val preserveMode:Boolean=true,val preserveTime:Boolean=true,
+    val previewMaximum:String="4096",val previewFormat:ArchivePreviewFormat=ArchivePreviewFormat.UTF8,val creationLossesAcknowledged:Boolean=false,
+    val session:String?=null,val selection:ArchiveSelectionHandle?=null,val selectedRows:List<ArchiveRowHandle> = emptyList())
+data class ArchiveScreenSnapshot(val id:ArchiveScreenHandle,val limits:ArchiveLimits,val policy:MutationGuarantee,val form:ArchiveForm=ArchiveForm(),
     val source:SourceObject?=null,val creation:List<CreationSource> = emptyList(),val destination:DirectoryBinding?=null,
     val sessions:List<ArchiveBrowseSnapshot> = emptyList(),val selections:List<ArchiveSelectionSnapshot> = emptyList(),
     val actions:List<ArchiveActionSnapshot> = emptyList(),val resources:List<OwnedArchiveResource> = emptyList(),
     val admissions:List<ArchiveAdmission> = emptyList(),val cleanup:List<RetainedArchiveCleanup> = emptyList(),
-    val reports:Map<String,ExtractionReport> = emptyMap(),val jobs:List<JobSnapshot> = emptyList(),val preview:ArchivePreview?=null,
+    val report:ArchiveReportPage?=null,val jobs:List<ArchiveJobReport> = emptyList(),val preview:ArchivePreview?=null,
     val readerAttention:List<ArchiveReaderAttention> = emptyList(),val runtimeAvailable:Boolean=true,
     val blocked:Boolean=false,val poisoned:Boolean=false,val failure:Failure?=null)
+
+data class ArchiveReportPage(val output:String,val offset:Int,val totalEntries:Int,val totalSkipped:Int,val totalLosses:Int,
+    val entries:List<ExtractedArchiveEntry>,val skipped:List<SkippedArchiveMember>,val losses:List<ExtractionMetadataLoss>,
+    val regularBytes:Long,val options:ExtractionOptions,val acquisitions:List<ArchiveAcquisition>)
+data class ArchiveItemReport(val id:ItemId,val state:ItemState,val destination:Location?,val verification:VerificationReceipt?,
+    val failures:List<Failure>,val metadataLosses:List<String>)
+data class ArchiveJobReport(val id:JobId,val state:JobState,val totalItems:Int,val items:List<ArchiveItemReport>)
