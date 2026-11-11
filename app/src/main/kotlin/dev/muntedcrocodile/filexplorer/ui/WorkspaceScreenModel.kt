@@ -2,7 +2,6 @@ package dev.muntedcrocodile.filexplorer.ui
 
 import dev.muntedcrocodile.filexplorer.core.*
 import dev.muntedcrocodile.filexplorer.runtime.*
-import dev.muntedcrocodile.filexplorer.jobs.JobPolicy
 import dev.muntedcrocodile.filexplorer.storage.MutationGuarantee
 import dev.muntedcrocodile.filexplorer.workspace.*
 import kotlinx.coroutines.*
@@ -73,7 +72,7 @@ class WorkspaceScreenModel internal constructor(private val owner: ApplicationRu
     fun detach() { clients.updateAndGet { (it - 1).coerceAtLeast(0) } }
     fun start(): Job = scope.launch {
         if (!started.compareAndSet(false, true)) return@launch
-        maintenance.withLock { acquire(RuntimeConfiguration()) }
+        maintenance.withLock { acquire(owner.state.value.configuration ?: RuntimeConfiguration()) }
     }
     private suspend fun acquire(configuration: RuntimeConfiguration) {
         mutable.update { it.copy(starting = true, failure = null) }
@@ -105,11 +104,13 @@ class WorkspaceScreenModel internal constructor(private val owner: ApplicationRu
     fun choosePolicy(policy: MutationGuarantee): Job = scope.launch {
         maintenance.withLock {
             if (policy == mutable.value.policy || mutable.value.starting) return@withLock
+            val configured = owner.state.value.configuration ?: RuntimeConfiguration()
+            val next = configured.copy(jobs = configured.jobs.copy(mutationGuarantee = policy))
             mutable.update { it.copy(starting = true, deletion = null, workspace = null, rows = emptyMap(), opening = null, jobsLoaded = false, jobsFailure = null) }
             runtime = null; workspaceObserver?.cancelAndJoin(); jobObserver?.cancelAndJoin()
             when (val closed = owner.shutdown()) {
                 is Outcome.Failed -> { mutable.update { it.copy(starting = false) }; report(closed.failure) }
-                is Outcome.Success -> acquire(RuntimeConfiguration(jobs = JobPolicy(policy)))
+                is Outcome.Success -> acquire(next)
             }
         }
     }

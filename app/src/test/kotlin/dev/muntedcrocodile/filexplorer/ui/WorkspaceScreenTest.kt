@@ -214,6 +214,32 @@ class WorkspaceScreenTest {
         assertNull(state.workspace.tabs.single().listing.directoryIdentity); assertEquals(before.id, state.jobs.single().id)
         assertEquals(JobState.NEEDS_ATTENTION, state.jobs.single().state); assertFalse(Files.exists(f.user.resolve("refused")))
     } }
+    @Test fun existingRequestedConfigurationIsReusedWhenTheWorkspaceScreenStarts() = runBlocking { fixture { f ->
+        val configuration = RuntimeConfiguration(editor = dev.muntedcrocodile.filexplorer.editor.EditorLimits(8, 0))
+        val original = f.owner.open(configuration).ok()
+        f.model.start().join()
+        assertNull(f.model.state.value.failure)
+        assertNotNull(f.model.state.value.workspace)
+        assertSame(original, f.owner.open(configuration).ok())
+        assertEquals(configuration, f.owner.state.value.configuration)
+    } }
+    @Test fun explicitPolicyRestartPreservesOtherRequestedLimits() = runBlocking { fixture { f ->
+        val configuration = RuntimeConfiguration(
+            jobs = JobPolicy(recursiveLimits = RecursiveJobLimits(maxItems = 7)),
+            editor = dev.muntedcrocodile.filexplorer.editor.EditorLimits(8, 0),
+        )
+        f.owner.open(configuration).ok()
+        val file = Files.writeString(f.user.resolve("larger-than-chosen-limit"), "actual nine-plus bytes")
+        f.model.choosePolicy(MutationGuarantee.CHECKED).join()
+        val expected = configuration.copy(jobs = configuration.jobs.copy(mutationGuarantee = MutationGuarantee.CHECKED))
+        assertEquals(expected, f.owner.state.value.configuration)
+        val actual = f.owner.open(expected).ok().withServices { editor.open(f.location(file)).ok() }
+        assertTrue(actual is dev.muntedcrocodile.filexplorer.editor.OpenedDocument.ReadOnly)
+        assertEquals(dev.muntedcrocodile.filexplorer.editor.ReadOnlyReason.TOO_LARGE,
+            (actual as dev.muntedcrocodile.filexplorer.editor.OpenedDocument.ReadOnly).reason)
+        assertEquals(0, f.disk.listedDirectories)
+        assertTrue(f.model.state.value.jobs.isEmpty())
+    } }
     @Test fun remoteIdentityRetainsDistinctSharesAccountContextsAndUnambiguousIpv6Port() {
         fun remote(share: String, account: String = "account-one") = Location.Remote(RemoteEndpoint(EndpointId(account), RemoteProtocol.SMB3, "2001:db8::1", 445, share), AbsolutePath("/folder/../raw%2fname"))
         assertNotEquals(identity(remote("first")), identity(remote("second")))
