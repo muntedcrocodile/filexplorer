@@ -47,6 +47,12 @@ internal suspend fun <T> guarded(location: Location? = null, mutation: Boolean =
         Outcome.Failed(Failure(if (mutation) FailureCode.AMBIGUOUS_OUTCOME else FailureCode.DISCONNECTED, "Document provider disconnected", location))
     } catch (e: IllegalArgumentException) {
         Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Invalid storage argument or provider URI", location))
+    } catch (e: java.nio.file.AccessDeniedException) {
+        Outcome.Failed(Failure(if (mutation) FailureCode.AMBIGUOUS_OUTCOME else FailureCode.DENIED,
+            "Storage directory access denied", location))
+    } catch (e: java.nio.file.NoSuchFileException) {
+        Outcome.Failed(Failure(if (mutation) FailureCode.AMBIGUOUS_OUTCOME else FailureCode.NOT_FOUND,
+            "Storage object not found", location))
     } catch (e: IOException) {
         Outcome.Failed(Failure(if (mutation) FailureCode.AMBIGUOUS_OUTCOME else FailureCode.IO, "Storage IO failed", location))
     }
