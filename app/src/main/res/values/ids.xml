@@ -11,4 +11,8 @@
     <item name="open_local" type="id" />
     <item name="choose_tree" type="id" />
     <item name="parent_control" type="id" />
+    <item name="terminal_surface" type="id" />
+    <item name="terminal_extra_keys" type="id" />
+    <item name="terminal_status" type="id" />
+    <item name="enable_terminal" type="id" />
 </resources>

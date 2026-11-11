@@ -15,7 +15,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /** Application-retained actions/snapshots only; no Activity, View, shell, direct content IO or
  * persisted pending command. Rotating/detaching a collector cannot replay an admitted action. */
-enum class WorkspacePage { EXPLORE, JOBS, VIEW }
+enum class WorkspacePage { EXPLORE, TERMINAL, JOBS, VIEW }
 data class ScreenSnapshot(
     val workspace: WorkspaceSnapshot? = null,
     val rows: Map<TabId, List<ListingRow>> = emptyMap(),
@@ -23,12 +23,14 @@ data class ScreenSnapshot(
     val jobs: List<JobSnapshot> = emptyList(),
     val jobsLoaded: Boolean = false, val jobsFailure: Failure? = null,
     val page: WorkspacePage = WorkspacePage.EXPLORE,
+    val terminalSelection: TerminalSelection? = null,
     val busy: Int = 0, val starting: Boolean = false,
     val failure: Failure? = null, val notice: String? = null,
     val deletion: DeletePreview? = null,
     val policy: MutationGuarantee = MutationGuarantee.CONDITIONAL,
 )
 sealed interface ScreenAction {
+    data class EnableTerminal(val tab: TabId, val size: TerminalSize) : ScreenAction
     data class Open(val location: Location) : ScreenAction
     data class Navigate(val tab: TabId, val location: Location) : ScreenAction
     data class Parent(val tab: TabId) : ScreenAction
@@ -84,7 +86,7 @@ class WorkspaceScreenModel internal constructor(private val owner: ApplicationRu
                 workspaceObserver = scope.launch {
                     try { opened.withServices { workspace.state.collectLatest { next ->
                         val rows = projectedRows(next)
-                        if (runtime === opened) mutable.update { it.copy(workspace = next, rows = rows) }
+                        if (runtime === opened) mutable.update { reconcileTerminal(it.copy(workspace = next, rows = rows)) }
                     } } } catch (e: CancellationException) { throw e }
                     catch (_: Exception) { report(Failure(FailureCode.IO, "Workspace observation unavailable")) }
                 }
@@ -111,7 +113,45 @@ class WorkspaceScreenModel internal constructor(private val owner: ApplicationRu
             }
         }
     }
-    fun page(value: WorkspacePage) { mutable.update { it.copy(page = value) } }
+    fun page(value: WorkspacePage) {
+        if (value == WorkspacePage.TERMINAL) { showActiveTerminal(); return }
+        mutable.update { it.copy(page = value, terminalSelection = null) }
+    }
+    fun activeTerminalRoute(): Outcome<TerminalRoute> {
+        val current = mutable.value
+        val active = current.workspace?.active ?: return Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "No active tab"))
+        return owner.terminals?.route(current.workspace, TerminalSelection.Active(active))
+            ?: Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Terminal driver unavailable"))
+    }
+    fun showActiveTerminal() {
+        when (val route = activeTerminalRoute()) {
+            is Outcome.Success -> mutable.update { it.copy(page = WorkspacePage.TERMINAL, terminalSelection = route.value.selection) }
+            is Outcome.Failed -> report(route.failure)
+        }
+    }
+    fun showHeldTerminal(tab: TabId, session: SessionId) {
+        val selection = TerminalSelection.Held(tab, session)
+        when (val result = owner.terminals?.route(mutable.value.workspace, selection)) {
+            is Outcome.Success -> mutable.update { it.copy(page = WorkspacePage.TERMINAL, terminalSelection = selection, failure = null) }
+            is Outcome.Failed -> report(result.failure)
+            null -> report(Failure(FailureCode.UNSUPPORTED, "No actual retained source registry"))
+        }
+    }
+    fun heldTerminals(): List<HeldTerminalSource> = owner.terminals?.driver?.heldSources().orEmpty()
+    /** Main only. No route/session/engine capability is accepted from the UI. */
+    fun terminalEngine(expected: TerminalSelection): Outcome<Pair<TerminalRoute, dev.muntedcrocodile.filexplorer.terminal.TerminalEngine>> {
+        val current = mutable.value
+        if (current.page != WorkspacePage.TERMINAL || current.terminalSelection != expected)
+            return Outcome.Failed(Failure(FailureCode.CHANGED, "Terminal selection changed; input stays with original source"))
+        return owner.terminals?.engine(current.workspace, expected)
+            ?: Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Terminal owner unavailable"))
+    }
+    private fun reconcileTerminal(next: ScreenSnapshot): ScreenSnapshot {
+        val selection = next.terminalSelection ?: return next
+        if (selection is TerminalSelection.Active && owner.terminals?.route(next.workspace, selection) !is Outcome.Success)
+            return next.copy(page = WorkspacePage.EXPLORE, terminalSelection = null)
+        return next
+    }
     fun dismissMessage() { mutable.update { it.copy(failure = null, notice = null, opening = null) } }
     fun report(failure: Failure) { mutable.update { it.copy(failure = failure, notice = null) } }
     fun notice(message: String) { mutable.update { it.copy(notice = message, failure = null) } }
@@ -161,12 +201,22 @@ class WorkspaceScreenModel internal constructor(private val owner: ApplicationRu
                         mutable.update { it.copy(page = WorkspacePage.JOBS, notice = "Job admitted: ${id.value}; inspect actual results") }
                     }
                     when (action) {
+                        is ScreenAction.EnableTerminal -> {
+                            workspace.enableTerminal(action.tab, action.size).required()
+                            if (runtime === opened) {
+                                mutable.update { reconcileTerminal(it.copy(workspace = workspace.state.value)) }
+                                if (workspace.state.value.active == action.tab) showActiveTerminal()
+                            }
+                        }
                         is ScreenAction.Open -> workspace.openTab(action.location) { progress -> mutable.update { it.copy(opening = progress) } }.required()
                         is ScreenAction.Navigate -> workspace.navigate(action.tab, action.location).required()
                         is ScreenAction.Parent -> workspace.navigateParent(action.tab).required()
                         is ScreenAction.Refresh -> workspace.refresh(action.tab).required()
                         is ScreenAction.CancelScan -> workspace.cancelScan(action.tab).required()
-                        is ScreenAction.Show -> workspace.show(action.active, action.visible).required()
+                        is ScreenAction.Show -> {
+                            workspace.show(action.active, action.visible).required()
+                            mutable.update { it.copy(page = WorkspacePage.EXPLORE, terminalSelection = null) }
+                        }
                         is ScreenAction.Close -> workspace.closeTab(action.tab).required()
                         is ScreenAction.History -> workspace.visitHistory(action.tab, action.index).required()
                         is ScreenAction.Select -> workspace.select(action.tab, action.row, action.selected).required()

@@ -20,14 +20,15 @@ data class RuntimeStatus(val phase: RuntimePhase, val configuration: RuntimeConf
 class RuntimeUnavailable : IllegalStateException("Application runtime is unavailable")
 
 /** Borrow services only inside ApplicationRuntime.withServices. Do not retain raw services/readers
- * beyond that operation; readers still require use/close. No terminal driver or remote route exists. */
+ * beyond that operation; readers still require use/close. The optional terminal facade has
+ * independent Application custody; no genuine remote terminal route is supplied. */
 class RuntimeServices internal constructor(val files: FileWorkspace, val workspace: WorkspaceController,
     val editor: EditorService, val search: SearchService, val archives: RuntimeArchives, val connections: Connections, val newJobPolicy: JobPolicy,
-    private val knownPolicy: (JobId) -> Outcome<JobPolicy>) {
+    private val knownPolicy: (JobId) -> Outcome<JobPolicy>, val terminals: ApplicationTerminals? = null) {
     /** Only actual IDs observed at admission in this runtime have a known policy here. Never
      * relabel restored jobs with the current default: their guarantee remains journal-owned. */
     fun submittedPolicy(id: JobId): Outcome<JobPolicy> = knownPolicy(id)
-    val terminal: TerminalAvailability = TerminalAvailability.Unavailable(ShellUnavailableReason.INTEGRATION_UNAVAILABLE, "Packaged zsh awaits genuine live owner/bridge integration")
+    val terminal: TerminalAvailability = TerminalAvailability.Unavailable(ShellUnavailableReason.INTEGRATION_UNAVAILABLE, "Enable an actual local shell explicitly; availability belongs to the confirmed tab")
     val remoteBackends: CapabilitySupport = CapabilitySupport.Unavailable("Local and SAF only; prepared remote profiles require a future explicitly owned registry lifecycle")
 }
 internal class RetainedRuntimeFailure(val ownership: Any) : IllegalStateException("Runtime cleanup retained uncertain ownership")
@@ -41,11 +42,15 @@ internal fun retainedOwnership(failure: Throwable): RetainedRuntimeFailure? {
     }
     return null
 }
-internal fun interface RuntimeAssembler { suspend fun assemble(configuration: RuntimeConfiguration): ApplicationRuntime }
+internal fun interface RuntimeAssembler {
+    val terminals: ApplicationTerminals? get() = null
+    suspend fun assemble(configuration: RuntimeConfiguration): ApplicationRuntime
+}
 
 /** One owner per Application, independent of Activity collectors. Opening is explicitly requested:
  * constructing this object starts no store, listing, command, download, client or job. */
 class ApplicationRuntimeOwner internal constructor(private val assembler: RuntimeAssembler) {
+    val terminals: ApplicationTerminals? get() = assembler.terminals
     private val mutex = Mutex()
     private val mutable = MutableStateFlow(RuntimeStatus(RuntimePhase.CLOSED))
     val state: StateFlow<RuntimeStatus> = mutable.asStateFlow()

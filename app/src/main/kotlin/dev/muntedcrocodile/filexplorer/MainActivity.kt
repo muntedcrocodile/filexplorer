@@ -3,6 +3,10 @@ package dev.muntedcrocodile.filexplorer
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.ClipboardManager
+import android.view.inputmethod.InputMethodManager
+import dev.muntedcrocodile.filexplorer.runtime.*
+import dev.muntedcrocodile.filexplorer.terminal.*
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
@@ -41,6 +45,7 @@ class MainActivity : Activity() {
     private var snapshot = ScreenSnapshot()
     private var bottomKey: Any? = null
     private var displayedPage: WorkspacePage? = null
+    private var terminalPane: TerminalPane? = null
     private var paneHost: LinearLayout? = null
     private val panes = linkedMapOf<TabId, DirectoryPane>()
     private var visibleIds: List<TabId> = emptyList()
@@ -76,7 +81,7 @@ class MainActivity : Activity() {
     }
     override fun onStart() { super.onStart(); if (!attached) { attached = true; model.attach() } }
     override fun onStop() { if (attached) { attached = false; model.detach() }; super.onStop() }
-    override fun onDestroy() { closeDrawer(); frames.close(); io.cancel(); main.removeCallbacksAndMessages(null); dialogs.toList().forEach { it.dismiss() }; dialogs.clear(); super.onDestroy() }
+    override fun onDestroy() { terminalPane?.close(); terminalPane = null; closeDrawer(); frames.close(); io.cancel(); main.removeCallbacksAndMessages(null); dialogs.toList().forEach { it.dismiss() }; dialogs.clear(); super.onDestroy() }
     private fun onMain(action: () -> Unit) { main.post { if (!isDestroyed && !isFinishing) action() } }
     private fun action(value: ScreenAction) { model.dispatch(value) }
     private fun active(): WorkspaceTab? = snapshot.workspace?.let { w -> w.tabs.find { it.state.id == w.active } }
@@ -89,18 +94,21 @@ class MainActivity : Activity() {
             next.busy > 0 -> "${next.busy} requested action(s) in progress · ${next.policy}"
             next.notice != null -> next.notice
             next.workspace?.unavailable != null -> "ATTENTION: ${next.workspace.unavailable?.message}"
-            else -> "${next.policy} new jobs · in-process only · Terminal unavailable"
+            else -> "${next.policy} new jobs · in-process terminal custody · no command replay"
         }
         if (displayedPage != next.page) {
+            terminalPane?.close(); terminalPane = null
             displayedPage = next.page; pageHost.removeAllViews(); panes.clear(); visibleIds = emptyList(); settingsKey = null; jobRows = null
             when (next.page) {
                 WorkspacePage.EXPLORE -> { paneHost = lineOrColumn(); pageHost.weight(paneHost!!) }
+                WorkspacePage.TERMINAL -> Unit
                 WorkspacePage.JOBS -> buildJobs()
                 WorkspacePage.VIEW -> Unit
             }
         }
         when (next.page) {
             WorkspacePage.EXPLORE -> renderExplorer()
+            WorkspacePage.TERMINAL -> renderTerminal()
             WorkspacePage.JOBS -> {
                 jobRows?.update(next.jobs)
                 jobEmpty?.text = when {
@@ -159,7 +167,10 @@ class MainActivity : Activity() {
         addView(control(getString(R.string.refresh)) { active()?.let { action(ScreenAction.Refresh(it.state.id)) } })
     }
     private fun renderBottom() {
-        val key = Triple(snapshot.page, snapshot.jobs.size, snapshot.jobsLoaded)
+        val available = model.activeTerminalRoute()
+        val enabled = available is Outcome.Success
+        val why = (available as? Outcome.Failed)?.failure?.message ?: "Issuer-confirmed local shell"
+        val key = listOf(snapshot.page, snapshot.jobs.size, snapshot.jobsLoaded, snapshot.workspace?.active, enabled, why)
         if (bottomKey == key) return
         bottomKey = key
         bottom.removeAllViews()
@@ -168,10 +179,134 @@ class MainActivity : Activity() {
         }
         tab(getString(R.string.tabs), R.id.bottom_tabs) { openDrawer() }
         tab(getString(R.string.explore), R.id.bottom_explore, snapshot.page == WorkspacePage.EXPLORE) { model.page(WorkspacePage.EXPLORE) }
-        tab(getString(R.string.terminal), R.id.bottom_terminal) {}
-        bottom.findViewById<Button>(R.id.bottom_terminal).apply { isEnabled = false; contentDescription = getString(R.string.terminal_unavailable) }
+        tab(getString(R.string.terminal), R.id.bottom_terminal, snapshot.page == WorkspacePage.TERMINAL) { model.showActiveTerminal() }
+        bottom.findViewById<Button>(R.id.bottom_terminal).apply { isEnabled = enabled; contentDescription = if (enabled) "Terminal for the confirmed active location" else "Terminal unavailable: $why"; tooltipText = contentDescription }
         tab("${getString(R.string.jobs)} ${if (snapshot.jobsLoaded) snapshot.jobs.size.toString() else "?"}", R.id.bottom_jobs, snapshot.page == WorkspacePage.JOBS) { model.page(WorkspacePage.JOBS) }
         tab(getString(R.string.view_settings), R.id.bottom_view, snapshot.page == WorkspacePage.VIEW) { model.page(WorkspacePage.VIEW) }
+    }
+    private fun bindingText(binding: ShellBinding): String = when(binding) {
+        is ShellBinding.Local -> displayIdentity(binding.directory)
+        is ShellBinding.Ssh -> displayIdentity(binding.directory)
+    }
+    private fun terminalDescription(tab: WorkspaceTab): String = when(val terminal=tab.state.terminal) {
+        is TerminalAvailability.Available -> "Terminal attached · last confirmed cwd"
+        is TerminalAvailability.Unavailable -> "Terminal unavailable: ${terminal.explanation}"
+    }
+    private fun heldText(source: HeldTerminalSource) = "Original tab ${source.tab.value}\nSession ${source.session.value}\nSource ${bindingText(source.binding)}\nLast owner ${source.owner}\nLast native position ${source.observedAt}\nPending ${source.pending?.value ?: "none reported"}\n${source.reason}\nNo ACTIVE rejoin, process replacement or termination is implied."
+    private fun renderTerminal() {
+        val selection=snapshot.terminalSelection
+        if(selection==null) { terminalPane?.close();terminalPane=null;pageHost.removeAllViews();pageHost.full(label("No original terminal source selected",11f,R.color.wrap_warn));return }
+        val current=terminalPane
+        if(current?.selection!=selection) {
+            current?.close();pageHost.removeAllViews();terminalPane=TerminalPane(selection).also { pageHost.weight(it.view) }
+        }
+        terminalPane?.render()
+    }
+    private inner class TerminalPane(val selection: TerminalSelection) {
+        val view=column()
+        private val address=label(size=11f,tone=R.color.wrap_accent).apply { setTextIsSelectable(true);movementMethod=LinkMovementMethod.getInstance() }
+        private val status=label(size=10f,tone=R.color.wrap_muted).apply { id=R.id.terminal_status }
+        private val surface=FileXplorerTerminalView(this@MainActivity).apply { id=R.id.terminal_surface }
+        private val keys=column().apply { id=R.id.terminal_extra_keys;setBackgroundColor(color(R.color.wrap_panel));setPadding(dp(4),dp(3),dp(4),dp(3)) }
+        private val buttons=mutableListOf<Pair<ExtraKey,Button>>()
+        private var engine:TerminalEngine?=null
+        private var screen:AutoCloseable?=null
+        private var route:TerminalRoute?=null
+        private var addressBinding:ShellBinding?=null
+        private var addressGeneration=0
+        init {
+            view.full(address)
+            val tools=line().apply {setBackgroundColor(color(R.color.wrap_panel))}
+            tools.addView(control("Explore"){model.page(WorkspacePage.EXPLORE)})
+            tools.addView(control("Paste"){
+                if(validate()==null)return@control
+                val clip=getSystemService(ClipboardManager::class.java).primaryClip
+                val text=clip?.takeIf { it.itemCount>0 }?.getItemAt(0)?.text
+                if(text==null)model.notice("Clipboard has no plain text; no provider content is read")
+                else if(text.length>4096)model.report(Failure(FailureCode.INVALID_INPUT,"Paste exceeds bounded terminal action; not sent"))
+                else {surface.requestFocus();surface.paste(text.toString())}
+            }.apply {isFocusable=false})
+            tools.addView(control("Custody"){route?.let { information("Original terminal custody", "Session ${it.session.value}\nSource ${bindingText(it.binding)}\nLast owner ${it.owner}\nLast position ${it.observedAt}\n${it.custody}\n${engine?.state}\nNo reusable SAFE or automatic recovery.") }})
+            view.full(tools);view.full(status);view.weight(surface)
+            view.full(label("Tap terminal to type · direct PTY input · no automatic replay",9f,R.color.wrap_muted))
+            for((rowIndex,row) in terminalExtraKeyRows.withIndex()) {
+                val line=line()
+                for(key in row) {
+                    val button=control(keyLabel(key)) {
+                        if(validate()!=null) {
+                            surface.extraKey(key)
+                            getSystemService(InputMethodManager::class.java).showSoftInput(surface,InputMethodManager.SHOW_IMPLICIT)
+                        }
+                    }.apply {isFocusable=false;isFocusableInTouchMode=false;setBackgroundResource(R.drawable.terminal_extra_key);setPadding(0,0,0,0);contentDescription="Terminal ${keyLabel(key)}"}
+                    buttons+=key to button;line.addView(button,LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.MATCH_PARENT,1f).apply {leftMargin=dp(1);rightMargin=dp(1)})
+                }
+                keys.addView(line,LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,dp(32)).apply {if(rowIndex>0)topMargin=dp(2)})
+            }
+            view.full(keys)
+        }
+        private fun validate():TerminalEngine? = when(val actual=model.terminalEngine(selection)) {
+            is Outcome.Failed -> {model.report(actual.failure);null}
+            is Outcome.Success -> if(actual.value.first.session==route?.session && actual.value.second===engine)engine else null
+        }
+        fun render() {
+            when(val actual=model.terminalEngine(selection)) {
+                is Outcome.Failed -> {
+                    screen?.close();screen=null;surface.unbind();engine=null;route=null
+                    address.text="Terminal unavailable for this selection";status.text=actual.failure.message
+                    buttons.forEach {it.second.isEnabled=false}
+                }
+                is Outcome.Success -> {
+                    route=actual.value.first
+                    if(engine!==actual.value.second) {
+                        screen?.close();engine=actual.value.second;surface.bind(actual.value.second)
+                        screen=actual.value.second.observeScreen { updateStatus() }
+                    }
+                    val r=actual.value.first
+                    if(addressBinding!=r.binding) {
+                        addressBinding=r.binding
+                        address.text=(if(r.held)"HELD SOURCE · last known binding · " else "")+bindingText(r.binding)
+                        address.contentDescription=address.text
+                        val generation=++addressGeneration
+                        if(!r.held) {
+                            val location=when(val binding=r.binding){is ShellBinding.Local->binding.directory;is ShellBinding.Ssh->binding.directory}
+                            io.launch {
+                                val parents=try{model.ancestors(location)}catch(e:CancellationException){throw e}catch(_:Exception){emptyList()}
+                                onMain{if(generation==addressGeneration && route?.selection==r.selection && route?.binding==r.binding) {
+                                    bindAddress(address,location,parents){target->if(validate()!=null)action(ScreenAction.Navigate(r.originalTab,target))}
+                                }}
+                            }
+                        }
+                    }
+                    updateStatus()
+                }
+            }
+        }
+        private fun updateStatus() {
+            val value=engine?:return;val r=route?:return
+            val tab=snapshot.workspace?.tabs?.firstOrNull {it.state.id==r.originalTab}
+            status.text="${if(r.held)"Explicit held view; NOT explorer interpreter" else "Packaged zsh · original session"}\n${r.session.value} · ${terminalState(value.state)}\n"+
+                (if(r.held)"Last owner ${r.owner}; native ${r.observedAt}; ${r.custody}" else "Confirmed listing ${tab?.listing?.status}; pending ${tab?.state?.navigation?.pending?.target?.let(::displayIdentity) ?: "none"}; ${tab?.state?.navigation?.lastFailure?.message ?: ""}")+
+                (value.lastFailure?.let {"\n${it.code}: ${it.message}"} ?: "")
+            for((key,button)in buttons) {
+                val latched=key==ExtraKey.ControlLatch&&value.modifiers.control || key==ExtraKey.AltLatch&&value.modifiers.alt
+                button.isEnabled=true;button.isSelected=latched
+                button.setTextColor(color(if(latched)R.color.wrap_focus else R.color.wrap_fg))
+                button.contentDescription="Terminal ${keyLabel(key)}"+(if(latched)" latched for next key" else "")
+            }
+        }
+        fun close(){++addressGeneration;screen?.close();screen=null;surface.unbind();engine=null}
+    }
+    private fun terminalState(state:ShellSessionState):String=when(state) {
+        ShellSessionState.Absent->"No attached process observation"
+        ShellSessionState.Starting->"Starting"
+        is ShellSessionState.Failed->"Source failed: ${state.failure.code}"
+        is ShellSessionState.Live->"Original PTY source retained; no idle reservation"
+        is ShellSessionState.Disconnected->"Disconnected control; original raw source retained"
+        is ShellSessionState.Exited->"Parent exit observed; escaped work not certified absent"
+    }
+    private fun keyLabel(key:ExtraKey):String=when(key) {
+        ExtraKey.ControlLatch->"CTRL";ExtraKey.AltLatch->"ALT";is ExtraKey.Text->key.text
+        is ExtraKey.Key->when(key.key){TerminalKey.ESCAPE->"ESC";TerminalKey.HOME->"HOME";TerminalKey.UP->"↑";TerminalKey.END->"END";TerminalKey.PAGE_UP->"PGUP";TerminalKey.TAB->"TAB";TerminalKey.LEFT->"←";TerminalKey.DOWN->"↓";TerminalKey.RIGHT->"→";TerminalKey.PAGE_DOWN->"PGDN";else->key.key.name}
     }
     private inner class DirectoryPane(private val id: TabId) {
         val view = column()
@@ -210,7 +345,7 @@ class MainActivity : Activity() {
                     onMain { if (generation == pathGeneration) { observedParents = parents; bindAddress(path, current, parents) } }
                 }
             }
-            val newToolKey = listOf(workspace.active == id, current, next.listing.parent, workspace.visible)
+            val newToolKey = listOf(workspace.active == id, current, next.listing.parent, workspace.visible, next.state.shell, next.state.terminal, next.heldTerminal, next.state.navigation.pending, snapshot.starting)
             if (toolKey != newToolKey) {
                 toolKey = newToolKey; tools.removeAllViews()
                 tools.addView(control(if (workspace.active == id) "● ACTIVE" else "Activate") { action(ScreenAction.Show(id, workspace.visible)) })
@@ -232,7 +367,15 @@ class MainActivity : Activity() {
                     if (parents.isEmpty()) model.notice("No accessible backend parent observed; use ../ for current boundary status")
                     else choose("Backend ancestors (bounded to 64)", parents.map { displayIdentity(it.location) }) { action(ScreenAction.Navigate(id, parents[it].location)) }
                 })
-                tools.addView(control("Identity") { information("Location identity", "${displayIdentity(current)}\n\n${getString(R.string.terminal_unavailable)}\n${next.listing.parent}\nArchive hierarchy and remote routing remain unavailable in this runtime.") })
+                if (current is Location.Local) tools.addView(control("Enable local terminal") {
+                    action(ScreenAction.EnableTerminal(id, TerminalSize(80,24,0,0)))
+                }.apply {
+                    this.id = R.id.enable_terminal
+                    isEnabled = workspace.active == this@DirectoryPane.id && !snapshot.starting && next.state.navigation.pending == null &&
+                        (next.state.shell == ShellSessionState.Absent || next.state.shell == ShellSessionState.Starting)
+                    contentDescription = "Explicitly enable or resume the actual local shell for this confirmed location"
+                })
+                tools.addView(control("Identity") { information("Location identity", "${displayIdentity(current)}\n\n${terminalDescription(next)}\n${next.listing.parent}\nArchive hierarchy and remote routing remain unavailable in this runtime.") })
             }
             val attempt = next.navigationAttempt
             status.text = "${next.listing.status} · ${next.listing.entries.size} observed · blocks ${metadata(next.listing.totals) { "${it.count} × ${it.unitBytes} B" }}" +
@@ -266,7 +409,7 @@ class MainActivity : Activity() {
             }
         }
     }
-    private fun bindAddress(view: TextView, location: Location, parents: List<Ancestor>) {
+    private fun bindAddress(view: TextView, location: Location, parents: List<Ancestor>, navigate: ((Location)->Unit)? = null) {
         val raw = identity(location); val text = SpannableString(displayIdentity(location))
         if (location is Location.Local) {
             var start = 0
@@ -274,12 +417,12 @@ class MainActivity : Activity() {
                 val prefix = parent.navigationPath.value
                 if ((prefix == "/" || raw.startsWith(prefix.trimEnd('/') + "/")) && raw.startsWith(prefix)) {
                     val end = visible(prefix).length
-                    if (end > start) { text.setSpan(object : ClickableSpan() { override fun onClick(widget: View) { activeFor(view)?.let { action(ScreenAction.Navigate(it, parent)) } } }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE); start = end }
+                    if (end > start) { text.setSpan(object : ClickableSpan() { override fun onClick(widget: View) { if(navigate!=null)navigate(parent)else activeFor(view)?.let { action(ScreenAction.Navigate(it, parent)) } } }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE); start = end }
                 }
             }
         }
         view.text = text
-        view.setOnLongClickListener { if (parents.isNotEmpty()) choose("Observed ancestors (backend handles)", parents.map { displayIdentity(it.location) }) { index -> activeFor(view)?.let { action(ScreenAction.Navigate(it, parents[index].location)) } }; true }
+        view.setOnLongClickListener { if (parents.isNotEmpty()) choose("Observed ancestors (backend handles)", parents.map { displayIdentity(it.location) }) { index -> if(navigate!=null)navigate(parents[index].location)else activeFor(view)?.let { action(ScreenAction.Navigate(it, parents[index].location)) } }; true }
         // Opaque document IDs have no lexical ancestors. Their actual parent is the ../ row;
         // the observed-ancestor chooser never splits a URI into invented IO handles.
     }
@@ -340,18 +483,20 @@ class MainActivity : Activity() {
             }
         } catch (e: CancellationException) { throw e } catch (_: Exception) { model.report(Failure(FailureCode.IO, "Platform access status unavailable")) }
     } }
-    private data class DrawerItem(val tab: WorkspaceTab? = null, val bookmark: Bookmark? = null)
+    private data class DrawerItem(val tab: WorkspaceTab? = null, val bookmark: Bookmark? = null, val held: HeldTerminalSource? = null)
     private fun openDrawer() {
         closeDrawer()
         val overlay = FrameLayout(this).apply { setBackgroundColor(0x88000000.toInt()); setOnClickListener { closeDrawer() } }
         val content = column().apply { setBackgroundColor(color(R.color.wrap_panel)); isClickable = true }
         content.full(label("Tabs · hold a row for split / close / remove", 11f, R.color.wrap_accent)); content.full(openControls())
         val w = snapshot.workspace
-        val items = w?.tabs.orEmpty().map { DrawerItem(tab = it) } + w?.bookmarks.orEmpty().map { DrawerItem(bookmark = it) }
-        val adapter = TextRows<DrawerItem>(this, { item -> item.tab?.let { "${if (it.state.id == w?.active) "● " else ""}${displayIdentity(it.state.navigation.current)}\n${it.listing.status} · Terminal unavailable" }
+        val items = w?.tabs.orEmpty().map { DrawerItem(tab = it) } + w?.bookmarks.orEmpty().map { DrawerItem(bookmark = it) } + model.heldTerminals().map { DrawerItem(held = it) }
+        val adapter = TextRows<DrawerItem>(this, { item -> item.tab?.let { "${if (it.state.id == w?.active) "● " else ""}${displayIdentity(it.state.navigation.current)}\n${it.listing.status} · ${terminalDescription(it)}" }
+            ?: item.held?.let { "HELD SOURCE · ${it.session.value}\n${bindingText(it.binding)}\n${it.reason}" }
             ?: "☆ ${visible(item.bookmark!!.name)}\n${displayIdentity(item.bookmark.location)}" }, { item ->
             closeDrawer()
             item.tab?.let { tab -> action(ScreenAction.Show(tab.state.id, listOf(tab.state.id))); model.page(WorkspacePage.EXPLORE) }
+                ?: item.held?.let { model.showHeldTerminal(it.tab, it.session) }
                 ?: item.bookmark?.let { bookmark -> active()?.let { action(ScreenAction.Navigate(it.state.id, bookmark.location)) } ?: action(ScreenAction.Open(bookmark.location)) }
         }).apply { update(items) }
         content.weight(ListView(this).apply {
@@ -361,7 +506,8 @@ class MainActivity : Activity() {
                 if (item.tab != null) choose("Tab", listOf("Show beside active tab", "Close tab")) {
                     closeDrawer(); if (it == 1) action(ScreenAction.Close(item.tab.state.id))
                     else { val current = active()?.state?.id ?: item.tab.state.id; action(ScreenAction.Show(current, listOf(current, item.tab.state.id).distinct())) }
-                } else confirm("Remove bookmark?", visible(item.bookmark!!.name)) { action(ScreenAction.RemoveBookmark(item.bookmark.id)); closeDrawer() }
+                } else if (item.held != null) information("Retained source custody", heldText(item.held))
+                else confirm("Remove bookmark?", visible(item.bookmark!!.name)) { action(ScreenAction.RemoveBookmark(item.bookmark.id)); closeDrawer() }
                 true
             }
         })
@@ -535,7 +681,7 @@ class MainActivity : Activity() {
         })
         content.full(control("New-job mutation policy: ${snapshot.policy}") { choosePolicy() })
         content.full(control(getString(R.string.access)) { showAccess() })
-        content.full(label("${getString(R.string.terminal_unavailable)}\nEditor, recursive search, connection clients, archive hierarchy and external open/share screens are follow-on integrations. The user tests GrapheneOS; shared real-phone acceptance is the initial release gate.", 10f, R.color.wrap_muted))
+        content.full(label("${active()?.let(::terminalDescription) ?: "No active terminal location"}\nEditor, recursive search, connection clients, archive hierarchy and external open/share screens are follow-on integrations. The user tests GrapheneOS; shared real-phone acceptance is the initial release gate.", 10f, R.color.wrap_muted))
     }
     private fun choosePolicy() {
         val values = MutationGuarantee.entries; var choice = snapshot.policy.ordinal

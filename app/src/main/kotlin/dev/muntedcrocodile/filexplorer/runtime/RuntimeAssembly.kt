@@ -15,7 +15,7 @@ import java.nio.file.*
 internal class RuntimeAssembly(private val root: () -> Path, private val backends: () -> List<StorageBackend>,
     private val journal: (Path) -> JobJournal, private val keys: CredentialKeys = AndroidKeyStoreKeys(),
     private val checkpoint: suspend (String) -> Unit = {}, private val admissionFault: (String) -> Unit = {},
-    private val beforeClose: suspend (String) -> Unit = {}) : RuntimeAssembler {
+    private val beforeClose: suspend (String) -> Unit = {}, override val terminals: ApplicationTerminals? = null) : RuntimeAssembler {
     companion object {
         fun android(context: Context): RuntimeAssembly {
             val app = context.applicationContext
@@ -28,7 +28,7 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                     val opened = SQLiteJobJournal(file.toFile())
                     try { if (ownerExisted || fileExisted) require(opened.load() != null); opened }
                     catch (failure: Throwable) { opened.close(); throw failure }
-                })
+                }, terminals = ApplicationTerminals.get(app))
         }
     }
     override suspend fun assemble(configuration: RuntimeConfiguration): ApplicationRuntime {
@@ -52,7 +52,7 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                     val ids = editor.drafts().value(); require(ids.size <= 256)
                     for (id in ids) editor.snapshot(id).value() // validate existing private state, never user content or a save
                     val store = FileWorkspaceStore(private.directory("workspace")); owned.add("workspace-store") { store.close() }
-                    val workspace = WorkspaceController.open(files, store, configuration.workspace).value()
+                    val workspace = WorkspaceController.open(files, store, configuration.workspace, terminal = terminals?.driver).value()
                     owned.remove("workspace-store"); owned.add("workspace") { workspace.shutdown() }; checkpoint("workspace")
                     val archives = RuntimeArchives(files, private.directory("archives"), configuration.archives, admissionFault, configuration.jobs)
                     owned.add("archives") { archives.shutdown() }; checkpoint("archives")
@@ -60,7 +60,7 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                     val engine = DurableJobEngine.open(registry, durable, configuration.jobs)
                     owned.remove("journal"); owned.add("jobs") { engine.shutdown() }
                     jobs.attach(engine); checkpoint("jobs")
-                    ApplicationRuntime(RuntimeServices(files, workspace, editor, SearchService(files), archives, connectionStore, configuration.jobs, jobs::policy)) { owned.close() }
+                    ApplicationRuntime(RuntimeServices(files, workspace, editor, SearchService(files), archives, connectionStore, configuration.jobs, jobs::policy, terminals)) { owned.close() }
                         .also { opened = it }
                 } catch (failure: Throwable) {
                     withContext(NonCancellable) {
