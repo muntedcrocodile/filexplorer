@@ -25,6 +25,16 @@ initiate connections. WebDAV's OkHttp AndroidX Startup initializer remains in th
 app manifest; source audit identifies context setup rather than HTTP requests.
 Android runtime behavior is not established by that source/build check.
 
+The app packages `:connections` but does not yet compose its service into the UI.
+Open its store under `Context.noBackupFilesDir` on a worker thread; never pass a
+user-content directory. App backup remains disabled, with explicit exclusions for
+all credential/device-protected domains in both cloud backup and device transfer,
+plus `fullBackupContent=false`. The separate transfer rules matter because some
+manufacturers do not apply `allowBackup=false` to device transfer
+([Android backup guidance](https://developer.android.com/identity/data/autobackup)).
+No portable credential backup, key migration or actual backup/restore execution
+is established. See [connection custody and recovery limits](../connections/README.md).
+
 The verified build-host toolchain paths are (require the root's `READY` marker):
 
 ```bash
