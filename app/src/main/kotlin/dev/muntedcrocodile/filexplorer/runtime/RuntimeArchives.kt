@@ -101,6 +101,34 @@ class RuntimeArchives internal constructor(
             val id = UUID.randomUUID().toString(); sessions[id] = acquired; id
         } } } finally { ownedPassword?.fill('\u0000') }
     }
+    /** Explicit separate child acquisition: materialization charges the unchanged parent ledger;
+     * the child owns another bounded ledger/snapshot. Registration survives cancelled delivery. */
+    suspend fun openNested(parentId: String, member: ArchiveMember, format: ArchiveFormat,
+        consent: ArchiveConsent, password: CharArray? = null): String {
+        val ownedPassword = copyPassword(password)
+        var child: ArchiveSession? = null
+        var registered = false
+        try {
+            return withContext(Dispatchers.IO) { mutex.withLock {
+                available(true); check(sessions.size + outputs.size < 32)
+                val parent = sessions[parentId] ?: throw RuntimeUnavailable()
+                try {
+                    child = parent.openNested(member, format, consent, ownedPassword)
+                    val id = UUID.randomUUID().toString()
+                    sessions[id] = child!!; registered = true; id
+                } catch (primary: Throwable) {
+                    if (!registered) withContext(NonCancellable + Dispatchers.IO) {
+                        try { child?.close(); child = null } catch (_: Throwable) {
+                            // Keep the concrete failed owner inspectable, never adopt a pathname.
+                            sessions[UUID.randomUUID().toString()] = child!!; registered = true
+                            primary.addSuppressed(ArchiveException(ArchiveCode.ATTENTION))
+                        }
+                    }
+                    throw primary
+                }
+            } }
+        } finally { ownedPassword?.fill('\u0000') }
+    }
     internal suspend fun <T> withSession(id: String, action: suspend ArchiveSession.() -> T): T = withContext(Dispatchers.IO) { mutex.withLock {
         available(); val session = sessions[id] ?: throw RuntimeUnavailable(); action(session)
     } }
