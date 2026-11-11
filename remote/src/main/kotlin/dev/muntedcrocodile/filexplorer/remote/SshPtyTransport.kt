@@ -9,7 +9,6 @@ import net.schmizz.sshj.transport.TransportException
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import net.schmizz.sshj.connection.channel.direct.Session
-import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -43,7 +42,7 @@ data class SshLocalClose(val socketClosed: Boolean, val libraryCleanupComplete: 
 /** One owned SSH connection and actual PTY+shell. No SFTP, exec/env/init command or reconnect.
  * Trusted low-level port for the terminal registry; public facts confer no navigation authority.
  * All blocking calls run off Main. Caller must retain this object before open starts. */
-class SshPtyTransport internal constructor(profile: SftpProfile, private val request: SshPtyRequest, private val socket: Socket) {
+class SshPtyTransport internal constructor(profile: SftpProfile, private val request: SshPtyRequest, private val socket: OwnedSshSocket) {
     private val endpoint=profile.endpoint
     private val timeoutMillis=profile.timeoutMillis
     private val security = SshPtySecurity(profile, socket)
@@ -65,7 +64,7 @@ class SshPtyTransport internal constructor(profile: SftpProfile, private val req
         private val deadlines by lazy { ScheduledThreadPoolExecutor(1) { task -> Thread(task,"fx-ssh-io-deadline").apply {isDaemon=true} }.apply {removeOnCancelPolicy=true} }
         fun create(profile: SftpProfile, request: SshPtyRequest): Outcome<SshPtyTransport> = try {
             validate(profile, request)
-            Outcome.Success(SshPtyTransport(profile, request, Socket()))
+            Outcome.Success(SshPtyTransport(profile, request, OwnedSshSocket()))
         } catch (_: Exception) { Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Invalid bounded SSH PTY configuration")) }
         internal fun requestFailure(stage:SshStage,failure:Exception):SshRefusal? {
             if(failure is OpenFailException && stage==SshStage.CHANNEL)return SshRefusal.CHANNEL_REJECTED
@@ -126,7 +125,7 @@ class SshPtyTransport internal constructor(profile: SftpProfile, private val req
         if(bytes.size !in 0..16384) return InputWriteOutcome.Refused(Failure(FailureCode.INVALID_INPUT,"SSH input byte bound"))
         writeMutex.lock()
         try {
-            if(shell==null || aborted.get() || inputUnknown.get()) return InputWriteOutcome.Refused(Failure(FailureCode.DISCONNECTED,"SSH input unavailable; UNKNOWN bytes never replayed"))
+            if(shell==null || aborted.get() || socket.outputRevoked() || inputUnknown.get()) return InputWriteOutcome.Refused(Failure(FailureCode.DISCONNECTED,"SSH input unavailable; UNKNOWN bytes never replayed"))
             if(bytes.isEmpty()) return InputWriteOutcome.Written
             return withContext(Dispatchers.IO) {
                 writeThread.set(Thread.currentThread())
@@ -139,11 +138,11 @@ class SshPtyTransport internal constructor(profile: SftpProfile, private val req
                     synchronized(output) {
                         try {
                             output.write(bytes);output.flush()
-                            if(completed.compareAndSet(false,true)) InputWriteOutcome.Written
+                            if(!socket.outputRevoked() && completed.compareAndSet(false,true)) InputWriteOutcome.Written
                             else InputWriteOutcome.Unknown("SSH write deadline; effect unknown, never replayed")
                         } catch (_: Exception) {
                             completed.set(true);inputUnknown.set(true);abortSocketFirst()
-                            InputWriteOutcome.Unknown("SSH input outcome unknown; socket retired before library cleanup")
+                            InputWriteOutcome.Unknown("SSH input outcome unknown; output revoked, socket retirement separately tracked")
                         }
                     }
                 } finally { deadline.cancel(false);writeThread.set(null);Thread.interrupted() }
@@ -151,13 +150,13 @@ class SshPtyTransport internal constructor(profile: SftpProfile, private val req
         } finally { writeMutex.unlock() }
     }
     suspend fun resize(size: TerminalSize): SshResizeResult = withContext(Dispatchers.IO) {
-        if(size.columns !in 1..65535 || size.rows !in 1..65535 || size.pixelWidth !in 0..65535 || size.pixelHeight !in 0..65535 || aborted.get()) return@withContext SshResizeResult.Refused
+        if(size.columns !in 1..65535 || size.rows !in 1..65535 || size.pixelWidth !in 0..65535 || size.pixelHeight !in 0..65535 || aborted.get() || socket.outputRevoked()) return@withContext SshResizeResult.Refused
         val active=shell ?: return@withContext SshResizeResult.Refused
         val completed=AtomicBoolean()
         val deadline=deadlines.schedule({if(completed.compareAndSet(false,true))abortSocketFirst()},timeoutMillis.toLong(),TimeUnit.MILLISECONDS)
         try {
             active.changeWindowDimensions(size.columns,size.rows,size.pixelWidth,size.pixelHeight)
-            if(completed.compareAndSet(false,true))SshResizeResult.Submitted else SshResizeResult.Unknown
+            if(!socket.outputRevoked() && completed.compareAndSet(false,true))SshResizeResult.Submitted else SshResizeResult.Unknown
         } catch (_: Exception) {completed.set(true);SshResizeResult.Unknown}
         finally {deadline.cancel(false)}
     }
@@ -169,20 +168,21 @@ class SshPtyTransport internal constructor(profile: SftpProfile, private val req
             SshPeerClose.Closed(facts?.exitStatus,facts?.exitSignal?.name?.let { name -> SshRemoteSignal.entries.find {it.name==name} ?: SshRemoteSignal.UNKNOWN })
         } catch (_: Exception) {SshPeerClose.Lost}
     }
-    /** Socket FIRST: SSHJ channel/output close can flush buffered UNKNOWN bytes, and
-     * SSHClient.disconnect notifies channels BEFORE closing its socket. Never call either
-     * on a still-writable socket after a fault. No remote death/reaping claim. */
+    /** Revoke output FIRST, without waiting on a blocked network-write lock. Raw socket
+     * retirement precedes explicit SSHJ cleanup and is a SINGLE recorded attempt. Unknown
+     * retirement stays held even if Socket.isClosed later becomes true or cleanup is called
+     * again; internal library cleanup still cannot pass the irrevocable output gate. */
     fun abortSocketFirst(): SshLocalClose {
+        socket.revokeOutput()
         aborted.set(true);security.forgetPendingCredentials()
-        try { socket.close() } catch (_: Exception) { return SshLocalClose(false,false) }
-        if(!socket.isClosed) return SshLocalClose(false,false)
-        writeThread.get()?.interrupt() // unblock SSHJ window wait too, after socket is irrevocably closed
+        writeThread.get()?.interrupt() // may unblock an admitted original window wait; never grants retry
+        try {socket.close()} catch (_:Exception) {return SshLocalClose(false,false)}
+        if(!socket.rawCloseConfirmed())return SshLocalClose(false,false)
         if(cleanupStarted.compareAndSet(false,true)) {
-            // Bounded caller; library cleanup may wait on its own locks. Retain truthful status.
-            Thread({try {ssh.close();cleanupDone.set(true)} catch (_:Exception) {/* retain incomplete library cleanup */}},"fx-ssh-closed-socket-cleanup").apply {isDaemon=true;start()}
+            Thread({try {ssh.close();cleanupDone.set(true)} catch (_:Exception) {/* incomplete cleanup stays held */}},"fx-ssh-closed-socket-cleanup").apply {isDaemon=true;start()}
         }
-        return SshLocalClose(true,cleanupDone.get())
+        return localCloseStatus()
     }
-    fun localCloseStatus()=SshLocalClose(socket.isClosed,cleanupDone.get())
+    fun localCloseStatus()=SshLocalClose(socket.rawCloseConfirmed(),cleanupDone.get())
     fun inputIsUnknown()=inputUnknown.get()
 }

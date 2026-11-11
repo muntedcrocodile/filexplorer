@@ -6,7 +6,6 @@ import kotlinx.coroutines.*
 import org.junit.*
 import org.junit.Assert.*
 import java.io.*
-import java.net.Socket
 import java.security.Security
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -115,11 +114,11 @@ class SshPtyTransportTest {
             Running(transport).use{second->second.send("printf 'AFTER_READER_CANCEL\\n'\r");second.expect("AFTER_READER_CANCEL\r\n")}
         } finally {first.close()}
     }
-    private class FailOnceSocket:Socket() {
+    private open class FailOnceSocket:OwnedSshSocket() {
         val armed=AtomicBoolean();val successfulBytes=AtomicLong();val closedAt=AtomicLong()
         private var wrapped:OutputStream?=null
-        override fun getOutputStream():OutputStream {
-            if(wrapped==null){val delegate=super.getOutputStream();wrapped=object:OutputStream(){
+        override fun nativeOutputStream():OutputStream {
+            if(wrapped==null){val delegate=super.nativeOutputStream();wrapped=object:OutputStream(){
                 override fun write(value:Int)=write(byteArrayOf(value.toByte()))
                 override fun write(bytes:ByteArray,off:Int,len:Int){
                     if(armed.compareAndSet(true,false))throw IOException("owned deterministic transient write failure")
@@ -129,7 +128,7 @@ class SshPtyTransportTest {
             }}
             return wrapped!!
         }
-        override fun close(){super.close();closedAt.compareAndSet(0,System.nanoTime())}
+        override fun closeNativeSocket(){super.closeNativeSocket();closedAt.compareAndSet(0,System.nanoTime())}
     }
     @Test fun failedFlushBufferedUnknownCannotBeReplayedByPeerOrClientCleanup()=runBlocking {
         val socket=FailOnceSocket();val transport=SshPtyTransport(profile(),request,socket)
@@ -144,6 +143,69 @@ class SshPtyTransportTest {
             assertEquals(before,socket.successfulBytes.get()) // even later SSHJ close/disconnect cannot flush leftovers
             assertTrue(transport.write("SECOND".toByteArray()) is InputWriteOutcome.Refused)
         }
+    }
+    private class CloseFaultSocket(private val afterNative:Boolean):FailOnceSocket() {
+        var failClose=false;var rawCloseAttempts=0
+        override fun closeNativeSocket(){
+            rawCloseAttempts++
+            if(failClose){
+                if(afterNative)super.closeNativeSocket()
+                throw IOException("owned deterministic native close failure")
+            }
+            super.closeNativeSocket()
+        }
+        // Exact owned test socket only. This does NOT change its FAILED retirement record.
+        fun fixtureForceNativeClose(){super.closeNativeSocket()}
+    }
+    @Test fun unknownBufferedWriteAndFailedRawCloseStayHeldAcrossActualPeerCleanup()=runBlocking {
+        for(afterNative in listOf(false,true)) {
+            val socket=CloseFaultSocket(afterNative);val transport=SshPtyTransport(profile(),request,socket)
+            try {
+                // Start readers only after acceptance; no inferred prompt/cwd authority.
+                assertTrue(transport.open{true} is SshOpenResult.Accepted)
+                val reader=Running(transport)
+                try {
+                    reader.send("printf 'CLOSE_FAULT_READY\\n'; sleep 1; exit\r");reader.expect("CLOSE_FAULT_READY\r\n")
+                    val before=socket.successfulBytes.get();socket.failClose=true;socket.armed.set(true)
+                    assertTrue(transport.write("unknown-known-fixture-bytes".toByteArray()) is InputWriteOutcome.Unknown)
+                    assertTrue(socket.outputRevoked());assertEquals(OwnedSshSocket.RawClose.FAILED,socket.rawCloseState())
+                    assertEquals(afterNative,socket.isClosed)
+                    assertFalse(transport.localCloseStatus().socketClosed);assertFalse(transport.localCloseStatus().libraryCleanupComplete)
+                    transport.abortSocketFirst();assertEquals(1,socket.rawCloseAttempts)
+                    withTimeout(4000){transport.awaitPeerClose()} // server actually exits; SSHJ peer cleanup runs
+                    assertEquals(before,socket.successfulBytes.get())
+                    assertFalse(transport.abortSocketFirst().socketClosed);assertEquals(1,socket.rawCloseAttempts)
+                } finally {reader.close()}
+            } finally {
+                socket.fixtureForceNativeClose();transport.abortSocketFirst()
+                assertFalse(transport.localCloseStatus().socketClosed) // fixture teardown is NOT a production confirmation
+            }
+        }
+    }
+    @Test fun revokedRawGateBlocksDirectSshjOutputAndClientCleanupEvenWhenNativeCloseFails()=runBlocking {
+        val socket=CloseFaultSocket(false);val policy=SshPtySecurity(profile(),socket);val client=policy.client
+        try {
+            client.connect("127.0.0.1",22222);policy.authenticate()
+            val session=client.startSession();session.allocatePTY("xterm-256color",80,24,0,0,emptyMap());val shell=session.startShell()
+            val bytes="fixed-buffered-cleanup-proof".toByteArray();val output=shell.outputStream
+            assertTrue(bytes.size<shell.remoteMaxPacketSize)
+            val before=socket.successfulBytes.get();socket.armed.set(true);socket.failClose=true
+            synchronized(output) {
+                output.write(bytes);assertEquals(before,socket.successfulBytes.get()) // actual SSHJ buffered, not written
+                try {output.flush();fail("Transient real socket write must fail")}
+                catch(_:IOException){
+                    assertTrue(socket.outputRevoked())
+                    try{socket.close();fail("Native close must fail")}catch(_:IOException){}
+                }
+            }
+            assertFalse(socket.isClosed);assertFalse(socket.rawCloseConfirmed());assertEquals(1,socket.rawCloseAttempts)
+            // Deliberate TEST ONLY invocation of exact upstream cleanup paths. Production
+            // refuses to start library cleanup while raw retirement remains unconfirmed.
+            runCatching{output.close()}
+            withTimeout(5000){runInterruptible(Dispatchers.IO){runCatching{client.close()}}}
+            assertEquals(before,socket.successfulBytes.get());assertEquals(1,socket.rawCloseAttempts)
+            assertEquals(OwnedSshSocket.RawClose.FAILED,socket.rawCloseState())
+        } finally {socket.fixtureForceNativeClose();runCatching{client.close()}}
     }
     private fun quote(value:String)="'"+value.replace("'","'\"'\"'")+"'"
 }
