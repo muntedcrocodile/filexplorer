@@ -22,7 +22,7 @@ class ApplicationJobInspection internal constructor(internal val issuer: Any, in
  * Inspection is independent of withServices. No metadata operation authorizes user-file IO. */
 class ApplicationJobCustody {
     private val lock = Any(); private val issuer = Any()
-    private data class Pending(val request: OperationRequest, val excluded: Set<JobId>, val resolved: (JobId) -> Unit, var returned: JobId? = null)
+    private data class Pending(val request: OperationRequest, val excluded: Set<JobId>, val resolved: (JobId) -> Unit, val rejected: (FailureCode) -> Unit, val exactInvocation: Boolean, var actualAttempt: JobAdmissionAttempt? = null, var returned: JobId? = null, var refusal: JobAdmissionRefusal? = null)
     private class Slot(val lease: JobCustodyLease) {
         @Volatile var engine: DurableJobEngine? = null; var ready = false; var stopping = false; var closeFailed = false
         val pending = linkedMapOf<String, Pending>(); val receipts = ArrayList<JobAdmissionReceipt>()
@@ -74,18 +74,46 @@ class ApplicationJobCustody {
                 failed(FailureCode.IO, "Job owner/custody needs attention; no new admission") else Outcome.Success(Unit)
         }
     }
-    internal fun hold(lease: JobCustodyLease, attempt: String, request: OperationRequest, excludedIds: Set<JobId>, resolved: (JobId) -> Unit): Outcome<Unit> {
+    internal fun hold(lease: JobCustodyLease, attempt: String, request: OperationRequest, excludedIds: Set<JobId>, exactInvocation: Boolean = false, rejected: (FailureCode) -> Unit = {}, resolved: (JobId) -> Unit): Outcome<Unit> {
         val frozen: OperationRequest; val excluded: Set<JobId>
         try { frozen = ownedApplicationRequest(request); excluded = ownedApplicationList(excludedIds, 1000).toSet() }
         catch (_: Exception) { return failed(FailureCode.INVALID_INPUT, "Admission ownership snapshot invalid") }
         return synchronized(lock) {
             val slot = current?.takeIf { it.lease === lease && it.ready && !it.stopping } ?: return@synchronized failed(FailureCode.CHANGED, "Admission generation is stale")
             if (slot.pending.size + slot.receipts.size >= 64 || attempt in slot.pending || slot.receipts.any { it.attempt == attempt }) return@synchronized failed(FailureCode.CONFLICT, "Bounded admission custody is full or attempt reused")
-            slot.pending[attempt] = Pending(frozen, excluded, resolved); Outcome.Success(Unit)
+            slot.pending[attempt] = Pending(frozen, excluded, resolved, rejected, exactInvocation); Outcome.Success(Unit)
         }
     }
     internal fun returned(lease: JobCustodyLease, attempt: String, id: JobId) = synchronized(lock) {
         current?.takeIf { it.lease === lease }?.pending?.get(attempt)?.let { check(it.returned == null || it.returned == id); it.returned = id }; Unit
+    }
+    internal fun captureAttempt(lease: JobCustodyLease, attempt: String, token: JobAdmissionAttempt) {
+        val slot = synchronized(lock) { current?.takeIf { it.lease === lease } } ?: return
+        synchronized(lock) {
+            val pending = slot.pending[attempt]
+            if (current === slot && pending != null && pending.actualAttempt == null && slot.engine?.recognizesAdmissionAttempt(token, pending.request) == true)
+                pending.actualAttempt = token
+        }
+    }
+    internal fun captureRefusal(lease: JobCustodyLease, attempt: String, token: JobAdmissionRefusal) {
+        val slot = synchronized(lock) { current?.takeIf { it.lease === lease } } ?: return
+        val facts = (slot.engine?.inspectAdmissionRefusal(token) as? Outcome.Success)?.value ?: return
+        synchronized(lock) {
+            val pending = slot.pending[attempt]
+            if (current === slot && pending != null && pending.request == facts.request && pending.refusal == null)
+                pending.refusal = token
+        }
+    }
+    private fun resolveRefusal(lease: JobCustodyLease, attempt: String): FailureCode? {
+        val slot = synchronized(lock) { current?.takeIf { it.lease === lease } } ?: return null
+        val pending = synchronized(lock) { slot.pending[attempt] } ?: return null
+        val token = pending.refusal ?: return null
+        val engine = slot.engine ?: return null
+        val facts = (engine.inspectAdmissionRefusal(token) as? Outcome.Success)?.value ?: return null
+        return synchronized(lock) {
+            if (current !== slot || slot.pending[attempt] !== pending || pending.returned != null || facts.request != pending.request) null
+            else { slot.pending.remove(attempt); pending.rejected(facts.code); engine.retireAdmissionRefusal(token); facts.code }
+        }
     }
     internal suspend fun matches(lease: JobCustodyLease, request: OperationRequest, excluded: Set<JobId>, limit: Int): Outcome<CommittedAdmissionMatches> {
         val frozen: OperationRequest; val owned: Set<JobId>
@@ -96,19 +124,37 @@ class ApplicationJobCustody {
         return slot.engine?.inspectCommittedAdmissions(frozen, owned, limit) ?: failed(FailureCode.UNSUPPORTED, "Job engine not captured")
     }
     internal suspend fun reconcile(lease: JobCustodyLease, attempt: String): Outcome<JobId> {
+        resolveRefusal(lease, attempt)?.let { return failed(it, "Actual engine refused before attempting a queue record; no automatic retry") }
         val slot = synchronized(lock) { current?.takeIf { it.lease === lease } }
         if (slot == null) return synchronized(lock) { last?.takeIf { it.generation == lease.generation }?.admissions?.singleOrNull { it.attempt == attempt }?.let { Outcome.Success(it.job) }
             ?: failed(FailureCode.AMBIGUOUS_OUTCOME, "Original admission remains unknown; never resubmit") }
         val pending = synchronized(lock) { slot.pending[attempt] }
             ?: return synchronized(lock) { slot.receipts.singleOrNull { it.attempt == attempt }?.let { Outcome.Success(it.job) } ?: failed(FailureCode.CHANGED, "Admission attempt not retained") }
-        val candidates = slot.engine?.inspectCommittedAdmissions(pending.request, pending.excluded, 2)
+        val actualAttempt = pending.actualAttempt
+        if (actualAttempt != null) {
+            val facts = slot.engine?.inspectAdmissionAttempt(actualAttempt)
+                ?: return failed(FailureCode.UNSUPPORTED, "Actual admission engine unavailable")
+            if (facts is Outcome.Failed) return facts
+            val actual = (facts as Outcome.Success).value
+            val id = actual.committedJob ?: return failed(FailureCode.AMBIGUOUS_OUTCOME, "Actual invocation has no confirmed queue record; no replay")
+            if (actual.request != pending.request) return failed(FailureCode.CHANGED, "Actual invocation request differs")
+            return synchronized(lock) {
+                if (current !== slot || slot.pending[attempt] !== pending || pending.returned?.let { it != id } == true)
+                    failed(FailureCode.AMBIGUOUS_OUTCOME, "Actual invocation/returned admission changed")
+                else { pending.resolved(id); slot.pending.remove(attempt); slot.receipts += JobAdmissionReceipt(attempt, id); slot.engine!!.retireAdmissionAttempt(actualAttempt); Outcome.Success(id) }
+            }
+        }
+        if (pending.exactInvocation && pending.returned == null)
+            return failed(FailureCode.AMBIGUOUS_OUTCOME, "No actual invocation witness; matching requests alone cannot identify this call")
+        val candidates = slot.engine?.inspectCommittedAdmissions(pending.request, pending.excluded, if (pending.returned != null) 1000 else 2)
             ?: return failed(FailureCode.UNSUPPORTED, "Job owner not captured")
         if (candidates is Outcome.Failed) return candidates
         val match = (candidates as Outcome.Success).value
-        if (match.truncated || match.ids.size != 1) return failed(FailureCode.AMBIGUOUS_OUTCOME, "Zero/multiple confirmed matching admissions; no replay")
+        if (match.truncated || (pending.returned == null && match.ids.size != 1) || (pending.returned != null && pending.returned !in match.ids))
+            return failed(FailureCode.AMBIGUOUS_OUTCOME, "No exact returned or unique confirmed admission; no replay")
         return synchronized(lock) {
             if (current !== slot || slot.pending[attempt] !== pending) return@synchronized failed(FailureCode.CHANGED, "Admission custody changed")
-            val id = match.ids.single()
+            val id = pending.returned ?: match.ids.single()
             if (pending.returned != null && pending.returned != id) return@synchronized failed(FailureCode.AMBIGUOUS_OUTCOME, "Returned ID differs from confirmed request; retain both facts")
             pending.resolved(id); slot.pending.remove(attempt); slot.receipts += JobAdmissionReceipt(attempt, id); Outcome.Success(id)
         }

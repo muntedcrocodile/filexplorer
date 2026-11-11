@@ -113,7 +113,8 @@ class RuntimeJobCustodyTest {
             f.backend.reportIds = true
             val runtime = owner.open().ok()
             val review = runtime.withServices { operations!!.prepare(f.offer(), f.explicit()).ok() }
-            Files.move(f.path, f.user.resolve("original-retained")); Files.writeString(f.path, "replacement")
+            // A real queue-save attempt fails before confirmation: zero matches is still UNKNOWN.
+            f.failSave = true
             assertTrue(runtime.withServices { operations!!.submit(review) } is Outcome.Failed)
             assertTrue(owner.shutdown() is Outcome.Failed)
             val original = owner.operationAdmissions().ok().single()
@@ -123,7 +124,7 @@ class RuntimeJobCustodyTest {
             assertTrue(owner.reconcileOperationAdmission(original.attempt) is Outcome.Failed)
             assertEquals(1, owner.inspectJobCustody().ok().pendingAdmissions)
             assertTrue(owner.open() is Outcome.Failed); assertEquals(0, f.backend.createCalls)
-            assertEquals("external source remains", Files.readString(f.user.resolve("original-retained")))
+            assertEquals("external source remains", Files.readString(f.path))
         } finally { owner.shutdown(); f.cleanup() }
     }
 

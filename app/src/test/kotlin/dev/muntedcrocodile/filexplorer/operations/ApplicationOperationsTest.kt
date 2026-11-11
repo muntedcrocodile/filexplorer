@@ -41,6 +41,59 @@ class ApplicationOperationsTest {
     private suspend fun fixture(wrap: (FileWorkspace) -> FileWorkspace = { it }, action: suspend (Fixture) -> Unit) {
         val f = Fixture(); try { f.open(wrap); withTimeout(15_000) { action(f) } } finally { f.cleanup() }
     }
+    @Test fun actualUnsupportedRefusalDoesNotStrandHealthyOwnerAndNextExplicitReviewWorks() = runBlocking { fixture { f ->
+        val supported = f.backend.implemented; f.backend.implemented = emptySet()
+        val review = f.model.prepare(f.offer(), f.choice()).ok(); assertTrue(f.model.submit(review) is Outcome.Failed)
+        val record = f.model.snapshots().single(); assertEquals(AdmissionPhase.REJECTED, record.phase); assertNull(record.actualJob)
+        assertEquals(0, f.custody.inspect().ok().pendingAdmissions); assertTrue(f.engine.jobs().ok().isEmpty()); assertEquals(0, f.backend.createCalls)
+        f.backend.implemented = supported
+        val next = f.model.prepare(f.offer(), f.choice()).ok(); val job = f.model.submit(next).ok(); assertEquals(JobState.COMPLETED, f.done(job).state)
+        assertEquals("real source bytes", Files.readString(f.output.resolve("raw β\n")))
+        f.model.shutdown(); f.custody.quiesce(f.lease).ok(); assertEquals(ApplicationCustodyPhase.EMPTY, f.custody.inspect().ok().phase)
+    } }
+    @Test fun callerFailureAndEmptyLookupAloneNeverBecomeActualNoAdmissionProof() = runBlocking { fixture({ delegate ->
+        object : FileWorkspace by delegate { override suspend fun submit(request: OperationRequest): Outcome<JobId> = Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Caller-created refusal")) }
+    }) { f ->
+        val review = f.model.prepare(f.offer(), f.choice()).ok(); assertTrue(f.model.submit(review) is Outcome.Failed)
+        assertEquals(AdmissionPhase.UNKNOWN, f.model.snapshots().single().phase); assertEquals(1, f.custody.inspect().ok().pendingAdmissions)
+        assertTrue(f.engine.jobs().ok().isEmpty()); f.model.shutdown(); assertTrue(f.custody.quiesce(f.lease) is Outcome.Failed)
+    } }
+    @Test fun facadeFailureAfterActualAdmissionReconcilesActualJobRatherThanInventingRejection() = runBlocking { fixture({ delegate ->
+        object : FileWorkspace by delegate { override suspend fun submit(request: OperationRequest): Outcome<JobId> {
+            val admitted = delegate.submit(request); check(admitted is Outcome.Success); return Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Lost caller result"))
+        } }
+    }) { f ->
+        val review = f.model.prepare(f.offer(), f.choice()).ok(); val actual = f.model.submit(review).ok()
+        assertEquals(AdmissionPhase.ADMITTED, f.model.snapshots().single().phase); assertEquals(actual, f.model.snapshots().single().actualJob)
+        assertEquals(JobState.COMPLETED, f.done(actual).state); assertEquals(0, f.custody.inspect().ok().pendingAdmissions)
+    } }
+    @Test fun cancelledBeforeActualFacadeDispatchCannotAdoptAnotherMatchingActualJob() = runBlocking {
+        val f = Fixture()
+        val queue = java.util.concurrent.LinkedBlockingQueue<Pair<kotlin.coroutines.CoroutineContext, Runnable>>()
+        val first = java.util.concurrent.atomic.AtomicBoolean(true)
+        val dispatcher = object : CoroutineDispatcher() {
+            override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+                if (first.compareAndSet(true, false)) queue.put(context to block) else Dispatchers.IO.dispatch(context, block)
+            }
+        }
+        var pending: Pair<kotlin.coroutines.CoroutineContext, Runnable>? = null; var pumped = false
+        try {
+            f.open { BackendFileWorkspace(BackendRegistry(listOf(f.backend)), f.engine, dispatcher) }
+            val review = f.model.prepare(f.offer(), f.choice()).ok()
+            val waiting = async { f.model.submit(review) }
+            pending = withContext(Dispatchers.IO) { checkNotNull(queue.poll(5, java.util.concurrent.TimeUnit.SECONDS)) }
+            val entered = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>()
+            f.backend.beforeCreate = { entered.complete(Unit); release.await() }
+            val other = f.engine.submit(review.request).ok(); entered.await()
+            val closing = async { f.model.shutdown() }
+            withTimeout(5000) { while (pending.first[Job]?.isActive != false) delay(2) }
+            pending.second.run(); pumped = true; closing.await()
+            try { waiting.await(); fail("Actual admission await must be cancelled") } catch (_: CancellationException) { }
+            assertEquals(listOf(other), f.engine.inspectCommittedAdmissions(review.request).ok().ids)
+            val actual = f.model.snapshots().single(); assertEquals(AdmissionPhase.UNKNOWN, actual.phase); assertNull(actual.actualJob)
+            assertEquals(1, f.custody.inspect().ok().pendingAdmissions); assertFalse(Files.exists(f.output.resolve("raw β\n")))
+        } finally { if (!pumped) pending?.second?.run(); f.cleanup() }
+    }
     @Test fun defaultStrongRefusesWeakAndExplicitObservedFreezesAllFactsAndSeparatePolicy() = runBlocking { fixture { f ->
         assertTrue(f.model.prepare(f.offer()) is Outcome.Failed)
         f.backend.reportIds = true; f.backend.reportRevisions = true; f.backend.reportMode = true
@@ -108,11 +161,11 @@ class ApplicationOperationsTest {
         val review = f.model.prepare(f.offer(), f.choice()).ok()
         Files.move(f.path, f.input.resolve("retained-original")); Files.writeString(f.path, "new occupant")
         assertTrue(f.model.submit(review) is Outcome.Failed)
-        val record = f.model.snapshots().single(); assertEquals(AdmissionPhase.UNKNOWN, record.phase)
+        val record = f.model.snapshots().single(); assertEquals(AdmissionPhase.REJECTED, record.phase)
         assertEquals(original.evidence, (record.request as OperationRequest.Copy).sources.single().expected)
         assertTrue(f.engine.jobs().ok().isEmpty()); assertEquals(0, f.backend.createCalls)
-        f.model.shutdown(); assertTrue(f.custody.quiesce(f.lease) is Outcome.Failed)
-        assertTrue(f.custody.reserve() is Outcome.Failed)
+        f.model.shutdown(); f.custody.quiesce(f.lease).ok()
+        assertEquals(ApplicationCustodyPhase.EMPTY, f.custody.inspect().ok().phase)
         assertEquals("real source bytes", Files.readString(f.input.resolve("retained-original")))
     } }
     @Test fun createRenameDeleteReviewsAreExactAndUnsupportedScopesNeverSubmit() = runBlocking { fixture { f ->

@@ -43,6 +43,26 @@ class DurableJobEngine private constructor(
     }
     private var confirmedAddresses = addressKeys()
     private var committedRequests = records.mapValues { canonicalOperationRequest(it.value.request) }
+    private val admissionRefusals = java.util.IdentityHashMap<JobAdmissionRefusal, JobAdmissionRefusalFacts>()
+    private data class CapturedAdmission(val request: OperationRequest, val id: JobId)
+    private val admissionAttempts = java.util.IdentityHashMap<JobAdmissionAttempt, CapturedAdmission>()
+    fun recognizesAdmissionAttempt(token: JobAdmissionAttempt, request: OperationRequest): Boolean = synchronized(admissionRefusals) {
+        admissionAttempts[token]?.request == request
+    }
+    /** A reserved ID is never exposed as a confirmed admission after a failed save. */
+    suspend fun inspectAdmissionAttempt(token: JobAdmissionAttempt): Outcome<JobAdmissionAttemptFacts> {
+        val actual = synchronized(admissionRefusals) { admissionAttempts[token] }
+            ?: return Outcome.Failed(Failure(FailureCode.CHANGED, "Admission attempt is foreign or retired"))
+        return mutex.withLock { Outcome.Success(JobAdmissionAttemptFacts(actual.request,
+            actual.id.takeIf { committedRequests[it] == actual.request })) }
+    }
+    fun retireAdmissionAttempt(token: JobAdmissionAttempt) { synchronized(admissionRefusals) { admissionAttempts.remove(token) } }
+    /** Actual issuer membership only; no journal IO, admission or file-operation authority. */
+    fun inspectAdmissionRefusal(token: JobAdmissionRefusal): Outcome<JobAdmissionRefusalFacts> = synchronized(admissionRefusals) {
+        admissionRefusals[token]?.let { Outcome.Success(it) }
+            ?: Outcome.Failed(Failure(FailureCode.CHANGED, "Admission refusal is foreign or retired"))
+    }
+    fun retireAdmissionRefusal(token: JobAdmissionRefusal) { synchronized(admissionRefusals) { admissionRefusals.remove(token) } }
 
     private val worker = scope.launch {
         try {
@@ -165,19 +185,49 @@ class DurableJobEngine private constructor(
       catch (e: IOException) { Outcome.Failed(Failure(FailureCode.IO, "Job journal unavailable")) }
       catch (_: IllegalArgumentException) { Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Invalid job request or binding")) }
 
-    override suspend fun submit(request: OperationRequest): Outcome<JobId> = port { submitFrozen(canonicalOperationRequest(freezeRequest(canonicalOperationRequest(request)))) }
-    private suspend fun submitObserved(request: OperationRequest): JobId {
+    override suspend fun submit(request: OperationRequest): Outcome<JobId> {
+        val capture = currentCoroutineContext()[JobAdmissionCapture]
+        var frozen: OperationRequest? = null
+        var recordAttempted = false
+        var claimed = false
+        val result = port {
+            if (capture != null) { claimed = capture.claim(); if (!claimed) reject(FailureCode.INVALID_INPUT, "Admission capture already used") }
+            val owned = canonicalOperationRequest(freezeRequest(canonicalOperationRequest(request)))
+            frozen = owned
+            submitFrozen(owned) { id ->
+                recordAttempted = true
+                if (capture != null) {
+                    val token = synchronized(admissionRefusals) {
+                        if (admissionRefusals.size + admissionAttempts.size >= 64) reject(FailureCode.UNSUPPORTED, "Admission capture capacity reached")
+                        JobAdmissionAttempt().also { admissionAttempts[it] = CapturedAdmission(owned, id) }
+                    }
+                    runCatching { capture.attempted(token) }
+                }
+            }
+        }
+        if (capture != null && claimed && result is Outcome.Failed && !recordAttempted) frozen?.let { owned ->
+            val token = synchronized(admissionRefusals) {
+                if (admissionRefusals.size + admissionAttempts.size >= 64) null else JobAdmissionRefusal().also {
+                    admissionRefusals[it] = JobAdmissionRefusalFacts(owned, result.failure.code)
+                }
+            }
+            if (token != null) runCatching { capture.rejected(token) } // never replace the actual refusal
+        }
+        return result
+    }
+    private suspend fun submitObserved(request: OperationRequest, recordAttempt: (JobId) -> Unit): JobId {
         val items = observedExecutor.prepare(request)
         val id = JobId(UUID.randomUUID().toString())
         mutex.withLock {
             requireUsable(); if (records.size >= 1000) reject(FailureCode.INVALID_INPUT, "Job history limit reached")
+            recordAttempt(id)
             records[id] = WorkJob(id, request, policy.mutationGuarantee, JobState.QUEUED, items)
             commit()
         }
         wake.trySend(Unit); return id
     }
-    private suspend fun submitFrozen(request: OperationRequest): JobId {
-        if (request.observedPathConsent() != null) return submitObserved(request)
+    private suspend fun submitFrozen(request: OperationRequest, recordAttempt: (JobId) -> Unit): JobId {
+        if (request.observedPathConsent() != null) return submitObserved(request, recordAttempt)
         var editorInput: ObservedObject? = null
         val sources = when (request) {
             is OperationRequest.Copy -> request.sources
@@ -262,6 +312,7 @@ class DurableJobEngine private constructor(
         }.toMutableList()
         mutex.withLock {
             if (records.size >= 1000) reject(FailureCode.INVALID_INPUT, "Job history limit reached")
+            recordAttempt(id)
             records[id] = WorkJob(id, canonicalOperationRequest(ownedRequest), policy.mutationGuarantee, JobState.QUEUED, items, binding = binding, plan = plan)
             commit()
         }

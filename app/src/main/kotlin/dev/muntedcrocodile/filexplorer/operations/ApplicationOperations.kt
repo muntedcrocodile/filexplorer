@@ -31,7 +31,7 @@ data class EditorOperationAvailability(val guarantee: EditorSaveGuarantee, val a
 class OperationReview internal constructor(internal val issuer: Any, val token: String, val request: OperationRequest,
     val semantics: OperationSemantics, val newJobPolicy: JobPolicy, val disclosures: List<String>,
     val originalSources: List<DirectoryEntry>, val chosenParent: DirectoryEntry?)
-enum class AdmissionPhase { SUBMITTING, ADMITTED, UNKNOWN }
+enum class AdmissionPhase { SUBMITTING, ADMITTED, REJECTED, UNKNOWN }
 enum class AdmissionPersistence { PROCESS_MEMORY_ONLY }
 data class OperationAdmission(val attempt: String, val request: OperationRequest, val phase: AdmissionPhase,
     val actualJob: JobId? = null, val failure: Failure? = null,
@@ -134,7 +134,7 @@ class ApplicationOperations internal constructor(private val custody: Applicatio
         admissions[attempt]?.let { admissions[attempt] = it.copy(phase = AdmissionPhase.ADMITTED, actualJob = id, failure = null) }; Unit
     }
     private fun unknown(attempt: String, failure: Failure) = synchronized(lock) {
-        admissions[attempt]?.takeUnless { it.phase == AdmissionPhase.ADMITTED }?.let { admissions[attempt] = it.copy(phase = AdmissionPhase.UNKNOWN, failure = failure) }; Unit
+        admissions[attempt]?.takeUnless { it.phase == AdmissionPhase.ADMITTED || it.phase == AdmissionPhase.REJECTED }?.let { admissions[attempt] = it.copy(phase = AdmissionPhase.UNKNOWN, failure = failure) }; Unit
     }
     private suspend fun admit(review: OperationReview): Outcome<JobId> {
         var held = false
@@ -145,11 +145,16 @@ class ApplicationOperations internal constructor(private val custody: Applicatio
             if (baseline is Outcome.Failed) { unknown(review.token, baseline.failure); return baseline }
             val ids = (baseline as Outcome.Success).value
             if (ids.truncated) return failure(FailureCode.AMBIGUOUS_OUTCOME, "Admission baseline is incomplete; no submission").also { unknown(review.token, it.failure) }
-            val hold = custody.hold(lease, review.token, review.request, ids.ids.toSet()) { resolved(review.token, it) }
+            val hold = custody.hold(lease, review.token, review.request, ids.ids.toSet(), exactInvocation = true, rejected = { code ->
+                synchronized(lock) { admissions[review.token]?.let { admission -> admissions[review.token] = admission.copy(phase = AdmissionPhase.REJECTED,
+                    failure = Failure(code, "Actual engine refused before attempting a queue record; no automatic retry")) } }
+            }) { resolved(review.token, it) }
             if (hold is Outcome.Failed) { unknown(review.token, hold.failure); return hold }; held = true
             currentCoroutineContext().ensureActive()
             val gateway = synchronized(lock) { files } ?: throw CancellationException("Original runtime closed")
-            val result = gateway.submit(review.request)
+            val result = withContext(dev.muntedcrocodile.filexplorer.jobs.JobAdmissionCapture(attempted = { custody.captureAttempt(lease, review.token, it) }) { custody.captureRefusal(lease, review.token, it) }) {
+                gateway.submit(review.request)
+            }
             // Actual returned ID is known before any further suspension/delivery.
             if (result is Outcome.Success) {
                 synchronized(lock) { admissions[review.token] = admissions.getValue(review.token).copy(actualJob = result.value) }
