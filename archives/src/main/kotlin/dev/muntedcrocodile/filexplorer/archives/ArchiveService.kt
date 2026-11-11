@@ -17,8 +17,9 @@ import org.tukaani.xz.XZInputStream
 
 /** Caller owns the dedicated app-private cache parent. No raw user-path access. */
 class ArchiveService(private val workspace:FileWorkspace,private val cacheParent:Path,private val limits:ArchiveLimits=ArchiveLimits()) {
- suspend fun open(container:Location,expected:ObjectEvidence?,format:ArchiveFormat,consent:ArchiveConsent,password:CharArray?=null):ArchiveSession=withContext(Dispatchers.IO) {
-  if(password!=null&&password.size>128)reject(ArchiveCode.LIMIT)
+ suspend fun open(container:Location,expected:ObjectEvidence?,format:ArchiveFormat,consent:ArchiveConsent,password:CharArray?=null):ArchiveSession {
+  val pass=ownedPassword(password)
+  try { return ownedArchiveIo {
   if(expected==null&&consent!=ArchiveConsent.EXPLICIT_UNVERSIONED_STAGING)reject(ArchiveCode.SOURCE_FAILED)
   val budget=Budget(limits,currentCoroutineContext()[Job]);val directory=privateDirectory(cacheParent,limits.cacheBytes)
   try {
@@ -31,9 +32,10 @@ class ArchiveService(private val workspace:FileWorkspace,private val cacheParent
    }
    if(expected!=null&&workspace.inspect(container).value().evidence!=expected)reject(ArchiveCode.SOURCE_FAILED)
    budget.check()
-   val session=ArchiveSession(workspace,directory,file,container,expected,format,password?.copyOf(),budget)
-   try{session.index();session}catch(e:Exception){session.close();throw e}
-  }catch(e:Exception){CacheQuota.remove(directory);if(e is CancellationException||e is ArchiveException)throw e;reject(ArchiveCode.CORRUPT_OR_PASSWORD)}
+   val session=ArchiveSession(workspace,directory,file,container,expected,format,pass,budget)
+   try{session.index();session}catch(e:Throwable){cleanupAfterFailure(e){session.close()};throw e}
+  }catch(e:Throwable){cleanupAfterFailure(e){CacheQuota.remove(directory)};if(e is CancellationException||e is ArchiveException)throw e;reject(ArchiveCode.CORRUPT_OR_PASSWORD)}
+  } } catch(e:Throwable){pass?.fill('\u0000');throw e}
  }
 }
 
@@ -146,11 +148,12 @@ class ArchiveSession internal constructor(private val workspace:FileWorkspace,pr
   indexed=rows.toList()
  }
  suspend fun list(emit:suspend(ArchiveMember)->Unit)=mutex.withLock {budget.bind(currentCoroutineContext()[Job]);check();for(member in indexed){check();emit(member)}}
- suspend fun materialize(member:ArchiveMember,rawOutputName:String=member.location.memberPath.removeSuffix("/").substringAfterLast('/')):PrivateArchiveOutput=withContext(Dispatchers.IO){mutex.withLock {
+ suspend fun materialize(member:ArchiveMember,rawOutputName:String=member.location.memberPath.removeSuffix("/").substringAfterLast('/')):PrivateArchiveOutput=ownedArchiveIo {mutex.withLock {
   budget.bind(currentCoroutineContext()[Job]);check();if(indexed.getOrNull(member.ordinal)!==member||!member.supported||member.directory)reject(ArchiveCode.UNSUPPORTED)
   if(rawOutputName.endsWith('/')||safeName(rawOutputName,budget.limits).size!=1)reject(ArchiveCode.UNSAFE)
-  val parent=privateDirectory(directory.parent,budget.limits.cacheBytes);val output=privateFile(parent,rawOutputName)
+  val parent=privateDirectory(directory.parent,budget.limits.cacheBytes)
   try {
+   val output=privateFile(parent,rawOutputName)
    val stream:InputStream=when(format){
     ArchiveFormat.ZIP -> {val z=zip();try{val input=z.getInputStream(z.fileHeaders[member.ordinal]);object:FilterInputStream(input){override fun close(){try{super.close()}finally{z.close()}}}}catch(e:Exception){z.close();throw e}}
     ArchiveFormat.SEVEN_Z -> {val s=seven();try{val input=s.getInputStream(s.entries.elementAt(member.ordinal));object:FilterInputStream(input){override fun close(){try{super.close()}finally{s.close()}}}}catch(e:Exception){s.close();throw e}}
@@ -163,18 +166,32 @@ class ArchiveSession internal constructor(private val workspace:FileWorkspace,pr
     };if(nbytes!=member.size)reject(ArchiveCode.CORRUPT_OR_PASSWORD);expanded+=nbytes
    } }
    syncPrivate(output);PrivateArchiveOutput(workspace,parent,output)
-  }catch(e:Exception){CacheQuota.remove(parent);if(e is CancellationException||e is ArchiveException)throw e;reject(ArchiveCode.CORRUPT_OR_PASSWORD)}
+  }catch(e:Throwable){cleanupAfterFailure(e){CacheQuota.remove(parent)};if(e is CancellationException||e is ArchiveException)throw e;reject(ArchiveCode.CORRUPT_OR_PASSWORD)}
  } }
  suspend fun openNested(member:ArchiveMember,nestedFormat:ArchiveFormat,consent:ArchiveConsent,password:CharArray?=null):ArchiveSession {
-  materialize(member,"nested.container").use { output ->
+  // Own the password before materialize's first dispatch. Intermediate cleanup or logical
+  // mapping failure must also release an already opened child, not discard its owner.
+  val pass=ownedPassword(password)
+  var output:PrivateArchiveOutput?=null
+  var child:ArchiveSession?=null
+  try {
+   output=materialize(member,"nested.container")
    val source=output.source()
-   return ArchiveService(workspace,directory.parent,budget.limits).open(source.location,source.expected,nestedFormat,consent,password).also { child ->
-    child.displayContainer=member.location
-    child.acquisitions=acquisitions+child.acquisitions
-    child.indexed=child.indexed.map{it.copy(location=Location.Archive(member.location,it.location.memberPath))}
+   child=ArchiveService(workspace,directory.parent,budget.limits).open(source.location,source.expected,nestedFormat,consent,pass)
+   child.displayContainer=member.location
+   child.acquisitions=acquisitions+child.acquisitions
+   child.indexed=child.indexed.map{it.copy(location=Location.Archive(member.location,it.location.memberPath))}
+   output.close();output=null
+   return child
+  }catch(failure:Throwable){
+   withContext(NonCancellable+Dispatchers.IO) {
+    cleanupAfterFailure(failure){child?.close()}
+    cleanupAfterFailure(failure){output?.close()}
    }
-  }
+   throw failure
+  }finally{pass?.fill('\u0000')}
  }
+
  override fun close(){closed=true;password?.fill('\u0000');CacheQuota.remove(directory)}
  override fun toString()="ArchiveSession([private snapshot])"
 }

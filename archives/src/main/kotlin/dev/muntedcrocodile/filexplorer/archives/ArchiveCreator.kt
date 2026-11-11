@@ -15,12 +15,17 @@ data class CreationSource(val rawName:String,val source:SourceObject)
 /** Generates a new immutable-by-ownership private regular output, no in-place archive edit.
  * User inputs are exclusively opened through FileWorkspace with original expected evidence. */
 class ArchiveCreator(private val workspace:FileWorkspace,private val privateCache:Path,private val limits:ArchiveLimits=ArchiveLimits()) {
- suspend fun create(inputs:List<CreationSource>,format:ArchiveFormat,outputName:String,consent:ArchiveConsent,password:CharArray?=null):PrivateArchiveOutput=withContext(Dispatchers.IO) {
-  if(format==ArchiveFormat.SEVEN_Z||password!=null&&format!=ArchiveFormat.ZIP)reject(ArchiveCode.UNSUPPORTED)
-  if(inputs.size !in 1..limits.entries||password!=null&&password.size !in 1..128||outputName.endsWith('/')||safeName(outputName,limits).size!=1)reject(ArchiveCode.LIMIT)
+ suspend fun create(inputs:List<CreationSource>,format:ArchiveFormat,outputName:String,consent:ArchiveConsent,password:CharArray?=null):PrivateArchiveOutput {
+  // Snapshot bounded caller data before the first suspension/dispatch. Validation and all
+  // later source IO use these same immutable elements, never the caller's mutable list.
+  val ownedInputs=inputs.take(limits.entries+1)
+  val pass=ownedPassword(password)
+  try { return ownedArchiveIo {
+  if(format==ArchiveFormat.SEVEN_Z||pass!=null&&format!=ArchiveFormat.ZIP)reject(ArchiveCode.UNSUPPORTED)
+  if(ownedInputs.size !in 1..limits.entries||pass!=null&&pass.isEmpty()||outputName.endsWith('/')||safeName(outputName,limits).size!=1)reject(ArchiveCode.LIMIT)
   val budget=Budget(limits,currentCoroutineContext()[Job])
   val names=java.util.TreeSet<String>()
-  for(input in inputs) {
+  for(input in ownedInputs) {
    if(input.rawName.endsWith('/'))reject(ArchiveCode.UNSAFE)
    val parts=safeName(input.rawName,limits);budget.check(input.rawName.length.toLong()*parts.size)
    val name=java.text.Normalizer.normalize(input.rawName,java.text.Normalizer.Form.NFC).lowercase(java.util.Locale.ROOT)
@@ -29,7 +34,7 @@ class ArchiveCreator(private val workspace:FileWorkspace,private val privateCach
    while(slash>=0){if(name.substring(0,slash) in names)reject(ArchiveCode.UNSAFE);slash=name.indexOf('/',slash+1)}
    names.add(name)
   }
-  val directory=privateDirectory(privateCache,limits.cacheBytes);val pass=password?.copyOf()
+  val directory=privateDirectory(privateCache,limits.cacheBytes)
   try {
    val path=privateFile(directory,outputName)
    var compressed=0L;var expanded=0L
@@ -56,7 +61,7 @@ class ArchiveCreator(private val workspace:FileWorkspace,private val privateCach
    }
    bounded.use { sink ->
     if(format==ArchiveFormat.ZIP) ZipOutputStream(sink,pass).use { zip ->
-     for(input in inputs){val size=size(input);val p=ZipParameters().apply {
+     for(input in ownedInputs){val size=size(input);val p=ZipParameters().apply {
       fileNameInZip=input.rawName;compressionMethod=CompressionMethod.DEFLATE;entrySize=size
       isEncryptFiles=pass!=null;if(pass!=null){encryptionMethod=EncryptionMethod.AES;aesKeyStrength=AesKeyStrength.KEY_STRENGTH_256}
      };zip.putNextEntry(p);copy(input,zip,size);zip.closeEntry()}
@@ -64,11 +69,12 @@ class ArchiveCreator(private val workspace:FileWorkspace,private val privateCach
      val compressedOut=when(format){ArchiveFormat.TAR_GZ->GZIPOutputStream(sink);ArchiveFormat.TAR_XZ->XZOutputStream(sink,LZMA2Options(1));else->sink}
      TarArchiveOutputStream(compressedOut,"UTF-8").use { tar ->
       tar.setLongFileMode(TarArchiveOutputStream.LONGFILE_GNU)
-      for(input in inputs){val size=size(input);val entry=TarArchiveEntry(input.rawName).apply { this.size=size; mode=420 };tar.putArchiveEntry(entry);copy(input,tar,size);tar.closeArchiveEntry()}
+      for(input in ownedInputs){val size=size(input);val entry=TarArchiveEntry(input.rawName).apply { this.size=size; mode=420 };tar.putArchiveEntry(entry);copy(input,tar,size);tar.closeArchiveEntry()}
      }
     }
    }
    syncPrivate(path);PrivateArchiveOutput(workspace,directory,path)
-  }catch(e:Exception){CacheQuota.remove(directory);if(e is CancellationException||e is ArchiveException)throw e;reject(ArchiveCode.CORRUPT_OR_PASSWORD)}finally{pass?.fill('\u0000')}
+  }catch(e:Throwable){cleanupAfterFailure(e){CacheQuota.remove(directory)};if(e is CancellationException||e is ArchiveException)throw e;reject(ArchiveCode.CORRUPT_OR_PASSWORD)}
+  } }finally{pass?.fill('\u0000')}
  }
 }
