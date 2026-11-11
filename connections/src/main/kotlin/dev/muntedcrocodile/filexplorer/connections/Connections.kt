@@ -97,8 +97,11 @@ class Connections private constructor(private val disk: PrivateState, private va
  @Synchronized fun forgetProfile(id: String, revision: Long): ConnectionResult<Unit> = result {
   record(id,revision); commit(state.copy(records=state.records - id)); revoke(id); memory.remove(id)?.close()
  }
- @Synchronized fun prepare(id: String): ConnectionResult<PreparedConnection> = result {
-  val r = record(id); prepared[id]?.removeAll { it.isClosed }; if ((prepared[id]?.size ?: 0) >= 128) fail(ConnectionCode.CONFLICT); r.profile.spec.validate() // static validation before secret/key acquisition
+ @Synchronized fun prepare(id: String): ConnectionResult<PreparedConnection> = prepareRecord(id,null)
+ /** Exact persisted revision is checked BEFORE secret/key acquisition. */
+ @Synchronized fun prepare(context: ConnectionAccountContext): ConnectionResult<PreparedConnection> = prepareRecord(context.profileId,context.revision)
+ private fun prepareRecord(id: String, revision: Long?): ConnectionResult<PreparedConnection> = result {
+  val r = record(id,revision); prepared[id]?.removeAll { it.isClosed }; if ((prepared[id]?.size ?: 0) >= 128) fail(ConnectionCode.CONFLICT); r.profile.spec.validate() // static validation before secret/key acquisition
   if (r.profile.spec.protocol == RemoteProtocol.SMB3 && org.slf4j.LoggerFactory.getILoggerFactory() !is org.slf4j.helpers.NOPLoggerFactory) fail(ConnectionCode.KEY_UNAVAILABLE)
   val secret = clearCredential(id)
   try {

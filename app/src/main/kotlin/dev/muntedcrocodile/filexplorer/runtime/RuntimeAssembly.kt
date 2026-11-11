@@ -38,14 +38,16 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                 val owned = ResourceStack(beforeClose)
                 try {
                     val private = PrivateRuntimeRoot(root()); owned.add("root") { private.close() }; checkpoint("root")
-                    val registry = BackendRegistry(backends())
-                    val jobs = AttachedJobs(configuration.jobs)
-                    val files = BackendFileWorkspace(registry, jobs)
                     val connectionStore = when (val result = Connections.open(private.directory("connections"), keys)) {
                         is ConnectionResult.Success -> result.value
                         is ConnectionResult.Failed -> error("Connection state unavailable")
                     }
                     owned.add("connections") { connectionStore.close() }; checkpoint("connections")
+                    val remotes = RuntimeRemotes(connectionStore)
+                    owned.add("remotes") { remotes.shutdown() }
+                    val registry = BackendRegistry(backends() + remotes.backends)
+                    val jobs = AttachedJobs(configuration.jobs)
+                    val files = BackendFileWorkspace(registry, jobs)
                     val drafts = FileDraftStore(private.directory("drafts")); owned.add("drafts") { drafts.close() }
                     val editor = EditorService(files, drafts, configuration.editor)
                     owned.remove("drafts"); owned.add("editor") { editor.close() }; checkpoint("editor")
@@ -60,7 +62,7 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                     val engine = DurableJobEngine.open(registry, durable, configuration.jobs)
                     owned.remove("journal"); owned.add("jobs") { engine.shutdown() }
                     jobs.attach(engine); checkpoint("jobs")
-                    ApplicationRuntime(RuntimeServices(files, workspace, editor, SearchService(files), archives, connectionStore, configuration.jobs, jobs::policy, terminals)) { owned.close() }
+                    ApplicationRuntime(RuntimeServices(files, workspace, editor, SearchService(files), archives, connectionStore, configuration.jobs, jobs::policy, terminals, remotes)) { owned.close() }
                         .also { opened = it }
                 } catch (failure: Throwable) {
                     withContext(NonCancellable) {
@@ -103,7 +105,7 @@ internal class ResourceStack(private val beforeClose: suspend (String) -> Unit =
     fun remove(name: String) { closers.remove(name) }
     suspend fun close() {
         var failed = false
-        val order = listOf("workspace", "workspace-store", "editor", "drafts", "jobs", "archives", "connections", "journal", "root")
+        val order = listOf("workspace", "workspace-store", "editor", "drafts", "jobs", "archives", "remotes", "connections", "journal", "root")
         for (name in order) {
             val close = closers[name] ?: continue
             if (name == "root" && failed) continue // retain global exclusion if some ownership is uncertain

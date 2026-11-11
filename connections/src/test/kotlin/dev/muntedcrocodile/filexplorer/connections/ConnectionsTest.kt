@@ -147,9 +147,9 @@ class ConnectionsTest {
   java.io.DataOutputStream(wire).apply { writeInt(11); write("ssh-ed25519".toByteArray()); writeInt(32); write(ByteArray(32){it.toByte()}) }
   val pin="ssh-ed25519 "+java.util.Base64.getEncoder().encodeToString(wire.toByteArray())
   Connections.open(path,keys).ok().use { s ->
-   val p=s.create(ConnectionSpec(RemoteProtocol.SFTP,"example.invalid",22,authentication=Authentication.PRIVATE_KEY,sshPins=listOf(pin)),approval).ok()
-   ConnectionCredentials("account",charArrayOf(),privateKey="supplied encrypted key bytes".toByteArray(),passphrase="phrase".toCharArray()).use { s.replaceCredentials(p.id,p.revision,it,true).ok() }
-   s.prepare(p.id).ok().use { assertNotNull(it.sftp); assertNull(it.webDav); assertEquals(p.id,it.sftp!!.endpoint.id.value) }
+   var p=s.create(ConnectionSpec(RemoteProtocol.SFTP,"example.invalid",22,authentication=Authentication.PRIVATE_KEY,sshPins=listOf(pin)),approval).ok()
+   ConnectionCredentials("account",charArrayOf(),privateKey="supplied encrypted key bytes".toByteArray(),passphrase="phrase".toCharArray()).use { p=s.replaceCredentials(p.id,p.revision,it,true).ok() }
+   s.prepare(p.id).ok().use { assertNotNull(it.sftp); assertNull(it.webDav); assertEquals(p.context.endpointId,it.sftp!!.endpoint.id) }
    val ca=javaClass.getResourceAsStream("/public-test-ca.pem")!!.use { it.readBytes() }
    val dav=s.create(ConnectionSpec(RemoteProtocol.HTTPS_WEBDAV,"example.invalid",443,privateCa=ca),approval).ok()
    ca.fill(0)

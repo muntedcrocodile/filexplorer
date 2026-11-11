@@ -1,0 +1,209 @@
+package dev.muntedcrocodile.filexplorer.runtime
+
+import dev.muntedcrocodile.filexplorer.connections.*
+import dev.muntedcrocodile.filexplorer.core.*
+import dev.muntedcrocodile.filexplorer.storage.*
+import dev.muntedcrocodile.filexplorer.jobs.FileJobJournal
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
+import org.junit.Assert.*
+import org.junit.Test
+import java.nio.file.*
+import java.util.IdentityHashMap
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.atomic.AtomicInteger
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+
+private fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error("Unexpected ${failure.code}")}
+private fun <T> ConnectionResult<T>.ok():T=when(this){is ConnectionResult.Success->value;is ConnectionResult.Failed->error("Unexpected $code")}
+/** Actual isolated disk IO behind injected protocol-address ports. This is route/lifetime
+ * evidence ONLY, not SFTP/SMB/DAV protocol, authentication, trust or Android acceptance. */
+class RuntimeRemotesTest {
+ private class Keys:CredentialKeys {
+  val keys=mutableMapOf<String,SecretKey>();var acquired=0
+  override fun create(id:String)=KeyGenerator.getInstance("AES").apply{init(256)}.generateKey().also{keys[id]=it;acquired++}
+  override fun existing(id:String)=keys.getValue(id).also{acquired++}
+ }
+ private class DiskRemote(val endpoint:RemoteEndpoint,val root:Path):StorageBackend by DiskBackend(),AutoCloseable {
+  val disk=DiskBackend();var inspectGate:(suspend()->Unit)?=null;var readGate:(suspend()->Unit)?=null;var stageGate:(suspend(StagedObject)->Unit)?=null
+  var inspectFailure:FailureCode?=null;var closeFails=false;var closed=false;var closes=0;var inspected=0;var writerCalls=0
+  val readers=linkedSetOf<ContentReader>();val writers=linkedSetOf<ContentWriter>();val stages=IdentityHashMap<StagedObject,StagedObject>()
+  override val id=when(endpoint.protocol){RemoteProtocol.SFTP->"sftp-v3-v1";RemoteProtocol.SMB3->"smb3-v1";RemoteProtocol.HTTPS_WEBDAV->"https-webdav-v1"}
+  override fun accepts(location:Location)=location is Location.Remote&&location.endpoint==endpoint
+  fun path(location:Location):Path {check(accepts(location));val raw=(location as Location.Remote).path.value;require(raw.split('/').none{it in setOf(".","..")});return root.resolve(raw.removePrefix("/"))}
+  fun local(location:Location)=disk.location(path(location))
+  fun remote(path:Path)=Location.Remote(endpoint,AbsolutePath("/"+root.relativize(path).toString()))
+  fun entry(value:DirectoryEntry)=value.copy(location=remote(disk.path(value.location)))
+  override suspend fun inspect(location:Location):Outcome<DirectoryEntry>{inspected++;inspectGate?.invoke();check(!closed);inspectFailure?.let{return Outcome.Failed(Failure(it,"Injected root refusal"))};return when(val value=disk.inspect(local(location))){is Outcome.Failed->value;is Outcome.Success->Outcome.Success(entry(value.value))}}
+  override suspend fun capabilities(location:Location)=disk.capabilities(local(location))
+  override suspend fun parent(location:Location)=Outcome.Success(if(path(location)==root)ParentNavigation.Boundary(BoundaryKind.ENDPOINT_ROOT,"Actual-disk fixture scope")else ParentNavigation.Available(remote(path(location).parent)))
+  override suspend fun list(location:Location,emit:suspend(ListingEvent)->Unit)=disk.list(local(location)){event->emit(if(event is ListingEvent.Entries)ListingEvent.Entries(event.entries.map(::entry))else event)}
+  override suspend fun openRead(location:Location,expected:ObjectEvidence?,offset:Long):Outcome<ContentReader>{
+   val opened=disk.openRead(local(location),expected,offset);if(opened is Outcome.Failed)return opened
+   val held=(opened as Outcome.Success).value
+   val reader=object:ContentReader{
+    override suspend fun read(buffer:ByteArray,offset:Int,length:Int):Int{readGate?.invoke();check(!closed);return held.read(buffer,offset,length)}
+    override fun close(){held.close();synchronized(readers){readers.remove(this)}}
+   };synchronized(readers){readers+=reader};return Outcome.Success(reader)
+  }
+  override suspend fun stage(parent:Location,operationId:String):Outcome<StagedObject>{
+   val actual=disk.stage(local(parent),operationId).ok();val stage=actual.copy(backendId=id,location=remote(disk.path(actual.location)))
+   stages[stage]=actual;stageGate?.invoke(stage);return Outcome.Success(stage)
+  }
+  override suspend fun openWrite(stage:StagedObject,resume:ResumePoint?):Outcome<ContentWriter>{
+   writerCalls++;check(!closed);val actual=stages[stage]?:return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original stage instance required"))
+   val raw=disk.openWrite(actual,resume).ok();val writer=object:ContentWriter{
+    override suspend fun write(buffer:ByteArray,offset:Int,length:Int){check(!closed);raw.write(buffer,offset,length)}
+    override suspend fun checkpoint()=raw.checkpoint()
+    override fun close(){raw.close();synchronized(writers){writers.remove(this)}}
+   };synchronized(writers){writers+=writer};return Outcome.Success(writer)
+  }
+  override suspend fun create(parent:Location,rawName:String,kind:CreationKind):Outcome<DirectoryEntry> = when(val value=disk.create(local(parent),rawName,kind)){is Outcome.Failed->value;is Outcome.Success->Outcome.Success(entry(value.value))}
+  override fun close(){closes++;closed=true;synchronized(readers){readers.toList()}.forEach{it.close()};synchronized(writers){writers.toList()}.forEach{it.close()};if(closeFails)throw java.io.IOException("Injected close failure; never expose this detail")}
+ }
+ private class Fixture {
+  val parent=Files.createTempDirectory("runtime-routes-");val diskRoot=Files.createDirectory(parent.resolve("data"));val keys=Keys();val store=Connections.open(parent.resolve("profiles"),keys).ok()
+  var nextRoot=diskRoot;var setup:(DiskRemote)->Unit={};val clients=mutableListOf<DiskRemote>();val factories=AtomicInteger()
+  val remotes=RuntimeRemotes(store,RemoteBackendFactory{p->factories.incrementAndGet();val client=DiskRemote(p.endpoint,nextRoot);setup(client);clients+=client;OwnedRemoteBackend(client){client.close()}})
+  val files=BackendFileWorkspace(BackendRegistry(remotes.backends))
+  suspend fun profile(protocol:RemoteProtocol=RemoteProtocol.HTTPS_WEBDAV):SavedConnection {
+   val pinBytes=java.io.ByteArrayOutputStream();java.io.DataOutputStream(pinBytes).apply{writeInt(11);write("ssh-ed25519".toByteArray());writeInt(32);write(ByteArray(32))}
+   val pin="ssh-ed25519 "+java.util.Base64.getEncoder().encodeToString(pinBytes.toByteArray())
+   val spec=ConnectionSpec(protocol,"example.invalid",if(protocol==RemoteProtocol.SFTP)22 else if(protocol==RemoteProtocol.SMB3)445 else 443,if(protocol==RemoteProtocol.SMB3)"files"else null,sshPins=if(protocol==RemoteProtocol.SFTP)listOf(pin)else emptyList())
+   val p=store.create(spec,TrustApproval.EXPLICIT_CALLER_APPROVAL).ok();return ConnectionCredentials("private-account",charArrayOf('p')).use{store.replaceCredentials(p.id,p.revision,it).ok()}
+  }
+  fun root(p:SavedConnection)=Location.Remote(RemoteEndpoint(p.context.endpointId,p.spec.protocol,p.spec.host,p.spec.port,p.spec.share),AbsolutePath("/"))
+  suspend fun done(){try{remotes.shutdown()}catch(_:RemoteRouteException){/* Tests deliberately retain attention, not claim cleanup success. */};clients.filter{!it.closed}.forEach{it.closeFails=false;it.close()};store.close();Files.walk(parent).use{it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists)}}
+ }
+ private suspend fun fixture(block:suspend CoroutineScope.(Fixture)->Unit)=coroutineScope{val f=Fixture();try{withTimeout(15000){block(f)}}finally{f.done()}}
+ private fun <T> Outcome<T>.failed(code:FailureCode){assertTrue(this is Outcome.Failed);assertEquals(code,(this as Outcome.Failed).failure.code)}
+ private suspend fun read(reader:ContentReader):String=reader.use{val bytes=ByteArray(256);val count=it.read(bytes);check(count>0);String(bytes,0,count)}
+
+ @Test fun allThreeProtocolPortsUseActualDiskBytesAndStableExactRevisionContext()=runBlocking{fixture{f->
+  Files.writeString(f.diskRoot.resolve(".雪%20"),"actual disk payload")
+  assertEquals(0,f.factories.get());assertTrue(f.remotes.states.value.isEmpty());assertTrue(f.remotes.availability is CapabilitySupport.Unavailable)
+  for(protocol in RemoteProtocol.entries){
+   val p=f.profile(protocol);val root=f.root(p);f.files.inspect(root).failed(FailureCode.DISCONNECTED);val route=f.remotes.connect(p.context).ok()
+   assertEquals(root,f.remotes.states.value.getValue(route).root!!.location);assertEquals(RemoteRoutePhase.ACTIVE,f.remotes.states.value.getValue(route).phase)
+   val rows=mutableListOf<DirectoryEntry>();f.files.list(root){if(it is ListingEvent.Entries)rows+=it.entries}.ok();assertEquals(listOf(".雪%20"),rows.map{it.rawName})
+   assertEquals(p.context.endpointId,(rows.single().location as Location.Remote).endpoint.id);assertEquals("actual disk payload",read(f.files.openRead(rows.single().location,rows.single().evidence).ok()))
+   assertTrue(f.files.parent(root).ok() is ParentNavigation.Boundary);f.remotes.disconnect(route).ok();assertTrue(f.remotes.states.value.isEmpty())
+  };assertEquals(3,f.factories.get())
+ }}
+ @Test fun unqualifiedTamperedAndOtherRevisionEndpointsRefuseBeforeChildCalls()=runBlocking{fixture{f->
+  val p=f.profile();val root=f.root(p);f.remotes.connect(p.context).ok();val child=f.clients.single();val calls=child.inspected
+  f.files.inspect(root.copy(endpoint=root.endpoint.copy(id=EndpointId(p.id)))).failed(FailureCode.UNSUPPORTED)
+  f.files.inspect(root.copy(endpoint=root.endpoint.copy(port=8443))).failed(FailureCode.DISCONNECTED)
+  f.files.inspect(root.copy(endpoint=root.endpoint.copy(id=ConnectionAccountContext(p.id,p.revision+1).endpointId))).failed(FailureCode.DISCONNECTED)
+  assertEquals(calls,child.inspected);assertEquals(1,f.factories.get())
+ }}
+ @Test fun probingRouteIsNotVisibleThroughSharedFacadeAndChangedRevisionNeverActivates()=runBlocking{fixture{f->
+  val p=f.profile();val entered=CompletableDeferred<Unit>();val release=CompletableDeferred<Unit>();f.setup={it.inspectGate={entered.complete(Unit);release.await()}}
+  val connecting=async{f.remotes.connect(p.context)};entered.await();assertEquals(RemoteRoutePhase.PROBING,f.remotes.states.value.values.single().phase)
+  f.files.inspect(f.root(p)).failed(FailureCode.DISCONNECTED);assertEquals(1,f.clients.single().inspected)
+  ConnectionCredentials("replacement",charArrayOf('q')).use{f.store.replaceCredentials(p.id,p.revision,it).ok()};release.complete(Unit)
+  connecting.await().failed(FailureCode.CHANGED);assertTrue(f.clients.single().closed);assertTrue(f.remotes.states.value.isEmpty())
+ }}
+ @Test fun sourceChangeChecksRemainExactAcrossExplicitReconnectSameRevision()=runBlocking{fixture{f->
+  val path=Files.writeString(f.diskRoot.resolve("file"),"original");val p=f.profile();val root=f.root(p);val first=f.remotes.connect(p.context).ok();val location=root.copy(path=AbsolutePath("/file"));val expected=f.files.inspect(location).ok().evidence
+  f.remotes.disconnect(first).ok();f.files.inspect(location).failed(FailureCode.DISCONNECTED);Files.writeString(path,"changed actual bytes")
+  val second=f.remotes.connect(p.context).ok();assertNotEquals(first,second);assertEquals(root,f.remotes.states.value.getValue(second).root!!.location)
+  f.files.openRead(location,expected).failed(FailureCode.CHANGED)
+  assertEquals("changed actual bytes",read(f.files.openRead(location,f.files.inspect(location).ok().evidence).ok()))
+ }}
+ @Test fun accountEditStopsNewCallsButAlreadyAcquiredReaderStaysOnOriginalHolder()=runBlocking{fixture{f->
+  Files.writeString(f.diskRoot.resolve("file"),"original account bytes");val p=f.profile();val route=f.remotes.connect(p.context).ok();val location=f.root(p).copy(path=AbsolutePath("/file"));val reader=f.files.openRead(location,f.files.inspect(location).ok().evidence).ok()
+  val next=ConnectionCredentials("new-account",charArrayOf('q')).use{f.store.replaceCredentials(p.id,p.revision,it).ok()};f.remotes.refreshContexts()
+  assertEquals(RemoteRoutePhase.NO_NEW_CALLS,f.remotes.states.value.getValue(route).phase);f.files.inspect(location).failed(FailureCode.DISCONNECTED)
+  val other=Files.createDirectory(f.parent.resolve("other account"));Files.writeString(other.resolve("file"),"different account bytes");f.nextRoot=other
+  val newRoute=f.remotes.connect(next.context).ok();assertNotEquals(f.root(p).endpoint.id,f.root(next).endpoint.id)
+  assertEquals("original account bytes",read(reader));assertEquals("different account bytes",read(f.files.openRead(f.root(next).copy(path=AbsolutePath("/file")),null).ok()))
+  assertEquals(0,f.remotes.states.value.getValue(route).streams);f.remotes.disconnect(route).ok();f.remotes.disconnect(newRoute).ok()
+ }}
+ @Test fun disconnectCancelsAndJoinsBlockedReaderAndClosesActualDiskHandle()=runBlocking{fixture{f->
+  Files.writeString(f.diskRoot.resolve("file"),"bytes");val p=f.profile();val entered=CompletableDeferred<Unit>();f.setup={it.readGate={entered.complete(Unit);awaitCancellation()}}
+  val route=f.remotes.connect(p.context).ok();val reader=f.files.openRead(f.root(p).copy(path=AbsolutePath("/file")),null).ok();val job=async{runCatching{reader.read(ByteArray(8))}};entered.await()
+  f.remotes.disconnect(route).ok();assertEquals(FailureCode.DISCONNECTED,(job.await().exceptionOrNull() as RemoteRouteException).code);assertFalse(job.isCancelled);assertTrue(f.clients.single().readers.isEmpty());assertTrue(f.remotes.states.value.isEmpty())
+  try{reader.read(ByteArray(8));fail("Closed holder read accepted")}catch(e:RemoteRouteException){assertEquals(FailureCode.DISCONNECTED,e.code)}
+ }}
+ @Test fun originalStageInstanceCannotResolveIntoReconnectedSameContext()=runBlocking{fixture{f->
+  val p=f.profile(RemoteProtocol.SFTP);val root=f.root(p);val route=f.remotes.connect(p.context).ok();val port=f.remotes.backends.single{it.accepts(root)};val stage=port.stage(root,"stage-owner").ok()
+  val path=f.clients.single().path(stage.location);assertTrue(Files.exists(path));port.openWrite(stage.copy(),null).failed(FailureCode.UNSUPPORTED)
+  assertEquals(0,f.clients.single().writerCalls);f.remotes.disconnect(route).ok();assertEquals(RemoteRoutePhase.CLOSED_HELD,f.remotes.states.value.getValue(route).phase)
+  f.remotes.connect(p.context).ok();port.openWrite(stage,null).failed(FailureCode.DISCONNECTED);assertEquals(0,f.clients.last().writerCalls);assertTrue(Files.exists(path))
+  assertEquals(stage.location,f.remotes.states.value.getValue(route).attempts.single().actual)
+  try{f.remotes.shutdown();fail("Unreconciled partial discarded")}catch(_:RemoteRouteException){}
+ }}
+ @Test fun stageWriterUsesExactOriginalBackendAndRealBytesNeverInventsPublicationDurability()=runBlocking{fixture{f->
+  val p=f.profile(RemoteProtocol.SMB3);val root=f.root(p);val route=f.remotes.connect(p.context).ok();val port=f.remotes.backends.single{it.accepts(root)};val stage=port.stage(root,"write-owner").ok()
+  port.openWrite(stage,null).ok().use{it.write("actual written bytes".toByteArray());it.checkpoint()}
+  assertEquals("actual written bytes",Files.readString(f.clients.single().path(stage.location)));port.openWrite(stage,null).failed(FailureCode.UNSUPPORTED)
+  assertEquals(RemoteAttemptPhase.RETAINED_PARTIAL,f.remotes.states.value.getValue(route).attempts.single().phase)
+  val rootEntry=f.files.inspect(root).ok();val binding=DirectoryBinding(DirectoryIdentity(root,rootEntry.evidence.objectToken!!))
+  port.stage(binding,"bound-output",MutationGuarantee.CHECKED).failed(FailureCode.UNSUPPORTED);assertTrue(port.observedPathCapabilities().isEmpty())
+ }}
+ @Test fun cancelledStageAttemptKeepsUnknownEffectAndParentWithoutGuessingRandomAddress()=runBlocking{fixture{f->
+  val p=f.profile(RemoteProtocol.SFTP);val entered=CompletableDeferred<Unit>();f.setup={it.stageGate={entered.complete(Unit);awaitCancellation()}}
+  val route=f.remotes.connect(p.context).ok();val root=f.root(p);val port=f.remotes.backends.single{it.accepts(root)};val job=launch{port.stage(root,"cancel-stage")};entered.await();job.cancelAndJoin()
+  val attempt=f.remotes.states.value.getValue(route).attempts.single();assertEquals(RemoteAttemptPhase.UNKNOWN_REMOTE_EFFECT,attempt.phase);assertNull(attempt.actual);assertEquals(root,attempt.requested);assertEquals("cancel-stage",attempt.operationId)
+  assertEquals(1,Files.list(f.diskRoot).use{it.count()});f.remotes.disconnect(route).ok();assertEquals(RemoteRoutePhase.CLOSED_HELD,f.remotes.states.value.getValue(route).phase)
+ }}
+ @Test fun firstCloseFailureIsStickyAndCannotBeErasedByLaterNoOpClose()=runBlocking{fixture{f->
+  val p=f.profile();f.setup={it.closeFails=true};val route=f.remotes.connect(p.context).ok()
+  f.remotes.disconnect(route).failed(FailureCode.IO);assertEquals(RemoteRoutePhase.CLOSE_FAILED,f.remotes.states.value.getValue(route).phase);assertEquals(1,f.clients.single().closes)
+  f.clients.single().closeFails=false;f.remotes.disconnect(route).failed(FailureCode.IO);f.remotes.connect(p.context).failed(FailureCode.CONFLICT);assertEquals(1,f.clients.single().closes)
+  try{f.remotes.shutdown();fail("Failed closure released")}catch(_:RemoteRouteException){}
+ }}
+ @Test fun failedProbeClosesAcquiredClientAndStalePrepareDoesNotConstructClient()=runBlocking{fixture{f->
+  val p=f.profile();f.setup={it.inspectFailure=FailureCode.DENIED};f.remotes.connect(p.context).failed(FailureCode.DENIED);assertEquals(1,f.clients.single().closes);assertTrue(f.remotes.states.value.isEmpty())
+  val updated=ConnectionCredentials("new",charArrayOf('q')).use{f.store.replaceCredentials(p.id,p.revision,it).ok()};f.remotes.connect(p.context).failed(FailureCode.CHANGED);assertEquals(1,f.factories.get())
+  f.setup={};f.remotes.connect(updated.context).ok()
+ }}
+ @Test fun repeatedCleanReconnectDoesNotExhaustHolderCapacity()=runBlocking{fixture{f->
+  val p=f.profile();repeat(40){val h=f.remotes.connect(p.context).ok();f.remotes.disconnect(h).ok()};assertTrue(f.remotes.states.value.isEmpty());assertEquals(40,f.clients.size)
+ }}
+ @Test fun concurrentSameContextConnectIsReservedBeforeBackendConstructionCompletes()=runBlocking{fixture{f->
+  val p=f.profile();val entered=CompletableDeferred<Unit>();val release=java.util.concurrent.CountDownLatch(1)
+  f.setup={entered.complete(Unit);check(release.await(5,java.util.concurrent.TimeUnit.SECONDS))}
+  val first=async{f.remotes.connect(p.context)}
+  try{entered.await();f.remotes.connect(p.context).failed(FailureCode.CONFLICT);assertEquals(1,f.factories.get())}finally{release.countDown()}
+  first.await().ok();assertEquals(1,f.remotes.states.value.size)
+ }}
+ @Test fun disconnectDuringPrivateProbeJoinsOnlyScopedCallWithoutKillingCaller()=runBlocking{fixture{f->
+  val p=f.profile();val entered=CompletableDeferred<Unit>();f.setup={it.inspectGate={entered.complete(Unit);awaitCancellation()}}
+  val connect=async{f.remotes.connect(p.context)};entered.await();val route=f.remotes.states.value.keys.single()
+  f.remotes.disconnect(route).ok();connect.await().failed(FailureCode.DISCONNECTED);assertFalse(connect.isCancelled);assertTrue(f.remotes.states.value.isEmpty())
+ }}
+ private class Delivery:CoroutineDispatcher(){val queue=LinkedBlockingQueue<Runnable>();override fun dispatch(context:kotlin.coroutines.CoroutineContext,block:Runnable){queue.put(block)};fun next()=queue.poll(5,java.util.concurrent.TimeUnit.SECONDS)?:error("Caller dispatch did not arrive")}
+ @Test fun cancelledActiveConnectReturnIsDiscoverableAndRetainsActualRootObservation()=runBlocking{fixture{f->
+  val p=f.profile();val entered=CompletableDeferred<Unit>();val release=CompletableDeferred<Unit>();f.setup={it.inspectGate={entered.complete(Unit);release.await()}}
+  val dispatcher=Delivery();val caller=launch(dispatcher){f.remotes.connect(p.context);error("Return should be discarded")}
+  dispatcher.next().run();entered.await();release.complete(Unit);val response=dispatcher.next();caller.cancel();response.run();while(!caller.isCompleted)dispatcher.next().run();caller.join()
+  val owned=f.remotes.states.value.values.single();assertEquals(RemoteRoutePhase.ACTIVE,owned.phase);assertEquals(f.root(p),owned.root!!.location);assertFalse(f.clients.single().closed);f.remotes.disconnect(owned.handle).ok()
+ }}
+ @Test fun callbackCancellationRemainsOriginalAndNeverBecomesDisconnectedFailure()=runBlocking{fixture{f->
+  Files.writeString(f.diskRoot.resolve("file"),"bytes");val p=f.profile();val route=f.remotes.connect(p.context).ok();val cancelled=CancellationException("Caller callback cancellation")
+  try{f.files.list(f.root(p)){throw cancelled};fail("Callback cancellation swallowed")}catch(e:CancellationException){
+   var cause:Throwable?=e;var original=false;repeat(16){if(cause===cancelled)original=true;cause=cause?.cause};assertTrue(original)
+  }
+  assertTrue(currentCoroutineContext().isActive);assertEquals(RemoteRoutePhase.ACTIVE,f.remotes.states.value.getValue(route).phase);assertEquals(0,f.remotes.states.value.getValue(route).calls)
+ }}
+ @Test fun discardedOuterReaderReturnRetainsActualOwnedStreamUntilExplicitDisconnect()=runBlocking{fixture{f->
+  Files.writeString(f.diskRoot.resolve("file"),"bytes");val p=f.profile();val route=f.remotes.connect(p.context).ok();val ready=CompletableDeferred<Unit>();val release=CompletableDeferred<Unit>();val dispatcher=Delivery()
+  val caller=launch(dispatcher){withContext(Dispatchers.IO){val reader=f.files.openRead(f.root(p).copy(path=AbsolutePath("/file")),null).ok();ready.complete(Unit);release.await();reader};error("Return should be discarded")}
+  dispatcher.next().run();ready.await();release.complete(Unit);val reply=dispatcher.next();caller.cancel();reply.run();caller.join()
+  assertEquals(1,f.remotes.states.value.getValue(route).streams);assertEquals(1,f.clients.single().readers.size)
+  f.remotes.disconnect(route).ok();assertTrue(f.clients.single().readers.isEmpty());assertTrue(f.remotes.states.value.isEmpty())
+ }}
+ @Test fun actualRuntimeCompositionRegistersNoNetworkOrSecretAcquisitionAndClosesRemotesBeforeStore()=runBlocking{
+  val parent=Files.createTempDirectory("runtime-route-composition-");val keys=Keys();val disk=DiskBackend();val closed=mutableListOf<String>()
+  val owner=ApplicationRuntimeOwner(RuntimeAssembly({parent.resolve("runtime")},{listOf(disk)},{FileJobJournal(it.resolve("host"))},keys,beforeClose={closed+=it}))
+  try{
+   val runtime=owner.open().ok();runtime.withServices{assertNotNull(remotes);assertTrue(remotes!!.states.value.isEmpty());assertTrue(remoteBackends is CapabilitySupport.Unavailable)
+    val bare=Location.Remote(RemoteEndpoint(EndpointId("unqualified"),RemoteProtocol.SFTP,"example.invalid",22),AbsolutePath("/"));files.inspect(bare).failed(FailureCode.UNSUPPORTED)}
+   assertEquals(0,keys.acquired);assertEquals(0,disk.inspections);owner.shutdown().ok();assertTrue(closed.indexOf("jobs")<closed.indexOf("remotes"));assertTrue(closed.indexOf("remotes")<closed.indexOf("connections"));assertTrue(closed.indexOf("connections")<closed.indexOf("root"))
+   val reopened=owner.open().ok();reopened.withServices{assertTrue(remotes!!.states.value.isEmpty())};owner.shutdown().ok()
+  }finally{owner.shutdown();Files.walk(parent).use{it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists)}}
+ }
+}

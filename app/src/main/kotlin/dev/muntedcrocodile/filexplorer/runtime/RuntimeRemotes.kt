@@ -1,0 +1,291 @@
+package dev.muntedcrocodile.filexplorer.runtime
+
+import dev.muntedcrocodile.filexplorer.connections.*
+import dev.muntedcrocodile.filexplorer.core.*
+import dev.muntedcrocodile.filexplorer.remote.*
+import dev.muntedcrocodile.filexplorer.storage.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import java.io.IOException
+import java.time.Instant
+import java.util.IdentityHashMap
+import java.util.UUID
+
+@JvmInline value class RemoteRouteHandle(val value:String) { init { require(UUID.fromString(value).toString()==value) } }
+enum class RemoteRoutePhase { PROBING, ACTIVE, NO_NEW_CALLS, CLOSING, CLOSED_HELD, CLOSE_FAILED }
+enum class RemoteAttemptPhase { UNKNOWN_REMOTE_EFFECT, RETURNED_RESULT, RETAINED_PARTIAL }
+data class RemoteMutationAttempt(val id:String,val verb:String,val requested:Location,val operationId:String?,val requestedParent:Location?=null,val rawName:String?=null,
+ val phase:RemoteAttemptPhase=RemoteAttemptPhase.UNKNOWN_REMOTE_EFFECT,val actual:Location?=null)
+data class RemoteRouteSnapshot(val handle:RemoteRouteHandle,val context:ConnectionAccountContext,val endpoint:RemoteEndpoint,
+ val phase:RemoteRoutePhase,val root:DirectoryEntry?,val calls:Int,val streams:Int,val stages:Int,
+ val attempts:List<RemoteMutationAttempt>,val failure:Failure?) {
+ override fun toString()="RemoteRouteSnapshot(handle=$handle, context=$context, phase=$phase)"
+}
+/** Safe errors contain no library exception/cause, credentials or user/server response text. */
+class RemoteRouteException(val code:FailureCode):IOException("Remote route: ${code.name}")
+internal class OwnedRemoteBackend(val backend:StorageBackend,val close:()->Unit)
+internal fun interface RemoteBackendFactory { fun create(prepared:PreparedConnection):OwnedRemoteBackend }
+
+/** Application runtime custody. Construction registers pure forwarding ports only: no disk,
+ * secret/key acquisition, DNS, socket, trust discovery or reconnection. Endpoint IDs are stable
+ * profile+revision contexts; the UUID of each holder is PRIVATE transport/resource lifetime. */
+class RuntimeRemotes internal constructor(private val connections:Connections,
+ private val factory:RemoteBackendFactory=RemoteBackendFactory { p ->
+  val backend:StorageBackend=when {
+   p.sftp!=null->SftpStorageBackend(listOf(p.sftp!!))
+   p.smb!=null->SmbStorageBackend(listOf(p.smb!!))
+   p.webDav!=null->WebDavStorageBackend(listOf(p.webDav!!))
+   else->throw IllegalArgumentException("Unsupported profile")
+  }
+  OwnedRemoteBackend(backend){(backend as AutoCloseable).close()}
+ }) {
+ companion object { const val MAX_ROUTES=16;const val MAX_CALLS=64;const val MAX_STREAMS=64;const val MAX_ATTEMPTS=64;const val MAX_ATTEMPT_UNITS=1048576L }
+ private class Reject(val code:FailureCode):Exception()
+ private class RouteDisconnect:CancellationException("Explicit remote route disconnect")
+ private class Holder(val handle:RemoteRouteHandle,val prepared:PreparedConnection,val owned:OwnedRemoteBackend,val rootLocation:Location.Remote) {
+  val context=prepared.context;val endpoint=prepared.endpoint
+  var phase=RemoteRoutePhase.PROBING;var root:DirectoryEntry?=null;var failure:Failure?=null
+  val calls=linkedMapOf<String,Job>();val resources=linkedSetOf<Resource>();val attempts=linkedMapOf<String,RemoteMutationAttempt>()
+  val closeLock=Mutex();var backendClosed=false
+ }
+ private class StageOwner(val holder:Holder,val attempt:String,var consumed:Boolean=false)
+ private interface Resource:AutoCloseable { val holder:Holder;fun discardAfterClose() }
+ private val lock=Any();private val holders=linkedMapOf<RemoteRouteHandle,Holder>()
+ private val active=mutableMapOf<RemoteEndpoint,Holder>();private val stages=IdentityHashMap<StagedObject,StageOwner>()
+ private var opening=0;private val pendingContexts=mutableSetOf<ConnectionAccountContext>();private var pendingStreams=0;private var closed=false
+ private val mutable=MutableStateFlow<Map<RemoteRouteHandle,RemoteRouteSnapshot>>(emptyMap())
+ val states:StateFlow<Map<RemoteRouteHandle,RemoteRouteSnapshot>> = mutable.asStateFlow()
+ internal val backends:List<StorageBackend> = RemoteProtocol.entries.map { Port(it) }
+ val availability:CapabilitySupport get()=synchronized(lock){if(holders.values.any{it.phase==RemoteRoutePhase.ACTIVE})CapabilitySupport.Supported else CapabilitySupport.Unavailable("Explicitly connect an exact saved profile revision; no active remote route")}
+ private fun failure(code:FailureCode)=Failure(code,"Remote route unavailable, changed or retained for attention")
+ private fun denied(code:FailureCode):Nothing=throw Reject(code)
+ private fun id()=UUID.randomUUID().toString()
+ private fun publish() {
+  mutable.value=java.util.Collections.unmodifiableMap(holders.mapValues { (_,h)->RemoteRouteSnapshot(h.handle,h.context,h.endpoint,h.phase,h.root,h.calls.size,h.resources.size,
+   stages.values.count{it.holder===h&&!it.consumed},java.util.Collections.unmodifiableList(h.attempts.values.toList()),h.failure) })
+ }
+ private fun contextFailure(context:ConnectionAccountContext):FailureCode?=when(val rows=connections.list()) {
+  is ConnectionResult.Failed->code(rows.code)
+  is ConnectionResult.Success->{val profile=rows.value.firstOrNull{it.id==context.profileId};when{profile==null->FailureCode.NOT_FOUND;profile.revision!=context.revision->FailureCode.CHANGED;else->null}}
+ }
+ private fun current(context:ConnectionAccountContext)=contextFailure(context)==null
+ /** UI calls after a successful profile/credential/trust edit; new-call admission also always
+  * performs this check. Existing leased IO keeps its exact original holder. */
+ fun refreshContexts(){synchronized(lock){for(h in holders.values)if(h.phase==RemoteRoutePhase.ACTIVE&&!current(h.context)){h.phase=RemoteRoutePhase.NO_NEW_CALLS;active.remove(h.endpoint,h)};publish()}}
+ private fun choose(location:Location):Holder=synchronized(lock){
+  if(closed)denied(FailureCode.DISCONNECTED)
+  val remote=location as? Location.Remote?:denied(FailureCode.INVALID_INPUT)
+  if(remote.path.value.length>16384)denied(FailureCode.UNSUPPORTED)
+  val context=ConnectionAccountContext.fromEndpointId(remote.endpoint.id)?:denied(FailureCode.UNSUPPORTED)
+  val h=active[remote.endpoint]?:denied(FailureCode.DISCONNECTED)
+  if(h.context!=context||h.phase!=RemoteRoutePhase.ACTIVE)denied(FailureCode.DISCONNECTED)
+  contextFailure(context)?.let{h.phase=RemoteRoutePhase.NO_NEW_CALLS;active.remove(h.endpoint,h);h.failure=failure(it);publish();denied(it)}
+  h
+ }
+ private class Call(val h:Holder,val id:String)
+ private suspend fun acquire(h:Holder,probing:Boolean=false,continuation:Boolean=false):Call {
+  currentCoroutineContext().ensureActive();val job=currentCoroutineContext()[Job]?:denied(FailureCode.DISCONNECTED)
+  return synchronized(lock){
+   if(closed)denied(FailureCode.DISCONNECTED)
+   if(!probing&&!continuation&&(h.phase!=RemoteRoutePhase.ACTIVE||!current(h.context))){h.phase=RemoteRoutePhase.NO_NEW_CALLS;active.remove(h.endpoint,h);publish();denied(FailureCode.CHANGED)}
+   if(h.phase !in (if(probing)setOf(RemoteRoutePhase.PROBING)else setOf(RemoteRoutePhase.ACTIVE,RemoteRoutePhase.NO_NEW_CALLS)))denied(FailureCode.DISCONNECTED)
+   if(holders.values.sumOf{it.calls.size}>=MAX_CALLS)denied(FailureCode.UNSUPPORTED)
+   val call=Call(h,id());h.calls[call.id]=job;publish();call
+  }
+ }
+ private fun release(call:Call){synchronized(lock){call.h.calls.remove(call.id);publish()}}
+ private suspend fun <T> held(h:Holder,probing:Boolean=false,continuation:Boolean=false,action:suspend()->T):T {
+  val caller=currentCoroutineContext()
+  try{return coroutineScope{val call=acquire(h,probing,continuation);try{action()}finally{release(call)}}}
+  catch(e:CancellationException){
+   // Disconnect cancels this ONE scoped call, not a long-lived durable-job worker or its
+   // caller. Genuine caller/runtime cancellation retains the original CancellationException.
+   if(!caller.isActive)throw e
+   var cause:Throwable?=e
+   repeat(16){val item=cause;if(item is RouteDisconnect)denied(FailureCode.DISCONNECTED);cause=item?.cause?.takeUnless{it===item}}
+   throw e
+  }
+ }
+ private suspend fun <T> result(action:suspend()->Outcome<T>):Outcome<T> = try {
+  when(val value=action()){is Outcome.Success->value;is Outcome.Failed->Outcome.Failed(failure(value.failure.code))}
+ }catch(e:CancellationException){throw e}catch(e:Reject){Outcome.Failed(failure(e.code))}catch(_:Exception){Outcome.Failed(failure(FailureCode.IO))}
+ private fun code(code:ConnectionCode)=when(code){ConnectionCode.CONFLICT->FailureCode.CHANGED;ConnectionCode.NOT_FOUND->FailureCode.NOT_FOUND;ConnectionCode.INVALID->FailureCode.INVALID_INPUT;ConnectionCode.CLOSED->FailureCode.DISCONNECTED;else->FailureCode.DENIED}
+ suspend fun connect(context:ConnectionAccountContext):Outcome<RemoteRouteHandle> {
+  val selected=context.copy();currentCoroutineContext().ensureActive();var h:Holder?=null;var reserved=false;var activated=false
+  try{return withContext(Dispatchers.IO){result{
+   synchronized(lock){
+    if(closed)denied(FailureCode.DISCONNECTED)
+    if(holders.size+opening>=MAX_ROUTES)denied(FailureCode.UNSUPPORTED)
+    if(selected in pendingContexts||holders.values.any{it.context==selected&&it.phase !in setOf(RemoteRoutePhase.CLOSED_HELD,RemoteRoutePhase.NO_NEW_CALLS)})denied(FailureCode.CONFLICT)
+    opening++;pendingContexts+=selected;reserved=true
+   }
+   val prepared=when(val p=connections.prepare(selected)){is ConnectionResult.Success->p.value;is ConnectionResult.Failed->denied(code(p.code))}
+   val owned=try{factory.create(prepared)}catch(e:Exception){prepared.close();throw e}
+   val root=Location.Remote(prepared.endpoint,prepared.webDav?.rootPath?:AbsolutePath("/"))
+   val acquired=Holder(RemoteRouteHandle(id()),prepared,owned,root)
+   h=acquired
+   synchronized(lock){holders[acquired.handle]=acquired;publish();if(closed)denied(FailureCode.DISCONNECTED)}
+   if(owned.backend.id!=protocolId(root.endpoint.protocol)||!owned.backend.accepts(root))denied(FailureCode.INVALID_INPUT)
+   // A private real facade probes ONLY this actual child backend. The global forwarding
+   // ports do not expose PROBING to restored jobs or unrelated caller operations.
+   val probe=held(acquired,true){BackendFileWorkspace(BackendRegistry(listOf(owned.backend))).inspect(root)}
+   if(probe is Outcome.Failed)denied(probe.failure.code)
+   val entry=(probe as Outcome.Success).value
+   if(entry.location!=root||entry.metadata.type.valueOrNull()!=EntryType.DIRECTORY||entryCost(entry)>2L*1024*1024)denied(FailureCode.INVALID_INPUT)
+   synchronized(lock){
+    if(closed||acquired.phase!=RemoteRoutePhase.PROBING)denied(FailureCode.DISCONNECTED)
+    if(!current(selected))denied(FailureCode.CHANGED)
+    acquired.root=entry.copy(metadata=entry.metadata.copy(),evidence=entry.evidence.copy());acquired.phase=RemoteRoutePhase.ACTIVE
+    active[root.endpoint]=acquired;activated=true;publish()
+   }
+   Outcome.Success(acquired.handle)
+  }}}
+  catch(e:CancellationException){throw e}
+  finally{withContext(NonCancellable+Dispatchers.IO){
+   // ACTIVE is already inspectable Application custody if prompt return delivery is lost.
+   h?.let{if(!activated)closeHolder(it)}
+   if(reserved)synchronized(lock){opening--;pendingContexts.remove(selected);publish()}
+  }}
+ }
+ suspend fun disconnect(handle:RemoteRouteHandle):Outcome<Unit> = withContext(NonCancellable+Dispatchers.IO){
+  val h=synchronized(lock){holders[handle]}?:return@withContext Outcome.Failed(failure(FailureCode.NOT_FOUND))
+  closeHolder(h)
+ }
+ private suspend fun closeHolder(h:Holder):Outcome<Unit> {
+  h.closeLock.lock()
+  try{
+   val calls=synchronized(lock){
+    if(h.phase==RemoteRoutePhase.CLOSE_FAILED)return Outcome.Failed(failure(FailureCode.IO))
+    h.phase=RemoteRoutePhase.CLOSING;active.remove(h.endpoint,h);publish();h.calls.values.distinct()
+   }
+   calls.forEach{it.cancel(RouteDisconnect())}
+   var failed=false
+   if(!h.backendClosed)try{h.owned.close();h.backendClosed=true}catch(_:Exception){failed=true}
+   calls.forEach{it.join()}
+   val resources=synchronized(lock){h.resources.toList()}
+   for(resource in resources)try{resource.close()}catch(_:Exception){failed=true}
+   h.prepared.close()
+   synchronized(lock){
+    if(failed||h.failure?.code==FailureCode.IO){h.phase=RemoteRoutePhase.CLOSE_FAILED;h.failure=failure(FailureCode.IO)}
+    else if(h.attempts.isNotEmpty()||stages.values.any{it.holder===h})h.phase=RemoteRoutePhase.CLOSED_HELD
+    else holders.remove(h.handle)
+    publish()
+   }
+   return if(failed||h.phase==RemoteRoutePhase.CLOSE_FAILED)Outcome.Failed(failure(FailureCode.IO))else Outcome.Success(Unit)
+  }finally{h.closeLock.unlock()}
+ }
+ suspend fun shutdown()=withContext(NonCancellable+Dispatchers.IO){
+  val all=synchronized(lock){closed=true;holders.values.toList()}
+  var failed=false
+  for(h in all)if(closeHolder(h) is Outcome.Failed)failed=true
+  // No durable adoption of these process-local unknown/partial records is supplied. Refuse
+  // successful owner release rather than silently lose an unjournaled remote-effect record.
+  if(failed||synchronized(lock){opening>0||holders.isNotEmpty()})throw RemoteRouteException(FailureCode.AMBIGUOUS_OUTCOME)
+ }
+ private fun protocolId(protocol:RemoteProtocol)=when(protocol){RemoteProtocol.SFTP->"sftp-v3-v1";RemoteProtocol.SMB3->"smb3-v1";RemoteProtocol.HTTPS_WEBDAV->"https-webdav-v1"}
+ private fun same(h:Holder,vararg locations:Location){if(locations.any{it !is Location.Remote||it.endpoint!=h.endpoint||it.path.value.length>16384})denied(FailureCode.INVALID_INPUT)}
+ private fun entryCost(entry:DirectoryEntry):Long {
+  fun cost(value:Metadata<*>):Long=64+(if(value is Metadata.Synthetic)value.explanation.length.toLong()else 0)+when(val raw=value.valueOrNull()){
+   is String->raw.length.toLong();is Principal->(raw.name?.length?:0).toLong();is AbsolutePath->raw.value.length.toLong();is java.math.BigInteger->raw.bitLength().toLong()/3+16;else->32
+  }
+  val m=entry.metadata;val e=entry.evidence
+  return 512L+entry.rawName.length+(e.objectToken?.length?:0)+(e.revisionToken?.length?:0)+listOf(m.type,m.mode,m.linkCount,m.owner,m.group,m.sizeBytes,m.modified,m.accessed,m.changed,m.created,m.symlinkTarget,m.resolvedLocalPath,m.inode,m.device,m.allocatedBlocks,e.sizeBytes,e.modified).sumOf(::cost)
+ }
+ // Reserve the maximum returned raw path BEFORE an effect; never refund on failure/EOF.
+ private fun attemptCost(a:RemoteMutationAttempt)=512L+16384+(a.requested as Location.Remote).path.value.length+((a.requestedParent as? Location.Remote)?.path?.value?.length?:0)+(a.rawName?.length?:0)+(a.operationId?.length?:0)
+
+ private fun begin(h:Holder,verb:String,location:Location,operationId:String?=null,parent:Location?=null,rawName:String?=null):String=synchronized(lock){
+  if(h.attempts.size>=MAX_ATTEMPTS)denied(FailureCode.UNSUPPORTED)
+  if((operationId?.length?:0)>256)denied(FailureCode.INVALID_INPUT)
+  if((rawName?.length?:0)>16384)denied(FailureCode.INVALID_INPUT)
+  val id=id();val attempt=RemoteMutationAttempt(id,verb,location,operationId,parent,rawName)
+  if(holders.values.sumOf{it.attempts.values.sumOf(::attemptCost)}+attemptCost(attempt)>MAX_ATTEMPT_UNITS)denied(FailureCode.UNSUPPORTED)
+  h.attempts[id]=attempt;publish();id
+ }
+ private fun returned(h:Holder,id:String,location:Location?,partial:Boolean=false){synchronized(lock){
+  val old=h.attempts.getValue(id);h.attempts[id]=old.copy(phase=if(partial)RemoteAttemptPhase.RETAINED_PARTIAL else RemoteAttemptPhase.RETURNED_RESULT,actual=location);publish()
+ }}
+ private suspend fun <T> mutation(location:Location,verb:String,other:List<Location> = emptyList(),operationId:String?=null,rawName:String?=null,actual:(T)->Location?,action:suspend(Holder)->Outcome<T>):Outcome<T> = result{
+  val h=choose(location);same(h,*other.toTypedArray());held(h){val attempt=begin(h,verb,location,operationId,other.firstOrNull(),rawName);when(val value=action(h)){
+   is Outcome.Failed->value // Conservatively retain unknown effect; never infer a missing address.
+   is Outcome.Success->{actual(value.value)?.let{same(h,it)};returned(h,attempt,actual(value.value));value}
+  }}
+ }
+ private fun closeFailure(h:Holder){synchronized(lock){h.failure=failure(FailureCode.IO);h.phase=RemoteRoutePhase.CLOSE_FAILED;active.remove(h.endpoint,h);publish()}}
+ private inner class Reader(override val holder:Holder,private val delegate:ContentReader):ContentReader,Resource {
+  private var done=false
+  override suspend fun read(buffer:ByteArray,offset:Int,length:Int):Int {
+   if(synchronized(lock){done})throw RemoteRouteException(FailureCode.DISCONNECTED)
+   return stream(holder){delegate.read(buffer,offset,length)}
+  }
+  @Synchronized override fun close(){if(done)return;try{delegate.close();discardAfterClose()}catch(_:Exception){closeFailure(holder);throw RemoteRouteException(FailureCode.IO)}}
+  override fun discardAfterClose(){synchronized(lock){done=true;holder.resources.remove(this);publish()}}
+ }
+ private inner class Writer(override val holder:Holder,private val delegate:ContentWriter):ContentWriter,Resource {
+  private var done=false
+  override suspend fun write(buffer:ByteArray,offset:Int,length:Int){if(synchronized(lock){done})throw RemoteRouteException(FailureCode.DISCONNECTED);stream(holder){delegate.write(buffer,offset,length)}}
+  override suspend fun checkpoint():ObjectEvidence {if(synchronized(lock){done})throw RemoteRouteException(FailureCode.DISCONNECTED);return stream(holder){delegate.checkpoint()}}
+  @Synchronized override fun close(){if(done)return;try{delegate.close();discardAfterClose()}catch(_:Exception){closeFailure(holder);throw RemoteRouteException(FailureCode.IO)}}
+  override fun discardAfterClose(){synchronized(lock){done=true;holder.resources.remove(this);publish()}}
+ }
+ private suspend fun <T> stream(h:Holder,action:suspend()->T):T=try{held(h,continuation=true,action=action)}catch(e:CancellationException){throw e}catch(e:Reject){throw RemoteRouteException(e.code)}catch(_:Exception){throw RemoteRouteException(FailureCode.IO)}
+ private fun reserveStream(){synchronized(lock){if(holders.values.sumOf{it.resources.size}+pendingStreams>=MAX_STREAMS)denied(FailureCode.UNSUPPORTED);pendingStreams++}}
+ private fun releaseStreamReservation(){synchronized(lock){pendingStreams--}}
+ private fun register(resource:Resource){synchronized(lock){
+  if(resource.holder.phase !in setOf(RemoteRoutePhase.ACTIVE,RemoteRoutePhase.NO_NEW_CALLS))denied(FailureCode.DISCONNECTED)
+  if(holders.values.sumOf{it.resources.size}>=MAX_STREAMS)denied(FailureCode.UNSUPPORTED)
+  resource.holder.resources+=resource;publish()
+ }}
+ private inner class Port(private val protocol:RemoteProtocol):StorageBackend {
+  override val id=protocolId(protocol)
+  override fun accepts(location:Location)=location is Location.Remote&&location.endpoint.protocol==protocol
+  override suspend fun inspect(location:Location)=result{val h=choose(location);held(h){when(val value=h.owned.backend.inspect(location)){is Outcome.Failed->value;is Outcome.Success->{same(h,value.value.location);value}}}}
+  override suspend fun capabilities(location:Location)=result{val h=choose(location);held(h){h.owned.backend.capabilities(location)}}
+  override suspend fun parent(location:Location)=result{val h=choose(location);held(h){when(val value=h.owned.backend.parent(location)){is Outcome.Failed->value;is Outcome.Success->{(value.value as? ParentNavigation.Available)?.let{same(h,it.location)};value}}}}
+  override suspend fun list(location:Location,emit:suspend(ListingEvent)->Unit)=result{val h=choose(location);held(h){h.owned.backend.list(location){event->if(event is ListingEvent.Entries)event.entries.forEach{same(h,it.location)};emit(if(event is ListingEvent.Incomplete)ListingEvent.Incomplete(failure(event.failure.code))else event)}}}
+  override suspend fun openRead(location:Location,expected:ObjectEvidence?,offset:Long):Outcome<ContentReader> = result{
+   val h=choose(location);reserveStream();try{held(h){when(val opened=h.owned.backend.openRead(location,expected,offset)){
+    is Outcome.Failed->opened
+    is Outcome.Success->{val reader=Reader(h,opened.value);try{register(reader);Outcome.Success(reader)}catch(e:Exception){try{reader.close()}catch(close:Exception){e.addSuppressed(close)};throw e}}
+   }}}finally{releaseStreamReservation()}
+  }
+  override suspend fun create(parent:Location,rawName:String,kind:CreationKind)=mutation(parent,"CREATE",rawName=rawName,actual={it.location}){h->h.owned.backend.create(parent,rawName,kind)}
+  override suspend fun stage(parent:Location,operationId:String):Outcome<StagedObject> = result{
+   val h=choose(parent);held(h){
+    val attempt=begin(h,"STAGE",parent,operationId)
+    when(val value=h.owned.backend.stage(parent,operationId)){
+     is Outcome.Failed->value
+     is Outcome.Success->{val stage=value.value;same(h,stage.location);if(stage.backendId!=id||stage.operationId!=operationId)denied(FailureCode.AMBIGUOUS_OUTCOME)
+      synchronized(lock){if(h.phase !in setOf(RemoteRoutePhase.ACTIVE,RemoteRoutePhase.NO_NEW_CALLS))denied(FailureCode.AMBIGUOUS_OUTCOME);stages[stage]=StageOwner(h,attempt);returned(h,attempt,stage.location,true)};value}
+    }
+   }
+  }
+  override suspend fun openWrite(stage:StagedObject,resume:ResumePoint?):Outcome<ContentWriter> = result{
+   val owner=synchronized(lock){stages[stage]}?:denied(FailureCode.UNSUPPORTED)
+   val h=owner.holder
+   if(stage.backendId!=id)denied(FailureCode.INVALID_INPUT)
+   reserveStream();try{held(h,continuation=true){
+    synchronized(lock){if(owner.consumed)denied(FailureCode.UNSUPPORTED);owner.consumed=true}
+    when(val value=h.owned.backend.openWrite(stage,resume)){
+     is Outcome.Failed->value
+     is Outcome.Success->{val writer=Writer(h,value.value);try{register(writer);Outcome.Success(writer)}catch(e:Exception){try{writer.close()}catch(close:Exception){e.addSuppressed(close)};throw e}}
+    }
+   }}finally{releaseStreamReservation()}
+  }
+  override suspend fun publish(stage:StagedObject,expected:ObjectEvidence,parent:Location,rawName:String,destination:DestinationExpectation,guarantee:MutationGuarantee):Outcome<MutationReceipt> = result{
+   val owner=synchronized(lock){stages[stage]}?:denied(FailureCode.UNSUPPORTED);val h=owner.holder;if(stage.backendId!=id)denied(FailureCode.INVALID_INPUT);same(h,parent)
+   held(h,continuation=true){val attempt=begin(h,"PUBLISH",parent,stage.operationId,rawName=rawName);when(val value=h.owned.backend.publish(stage,expected,parent,rawName,destination,guarantee)){
+    is Outcome.Failed->value;is Outcome.Success->{returned(h,attempt,value.value.observed?.location);value}
+   }}
+  }
+  override suspend fun rename(source:SourceObject,parent:Location,rawName:String,destination:DestinationExpectation,guarantee:MutationGuarantee)=mutation(source.location,"RENAME",listOf(parent),rawName=rawName,actual={it.observed?.location}){it.owned.backend.rename(source,parent,rawName,destination,guarantee)}
+  override suspend fun delete(source:SourceObject,guarantee:MutationGuarantee)=mutation(source.location,"DELETE",actual={it.observed?.location}){it.owned.backend.delete(source,guarantee)}
+  override suspend fun setMode(source:SourceObject,mode:PosixMode)=mutation(source.location,"MODE",actual={it.location}){it.owned.backend.setMode(source,mode)}
+  override suspend fun setOwner(source:SourceObject,uid:Int?,gid:Int?)=mutation(source.location,"OWNER",actual={it.location}){it.owned.backend.setOwner(source,uid,gid)}
+  override suspend fun setModified(source:SourceObject,time:Instant)=mutation(source.location,"MTIME",actual={it.location}){it.owned.backend.setModified(source,time)}
+  override suspend fun createLink(parent:Location,rawName:String,target:LinkTarget,guarantee:MutationGuarantee)=mutation(parent,"LINK",other=if(target is LinkTarget.Hard)listOf(target.source.location)else emptyList(),rawName=rawName,actual={it.location}){it.owned.backend.createLink(parent,rawName,target,guarantee)}
+  // Bound and ADR0008 methods inherit explicit UNSUPPORTED. Never inspect then fall back to
+  // these unbound ports, derive stronger evidence, or select CHECKED/OBSERVED implicitly.
+ }
+}

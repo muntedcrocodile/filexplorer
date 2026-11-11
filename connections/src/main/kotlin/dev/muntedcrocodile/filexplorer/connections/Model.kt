@@ -21,6 +21,23 @@ internal inline fun <T> result(action: () -> T): ConnectionResult<T> = try { Con
 enum class Authentication { PASSWORD, PRIVATE_KEY }
 enum class TrustApproval { EXPLICIT_CALLER_APPROVAL }
 
+/** Stable account/namespace context. Revision is persisted by the store; no transport lease,
+ * username/hash or client-random identity is substituted into a durable Location. */
+data class ConnectionAccountContext(val profileId: String, val revision: Long) {
+ init { require(UUID.fromString(profileId).toString() == profileId && revision > 0) }
+ val endpointId: EndpointId get() = EndpointId("filexplorer-account-v1:$profileId:$revision")
+ companion object {
+  fun fromEndpointId(id: EndpointId): ConnectionAccountContext? {
+   if (id.value.length > 100) return null
+   return try {
+   val parts = id.value.split(':', limit = 4)
+   if (parts.size != 3 || parts[0] != "filexplorer-account-v1" || parts[2].length > 19) null
+   else ConnectionAccountContext(parts[1],parts[2].toLong()).takeIf { it.endpointId == id }
+   } catch (_: IllegalArgumentException) { null }
+  }
+ }
+}
+
 /** Non-secret metadata only. Account names belong to encrypted/in-memory credentials. */
 class ConnectionSpec(val protocol: RemoteProtocol, val host: String, val port: Int,
  val share: String? = null, val root: String = "/", val authentication: Authentication = Authentication.PASSWORD,
@@ -59,6 +76,7 @@ class ConnectionSpec(val protocol: RemoteProtocol, val host: String, val port: I
  override fun toString() = "ConnectionSpec([private metadata])"
 }
 class SavedConnection internal constructor(val id: String, val revision: Long, val spec: ConnectionSpec, val remembered: Boolean) {
+ val context: ConnectionAccountContext get() = ConnectionAccountContext(id,revision)
  override fun toString() = "SavedConnection(id=$id, revision=$revision, remembered=$remembered)"
 }
 /** Every constructor copies supplied buffers; close wipes owned mutable copies only. */
@@ -86,19 +104,21 @@ class ConnectionCredentials(val username: String, password: CharArray, val domai
 
 /** No remote client, discovery, network or background task is started by preparation. */
 class PreparedConnection internal constructor(saved: SavedConnection, private val credential: ConnectionCredentials) : AutoCloseable {
+ val context = saved.context
+ val endpoint = saved.spec.endpoint(context.endpointId.value)
  private val lock = Any()
  internal val isClosed: Boolean get() = synchronized(lock) { credential.closed }
  private fun <T> use(action: (ConnectionCredentials) -> T): T = synchronized(lock) {
   credential.duplicate().use(action)
  }
- val sftp: SftpProfile? = if (saved.spec.protocol == RemoteProtocol.SFTP) SftpProfile(saved.spec.endpoint(saved.id), credential.username,
+ val sftp: SftpProfile? = if (saved.spec.protocol == RemoteProtocol.SFTP) SftpProfile(endpoint, credential.username,
   saved.spec.sshPins.map(SftpHostKey::fromOpenSshPublicKey), SftpCredentials { use { c ->
    if (saved.spec.authentication == Authentication.PRIVATE_KEY) SftpCredential.PrivateKey(c.privateKey!!, c.passphrase) else SftpCredential.Password(c.password)
   } }) else null
- val smb: SmbProfile? = if (saved.spec.protocol == RemoteProtocol.SMB3) SmbProfile(saved.spec.endpoint(saved.id), SmbCredentials {
+ val smb: SmbProfile? = if (saved.spec.protocol == RemoteProtocol.SMB3) SmbProfile(endpoint, SmbCredentials {
   use { SmbPassword(it.username, it.password, it.domain) }
  }) else null
- val webDav: WebDavProfile? = if (saved.spec.protocol == RemoteProtocol.HTTPS_WEBDAV) WebDavProfile(saved.spec.endpoint(saved.id), WebDavCredentials {
+ val webDav: WebDavProfile? = if (saved.spec.protocol == RemoteProtocol.HTTPS_WEBDAV) WebDavProfile(endpoint, WebDavCredentials {
   use { WebDavPassword(it.username, it.password) }
  }, saved.spec.privateCa()?.let { WebDavTrust.PrivateCa(it) } ?: WebDavTrust.Platform, AbsolutePath(saved.spec.root)) else null
  override fun close() = synchronized(lock) { credential.close() }

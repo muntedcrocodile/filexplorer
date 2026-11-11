@@ -24,12 +24,12 @@ class RuntimeUnavailable : IllegalStateException("Application runtime is unavail
  * independent Application custody; no genuine remote terminal route is supplied. */
 class RuntimeServices internal constructor(val files: FileWorkspace, val workspace: WorkspaceController,
     val editor: EditorService, val search: SearchService, val archives: RuntimeArchives, val connections: Connections, val newJobPolicy: JobPolicy,
-    private val knownPolicy: (JobId) -> Outcome<JobPolicy>, val terminals: ApplicationTerminals? = null) {
+    private val knownPolicy: (JobId) -> Outcome<JobPolicy>, val terminals: ApplicationTerminals? = null, val remotes: RuntimeRemotes? = null) {
     /** Only actual IDs observed at admission in this runtime have a known policy here. Never
      * relabel restored jobs with the current default: their guarantee remains journal-owned. */
     fun submittedPolicy(id: JobId): Outcome<JobPolicy> = knownPolicy(id)
     val terminal: TerminalAvailability = TerminalAvailability.Unavailable(ShellUnavailableReason.INTEGRATION_UNAVAILABLE, "Enable an actual local shell explicitly; availability belongs to the confirmed tab")
-    val remoteBackends: CapabilitySupport = CapabilitySupport.Unavailable("Local and SAF only; prepared remote profiles require a future explicitly owned registry lifecycle")
+    val remoteBackends: CapabilitySupport get() = remotes?.availability ?: CapabilitySupport.Unavailable("Explicit remote routing unavailable")
 }
 internal class RetainedRuntimeFailure(val ownership: Any) : IllegalStateException("Runtime cleanup retained uncertain ownership")
 /** Coroutine stack recovery may wrap the cancellation while preserving it as cause. */
