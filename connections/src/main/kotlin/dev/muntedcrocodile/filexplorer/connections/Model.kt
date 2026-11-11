@@ -21,6 +21,15 @@ internal inline fun <T> result(action: () -> T): ConnectionResult<T> = try { Con
 enum class Authentication { PASSWORD, PRIVATE_KEY }
 enum class TrustApproval { EXPLICIT_CALLER_APPROVAL }
 
+/** Opaque identities: only the actual Connections registry can resolve them. */
+interface PreparedClaim
+enum class PreparedClaimPhase { CURRENT, REVOKED, SERVICE_CLOSED }
+data class PreparedClaimFacts(val context: ConnectionAccountContext, val endpoint: RemoteEndpoint, val phase: PreparedClaimPhase)
+interface PreparedClaimWatch
+data class PreparedClaimEvent(val sequence: Long, val claim: PreparedClaim, val phase: PreparedClaimPhase)
+data class PreparedClaimBatch(val throughSequence: Long, val events: List<PreparedClaimEvent>, val lost: Boolean)
+data class PreparedWatchStart(val watch: PreparedClaimWatch, val throughSequence: Long)
+
 /** Stable account/namespace context. Revision is persisted by the store; no transport lease,
  * username/hash or client-random identity is substituted into a durable Location. */
 data class ConnectionAccountContext(val profileId: String, val revision: Long) {

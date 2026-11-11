@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.runtime
 import dev.muntedcrocodile.filexplorer.connections.*
 import dev.muntedcrocodile.filexplorer.core.*
 import dev.muntedcrocodile.filexplorer.storage.*
+import dev.muntedcrocodile.filexplorer.remote.*
 import dev.muntedcrocodile.filexplorer.jobs.FileJobJournal
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
@@ -226,6 +227,86 @@ class RuntimeRemotesTest {
   dispatcher.next().run();ready.await();release.complete(Unit);val reply=dispatcher.next();caller.cancel();reply.run();caller.join()
   assertEquals(1,f.remotes.states.value.getValue(route).streams);assertEquals(1,f.clients.single().readers.size)
   f.remotes.disconnect(route).ok();assertTrue(f.clients.single().readers.isEmpty());assertTrue(f.remotes.states.value.isEmpty())
+ }}
+ @Test fun actualHolderExistsBeforeFactoryAndLateBackendClosesOnlyOriginal()=runBlocking{fixture{f->
+  val p=f.profile();val entered=CompletableDeferred<Unit>();val release=java.util.concurrent.CountDownLatch(1)
+  f.setup={entered.complete(Unit);check(release.await(5,java.util.concurrent.TimeUnit.SECONDS))}
+  val connecting=async{f.remotes.connect(p.context)}
+  try{
+   entered.await();val original=f.remotes.states.value.values.single();assertEquals(RemoteRoutePhase.PROBING,original.phase);assertNull(original.root)
+   val disconnecting=async{f.remotes.disconnect(original.handle)}
+   f.remotes.states.first{it[original.handle]?.phase==RemoteRoutePhase.CLOSING}
+   assertFalse(disconnecting.isCompleted);release.countDown()
+   disconnecting.await().ok();connecting.await().failed(FailureCode.DISCONNECTED)
+   assertEquals(1,f.clients.single().closes);assertTrue(f.remotes.states.value.isEmpty())
+  }finally{release.countDown()}
+ }}
+ @Test fun cancelledFactoryAwaitRetainsDiscoverableCustodyWithoutSelfJoin()=runBlocking{fixture{f->
+  val p=f.profile();val entered=CompletableDeferred<Unit>();val release=java.util.concurrent.CountDownLatch(1)
+  f.setup={entered.complete(Unit);check(release.await(5,java.util.concurrent.TimeUnit.SECONDS))}
+  val connecting=async{f.remotes.connect(p.context)}
+  try{
+   entered.await();connecting.cancel()
+   f.remotes.states.first{it.values.singleOrNull()?.phase==RemoteRoutePhase.CLOSING}
+   assertFalse(connecting.isCompleted);f.remotes.connect(p.context).failed(FailureCode.CONFLICT)
+   release.countDown();connecting.join();assertEquals(1,f.clients.single().closes);assertTrue(f.remotes.states.value.isEmpty())
+  }finally{release.countDown()}
+ }}
+ @Test fun lateBackendFirstCloseFailureCannotUpgradeOrRetry()=runBlocking{fixture{f->
+  val p=f.profile();val entered=CompletableDeferred<Unit>();val release=java.util.concurrent.CountDownLatch(1)
+  f.setup={it.closeFails=true;entered.complete(Unit);check(release.await(5,java.util.concurrent.TimeUnit.SECONDS))}
+  val connecting=async{f.remotes.connect(p.context)}
+  try{
+   entered.await();val handle=f.remotes.states.value.keys.single();val disconnecting=async{f.remotes.disconnect(handle)}
+   f.remotes.states.first{it[handle]?.phase==RemoteRoutePhase.CLOSING};release.countDown()
+   disconnecting.await().failed(FailureCode.IO);connecting.await().failed(FailureCode.DISCONNECTED)
+   f.clients.single().closeFails=false;f.remotes.disconnect(handle).failed(FailureCode.IO)
+   assertEquals(1,f.clients.single().closes);assertEquals(RemoteRoutePhase.CLOSE_FAILED,f.remotes.states.value.getValue(handle).phase)
+  }finally{release.countDown()}
+ }}
+ @Test fun optionalFactoryReceivesActualIssuerBeforeProbeAndForeignFactsCannotAuthorize()=runBlocking{fixture{f->
+  val p=f.profile(RemoteProtocol.SFTP);lateinit var permit:SshRoutePermit;lateinit var authority:SshRouteAuthority
+  val selected=RuntimeRemotes(f.store,RemoteBackendFactory{error("No legacy fallback")},WitnessedSftpBackendFactory{prepared,route,issuer->
+   permit=route;authority=issuer
+   assertEquals(SshRouteAdmissionPhase.PROBING,issuer.resolveRoute(route).ok().phase)
+   issuer.verifyProfile(route,prepared.sftp!!).ok()
+   val client=DiskRemote(prepared.endpoint,f.diskRoot);f.clients+=client;OwnedRemoteBackend(client){client.close()}
+  })
+  try{
+   selected.connect(p.context).ok();assertEquals(SshRouteAdmissionPhase.ACTIVE,authority.resolveRoute(permit).ok().phase)
+   authority.resolveRoute(object:SshRoutePermit{}).failed(FailureCode.DENIED)
+   f.remotes.sshAuthority.resolveRoute(permit).failed(FailureCode.DENIED)
+   val use=authority.reserveNewUse(permit).ok()
+   authority.completeUse(use,SshUseDisposition.LOCAL_RETIRED).failed(FailureCode.AMBIGUOUS_OUTCOME)
+   authority.checkStartup(use).failed(FailureCode.DENIED) // no actual registered socket capability
+   authority.completeUse(use,SshUseDisposition.LOCAL_NO_SEND).ok()
+   val pressure=List(64){authority.reserveNewUse(permit).ok()}
+   authority.reserveNewUse(permit).failed(FailureCode.UNSUPPORTED)
+   pressure.forEach{authority.completeUse(it,SshUseDisposition.LOCAL_NO_SEND).ok()}
+   ConnectionCredentials("new",charArrayOf('q')).use{f.store.replaceCredentials(p.id,p.revision,it).ok()}
+   assertEquals(SshRouteAdmissionPhase.NO_NEW_CALLS,authority.resolveRoute(permit).ok().phase)
+   authority.reserveNewUse(permit).failed(FailureCode.DISCONNECTED)
+  }finally{selected.shutdown()}
+ }}
+ @Test fun actualClaimWatchLossIsStickyForNewMappedAdmission()=runBlocking{fixture{f->
+  val p=f.profile(RemoteProtocol.SFTP);lateinit var permit:SshRoutePermit
+  val selected=RuntimeRemotes(f.store,RemoteBackendFactory{error("No fallback")},WitnessedSftpBackendFactory{prepared,route,_->
+   permit=route;val client=DiskRemote(prepared.endpoint,f.diskRoot);f.clients+=client;OwnedRemoteBackend(client){client.close()}
+  })
+  try{
+   selected.connect(p.context).ok();selected.sshAuthority.resolveRoute(permit).ok()
+   repeat(65){val actual=f.store.prepare(p.context).ok();val claim=f.store.claimPrepared(actual).ok();f.store.releasePreparedClaim(claim).ok();actual.close()}
+   selected.sshAuthority.resolveRoute(permit).failed(FailureCode.CHANGED)
+   selected.sshAuthority.reserveNewUse(permit).failed(FailureCode.CHANGED)
+   selected.sshAuthority.resolveRoute(permit).failed(FailureCode.CHANGED)
+  }finally{selected.shutdown()}
+ }}
+ @Test fun failedFactoryKeepsUnknownCustodyWithoutRetryOrCloseSuccess()=runBlocking{fixture{f->
+  val p=f.profile();var attempts=0;val selected=RuntimeRemotes(f.store,RemoteBackendFactory{attempts++;throw java.io.IOException("Scripted after possible startup")})
+  selected.connect(p.context).failed(FailureCode.AMBIGUOUS_OUTCOME)
+  val held=selected.states.value.values.single();assertEquals(RemoteRoutePhase.CLOSED_HELD,held.phase);assertEquals(FailureCode.AMBIGUOUS_OUTCOME,held.failure?.code)
+  selected.disconnect(held.handle).failed(FailureCode.AMBIGUOUS_OUTCOME);assertEquals(1,attempts)
+  try{selected.shutdown();fail("Unknown startup custody cannot release owner")}catch(_:RemoteRouteException){}
  }}
  @Test fun actualRuntimeCompositionRegistersNoNetworkOrSecretAcquisitionAndClosesRemotesBeforeStore()=runBlocking{
   val parent=Files.createTempDirectory("runtime-route-composition-");val keys=Keys();val disk=DiskBackend();val closed=mutableListOf<String>()

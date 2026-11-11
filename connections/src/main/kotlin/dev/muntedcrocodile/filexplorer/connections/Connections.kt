@@ -10,6 +10,7 @@ import java.util.UUID
 class Connections private constructor(private val disk: PrivateState, private val cipher: CredentialCipher, private var state: State) : AutoCloseable {
  private val memory = mutableMapOf<String,ConnectionCredentials>()
  private val prepared = mutableMapOf<String,MutableList<PreparedConnection>>()
+ private val claims = PreparedClaims()
  private var closed = false
  private var poisoned = false
  companion object {
@@ -30,10 +31,10 @@ class Connections private constructor(private val disk: PrivateState, private va
   if (expected != null && r.profile.revision != expected) fail(ConnectionCode.CONFLICT)
   return r
  }
- private fun revoke(id: String) { prepared.remove(id)?.forEach { it.close() } }
+ private fun revoke(id: String) { prepared.remove(id)?.forEach { it.close() }; claims.revoke(id) }
  private fun commit(next: State) {
   try { disk.save(Codec.state(next)); state = next }
-  catch (_: Exception) { poisoned = true; fail(ConnectionCode.AMBIGUOUS) }
+  catch (_: Exception) { poisoned = true; claims.invalidateAll(); fail(ConnectionCode.AMBIGUOUS) }
  }
  private fun clearCredential(id: String): ConnectionCredentials {
   val r = record(id)
@@ -109,9 +110,22 @@ class Connections private constructor(private val disk: PrivateState, private va
    PreparedConnection(r.profile,secret).also { prepared.getOrPut(id) { mutableListOf() }.add(it) }
   } catch (e: Exception) { secret.close(); throw e }
  }
+ /** Actual object membership and persisted revision checked before any claim allocation. */
+ @Synchronized fun claimPrepared(actual:PreparedConnection):ConnectionResult<PreparedClaim> = result {
+  available()
+  if(prepared[actual.context.profileId]?.any{it===actual}!=true||actual.isClosed)fail(ConnectionCode.INVALID)
+  record(actual.context.profileId,actual.context.revision)
+  claims.claim(actual)
+ }
+ @Synchronized fun resolvePrepared(claim:PreparedClaim):ConnectionResult<PreparedClaimFacts> = result {claims.resolve(claim)}
+ fun releasePreparedClaim(claim:PreparedClaim):ConnectionResult<Unit> = result {claims.release(claim)}
+ @Synchronized fun watchPreparedClaims():ConnectionResult<PreparedWatchStart> = result {available();claims.watch()}
+ /** Wait never holds the Connections store monitor; no user callback is invoked. */
+ fun awaitPreparedClaims(watch:PreparedClaimWatch,afterSequence:Long,maxWaitMillis:Int):ConnectionResult<PreparedClaimBatch> = result {claims.await(watch,afterSequence,maxWaitMillis)}
+ fun releasePreparedWatch(watch:PreparedClaimWatch):ConnectionResult<Unit> = result {claims.releaseWatch(watch)}
  @Synchronized override fun close() {
   if (!closed) {
-   closed=true; prepared.values.flatten().forEach { it.close() }; prepared.clear()
+   closed=true; claims.close(); prepared.values.flatten().forEach { it.close() }; prepared.clear()
    memory.values.forEach { it.close() }; memory.clear(); disk.close()
   }
  }

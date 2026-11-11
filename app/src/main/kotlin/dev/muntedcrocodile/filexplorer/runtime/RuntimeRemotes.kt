@@ -26,12 +26,14 @@ data class RemoteRouteSnapshot(val handle:RemoteRouteHandle,val context:Connecti
 class RemoteRouteException(val code:FailureCode):IOException("Remote route: ${code.name}")
 internal class OwnedRemoteBackend(val backend:StorageBackend,val close:()->Unit)
 internal fun interface RemoteBackendFactory { fun create(prepared:PreparedConnection):OwnedRemoteBackend }
+internal fun interface WitnessedSftpBackendFactory { fun create(prepared:PreparedConnection, route:SshRoutePermit, authority:SshRouteAuthority):OwnedRemoteBackend }
 
 /** Application runtime custody. Construction registers pure forwarding ports only: no disk,
  * secret/key acquisition, DNS, socket, trust discovery or reconnection. Endpoint IDs are stable
  * profile+revision contexts; the UUID of each holder is PRIVATE transport/resource lifetime. */
 class RuntimeRemotes internal constructor(private val connections:Connections,
- private val factory:RemoteBackendFactory=RemoteBackendFactory { p ->
+ private val factory:RemoteBackendFactory, private val witnessedSftpFactory:WitnessedSftpBackendFactory?) {
+ internal constructor(connections:Connections, factory:RemoteBackendFactory=RemoteBackendFactory { p ->
   val backend:StorageBackend=when {
    p.sftp!=null->SftpStorageBackend(listOf(p.sftp!!))
    p.smb!=null->SmbStorageBackend(listOf(p.smb!!))
@@ -39,20 +41,30 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
    else->throw IllegalArgumentException("Unsupported profile")
   }
   OwnedRemoteBackend(backend){(backend as AutoCloseable).close()}
- }) {
+ }) : this(connections,factory,null)
  companion object { const val MAX_ROUTES=16;const val MAX_CALLS=64;const val MAX_STREAMS=64;const val MAX_ATTEMPTS=64;const val MAX_ATTEMPT_UNITS=1048576L }
  private class Reject(val code:FailureCode):Exception()
  private class RouteDisconnect:CancellationException("Explicit remote route disconnect")
- private class Holder(val handle:RemoteRouteHandle,val prepared:PreparedConnection,val owned:OwnedRemoteBackend,val rootLocation:Location.Remote) {
+ private class Holder(val handle:RemoteRouteHandle,val prepared:PreparedConnection,val claim:PreparedClaim,val rootLocation:Location.Remote) {
+  @Volatile var ownedOrNull:OwnedRemoteBackend?=null
+  val owned:OwnedRemoteBackend get()=checkNotNull(ownedOrNull)
+  lateinit var factoryWork:Deferred<Unit>
+  var factoryFailed=false;var factoryNoSend=false
+  val permit=RoutePermit(this)
   val context=prepared.context;val endpoint=prepared.endpoint
   var phase=RemoteRoutePhase.PROBING;var root:DirectoryEntry?=null;var failure:Failure?=null
   val calls=linkedMapOf<String,Job>();val resources=linkedSetOf<Resource>();val attempts=linkedMapOf<String,RemoteMutationAttempt>()
   val closeLock=Mutex();var backendClosed=false
  }
+ private class RoutePermit(val holder:Holder):SshRoutePermit
+ private class UsePermit:SshUsePermit
+ private class Use(val holder:Holder,var phase:String="RESERVED",var retirement:SshLocalRetirement?=null)
  private class StageOwner(val holder:Holder,val attempt:String,var consumed:Boolean=false)
  private interface Resource:AutoCloseable { val holder:Holder;fun discardAfterClose() }
  private val lock=Any();private val holders=linkedMapOf<RemoteRouteHandle,Holder>()
  private val rootOpenings=IdentityHashMap<Holder,Int>()
+ private val uses=IdentityHashMap<SshUsePermit,Use>()
+ private val claimGate=Any();private var claimWatch:PreparedWatchStart?=null;private var claimCursor=0L;@Volatile private var claimWatchLost=false
  private val active=mutableMapOf<RemoteEndpoint,Holder>();private val stages=IdentityHashMap<StagedObject,StageOwner>()
  private var opening=0;private val pendingContexts=mutableSetOf<ConnectionAccountContext>();private var pendingStreams=0;private var closed=false
  private val mutable=MutableStateFlow<Map<RemoteRouteHandle,RemoteRouteSnapshot>>(emptyMap())
@@ -73,23 +85,30 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
  private fun current(context:ConnectionAccountContext)=contextFailure(context)==null
  /** UI calls after a successful profile/credential/trust edit; new-call admission also always
   * performs this check. Existing leased IO keeps its exact original holder. */
- fun refreshContexts(){synchronized(lock){for(h in holders.values)if(h.phase==RemoteRoutePhase.ACTIVE&&!current(h.context)){h.phase=RemoteRoutePhase.NO_NEW_CALLS;active.remove(h.endpoint,h)};publish()}}
- private fun choose(location:Location):Holder=synchronized(lock){
-  if(closed)denied(FailureCode.DISCONNECTED)
+ fun refreshContexts(){
+  val snapshot=synchronized(lock){holders.values.filter{it.phase==RemoteRoutePhase.ACTIVE}}
+  val invalid=snapshot.filter{!current(it.context)}
+  synchronized(lock){for(h in invalid)if(holders[h.handle]===h&&h.phase==RemoteRoutePhase.ACTIVE){h.phase=RemoteRoutePhase.NO_NEW_CALLS;active.remove(h.endpoint,h)};publish()}
+ }
+ private fun choose(location:Location):Holder {
   val remote=location as? Location.Remote?:denied(FailureCode.INVALID_INPUT)
   if(remote.path.value.length>16384)denied(FailureCode.UNSUPPORTED)
   val context=ConnectionAccountContext.fromEndpointId(remote.endpoint.id)?:denied(FailureCode.UNSUPPORTED)
-  val h=active[remote.endpoint]?:denied(FailureCode.DISCONNECTED)
-  if(h.context!=context||h.phase!=RemoteRoutePhase.ACTIVE)denied(FailureCode.DISCONNECTED)
-  contextFailure(context)?.let{h.phase=RemoteRoutePhase.NO_NEW_CALLS;active.remove(h.endpoint,h);h.failure=failure(it);publish();denied(it)}
-  h
+  val h=synchronized(lock){if(closed)denied(FailureCode.DISCONNECTED);active[remote.endpoint]?:denied(FailureCode.DISCONNECTED)}
+  val invalid=contextFailure(context)
+  return synchronized(lock){
+   if(closed||active[remote.endpoint]!==h||h.context!=context||h.phase!=RemoteRoutePhase.ACTIVE)denied(FailureCode.DISCONNECTED)
+   if(invalid!=null){h.phase=RemoteRoutePhase.NO_NEW_CALLS;active.remove(h.endpoint,h);h.failure=failure(invalid);publish();denied(invalid)}
+   h
+  }
  }
  private class Call(val h:Holder,val id:String)
  private suspend fun acquire(h:Holder,probing:Boolean=false,continuation:Boolean=false):Call {
   currentCoroutineContext().ensureActive();val job=currentCoroutineContext()[Job]?:denied(FailureCode.DISCONNECTED)
+  val invalid=if(!probing&&!continuation)!current(h.context) else false
   return synchronized(lock){
    if(closed)denied(FailureCode.DISCONNECTED)
-   if(!probing&&!continuation&&(h.phase!=RemoteRoutePhase.ACTIVE||!current(h.context))){h.phase=RemoteRoutePhase.NO_NEW_CALLS;active.remove(h.endpoint,h);publish();denied(FailureCode.CHANGED)}
+   if(!probing&&!continuation&&(h.phase!=RemoteRoutePhase.ACTIVE||invalid)){h.phase=RemoteRoutePhase.NO_NEW_CALLS;active.remove(h.endpoint,h);publish();denied(FailureCode.CHANGED)}
    if(h.phase !in (if(probing)setOf(RemoteRoutePhase.PROBING)else setOf(RemoteRoutePhase.ACTIVE,RemoteRoutePhase.NO_NEW_CALLS)))denied(FailureCode.DISCONNECTED)
    if(holders.values.sumOf{it.calls.size}>=MAX_CALLS)denied(FailureCode.UNSUPPORTED)
    val call=Call(h,id());h.calls[call.id]=job;publish();call
@@ -112,6 +131,93 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
   when(val value=action()){is Outcome.Success->value;is Outcome.Failed->Outcome.Failed(failure(value.failure.code))}
  }catch(e:CancellationException){throw e}catch(e:Reject){Outcome.Failed(failure(e.code))}catch(_:Exception){Outcome.Failed(failure(FailureCode.IO))}
  private fun code(code:ConnectionCode)=when(code){ConnectionCode.CONFLICT->FailureCode.CHANGED;ConnectionCode.NOT_FOUND->FailureCode.NOT_FOUND;ConnectionCode.INVALID->FailureCode.INVALID_INPUT;ConnectionCode.CLOSED->FailureCode.DISCONNECTED;else->FailureCode.DENIED}
+ private fun ensureClaimWatch()=synchronized(claimGate){
+  if(claimWatch==null){when(val start=connections.watchPreparedClaims()){
+   is ConnectionResult.Success->{claimWatch=start.value;claimCursor=start.value.throughSequence}
+   is ConnectionResult.Failed->denied(code(start.code))
+  }}
+ }
+ private fun drainClaims()=synchronized(claimGate){
+  val watch=claimWatch?:return@synchronized
+  // At most128 pending events,64 per batch. A third empty batch never skips a cursor.
+  repeat(3){
+   val batch=when(val value=connections.awaitPreparedClaims(watch.watch,claimCursor,0)){
+    is ConnectionResult.Success->value.value
+    is ConnectionResult.Failed->{claimWatchLost=true;return@synchronized}
+   }
+   if(batch.lost)claimWatchLost=true
+   claimCursor=batch.throughSequence
+   val revoked=batch.events.filter{it.phase!=PreparedClaimPhase.CURRENT}.map{it.claim}
+   if(revoked.isNotEmpty())synchronized(lock){
+    for(h in holders.values)if(revoked.any{it===h.claim}&&h.phase in setOf(RemoteRoutePhase.PROBING,RemoteRoutePhase.ACTIVE)){
+     h.phase=RemoteRoutePhase.NO_NEW_CALLS;active.remove(h.endpoint,h)
+    };publish()
+   }
+   if(batch.events.isEmpty())return@synchronized
+  }
+ }
+ private fun routeMember(permit:SshRoutePermit):Holder=synchronized(lock){
+  val h=(permit as? RoutePermit)?.holder?:denied(FailureCode.DENIED)
+  if(holders[h.handle]!==h||permit!==h.permit)denied(FailureCode.DENIED)
+  h
+ }
+ private fun routeFacts(permit:SshRoutePermit):SshRouteFacts {
+  drainClaims();if(claimWatchLost)denied(FailureCode.CHANGED)
+  val h=routeMember(permit)
+  val facts=when(val c=connections.resolvePrepared(h.claim)){is ConnectionResult.Success->c.value;is ConnectionResult.Failed->denied(code(c.code))}
+  return synchronized(lock){
+   if(holders[h.handle]!==h||facts.context!=h.context||facts.endpoint!=h.endpoint)denied(FailureCode.CHANGED)
+   if(facts.phase!=PreparedClaimPhase.CURRENT&&h.phase in setOf(RemoteRoutePhase.PROBING,RemoteRoutePhase.ACTIVE)){h.phase=RemoteRoutePhase.NO_NEW_CALLS;active.remove(h.endpoint,h);publish()}
+   SshRouteFacts(h.endpoint,when(h.phase){RemoteRoutePhase.PROBING->SshRouteAdmissionPhase.PROBING;RemoteRoutePhase.ACTIVE->SshRouteAdmissionPhase.ACTIVE;RemoteRoutePhase.NO_NEW_CALLS->SshRouteAdmissionPhase.NO_NEW_CALLS;else->SshRouteAdmissionPhase.CLOSED_HELD})
+  }
+ }
+ private fun <T> authorityResult(action:()->T):Outcome<T> = try{Outcome.Success(action())}catch(e:Reject){Outcome.Failed(failure(e.code))}catch(_:Exception){Outcome.Failed(failure(FailureCode.IO))}
+ /** ONE actual injected adapter; not a UI factory or public facts-based mapping issuer. */
+ internal val sshAuthority:SshRouteAuthority=object:SshRouteAuthority{
+  override fun resolveRoute(permit:SshRoutePermit)=authorityResult{routeFacts(permit)}
+  override fun verifyProfile(permit:SshRoutePermit,profile:SftpProfile)=authorityResult{
+   routeFacts(permit);val h=routeMember(permit)
+   if(h.prepared.sftp!==profile)denied(FailureCode.DENIED)
+  }
+  override fun reserveNewUse(route:SshRoutePermit)=authorityResult<SshUsePermit>{
+   val facts=routeFacts(route);if(facts.phase !in setOf(SshRouteAdmissionPhase.PROBING,SshRouteAdmissionPhase.ACTIVE))denied(FailureCode.DISCONNECTED)
+   val h=routeMember(route)
+   synchronized(lock){
+    if(closed||claimWatchLost||holders[h.handle]!==h||h.phase !in setOf(RemoteRoutePhase.PROBING,RemoteRoutePhase.ACTIVE))denied(FailureCode.DISCONNECTED)
+    if(uses.size>=64)denied(FailureCode.UNSUPPORTED)
+    UsePermit().also{uses[it]=Use(h)}
+   }
+  }
+  override fun bindRetirement(use:SshUsePermit,capability:SshLocalRetirement)=authorityResult{
+   synchronized(lock){val member=uses[use]?:denied(FailureCode.DENIED)
+    if(member.phase!="RESERVED"||member.retirement!=null||!capability.canBindBeforeConnect())denied(FailureCode.CONFLICT)
+    if(uses.values.any{it.retirement===capability})denied(FailureCode.CONFLICT)
+    member.retirement=capability
+   }
+  }
+  override fun checkStartup(use:SshUsePermit)=authorityResult{
+   val member=synchronized(lock){uses[use]}?:denied(FailureCode.DENIED)
+   val facts=routeFacts(member.holder.permit)
+   if(facts.phase !in setOf(SshRouteAdmissionPhase.PROBING,SshRouteAdmissionPhase.ACTIVE))denied(FailureCode.CHANGED)
+   synchronized(lock){
+    if(uses[use]!==member||member.retirement==null||member.phase !in setOf("RESERVED","STARTING")||closed||member.holder.phase !in setOf(RemoteRoutePhase.PROBING,RemoteRoutePhase.ACTIVE))denied(FailureCode.DENIED)
+    member.phase="STARTING"
+   }
+  }
+  override fun completeUse(use:SshUsePermit,disposition:SshUseDisposition,retirement:SshLocalRetirement?)=authorityResult{
+   synchronized(lock){val member=uses[use]?:denied(FailureCode.DENIED)
+    when(disposition){
+     SshUseDisposition.LOCAL_NO_SEND->{if(member.phase!="RESERVED")denied(FailureCode.AMBIGUOUS_OUTCOME);uses.remove(use)}
+     SshUseDisposition.HELD_AUTHENTICATED->{if(member.phase!="STARTING")denied(FailureCode.CONFLICT);member.phase="HELD"}
+     SshUseDisposition.UNKNOWN->member.phase="UNKNOWN"
+     SshUseDisposition.LOCAL_RETIRED->{
+      if(retirement==null||member.retirement!==retirement||!retirement.confirmed()||member.phase=="UNKNOWN")denied(FailureCode.AMBIGUOUS_OUTCOME)
+      uses.remove(use)
+     }
+    };Unit
+   }
+  }
+ }
  suspend fun connect(context:ConnectionAccountContext):Outcome<RemoteRouteHandle> {
   val selected=context.copy();currentCoroutineContext().ensureActive();var h:Holder?=null;var reserved=false;var activated=false
   try{return withContext(Dispatchers.IO){result{
@@ -121,12 +227,29 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
     if(rootOpenings.keys.any{it.context==selected}||selected in pendingContexts||holders.values.any{it.context==selected&&it.phase !in setOf(RemoteRoutePhase.CLOSED_HELD,RemoteRoutePhase.NO_NEW_CALLS)})denied(FailureCode.CONFLICT)
     opening++;pendingContexts+=selected;reserved=true
    }
+   ensureClaimWatch()
    val prepared=when(val p=connections.prepare(selected)){is ConnectionResult.Success->p.value;is ConnectionResult.Failed->denied(code(p.code))}
-   val owned=try{factory.create(prepared)}catch(e:Exception){prepared.close();throw e}
+   val claim=when(val c=connections.claimPrepared(prepared)){is ConnectionResult.Success->c.value;is ConnectionResult.Failed->{prepared.close();denied(code(c.code))}}
    val root=Location.Remote(prepared.endpoint,prepared.webDav?.rootPath?:AbsolutePath("/"))
-   val acquired=Holder(RemoteRouteHandle(id()),prepared,owned,root)
+   val acquired=Holder(RemoteRouteHandle(id()),prepared,claim,root)
    h=acquired
-   synchronized(lock){holders[acquired.handle]=acquired;publish();if(closed)denied(FailureCode.DISCONNECTED)}
+   // Independent, explicitly owned work is captured BEFORE scheduling any factory IO.
+   // It never calls closeHolder; close executor can await it without joining itself.
+   val factoryRoot=SupervisorJob()
+   acquired.factoryWork=CoroutineScope(factoryRoot+Dispatchers.IO).async(start=CoroutineStart.LAZY){
+    try{
+     val send=synchronized(lock){!closed&&acquired.phase==RemoteRoutePhase.PROBING}
+     if(!send){synchronized(lock){acquired.factoryNoSend=true};return@async}
+     val owned=if(witnessedSftpFactory!=null&&prepared.sftp!=null)
+       witnessedSftpFactory.create(prepared,acquired.permit,sshAuthority) else factory.create(prepared)
+     synchronized(lock){check(acquired.ownedOrNull==null);acquired.ownedOrNull=owned;publish()}
+    }catch(_:Exception){synchronized(lock){acquired.factoryFailed=true;acquired.failure=failure(FailureCode.AMBIGUOUS_OUTCOME);publish()}}
+    finally{factoryRoot.complete()}
+   }
+   synchronized(lock){holders[acquired.handle]=acquired;publish();acquired.factoryWork.start()}
+   acquired.factoryWork.await()
+   if(acquired.factoryFailed)denied(FailureCode.AMBIGUOUS_OUTCOME)
+   val owned=acquired.ownedOrNull?:denied(FailureCode.DISCONNECTED)
    if(owned.backend.id!=protocolId(root.endpoint.protocol)||!owned.backend.accepts(root))denied(FailureCode.INVALID_INPUT)
    // A private real facade probes ONLY this actual child backend. The global forwarding
    // ports do not expose PROBING to restored jobs or unrelated caller operations.
@@ -134,9 +257,9 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
    if(probe is Outcome.Failed)denied(probe.failure.code)
    val entry=(probe as Outcome.Success).value
    if(entry.location!=root||entry.metadata.type.valueOrNull()!=EntryType.DIRECTORY||entryCost(entry)>2L*1024*1024)denied(FailureCode.INVALID_INPUT)
+   if(!current(selected))denied(FailureCode.CHANGED)
    synchronized(lock){
     if(closed||acquired.phase!=RemoteRoutePhase.PROBING)denied(FailureCode.DISCONNECTED)
-    if(!current(selected))denied(FailureCode.CHANGED)
     acquired.root=entry.copy(metadata=entry.metadata.copy(),evidence=entry.evidence.copy());acquired.phase=RemoteRoutePhase.ACTIVE
     active[root.endpoint]=acquired;activated=true;publish()
    }
@@ -153,9 +276,11 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
   * owned workspace scan settles, no same-context reconnect can supply another backend.
   * Cancellation waits for that existing scan; this is not an individual opening-cancel API. */
  internal suspend fun <T> withExactRoot(handle:RemoteRouteHandle, action:suspend(DirectoryEntry)->Outcome<T>):Outcome<T> = result {
+  val originalHolder=synchronized(lock){holders[handle]}?:denied(FailureCode.NOT_FOUND)
+  if(!current(originalHolder.context))denied(FailureCode.DISCONNECTED)
   val h=synchronized(lock){
    val value=holders[handle]?:denied(FailureCode.NOT_FOUND)
-   if(closed||value.phase!=RemoteRoutePhase.ACTIVE||active[value.endpoint]!==value||!current(value.context))denied(FailureCode.DISCONNECTED)
+   if(value!==originalHolder||closed||value.phase!=RemoteRoutePhase.ACTIVE||active[value.endpoint]!==value)denied(FailureCode.DISCONNECTED)
    if(rootOpenings.values.sum()>=MAX_CALLS)denied(FailureCode.UNSUPPORTED)
    rootOpenings[value]=(rootOpenings[value]?:0)+1
    value
@@ -186,17 +311,22 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
    }
    calls.forEach{it.cancel(RouteDisconnect())}
    var failed=false
-   if(!h.backendClosed)try{h.owned.close();h.backendClosed=true}catch(_:Exception){failed=true}
+   // A late backend attaches ONLY to this original closing Holder. No retry on failure.
+   h.factoryWork.await()
+   val owned=h.ownedOrNull
+   if(owned!=null&&!h.backendClosed)try{owned.close();h.backendClosed=true}catch(_:Exception){failed=true}
    calls.forEach{it.join()}
    val resources=synchronized(lock){h.resources.toList()}
    for(resource in resources)try{resource.close()}catch(_:Exception){failed=true}
    h.prepared.close()
    synchronized(lock){
     if(failed||h.failure?.code==FailureCode.IO){h.phase=RemoteRoutePhase.CLOSE_FAILED;h.failure=failure(FailureCode.IO)}
-    else if(h.attempts.isNotEmpty()||stages.values.any{it.holder===h})h.phase=RemoteRoutePhase.CLOSED_HELD
+    else if(h.factoryFailed||h.attempts.isNotEmpty()||stages.values.any{it.holder===h}||uses.values.any{it.holder===h})h.phase=RemoteRoutePhase.CLOSED_HELD
     else holders.remove(h.handle)
     publish()
    }
+   if(synchronized(lock){holders[h.handle]!==h})connections.releasePreparedClaim(h.claim)
+   if(h.factoryFailed)return Outcome.Failed(failure(FailureCode.AMBIGUOUS_OUTCOME))
    return if(failed||h.phase==RemoteRoutePhase.CLOSE_FAILED)Outcome.Failed(failure(FailureCode.IO))else Outcome.Success(Unit)
   }finally{h.closeLock.unlock()}
  }
@@ -207,6 +337,8 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
   // No durable adoption of these process-local unknown/partial records is supplied. Refuse
   // successful owner release rather than silently lose an unjournaled remote-effect record.
   if(failed||synchronized(lock){opening>0||holders.isNotEmpty()||rootOpenings.isNotEmpty()})throw RemoteRouteException(FailureCode.AMBIGUOUS_OUTCOME)
+  val watch=synchronized(claimGate){claimWatch.also{claimWatch=null}}
+  watch?.let{connections.releasePreparedWatch(it.watch)}
  }
  private fun protocolId(protocol:RemoteProtocol)=when(protocol){RemoteProtocol.SFTP->"sftp-v3-v1";RemoteProtocol.SMB3->"smb3-v1";RemoteProtocol.HTTPS_WEBDAV->"https-webdav-v1"}
  private fun same(h:Holder,vararg locations:Location){if(locations.any{it !is Location.Remote||it.endpoint!=h.endpoint||it.path.value.length>16384})denied(FailureCode.INVALID_INPUT)}
