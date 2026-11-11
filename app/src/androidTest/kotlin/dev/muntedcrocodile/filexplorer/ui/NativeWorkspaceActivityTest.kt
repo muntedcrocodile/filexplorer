@@ -5,6 +5,7 @@ import android.test.ActivityInstrumentationTestCase2
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.ListView
 import android.widget.TextView
 import dev.muntedcrocodile.filexplorer.FileXplorerApplication
@@ -20,6 +21,22 @@ import java.io.File
 class NativeWorkspaceActivityTest : ActivityInstrumentationTestCase2<MainActivity>(MainActivity::class.java) {
     private fun loc(file: File) = Location.Local(AbsolutePath(file.absolutePath))
     private suspend fun waitFor(test: () -> Boolean) = withTimeout(15_000) { while (!test()) delay(10) }
+    fun testTextRowClickKeepsTheShownIdentityAcrossADeferredRebind() {
+        instrumentation.runOnMainSync {
+            val context = instrumentation.targetContext
+            var clicked: String? = null
+            val rows = TextRows<String>(context, { it }, { clicked = it })
+            rows.update(listOf("shown"))
+            val view = rows.getView(0, null, FrameLayout(context)) as TextView
+            assertEquals("shown", view.text.toString())
+            rows.update(listOf("replacement"))
+            view.performClick()
+            assertEquals("shown", clicked)
+            rows.update(emptyList())
+            view.performClick()
+            assertEquals("shown", clicked)
+        }
+    }
     fun testActualHiddenNamesPathFirstRecycledRowsAndUnavailableTerminal() = runBlocking {
         val activity = activity
         val app = activity.application as FileXplorerApplication

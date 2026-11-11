@@ -120,6 +120,7 @@ internal class TextRows<T>(private val context: Context, private val describe: (
     override fun getItem(position: Int) = items[position]
     override fun getItemId(position: Int) = position.toLong()
     override fun getView(position: Int, convertView: View?, parent: ViewGroup): View = (convertView as? TextView ?: context.label()).apply {
-        text = describe(getItem(position)); setBackgroundColor(context.color(R.color.wrap_panel)); setOnClickListener { click(getItem(position)) }
+        val shown = getItem(position)
+        text = describe(shown); setBackgroundColor(context.color(R.color.wrap_panel)); setOnClickListener { click(shown) }
     }
 }
