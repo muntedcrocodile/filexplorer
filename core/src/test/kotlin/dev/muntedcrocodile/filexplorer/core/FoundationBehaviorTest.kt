@@ -26,7 +26,10 @@ class FoundationBehaviorTest {
     )
 
     private val ownerFacts = ShellOwner(session, 1, 1, OwnerRole.ACTIVE)
-    private class Issuer : NavigationAuthority, OwnerAuthority {
+    private class Issuer : NavigationAuthority, OwnerAuthority, InitialAttachmentAuthority {
+        val initial = java.util.IdentityHashMap<InitialAttachmentToken, InitialAttachmentFacts>()
+        override suspend fun initialAttachment(tab: TabId, lease: SessionLease, expected: Location): Outcome<InitialAttachmentToken> = denied()
+        override fun resolveInitial(token: InitialAttachmentToken, tab: TabId, expected: Location): Outcome<InitialAttachmentFacts> = initial[token]?.takeIf { it.tab == tab }?.let { Outcome.Success(it) } ?: denied()
         val commits = java.util.IdentityHashMap<NavigationCommitToken, NavigationCommitFacts>()
         val observations = java.util.IdentityHashMap<ObservationToken, CwdObservation>()
         private fun denied() = Outcome.Failed(Failure(FailureCode.DENIED, "foreign token"))
@@ -390,6 +393,37 @@ class FoundationBehaviorTest {
         assertNull(result.tab.navigation.pending)
         assertTrue(result.tab.selection.locations.isEmpty())
         assertTrue(result.effects.single() is NavigationEffect.CancelPending)
+    }
+
+    @Test fun `initial attach requires actual issuer and absent tab and never mints SAFE`() {
+        val issuer = Issuer(); val token = object : InitialAttachmentToken {}; val lease = object : SessionLease {}
+        val initial = tab(false); val path = AbsolutePath("/storage")
+        val observation = CwdObservation(NativePosition(ownerFacts, 1, 1), AddressEvidence.Known(path, path, ShellBinding.Local(local("/storage"))))
+        val fact = InitialAttachmentFacts(initial.id, lease, observation, ShellSessionState.Live(session, ShellBoundary.SAFE, ownerFacts))
+        issuer.initial[token] = fact
+        val ingress = TerminalNavigationIngress(issuer, issuer)
+        val attached = ingress.attached(initial, token).tab
+        assertEquals(ShellBoundary.BUSY, (attached.shell as ShellSessionState.Live).boundary)
+        assertEquals(TerminalAvailability.Available(ShellBinding.Local(local("/storage"))), attached.terminal)
+        assertEquals(initial, TerminalNavigationIngress(Issuer(), Issuer()).attached(initial, token).tab)
+        assertEquals(attached, ingress.attached(attached, token).tab)
+        assertEquals(initial.copy(shell = ShellSessionState.Disconnected(session, true)), ingress.attached(initial.copy(shell = ShellSessionState.Disconnected(session, true)), token).tab)
+        issuer.initial.remove(token); assertEquals(initial, ingress.attached(initial, token).tab)
+    }
+    @Test fun `initial attach rejects pending retained mismatched id tab and mapping facts`() {
+        val issuer = Issuer(); val token = object : InitialAttachmentToken {}; val lease = object : SessionLease {}; val initial = tab(false)
+        val path = AbsolutePath("/storage")
+        val observation = CwdObservation(NativePosition(ownerFacts, 1, 1), AddressEvidence.Known(path, path, ShellBinding.Local(local("/storage"))))
+        val good = InitialAttachmentFacts(initial.id, lease, observation, ShellSessionState.Live(session, ShellBoundary.BUSY, ownerFacts))
+        val ingress = TerminalNavigationIngress(issuer, issuer)
+        for (bad in listOf(good.copy(tab = TabId("other")), good.copy(shell = good.shell.copy(id = SessionId("foreign"))),
+            good.copy(observation = observation.copy(address = AddressEvidence.Known(path, path, ShellBinding.Local(local("/wrong"))))),
+            good.copy(observation = observation.copy(at = observation.at.copy(owner = ownerFacts.copy(role = OwnerRole.RETAINED))), shell = good.shell.copy(owner = ownerFacts.copy(role = OwnerRole.RETAINED))))) {
+            issuer.initial[token] = bad; assertEquals(initial, ingress.attached(initial, token).tab)
+        }
+        issuer.initial[token] = good
+        val pending = TabNavigation.request(initial, request, local("/next")).tab
+        assertEquals(pending, ingress.attached(pending, token).tab)
     }
 
 }

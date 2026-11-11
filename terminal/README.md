@@ -1,109 +1,119 @@
-# Local terminal engine (bounded slice)
+# Packaged local terminal owner
 
-This Android library implements a persistent local PTY and retained emulator for
-FileXplorer. It is not wired into the foundation Activity and does not complete
-issue #1. It runs `/system/bin/sh -i` under the app identity in the exact requested
-local directory, never an unrelated fallback. Native code is packaged as an ARM64
-JNI library; no executable is downloaded into writable home storage.
+`:terminal` now uses the source-built native7 zsh executable from `:shell-runtime`
+under ADR0007. The executable is launched directly from the installer's
+`nativeLibraryDir`; no writable-home executable, system-shell fallback, command
+injection or automatic replay is supplied. This is a compilable production bridge,
+not full v1 acceptance. App/Workspace consumer integration is coordinated separately.
 
-## Integration
+## Application lifetime and integration
 
-Add `implementation(project(":terminal"))` in the application module when wiring
-the approved workspace. Call suspend `LocalTerminalSessions.get(context)` /
-`availability(location)` before enabling Terminal. Nonlocal locations and failed
-PTY/chdir/exec probes are unavailable. SSH belongs to a later transport adapter;
-SFTP success alone must not enable Terminal.
+Keep `LocalTerminalSessions.get(applicationContext)` for the Application lifetime,
+independent of file-runtime configuration reopen/shutdown. Construction does no
+filesystem IO. `inspectRecovery()`/`openLease()` perform worker-thread journal IO.
+The private journal is `noBackupFilesDir/terminal-owner` (0700 directory/0600 files,
+exclusive separate lock); it accepts no user Location/root. Missing, corrupt,
+interrupted or uncertain initialized state is refused, never reset. Historical
+metadata does not reconstruct PID, channel, capability or command execution.
 
-Open with `open(binding, size, TermuxEmulatorAdapter.TERM)`, retain the returned
-session ID per tab, and obtain `engine(id)` on the main thread. Bind that engine
-to `FileXplorerTerminalView`. `reattach(id)` retrieves the same live session inside
-the same process; it never replays commands. `unbind` and View detach unsubscribe
-only. If coroutine cancellation discards a successful open result, the owner
-releases/reaps that new session before propagating cancellation. Explicit tab close calls suspend `release(id)`. Do not close on Activity
-recreation. No foreground service, process-death resurrection, automatic shell
-replacement or transcript/history persistence is supplied here.
+Open `openLease(binding,size)`, get `session(lease)` and its retained `engine(id)`.
+For initial attachment, await `initialAttachment(tab,lease,exactLocation)` then call
+`TerminalNavigationIngress(actualOwner,actualOwner).attached(tab,token)`. Only an
+actual registered issuer/tab/lease/current READY mapping may attach; absent/starting
+only, no pending/replacement, active/attached owner, BUSY rather than SAFE. Public
+facts and caller-created/foreign marker objects grant no authority. Persistent tab
+claims deliberately refuse implicit replacement; explicit recovery/replacement is
+not implemented yet.
 
-The engine owns the single raw-output consumer; do not also call `observeOutput`
-on that session. Use main-thread `observeScreen` for screen/state/failure/modifier
-updates and remove the subscription on detach. `send`, `hardwareKey`, `extraKey`
-and `resize` are main-thread APIs. They encode input using current emulator modes
-and queue bounded ordered writes. Input overflow fails visibly through
-`lastFailure`; input is never logged or app-echoed. Composition stays ephemeral;
-only commit enters the PTY. OSC clipboard requests are ignored.
+The owner authenticates the shell PID/UID and native7 framing/session/contiguous
+sequence, bounds ingress/handles/outcomes/input, and validates complete successful
+receipt kind/payload/from/to/generation/epoch/mapping against its immutable request
+ledger. Exclusive authenticated launcher writing and nonreused IDs are trust
+assumptions, not cryptographic payload attestation or isolation from hostile code
+sourced into the parent shell/same UID. Child fork/exec closes the reserved channel.
+CWD is a last ordered observation, never SAFE or instantaneous kernel/UI equality.
+Unknown mappings and historical receipts cannot authorize current navigation.
 
-The app must build the exact `terminalExtraKeyRows` controls, display
-`engine.modifiers`, and call `view.extraKey`. Make strip controls non-focusable so
-IME/terminal focus stays with the surface. The View supplies Canvas rendering,
-scrollback gestures, IME/hardware input, explicit paste and cell-based selection
-access. The actual strip, selection handles, accessibility navigation and focus
-behavior in the workspace still need app integration and device verification.
+For same-shell CD use `latest(lease)`, `nextNativeId(lease)`, typed `enqueue`, then
+observe/resolve `DirectoryStatus`. Sent/Queued are pending. Final carries an issuer
+receipt token; resolve with the actual authority. `directoryCommit(tab,operation)`
+creates a currently applicable token for `TerminalNavigationIngress.confirmed`.
+Do not manufacture Live, DirectoryConfirmed or SafeBoundaryAcknowledged facts.
+The old unscoped reducer confirmation paths cannot commit. Native quiet CD waits
+for the native safe phase while builtin read/raw foreground input remains live,
+preserving shell variables/functions/jobs. Epoch changes from ordinary input do
+not invalidate queued CD; actual mapping/owner changes do. Return code is not errno.
 
-`PtyTransport` exposes ordered raw read/write/resize/exit/close for a future SSH
-adapter. `TerminalEngine` accepts the core `TerminalSession` seam. Close sends HUP
-to foreground/shell process groups, waits a bounded grace period, escalates to
-KILL and reaps the direct shell child; this is not arbitrary descendant tracking.
+Admission is journalled before send, final before delivery/consume, acknowledged
+consume before retire. Final tombstones retain delivered knowledge; no pending or
+UNKNOWN eviction. Loss retains unknown effect, never replay/rollback/query through
+a closed socket. The journal is bounded metadata, no raw input/transcripts. It does
+not yet implement a process-death recovery/replacement UI or service custody.
 
-## Safe cwd synchronization: incomplete
+Every key/IME/paste/extra-key/emulator-response writer registers intent before
+encoding, queues bounded FIFO tickets pinned to the original session/PTY, and
+writes off Main. Retain changes labels, not ticket destination. Partial/error writes
+are UNKNOWN and never retried; future ordinary input stays live. The retained engine
+is the sole raw-output consumer; View detach removes only screen subscriptions.
 
-`requestDirectory` and `requestSafeBoundary` return UNSUPPORTED without sending
-bytes. No DirectoryConfirmed/SafeBoundaryAcknowledged event is fabricated, and
-the live boundary remains BUSY. Do not commit an explorer location change as if
-this engine acknowledged it. Shell-originated `cd` also has no authenticated cwd
-report in this slice. The exact starting directory is passed to native chdir,
-but the core binding is not proof of subsequent cwd.
+`release(lease)`/legacy `release(id)` release a reference and return/retain Held;
+they do not terminate or dispose PTYs. `shutdownDisposition()` is an explicit
+Application-owner request, never file-runtime shutdown: it refuses replacement and
+returns Held while contexts/uncertain or historical work remain. Parent exit,
+control EOF and PTY HUP do not prove escaped descendants absent. General
+member-aware close/user-confirmed termination/reap and recovery transitions remain
+unimplemented. Android-test-only exited fixture cleanup is not production close.
 
-The host harness demonstrates that a builtin `read` and a partially typed line
-can both have the shell as the foreground process group. Prompt text, output
-silence, OSC 7 and group equality cannot prove an empty editor/input boundary.
-Unmodified system mksh has no implemented shell-managed out-of-band request/ack
-mechanism here. A separately evaluated and correctly packaged genuine integrated
-shell or changes to shell integration are still required to meet the normative
-synchronization contract. User input stays live when these requests fail; no cd,
-newline or interrupt is injected.
+## Packaging handoff
+
+`:terminal` transitively depends on `:shell-runtime`, which fetches/verifies original
+zsh5.9.2/ncurses6.6, applies immutable native1/2/4/5/6/7 patches, and builds ARM64 API35
+with NDK29. Generated JNI executable is `libfilexplorer_zsh.so`; assets namespace is
+`filexplorer-shell` with selected source, notices, inventories and data exclusions.
+Parent must add app manifest `android:extractNativeLibs="true"` and Gradle
+`packaging.jniLibs.useLegacyPackaging = true` plus
+`keepDebugSymbols += "**/libfilexplorer_zsh.so"`. Verify final app APK independently.
+Installed-path/package UID/digest checks are production checks; the host fixture
+constructor is an explicitly trusted test seam, not installed-path proof.
+
+This checkpoint selects five modules and **does not implement v1 Tab completion**:
+`zsh/compctl`/`zsh/complete` are missing. The immediate audited follow-on adds a
+separate completion selection and re-runs safe-gate tests; original proofs remain
+immutable. TERM is the one authored Apache2 `filexplorer-candidate` entry, not full
+xterm/TUI/SSH compatibility. All65 historical entries remain excluded and uncleared.
+See `THIRD_PARTY.md`, packaged notices and source obligations.
+
+## Unfinished integration and acceptance
+
+Low-level RETAIN/ATTACH/DETACH/REJOIN are typed, but **cross-context navigation is
+unsupported**. The next coordinator must distinguish original admitted source from
+current held source owner/generation, authorize retained-tab CWD/input after RETAIN,
+and preserve pending original-source correlation through receipts. Updating only
+Live.owner breaks that correlation. Native4/5 signal/input-between-receipts proofs
+must drive this dependent core/coordinator seam. No second CHECK/CAS solves it.
+Target attach/rejoin saga, durable reference routing, explicit recovery/close,
+SSH engine/helper admission/mapping and app constructor/UI wiring remain gates.
+SFTP availability is not SSH terminal proof. No automatic remote installation.
 
 ## Validation
 
-Use JDK 17, SDK 37.0, Build Tools 36.0.0, NDK 29.0.14206865 and CMake 3.22.1.
+Use the documented JDK17/SDK37/NDK29 toolchain. Build host JNI with
+`python3 terminal/tools/production_host.py --shell <verified-native7-host>` then:
 
 ```bash
-python3 terminal/tools/pty_acceptance.py
-./gradlew :terminal:assembleDebug :terminal:testDebugUnitTest \
-  :terminal:assembleDebugAndroidTest :terminal:lintDebug :core:test --console=plain
+./gradlew :core:test :workspace:compileDebugKotlin :terminal:testDebugUnitTest \
+  :terminal:assembleDebug :terminal:assembleDebugAndroidTest :terminal:lintDebug \
+  -PterminalHostOwner=true --console=plain
+python3 terminal/tools/verify_runtime_artifacts.py
 ```
 
-The Python harness compiles the same `pty.c` with host cc and uses genuine host
-Bash. It covers controlling terminals, exact unusual cwd, exec/chdir errors,
-non-CLOEXEC descriptor isolation, persistent state, immediate raw input,
-echo-disabled input, canonical Ctrl-D, foreground Ctrl-Z/fg/Ctrl-C, resize/SIGWINCH,
-the unsafe-boundary counterexamples and exit-status reaping. Host Bash is not
-proof of Android mksh behavior.
-
-JVM tests cover the retained upstream VT regression suite and adapter Unicode,
-composition, mode-aware keys, bracketed paste, alternate screen and query replies.
-`RealPtyInstrumentedTest` is a controllable real-system-mksh acceptance source;
-`TerminalViewInstrumentedTest` checks View/InputConnection encoding with a byte
-recorder (not shell proof). Compile these here; only the parent may run Android
-acceptance later on a phone. No phone/ADB/emulator operations are
-part of this slice. Full interactive-program, every-key, keyboard/rotation, UI
-recreation, accessibility and GrapheneOS behavior are not certified by host tests.
-
-Native link options require 16-KiB segment alignment. Inspect the produced ARM64
-ELF LOAD alignment and downstream APK ZIP alignment as part of packaging. The AAR
-alone does not prove the application's final native packaging or device behavior.
-
-See `THIRD_PARTY.md` and `src/main/assets/terminal-notices` for provenance/notices.
-
-Checkpoint validation on build-host (2026-11-08): the command above passed
-under the Host-tooling JDK17/SDK toolchain, after resolving and locking instrumentation
-JUnit/Hamcrest configurations. Terminal JVM tests: 138 passed; core JVM tests:
-24 passed. Lint: zero errors, two warnings (unchanged upstream diagnostic default
-locale; intentional ARM64-only ChromeOS ABI warning). Instrumentation APK compiled
-but was not run. `llvm-readelf -l` reports `0x4000` for every JNI LOAD segment;
-`zipalign -c -P 16 -v 4` passes for the generated instrumentation APK. The actual
-integrated application APK still needs its own packaging and runtime acceptance.
-
-Follow-on evidence: [system mksh boundary feasibility](../docs/research/mksh-boundary-feasibility.md)
-records seven real-host counterexamples/observations, including mksh's limited
-parent-environment prompt hook. `tools/mksh_boundary_probe.py` is a negative host
-experiment, not a production hook. A packaged integrated shell requires a user
-decision and separate correctness/Android proof before changing shell selection.
+Host tests use real PTY/control events, journal reconstruction/corruption/capacity,
+issuer/bootstrap authority, same-shell state preservation, live read+pending CD,
+multiple sessions both context1, pre-retain input tickets, async encoding FIFO,
+all four ownership operations/cancel and control-loss UNKNOWN with raw input live.
+They do not prove Android execution. Instrumented View tests retain composing
+selection/deletion/Unicode and input-buffer rejection/modifier retry; real PTY tests
+assert installed executable and native7 behavior. Instrumentation is compiled/D8
+only. No phone/ADB/emulator or target execution is authorized here. Final app,
+GrapheneOS, IME/rotation/accessibility, TUI compatibility, recovery/close and signed
+release acceptance remain required.

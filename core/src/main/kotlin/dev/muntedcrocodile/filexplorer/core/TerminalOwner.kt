@@ -39,6 +39,13 @@ interface DirectoryReceiptToken
 interface ObservationToken
 interface NavigationCommitToken
 interface JournalTransferToken
+interface InitialAttachmentToken
+data class InitialAttachmentFacts(val tab: TabId, val lease: SessionLease,
+    val observation: CwdObservation, val shell: ShellSessionState.Live)
+interface InitialAttachmentAuthority {
+    suspend fun initialAttachment(tab: TabId, lease: SessionLease, expected: Location): Outcome<InitialAttachmentToken>
+    fun resolveInitial(token: InitialAttachmentToken, tab: TabId, expected: Location): Outcome<InitialAttachmentFacts>
+}
 enum class InputOrigin { KEY, HARDWARE_KEY, IME, PASTE, EXTRA_KEY, TERMINAL_RESPONSE }
 sealed interface InputWriteOutcome {
     data object Written : InputWriteOutcome
@@ -94,12 +101,26 @@ sealed interface ReleaseDisposition {
     data class Held(val reason: String) : ReleaseDisposition
     data object ClosedReaped : ReleaseDisposition
 }
+/** Historical metadata only. No PID, channel or token is reconstructed from these facts. */
+data class TerminalRecoveryRecord(val identity: String, val kind: String, val session: String,
+    val stage: String, val knownNativeOutcome: String?, val consumed: Boolean)
+sealed interface TerminalRecoveryState {
+    data class Ready(val records: List<TerminalRecoveryRecord>) : TerminalRecoveryState
+    data class Blocked(val reason: String) : TerminalRecoveryState
+}
 /** Application/service owner; no Activity, replay, command string or implicit termination API. */
-interface TerminalOwner : TerminalSessions, OwnerAuthority, DirectoryAuthority, NavigationAuthority {
+interface TerminalOwner : TerminalSessions, OwnerAuthority, DirectoryAuthority, NavigationAuthority, InitialAttachmentAuthority {
+    suspend fun inspectRecovery(): TerminalRecoveryState
     suspend fun openLease(binding: ShellBinding, size: TerminalSize): Outcome<SessionLease>
     fun session(lease: SessionLease): Outcome<TerminalSession>
+    /** Only an actually surviving registry capability, never reconstruction from a stored PID. */
+    fun retainSurviving(id: SessionId): Outcome<SessionLease>
+    /** Authenticated current observation only; never a safe-phase reservation. */
+    suspend fun refresh(lease: SessionLease): Outcome<CwdObservation>
     fun registerWriter(lease: SessionLease, origin: InputOrigin): Outcome<InputWriter>
     fun beginInput(writer: InputWriter): Outcome<InputIntent>
+    /** Only unencoded/refused intent; never discards an admitted byte ticket. */
+    fun abandonInput(intent: InputIntent): Outcome<Unit>
     fun enqueueInput(intent: InputIntent, encodedBytes: ByteArray): Outcome<InputTicket>
     suspend fun flush(ticket: InputTicket): InputWriteOutcome
     suspend fun releaseWriter(writer: InputWriter): Outcome<Unit>
@@ -110,11 +131,14 @@ interface TerminalOwner : TerminalSessions, OwnerAuthority, DirectoryAuthority, 
     suspend fun consume(receipt: OwnerReceiptToken): Outcome<Unit>
     suspend fun retire(operation: DirectoryOperationToken): Outcome<DirectoryStatus>
     suspend fun retire(operation: OwnerOperationToken): Outcome<OwnershipStatus>
+    /** Explicitly release a delivered observation token after the reducer has consumed it. */
+    fun retireObservation(token: ObservationToken): Outcome<Unit>
     suspend fun observeOwner(lease: SessionLease, afterCursor: Long, emit: suspend (OwnerEvent) -> Unit): Outcome<Unit>
 }
 /** Bound to the retained session. Intent registration precedes emulator encoding/queueing. */
 interface RegisteredTerminalInput {
     fun beginInput(origin: InputOrigin): Outcome<InputIntent>
+    fun abandonInput(intent: InputIntent): Outcome<Unit>
     fun encodeInput(intent: InputIntent, encodedBytes: ByteArray): Outcome<InputTicket>
     suspend fun flushInput(ticket: InputTicket): InputWriteOutcome
 }

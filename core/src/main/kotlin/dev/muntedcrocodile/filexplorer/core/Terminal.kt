@@ -93,6 +93,8 @@ interface TerminalSession {
      * queues integration work; acknowledgement arrives through observeEvents, not guessed IO.
      */
     suspend fun requestSafeBoundary(requestId: NavigationRequestId): Outcome<Unit>
+    /** Legacy reference release only. Use TerminalOwner.release for truthful held/closed disposition. */
+    @Deprecated("Use the owner lease release; this never authorizes termination")
     suspend fun close(): Outcome<Unit>
 }
 interface TerminalSessions {

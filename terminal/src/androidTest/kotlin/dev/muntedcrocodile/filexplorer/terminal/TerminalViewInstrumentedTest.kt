@@ -10,7 +10,14 @@ import kotlinx.coroutines.channels.Channel
 
 /** Checks the actual View/InputConnection against a byte recorder. Not real-shell proof. */
 class TerminalViewInstrumentedTest : InstrumentationTestCase() {
-    private class Recorder : TerminalSession {
+    private class Recorder : TerminalSession, RegisteredTerminalInput {
+        private class Intent : InputIntent
+        private class Ticket(val data: ByteArray) : InputTicket
+        private val intents = java.util.IdentityHashMap<InputIntent, Boolean>()
+        override fun beginInput(origin: InputOrigin): Outcome<InputIntent> = Outcome.Success(Intent().also { intents[it] = true })
+        override fun abandonInput(intent: InputIntent): Outcome<Unit> { check(intents.remove(intent) != null); return Outcome.Success(Unit) }
+        override fun encodeInput(intent: InputIntent, encodedBytes: ByteArray): Outcome<InputTicket> { check(intents.remove(intent) != null); return Outcome.Success(Ticket(encodedBytes.copyOf())) }
+        override suspend fun flushInput(ticket: InputTicket): InputWriteOutcome { val data = (ticket as Ticket).data; if (data.isNotEmpty()) bytes.send(data); return InputWriteOutcome.Written }
         override val id = SessionId("view-test")
         val bytes = Channel<ByteArray>(128)
         override suspend fun writeInput(encodedBytes: ByteArray): Outcome<Unit> { bytes.send(encodedBytes); return Outcome.Success(Unit) }

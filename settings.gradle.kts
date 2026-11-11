@@ -18,7 +18,7 @@ include(":core", ":app", ":storage", ":terminal", ":jobs", ":remote", ":editor",
 include(":connections")
 
 include(":archives")
-
 include(":archive-codecs")
-// Opt-in packaging experiment; production app and system-shell default unchanged.
+include(":shell-runtime")
+// Preserved evaluation fixture is opt-in; production native7 packaging is :shell-runtime.
 if (providers.gradleProperty("shellCandidate").orNull == "true") include(":shell-candidate")

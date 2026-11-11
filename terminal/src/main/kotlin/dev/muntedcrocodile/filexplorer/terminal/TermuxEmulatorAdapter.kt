@@ -9,13 +9,15 @@ import dev.muntedcrocodile.filexplorer.core.*
 
 /** Main-thread-confined emulator and mode-aware encoder. Output is never app-echoed.
  * OSC clipboard requests are ignored; copying/pasting must be explicit user actions. */
-class TermuxEmulatorAdapter(size: TerminalSize, private val reply: (ByteArray) -> Unit) : TerminalEmulator {
+class TermuxEmulatorAdapter(size: TerminalSize, private val reply: (ByteArray) -> Unit, private val beforeReply: () -> Unit) : TerminalEmulator {
+    constructor(size: TerminalSize, reply: (ByteArray) -> Unit) : this(size, reply, {})
     override val terminalType = TERM
     var composition: TerminalInput.Compose? = null
         private set
     private var inputSink: ((ByteArray) -> Unit)? = null
     private val output = object : TerminalOutput() {
-        override fun write(data: ByteArray, offset: Int, count: Int) { (inputSink ?: reply)(data.copyOfRange(offset, offset + count)) }
+        override fun beforeWrite() { if (inputSink == null) beforeReply() }
+        override fun write(data: ByteArray, offset: Int, count: Int) { if (inputSink == null) beforeReply(); (inputSink ?: reply)(data.copyOfRange(offset, offset + count)) }
         override fun titleChanged(oldTitle: String?, newTitle: String?) {}
         override fun onCopyTextToClipboard(text: String?) {}
         override fun onPasteTextFromClipboard() {}
@@ -66,7 +68,7 @@ class TermuxEmulatorAdapter(size: TerminalSize, private val reply: (ByteArray) -
         emit(encoded.toByteArray(Charsets.UTF_8))
         return true
     }
-    companion object { const val TERM = "xterm-256color" }
+    companion object { const val TERM = "filexplorer-candidate" }
 }
 
 internal fun TerminalKey.androidCode(): Int = when (this) {

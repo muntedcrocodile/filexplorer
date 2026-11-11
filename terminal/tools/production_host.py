@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Compile production JNI for actual Linux-owner tests; never execute Android ELF."""
+import argparse,hashlib,json,os,shutil,subprocess
+from pathlib import Path
+R=Path(__file__).resolve().parents[2];OUT=R/'terminal/build/production-host'
+def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+def main():
+ p=argparse.ArgumentParser();p.add_argument('--shell',type=Path,required=True);a=p.parse_args()
+ expected=json.loads((R/'docs/research/zsh-native7-inputs.json').read_text())['host_binary_sha256']
+ assert sha(a.shell)==expected,'Use exact verified source-built native7 HOST shell'
+ OUT.mkdir(parents=True,exist_ok=True);lib=OUT/'installed-lib';lib.mkdir(exist_ok=True)
+ exe=lib/'libfilexplorer_zsh.so'
+ if exe.exists():exe.chmod(0o755)
+ shutil.copyfile(a.shell,exe);exe.chmod(0o555)
+ jdk=Path(os.environ['JAVA_HOME']);source=R/'terminal/src/main/cpp/native_shell.c'
+ cmd=['gcc','-shared','-fPIC','-DCANDIDATE_HOST_TEST','-Wall','-Wextra','-Werror',f'-I{jdk}/include',f'-I{jdk}/include/linux',str(source),'-pthread','-o',str(OUT/'libfilexplorer_pty.so')]
+ subprocess.run(cmd,check=True)
+ (OUT/'inventory.json').write_text(json.dumps(dict(host_shell_sha256=sha(exe),jni_source_sha256=sha(source),jni_sha256=sha(OUT/'libfilexplorer_pty.so'),command=cmd,android_execution=False),indent=2)+'\n')
+ print('Prepared actual production JNI/host shell fixture:',OUT)
+if __name__=='__main__':main()

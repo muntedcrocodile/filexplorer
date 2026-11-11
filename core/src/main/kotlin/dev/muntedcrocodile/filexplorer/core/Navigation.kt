@@ -135,6 +135,18 @@ object TabNavigation {
 /** This instance is injected once by the actual owner/coordinator, never supplied by a UI event.
  * Public facts or tokens from another issuer cannot bypass that retained authority's ledger. */
 class TerminalNavigationIngress(private val navigation: NavigationAuthority, private val owner: OwnerAuthority) {
+    fun attached(tab: TabState, token: InitialAttachmentToken): NavigationTransition {
+        if (tab.navigation.pending != null || tab.shell != ShellSessionState.Absent && tab.shell != ShellSessionState.Starting) return NavigationTransition(tab)
+        val issuer = owner as? InitialAttachmentAuthority ?: return NavigationTransition(tab)
+        val facts = (issuer.resolveInitial(token, tab.id, tab.navigation.current) as? Outcome.Success)?.value ?: return NavigationTransition(tab)
+        val known = facts.observation.address as? AddressEvidence.Known ?: return NavigationTransition(tab)
+        val nativeOwner = facts.observation.at.owner
+        if (facts.tab != tab.id || directory(known.binding) != tab.navigation.current ||
+            facts.shell.owner != nativeOwner || facts.shell.id != nativeOwner.session || nativeOwner.role == OwnerRole.RETAINED) return NavigationTransition(tab)
+        return NavigationTransition(tab.copy(terminal = TerminalAvailability.Available(known.binding),
+            shell = facts.shell.copy(boundary = ShellBoundary.BUSY),
+            navigation = tab.navigation.copy(lastShellSequence = facts.observation.at.sequence, lastObservedShell = facts.observation)))
+    }
     fun confirmed(tab: TabState, token: NavigationCommitToken): NavigationTransition {
         val pending = tab.navigation.pending ?: return NavigationTransition(tab)
         val facts = (navigation.resolve(token, tab.id, pending.id) as? Outcome.Success)?.value ?: return NavigationTransition(tab)
