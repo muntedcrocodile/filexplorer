@@ -59,6 +59,39 @@ finally: termios.tcsetattr(0,termios.TCSANOW,old)
             withContext(ui){assertTrue(engine.send(TerminalInput.CommitText("exit\r")))}
             withTimeout(8000){while(owner.retainedSessions().none{it.first==session.id && it.second is ShellSessionState.Exited})delay(5)}
             ok(owner.release(lease)); Unit
-        } finally { scope.cancel();ui.close();executor.shutdownNow() }
+        } finally {
+            // Host-test custody only. Keep production IO/reaper alive until explicit fixture
+            // termination/reap finishes, including deliberate old-code timeout experiments.
+            try { withContext(NonCancellable + Dispatchers.IO) { terminateOwnedFixture(root) } }
+            finally { scope.cancel();ui.close();executor.shutdownNow() }
+        }
+    }
+    private fun terminateOwnedFixture(root: File) {
+        val directory = File(root,"files").canonicalFile.toPath()
+        val script = directory.resolve("consume.py").toString()
+        val jvm = ProcessHandle.current().pid()
+        fun owned(): List<ProcessHandle> = ProcessHandle.allProcesses().use { processes ->
+            processes.filter { process ->
+                try {
+                    val cwd = java.nio.file.Path.of("/proc",process.pid().toString(),"cwd").toRealPath()
+                    val args = process.info().arguments().orElse(emptyArray())
+                    cwd == directory && (process.parent().map { it.pid() == jvm }.orElse(false) || args.contains(script))
+                } catch (_: Exception) { false }
+            }.toList()
+        }
+        val selected = owned()
+        val direct = selected.filter { it.parent().map { p -> p.pid()==jvm }.orElse(false) }
+        val children = selected.filterNot { it in direct }
+        fun finish(processes: List<ProcessHandle>) {
+            processes.forEach { if (it.isAlive) it.destroy() }
+            val deadline=System.nanoTime()+500_000_000L
+            while(processes.any { it.isAlive } && System.nanoTime()<deadline) Thread.sleep(5)
+            processes.forEach { if (it.isAlive) it.destroyForcibly() }
+        }
+        finish(children); finish(direct)
+        // Native owner waitNoHang reaps its direct child; do not cancel that worker first.
+        val deadline=System.nanoTime()+2_000_000_000L
+        while(direct.any { it.isAlive } && System.nanoTime()<deadline) Thread.sleep(5)
+        check(direct.none { it.isAlive } && owned().isEmpty()) { "Exact input-capacity fixture child/reap still held" }
     }
 }
