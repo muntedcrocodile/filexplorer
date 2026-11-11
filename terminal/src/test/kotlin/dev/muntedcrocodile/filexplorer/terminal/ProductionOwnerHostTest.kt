@@ -17,7 +17,7 @@ class ProductionOwnerHostTest {
     private class Fixture(beforeWrite: (suspend () -> Unit)? = null) : AutoCloseable {
         val root = Files.createTempDirectory("fx-real-owner-").toFile()
         val files = File(root, "家🙂\nhome").apply { mkdir() }
-        val noBackup = File(root, "noBackup").apply { mkdir() }
+        val noBackup = File(root, "no备份🙂Backup").apply { mkdir() }
         private val executor = Executors.newSingleThreadExecutor()
         val ui = executor.asCoroutineDispatcher()
         val scope = CoroutineScope(SupervisorJob() + ui)
@@ -228,6 +228,61 @@ class ProductionOwnerHostTest {
             f.input(lease, "cd "+quote(target.canonicalPath)+"; print -r -- HELD_INPUT_LIVE\r"); f.text(session.id, "HELD_INPUT_LIVE")
             until { controller.state.value.retainedTerminals.any { it.session == session.id && it.binding == ShellBinding.Local(location(target)) } }
             controller.shutdown(); f.finish(lease, session)
+        }
+    }
+    @Test fun actualAuthoredAndStandardNcursesTuiKeysResizeCprAndQueuedSameShellCd() = runBlocking {
+        assumeTrue(System.getProperty("filexplorer.host.owner") == "true" && (System.getProperty("filexplorer.host.fixture") ?: "").endsWith("interop-host"))
+        Fixture().use { f ->
+            val script = File(f.files, "interactive_curses.py")
+            script.writeBytes(javaClass.getResourceAsStream("/terminfo/interactive_curses.py")!!.readBytes())
+            for (mode in listOf("authored", "system")) {
+                val (lease, session) = f.open()
+                val target = File(f.files, "target-$mode").apply { mkdir() }
+                f.input(lease, "/usr/bin/python3 " + quote(script.path) + " " + quote(f.files.path) + " $mode\r")
+                until {
+                    val failure=File(f.files,"$mode.failure");check(!failure.isFile) { failure.readText() }
+                    File(f.files,"$mode.ready").isFile
+                }
+                until { withContext(f.ui) { f.owner.engine(session.id)!!.emulator.screen.let { it.isAlternateBufferActive && it.screen.getSelectedText(3,2,10,2)=="REAL_TUI" } } }
+                withContext(f.ui) {
+                    val e=f.owner.engine(session.id)!!;val screen=e.emulator.screen
+                    assertEquals(6 to 8,screen.cursorRow to screen.cursorCol)
+                    val style=screen.screen.getStyleAt(2,3)
+                    assertEquals(196,com.termux.terminal.TextStyle.decodeForeColor(style));assertEquals(21,com.termux.terminal.TextStyle.decodeBackColor(style))
+                    assertTrue(com.termux.terminal.TextStyle.decodeEffect(style) and com.termux.terminal.TextStyle.CHARACTER_ATTRIBUTE_UNDERLINE != 0)
+                    assertEquals("─",screen.screen.getSelectedText(3,4,3,4))
+                }
+                val observed=success(f.owner.latest(lease))
+                val request=DirectoryRequestFacts(NavigationRequestId("curses-$mode"),success(f.owner.nextNativeId(lease)),observed.at,observed.address as AddressEvidence.Known,AbsolutePath(target.canonicalPath))
+                val operation=success(f.owner.enqueue(lease,request))
+                delay(50) // foreground wait need not read control until it returns; SENT is pending too
+                assertTrue(success(f.owner.resolve(operation)).let { it is DirectoryStatus.Sent || it is DirectoryStatus.Queued })
+                withContext(f.ui) {
+                    val e=f.owner.engine(session.id)!!
+                    for (key in listOf(TerminalKey.UP,TerminalKey.HOME,TerminalKey.END,TerminalKey.PAGE_UP,TerminalKey.PAGE_DOWN,TerminalKey.DELETE)) assertTrue(e.send(TerminalInput.Key(key)))
+                    assertTrue(e.hardwareKey(android.view.KeyEvent.KEYCODE_F1,Modifiers(),false))
+                    assertTrue(e.send(TerminalInput.CommitText("🙂")));assertTrue(e.send(TerminalInput.Paste("é")))
+                }
+                until { File(f.files,"$mode.keys").isFile }
+                assertTrue(success(f.owner.resolve(operation)).let { it is DirectoryStatus.Sent || it is DirectoryStatus.Queued })
+                withContext(f.ui) { f.owner.engine(session.id)!!.resize(TerminalSize(100,30,0,0)) }
+                f.text(session.id,"TUI_DONE_$mode")
+                until { success(f.owner.resolve(operation)) is DirectoryStatus.Final }
+                val final=success(f.owner.resolve(operation)) as DirectoryStatus.Final
+                assertEquals(DirectoryEffect.APPLIED,success(f.owner.resolve(final.receipt,request)).effect)
+                val report=File(f.files,"$mode.json").readText()
+                assertTrue(report.contains("\"term\": \"xterm-256color\""))
+                assertTrue(report.contains(if(mode=="authored") "loaded_authored_capability_verified" else "loaded_system_capability_distinct"))
+                assertTrue(report.contains("1b5b353b3652"));assertTrue(report.contains("[30, 100]"))
+                // JSON-escaped newline/non-BMP spelling still records the actual unchanged cwd.
+                assertTrue(report.contains("cwd_before"));assertTrue(report.contains("cwd_after"))
+                withContext(f.ui) {
+                    val screen=f.owner.engine(session.id)!!.emulator.screen
+                    assertFalse(screen.isAlternateBufferActive);assertTrue(screen.screen.transcriptText.contains("MAIN_RESTORED"))
+                }
+                success(f.owner.consume(final.receipt));until { f.owner.recoveryMetadata().any { it.key.endsWith(":${request.nativeId}") && it.consumed } };success(f.owner.retire(operation))
+                f.finish(lease,session)
+            }
         }
     }
     private fun quote(text: String) = "'" + text.replace("'", "'\"'\"'") + "'"

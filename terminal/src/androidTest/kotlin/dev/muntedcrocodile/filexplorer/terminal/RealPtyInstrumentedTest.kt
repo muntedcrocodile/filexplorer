@@ -56,7 +56,7 @@ class RealPtyInstrumentedTest : InstrumentationTestCase() {
         val executable = java.io.File(dir, "libfilexplorer_zsh.so").canonicalFile
         check(executable.parentFile == dir && executable.isFile && executable.canExecute() && !executable.canWrite())
         check(!executable.path.startsWith(context.filesDir.canonicalPath + "/"))
-        val fixture = withContext(Dispatchers.IO) { PackagedFixture(NativeShell.open(strictUtf8(executable.path, 4095), strictUtf8(context.filesDir.canonicalPath, 4095), strictUtf8(context.filesDir.canonicalPath, 4095), size.rows, size.columns)) }
+        val fixture = withContext(Dispatchers.IO) { PackagedFixture(NativeShell.open(strictUtf8(executable.path, 4095), strictUtf8(context.filesDir.canonicalPath, 4095), strictUtf8(context.filesDir.canonicalPath, 4095), strictUtf8(AuthoredTerminfo(context).prepare().toString(), 4095), size.rows, size.columns)) }
         check(fixture.report("READY", 0).body == "5.9.2-native7")
         fixture.control("SNAPSHOT", 900000000); fixture.report("CWD_QUERY", 900000000)
         check(fixture.cwd!![1] == "KNOWN")

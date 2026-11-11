@@ -68,7 +68,7 @@ class TermuxEmulatorAdapter(size: TerminalSize, private val reply: (ByteArray) -
         emit(encoded.toByteArray(Charsets.UTF_8))
         return true
     }
-    companion object { const val TERM = "filexplorer-candidate" }
+    companion object { const val TERM = "xterm-256color" }
 }
 
 internal fun TerminalKey.androidCode(): Int = when (this) {

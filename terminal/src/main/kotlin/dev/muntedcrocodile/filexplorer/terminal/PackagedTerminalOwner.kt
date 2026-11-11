@@ -29,6 +29,7 @@ internal class PackagedTerminalOwner(private val app: Context,
     private var journal: OwnerJournal? = null
     @Volatile private var journalFailure: String? = null
     private var inheritedRecords: Set<String> = emptySet()
+    private val terminfo by lazy { AuthoredTerminfo(app, if (hostFixtureExecutable == null) null else { { hostFixtureExecutable.invoke().parentFile.parentFile.toPath().resolve("assets") } }) }
     private val contexts = mutableListOf<Owned>()
     private val leases = IdentityHashMap<SessionLease, Owned>()
     private val writers = IdentityHashMap<InputWriter, Writer>()
@@ -166,13 +167,14 @@ internal class PackagedTerminalOwner(private val app: Context,
                 synchronized(gate) { checkWire(contexts.count { it.handle > 0L } < 8 && contexts.size < 64 && leases.size < 64, "Retained session/reference capacity") }
                 size.validated(); val binary = executable(); val home = strictUtf8(app.filesDir.canonicalPath, 4095)
                 val cwd = strictUtf8(binding.directory.navigationPath.value, 4095)
+                val terminfoPath = strictUtf8(terminfo.prepare().toString(), 4095)
                 val lease = Lease(); val c = Owned(binding, lease, "opening-${UUID.randomUUID()}")
                 store(OwnerJournal.Record(c.startup, "SESSION", c.startup, binding.directory.navigationPath.value, "ADMITTED"))
                 synchronized(gate) { contexts.add(c); leases[lease] = c }
                 // Owner registration predates launch: cancellation cannot hide a successfully opened PTY.
                 withContext(NonCancellable) {
                     try {
-                    c.handle = NativeShell.open(strictUtf8(binary.path, 4095), home, cwd, size.rows, size.columns)
+                    c.handle = NativeShell.open(strictUtf8(binary.path, 4095), home, cwd, terminfoPath, size.rows, size.columns)
                     val end = System.nanoTime() + 5_000_000_000L
                     while ((!c.ready || c.known() == null) && System.nanoTime() < end && c.controlLive) {
                         NativeShell.read(c.handle, true, 100)?.let { accept(c, it) }

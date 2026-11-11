@@ -1,0 +1,12 @@
+{
+  "source_sha256": "f8fcf41e57f88fd09e115aafdb97d704b60019e64a6c84e0e1b87a2f279da911",
+  "compiled_sha256": "8958dfd2e04f5f819ff72977469f5149a642e4b40c9037267bc6d92525ae1084",
+  "manifest_sha256": "c052bfaeec858f03209cefaff6196d84ad5c84ccf9e6a2d3efb12dada814b467",
+  "compiled_bytes": 1546,
+  "format": "terminfo32-le-v1",
+  "generation": "f8fcf41e57f88fd09e115aafdb97d704b60019e64a6c84e0e1b87a2f279da911-8958dfd2e04f5f819ff72977469f5149a642e4b40c9037267bc6d92525ae1084-ti32v1",
+  "term": "xterm-256color",
+  "approved_source": "Parent reviewed f8fc source on2026-11-11; this is ORIGINAL authored data, not clearance of the historical namesake",
+  "expected_fallback_count": 1,
+  "entry": "x/xterm-256color"
+}

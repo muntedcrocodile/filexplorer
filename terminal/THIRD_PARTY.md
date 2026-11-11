@@ -29,11 +29,15 @@ attributions are retained. Coroutines is pinned to 1.10.2 (Apache-2.0); Kotlin
 stdlib is pinned to 2.4.21 (Apache-2.0). JUnit 4.13.2 is test-only (EPL-1.0).
 No system mksh source/binary is redistributed. ADR0007 selects source-built
 packaged zsh5.9.2 with native7 integration. The shell-runtime target supplies its
-selected source/notices, pinned static ncurses and the original Apache2 minimal
-filexplorer-candidate entry; all historical65 entries remain excluded, not cleared.
+selected source/notices, pinned static ncurses and the original Apache2 entry in shell-runtime/terminfo, named xterm-256color
+for lookup interoperability. Its source and compiled hashes are reviewed and locked;
+all historical65 ORIGINAL data remain excluded, not cleared. The single same-name
+exception authorizes only this new authored data/fallback, not the historical entry.
+The earlier minimal filexplorer-candidate data/proofs remain unchanged as historical evidence.
 The production owner executes only its verified installer-managed nativeLibraryDir
 path. The old system-shell JNI spawn entry refuses; there is no unrelated fallback.
-Minimal TERM is not full TUI/SSH compatibility acceptance.
+The tested capability subset and local TERMINFO deployment do not establish full
+xterm, arbitrary TUI, remote SSH or Android runtime compatibility. See TERM-IMPLEMENTATION.md.
 
 Completion variant: statically selected zsh/compctl and zsh/complete add five
 unchanged upstream C files plus comp.h/compctl.h and module declarations. Falstad

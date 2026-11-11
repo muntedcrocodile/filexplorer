@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Inspect actual terminal test APK and source bundle; never execute target code."""
-import argparse,hashlib,io,json,os,struct,subprocess,tarfile,zipfile
+import argparse,hashlib,io,json,os,struct,subprocess,tarfile,zipfile,sys
+sys.dont_write_bytecode=True
 from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parent/'terminfo'))
+from verify_variant import validate_data
 R=Path(__file__).resolve().parents[2];OUT=R/'terminal/build/production-evidence'
 def sha(data):return hashlib.sha256(data).hexdigest()
 def main():
@@ -29,7 +32,7 @@ def main():
    result['native'][name]=dict(sha256=sha(data),loads=loads,compression='DEFLATED; installer extraction required')
   prefix='assets/filexplorer-shell/'
   inventory=json.loads(z.read(prefix+'inventory.json'));assert inventory['binary_sha256']==result['native']['lib/arm64-v8a/libfilexplorer_zsh.so']['sha256']
-  assert inventory['terminfo_entries']==['filexplorer-candidate'] and inventory['excluded_original_entries']==65 and not inventory['use_database']
+  validate_data(inventory,z.read('lib/arm64-v8a/libfilexplorer_zsh.so'),lambda name:z.read(prefix+name))
   archive=z.read(prefix+'selected-source.tar');assert sha(archive)==inventory['source_archive_sha256']
   manifest=json.loads(z.read(prefix+'selected-source-manifest.json'))
   with tarfile.open(fileobj=io.BytesIO(archive)) as tf:
@@ -38,15 +41,17 @@ def main():
     for file in (R/tree).rglob('*'):
      if file.is_file() and file.suffix in ('.kt','.java','.c','.h','.xml'):
       key='production/'+str(file.relative_to(R));assert manifest[key]==sha(file.read_bytes()),key
-   assert tf.extractfile('ncurses/misc/terminfo.src').read()==z.read(prefix+'notices/candidate.terminfo')
+   assert tf.extractfile('ncurses/misc/terminfo.src').read()==z.read(prefix+'notices/authored.terminfo')
+   fallback=tf.extractfile('ncurses-generated/ncurses/fallback.c').read()
+   assert b'/* fallback entries for: xterm-256color */' in fallback and b'static const TERMTYPE2 fallbacks[1]' in fallback
   binary=z.read('lib/arm64-v8a/libfilexplorer_zsh.so');original=json.loads((R/'docs/research/zsh-native-terminfo-inputs.json').read_text())
-  assert all(not any(name.encode()+suffix in binary for suffix in (b'\0',b'|')) for name in original['entry_closure'])
+  assert all(not any(name.encode()+suffix in binary for suffix in (b'\0',b'|')) for name in original['entry_closure'] if name!='xterm-256color')
   for name in ['Apache-2.0.txt','zsh-LICENCE.txt','ncurses-COPYING.txt','SELECTED-SOURCE-NOTICES.txt','NDK-NOTICE.txt','NDK-toolchain-NOTICE.txt','LLVM-NOTICE.txt','sysroot-NOTICE.txt','clang_source_info.md']:
    assert z.getinfo(prefix+'notices/'+name).file_size>0
   for file in (R/'terminal/src/main/assets/terminal-notices').iterdir():assert z.read('assets/terminal-notices/'+file.name)==file.read_bytes()
   for name in z.namelist():
    if name.startswith(prefix):result['assets'][name]=dict(bytes=z.getinfo(name).file_size,sha256=sha(z.read(name)))
-  result['selected_source_files']=len(manifest);result['modules']=inventory['modules'];result['data']='one authored entry; historical65 excluded NOT cleared'
+  result['selected_source_files']=len(manifest);result['modules']=inventory['modules'];result['data']='one reviewed original xterm-256color entry; ALL65 original data excluded NOT cleared'
  align=subprocess.check_output([str(sdk/'build-tools/36.0.0/zipalign'),'-P','16','-c','-v','4',str(apk)],text=True);assert 'Verification successful' in align;(OUT/'zipalign.txt').write_text(align)
  signature=subprocess.check_output([str(sdk/'build-tools/36.0.0/apksigner'),'verify','--verbose',str(apk)],text=True);(OUT/'signature.txt').write_text(signature)
  (OUT/'artifacts.json').write_text(json.dumps(result,indent=2)+'\n')

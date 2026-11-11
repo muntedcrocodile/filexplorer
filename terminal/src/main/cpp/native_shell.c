@@ -50,16 +50,16 @@ static int path_bytes(JNIEnv *e,jbyteArray source,char out[PATH_MAX]) {
  }
  out[n]=0;return 1;
 }
-JNIEXPORT jlong JNICALL METHOD(open)(JNIEnv *e,jclass cls,jbyteArray path,jbyteArray home,jbyteArray cwd,jint rows,jint columns) {
+JNIEXPORT jlong JNICALL METHOD(open)(JNIEnv *e,jclass cls,jbyteArray path,jbyteArray home,jbyteArray cwd,jbyteArray terminfo,jint rows,jint columns) {
  (void)cls;pthread_mutex_lock(&lock);
  struct context *s=NULL;
  for(int i=0;i<CONTEXT_CAPACITY;++i)if(!contexts[i].identity){s=&contexts[i];break;}
  if(!s || serial==INT64_MAX) {error(e,"candidate handle capacity/identity exhausted");pthread_mutex_unlock(&lock);return 0;}
  s->master=s->control=-1;s->child=-1;s->reaped=0;
- char p[PATH_MAX],h[PATH_MAX],directory[PATH_MAX];
- char hp[PATH_MAX+8],zp[PATH_MAX+10],slave_path[PATH_MAX];int pair[2]={-1,-1},slave=-1;struct rlimit limit;
- if(!path_bytes(e,path,p) || !path_bytes(e,home,h) || !path_bytes(e,cwd,directory) || rows<1 || rows>65535 || columns<1 || columns>65535 || fcntl(0,F_GETFD)<0 || fcntl(1,F_GETFD)<0 || fcntl(2,F_GETFD)<0)goto fail;
- strcpy(hp,"HOME=");strcat(hp,h);strcpy(zp,"ZDOTDIR=");strcat(zp,h);
+ char p[PATH_MAX],h[PATH_MAX],directory[PATH_MAX],ti[PATH_MAX];
+ char hp[PATH_MAX+8],zp[PATH_MAX+10],tip[PATH_MAX+16],slave_path[PATH_MAX];int pair[2]={-1,-1},slave=-1;struct rlimit limit;
+ if(!path_bytes(e,path,p) || !path_bytes(e,home,h) || !path_bytes(e,cwd,directory) || !path_bytes(e,terminfo,ti) || rows<1 || rows>65535 || columns<1 || columns>65535 || fcntl(0,F_GETFD)<0 || fcntl(1,F_GETFD)<0 || fcntl(2,F_GETFD)<0)goto fail;
+ strcpy(hp,"HOME=");strcat(hp,h);strcpy(zp,"ZDOTDIR=");strcat(zp,h);strcpy(tip,"TERMINFO=");strcat(tip,ti);
  s->master=posix_openpt(O_RDWR|O_NOCTTY|O_CLOEXEC|O_NONBLOCK);
  if(s->master<0 || grantpt(s->master) || unlockpt(s->master) || ptsname_r(s->master,slave_path,sizeof(slave_path)))goto fail;
  slave=open(slave_path,O_RDWR|O_NOCTTY|O_CLOEXEC);if(slave<0)goto fail;
@@ -68,9 +68,9 @@ JNIEXPORT jlong JNICALL METHOD(open)(JNIEnv *e,jclass cls,jbyteArray path,jbyteA
  struct winsize ws={(unsigned short)rows,(unsigned short)columns,0,0};if(ioctl(slave,TIOCSWINSZ,&ws))goto fail;
  char *argv[]={(char *)p,"-d","-f","-i",NULL};
 #ifdef CANDIDATE_HOST_TEST
- char *env[]={hp,zp,"PATH=/usr/bin:/bin","TERM=filexplorer-candidate","LANG=C.UTF-8","LC_ALL=C.UTF-8","FX_NATIVE_FD=3",NULL};
+ char *env[]={hp,zp,"PATH=/usr/bin:/bin","TERM=xterm-256color",tip,"LANG=C.UTF-8","LC_ALL=C.UTF-8","FX_NATIVE_FD=3",NULL};
 #else
- char *env[]={hp,zp,"PATH=/system/bin","TERM=filexplorer-candidate","LANG=C.UTF-8","LC_ALL=C.UTF-8","FX_NATIVE_FD=3",NULL};
+ char *env[]={hp,zp,"PATH=/system/bin","TERM=xterm-256color",tip,"LANG=C.UTF-8","LC_ALL=C.UTF-8","FX_NATIVE_FD=3",NULL};
 #endif
  s->child=fork();if(s->child<0)goto fail;
  if(s->child==0) {

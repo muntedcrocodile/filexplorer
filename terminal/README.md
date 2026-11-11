@@ -137,3 +137,12 @@ CD; later ordinary input remains independent. No actor/gate is held while waitin
 Local pre-send cancel records explicit LOCAL_CANCELLED_BEFORE_SEND refusal/no native
 receipt or ACK, so cancel cannot be sent ahead of unsent REQUEST. Control loss stays
 UNKNOWN/no replay. RETAIN remains independent of this directory-only barrier.
+
+## External terminal data variant
+
+The current shell-runtime target uses the reviewed original `xterm-256color` data
+and verified private DATA-only TERMINFO deployment. See [implementation and exact
+limits](TERM-IMPLEMENTATION.md). Old minimal candidate/completion proof outputs remain
+unchanged; their TERM compatibility limitations do not describe the new local data
+selection. New host fixture runs require `--variant interop` and
+`-PterminalHostVariant=interop`; old fixture commands reproduce old snapshots only.

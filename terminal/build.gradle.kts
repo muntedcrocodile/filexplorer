@@ -24,8 +24,9 @@ android {
 }
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
     systemProperty("filexplorer.host.owner", providers.gradleProperty("terminalHostOwner").orNull ?: "false")
-    jvmArgs("-Djava.library.path=${project.layout.buildDirectory.dir("production-host").get().asFile.absolutePath}")
-    systemProperty("filexplorer.host.fixture", project.layout.buildDirectory.dir("production-host").get().asFile.absolutePath)
+    val hostRoot = if (providers.gradleProperty("terminalHostVariant").orNull == "interop") "interop-host" else "production-host"
+    jvmArgs("-Djava.library.path=${project.layout.buildDirectory.dir(hostRoot).get().asFile.absolutePath}")
+    systemProperty("filexplorer.host.fixture", project.layout.buildDirectory.dir(hostRoot).get().asFile.absolutePath)
 }
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 dependencies {
