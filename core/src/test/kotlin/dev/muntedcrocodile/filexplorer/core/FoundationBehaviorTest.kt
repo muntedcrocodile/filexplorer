@@ -22,8 +22,44 @@ class FoundationBehaviorTest {
         TabId("one"), NavigationState(local("/storage")), Selection(setOf(local("/storage/a"))),
         terminal = if (shellAvailable) TerminalAvailability.Available(ShellBinding.Local(local("/storage")))
             else TerminalAvailability.Unavailable(ShellUnavailableReason.NO_FILESYSTEM_SHELL, "Provider has no shell"),
-        shell = if (shellAvailable) ShellSessionState.Live(session, ShellBoundary.BUSY) else ShellSessionState.Absent,
+        shell = if (shellAvailable) ShellSessionState.Live(session, ShellBoundary.BUSY, ownerFacts) else ShellSessionState.Absent,
     )
+
+    private val ownerFacts = ShellOwner(session, 1, 1, OwnerRole.ACTIVE)
+    private class Issuer : NavigationAuthority, OwnerAuthority {
+        val commits = java.util.IdentityHashMap<NavigationCommitToken, NavigationCommitFacts>()
+        val observations = java.util.IdentityHashMap<ObservationToken, CwdObservation>()
+        private fun denied() = Outcome.Failed(Failure(FailureCode.DENIED, "foreign token"))
+        override fun resolve(token: NavigationCommitToken, tab: TabId, request: NavigationRequestId): Outcome<NavigationCommitFacts> =
+            commits[token]?.takeIf { it.tab == tab && it.request == request }?.let { Outcome.Success(it) } ?: denied()
+        override fun resolve(token: ObservationToken): Outcome<CwdObservation> = observations[token]?.let { Outcome.Success(it) } ?: denied()
+        override fun resolve(token: OwnerReceiptToken, request: OwnerRequest): Outcome<OwnerReceipt> = denied()
+    }
+    private fun confirmed(tab: TabState, sessionId: SessionId, sequence: Long, actual: Location,
+        requestId: NavigationRequestId? = null, mappedBinding: ShellBinding? = null): NavigationTransition {
+        val previous = (tab.shell as? ShellSessionState.Live)?.owner ?: return NavigationTransition(tab)
+        val old = (tab.terminal as? TerminalAvailability.Available)?.binding ?: return NavigationTransition(tab)
+        if (old is ShellBinding.Ssh && mappedBinding == null) return NavigationTransition(tab)
+        val binding = mappedBinding ?: (actual as? Location.Local)?.let { ShellBinding.Local(it) } ?: return NavigationTransition(tab)
+        val path = when (binding) { is ShellBinding.Local -> binding.directory.navigationPath; is ShellBinding.Ssh -> binding.mappedShellPath }
+        val observation = CwdObservation(NativePosition(previous.copy(session = sessionId), sequence, 1), AddressEvidence.Known(path, path, binding))
+        val issuer = Issuer(); val ingress = TerminalNavigationIngress(issuer, issuer)
+        if (requestId == null) {
+            val token = object : ObservationToken {}; issuer.observations[token] = observation
+            return ingress.observed(tab, token)
+        }
+        val token = object : NavigationCommitToken {}
+        issuer.commits[token] = NavigationCommitFacts(tab.id, requestId, previous.copy(session = sessionId), actual,
+            TerminalAvailability.Available(binding), ShellSessionState.Live(sessionId, ShellBoundary.BUSY, previous.copy(session = sessionId)), observation, 0)
+        return ingress.confirmed(tab, token)
+    }
+    private fun contextConfirmed(tab: TabState, id: NavigationRequestId, previousSessionId: SessionId, sequence: Long,
+        terminal: TerminalAvailability, shell: ShellSessionState): NavigationTransition {
+        val source = (tab.shell as? ShellSessionState.Live)?.owner ?: return NavigationTransition(tab)
+        val issuer = Issuer(); val token = object : NavigationCommitToken {}
+        issuer.commits[token] = NavigationCommitFacts(tab.id, id, source.copy(session = previousSessionId), tab.navigation.pending!!.target, terminal, shell, null, 0)
+        return TerminalNavigationIngress(issuer, issuer).confirmed(tab, token)
+    }
 
     @Test fun `pending navigation leaves both views selection and history at confirmed location`() {
         val initial = tab()
@@ -42,10 +78,10 @@ class FoundationBehaviorTest {
         val target = local("/storage/next")
         val pending = TabNavigation.request(initial, request, target).tab
         assertEquals(pending, TabNavigation.explorerConfirmed(pending, request, target).tab)
-        assertEquals(pending, TabNavigation.shellConfirmed(pending, SessionId("old"), 1, target, request).tab)
-        assertEquals(pending, TabNavigation.shellConfirmed(pending, session, 1, target, NavigationRequestId("other")).tab)
-        assertEquals(pending, TabNavigation.shellConfirmed(pending, session, 1, local("/wrong"), request).tab)
-        val result = TabNavigation.shellConfirmed(pending, session, 1, target, request).tab
+        assertEquals(pending, confirmed(pending, SessionId("old"), 1, target, request).tab)
+        assertEquals(pending, confirmed(pending, session, 1, target, NavigationRequestId("other")).tab)
+        assertEquals(pending, confirmed(pending, session, 1, local("/wrong"), request).tab)
+        val result = confirmed(pending, session, 1, target, request).tab
         assertEquals(target, result.navigation.current)
         assertNull(result.navigation.pending)
         assertEquals(listOf(initial.navigation.current, target), result.navigation.history)
@@ -66,11 +102,11 @@ class FoundationBehaviorTest {
 
     @Test fun `genuine shell cwd update cancels pending explorer change and rejects late ack`() {
         val pending = TabNavigation.request(tab(), request, local("/pending")).tab
-        val result = TabNavigation.shellConfirmed(pending, session, 10, local("/from-shell"))
+        val result = confirmed(pending, session, 10, local("/from-shell"))
         assertEquals(local("/from-shell"), result.tab.navigation.current)
         assertTrue(result.effects.first() is NavigationEffect.CancelPending)
-        assertEquals(result.tab, TabNavigation.shellConfirmed(result.tab, session, 11, local("/pending"), request).tab)
-        assertEquals(result.tab, TabNavigation.shellConfirmed(result.tab, session, 9, local("/stale")).tab)
+        assertEquals(result.tab, confirmed(result.tab, session, 11, local("/pending"), request).tab)
+        assertEquals(result.tab, confirmed(result.tab, session, 9, local("/stale")).tab)
     }
 
     @Test fun `session replacement invalidates pending requests without replaying or changing location`() {
@@ -78,7 +114,7 @@ class FoundationBehaviorTest {
         val result = TabNavigation.sessionChanged(pending, ShellSessionState.Live(SessionId("new"), ShellBoundary.SAFE))
         assertNull(result.tab.navigation.pending)
         assertEquals(pending.navigation.current, result.tab.navigation.current)
-        assertEquals(result.tab, TabNavigation.shellConfirmed(result.tab, session, 2, local("/next"), request).tab)
+        assertEquals(result.tab, confirmed(result.tab, session, 2, local("/next"), request).tab)
         assertTrue(result.effects.single() is NavigationEffect.CancelPending)
     }
 
@@ -197,10 +233,10 @@ class FoundationBehaviorTest {
         val target = Location.Document("content://provider/document/id", "content://provider/tree/root");
         val pending = TabNavigation.request(tab(), request, target).tab
         val unavailable = TerminalAvailability.Unavailable(ShellUnavailableReason.NO_FILESYSTEM_SHELL, "Document URI")
-        assertEquals(pending, TabNavigation.shellConfirmed(pending, session, 1, target, request).tab)
-        assertEquals(pending, TabNavigation.contextConfirmed(pending, request, SessionId("old"), 1, unavailable, ShellSessionState.Absent).tab)
-        assertEquals(pending, TabNavigation.contextConfirmed(pending, request, session, 1, unavailable, pending.shell).tab)
-        val result = TabNavigation.contextConfirmed(pending, request, session, 1, unavailable, ShellSessionState.Absent).tab
+        assertEquals(pending, confirmed(pending, session, 1, target, request).tab)
+        assertEquals(pending, contextConfirmed(pending, request, SessionId("old"), 1, unavailable, ShellSessionState.Absent).tab)
+        assertEquals(pending, contextConfirmed(pending, request, session, 1, unavailable, pending.shell).tab)
+        val result = contextConfirmed(pending, request, session, 1, unavailable, ShellSessionState.Absent).tab
         assertEquals(target, result.navigation.current)
         assertEquals(unavailable, result.terminal)
         assertEquals(ShellSessionState.Absent, result.shell)
@@ -213,28 +249,28 @@ class FoundationBehaviorTest {
         val initial = tab().copy(navigation = NavigationState(start), terminal = TerminalAvailability.Available(
             ShellBinding.Ssh(start, AbsolutePath("/real-root")),
         ))
-        assertEquals(initial, TabNavigation.shellConfirmed(initial, session, 1, target).tab)
+        assertEquals(initial, confirmed(initial, session, 1, target).tab)
         val mapped = ShellBinding.Ssh(target, AbsolutePath("/real-root/next"))
-        val result = TabNavigation.shellConfirmed(initial, session, 1, target, mappedBinding = mapped).tab
+        val result = confirmed(initial, session, 1, target, mappedBinding = mapped).tab
         assertEquals(target, result.navigation.current)
         assertEquals(TerminalAvailability.Available(mapped), result.terminal)
         val other = target.copy(endpoint = endpoint.copy(id = EndpointId("other-account")))
-        assertEquals(initial, TabNavigation.shellConfirmed(initial, session, 1, other, mappedBinding = ShellBinding.Ssh(other, AbsolutePath("/real-root/next"))).tab)
+        assertEquals(initial, confirmed(initial, session, 1, other, mappedBinding = ShellBinding.Ssh(other, AbsolutePath("/real-root/next"))).tab)
     }
 
     @Test fun `ordinary boundary state update cannot reset monotonic shell sequence`() {
-        val confirmed = TabNavigation.shellConfirmed(tab(), session, 10, local("/next")).tab
+        val confirmed = confirmed(tab(), session, 10, local("/next")).tab
         val busy = TabNavigation.sessionChanged(confirmed, ShellSessionState.Live(session, ShellBoundary.BUSY)).tab
         assertEquals(10L, busy.navigation.lastShellSequence)
-        assertEquals(busy, TabNavigation.shellConfirmed(busy, session, 9, local("/stale")).tab)
+        assertEquals(busy, confirmed(busy, session, 9, local("/stale")).tab)
     }
 
     @Test fun `reattaching a surviving session retains its sequence and rejects old reports`() {
-        val confirmed = TabNavigation.shellConfirmed(tab(), session, 10, local("/next")).tab
+        val confirmed = confirmed(tab(), session, 10, local("/next")).tab
         val disconnected = TabNavigation.sessionChanged(confirmed, ShellSessionState.Disconnected(session, true)).tab
         val reattached = TabNavigation.sessionChanged(disconnected, ShellSessionState.Live(session, ShellBoundary.SAFE)).tab
         assertEquals(10L, reattached.navigation.lastShellSequence)
-        assertEquals(reattached, TabNavigation.shellConfirmed(reattached, session, 9, local("/stale")).tab)
+        assertEquals(reattached, confirmed(reattached, session, 9, local("/stale")).tab)
     }
 
     @Test fun `terminal probe cannot attach a shell mapped to another directory`() {
@@ -243,7 +279,7 @@ class FoundationBehaviorTest {
         val live = ShellSessionState.Live(session, ShellBoundary.SAFE)
         assertEquals(initial, TabNavigation.terminalProbed(initial, unrelated, live).tab)
         val correct = TerminalAvailability.Available(ShellBinding.Local(initial.navigation.current as Location.Local))
-        assertEquals(correct, TabNavigation.terminalProbed(initial, correct, live).tab.terminal)
+        assertEquals(initial, TabNavigation.terminalProbed(initial, correct, live).tab) // bare facts cannot attach a shell
     }
 
     @Test fun `numeric metadata sorts numerically without converting to display strings`() {
@@ -261,4 +297,36 @@ class FoundationBehaviorTest {
         assertEquals(unusual.location, item.entry.location)
         assertEquals("name\nwith\ttabs", item.entry.rawName)
     }
+    @Suppress("DEPRECATION")
+    @Test fun `legacy cwd boundary and probe facts cannot authorize navigation`() {
+        val pending = TabNavigation.request(tab(), request, local("/next")).tab
+        assertEquals(pending, TabNavigation.shellConfirmed(pending, session, 10, local("/next"), request).tab)
+        assertEquals(pending, TabNavigation.contextConfirmed(pending, request, session, 10, pending.terminal, pending.shell).tab)
+        assertEquals(tab(false), TabNavigation.terminalProbed(tab(false), tab().terminal, tab().shell).tab)
+    }
+    @Test fun `injected issuer rejects lookalike foreign and retired observation tokens`() {
+        val actual = Issuer(); val foreign = Issuer(); val ingress = TerminalNavigationIngress(actual, actual)
+        val token = object : ObservationToken { override fun equals(other: Any?) = true; override fun hashCode() = 0 }
+        val path = AbsolutePath("/actual")
+        val fact = CwdObservation(NativePosition(ownerFacts, 4, 2), AddressEvidence.Known(path, path, ShellBinding.Local(local("/actual"))))
+        foreign.observations[token] = fact
+        assertEquals(tab(), ingress.observed(tab(), token).tab)
+        actual.observations[object : ObservationToken {}] = fact
+        assertEquals(tab(), ingress.observed(tab(), token).tab)
+        actual.observations[token] = fact
+        assertEquals(local("/actual"), ingress.observed(tab(), token).tab.navigation.current)
+        actual.observations.remove(token)
+        assertEquals(tab(), ingress.observed(tab(), token).tab)
+    }
+    @Test fun `tagged cwd is observation only and never a SAFE or CD acknowledgement`() {
+        val pending = TabNavigation.request(tab(), request, local("/next")).tab
+        val actual = Issuer(); val token = object : ObservationToken {}; val path = AbsolutePath("/next")
+        actual.observations[token] = CwdObservation(NativePosition(ownerFacts, 2, 7), AddressEvidence.Known(path, path, ShellBinding.Local(local("/next"))), 1)
+        val seen = TerminalNavigationIngress(actual, actual).observed(pending, token).tab
+        assertEquals(pending.navigation.current, seen.navigation.current)
+        assertEquals(pending.navigation.pending, seen.navigation.pending)
+        assertEquals(ShellBoundary.BUSY, (seen.shell as ShellSessionState.Live).boundary)
+        assertEquals(2L, seen.navigation.lastObservedShell!!.at.sequence)
+    }
+
 }

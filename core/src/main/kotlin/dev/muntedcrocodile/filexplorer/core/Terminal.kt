@@ -21,21 +21,16 @@ sealed interface ShellSessionState {
     data object Absent : ShellSessionState
     data object Starting : ShellSessionState
     /** Foreground input stays enabled in both states; only explorer navigation waits. */
-    data class Live(val id: SessionId, val boundary: ShellBoundary) : ShellSessionState
+    data class Live(val id: SessionId, val boundary: ShellBoundary, val owner: ShellOwner? = null) : ShellSessionState
     data class Disconnected(val id: SessionId, val reattachPossible: Boolean) : ShellSessionState
     data class Exited(val id: SessionId, val exitCode: Int?) : ShellSessionState
     data class Failed(val failure: Failure) : ShellSessionState
 }
-enum class ShellBoundary { BUSY, SAFE }
+/** Display-only snapshot. SAFE is never commit authority or a reusable reservation. */
+enum class ShellBoundary { BUSY, UNKNOWN, SAFE }
 sealed interface ShellEvent {
     data class StateChanged(val state: ShellSessionState) : ShellEvent
-    /** Emitted only by authenticated parent-shell integration, with a validated path mapping. */
-    data class DirectoryConfirmed(
-        val sequence: Long, val binding: ShellBinding, val requestId: NavigationRequestId?,
-    ) : ShellEvent
-    data class SafeBoundaryAcknowledged(
-        val sequence: Long, val binding: ShellBinding, val requestId: NavigationRequestId,
-    ) : ShellEvent
+
 }
 
 enum class TerminalKey { ESCAPE, TAB, ENTER, BACKSPACE, DELETE, HOME, UP, END, PAGE_UP, LEFT, DOWN, RIGHT, PAGE_DOWN }

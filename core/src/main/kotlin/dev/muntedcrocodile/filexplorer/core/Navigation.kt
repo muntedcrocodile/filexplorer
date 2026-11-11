@@ -3,13 +3,15 @@ package dev.muntedcrocodile.filexplorer.core
 @JvmInline value class TabId(val value: String) { init { require(value.isNotBlank()) } }
 @JvmInline value class NavigationRequestId(val value: String) { init { require(value.isNotBlank()) } }
 data class Selection(val locations: Set<Location> = emptySet())
-data class PendingNavigation(val id: NavigationRequestId, val target: Location, val sessionId: SessionId?)
+data class PendingNavigation(val id: NavigationRequestId, val target: Location, val sessionId: SessionId?,
+    val sourceOwner: ShellOwner? = null, val sourceIntentGeneration: Long? = null)
 data class NavigationState(
     val current: Location,
     val history: List<Location> = listOf(current),
     val pending: PendingNavigation? = null,
     val lastFailure: Failure? = null,
     val lastShellSequence: Long = -1,
+    val lastObservedShell: CwdObservation? = null,
 )
 data class TabState(
     val id: TabId,
@@ -45,7 +47,7 @@ object TabNavigation {
                 lastFailure = Failure(FailureCode.DISCONNECTED, "A live shell must acknowledge navigation", target),
             )))
         }
-        val pending = PendingNavigation(id, target, if (shellRequired) live!!.id else null)
+        val pending = PendingNavigation(id, target, if (shellRequired) live!!.id else null, live?.owner)
         val effect = if (shellRequired) NavigationEffect.CoordinateAtShellBoundary(pending)
             else NavigationEffect.ValidateExplorerDirectory(pending)
         return NavigationTransition(tab.copy(navigation = tab.navigation.copy(pending = pending, lastFailure = null)), listOf(effect))
@@ -66,61 +68,14 @@ object TabNavigation {
         return NavigationTransition(tab.copy(navigation = tab.navigation.copy(pending = null, lastFailure = failure)))
     }
 
-    /** requestId=null is a genuine shell-originated directory change. A newer such change
-     * invalidates pending explorer navigation; the transport must cancel its queued request.
-     * A mismatched/stale acknowledgement cannot move the explorer or clear a newer request.
-     */
-    fun shellConfirmed(
-        tab: TabState, sessionId: SessionId, sequence: Long, actual: Location,
-        requestId: NavigationRequestId? = null,
-        mappedBinding: ShellBinding? = null,
-    ): NavigationTransition {
-        val live = tab.shell as? ShellSessionState.Live ?: return NavigationTransition(tab)
-        if (tab.terminal !is TerminalAvailability.Available || live.id != sessionId || sequence <= tab.navigation.lastShellSequence) return NavigationTransition(tab)
-        val oldBinding = tab.terminal.binding
-        val binding = if (mappedBinding != null) {
-            val sameContext = (oldBinding is ShellBinding.Local && mappedBinding is ShellBinding.Local) ||
-                (oldBinding is ShellBinding.Ssh && mappedBinding is ShellBinding.Ssh &&
-                    oldBinding.directory.endpoint == mappedBinding.directory.endpoint)
-            if (!sameContext || bindingDirectory(mappedBinding) != actual) return NavigationTransition(tab)
-            mappedBinding
-        } else relocateBinding(oldBinding, actual) ?: return NavigationTransition(tab)
-        if (requestId != null) {
-            val pending = tab.navigation.pending ?: return NavigationTransition(tab)
-            if (pending.id != requestId || pending.sessionId != sessionId || pending.target != actual) return NavigationTransition(tab)
-        }
-        val cancelled = if (requestId == null) tab.navigation.pending?.let { listOf(NavigationEffect.CancelPending(it)) } ?: emptyList() else emptyList()
-        val committed = commit(tab.copy(
-            terminal = TerminalAvailability.Available(binding),
-            shell = live.copy(boundary = ShellBoundary.SAFE),
-            navigation = tab.navigation.copy(lastShellSequence = sequence),
-        ), actual)
-        return committed.copy(effects = cancelled + committed.effects)
-    }
+    /** Legacy public facts are intentionally not commit authority. */
+    @Deprecated("Use the injected TerminalNavigationIngress and issuer token")
+    fun shellConfirmed(tab: TabState, sessionId: SessionId, sequence: Long, actual: Location,
+        requestId: NavigationRequestId? = null, mappedBinding: ShellBinding? = null): NavigationTransition = NavigationTransition(tab)
 
-    /** A cross-context coordinator supplies the old shell's authenticated safe-boundary
-     * sequence and a fully probed destination. It must cancel the old queued request before
-     * detaching. This is an integration acknowledgement, never permission to synthesize a shell.
-     * An unavailable destination must have no active session. Other live sessions are retained
-     * by their owner outside this tab state, rather than shown under the wrong location.
-     */
-    fun contextConfirmed(
-        tab: TabState, id: NavigationRequestId, previousSessionId: SessionId, boundarySequence: Long,
-        terminal: TerminalAvailability, shell: ShellSessionState,
-    ): NavigationTransition {
-        val pending = tab.navigation.pending ?: return NavigationTransition(tab)
-        val live = tab.shell as? ShellSessionState.Live ?: return NavigationTransition(tab)
-        if (pending.id != id || pending.sessionId != previousSessionId || live.id != previousSessionId || boundarySequence <= tab.navigation.lastShellSequence) return NavigationTransition(tab)
-        when (terminal) {
-            is TerminalAvailability.Available -> {
-                if (shell !is ShellSessionState.Live || bindingDirectory(terminal.binding) != pending.target) return NavigationTransition(tab)
-            }
-            is TerminalAvailability.Unavailable -> if (shell != ShellSessionState.Absent) return NavigationTransition(tab)
-        }
-        val nextSequence = if ((shell as? ShellSessionState.Live)?.id == previousSessionId) boundarySequence else -1
-        return commit(tab.copy(terminal = terminal, shell = shell,
-            navigation = tab.navigation.copy(lastShellSequence = nextSequence)), pending.target)
-    }
+    @Deprecated("Use the injected TerminalNavigationIngress and issuer token")
+    fun contextConfirmed(tab: TabState, id: NavigationRequestId, previousSessionId: SessionId, boundarySequence: Long,
+        terminal: TerminalAvailability, shell: ShellSessionState): NavigationTransition = NavigationTransition(tab)
 
     /** Process replacement/disconnect invalidates acknowledgements and preserves confirmed cwd. */
     fun sessionChanged(tab: TabState, session: ShellSessionState): NavigationTransition {
@@ -147,7 +102,7 @@ object TabNavigation {
     fun terminalProbed(tab: TabState, terminal: TerminalAvailability, shell: ShellSessionState): NavigationTransition {
         if (tab.navigation.pending != null) return NavigationTransition(tab)
         when (terminal) {
-            is TerminalAvailability.Available -> if (bindingDirectory(terminal.binding) != tab.navigation.current || shell !is ShellSessionState.Live) return NavigationTransition(tab)
+            is TerminalAvailability.Available -> return NavigationTransition(tab) // requires issuer-backed ingress
             is TerminalAvailability.Unavailable -> if (shell != ShellSessionState.Absent) return NavigationTransition(tab)
         }
         val changed = sessionChanged(tab, shell).tab
@@ -174,5 +129,59 @@ object TabNavigation {
             navigation = tab.navigation.copy(current = location, history = history, pending = null, lastFailure = null),
             selection = if (changed) Selection() else tab.selection,
         ), listOf(NavigationEffect.RefreshTerminalAvailability(location)))
+    }
+}
+
+/** This instance is injected once by the actual owner/coordinator, never supplied by a UI event.
+ * Public facts or tokens from another issuer cannot bypass that retained authority's ledger. */
+class TerminalNavigationIngress(private val navigation: NavigationAuthority, private val owner: OwnerAuthority) {
+    fun confirmed(tab: TabState, token: NavigationCommitToken): NavigationTransition {
+        val pending = tab.navigation.pending ?: return NavigationTransition(tab)
+        val facts = (navigation.resolve(token, tab.id, pending.id) as? Outcome.Success)?.value ?: return NavigationTransition(tab)
+        val live = tab.shell as? ShellSessionState.Live ?: return NavigationTransition(tab)
+        if (facts.tab != tab.id || facts.request != pending.id || facts.source.session != live.id ||
+            live.owner != facts.source || pending.sourceOwner != facts.source || facts.target != pending.target ||
+            pending.sourceIntentGeneration?.let { it != facts.sourceIntentGeneration } == true) return NavigationTransition(tab)
+        val observation = facts.lastObserved
+        if (observation?.at?.owner == live.owner && observation.at.sequence <= tab.navigation.lastShellSequence) return NavigationTransition(tab)
+        when (val terminal = facts.terminal) {
+            is TerminalAvailability.Available -> {
+                val next = facts.shell as? ShellSessionState.Live ?: return NavigationTransition(tab)
+                val known = observation?.address as? AddressEvidence.Known ?: return NavigationTransition(tab)
+                if (next.owner != observation.at.owner || known.binding != terminal.binding || directory(known.binding) != facts.target) return NavigationTransition(tab)
+            }
+            is TerminalAvailability.Unavailable -> if (facts.shell != ShellSessionState.Absent) return NavigationTransition(tab)
+        }
+        val changed = tab.navigation.current != facts.target
+        return NavigationTransition(tab.copy(terminal = facts.terminal, shell = facts.shell,
+            navigation = tab.navigation.copy(current = facts.target, pending = null, lastFailure = null,
+                history = if (changed) tab.navigation.history + facts.target else tab.navigation.history,
+                lastShellSequence = observation?.at?.sequence ?: -1, lastObservedShell = observation),
+            selection = if (changed) Selection() else tab.selection))
+    }
+    fun observed(tab: TabState, token: ObservationToken): NavigationTransition {
+        val observation = (owner.resolve(token) as? Outcome.Success)?.value ?: return NavigationTransition(tab)
+        val live = tab.shell as? ShellSessionState.Live ?: return NavigationTransition(tab)
+        if (observation.at.owner != live.owner || observation.at.owner.session != live.id ||
+            observation.at.sequence <= tab.navigation.lastShellSequence) return NavigationTransition(tab)
+        val recorded = tab.copy(navigation = tab.navigation.copy(lastShellSequence = observation.at.sequence, lastObservedShell = observation))
+        // A CD-tagged observation never settles its pending operation or mints SAFE.
+        if (observation.operationId != null) return NavigationTransition(recorded)
+        val known = observation.address as? AddressEvidence.Known ?: return NavigationTransition(recorded)
+        val binding = (tab.terminal as? TerminalAvailability.Available)?.binding ?: return NavigationTransition(recorded)
+        val actual = directory(known.binding)
+        val sameContext = binding is ShellBinding.Local && known.binding is ShellBinding.Local ||
+            binding is ShellBinding.Ssh && known.binding is ShellBinding.Ssh && binding.directory.endpoint == known.binding.directory.endpoint
+        if (!sameContext) return NavigationTransition(tab)
+        val changed = actual != tab.navigation.current
+        val cancelled = tab.navigation.pending?.let { listOf(NavigationEffect.CancelPending(it)) } ?: emptyList()
+        return NavigationTransition(recorded.copy(terminal = TerminalAvailability.Available(known.binding),
+            navigation = recorded.navigation.copy(current = actual, pending = null,
+                history = if (changed) tab.navigation.history + actual else tab.navigation.history),
+            selection = if (changed) Selection() else tab.selection), cancelled)
+    }
+    private fun directory(binding: ShellBinding): Location = when (binding) {
+        is ShellBinding.Local -> binding.directory
+        is ShellBinding.Ssh -> binding.directory
     }
 }
