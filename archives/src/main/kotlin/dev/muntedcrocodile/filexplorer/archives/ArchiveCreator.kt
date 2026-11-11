@@ -1,0 +1,74 @@
+package dev.muntedcrocodile.filexplorer.archives
+
+import dev.muntedcrocodile.filexplorer.core.*
+import kotlinx.coroutines.*
+import java.io.*
+import java.nio.file.*
+import java.util.zip.GZIPOutputStream
+import net.lingala.zip4j.io.outputstream.ZipOutputStream
+import net.lingala.zip4j.model.ZipParameters
+import net.lingala.zip4j.model.enums.*
+import org.apache.commons.compress.archivers.tar.*
+import org.tukaani.xz.*
+
+data class CreationSource(val rawName:String,val source:SourceObject)
+/** Generates a new immutable-by-ownership private regular output, no in-place archive edit.
+ * User inputs are exclusively opened through FileWorkspace with original expected evidence. */
+class ArchiveCreator(private val workspace:FileWorkspace,private val privateCache:Path,private val limits:ArchiveLimits=ArchiveLimits()) {
+ suspend fun create(inputs:List<CreationSource>,format:ArchiveFormat,outputName:String,consent:ArchiveConsent,password:CharArray?=null):PrivateArchiveOutput=withContext(Dispatchers.IO) {
+  if(format==ArchiveFormat.SEVEN_Z||password!=null&&format!=ArchiveFormat.ZIP)reject(ArchiveCode.UNSUPPORTED)
+  if(inputs.size !in 1..limits.entries||password!=null&&password.size !in 1..128||outputName.endsWith('/')||safeName(outputName,limits).size!=1)reject(ArchiveCode.LIMIT)
+  val budget=Budget(limits,currentCoroutineContext()[Job])
+  val names=java.util.TreeSet<String>()
+  for(input in inputs) {
+   if(input.rawName.endsWith('/'))reject(ArchiveCode.UNSAFE)
+   val parts=safeName(input.rawName,limits);budget.check(input.rawName.length.toLong()*parts.size)
+   val name=java.text.Normalizer.normalize(input.rawName,java.text.Normalizer.Form.NFC).lowercase(java.util.Locale.ROOT)
+   if(name in names||names.ceiling("$name/")?.startsWith("$name/")==true)reject(ArchiveCode.UNSAFE)
+   var slash=name.indexOf('/')
+   while(slash>=0){if(name.substring(0,slash) in names)reject(ArchiveCode.UNSAFE);slash=name.indexOf('/',slash+1)}
+   names.add(name)
+  }
+  val directory=privateDirectory(privateCache,limits.cacheBytes);val pass=password?.copyOf()
+  try {
+   val path=privateFile(directory,outputName)
+   var compressed=0L;var expanded=0L
+   val raw=Files.newOutputStream(path)
+   val bounded=object:FilterOutputStream(raw) {
+    override fun write(b:Int){write(byteArrayOf(b.toByte()),0,1)}
+    override fun write(b:ByteArray,o:Int,n:Int){budget.check(n.toLong());compressed+=n;if(compressed>limits.compressedBytes)reject(ArchiveCode.LIMIT);CacheQuota.reserve(directory,n.toLong());out.write(b,o,n)}
+   }
+   suspend fun copy(input:CreationSource,out:OutputStream,size:Long) {
+    workspace.openRead(input.source.location,input.source.expected,0).value().use { reader ->
+     val bytes=ByteArray(65536);var count=0L
+     while(true){budget.check();val n=reader.read(bytes);if(n<0)break;if(n==0)reject(ArchiveCode.SOURCE_FAILED);count+=n;expanded+=n
+      if(count>size||count>limits.memberBytes||expanded>limits.expandedBytes)reject(ArchiveCode.LIMIT)
+      budget.check(n.toLong());out.write(bytes,0,n)
+     };if(count!=size||workspace.inspect(input.source.location).value().evidence!=input.source.expected)reject(ArchiveCode.SOURCE_FAILED)
+    }
+   }
+   suspend fun size(input:CreationSource):Long {
+    val observed=workspace.inspect(input.source.location).value()
+    if(observed.metadata.type.valueOrNull()!=EntryType.REGULAR_FILE)reject(ArchiveCode.UNSUPPORTED)
+    val size=observed.metadata.sizeBytes.valueOrNull()?:reject(ArchiveCode.SOURCE_FAILED)
+    if(size<0||size>limits.memberBytes)reject(ArchiveCode.LIMIT)
+    return size
+   }
+   bounded.use { sink ->
+    if(format==ArchiveFormat.ZIP) ZipOutputStream(sink,pass).use { zip ->
+     for(input in inputs){val size=size(input);val p=ZipParameters().apply {
+      fileNameInZip=input.rawName;compressionMethod=CompressionMethod.DEFLATE;entrySize=size
+      isEncryptFiles=pass!=null;if(pass!=null){encryptionMethod=EncryptionMethod.AES;aesKeyStrength=AesKeyStrength.KEY_STRENGTH_256}
+     };zip.putNextEntry(p);copy(input,zip,size);zip.closeEntry()}
+    } else {
+     val compressedOut=when(format){ArchiveFormat.TAR_GZ->GZIPOutputStream(sink);ArchiveFormat.TAR_XZ->XZOutputStream(sink,LZMA2Options(1));else->sink}
+     TarArchiveOutputStream(compressedOut,"UTF-8").use { tar ->
+      tar.setLongFileMode(TarArchiveOutputStream.LONGFILE_GNU)
+      for(input in inputs){val size=size(input);val entry=TarArchiveEntry(input.rawName).apply { this.size=size; mode=420 };tar.putArchiveEntry(entry);copy(input,tar,size);tar.closeArchiveEntry()}
+     }
+    }
+   }
+   syncPrivate(path);PrivateArchiveOutput(workspace,directory,path)
+  }catch(e:Exception){CacheQuota.remove(directory);if(e is CancellationException||e is ArchiveException)throw e;reject(ArchiveCode.CORRUPT_OR_PASSWORD)}finally{pass?.fill('\u0000')}
+ }
+}

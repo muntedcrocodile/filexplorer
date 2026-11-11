@@ -16,3 +16,5 @@ rootProject.name = "FileXplorer"
 include(":core", ":app", ":storage", ":terminal", ":jobs", ":remote", ":editor", ":search", ":workspace")
 
 include(":connections")
+
+include(":archives")

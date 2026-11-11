@@ -6,6 +6,9 @@ coroutines = "1.10.2"
 junit = "4.13.2"
 
 [libraries]
+archive-compress = { module = "org.apache.commons:commons-compress", version = "1.28.0" }
+archive-zip4j = { module = "net.lingala.zip4j:zip4j", version = "2.11.6" }
+archive-xz = { module = "org.tukaani:xz", version = "1.12" }
 re2j = { module = "com.google.re2j:re2j", version.ref = "re2j" }
 kotlin-stdlib = { module = "org.jetbrains.kotlin:kotlin-stdlib", version.ref = "kotlin" }
 junit = { module = "junit:junit", version.ref = "junit" }

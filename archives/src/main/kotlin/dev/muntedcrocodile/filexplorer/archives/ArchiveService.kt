@@ -1,0 +1,203 @@
+package dev.muntedcrocodile.filexplorer.archives
+
+import dev.muntedcrocodile.filexplorer.core.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import net.lingala.zip4j.ZipFile
+import org.apache.commons.compress.archivers.zip.ZipFile as CommonsZip
+import org.apache.commons.compress.archivers.sevenz.SevenZFile
+import java.io.*
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.channels.FileChannel
+import java.nio.file.*
+import java.util.zip.GZIPInputStream
+import org.tukaani.xz.XZInputStream
+
+/** Caller owns the dedicated app-private cache parent. No raw user-path access. */
+class ArchiveService(private val workspace:FileWorkspace,private val cacheParent:Path,private val limits:ArchiveLimits=ArchiveLimits()) {
+ suspend fun open(container:Location,expected:ObjectEvidence?,format:ArchiveFormat,consent:ArchiveConsent,password:CharArray?=null):ArchiveSession=withContext(Dispatchers.IO) {
+  if(password!=null&&password.size>128)reject(ArchiveCode.LIMIT)
+  if(expected==null&&consent!=ArchiveConsent.EXPLICIT_UNVERSIONED_STAGING)reject(ArchiveCode.SOURCE_FAILED)
+  val budget=Budget(limits,currentCoroutineContext()[Job]);val directory=privateDirectory(cacheParent,limits.cacheBytes)
+  try {
+   val file=privateFile(directory,"container")
+   workspace.openRead(container,expected,0).value().use { reader ->
+    Files.newOutputStream(file).use { out ->
+     val b=ByteArray(65536);var count=0L
+     while(true){budget.check();val n=reader.read(b);if(n<0)break;if(n==0)reject(ArchiveCode.SOURCE_FAILED);count+=n;if(count>limits.compressedBytes)reject(ArchiveCode.LIMIT);budget.check(n.toLong());CacheQuota.reserve(directory,n.toLong());out.write(b,0,n)}
+    }
+   }
+   if(expected!=null&&workspace.inspect(container).value().evidence!=expected)reject(ArchiveCode.SOURCE_FAILED)
+   budget.check()
+   val session=ArchiveSession(workspace,directory,file,container,expected,format,password?.copyOf(),budget)
+   try{session.index();session}catch(e:Exception){session.close();throw e}
+  }catch(e:Exception){CacheQuota.remove(directory);if(e is CancellationException||e is ArchiveException)throw e;reject(ArchiveCode.CORRUPT_OR_PASSWORD)}
+ }
+}
+
+class ArchiveSession internal constructor(private val workspace:FileWorkspace,private val directory:Path,private val file:Path,
+ container:Location,expected:ObjectEvidence?,val format:ArchiveFormat,private val password:CharArray?,private val budget:Budget):AutoCloseable {
+ private var acquisitions=listOf(ArchiveAcquisition(container,expected))
+ val acquisitionChain:List<ArchiveAcquisition> get()=acquisitions.toList()
+ private var displayContainer=container
+ val container:Location get()=displayContainer
+ private val mutex=Mutex();@Volatile private var closed=false
+ private var indexed=listOf<ArchiveMember>();private var expanded=0L
+ private val indexKeys=java.util.TreeMap<String,Boolean>();private var declaredTotal=0L
+ private val compressed=Files.size(file)
+ private fun check(){if(closed)reject(ArchiveCode.CLOSED);budget.check()}
+ private fun add(rows:MutableList<ArchiveMember>,name:String,dir:Boolean,size:Long,supported:Boolean) {
+  check();safeName(name,budget.limits)
+  if((!dir&&name.endsWith('/'))||(dir&&size!=0L))reject(ArchiveCode.UNSAFE)
+  if(rows.size>=budget.limits.entries||size<0||size>budget.limits.memberBytes)reject(ArchiveCode.LIMIT)
+  val parts=safeName(name,budget.limits)
+  // Reject duplicate files/dirs, prefix type conflicts and case-fold destination aliases.
+  val key=java.text.Normalizer.normalize(parts.joinToString("/"),java.text.Normalizer.Form.NFC).lowercase(java.util.Locale.ROOT)
+  budget.check(name.length.toLong()*parts.size)
+  if(indexKeys.containsKey(key)||(!dir&&indexKeys.ceilingKey("$key/")?.startsWith("$key/")==true))reject(ArchiveCode.UNSAFE)
+  var slash=key.indexOf('/')
+  while(slash>=0){if(indexKeys[key.substring(0,slash)]==false)reject(ArchiveCode.UNSAFE);slash=key.indexOf('/',slash+1)}
+  if(size>budget.limits.expandedBytes-declaredTotal||declaredTotal+size>maxOf(1L,compressed)*budget.limits.ratio)reject(ArchiveCode.LIMIT)
+  indexKeys[key]=dir;declaredTotal+=size
+  rows.add(ArchiveMember(rows.size,Location.Archive(container,name),dir,size,supported))
+ }
+ private fun zipPreflight() {
+  FileChannel.open(file).use { ch ->
+   val size=ch.size();val tail=ByteBuffer.allocate(minOf(size,65557).toInt()).order(ByteOrder.LITTLE_ENDIAN)
+   ch.position(size-tail.capacity());while(tail.hasRemaining())if(ch.read(tail)<0)reject(ArchiveCode.CORRUPT_OR_PASSWORD)
+   val a=tail.array();val i=(a.size-22 downTo 0).firstOrNull{tail.getInt(it)==0x06054b50 && it+22+(tail.getShort(it+20).toInt() and 65535)==a.size}?:reject(ArchiveCode.CORRUPT_OR_PASSWORD)
+   val count=tail.getShort(i+10).toInt() and 65535
+   if(tail.getInt(i+4)!=0||(tail.getShort(i+8).toInt() and 65535)!=count||count>budget.limits.entries||count==65535||(i>=20&&tail.getInt(i-20)==0x07064b50))reject(ArchiveCode.UNSUPPORTED)
+   val length=tail.getInt(i+12).toLong() and 0xffffffffL;val offset=tail.getInt(i+16).toLong() and 0xffffffffL
+   if(length>4194304||offset>size||length>size-offset)reject(ArchiveCode.LIMIT)
+   if(offset+length!=size-tail.capacity()+i)reject(ArchiveCode.UNSUPPORTED)
+   val cd=ByteBuffer.allocate(length.toInt()).order(ByteOrder.LITTLE_ENDIAN)
+   ch.position(offset);while(cd.hasRemaining())if(ch.read(cd)<0)reject(ArchiveCode.CORRUPT_OR_PASSWORD)
+   var at=0
+   repeat(count) {
+    if(at>cd.capacity()-46||cd.getInt(at)!=0x02014b50)reject(ArchiveCode.CORRUPT_OR_PASSWORD)
+    val name=cd.getShort(at+28).toInt() and 65535;val extra=cd.getShort(at+30).toInt() and 65535;val comment=cd.getShort(at+32).toInt() and 65535
+    if(name==0||cd.getShort(at+34).toInt()!=0||cd.getInt(at+20)==-1||cd.getInt(at+24)==-1||cd.getInt(at+42)==-1)reject(ArchiveCode.UNSUPPORTED)
+    val record=46L+name+extra+comment
+    if(record>cd.capacity()-at)reject(ArchiveCode.CORRUPT_OR_PASSWORD)
+    at+=record.toInt()
+   }
+   if(at!=cd.capacity())reject(ArchiveCode.UNSUPPORTED)
+  }
+ }
+ private fun zip():ZipFile {zipPreflight();return ZipFile(file.toFile(),password).also{if(it.isSplitArchive)reject(ArchiveCode.UNSUPPORTED)}}
+ private fun seven():SevenZFile {
+  val channel=FileChannel.open(file,StandardOpenOption.READ)
+  try {
+   SevenZGuard.header(channel) // rejects encoded/encrypted headers before constructor
+   val wrapped=object:java.nio.channels.SeekableByteChannel {
+    override fun read(dst:ByteBuffer):Int{check();val n=channel.read(dst);if(n>0)budget.check(n.toLong());return n}
+    override fun write(src:ByteBuffer):Int=throw UnsupportedOperationException()
+    override fun position()=channel.position()
+    override fun position(newPosition:Long):java.nio.channels.SeekableByteChannel{check();channel.position(newPosition);return this}
+    override fun size()=channel.size()
+    override fun truncate(size:Long):java.nio.channels.SeekableByteChannel=throw UnsupportedOperationException()
+    override fun isOpen()=channel.isOpen
+    override fun close()=channel.close()
+   }
+   val seven=SevenZFile.builder().setSeekableByteChannel(wrapped).setPassword(password).setMaxMemoryLimitKiB(budget.limits.decoderMemoryKiB).setTryToRecoverBrokenArchives(false).get()
+   try { budget.check(SevenZGuard.graph(seven,password?.size?:0,budget.limits,compressed));return seven }catch(e:Exception){seven.close();throw e}
+  }catch(e:Exception){channel.close();throw e}
+ }
+ private fun tar():GuardedTar {
+  val raw=budget.input(Files.newInputStream(file),budget.limits.compressedBytes)
+  try {
+   val decoded=when(format){ArchiveFormat.TAR_GZ->GZIPInputStream(raw);ArchiveFormat.TAR_XZ->XZInputStream(raw,budget.limits.decoderMemoryKiB);else->raw}
+   val expanded=budget.input(decoded,budget.limits.expandedBytes)
+   val ratioGuard=object:FilterInputStream(expanded) {
+    override fun read():Int {val b=ByteArray(1);return if(read(b,0,1)<0)-1 else b[0].toInt() and 255}
+    override fun read(b:ByteArray,o:Int,l:Int):Int {val n=expanded.read(b,o,l);if(expanded.count>maxOf(1L,raw.count)*budget.limits.ratio)reject(ArchiveCode.LIMIT);return n}
+    override fun skip(n:Long):Long {val b=ByteArray(65536);var total=0L;while(total<n){val count=read(b,0,minOf(b.size.toLong(),n-total).toInt());if(count<0)break;total+=count};return total}
+   }
+   return GuardedTar(ratioGuard,budget)
+  }catch(e:Exception){raw.close();throw e}
+ }
+ internal fun index() {
+  val rows=mutableListOf<ArchiveMember>()
+  when(format) {
+   ArchiveFormat.ZIP -> zip().use { z ->
+    CommonsZip.builder().setPath(file).setCharset(java.nio.charset.Charset.forName("CP437")).setUseUnicodeExtraFields(false).get().use { commons ->
+     val entries=commons.entries.toList();val headers=z.fileHeaders
+     if(entries.size!=headers.size||entries.size>budget.limits.entries)reject(ArchiveCode.CORRUPT_OR_PASSWORD)
+     entries.forEachIndexed { i,e ->
+      val raw=if(e.generalPurposeBit.usesUTF8ForNames())strictUtf8(e.rawName)else String(e.rawName,java.nio.charset.Charset.forName("CP437"))
+      if(raw!=e.name||raw!=headers[i].fileName)reject(ArchiveCode.UNSAFE)
+      if(e.compressedSize<0||e.size>maxOf(1L,e.compressedSize)*budget.limits.ratio)reject(ArchiveCode.LIMIT)
+      val type=e.unixMode and 0xf000
+      add(rows,raw,e.isDirectory||type==0x4000,e.size,!e.isUnixSymlink&&type in setOf(0,0x8000,0x4000))
+     }
+    }
+   }
+   ArchiveFormat.SEVEN_Z -> seven().use { s ->s.entries.forEach { e ->
+    val attributes=if(e.hasWindowsAttributes) e.windowsAttributes else 0
+    val unix=(attributes ushr 16) and 0xf000
+    if(e.name?.contains('\ufffd')==true)reject(ArchiveCode.UNSAFE)
+    add(rows,e.name?:reject(ArchiveCode.UNSAFE),e.isDirectory,e.size,!e.isAntiItem&&attributes and 0x400==0&&unix in setOf(0,0x8000,0x4000))
+   } }
+   else -> tar().use { t ->while(true){check();val e=t.nextEntry?:break;add(rows,e.name,e.isDirectory,e.size,e.linkFlag.toInt() in setOf(0,48,53))};t.verifyEnd() }
+  }
+  indexed=rows.toList()
+ }
+ suspend fun list(emit:suspend(ArchiveMember)->Unit)=mutex.withLock {budget.bind(currentCoroutineContext()[Job]);check();for(member in indexed){check();emit(member)}}
+ suspend fun materialize(member:ArchiveMember,rawOutputName:String=member.location.memberPath.removeSuffix("/").substringAfterLast('/')):PrivateArchiveOutput=withContext(Dispatchers.IO){mutex.withLock {
+  budget.bind(currentCoroutineContext()[Job]);check();if(indexed.getOrNull(member.ordinal)!==member||!member.supported||member.directory)reject(ArchiveCode.UNSUPPORTED)
+  if(rawOutputName.endsWith('/')||safeName(rawOutputName,budget.limits).size!=1)reject(ArchiveCode.UNSAFE)
+  val parent=privateDirectory(directory.parent,budget.limits.cacheBytes);val output=privateFile(parent,rawOutputName)
+  try {
+   val stream:InputStream=when(format){
+    ArchiveFormat.ZIP -> {val z=zip();try{val input=z.getInputStream(z.fileHeaders[member.ordinal]);object:FilterInputStream(input){override fun close(){try{super.close()}finally{z.close()}}}}catch(e:Exception){z.close();throw e}}
+    ArchiveFormat.SEVEN_Z -> {val s=seven();try{val input=s.getInputStream(s.entries.elementAt(member.ordinal));object:FilterInputStream(input){override fun close(){try{super.close()}finally{s.close()}}}}catch(e:Exception){s.close();throw e}}
+    else -> {val t=tar();try{repeat(member.ordinal+1){if(t.nextEntry==null)reject(ArchiveCode.CORRUPT_OR_PASSWORD)};t}catch(e:Exception){t.close();throw e}}
+   }
+   stream.use { input ->Files.newOutputStream(output).use { out ->val b=ByteArray(65536);var nbytes=0L
+    while(true){check();val n=input.read(b);if(n<0)break;if(n==0)reject(ArchiveCode.CORRUPT_OR_PASSWORD);nbytes+=n;budget.check(n.toLong())
+     if(nbytes>member.size||nbytes>budget.limits.memberBytes||nbytes>budget.limits.expandedBytes-expanded||nbytes>maxOf(1L,compressed)*budget.limits.ratio)reject(ArchiveCode.LIMIT)
+     CacheQuota.reserve(parent,n.toLong());out.write(b,0,n)
+    };if(nbytes!=member.size)reject(ArchiveCode.CORRUPT_OR_PASSWORD);expanded+=nbytes
+   } }
+   syncPrivate(output);PrivateArchiveOutput(workspace,parent,output)
+  }catch(e:Exception){CacheQuota.remove(parent);if(e is CancellationException||e is ArchiveException)throw e;reject(ArchiveCode.CORRUPT_OR_PASSWORD)}
+ } }
+ suspend fun openNested(member:ArchiveMember,nestedFormat:ArchiveFormat,consent:ArchiveConsent,password:CharArray?=null):ArchiveSession {
+  materialize(member,"nested.container").use { output ->
+   val source=output.source()
+   return ArchiveService(workspace,directory.parent,budget.limits).open(source.location,source.expected,nestedFormat,consent,password).also { child ->
+    child.displayContainer=member.location
+    child.acquisitions=acquisitions+child.acquisitions
+    child.indexed=child.indexed.map{it.copy(location=Location.Archive(member.location,it.location.memberPath))}
+   }
+  }
+ }
+ override fun close(){closed=true;password?.fill('\u0000');CacheQuota.remove(directory)}
+ override fun toString()="ArchiveSession([private snapshot])"
+}
+
+/** Completed regular bytes owned by private cache, NEVER an archive identity token.
+ * Keep alive until the caller has reconciled/finished any submitted real facade job. */
+class PrivateArchiveOutput internal constructor(private val workspace:FileWorkspace,private val directory:Path,private val file:Path):AutoCloseable {
+ @Volatile private var closed=false
+ suspend fun source():SourceObject {
+  if(closed)reject(ArchiveCode.CLOSED)
+  val location=Location.Local(AbsolutePath(file.toAbsolutePath().toString()))
+  val actual=workspace.inspect(location).value()
+  if(actual.metadata.type.valueOrNull()!=EntryType.REGULAR_FILE||actual.evidence.objectToken==null||actual.evidence.revisionToken==null)reject(ArchiveCode.JOB_GUARANTEE_GAP)
+  return SourceObject(location,actual.evidence)
+ }
+ /** Caller-selected real job policy/conflicts stay in existing facade; no CHECKED downgrade.
+  * Explicit earlier-chosen binding is required and copied. The interim jobs executor
+  * refuses bound requests until its coordinated implementation is available. */
+ suspend fun prepareCopy(destination:Location,binding:DirectoryBinding):OperationRequest.Copy {
+  if(destination is Location.Archive)reject(ArchiveCode.UNSUPPORTED)
+  if(binding.parent.location!=destination)reject(ArchiveCode.JOB_GUARANTEE_GAP)
+  val ownedBinding=binding.copy(descendants=binding.descendants.toList())
+  return OperationRequest.Copy(listOf(source()),destination,TransferOptions(copyVerification=CopyVerification.SHA256_READ_BACK,preserveModificationTime=false,preservePosixMode=false),expectedDestinationDirectory=ownedBinding)
+ }
+ override fun close(){closed=true;CacheQuota.remove(directory)}
+}
