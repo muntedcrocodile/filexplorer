@@ -29,6 +29,9 @@ val prepareShellCandidate by tasks.registering(Exec::class) {
 tasks.named("preBuild").configure { dependsOn(prepareShellCandidate) }
 // Java-only candidate: do not package AGP's automatic Kotlin runtime dependency.
 configurations.configureEach {
-    exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib")
-    exclude(group = "org.jetbrains", module = "annotations")
+    // Restrict APK/Java classpaths only. Lint itself requires its Kotlin runtime.
+    if (name.endsWith("CompileClasspath") || name.endsWith("RuntimeClasspath")) {
+        exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib")
+        exclude(group = "org.jetbrains", module = "annotations")
+    }
 }

@@ -62,3 +62,15 @@ instrumentation checks the actual PackageManager installed path/permissions;
 this constructor is not production executable provenance authentication.
 Fixture teardown remains separate from native6 full refs/UNKNOWN/session-member
 lifecycle: it is only for bounded owned commands, not escaped/background work.
+
+Typed bridge follow-on (separate from the immutable d01f723 evidence):
+`python3 shell-candidate/tools/typed_bridge.py --shell-dir /verified/host-shell-dir --out /new/typed-host-output`
+rebuilds the current JNI/Java sources with GCC warnings as errors, then runs the
+original boundary/UTF8/bounds checks and TypedBridgeTest against real Linux PTYs.
+It records exact input/shell/JNI/result hashes. Use a preserved verified host
+shell built with the same authored-only terminfo selection, never the ARM64 ELF.
+The new TypedSession sits over the original reported-stage fixture: it is the
+exclusive writer and validates full applicable ownership receipts. The fixture
+raw API remains for old tests; production must not expose that bypass. Registry
+tokens pin original PTYs and maintain per-PTY FIFO despite native label changes.
+Knowledge is in memory; no durable journal/recovery or general close is implied.

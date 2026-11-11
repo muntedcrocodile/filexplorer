@@ -20,6 +20,39 @@ public final class PackagedShellTest extends InstrumentationTestCase {
         byte[] b=new byte[hex.length()/2];for(int i=0;i<b.length;++i)b[i]=(byte)Integer.parseInt(hex.substring(i*2,i*2+2),16);
         return new String(b,StandardCharsets.UTF_8);
     }
+    private TypedSession.Event waitTyped(ContextRegistry registry,ContextRegistry.ContextKey key,String kind)throws Exception{
+        long end=System.nanoTime()+8_000_000_000L;
+        while(System.nanoTime()<end){TypedSession.Event event=registry.poll(key,100);if(event!=null&&event.kind.equals(kind))return event;}
+        throw new AssertionError("missing typed "+kind);
+    }
+    /** Compiled only: installed executable, two real PTYs, typed receipt and old-ticket routing. */
+    public void testTypedIndependentContextsAndRetainedInput()throws Exception{
+        android.content.Context app=getInstrumentation().getTargetContext();
+        File dir=new File(app.getApplicationInfo().nativeLibraryDir),installed=new File(dir,"libfilexplorer_zsh_candidate.so");
+        assertTrue(installed.isFile()&&installed.canExecute());assertFalse(installed.canWrite());
+        assertFalse(dir.getCanonicalPath().startsWith(app.getFilesDir().getCanonicalPath()));
+        ContextRegistry registry=new ContextRegistry();ContextRegistry.ContextKey source=registry.open(dir,app.getFilesDir()),target=registry.open(dir,app.getFilesDir());
+        waitTyped(registry,source,"READY");waitTyped(registry,target,"READY");
+        assertEquals(1,registry.observation(source).owner.context);assertEquals(1,registry.observation(target).owner.context);
+        assertFalse(registry.observation(source).owner.session.equals(registry.observation(target).owner.session));
+        ContextRegistry.Writer writer=registry.writer(source,CandidateSession.InputOrigin.IME);
+        ContextRegistry.IntentFence fence=registry.fence(source);
+        ContextRegistry.InputTicket ticket=registry.enqueue(writer,"printf 'ORIGINAL_SOURCE\\n'\r".getBytes(StandardCharsets.UTF_8));
+        assertFalse(registry.noIntentSince(fence));
+        registry.snapshot(source);waitTyped(registry,source,"CWD_QUERY");
+        registry.submit(source,registry.prepare(source,TypedSession.Kind.RETAIN_CONTEXT,1,77,registry.observation(source)));
+        TypedSession.Receipt receipt=waitTyped(registry,source,"RETAIN_RESULT").receipt;
+        assertEquals(TypedSession.Stage.COMMITTED,receipt.stage);assertEquals(77,receipt.to);
+        assertEquals(1,ticket.originalIntentOwner.context);assertEquals(77,registry.observation(source).owner.context);
+        registry.flush(ticket);
+        StringBuilder output=new StringBuilder();long end=System.nanoTime()+6_000_000_000L;
+        while(!output.toString().contains("ORIGINAL_SOURCE\r\n")&&System.nanoTime()<end){byte[] b=registry.output(source,100);if(b!=null)output.append(new String(b,StandardCharsets.UTF_8));}
+        assertTrue(output.toString(),output.toString().contains("ORIGINAL_SOURCE\r\n"));
+        registry.consume(source,1);waitTyped(registry,source,"RETAIN_CONSUMED");registry.retire(source,1);
+        registry.release(writer);registry.terminateOwnedFixture(source,true);registry.terminateOwnedFixture(target,true);
+        // Intentionally no force-close finally that would discard unresolved outcome holds.
+        // A failed runtime test must explicitly clean up its owned fixture outside this actor.
+    }
     public void testInstalledExecutableRealPtyControlAndOwnership() throws Exception {
         android.content.Context app=getInstrumentation().getTargetContext();
         File dir=new File(app.getApplicationInfo().nativeLibraryDir);
