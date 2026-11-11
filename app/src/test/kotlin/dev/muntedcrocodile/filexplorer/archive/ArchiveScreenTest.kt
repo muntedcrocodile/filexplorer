@@ -33,6 +33,24 @@ class ArchiveScreenTest {
     }
     private suspend fun fixture(guarantee:MutationGuarantee=MutationGuarantee.CONDITIONAL,limits:ArchiveLimits=ArchiveLimits(),block:suspend CoroutineScope.(Fixture)->Unit)=coroutineScope{val f=Fixture(guarantee,limits);try{withTimeout(30000){block(f)}}finally{f.close()}}
     private fun zip(root:Path,names:List<Pair<String,ByteArray>> = listOf("dir/.café 雪" to "hello 雪".toByteArray(),"dir/%2F" to byteArrayOf(0,1,2),"root" to "root bytes".toByteArray())):Path= root.resolve("input.zip").also{p->ZipOutputStream(Files.newOutputStream(p)).use{zip->names.forEach{(name,data)->zip.putNextEntry(ZipEntry(name));zip.write(data);zip.closeEntry()}}}
+    @Test fun callerReportedListSizeCannotAdmitMoreThanBoundedOriginalInputs()=runBlocking{fixture{f->
+        val source=f.source(Files.writeString(f.root.resolve("source"),"bytes"))
+        var visited=0
+        val dishonest=object:AbstractList<CreationSource>(){
+            override val size=1
+            override fun get(index:Int)=CreationSource("entry$index",source)
+            override fun iterator():Iterator<CreationSource> = (0..256).map{CreationSource("entry$it",source)}.iterator().let{actual->object:Iterator<CreationSource>{
+                override fun hasNext()=actual.hasNext()
+                override fun next()=actual.next().also{visited++}
+            }}
+        }
+        val prepared=f.model.prepare(creation=dishonest)
+        assertTrue(prepared is Outcome.Failed);assertTrue(f.model.states.value.isEmpty())
+        assertTrue(visited<=256);assertEquals(RuntimePhase.CLOSED,f.owner.state.value.phase)
+        val h=f.model.prepare().ok();visited=0
+        assertTrue(f.model.create(h,ArchiveCreationPlan(dishonest,ArchiveFormat.ZIP,"new.zip",ArchiveConsent.EXPLICIT_STAGING,true)) is Outcome.Failed)
+        assertTrue(visited<=256);assertTrue(f.state(h).actions.isEmpty());assertTrue(f.state(h).resources.isEmpty())
+    }}
     @Test fun preparationAndRotationStateDoNotStageOrReadAndBorrowedHierarchyIsExact()=runBlocking{fixture{f->
         val input=zip(f.root);val h=f.screen(input);assertEquals(0,f.disk.listedDirectories);assertTrue(f.state(h).sessions.isEmpty())
         val session=f.open(h);val top=f.state(h).sessions.single();assertTrue(top.complete);assertEquals(setOf("dir","root"),top.rows.map{it.entry.rawName}.toSet())

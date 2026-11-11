@@ -11,6 +11,8 @@ import dev.muntedcrocodile.filexplorer.editor.EditorDocumentHandle
 import dev.muntedcrocodile.filexplorer.editor.EditorReadConsent
 import dev.muntedcrocodile.filexplorer.search.SearchScreenHandle
 import dev.muntedcrocodile.filexplorer.connections.ConnectionScreenHandle
+import dev.muntedcrocodile.filexplorer.archive.ArchiveScreenHandle
+import dev.muntedcrocodile.filexplorer.archives.CreationSource
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
@@ -383,7 +385,7 @@ class MainActivity : Activity() {
                         (next.state.shell == ShellSessionState.Absent || next.state.shell == ShellSessionState.Starting)
                     contentDescription = "Explicitly enable or resume the actual local shell for this confirmed location"
                 })
-                tools.addView(control("Identity") { information("Location identity", "${displayIdentity(current)}\n\n${terminalDescription(next)}\n${next.listing.parent}\nRemote routes require explicit saved-profile Connect in the drawer. Archive screens and synchronized SSH mapping remain separate integrations.") })
+                tools.addView(control("Identity") { information("Location identity", "${displayIdentity(current)}\n\n${terminalDescription(next)}\n${next.listing.parent}\nRemote routes require explicit saved-profile Connect in the drawer. Archive staging/publication is explicit in its retained screen; synchronized SSH mapping remains a separate integration.") })
             }
             val attempt = next.navigationAttempt
             status.text = "${next.listing.status} · ${next.listing.entries.size} observed · blocks ${metadata(next.listing.totals) { "${it.count} × ${it.unitBytes} B" }}" +
@@ -500,6 +502,7 @@ class MainActivity : Activity() {
         content.full(control("Editors / recovery drafts…") { closeDrawer(); editorDocuments() })
         content.full(control("Owned searches…") { closeDrawer(); ownedSearches() })
         content.full(control("Connections / retained routes…") { closeDrawer(); connectionScreens() })
+        content.full(control("Archives / retained outputs…") { closeDrawer(); archiveScreens() })
         val w = snapshot.workspace
         val items = w?.tabs.orEmpty().map { DrawerItem(tab = it) } + w?.bookmarks.orEmpty().map { DrawerItem(bookmark = it) } + model.heldTerminals().map { DrawerItem(held = it) }
         val adapter = TextRows<DrawerItem>(this, { item -> item.tab?.let { "${if (it.state.id == w?.active) "● " else ""}${displayIdentity(it.state.navigation.current)}\n${it.listing.status} · ${terminalDescription(it)}" }
@@ -572,7 +575,7 @@ class MainActivity : Activity() {
     }
     private fun selectionMenu(tab: WorkspaceTab) {
         val sources = sources(tab)
-        choose("Selected objects", listOf("Details", "Rename one object", "SHA256", "SHA512", "Set numeric mode…", "Set numeric owner/group…", "Create hard link…")) { option -> when (option) {
+        choose("Selected objects", listOf("Details", "Rename one object", "SHA256", "SHA512", "Set numeric mode…", "Set numeric owner/group…", "Create hard link…", "Create archive from original regular files…")) { option -> when (option) {
             0 -> information("Exact selected objects", sources.joinToString("\n\n") { displayIdentity(it.location) } + "\n\nSelection is revalidated before destructive consent and submission.")
             1 -> {
                 if (sources.size != 1) { model.report(Failure(FailureCode.INVALID_INPUT, "Select exactly one object for rename")); return@choose }
@@ -611,6 +614,12 @@ class MainActivity : Activity() {
                     }
                 }
             }
+            7 -> {
+                if (tab.listing.status != ListingStatus.COMPLETE || sources.isEmpty() || sources.size > 256) { model.report(Failure(FailureCode.UNSUPPORTED, "Choose up to 256 regular files from a complete current listing")); return@choose }
+                val entries = sources.map { source -> tab.listing.entries.singleOrNull { it.location == source.location && it.evidence == source.expected } }
+                if (entries.any { it == null || it.metadata.type != Metadata.Reported(EntryType.REGULAR_FILE) }) { model.report(Failure(FailureCode.CHANGED, "Original selected regular-file rows are unavailable; no replacement or guessed names adopted")); return@choose }
+                prepareArchive(creation = entries.map { row -> CreationSource(row!!.rawName, SourceObject(row.location, row.evidence)) })
+            }
         } }
     }
     private fun deletionOptions(tab: WorkspaceTab) {
@@ -630,6 +639,35 @@ class MainActivity : Activity() {
             .setOnCancelListener { action(ScreenAction.DismissDelete) }.create().let(::showDialog)
     }
     private fun showDetails(entry: DirectoryEntry, settings: ViewSettings) = information("Object details", details(entry, settings))
+    private fun launchArchive(handle: ArchiveScreenHandle) {
+        try { startActivity(ArchiveActivity.intent(this, handle)) }
+        catch (_: Exception) { model.report(Failure(FailureCode.UNSUPPORTED, "Archive Activity unavailable; prepared handle remains in Archives / retained outputs")) }
+    }
+    private fun archiveScreens() {
+        val archives = (application as FileXplorerApplication).archiveScreens
+        val owned = archives.states.value.values.toList()
+        choose("Archives / retained outputs", listOf("Prepare a screen for retained owners…") + owned.map {
+            "${it.source?.let { source -> displayIdentity(source.location) } ?: "Creation / retained owners"}\n${if (it.runtimeAvailable) "Original runtime" else "Runtime unavailable"} · sessions ${it.sessions.size} · actual owners ${it.resources.size} · reader attention ${it.readerAttention.size}"
+        }) { index -> if (index == 0) prepareArchive() else launchArchive(owned[index - 1].id) }
+    }
+    private fun prepareArchive(source: SourceObject? = null, creation: List<CreationSource> = emptyList()) {
+        // Freeze shown observations before the chooser can outlive a tab/list replacement.
+        val inputs = creation.toList()
+        val targets = snapshot.workspace?.tabs.orEmpty().filter {
+            it.listing.status == ListingStatus.COMPLETE && it.state.navigation.pending == null &&
+                it.listing.directoryIdentity?.location == it.state.navigation.current
+        }.mapNotNull { it.listing.directoryIdentity?.let(::DirectoryBinding) }
+        choose("Choose earlier observed archive output directory", listOf("Browse / stage only; no output authority") + targets.map { displayIdentity(it.parent.location) }) { index ->
+            val binding = if (index == 0) null else targets[index - 1]
+            val archives = (application as FileXplorerApplication).archiveScreens
+            io.launch {
+                when (val prepared = archives.prepare(source, inputs, binding)) {
+                    is Outcome.Success -> onMain { launchArchive(prepared.value) }
+                    is Outcome.Failed -> model.report(prepared.failure)
+                }
+            }
+        }
+    }
     private fun launchConnections(handle: ConnectionScreenHandle) {
         try { startActivity(ConnectionsActivity.intent(this, handle)) }
         catch (_: Exception) { model.report(Failure(FailureCode.UNSUPPORTED, "Connections Activity unavailable; prepared screen remains in Connections / retained routes")) }
@@ -704,8 +742,8 @@ class MainActivity : Activity() {
         if (entry.metadata.type.valueOrNull() != EntryType.REGULAR_FILE) { showDetails(entry, settings); return }
         // The displayed row is the chosen authority; never resolve a later list position.
         val source = SourceObject(entry.location, entry.evidence)
-        choose(visible(entry.rawName), listOf("Details", "Open editor / read-only viewer…")) { option ->
-            if (option == 0) showDetails(entry, settings) else editorReadConsent(source)
+        choose(visible(entry.rawName), listOf("Details", "Open editor / read-only viewer…", "Archive browse / extract…")) { option ->
+            when (option) { 0 -> showDetails(entry, settings); 1 -> editorReadConsent(source); 2 -> prepareArchive(source) }
         }
     }
     private fun launchEditor(handle: EditorDocumentHandle) {
@@ -938,7 +976,7 @@ class MainActivity : Activity() {
         })
         content.full(control("New-job mutation policy: ${snapshot.policy}") { choosePolicy() })
         content.full(control(getString(R.string.access)) { showAccess() })
-        content.full(label("${active()?.let(::terminalDescription) ?: "No active terminal location"}\nArchive hierarchy and external open/share screens are follow-on integrations; editor, search and connection screens retain their original Application runtime. The user tests GrapheneOS; shared real-phone acceptance is the initial release gate.", 10f, R.color.wrap_muted))
+        content.full(label("${active()?.let(::terminalDescription) ?: "No active terminal location"}\nExternal open/share remains a follow-on integration; editor, search, connection and archive screens retain their original Application runtime. The user tests GrapheneOS; shared real-phone acceptance is the initial release gate.", 10f, R.color.wrap_muted))
     }
     private fun choosePolicy() {
         val values = MutationGuarantee.entries; var choice = snapshot.policy.ordinal

@@ -3,7 +3,11 @@ package dev.muntedcrocodile.filexplorer.archive
 import dev.muntedcrocodile.filexplorer.archives.*
 import dev.muntedcrocodile.filexplorer.core.*
 
-internal fun <T> frozen(values:Collection<T>):List<T> = java.util.Collections.unmodifiableList(values.toList())
+internal fun <T> frozen(values:Collection<T>, maximum:Int=10000):List<T> {
+    val owned=ArrayList<T>();val iterator=values.iterator()
+    while(iterator.hasNext()){require(owned.size<maximum);owned+=iterator.next()}
+    return java.util.Collections.unmodifiableList(owned)
+}
 internal fun SourceObject.ownedArchiveSource():SourceObject {
     require(location !is Location.Archive) { "Use an explicitly opened archive member action" }
     require(archiveSourceUnits(this)<=262144)
@@ -23,7 +27,7 @@ internal fun archiveSourceUnits(source:SourceObject):Long {
     return 256+location(source.location)+(e.objectToken?.length?:0)+(e.revisionToken?.length?:0)+
         ((e.sizeBytes as? Metadata.Synthetic)?.explanation?.length?:0)+((e.modified as? Metadata.Synthetic)?.explanation?.length?:0)
 }
-internal fun DirectoryBinding.ownedArchiveBinding()=copy(descendants=frozen(descendants)).also {
+internal fun DirectoryBinding.ownedArchiveBinding()=copy(descendants=frozen(descendants,256)).also {
     require(it.descendants.size<=256&&it.parent.location !is Location.Archive)
     require((listOf(it.anchor)+it.descendants).sumOf { directory->archiveSourceUnits(SourceObject(directory.location,ObjectEvidence(directory.objectToken,null))) }<=262144)
 }
@@ -36,8 +40,8 @@ internal class ArchivePassword(input:CharArray?):AutoCloseable {
     override fun toString()="ArchivePassword([redacted])"
 }
 internal fun ArchiveCreationPlan.owned():ArchiveCreationPlan {
-    require(inputs.size in 1..256&&format!=ArchiveFormat.SEVEN_Z&&outputName.length in 1..255&&acknowledgeGeneratedMetadata)
-    val chosen=inputs.take(257).map{require(it.rawName.length in 1..4096);it.copy(source=it.source.ownedArchiveSource())}
+    require(format!=ArchiveFormat.SEVEN_Z&&outputName.length in 1..255&&acknowledgeGeneratedMetadata)
+    val chosen=frozen(inputs,256).also{require(it.isNotEmpty())}.map{require(it.rawName.length in 1..4096);it.copy(source=it.source.ownedArchiveSource())}
     require(chosen.sumOf{it.rawName.length+archiveSourceUnits(it.source)}<=2097152)
     return copy(inputs=frozen(chosen))
 }

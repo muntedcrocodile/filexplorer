@@ -36,7 +36,7 @@ class ArchiveScreenModel(private val owner:ApplicationRuntimeOwner) {
     /** No archive content acquisition. Preparation records the chosen original source/binding. */
     suspend fun prepare(source:SourceObject?=null,creation:List<CreationSource> = emptyList(),destination:DirectoryBinding?=null):Outcome<ArchiveScreenHandle> {
         val input:SourceObject?;val sources:List<CreationSource>;val binding:DirectoryBinding?
-        try { input=source?.ownedArchiveSource();require(creation.size<=MAX_SELECTED);sources=frozen(creation.map{require(it.rawName.length in 1..4096);it.copy(source=it.source.ownedArchiveSource())});require(sources.sumOf{archiveSourceUnits(it.source)+it.rawName.length}<=MAX_ROW_UNITS);binding=destination?.ownedArchiveBinding() }
+        try { input=source?.ownedArchiveSource();sources=frozen(frozen(creation,MAX_SELECTED).map{require(it.rawName.length in 1..4096);it.copy(source=it.source.ownedArchiveSource())});require(sources.sumOf{archiveSourceUnits(it.source)+it.rawName.length}<=MAX_ROW_UNITS);binding=destination?.ownedArchiveBinding() }
         catch(_:Exception){return Outcome.Failed(failure(FailureCode.INVALID_INPUT,"Bounded original sources and explicit binding required"))}
         currentCoroutineContext().ensureActive()
         synchronized(lock){if(closed||screens.size+opening>=MAX_SCREENS)return Outcome.Failed(failure(FailureCode.UNSUPPORTED,"Close an owned archive screen first"));opening++}
@@ -57,7 +57,7 @@ class ArchiveScreenModel(private val owner:ApplicationRuntimeOwner) {
         finally{synchronized(lock){opening--}}
     }
     fun setForm(handle:ArchiveScreenHandle,form:ArchiveForm):Outcome<Unit> {
-        val selected=try{require(form.creationFormat!=ArchiveFormat.SEVEN_Z&&form.outputName.length in 1..255&&form.extractionName.length in 1..255&&form.previewMaximum.length<=12&&form.selectedRows.size<=MAX_SELECTED);form.copy(selectedRows=frozen(form.selectedRows))}
+        val selected=try{require(form.creationFormat!=ArchiveFormat.SEVEN_Z&&form.outputName.length in 1..255&&form.extractionName.length in 1..255&&form.previewMaximum.length<=12&&form.selectedRows.size<=MAX_SELECTED);form.copy(selectedRows=frozen(form.selectedRows,MAX_SELECTED))}
         catch(_:Exception){return Outcome.Failed(failure(FailureCode.INVALID_INPUT,"Archive form bound reached"))}
         return synchronized(lock){val s=screens[handle]?:return@synchronized Outcome.Failed(failure(FailureCode.NOT_FOUND,"Screen unavailable"));if(s.closing)return@synchronized Outcome.Failed(failure(FailureCode.DISCONNECTED,"Screen closing"));update(s){it.copy(form=selected)};Outcome.Success(Unit)}
     }
