@@ -43,6 +43,84 @@ class RuntimeOwnerTest {
     }
     private suspend fun fixture(block: suspend (Fixture) -> Unit) { val f = Fixture(); try { withTimeout(20_000) { block(f) } } finally { f.cleanup() } }
 
+    @Test fun discardedOuterArchiveHandlesStayDiscoverableAndExplicitlyReleasable() = runBlocking { fixture { f ->
+        val input = Files.writeString(f.user.resolve("input"), "owned actual bytes")
+        val archive = f.user.resolve("input.zip")
+        java.util.zip.ZipOutputStream(Files.newOutputStream(archive)).use { zip ->
+            zip.putNextEntry(java.util.zip.ZipEntry("file.txt")); zip.write("member bytes".toByteArray()); zip.closeEntry()
+        }
+        val runtime = f.newOwner().open().ok()
+        suspend fun discard(action: suspend RuntimeServices.() -> String) {
+            val registered = CompletableDeferred<Unit>()
+            val caller = launch { runtime.withServices { action(); registered.complete(Unit); awaitCancellation() } }
+            registered.await(); caller.cancelAndJoin()
+        }
+        discard { archives.create(listOf(CreationSource("file.txt", f.source(input))), ArchiveFormat.ZIP, "created.zip", ArchiveConsent.EXPLICIT_STAGING) }
+        runtime.withServices {
+            val output = archives.ownedResources().single(); assertEquals(OwnedArchiveKind.OUTPUT, output.kind); assertFalse(output.submissionHeld)
+            archives.releaseUnsubmitted(output.id).ok(); assertTrue(archives.ownedResources().isEmpty())
+        }
+        val source = f.source(archive)
+        discard { archives.open(source.location, source.expected, ArchiveFormat.ZIP, ArchiveConsent.EXPLICIT_STAGING) }
+        runtime.withServices {
+            val session = archives.ownedResources().single(); assertEquals(OwnedArchiveKind.SESSION, session.kind)
+            archives.closeSession(session.id); assertTrue(archives.ownedResources().isEmpty())
+        }
+        val session = runtime.withServices { archives.open(source.location, source.expected, ArchiveFormat.ZIP, ArchiveConsent.EXPLICIT_STAGING) }
+        val member = runtime.withServices { archives.members(session).single() }
+        discard { archives.materialize(session, member) }
+        runtime.withServices {
+            val output = archives.ownedResources().single { it.kind == OwnedArchiveKind.OUTPUT }
+            archives.releaseUnsubmitted(output.id).ok(); archives.closeSession(session)
+            assertTrue(archives.ownedResources().isEmpty())
+        }
+        assertEquals("owned actual bytes", Files.readString(input))
+        assertFalse(Files.walk(f.root.resolve("archives")).use { paths -> paths.anyMatch { it.fileName.toString().startsWith("archive-") } })
+    } }
+
+    @Test fun archiveWrapperFreezesCreateInputsAndPasswordBeforeItsDispatch() = runBlocking { fixture { f ->
+        val input = Files.writeString(f.user.resolve("file"), "exact authorized bytes")
+        val runtime = f.newOwner().open(RuntimeConfiguration(jobs = JobPolicy(MutationGuarantee.CHECKED))).ok()
+        // Borrow only for this controlled test of the wrapper's own entry boundary.
+        val archives = runtime.withServices { archives }
+        val initial = archives.create(listOf(CreationSource("file", f.source(input))), ArchiveFormat.ZIP, "hold.zip", ArchiveConsent.EXPLICIT_STAGING)
+        val copied = archives.submitCopy(initial, f.location(f.destination), f.binding()).ok(); f.done(runtime, copied)
+        val zipSource = f.source(f.destination.resolve("hold.zip"))
+        val session = archives.open(zipSource.location, zipSource.expected, ArchiveFormat.ZIP, ArchiveConsent.EXPLICIT_STAGING)
+        val entered = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>()
+        val holder = launch { archives.withSession(session) { entered.complete(Unit); release.await() } }
+        entered.await()
+        val inputs = mutableListOf(CreationSource("original.txt", f.source(input)))
+        val password = "original-pass".toCharArray()
+        val created = async(start = CoroutineStart.UNDISPATCHED) {
+            archives.create(inputs, ArchiveFormat.ZIP, "encrypted.zip", ArchiveConsent.EXPLICIT_STAGING, password)
+        }
+        inputs.clear(); password.fill('x'); release.complete(Unit); holder.join()
+        val output = created.await()
+        assertTrue(password.all { it == 'x' }) // Caller-owned array was never wiped.
+        val binding = f.binding()
+        val descendants = mutableListOf<DirectoryIdentity>()
+        val selected = binding.copy(descendants = descendants)
+        val boundEntered = CompletableDeferred<Unit>(); val boundRelease = CompletableDeferred<Unit>()
+        val boundHolder = launch { archives.withSession(session) { boundEntered.complete(Unit); boundRelease.await() } }
+        boundEntered.await()
+        val submitted = async(start = CoroutineStart.UNDISPATCHED) { archives.submitCopy(output, f.location(f.destination), selected).ok() }
+        descendants += binding.anchor // Invalid caller mutation after the authorized empty chain.
+        boundRelease.complete(Unit); boundHolder.join()
+        val job = submitted.await(); f.done(runtime, job)
+        assertEquals(binding, archives.retained().single { it.id == output }.request.expectedDestinationDirectory)
+        assertTrue(archives.ownedResources().single { it.id == output }.submissionHeld)
+        assertTrue(archives.releaseUnsubmitted(output) is Outcome.Failed)
+        val encrypted = f.source(f.destination.resolve("encrypted.zip"))
+        val opened = archives.open(encrypted.location, encrypted.expected, ArchiveFormat.ZIP, ArchiveConsent.EXPLICIT_STAGING, "original-pass".toCharArray())
+        val member = archives.members(opened).single(); assertEquals("original.txt", member.location.memberPath)
+        val bytes = archives.materialize(opened, member)
+        val readback = archives.submitCopy(bytes, f.location(f.destination), f.binding()).ok(); f.done(runtime, readback)
+        assertEquals("exact authorized bytes", Files.readString(f.destination.resolve("original.txt")))
+        archives.releaseCompleted(bytes).ok(); archives.closeSession(opened); archives.closeSession(session)
+        archives.releaseCompleted(initial).ok(); archives.releaseCompleted(output).ok()
+    } }
+
     @Test fun requestedOnlyStableOwnerHasRealStoresAndNoAutomaticUserIoCryptoOrRemoteRoutes() = runBlocking { fixture { f ->
         val owner = f.newOwner(); assertEquals(RuntimePhase.CLOSED, owner.state.value.phase); assertFalse(Files.exists(f.root))
         val runtime = owner.open().ok(); assertSame(runtime, owner.open().ok()); assertEquals(0, f.disk.inspections); assertEquals(0, f.disk.listedDirectories); assertEquals(0, f.cryptoCalls.get())

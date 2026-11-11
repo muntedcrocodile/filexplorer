@@ -8,10 +8,13 @@ import kotlinx.coroutines.sync.withLock
 import java.nio.file.Path
 import java.util.UUID
 
+enum class OwnedArchiveKind { SESSION, OUTPUT }
+data class OwnedArchiveResource(val id: String, val kind: OwnedArchiveKind, val submissionHeld: Boolean)
+
 /** Explicit archive acquisitions only. Unknown retained cache is not adopted or deleted.
  * Live outputs are identified by opaque handles; user-content IO remains FileWorkspace. */
 class RuntimeArchives internal constructor(
-    private val files: FileWorkspace, root: Path, limits: ArchiveLimits,
+    private val files: FileWorkspace, root: Path, private val limits: ArchiveLimits,
     admissionFault: (String) -> Unit = {},
     private val policy: dev.muntedcrocodile.filexplorer.jobs.JobPolicy,
 ) {
@@ -32,6 +35,27 @@ class RuntimeArchives internal constructor(
         if (newWork && admissions.blocked) throw ArchiveException(ArchiveCode.JOB_GUARANTEE_GAP)
     }
     private fun mutable() { available(); if (admissions.poisoned) throw RuntimeUnavailable() }
+    /** Registration transfers custody to the Application, before a cancellable handle delivery.
+     * An enclosing withServices await may discard a returned ID too. Keep every live registration
+     * discoverable until explicit release or owner shutdown, regardless of delivery outcome. */
+    suspend fun ownedResources(): List<OwnedArchiveResource> = withContext(Dispatchers.IO) { mutex.withLock {
+        available()
+        sessions.keys.map { OwnedArchiveResource(it, OwnedArchiveKind.SESSION, false) } +
+            outputs.keys.map { id -> OwnedArchiveResource(id, OwnedArchiveKind.OUTPUT,
+                admissions.poisoned || id in protected || admissions.records.any { it.id == id }) }
+    } }
+    suspend fun releaseUnsubmitted(id: String): Outcome<Unit> = withContext(NonCancellable + Dispatchers.IO) { mutex.withLock {
+        mutable()
+        if (id in protected || admissions.records.any { it.id == id })
+            return@withLock Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Submitted output retained; reconcile its actual job"))
+        val output = outputs[id] ?: return@withLock Outcome.Failed(Failure(FailureCode.NOT_FOUND, "Owned unsubmitted output not found"))
+        // A failed close keeps the concrete owner discoverable for explicit retry.
+        output.close(); outputs.remove(id); Outcome.Success(Unit)
+    } }
+    private fun copyPassword(password: CharArray?): CharArray? {
+        if (password != null && password.size > 128) throw ArchiveException(ArchiveCode.LIMIT)
+        return password?.copyOf()
+    }
     suspend fun retained(): List<ArchiveAdmission> = withContext(Dispatchers.IO) { mutex.withLock {
         available()
         val records = admissions.records.associateBy { it.id } +
@@ -48,12 +72,14 @@ class RuntimeArchives internal constructor(
             ))
         }
     } }
-    suspend fun open(container: Location, expected: ObjectEvidence?, format: ArchiveFormat, consent: ArchiveConsent, password: CharArray? = null): String =
-        withContext(Dispatchers.IO) { mutex.withLock {
+    suspend fun open(container: Location, expected: ObjectEvidence?, format: ArchiveFormat, consent: ArchiveConsent, password: CharArray? = null): String {
+        val ownedPassword = copyPassword(password)
+        try { return withContext(Dispatchers.IO) { mutex.withLock {
             available(true); check(sessions.size + outputs.size < 32)
-            val acquired = service.open(container, expected, format, consent, password)
+            val acquired = service.open(container, expected, format, consent, ownedPassword)
             val id = UUID.randomUUID().toString(); sessions[id] = acquired; id
-        } }
+        } } } finally { ownedPassword?.fill('\u0000') }
+    }
     internal suspend fun <T> withSession(id: String, action: suspend ArchiveSession.() -> T): T = withContext(Dispatchers.IO) { mutex.withLock {
         available(); val session = sessions[id] ?: throw RuntimeUnavailable(); action(session)
     } }
@@ -67,19 +93,24 @@ class RuntimeArchives internal constructor(
         val handle = UUID.randomUUID().toString(); outputs[handle] = output; handle
     } }
     suspend fun closeSession(id: String) = withContext(Dispatchers.IO) { mutex.withLock { available(); sessions[id]?.let { it.close(); sessions.remove(id) }; Unit } }
-    suspend fun create(inputs: List<CreationSource>, format: ArchiveFormat, outputName: String, consent: ArchiveConsent, password: CharArray? = null): String =
-        withContext(Dispatchers.IO) { mutex.withLock {
+    suspend fun create(inputs: List<CreationSource>, format: ArchiveFormat, outputName: String, consent: ArchiveConsent, password: CharArray? = null): String {
+        val ownedInputs = inputs.take(limits.entries + 1)
+        val ownedPassword = copyPassword(password)
+        try { return withContext(Dispatchers.IO) { mutex.withLock {
             available(true); check(sessions.size + outputs.size < 32)
-            val output = creator.create(inputs, format, outputName, consent, password)
+            val output = creator.create(ownedInputs, format, outputName, consent, ownedPassword)
             val id = UUID.randomUUID().toString(); outputs[id] = output; id
-        } }
+        } } } finally { ownedPassword?.fill('\u0000') }
+    }
     /** Exact request is committed before external admission. Never promise an actual job ID before
      * submit returns it. This method never auto-selects CHECKED or weakens a save guarantee. */
-    suspend fun submitCopy(id: String, destination: Location, binding: DirectoryBinding): Outcome<JobId> = withContext(Dispatchers.IO) { mutex.withLock {
+    suspend fun submitCopy(id: String, destination: Location, binding: DirectoryBinding): Outcome<JobId> {
+        val ownedBinding = binding.copy(descendants = binding.descendants.toList())
+        return withContext(Dispatchers.IO) { mutex.withLock {
         mutable()
         if (admissions.records.any { it.id == id }) return@withLock Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Output already has an admission; reconcile rather than resubmit"))
         val output = outputs[id] ?: return@withLock Outcome.Failed(Failure(FailureCode.NOT_FOUND, "Owned archive output not found"))
-        val request = output.prepareCopy(destination, binding.copy(descendants = binding.descendants.toList()))
+        val request = output.prepareCopy(destination, ownedBinding)
         val record = ArchiveAdmission(id, request, AdmissionPhase.SUBMITTING, attemptPolicy = policy.mutationGuarantee)
         protected += id; attempted[id] = record
         withContext(NonCancellable) { admissions.commit(admissions.records + record) }
@@ -97,6 +128,7 @@ class RuntimeArchives internal constructor(
             throw failure
         }
     } }
+    }
     private fun update(record: ArchiveAdmission) = admissions.commit(admissions.records.filter { it.id != record.id } + record)
     /** Match actual durable queue facts. Zero/multiple matches stay UNKNOWN, without replay or cleanup. */
     suspend fun reconcile(id: String): Outcome<ArchiveAdmission> = withContext(Dispatchers.IO) { mutex.withLock { mutable(); reconcileLocked(id) } }
