@@ -64,9 +64,11 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
             val buffer = ByteArray(64 * 1024)
             while (true) {
                 currentCoroutineContext().ensureActive()
-                val count = reader.read(buffer, 0, minOf(buffer.size, limits.editingBytes - bytes.size() + 1))
-                if (count < 0) break
-                if (count == 0) fail(FailureCode.IO, "Reader made no progress")
+                val requested = minOf(buffer.size, limits.editingBytes - bytes.size() + 1)
+                val count = reader.read(buffer, 0, requested)
+                if (count < -1 || count == 0 || count > requested)
+                    fail(FailureCode.IO, "Editor reader returned an invalid count; EOF not established")
+                if (count == -1) break
                 if (count > limits.editingBytes - bytes.size()) { exceeded = true; break }
                 bytes.write(buffer, 0, count)
             }
