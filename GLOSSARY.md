@@ -8,6 +8,14 @@ FileXplorer is a technical file explorer for Android, including GrapheneOS. Its 
 A filesystem location containing entries for files and other directories.
 _Avoid_: Folder when naming filesystem concepts
 
+**Directory identity**:
+The identity of a directory itself, independent of its address spelling and changes to its entries.
+_Avoid_: Directory revision, path equality
+
+**Directory revision**:
+An observed version of a directory's state, which may change when entries are created, removed or renamed.
+_Avoid_: Directory identity
+
 **Full path**:
 The complete, exact filesystem path identifying a directory or entry, rather than a shortened label or display name.
 _Avoid_: Friendly path, breadcrumb label
