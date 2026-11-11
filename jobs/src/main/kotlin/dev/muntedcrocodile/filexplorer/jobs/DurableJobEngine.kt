@@ -30,6 +30,7 @@ class DurableJobEngine private constructor(
     private val active = MutableStateFlow<JobId?>(null)
     private val closing = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile private var unusable = false
+    private val observedStreams = ObservedStreamOwnership { unusable = true }
     @Volatile private var admissionEnabled = false
     @Volatile private var journalCloseConfirmed = false
     private val shutdownMutex = Mutex()
@@ -97,7 +98,10 @@ class DurableJobEngine private constructor(
                     }
                     for (item in job.items) {
                         if (item.snapshot.state in settledItems) continue
-                        if (item.intent != null || (job.request.observedPathConsent() != null && item.observedOutput != null) || item.snapshot.checkpoint?.phase == TransferPhase.DELETING_SOURCE ||
+                        val interruptedStream = item.observedCreation?.method == ObservedCreationMethod.STREAMED_CREATE_IF_ABSENT &&
+                            (item.snapshot.state == ItemState.RUNNING || item.snapshot.completedBytes > 0 || item.snapshot.observedPathResult?.streamedBodyBytesWritten != null ||
+                                item.snapshot.checkpoint?.phase?.let { it != TransferPhase.PREPARING } == true)
+                        if (interruptedStream || item.intent != null || (job.request.observedPathConsent() != null && item.observedOutput != null) || item.snapshot.checkpoint?.phase == TransferPhase.DELETING_SOURCE ||
                             (item.snapshot.checkpoint?.phase == TransferPhase.PUBLISHING && item.publicationStage == null)) {
                             uncertain = true
                             item.snapshot = item.snapshot.copy(state = ItemState.NEEDS_ATTENTION,
@@ -131,7 +135,7 @@ class DurableJobEngine private constructor(
         val canonical = records.mapValues { canonicalOperationRequest(it.value.request) }
         val addresses = addressKeys()
         try { journal.save(JournalCodec.encode(records.values.toList())) }
-        catch (e: Exception) { unusable = true; throw JournalFault(e) }
+        catch (e: Exception) { unusable = true; observedStreams.abortAll(); throw JournalFault(e) }
         committedRequests = canonical; confirmedAddresses = addresses
         snapshots.value = records.mapValues { it.value.snapshot() }
     }
@@ -154,7 +158,7 @@ class DurableJobEngine private constructor(
         strong(it.evidence, source.expected, source.location)
     }
     private suspend fun <T> port(action: suspend () -> T): Outcome<T> = try {
-        if (unusable || closing.get() || !admissionEnabled) reject(FailureCode.IO, "Job engine is closed or persistence failed; reopen journal")
+        if (unusable || closing.get() || !admissionEnabled || !worker.isActive) reject(FailureCode.IO, "Job engine is closed or persistence failed; reopen journal")
         Outcome.Success(action())
     } catch (e: Rejected) { Outcome.Failed(e.failure) }
       catch (e: ObservedPathFailure) { Outcome.Failed(e.failure) }
@@ -307,8 +311,12 @@ class DurableJobEngine private constructor(
             }
             commit()
         }
+        if (control == JobControl.Cancel) observedStreams.abortJob(id)
         wake.trySend(Unit)
-        if (control == JobControl.Pause || control == JobControl.Cancel) active.first { it != id }
+        if (control == JobControl.Pause || control == JobControl.Cancel) {
+            active.first { it != id }
+            requireUsable() // never acknowledge a resource/persistence failure as settled control
+        }
         Unit
     }
     /** Bounded current-process inspection bypasses ONLY the read admission gate. Never saves,
@@ -351,7 +359,7 @@ class DurableJobEngine private constructor(
                 }
                 found += ObservedPathCustody(job.id, item.snapshot.id, operation, output.backendId, output.operationId, output.location, output.observed, interpretation = output.interpretation)
             }
-            Outcome.Success(JobOwnerCustodySnapshot(admissionEnabled && !unusable && !closing.get(), worker.isCompleted,
+            Outcome.Success(JobOwnerCustodySnapshot(admissionEnabled && !unusable && !closing.get() && worker.isActive, worker.isCompleted && observedStreams.quiescent,
                 journalCloseConfirmed, ObservedPathCustodySnapshot(java.util.Collections.unmodifiableList(found), truncated)))
         }
     }
@@ -383,7 +391,9 @@ class DurableJobEngine private constructor(
         shutdownFailure?.let { throw it }
         closing.set(true)
         try {
+            observedStreams.abortAll()
             worker.cancelAndJoin(); active.value = null; scope.cancel(); unusable = true
+            observedStreams.closeOutstanding()
             mutex.withLock { journal.close(); journalCloseConfirmed = true }
         } catch (failure: Throwable) { shutdownFailure = failure; throw failure }
     } }
@@ -398,7 +408,7 @@ class DurableJobEngine private constructor(
         if (journalCloseConfirmed) throw JournalFault(IOException("Result capture after confirmed close is not permitted"))
         action(); commit(permitClosingCapture = true)
     } }
-    private val observedExecutor by lazy { ObservedPathExecutor(registry, ::change, ::captureObserved, ::running) }
+    private val observedExecutor by lazy { ObservedPathExecutor(registry, ::change, ::captureObserved, ::running, observedStreams) }
 
     private suspend fun phase(job: WorkJob, item: WorkItem, phase: TransferPhase, intent: String? = null) {
         change {

@@ -113,7 +113,8 @@ fun observedPathMismatch(actual: DirectoryEntry, expected: ObservedPathSource, a
 fun observedWriteResultMismatch(actual: DirectoryEntry, original: ObservedPathSource): Failure? {
     val old = original.expected
     fun mismatch() = Failure(FailureCode.AMBIGUOUS_OUTCOME, "Own write does not explain changed original target metadata/address", original.location)
-    if (actual.location != original.location || actual.rawName != old.rawName || actual.metadata.type != Metadata.Reported(EntryType.REGULAR_FILE)) return mismatch()
+    if (!original.interpretation.accepts(original.location) || actual.location != original.location || actual.rawName != old.rawName || (if (original.interpretation == ObservedPathInterpretation.REPORTED_REGULAR_FILE)
+            actual.metadata.type != Metadata.Reported(EntryType.REGULAR_FILE) else actual.metadata.type.valueOrNull() != EntryType.REGULAR_FILE)) return mismatch()
     if (old.evidence.objectToken != null && actual.evidence.objectToken != old.evidence.objectToken) return mismatch()
     val a = old.metadata; val b = actual.metadata
     for ((before, after) in listOf(a.type to b.type, a.mode to b.mode, a.linkCount to b.linkCount, a.owner to b.owner, a.group to b.group,
