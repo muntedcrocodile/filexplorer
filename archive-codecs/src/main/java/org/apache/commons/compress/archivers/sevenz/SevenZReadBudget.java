@@ -40,6 +40,7 @@ public final class SevenZReadBudget {
         final Limits limits;
         final long deadline;
         long work, kdf, roundsCompleted, kdfExecutions, memory;
+        boolean workPoisoned;
         Shared(Limits limits) { this.limits=limits;deadline=System.nanoTime()+limits.milliseconds*1000000; }
     }
     private final Shared shared;
@@ -53,10 +54,13 @@ public final class SevenZReadBudget {
     }
     /** Immutable operation cancellation view. Counters, deadline and memory ledger stay shared. */
     public SevenZReadBudget forOperation(Checkpoint checkpoint) { return new SevenZReadBudget(shared,checkpoint); }
-    public void check() throws IOException {
+    private void checkOperation() throws IOException {
         if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("Strict 7z operation interrupted");
-        if(System.nanoTime()>shared.deadline)throw new LimitException();
         checkpoint.check();
+        if(System.nanoTime()>shared.deadline)throw new LimitException();
+    }
+    public void check() throws IOException {
+        checkOperation();synchronized(shared){if(shared.workPoisoned)throw new LimitException();}
     }
     public long getKdfByteRoundsReserved() { synchronized(shared){return shared.kdf;} }
     public long getKdfRoundsCompleted() { synchronized(shared){return shared.roundsCompleted;} }
@@ -66,7 +70,21 @@ public final class SevenZReadBudget {
     static long plus(long a,long b) throws IOException { if(a<0 || b<0 || a>Long.MAX_VALUE-b)throw new LimitException(); return a+b; }
     static long times(long a,long b) throws IOException { if(a<0 || b<0 || a!=0 && b>Long.MAX_VALUE/a)throw new LimitException(); return a*b; }
     void work(long n) throws IOException { check();synchronized(shared){chargeWork(n);} }
-    private void chargeWork(long n)throws IOException {long sum=plus(shared.work,n);if(sum>limits.workBytes)throw new LimitException();shared.work=sum;}
+    private void chargeWork(long n)throws IOException {
+        if(shared.workPoisoned || n<0 || n>limits.workBytes-shared.work){shared.work=limits.workBytes;shared.workPoisoned=true;throw new LimitException();}
+        shared.work+=n;
+    }
+    /** Atomically reserve at most the remaining work BEFORE calling a reader/decoder.
+     * EOF, short reads and failures never refund the reservation. */
+    public int reserveRead(int wanted)throws IOException {
+        check();if(wanted<0)throw new IllegalArgumentException("Negative read size");if(wanted==0)return 0;
+        synchronized(shared){
+            if(shared.workPoisoned || shared.work==limits.workBytes){shared.workPoisoned=true;throw new LimitException();}
+            int n=(int)Math.min(wanted,limits.workBytes-shared.work);shared.work+=n;return n;
+        }
+    }
+    private void poison()throws IOException {synchronized(shared){shared.work=limits.workBytes;shared.workPoisoned=true;}throw new LimitException();}
+    public void recordExternalWork(long n) throws IOException { work(n); }
     int count(long n) throws IOException { check(); if(n<0 || n>limits.entries)throw new LimitException(); return (int)n; }
     int coders(long n) throws IOException { check(); if(n<1 || n>8)throw new LimitException(); return (int)n; }
     int properties(long n) throws IOException { check(); if(n<0 || n>34)throw new LimitException(); return (int)n; }
@@ -91,7 +109,7 @@ public final class SevenZReadBudget {
         private long reserved;
         private long baseline,decoderPeak;
         private boolean closed;
-        private ArchiveLease()throws IOException {baseline=plus(65536,times(limits.headerBytes,3));grow(baseline);}
+        private ArchiveLease()throws IOException {baseline=plus(65536,times(limits.headerBytes,8));grow(baseline);}
         void metadata(long entries,long folders,long coders)throws IOException {
             count(entries);count(folders);
             if(coders<0 || coders>times(limits.entries,8))throw new LimitException();
@@ -107,7 +125,11 @@ public final class SevenZReadBudget {
     ArchiveLease openArchive()throws IOException {return new ArchiveLease();}
     java.nio.channels.SeekableByteChannel channel(java.nio.channels.SeekableByteChannel input) {
         return new java.nio.channels.SeekableByteChannel() {
-            public int read(java.nio.ByteBuffer b)throws IOException {check();int limit=b.limit();try{b.limit(b.position()+Math.min(b.remaining(),65536));int n=input.read(b);if(n>0)work(n);return n;}finally{b.limit(limit);}}
+            public int read(java.nio.ByteBuffer b)throws IOException {
+                if(!b.hasRemaining()){check();return 0;}
+                int request=reserveRead(Math.min(b.remaining(),65536)),limit=b.limit();
+                try{b.limit(b.position()+request);int n=input.read(b);if(n>request || n< -1)poison();checkOperation();return n;}finally{b.limit(limit);}
+            }
             public int write(java.nio.ByteBuffer b)throws IOException {throw new UnsupportedException();}
             public long position()throws IOException {check();return input.position();}
             public java.nio.channels.SeekableByteChannel position(long position)throws IOException {range(position,0,input.size());input.position(position);return this;}
@@ -185,7 +207,11 @@ public final class SevenZReadBudget {
             private long count;
             @Override public int read() throws IOException {byte[] one=new byte[1];return read(one,0,1)<0?-1:one[0]&255;}
             @Override public int read(byte[] b,int o,int n)throws IOException {
-                check();int got=in.read(b,o,Math.min(n,65536));if(got>0){count=plus(count,got);work(got);if(count>maximum)throw new LimitException();}return got;
+                if(o<0 || n<0 || o>b.length-n)throw new IndexOutOfBoundsException();
+                check();if(n==0)return 0;if(count==maximum)return -1;
+                int request=reserveRead((int)Math.min(Math.min(n,65536),maximum-count));
+                int got=in.read(b,o,request);if(got>request || got< -1)poison();
+                if(got>0)count=plus(count,got);checkOperation();return got;
             }
             @Override public long skip(long n)throws IOException {byte[] b=new byte[65536];long done=0;while(done<n){int got=read(b,0,(int)Math.min(b.length,n-done));if(got<0)break;done+=got;}return done;}
         };

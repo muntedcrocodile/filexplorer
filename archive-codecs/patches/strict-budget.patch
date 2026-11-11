@@ -1,6 +1,14 @@
 --- a/upstream/org/apache/commons/compress/archivers/sevenz/AES256SHA256Decoder.java
 +++ b/upstream/org/apache/commons/compress/archivers/sevenz/AES256SHA256Decoder.java
-@@ -42,13 +42,15 @@
+@@ -16,6 +16,7 @@
+  * specific language governing permissions and limitations
+  * under the License.
+  */
++// FileXplorer modification: explicit strict operation budgets; see MODIFICATIONS.md.
+ package org.apache.commons.compress.archivers.sevenz;
+ 
+ import static java.nio.charset.StandardCharsets.UTF_16LE;
+@@ -42,13 +43,15 @@
  
      private static final class AES256SHA256DecoderInputStream extends InputStream {
          private final InputStream in;
@@ -17,7 +25,7 @@
              this.in = in;
              this.coder = coder;
              this.archiveName = archiveName;
-@@ -59,7 +61,7 @@
+@@ -59,7 +62,7 @@
          public void close() throws IOException {
              if (cipherInputStream != null) {
                  cipherInputStream.close();
@@ -26,7 +34,7 @@
          }
  
          private CipherInputStream init() throws IOException {
-@@ -90,11 +92,12 @@
+@@ -90,11 +93,12 @@
              }
              final byte[] aesKeyBytes;
              if (numCyclesPower == 0x3f) {
@@ -40,7 +48,7 @@
              }
  
              final SecretKey aesKey = AES256Options.newSecretKeySpec(aesKeyBytes);
-@@ -187,6 +190,10 @@
+@@ -187,6 +191,10 @@
      }
  
      static byte[] sha256Password(final byte[] password, final int numCyclesPower, final byte[] salt) {
@@ -51,7 +59,7 @@
          final MessageDigest digest;
          try {
              digest = MessageDigest.getInstance("SHA-256");
-@@ -194,7 +201,10 @@
+@@ -194,7 +202,10 @@
              throw new IllegalStateException("SHA-256 is unsupported by your Java implementation", noSuchAlgorithmException);
          }
          final byte[] extra = new byte[8];
@@ -62,7 +70,7 @@
              digest.update(salt);
              digest.update(password);
              digest.update(extra);
-@@ -204,7 +214,9 @@
+@@ -204,7 +215,9 @@
                      break;
                  }
              }
@@ -73,7 +81,7 @@
          return digest.digest();
      }
  
-@@ -239,7 +251,12 @@
+@@ -239,7 +252,12 @@
      @Override
      InputStream decode(final String archiveName, final InputStream in, final long uncompressedLength, final Coder coder, final byte[] passwordBytes,
              final int maxMemoryLimitKiB) {
@@ -89,7 +97,15 @@
      @Override
 --- a/upstream/org/apache/commons/compress/archivers/sevenz/AbstractCoder.java
 +++ b/upstream/org/apache/commons/compress/archivers/sevenz/AbstractCoder.java
-@@ -61,6 +61,10 @@
+@@ -16,6 +16,7 @@
+  * specific language governing permissions and limitations
+  * under the License.
+  */
++// FileXplorer modification: explicit strict operation budgets; see MODIFICATIONS.md.
+ package org.apache.commons.compress.archivers.sevenz;
+ 
+ import java.io.IOException;
+@@ -61,6 +62,10 @@
      abstract InputStream decode(String archiveName, InputStream in, long uncompressedLength, Coder coder, byte[] password, int maxMemoryLimitKiB)
              throws IOException;
  
@@ -102,7 +118,15 @@
       *
 --- a/upstream/org/apache/commons/compress/archivers/sevenz/Coders.java
 +++ b/upstream/org/apache/commons/compress/archivers/sevenz/Coders.java
-@@ -232,6 +232,14 @@
+@@ -16,6 +16,7 @@
+  * specific language governing permissions and limitations
+  * under the License.
+  */
++// FileXplorer modification: explicit strict operation budgets; see MODIFICATIONS.md.
+ package org.apache.commons.compress.archivers.sevenz;
+ 
+ import java.io.ByteArrayInputStream;
+@@ -232,6 +233,14 @@
          return cb.decode(archiveName, is, uncompressedLength, coder, password, maxMemoryLimitKiB);
      }
  
@@ -146,7 +170,7 @@
          private String defaultName = DEFAULT_FILE_NAME;
          private byte[] password;
          private int maxMemoryLimitKiB = MEMORY_LIMIT_IN_KB;
-@@ -197,26 +210,13 @@
+@@ -197,26 +210,16 @@
          @SuppressWarnings("resource") // Caller closes
          @Override
          public SevenZFile get() throws IOException {
@@ -170,17 +194,20 @@
 -            final boolean closeOnError = seekableByteChannel != null;
 -            return new SevenZFile(actualChannel, actualDescription, password, closeOnError, maxMemoryLimitKiB, useDefaultNameForUnnamedEntries,
 -                    tryToRecoverBrokenArchives);
-+            requireBudget();
-+            if(seekableByteChannel==null || tryToRecoverBrokenArchives)throw new SevenZReadBudget.UnsupportedException();
 +            try {
++                requireBudget();
++                if(seekableByteChannel==null || tryToRecoverBrokenArchives)throw new SevenZReadBudget.UnsupportedException();
 +                return new SevenZFile(seekableByteChannel, defaultName, password, true, maxMemoryLimitKiB,
 +                    useDefaultNameForUnnamedEntries, false, readBudget);
-+            } finally { if(password!=null)Arrays.fill(password,(byte)0);password=null; }
++            } catch(IOException | RuntimeException | Error failure) {
++                if(seekableByteChannel!=null && seekableByteChannel.isOpen())try{seekableByteChannel.close();}catch(IOException | RuntimeException | Error close){failure.addSuppressed(close);}
++                throw failure;
++            } finally { if(password!=null)Arrays.fill(password,(byte)0);password=null;seekableByteChannel=null; }
 +
          }
  
          /**
-@@ -265,7 +265,9 @@
+@@ -265,7 +268,9 @@
           * @param password the password.
           * @return {@code this} instance.
           */
@@ -191,7 +218,7 @@
              this.password = password != null ? password.clone() : null;
              return this;
          }
-@@ -276,8 +278,10 @@
+@@ -276,8 +281,12 @@
           * @param password the password.
           * @return {@code this} instance.
           */
@@ -200,11 +227,13 @@
 +        public Builder setPassword(final char[] password) throws IOException {
 +            requireBudget().passwordChars(password==null?0:password.length);
 +            if(this.password!=null)Arrays.fill(this.password,(byte)0);
-+            this.password = password != null ? AES256SHA256Decoder.utf16Decode(password) : null;
++            final char[] owned=password==null?null:password.clone();
++            try { this.password = owned!=null?AES256SHA256Decoder.utf16Decode(owned):null; }
++            finally {if(owned!=null)Arrays.fill(owned,'\0');}
              return this;
          }
  
-@@ -287,9 +291,11 @@
+@@ -287,9 +296,11 @@
           * @param password the password.
           * @return {@code this} instance.
           */
@@ -219,7 +248,7 @@
          }
  
          /**
-@@ -365,23 +371,28 @@
+@@ -365,23 +376,28 @@
          return buf;
      }
  
@@ -253,7 +282,7 @@
          if (!buf.hasRemaining()) {
              throw new EOFException();
          }
-@@ -412,20 +423,20 @@
+@@ -412,20 +428,20 @@
          return Files.newByteChannel(file.toPath(), EnumSet.of(StandardOpenOption.READ));
      }
  
@@ -277,7 +306,7 @@
      }
  
      private static long skipBytesFully(final ByteBuffer input, long bytesToSkip) {
-@@ -442,6 +453,8 @@
+@@ -442,6 +458,8 @@
      }
  
      private final String fileName;
@@ -286,7 +315,7 @@
      private SeekableByteChannel channel;
      private final Archive archive;
      private int currentEntryIndex = -1;
-@@ -465,7 +478,7 @@
+@@ -465,7 +483,7 @@
       */
      @Deprecated
      public SevenZFile(final File fileName) throws IOException {
@@ -295,7 +324,7 @@
      }
  
      /**
-@@ -479,7 +492,7 @@
+@@ -479,7 +497,7 @@
      @SuppressWarnings("resource") // caller closes
      @Deprecated
      public SevenZFile(final File file, final byte[] password) throws IOException {
@@ -304,7 +333,7 @@
      }
  
      /**
-@@ -493,7 +506,7 @@
+@@ -493,7 +511,7 @@
       */
      @Deprecated
      public SevenZFile(final File file, final char[] password) throws IOException {
@@ -313,7 +342,7 @@
      }
  
      /**
-@@ -509,8 +522,7 @@
+@@ -509,8 +527,7 @@
      @SuppressWarnings("resource") // caller closes
      @Deprecated
      public SevenZFile(final File file, final char[] password, final SevenZFileOptions options) throws IOException {
@@ -323,7 +352,7 @@
      }
  
      /**
-@@ -524,7 +536,7 @@
+@@ -524,7 +541,7 @@
       */
      @Deprecated
      public SevenZFile(final File file, final SevenZFileOptions options) throws IOException {
@@ -332,7 +361,7 @@
      }
  
      /**
-@@ -540,7 +552,7 @@
+@@ -540,7 +557,7 @@
       */
      @Deprecated
      public SevenZFile(final SeekableByteChannel channel) throws IOException {
@@ -341,7 +370,7 @@
      }
  
      /**
-@@ -557,7 +569,7 @@
+@@ -557,7 +574,7 @@
       */
      @Deprecated
      public SevenZFile(final SeekableByteChannel channel, final byte[] password) throws IOException {
@@ -350,7 +379,7 @@
      }
  
      /**
-@@ -574,7 +586,7 @@
+@@ -574,7 +591,7 @@
       */
      @Deprecated
      public SevenZFile(final SeekableByteChannel channel, final char[] password) throws IOException {
@@ -359,7 +388,7 @@
      }
  
      /**
-@@ -592,7 +604,7 @@
+@@ -592,7 +609,7 @@
       */
      @Deprecated
      public SevenZFile(final SeekableByteChannel channel, final char[] password, final SevenZFileOptions options) throws IOException {
@@ -368,7 +397,7 @@
      }
  
      /**
-@@ -609,7 +621,7 @@
+@@ -609,7 +626,7 @@
       */
      @Deprecated
      public SevenZFile(final SeekableByteChannel channel, final SevenZFileOptions options) throws IOException {
@@ -377,7 +406,7 @@
      }
  
      /**
-@@ -626,7 +638,7 @@
+@@ -626,7 +643,7 @@
       */
      @Deprecated
      public SevenZFile(final SeekableByteChannel channel, final String fileName) throws IOException {
@@ -386,7 +415,7 @@
      }
  
      /**
-@@ -644,28 +656,41 @@
+@@ -644,28 +661,41 @@
       */
      @Deprecated
      public SevenZFile(final SeekableByteChannel channel, final String fileName, final byte[] password) throws IOException {
@@ -427,12 +456,12 @@
 -            if (!succeeded && closeOnError) {
 -                this.channel.close();
 +            if (!succeeded) {
-+                try {this.channel.close();}catch(IOException | RuntimeException close){if(primary!=null)primary.addSuppressed(close);else throw close;}
++                try {this.channel.close();}catch(IOException | RuntimeException | Error close){if(primary!=null)primary.addSuppressed(close);else throw close;}
 +                finally {if(archiveLease!=null)archiveLease.close();}
              }
          }
      }
-@@ -703,7 +728,7 @@
+@@ -703,7 +733,7 @@
       */
      @Deprecated
      public SevenZFile(final SeekableByteChannel channel, final String fileName, final char[] password) throws IOException {
@@ -441,7 +470,7 @@
      }
  
      /**
-@@ -722,7 +747,7 @@
+@@ -722,7 +752,7 @@
       */
      @Deprecated
      public SevenZFile(final SeekableByteChannel channel, final String fileName, final char[] password, final SevenZFileOptions options) throws IOException {
@@ -450,7 +479,7 @@
      }
  
      /**
-@@ -740,7 +765,7 @@
+@@ -740,7 +770,7 @@
       */
      @Deprecated
      public SevenZFile(final SeekableByteChannel channel, final String fileName, final SevenZFileOptions options) throws IOException {
@@ -459,7 +488,7 @@
      }
  
      private InputStream buildDecoderStack(final Folder folder, final long folderOffset, final int firstPackStreamIndex, final SevenZArchiveEntry entry)
-@@ -778,13 +803,14 @@
+@@ -778,13 +808,14 @@
                  return r;
              }
          };
@@ -475,18 +504,18 @@
              methods.addFirst(new SevenZMethodConfiguration(method, Coders.findByMethod(method).getOptionsFromCoder(coder, inputStreamStack)));
          }
          entry.setContentMethods(methods);
-@@ -799,6 +825,10 @@
+@@ -799,6 +830,10 @@
              // @formatter:on
          }
          return inputStreamStack;
 +        }catch(IOException | RuntimeException | Error failure){
-+            try{inputStreamStack.close();}catch(IOException | RuntimeException close){failure.addSuppressed(close);}
++            try{inputStreamStack.close();}catch(IOException | RuntimeException | Error close){failure.addSuppressed(close);}
 +            throw failure;
 +        }
      }
  
      /**
-@@ -940,17 +970,18 @@
+@@ -940,17 +975,19 @@
       */
      @Override
      public void close() throws IOException {
@@ -503,8 +532,8 @@
 -        }
 +        Throwable primary=null;
 +        try {
-+            if(currentFolderInputStream!=null)try{currentFolderInputStream.close();}catch(IOException | RuntimeException e){primary=e;}
-+            if(channel!=null)try{channel.close();}catch(IOException | RuntimeException e){if(primary==null)primary=e;else primary.addSuppressed(e);}
++            if(currentFolderInputStream!=null)try{currentFolderInputStream.close();}catch(IOException | RuntimeException | Error e){primary=e;}
++            if(channel!=null)try{channel.close();}catch(IOException | RuntimeException | Error e){if(primary==null)primary=e;else primary.addSuppressed(e);}
 +        } finally {
 +            channel=null;currentFolderInputStream=null;
 +            if(password!=null)Arrays.fill(password,(byte)0);password=null;
@@ -512,11 +541,12 @@
 +        }
 +        if(primary instanceof IOException)throw (IOException)primary;
 +        if(primary instanceof RuntimeException)throw (RuntimeException)primary;
++        if(primary instanceof Error)throw (Error)primary;
 +
      }
  
      private InputStream getCurrentStream() throws IOException {
-@@ -1106,7 +1137,8 @@
+@@ -1106,7 +1143,8 @@
  
      private Archive initializeArchive(final StartHeader startHeader, final byte[] password, final boolean verifyCrc) throws IOException {
          assertFitsIntoNonNegativeInt("nextHeaderSize", startHeader.nextHeaderSize);
@@ -526,7 +556,7 @@
          channel.position(SIGNATURE_HEADER_SIZE + startHeader.nextHeaderOffset);
          if (verifyCrc) {
              final long position = channel.position();
-@@ -1185,6 +1217,7 @@
+@@ -1185,6 +1223,7 @@
      }
  
      private BitSet readAllOrBits(final ByteBuffer header, final int size) throws IOException {
@@ -534,7 +564,7 @@
          final int areAllDefined = getUnsignedByte(header);
          final BitSet bits;
          if (areAllDefined != 0) {
-@@ -1203,13 +1236,14 @@
+@@ -1203,13 +1242,14 @@
          long nid = readUint64(input);
          while (nid != NID.kEnd) {
              final long propertySize = readUint64(input);
@@ -550,7 +580,7 @@
          final BitSet bits = new BitSet(size);
          int mask = 0;
          int cache = 0;
-@@ -1229,9 +1263,11 @@
+@@ -1229,9 +1269,11 @@
          final ArchiveStatistics stats = new ArchiveStatistics();
          sanityCheckStreamsInfo(header, stats);
          stats.assertValidity(maxMemoryLimitKiB);
@@ -562,7 +592,7 @@
  
          if (ArrayUtils.isEmpty(archive.folders)) {
              throw new IOException("no folders, can't read encoded header");
-@@ -1247,12 +1283,13 @@
+@@ -1247,12 +1289,13 @@
  
          channel.position(folderOffset);
          InputStream inputStreamStack = new BoundedSeekableByteChannelInputStream(channel, archive.packSizes[firstPackStreamIndex]);
@@ -577,7 +607,7 @@
          }
          if (folder.hasCrc) {
              // @formatter:off
-@@ -1264,17 +1301,20 @@
+@@ -1264,17 +1307,20 @@
                      .get();
              // @formatter:on
          }
@@ -595,7 +625,7 @@
 +            return ByteBuffer.wrap(nextHeader).order(ByteOrder.LITTLE_ENDIAN);
 +        }
 +        }catch(IOException | RuntimeException | Error failure){
-+            try{inputStreamStack.close();}catch(IOException | RuntimeException close){failure.addSuppressed(close);}
++            try{inputStreamStack.close();}catch(IOException | RuntimeException | Error close){failure.addSuppressed(close);}
 +            throw failure;
 +        }
      }
@@ -606,7 +636,7 @@
          final Map<Integer, SevenZArchiveEntry> fileMap = new LinkedHashMap<>();
          BitSet isEmptyStream = null;
          BitSet isEmptyFile = null;
-@@ -1285,6 +1325,7 @@
+@@ -1285,6 +1331,7 @@
                  break;
              }
              final long size = readUint64(header);
@@ -614,7 +644,7 @@
              switch (propertyType) {
              case NID.kEmptyStream: {
                  isEmptyStream = readBits(header, numFilesInt);
-@@ -1300,7 +1341,7 @@
+@@ -1300,7 +1347,7 @@
              }
              case NID.kName: {
                  /* final int external = */ getUnsignedByte(header);
@@ -623,7 +653,7 @@
                  final int namesLength = names.length;
                  get(header, names);
                  int nextFile = 0;
-@@ -1419,7 +1460,7 @@
+@@ -1419,7 +1466,7 @@
      private Folder readFolder(final ByteBuffer header) throws IOException {
          final Folder folder = new Folder();
  
@@ -632,7 +662,7 @@
          final Coder[] coders = new Coder[(int) numCoders];
          long totalInStreams = 0;
          long totalOutStreams = 0;
-@@ -1441,11 +1482,12 @@
+@@ -1441,11 +1488,12 @@
                  numInStreams = readUint64(header);
                  numOutStreams = readUint64(header);
              }
@@ -648,7 +678,7 @@
                  properties = new byte[(int) propertiesSize];
                  get(header, properties);
              }
-@@ -1497,6 +1539,7 @@
+@@ -1497,6 +1545,7 @@
          final int pos = header.position();
          final ArchiveStatistics stats = sanityCheckAndCollectStatistics(header);
          stats.assertValidity(maxMemoryLimitKiB);
@@ -656,7 +686,7 @@
          header.position(pos);
  
          int nid = getUnsignedByte(header);
-@@ -1569,7 +1612,7 @@
+@@ -1569,7 +1618,7 @@
  
      private void readPackInfo(final ByteBuffer header, final Archive archive) throws IOException {
          archive.packPos = readUint64(header);
@@ -665,7 +695,7 @@
          int nid = getUnsignedByte(header);
          if (nid == NID.kSize) {
              archive.packSizes = new long[numPackStreamsInt];
-@@ -1649,13 +1692,15 @@
+@@ -1649,13 +1698,15 @@
              unpackStreamsCount = 0;
              for (final Folder folder : archive.folders) {
                  final long numStreams = readUint64(header);
@@ -683,7 +713,7 @@
          final SubStreamsInfo subStreamsInfo = new SubStreamsInfo(totalUnpackStreams);
          int nextUnpackStream = 0;
          for (final Folder folder : archive.folders) {
-@@ -1666,8 +1711,9 @@
+@@ -1666,8 +1717,9 @@
              if (nid == NID.kSize) {
                  for (int i = 0; i < folder.numUnpackSubStreams - 1; i++) {
                      final long size = readUint64(header);
@@ -694,7 +724,7 @@
                  }
              }
              if (sum > folder.getUnpackSize()) {
-@@ -1682,7 +1728,7 @@
+@@ -1682,7 +1734,7 @@
          int numDigests = 0;
          for (final Folder folder : archive.folders) {
              if (folder.numUnpackSubStreams != 1 || !folder.hasCrc) {
@@ -703,7 +733,7 @@
              }
          }
  
-@@ -1719,7 +1765,7 @@
+@@ -1719,7 +1771,7 @@
  
      private void readUnpackInfo(final ByteBuffer header, final Archive archive) throws IOException {
          int nid = getUnsignedByte(header);
@@ -712,7 +742,7 @@
          final Folder[] folders = new Folder[numFoldersInt];
          archive.folders = folders;
          /* final int external = */ getUnsignedByte(header);
-@@ -1816,7 +1862,7 @@
+@@ -1816,7 +1868,7 @@
      }
  
      private void sanityCheckFilesInfo(final ByteBuffer header, final ArchiveStatistics stats) throws IOException {
@@ -721,7 +751,7 @@
  
          int emptyStreams = -1;
          while (true) {
-@@ -1825,6 +1871,7 @@
+@@ -1825,6 +1877,7 @@
                  break;
              }
              final long size = readUint64(header);
@@ -729,7 +759,7 @@
              switch (propertyType) {
              case NID.kEmptyStream: {
                  emptyStreams = readBits(header, stats.numberOfEntries).cardinality();
-@@ -1937,7 +1984,7 @@
+@@ -1937,7 +1990,7 @@
  
      private int sanityCheckFolder(final ByteBuffer header, final ArchiveStatistics stats) throws IOException {
  
@@ -738,7 +768,7 @@
          if (numCoders == 0) {
              throw new IOException("Folder without coders");
          }
-@@ -1961,12 +2008,14 @@
+@@ -1961,12 +2014,14 @@
                  totalInStreams++;
                  totalOutStreams++;
              } else {
@@ -756,7 +786,7 @@
                  if (skipBytesFully(header, propertiesSize) < propertiesSize) {
                      throw new IOException("invalid propertiesSize in folder");
                  }
-@@ -2022,14 +2071,14 @@
+@@ -2022,14 +2077,14 @@
              throw new IOException("packPos (" + packPos + ") is out of range");
          }
          final long numPackStreams = readUint64(header);
@@ -774,7 +804,7 @@
                  if (packSize < 0 || endOfPackStreams > channel.size() || endOfPackStreams < packPos) {
                      throw new IOException("packSize (" + packSize + ") is out of range");
                  }
-@@ -2079,7 +2128,7 @@
+@@ -2079,7 +2134,7 @@
          final List<Integer> numUnpackSubStreamsPerFolder = new LinkedList<>();
          if (nid == NID.kNumUnpackStream) {
              for (int i = 0; i < stats.numberOfFolders; i++) {
@@ -783,7 +813,7 @@
              }
              stats.numberOfUnpackSubStreams = numUnpackSubStreamsPerFolder.stream().mapToLong(Integer::longValue).sum();
              nid = getUnsignedByte(header);
-@@ -2087,7 +2136,7 @@
+@@ -2087,7 +2142,7 @@
              stats.numberOfUnpackSubStreams = stats.numberOfFolders;
          }
  
@@ -792,7 +822,7 @@
  
          if (nid == NID.kSize) {
              for (final int numUnpackSubStreams : numUnpackSubStreamsPerFolder) {
-@@ -2096,6 +2145,7 @@
+@@ -2096,6 +2151,7 @@
                  }
                  for (int i = 0; i < numUnpackSubStreams - 1; i++) {
                      final long size = readUint64(header);
@@ -800,7 +830,7 @@
                      if (size < 0) {
                          throw new IOException("negative unpackSize");
                      }
-@@ -2111,7 +2161,7 @@
+@@ -2111,7 +2167,7 @@
              int folderIdx = 0;
              for (final int numUnpackSubStreams : numUnpackSubStreamsPerFolder) {
                  if (numUnpackSubStreams != 1 || stats.folderHasCrc == null || !stats.folderHasCrc.get(folderIdx++)) {
@@ -809,7 +839,7 @@
                  }
              }
          }
-@@ -2136,7 +2186,7 @@
+@@ -2136,7 +2192,7 @@
              throw new IOException("Expected kFolder, got " + nid);
          }
          final long numFolders = readUint64(header);
@@ -818,7 +848,7 @@
          final int external = getUnsignedByte(header);
          if (external != 0) {
              throw new IOException("External unsupported");
-@@ -2161,6 +2211,7 @@
+@@ -2161,6 +2217,7 @@
          for (final int numberOfOutputStreams : numberOfOutputStreamsPerFolder) {
              for (int i = 0; i < numberOfOutputStreams; i++) {
                  final long unpackSize = readUint64(header);

@@ -88,4 +88,13 @@ public class StrictBudgetTest {
         try{SevenZReadBudget.times(Long.MAX_VALUE,2);fail();}catch(SevenZReadBudget.LimitException expected){}
         try{b.range(Long.MAX_VALUE,1,100);fail();}catch(SevenZReadBudget.LimitException expected){}
     }
+    @Test public void hostileAndCancellationCasesRunInKillableProcesses()throws Exception {
+        for(String mode:new String[]{"power","dictionary","properties","count","overflow","decoded-header","aggregate","direct63","wrong","cancel","isolation"}) {
+            Process process=new ProcessBuilder(System.getProperty("java.home")+"/bin/java","-Xmx128m","-cp",System.getProperty("codec.test.classpath"),CodecHostileProbe.class.getName(),mode).redirectErrorStream(true).start();
+            if(!process.waitFor(8,TimeUnit.SECONDS)){process.destroyForcibly();assertTrue(process.waitFor(3,TimeUnit.SECONDS));fail("Killable codec deadline: "+mode);}
+            ByteArrayOutputStream output=new ByteArrayOutputStream();byte[] b=new byte[1024];int n;while((n=process.getInputStream().read(b))!=-1)output.write(b,0,n);
+            String result=new String(output.toByteArray(),"UTF-8").trim();assertEquals(result,0,process.exitValue());assertEquals("OK "+mode,result);
+        }
+    }
+
 }

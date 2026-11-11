@@ -46,7 +46,7 @@ class ArchiveCreator(private val workspace:FileWorkspace,private val privateCach
    suspend fun copy(input:CreationSource,out:OutputStream,size:Long) {
     workspace.openRead(input.source.location,input.source.expected,0).value().use { reader ->
      val bytes=ByteArray(65536);var count=0L
-     while(true){budget.check();val n=reader.read(bytes);if(n<0)break;if(n==0)reject(ArchiveCode.SOURCE_FAILED);count+=n;expanded+=n
+     while(true){budget.check();val n=reader.read(bytes,0,budget.reserveRead(bytes.size));if(n<0)break;if(n==0)reject(ArchiveCode.SOURCE_FAILED);count+=n;expanded+=n
       if(count>size||count>limits.memberBytes||expanded>limits.expandedBytes)reject(ArchiveCode.LIMIT)
       budget.check(n.toLong());out.write(bytes,0,n)
      };if(count!=size||workspace.inspect(input.source.location).value().evidence!=input.source.expected)reject(ArchiveCode.SOURCE_FAILED)
@@ -74,7 +74,7 @@ class ArchiveCreator(private val workspace:FileWorkspace,private val privateCach
     }
    }
    syncPrivate(path);PrivateArchiveOutput(workspace,directory,path)
-  }catch(e:Throwable){cleanupAfterFailure(e){CacheQuota.remove(directory)};if(e is CancellationException||e is ArchiveException)throw e;reject(ArchiveCode.CORRUPT_OR_PASSWORD)}
+  }catch(e:Throwable){cleanupAfterFailure(e){CacheQuota.remove(directory)};archiveFailure(e)}
   } }finally{pass?.fill('\u0000')}
  }
 }

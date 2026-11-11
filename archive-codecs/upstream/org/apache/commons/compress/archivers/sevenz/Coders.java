@@ -16,6 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
+// FileXplorer modification: explicit strict operation budgets; see MODIFICATIONS.md.
 package org.apache.commons.compress.archivers.sevenz;
 
 import java.io.ByteArrayInputStream;

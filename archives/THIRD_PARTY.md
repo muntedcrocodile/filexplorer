@@ -1,3 +1,13 @@
+Current production selection uses the verified source fork `:archive-codecs`,
+replacing the original Maven Compress implementation below. Original binary JAR
+hashes/signatures remain historical baseline/rollback evidence, not a second runtime
+provider. See [fork audit](../archive-codecs/MODIFICATIONS.md), exact source/patch/
+compiled manifests and BUILD.sha256. Compiler-only ASM/Brotli/Zstd audit is there;
+none is packaged. Runtime/test convergence and12 notice assets are checked. The
+old plain-header gating description below is historical: strict source hooks now
+bound constructor encoded/hidden headers for the audited method set. Android
+instrumentation remains compiled only; final app integration stays parent-owned.
+
 # Exact archive dependency / Android audit
 
 Audited2026-11-11 on build-host. Direct new aliases are additive in the existing
@@ -111,7 +121,7 @@ phone/ADB/emulator acceptance or full-app provenance is claimed.
 
 ## Notices and parent packaging
 
-All11 archive-notices asset files are verified byte-for-byte in the actual test
+All12 archive-notices asset files are verified byte-for-byte in the actual test
 APK: four Apache distribution LICENSE+NOTICE pairs, Zip4j Apache2 license, XZ0BSD
 copyright/license and scoped PROVENANCE. Exact upstream source license texts are
 retained. The Android test fixture is test-only and not production trust/content.
@@ -119,7 +129,7 @@ retained. The Android test fixture is test-only and not production trust/content
 Parent integrating :archives must add its app dependency/locks and **explicitly
 merge META-INF/LICENSE.txt and META-INF/NOTICE.txt** in the existing reviewed resource
 allowlist; library packaging rules do not configure the consuming app. Verify all
-Apache notices survive, alongside these11 assets and existing remote/editor/search
+Apache notices survive, alongside these12 assets and existing remote/editor/search
 notices/BC texts. Preserve the existing service-resource allowlist/SMB NIO exclusion;
 do not broaden service merges just to resolve duplicate licenses. No app changes
 are made here. Final app/R8/alignment/distribution checks remain parent-owned.

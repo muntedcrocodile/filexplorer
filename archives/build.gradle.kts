@@ -1,3 +1,5 @@
+import java.util.zip.ZipFile
+
 plugins { alias(libs.plugins.android.library) }
 android {
  namespace = "dev.muntedcrocodile.filexplorer.archives"
@@ -14,7 +16,7 @@ dependencies {
  api(project(":storage"))
  implementation(libs.kotlin.stdlib)
  implementation(libs.coroutines.core)
- implementation(libs.archive.compress)
+ implementation(project(":archive-codecs"))
  implementation(libs.archive.zip4j)
  implementation(libs.archive.xz)
  testImplementation(libs.junit)
@@ -23,3 +25,23 @@ tasks.register("resolveArchivesDependencies") {
  doLast { configurations.filter { it.isCanBeResolved && (it.name.endsWith("CompileClasspath") || it.name.endsWith("RuntimeClasspath")) }.forEach { it.incoming.resolutionResult.allComponents { } } }
 }
 android.testOptions.unitTests.all { test -> test.doFirst { test.systemProperty("archive.test.classpath", test.classpath.asPath) } }
+tasks.register("verifyArchiveCodecConvergence") {
+ val graphs=listOf("debugRuntimeClasspath", "debugAndroidTestRuntimeClasspath", "debugUnitTestRuntimeClasspath").associateWith { name ->
+  configurations.getByName(name).incoming.artifactView {
+   attributes.attribute(org.gradle.api.artifacts.type.ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE,"android-classes-jar")
+  }
+ }
+ dependsOn(graphs.values.map { it.files })
+ inputs.files(graphs.values.map { it.files })
+ doLast {
+  graphs.forEach { (name,view) ->
+   val configuration=configurations.getByName(name)
+   val ids=configuration.incoming.resolutionResult.allComponents.map { it.id }
+   check(ids.none { it is org.gradle.api.artifacts.component.ModuleComponentIdentifier && it.group=="org.apache.commons" && it.module=="commons-compress" }) { "Original Maven Compress remains on $name" }
+   val providers=view.artifacts.artifacts.filter { artifact -> ZipFile(artifact.file).use { it.getEntry("org/apache/commons/compress/archivers/sevenz/SevenZFile.class")!=null } }
+   check(providers.size==1 && (providers.single().id.componentIdentifier as? org.gradle.api.artifacts.component.ProjectComponentIdentifier)?.projectPath==":archive-codecs") { "Compress provider mismatch on $name" }
+   check(ids.none { it is org.gradle.api.artifacts.component.ModuleComponentIdentifier && it.group in setOf("org.ow2.asm","org.brotli","com.github.luben") }) { "Optional compiler codec leaked to runtime" }
+   println("$name: exactly one source-fork Compress provider; no original/optional runtime codecs")
+  }
+ }
+}

@@ -1,4 +1,4 @@
-# FileXplorer strict Commons Compress source fork — first API/source slice
+# FileXplorer strict Commons Compress source fork — strict header/payload implementation
 
 Identity: `dev.muntedcrocodile.filexplorer:archive-codecs:1.28.0-filexplorer-budget1`.
 Not an official Apache release. Complete Apache Commons Compress 1.28.0 sources
@@ -8,10 +8,12 @@ change. `upstream/` is the complete verified source archive extraction, includin
 unchanged license/NOTICE/POM. Four Java files have the textual modifications below;
 SevenZReadBudget is a new source file. Source and patch manifests permit audit.
 
-This first slice does NOT replace the production dependency or remove the encoded
-header gate. Six codec host tests pass, including actual retained hidden/encrypted
-and encoded header fixtures, but the complete hostile-input/device/build gates and
-product adapter/convergence remain pending before adoption. No full v1 claim.
+The registered source/API slice1195531 and exact-byte restoration2b75e57 are
+preserved. The coherent follow-on replaces the archives Maven dependency with this
+project and enables audited COPY/LZMA/LZMA2/AES encoded and hidden headers only after
+the strict path/hostile tests pass. Fourteen codec host tests and36 archive tests
+pass; Android compilation/D8/lint and runtime/test class convergence are checked.
+Android execution/full app integration remains parent-owned; no full v1 claim.
 
 ## Source integrity
 
@@ -45,6 +47,13 @@ source is fetched or shell-patched during the build; Gradle compiles checked-in 
   `forOperation` views share the SAME counters, monotonic deadline and memory ledger,
   never the previous operation's cancellation callback. Failure never refunds work.
   Typed LimitException versus UnsupportedException; interrupt checked without clear.
+  Channel/decoder/private staging readers atomically reserve requested work BEFORE
+  call-through, capped to remaining credits across concurrent views. Short reads,
+  EOF and failures never refund reservations. Completed reservations may finish
+  concurrently; new work cannot oversubscribe. Unaccountable contract-violating
+  reads or post-hoc work overruns poison/exhaust the shared ledger, preventing
+  repeated failure/reopen from obtaining fresh work. Layered IO and processing can
+  be charged conservatively more than once; work units are not exact physical bytes.
   Metadata and decoder memory are conservative structural estimates/reservations,
   not a hard JVM heap or global CPU isolation claim. Concurrent views cannot exceed
   aggregate live lease limits; closing one archive releases only its own lease.
@@ -53,8 +62,10 @@ source is fetched or shell-patched during the build; Gradle compiles checked-in 
 
 Runtime: CommonsIO2.20.0, Lang3.18.0, Codec1.19.0 (Apache2) and XZ1.12(0BSD),
 matching the existing archives audit and pins. No original Maven Compress dependency
-is added to this module. This standalone registered module is not yet consumed by
-archives, so the existing app still has exactly its original implementation.
+is added to this module. Archives now consumes only this project. Its normal/unit/Android-test runtime
+graphs are verified to have exactly one Compress class provider and no original
+Maven Compress module or compiler-only codecs. Parent app locks/graph must be
+updated and independently checked during integration.
 
 Optional full-source compiler dependencies, exact upstream POM pins, are **compileOnly**:
 ASM9.8 (BSD3; https://asm.ow2.io/license.html), Brotli dec0.1.2 (MIT via its
@@ -79,12 +90,39 @@ No absence-of-bugs/maintenance certification follows for those optional pins. Th
 are compiler-only, not selected archive decoders. Product selection stays COPY,
 LZMA, LZMA2 and AES; every other 7z coder fails before decoder construction.
 
-## Remaining acceptance before product gate widening
+## Actual acceptance and remaining limits
 
-Add killable hostile subprocess cases, real mid-KDF cancel+join, aggregate
-header/payload/reopen and direct63 evidence, malformed counts/properties/header and
-dictionary/graph cases; audit XZ bounded-output work granularity. Then replace the
-Maven dependency, require exact class convergence in Android/app variants, validate
-archives regressions, Android D8/lint/compiled instrumentation and notices. Device,
-R8/runtime and final parent app packaging remain separate acceptance. No timeout
-worker, source of automatic trust, shared contract or raw user-content path added.
+14 codec +36 archive host tests pass without failures/skips. The codec suite includes
+11 killable128MiB subprocess cases: high power, dictionary, property count, entry
+count, UInt64 overflow, decoded header ceiling, shared header/payload/reopen KDF,
+actual direct63 transformed AES fixture, wrong password, mid-real-KDF cancellation
+and concurrent actual decode cancellation isolation. Cancellation waits for joined
+work and releases channel/private test files/memory; no abandoned timeout worker.
+Product FileWorkspace tests cover actual encoded20-file/hiddenAES names+bytes,
+wrong-password/corrupt/truncated refusals, persistent failed-reopen work and actual
+hostile encrypted-header service/cache cleanup in a killable child. A resource guard
+may report LIMIT on malformed/truncated/decrypted garbage; it is never relabeled
+as successful data or silently downgraded. Three additional graph tests prove
+prehash aggregate-coder, disconnected/unsupported and dictionary+metadata bounds.
+Four counting/reservation tests reproduce/fix the parent's20-byte/3-credit replay
+counterexample and concurrent/EOF/failure/poison/cancellation cases.
+
+The product and fork use immutable operation callback views over shared counters,
+deadline and memory. No mutable current-Job field remains. The fixed staging
+signature/span preflight permits encoded tags ONLY on this required strict fork;
+no reflection-only postconstructor fallback or original JAR remains on these graphs.
+Legacy reflection is retained as a diagnostic/test only, not the production guard.
+
+See WORK-GRANULARITY.md for selected XZ source bounds and remaining single-call
+limits. Memory estimates/reservations conservatively cover declared codec metadata,
+header buffers and live decoder chains across views; they are NOT a hard JVM heap
+accounting proof. GC, escaped caller metadata, native provider internals and scheduling
+remain outside such a claim. Not all possible7z methods/graphs are accepted. No
+hard real-time, global CPU sandbox, device/R8 runtime or full-format certification.
+
+Exact Android AAR/D8/compiled instrumentation/lint and standalone Android R8 shrink
+check pass without broad missing-class suppression. Parent still owns final app
+locks/resource convergence, shrinking/runtime and device distribution. Compiled
+instrumentation exercises actual strict hidden/encoded constructors/providers and
+Local FileWorkspace composition; it was not run. Bound archive-output job execution
+composition awaits app-owner coordination; no extraction transaction is claimed.

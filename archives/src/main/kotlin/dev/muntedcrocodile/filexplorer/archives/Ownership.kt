@@ -32,3 +32,10 @@ internal fun ownedPassword(password: CharArray?): CharArray? {
     if (password != null && password.size > 128) reject(ArchiveCode.LIMIT)
     return password?.copyOf()
 }
+
+internal fun archiveFailure(failure:Throwable):Nothing = when(failure) {
+ is kotlinx.coroutines.CancellationException,is ArchiveException,is java.io.InterruptedIOException -> throw failure
+ is org.apache.commons.compress.archivers.sevenz.SevenZReadBudget.LimitException -> reject(ArchiveCode.LIMIT)
+ is org.apache.commons.compress.archivers.sevenz.SevenZReadBudget.UnsupportedException -> reject(ArchiveCode.UNSUPPORTED)
+ else -> reject(ArchiveCode.CORRUPT_OR_PASSWORD)
+}

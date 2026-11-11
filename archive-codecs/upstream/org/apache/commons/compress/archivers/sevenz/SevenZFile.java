@@ -210,12 +210,15 @@ public class SevenZFile implements Closeable {
         @SuppressWarnings("resource") // Caller closes
         @Override
         public SevenZFile get() throws IOException {
-            requireBudget();
-            if(seekableByteChannel==null || tryToRecoverBrokenArchives)throw new SevenZReadBudget.UnsupportedException();
             try {
+                requireBudget();
+                if(seekableByteChannel==null || tryToRecoverBrokenArchives)throw new SevenZReadBudget.UnsupportedException();
                 return new SevenZFile(seekableByteChannel, defaultName, password, true, maxMemoryLimitKiB,
                     useDefaultNameForUnnamedEntries, false, readBudget);
-            } finally { if(password!=null)Arrays.fill(password,(byte)0);password=null; }
+            } catch(IOException | RuntimeException | Error failure) {
+                if(seekableByteChannel!=null && seekableByteChannel.isOpen())try{seekableByteChannel.close();}catch(IOException | RuntimeException | Error close){failure.addSuppressed(close);}
+                throw failure;
+            } finally { if(password!=null)Arrays.fill(password,(byte)0);password=null;seekableByteChannel=null; }
 
         }
 
@@ -281,7 +284,9 @@ public class SevenZFile implements Closeable {
         public Builder setPassword(final char[] password) throws IOException {
             requireBudget().passwordChars(password==null?0:password.length);
             if(this.password!=null)Arrays.fill(this.password,(byte)0);
-            this.password = password != null ? AES256SHA256Decoder.utf16Decode(password) : null;
+            final char[] owned=password==null?null:password.clone();
+            try { this.password = owned!=null?AES256SHA256Decoder.utf16Decode(owned):null; }
+            finally {if(owned!=null)Arrays.fill(owned,'\0');}
             return this;
         }
 
@@ -689,7 +694,7 @@ public class SevenZFile implements Closeable {
         } catch(IOException | RuntimeException | Error failure) {primary=failure;throw failure;
         } finally {
             if (!succeeded) {
-                try {this.channel.close();}catch(IOException | RuntimeException close){if(primary!=null)primary.addSuppressed(close);else throw close;}
+                try {this.channel.close();}catch(IOException | RuntimeException | Error close){if(primary!=null)primary.addSuppressed(close);else throw close;}
                 finally {if(archiveLease!=null)archiveLease.close();}
             }
         }
@@ -826,7 +831,7 @@ public class SevenZFile implements Closeable {
         }
         return inputStreamStack;
         }catch(IOException | RuntimeException | Error failure){
-            try{inputStreamStack.close();}catch(IOException | RuntimeException close){failure.addSuppressed(close);}
+            try{inputStreamStack.close();}catch(IOException | RuntimeException | Error close){failure.addSuppressed(close);}
             throw failure;
         }
     }
@@ -972,8 +977,8 @@ public class SevenZFile implements Closeable {
     public void close() throws IOException {
         Throwable primary=null;
         try {
-            if(currentFolderInputStream!=null)try{currentFolderInputStream.close();}catch(IOException | RuntimeException e){primary=e;}
-            if(channel!=null)try{channel.close();}catch(IOException | RuntimeException e){if(primary==null)primary=e;else primary.addSuppressed(e);}
+            if(currentFolderInputStream!=null)try{currentFolderInputStream.close();}catch(IOException | RuntimeException | Error e){primary=e;}
+            if(channel!=null)try{channel.close();}catch(IOException | RuntimeException | Error e){if(primary==null)primary=e;else primary.addSuppressed(e);}
         } finally {
             channel=null;currentFolderInputStream=null;
             if(password!=null)Arrays.fill(password,(byte)0);password=null;
@@ -981,6 +986,7 @@ public class SevenZFile implements Closeable {
         }
         if(primary instanceof IOException)throw (IOException)primary;
         if(primary instanceof RuntimeException)throw (RuntimeException)primary;
+        if(primary instanceof Error)throw (Error)primary;
 
     }
 
@@ -1308,7 +1314,7 @@ public class SevenZFile implements Closeable {
             return ByteBuffer.wrap(nextHeader).order(ByteOrder.LITTLE_ENDIAN);
         }
         }catch(IOException | RuntimeException | Error failure){
-            try{inputStreamStack.close();}catch(IOException | RuntimeException close){failure.addSuppressed(close);}
+            try{inputStreamStack.close();}catch(IOException | RuntimeException | Error close){failure.addSuppressed(close);}
             throw failure;
         }
     }

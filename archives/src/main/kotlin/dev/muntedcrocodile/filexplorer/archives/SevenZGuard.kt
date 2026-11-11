@@ -5,11 +5,11 @@ import java.nio.ByteOrder
 import java.nio.channels.SeekableByteChannel
 import org.apache.commons.compress.archivers.sevenz.SevenZFile
 
-/** Exact1.28.0 adapter. Fail closed on missing/renamed private fields. No crypto implementation.
- * Plain-header preflight is mandatory BEFORE the constructor (encoded headers execute codecs).
- * Coder graph inspection occurs before any file stream is requested. */
+/** Fixed signature/span preflight plus retained legacy plain-header diagnostic.
+ * Production encoded headers require the mandatory source-fork budget before construction;
+ * legacy reflection below is not the production constructor or payload security boundary. */
 internal object SevenZGuard {
- fun header(channel:SeekableByteChannel) {
+ fun header(channel:SeekableByteChannel,allowEncoded:Boolean=false) {
   val start=ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN)
   channel.position(0);while(start.hasRemaining())if(channel.read(start)<0)reject(ArchiveCode.CORRUPT_OR_PASSWORD)
   val raw=start.array()
@@ -17,7 +17,7 @@ internal object SevenZGuard {
   val offset=start.getLong(12);val size=start.getLong(20)
   if(offset<0||size !in 1..1048576||offset>channel.size()-32||size>channel.size()-32-offset)reject(ArchiveCode.LIMIT)
   channel.position(32+offset);val tag=ByteBuffer.allocate(1);if(channel.read(tag)!=1)reject(ArchiveCode.CORRUPT_OR_PASSWORD)
-  if(tag.array()[0]!=1.toByte())reject(ArchiveCode.UNSUPPORTED)
+  if(tag.array()[0]!=1.toByte()&&(!allowEncoded||tag.array()[0]!=23.toByte()))reject(ArchiveCode.UNSUPPORTED)
   channel.position(0)
  }
  private fun field(value:Any,name:String):Any = value.javaClass.getDeclaredField(name).apply{isAccessible=true}.get(value) ?: reject(ArchiveCode.UNSUPPORTED)

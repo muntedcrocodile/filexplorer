@@ -1,8 +1,8 @@
 FileXplorer archive service pinned components:
-Apache Commons Compress1.28.0, Apache Commons IO2.20.0,
+Apache Commons Compress1.28.0 source fork (see FORK-MODIFICATIONS.txt), Apache Commons IO2.20.0,
 Apache Commons Lang3.18.0, Apache Commons Codec1.19.0: Apache License2.0.
 Full distribution LICENSE and NOTICE texts are included individually alongside this file.
 Zip4j2.11.6: Apache License2.0, Copyright Srikanth Reddy Lingala.
 XZ for Java1.12: BSD Zero Clause License, Copyright The XZ for Java authors/contributors.
-No upstream implementation source or native7-Zip executable is vendored into the app.
+The fork is compiled from verified upstream Java source. No Java source/native7-Zip executable is packaged in the app.
 Exact coordinates, hashes, signature evidence and Android limitations: archives/THIRD_PARTY.md.

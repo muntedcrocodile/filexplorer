@@ -86,6 +86,7 @@ class ArchiveWorkspace private constructor(
         session.validateOpen()
         block()
     } catch (e: CancellationException) { throw e }
+      catch (e: java.io.InterruptedIOException) { throw e }
       catch (e: ArchiveException) { archiveFailure(e) }
       catch (_: Exception) { failure(FailureCode.IO, "Archive private IO failed") }
     private fun node(location: Location.Archive) = nodes[location]
@@ -156,7 +157,7 @@ class ArchiveWorkspace private constructor(
                     val buffer = ByteArray(65536)
                     while (skipped < offsetBytes) {
                         session.readerWork(0)
-                        val n = input.read(buffer, 0, minOf(buffer.size.toLong(), offsetBytes - skipped).toInt())
+                        val n = input.read(buffer, 0, session.readerAllowance(minOf(buffer.size.toLong(), offsetBytes - skipped).toInt()))
                         if (n <= 0) reject(ArchiveCode.SOURCE_FAILED)
                         session.readerWork(n.toLong()); skipped += n
                     }
@@ -184,7 +185,7 @@ class ArchiveWorkspace private constructor(
                 if (length == 0) return@withLock 0
                 session.readerWork(0)
                 if (remaining == 0L) return@withLock -1
-                val n = try { input.read(buffer, offset, minOf(length.toLong(), remaining, 65536).toInt()) }
+                val n = try { input.read(buffer, offset, session.readerAllowance(minOf(length.toLong(), remaining, 65536).toInt())) }
                     catch (e: CancellationException) { throw e }
                     catch (_: Exception) { reject(ArchiveCode.SOURCE_FAILED) }
                 if (n <= 0) reject(ArchiveCode.SOURCE_FAILED)

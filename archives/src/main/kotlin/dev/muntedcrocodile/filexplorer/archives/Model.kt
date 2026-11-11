@@ -5,7 +5,6 @@ import kotlinx.coroutines.*
 import java.io.*
 import java.nio.file.*
 import java.nio.file.attribute.PosixFilePermissions
-import java.util.concurrent.atomic.AtomicLong
 
 enum class ArchiveFormat { ZIP, SEVEN_Z, TAR, TAR_GZ, TAR_XZ }
 enum class ArchiveConsent { EXPLICIT_STAGING, EXPLICIT_UNVERSIONED_STAGING }
@@ -20,20 +19,33 @@ data class ArchiveLimits(val compressedBytes:Long=256L*1024*1024,val memberBytes
 @ConsistentCopyVisibility
 data class ArchiveMember internal constructor(val ordinal:Int,val location:Location.Archive,val directory:Boolean,val size:Long,val supported:Boolean)
 data class ArchiveAcquisition(val location:Location,val expected:ObjectEvidence?)
-internal class Budget(val limits:ArchiveLimits,private var job:Job?) {
- private val end=System.nanoTime()+limits.milliseconds*1000000
- private val work=AtomicLong()
- fun bind(value:Job?){job=value}
+internal class Budget private constructor(private val shared:Shared,private val job:Job?) {
+ constructor(limits:ArchiveLimits,job:Job?):this(Shared(limits),job)
+ private class Shared(val limits:ArchiveLimits) {
+  val end=System.nanoTime()+limits.milliseconds*1000000
+  fun deadline(){if(System.nanoTime()>end)reject(ArchiveCode.LIMIT)}
+  val codec=org.apache.commons.compress.archivers.sevenz.SevenZReadBudget(
+   org.apache.commons.compress.archivers.sevenz.SevenZReadBudget.Limits(limits.compressedBytes,limits.expandedBytes,
+    limits.workBytes,limits.kdfByteRounds,limits.ratio,1048576,limits.entries,limits.decoderMemoryKiB,256,limits.milliseconds)
+  ){deadline()}
+ }
+ val limits get()=shared.limits
+ fun forOperation(job:Job?)=Budget(shared,job)
+ fun codecOperation()=shared.codec.forOperation {job?.ensureActive();shared.deadline()}
  fun check(n:Long=0) {
   job?.ensureActive()
-  if(System.nanoTime()>end || n<0 || work.addAndGet(n)>limits.workBytes) reject(ArchiveCode.LIMIT)
+  try {shared.codec.recordExternalWork(n)}catch(_:org.apache.commons.compress.archivers.sevenz.SevenZReadBudget.LimitException){reject(ArchiveCode.LIMIT)}
+ }
+ fun reserveRead(wanted:Int):Int {
+  job?.ensureActive()
+  try{return shared.codec.reserveRead(wanted)}catch(_:org.apache.commons.compress.archivers.sevenz.SevenZReadBudget.LimitException){reject(ArchiveCode.LIMIT)}
  }
  fun input(input:InputStream,bound:Long):CountedInput=CountedInput(input,bound,this)
 }
 internal class CountedInput(input:InputStream,private val bound:Long,private val budget:Budget):FilterInputStream(input) {
  var count=0L;private set
  override fun read():Int { val b=ByteArray(1);return if(read(b,0,1)<0)-1 else b[0].toInt() and 255 }
- override fun read(b:ByteArray,o:Int,l:Int):Int { budget.check();val n=super.`in`.read(b,o,minOf(l,65536));if(n>0){count+=n;budget.check(n.toLong());if(count>bound)reject(ArchiveCode.LIMIT)};return n }
+ override fun read(b:ByteArray,o:Int,l:Int):Int { budget.check();val n=super.`in`.read(b,o,budget.reserveRead(minOf(l,65536)));if(n>0){count+=n;budget.check(n.toLong());if(count>bound)reject(ArchiveCode.LIMIT)};return n }
  override fun skip(n:Long):Long { val b=ByteArray(minOf(65536L,n.coerceAtLeast(0)).toInt());var total=0L;while(total<n){val r=read(b,0,minOf(b.size.toLong(),n-total).toInt());if(r<0)break;total+=r};return total }
 
 }

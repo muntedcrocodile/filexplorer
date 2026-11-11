@@ -164,7 +164,7 @@ class ArchivesTest {
  @Test fun visibleAesWorkBudgetIsPasswordBytesTimesIterationsNotOnlyPower() {
   val path=source("kdf-bytes.7z",javaClass.getResourceAsStream("/sevenz/plain-aes.7z")!!.readBytes())
   val channel=java.nio.channels.FileChannel.open(path);SevenZGuard.header(channel)
-  SevenZFile.builder().setSeekableByteChannel(channel).setMaxMemoryLimitKiB(32768).setTryToRecoverBrokenArchives(false).get().use { seven ->
+  SevenZFile.builder().setReadBudget(Budget(ArchiveLimits(),null).codecOperation()).setSeekableByteChannel(channel).setMaxMemoryLimitKiB(32768).setTryToRecoverBrokenArchives(false).get().use { seven ->
    assertTrue(SevenZGuard.graph(seven,11,ArchiveLimits(),Files.size(path))>1000000)
    try{SevenZGuard.graph(seven,128,ArchiveLimits(kdfByteRounds=20000000),Files.size(path));fail("KDF byte-work ignored")}catch(e:ArchiveException){assertEquals(ArchiveCode.LIMIT,e.code)}
   }
@@ -260,10 +260,12 @@ object HostileProbe {
  @JvmStatic fun main(args:Array<String>) {
   try {
    val channel=java.nio.channels.FileChannel.open(Paths.get(args[0]));SevenZGuard.header(channel)
-   SevenZFile.builder().setSeekableByteChannel(channel).setPassword("FixtureOnly".toCharArray()).setMaxMemoryLimitKiB(32768).setTryToRecoverBrokenArchives(false).get().use { s ->
+   SevenZFile.builder().setReadBudget(Budget(ArchiveLimits(),null).codecOperation()).setSeekableByteChannel(channel).setPassword("FixtureOnly".toCharArray()).setMaxMemoryLimitKiB(32768).setTryToRecoverBrokenArchives(false).get().use { s ->
     SevenZGuard.graph(s,11,ArchiveLimits());s.getInputStream(s.entries.first()).use{it.readAllBytes()}
    }
    kotlin.system.exitProcess(3)
   }catch(e:ArchiveException){println(e.code.name)}
+  catch(_:org.apache.commons.compress.archivers.sevenz.SevenZReadBudget.LimitException){println("LIMIT")}
+  catch(_:org.apache.commons.compress.archivers.sevenz.SevenZReadBudget.UnsupportedException){println("UNSUPPORTED")}
  }
 }

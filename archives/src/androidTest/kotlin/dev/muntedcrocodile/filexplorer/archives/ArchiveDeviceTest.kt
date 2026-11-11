@@ -20,7 +20,7 @@ class ArchiveDeviceTest:InstrumentationTestCase() {
   try {
    instrumentation.context.assets.open("plain-aes.7z").use{input->Files.newOutputStream(path).use{input.copyTo(it)}}
    val channel=FileChannel.open(path);SevenZGuard.header(channel)
-   SevenZFile.builder().setSeekableByteChannel(channel).setPassword("FixtureOnly".toCharArray()).setMaxMemoryLimitKiB(32768).setTryToRecoverBrokenArchives(false).get().use { archive ->
+   SevenZFile.builder().setReadBudget(Budget(ArchiveLimits(),null).codecOperation()).setSeekableByteChannel(channel).setPassword("FixtureOnly".toCharArray()).setMaxMemoryLimitKiB(32768).setTryToRecoverBrokenArchives(false).get().use { archive ->
     SevenZGuard.graph(archive,11,ArchiveLimits(),Files.size(path))
     archive.getInputStream(archive.entries.first()).use { assertEquals("archive fixture: café 雪\n",String(it.readBytes())) }
    }
@@ -54,6 +54,23 @@ class ArchiveDeviceTest:InstrumentationTestCase() {
    }
    assertEquals(providers,Security.getProviders().map{it.name})
   }finally{Files.walk(root).use{it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists)}}
+ }
+
+ fun testStrictEncodedAndHiddenHeaderBudgetPath() {
+  val providers=Security.getProviders().map{it.name}
+  for(name in listOf("encoded.7z","hidden-aes.7z")) {
+   val path=Files.createTempFile(instrumentation.targetContext.cacheDir.toPath(),"full-header-",".7z")
+   try {
+    instrumentation.context.assets.open(name).use{input->Files.newOutputStream(path).use{input.copyTo(it)}}
+    val channel=FileChannel.open(path);SevenZGuard.header(channel,allowEncoded=true)
+    val view=Budget(ArchiveLimits(),null).codecOperation()
+    SevenZFile.builder().setReadBudget(view).setSeekableByteChannel(channel).setPassword(if(name=="hidden-aes.7z")"FixtureOnly".toCharArray()else null as CharArray?).setMaxMemoryLimitKiB(32768).get().use { archive ->
+     archive.getInputStream(archive.entries.first()).use{assertEquals("archive fixture: café 雪\n",String(it.readBytes()))}
+    }
+    assertEquals(0L,view.memoryReserved)
+   }finally{Files.deleteIfExists(path)}
+  }
+  assertEquals(providers,Security.getProviders().map{it.name})
  }
 
 }
