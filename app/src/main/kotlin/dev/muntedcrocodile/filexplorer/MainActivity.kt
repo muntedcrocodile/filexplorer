@@ -7,6 +7,8 @@ import android.content.ClipboardManager
 import android.view.inputmethod.InputMethodManager
 import dev.muntedcrocodile.filexplorer.runtime.*
 import dev.muntedcrocodile.filexplorer.terminal.*
+import dev.muntedcrocodile.filexplorer.editor.EditorDocumentHandle
+import dev.muntedcrocodile.filexplorer.editor.EditorReadConsent
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
@@ -331,7 +333,7 @@ class MainActivity : Activity() {
         private fun activate(row: ListingRow) {
             when (row) {
                 is ListingRow.Parent -> action(ScreenAction.Parent(id))
-                is ListingRow.Item -> if (row.entry.metadata.type.valueOrNull() == EntryType.DIRECTORY) action(ScreenAction.Navigate(id, row.entry.location)) else showDetails(row.entry, settings(tab))
+                is ListingRow.Item -> if (row.entry.metadata.type.valueOrNull() == EntryType.DIRECTORY) action(ScreenAction.Navigate(id, row.entry.location)) else fileActions(row.entry, settings(tab))
             }
         }
         fun render(next: WorkspaceTab, workspace: WorkspaceSnapshot) {
@@ -489,6 +491,7 @@ class MainActivity : Activity() {
         val overlay = FrameLayout(this).apply { setBackgroundColor(0x88000000.toInt()); setOnClickListener { closeDrawer() } }
         val content = column().apply { setBackgroundColor(color(R.color.wrap_panel)); isClickable = true }
         content.full(label("Tabs · hold a row for split / close / remove", 11f, R.color.wrap_accent)); content.full(openControls())
+        content.full(control("Editors / recovery drafts…") { closeDrawer(); editorDocuments() })
         val w = snapshot.workspace
         val items = w?.tabs.orEmpty().map { DrawerItem(tab = it) } + w?.bookmarks.orEmpty().map { DrawerItem(bookmark = it) } + model.heldTerminals().map { DrawerItem(held = it) }
         val adapter = TextRows<DrawerItem>(this, { item -> item.tab?.let { "${if (it.state.id == w?.active) "● " else ""}${displayIdentity(it.state.navigation.current)}\n${it.listing.status} · ${terminalDescription(it)}" }
@@ -580,6 +583,77 @@ class MainActivity : Activity() {
             .setOnCancelListener { action(ScreenAction.DismissDelete) }.create().let(::showDialog)
     }
     private fun showDetails(entry: DirectoryEntry, settings: ViewSettings) = information("Object details", details(entry, settings))
+    private fun fileActions(entry: DirectoryEntry, settings: ViewSettings) {
+        if (entry.metadata.type.valueOrNull() != EntryType.REGULAR_FILE) { showDetails(entry, settings); return }
+        // The displayed row is the chosen authority; never resolve a later list position.
+        val source = SourceObject(entry.location, entry.evidence)
+        choose(visible(entry.rawName), listOf("Details", "Open editor / read-only viewer…")) { option ->
+            if (option == 0) showDetails(entry, settings) else editorReadConsent(source)
+        }
+    }
+    private fun launchEditor(handle: EditorDocumentHandle) {
+        try { startActivity(EditorActivity.intent(this, handle)) }
+        catch (_: Exception) { model.report(Failure(FailureCode.UNSUPPORTED, "Editor Activity unavailable; prepared document remains in Editors / recovery drafts")) }
+    }
+    private fun editorReadConsent(source: SourceObject) {
+        val app = application as FileXplorerApplication
+        val required = (app.runtime.state.value.configuration ?: RuntimeConfiguration()).editor.editingBytes.toLong() + 1
+        val form = column()
+        form.full(label(displayIdentity(source.location), 10f, R.color.wrap_accent))
+        form.full(label("Opening can read up to the configured edit limit+1 ($required content bytes). If read-only, the viewer rereads from byte0 under a separate cap. These are observed content bytes, not wire/billing limits. Changed chosen evidence refuses; weak evidence stays read-only. No save or job policy change.", 10f, R.color.wrap_muted))
+        fun bytesField(label: String, default: Long): EditText {
+            form.full(this@MainActivity.label(label, 10f))
+            return EditText(this).apply {
+                inputType = android.text.InputType.TYPE_CLASS_NUMBER
+                filters = arrayOf(android.text.InputFilter.LengthFilter(20))
+                setSingleLine(); setText(default.toString()); contentDescription = label
+                form.full(this)
+            }
+        }
+        val open = bytesField("Maximum opening content bytes", required)
+        val viewer = bytesField("Maximum additional viewer content bytes", 1048576)
+        AlertDialog.Builder(this).setTitle("Explicit editor / viewer read costs").setView(form)
+            .setNegativeButton("Cancel", null).setPositiveButton("Open chosen observation") { _, _ ->
+                val opening = open.text.toString().toLongOrNull()
+                val viewing = viewer.text.toString().toLongOrNull()
+                if (opening == null || opening !in required..(64L*1024*1024+1) || viewing == null || viewing !in 0..64L*1024*1024) {
+                    model.report(Failure(FailureCode.INVALID_INPUT, "Opening allowance must cover the configured limit+1; viewer allowance must be0..64MiB"))
+                } else {
+                    val consent = EditorReadConsent(opening, viewing)
+                    io.launch {
+                        when (val result = app.editorScreens.prepareOpen(source, consent)) {
+                            is Outcome.Success -> onMain { launchEditor(result.value) }
+                            is Outcome.Failed -> model.report(result.failure)
+                        }
+                    }
+                }
+            }.create().let(::showDialog)
+    }
+    private fun editorDocuments() {
+        val editor = (application as FileXplorerApplication).editorScreens
+        val documents = editor.documents.value.values.toList()
+        val actions = documents.map { "${it.mode} · ${displayIdentity(it.source.location)}${if (it.dirty) " · DIRTY" else ""}${if (it.closed) " · original runtime closed" else ""}" } + "Restore an actual private recovery draft…"
+        choose("Application-owned editors", actions) { index ->
+            if (index < documents.size) launchEditor(documents[index].handle)
+            else io.launch {
+                when (val result = editor.drafts()) {
+                    is Outcome.Failed -> model.report(result.failure)
+                    is Outcome.Success -> onMain {
+                        if (result.value.isEmpty()) information("Recovery drafts", "No private recovery drafts recorded")
+                        else choose("Actual private draft IDs", result.value.map { it.value }) { draft ->
+                            val id = result.value[draft]
+                            io.launch {
+                                when (val restored = editor.restoreDraft(id)) {
+                                    is Outcome.Success -> onMain { launchEditor(restored.value) }
+                                    is Outcome.Failed -> model.report(restored.failure)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     private fun buildJobs() {
         pageHost.full(label("Actual durable jobs · pause/resume/cancel/conflicts", 11f, R.color.wrap_accent))
         pageHost.full(label("Tap a job for evidence/results and controls. Source retained on uncertainty; results never imply unsupported success.", 10f, R.color.wrap_muted))
