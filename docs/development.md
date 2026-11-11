@@ -1,8 +1,9 @@
 # Development notes
 
-The foundation, storage, terminal and fixture slices do not complete FileXplorer v1.
-The normative functionality, glossary, specification and ADRs remain unchanged. The
-native activity displays an honest foundation status; no backend or terminal is connected.
+The integrated libraries do not complete FileXplorer v1. The functionality and
+specification remain authoritative; ADR-0007 records the user's packaged-zsh
+selection. The native activity still displays the foundation status. See the
+[application integration map](research/application-integration.md) for remaining flows.
 
 ## Build
 
@@ -46,9 +47,14 @@ The app also packages `:archives`. Its private staging/materialization/creation
 services need an explicit application cache owner and caller consent; no archive
 screen, automatic extraction or job submission is registered. The app merges both
 `.md` and `.txt` META-INF license/notice resources while retaining the existing
-service-discovery exclusion. Preserve the 11 archive-notices assets and AAR's
-version-pinned fail-closed 7z reflection rules. General encoded/encrypted 7z headers
-and durable multi-step extraction remain unfinished; see [archive limits](../archives/README.md).
+service-discovery exclusion. Preserve all 12 archive-notices assets, the unique
+`META-INF/filexplorer-codec-modifications.txt` and four Apache NOTICE bodies.
+`:archive-codecs` now source-builds the distinct strict Commons Compress fork;
+the original Maven implementation must be absent from application runtime graphs.
+Common encoded/hidden 7z headers use mandatory constructor/payload budgets for
+COPY/LZMA/LZMA2/AES. Other methods/graphs and durable multi-step extraction remain
+unfinished. The old reflection guard is diagnostic, not a fallback security path.
+See [archive limits](../archives/README.md) and [fork provenance](../archive-codecs/MODIFICATIONS.md).
 
 The verified build-host toolchain paths are (require the root's `READY` marker):
 

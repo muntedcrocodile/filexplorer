@@ -62,7 +62,6 @@ net.java.dev.jna:jna:5.6.0=androidLintTool
 net.lingala.zip4j:zip4j:2.11.6=debugLintChecksClasspath,debugRuntimeClasspath,debugUnitTestRuntimeClasspath
 net.sf.kxml:kxml2:2.3.0=androidLintTool
 org.apache.commons:commons-compress:1.27.1=androidLintTool
-org.apache.commons:commons-compress:1.28.0=debugLintChecksClasspath,debugRuntimeClasspath,debugUnitTestRuntimeClasspath
 org.apache.commons:commons-lang3:3.16.0=androidLintTool
 org.apache.commons:commons-lang3:3.18.0=debugLintChecksClasspath,debugRuntimeClasspath,debugUnitTestRuntimeClasspath
 org.apache.httpcomponents:httpclient:4.5.6=androidLintTool
