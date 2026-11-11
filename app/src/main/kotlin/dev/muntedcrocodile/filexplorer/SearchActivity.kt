@@ -26,7 +26,7 @@ class SearchActivity:Activity(){
  private var handle:SearchScreenHandle?=null;private var attached=false;private var rendering=true;private var closing=false
  private var inspecting=false;private var state:SearchScreenSnapshot?=null;private var delivery:LatestDelivery<SearchScreenSnapshot>?=null
  private lateinit var title:TextView;private lateinit var note:TextView;private lateinit var status:TextView;private lateinit var start:Button;private lateinit var cancel:Button
- private lateinit var rows:TextRows<SearchObservation>;private val fields=linkedMapOf<String,EditText>()
+ private lateinit var rows:TextRows<RenderedSearchRow>;private val fields=linkedMapOf<String,EditText>()
  private lateinit var dialect:Spinner;private lateinit var unknown:Spinner;private lateinit var synthetic:Spinner;private lateinit var encoding:Spinner
  private lateinit var content:CheckBox;private lateinit var remote:CheckBox;private val types=linkedMapOf<EntryType,CheckBox>()
  private val dialogs=mutableSetOf<AlertDialog>();private val back=android.window.OnBackInvokedCallback{closeScreen()}
@@ -77,7 +77,7 @@ class SearchActivity:Activity(){
   note=label("Live recursive filename search from the exact chosen observation. Links are not followed; archives are not opened. Content is opt-in. Byte caps measure observed content incl BOM/probe, not wire/billing or listing/metadata RPCs. Weak content evidence stays incomplete. No atomic tree snapshot.",9.5f,R.color.wrap_muted).apply{tag="search_note"};sheet.full(note)
   val actions=WrapFlow(this);start=control("Start explicitly"){startRun()}.apply{tag="search_start"};cancel=control("Cancel and join"){state?.run?.let{r->scope.launch{model.cancel(r.id)}}}.apply{tag="search_cancel"};actions.addView(start);actions.addView(cancel);sheet.full(actions)
   status=label("Prepared only; no search has run",10f,R.color.wrap_muted).apply{tag="search_status"};sheet.full(status)
-  rows=TextRows(this,{it.description()},{row->inspect(row)});sheet.weight(ListView(this).apply{adapter=rows;tag="search_results";dividerHeight=dp(1)})
+  rows=TextRows(this,{it.observation.description()},{row->inspect(row)});sheet.weight(ListView(this).apply{adapter=rows;tag="search_results";dividerHeight=dp(1)})
   sheet.setOnApplyWindowInsetsListener{v,insets->val bars=insets.getInsets(WindowInsets.Type.systemBars()or WindowInsets.Type.displayCutout()or WindowInsets.Type.ime());v.setPadding(dp(10)+bars.left,dp(7)+bars.top,dp(10)+bars.right,dp(7)+bars.bottom);insets};setContentView(sheet);sheet.requestApplyInsets()
   onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,back)
   rendering=false
@@ -103,13 +103,14 @@ class SearchActivity:Activity(){
   status.text=run?.description()?:"Prepared only; no search has run";start.isEnabled=run?.active!=true&&!closing;cancel.isEnabled=run?.active==true&&!closing
   // Actual adapter submission on Main precedes acknowledgement. StateFlow/LatestDelivery only
   // conflate snapshots; every ordered Match/Incomplete remains in this bounded observation list.
-  rows.update(run?.observations?:emptyList());run?.let{model.acknowledge(it.id,it.sequence)}
+  rows.update(run?.let{actual->actual.observations.map{RenderedSearchRow(actual.id,it)}}?:emptyList());run?.let{model.acknowledge(it.id,it.sequence)}
  }
- private fun inspect(row:SearchObservation){
+ private fun inspect(rendered:RenderedSearchRow){
   if(dialogs.isNotEmpty()||inspecting)return
-  val run=state?.run?:return
+  if(state?.run?.id!=rendered.run){note.text="Displayed result belongs to an earlier run; no replacement inspected";return}
+  val row=rendered.observation
   if(row is SearchObservation.Issue){AlertDialog.Builder(this).setTitle("Incomplete observation").setMessage(row.description()).setPositiveButton("Close",null).show().also(::dialog);return}
-  val ordinal=row.ordinal;val actualRun=run.id;inspecting=true
+  val ordinal=row.ordinal;val actualRun=rendered.run;inspecting=true
   scope.launch{val result=model.inspectResult(actualRun,ordinal);main.post{inspecting=false;if(attached&&!isDestroyed&&!isFinishing){
    val message=when(result){is Outcome.Failed->"${result.failure.code}: ${visible(result.failure.message)}";is Outcome.Success->row.description()+"\n"+ListingField.entries.joinToString("\n"){"${it.name}: ${fieldText(result.value,it,ViewSettings())}"}+"\nOriginal location/type/evidence observations match now. Weak observations do not prove immutable identity. This does not authorize a later open or operation."}
    AlertDialog.Builder(this@SearchActivity).setTitle("Inspect exact result").setMessage(message).setPositiveButton("Close",null).show().also(::dialog)

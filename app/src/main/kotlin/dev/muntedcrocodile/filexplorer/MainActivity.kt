@@ -9,6 +9,7 @@ import dev.muntedcrocodile.filexplorer.runtime.*
 import dev.muntedcrocodile.filexplorer.terminal.*
 import dev.muntedcrocodile.filexplorer.editor.EditorDocumentHandle
 import dev.muntedcrocodile.filexplorer.editor.EditorReadConsent
+import dev.muntedcrocodile.filexplorer.search.SearchScreenHandle
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
@@ -347,7 +348,7 @@ class MainActivity : Activity() {
                     onMain { if (generation == pathGeneration) { observedParents = parents; bindAddress(path, current, parents) } }
                 }
             }
-            val newToolKey = listOf(workspace.active == id, current, next.listing.parent, workspace.visible, next.state.shell, next.state.terminal, next.heldTerminal, next.state.navigation.pending, snapshot.starting)
+            val newToolKey = listOf(workspace.active == id, current, next.listing.parent, next.listing.directoryIdentity, workspace.visible, next.state.shell, next.state.terminal, next.heldTerminal, next.state.navigation.pending, snapshot.starting)
             if (toolKey != newToolKey) {
                 toolKey = newToolKey; tools.removeAllViews()
                 tools.addView(control(if (workspace.active == id) "● ACTIVE" else "Activate") { action(ScreenAction.Show(id, workspace.visible)) })
@@ -359,6 +360,10 @@ class MainActivity : Activity() {
                 tools.addView(control("↶") { tab?.let(::chooseHistory) }.apply { contentDescription = "History" })
                 tools.addView(control("⟳") { action(ScreenAction.Refresh(id)) }.apply { contentDescription = "Refresh directory" })
                 tools.addView(control("Stop") { action(ScreenAction.CancelScan(id)) })
+                tools.addView(control("⌕") { prepareSearch(current, next.listing.directoryIdentity) }.apply {
+                    contentDescription = "Prepare recursive search from this shown directory"
+                    isEnabled = next.state.navigation.pending == null && !snapshot.starting
+                })
                 tools.addView(control("☆") {
                     val chosen = tab?.state?.navigation?.current ?: return@control
                     prompt("Bookmark exact location", "Name") { action(ScreenAction.BookmarkCurrent(chosen, it)) }
@@ -492,6 +497,7 @@ class MainActivity : Activity() {
         val content = column().apply { setBackgroundColor(color(R.color.wrap_panel)); isClickable = true }
         content.full(label("Tabs · hold a row for split / close / remove", 11f, R.color.wrap_accent)); content.full(openControls())
         content.full(control("Editors / recovery drafts…") { closeDrawer(); editorDocuments() })
+        content.full(control("Owned searches…") { closeDrawer(); ownedSearches() })
         val w = snapshot.workspace
         val items = w?.tabs.orEmpty().map { DrawerItem(tab = it) } + w?.bookmarks.orEmpty().map { DrawerItem(bookmark = it) } + model.heldTerminals().map { DrawerItem(held = it) }
         val adapter = TextRows<DrawerItem>(this, { item -> item.tab?.let { "${if (it.state.id == w?.active) "● " else ""}${displayIdentity(it.state.navigation.current)}\n${it.listing.status} · ${terminalDescription(it)}" }
@@ -583,6 +589,58 @@ class MainActivity : Activity() {
             .setOnCancelListener { action(ScreenAction.DismissDelete) }.create().let(::showDialog)
     }
     private fun showDetails(entry: DirectoryEntry, settings: ViewSettings) = information("Object details", details(entry, settings))
+    private fun launchSearch(handle: SearchScreenHandle) {
+        try { startActivity(SearchActivity.intent(this, handle)) }
+        catch (_: Exception) { model.report(Failure(FailureCode.UNSUPPORTED, "Search Activity unavailable; prepared handle remains in Owned searches")) }
+    }
+    private fun prepareSearch(location: Location, expected: DirectoryIdentity?) {
+        val app = application as FileXplorerApplication
+        io.launch {
+            try {
+            when (val opened = app.runtime.open(app.runtime.state.value.configuration ?: RuntimeConfiguration())) {
+                is Outcome.Failed -> model.report(opened.failure)
+                is Outcome.Success -> {
+                    val selected = opened.value.withServices {
+                        when (val result = files.inspect(location)) {
+                            is Outcome.Failed -> result
+                            is Outcome.Success -> when {
+                                result.value.location != location || (expected != null &&
+                                    (expected.location != location || result.value.evidence.objectToken != expected.objectToken)) ->
+                                    Outcome.Failed(Failure(FailureCode.CHANGED, "Shown search directory identity changed; no replacement adopted", location))
+                                result.value.metadata.type != Metadata.Reported(EntryType.DIRECTORY) ->
+                                    Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Search requires a reported directory", location))
+                                else -> Outcome.Success(SourceObject(result.value.location, result.value.evidence))
+                            }
+                        }
+                    }
+                    when (selected) {
+                        is Outcome.Failed -> model.report(selected.failure)
+                        is Outcome.Success -> when (val prepared = app.searchScreens.prepare(selected.value)) {
+                            is Outcome.Failed -> model.report(prepared.failure)
+                            is Outcome.Success -> onMain { launchSearch(prepared.value) }
+                        }
+                    }
+                }
+            }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { model.report(Failure(FailureCode.DISCONNECTED, "Original search runtime unavailable; inspect Owned searches before retrying")) }
+        }
+    }
+    private fun ownedSearches() {
+        val searches = (application as FileXplorerApplication).searchScreens
+        val owned = searches.states.value.values.toList()
+        if (owned.isEmpty()) { information("Owned searches", "No prepared search screens; use ⌕ in a shown directory. Preparing does not start a query."); return }
+        choose("Application-owned searches", owned.map { "${displayIdentity(it.root.location)}\n${it.run?.phase ?: "PREPARED"} · ${it.run?.observations?.size ?: 0} retained observations" }) { index ->
+            val selected = owned[index]
+            choose("Prepared search", listOf("Open retained screen", "Close and cancel this search")) { action ->
+                if (action == 0) launchSearch(selected.id)
+                else io.launch { when (val result = searches.close(selected.id)) {
+                    is Outcome.Failed -> model.report(result.failure)
+                    is Outcome.Success -> model.notice("Search closed; no query replay")
+                } }
+            }
+        }
+    }
     private fun fileActions(entry: DirectoryEntry, settings: ViewSettings) {
         if (entry.metadata.type.valueOrNull() != EntryType.REGULAR_FILE) { showDetails(entry, settings); return }
         // The displayed row is the chosen authority; never resolve a later list position.

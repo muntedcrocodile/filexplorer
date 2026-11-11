@@ -17,6 +17,19 @@ import java.nio.file.Files
  * These sources do not establish Android execution, keyboard/accessibility or performance. */
 @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
 class NativeSearchDeviceTest:InstrumentationTestCase(){
+ fun testRecycledResultClickRetainsItsOriginalRunAcrossSameOrdinalReplacement(){
+  instrumentation.runOnMainSync{
+   fun row(name:String)=RenderedSearchRow(SearchRunHandle(java.util.UUID.randomUUID().toString()),SearchObservation.Match(1,
+    SearchMatch(DirectoryEntry(Location.Local(AbsolutePath("/$name")),name,EntryMetadata(),ObjectEvidence(null,null)),emptySet())))
+   val original=row("shown");val replacement=row("replacement");var clicked:RenderedSearchRow?=null
+   val adapter=dev.muntedcrocodile.filexplorer.ui.TextRows<RenderedSearchRow>(instrumentation.targetContext,{it.observation.description()},{clicked=it})
+   adapter.update(listOf(original));val parent=FrameLayout(instrumentation.targetContext)
+   val view=adapter.getView(0,null,parent) as TextView
+   assertTrue(view.text.contains("shown"));adapter.update(listOf(replacement));view.performClick()
+   assertEquals(original.run,clicked!!.run);assertEquals(original.observation,clicked!!.observation)
+   assertFalse(replacement.run==clicked!!.run)
+  }
+ }
  private fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error("Search device fixture failed ${failure.code}")}
  private fun location(file:File)=Location.Local(AbsolutePath(file.absolutePath))
  private fun isolated():Pair<Context,File>{val base=instrumentation.targetContext;val root=Files.createTempDirectory(base.noBackupFilesDir.toPath(),"native-search-device-").toFile();return object:ContextWrapper(base){override fun getApplicationContext():Context=this;override fun getNoBackupFilesDir():File=root} to root}

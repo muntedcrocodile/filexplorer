@@ -2,6 +2,9 @@ package dev.muntedcrocodile.filexplorer.search
 
 import dev.muntedcrocodile.filexplorer.ui.*
 
+/** A recycled row keeps its producing run, even before the next native frame rebinds it. */
+internal data class RenderedSearchRow(val run: SearchRunHandle, val observation: SearchObservation)
+
 /** Escaped presentation only: never parse this string back into an operation address. */
 internal fun SearchObservation.description():String=when(this){
  is SearchObservation.Match->buildString{
