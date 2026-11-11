@@ -22,6 +22,7 @@ interface WorkspaceStore : Closeable {
 class FileWorkspaceStore(private val root: Path) : WorkspaceStore {
     private val owner: FileChannel
     private val lock: java.nio.channels.FileLock
+    private val previouslyOwned: Boolean
     private val closed = AtomicBoolean(false)
     init {
         require(Files.isDirectory(root.toAbsolutePath().parent))
@@ -29,6 +30,7 @@ class FileWorkspaceStore(private val root: Path) : WorkspaceStore {
         require(Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS))
         Files.setPosixFilePermissions(root, PosixFilePermissions.fromString("rwx------"))
         sync(root.toAbsolutePath().parent)
+        previouslyOwned = Files.exists(root.resolve("owner.lock"), LinkOption.NOFOLLOW_LINKS)
         owner = FileChannel.open(root.resolve("owner.lock"), CREATE, WRITE, LinkOption.NOFOLLOW_LINKS)
         try { lock = owner.tryLock() ?: error("Workspace store already owned") }
         catch (e: Exception) { owner.close(); throw e }
@@ -36,9 +38,14 @@ class FileWorkspaceStore(private val root: Path) : WorkspaceStore {
     @Synchronized override fun load(): WorkspaceRecord? {
         check(!closed.get())
         val file = root.resolve("workspace.bin")
-        if (!Files.exists(file, LinkOption.NOFOLLOW_LINKS)) return null
+        if (!Files.exists(file, LinkOption.NOFOLLOW_LINKS)) {
+            check(!previouslyOwned) { "Committed workspace missing; explicit recovery required" }
+            return null
+        }
         require(Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) && Files.size(file) <= WorkspaceCodec.MAX_BYTES)
-        return WorkspaceCodec.decode(Files.readAllBytes(file))
+        val bytes = Files.newInputStream(file, READ, LinkOption.NOFOLLOW_LINKS).use { it.readNBytes(WorkspaceCodec.MAX_BYTES.toInt() + 1) }
+        require(bytes.size <= WorkspaceCodec.MAX_BYTES)
+        return WorkspaceCodec.decode(bytes)
     }
     @Synchronized override fun commit(record: WorkspaceRecord) {
         check(!closed.get())

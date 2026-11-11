@@ -36,7 +36,7 @@ class WorkspaceController private constructor(
             var created: WorkspaceController? = null
             return try {
                 withContext(Dispatchers.IO) {
-                    val record = store.load() ?: WorkspaceRecord()
+                    val record = store.load() ?: WorkspaceRecord().also(store::commit)
                     WorkspaceCodec.validate(record)
                     require(record.tabs.size <= limits.maxTabs && record.tabs.all {
                         it.history.size <= limits.maxHistory && it.selection.size <= limits.maxSelection

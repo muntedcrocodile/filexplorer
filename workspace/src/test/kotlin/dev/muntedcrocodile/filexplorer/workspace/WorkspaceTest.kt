@@ -37,6 +37,16 @@ class WorkspaceTest {
     private fun WorkspaceController.tab(id: TabId) = state.value.tabs.single { it.state.id == id }
     private suspend fun WorkspaceController.scan(id: TabId) = refresh(id).ok().await()
 
+    @Test fun missingCommittedWorkspaceCannotSilentlyResetOnReopen() = runBlocking { fixture {
+        val c = open()
+        c.putBookmark(Bookmark("retained", "saved location", loc(user))).ok()
+        c.shutdown()
+        Files.delete(storePath.resolve("workspace.bin"))
+        assertEquals(FailureCode.IO, WorkspaceController.open(files, FileWorkspaceStore(storePath)).failure().code)
+        assertFalse(Files.exists(storePath.resolve("workspace.bin")))
+        FileWorkspaceStore(storePath).close() // Failed open released its owner lock.
+    } }
+
     @Test fun realTabsHistoryBookmarksAndVisibilitySurviveReopenWithoutReplay() = runBlocking { fixture {
         val a = Files.createDirectory(user.resolve("a")); val b = Files.createDirectory(user.resolve("b"))
         Files.writeString(a.resolve("item"), "value")

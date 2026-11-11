@@ -39,6 +39,7 @@ dependencies {
     implementation(project(":search"))
     implementation(project(":remote"))
     implementation(project(":connections"))
+    implementation(project(":workspace"))
     implementation(project(":terminal"))
     implementation(libs.kotlin.stdlib)
 }

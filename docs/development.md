@@ -35,6 +35,13 @@ manufacturers do not apply `allowBackup=false` to device transfer
 No portable credential backup, key migration or actual backup/restore execution
 is established. See [connection custody and recovery limits](../connections/README.md).
 
+`:workspace` is also packaged without Activity composition. Retain its controller
+outside screen lifetimes, use its explicit scan handles/cancellation and await
+shutdown before replacing the store owner. It does not own the injected job engine
+or terminal sessions. All terminal states remain unavailable until real bridge
+integration; restoring a workspace triggers no listings, jobs or command replay.
+See [workspace integration and limits](../workspace/README.md).
+
 The verified build-host toolchain paths are (require the root's `READY` marker):
 
 ```bash
