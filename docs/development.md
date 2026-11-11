@@ -42,6 +42,14 @@ or terminal sessions. All terminal states remain unavailable until real bridge
 integration; restoring a workspace triggers no listings, jobs or command replay.
 See [workspace integration and limits](../workspace/README.md).
 
+The app also packages `:archives`. Its private staging/materialization/creation
+services need an explicit application cache owner and caller consent; no archive
+screen, automatic extraction or job submission is registered. The app merges both
+`.md` and `.txt` META-INF license/notice resources while retaining the existing
+service-discovery exclusion. Preserve the 11 archive-notices assets and AAR's
+version-pinned fail-closed 7z reflection rules. General encoded/encrypted 7z headers
+and durable multi-step extraction remain unfinished; see [archive limits](../archives/README.md).
+
 The verified build-host toolchain paths are (require the root's `READY` marker):
 
 ```bash

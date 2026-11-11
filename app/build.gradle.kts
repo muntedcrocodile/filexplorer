@@ -16,7 +16,7 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    packaging.resources.merges += setOf("META-INF/LICENSE.md", "META-INF/NOTICE.md")
+    packaging.resources.merges += setOf("META-INF/LICENSE.md", "META-INF/NOTICE.md", "META-INF/LICENSE.txt", "META-INF/NOTICE.txt")
     // The default service merge wins over excludes. Keep only the reviewed merge
     // entries so the unused global smbfs provider can actually be excluded.
     packaging.resources.merges.remove("/META-INF/services/**")
@@ -40,6 +40,7 @@ dependencies {
     implementation(project(":remote"))
     implementation(project(":connections"))
     implementation(project(":workspace"))
+    implementation(project(":archives"))
     implementation(project(":terminal"))
     implementation(libs.kotlin.stdlib)
 }
