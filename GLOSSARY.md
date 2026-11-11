@@ -20,6 +20,10 @@ _Avoid_: Directory identity
 A location address chosen for an operation using available observations without claiming stable object identity. A different object may occupy that address when the operation acts.
 _Avoid_: Directory identity, guaranteed same object
 
+**Observed path resolution**:
+An explicitly accepted use of a path whose components may resolve through a replacement symbolic link when opened, despite earlier checks.
+_Avoid_: No-follow access, identity-bound access
+
 **Identity-bound operation**:
 An operation constrained to the identities of the selected objects and chosen directories, rather than solely their addresses.
 _Avoid_: Observed-path operation

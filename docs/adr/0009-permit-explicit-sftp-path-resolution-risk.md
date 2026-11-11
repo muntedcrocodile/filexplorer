@@ -1,0 +1,3 @@
+# Permit explicitly disclosed SFTP path resolution for regular-file IO
+
+On 2026-11-11 the user selected “Allow explicitly disclosed path resolution” for SFTP regular-file reads and writes: a path component may become a symlink between rechecking and opening, so the operation may reach a different target. Offer this as a separately persisted, explicit observed-path choice; strong no-follow behavior remains the default, every available original observation remains checked, and a failed strong expectation never silently switches modes. This decision does not authorize recursive effects or directory-replacement deletion, establish namespace mapping or stable identity, prove durability, or permit automatic move-source deletion without its existing proof gates.
