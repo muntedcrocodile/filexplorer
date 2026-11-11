@@ -12,9 +12,35 @@ data class ViewerTextChunk(val text: String, val characterOffset: Long, val star
     override fun toString() = "ViewerTextChunk(offset=$characterOffset, length=${text.length})"
 }
 class StreamedViewer internal constructor(private val workspace: FileWorkspace, val source: ObservedObject) {
-    suspend fun bytes(chunkBytes: Int = 64 * 1024, emit: suspend (ByteArray) -> Unit): Outcome<Unit> = withContext(Dispatchers.IO) { result {
-        require(chunkBytes in 1..64 * 1024)
-        workspace.openRead(source.location, source.evidence, 0).get().use { reader ->
+    private class SourceLimit : Exception()
+    private class BoundedReader(private val actual: ContentReader, private val maximum: Long, private val progress: (Long) -> Unit) {
+        private var consumed = 0L
+        private var reserved = 0L
+        suspend fun read(buffer: ByteArray, offset: Int = 0, length: Int = buffer.size): Int {
+            currentCoroutineContext().ensureActive()
+            require(offset >= 0 && length >= 0 && offset <= buffer.size - length)
+            if (length == 0) return 0
+            if (reserved >= maximum) throw SourceLimit()
+            val requested = minOf(length.toLong(), maximum - reserved, 65536L).toInt()
+            reserved = Math.addExact(reserved, requested.toLong()) // own allowance BEFORE external IO
+            val n = actual.read(buffer, offset, requested)
+            if (n < -1 || n > requested || n == 0) fail(FailureCode.IO, "Viewer reader returned an invalid byte count")
+            reserved -= requested - maxOf(n, 0) // short/EOF returns account only observed content
+            if (n > 0) {
+                consumed = try { Math.addExact(consumed, n.toLong()) } catch (_: ArithmeticException) { fail(FailureCode.IO, "Viewer byte progress overflow") }
+                progress(consumed)
+            }
+            return n
+        }
+    }
+    private suspend fun limited(action: suspend () -> Unit) { try { action() } catch (_: SourceLimit) { fail(FailureCode.UNSUPPORTED, "Viewer observed-content byte limit reached; partial result, EOF not established") } }
+    // Forwarders preserve positional emit and trailing-lambda callers.
+    suspend fun bytes(chunkBytes: Int = 64 * 1024, emit: suspend (ByteArray) -> Unit): Outcome<Unit> = bytes(chunkBytes, Long.MAX_VALUE, {}, emit)
+    suspend fun bytes(chunkBytes: Int = 64 * 1024, maxSourceBytes: Long, onReadBytes: (Long) -> Unit = {}, emit: suspend (ByteArray) -> Unit): Outcome<Unit> = withContext(Dispatchers.IO) { result { limited {
+        require(chunkBytes in 1..64 * 1024 && maxSourceBytes >= 0)
+        if (maxSourceBytes == 0L) throw SourceLimit()
+        workspace.openRead(source.location, source.evidence, 0).get().use { actual ->
+            val reader = BoundedReader(actual, maxSourceBytes, onReadBytes)
             val buffer = ByteArray(chunkBytes)
             while (true) {
                 currentCoroutineContext().ensureActive()
@@ -24,17 +50,24 @@ class StreamedViewer internal constructor(private val workspace: FileWorkspace, 
             }
         }
         recheck()
-    } }
+    } } }
     private suspend fun recheck() {
         val actual = workspace.inspect(source.location).get().evidence
         if (source.evidence.objectToken != null && source.evidence.revisionToken != null) checkEvidence(actual, source.evidence)
         else if (actual != source.evidence) fail(FailureCode.CHANGED, "Viewer source metadata changed; stable revision unavailable")
     }
-    suspend fun text(choice: EncodingChoice = EncodingChoice.AutoUnicode, emit: suspend (ViewerTextChunk) -> Unit): Outcome<Unit> = withContext(Dispatchers.IO) { result {
-        workspace.openRead(source.location, source.evidence, 0).get().use { reader ->
+    suspend fun text(choice: EncodingChoice = EncodingChoice.AutoUnicode, emit: suspend (ViewerTextChunk) -> Unit): Outcome<Unit> = text(choice, Long.MAX_VALUE, {}, emit)
+    suspend fun text(choice: EncodingChoice = EncodingChoice.AutoUnicode, maxSourceBytes: Long, onReadBytes: (Long) -> Unit = {}, emit: suspend (ViewerTextChunk) -> Unit): Outcome<Unit> = withContext(Dispatchers.IO) { result { limited {
+        require(maxSourceBytes >= 0)
+        if (maxSourceBytes == 0L) throw SourceLimit()
+        workspace.openRead(source.location, source.evidence, 0).get().use { actual ->
+            val reader = BoundedReader(actual, maxSourceBytes, onReadBytes)
             // Probe four bytes without assuming a provider fills a requested buffer.
-            val prefix = ByteArray(4); var used = 0; var eof = false
-            while (used < prefix.size) { currentCoroutineContext().ensureActive(); val n = reader.read(prefix, used, prefix.size - used); if (n < 0) { eof = true; break }; if (n == 0) fail(FailureCode.IO, "Reader made no progress"); used += n }
+            val prefix = ByteArray(4); var used = 0; var eof = false; var exhausted = false
+            while (used < prefix.size) {
+                val n = try { reader.read(prefix, used, prefix.size - used) } catch (_: SourceLimit) { exhausted = true; break }
+                if (n < 0) { eof = true; break }; used += n
+            }
             val first = prefix.copyOf(used)
             if (used == 4 && ((first[0] == 0xFF.toByte() && first[1] == 0xFE.toByte() && first[2] == 0.toByte() && first[3] == 0.toByte()) ||
                 (first[0] == 0.toByte() && first[1] == 0.toByte() && first[2] == 0xFE.toByte() && first[3] == 0xFF.toByte()))) fail(FailureCode.UNSUPPORTED, "UTF-32 viewing unsupported")
@@ -57,19 +90,21 @@ class StreamedViewer internal constructor(private val workspace: FileWorkspace, 
             }
             while (true) {
                 currentCoroutineContext().ensureActive()
-                if (!eof && input.hasRemaining()) {
-                    val count = reader.read(input.array(), input.position(), input.remaining())
-                    if (count < 0) eof = true else if (count == 0) fail(FailureCode.IO, "Reader made no progress") else input.position(input.position() + count)
-                }
                 input.flip()
                 val decoded = decoder.decode(input, output, eof)
                 if (decoded.isError) decoded.throwException()
                 deliver(); input.compact()
                 if (eof && decoded.isUnderflow) break
-                if (!eof && input.position() == input.capacity()) fail(FailureCode.UNSUPPORTED, "Encoding requires more than the bounded decode buffer")
+                if (decoded.isOverflow) continue // drain complete buffered codepoints BEFORE another read
+                if (exhausted) throw SourceLimit() // no EOF flush of an incomplete codepoint
+                if (input.position() == input.capacity()) fail(FailureCode.UNSUPPORTED, "Encoding requires more than the bounded decode buffer")
+                try {
+                    val count = reader.read(input.array(), input.position(), input.remaining())
+                    if (count < 0) eof = true else input.position(input.position() + count)
+                } catch (_: SourceLimit) { exhausted = true }
             }
             while (true) { currentCoroutineContext().ensureActive(); val flushed = decoder.flush(output); if (flushed.isError) flushed.throwException(); deliver(); if (flushed.isUnderflow) break }
         }
         recheck()
-    } }
+    } } }
 }

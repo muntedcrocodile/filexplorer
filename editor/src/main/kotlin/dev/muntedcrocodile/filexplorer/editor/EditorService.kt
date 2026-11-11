@@ -46,15 +46,21 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
         record.contentDigest != record.baselineDigest, record.undo.isNotEmpty(), record.redo.isNotEmpty(), record.historyLimited, record.save)
     suspend fun drafts(): Outcome<List<DraftId>> = operation { store.ids() }
     suspend fun snapshot(id: DraftId): Outcome<EditorSnapshot> = operation { snapshot(load(id)) }
-    suspend fun open(location: Location, choice: EncodingChoice = EncodingChoice.AutoUnicode): Outcome<OpenedDocument> = operation {
-        val entry = workspace.inspect(location).get(); val observed = ObservedObject(entry.location, entry.evidence)
+    suspend fun open(location: Location, choice: EncodingChoice = EncodingChoice.AutoUnicode): Outcome<OpenedDocument> = openBound(location, null, choice)
+    /** Bind an explicitly selected observation before any content read or draft staging.
+     * Weak observations remain weak/read-only; no refreshed token becomes save authority. */
+    suspend fun open(source: SourceObject, choice: EncodingChoice = EncodingChoice.AutoUnicode): Outcome<OpenedDocument> = openBound(source.location, source.expected, choice)
+    private suspend fun openBound(location: Location, expected: ObjectEvidence?, choice: EncodingChoice): Outcome<OpenedDocument> = operation {
+        val entry = workspace.inspect(location).get()
+        if (expected != null && (entry.location != location || entry.evidence != expected)) fail(FailureCode.CHANGED, "Selected editor source changed before opening")
+        val observed = ObservedObject(entry.location, expected ?: entry.evidence)
         val viewer = StreamedViewer(workspace, observed)
         if (entry.metadata.type.valueOrNull() != EntryType.REGULAR_FILE) return@operation OpenedDocument.ReadOnly(ReadOnlyReason.NOT_REGULAR, viewer)
         if (entry.evidence.objectToken == null || entry.evidence.revisionToken == null) return@operation OpenedDocument.ReadOnly(ReadOnlyReason.WEAK_EVIDENCE, viewer)
         if (entry.metadata.sizeBytes.valueOrNull()?.let { it > limits.editingBytes } == true) return@operation OpenedDocument.ReadOnly(ReadOnlyReason.TOO_LARGE, viewer)
         val bytes = ByteArrayOutputStream()
         var exceeded = false
-        workspace.openRead(location, entry.evidence, 0).get().use { reader ->
+        workspace.openRead(location, observed.evidence, 0).get().use { reader ->
             val buffer = ByteArray(64 * 1024)
             while (true) {
                 currentCoroutineContext().ensureActive()
@@ -66,7 +72,9 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
             }
         }
         if (exceeded) return@operation OpenedDocument.ReadOnly(ReadOnlyReason.TOO_LARGE, viewer)
-        checkEvidence(workspace.inspect(location).get().evidence, entry.evidence)
+        val after = workspace.inspect(location).get()
+        checkEvidence(after.evidence, observed.evidence)
+        if (expected != null && (after.location != location || after.evidence != expected)) fail(FailureCode.CHANGED, "Selected editor source changed while opening")
         val raw = bytes.toByteArray()
         if (TextCodec.hasBinarySignature(raw)) return@operation OpenedDocument.ReadOnly(ReadOnlyReason.BINARY, viewer)
         val decoded = try { TextCodec.decode(raw, choice) }
