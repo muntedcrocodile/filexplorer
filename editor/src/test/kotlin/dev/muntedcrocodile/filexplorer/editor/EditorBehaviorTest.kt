@@ -245,6 +245,29 @@ class EditorBehaviorTest {
         assertEquals(1, submits); assertEquals(1, value(f.workspace.jobs()).size)
         assertEquals("edited", Files.readString(f.disk.path(location)))
     } }
+    @Test fun strongSaveNeverReconcilesAQueueFactWithDifferentObservedPathConsent() = runBlocking { fixture { f ->
+        val location = f.file("original".toByteArray()); val id = f.open(location)
+        val chosen = value(f.disk.inspect(location))
+        val parent = value(f.disk.inspect(f.disk.location(f.files)))
+        value(f.editor!!.edit(id, TextRange(0, 8), "edited"))
+        val submitted = value(f.editor!!.save(id, SavePolicy.EXPLICIT_NON_ATOMIC_RISK))
+        withTimeout(10_000) { while (value(f.workspace.jobs()).single().state != JobState.COMPLETED) delay(2) }
+        val consent = ObservedPathConsent(listOf(ObservedPathSource(location, PathObservation.from(chosen))),
+            ObservedPathDirectory(parent.location, PathObservation.from(parent)), java.time.Instant.now())
+        // Keep the actual completed disk job/receipt, but present a different request contract.
+        // Identical input/source facts do not grant the editor this weaker choice.
+        val differentContract = object : FileWorkspace by f.workspace {
+            override suspend fun jobs(): Outcome<List<JobSnapshot>> = Outcome.Success(value(f.workspace.jobs()).map { job ->
+                job.copy(request = (job.request as OperationRequest.ReplaceContent).copy(observedPath = consent))
+            })
+        }
+        f.reopen(differentContract)
+        val actual = value(f.editor!!.reconcileSave(id))
+        assertEquals(SaveState.NEEDS_ATTENTION, actual.save!!.state)
+        assertTrue(Files.exists(f.disk.path(submitted.save!!.input.location)))
+        assertEquals("edited", Files.readString(f.disk.path(location)))
+        assertEquals(1, value(f.workspace.jobs()).size)
+    } }
     @Test fun uncertainRejectedSubmitRetainsImmutableInputAndDraftWithoutBlindRetry() = runBlocking { fixture { f ->
         val location = f.file("original".toByteArray()); val id = f.open(location)
         value(f.editor!!.edit(id, TextRange(0, 8), "draft"))

@@ -10,6 +10,21 @@ import java.nio.file.*
 import java.security.MessageDigest
 
 class ArchiveAdmissionsVersionTest {
+    @Test fun strongOnlyArchiveCodecRefusesToSilentlyDropObservedPathConsent()=fixture{root->
+        val original=records(root).first();val request=original.request
+        val disk=DiskBackend()
+        val source=runBlocking{(disk.inspect(request.sources.single().location) as Outcome.Success).value}
+        val parent=runBlocking{(disk.inspect(request.destinationDirectory) as Outcome.Success).value}
+        val consent=ObservedPathConsent(listOf(ObservedPathSource(source.location,PathObservation.from(source))),
+            ObservedPathDirectory(parent.location,PathObservation.from(parent)),java.time.Instant.now())
+        val store=Files.createDirectory(root.resolve("journal"))
+        ArchiveAdmissions(store).use{
+            try{it.commit(listOf(original.copy(request=request.copy(observedPath=consent))));fail("Unsupported permission choice was silently dropped")}
+            catch(_:IllegalArgumentException){}
+            assertTrue(it.poisoned)
+        }
+        assertEquals("real observed private bytes",Files.readString(root.resolve("private-input")))
+    }
     private fun fixture(block:(Path)->Unit){val root=Files.createTempDirectory("admission-version-");try{block(root)}finally{Files.walk(root).use{it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists)}}}
     private fun records(root:Path):List<ArchiveAdmission> = runBlocking {
         val disk=DiskBackend();val source=Files.writeString(root.resolve("private-input"),"real observed private bytes")

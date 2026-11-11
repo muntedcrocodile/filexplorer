@@ -45,13 +45,23 @@ fun OperationRequest.observedPathConsent(): ObservedPathConsent? = when (this) {
 }
 /** Called BEFORE dispatcher delivery, not only once a worker eventually runs. */
 fun OperationRequest.freezeObservedPath(): OperationRequest {
-    val consent = observedPathConsent()?.let { it.copy(sources = it.sources.toList()) } ?: return this
+    val original = observedPathConsent() ?: return this
+    fun <T> owned(values: Iterable<T>): List<T> {
+        val copy = ArrayList<T>()
+        val iterator = values.iterator()
+        while (iterator.hasNext()) {
+            require(copy.size < original.limits.maxFiles) { "Observed source count exceeds chosen budget" }
+            copy += iterator.next()
+        }
+        return java.util.Collections.unmodifiableList(copy)
+    }
+    val consent = original.copy(sources = owned(original.sources))
     return when (this) {
-        is OperationRequest.Copy -> copy(sources = sources.toList(), observedPath = consent)
+        is OperationRequest.Copy -> copy(sources = owned(sources), observedPath = consent)
         is OperationRequest.Create -> copy(observedPath = consent)
         is OperationRequest.Rename -> copy(observedPath = consent)
-        is OperationRequest.Delete -> copy(consent = this.consent.copy(sources = this.consent.sources.toList(),
-            recursiveScope = this.consent.recursiveScope?.toList()), observedPath = consent)
+        is OperationRequest.Delete -> copy(consent = this.consent.copy(sources = owned(this.consent.sources),
+            recursiveScope = this.consent.recursiveScope?.let(::owned)), observedPath = consent)
         is OperationRequest.ReplaceContent -> copy(observedPath = consent)
         else -> error("Observed-path request is not supported")
     }

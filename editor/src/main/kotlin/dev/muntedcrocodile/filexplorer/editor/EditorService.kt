@@ -221,7 +221,7 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
         val jobs = workspace.jobs().get()
         val matches = jobs.filter { job ->
             val request = job.request as? OperationRequest.ReplaceContent
-            request != null && request.source == attempt.source && request.stagedContent == attempt.input.location &&
+            request != null && request.observedPath == null && request.source == attempt.source && request.stagedContent == attempt.input.location &&
                 request.requireAtomic == (attempt.policy == SavePolicy.REQUIRE_ATOMIC)
         }
         suspend fun attention(message: String): EditorSnapshot {

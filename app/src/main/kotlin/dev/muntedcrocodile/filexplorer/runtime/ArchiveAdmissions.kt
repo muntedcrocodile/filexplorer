@@ -76,6 +76,7 @@ internal class ArchiveAdmissions(private val root: Path, private val fault: (Str
             writer.run {
                 n(2); n(records.size)
                 records.forEach { record ->
+                    require(record.request.observedPath == null) { "Archive admissions support strong bound Copy only" }
                     text(record.id); text(record.phase.name); text(record.attemptPolicy.name); opt(record.job) { text(it.value) }
                     require(record.request.sources.size == 1)
                     val source = record.request.sources.single(); location(source.location); evidence(source.expected)

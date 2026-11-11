@@ -9,6 +9,31 @@ class ObservedPathModelTest {
     private val metadata = EntryMetadata(type = Metadata.Reported(EntryType.REGULAR_FILE), sizeBytes = Metadata.Reported(3), modified = Metadata.Reported(Instant.EPOCH))
     private val entry = DirectoryEntry(location, "raw\nname", metadata, ObjectEvidence(null, null, metadata.sizeBytes, metadata.modified))
     private fun source(value: DirectoryEntry = entry) = ObservedPathSource(value.location, PathObservation.from(value))
+    @Test fun boundedFreezeDoesNotTrustCallerCollectionSize() {
+        fun <T> misleading(values: List<T>) = object : List<T> by values {
+            override val size: Int get() = throw AssertionError("Do not allocate from caller-reported size")
+        }
+        val request = OperationRequest.Copy(misleading(listOf(SourceObject(location, entry.evidence))), location,
+            observedPath = ObservedPathConsent(misleading(listOf(source())), null, Instant.EPOCH, ObservedPathLimits(maxFiles = 1)))
+        val owned = request.freezeObservedPath() as OperationRequest.Copy
+        assertEquals(listOf(SourceObject(location, entry.evidence)), owned.sources)
+        assertEquals(listOf(source()), owned.observedPath!!.sources)
+    }
+    @Test fun excessiveObservedSourcesRefuseBeforeReadingBeyondTheChosenLimit() {
+        var reads = 0
+        val supplied = object : List<ObservedPathSource> by listOf(source(), source()) {
+            override fun iterator(): Iterator<ObservedPathSource> = object : Iterator<ObservedPathSource> {
+                private var at = 0
+                override fun hasNext() = at < 2
+                override fun next(): ObservedPathSource { at++; reads++; return source() }
+            }
+        }
+        val request = OperationRequest.Copy(listOf(SourceObject(location, entry.evidence)), location,
+            observedPath = ObservedPathConsent(supplied, null, Instant.EPOCH, ObservedPathLimits(maxFiles = 1)))
+        try { request.freezeObservedPath(); fail("Excessive observed consent must be refused") }
+        catch (_: IllegalArgumentException) { }
+        assertEquals(1, reads)
+    }
     @Test fun availableOriginalTokensCannotBeDroppedRefreshedOrConfusedWithFacts() {
         val expected = source(entry.copy(evidence = entry.evidence.copy(objectToken = "original", revisionToken = "version")))
         assertEquals(FailureCode.UNSUPPORTED, observedPathMismatch(entry, expected)!!.code)

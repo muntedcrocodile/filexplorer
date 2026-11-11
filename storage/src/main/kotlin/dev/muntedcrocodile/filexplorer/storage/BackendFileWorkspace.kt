@@ -40,7 +40,9 @@ class BackendFileWorkspace(
         }
     }
     override suspend fun submit(request: OperationRequest): Outcome<JobId> {
-        val owned = request.freezeObservedPath()
+        val owned = try { request.freezeObservedPath() }
+        catch (_: IllegalArgumentException) { return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Invalid bounded observed-path request")) }
+        catch (_: java.util.ConcurrentModificationException) { return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Observed-path request changed while being copied")) }
         return withContext(io) { jobPort.submit(owned) }
     }
     override suspend fun observeJob(id: JobId, emit: suspend (JobSnapshot) -> Unit) = withContext(io) { jobPort.observe(id, emit) }
