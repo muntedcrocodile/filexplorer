@@ -51,6 +51,55 @@ class WorkspaceScreenTest {
         suspend fun close() { model.stopObserving(); owner.shutdown(); Files.walk(root).use { it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists) } }
     }
     private suspend fun fixture(block: suspend (Fixture) -> Unit) { val f = Fixture(); try { withTimeout(40_000) { block(f) } } finally { f.close() } }
+    @Test fun selectedModeAndCurrentNumericOwnerUseRealJobsAndExactOriginalEvidence() = runBlocking {
+        for (modeChange in listOf(true, false)) fixture { f ->
+            val file = Files.writeString(f.user.resolve("metadata"), "original bytes")
+            f.start(checked = true); val tab = f.open(f.user); val selected = f.select(tab, file)
+            val uid = (Files.getAttribute(file, "unix:uid") as Int).toLong(); val gid = (Files.getAttribute(file, "unix:gid") as Int).toLong()
+            val action = if (modeChange) ScreenAction.SetMode(tab.state.id, listOf(selected), PosixMode(0x1A0))
+                else ScreenAction.SetOwner(tab.state.id, listOf(selected), Principal(uid, null), Principal(gid, null))
+            f.model.dispatch(action).join(); val job = f.done(); assertEquals(JobState.COMPLETED, job.state)
+            assertEquals(selected, if (modeChange) (job.request as OperationRequest.SetMode).source else (job.request as OperationRequest.SetOwner).source)
+            if (modeChange) assertEquals(0x1A0, (Files.getAttribute(file, "unix:mode") as Int) and 0xFFF)
+            else { assertEquals(uid.toInt(), Files.getAttribute(file, "unix:uid")); assertEquals(gid.toInt(), Files.getAttribute(file, "unix:gid")) }
+            assertEquals("original bytes", Files.readString(file))
+        }
+    }
+    @Test fun selectionChangeCannotRetargetModeOrOwnershipAction() = runBlocking { fixture { f ->
+        val file = Files.writeString(f.user.resolve("original"), "original"); val other = Files.writeString(f.user.resolve("other-file"), "other")
+        f.start(checked = true); val tab = f.open(f.user); val selected = f.select(tab, file)
+        f.model.dispatch(ScreenAction.Clear(tab.state.id)).join(); f.select(tab, other)
+        f.model.dispatch(ScreenAction.SetMode(tab.state.id, listOf(selected), PosixMode(0x1A0))).join()
+        assertEquals(FailureCode.CHANGED, f.model.state.value.failure!!.code); f.model.refreshJobs(); assertTrue(f.model.state.value.jobs.isEmpty()); assertEquals(0, f.disk.modes)
+        assertEquals("original", Files.readString(file)); assertEquals("other", Files.readString(other))
+    } }
+    @Test fun changedSourceAtActualModeBoundaryRetainsFailureAndNeverMutatesReplacement() = runBlocking { fixture { f ->
+        val file = Files.writeString(f.user.resolve("original"), "old bytes")
+        f.start(checked = true); val tab = f.open(f.user); val selected = f.select(tab, file)
+        val entered = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>()
+        f.disk.beforeMode = { entered.complete(Unit); release.await() }
+        f.model.dispatch(ScreenAction.SetMode(tab.state.id, listOf(selected), PosixMode(0x1A0))).join(); entered.await()
+        Files.writeString(file, "changed replacement bytes"); val before = Files.getAttribute(file, "unix:mode")
+        release.complete(Unit); val job = f.done(); assertNotEquals(JobState.COMPLETED, job.state)
+        assertEquals(before, Files.getAttribute(file, "unix:mode")); assertEquals(0, f.disk.modes); assertEquals("changed replacement bytes", Files.readString(file))
+    } }
+    @Test fun symbolicLinkStoresRawTargetWithoutReadingOrMutatingTarget() = runBlocking { fixture { f ->
+        val outside = Files.writeString(f.root.resolve("outside"), "outside bytes")
+        f.start(checked = true); val tab = f.open(f.user); val parent = tab.listing.directoryIdentity!!
+        f.model.dispatch(ScreenAction.SymbolicLink(parent, "雪-link", "../outside")).join(); assertEquals(JobState.COMPLETED, f.done().state)
+        assertEquals("../outside", Files.readSymbolicLink(f.user.resolve("雪-link")).toString()); assertEquals("outside bytes", Files.readString(outside))
+    } }
+    @Test fun hardLinkUsesOriginalSelectedInodeAndNeverUpgradesConditionalPolicy() = runBlocking {
+        for (checked in listOf(false, true)) fixture { f ->
+            val file = Files.writeString(f.user.resolve("original"), "shared bytes")
+            f.start(checked); val tab = f.open(f.user); val selected = f.select(tab, file)
+            f.model.dispatch(ScreenAction.HardLink(tab.state.id, listOf(selected), tab.listing.directoryIdentity!!, "alias")).join(); val job = f.done()
+            assertEquals(if (checked) MutationGuarantee.CHECKED else MutationGuarantee.CONDITIONAL, f.model.state.value.policy)
+            if (checked) { assertEquals(JobState.COMPLETED, job.state); assertTrue(Files.isSameFile(file, f.user.resolve("alias"))); assertEquals(2, Files.getAttribute(file, "unix:nlink")) }
+            else { assertNotEquals(JobState.COMPLETED, job.state); assertFalse(Files.exists(f.user.resolve("alias"))); assertEquals(0, f.disk.links) }
+        }
+    }
+
     @Test fun requestedModelReusesActualOwnerAndDetachingCannotCancelOrReplayActualJob() = runBlocking { fixture { f ->
         assertFalse(Files.exists(f.private)); f.start(); assertEquals(0, f.disk.listedDirectories)
         val source = Files.writeString(f.user.resolve("source"), "actual content")

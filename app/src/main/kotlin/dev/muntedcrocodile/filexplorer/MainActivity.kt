@@ -383,7 +383,7 @@ class MainActivity : Activity() {
                         (next.state.shell == ShellSessionState.Absent || next.state.shell == ShellSessionState.Starting)
                     contentDescription = "Explicitly enable or resume the actual local shell for this confirmed location"
                 })
-                tools.addView(control("Identity") { information("Location identity", "${displayIdentity(current)}\n\n${terminalDescription(next)}\n${next.listing.parent}\nArchive hierarchy and remote routing remain unavailable in this runtime.") })
+                tools.addView(control("Identity") { information("Location identity", "${displayIdentity(current)}\n\n${terminalDescription(next)}\n${next.listing.parent}\nRemote routes require explicit saved-profile Connect in the drawer. Archive screens and synchronized SSH mapping remain separate integrations.") })
             }
             val attempt = next.navigationAttempt
             status.text = "${next.listing.status} · ${next.listing.entries.size} observed · blocks ${metadata(next.listing.totals) { "${it.count} × ${it.unitBytes} B" }}" +
@@ -541,8 +541,16 @@ class MainActivity : Activity() {
     }
     private fun newObject(tab: WorkspaceTab) {
         val parent = boundParent(tab) ?: return
-        choose("Create in ${displayIdentity(parent.location)}", listOf("Empty file", "Directory")) { kind ->
-            prompt("Create · ${snapshot.policy} (no automatic downgrade)", "Raw single name") { name -> action(ScreenAction.Create(parent, name, if (kind == 0) CreationKind.EMPTY_FILE else CreationKind.DIRECTORY)) }
+        choose("Create in ${displayIdentity(parent.location)}", listOf("Empty file", "Directory", "Symbolic link…")) { kind ->
+            prompt("Create · ${snapshot.policy} (no automatic downgrade)", "Raw single name") { name ->
+                if (kind < 2) action(ScreenAction.Create(parent, name, if (kind == 0) CreationKind.EMPTY_FILE else CreationKind.DIRECTORY))
+                else prompt("Symbolic link target (stored as supplied)", "Raw target; not traversed") { target ->
+                    if (target.isEmpty() || target.length > 16384 || '\u0000' in target) model.report(Failure(FailureCode.INVALID_INPUT, "A bounded nonempty link target without NUL is required"))
+                    else confirm("Create symbolic link?", "${displayIdentity(parent.location)}\nNew name: ${visible(name)}\nStored target: ${visible(target)}\n${snapshot.policy}; backend restrictions remain, no target traversal or overwrite fallback.") {
+                        action(ScreenAction.SymbolicLink(parent, name, target))
+                    }
+                }
+            }
         }
     }
     private fun transfer(tab: WorkspaceTab, move: Boolean) {
@@ -564,7 +572,7 @@ class MainActivity : Activity() {
     }
     private fun selectionMenu(tab: WorkspaceTab) {
         val sources = sources(tab)
-        choose("Selected objects", listOf("Details", "Rename one object", "SHA256", "SHA512")) { option -> when (option) {
+        choose("Selected objects", listOf("Details", "Rename one object", "SHA256", "SHA512", "Set numeric mode…", "Set numeric owner/group…", "Create hard link…")) { option -> when (option) {
             0 -> information("Exact selected objects", sources.joinToString("\n\n") { displayIdentity(it.location) } + "\n\nSelection is revalidated before destructive consent and submission.")
             1 -> {
                 if (sources.size != 1) { model.report(Failure(FailureCode.INVALID_INPUT, "Select exactly one object for rename")); return@choose }
@@ -572,6 +580,37 @@ class MainActivity : Activity() {
                 prompt("Rename · ${snapshot.policy}", "New raw single name") { action(ScreenAction.Rename(tab.state.id, sources, parent, it)) }
             }
             2, 3 -> action(ScreenAction.Checksum(tab.state.id, sources, if (option == 2) ChecksumAlgorithm.SHA256 else ChecksumAlgorithm.SHA512))
+            4 -> {
+                if (sources.size != 1) { model.report(Failure(FailureCode.INVALID_INPUT, "Select exactly one object for mode changes")); return@choose }
+                prompt("Set mode on original selected object", "Octal mode, 0000–7777") { raw ->
+                    if (!raw.matches(Regex("[0-7]{3,4}"))) model.report(Failure(FailureCode.INVALID_INPUT, "Enter three or four octal digits"))
+                    else confirm("Set mode ${raw.padStart(4, '0')}?", "${displayIdentity(sources.single().location)}\nSpecial bits are included exactly. Permissions may restrict future reading/cleanup. Backend permission/evidence checks still apply.") {
+                        action(ScreenAction.SetMode(tab.state.id, sources, PosixMode(raw.toInt(8))))
+                    }
+                }
+            }
+            5 -> {
+                if (sources.size != 1) { model.report(Failure(FailureCode.INVALID_INPUT, "Select exactly one object for ownership changes")); return@choose }
+                val content = column();content.full(label("${displayIdentity(sources.single().location)}\nNumeric IDs only; leave a field blank to retain it. This does not acquire root or bypass backend permissions."))
+                val uid = EditText(this).apply { hint = "UID (blank retains)"; filters = arrayOf(android.text.InputFilter.LengthFilter(10)); setSingleLine(); inputType = android.text.InputType.TYPE_CLASS_NUMBER }
+                val gid = EditText(this).apply { hint = "GID (blank retains)"; filters = arrayOf(android.text.InputFilter.LengthFilter(10)); setSingleLine(); inputType = android.text.InputType.TYPE_CLASS_NUMBER }
+                content.full(uid);content.full(gid)
+                AlertDialog.Builder(this).setTitle("Set numeric owner/group").setView(content).setNegativeButton("Cancel", null).setPositiveButton("Queue") { _, _ ->
+                    fun number(raw: String): Long? = raw.takeIf { it.isNotEmpty() }?.toLongOrNull()?.takeIf { it in 0..Int.MAX_VALUE.toLong() }
+                    val u = uid.text.toString();val g = gid.text.toString();val user = number(u);val group = number(g)
+                    if ((u.isNotEmpty() && user == null) || (g.isNotEmpty() && group == null) || (user == null && group == null)) model.report(Failure(FailureCode.INVALID_INPUT, "Supply at least one numeric ID in 0..2147483647"))
+                    else action(ScreenAction.SetOwner(tab.state.id, sources, user?.let { Principal(it, null) }, group?.let { Principal(it, null) }))
+                }.create().let(::showDialog)
+            }
+            6 -> {
+                if (sources.size != 1) { model.report(Failure(FailureCode.INVALID_INPUT, "Select exactly one source for a hard link")); return@choose }
+                val parent = boundParent(tab) ?: return@choose
+                prompt("Hard link in chosen directory · ${snapshot.policy}", "New raw single name") { name ->
+                    confirm("Create hard link?", "${displayIdentity(sources.single().location)}\nChosen parent ${displayIdentity(parent.location)}\nNew name ${visible(name)}. This aliases the same inode; later writes affect both names. Cross-filesystem, directory and unsupported guarantees refuse.") {
+                        action(ScreenAction.HardLink(tab.state.id, sources, parent, name))
+                    }
+                }
+            }
         } }
     }
     private fun deletionOptions(tab: WorkspaceTab) {

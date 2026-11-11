@@ -53,6 +53,10 @@ sealed interface ScreenAction {
     data class Rename(val tab: TabId, val sources: List<SourceObject>, val parent: DirectoryIdentity, val rawName: String) : ScreenAction
     data class Transfer(val tab: TabId, val sources: List<SourceObject>, val destination: DirectoryIdentity, val move: Boolean, val options: TransferOptions) : ScreenAction
     data class Checksum(val tab: TabId, val sources: List<SourceObject>, val algorithm: ChecksumAlgorithm) : ScreenAction
+    data class SetMode(val tab: TabId, val sources: List<SourceObject>, val mode: PosixMode) : ScreenAction
+    data class SetOwner(val tab: TabId, val sources: List<SourceObject>, val owner: Principal?, val group: Principal?) : ScreenAction
+    data class SymbolicLink(val parent: DirectoryIdentity, val rawName: String, val rawTarget: String) : ScreenAction
+    data class HardLink(val tab: TabId, val sources: List<SourceObject>, val parent: DirectoryIdentity, val rawName: String) : ScreenAction
     data class PreviewDelete(val tab: TabId, val sources: List<SourceObject>, val recursive: Boolean) : ScreenAction
     data class ConfirmDelete(val preview: DeletePreview) : ScreenAction
     data object DismissDelete : ScreenAction
@@ -183,6 +187,9 @@ class WorkspaceScreenModel internal constructor(private val owner: ApplicationRu
             is ScreenAction.Transfer -> offered.copy(sources = offered.sources.toList())
             is ScreenAction.Rename -> offered.copy(sources = offered.sources.toList())
             is ScreenAction.Checksum -> offered.copy(sources = offered.sources.toList())
+            is ScreenAction.SetMode -> offered.copy(sources = offered.sources.toList())
+            is ScreenAction.SetOwner -> offered.copy(sources = offered.sources.toList())
+            is ScreenAction.HardLink -> offered.copy(sources = offered.sources.toList())
             is ScreenAction.PreviewDelete -> offered.copy(sources = offered.sources.toList())
             is ScreenAction.ConfirmDelete -> offered.copy(preview = offered.preview.copy(sources = offered.preview.sources.toList(), recursiveScope = offered.preview.recursiveScope?.toList()))
             is ScreenAction.Show -> offered.copy(visible = offered.visible.toList())
@@ -248,6 +255,10 @@ class WorkspaceScreenModel internal constructor(private val owner: ApplicationRu
                                 else OperationRequest.Copy(sources, binding.parent.location, action.options, binding)))
                         }
                         is ScreenAction.Checksum -> admitted(workspace.submit(OperationRequest.Checksum(workspace.selected(action.tab, action.sources), action.algorithm)))
+                        is ScreenAction.SetMode -> admitted(workspace.submit(OperationRequest.SetMode(workspace.selected(action.tab, action.sources).single(), action.mode)))
+                        is ScreenAction.SetOwner -> admitted(workspace.submit(OperationRequest.SetOwner(workspace.selected(action.tab, action.sources).single(), action.owner, action.group)))
+                        is ScreenAction.SymbolicLink -> admitted(workspace.submit(OperationRequest.CreateLink(action.parent.location, action.rawName, LinkTarget.Symbolic(action.rawTarget), DirectoryBinding(action.parent))))
+                        is ScreenAction.HardLink -> admitted(workspace.submit(OperationRequest.CreateLink(action.parent.location, action.rawName, LinkTarget.Hard(workspace.selected(action.tab, action.sources).single()), DirectoryBinding(action.parent))))
                         is ScreenAction.PreviewDelete -> {
                             workspace.selected(action.tab, action.sources)
                             beforeDeletePreview()
