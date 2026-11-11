@@ -137,6 +137,10 @@ class EditorScreenModelTest{
  @Test fun weakObservationNeverBecomesEditableOrImplicitExpectedNullRead()=runBlocking{fixture{f->
   f.disk.weakEvidence=true;val source=f.source("weak observed bytes");val h=f.open(source)
   val state=f.state(h);assertNull(state.draft);assertNull(state.source.evidence.objectToken);assertEquals(source.expected,state.source.evidence);assertFalse(state.mode==EditorMode.EDITABLE)
+  // prepareOpen publishes custody before its independently running viewer finishes. Wait
+  // for that real strict-read refusal before asserting a later Save action's own result.
+  val refused=f.until(h){!it.busy};assertEquals(0L,refused.viewerBytes);assertFalse(refused.eof)
+  assertEquals(FailureCode.IO,refused.failure?.code)
   f.model.dispatch(EditorAction.Save(h,SavePolicy.EXPLICIT_NON_ATOMIC_RISK));f.model.awaitIdle()
   assertEquals(FailureCode.UNSUPPORTED,f.state(h).failure?.code);assertTrue(f.runtime.withServices{files.jobs().ok()}.isEmpty())
  }}
