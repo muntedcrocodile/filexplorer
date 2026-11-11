@@ -715,6 +715,7 @@ class MainActivity : Activity() {
     private fun buildJobs() {
         pageHost.full(label("Actual durable jobs · pause/resume/cancel/conflicts", 11f, R.color.wrap_accent))
         pageHost.full(label("Tap a job for evidence/results and controls. Source retained on uncertainty; results never imply unsupported success.", 10f, R.color.wrap_muted))
+        pageHost.full(control("Owner custody / admission records…") { inspectJobCustody() }.apply { id = R.id.job_custody })
         val adapter = TextRows<JobSnapshot>(this, { job ->
             "${operationName(job.request)} · ${job.state}\n${job.id.value}\n${job.items.count { it.state == ItemState.COMPLETED }}/${job.items.size} completed · ${job.conflicts.size} conflicts · ${job.failures.size + job.items.sumOf { it.failures.size }} failure(s)"
         }, ::jobMenu)
@@ -734,6 +735,7 @@ class MainActivity : Activity() {
                         item.checksum?.let { append("${it.algorithm}: ${it.hex}\n") }
                         item.failures.forEach { append("${it.code}: ${it.message}\n") }
                         item.metadataLosses.forEach { append("Metadata loss: $it\n") }
+                        item.observedPathResult?.let { append(observedJobResultText(it)) }
                     } }, {}).apply { update(job.items) }
                 }, dp(340))
                 AlertDialog.Builder(this).setTitle("Retained job results").setView(content).setPositiveButton("Close", null).create().let(::showDialog)
@@ -753,6 +755,70 @@ class MainActivity : Activity() {
                 }
             }
         } }
+    }
+    private fun inspectJobCustody() {
+        val owner = (application as FileXplorerApplication).runtime
+        io.launch {
+            when (val result = owner.inspectJobCustody(1000)) {
+                is Outcome.Failed -> model.report(result.failure)
+                is Outcome.Success -> onMain {
+                    val inspection = result.value
+                    val presentation = jobCustodyPresentation(inspection)
+                    val content = column(); content.full(label(presentation.summary))
+                    content.full(control("Inspect original admission records…") { inspectOperationAdmissions(owner) })
+                    val addresses = inspection.owner?.unconfirmed?.entries.orEmpty()
+                    if (addresses.isNotEmpty()) content.full(ListView(this@MainActivity).apply {
+                        adapter = TextRows<dev.muntedcrocodile.filexplorer.jobs.ObservedPathCustody>(this@MainActivity, {
+                            "${it.persistence} · ${it.operation}\nJob ${visible(it.job.value)} / item ${visible(it.item.value)}\nBackend ${visible(it.backendId)} / operation ${visible(it.operationId)}\n${displayIdentity(it.location)}\nObservation ${if (it.observation == null) "unavailable" else "retained; not durable identity"}"
+                        }, { fact -> information("Unconfirmed address facts", "${displayIdentity(fact.location)}\nJob ${visible(fact.job.value)} / item ${visible(fact.item.value)}\n${fact.persistence}\n${fact.observation?.let { details(DirectoryEntry(fact.location, it.rawName, it.metadata, it.evidence), settings()) } ?: "No returned observation. Do not infer identity or ownership from the path."}") }).apply { update(addresses) }
+                    }, dp(280))
+                    content.full(control("Acknowledge these address facts only…") { acknowledgeJobFacts(owner, inspection) }.apply { isEnabled = presentation.canAcknowledgeAddressFacts })
+                    AlertDialog.Builder(this@MainActivity).setTitle("Original job-owner custody").setView(ScrollView(this@MainActivity).apply { addView(content) }).setPositiveButton("Close", null).create().let(::showDialog)
+                }
+            }
+        }
+    }
+    private fun acknowledgeJobFacts(owner: ApplicationRuntimeOwner, inspection: ApplicationJobInspection) {
+        val content = column()
+        content.full(label("Generation ${inspection.generation?.value}\nThis releases only the retained current-process address record after actual confirmed closure. It does not fix files, confirm completion/durability, clean partials, retry an operation or repair a failed store. Changed facts refuse."))
+        val recorded = CheckBox(this).apply { text = "I have reviewed and recorded these exact address facts elsewhere" }; content.full(recorded)
+        val dialog = AlertDialog.Builder(this).setTitle("Address facts only").setView(content).setNegativeButton("Cancel", null)
+            .setPositiveButton("Acknowledge metadata") { _, _ -> if (recorded.isChecked) io.launch {
+                when (val result = owner.acknowledgeJobAddressFacts(inspection, AddressFactDisposition.ADDRESS_FACTS_ONLY)) {
+                    is Outcome.Success -> model.notice("Address metadata acknowledged; no file effect performed. Explicit owner shutdown/open remains separate.")
+                    is Outcome.Failed -> model.report(result.failure)
+                }
+            } }.create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false
+            recorded.setOnCheckedChangeListener { _, checked -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = checked }
+        }
+        showDialog(dialog)
+    }
+    private fun inspectOperationAdmissions(owner: ApplicationRuntimeOwner) {
+        when (val result = owner.operationAdmissions()) {
+            is Outcome.Failed -> model.report(result.failure)
+            is Outcome.Success -> {
+                if (result.value.isEmpty()) { information("Original admissions", "No retained operation-model admissions. This is not a statement about every job in the durable queue."); return }
+                val records = result.value
+                choose("Original admissions · no replay", records.map { "${it.phase} · ${operationName(it.request)} · ${it.actualJob?.value ?: "ID unknown"}" }) { index ->
+                    val record = records[index]
+                    choose("${record.phase} · ${visible(record.attempt)}", listOf("Inspect frozen request facts", "Look up committed actual ID (read-only)")) { option ->
+                        if (option == 1) io.launch {
+                            when (val found = owner.reconcileOperationAdmission(record.attempt)) {
+                                is Outcome.Success -> model.notice("Confirmed original admission ID: ${found.value.value}; no resubmission")
+                                is Outcome.Failed -> model.report(found.failure)
+                            }
+                        } else {
+                            val content = column(); content.full(label("${record.registration} · ${record.phase}\nActual ID: ${record.actualJob?.value ?: "UNKNOWN"}\n${record.failure?.let { "${it.code}: ${it.message}" } ?: ""}\nSemantics: ${if (record.request.observedPathConsent() == null) "STRONG" else "OBSERVED_PATH · replacement risk / non-snapshot / durability NOT_CONFIRMED"}"))
+                            val entries = record.originalSources + listOfNotNull(record.chosenParent)
+                            content.full(ListView(this).apply { adapter = TextRows<DirectoryEntry>(this@MainActivity, { details(it, settings()) }, {}).apply { update(entries) } }, dp(300))
+                            AlertDialog.Builder(this).setTitle("Frozen original request observations").setView(ScrollView(this).apply { addView(content) }).setPositiveButton("Close", null).create().let(::showDialog)
+                        }
+                    }
+                }
+            }
+        }
     }
     private fun buildSettings() {
         pageHost.removeAllViews()

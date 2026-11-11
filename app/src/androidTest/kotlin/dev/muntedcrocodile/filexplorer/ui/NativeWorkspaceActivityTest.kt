@@ -37,6 +37,25 @@ class NativeWorkspaceActivityTest : ActivityInstrumentationTestCase2<MainActivit
             assertEquals("shown", clicked)
         }
     }
+    fun testIndependentCustodyDialogIsReadOnlyForActualActiveOwner() = runBlocking {
+        val activity = activity
+        val app = activity.application as FileXplorerApplication
+        waitFor { app.screens.state.value.workspace != null }
+        val runtime = (app.runtime.open() as Outcome.Success).value
+        val before = runtime.withServices { (files.jobs() as Outcome.Success).value.map { it.id } }
+        instrumentation.runOnMainSync { app.screens.page(WorkspacePage.JOBS) }
+        waitFor {
+            var present = false
+            instrumentation.runOnMainSync { present = activity.findViewById<Button>(R.id.job_custody) != null }
+            present
+        }
+        instrumentation.runOnMainSync { assertTrue(activity.findViewById<Button>(R.id.job_custody).performClick()) }
+        waitFor { instrumentation.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText("Original job-owner custody")?.isNotEmpty() == true }
+        val actual = (app.runtime.inspectJobCustody() as Outcome.Success).value
+        assertEquals(dev.muntedcrocodile.filexplorer.runtime.ApplicationCustodyPhase.ACTIVE, actual.phase)
+        assertFalse(jobCustodyPresentation(actual).canAcknowledgeAddressFacts)
+        assertEquals(before, runtime.withServices { (files.jobs() as Outcome.Success).value.map { it.id } })
+    }
     fun testActualHiddenNamesPathFirstRecycledRowsAndUnavailableTerminal() = runBlocking {
         val activity = activity
         val app = activity.application as FileXplorerApplication

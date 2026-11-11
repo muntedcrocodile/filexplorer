@@ -15,4 +15,5 @@
     <item name="terminal_extra_keys" type="id" />
     <item name="terminal_status" type="id" />
     <item name="enable_terminal" type="id" />
+    <item name="job_custody" type="id" />
 </resources>
