@@ -23,13 +23,26 @@ class DurableJobEngine private constructor(
     initial: List<WorkJob>,
 ) : JobControlPort {
     private val mutex = Mutex()
-    private val records = initial.associateByTo(linkedMapOf()) { it.id }
+    private val records = initial.map { it.copy(request = canonicalOperationRequest(it.request)) }.associateByTo(linkedMapOf()) { it.id }
     private val snapshots = MutableStateFlow(records.mapValues { it.value.snapshot() })
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private val active = MutableStateFlow<JobId?>(null)
     private val closing = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile private var unusable = false
+    @Volatile private var admissionEnabled = false
+    @Volatile private var journalCloseConfirmed = false
+    private val shutdownMutex = Mutex()
+    private var shutdownFailure: Throwable? = null
+    private data class AddressKey(val job: JobId, val item: ItemId, val backend: String, val operation: String, val location: Location)
+    private fun addressKeys() = buildSet {
+        for (job in records.values) for (item in job.items) item.observedOutput?.let {
+            add(AddressKey(job.id, item.snapshot.id, it.backendId, it.operationId, it.location))
+        }
+    }
+    private var confirmedAddresses = addressKeys()
+    private var committedRequests = records.mapValues { canonicalOperationRequest(it.value.request) }
+
     private val worker = scope.launch {
         try {
             for (signal in wake) {
@@ -48,9 +61,18 @@ class DurableJobEngine private constructor(
         catch (e: Exception) { unusable = true; active.value = null } // no further side effects after a journal/worker fault
     }
     companion object {
-        suspend fun open(registry: BackendRegistry, journal: JobJournal, policy: JobPolicy = JobPolicy()): DurableJobEngine {
+        suspend fun open(registry: BackendRegistry, journal: JobJournal, policy: JobPolicy = JobPolicy(),
+            onOwnerOpened: (DurableJobEngine) -> Unit = {}): DurableJobEngine {
             var opened: DurableJobEngine? = null
-            var journalClosed = false
+            var cleanupAttempted = false
+            suspend fun cleanup(primary: Throwable) {
+                if (cleanupAttempted) return
+                cleanupAttempted = true
+                withContext(NonCancellable + Dispatchers.IO) {
+                    try { opened?.shutdown() ?: journal.close() }
+                    catch (_: Throwable) { primary.addSuppressed(RetainedJobOwnerFailure(opened ?: journal)) }
+                }
+            }
             try { return withContext(Dispatchers.IO) { try {
                 val records = journal.load()?.let(JournalCodec::decode) ?: emptyList()
                 for (job in records) {
@@ -92,23 +114,25 @@ class DurableJobEngine private constructor(
                     }
                 }
                 journal.save(JournalCodec.encode(records))
-                DurableJobEngine(registry, journal, policy, records).also { opened = it; it.wake.trySend(Unit) }
-            } catch (e: Exception) { journalClosed = true; journal.close(); throw e } } }
-            catch (e: CancellationException) {
-                // Cancellation can win dispatch of an already-opened owner back to its caller.
-                withContext(NonCancellable + Dispatchers.IO) {
-                    if (opened != null) opened!!.shutdown() else if (!journalClosed) journal.close()
+                DurableJobEngine(registry, journal, policy, records).also {
+                    opened = it
+                    onOwnerOpened(it) // synchronous custody publication BEFORE wake/return
+                    currentCoroutineContext().ensureActive() // cancellation can still race the wake
+                    it.admissionEnabled = true; it.wake.trySend(Unit)
                 }
-                throw e
-            }
+            } catch (failure: Throwable) { cleanup(failure); throw failure } } }
+            catch (failure: Throwable) { cleanup(failure); throw failure }
         }
         private val settledItems = setOf(ItemState.COMPLETED, ItemState.SKIPPED, ItemState.CANCELLED, ItemState.FAILED)
         private val terminalJobs = setOf(JobState.COMPLETED, JobState.PARTIALLY_COMPLETED, JobState.FAILED, JobState.CANCELLED)
     }
     private fun commit(permitClosingCapture: Boolean = false) {
         if (!permitClosingCapture || unusable) requireUsable()
+        val canonical = records.mapValues { canonicalOperationRequest(it.value.request) }
+        val addresses = addressKeys()
         try { journal.save(JournalCodec.encode(records.values.toList())) }
         catch (e: Exception) { unusable = true; throw JournalFault(e) }
+        committedRequests = canonical; confirmedAddresses = addresses
         snapshots.value = records.mapValues { it.value.snapshot() }
     }
     private class JournalFault(cause: Throwable) : IOException("Job persistence failed", cause)
@@ -130,14 +154,14 @@ class DurableJobEngine private constructor(
         strong(it.evidence, source.expected, source.location)
     }
     private suspend fun <T> port(action: suspend () -> T): Outcome<T> = try {
-        if (unusable || closing.get()) reject(FailureCode.IO, "Job engine is closed or persistence failed; reopen journal")
+        if (unusable || closing.get() || !admissionEnabled) reject(FailureCode.IO, "Job engine is closed or persistence failed; reopen journal")
         Outcome.Success(action())
     } catch (e: Rejected) { Outcome.Failed(e.failure) }
       catch (e: ObservedPathFailure) { Outcome.Failed(e.failure) }
       catch (e: IOException) { Outcome.Failed(Failure(FailureCode.IO, "Job journal unavailable")) }
       catch (_: IllegalArgumentException) { Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Invalid job request or binding")) }
 
-    override suspend fun submit(request: OperationRequest): Outcome<JobId> = port { submitFrozen(freezeRequest(request.freezeObservedPath())) }
+    override suspend fun submit(request: OperationRequest): Outcome<JobId> = port { submitFrozen(canonicalOperationRequest(freezeRequest(canonicalOperationRequest(request)))) }
     private suspend fun submitObserved(request: OperationRequest): JobId {
         val items = observedExecutor.prepare(request)
         val id = JobId(UUID.randomUUID().toString())
@@ -234,7 +258,7 @@ class DurableJobEngine private constructor(
         }.toMutableList()
         mutex.withLock {
             if (records.size >= 1000) reject(FailureCode.INVALID_INPUT, "Job history limit reached")
-            records[id] = WorkJob(id, ownedRequest, policy.mutationGuarantee, JobState.QUEUED, items, binding = binding, plan = plan)
+            records[id] = WorkJob(id, canonicalOperationRequest(ownedRequest), policy.mutationGuarantee, JobState.QUEUED, items, binding = binding, plan = plan)
             commit()
         }
         wake.trySend(Unit); return id
@@ -308,11 +332,61 @@ class DurableJobEngine private constructor(
             Outcome.Success(ObservedPathCustodySnapshot(found.toList(), false))
         }
     }
-    /** Quiesces this owner before releasing its journal lock. An interrupted mutation remains intent-marked. */
-    suspend fun shutdown() = withContext(NonCancellable + Dispatchers.IO) {
-        if (!closing.compareAndSet(false, true)) return@withContext
-        worker.cancelAndJoin(); active.value = null; scope.cancel(); unusable = true; journal.close()
+    /** Current owner status plus unconfirmed addresses, filtered BEFORE bounding historical rows.
+     * A confirmed address says only that metadata reached a successful journal save. */
+    suspend fun inspectOwnerCustody(limit: Int = 128): Outcome<JobOwnerCustodySnapshot> {
+        if (limit !in 1..1000) return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Custody limit must be 1..1000"))
+        return mutex.withLock {
+            val found = ArrayList<ObservedPathCustody>(); var truncated = false
+            scan@ for (job in records.values) for (item in job.items) {
+                val output = item.observedOutput ?: continue
+                if (AddressKey(job.id, item.snapshot.id, output.backendId, output.operationId, output.location) in confirmedAddresses) continue
+                if (found.size == limit) { truncated = true; break@scan }
+                val operation = when (job.request) {
+                    is OperationRequest.Copy -> ObservedPathCustodyOperation.COPY
+                    is OperationRequest.Create -> ObservedPathCustodyOperation.CREATE
+                    is OperationRequest.Rename -> ObservedPathCustodyOperation.RENAME
+                    is OperationRequest.ReplaceContent -> ObservedPathCustodyOperation.REPLACE_CONTENT
+                    else -> continue
+                }
+                found += ObservedPathCustody(job.id, item.snapshot.id, operation, output.backendId, output.operationId, output.location, output.observed)
+            }
+            Outcome.Success(JobOwnerCustodySnapshot(admissionEnabled && !unusable && !closing.get(), worker.isCompleted,
+                journalCloseConfirmed, ObservedPathCustodySnapshot(java.util.Collections.unmodifiableList(found), truncated)))
+        }
     }
+    /** Actual confirmed admission IDs only. Works after poison/quiescence without permitting IO.
+     * Query/exclusion ownership is bounded and frozen BEFORE the first possible suspension. */
+    suspend fun inspectCommittedAdmissions(request: OperationRequest, excludedIds: Set<JobId> = emptySet(), limit: Int = 2): Outcome<CommittedAdmissionMatches> {
+        val frozen: OperationRequest; val excluded = HashSet<JobId>()
+        try {
+            require(limit in 1..1000)
+            frozen = canonicalOperationRequest(request)
+            val iterator = excludedIds.iterator()
+            while (iterator.hasNext()) { require(excluded.size < 1000); require(excluded.add(iterator.next())) }
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Invalid/bounded admission inspection"))
+        }
+        return mutex.withLock {
+            val matches = ArrayList<JobId>()
+            for ((id, stored) in committedRequests) if (id !in excluded && stored == frozen) {
+                if (matches.size == limit) return@withLock Outcome.Success(CommittedAdmissionMatches(java.util.Collections.unmodifiableList(matches), true))
+                matches += id
+            }
+            Outcome.Success(CommittedAdmissionMatches(java.util.Collections.unmodifiableList(matches), false))
+        }
+    }
+    /** Joins structured result capture before close; failed close is sticky, never retried as success. */
+    suspend fun shutdown() = withContext(NonCancellable + Dispatchers.IO) { shutdownMutex.withLock {
+        if (journalCloseConfirmed) return@withLock
+        shutdownFailure?.let { throw it }
+        closing.set(true)
+        try {
+            worker.cancelAndJoin(); active.value = null; scope.cancel(); unusable = true
+            mutex.withLock { journal.close(); journalCloseConfirmed = true }
+        } catch (failure: Throwable) { shutdownFailure = failure; throw failure }
+    } }
     private suspend fun running(job: WorkJob) {
         currentCoroutineContext().ensureActive()
         mutex.withLock { requireUsable(); if (job.state != JobState.RUNNING) throw Stop() }
@@ -321,6 +395,7 @@ class DurableJobEngine private constructor(
     /** Known actual returned addresses are retained while shutdown waits for this worker.
      * A poisoned journal still refuses saves; this never bypasses a persistence failure. */
     private suspend fun captureObserved(action: () -> Unit) = withContext(NonCancellable) { mutex.withLock {
+        if (journalCloseConfirmed) throw JournalFault(IOException("Result capture after confirmed close is not permitted"))
         action(); commit(permitClosingCapture = true)
     } }
     private val observedExecutor by lazy { ObservedPathExecutor(registry, ::change, ::captureObserved, ::running) }

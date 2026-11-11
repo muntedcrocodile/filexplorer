@@ -24,7 +24,9 @@ class RuntimeUnavailable : IllegalStateException("Application runtime is unavail
  * independent Application custody; no genuine remote terminal route is supplied. */
 class RuntimeServices internal constructor(val files: FileWorkspace, val workspace: WorkspaceController,
     val editor: EditorService, val search: SearchService, val archives: RuntimeArchives, val connections: Connections, val newJobPolicy: JobPolicy,
-    private val knownPolicy: (JobId) -> Outcome<JobPolicy>, val terminals: ApplicationTerminals? = null, val remotes: RuntimeRemotes? = null) {
+    private val knownPolicy: (JobId) -> Outcome<JobPolicy>, val terminals: ApplicationTerminals? = null, val remotes: RuntimeRemotes? = null,
+    val jobCustody: ApplicationJobCustody? = null, internal val custodyLease: JobCustodyLease? = null,
+    val operations: dev.muntedcrocodile.filexplorer.operations.ApplicationOperations? = null) {
     /** Only actual IDs observed at admission in this runtime have a known policy here. Never
      * relabel restored jobs with the current default: their guarantee remains journal-owned. */
     fun submittedPolicy(id: JobId): Outcome<JobPolicy> = knownPolicy(id)
@@ -44,6 +46,7 @@ internal fun retainedOwnership(failure: Throwable): RetainedRuntimeFailure? {
 }
 internal fun interface RuntimeAssembler {
     val terminals: ApplicationTerminals? get() = null
+    val jobCustody: ApplicationJobCustody? get() = null
     suspend fun assemble(configuration: RuntimeConfiguration): ApplicationRuntime
 }
 
@@ -54,8 +57,19 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
     private val mutex = Mutex()
     private val mutable = MutableStateFlow(RuntimeStatus(RuntimePhase.CLOSED))
     val state: StateFlow<RuntimeStatus> = mutable.asStateFlow()
-    private var current: ApplicationRuntime? = null
+    @Volatile private var current: ApplicationRuntime? = null
     private var retainedFailure: Throwable? = null
+    private var custodyOnlyFailure = false
+    /** Available even after poison, cancelled opening, closed services or failed shutdown. */
+    suspend fun inspectJobCustody(limit: Int = 128): Outcome<ApplicationJobInspection> =
+        assembler.jobCustody?.inspect(limit) ?: Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Job custody integration unavailable"))
+    suspend fun acknowledgeJobAddressFacts(inspection: ApplicationJobInspection, disposition: AddressFactDisposition): Outcome<JobCustodyDispositionReceipt> =
+        assembler.jobCustody?.acknowledgeFacts(inspection, disposition) ?: Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Job custody integration unavailable"))
+    /** Metadata/read-only reconciliation from the ORIGINAL retained model, even after services close. */
+    fun operationAdmissions(): Outcome<List<dev.muntedcrocodile.filexplorer.operations.OperationAdmission>> =
+        current?.operationAdmissions() ?: Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "No original operation model retained"))
+    suspend fun reconcileOperationAdmission(attempt: String): Outcome<JobId> =
+        current?.reconcileOperationAdmission(attempt) ?: Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "No original operation model retained"))
     suspend fun open(configuration: RuntimeConfiguration = RuntimeConfiguration()): Outcome<ApplicationRuntime> = try {
         withContext(Dispatchers.IO) { mutex.withLock {
             if (mutable.value.phase == RuntimePhase.FAILED) return@withLock Outcome.Failed(mutable.value.failure!!)
@@ -63,6 +77,7 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
                 return@withLock if (mutable.value.configuration == configuration) Outcome.Success(it)
                 else Outcome.Failed(Failure(FailureCode.CONFLICT, "Shutdown and await the current owner before choosing a new configuration"))
             }
+            if (assembler.jobCustody?.holdsOwner() == true) return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT, "Prior job owner/address custody is retained"))
             mutable.value = RuntimeStatus(RuntimePhase.OPENING, configuration)
             try {
                 val runtime = assembler.assemble(configuration)
@@ -75,6 +90,10 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
                     retainedFailure = e
                     mutable.value = RuntimeStatus(RuntimePhase.FAILED, configuration,
                         Failure(FailureCode.IO, "Cancelled runtime opening retained uncertain ownership; replacement refused"))
+                } else if (assembler.jobCustody?.holdsOwner() == true) {
+                    custodyOnlyFailure = true
+                    mutable.value = RuntimeStatus(RuntimePhase.FAILED, configuration,
+                        Failure(FailureCode.AMBIGUOUS_OUTCOME, "Cancelled opening retained process-only job custody; inspect original owner"))
                 } else mutable.value = RuntimeStatus(RuntimePhase.CLOSED)
                 throw e
             }
@@ -86,10 +105,19 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
         } }
     } catch (e: CancellationException) { throw e }
     suspend fun shutdown(): Outcome<Unit> = withContext(NonCancellable + Dispatchers.IO) { mutex.withLock {
-        val runtime = current ?: return@withLock if (mutable.value.phase == RuntimePhase.FAILED) Outcome.Failed(mutable.value.failure!!) else Outcome.Success(Unit)
+        val runtime = current ?: return@withLock if (custodyOnlyFailure && assembler.jobCustody?.holdsOwner() != true) {
+            custodyOnlyFailure = false; mutable.value = RuntimeStatus(RuntimePhase.CLOSED); Outcome.Success(Unit)
+        } else if (mutable.value.phase == RuntimePhase.FAILED) Outcome.Failed(mutable.value.failure!!) else Outcome.Success(Unit)
         mutable.value = mutable.value.copy(phase = RuntimePhase.STOPPING)
         try {
-            runtime.shutdown(); current = null; mutable.value = RuntimeStatus(RuntimePhase.CLOSED); Outcome.Success(Unit)
+            runtime.shutdown()
+            if (assembler.jobCustody?.holdsOwner() == true) {
+                custodyOnlyFailure = true
+                val failure = Failure(FailureCode.AMBIGUOUS_OUTCOME, "Closed runtime retains unaccounted process-only job custody; replacement refused")
+                mutable.value = RuntimeStatus(RuntimePhase.FAILED, failure = failure); Outcome.Failed(failure)
+            } else {
+                custodyOnlyFailure = false; current = null; mutable.value = RuntimeStatus(RuntimePhase.CLOSED); Outcome.Success(Unit)
+            }
         } catch (_: Throwable) {
             val failure = Failure(FailureCode.IO, "Runtime shutdown needs attention; replacement refused")
             mutable.value = RuntimeStatus(RuntimePhase.FAILED, failure = failure); Outcome.Failed(failure)
@@ -116,6 +144,10 @@ class ApplicationRuntime internal constructor(private val services: RuntimeServi
         try { return task.await() }
         catch (failure: Throwable) { withContext(NonCancellable) { task.cancelAndJoin() }; throw failure }
     }
+    internal fun operationAdmissions(): Outcome<List<dev.muntedcrocodile.filexplorer.operations.OperationAdmission>> =
+        services.operations?.let { Outcome.Success(it.snapshots()) } ?: Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Operation model unavailable"))
+    internal suspend fun reconcileOperationAdmission(attempt: String): Outcome<JobId> =
+        services.operations?.reconcile(attempt) ?: Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Operation model unavailable"))
     internal suspend fun shutdown() = withContext(NonCancellable + Dispatchers.IO) {
         shutdownMutex.withLock {
             if (shutdownFailed) throw RuntimeUnavailable()

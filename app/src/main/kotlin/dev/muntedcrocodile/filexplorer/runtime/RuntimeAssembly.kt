@@ -16,6 +16,7 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
     private val journal: (Path) -> JobJournal, private val keys: CredentialKeys = AndroidKeyStoreKeys(),
     private val checkpoint: suspend (String) -> Unit = {}, private val admissionFault: (String) -> Unit = {},
     private val beforeClose: suspend (String) -> Unit = {}, override val terminals: ApplicationTerminals? = null) : RuntimeAssembler {
+    override val jobCustody = ApplicationJobCustody()
     companion object {
         fun android(context: Context): RuntimeAssembly {
             val app = context.applicationContext
@@ -58,11 +59,22 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                     owned.remove("workspace-store"); owned.add("workspace") { workspace.shutdown() }; checkpoint("workspace")
                     val archives = RuntimeArchives(files, private.directory("archives"), configuration.archives, admissionFault, configuration.jobs)
                     owned.add("archives") { archives.shutdown() }; checkpoint("archives")
-                    val durable = journal(private.directory("jobs")); owned.add("journal") { durable.close() }
-                    val engine = DurableJobEngine.open(registry, durable, configuration.jobs)
-                    owned.remove("journal"); owned.add("jobs") { engine.shutdown() }
+                    val lease = jobCustody.reserve().value()
+                    var durable: OwnedJobJournal? = null
+                    // Reserve cleanup BEFORE journal construction/factory recovery can have effects.
+                    owned.add("jobs") {
+                        val result = if (jobCustody.captured(lease)) jobCustody.quiesce(lease)
+                            else jobCustody.finishUnopened(lease) { durable?.close() }
+                        if (result is Outcome.Failed && !jobCustody.knownClosed(lease)) throw RuntimeUnavailable()
+                    }
+                    durable = OwnedJobJournal(journal(private.directory("jobs")))
+                    val engine = DurableJobEngine.open(registry, durable, configuration.jobs) { jobCustody.capture(lease, it) }
                     jobs.attach(engine); checkpoint("jobs")
-                    ApplicationRuntime(RuntimeServices(files, workspace, editor, SearchService(files), archives, connectionStore, configuration.jobs, jobs::policy, terminals, remotes)) { owned.close() }
+                    jobCustody.activate(lease)
+                    jobCustody.ready(lease).value()
+                    val operations = dev.muntedcrocodile.filexplorer.operations.ApplicationOperations(jobCustody, lease, files, configuration.jobs)
+                    owned.add("operations") { operations.shutdown() }
+                    ApplicationRuntime(RuntimeServices(files, workspace, editor, SearchService(files), archives, connectionStore, configuration.jobs, jobs::policy, terminals, remotes, jobCustody, lease, operations)) { owned.close() }
                         .also { opened = it }
                 } catch (failure: Throwable) {
                     withContext(NonCancellable) {
@@ -105,7 +117,7 @@ internal class ResourceStack(private val beforeClose: suspend (String) -> Unit =
     fun remove(name: String) { closers.remove(name) }
     suspend fun close() {
         var failed = false
-        val order = listOf("workspace", "workspace-store", "editor", "drafts", "jobs", "archives", "remotes", "connections", "journal", "root")
+        val order = listOf("operations", "workspace", "workspace-store", "editor", "drafts", "jobs", "archives", "remotes", "connections", "journal", "root")
         for (name in order) {
             val close = closers[name] ?: continue
             if (name == "root" && failed) continue // retain global exclusion if some ownership is uncertain
