@@ -27,6 +27,18 @@ interface StorageBackend {
      * Requires an explicit bound policy; default is refusal, never inspect/delete fallback. */
     suspend fun cleanupPublishedStage(stage: StagedObject, expectedAlias: ObjectEvidence, published: SourceObject,
         parent: DirectoryBinding, guarantee: MutationGuarantee): Outcome<MutationReceipt> = boundUnavailable()
+    /** ADR0008 ports never fallback from a failed strong operation. Returned addresses MUST be
+     * retained before additional suspension/query, even if cancellation wins result delivery.
+     * Availability is implemented ports only; grants/auth/flags remain call-time checks. */
+    fun observedPathCapabilities(): Set<ObservedPathVerb> = emptySet()
+    suspend fun openReadObserved(source: ObservedPathSource, offset: Long = 0): Outcome<ContentReader> = observedUnavailable()
+    suspend fun createFileObserved(parent: ObservedPathDirectory, rawName: String, operationId: String, maxDirectoryEntries: Int, afterOwnDirectoryRead: Boolean = false,
+        retain: suspend (ObservedPathOutput) -> Unit): Outcome<ObservedPathMutationReceipt> = observedUnavailable()
+    suspend fun openWriteObserved(output: ObservedPathOutput): Outcome<ObservedPathWriter> = observedUnavailable()
+    suspend fun openReplaceObserved(source: ObservedPathSource): Outcome<ObservedPathWriter> = observedUnavailable()
+    suspend fun renameObserved(source: ObservedPathSource, parent: ObservedPathDirectory, rawName: String,
+        destination: ObservedPathDestinationExpectation, maxDirectoryEntries: Int, afterOwnDirectoryRead: Boolean = false, retain: suspend (Location) -> Unit): Outcome<ObservedPathMutationReceipt> = observedUnavailable()
+    suspend fun deleteObserved(source: ObservedPathSource, maxDirectoryEntries: Int): Outcome<ObservedPathMutationReceipt> = observedUnavailable()
     suspend fun delete(source: SourceObject, guarantee: MutationGuarantee): Outcome<MutationReceipt>
     suspend fun setMode(source: SourceObject, mode: PosixMode): Outcome<DirectoryEntry>
     suspend fun setOwner(source: SourceObject, uid: Int?, gid: Int?): Outcome<DirectoryEntry>

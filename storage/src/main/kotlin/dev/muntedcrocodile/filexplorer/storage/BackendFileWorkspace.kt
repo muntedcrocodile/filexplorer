@@ -39,7 +39,10 @@ class BackendFileWorkspace(
             throw e
         }
     }
-    override suspend fun submit(request: OperationRequest) = withContext(io) { jobPort.submit(request) }
+    override suspend fun submit(request: OperationRequest): Outcome<JobId> {
+        val owned = request.freezeObservedPath()
+        return withContext(io) { jobPort.submit(owned) }
+    }
     override suspend fun observeJob(id: JobId, emit: suspend (JobSnapshot) -> Unit) = withContext(io) { jobPort.observe(id, emit) }
     override suspend fun jobs() = withContext(io) { jobPort.jobs() }
     override suspend fun controlJob(id: JobId, control: JobControl) = withContext(io) { jobPort.control(id, control) }

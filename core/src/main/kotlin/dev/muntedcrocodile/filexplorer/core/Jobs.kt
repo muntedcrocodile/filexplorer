@@ -17,7 +17,7 @@ data class TransferOptions(
 enum class ChecksumAlgorithm { SHA256, SHA512 }
 sealed interface OperationRequest {
     data class Copy(val sources: List<SourceObject>, val destinationDirectory: Location, val options: TransferOptions = TransferOptions(),
-        val expectedDestinationDirectory: DirectoryBinding? = null) : OperationRequest {
+        val expectedDestinationDirectory: DirectoryBinding? = null, val observedPath: ObservedPathConsent? = null) : OperationRequest {
         init { require(sources.isNotEmpty()) }
     }
     /** Cross-backend moves ALWAYS require destination read-back SHA-256 and unchanged,
@@ -26,16 +26,16 @@ sealed interface OperationRequest {
         val expectedDestinationDirectory: DirectoryBinding? = null) : OperationRequest {
         init { require(sources.isNotEmpty()) }
     }
-    data class Rename(val source: SourceObject, val newRawName: String, val expectedParent: DirectoryBinding? = null) : OperationRequest
+    data class Rename(val source: SourceObject, val newRawName: String, val expectedParent: DirectoryBinding? = null, val observedPath: ObservedPathConsent? = null) : OperationRequest
     /** UI must obtain explicit permanent-deletion confirmation for exactly these objects. */
-    data class Delete(val consent: PermanentDeletionConsent) : OperationRequest
-    data class Create(val parent: Location, val rawName: String, val kind: CreationKind, val expectedParent: DirectoryBinding? = null) : OperationRequest
+    data class Delete(val consent: PermanentDeletionConsent, val observedPath: ObservedPathConsent? = null) : OperationRequest
+    data class Create(val parent: Location, val rawName: String, val kind: CreationKind, val expectedParent: DirectoryBinding? = null, val observedPath: ObservedPathConsent? = null) : OperationRequest
     data class SetMode(val source: SourceObject, val mode: PosixMode) : OperationRequest
     data class SetOwner(val source: SourceObject, val owner: Principal?, val group: Principal?) : OperationRequest
     data class CreateLink(val parent: Location, val rawName: String, val target: LinkTarget, val expectedParent: DirectoryBinding? = null) : OperationRequest
     data class Checksum(val sources: List<SourceObject>, val algorithm: ChecksumAlgorithm) : OperationRequest
     /** Editor supplies durable staged bytes and expected version, never a blind overwrite. */
-    data class ReplaceContent(val source: SourceObject, val stagedContent: Location, val requireAtomic: Boolean) : OperationRequest
+    data class ReplaceContent(val source: SourceObject, val stagedContent: Location, val requireAtomic: Boolean, val observedPath: ObservedPathConsent? = null) : OperationRequest
 }
 enum class CreationKind { EMPTY_FILE, DIRECTORY }
 /** recursiveScope, when nonnull, is the explicitly confirmed COMPLETE tree membership including
@@ -90,7 +90,8 @@ data class TransferCheckpoint(
     val publishedObject: ObservedObject?,
     val sourceDeletionConfirmed: Boolean,
 ) { init { require(retainedBytes >= 0) } }
-data class JobConflict(val id: ConflictId, val source: SourceObject, val destination: ObservedObject)
+data class JobConflict(val id: ConflictId, val source: SourceObject, val destination: ObservedObject,
+    val observedPathDestination: ObservedPathSource? = null)
 data class ItemSnapshot(
     val id: ItemId,
     val source: Location?,
@@ -102,6 +103,7 @@ data class ItemSnapshot(
     val failures: List<Failure>,
     val metadataLosses: List<String>,
     val checksum: Digest? = null,
+    val observedPathResult: ObservedPathResult? = null,
 )
 data class JobSnapshot(
     val id: JobId,

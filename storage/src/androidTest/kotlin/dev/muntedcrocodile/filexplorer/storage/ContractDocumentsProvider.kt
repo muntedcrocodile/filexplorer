@@ -23,8 +23,24 @@ class ContractDocumentsProvider : DocumentsProvider() {
         const val VIRTUAL = "virtual:no-bytes"
         const val OUTSIDE = "outside:grant"
     }
-    private data class Node(val name: String, val mime: String, val flags: Int, val file: File?)
+    private data class Node(val name: String, val mime: String, val flags: Int, val file: File?, val created: Boolean = false)
     private val nodes = ConcurrentHashMap<String, Node>()
+    private var adjusted = false
+    private var duplicated = false
+    private var queryFailure = false
+    private var createCalls = 0; private var renameCalls = 0; private var deleteCalls = 0; private var writeCalls = 0
+    override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
+        if (method == "fixture_observed_control") {
+            adjusted = extras?.getBoolean("adjusted", false) ?: false
+            duplicated = extras?.getBoolean("duplicated", false) ?: false
+            queryFailure = extras?.getBoolean("queryFailure", false) ?: false
+            return Bundle()
+        }
+        if (method == "fixture_observed_status") return Bundle().apply {
+            putInt("created", createCalls); putInt("renamed", renameCalls); putInt("deleted", deleteCalls); putInt("writes", writeCalls)
+        }
+        return super.call(method, arg, extras)
+    }
     override fun onCreate(): Boolean {
         val storage = File(context!!.cacheDir, "contract-provider").apply { mkdirs() }
         nodes[ROOT] = Node("grant root", Doc.MIME_TYPE_DIR, Doc.FLAG_DIR_SUPPORTS_CREATE, null)
@@ -52,7 +68,10 @@ class ContractDocumentsProvider : DocumentsProvider() {
             }
         }
     }
-    override fun queryDocument(documentId: String, projection: Array<out String>?) = cursor(listOf(documentId), projection)
+    override fun queryDocument(documentId: String, projection: Array<out String>?): Cursor {
+        if (queryFailure && nodes[documentId]?.created == true) throw FileNotFoundException("Injected post-create query failure")
+        return cursor(listOf(documentId), projection)
+    }
     override fun queryChildDocuments(parentDocumentId: String, projection: Array<out String>?, sortOrder: String?): Cursor {
         if (parentDocumentId != ROOT) throw FileNotFoundException()
         return cursor(nodes.keys.filter { it != ROOT && it != OUTSIDE }.sorted(), projection)
@@ -62,9 +81,15 @@ class ContractDocumentsProvider : DocumentsProvider() {
         DocumentsContract.Path(null, if (childDocumentId == ROOT) listOf(ROOT) else listOf(ROOT, childDocumentId))
     override fun createDocument(parentDocumentId: String, mimeType: String, displayName: String): String {
         if (parentDocumentId != ROOT) throw FileNotFoundException()
+        createCalls++
         val id = "new:${UUID.randomUUID()}"
         val file = if (mimeType == Doc.MIME_TYPE_DIR) null else File(context!!.cacheDir, UUID.randomUUID().toString()).apply { createNewFile() }
-        nodes[id] = Node(displayName, mimeType, Doc.FLAG_SUPPORTS_WRITE or Doc.FLAG_SUPPORTS_DELETE or Doc.FLAG_SUPPORTS_RENAME, file)
+        val name = if (adjusted) "$displayName (provider)" else displayName
+        nodes[id] = Node(name, mimeType, Doc.FLAG_SUPPORTS_WRITE or Doc.FLAG_SUPPORTS_DELETE or Doc.FLAG_SUPPORTS_RENAME, file, true)
+        if (duplicated) {
+            val other = File(context!!.cacheDir, UUID.randomUUID().toString()).apply { createNewFile() }
+            nodes["new:${UUID.randomUUID()}"] = Node(name, mimeType, Doc.FLAG_SUPPORTS_WRITE or Doc.FLAG_SUPPORTS_DELETE or Doc.FLAG_SUPPORTS_RENAME, other, true)
+        }
         return id
     }
     override fun openDocument(documentId: String, mode: String, signal: CancellationSignal?): ParcelFileDescriptor {
@@ -78,8 +103,19 @@ class ContractDocumentsProvider : DocumentsProvider() {
             return pipe[0]
         }
         val node = nodes[documentId] ?: throw FileNotFoundException()
+        if (mode != "r") writeCalls++
         return ParcelFileDescriptor.open(node.file ?: throw FileNotFoundException(), ParcelFileDescriptor.parseMode(mode))
     }
-    override fun deleteDocument(documentId: String) { error("Backend must refuse unversioned deletion before provider call") }
-    override fun renameDocument(documentId: String, displayName: String): String { error("Backend must refuse unversioned rename before provider call") }
+    override fun deleteDocument(documentId: String) {
+        val node = nodes[documentId] ?: throw FileNotFoundException()
+        if (node.mime == Doc.MIME_TYPE_DIR) throw FileNotFoundException("No recursive fixture deletion")
+        deleteCalls++; if (node.file != null && !node.file.delete()) throw FileNotFoundException("Actual unlink failed")
+        nodes.remove(documentId)
+    }
+    override fun renameDocument(documentId: String, displayName: String): String {
+        val node = nodes[documentId] ?: throw FileNotFoundException()
+        if (node.mime == Doc.MIME_TYPE_DIR) throw FileNotFoundException("File-only fixture rename")
+        renameCalls++; val returned = "renamed:${UUID.randomUUID()}"
+        nodes[returned] = node.copy(name = displayName); nodes.remove(documentId); return returned
+    }
 }

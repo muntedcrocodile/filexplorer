@@ -16,22 +16,25 @@ internal data class WorkItem(var snapshot: ItemSnapshot, var stage: StagedObject
     var parentBinding: DirectoryBinding? = null, var sourceDirectoryEvidence: ObjectEvidence? = null,
     var sourceDeleted: Boolean = false, var finalDirectory: ObservedObject? = null,
     var finalDirectoryDurability: PublicationDurability = PublicationDurability.NOT_CONFIRMED, var finalDirectoryMetadata: DirectoryFinalMetadata? = null,
-    var publicationStage: PublicationStage? = null, var stageCleanup: StageCleanupState? = null)
+    var publicationStage: PublicationStage? = null, var stageCleanup: StageCleanupState? = null,
+    var observedOutput: ObservedPathOutput? = null, var observedReplacement: ObservedPathSource? = null)
 internal data class WorkJob(val id: JobId, val request: OperationRequest, val guarantee: MutationGuarantee,
     var state: JobState, val items: MutableList<WorkItem>, val conflicts: MutableList<JobConflict> = mutableListOf(),
-    val failures: MutableList<Failure> = mutableListOf(), var binding: DirectoryBinding? = null, val plan: RecursivePlan? = null) {
+    val failures: MutableList<Failure> = mutableListOf(), var binding: DirectoryBinding? = null, val plan: RecursivePlan? = null,
+    var observedParentProgress: ObservedPathDirectory? = null, var observedParentRead: Boolean = false) {
     fun snapshot() = JobSnapshot(id, request, state, items.map { it.snapshot }, conflicts.toList(), failures.toList())
 }
 
 /** Versioned bounded binary records with a checksum. No Java object deserialization or display-address parsing. */
 internal object JournalCodec {
-    fun encode(jobs: List<WorkJob>, version: Int = 4): ByteArray {
-        require(version in 3..4) // v3 writer retained for exact migration regression fixtures only.
+    fun encode(jobs: List<WorkJob>, version: Int = 5): ByteArray {
+        require(version >= 5 || jobs.none { it.request.observedPathConsent() != null }) { "Cannot drop observed-path authority into an older schema" }
+        require(version in 3..5) // v3/v4 writers retained for exact migration regression fixtures only.
         validate(jobs)
         val payload = object : ByteArrayOutputStream() {
             override fun write(b: Int) { require(count.toLong() + 33 <= 64L * 1024 * 1024); super.write(b) }
             override fun write(b: ByteArray, off: Int, len: Int) { require(count.toLong() + len + 32 <= 64L * 1024 * 1024); super.write(b, off, len) }
-        }.also { bytes -> Out(DataOutputStream(bytes)).apply {
+        }.also { bytes -> Out(DataOutputStream(bytes), version).apply {
             n(version); list(jobs) { job ->
                 s(job.id.value); request(job.request); s(job.guarantee.name); s(job.state.name)
                 list(job.items) { item ->
@@ -55,10 +58,15 @@ internal object JournalCodec {
                         }
                         opt(item.stageCleanup) { s(it.name) }
                     }
+                    if (version >= 5) {
+                        opt(v.observedPathResult, ::pathResult)
+                        opt(item.observedOutput) { s(it.backendId); s(it.operationId); location(it.location); opt(it.observed, ::pathObservation) }
+                        opt(item.observedReplacement, ::pathSource)
+                    }
                 }
-                list(job.conflicts) { s(it.id.value); source(it.source); observed(it.destination) }
+                list(job.conflicts) { s(it.id.value); source(it.source); observed(it.destination); if (version >= 5) opt(it.observedPathDestination, ::pathSource) }
                 list(job.failures, ::failure)
-                opt(job.binding, ::binding); opt(job.plan, ::plan)
+                opt(job.binding, ::binding); opt(job.plan, ::plan); if (version >= 5) { opt(job.observedParentProgress, ::pathDirectory); b(job.observedParentRead) }
             }
         } }.toByteArray()
         require(payload.size <= 64 * 1024 * 1024 - 32) { "Job journal size limit reached" }
@@ -70,7 +78,7 @@ internal object JournalCodec {
         require(MessageDigest.isEqual(bytes.copyOfRange(0, 32), MessageDigest.getInstance("SHA-256").digest(payload))) { "Corrupt job journal" }
         return In(DataInputStream(ByteArrayInputStream(payload))).run {
             val version = n()
-            require(version in 1..4) { "Unsupported journal version" }
+            require(version in 1..5) { "Unsupported journal version" }
             val jobs = list {
                 val id = JobId(s()); val request = request(version); val guarantee = MutationGuarantee.valueOf(s()); val state = JobState.valueOf(s())
                 val items = list {
@@ -84,11 +92,18 @@ internal object JournalCodec {
                         if (version >= 3) PublicationDurability.valueOf(s()) else PublicationDurability.NOT_CONFIRMED,
                         if (version >= 3) opt { DirectoryFinalMetadata(metadata { PosixMode(n()) }, metadata(::instant), metadata(::principal), metadata(::principal)) } else null,
                         if (version >= 4) opt { PublicationStage(StagedObject(s(), s(), location(), evidence()), PublicationStageDisposition.valueOf(s()), opt(::observed)) } else null,
-                        if (version >= 4) opt { StageCleanupState.valueOf(s()) } else null)
+                        if (version >= 4) opt { StageCleanupState.valueOf(s()) } else null).also { item ->
+                        if (version >= 5) {
+                            item.snapshot = item.snapshot.copy(observedPathResult = opt(::pathResult))
+                            item.observedOutput = opt { ObservedPathOutput(s(), s(), location(), opt(::pathObservation)) }
+                            item.observedReplacement = opt(::pathSource)
+                        }
+                    }
                 }.toMutableList()
                 WorkJob(id, request, guarantee, state, items,
-                    list { JobConflict(ConflictId(s()), source(), observed()) }.toMutableList(), list(::failure).toMutableList(),
-                    if (version >= 3) opt(::binding) else null, if (version >= 3) opt(::plan) else null)
+                    list { JobConflict(ConflictId(s()), source(), observed(), if (version >= 5) opt(::pathSource) else null) }.toMutableList(), list(::failure).toMutableList(),
+                    if (version >= 3) opt(::binding) else null, if (version >= 3) opt(::plan) else null,
+                    if (version >= 5) opt(::pathDirectory) else null, if (version >= 5) b() else false)
             }
             require(input.available() == 0); require(jobs.map { it.id }.distinct().size == jobs.size)
             validate(jobs)
@@ -100,6 +115,30 @@ internal object JournalCodec {
         for (job in jobs) {
             require(job.items.size <= 100_000 && job.items.map { it.snapshot.id }.distinct().size == job.items.size)
             require(job.items.all { it.snapshot.completedBytes >= 0 && (it.snapshot.totalBytes == null || it.snapshot.totalBytes!! >= 0) })
+            val observedConsent = job.request.observedPathConsent()
+            if (observedConsent != null) {
+                require(job.binding == null && job.plan == null)
+                require(observedConsent.sources.size <= observedConsent.limits.maxFiles)
+                val selected = when (val request = job.request) {
+                    is OperationRequest.Copy -> { require(request.expectedDestinationDirectory == null && observedConsent.parent?.location == request.destinationDirectory); request.sources }
+                    is OperationRequest.Create -> { require(request.expectedParent == null && request.kind == CreationKind.EMPTY_FILE && observedConsent.parent?.location == request.parent); emptyList() }
+                    is OperationRequest.Rename -> { require(request.expectedParent == null && observedConsent.parent != null); listOf(request.source) }
+                    is OperationRequest.Delete -> { require(request.consent.recursiveScope == null && observedConsent.parent == null); request.consent.sources }
+                    is OperationRequest.ReplaceContent -> { require(!request.requireAtomic && observedConsent.parent != null); listOf(request.source) }
+                    else -> error("Observed request outside file scope")
+                }
+                require(selected == observedConsent.sources.map { SourceObject(it.location, it.expected.evidence) })
+                require(selected.map { it.location }.distinct().size == selected.size)
+                require(job.items.size == maxOf(1, selected.size))
+                require(job.items.map { it.snapshot.source } == if (selected.isEmpty()) listOf(null) else selected.map { it.location })
+                job.observedParentProgress?.let { progress ->
+                    val original = observedConsent.parent ?: error("Parent progress without chosen parent")
+                    require(progress.location == original.location && progress.expected.rawName == original.expected.rawName)
+                    require(progress.expected.metadata.type == Metadata.Reported(EntryType.DIRECTORY))
+                    require(original.expected.evidence.objectToken == null || progress.expected.evidence.objectToken == original.expected.evidence.objectToken)
+                }
+                require(job.items.all { it.stage == null && it.publicationStage == null && it.abandoned.isEmpty() && !it.sourceDeleted && it.snapshot.checkpoint?.sourceDeletionConfirmed != true })
+            } else require(job.observedParentProgress == null && !job.observedParentRead && job.items.all { it.observedOutput == null && it.observedReplacement == null && it.snapshot.observedPathResult == null })
             for (item in job.items) {
                 item.publicationStage?.let { proof ->
                     require(proof.stage == item.stage)
@@ -132,7 +171,7 @@ internal object JournalCodec {
             }
         }
     }
-    private class Out(val output: DataOutputStream) {
+    private class Out(val output: DataOutputStream, val version: Int) {
         fun n(v: Int) = output.writeInt(v)
         fun l(v: Long) = output.writeLong(v)
         fun b(v: Boolean) = output.writeBoolean(v)
@@ -160,6 +199,21 @@ internal object JournalCodec {
                 metadata(node.mode) { n(it.bits) }; metadata(node.modified, ::instant); opt(node.linkText, ::s); metadata(node.owner, ::principal); metadata(node.group, ::principal)
             }
         }
+        fun entryMetadata(v: EntryMetadata) {
+            metadata(v.type) { s(it.name) }; metadata(v.mode) { n(it.bits) }; metadata(v.linkCount, ::l)
+            metadata(v.owner, ::principal); metadata(v.group, ::principal); metadata(v.sizeBytes, ::l)
+            metadata(v.modified, ::instant); metadata(v.accessed, ::instant); metadata(v.changed, ::instant); metadata(v.created, ::instant)
+            metadata(v.symlinkTarget, ::s); metadata(v.resolvedLocalPath) { s(it.value) }
+            metadata(v.inode) { s(it.toString()) }; metadata(v.device) { s(it.toString()) }
+            metadata(v.allocatedBlocks) { l(it.count); l(it.unitBytes) }
+        }
+        fun pathObservation(v: PathObservation) { s(v.rawName); evidence(v.evidence); entryMetadata(v.metadata) }
+        fun pathSource(v: ObservedPathSource) { location(v.location); pathObservation(v.expected) }
+        fun pathDirectory(v: ObservedPathDirectory) { location(v.location); pathObservation(v.expected) }
+        fun pathConsent(v: ObservedPathConsent) { list(v.sources, ::pathSource); opt(v.parent, ::pathDirectory); instant(v.acceptedAt)
+            n(v.limits.maxFiles); l(v.limits.maxBytes); n(v.limits.maxDirectoryEntries) }
+        fun pathResult(v: ObservedPathResult) { opt(v.actual, ::pathSource); opt(v.parentAfter, ::pathDirectory); list(v.checks) { s(it.name) }
+            opt(v.verification) { observed(it.destination); digest(it.digest); l(it.readBackBytes) }; s(v.durability.name); l(v.observedReadBytes) }
         fun source(v: SourceObject) { location(v.location); evidence(v.expected) }
         fun principal(v: Principal) { opt(v.numericId, ::l); opt(v.name, ::s) }
         fun link(v: LinkTarget) { when (v) {
@@ -181,7 +235,7 @@ internal object JournalCodec {
             is OperationRequest.SetOwner -> { n(7); source(v.source); opt(v.owner, ::principal); opt(v.group, ::principal) }
             is OperationRequest.CreateLink -> { n(8); location(v.parent); s(v.rawName); link(v.target); opt(v.expectedParent, ::binding) }
             is OperationRequest.ReplaceContent -> { n(9); source(v.source); location(v.stagedContent); b(v.requireAtomic) }
-        } }
+        }; if (version >= 5) opt(v.observedPathConsent(), ::pathConsent) }
         fun checkpoint(v: TransferCheckpoint) {
             s(v.itemId.value); observed(v.source); opt(v.destinationBefore, ::observed); opt(v.stagingObject, ::observed)
             l(v.retainedBytes); opt(v.retainedPrefixDigest, ::digest); s(v.phase.name)
@@ -218,6 +272,16 @@ internal object JournalCodec {
             nodes.forEachIndexed { index, node -> require(node.index == index && (node.parent == null || node.parent in 0 until index) && node.root in 0..index) }
             return RecursivePlan(nodes, limits, bytes, unknown)
         }
+        fun entryMetadata() = EntryMetadata(metadata { EntryType.valueOf(s()) }, metadata { PosixMode(n()) }, metadata(::l),
+            metadata(::principal), metadata(::principal), metadata(::l), metadata(::instant), metadata(::instant), metadata(::instant), metadata(::instant),
+            metadata(::s), metadata { AbsolutePath(s()) }, metadata { java.math.BigInteger(s()) }, metadata { java.math.BigInteger(s()) },
+            metadata { BlockCount(l(), l()) })
+        fun pathObservation() = PathObservation(s(), evidence(), entryMetadata())
+        fun pathSource() = ObservedPathSource(location(), pathObservation())
+        fun pathDirectory() = ObservedPathDirectory(location(), pathObservation())
+        fun pathConsent() = ObservedPathConsent(list(::pathSource), opt(::pathDirectory), instant(), ObservedPathLimits(n(), l(), n()))
+        fun pathResult() = ObservedPathResult(opt(::pathSource), opt(::pathDirectory), list { ObservedPathCheck.valueOf(s()) },
+            opt { VerificationReceipt(observed(), digest(), l()) }, ObservedPathDurability.valueOf(s()), l())
         fun source() = SourceObject(location(), evidence())
         fun principal() = Principal(opt(::l), opt(::s))
         fun link(): LinkTarget = when (n()) {
@@ -227,7 +291,7 @@ internal object JournalCodec {
         fun digest() = Digest(ChecksumAlgorithm.valueOf(s()), s())
         fun failure() = Failure(FailureCode.valueOf(s()), s(), opt { location() })
         fun options() = TransferOptions(CopyVerification.valueOf(s()), b(), b())
-        fun request(version: Int): OperationRequest = when (n()) {
+        fun request(version: Int): OperationRequest { val request = when (n()) {
             0 -> OperationRequest.Create(location(), s(), CreationKind.valueOf(s()), if (version >= 3) opt(::binding) else null)
             1 -> OperationRequest.Checksum(list(::source), ChecksumAlgorithm.valueOf(s()))
             2 -> OperationRequest.Copy(list(::source), location(), options(), if (version >= 3) opt(::binding) else null)
@@ -239,6 +303,17 @@ internal object JournalCodec {
             8 -> OperationRequest.CreateLink(location(), s(), link(), if (version >= 3) opt(::binding) else null)
             9 -> OperationRequest.ReplaceContent(source(), location(), b())
             else -> error("Invalid request")
+        }
+            val consent = if (version >= 5) opt(::pathConsent) else null
+            if (consent == null) return request
+            return when (request) {
+                is OperationRequest.Copy -> request.copy(observedPath = consent)
+                is OperationRequest.Create -> request.copy(observedPath = consent)
+                is OperationRequest.Rename -> request.copy(observedPath = consent)
+                is OperationRequest.Delete -> request.copy(observedPath = consent)
+                is OperationRequest.ReplaceContent -> request.copy(observedPath = consent)
+                else -> error("Observed consent on unsupported request")
+            }
         }
         fun checkpoint() = TransferCheckpoint(ItemId(s()), observed(), opt(::observed), opt(::observed), l(), opt(::digest), TransferPhase.valueOf(s()),
             list { PhaseRecord(TransferPhase.valueOf(s()), instant(), opt(::instant)) },

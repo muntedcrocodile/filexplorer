@@ -31,6 +31,7 @@ class DocumentBackendDeviceTest : InstrumentationTestCase() {
         workspace = BackendFileWorkspace(BackendRegistry(listOf(backend)))
     }
     override fun tearDown() {
+        runCatching { observedControl() }
         runCatching { instrumentation.targetContext.contentResolver.releasePersistableUriPermission(tree, flags) }
         super.tearDown()
     }
@@ -71,4 +72,82 @@ class DocumentBackendDeviceTest : InstrumentationTestCase() {
         instrumentation.targetContext.contentResolver.releasePersistableUriPermission(tree, flags)
         assertEquals(FailureCode.REVOKED_GRANT, (workspace.inspect(stage.location) as Outcome.Failed).failure.code)
     }
+    private fun fixtureCall(method: String, extras: android.os.Bundle = android.os.Bundle()): android.os.Bundle {
+        instrumentation.uiAutomation.adoptShellPermissionIdentity("android.permission.MANAGE_DOCUMENTS")
+        return try { instrumentation.targetContext.contentResolver.call(tree, method, null, extras) ?: android.os.Bundle() }
+        finally { instrumentation.uiAutomation.dropShellPermissionIdentity() }
+    }
+    private fun observedControl(adjusted: Boolean = false, duplicated: Boolean = false, queryFailure: Boolean = false) {
+        fixtureCall("fixture_observed_control", android.os.Bundle().apply { putBoolean("adjusted", adjusted); putBoolean("duplicated", duplicated); putBoolean("queryFailure", queryFailure) })
+    }
+    private suspend fun observedParent(): ObservedPathDirectory = value(backend.inspect(location(ContractDocumentsProvider.ROOT))).let { ObservedPathDirectory(it.location, PathObservation.from(it)) }
+    /** Actual provider/file/descriptor scenarios; SOURCES COMPILED ONLY in worker validation. */
+    fun testObservedNewWriteTruncateRenameChangedUriAndDeleteHaveActualBytesAndUnknownDurability() = runBlocking {
+        observedControl(); var ticket: ObservedPathOutput? = null
+        val name = "observed-${System.nanoTime()}"
+        val created = value(backend.createFileObserved(observedParent(), name, "explicit-file-operation", 10_000) { ticket = it })
+        assertEquals(ObservedPathDurability.NOT_CONFIRMED, created.result.durability)
+        assertTrue(ObservedPathCheck.PROVIDER_NEW_DOCUMENT in created.result.checks)
+        assertFalse(ObservedPathCheck.LOCAL_EXCLUSIVE_CREATE in created.result.checks)
+        assertNull(created.result.actual!!.expected.evidence.revisionToken)
+        val written = value(backend.openWriteObserved(ticket!!)).use { writer -> writer.write("long original provider bytes".toByteArray()); writer.finish() }
+        assertTrue(backend.openWriteObserved(ticket!!) is Outcome.Failed)
+        val initial = written.result.actual!!
+        assertEquals(FailureCode.UNSUPPORTED, (backend.delete(SourceObject(initial.location, initial.expected.evidence), MutationGuarantee.CHECKED) as Outcome.Failed).failure.code)
+        val replaced = value(backend.openReplaceObserved(initial)).use { writer -> writer.write(byteArrayOf(88)); writer.finish() }
+        val current = replaced.result.actual!!
+        value(backend.openReadObserved(current)).use { reader -> val bytes = ByteArray(8); assertEquals(1, reader.read(bytes)); assertEquals(88.toByte(), bytes[0]); assertEquals(-1, reader.read(bytes)) }
+        var returned: Location? = null
+        val renamed = value(backend.renameObserved(current, observedParent(), "$name-renamed", ObservedPathDestinationExpectation.Absent, 10_000) { returned = it })
+        assertEquals(returned, renamed.result.actual!!.location); assertFalse(current.location == returned)
+        assertEquals(tree.toString(), (returned as Location.Document).grantUri)
+        value(backend.openReadObserved(renamed.result.actual!!)).use { reader -> val buffer = ByteArray(2); assertEquals(1, reader.read(buffer)); assertEquals(88.toByte(), buffer[0]) }
+        val deleted = value(backend.deleteObserved(renamed.result.actual!!, 10_000))
+        assertNull(deleted.result.actual); assertTrue(ObservedPathCheck.POST_DELETE_ADDRESS_ABSENT in deleted.result.checks)
+        val children = mutableListOf<DirectoryEntry>(); value(backend.list(location(ContractDocumentsProvider.ROOT)) { if (it is ListingEvent.Entries) children += it.entries })
+        assertFalse(children.any { it.location == returned })
+    }
+    fun testObservedAdjustedOrDuplicateCreateRetainsActualUriWithoutAnyWritingOrCleanup() = runBlocking {
+        for (duplicate in listOf(false, true)) {
+            observedControl(adjusted = !duplicate, duplicated = duplicate)
+            val before = fixtureCall("fixture_observed_status"); var retained: ObservedPathOutput? = null
+            val result = backend.createFileObserved(observedParent(), "unusual-${System.nanoTime()}", "explicit-adjusted-create", 10_000) { retained = it }
+            assertEquals(FailureCode.AMBIGUOUS_OUTCOME, (result as Outcome.Failed).failure.code); assertNotNull(retained)
+            val actual = value(backend.inspect(retained!!.location)); assertEquals(0L, actual.metadata.sizeBytes.valueOrNull())
+            val after = fixtureCall("fixture_observed_status"); assertEquals(before.getInt("writes"), after.getInt("writes")); assertEquals(before.getInt("deleted"), after.getInt("deleted"))
+            assertTrue(backend.openWriteObserved(retained!!) is Outcome.Failed)
+        }
+        observedControl()
+    }
+    fun testObservedReturnedUriSurvivesPostCreateQueryFailureButCannotBeAdoptedAsFreshWriter() = runBlocking {
+        observedControl(queryFailure = true); var retained: ObservedPathOutput? = null
+        val result = backend.createFileObserved(observedParent(), "unqueryable-${System.nanoTime()}", "retained-address-before-query", 10_000) { retained = it }
+        assertEquals(FailureCode.AMBIGUOUS_OUTCOME, (result as Outcome.Failed).failure.code)
+        assertNotNull(retained); assertNull(retained!!.observed)
+        assertTrue(DocumentsContract.getDocumentId(Uri.parse((retained!!.location as Location.Document).documentUri)).startsWith("new:"))
+        observedControl(); assertEquals(0L, value(backend.inspect(retained!!.location)).metadata.sizeBytes.valueOrNull())
+        assertTrue(backend.openWriteObserved(retained!!) is Outcome.Failed)
+    }
+    fun testObservedOriginalAvailableTokenAndTypeChecksNeverClearMissingOrChangedExpectations() = runBlocking {
+        observedControl(); var ticket: ObservedPathOutput? = null
+        value(backend.createFileObserved(observedParent(), "token-${System.nanoTime()}", "token-check-create", 10_000) { ticket = it })
+        val original = value(backend.inspect(ticket!!.location)).let { ObservedPathSource(it.location, PathObservation.from(it)) }
+        val before = fixtureCall("fixture_observed_status").getInt("writes")
+        val changed = original.copy(expected = original.expected.copy(evidence = original.expected.evidence.copy(objectToken = "changed-original-token")))
+        assertEquals(FailureCode.CHANGED, (backend.openReplaceObserved(changed) as Outcome.Failed).failure.code)
+        val missing = original.copy(expected = original.expected.copy(evidence = original.expected.evidence.copy(revisionToken = "previously-available-revision")))
+        assertEquals(FailureCode.UNSUPPORTED, (backend.openReplaceObserved(missing) as Outcome.Failed).failure.code)
+        val root = value(backend.inspect(location(ContractDocumentsProvider.ROOT))).let { ObservedPathSource(it.location, PathObservation.from(it)) }
+        assertEquals(FailureCode.UNSUPPORTED, (backend.deleteObserved(root, 10_000) as Outcome.Failed).failure.code)
+        assertEquals(before, fixtureCall("fixture_observed_status").getInt("writes"))
+    }
+    fun testObservedGrantRevocationStillRefusesFreshWriterWithoutBypassOrAdoption() = runBlocking {
+        observedControl(); var ticket: ObservedPathOutput? = null
+        value(backend.createFileObserved(observedParent(), "revoke-${System.nanoTime()}", "explicit-revoked-output", 10_000) { ticket = it })
+        val before = fixtureCall("fixture_observed_status").getInt("writes")
+        instrumentation.targetContext.contentResolver.releasePersistableUriPermission(tree, flags)
+        assertEquals(FailureCode.REVOKED_GRANT, (backend.openWriteObserved(ticket!!) as Outcome.Failed).failure.code)
+        assertEquals(before, fixtureCall("fixture_observed_status").getInt("writes"))
+    }
+
 }

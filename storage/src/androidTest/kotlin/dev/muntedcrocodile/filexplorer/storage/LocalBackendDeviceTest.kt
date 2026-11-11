@@ -187,4 +187,30 @@ class LocalBackendDeviceTest : InstrumentationTestCase() {
         assertEquals(setOf("target"), directory.list()!!.toSet()); assertEquals("new bytes", old.readText())
     }
 
+    /** Actual Local ports acceptance source, NOT executed in host/worker validation. */
+    fun testExplicitObservedLocalFileOperationsKeepKnownFactsAndNeverClaimDurability() = runBlocking {
+        suspend fun parent() = value(backend.inspect(location(directory))).let { ObservedPathDirectory(it.location, PathObservation.from(it)) }
+        suspend fun source(file: File) = value(backend.inspect(location(file))).let { ObservedPathSource(it.location, PathObservation.from(it)) }
+        var ticket: ObservedPathOutput? = null
+        val created = value(backend.createFileObserved(parent(), "observed β🙂", "explicit-local-file", 100) { ticket = it })
+        assertEquals(ObservedPathDurability.NOT_CONFIRMED, created.result.durability)
+        val written = value(backend.openWriteObserved(ticket!!)).use { writer -> writer.write(byteArrayOf(0, 1, -1, 10)); writer.finish() }
+        assertTrue(backend.openWriteObserved(ticket!!) is Outcome.Failed)
+        assertNotNull(written.result.actual!!.expected.evidence.objectToken) // genuinely reported, not cleared for this choice
+        val file = File(directory, "observed β🙂")
+        val original = source(file)
+        val wrong = original.copy(expected = original.expected.copy(evidence = original.expected.evidence.copy(revisionToken = "not-the-original-revision")))
+        assertEquals(FailureCode.CHANGED, (backend.openReplaceObserved(wrong) as Outcome.Failed).failure.code)
+        val replaced = value(backend.openReplaceObserved(original)).use { writer -> writer.write(byteArrayOf(9)); writer.finish() }
+        assertEquals(ObservedPathDurability.NOT_CONFIRMED, replaced.result.durability); assertEquals(1, file.length().toInt())
+        assertEquals(9.toByte(), file.readBytes().single())
+        var returned: Location? = null
+        val renamed = value(backend.renameObserved(source(file), parent(), "renamed-observed", ObservedPathDestinationExpectation.Absent, 100) { returned = it })
+        assertEquals(location(File(directory, "renamed-observed")), returned); assertEquals(returned, renamed.result.actual!!.location)
+        assertFalse(file.exists()); assertEquals(9.toByte(), File(directory, "renamed-observed").readBytes().single())
+        val deleted = value(backend.deleteObserved(source(File(directory, "renamed-observed")), 100))
+        assertTrue(ObservedPathCheck.POST_DELETE_ADDRESS_ABSENT in deleted.result.checks); assertEquals(ObservedPathDurability.NOT_CONFIRMED, deleted.result.durability)
+        assertTrue(directory.list()!!.isEmpty())
+    }
+
 }

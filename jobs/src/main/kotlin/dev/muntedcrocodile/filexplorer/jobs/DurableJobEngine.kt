@@ -58,7 +58,7 @@ class DurableJobEngine private constructor(
                     val outputNeedsBinding = job.request is OperationRequest.Copy || job.request is OperationRequest.Move ||
                         job.request is OperationRequest.Create || job.request is OperationRequest.CreateLink ||
                         job.request is OperationRequest.Rename || job.request is OperationRequest.ReplaceContent
-                    if (outputNeedsBinding && job.binding == null) {
+                    if (outputNeedsBinding && job.binding == null && job.request.observedPathConsent() == null) {
                         for (item in job.items.filter { it.snapshot.state !in settledItems }) {
                             uncertain = true
                             item.snapshot = item.snapshot.copy(state = ItemState.NEEDS_ATTENTION,
@@ -66,7 +66,7 @@ class DurableJobEngine private constructor(
                         }
                         if (uncertain) job.state = JobState.NEEDS_ATTENTION
                     }
-                    val unknownPublished = job.items.any { it.snapshot.checkpoint?.publishedObject != null && it.publicationStage == null }
+                    val unknownPublished = job.request.observedPathConsent() == null && job.items.any { it.snapshot.checkpoint?.publishedObject != null && it.publicationStage == null }
                     if (unknownPublished && job.state !in terminalJobs && job.items.any { it.snapshot.state !in settledItems }) {
                         uncertain = true
                         job.state = JobState.NEEDS_ATTENTION
@@ -75,7 +75,7 @@ class DurableJobEngine private constructor(
                     }
                     for (item in job.items) {
                         if (item.snapshot.state in settledItems) continue
-                        if (item.intent != null || item.snapshot.checkpoint?.phase == TransferPhase.DELETING_SOURCE ||
+                        if (item.intent != null || (job.request.observedPathConsent() != null && item.observedOutput != null) || item.snapshot.checkpoint?.phase == TransferPhase.DELETING_SOURCE ||
                             (item.snapshot.checkpoint?.phase == TransferPhase.PUBLISHING && item.publicationStage == null)) {
                             uncertain = true
                             item.snapshot = item.snapshot.copy(state = ItemState.NEEDS_ATTENTION,
@@ -105,15 +105,15 @@ class DurableJobEngine private constructor(
         private val settledItems = setOf(ItemState.COMPLETED, ItemState.SKIPPED, ItemState.CANCELLED, ItemState.FAILED)
         private val terminalJobs = setOf(JobState.COMPLETED, JobState.PARTIALLY_COMPLETED, JobState.FAILED, JobState.CANCELLED)
     }
-    private fun commit() {
-        requireUsable()
+    private fun commit(permitClosingCapture: Boolean = false) {
+        if (!permitClosingCapture || unusable) requireUsable()
         try { journal.save(JournalCodec.encode(records.values.toList())) }
         catch (e: Exception) { unusable = true; throw JournalFault(e) }
         snapshots.value = records.mapValues { it.value.snapshot() }
     }
     private class JournalFault(cause: Throwable) : IOException("Job persistence failed", cause)
     private fun requireUsable() {
-        if (unusable) throw JournalFault(IOException("Job owner is closed or persistence failed; reopen journal"))
+        if (unusable || closing.get()) throw JournalFault(IOException("Job owner is closed or persistence failed; reopen journal"))
     }
     private class Rejected(val failure: Failure) : Exception()
     private class Stop : Exception()
@@ -130,14 +130,26 @@ class DurableJobEngine private constructor(
         strong(it.evidence, source.expected, source.location)
     }
     private suspend fun <T> port(action: suspend () -> T): Outcome<T> = try {
-        if (unusable) reject(FailureCode.IO, "Job engine is closed or persistence failed; reopen journal")
+        if (unusable || closing.get()) reject(FailureCode.IO, "Job engine is closed or persistence failed; reopen journal")
         Outcome.Success(action())
     } catch (e: Rejected) { Outcome.Failed(e.failure) }
+      catch (e: ObservedPathFailure) { Outcome.Failed(e.failure) }
       catch (e: IOException) { Outcome.Failed(Failure(FailureCode.IO, "Job journal unavailable")) }
       catch (_: IllegalArgumentException) { Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Invalid job request or binding")) }
 
-    override suspend fun submit(request: OperationRequest): Outcome<JobId> = port { submitFrozen(freezeRequest(request)) }
+    override suspend fun submit(request: OperationRequest): Outcome<JobId> = port { submitFrozen(freezeRequest(request.freezeObservedPath())) }
+    private suspend fun submitObserved(request: OperationRequest): JobId {
+        val items = observedExecutor.prepare(request)
+        val id = JobId(UUID.randomUUID().toString())
+        mutex.withLock {
+            requireUsable(); if (records.size >= 1000) reject(FailureCode.INVALID_INPUT, "Job history limit reached")
+            records[id] = WorkJob(id, request, policy.mutationGuarantee, JobState.QUEUED, items)
+            commit()
+        }
+        wake.trySend(Unit); return id
+    }
     private suspend fun submitFrozen(request: OperationRequest): JobId {
+        if (request.observedPathConsent() != null) return submitObserved(request)
         var editorInput: ObservedObject? = null
         val sources = when (request) {
             is OperationRequest.Copy -> request.sources
@@ -240,6 +252,8 @@ class DurableJobEngine private constructor(
             when (control) {
                 JobControl.Pause -> {
                     if (job.state !in setOf(JobState.QUEUED, JobState.RUNNING)) reject(FailureCode.INVALID_INPUT, "Job cannot pause")
+                    if (job.request.observedPathConsent() != null && job.items.any { it.snapshot.state !in settledItems && (it.intent != null || it.observedOutput != null) })
+                        reject(FailureCode.UNSUPPORTED, "Observed output/mutation has started; pause cannot safely reopen its writer. Cancel retains attention instead")
                     job.state = JobState.PAUSED
                     job.items.filter { it.snapshot.state == ItemState.RUNNING }.forEach { it.snapshot = it.snapshot.copy(state = ItemState.PAUSED) }
                 }
@@ -260,7 +274,7 @@ class DurableJobEngine private constructor(
                         is ConflictResolution.KeepBoth -> {
                             if (resolution.newRawName.isEmpty() || resolution.newRawName in setOf(".", "..") || '\u0000' in resolution.newRawName)
                                 reject(FailureCode.INVALID_INPUT, "Invalid new name")
-                            item.name = resolution.newRawName; item.replacement = null; item.snapshot = item.snapshot.copy(state = ItemState.PENDING)
+                            item.name = resolution.newRawName; item.replacement = null; item.observedReplacement = null; item.snapshot = item.snapshot.copy(state = ItemState.PENDING)
                         }
                     }
                     job.conflicts.remove(conflict)
@@ -273,17 +287,44 @@ class DurableJobEngine private constructor(
         if (control == JobControl.Pause || control == JobControl.Cancel) active.first { it != id }
         Unit
     }
+    /** Bounded current-process inspection bypasses ONLY the read admission gate. Never saves,
+     * changes job state or authorizes effects. No survival after failed storage/process loss. */
+    suspend fun emergencyObservedCustody(limit: Int = 128): Outcome<ObservedPathCustodySnapshot> {
+        if (limit !in 1..1000) return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Emergency custody limit must be 1..1000"))
+        return mutex.withLock {
+            val found = ArrayList<ObservedPathCustody>()
+            for (job in records.values) for (item in job.items) {
+                val output = item.observedOutput ?: continue
+                val operation = when (job.request) {
+                    is OperationRequest.Copy -> ObservedPathCustodyOperation.COPY
+                    is OperationRequest.Create -> ObservedPathCustodyOperation.CREATE
+                    is OperationRequest.Rename -> ObservedPathCustodyOperation.RENAME
+                    is OperationRequest.ReplaceContent -> ObservedPathCustodyOperation.REPLACE_CONTENT
+                    else -> continue
+                }
+                if (found.size == limit) return@withLock Outcome.Success(ObservedPathCustodySnapshot(found.toList(), true))
+                found += ObservedPathCustody(job.id, item.snapshot.id, operation, output.backendId, output.operationId, output.location, output.observed)
+            }
+            Outcome.Success(ObservedPathCustodySnapshot(found.toList(), false))
+        }
+    }
     /** Quiesces this owner before releasing its journal lock. An interrupted mutation remains intent-marked. */
     suspend fun shutdown() = withContext(NonCancellable + Dispatchers.IO) {
         if (!closing.compareAndSet(false, true)) return@withContext
-        unusable = true
-        worker.cancelAndJoin(); active.value = null; scope.cancel(); journal.close()
+        worker.cancelAndJoin(); active.value = null; scope.cancel(); unusable = true; journal.close()
     }
     private suspend fun running(job: WorkJob) {
         currentCoroutineContext().ensureActive()
         mutex.withLock { requireUsable(); if (job.state != JobState.RUNNING) throw Stop() }
     }
     private suspend fun change(action: () -> Unit) = mutex.withLock { requireUsable(); action(); commit() }
+    /** Known actual returned addresses are retained while shutdown waits for this worker.
+     * A poisoned journal still refuses saves; this never bypasses a persistence failure. */
+    private suspend fun captureObserved(action: () -> Unit) = withContext(NonCancellable) { mutex.withLock {
+        action(); commit(permitClosingCapture = true)
+    } }
+    private val observedExecutor by lazy { ObservedPathExecutor(registry, ::change, ::captureObserved, ::running) }
+
     private suspend fun phase(job: WorkJob, item: WorkItem, phase: TransferPhase, intent: String? = null) {
         change {
             if (phase != TransferPhase.FINISHED && job.state != JobState.RUNNING) throw Stop()
@@ -303,23 +344,25 @@ class DurableJobEngine private constructor(
                 if (item.intent != null) reject(FailureCode.AMBIGUOUS_OUTCOME, "Unresolved mutation intent cannot be replayed", item.snapshot.source)
                 change { item.snapshot = item.snapshot.copy(state = ItemState.RUNNING) }
                 when (val request = job.request) {
-                    is OperationRequest.Create -> create(job, item, request)
+                    is OperationRequest.Create -> if (request.observedPath != null) observedExecutor.execute(job, item, index) else create(job, item, request)
                     is OperationRequest.Checksum -> checksum(job, item, request.sources[index], request.algorithm)
-                    is OperationRequest.Copy -> transfer(job, item, request.sources[index], request.destinationDirectory, request.options, false)
+                    is OperationRequest.Copy -> if (request.observedPath != null) observedExecutor.execute(job, item, index) else transfer(job, item, request.sources[index], request.destinationDirectory, request.options, false)
                     is OperationRequest.Move -> transfer(job, item, request.sources[index], request.destinationDirectory, request.options, true)
-                    is OperationRequest.Delete -> delete(job, item, request.consent.sources[index])
-                    is OperationRequest.Rename -> rename(job, item, request)
+                    is OperationRequest.Delete -> if (request.observedPath != null) observedExecutor.execute(job, item, index) else delete(job, item, request.consent.sources[index])
+                    is OperationRequest.Rename -> if (request.observedPath != null) observedExecutor.execute(job, item, index) else rename(job, item, request)
                     is OperationRequest.SetMode -> setMode(job, item, request)
                     is OperationRequest.SetOwner -> setOwner(job, item, request)
                     is OperationRequest.CreateLink -> createLink(job, item, request)
-                    is OperationRequest.ReplaceContent -> replaceContent(job, item, request)
+                    is OperationRequest.ReplaceContent -> if (request.observedPath != null) observedExecutor.execute(job, item, index) else replaceContent(job, item, request)
                 }
             } catch (e: Stop) { break }
+              catch (e: ObservedPathYield) { break }
               catch (e: JournalFault) { throw e }
               catch (e: CancellationException) { throw e }
               catch (e: Exception) {
-                val failure = if (e is Rejected) e.failure else Failure(FailureCode.IO, "Job IO failed", item.snapshot.source)
-                change { item.snapshot = item.snapshot.copy(state = ItemState.NEEDS_ATTENTION, failures = item.snapshot.failures + failure) }
+                val failure = when (e) { is Rejected -> e.failure; is ObservedPathFailure -> e.failure; else -> null } ?: Failure(FailureCode.IO, "Job IO failed", item.snapshot.source)
+                change { item.snapshot = item.snapshot.copy(state = ItemState.NEEDS_ATTENTION, failures = item.snapshot.failures + failure)
+                    if (job.request.observedPathConsent() != null) job.state = JobState.NEEDS_ATTENTION }
             }
         }
         change {
@@ -876,8 +919,9 @@ class DurableJobEngine private constructor(
               catch (e: JournalFault) { throw e }
               catch (e: CancellationException) { throw e }
               catch (e: Exception) {
-                val failure = if (e is Rejected) e.failure else Failure(FailureCode.IO, "Recursive node IO failed", node.source.location)
-                change { item.snapshot = item.snapshot.copy(state = ItemState.NEEDS_ATTENTION, failures = item.snapshot.failures + failure) }
+                val failure = when (e) { is Rejected -> e.failure; is ObservedPathFailure -> e.failure; else -> null } ?: Failure(FailureCode.IO, "Recursive node IO failed", node.source.location)
+                change { item.snapshot = item.snapshot.copy(state = ItemState.NEEDS_ATTENTION, failures = item.snapshot.failures + failure)
+                    if (job.request.observedPathConsent() != null) job.state = JobState.NEEDS_ATTENTION }
             }
         }
         for (root in plan.nodes.filter { it.parent == null }) {

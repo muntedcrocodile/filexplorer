@@ -247,4 +247,203 @@ class DocumentStorageBackend(private val resolver: ContentResolver) : StorageBac
     override suspend fun setModified(source: SourceObject, time: Instant): Outcome<DirectoryEntry> = noPosix(source.location)
     override suspend fun createLink(parent: Location, rawName: String, target: LinkTarget, guarantee: MutationGuarantee): Outcome<DirectoryEntry> = noPosix(parent)
     private fun noPosix(location: Location) = Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Document API has no POSIX/link/time setter", location))
+    override fun observedPathCapabilities() = ObservedPathVerb.entries.toSet()
+    private val observedFreshDocs = ConcurrentHashMap<Location, ObservedPathOutput>()
+    private suspend fun observedFile(source: ObservedPathSource, write: Boolean = false): Row {
+        val loc = document(source.location); authorize(loc, write)
+        return query(loc).also {
+            checkObserved(it.entry, source)
+            if (it.entry.metadata.type != Metadata.Reported(EntryType.REGULAR_FILE) || it.flags and Doc.FLAG_VIRTUAL_DOCUMENT != 0)
+                unsupported("Observed SAF scope is ordinary byte files only")
+        }
+    }
+    private suspend fun observedDirectory(parent: ObservedPathDirectory, afterOwnDirectoryRead: Boolean = false): Row {
+        val loc = document(parent.location); authorize(loc, write = true)
+        return query(loc).also {
+            if (it.mime != Doc.MIME_TYPE_DIR) unsupported("Chosen observed SAF parent is not a directory")
+            checkObserved(it.entry, ObservedPathSource(parent.location, parent.expected), afterRead = afterOwnDirectoryRead)
+        }
+    }
+    private suspend fun observedChildren(parent: Location, limit: Int): List<DirectoryEntry> {
+        require(limit in 1..100_000)
+        val entries = ArrayList<DirectoryEntry>(); val seen = HashSet<Location>(); var text = 0L
+        list(parent) { event -> when (event) {
+            is ListingEvent.Incomplete -> throw StorageFailure(event.failure)
+            is ListingEvent.Entries -> for (entry in event.entries) {
+                if (entries.size >= limit) unsupported("SAF complete-name scan budget exhausted")
+                text += entry.rawName.length.toLong() + entry.location.toString().length + (entry.evidence.objectToken?.length ?: 0)
+                if (text > 8L * 1024 * 1024) unsupported("SAF complete-name scan text budget exhausted")
+                if (!seen.add(entry.location)) fail(FailureCode.CHANGED, "Repeated child address in SAF listing")
+                entries += entry
+            }
+            else -> Unit
+        } }.get()
+        return entries
+    }
+    private suspend fun checkReturnedParent(location: Location.Document, parent: ObservedPathDirectory) {
+        authorize(location, true)
+        val actual = this.parent(location).get() as? ParentNavigation.Available
+            ?: unsupported("Provider cannot establish returned document parent")
+        if (actual.location != parent.location) fail(FailureCode.AMBIGUOUS_OUTCOME, "Returned SAF document is not in the chosen parent")
+    }
+    private fun observedResult(actual: DirectoryEntry?, parent: DirectoryEntry?, checks: List<ObservedPathCheck>) =
+        ObservedPathMutationReceipt(ObservedPathResult(actual?.let { ObservedPathSource(it.location, PathObservation.from(it)) },
+            parent?.let { ObservedPathDirectory(it.location, PathObservation.from(it)) }, checks + listOf(ObservedPathCheck.GRANT_AND_ANCESTRY)))
+    override suspend fun openReadObserved(source: ObservedPathSource, offset: Long): Outcome<ContentReader> = resourceIo { guarded(source.location) {
+        if (offset != 0L) unsupported("Observed SAF reads are not resumable snapshots")
+        observedFile(source)
+        // Original supplied tokens stay intact; never call the nullable-evidence read as a bypass.
+        val loc = document(source.location)
+        val parcel = providerIo { signal -> resolver.openFileDescriptor(Uri.parse(loc.documentUri), "r", signal) }
+            ?: fail(FailureCode.IO, "Provider returned no observed input descriptor")
+        val stream = ParcelFileDescriptor.AutoCloseInputStream(parcel)
+        object : ContentReader {
+            private var closed = false
+            override suspend fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                bounds(buffer, offset, length); check(!closed); if (length == 0) return 0
+                return cancellableIo({ close() }) { stream.read(buffer, offset, length) }
+            }
+            @Synchronized override fun close() { if (!closed) { closed = true; stream.close() } }
+        }
+    } }
+    override suspend fun createFileObserved(parent: ObservedPathDirectory, rawName: String, operationId: String, maxDirectoryEntries: Int, afterOwnDirectoryRead: Boolean,
+        retain: suspend (ObservedPathOutput) -> Unit): Outcome<ObservedPathMutationReceipt> = guarded(parent.location, true) {
+        if (rawName.isEmpty() || rawName in setOf(".", "..") || '\u0000' in rawName || operationId.isBlank()) fail(FailureCode.INVALID_INPUT, "Invalid observed document output")
+        val directory = observedDirectory(parent, afterOwnDirectoryRead)
+        if (directory.flags and Doc.FLAG_DIR_SUPPORTS_CREATE == 0) unsupported("Provider cannot create children")
+        val before = observedChildren(parent.location, maxDirectoryEntries)
+        if (before.any { it.rawName == rawName }) fail(FailureCode.CONFLICT, "Observed SAF output name is occupied")
+        observedDirectory(parent, true)
+        var attempted = false
+        val caller = currentCoroutineContext()
+        try {
+            // Only the RPC and actual returned-address retention are noncancellable. Querying
+            // the result is outside this block; cancellation wins delivery AFTER retention.
+            val created = withContext(NonCancellable + Dispatchers.IO) {
+                caller.ensureActive(); attempted = true
+                val uri = DocumentsContract.createDocument(resolver, Uri.parse(document(parent.location).documentUri), "application/octet-stream", rawName)
+                    ?: fail(FailureCode.AMBIGUOUS_OUTCOME, "Provider create returned no address")
+                val actual = Location.Document(uri.toString(), document(parent.location).grantUri)
+                retain(ObservedPathOutput(id, operationId, actual)); actual
+            }
+            val actual = query(created).entry
+            val output = ObservedPathOutput(id, operationId, created, PathObservation.from(actual))
+            withContext(NonCancellable) { retain(output) }
+            checkReturnedParent(created, parent)
+            val after = observedChildren(parent.location, maxDirectoryEntries)
+            if (before.any { it.location == created } || actual.rawName != rawName ||
+                after.count { it.rawName == rawName } != 1 || after.singleOrNull { it.location == created }?.rawName != rawName ||
+                actual.metadata.type != Metadata.Reported(EntryType.REGULAR_FILE))
+                fail(FailureCode.AMBIGUOUS_OUTCOME, "Provider adjusted/duplicated/reused output; actual URI retained without writing")
+            val parentAfter = query(document(parent.location)).entry
+            if (parent.expected.evidence.objectToken != null && parentAfter.evidence.objectToken != parent.expected.evidence.objectToken)
+                fail(FailureCode.AMBIGUOUS_OUTCOME, "Chosen SAF parent identity changed after create")
+            observedFreshDocs[created] = output
+            observedResult(actual, parentAfter, listOf(ObservedPathCheck.EXACT_PARENT_OBSERVATION, ObservedPathCheck.COMPLETE_BOUNDED_NAME_SCAN,
+                ObservedPathCheck.PROVIDER_NEW_DOCUMENT, ObservedPathCheck.ACTUAL_RETURNED_ADDRESS_AND_NAME, ObservedPathCheck.READ_ACCESS_TIME_MAY_CHANGE))
+        } catch (cancel: CancellationException) { throw cancel }
+        catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (attempted) fail(FailureCode.AMBIGUOUS_OUTCOME, "SAF create outcome uncertain; returned address, if any, retained")
+            throw failure
+        }
+    }
+    override suspend fun openWriteObserved(output: ObservedPathOutput): Outcome<ObservedPathWriter> = resourceIo { guarded(output.location, true) {
+        if (output.backendId != id || !observedFreshDocs.remove(output.location, output)) unsupported("Only a fresh SAF output may open once; no weak resume")
+        val source = ObservedPathSource(output.location, output.observed ?: unsupported("Returned output facts unavailable"))
+        val value = observedFile(source, true)
+        if (value.entry.metadata.sizeBytes.valueOrNull() != 0L) unsupported("Provider has not confirmed an empty new output")
+        observedDocumentWriter(source, value, "w")
+    } }
+    override suspend fun openReplaceObserved(source: ObservedPathSource): Outcome<ObservedPathWriter> = resourceIo { guarded(source.location, true) {
+        val value = observedFile(source, true)
+        observedDocumentWriter(source, value, "rwt")
+    } }
+    private suspend fun observedDocumentWriter(source: ObservedPathSource, value: Row, mode: String): ObservedPathWriter {
+        if (value.flags and Doc.FLAG_SUPPORTS_WRITE == 0) unsupported("Provider has not advertised file writing")
+        val loc = document(source.location)
+        val parcel = providerIo { signal -> resolver.openFileDescriptor(Uri.parse(loc.documentUri), mode, signal) }
+            ?: fail(FailureCode.AMBIGUOUS_OUTCOME, "Provider returned no observed writer; mutation may have occurred")
+        val stream = ParcelFileDescriptor.AutoCloseOutputStream(parcel)
+        return object : ObservedPathWriter {
+            private var closed = false
+            override suspend fun write(buffer: ByteArray, offset: Int, length: Int) {
+                bounds(buffer, offset, length); check(!closed); var count = 0
+                while (count < length) { val n = minOf(65536, length - count); cancellableIo({ close() }) { stream.write(buffer, offset + count, n) }; count += n }
+            }
+            override suspend fun finish(): ObservedPathMutationReceipt {
+                check(!closed); cancellableIo({ close() }) { stream.flush() }; close()
+                val actual = query(loc).entry
+                observedWriteResultMismatch(actual, source)?.let { throw StorageFailure(it) }
+                if (actual.metadata.type != Metadata.Reported(EntryType.REGULAR_FILE)) fail(FailureCode.AMBIGUOUS_OUTCOME, "Provider output changed type")
+                if (source.expected.evidence.objectToken != null && actual.evidence.objectToken != source.expected.evidence.objectToken)
+                    fail(FailureCode.AMBIGUOUS_OUTCOME, "Provider write returned a changed document identity")
+                return observedResult(actual, null, listOf(ObservedPathCheck.ORIGINAL_AVAILABLE_FACTS_BEFORE_EFFECT, ObservedPathCheck.DIRECT_NON_ATOMIC_WRITE))
+            }
+            @Synchronized override fun close() { if (!closed) { closed = true; stream.close() } }
+        }
+    }
+    override suspend fun renameObserved(source: ObservedPathSource, parent: ObservedPathDirectory, rawName: String,
+        destination: ObservedPathDestinationExpectation, maxDirectoryEntries: Int, afterOwnDirectoryRead: Boolean, retain: suspend (Location) -> Unit): Outcome<ObservedPathMutationReceipt> = guarded(source.location, true) {
+        if (destination !is ObservedPathDestinationExpectation.Absent) unsupported("SAF cannot replace a different document by rename; no delete/rename emulation")
+        if (rawName.isEmpty() || rawName in setOf(".", "..") || '\u0000' in rawName || rawName == source.expected.rawName) fail(FailureCode.INVALID_INPUT, "Invalid/same document name")
+        val value = observedFile(source, true); observedDirectory(parent, afterOwnDirectoryRead); checkReturnedParent(document(source.location), parent)
+        if (value.flags and Doc.FLAG_SUPPORTS_RENAME == 0) unsupported("Provider has not advertised rename")
+        if (observedChildren(parent.location, maxDirectoryEntries).any { it.rawName == rawName }) fail(FailureCode.CONFLICT, "Rename output name occupied")
+        observedFile(source, true); observedDirectory(parent, true)
+        var attempted = false
+        val caller = currentCoroutineContext()
+        try {
+            val renamed = withContext(NonCancellable + Dispatchers.IO) {
+                caller.ensureActive(); attempted = true
+                val uri = DocumentsContract.renameDocument(resolver, Uri.parse(document(source.location).documentUri), rawName)
+                    ?: fail(FailureCode.AMBIGUOUS_OUTCOME, "Provider rename returned no address")
+                val actual = Location.Document(uri.toString(), document(source.location).grantUri)
+                retain(actual); actual
+            }
+            val actual = query(renamed).entry; checkReturnedParent(renamed, parent)
+            val names = observedChildren(parent.location, maxDirectoryEntries)
+            if (actual.rawName != rawName || names.count { it.rawName == rawName } != 1 || names.singleOrNull { it.location == renamed }?.rawName != rawName)
+                fail(FailureCode.AMBIGUOUS_OUTCOME, "Provider renamed to adjusted/duplicate namespace; returned URI retained")
+            val parentAfter = query(document(parent.location)).entry
+            if (parent.expected.evidence.objectToken != null && parentAfter.evidence.objectToken != parent.expected.evidence.objectToken)
+                fail(FailureCode.AMBIGUOUS_OUTCOME, "Chosen parent changed after rename")
+            observedResult(actual, parentAfter, listOf(ObservedPathCheck.ORIGINAL_AVAILABLE_FACTS_BEFORE_EFFECT, ObservedPathCheck.EXACT_PARENT_OBSERVATION,
+                ObservedPathCheck.COMPLETE_BOUNDED_NAME_SCAN, ObservedPathCheck.ACTUAL_RETURNED_ADDRESS_AND_NAME, ObservedPathCheck.RENAME_ACKNOWLEDGED, ObservedPathCheck.READ_ACCESS_TIME_MAY_CHANGE))
+        } catch (cancel: CancellationException) { throw cancel }
+        catch (failure: Exception) { currentCoroutineContext().ensureActive(); if (attempted) fail(FailureCode.AMBIGUOUS_OUTCOME, "SAF rename outcome uncertain; no replay"); throw failure }
+    }
+    override suspend fun deleteObserved(source: ObservedPathSource, maxDirectoryEntries: Int): Outcome<ObservedPathMutationReceipt> = guarded(source.location, true) {
+        val value = observedFile(source, true)
+        require(maxDirectoryEntries in 1..100_000)
+        val loc = document(source.location)
+        val parent = (parent(source.location).get() as? ParentNavigation.Available)?.location
+        if (parent == null && DocumentsContract.isTreeUri(Uri.parse(loc.grantUri))) unsupported("Provider cannot establish direct parent for bounded post-delete absence check")
+        val parentBefore = parent?.let { query(document(it)).entry }
+        if (value.flags and Doc.FLAG_SUPPORTS_DELETE == 0) unsupported("Provider has not advertised delete")
+        var attempted = false
+        val caller = currentCoroutineContext()
+        try {
+            val deleted = withContext(NonCancellable + Dispatchers.IO) { caller.ensureActive(); attempted = true; DocumentsContract.deleteDocument(resolver, Uri.parse(document(source.location).documentUri)) }
+            if (!deleted) fail(FailureCode.AMBIGUOUS_OUTCOME, "Provider did not acknowledge deletion")
+            // Query the bounded original parent: deleted children may no longer pass SAF
+            // isChildDocument, so access-denied on the old URI is NOT absence proof.
+            val parentAfter = if (parent != null) {
+                if (observedChildren(parent, maxDirectoryEntries).any { it.location == source.location }) fail(FailureCode.AMBIGUOUS_OUTCOME, "Deleted document address remains listed")
+                query(document(parent)).entry.also {
+                    if (parentBefore!!.evidence.objectToken != null && it.evidence.objectToken != parentBefore.evidence.objectToken)
+                        fail(FailureCode.AMBIGUOUS_OUTCOME, "Original parent changed after deletion")
+                }
+            } else {
+                when (val after = inspect(source.location)) {
+                    is Outcome.Success -> fail(FailureCode.AMBIGUOUS_OUTCOME, "Deleted single-grant address remains occupied")
+                    is Outcome.Failed -> if (after.failure.code != FailureCode.NOT_FOUND) fail(FailureCode.AMBIGUOUS_OUTCOME, "Single-grant deletion absence unknown")
+                }; null
+            }
+            observedResult(null, parentAfter, listOf(ObservedPathCheck.ORIGINAL_AVAILABLE_FACTS_BEFORE_EFFECT, ObservedPathCheck.DELETE_ACKNOWLEDGED,
+                ObservedPathCheck.POST_DELETE_ADDRESS_ABSENT))
+        } catch (cancel: CancellationException) { throw cancel }
+        catch (failure: Exception) { currentCoroutineContext().ensureActive(); if (attempted) fail(FailureCode.AMBIGUOUS_OUTCOME, "SAF delete outcome uncertain; no replay"); throw failure }
+    }
+
 }

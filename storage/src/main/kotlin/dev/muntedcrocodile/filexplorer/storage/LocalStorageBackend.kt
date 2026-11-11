@@ -623,4 +623,198 @@ class LocalStorageBackend(private val principalNames: PrincipalNames = AndroidPr
         // No symlink durability acknowledgement: a transfer must retain its source.
     }
 
+    override fun observedPathCapabilities() = ObservedPathVerb.entries.toSet()
+    private fun observedAdmission() { if (retainedRenamePins.isNotEmpty()) fail(FailureCode.AMBIGUOUS_OUTCOME, "Prior descriptor ownership uncertain; observed mutation refused") }
+    private fun observedEncoding(value: String) {
+        try { Charsets.UTF_8.newEncoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT).encode(java.nio.CharBuffer.wrap(value)) }
+        catch (_: java.nio.charset.CharacterCodingException) { unsupported("Observed local address/name cannot round-trip losslessly as UTF8") }
+    }
+    private val observedFresh = java.util.concurrent.ConcurrentHashMap<Location, ObservedPathOutput>()
+    private fun fileObservation(source: ObservedPathSource, afterRead: Boolean = false): DirectoryEntry {
+        observedEncoding(path(source.location))
+        return entry(source.location).also {
+        checkObserved(it, source, afterRead)
+        if (it.metadata.type != Metadata.Reported(EntryType.REGULAR_FILE)) unsupported("Observed-path scope is regular files only; links/directories refused")
+    }
+    }
+    /** Captured physical descriptors protect the actually opened namespace, not the original
+     * occupant of a weak caller observation. No DirectoryIdentity is minted from that caller. */
+    private inner class ObservedParent(val expected: ObservedPathDirectory, private val afterOwnDirectoryRead: Boolean = false) : AutoCloseable {
+        val parcel: android.os.ParcelFileDescriptor
+        private val captured: ObjectEvidence
+        val pinned get() = "/proc/self/fd/${parcel.fd}"
+        init {
+            observedEncoding(path(expected.location))
+            val fd = Os.open(path(expected.location), O_RDONLY or O_NOFOLLOW or O_NONBLOCK or O_CLOEXEC, 0)
+            var duplicate: android.os.ParcelFileDescriptor? = null; var closeAttempted = false
+            try {
+                duplicate = android.os.ParcelFileDescriptor.dup(fd)
+                closeAttempted = true; closeAcquired(fd); parcel = duplicate
+            } catch (failure: Throwable) {
+                if (!closeAttempted) try { closeAcquired(fd) } catch (close: Exception) { failure.addSuppressed(close) }
+                duplicate?.let { closeAcquired(it, failure) }; throw failure
+            }
+            try {
+                val actual = entry(expected.location, Os.fstat(parcel.fileDescriptor))
+                if (actual.metadata.type != Metadata.Reported(EntryType.DIRECTORY)) unsupported("Observed parent is not a directory")
+                checkObserved(actual, ObservedPathSource(expected.location, expected.expected), afterRead = afterOwnDirectoryRead)
+                captured = actual.evidence
+            } catch (failure: Throwable) { closeAcquired(parcel, failure); throw failure }
+        }
+        fun validate() {
+            val held = Os.fstat(parcel.fileDescriptor); val named = Os.lstat(path(expected.location))
+            if (type(held) != EntryType.DIRECTORY || type(named) != EntryType.DIRECTORY ||
+                evidence(held).objectToken != captured.objectToken || evidence(named).objectToken != captured.objectToken)
+                fail(FailureCode.CHANGED, "Observed parent moved/replaced after opening; original namespace not acknowledged")
+        }
+        fun after(): ObservedPathDirectory { validate(); return ObservedPathDirectory(expected.location, PathObservation.from(entry(expected.location, Os.fstat(parcel.fileDescriptor)))) }
+        override fun close() { try { parcel.close() } catch (_: Exception) { retainedRenamePins += parcel; throw PinCloseFailure() } }
+    }
+    private suspend fun <T> observedMutation(location: Location, action: suspend (beforeEffect: () -> Unit, effected: () -> Unit) -> T): Outcome<T> {
+        currentCoroutineContext().ensureActive()
+        val caller = currentCoroutineContext()
+        return try { withContext(NonCancellable + Dispatchers.IO) { guarded(location, true) {
+            observedAdmission()
+            var effected = false
+            try { action({ caller.ensureActive() }, { effected = true }) }
+            catch (cancel: CancellationException) { throw cancel }
+            catch (failure: Exception) {
+                if (effected) fail(FailureCode.AMBIGUOUS_OUTCOME, "Observed-path mutation outcome/ownership uncertain; reconcile retained addresses")
+                throw failure
+            }
+        } } } catch (failure: Exception) {
+            try { caller.ensureActive() } catch (cancel: CancellationException) { if (failure !is CancellationException) cancel.addSuppressed(java.io.IOException("Observed operation requires reconciliation")); throw cancel }
+            throw failure
+        }
+    }
+    override suspend fun openReadObserved(source: ObservedPathSource, offset: Long): Outcome<ContentReader> = resourceIo { guarded(source.location) {
+        if (offset != 0L) unsupported("Observed-path reads cannot resume a weak snapshot")
+        fileObservation(source)
+        val fd = openRegular(path(source.location), O_RDONLY)
+        try {
+            checkObserved(entry(source.location, Os.fstat(fd)), source)
+            object : ContentReader {
+                private var closed = false
+                override suspend fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    bounds(buffer, offset, length); check(!closed); if (length == 0) return 0
+                    return cancellableIo({ close() }) { val n = Os.read(fd, buffer, offset, length); if (n == 0) -1 else n }
+                }
+                @Synchronized override fun close() { if (!closed) { closed = true; closeAcquired(fd) } }
+            }
+        } catch (failure: Throwable) { try { closeAcquired(fd) } catch (close: Exception) { failure.addSuppressed(close) }; throw failure }
+    } }
+    override suspend fun createFileObserved(parent: ObservedPathDirectory, rawName: String, operationId: String, maxDirectoryEntries: Int, afterOwnDirectoryRead: Boolean,
+        retain: suspend (ObservedPathOutput) -> Unit): Outcome<ObservedPathMutationReceipt> = observedMutation(parent.location) { beforeEffect, effected ->
+        rawComponent(rawName); observedEncoding(rawName); require(operationId.isNotBlank() && maxDirectoryEntries in 1..100_000)
+        ObservedParent(parent, afterOwnDirectoryRead).use { held ->
+            held.validate()
+            val outputLocation = local(child(path(parent.location), rawName))
+            beforeEffect()
+            val fd = Os.open(child(held.pinned, rawName), O_CREAT or O_EXCL or O_WRONLY or O_NOFOLLOW or O_CLOEXEC, 0x180)
+            effected()
+            try {
+                // Actual known created address is retained BEFORE any other suspension/query.
+                retain(ObservedPathOutput(id, operationId, outputLocation))
+                val actual = entry(outputLocation, Os.fstat(fd)); checkAt(path(outputLocation), actual.evidence); held.validate()
+                val output = ObservedPathOutput(id, operationId, outputLocation, PathObservation.from(actual))
+                observedFresh[outputLocation] = output; retain(output)
+                ObservedPathMutationReceipt(ObservedPathResult(ObservedPathSource(outputLocation, output.observed!!), held.after(),
+                    listOf(ObservedPathCheck.EXACT_PARENT_OBSERVATION, ObservedPathCheck.LOCAL_EXCLUSIVE_CREATE, ObservedPathCheck.ACTUAL_RETURNED_ADDRESS_AND_NAME) +
+                        if (afterOwnDirectoryRead) listOf(ObservedPathCheck.READ_ACCESS_TIME_MAY_CHANGE) else emptyList()))
+            } finally { closeAcquired(fd) }
+        }
+    }
+    override suspend fun openWriteObserved(output: ObservedPathOutput): Outcome<ObservedPathWriter> = resourceIo { guarded(output.location, true) {
+        observedAdmission()
+        if (output.backendId != id || !observedFresh.remove(output.location, output)) unsupported("Only this process's fresh returned output may open once; no weak resume")
+        val expected = output.observed ?: unsupported("Output observation unavailable")
+        val source = ObservedPathSource(output.location, expected)
+        fileObservation(source)
+        if (expected.metadata.sizeBytes.valueOrNull() != 0L) unsupported("Fresh output no longer empty")
+        observedWriter(source, truncate = false, currentCoroutineContext())
+    } }
+    override suspend fun openReplaceObserved(source: ObservedPathSource): Outcome<ObservedPathWriter> = resourceIo { guarded(source.location, true) {
+        observedAdmission(); fileObservation(source); observedWriter(source, truncate = true, currentCoroutineContext())
+    } }
+    private fun observedWriter(source: ObservedPathSource, truncate: Boolean, caller: kotlin.coroutines.CoroutineContext): ObservedPathWriter {
+        val fd = openRegular(path(source.location), O_WRONLY)
+        try {
+            checkObserved(entry(source.location, Os.fstat(fd)), source)
+            caller.ensureActive()
+            if (truncate) Os.ftruncate(fd, 0) // caller persisted OPEN_TRUNCATE intent, no O_TRUNC before fd checks.
+            return object : ObservedPathWriter {
+                private var closed = false
+                override suspend fun write(buffer: ByteArray, offset: Int, length: Int) {
+                    bounds(buffer, offset, length); check(!closed); var count = 0
+                    while (count < length) { val n = cancellableIo({ close() }) { Os.write(fd, buffer, offset + count, length - count) }; if (n <= 0) fail(FailureCode.IO, "Observed writer made no progress"); count += n }
+                }
+                override suspend fun finish(): ObservedPathMutationReceipt {
+                    check(!closed)
+                    val result = cancellableIo({ close() }) {
+                        Os.fsync(fd)
+                        val actual = entry(source.location, Os.fstat(fd)); checkAt(path(source.location), actual.evidence)
+                        observedWriteResultMismatch(actual, source)?.let { throw StorageFailure(it) }
+                        ObservedPathMutationReceipt(ObservedPathResult(ObservedPathSource(actual.location, PathObservation.from(actual)), null,
+                            listOf(ObservedPathCheck.ORIGINAL_AVAILABLE_FACTS_BEFORE_EFFECT, ObservedPathCheck.DIRECT_NON_ATOMIC_WRITE)))
+                    }
+                    close(); return result
+                }
+                @Synchronized override fun close() { if (!closed) { closed = true; closeAcquired(fd) } }
+            }
+        } catch (failure: Throwable) { try { closeAcquired(fd) } catch (close: Exception) { failure.addSuppressed(close) }; throw failure }
+    }
+    override suspend fun renameObserved(source: ObservedPathSource, parent: ObservedPathDirectory, rawName: String,
+        destination: ObservedPathDestinationExpectation, maxDirectoryEntries: Int, afterOwnDirectoryRead: Boolean, retain: suspend (Location) -> Unit): Outcome<ObservedPathMutationReceipt> = observedMutation(source.location) { beforeEffect, effected ->
+        rawComponent(rawName); observedEncoding(rawName); require(maxDirectoryEntries in 1..100_000)
+        if (File(path(source.location)).parent != path(parent.location)) fail(FailureCode.INVALID_INPUT, "Rename must stay in the exact chosen parent")
+        ObservedParent(parent, afterOwnDirectoryRead).use { held ->
+            val before = fileObservation(source); val from = File(path(source.location)).name
+            val targetLocation = local(child(path(parent.location), rawName)); val a = child(held.pinned, from); val b = child(held.pinned, rawName)
+            if (from == rawName) fail(FailureCode.INVALID_INPUT, "Rename is the same name")
+            checkObserved(entry(source.location, Os.lstat(a)), source)
+            when (destination) {
+                ObservedPathDestinationExpectation.Absent -> Unit
+                is ObservedPathDestinationExpectation.Existing -> {
+                    if (destination.source.location != targetLocation) fail(FailureCode.INVALID_INPUT, "Replacement target address differs")
+                    val target = fileObservation(destination.source)
+                    if (target.evidence.objectToken == before.evidence.objectToken) fail(FailureCode.INVALID_INPUT, "Rename aliases are a no-op")
+                }
+            }
+            held.validate(); beforeEffect()
+            when (destination) {
+                ObservedPathDestinationExpectation.Absent -> NativeNoReplace.rename(held.parcel.fd, from, held.parcel.fd, rawName)
+                is ObservedPathDestinationExpectation.Existing -> Os.rename(a, b)
+            }
+            effected(); retain(targetLocation)
+            val actual = entry(targetLocation, Os.lstat(b))
+            if (actual.evidence.objectToken != before.evidence.objectToken || actual.metadata.type != Metadata.Reported(EntryType.REGULAR_FILE))
+                fail(FailureCode.AMBIGUOUS_OUTCOME, "Observed rename selected a changed file")
+            held.validate()
+            ObservedPathMutationReceipt(ObservedPathResult(ObservedPathSource(actual.location, PathObservation.from(actual)), held.after(),
+                listOf(ObservedPathCheck.ORIGINAL_AVAILABLE_FACTS_BEFORE_EFFECT, ObservedPathCheck.EXACT_PARENT_OBSERVATION, ObservedPathCheck.RENAME_ACKNOWLEDGED) +
+                    if (afterOwnDirectoryRead) listOf(ObservedPathCheck.READ_ACCESS_TIME_MAY_CHANGE) else emptyList()))
+        }
+    }
+    override suspend fun deleteObserved(source: ObservedPathSource, maxDirectoryEntries: Int): Outcome<ObservedPathMutationReceipt> = observedMutation(source.location) { beforeEffect, effected ->
+        require(maxDirectoryEntries in 1..100_000)
+        val before = fileObservation(source)
+        val parentLocation = local(File(path(source.location)).parent ?: "/")
+        val parent = ObservedPathDirectory(parentLocation, PathObservation.from(entry(parentLocation)))
+        ObservedParent(parent).use { held ->
+            val name = File(path(source.location)).name; val fd = openRegular(child(held.pinned, name), O_RDONLY)
+            try {
+                checkObserved(entry(source.location, Os.fstat(fd)), source); held.validate()
+                beforeEffect(); NativeNoReplace.unlinkAlias(held.parcel.fd, name); effected()
+                val after = Os.fstat(fd)
+                if (evidence(after).objectToken != before.evidence.objectToken || after.st_nlink != before.metadata.linkCount.valueOrNull()?.minus(1))
+                    fail(FailureCode.AMBIGUOUS_OUTCOME, "Observed unlink did not remove the checked file link")
+                try { Os.lstat(child(held.pinned, name)); fail(FailureCode.AMBIGUOUS_OUTCOME, "Deleted pathname has another occupant") }
+                catch (e: android.system.ErrnoException) { if (e.errno != ENOENT) throw e }
+                held.validate()
+                ObservedPathMutationReceipt(ObservedPathResult(null, held.after(), listOf(ObservedPathCheck.ORIGINAL_AVAILABLE_FACTS_BEFORE_EFFECT, ObservedPathCheck.DELETE_ACKNOWLEDGED, ObservedPathCheck.POST_DELETE_ADDRESS_ABSENT)))
+            } finally { closeAcquired(fd) }
+        }
+    }
+
 }
