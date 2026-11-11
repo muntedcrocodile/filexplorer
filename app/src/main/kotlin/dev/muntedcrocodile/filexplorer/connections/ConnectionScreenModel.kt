@@ -15,7 +15,7 @@ class ConnectionScreenModel(private val owner:ApplicationRuntimeOwner){
   lateinit var observer:Job;var closing=false
  }
  private class Action(val screen:Screen,var state:ConnectionActionSnapshot,val input:AutoCloseable?,val reservation:Int){lateinit var job:Job;var recorded=false}
- private data class Completion(val context:ConnectionAccountContext?=null,val route:RemoteRouteHandle?=null,val imported:ConnectionImportHandle?=null,val selection:ConnectionSelectionHandle?=null,val root:DirectoryEntry?=null)
+ private data class Completion(val context:ConnectionAccountContext?=null,val route:RemoteRouteHandle?=null,val imported:ConnectionImportHandle?=null,val selection:ConnectionSelectionHandle?=null,val root:DirectoryEntry?=null,val openedTab:TabId?=null)
  private class Rejected(val code:ConnectionCode):Exception()
  private val lock=Any();private val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
  private val screens=linkedMapOf<ConnectionScreenHandle,Screen>();private var opening=0;private var active=0;private var importReservations=0;private var importOpenings=0;private var closed=false
@@ -96,7 +96,7 @@ class ConnectionScreenModel(private val owner:ApplicationRuntimeOwner){
      val actual=work(a.screen,a.input)
      // Capture BOTH actual success and actual failure BEFORE task.await/scalar delivery can
      // be cancelled. In particular an ambiguous committed effect must not become no-effect.
-     synchronized(lock){a.recorded=true;actionState(a){it.copy(phase=ConnectionActionPhase.SUCCEEDED,resultingContext=actual.context,route=actual.route,imported=actual.imported,selection=actual.selection,inspectedRoot=actual.root)}}
+     synchronized(lock){a.recorded=true;actionState(a){it.copy(phase=ConnectionActionPhase.SUCCEEDED,resultingContext=actual.context,route=actual.route,imported=actual.imported,selection=actual.selection,inspectedRoot=actual.root,openedTab=actual.openedTab)}}
     }catch(e:CancellationException){throw e}catch(e:Exception){recordFailure(a,e);throw e}
    }
   }catch(e:CancellationException){if(!synchronized(lock){a.recorded})actionState(a){it.copy(phase=ConnectionActionPhase.CANCELLED,failure=Failure(FailureCode.CANCELLED,"Action cancelled; inspect actual owned routes/imports and committed profile revision before retry"))}}
@@ -147,8 +147,17 @@ class ConnectionScreenModel(private val owner:ApplicationRuntimeOwner){
  fun connect(handle:ConnectionScreenHandle,context:ConnectionAccountContext)=submit(handle,ConnectionActionKind.CONNECT,context){_,_->Completion(route=operation((remotes?:throw RemoteFailure(Failure(FailureCode.UNSUPPORTED,"Remote routes unavailable"))).connect(context)))}
  fun disconnect(handle:ConnectionScreenHandle,route:RemoteRouteHandle)=submit(handle,ConnectionActionKind.DISCONNECT){_,_->operation((remotes?:throw RemoteFailure(Failure(FailureCode.UNSUPPORTED,"Remote routes unavailable"))).disconnect(route));Completion()}
  fun inspectRoot(handle:ConnectionScreenHandle,route:RemoteRouteHandle)=submit(handle,ConnectionActionKind.INSPECT_ROOT){_,_->
-  val root=remotes?.states?.value?.get(route)?.root?:throw RemoteFailure(Failure(FailureCode.NOT_FOUND,"Exact owned route/root unavailable"))
-  val entry=operation(files.inspect(root.location));if(metadataCost(entry)>2097152)reject(ConnectionCode.LIMIT);if(entry.location!=root.location)throw RemoteFailure(Failure(FailureCode.CHANGED,"Root address changed"));Completion(root=entry.copy(metadata=entry.metadata.copy(),evidence=entry.evidence.copy()))
+  val root=operation((remotes?:throw RemoteFailure(Failure(FailureCode.UNSUPPORTED,"Remote routes unavailable"))).withExactRoot(route){Outcome.Success(it)})
+  Completion(root=root)
+ }
+ fun openRoot(handle:ConnectionScreenHandle,route:RemoteRouteHandle)=submit(handle,ConnectionActionKind.OPEN_ROOT){_,_->
+  operation((remotes?:throw RemoteFailure(Failure(FailureCode.UNSUPPORTED,"Remote routes unavailable"))).withExactRoot(route){root->
+   val identity=root.evidence.objectToken?.let{DirectoryIdentity(root.location,it)}
+   when(val opened=workspace.openTab(root.location,identity)){
+    is Outcome.Failed->opened
+    is Outcome.Success->Outcome.Success(Completion(root=root,openedTab=opened.value))
+   }
+  })
  }
  fun selectSource(handle:ConnectionScreenHandle,location:Location,kind:ConnectionImportKind):Outcome<ConnectionActionHandle>{
   if(location is Location.Archive)return failed(FailureCode.UNSUPPORTED,"Explicitly materialize a bounded private regular source before import")

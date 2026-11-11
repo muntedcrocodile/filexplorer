@@ -80,6 +80,37 @@ class RuntimeRemotesTest {
  private fun <T> Outcome<T>.failed(code:FailureCode){assertTrue(this is Outcome.Failed);assertEquals(code,(this as Outcome.Failed).failure.code)}
  private suspend fun read(reader:ContentReader):String=reader.use{val bytes=ByteArray(256);val count=it.read(bytes);check(count>0);String(bytes,0,count)}
 
+ @Test fun exactRootOpeningCannotAdoptReconnectedHolderOrForeignHandle()=runBlocking{fixture{f->
+  val profile=f.profile();val first=f.remotes.connect(profile.context).ok()
+  val entered=CompletableDeferred<Unit>();val release=CompletableDeferred<Unit>()
+  val opening=async{f.remotes.withExactRoot(first){root->entered.complete(Unit);release.await();Outcome.Success(root.location)}}
+  entered.await();f.remotes.disconnect(first).ok()
+  val factories=f.factories.get();f.remotes.connect(profile.context).failed(FailureCode.CONFLICT);assertEquals(factories,f.factories.get())
+  release.complete(Unit);assertEquals(f.root(profile),opening.await().ok())
+  val second=f.remotes.connect(profile.context).ok();val inspected=f.clients.last().inspected
+  f.remotes.withExactRoot<Unit>(first){error("Retired handle must not invoke action")}.failed(FailureCode.NOT_FOUND)
+  f.remotes.withExactRoot<Unit>(RemoteRouteHandle(java.util.UUID.randomUUID().toString())){error("Foreign handle must not invoke action")}.failed(FailureCode.NOT_FOUND)
+  assertEquals(inspected,f.clients.last().inspected);assertNotEquals(first,second)
+ }}
+ @Test fun chosenRootReplacementRefusesBeforeActionWithoutRefreshingItsIdentity()=runBlocking{fixture{f->
+  val profile=f.profile();val route=f.remotes.connect(profile.context).ok();val original=f.remotes.states.value.getValue(route).root!!
+  Files.move(f.diskRoot,f.parent.resolve("original-root"));Files.createDirectory(f.diskRoot)
+  f.remotes.withExactRoot<Unit>(route){error("Replacement must not be opened")}.failed(FailureCode.CHANGED)
+  assertEquals(original,f.remotes.states.value.getValue(route).root)
+ }}
+ @Test fun actualExactRootCreatesControllerTabWithOriginalDirectoryIdentity()=runBlocking{fixture{f->
+  Files.writeString(f.diskRoot.resolve("雪%25"),"real bytes");val profile=f.profile();val route=f.remotes.connect(profile.context).ok()
+  val controller=dev.muntedcrocodile.filexplorer.workspace.WorkspaceController.open(f.files,dev.muntedcrocodile.filexplorer.workspace.FileWorkspaceStore(f.parent.resolve("workspace"))).ok()
+  try {
+   val tab=f.remotes.withExactRoot(route){root->controller.openTab(root.location,root.evidence.objectToken?.let{DirectoryIdentity(root.location,it)})}.ok()
+   val actual=controller.state.value.tabs.single{it.state.id==tab}
+   assertEquals(f.root(profile),actual.state.navigation.current);assertEquals(listOf("雪%25"),actual.listing.entries.map{it.rawName})
+   assertEquals(f.remotes.states.value.getValue(route).root!!.evidence.objectToken,actual.listing.directoryIdentity!!.objectToken)
+   val wrong=DirectoryIdentity(f.root(profile),"not-the-selected-directory")
+   controller.openTab(f.root(profile),wrong).failed(FailureCode.CHANGED);assertEquals(1,controller.state.value.tabs.size)
+  } finally {controller.shutdown()}
+ }}
+
  @Test fun allThreeProtocolPortsUseActualDiskBytesAndStableExactRevisionContext()=runBlocking{fixture{f->
   Files.writeString(f.diskRoot.resolve(".雪%20"),"actual disk payload")
   assertEquals(0,f.factories.get());assertTrue(f.remotes.states.value.isEmpty());assertTrue(f.remotes.availability is CapabilitySupport.Unavailable)

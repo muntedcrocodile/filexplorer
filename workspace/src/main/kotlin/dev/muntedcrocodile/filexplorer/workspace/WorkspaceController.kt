@@ -93,7 +93,13 @@ class WorkspaceController private constructor(
     /** Confirms a new tab only after complete enumeration. This application-owned operation
      * survives cancellation of its awaiter; shutdown cancels it. onProgress receives terminal
      * failure/partial status as well as batches. No unvalidated initial location is persisted. */
-    suspend fun openTab(location: Location, onProgress: suspend (DirectoryListing) -> Unit = {}): Outcome<TabId> {
+    suspend fun openTab(location: Location, onProgress: suspend (DirectoryListing) -> Unit = {}): Outcome<TabId> =
+        openTab(location, null, onProgress)
+
+    /** Preserve an available chosen directory identity through the initial scan. */
+    suspend fun openTab(location: Location, expectedDirectory: DirectoryIdentity?, onProgress: suspend (DirectoryListing) -> Unit = {}): Outcome<TabId> {
+        if (expectedDirectory != null && expectedDirectory.location != location)
+            return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Chosen directory address differs", location))
         val allowed = guarded { Unit }; if (allowed is Outcome.Failed) return allowed
         return try {
             scope.async {
@@ -104,7 +110,7 @@ class WorkspaceController private constructor(
                 }
                 try {
                     onProgress(DirectoryListing(location, ListingStatus.LOADING))
-                    val listing = enumerate(location) { progress ->
+                    val listing = enumerate(location, expectedDirectory = expectedDirectory) { progress ->
                         mutex.withLock { requireUsable() }
                         onProgress(progress)
                     }

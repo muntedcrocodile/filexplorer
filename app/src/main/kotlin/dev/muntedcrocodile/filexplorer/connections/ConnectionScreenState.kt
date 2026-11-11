@@ -8,7 +8,7 @@ import java.util.UUID
 @JvmInline value class ConnectionActionHandle(val value:String){init{require(UUID.fromString(value).toString()==value)}}
 @JvmInline value class ConnectionImportHandle(val value:String){init{require(UUID.fromString(value).toString()==value)}}
 @JvmInline value class ConnectionSelectionHandle(val value:String){init{require(UUID.fromString(value).toString()==value)}}
-enum class ConnectionActionKind{REFRESH,SAVE_METADATA,REPLACE_CREDENTIALS,FORGET_CREDENTIALS,FORGET_PROFILE,ROTATE,CONNECT,DISCONNECT,INSPECT_ROOT,SELECT_SOURCE,IMPORT_SOURCE,IMPORT_SUPPLIED}
+enum class ConnectionActionKind{REFRESH,SAVE_METADATA,REPLACE_CREDENTIALS,FORGET_CREDENTIALS,FORGET_PROFILE,ROTATE,CONNECT,DISCONNECT,INSPECT_ROOT,OPEN_ROOT,SELECT_SOURCE,IMPORT_SOURCE,IMPORT_SUPPLIED}
 enum class ConnectionActionPhase{QUEUED,RUNNING,SUCCEEDED,FAILED,CANCELLED,NEEDS_ATTENTION}
 enum class NativeCaChoice{PLATFORM,KEEP_SAVED,IMPORTED}
 /** Public form ONLY: no account name/domain/password/private-key/passphrase bytes. */
@@ -25,7 +25,7 @@ data class NativeSavedConnection(val context:ConnectionAccountContext,val protoc
 data class NativeImportPlan(val source:SourceObject,val kind:ConnectionImportKind,val consent:ConnectionImportConsent,val evidence:ImportEvidenceChoice)
 data class ConnectionActionSnapshot(val id:ConnectionActionHandle,val kind:ConnectionActionKind,val context:ConnectionAccountContext?,
  val phase:ConnectionActionPhase=ConnectionActionPhase.QUEUED,val active:Boolean=true,val cancellationRequested:Boolean=false,val code:ConnectionCode?=null,val failure:Failure?=null,
- val importPlan:NativeImportPlan?=null,val resultingContext:ConnectionAccountContext?=null,val route:RemoteRouteHandle?=null,val imported:ConnectionImportHandle?=null,val selection:ConnectionSelectionHandle?=null,val inspectedRoot:DirectoryEntry?=null){
+ val importPlan:NativeImportPlan?=null,val resultingContext:ConnectionAccountContext?=null,val route:RemoteRouteHandle?=null,val imported:ConnectionImportHandle?=null,val selection:ConnectionSelectionHandle?=null,val inspectedRoot:DirectoryEntry?=null,val openedTab:TabId?=null){
  override fun toString()="ConnectionActionSnapshot(id=$id, kind=$kind, phase=$phase, active=$active, code=$code)"
 }
 data class ConnectionSelectionSnapshot(val id:ConnectionSelectionHandle,val source:SourceObject,val kind:ConnectionImportKind)

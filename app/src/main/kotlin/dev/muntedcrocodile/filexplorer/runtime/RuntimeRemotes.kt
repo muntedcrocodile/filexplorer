@@ -52,6 +52,7 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
  private class StageOwner(val holder:Holder,val attempt:String,var consumed:Boolean=false)
  private interface Resource:AutoCloseable { val holder:Holder;fun discardAfterClose() }
  private val lock=Any();private val holders=linkedMapOf<RemoteRouteHandle,Holder>()
+ private val rootOpenings=IdentityHashMap<Holder,Int>()
  private val active=mutableMapOf<RemoteEndpoint,Holder>();private val stages=IdentityHashMap<StagedObject,StageOwner>()
  private var opening=0;private val pendingContexts=mutableSetOf<ConnectionAccountContext>();private var pendingStreams=0;private var closed=false
  private val mutable=MutableStateFlow<Map<RemoteRouteHandle,RemoteRouteSnapshot>>(emptyMap())
@@ -117,7 +118,7 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
    synchronized(lock){
     if(closed)denied(FailureCode.DISCONNECTED)
     if(holders.size+opening>=MAX_ROUTES)denied(FailureCode.UNSUPPORTED)
-    if(selected in pendingContexts||holders.values.any{it.context==selected&&it.phase !in setOf(RemoteRoutePhase.CLOSED_HELD,RemoteRoutePhase.NO_NEW_CALLS)})denied(FailureCode.CONFLICT)
+    if(rootOpenings.keys.any{it.context==selected}||selected in pendingContexts||holders.values.any{it.context==selected&&it.phase !in setOf(RemoteRoutePhase.CLOSED_HELD,RemoteRoutePhase.NO_NEW_CALLS)})denied(FailureCode.CONFLICT)
     opening++;pendingContexts+=selected;reserved=true
    }
    val prepared=when(val p=connections.prepare(selected)){is ConnectionResult.Success->p.value;is ConnectionResult.Failed->denied(code(p.code))}
@@ -147,6 +148,30 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
    h?.let{if(!activated)closeHolder(it)}
    if(reserved)synchronized(lock){opening--;pendingContexts.remove(selected);publish()}
   }}
+ }
+ /** Pins a user-requested root opening to its original actual route. While the Application-
+  * owned workspace scan settles, no same-context reconnect can supply another backend.
+  * Cancellation waits for that existing scan; this is not an individual opening-cancel API. */
+ internal suspend fun <T> withExactRoot(handle:RemoteRouteHandle, action:suspend(DirectoryEntry)->Outcome<T>):Outcome<T> = result {
+  val h=synchronized(lock){
+   val value=holders[handle]?:denied(FailureCode.NOT_FOUND)
+   if(closed||value.phase!=RemoteRoutePhase.ACTIVE||active[value.endpoint]!==value||!current(value.context))denied(FailureCode.DISCONNECTED)
+   if(rootOpenings.values.sum()>=MAX_CALLS)denied(FailureCode.UNSUPPORTED)
+   rootOpenings[value]=(rootOpenings[value]?:0)+1
+   value
+  }
+  try {
+   val original=checkNotNull(h.root)
+   val inspected=held(h){BackendFileWorkspace(BackendRegistry(listOf(h.owned.backend))).inspect(original.location)}
+   if(inspected is Outcome.Failed)return@result inspected
+   val actual=(inspected as Outcome.Success).value
+   if(actual.location!=original.location||actual.metadata.type.valueOrNull()!=EntryType.DIRECTORY||
+    original.evidence.objectToken?.let{actual.evidence.objectToken!=it}==true)denied(FailureCode.CHANGED)
+   if(entryCost(actual)>2L*1024*1024)denied(FailureCode.UNSUPPORTED)
+   // openTab has its own Application scope. Keep this reservation until that actual result,
+   // even if its awaiter is cancelled; otherwise a new route could feed the old scan.
+   withContext(NonCancellable){action(actual.copy(metadata=actual.metadata.copy(),evidence=actual.evidence.copy()))}
+  } finally {synchronized(lock){val count=checkNotNull(rootOpenings[h]);if(count==1)rootOpenings.remove(h)else rootOpenings[h]=count-1}}
  }
  suspend fun disconnect(handle:RemoteRouteHandle):Outcome<Unit> = withContext(NonCancellable+Dispatchers.IO){
   val h=synchronized(lock){holders[handle]}?:return@withContext Outcome.Failed(failure(FailureCode.NOT_FOUND))
@@ -181,7 +206,7 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
   for(h in all)if(closeHolder(h) is Outcome.Failed)failed=true
   // No durable adoption of these process-local unknown/partial records is supplied. Refuse
   // successful owner release rather than silently lose an unjournaled remote-effect record.
-  if(failed||synchronized(lock){opening>0||holders.isNotEmpty()})throw RemoteRouteException(FailureCode.AMBIGUOUS_OUTCOME)
+  if(failed||synchronized(lock){opening>0||holders.isNotEmpty()||rootOpenings.isNotEmpty()})throw RemoteRouteException(FailureCode.AMBIGUOUS_OUTCOME)
  }
  private fun protocolId(protocol:RemoteProtocol)=when(protocol){RemoteProtocol.SFTP->"sftp-v3-v1";RemoteProtocol.SMB3->"smb3-v1";RemoteProtocol.HTTPS_WEBDAV->"https-webdav-v1"}
  private fun same(h:Holder,vararg locations:Location){if(locations.any{it !is Location.Remote||it.endpoint!=h.endpoint||it.path.value.length>16384})denied(FailureCode.INVALID_INPUT)}

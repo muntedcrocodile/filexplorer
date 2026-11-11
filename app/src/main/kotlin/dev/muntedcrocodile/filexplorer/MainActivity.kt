@@ -10,6 +10,7 @@ import dev.muntedcrocodile.filexplorer.terminal.*
 import dev.muntedcrocodile.filexplorer.editor.EditorDocumentHandle
 import dev.muntedcrocodile.filexplorer.editor.EditorReadConsent
 import dev.muntedcrocodile.filexplorer.search.SearchScreenHandle
+import dev.muntedcrocodile.filexplorer.connections.ConnectionScreenHandle
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
@@ -498,6 +499,7 @@ class MainActivity : Activity() {
         content.full(label("Tabs · hold a row for split / close / remove", 11f, R.color.wrap_accent)); content.full(openControls())
         content.full(control("Editors / recovery drafts…") { closeDrawer(); editorDocuments() })
         content.full(control("Owned searches…") { closeDrawer(); ownedSearches() })
+        content.full(control("Connections / retained routes…") { closeDrawer(); connectionScreens() })
         val w = snapshot.workspace
         val items = w?.tabs.orEmpty().map { DrawerItem(tab = it) } + w?.bookmarks.orEmpty().map { DrawerItem(bookmark = it) } + model.heldTerminals().map { DrawerItem(held = it) }
         val adapter = TextRows<DrawerItem>(this, { item -> item.tab?.let { "${if (it.state.id == w?.active) "● " else ""}${displayIdentity(it.state.navigation.current)}\n${it.listing.status} · ${terminalDescription(it)}" }
@@ -589,6 +591,24 @@ class MainActivity : Activity() {
             .setOnCancelListener { action(ScreenAction.DismissDelete) }.create().let(::showDialog)
     }
     private fun showDetails(entry: DirectoryEntry, settings: ViewSettings) = information("Object details", details(entry, settings))
+    private fun launchConnections(handle: ConnectionScreenHandle) {
+        try { startActivity(ConnectionsActivity.intent(this, handle)) }
+        catch (_: Exception) { model.report(Failure(FailureCode.UNSUPPORTED, "Connections Activity unavailable; prepared screen remains in Connections / retained routes")) }
+    }
+    private fun connectionScreens() {
+        val connections = (application as FileXplorerApplication).connectionScreens
+        val owned = connections.states.value.values.toList()
+        choose("Connections / retained routes", listOf("Prepare a new connections screen…") + owned.map {
+            "${if (it.runtimeAvailable) "Original runtime" else "Runtime unavailable"} · saved ${it.profiles.size} · routes ${it.routes.size} · owned imports ${it.imports.size}"
+        }) { index ->
+            if (index == 0) io.launch {
+                when (val prepared = connections.prepare()) {
+                    is Outcome.Success -> onMain { launchConnections(prepared.value) }
+                    is Outcome.Failed -> model.report(prepared.failure)
+                }
+            } else launchConnections(owned[index - 1].id)
+        }
+    }
     private fun launchSearch(handle: SearchScreenHandle) {
         try { startActivity(SearchActivity.intent(this, handle)) }
         catch (_: Exception) { model.report(Failure(FailureCode.UNSUPPORTED, "Search Activity unavailable; prepared handle remains in Owned searches")) }
@@ -879,7 +899,7 @@ class MainActivity : Activity() {
         })
         content.full(control("New-job mutation policy: ${snapshot.policy}") { choosePolicy() })
         content.full(control(getString(R.string.access)) { showAccess() })
-        content.full(label("${active()?.let(::terminalDescription) ?: "No active terminal location"}\nEditor, recursive search, connection clients, archive hierarchy and external open/share screens are follow-on integrations. The user tests GrapheneOS; shared real-phone acceptance is the initial release gate.", 10f, R.color.wrap_muted))
+        content.full(label("${active()?.let(::terminalDescription) ?: "No active terminal location"}\nArchive hierarchy and external open/share screens are follow-on integrations; editor, search and connection screens retain their original Application runtime. The user tests GrapheneOS; shared real-phone acceptance is the initial release gate.", 10f, R.color.wrap_muted))
     }
     private fun choosePolicy() {
         val values = MutationGuarantee.entries; var choice = snapshot.policy.ordinal
