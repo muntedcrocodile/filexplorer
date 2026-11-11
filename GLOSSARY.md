@@ -16,6 +16,14 @@ _Avoid_: Directory revision, path equality
 An observed version of a directory's state, which may change when entries are created, removed or renamed.
 _Avoid_: Directory identity
 
+**Observed path**:
+A location address chosen for an operation using available observations without claiming stable object identity. A different object may occupy that address when the operation acts.
+_Avoid_: Directory identity, guaranteed same object
+
+**Identity-bound operation**:
+An operation constrained to the identities of the selected objects and chosen directories, rather than solely their addresses.
+_Avoid_: Observed-path operation
+
 **Full path**:
 The complete, exact filesystem path identifying a directory or entry, rather than a shortened label or display name.
 _Avoid_: Friendly path, breadcrumb label
@@ -57,7 +65,7 @@ A queued or running file operation with inspectable progress and a recorded outc
 _Avoid_: Transaction when completion cannot be rolled back as a whole
 
 **Permanent deletion consent**:
-Explicit confirmation to permanently delete exactly the identified objects, including any explicitly enumerated descendants. It does not include objects appearing later.
+Explicit confirmation to delete an exact selection permanently, including any explicitly enumerated descendants. Identity-bound consent excludes replacement objects; observed-path consent accepts that a current occupant may differ from the earlier observation.
 _Avoid_: Blanket recursive permission, trash operation
 
 **View settings**:
