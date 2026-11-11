@@ -17,6 +17,8 @@ class ObservedInterpretationPortTest {
         val stream = backend.openCreateObserved(ObservedPathCreateRequest(parent, "new", "op", kind, 10, 100)) { captures++ }
         assertEquals(FailureCode.UNSUPPORTED, (stream as Outcome.Failed).failure.code)
         assertEquals(FailureCode.UNSUPPORTED, (backend.inspectObservedFile(ObservedPathSource(location, parent.expected, kind)) as Outcome.Failed).failure.code)
+        val replacement = backend.openReplaceOwnedObserved(ObservedPathReplaceRequest(ObservedPathSource(location, parent.expected, kind), parent, "op", 10, 100)) { captures++ }
+        assertEquals(FailureCode.UNSUPPORTED, (replacement as Outcome.Failed).failure.code)
         assertEquals(0, captures)
         assertEquals(setOf(ObservedPathInterpretation.REPORTED_REGULAR_FILE), backend.observedPathInterpretations())
     }

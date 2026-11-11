@@ -30,6 +30,10 @@ class ObservedInterpretationTest {
         assertFalse(ObservedPathInterpretation.SMB_NON_REPARSE_DISK_FILE.accepts(dav))
         assertTrue(ObservedPathInterpretation.DAV_NON_COLLECTION_REPRESENTATION.accepts(dav))
         assertFalse(ObservedPathInterpretation.DAV_NON_COLLECTION_REPRESENTATION.accepts(Location.Local(AbsolutePath("/name"))))
+        val sftp = Location.Remote(RemoteEndpoint(EndpointId("a"), RemoteProtocol.SFTP, "example.invalid", 22), AbsolutePath("/name"))
+        assertTrue(ObservedPathInterpretation.SFTP_PATH_RESOLUTION.accepts(sftp))
+        assertFalse(ObservedPathInterpretation.SFTP_PATH_RESOLUTION.accepts(smb))
+        assertFalse(ObservedPathInterpretation.SFTP_PATH_RESOLUTION.accepts(dav))
         assertNull(OperationRequest.Create(smb, "name", CreationKind.EMPTY_FILE).observedPathConsent())
     }
 }

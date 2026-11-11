@@ -10,9 +10,10 @@ data class PathObservation(val rawName: String, val evidence: ObjectEvidence, va
 }
 /** Explicit interpretation only; never changes metadata provenance or supplies identity. */
 enum class ObservedPathInterpretation {
-    REPORTED_REGULAR_FILE, SMB_NON_REPARSE_DISK_FILE, DAV_NON_COLLECTION_REPRESENTATION;
+    REPORTED_REGULAR_FILE, SMB_NON_REPARSE_DISK_FILE, DAV_NON_COLLECTION_REPRESENTATION, SFTP_PATH_RESOLUTION;
     fun accepts(location: Location): Boolean = when (this) {
         REPORTED_REGULAR_FILE -> true
+        SFTP_PATH_RESOLUTION -> location is Location.Remote && location.endpoint.protocol == RemoteProtocol.SFTP
         SMB_NON_REPARSE_DISK_FILE -> location is Location.Remote && location.endpoint.protocol == RemoteProtocol.SMB3
         DAV_NON_COLLECTION_REPRESENTATION -> location is Location.Remote && location.endpoint.protocol == RemoteProtocol.HTTPS_WEBDAV
     }
@@ -38,7 +39,8 @@ enum class ObservedPathCheck {
     LOCAL_EXCLUSIVE_CREATE, PROVIDER_NEW_DOCUMENT, ACTUAL_RETURNED_ADDRESS_AND_NAME,
     DIRECT_NON_ATOMIC_WRITE, DESTINATION_SHA256_READ_BACK, DELETE_ACKNOWLEDGED, POST_DELETE_ADDRESS_ABSENT,
     RENAME_ACKNOWLEDGED, SMB_NON_REPARSE_DISK_FILE_CHECKED, DAV_NON_COLLECTION_REPRESENTATION_CHECKED,
-    SINGLE_REQUEST_CONDITIONAL_CREATE,
+    SINGLE_REQUEST_CONDITIONAL_CREATE, SFTP_PATH_RESOLUTION_ACCEPTED, SFTP_REQUEST_PATH_ATTRIBUTION,
+    SFTP_OPEN_HANDLE_REGULAR_FILE_CHECKED, OWNED_EXCLUSIVE_FILE_CREATE,
 }
 /** This initial observed-path executor never claims confirmed publication durability. */
 enum class ObservedPathDurability { NOT_CONFIRMED }

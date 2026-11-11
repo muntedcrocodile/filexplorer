@@ -9,9 +9,13 @@ import java.security.MessageDigest
 internal data class DirectoryFinalMetadata(val mode: Metadata<PosixMode>, val modified: Metadata<Instant>,
     val owner: Metadata<Principal>, val group: Metadata<Principal>)
 internal enum class StageCleanupState { PENDING, DONE }
-internal enum class ObservedCreationMethod { SPLIT_FRESH, STREAMED_CREATE_IF_ABSENT }
+internal enum class ObservedCreationMethod { SPLIT_FRESH, STREAMED_CREATE_IF_ABSENT, OWNED_HANDLE_CREATE_IF_ABSENT }
 internal data class ObservedCreationPlan(val method: ObservedCreationMethod, val maxPayloadBytes: Long? = null) {
     init { require(if (method == ObservedCreationMethod.SPLIT_FRESH) maxPayloadBytes == null else maxPayloadBytes != null && maxPayloadBytes >= 0) }
+}
+internal enum class ObservedReplacementMethod { LEGACY_DIRECT, OWNED_HANDLE }
+internal data class ObservedReplacementPlan(val method: ObservedReplacementMethod, val maxPayloadBytes: Long? = null) {
+    init { require(if (method == ObservedReplacementMethod.LEGACY_DIRECT) maxPayloadBytes == null else maxPayloadBytes != null && maxPayloadBytes >= 0) }
 }
 internal data class WorkItem(var snapshot: ItemSnapshot, var stage: StagedObject? = null,
     var name: String? = null, var replacement: ObservedObject? = null, var intent: String? = null,
@@ -22,7 +26,7 @@ internal data class WorkItem(var snapshot: ItemSnapshot, var stage: StagedObject
     var finalDirectoryDurability: PublicationDurability = PublicationDurability.NOT_CONFIRMED, var finalDirectoryMetadata: DirectoryFinalMetadata? = null,
     var publicationStage: PublicationStage? = null, var stageCleanup: StageCleanupState? = null,
     var observedOutput: ObservedPathOutput? = null, var observedReplacement: ObservedPathSource? = null,
-    var observedCreation: ObservedCreationPlan? = null)
+    var observedCreation: ObservedCreationPlan? = null, var observedReplacementPlan: ObservedReplacementPlan? = null)
 internal data class WorkJob(val id: JobId, val request: OperationRequest, val guarantee: MutationGuarantee,
     var state: JobState, val items: MutableList<WorkItem>, val conflicts: MutableList<JobConflict> = mutableListOf(),
     val failures: MutableList<Failure> = mutableListOf(), var binding: DirectoryBinding? = null, val plan: RecursivePlan? = null,
@@ -32,10 +36,11 @@ internal data class WorkJob(val id: JobId, val request: OperationRequest, val gu
 
 /** Versioned bounded binary records with a checksum. No Java object deserialization or display-address parsing. */
 internal object JournalCodec {
-    fun encode(jobs: List<WorkJob>, version: Int = 6): ByteArray {
+    fun encode(jobs: List<WorkJob>, version: Int = 7): ByteArray {
         require(version >= 5 || jobs.none { it.request.observedPathConsent() != null }) { "Cannot drop observed-path authority into an older schema" }
         require(version >= 6 || jobs.none(::hasV6Facts)) { "Cannot discard v6 interpretation/stream facts" }
-        require(version in 3..6) // v3/v4 writers retained for exact migration regression fixtures only.
+        require(version in 3..7) // v3/v4 writers retained for exact migration regression fixtures only.
+        require(version >= 7 || jobs.none(::hasV7Facts)) { "Cannot discard v7 owned method/interpretation authority" }
         validate(jobs)
         val payload = object : ByteArrayOutputStream() {
             override fun write(b: Int) { require(count.toLong() + 33 <= 64L * 1024 * 1024); super.write(b) }
@@ -70,6 +75,7 @@ internal object JournalCodec {
                         opt(item.observedReplacement, ::pathSource)
                     }
                     if (version >= 6) opt(item.observedCreation) { s(it.method.name); opt(it.maxPayloadBytes, ::l) }
+                    if (version >= 7) opt(item.observedReplacementPlan) { s(it.method.name); opt(it.maxPayloadBytes, ::l) }
                 }
                 list(job.conflicts) { s(it.id.value); source(it.source); observed(it.destination); if (version >= 5) opt(it.observedPathDestination, ::pathSource) }
                 list(job.failures, ::failure)
@@ -86,7 +92,7 @@ internal object JournalCodec {
         return In(DataInputStream(ByteArrayInputStream(payload))).run {
             val version = n()
             this.version = version
-            require(version in 1..6) { "Unsupported journal version" }
+            require(version in 1..7) { "Unsupported journal version" }
             val jobs = list {
                 val id = JobId(s()); val request = request(version); val guarantee = MutationGuarantee.valueOf(s()); val state = JobState.valueOf(s())
                 val items = list {
@@ -108,6 +114,8 @@ internal object JournalCodec {
                         }
                         item.observedCreation = if (version >= 6) opt { ObservedCreationPlan(ObservedCreationMethod.valueOf(s()), opt(::l)) }
                             else if (request.observedPathConsent() != null && (request is OperationRequest.Copy || request is OperationRequest.Create)) ObservedCreationPlan(ObservedCreationMethod.SPLIT_FRESH) else null
+                        item.observedReplacementPlan = if (version >= 7) opt { ObservedReplacementPlan(ObservedReplacementMethod.valueOf(s()), opt(::l)) }
+                            else if (request.observedPathConsent() != null && (request is OperationRequest.Copy || request is OperationRequest.ReplaceContent)) ObservedReplacementPlan(ObservedReplacementMethod.LEGACY_DIRECT) else null
                     }
                 }.toMutableList()
                 WorkJob(id, request, guarantee, state, items,
@@ -117,8 +125,21 @@ internal object JournalCodec {
             }
             require(input.available() == 0); require(jobs.map { it.id }.distinct().size == jobs.size)
             validate(jobs)
+            require(version >= 7 || jobs.none(::hasV7Facts)) { "New authority in older journal" }
             jobs
         }
+    }
+    private fun hasV7Facts(job: WorkJob): Boolean {
+        fun source(s: ObservedPathSource?) = s?.interpretation == ObservedPathInterpretation.SFTP_PATH_RESOLUTION
+        return job.request.observedPathConsent()?.let { c -> c.outputInterpretation == ObservedPathInterpretation.SFTP_PATH_RESOLUTION || c.sources.any(::source) } == true ||
+            job.conflicts.any { source(it.observedPathDestination) } || job.items.any { item ->
+                item.observedCreation?.method == ObservedCreationMethod.OWNED_HANDLE_CREATE_IF_ABSENT ||
+                item.observedReplacementPlan?.method == ObservedReplacementMethod.OWNED_HANDLE || source(item.observedReplacement) ||
+                item.observedOutput?.interpretation == ObservedPathInterpretation.SFTP_PATH_RESOLUTION ||
+                item.snapshot.observedPathResult?.let { result -> source(result.actual) || result.checks.any { it in setOf(
+                    ObservedPathCheck.SFTP_PATH_RESOLUTION_ACCEPTED, ObservedPathCheck.SFTP_REQUEST_PATH_ATTRIBUTION,
+                    ObservedPathCheck.SFTP_OPEN_HANDLE_REGULAR_FILE_CHECKED, ObservedPathCheck.OWNED_EXCLUSIVE_FILE_CREATE) } } == true
+            }
     }
     private fun hasV6Facts(job: WorkJob): Boolean {
         fun source(v: ObservedPathSource?) = v != null && v.interpretation != ObservedPathInterpretation.REPORTED_REGULAR_FILE
@@ -154,6 +175,21 @@ internal object JournalCodec {
                         require(creation.maxPayloadBytes!! <= observedConsent.limits.maxBytes)
                     }
                 }
+                if (job.request is OperationRequest.Delete || job.request is OperationRequest.Rename)
+                    require(observedConsent.sources.none { it.interpretation == ObservedPathInterpretation.SFTP_PATH_RESOLUTION })
+                for (item in job.items) {
+                    item.observedCreation?.takeIf { it.method == ObservedCreationMethod.OWNED_HANDLE_CREATE_IF_ABSENT }?.let {
+                        require(observedConsent.outputInterpretation in setOf(ObservedPathInterpretation.SFTP_PATH_RESOLUTION, ObservedPathInterpretation.SMB_NON_REPARSE_DISK_FILE))
+                        require(it.maxPayloadBytes!! <= observedConsent.limits.maxBytes)
+                    }
+                    item.observedReplacementPlan?.let {
+                        require(job.request is OperationRequest.Copy || job.request is OperationRequest.ReplaceContent)
+                        if (it.method == ObservedReplacementMethod.OWNED_HANDLE) {
+                            require(observedConsent.outputInterpretation in setOf(ObservedPathInterpretation.SFTP_PATH_RESOLUTION, ObservedPathInterpretation.SMB_NON_REPARSE_DISK_FILE))
+                            require(it.maxPayloadBytes!! <= observedConsent.limits.maxBytes)
+                        }
+                    }
+                }
                 val selected = when (val request = job.request) {
                     is OperationRequest.Copy -> { require(request.expectedDestinationDirectory == null && observedConsent.parent?.location == request.destinationDirectory); request.sources }
                     is OperationRequest.Create -> { require(request.expectedParent == null && request.kind == CreationKind.EMPTY_FILE && observedConsent.parent?.location == request.parent); emptyList() }
@@ -173,7 +209,7 @@ internal object JournalCodec {
                     require(original.expected.evidence.objectToken == null || progress.expected.evidence.objectToken == original.expected.evidence.objectToken)
                 }
                 require(job.items.all { it.stage == null && it.publicationStage == null && it.abandoned.isEmpty() && !it.sourceDeleted && it.snapshot.checkpoint?.sourceDeletionConfirmed != true })
-            } else require(job.observedParentProgress == null && !job.observedParentRead && job.items.all { it.observedOutput == null && it.observedReplacement == null && it.snapshot.observedPathResult == null && it.observedCreation == null })
+            } else require(job.observedParentProgress == null && !job.observedParentRead && job.items.all { it.observedOutput == null && it.observedReplacement == null && it.snapshot.observedPathResult == null && it.observedCreation == null && it.observedReplacementPlan == null })
             for (item in job.items) {
                 item.publicationStage?.let { proof ->
                     require(proof.stage == item.stage)

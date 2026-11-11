@@ -9,7 +9,7 @@ data class ObservedPathOutput(val backendId: String, val operationId: String, va
     val interpretation: ObservedPathInterpretation = ObservedPathInterpretation.REPORTED_REGULAR_FILE) {
     init { require(backendId.isNotBlank() && operationId.isNotBlank()) }
 }
-enum class ObservedPathVerb { READ, CREATE_FILE, WRITE_FRESH, REPLACE_FILE, RENAME, DELETE, CREATE_FILE_STREAM }
+enum class ObservedPathVerb { READ, CREATE_FILE, WRITE_FRESH, REPLACE_FILE, RENAME, DELETE, CREATE_FILE_STREAM, CREATE_FILE_OWNED, REPLACE_FILE_OWNED }
 sealed interface ObservedPathDestinationExpectation {
     data object Absent : ObservedPathDestinationExpectation
     data class Existing(val source: ObservedPathSource) : ObservedPathDestinationExpectation
@@ -46,4 +46,17 @@ interface ObservedPathStreamWriter {
     suspend fun finish(): ObservedPathMutationReceipt
     fun abort()
     suspend fun closeAndJoin()
+}
+
+/** Nonmutating open may hold a validated existing handle. It MUST NOT truncate until the
+ * returned writer is registered by its owner and write/finish is invoked after durable intent.
+ * Original parent/source facts are preserved; only an actual caller-owned directory scan
+ * permits the narrowly labeled access-time exclusion. No namespace or identity guarantee. */
+data class ObservedPathReplaceRequest(val source: ObservedPathSource,
+    val parent: ObservedPathDirectory, val operationId: String, val maxDirectoryEntries: Int,
+    val maxPayloadBytes: Long, val afterOwnDirectoryRead: Boolean = false) {
+    init {
+        require(operationId.isNotBlank() && maxDirectoryEntries in 1..100_000 && maxPayloadBytes >= 0)
+        require(source.interpretation.accepts(source.location) && source.interpretation.accepts(parent.location))
+    }
 }

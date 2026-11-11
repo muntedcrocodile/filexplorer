@@ -57,6 +57,8 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
     private fun consent(request: OperationRequest) = request.observedPathConsent() ?: error("Missing explicit observed consent")
     suspend fun prepare(request: OperationRequest): MutableList<WorkItem> {
         val c = consent(request)
+        if (c.outputInterpretation == ObservedPathInterpretation.SFTP_PATH_RESOLUTION || c.sources.any { it.interpretation == ObservedPathInterpretation.SFTP_PATH_RESOLUTION })
+            fail(FailureCode.UNSUPPORTED, "SFTP interpretation executor not yet implemented")
         if (c.sources.any { !it.interpretation.accepts(it.location) } || c.parent?.let { !c.outputInterpretation.accepts(it.location) } == true)
             fail(FailureCode.INVALID_INPUT, "Interpretation belongs to another protocol/context")
         if ((request is OperationRequest.Rename || request is OperationRequest.ReplaceContent) &&
@@ -126,7 +128,8 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
         return (if (c.sources.isEmpty()) listOf<ObservedPathSource?>(null) else c.sources).map { source ->
             WorkItem(ItemSnapshot(ItemId(UUID.randomUUID().toString()), source?.location, null, ItemState.PENDING, 0,
                 input?.evidence?.sizeBytes?.valueOrNull() ?: source?.expected?.evidence?.sizeBytes?.valueOrNull(), null, emptyList(), emptyList()), editorInput = input,
-                observedCreation = creationPlan)
+                observedCreation = creationPlan, observedReplacementPlan = if (request is OperationRequest.Copy || request is OperationRequest.ReplaceContent)
+                    ObservedReplacementPlan(ObservedReplacementMethod.LEGACY_DIRECT) else null)
         }.toMutableList()
     }
     private fun parent(job: WorkJob): ObservedPathDirectory = job.observedParentProgress ?: consent(job.request).parent
@@ -284,6 +287,9 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
     }
     suspend fun execute(job: WorkJob, item: WorkItem, index: Int) {
         val c = consent(job.request)
+        if (c.outputInterpretation == ObservedPathInterpretation.SFTP_PATH_RESOLUTION || c.sources.any { it.interpretation == ObservedPathInterpretation.SFTP_PATH_RESOLUTION } ||
+            item.observedCreation?.method == ObservedCreationMethod.OWNED_HANDLE_CREATE_IF_ABSENT || item.observedReplacementPlan?.method == ObservedReplacementMethod.OWNED_HANDLE)
+            fail(FailureCode.UNSUPPORTED, "Saved v7 owned/interpretation method not yet implemented; no effects")
         if (c.sources.any { !it.interpretation.accepts(it.location) } || c.parent?.let { !c.outputInterpretation.accepts(it.location) } == true)
             fail(FailureCode.UNSUPPORTED, "Saved interpretation context is invalid")
         if ((job.request is OperationRequest.Rename || job.request is OperationRequest.ReplaceContent) && c.sources.single().interpretation != c.outputInterpretation)
@@ -333,6 +339,7 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
         if (outputKind !in dest.observedPathInterpretations() || !outputKind.accepts(chosen.location)) fail(FailureCode.UNSUPPORTED, "Saved output interpretation unavailable")
         need(chosen.location, ObservedPathVerb.READ)
         when (plan.method) {
+            ObservedCreationMethod.OWNED_HANDLE_CREATE_IF_ABSENT -> fail(FailureCode.UNSUPPORTED, "Owned create executor not implemented")
             ObservedCreationMethod.SPLIT_FRESH -> need(chosen.location, ObservedPathVerb.CREATE_FILE, ObservedPathVerb.WRITE_FRESH)
             ObservedCreationMethod.STREAMED_CREATE_IF_ABSENT -> need(chosen.location, ObservedPathVerb.CREATE_FILE_STREAM)
         }
