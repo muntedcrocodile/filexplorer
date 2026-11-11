@@ -66,9 +66,17 @@ class DurableJobEngine private constructor(
                         }
                         if (uncertain) job.state = JobState.NEEDS_ATTENTION
                     }
+                    val unknownPublished = job.items.any { it.snapshot.checkpoint?.publishedObject != null && it.publicationStage == null }
+                    if (unknownPublished && job.state !in terminalJobs && job.items.any { it.snapshot.state !in settledItems }) {
+                        uncertain = true
+                        job.state = JobState.NEEDS_ATTENTION
+                        for (item in job.items.filter { it.snapshot.state !in settledItems }) item.snapshot = item.snapshot.copy(state = ItemState.NEEDS_ATTENTION,
+                            failures = item.snapshot.failures + Failure(FailureCode.AMBIGUOUS_OUTCOME, "Older unfinished publication has no owned-stage disposition; no cleanup authority inferred"))
+                    }
                     for (item in job.items) {
                         if (item.snapshot.state in settledItems) continue
-                        if (item.intent != null || item.snapshot.checkpoint?.phase in setOf(TransferPhase.PUBLISHING, TransferPhase.DELETING_SOURCE)) {
+                        if (item.intent != null || item.snapshot.checkpoint?.phase == TransferPhase.DELETING_SOURCE ||
+                            (item.snapshot.checkpoint?.phase == TransferPhase.PUBLISHING && item.publicationStage == null)) {
                             uncertain = true
                             item.snapshot = item.snapshot.copy(state = ItemState.NEEDS_ATTENTION,
                                 failures = item.snapshot.failures + Failure(FailureCode.AMBIGUOUS_OUTCOME, "Interrupted side effect requires reconciliation", item.snapshot.source))
@@ -524,8 +532,22 @@ class DurableJobEngine private constructor(
             throw Stop()
         }
     }
+    private suspend fun validateOwnedStage(job: WorkJob, item: WorkItem, source: SourceObject, parent: Location, stage: StagedObject) {
+        if (stage.backendId != backend(parent).id || stage.operationId != "${job.id.value}:${item.snapshot.id.value}" ||
+            stage.initialEvidence.objectToken == null || stage.initialEvidence.revisionToken == null || operationParent(stage.location) != parent)
+            reject(FailureCode.AMBIGUOUS_OUTCOME, "Stage does not have exact owned attribution/strong creation evidence")
+        val protected = listOf(ObservedObject(source.location, source.expected)) + listOfNotNull(item.editorInput,
+            (job.request as? OperationRequest.ReplaceContent)?.source?.let { ObservedObject(it.location, it.expected) })
+        for (original in protected) if (stage.location == original.location ||
+            (backend(stage.location).id == backend(original.location).id && stage.initialEvidence.objectToken == original.evidence.objectToken))
+            reject(FailureCode.AMBIGUOUS_OUTCOME, "Owned stage overlaps immutable input/original source; not written or cleaned")
+    }
     private suspend fun transfer(job: WorkJob, item: WorkItem, source: SourceObject, parent: Location, options: TransferOptions, move: Boolean,
         metadataSource: DirectoryEntry? = null, verifyFinal: Boolean = false) {
+        if (item.snapshot.checkpoint?.publishedObject != null) {
+            completePublication(job, item, source, parent, options, move, verifyFinal)
+            return
+        }
         val entry = inspect(source)
         if (entry.metadata.type.valueOrNull() != EntryType.REGULAR_FILE)
             reject(FailureCode.UNSUPPORTED, "This transfer slice handles regular files only; links/directories are retained", source.location)
@@ -543,6 +565,7 @@ class DurableJobEngine private constructor(
                 stagingObject = ObservedObject(stage.location, stage.initialEvidence), retainedBytes = 0, retainedPrefixDigest = null)) }
         }
         var stage = item.stage!!
+        validateOwnedStage(job, item, source, parent, stage)
         var cp = item.snapshot.checkpoint!!
         var resumed = cp.retainedPrefixDigest != null
         var writer = dest.openWrite(stage, if (resumed) ResumePoint(cp.stagingObject!!.evidence, cp.retainedBytes, cp.retainedPrefixDigest!!) else null)
@@ -553,6 +576,7 @@ class DurableJobEngine private constructor(
             change { item.stage = stage; item.intent = null; item.snapshot = item.snapshot.copy(completedBytes = 0, checkpoint = cp.copy(
                 retainedBytes = 0, retainedPrefixDigest = null, stagingObject = ObservedObject(stage.location, stage.initialEvidence))) }
             cp = item.snapshot.checkpoint!!; resumed = false
+            validateOwnedStage(job, item, source, parent, stage)
             writer = dest.openWrite(stage, null)
         }
         val hash = hash(); var count = 0L
@@ -609,8 +633,46 @@ class DurableJobEngine private constructor(
         val result = dest.publish(stage, item.snapshot.checkpoint!!.stagingObject!!.evidence, outputBinding(job, item, parent), item.name!!, expectation, job.guarantee).value()
         if (result.guarantee != job.guarantee) reject(FailureCode.AMBIGUOUS_OUTCOME, "Backend returned a different mutation guarantee", parent)
         val published = result.observed ?: reject(FailureCode.AMBIGUOUS_OUTCOME, "Publication returned no identity", parent)
-        change { item.intent = null; item.durability = result.durability; item.snapshot = item.snapshot.copy(destination = published.location, checkpoint = item.snapshot.checkpoint!!.copy(
-            publishedObject = ObservedObject(published.location, published.evidence))) }
+        val proof = result.publicationStage ?: reject(FailureCode.AMBIGUOUS_OUTCOME, "Publication has unknown stage disposition; retain source and stage")
+        if (proof.stage != stage || published.evidence.objectToken != stage.initialEvidence.objectToken || published.evidence.revisionToken == null ||
+            published.location == stage.location || published.metadata.type.valueOrNull() != EntryType.REGULAR_FILE)
+            reject(FailureCode.AMBIGUOUS_OUTCOME, "Publication is not the exact owned stage/destination")
+        if (proof.disposition == PublicationStageDisposition.RETAINED_ALIAS && proof.observedAlias!!.evidence != published.evidence)
+            reject(FailureCode.AMBIGUOUS_OUTCOME, "Retained alias and published revision differ")
+        change {
+            item.intent = null; item.durability = result.durability; item.publicationStage = proof
+            item.stageCleanup = if (proof.disposition == PublicationStageDisposition.CONSUMED) StageCleanupState.DONE else StageCleanupState.PENDING
+            item.snapshot = item.snapshot.copy(destination = published.location, checkpoint = item.snapshot.checkpoint!!.copy(
+                publishedObject = ObservedObject(published.location, published.evidence), verification = null))
+        }
+        completePublication(job, item, source, parent, options, move, verifyFinal)
+    }
+    /** Resumes only a fully journaled publication, never writer/republication after alias disposal. */
+    private suspend fun completePublication(job: WorkJob, item: WorkItem, source: SourceObject, parent: Location,
+        options: TransferOptions, move: Boolean, verifyFinal: Boolean) {
+        running(job)
+        val proof = item.publicationStage ?: reject(FailureCode.AMBIGUOUS_OUTCOME, "Publication stage disposition unknown")
+        var published = item.snapshot.checkpoint!!.publishedObject ?: reject(FailureCode.AMBIGUOUS_OUTCOME, "Publication evidence missing")
+        val sourceDigest = item.snapshot.checkpoint!!.retainedPrefixDigest ?: reject(FailureCode.AMBIGUOUS_OUTCOME, "Complete source digest missing")
+        val count = item.snapshot.checkpoint!!.retainedBytes
+        if (item.stageCleanup == StageCleanupState.PENDING) {
+            val alias = proof.observedAlias ?: reject(FailureCode.AMBIGUOUS_OUTCOME, "Owned alias evidence missing")
+            if (proof.disposition != PublicationStageDisposition.RETAINED_ALIAS || alias.evidence != published.evidence)
+                reject(FailureCode.AMBIGUOUS_OUTCOME, "Cleanup proof is not the recorded current publication")
+            beginDirect(job, item, "CLEANUP_PUBLISHED_STAGE")
+            val cleaned = backend(published.location).cleanupPublishedStage(proof.stage, alias.evidence,
+                SourceObject(published.location, published.evidence), outputBinding(job, item, parent), job.guarantee).value()
+            val after = cleaned.observed ?: reject(FailureCode.AMBIGUOUS_OUTCOME, "Cleanup has no final observed publication")
+            if (cleaned.guarantee != job.guarantee || after.location != published.location || after.evidence.objectToken != published.evidence.objectToken ||
+                after.evidence.revisionToken == null || after.metadata.type.valueOrNull() != EntryType.REGULAR_FILE)
+                reject(FailureCode.AMBIGUOUS_OUTCOME, "Cleanup changed the published object/guarantee")
+            published = ObservedObject(after.location, after.evidence)
+            change { item.intent = null; item.stageCleanup = StageCleanupState.DONE; item.durability = cleaned.durability
+                item.snapshot = item.snapshot.copy(checkpoint = item.snapshot.checkpoint!!.copy(publishedObject = published, verification = null)) }
+        }
+        if (item.stageCleanup != StageCleanupState.DONE) reject(FailureCode.AMBIGUOUS_OUTCOME, "Owned stage cleanup unfinished")
+        if (item.abandoned.isNotEmpty()) reject(FailureCode.UNSUPPORTED, "Abandoned nonpublished stages retained; exact namespace needs separate bound disposal")
+        inspect(source)
         if (move) {
             if (item.durability != PublicationDurability.DATA_AND_NAMESPACE_SYNCED)
                 reject(FailureCode.UNSUPPORTED, "Destination data and namespace durability were not acknowledged; source retained", published.location)
@@ -628,17 +690,15 @@ class DurableJobEngine private constructor(
             val parentProgress = sourceParentAfterDelete(job, item)
             change { item.intent = null; item.sourceDeleted = true; parentProgress?.let { it.first.sourceDirectoryEvidence = it.second }
                 item.snapshot = item.snapshot.copy(checkpoint = item.snapshot.checkpoint!!.copy(sourceDeletionConfirmed = true)) }
+        } else if (item.durability != PublicationDurability.DATA_AND_NAMESPACE_SYNCED) {
+            reject(FailureCode.AMBIGUOUS_OUTCOME, "Final publication namespace/data durability unconfirmed; source and input retained", published.location)
         } else if (verifyFinal || options.copyVerification == CopyVerification.SHA256_READ_BACK) {
-            if (verifyFinal && item.durability != PublicationDurability.DATA_AND_NAMESPACE_SYNCED)
-                reject(FailureCode.AMBIGUOUS_OUTCOME, "Editor publication durability was not confirmed; reconcile destination", published.location)
             val verified = readBack(job, ObservedObject(published.location, published.evidence), sourceDigest, count)
             change { if (verifyFinal) item.result = verified.destination
                 item.snapshot = item.snapshot.copy(checkpoint = item.snapshot.checkpoint!!.copy(verification = verified)) }
         }
-        // Backend may retain a hard-linked staging alias. Keep its identity; cleanup is separate journaled work.
         phase(job, item, TransferPhase.FINISHED)
-        change { item.snapshot = item.snapshot.copy(state = ItemState.COMPLETED,
-            metadataLosses = item.snapshot.metadataLosses + "Staging object retained for separate identity-checked cleanup") }
+        change { item.snapshot = item.snapshot.copy(state = ItemState.COMPLETED) }
     }
     private suspend fun readBack(job: WorkJob, observed: ObservedObject, expected: Digest, bytes: Long): VerificationReceipt {
         val backend = backend(observed.location); val hash = hash(); var count = 0L
@@ -910,14 +970,16 @@ class DurableJobEngine private constructor(
     private suspend fun checkDestinationDirectory(job: WorkJob, node: PlannedNode, item: WorkItem) {
         val binding = createdBinding(item); validateBinding(binding)
         validateFinalDirectory(item)
-        val expected = HashMap<Location, Pair<ObjectEvidence, Boolean>>()
+        val expected = HashMap<Location, ObjectEvidence>()
         for (child in job.plan!!.nodes.filter { it.parent == node.index }) {
             val work = job.items[child.index]
             if (work.snapshot.state == ItemState.SKIPPED) continue
             val observed = work.finalDirectory ?: work.result ?: work.snapshot.checkpoint?.publishedObject
                 ?: reject(FailureCode.AMBIGUOUS_OUTCOME, "Planned child has no confirmed destination")
-            expected[observed.location] = observed.evidence to true
-            for (stage in listOfNotNull(work.stage) + work.abandoned) expected[stage.location] = stage.initialEvidence to false
+            expected[observed.location] = observed.evidence
+            if (work.snapshot.checkpoint?.publishedObject != null && work.stageCleanup != StageCleanupState.DONE)
+                reject(FailureCode.AMBIGUOUS_OUTCOME, "Child publication still has unknown/unfinished owned-stage cleanup")
+            if (work.abandoned.isNotEmpty()) reject(FailureCode.UNSUPPORTED, "Abandoned stages prevent exact directory namespace acceptance")
         }
         val seen = HashSet<Location>()
         backend(binding.parent.location).list(binding.parent.location) { event -> when (event) {
@@ -926,14 +988,13 @@ class DurableJobEngine private constructor(
                 running(job)
                 val fact = expected[entry.location] ?: reject(FailureCode.CHANGED, "Unplanned destination child; directory retained", entry.location)
                 if (!seen.add(entry.location)) reject(FailureCode.CHANGED, "Duplicate destination child", entry.location)
-                if (fact.second) strong(entry.evidence, fact.first, entry.location)
-                else if (entry.evidence.objectToken != fact.first.objectToken) reject(FailureCode.CHANGED, "Owned retained stage was replaced", entry.location)
+                strong(entry.evidence, fact, entry.location)
             }
             else -> Unit
         } }.value()
-        // A backend may consume staging names on replacement; their absence is allowed, final
-        // planned outputs are required. Existing stages are never adopted or deleted by name.
-        if (expected.filter { it.value.second }.keys.any { it !in seen }) reject(FailureCode.CHANGED, "Completed destination child disappeared")
+        // Only exact planned user children are accepted. No .partial/retained alias whitelist.
+        // Historical completed work is never retroactively adopted or cleaned by pathname.
+        if (expected.keys.any { it !in seen }) reject(FailureCode.CHANGED, "Completed destination child disappeared")
         validateBinding(binding)
         validateFinalDirectory(item)
     }

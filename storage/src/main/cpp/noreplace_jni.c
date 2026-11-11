@@ -29,3 +29,15 @@ JNIEXPORT jlong JNICALL Java_dev_muntedcrocodile_filexplorer_storage_NativeNoRep
     /* No descriptor close/dup, callbacks, path resolution or Java allocation after the effect. */
     return (jlong)(((uint64_t)(unsigned)status << 32) | (uint32_t)error);
 }
+
+JNIEXPORT jlong JNICALL Java_dev_muntedcrocodile_filexplorer_storage_NativeNoReplace_unlinkAlias0(
+    JNIEnv *env, jobject self, jint parent_fd, jbyteArray name) {
+    (void)self;
+    char *value = component(env, name);
+    int error;
+    int status;
+    if (!value || parent_fd < 0) { error = EINVAL; status = FX_INVALID; }
+    else { error = fx_unlink_alias(parent_fd, value); status = fx_unlink_status(error); }
+    free(value);
+    return (jlong)(((uint64_t)(unsigned)status << 32) | (uint32_t)error);
+}

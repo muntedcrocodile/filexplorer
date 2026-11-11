@@ -3,6 +3,8 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 int fx_component_valid(const unsigned char *name, size_t length) {
     return name && length > 0 && length <= 65536 &&
@@ -23,5 +25,21 @@ int fx_rename_status(int error) {
         case ENOENT: return FX_MISSING;
         case ENAMETOOLONG: return FX_INVALID;
         default: return FX_AMBIGUOUS; /* Includes EINTR/EIO/EBADF/unexpected platform outcomes. */
+    }
+}
+
+int fx_unlink_alias(int parent_fd, const char *name) {
+    /* Fixed flags 0: NEVER rmdir a directory that arrived after the CHECKED leaf observation. */
+    if (unlinkat(parent_fd, name, 0) == 0) return 0;
+    return errno ? errno : EIO;
+}
+int fx_unlink_status(int error) {
+    switch (error) {
+        case 0: return FX_OK;
+        case ENOSYS: case EOPNOTSUPP: return FX_UNSUPPORTED;
+        case EACCES: case EPERM: return FX_DENIED;
+        case ENOENT: return FX_MISSING;
+        case ENAMETOOLONG: return FX_INVALID;
+        default: return FX_AMBIGUOUS; /* EINVAL, EISDIR, EINTR, bad fd etc are NOT rename's flag cases. */
     }
 }

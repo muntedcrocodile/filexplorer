@@ -23,6 +23,10 @@ interface StorageBackend {
         destination: DestinationExpectation, guarantee: MutationGuarantee): Outcome<MutationReceipt>
     suspend fun publish(stage: StagedObject, expected: ObjectEvidence, parent: Location, rawName: String,
         destination: DestinationExpectation, guarantee: MutationGuarantee): Outcome<MutationReceipt>
+    /** Removes only the positively identified owned alias of this exact published inode.
+     * Requires an explicit bound policy; default is refusal, never inspect/delete fallback. */
+    suspend fun cleanupPublishedStage(stage: StagedObject, expectedAlias: ObjectEvidence, published: SourceObject,
+        parent: DirectoryBinding, guarantee: MutationGuarantee): Outcome<MutationReceipt> = boundUnavailable()
     suspend fun delete(source: SourceObject, guarantee: MutationGuarantee): Outcome<MutationReceipt>
     suspend fun setMode(source: SourceObject, mode: PosixMode): Outcome<DirectoryEntry>
     suspend fun setOwner(source: SourceObject, uid: Int?, gid: Int?): Outcome<DirectoryEntry>
@@ -64,7 +68,33 @@ sealed interface DestinationExpectation {
  * it is not absolute power-loss certification. Unknown backends MUST retain NOT_CONFIRMED. */
 enum class PublicationDurability { NOT_CONFIRMED, DATA_AND_NAMESPACE_SYNCED }
 data class MutationReceipt(val observed: DirectoryEntry?, val guarantee: MutationGuarantee,
-    val durability: PublicationDurability = PublicationDurability.NOT_CONFIRMED)
+    val durability: PublicationDurability = PublicationDurability.NOT_CONFIRMED,
+    val publicationStage: PublicationStage? = null) {
+    init {
+        publicationStage?.let { proof ->
+            require(observed != null && observed.location != proof.stage.location)
+            require(observed.metadata.type.valueOrNull() == EntryType.REGULAR_FILE)
+            require(observed.evidence.objectToken == proof.stage.initialEvidence.objectToken && observed.evidence.revisionToken != null)
+            if (proof.disposition == PublicationStageDisposition.RETAINED_ALIAS) require(proof.observedAlias!!.evidence == observed.evidence)
+        }
+    }
+}
+/** Explicit publication facts, never inferred by a caller inspecting a missing stage path. */
+enum class PublicationStageDisposition { RETAINED_ALIAS, CONSUMED }
+data class PublicationStage(val stage: StagedObject, val disposition: PublicationStageDisposition,
+    val observedAlias: ObservedObject? = null) {
+    init {
+        require(stage.backendId.isNotBlank() && stage.operationId.isNotBlank())
+        require(stage.initialEvidence.objectToken != null && stage.initialEvidence.revisionToken != null)
+        when (disposition) {
+            PublicationStageDisposition.RETAINED_ALIAS -> {
+                require(observedAlias != null && observedAlias.location == stage.location)
+                require(observedAlias.evidence.objectToken == stage.initialEvidence.objectToken && observedAlias.evidence.revisionToken != null)
+            }
+            PublicationStageDisposition.CONSUMED -> require(observedAlias == null)
+        }
+    }
+}
 /** Persist this and the latest inspect evidence after closing/flushing the writer. The initial
  * evidence becomes stale after writes. An operation ID is attribution, not authorization.
  */

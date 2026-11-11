@@ -29,3 +29,9 @@ JNIEXPORT jint JNICALL Java_dev_muntedcrocodile_filexplorer_storage_NativeRename
     const int errors[] = { ENOSYS, EOPNOTSUPP, EINVAL, EXDEV, EINTR, EIO, EBADF, ENOTDIR, ELOOP };
     return index < 0 || index >= (jint)(sizeof(errors) / sizeof(errors[0])) ? -1 : fx_rename_status(errors[index]);
 }
+
+JNIEXPORT jint JNICALL Java_dev_muntedcrocodile_filexplorer_storage_NativeRenameHostSupport_unlinkClassification0(JNIEnv *env, jobject self, jint index) {
+    (void)env; (void)self;
+    const int errors[] = { ENOSYS, EOPNOTSUPP, EINVAL, EXDEV, EISDIR, EINTR, EIO, EBADF };
+    return index < 0 || index >= (jint)(sizeof(errors) / sizeof(errors[0])) ? -1 : fx_unlink_status(errors[index]);
+}

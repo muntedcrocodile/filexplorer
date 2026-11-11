@@ -8,13 +8,15 @@ import java.security.MessageDigest
 
 internal data class DirectoryFinalMetadata(val mode: Metadata<PosixMode>, val modified: Metadata<Instant>,
     val owner: Metadata<Principal>, val group: Metadata<Principal>)
+internal enum class StageCleanupState { PENDING, DONE }
 internal data class WorkItem(var snapshot: ItemSnapshot, var stage: StagedObject? = null,
     var name: String? = null, var replacement: ObservedObject? = null, var intent: String? = null,
     val abandoned: MutableList<StagedObject> = mutableListOf(), var durability: PublicationDurability = PublicationDurability.NOT_CONFIRMED,
     var result: ObservedObject? = null, var editorInput: ObservedObject? = null,
     var parentBinding: DirectoryBinding? = null, var sourceDirectoryEvidence: ObjectEvidence? = null,
     var sourceDeleted: Boolean = false, var finalDirectory: ObservedObject? = null,
-    var finalDirectoryDurability: PublicationDurability = PublicationDurability.NOT_CONFIRMED, var finalDirectoryMetadata: DirectoryFinalMetadata? = null)
+    var finalDirectoryDurability: PublicationDurability = PublicationDurability.NOT_CONFIRMED, var finalDirectoryMetadata: DirectoryFinalMetadata? = null,
+    var publicationStage: PublicationStage? = null, var stageCleanup: StageCleanupState? = null)
 internal data class WorkJob(val id: JobId, val request: OperationRequest, val guarantee: MutationGuarantee,
     var state: JobState, val items: MutableList<WorkItem>, val conflicts: MutableList<JobConflict> = mutableListOf(),
     val failures: MutableList<Failure> = mutableListOf(), var binding: DirectoryBinding? = null, val plan: RecursivePlan? = null) {
@@ -23,13 +25,14 @@ internal data class WorkJob(val id: JobId, val request: OperationRequest, val gu
 
 /** Versioned bounded binary records with a checksum. No Java object deserialization or display-address parsing. */
 internal object JournalCodec {
-    fun encode(jobs: List<WorkJob>): ByteArray {
+    fun encode(jobs: List<WorkJob>, version: Int = 4): ByteArray {
+        require(version in 3..4) // v3 writer retained for exact migration regression fixtures only.
         validate(jobs)
         val payload = object : ByteArrayOutputStream() {
             override fun write(b: Int) { require(count.toLong() + 33 <= 64L * 1024 * 1024); super.write(b) }
             override fun write(b: ByteArray, off: Int, len: Int) { require(count.toLong() + len + 32 <= 64L * 1024 * 1024); super.write(b, off, len) }
         }.also { bytes -> Out(DataOutputStream(bytes)).apply {
-            n(3); list(jobs) { job ->
+            n(version); list(jobs) { job ->
                 s(job.id.value); request(job.request); s(job.guarantee.name); s(job.state.name)
                 list(job.items) { item ->
                     val v = item.snapshot
@@ -45,6 +48,13 @@ internal object JournalCodec {
                     opt(item.parentBinding, ::binding); opt(item.sourceDirectoryEvidence, ::evidence); b(item.sourceDeleted)
                     opt(item.finalDirectory, ::observed); s(item.finalDirectoryDurability.name)
                     opt(item.finalDirectoryMetadata) { metadata(it.mode) { n(it.bits) }; metadata(it.modified, ::instant); metadata(it.owner, ::principal); metadata(it.group, ::principal) }
+                    if (version >= 4) {
+                        opt(item.publicationStage) { v ->
+                            val stage = v.stage; s(stage.backendId); s(stage.operationId); location(stage.location); evidence(stage.initialEvidence)
+                            s(v.disposition.name); opt(v.observedAlias, ::observed)
+                        }
+                        opt(item.stageCleanup) { s(it.name) }
+                    }
                 }
                 list(job.conflicts) { s(it.id.value); source(it.source); observed(it.destination) }
                 list(job.failures, ::failure)
@@ -60,7 +70,7 @@ internal object JournalCodec {
         require(MessageDigest.isEqual(bytes.copyOfRange(0, 32), MessageDigest.getInstance("SHA-256").digest(payload))) { "Corrupt job journal" }
         return In(DataInputStream(ByteArrayInputStream(payload))).run {
             val version = n()
-            require(version in 1..3) { "Unsupported journal version" }
+            require(version in 1..4) { "Unsupported journal version" }
             val jobs = list {
                 val id = JobId(s()); val request = request(version); val guarantee = MutationGuarantee.valueOf(s()); val state = JobState.valueOf(s())
                 val items = list {
@@ -72,7 +82,9 @@ internal object JournalCodec {
                         if (version >= 3) opt(::binding) else null, if (version >= 3) opt(::evidence) else null,
                         if (version >= 3) b() else false, if (version >= 3) opt(::observed) else null,
                         if (version >= 3) PublicationDurability.valueOf(s()) else PublicationDurability.NOT_CONFIRMED,
-                        if (version >= 3) opt { DirectoryFinalMetadata(metadata { PosixMode(n()) }, metadata(::instant), metadata(::principal), metadata(::principal)) } else null)
+                        if (version >= 3) opt { DirectoryFinalMetadata(metadata { PosixMode(n()) }, metadata(::instant), metadata(::principal), metadata(::principal)) } else null,
+                        if (version >= 4) opt { PublicationStage(StagedObject(s(), s(), location(), evidence()), PublicationStageDisposition.valueOf(s()), opt(::observed)) } else null,
+                        if (version >= 4) opt { StageCleanupState.valueOf(s()) } else null)
                 }.toMutableList()
                 WorkJob(id, request, guarantee, state, items,
                     list { JobConflict(ConflictId(s()), source(), observed()) }.toMutableList(), list(::failure).toMutableList(),
@@ -88,6 +100,19 @@ internal object JournalCodec {
         for (job in jobs) {
             require(job.items.size <= 100_000 && job.items.map { it.snapshot.id }.distinct().size == job.items.size)
             require(job.items.all { it.snapshot.completedBytes >= 0 && (it.snapshot.totalBytes == null || it.snapshot.totalBytes!! >= 0) })
+            for (item in job.items) {
+                item.publicationStage?.let { proof ->
+                    require(proof.stage == item.stage)
+                    val published = item.snapshot.checkpoint?.publishedObject ?: error("Publication proof has no observed destination")
+                    require(published.evidence.objectToken == proof.stage.initialEvidence.objectToken && published.evidence.revisionToken != null)
+                    require(published.location != proof.stage.location && item.stageCleanup != null)
+                    if (item.stageCleanup == StageCleanupState.PENDING) {
+                        require(proof.disposition == PublicationStageDisposition.RETAINED_ALIAS)
+                        require(proof.observedAlias!!.evidence == published.evidence)
+                    }
+                }
+                require(item.stageCleanup == null || item.publicationStage != null)
+            }
             val plan = job.plan ?: continue
             require(job.items.size == plan.nodes.size && plan.nodes.isNotEmpty())
             require(plan.nodes.map { it.source.location }.distinct().size == plan.nodes.size)

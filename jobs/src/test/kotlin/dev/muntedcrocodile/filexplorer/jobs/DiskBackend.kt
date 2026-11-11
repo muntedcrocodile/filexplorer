@@ -146,6 +146,8 @@ internal class DiskBackend : StorageBackend by LocalStorageBackend() {
         val result = result {
             validate(entry(stage.location).evidence, expected)
             val target = path(parent).resolve(rawName)
+            if (target == path(stage.location) || (destination is DestinationExpectation.Existing && destination.expected.objectToken == expected.objectToken))
+                return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Stage publication cannot be a same-name/inode no-op"))
             when (destination) {
                 DestinationExpectation.Absent -> Files.createLink(target, path(stage.location))
                 is DestinationExpectation.Existing -> {
@@ -160,10 +162,56 @@ internal class DiskBackend : StorageBackend by LocalStorageBackend() {
             for (directory in listOf(path(stage.location).parent, path(parent)).distinct()) {
                 java.nio.channels.FileChannel.open(directory, StandardOpenOption.READ).use { it.force(true) }
             }
-            MutationReceipt(entry(location(target)), guarantee, if (confirmDurability) PublicationDurability.DATA_AND_NAMESPACE_SYNCED else PublicationDurability.NOT_CONFIRMED)
+            val observed = entry(location(target))
+            val proof = if (destination == DestinationExpectation.Absent) PublicationStage(stage, PublicationStageDisposition.RETAINED_ALIAS,
+                ObservedObject(stage.location, entry(stage.location).evidence)) else PublicationStage(stage, PublicationStageDisposition.CONSUMED)
+            MutationReceipt(observed, guarantee, if (confirmDurability) PublicationDurability.DATA_AND_NAMESPACE_SYNCED else PublicationDurability.NOT_CONFIRMED, if (reportPublicationProof) proof else null)
         }
         if (result is Outcome.Success) afterPublish?.invoke(result.value.observed!!.location)
         return result
+    }
+    var reportPublicationProof = true
+    var beforeStageCleanup: (suspend () -> Unit)? = null
+    var beforeStageUnlink: (() -> Unit)? = null
+    var afterStageUnlink: (suspend () -> Unit)? = null
+    var afterStageCleanup: (suspend () -> Unit)? = null
+    var stageCleanups = 0
+    var refuseStageCleanup = false
+    var failStageCleanupSync = false
+    var confirmCleanupDurability = true
+    override suspend fun cleanupPublishedStage(stage: StagedObject, expectedAlias: ObjectEvidence, published: SourceObject,
+        parent: DirectoryBinding, guarantee: MutationGuarantee): Outcome<MutationReceipt> {
+        if (guarantee != MutationGuarantee.CHECKED || refuseStageCleanup) return Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "No supported alias cleanup"))
+        return bound(parent) {
+            beforeStageCleanup?.invoke()
+            val alias = path(stage.location); val target = path(published.location)
+            if (stage.backendId != id || stage.operationId.isBlank() || alias == target || alias.parent != path(parent.parent.location) || target.parent != path(parent.parent.location))
+                return@bound Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Exact distinct owned alias/publication under chosen parent required"))
+            if (stage.initialEvidence.objectToken != expectedAlias.objectToken || expectedAlias.objectToken != published.expected.objectToken)
+                return@bound Outcome.Failed(Failure(FailureCode.CHANGED, "Not the owned published inode"))
+            try { validate(entry(stage.location).evidence, expectedAlias); validate(entry(published.location).evidence, published.expected) }
+            catch (_: Changed) { return@bound Outcome.Failed(Failure(FailureCode.CHANGED, "Alias/publication changed before cleanup")) }
+            if (Files.isSymbolicLink(alias) || Files.isSymbolicLink(target) || !Files.isRegularFile(alias, LinkOption.NOFOLLOW_LINKS))
+                return@bound Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Regular alias only"))
+            java.nio.channels.FileChannel.open(target, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS).use { fd ->
+                val links = Files.getAttribute(target, "unix:nlink") as Int
+                beforeStageUnlink?.invoke()
+                Files.newDirectoryStream(path(parent.parent.location)).use { stream ->
+                    if (stream !is SecureDirectoryStream<Path>) return@bound Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Host requires file-only secure directory unlink"))
+                    stream.deleteFile(alias.fileName)
+                }; stageCleanups++
+                afterStageUnlink?.invoke()
+                if (failStageCleanupSync) return@bound Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Injected cleanup sync failure"))
+                if (Files.getAttribute(target, "unix:nlink") != links - 1 || Files.exists(alias, LinkOption.NOFOLLOW_LINKS))
+                    return@bound Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Cleanup namespace transition uncertain"))
+                fd.force(true)
+                java.nio.channels.FileChannel.open(path(parent.parent.location), StandardOpenOption.READ).use { it.force(true) }
+                val observed = entry(published.location)
+                if (observed.evidence.objectToken != published.expected.objectToken) return@bound Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Published object replaced"))
+                afterStageCleanup?.invoke()
+                Outcome.Success(MutationReceipt(observed, guarantee, if (confirmDurability && confirmCleanupDurability) PublicationDurability.DATA_AND_NAMESPACE_SYNCED else PublicationDurability.NOT_CONFIRMED))
+            }
+        }
     }
     override suspend fun delete(source: SourceObject, guarantee: MutationGuarantee): Outcome<MutationReceipt> {
         beforeDelete?.invoke(source)

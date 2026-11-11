@@ -234,7 +234,7 @@ class DurableJobsTest {
             try { f.open(); fail("Corruption must not become an empty queue") } catch (expected: IllegalArgumentException) { }
         }
     }
-    @Test fun backendWithoutResumeRestartsOnlyUnfinishedItemAndRetainsOldStage() = runBlocking {
+    @Test fun backendWithoutResumeRetainsAbandonedStageAndRequiresAttentionForIncompleteNamespace() = runBlocking {
         Fixture().use { f ->
             val source = f.source(); val entered = CompletableDeferred<Unit>()
             f.disk.beforeRead = { location, offset -> if (location == source.location && offset == 65536L) { entered.complete(Unit); awaitCancellation() } }
@@ -245,7 +245,7 @@ class DurableJobsTest {
             f.disk.refuseResume = true
             engine = f.open(); workspace = f.workspace(engine)
             try {
-                assertEquals(JobState.COMPLETED, done(workspace, id).state)
+                assertEquals(JobState.NEEDS_ATTENTION, done(workspace, id).state)
                 assertArrayEquals(Files.readAllBytes(f.disk.path(source.location)), Files.readAllBytes(f.destination.resolve("raw\nfile")))
                 assertTrue(Files.exists(f.disk.path(before.location))); assertEquals(0, f.disk.resumedWrites)
                 val after = JournalCodec.decode(Files.readAllBytes(f.journalDir.resolve("jobs.bin"))).single().items.single()

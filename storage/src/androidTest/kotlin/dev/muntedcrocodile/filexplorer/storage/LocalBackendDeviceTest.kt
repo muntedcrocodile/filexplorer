@@ -145,4 +145,46 @@ class LocalBackendDeviceTest : InstrumentationTestCase() {
         assertEquals(PublicationDurability.NOT_CONFIRMED, renamed.durability); assertEquals("retain existing", destination.readText())
     }
 
+    /** Compilation only in this slice: actual Android fd/Os/runtime behavior remains unexecuted. */
+    fun testPublishedAliasCleanupUsesExactProofAndRefreshesEvidenceAndDurability() = runBlocking {
+        val binding = value(backend.inspect(location(directory))).let { DirectoryBinding(DirectoryIdentity(it.location, it.evidence.objectToken!!)) }
+        val stage = value(backend.stage(binding, "owned-cleanup", MutationGuarantee.CHECKED))
+        value(backend.openWrite(stage, null)).use { it.write("actual published bytes".toByteArray()) }
+        val expected = value(backend.inspect(stage.location)).evidence
+        val receipt = value(backend.publish(stage, expected, binding, "published β🙂", DestinationExpectation.Absent, MutationGuarantee.CHECKED))
+        val proof = receipt.publicationStage!!
+        assertEquals(stage, proof.stage); assertEquals(PublicationStageDisposition.RETAINED_ALIAS, proof.disposition)
+        val published = receipt.observed!!; val alias = proof.observedAlias!!
+        assertEquals(2L, Os.lstat(File(directory, "published β🙂").path).st_nlink)
+        val refused = backend.cleanupPublishedStage(stage, alias.evidence, SourceObject(published.location, published.evidence), binding, MutationGuarantee.CONDITIONAL)
+        assertEquals(FailureCode.UNSUPPORTED, (refused as Outcome.Failed).failure.code)
+        assertTrue(File((stage.location as Location.Local).navigationPath.value).exists())
+        val cleaned = value(backend.cleanupPublishedStage(stage, alias.evidence, SourceObject(published.location, published.evidence), binding, MutationGuarantee.CHECKED))
+        assertEquals(MutationGuarantee.CHECKED, cleaned.guarantee)
+        assertEquals(PublicationDurability.DATA_AND_NAMESPACE_SYNCED, cleaned.durability)
+        assertEquals(published.evidence.objectToken, cleaned.observed!!.evidence.objectToken)
+        assertFalse(published.evidence.revisionToken == cleaned.observed!!.evidence.revisionToken)
+        assertEquals(cleaned.observed!!.evidence, value(backend.inspect(published.location)).evidence)
+        assertEquals(1L, Os.lstat(File(directory, "published β🙂").path).st_nlink)
+        assertFalse(File(stage.location.navigationPath.value).exists())
+        assertEquals(setOf("published β🙂"), directory.list()!!.toSet())
+        assertEquals("actual published bytes", File(directory, "published β🙂").readText())
+    }
+    fun testConsumedReplacementProofAndSameNamePublicationCannotUnlinkOutput() = runBlocking {
+        val binding = value(backend.inspect(location(directory))).let { DirectoryBinding(DirectoryIdentity(it.location, it.evidence.objectToken!!)) }
+        val stage = value(backend.stage(binding, "owned-replace", MutationGuarantee.CHECKED))
+        value(backend.openWrite(stage, null)).use { it.write("new bytes".toByteArray()) }
+        val expected = value(backend.inspect(stage.location)).evidence
+        val same = backend.publish(stage, expected, binding, File((stage.location as Location.Local).navigationPath.value).name,
+            DestinationExpectation.Existing(expected), MutationGuarantee.CHECKED)
+        assertEquals(FailureCode.INVALID_INPUT, (same as Outcome.Failed).failure.code)
+        val old = File(directory, "target").apply { writeText("old bytes") }
+        val receipt = value(backend.publish(stage, expected, binding, old.name,
+            DestinationExpectation.Existing(value(backend.inspect(location(old))).evidence), MutationGuarantee.CHECKED))
+        assertEquals(PublicationStageDisposition.CONSUMED, receipt.publicationStage!!.disposition)
+        assertNull(receipt.publicationStage!!.observedAlias)
+        assertFalse(File(stage.location.navigationPath.value).exists())
+        assertEquals(setOf("target"), directory.list()!!.toSet()); assertEquals("new bytes", old.readText())
+    }
+
 }

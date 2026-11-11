@@ -272,22 +272,17 @@ class LocalStorageBackend(private val principalNames: PrincipalNames = AndroidPr
             is Outcome.Success -> rename(source, selected.value, rawName, destination, guarantee)
         }
     }
-    override suspend fun publish(stage: StagedObject, expected: ObjectEvidence, parent: Location, rawName: String, destination: DestinationExpectation, guarantee: MutationGuarantee): Outcome<MutationReceipt> {
-        if (stage.backendId != id || stage.initialEvidence.objectToken != expected.objectToken)
-            return Outcome.Failed(Failure(FailureCode.CHANGED, "Staging identity mismatch", stage.location))
-        if (destination is DestinationExpectation.Existing) return rename(SourceObject(stage.location, expected), parent, rawName, destination, guarantee)
-        return withContext(Dispatchers.IO) { guarded(stage.location, true) {
-            checked(guarantee); rawComponent(rawName)
-            val sourcePath = path(stage.location)
-            inParent(local(File(sourcePath).parent ?: "/")) { from -> inParent(parent) { to ->
-                val a = child(from, File(sourcePath).name); val b = child(to, rawName)
-                checkAt(a, expected)
-                if (type(Os.lstat(a)) != EntryType.REGULAR_FILE) unsupported("No-replace publication supports regular staging files only")
-                // link(2) atomically fails EEXIST. Retain the staging name for journaled cleanup.
-                Os.link(a, b)
-                publicationReceipt(b, local(child(path(parent), rawName)), expected.objectToken, guarantee, listOf(from, to))
-            } }
-        } }
+    override suspend fun publish(stage: StagedObject, expected: ObjectEvidence, parent: Location, rawName: String,
+        destination: DestinationExpectation, guarantee: MutationGuarantee): Outcome<MutationReceipt> = withContext(Dispatchers.IO) {
+        when (val selected = guarded(parent) {
+            checked(guarantee)
+            val observed = entry(parent)
+            if (observed.metadata.type.valueOrNull() != EntryType.DIRECTORY) unsupported("Publication parent must be a directory")
+            DirectoryBinding(DirectoryIdentity(parent, observed.evidence.objectToken!!))
+        }) {
+            is Outcome.Failed -> selected
+            is Outcome.Success -> publish(stage, expected, selected.value, rawName, destination, guarantee)
+        }
     }
     override suspend fun delete(source: SourceObject, guarantee: MutationGuarantee) = withContext(Dispatchers.IO) { guarded(source.location, true) {
         checked(guarantee)
@@ -417,8 +412,8 @@ class LocalStorageBackend(private val principalNames: PrincipalNames = AndroidPr
         }
     }
     private fun renameAdmission(guarantee: MutationGuarantee): Outcome.Failed? = when {
-        guarantee == MutationGuarantee.CONDITIONAL -> Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Source identity/version-conditioned rename unavailable"))
-        retainedRenamePins.isNotEmpty() -> Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Pinned descriptor cleanup remains uncertain; new rename refused in this process"))
+        guarantee == MutationGuarantee.CONDITIONAL -> Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Source identity/version-conditioned mutation unavailable"))
+        retainedRenamePins.isNotEmpty() -> Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Pinned descriptor cleanup remains uncertain; new bound mutation refused in this process"))
         else -> null
     }
     private class PinCloseFailure : java.io.IOException("Pinned directory cleanup uncertain")
@@ -499,7 +494,9 @@ class LocalStorageBackend(private val principalNames: PrincipalNames = AndroidPr
         }
     }
     override suspend fun rename(source: SourceObject, parent: DirectoryBinding, rawName: String, destination: DestinationExpectation,
-        guarantee: MutationGuarantee): Outcome<MutationReceipt> = renameAdmission(guarantee) ?: boundMutation(parent, strictCleanup = true) { chain, effected ->
+        guarantee: MutationGuarantee): Outcome<MutationReceipt> = renameBound(source, parent, rawName, destination, guarantee)
+    private suspend fun renameBound(source: SourceObject, parent: DirectoryBinding, rawName: String, destination: DestinationExpectation,
+        guarantee: MutationGuarantee, publicationStage: StagedObject? = null): Outcome<MutationReceipt> = renameAdmission(guarantee) ?: boundMutation(parent, strictCleanup = true) { chain, effected ->
         checked(guarantee); rawComponent(rawName)
         val sourcePath = path(source.location)
         val sourceName = File(sourcePath).name.also(::rawComponent)
@@ -511,6 +508,14 @@ class LocalStorageBackend(private val principalNames: PrincipalNames = AndroidPr
             from.open()
             val a = child(from.pinned, sourceName); val b = child(chain.pinned, rawName)
             checkAt(a, source.expected); checkDestination(b, destination)
+            if (publicationStage != null) {
+                stageName(publicationStage, fromBinding)
+                if (type(Os.lstat(a)) != EntryType.REGULAR_FILE) unsupported("Publication supports regular owned staging files only")
+                if (sourceName == rawName && fromBinding.parent.objectToken == parent.parent.objectToken)
+                    fail(FailureCode.INVALID_INPUT, "Stage and publication are the same name")
+                if (destination is DestinationExpectation.Existing && destination.expected.objectToken == source.expected.objectToken)
+                    fail(FailureCode.INVALID_INPUT, "Publication cannot be a rename no-op between inode aliases")
+            }
             from.validate(); chain.validate()
             if (destination == DestinationExpectation.Absent) {
                 // Actual owned PFD integers, live through the entire syscall + sync + validation.
@@ -522,27 +527,75 @@ class LocalStorageBackend(private val principalNames: PrincipalNames = AndroidPr
                 guarantee, listOf(from.pinned, chain.pinned))
             from.sync(); chain.sync(); from.validate(); chain.validate()
             checkAt(b, receipt.observed!!.evidence)
-            receipt
+            if (publicationStage != null) {
+                try {
+                    if (evidence(Os.lstat(a)).objectToken == publicationStage.initialEvidence.objectToken)
+                        fail(FailureCode.AMBIGUOUS_OUTCOME, "Replacement retained/reintroduced the original alias; not adopted")
+                } catch (e: android.system.ErrnoException) { if (e.errno != ENOENT) throw e }
+                checkAt(b, receipt.observed.evidence)
+                receipt.copy(publicationStage = PublicationStage(publicationStage, PublicationStageDisposition.CONSUMED))
+            } else receipt
         }
+    }
+    private fun stageName(stage: StagedObject, parent: DirectoryBinding): String {
+        if (stage.backendId != id || stage.operationId.isBlank() || stage.initialEvidence.objectToken == null || stage.initialEvidence.revisionToken == null)
+            fail(FailureCode.INVALID_INPUT, "Original owned stage attribution/evidence required")
+        val name = File(path(stage.location)).name.also(::rawComponent)
+        if (path(stage.location) != child(path(parent.parent.location), name))
+            fail(FailureCode.INVALID_INPUT, "Owned stage must be a direct child of the exact chosen parent")
+        return name
     }
     override suspend fun publish(stage: StagedObject, expected: ObjectEvidence, parent: DirectoryBinding, rawName: String,
         destination: DestinationExpectation, guarantee: MutationGuarantee): Outcome<MutationReceipt> {
         if (stage.backendId != id || stage.initialEvidence.objectToken != expected.objectToken)
             return Outcome.Failed(Failure(FailureCode.CHANGED, "Staging identity mismatch", stage.location))
-        if (destination is DestinationExpectation.Existing) return rename(SourceObject(stage.location, expected), parent, rawName, destination, guarantee)
-        return boundMutation(parent) { chain, effected ->
+        if (destination is DestinationExpectation.Existing)
+            return renameBound(SourceObject(stage.location, expected), parent, rawName, destination, guarantee, stage)
+        return boundMutation(parent, strictCleanup = true) { chain, effected ->
             checked(guarantee); rawComponent(rawName)
-            val sourcePath = path(stage.location)
-            inParent(local(File(sourcePath).parent ?: "/")) { from ->
-                val a = child(from, File(sourcePath).name); val b = child(chain.pinned, rawName)
-                checkAt(a, expected)
-                if (type(Os.lstat(a)) != EntryType.REGULAR_FILE) unsupported("No-replace publication supports regular staging files only")
-                chain.validate(); Os.link(a, b); effected()
-                publicationReceipt(b, local(child(path(parent.parent.location), rawName)), expected.objectToken, guarantee,
-                    listOf(from, chain.pinned)).also { chain.sync() }
-            }
+            val sourceName = stageName(stage, parent)
+            if (sourceName == rawName) fail(FailureCode.INVALID_INPUT, "Stage and publication are the same name")
+            val a = child(chain.pinned, sourceName); val b = child(chain.pinned, rawName)
+            checkAt(a, expected)
+            if (type(Os.lstat(a)) != EntryType.REGULAR_FILE) unsupported("Publication supports regular owned staging files only")
+            chain.validate(); Os.link(a, b); effected()
+            val receipt = publicationReceipt(b, local(child(path(parent.parent.location), rawName)), expected.objectToken, guarantee, listOf(chain.pinned))
+            val alias = entry(stage.location, Os.lstat(a))
+            validateEvidence(alias.evidence, receipt.observed!!.evidence)
+            chain.sync(); chain.validate(); checkAt(a, alias.evidence); checkAt(b, receipt.observed.evidence)
+            receipt.copy(publicationStage = PublicationStage(stage, PublicationStageDisposition.RETAINED_ALIAS, ObservedObject(stage.location, alias.evidence)))
         }
     }
+    override suspend fun cleanupPublishedStage(stage: StagedObject, expectedAlias: ObjectEvidence, published: SourceObject,
+        parent: DirectoryBinding, guarantee: MutationGuarantee): Outcome<MutationReceipt> =
+        renameAdmission(guarantee) ?: boundMutation(parent, strictCleanup = true) { chain, effected ->
+            val name = stageName(stage, parent)
+            val targetName = File(path(published.location)).name.also(::rawComponent)
+            if (name == targetName || path(published.location) != child(path(parent.parent.location), targetName))
+                fail(FailureCode.INVALID_INPUT, "Alias and publication must be distinct names in the chosen parent")
+            if (expectedAlias.objectToken != stage.initialEvidence.objectToken || published.expected.objectToken != stage.initialEvidence.objectToken)
+                fail(FailureCode.CHANGED, "Cleanup is not the original owned stage/published inode")
+            val alias = child(chain.pinned, name); val target = child(chain.pinned, targetName)
+            val fd = openRegular(target, O_RDONLY)
+            try {
+                val before = Os.fstat(fd)
+                validateEvidence(evidence(before), published.expected); validateEvidence(evidence(before), expectedAlias)
+                checkAt(alias, expectedAlias); checkAt(target, published.expected); chain.validate()
+                if (before.st_nlink < 2) fail(FailureCode.CHANGED, "Publication has no observed retained alias")
+                NativeNoReplace.unlinkAlias(chain.directories.last().second.fd, name); effected() // CHECKED check-to-unlink race is NOT a conditional inode unlink.
+                val after = Os.fstat(fd)
+                if (after.st_ino != before.st_ino || after.st_dev != before.st_dev || after.st_nlink != before.st_nlink - 1 ||
+                    after.st_size != before.st_size || after.st_mode != before.st_mode || after.st_uid != before.st_uid || after.st_gid != before.st_gid ||
+                    after.st_mtim.tv_sec != before.st_mtim.tv_sec || after.st_mtim.tv_nsec != before.st_mtim.tv_nsec)
+                    fail(FailureCode.AMBIGUOUS_OUTCOME, "Alias cleanup changed more than its known link transition")
+                try { Os.lstat(alias); fail(FailureCode.AMBIGUOUS_OUTCOME, "Alias name occupied after cleanup; not adopted or removed") }
+                catch (e: android.system.ErrnoException) { if (e.errno != ENOENT) throw e }
+                val observed = entry(published.location, after)
+                Os.fsync(fd); chain.sync()
+                validateEvidence(evidence(Os.fstat(fd)), observed.evidence); checkAt(target, observed.evidence); chain.validate()
+                MutationReceipt(observed, guarantee, PublicationDurability.DATA_AND_NAMESPACE_SYNCED)
+            } finally { closeAcquired(fd) }
+        }
     override suspend fun createLink(parent: DirectoryBinding, rawName: String, target: LinkTarget,
         guarantee: MutationGuarantee): Outcome<MutationReceipt> = boundMutation(parent) { chain, effected ->
         rawComponent(rawName)

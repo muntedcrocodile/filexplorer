@@ -15,6 +15,7 @@ internal object NativeRenameHostSupport {
     external fun close0(fd: Int): Int
     external fun sync0(fd: Int): Int
     external fun classification0(index: Int): Int
+    external fun unlinkClassification0(index: Int): Int
 }
 class NativeRenameHostTest {
     private class Directory(val path: Path) : AutoCloseable {
@@ -27,7 +28,7 @@ class NativeRenameHostTest {
     companion object {
         private fun token(path: Path, follow: Boolean = false): String = Files.readAttributes(path, BasicFileAttributes::class.java,
             *if (follow) emptyArray() else arrayOf(LinkOption.NOFOLLOW_LINKS)).fileKey().toString()
-        private fun evidence(path: Path) = ObjectEvidence(token(path), "${Files.getAttribute(path, "unix:ctime", LinkOption.NOFOLLOW_LINKS)}:${Files.size(path)}")
+        private fun evidence(path: Path) = ObjectEvidence(token(path), "${Files.getAttribute(path, "unix:ctime", LinkOption.NOFOLLOW_LINKS)}:${Files.size(path)}:${Files.getAttribute(path, "unix:nlink", LinkOption.NOFOLLOW_LINKS)}")
     }
     private fun fixture(block: (Path, Directory, Directory) -> Unit) {
         val root = Files.createTempDirectory("rename-native-")
@@ -127,12 +128,67 @@ class NativeRenameHostTest {
         val parent = Location.Local(AbsolutePath(to.path.toString()))
         val backend = LocalStorageBackend()
         kotlinx.coroutines.runBlocking {
-            val bound = backend.rename(source, DirectoryBinding(DirectoryIdentity(parent, to.token)), "not-created", DestinationExpectation.Absent, MutationGuarantee.CONDITIONAL)
+            val binding = DirectoryBinding(DirectoryIdentity(parent, to.token))
+            val cleanup = backend.cleanupPublishedStage(StagedObject(backend.id, "guard", source.location, source.expected), source.expected,
+                source, binding, MutationGuarantee.CONDITIONAL)
+            assertEquals(FailureCode.UNSUPPORTED, (cleanup as Outcome.Failed).failure.code)
+            val bound = backend.rename(source, binding, "not-created", DestinationExpectation.Absent, MutationGuarantee.CONDITIONAL)
             val legacy = backend.rename(source, parent, "not-created", DestinationExpectation.Absent, MutationGuarantee.CONDITIONAL)
             assertEquals(FailureCode.UNSUPPORTED, (bound as Outcome.Failed).failure.code)
             assertEquals(FailureCode.UNSUPPORTED, (legacy as Outcome.Failed).failure.code)
         }
         assertEquals("strict source", Files.readString(file)); assertFalse(Files.exists(to.path.resolve("not-created")))
+    }
+
+    @Test fun aliasUnlinkDropsExactlyOneRealLinkAndKeepsBorrowedFdAndTargetBytes() = fixture { _, from, _ ->
+        val published = Files.writeString(from.path.resolve("published"), "immutable published bytes")
+        val alias = Files.createLink(from.path.resolve("stage β🙂"), published)
+        val before = evidence(published); assertEquals(2, Files.getAttribute(published, "unix:nlink"))
+        NativeNoReplace.unlinkAlias(from.fd, alias.fileName.toString())
+        from.sync(); java.nio.channels.FileChannel.open(published, StandardOpenOption.READ).use { it.force(true) }
+        assertFalse(Files.exists(alias)); assertEquals(1, Files.getAttribute(published, "unix:nlink"))
+        assertEquals(before.objectToken, evidence(published).objectToken); assertNotEquals(before.revisionToken, evidence(published).revisionToken)
+        assertEquals("immutable published bytes", Files.readString(published)); from.sync()
+    }
+    @Test fun aliasUnlinkCannotRmdirDirectoryArrivingAfterTheLastFileObservation() = fixture { _, from, _ ->
+        val published = Files.writeString(from.path.resolve("published"), "retained")
+        val alias = Files.createLink(from.path.resolve("alias"), published)
+        val expected = evidence(alias)
+        Files.move(alias, from.path.resolve("retained-alias")); Files.createDirectory(alias)
+        failure(FailureCode.AMBIGUOUS_OUTCOME) { NativeNoReplace.unlinkAlias(from.fd, "alias") }
+        assertTrue(Files.isDirectory(alias)); assertEquals("retained", Files.readString(published))
+        assertEquals(expected.objectToken, evidence(from.path.resolve("retained-alias")).objectToken)
+    }
+    @Test fun aliasUnlinkOfRacedSymlinkNeverFollowsOutsideAndCannotAcknowledgeExpectedLinkDelta() = fixture { root, from, _ ->
+        val outside = Files.writeString(root.resolve("outside"), "outside bytes stay")
+        val published = Files.writeString(from.path.resolve("published"), "published")
+        val alias = Files.createLink(from.path.resolve("alias"), published)
+        val before = Files.getAttribute(published, "unix:nlink")
+        Files.move(alias, from.path.resolve("retained-alias")); Files.createSymbolicLink(alias, outside)
+        NativeNoReplace.unlinkAlias(from.fd, "alias")
+        assertFalse(Files.exists(alias, LinkOption.NOFOLLOW_LINKS))
+        assertEquals(before, Files.getAttribute(published, "unix:nlink")) // Local backend must reject this missing -1 transition.
+        assertEquals("outside bytes stay", Files.readString(outside)); assertEquals("published", Files.readString(published))
+    }
+
+    @Test fun unlinkClassificationDoesNotReuseRenameFlagOrCrossDeviceUnsupportedCases() {
+        for (i in 0..1) assertEquals(2, NativeRenameHostSupport.unlinkClassification0(i))
+        for (i in 2..7) assertEquals(6, NativeRenameHostSupport.unlinkClassification0(i))
+    }
+
+    @Test fun racedParentRelocationUnlinksOnlyHeldNamespaceButCannotAcknowledgeOriginalLineage() = fixture { root, from, _ ->
+        val published = Files.writeString(from.path.resolve("published"), "held published bytes")
+        Files.createLink(from.path.resolve("alias"), published)
+        from.validate() // last checked lineage before the syscall
+        val relocated = root.resolve("relocated-alias-parent")
+        Files.move(from.path, relocated); Files.createDirectory(from.path)
+        val replacement = Files.writeString(from.path.resolve("alias"), "new pathname occupant")
+        NativeNoReplace.unlinkAlias(from.fd, "alias"); from.sync()
+        assertFalse(Files.exists(relocated.resolve("alias")))
+        assertEquals(1, Files.getAttribute(relocated.resolve("published"), "unix:nlink"))
+        assertEquals("held published bytes", Files.readString(relocated.resolve("published")))
+        assertEquals("new pathname occupant", Files.readString(replacement))
+        failure(FailureCode.CHANGED) { from.validate() } // post-effect failure => AMBIGUOUS in backend, never success.
     }
 
 }
