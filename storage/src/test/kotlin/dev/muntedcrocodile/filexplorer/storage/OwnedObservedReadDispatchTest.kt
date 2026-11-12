@@ -42,12 +42,15 @@ class OwnedObservedReadDispatchTest {
     @Test fun advertisedOwnedPortCanStillRefuseWithoutAnyLegacyFallback()=runBlocking {
         val probe=Probe();val result=BackendFileWorkspace(BackendRegistry(listOf(probe))).openReadObserved(request()){error("No acquisition")}
         assertEquals(FailureCode.UNSUPPORTED,(result as Outcome.Failed).failure.code);assertEquals(1,probe.opens);assertEquals(0,probe.legacy);assertEquals(0,probe.inspections)
-        assertTrue(ObservedPathVerb.READ_OWNED !in LocalStorageBackend().observedPathCapabilities())
     }
     @Test fun defaultBackendOwnedPortDoesNotForwardAnAdvertisedLegacyReader()=runBlocking {
         var legacy=0
         val backend=object:StorageBackend by LocalStorageBackend(){override val id="legacy-only";override fun accepts(location:Location)=true
             override fun observedPathCapabilities()=setOf(ObservedPathVerb.READ,ObservedPathVerb.READ_OWNED)
+            // Exercise the interface default explicitly: Local now implements genuine owned
+            // reads, so Kotlin's generated delegation would test that concrete path instead.
+            override suspend fun openReadOwnedObserved(request:ObservedReadRequest,retain:(OwnedObservedRead)->Unit):Outcome<Unit> =
+                super<StorageBackend>.openReadOwnedObserved(request,retain)
             override suspend fun openReadObserved(source:ObservedPathSource,offset:Long):Outcome<ContentReader>{legacy++;error("Unsafe default forward")}}
         assertTrue(BackendFileWorkspace(BackendRegistry(listOf(backend))).openReadObserved(request()){error("Default owner")} is Outcome.Failed);assertEquals(0,legacy)
     }
