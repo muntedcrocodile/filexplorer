@@ -5,6 +5,7 @@ import kotlinx.coroutines.*
 import java.io.IOException
 import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
+import java.nio.channels.OverlappingFileLockException
 import java.nio.file.*
 import java.nio.file.StandardOpenOption.*
 import java.nio.file.attribute.PosixFilePermissions
@@ -16,7 +17,7 @@ enum class EditorStoreExclusion { NOT_ACQUIRED, HELD, RELEASED, UNKNOWN }
 /** Facts only; no private root, raw resource, close/retry capability or recovered-path authority. */
 data class EditorOpeningSnapshot(val id: String, val state: EditorOpeningState, val ready: Boolean,
     val activeOperations: Int, val retainedQueries: Int, val uncertainQueries: Int,
-    val exclusion: EditorStoreExclusion, val failure: Failure?, val ownerChannelRetained: Boolean = false)
+    val exclusion: EditorStoreExclusion, val failure: Failure?, val ownerChannelRetained: Boolean = false, val processMembershipHeld: Boolean = false)
 
 /** Actual temporary-resource fault seam is internal; production always uses platform NIO. */
 internal interface DraftOpeningIo {
@@ -27,6 +28,20 @@ internal interface DraftOpeningIo {
     fun closeOwner(channel: FileChannel) = channel.close()
 }
 internal object NioDraftOpeningIo : DraftOpeningIo
+
+/** Logical process exclusion, not a durable file identity or an input-consumer barrier.
+ * Planned spelling is reserved BEFORE FS, canonical aliases before any owner descriptor.
+ * Entries with uncertain resources remain strongly held; positive close alone retires them. */
+private object DraftStoreMembership {
+    private val lock=Any();private val roots=HashMap<Path,DraftStoreOpening>()
+    fun reserve(path:Path,owner:DraftStoreOpening)=synchronized(lock){
+        val previous=roots[path]
+        if(previous!=null&&previous!==owner)fail(FailureCode.CONFLICT,"Private draft root already has a process owner")
+        if(previous==null&&roots.values.toSet().size>=128&&owner !in roots.values)fail(FailureCode.UNSUPPORTED,"Private draft process-owner capacity reached")
+        roots[path]=owner
+    }
+    fun release(owner:DraftStoreOpening)=synchronized(lock){roots.entries.removeIf{it.value===owner}}
+}
 
 /** Retained actual opening, created BEFORE any root/owner/cursor/manifest IO. Never infer
  * absence/closure from a path or retry a raw close that may already have reused its FD. */
@@ -48,9 +63,10 @@ class DraftStoreOpening internal constructor(internal val root: Path,
     private var exclusion = EditorStoreExclusion.NOT_ACQUIRED
     private var store: FileDraftStore? = null
     private var factory: Job? = null
+    @Volatile private var membershipHeld=false
     val id: String = UUID.randomUUID().toString()
     fun snapshot(): EditorOpeningSnapshot = synchronized(monitor) { EditorOpeningSnapshot(id,state,ready&&state==EditorOpeningState.OPEN&&!stop&&!uncertain,
-        operations.size + if(factory?.isActive == true)1 else 0,queries.size,queries.values.count{it.uncertain},exclusion,failure,owner!=null) }
+        operations.size + if(factory?.isActive == true)1 else 0,queries.size,queries.values.count{it.uncertain},exclusion,failure,owner!=null,membershipHeld) }
     internal fun factory(job: Job) = synchronized(monitor) {
         if(stop)fail(FailureCode.IO,"Private store opening already stopped")
         check(factory==null);factory=job
@@ -62,15 +78,22 @@ class DraftStoreOpening internal constructor(internal val root: Path,
     }
     internal fun initializeRoot() {
         synchronized(monitor){factory?.ensureActive();if(stop)fail(FailureCode.IO,"Private store opening stopped before metadata IO")}
+        DraftStoreMembership.reserve(root.toAbsolutePath().normalize(),this);membershipHeld=true
         val parent=root.toAbsolutePath().parent
         require(parent!=null&&Files.isDirectory(parent))
         if(!Files.exists(root,LinkOption.NOFOLLOW_LINKS))Files.createDirectory(root)
         require(Files.isDirectory(root,LinkOption.NOFOLLOW_LINKS))
+        DraftStoreMembership.reserve(root.toRealPath(),this)
         Files.setPosixFilePermissions(root,PosixFilePermissions.fromString("rwx------"))
         val actual=io.owner(root.resolve("owner.lock"))
         synchronized(monitor){owner=actual} // actual owner FD BEFORE tryLock/query
         synchronized(monitor){exclusion=EditorStoreExclusion.UNKNOWN}
-        val acquired=actual.tryLock() ?: run {
+        val acquired=try{actual.tryLock()}catch(error:OverlappingFileLockException){
+            // Closing this refused descriptor could release another channel's POSIX process
+            // lock. Keep the ACTUAL descriptor; no unsafe cleanup/retry of this overlap.
+            synchronized(monitor){uncertain=true;state=EditorOpeningState.CLOSE_FAILED;stop=true}
+            throw error
+        } ?: run {
             synchronized(monitor){exclusion=EditorStoreExclusion.NOT_ACQUIRED}
             error("Draft store already owned")
         }
@@ -114,7 +137,7 @@ class DraftStoreOpening internal constructor(internal val root: Path,
         }
     }
     internal fun failed(primary:Throwable) {
-        synchronized(monitor){failure=Failure(if(primary is CancellationException)FailureCode.CANCELLED else FailureCode.IO,
+        synchronized(monitor){failure=Failure(when(primary){is CancellationException->FailureCode.CANCELLED;is EditorFailure->primary.failure.code;else->FailureCode.IO},
             "Private draft opening failed; inspect retained custody")}
         try{closeSynchronously(fromFactoryFailure=true)}catch(_:Throwable){attachRetention(primary)}
     }
@@ -165,6 +188,7 @@ class DraftStoreOpening internal constructor(internal val root: Path,
             }
             throw error
         }
+        if(synchronized(monitor){state==EditorOpeningState.CLOSED}){DraftStoreMembership.release(this);membershipHeld=false}
     }
 
 }
