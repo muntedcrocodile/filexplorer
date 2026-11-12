@@ -21,6 +21,11 @@ private fun <T> ConnectionResult<T>.ok():T=when(this){is ConnectionResult.Succes
 /** Actual isolated disk IO behind injected protocol-address ports. This is route/lifetime
  * evidence ONLY, not SFTP/SMB/DAV protocol, authentication, trust or Android acceptance. */
 class RuntimeRemotesTest {
+ companion object {
+  // Exact test-owned objects survive deliberate unknown outcomes until worker exit.
+  // Dropping a fixture or unlinking its private store is not successful reconciliation.
+  private val retainedAttention=java.util.concurrent.CopyOnWriteArrayList<Any>()
+ }
  private class Keys:CredentialKeys {
   val keys=mutableMapOf<String,SecretKey>();var acquired=0
   override fun create(id:String)=KeyGenerator.getInstance("AES").apply{init(256)}.generateKey().also{keys[id]=it;acquired++}
@@ -140,9 +145,13 @@ class RuntimeRemotesTest {
   override fun close(){closes++;closed=true;synchronized(readers){readers.toList()}.forEach{it.close()};synchronized(writers){writers.toList()}.forEach{it.close()};if(closeFails)throw java.io.IOException("Injected close failure; never expose this detail")}
  }
  private class Fixture(ownedMutationRouting:Boolean=false) {
-  val parent=Files.createTempDirectory("runtime-routes-");val diskRoot=Files.createDirectory(parent.resolve("data"));val keys=Keys();val store=Connections.open(parent.resolve("profiles"),keys).ok()
+  val parent=Files.createTempDirectory("runtime-routes-");val diskRoot=Files.createDirectory(parent.resolve("data"));val keys=Keys()
+  private val priorOpenings=Connections.inspectOpenings().map{it.id}.toSet()
+  val store=Connections.open(parent.resolve("profiles"),keys).ok()
+  private val openingId=Connections.inspectOpenings().single{it.id !in priorOpenings}.id
   var nextRoot=diskRoot;var setup:(DiskRemote)->Unit={};val clients=mutableListOf<DiskRemote>();val factories=AtomicInteger()
   val remotes=RuntimeRemotes(store,RemoteBackendFactory{p->factories.incrementAndGet();val client=DiskRemote(p.endpoint,nextRoot);setup(client);clients+=client;OwnedRemoteBackend(client){client.close()}},ownedMutationRouting=ownedMutationRouting)
+  val extraRemotes=mutableListOf<RuntimeRemotes>()
   val files=BackendFileWorkspace(BackendRegistry(remotes.backends))
   suspend fun profile(protocol:RemoteProtocol=RemoteProtocol.HTTPS_WEBDAV):SavedConnection {
    val pinBytes=java.io.ByteArrayOutputStream();java.io.DataOutputStream(pinBytes).apply{writeInt(11);write("ssh-ed25519".toByteArray());writeInt(32);write(ByteArray(32))}
@@ -151,7 +160,21 @@ class RuntimeRemotesTest {
    val p=store.create(spec,TrustApproval.EXPLICIT_CALLER_APPROVAL).ok();return ConnectionCredentials("private-account",charArrayOf('p')).use{store.replaceCredentials(p.id,p.revision,it).ok()}
   }
   fun root(p:SavedConnection)=Location.Remote(RemoteEndpoint(p.context.endpointId,p.spec.protocol,p.spec.host,p.spec.port,p.spec.share),AbsolutePath("/"))
-  suspend fun done(){try{remotes.shutdown()}catch(_:RemoteRouteException){/* Tests deliberately retain attention, not claim cleanup success. */};clients.filter{!it.closed}.forEach{it.closeFails=false;it.close()};clients.forEach{c->c.ownedChannels.forEach{it.close()}};store.close();Files.walk(parent).use{it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists)}}
+  suspend fun done(){
+   var routeHeld=false
+   for(actual in listOf(remotes)+extraRemotes)try{actual.shutdown()}catch(_:RemoteRouteException){routeHeld=true}
+   // Exact injected private-file delegates only. This never upgrades route/store custody.
+   clients.filter{!it.closed}.forEach{it.closeFails=false;it.close()}
+   clients.forEach{c->c.ownedChannels.forEach{it.close()}}
+   try{store.close()}catch(error:ConnectionException){
+    assertEquals(ConnectionCode.CONFLICT,error.code);assertTrue(routeHeld)
+    assertTrue(Connections.inspectOpenings().any{it.id==openingId&&it.serviceLeases==1})
+    retainedAttention+=this
+    return // preserve the actual store/root/route; no unlink or force-close acknowledgement
+   }
+   assertFalse("Held remote children must prohibit service close",routeHeld)
+   Files.walk(parent).use{it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists)}
+  }
  }
  private suspend fun fixture(ownedMutationRouting:Boolean=false,block:suspend CoroutineScope.(Fixture)->Unit)=coroutineScope{val f=Fixture(ownedMutationRouting);try{withTimeout(15000){block(f)}}finally{f.done()}}
  private fun <T> Outcome<T>.failed(code:FailureCode){assertTrue(this is Outcome.Failed);assertEquals(code,(this as Outcome.Failed).failure.code)}
@@ -508,7 +531,7 @@ class RuntimeRemotesTest {
    assertEquals(SshRouteAdmissionPhase.PROBING,issuer.resolveRoute(route).ok().phase)
    issuer.verifyProfile(route,prepared.sftp!!).ok()
    val client=DiskRemote(prepared.endpoint,f.diskRoot);f.clients+=client;OwnedRemoteBackend(client){client.close()}
-  })
+  }).also{f.extraRemotes+=it}
   try{
    selected.connect(p.context).ok();assertEquals(SshRouteAdmissionPhase.ACTIVE,authority.resolveRoute(permit).ok().phase)
    authority.resolveRoute(object:SshRoutePermit{}).failed(FailureCode.DENIED)
@@ -529,7 +552,7 @@ class RuntimeRemotesTest {
   val p=f.profile(RemoteProtocol.SFTP);lateinit var permit:SshRoutePermit
   val selected=RuntimeRemotes(f.store,RemoteBackendFactory{error("No fallback")},WitnessedSftpBackendFactory{prepared,route,_->
    permit=route;val client=DiskRemote(prepared.endpoint,f.diskRoot);f.clients+=client;OwnedRemoteBackend(client){client.close()}
-  })
+  }).also{f.extraRemotes+=it}
   try{
    selected.connect(p.context).ok();selected.sshAuthority.resolveRoute(permit).ok()
    repeat(65){val actual=f.store.prepare(p.context).ok();val claim=f.store.claimPrepared(actual).ok();f.store.releasePreparedClaim(claim).ok();actual.close()}
@@ -539,7 +562,7 @@ class RuntimeRemotesTest {
   }finally{selected.shutdown()}
  }}
  @Test fun failedFactoryKeepsUnknownCustodyWithoutRetryOrCloseSuccess()=runBlocking{fixture{f->
-  val p=f.profile();var attempts=0;val selected=RuntimeRemotes(f.store,RemoteBackendFactory{attempts++;throw java.io.IOException("Scripted after possible startup")})
+  val p=f.profile();var attempts=0;val selected=RuntimeRemotes(f.store,RemoteBackendFactory{attempts++;throw java.io.IOException("Scripted after possible startup")}).also{f.extraRemotes+=it}
   selected.connect(p.context).failed(FailureCode.AMBIGUOUS_OUTCOME)
   val held=selected.states.value.values.single();assertEquals(RemoteRoutePhase.CLOSED_HELD,held.phase);assertEquals(FailureCode.AMBIGUOUS_OUTCOME,held.failure?.code)
   selected.disconnect(held.handle).failed(FailureCode.AMBIGUOUS_OUTCOME);assertEquals(1,attempts)
