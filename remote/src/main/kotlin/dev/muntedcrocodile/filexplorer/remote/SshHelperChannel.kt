@@ -108,6 +108,8 @@ class SshHelperChannel private constructor(private val profile:SftpProfile,priva
         Outcome.Success(token)
     }}catch(cancel:CancellationException){throw cancel}
     catch(_:Exception){identityLost();Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Helper prefix admission unknown; original resource held"))}
+    /** Exact original write-ahead metadata only; no receipt or namespace authority. */
+    fun plannedNamespace():HelperPrefixMetadata=HelperPrefixMetadata(SftpNamespaceWire.hex(request),"")
     /** Received knowledge survives loss. Resolve separately for current authority. */
     fun receivedNamespace():Outcome<HelperIngressReceipt> = synchronized(lock){
         receipt?.let{Outcome.Success(it)}?:Outcome.Failed(Failure(FailureCode.DENIED,"No actual helper prefix received"))

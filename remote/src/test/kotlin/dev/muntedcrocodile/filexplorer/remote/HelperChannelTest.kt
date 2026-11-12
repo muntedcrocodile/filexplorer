@@ -102,8 +102,11 @@ class HelperChannelTest {
         val f=Fixture();val c=f.channel().ok()
         try{
             assertTrue(f.custody.snapshot().single().hasActualChannel)
+            val planned=c.plannedNamespace();assertEquals(192,planned.requestHex.length);assertTrue(planned.receiptHex.isEmpty())
             assertEquals(HelperOpenResult.Accepted,c.open{Outcome.Success(Unit)})
             val receipt=c.namespace().ok();assertEquals(1,c.resolveNamespace(receipt).ok().namespace.policyGeneration)
+            assertTrue(planned.requestHex==SftpNamespaceWire.hex(f.script.writes.first().copyOfRange(8,104)))
+            val received=c.namespaceMetadata(receipt).ok();assertTrue(received.requestHex==planned.requestHex);assertEquals(416,received.receiptHex.length)
             assertTrue(c.resolveNamespace(object:HelperIngressReceipt{}) is Outcome.Failed)
             assertEquals(listOf("connect","authenticate","autoExpand","subsystem"),f.script.calls)
             c.drainStderr().ok();assertSame(receipt,c.receivedNamespace().ok())

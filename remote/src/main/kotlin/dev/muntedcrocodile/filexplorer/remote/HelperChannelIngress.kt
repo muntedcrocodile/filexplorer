@@ -19,7 +19,11 @@ interface HelperDeploymentAuthority {
     fun resolve(permit:HelperDeploymentPermit,route:SshRoutePermit,profile:SftpProfile):Outcome<HelperDeploymentFacts>
 }
 interface HelperIngressReceipt
-class HelperPrefixMetadata internal constructor(val requestHex:String,val receiptHex:String)
+/** Immutable UNTRUSTED private-journal values, never an ingress receipt/admission. */
+class HelperPrefixMetadata(val requestHex:String,val receiptHex:String) {
+    init {require(requestHex.length==192&&requestHex.all{it in "0123456789abcdef"})
+        require((receiptHex.isEmpty()||receiptHex.length==416)&&receiptHex.all{it in "0123456789abcdef"})}
+}
 enum class HelperStartStage { CONNECT, AUTHENTICATE, CHANNEL, SUBSYSTEM, NAMESPACE }
 sealed interface HelperOpenResult {
     data object Accepted:HelperOpenResult // subsystem only; no READY/mapped capability
@@ -62,4 +66,18 @@ internal object HelperPrefix {
         // Variable advertised lengths never enter allocation. Exactly208 after header check.
         return SftpNamespaceWire.decode(byteArrayOf(201.toByte(),0,0,0,1)+exact(208),request)
     }
+}
+
+/** PURE UNTRUSTED FACTS. Decoding never creates a HelperIngressReceipt, HelperAdmission,
+ * mapped capability, current observation or route membership. Production positive paths
+ * still resolve the actual channel's private receipt. Useful for bounded value inspection
+ * and explicitly scripted cross-module boundary tests without visibility-based authority. */
+object HelperNamespaceFacts {
+    fun decode(endpoint:RemoteEndpoint,request96:ByteArray,report208:ByteArray):Outcome<HelperNamespaceObservation> = try {
+        require(endpoint.protocol==RemoteProtocol.SFTP&&request96.size==96&&report208.size==208)
+        val request=request96.copyOf();val report=report208.copyOf() // own BEFORE parsing
+        require(ByteBuffer.wrap(request,0,4).int==1&&ByteBuffer.wrap(request,92,4).int==1&&ByteBuffer.wrap(request,84,8).long>0)
+        val value=SftpNamespaceWire.decode(byteArrayOf(201.toByte(),0,0,0,1)+report,request)
+        Outcome.Success(HelperNamespaceObservation(endpoint,value,request.copyOfRange(4,36)))
+    }catch(_:Exception){Outcome.Failed(Failure(FailureCode.INVALID_INPUT,"Invalid bounded helper namespace facts"))}
 }
