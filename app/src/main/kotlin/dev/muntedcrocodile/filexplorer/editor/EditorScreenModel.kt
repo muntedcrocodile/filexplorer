@@ -16,6 +16,8 @@ class EditorScreenModel(private val runtimeOwner:ApplicationRuntimeOwner) {
  private class ScreenFailure(val failure:Failure):Exception()
  private class Entry(val runtime:ApplicationRuntime,val draft:DraftId?,var state:EditorDocumentState){
   val demand=Channel<Unit>(1);var producer:Job?=null;var observer:Job?=null;var observedJob:JobId?=null
+  var ownedViewer:ObservedViewerSession?=null
+  var observedOpening:ObservedReadRequest?=null
  }
  private val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
  private val shutdownMutex=Mutex();private var shutdownFailed=false
@@ -44,12 +46,62 @@ class EditorScreenModel(private val runtimeOwner:ApplicationRuntimeOwner) {
   return EditorWindow(lease,sequence,s.revision,from.toLong(),s.text.substring(from,end),s.text.length,firstLine?:lineAt(s.text,from))
  }
  private suspend fun project(e:Entry,s:EditorSnapshot,w:EditorWindow){
+  e.observedOpening=s.observedOrigin?.read?.request
   var highlightFailure:Failure?=null
   val spans=try{if(w.text.isEmpty())emptyList()else e.runtime.withServices{editor.syntax(s.id,SyntaxCursor(s.revision,w.start.toInt()),minOf(8192,w.text.length)).ok().spans.take(4096)}}
-   catch(f:CancellationException){update(e){it.copy(source=s.source,window=w,dirty=s.dirty,save=s.save,closed=true,busy=false,failure=Failure(FailureCode.DISCONNECTED,"Original runtime cancelled; actual draft retained"))};throw f}
+   catch(f:CancellationException){update(e){it.copy(source=s.source,window=w,dirty=s.dirty,save=s.save?.screenStatus(),closed=true,busy=false,failure=Failure(FailureCode.DISCONNECTED,"Original runtime cancelled; actual draft retained"))};throw f}
    catch(f:Throwable){highlightFailure=if(f is ScreenFailure)f.failure else Failure(FailureCode.IO,"Lexical highlight unavailable; actual draft remains retained");emptyList()}
-  update(e){it.copy(source=s.source,window=w,format=s.format,dirty=s.dirty,canUndo=s.canUndo,canRedo=s.canRedo,historyLimited=s.historyLimited,save=s.save,syntax=java.util.Collections.unmodifiableList(spans.toList()),busy=false,failure=highlightFailure,
+  update(e){it.copy(source=s.source,window=w,format=s.format,dirty=s.dirty,canUndo=s.canUndo,canRedo=s.canRedo,historyLimited=s.historyLimited,save=s.save?.screenStatus(),observed=s.observedOrigin?.read?.let{r->r.request.screenStatus(r.observedBytes,r.eofObserved)},syntax=java.util.Collections.unmodifiableList(spans.toList()),busy=false,failure=highlightFailure,
    notice="Lexical highlight limited to first8192 UTF16 units of window; earlier multiline state unavailable"+(if(s.historyLimited)"; older undo history was bounded"else""))}
+ }
+ /** Separate explicit mode, never a fallback from failed strong open/editable import.
+  * Full original metadata and interpretation are frozen before Application dispatch. */
+ suspend fun prepareObserved(request:ObservedReadRequest,purpose:ObservedEditorPurpose,
+  choice:EncodingChoice=EncodingChoice.AutoUnicode):Outcome<EditorDocumentHandle>{
+  val frozen:ObservedReadRequest;val encoding:EncodingChoice
+  try{
+   frozen=request.owned();require(frozen.maxObservedBytes in 1..(64L*1024*1024+if(purpose==ObservedEditorPurpose.EDITABLE_DRAFT)1 else 0)&&frozen.offsetBytes==0L)
+   encoding=when(choice){is EncodingChoice.Legacy->{require(choice.charsetName.length<=128);choice.copy()};else->choice}
+  }catch(_:IllegalArgumentException){return Outcome.Failed(Failure(FailureCode.INVALID_INPUT,"Observed opening requires an exact bounded choice"))}
+  return acquire{ready->
+   val runtime=requestedRuntime()
+   runtime.withServices{
+    if(purpose==ObservedEditorPurpose.EDITABLE_DRAFT){
+     val id=acquisition.withLock{
+      if(editor.drafts().ok().size>=256)throw ScreenFailure(Failure(FailureCode.UNSUPPORTED,"Private draft capacity256 reached; restore existing drafts"))
+      editor.openObservedDraft(frozen,encoding).ok()
+     }
+     val s=editor.snapshot(id).ok();val h=EditorDocumentHandle(uuid())
+     val e=Entry(runtime,id,EditorDocumentState(h,s.source,id,EditorMode.EDITABLE,window(s),
+      readConsent=EditorReadConsent(frozen.maxObservedBytes,0),observed=frozen.screenStatus()))
+     register(e);project(e,s,e.state.window);ready.complete(Outcome.Success(h))
+    }else{
+     val h=EditorDocumentHandle(uuid());val mode=if(purpose==ObservedEditorPurpose.HEX_VIEWER)EditorMode.HEX_VIEWER else EditorMode.TEXT_VIEWER
+     val e=Entry(runtime,null,EditorDocumentState(h,ObservedObject(frozen.source.location,frozen.source.expected.evidence),null,mode,
+      EditorWindow(uuid(),0,0,0,"",null),viewerLimit=frozen.maxObservedBytes,busy=true,observed=frozen.screenStatus(),
+      notice="Explicit non-snapshot observed read; original facts retained; content cap is not wire cost"))
+     e.observedOpening=frozen
+     e.producer=currentCoroutineContext()[Job]
+     try{
+      val viewer=editor.openObservedViewer(frozen){actual->e.ownedViewer=actual;register(e)}.ok()
+      ready.complete(Outcome.Success(h));stream(e,null,encoding,frozen.maxObservedBytes,viewer)
+     }catch(error:Throwable){
+      if(e.ownedViewer!=null)fail(e,error)
+      throw error
+     }
+    }
+   }
+  }
+ }
+ /** Explicit new acquisition from0 with a fresh cost choice. Retains ALL original source
+  * facts/interpretation; a changed source refuses rather than refreshing failed expectations. */
+ suspend fun reopenObserved(handle:EditorDocumentHandle,acceptedAt:java.time.Instant,maximumBytes:Long,
+  choice:EncodingChoice=EncodingChoice.AutoUnicode):Outcome<EditorDocumentHandle>{
+  val old=try{entry(handle)}catch(f:ScreenFailure){return Outcome.Failed(f.failure)}
+  val original=old.observedOpening ?: return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original full observed opening is unavailable"))
+  val purpose=when(old.state.mode){EditorMode.EDITABLE->ObservedEditorPurpose.EDITABLE_DRAFT;EditorMode.TEXT_VIEWER->ObservedEditorPurpose.TEXT_VIEWER;EditorMode.HEX_VIEWER->ObservedEditorPurpose.HEX_VIEWER}
+  if(maximumBytes<0)return Outcome.Failed(Failure(FailureCode.INVALID_INPUT,"Negative observed content cap"))
+  return prepareObserved(original.copy(acceptedAt=acceptedAt,maxObservedBytes=maximumBytes),purpose,choice)
  }
  @Volatile private var disposed=false
 
@@ -142,7 +194,7 @@ class EditorScreenModel(private val runtimeOwner:ApplicationRuntimeOwner) {
     }else when(a){
      is EditorAction.Undo->editor.undo(id).ok();is EditorAction.Redo->editor.redo(id).ok()
      is EditorAction.Format->editor.changeFormat(id,a.format).ok();is EditorAction.Newlines->editor.changeNewlines(id,a.newline).ok()
-     is EditorAction.Save->editor.save(id,a.policy).ok();is EditorAction.Reconcile->editor.reconcileSave(id).ok()
+     is EditorAction.Save->editor.save(id,a.policy).ok();is EditorAction.Reconcile->{val current=editor.snapshot(id).ok();if(current.save?.state==SaveState.PREPARED)current else editor.reconcileSave(id).ok()}
      is EditorAction.Find->{val found=editor.find(id,a.query).ok();update(e){it.copy(findQuery=a.query,find=found.copy(ranges=java.util.Collections.unmodifiableList(found.ranges.toList())),notice=if(found.documentExhaustive)"Document literal matches"else"NONEXHAUSTIVE fixed8192-unit regex windows; boundary matches may be missed",busy=false)};return@withServices editor.snapshot(id).ok()}
      is EditorAction.Replace->{val found=a.expected;if(found!=e.state.find)throw ScreenFailure(Failure(FailureCode.CHANGED,"Chosen find results changed; replacement refused"));if(a.explicitWindowScope)editor.replaceWindowMatches(id,found,a.replacement).ok()else editor.replaceFound(id,found,a.replacement).ok()}
      else->editor.snapshot(id).ok()
@@ -170,18 +222,26 @@ class EditorScreenModel(private val runtimeOwner:ApplicationRuntimeOwner) {
    if(job.state in setOf(JobState.COMPLETED,JobState.NEEDS_ATTENTION,JobState.FAILED,JobState.CANCELLED,JobState.PARTIALLY_COMPLETED))dispatch(EditorAction.Reconcile(e.state.handle))
   }.ok()}}catch(f:Throwable){fail(e,f)}}
  }
- private suspend fun stream(e:Entry,viewer:StreamedViewer,choice:EncodingChoice,maximum:Long){
+ private suspend fun stream(e:Entry,viewer:StreamedViewer?,choice:EncodingChoice,maximum:Long,observed:ObservedViewerSession?=null){
   val page=StringBuilder();var start=0L;var offset=0L;var firstLine=1L;var line=1L;var previousCR=false
   suspend fun deliver(wait:Boolean){val text=page.toString();update(e){it.copy(window=EditorWindow(uuid(),0,0,start,text,null,firstLine),busy=false,pageReady=wait)};if(wait){e.demand.receive();page.setLength(0);start=offset;firstLine=line;update(e){it.copy(pageReady=false,busy=true)}}}
   try{
-   val result=if(e.state.mode==EditorMode.HEX_VIEWER)viewer.bytes(chunkBytes=4096,maxSourceBytes=maximum,onReadBytes={n->update(e){it.copy(viewerBytes=n)}}){bytes->
+   val progress:(Long)->Unit={n->update(e){it.copy(viewerBytes=n,observed=it.observed?.copy(observedBytes=n))}}
+   val emitBytes:suspend(ByteArray)->Unit={bytes->
     start=offset;page.setLength(0);for(i in bytes.indices step 16){page.append("%016x  ".format(offset+i));page.append(bytes.copyOfRange(i,minOf(bytes.size,i+16)).joinToString(" "){"%02x".format(it)});page.append('\n')};offset+=bytes.size;deliver(true)
-   }else viewer.text(choice,maxSourceBytes=maximum,onReadBytes={n->update(e){it.copy(viewerBytes=n)}}){chunk->
+   }
+   val emitText:suspend(ViewerTextChunk)->Unit={chunk->
     var at=0
     while(at<chunk.text.length){var n=minOf(WINDOW_CHARS-page.length,chunk.text.length-at);if(edge(chunk.text,at+n))n--;if(n==0){deliver(true);continue};page.append(chunk.text,at,at+n);for(i in at until at+n)when(chunk.text[i]){'\r'->{line++;previousCR=true};'\n'->{if(!previousCR)line++;previousCR=false};else->previousCR=false};at+=n;offset+=n;if(page.length==WINDOW_CHARS)deliver(true)}
    }
+   val result:Outcome<*> = if(e.state.mode==EditorMode.HEX_VIEWER){
+    if(observed!=null)observed.bytes(4096,progress,emitBytes)else requireNotNull(viewer).bytes(4096,maximum,progress,emitBytes)
+   }else if(observed!=null)observed.text(choice,progress,emitText)else requireNotNull(viewer).text(choice,maximum,progress,emitText)
    if(page.isNotEmpty())deliver(false)
-   update(e){it.copy(busy=false,pageReady=false,eof=result is Outcome.Success,failure=(result as? Outcome.Failed)?.failure)}
+   val received=(result as? Outcome.Success)?.value as? ObservedViewerReadResult
+   val eof=result is Outcome.Success&&(observed==null||received?.complete==true)
+   update(e){it.copy(busy=false,pageReady=false,eof=eof,observed=it.observed?.copy(eofObserved=eof),
+    failure=(result as? Outcome.Failed)?.failure ?: if(received?.termination==ObservedViewerTermination.BYTE_LIMIT)Failure(FailureCode.UNSUPPORTED,"Observed content limit reached; partial result, EOF not established")else null)}
   }catch(f:CancellationException){update(e){it.copy(busy=false,pageReady=false,closed=true,failure=Failure(FailureCode.DISCONNECTED,"Original runtime/reader closed; reopen explicitly with fresh consent"))};throw f}
    catch(f:Throwable){fail(e,f)}
  }
@@ -196,6 +256,7 @@ class EditorScreenModel(private val runtimeOwner:ApplicationRuntimeOwner) {
   }catch(f:Throwable){shutdownFailed=true;throw f}
  }
  suspend fun close(handle:EditorDocumentHandle){
-  val done=CompletableDeferred<Unit>();tasks.send(Task({val e=synchronized(lock){entries[handle]};if(e!=null){e.producer?.cancelAndJoin();e.observer?.cancelAndJoin();synchronized(lock){entries.remove(handle);publish()}}},done));done.await()
+  val done=CompletableDeferred<Unit>();tasks.send(Task({val e=synchronized(lock){entries[handle]};if(e!=null){e.producer?.cancelAndJoin();e.observer?.cancelAndJoin();
+   e.ownedViewer?.closeAndJoin()?.ok();synchronized(lock){entries.remove(handle);publish()}}},done));done.await()
  }
 }

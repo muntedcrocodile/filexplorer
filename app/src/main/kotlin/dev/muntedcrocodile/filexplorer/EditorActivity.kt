@@ -84,9 +84,10 @@ class EditorActivity:Activity(){
   try{
    title.text="${if(s.mode==EditorMode.EDITABLE)"Editor"else"Read-only viewer"} · ${displayIdentity(s.source.location)}"
    warning.text=s.failure?.let{"${it.code}: ${it.message}"}?:s.notice.orEmpty()
+   if(s.observed!=null)warning.append(" · EXPLICIT AS-OBSERVED ${s.observed.interpretation}: non-snapshot, original observations retained; separate per-save target choice required")
    recovery.visibility=if(s.rejectedBuffer!=null||(s.save!=null&&s.save.state!=SaveState.COMPLETED))View.VISIBLE else View.GONE
    discardPending.visibility=if(s.rejectedBuffer!=null)View.VISIBLE else View.GONE;retryPending.visibility=discardPending.visibility
-   reconcile.visibility=if(s.save!=null&&s.save.state!=SaveState.COMPLETED)View.VISIBLE else View.GONE
+   reconcile.visibility=if(s.save!=null&&s.save.state !in setOf(SaveState.COMPLETED,SaveState.PREPARED))View.VISIBLE else View.GONE
    if(s.rejectedBuffer!=null)warning.append(" · Native rejected buffer retained at original global offset${s.rejectedEdit?.windowStart}; explicitly retry or reload stored window")
    if(s.find?.scope==FindScope.FIXED_WINDOWS)warning.append(" · NONEXHAUSTIVE fixed8192 UTF16 regex windows; boundary matches may be missed")
    buffer.show(s.window,s.mode==EditorMode.EDITABLE,s.syntax,s.rejectedBuffer,s.rejectedEdit)
@@ -100,11 +101,13 @@ class EditorActivity:Activity(){
    formats=(listOfNotNull(current)+listOf(TextFormat("UTF-8",ByteOrderMark.NONE),TextFormat("UTF-8",ByteOrderMark.UTF8),TextFormat("UTF-16LE",ByteOrderMark.UTF16_LE),TextFormat("UTF-16LE",ByteOrderMark.NONE),TextFormat("UTF-16BE",ByteOrderMark.UTF16_BE),TextFormat("ISO-8859-1",ByteOrderMark.NONE))).distinct()
    if(encoding.adapter?.count!=formats.size||encoding.tag!=formats){encoding.tag=formats;encoding.adapter=ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,formats.map{"${it.charsetName} · ${it.bom}"})}
    encoding.setSelection(0);newline.setSelection(0);encoding.isEnabled=s.mode==EditorMode.EDITABLE;newline.isEnabled=s.mode==EditorMode.EDITABLE;save.isEnabled=s.mode==EditorMode.EDITABLE&&!s.busy
-   weaker.isEnabled=s.mode==EditorMode.EDITABLE&&!s.busy
+   weaker.isEnabled=s.mode==EditorMode.EDITABLE&&!s.busy&&s.observed==null
+   weaker.text=if(s.observed!=null)"Observed save target choice not yet connected"else"Explicit non-atomic choice…"
    val saved=when(s.save?.state){SaveState.COMPLETED->if(s.dirty)"Verified saved revision${s.save.draftRevision}; newer edits remain DIRTY"else"Verified actual save completed";null->if(s.dirty)"DIRTY draft retained"else"Unmodified draft";else->"Save ${s.save.state} · actual job ${s.save.jobId?.value?:"unknown"} · retain draft/input"}
    val visible=buffer.visibleWindow?:s.window
    status.text=if(s.mode==EditorMode.EDITABLE)"$saved · global UTF16[${visible.start},${visible.start+visible.text.length})/${visible.totalChars?.toString()?:"pending-overlay"} · revision${visible.revision} · ${if(s.busy||!buffer.settled())"native/private commit pending"else"acknowledged"} · ${s.format} · lexical highlight≤8192 UTF16/window"else"READ ONLY · observed content ${s.viewerBytes}/${s.viewerLimit} bytes (not wire/RPC cost) · ${if(s.eof)"EOF verified"else if(s.pageReady)"Next page requires action"else"partial/reading"} · global offset ${s.window.start}"
    s.readConsent?.let{status.append(" · consent open≤${it.maximumOpenBytes}, viewer reread≤${it.maximumViewerBytes} bytes")}
+   s.observed?.let{status.append(" · AS-OBSERVED ${it.observedBytes}/${it.maximumBytes} content bytes; opening ID=${if(it.openingHadObjectToken)"available"else"unavailable"}, revision=${if(it.openingHadRevisionToken)"available"else"unavailable"}; no identity promotion")}
    if(lastLease!=s.window.lease){lastLease=s.window.lease;buffer.invalidate()}
   }finally{rendering=false}
  }
@@ -119,13 +122,13 @@ class EditorActivity:Activity(){
  private fun replaceMatches(){val s=state?:return;val query=if(regex.isChecked)FindQuery.BoundedRegex(find.text.toString(),RegexScope.EXPLICIT_FIXED_WINDOWS)else FindQuery.Literal(find.text.toString());if(s.findQuery!=query){findNext();return};val found=s.find?:run{findNext();return};val scoped=found.scope==FindScope.FIXED_WINDOWS
   AlertDialog.Builder(this).setTitle(if(scoped)"Replace only fixed-window matches?"else"Replace literal document matches?").setMessage(if(scoped)"NONEXHAUSTIVE8192 UTF16 windows. Boundary-spanning matches may be missed. Replacement is literal, not a template."else"Replace these current literal matches. Replacement is literal; undo remains bounded.").setNegativeButton("Cancel",null).setPositiveButton("Replace"){_,_->action(EditorAction.Replace(s.handle,replacement.text.toString(),found,scoped))}.show().also(::track)
  }
- private fun reopen(){val s=state?:return;val form=column();val opening=EditText(this).apply{hint="Maximum editable probe content bytes";setText((s.readConsent?.maximumOpenBytes?:16777217L).toString());inputType=android.text.InputType.TYPE_CLASS_NUMBER};form.full(opening);val budget=EditText(this).apply{hint="Viewer observed-content bytes";setText((s.viewerLimit.coerceAtLeast(1048576)*2).coerceAtMost(64L*1024*1024).toString());inputType=android.text.InputType.TYPE_CLASS_NUMBER};form.full(budget)
+ private fun reopen(){val s=state?:return;val observed=s.observed!=null;val form=column();val opening=EditText(this).apply{hint="Maximum editable probe content bytes";setText((s.readConsent?.maximumOpenBytes?:16777217L).toString());inputType=android.text.InputType.TYPE_CLASS_NUMBER;visibility=if(observed)View.GONE else View.VISIBLE};form.full(opening);val budget=EditText(this).apply{hint=if(observed)"New as-observed content byte cap"else"Viewer observed-content bytes";setText(((s.observed?.maximumBytes?:s.viewerLimit).coerceAtLeast(1048576)*2).coerceAtMost(64L*1024*1024).toString());inputType=android.text.InputType.TYPE_CLASS_NUMBER};form.full(budget)
   val choice=Spinner(this).apply{adapter=ArrayAdapter(this@EditorActivity,android.R.layout.simple_spinner_dropdown_item,listOf("Auto Unicode","UTF-8","UTF-16LE","UTF-16BE","ISO-8859-1 legacy"))};form.full(choice)
-  AlertDialog.Builder(this).setTitle("Explicit reopen from byte0").setMessage("This repeats the configured editable probe (limit+1 content bytes), then permits this separate viewer reread cap. No offset resume, automatic conversion or save. Existing drafts remain retained.").setView(form).setNegativeButton("Cancel",null).setPositiveButton("Reopen with these costs"){_,_->
+  AlertDialog.Builder(this).setTitle("Explicit reopen from byte0").setMessage(if(observed)"New separate content allowance from0, in the SAME chosen mode with ALL original source observations. A changed source refuses; no automatic refresh, resume, conversion or save. Existing drafts remain retained. This is not a wire/billing cap."else"This repeats the configured editable probe (limit+1 content bytes), then permits this separate viewer reread cap. No offset resume, automatic conversion or save. Existing drafts remain retained.").setView(form).setNegativeButton("Cancel",null).setPositiveButton("Reopen with these costs"){_,_->
    val cap=budget.text.toString().toLongOrNull();val openCap=opening.text.toString().toLongOrNull();if(cap==null||cap !in 0..64L*1024*1024||openCap==null||openCap !in 0..64L*1024*1024+1){warning.text="Invalid viewer content cap";return@setPositiveButton}
    val encoding=when(choice.selectedItemPosition){1->EncodingChoice.Utf8;2->EncodingChoice.Utf16LE;3->EncodingChoice.Utf16BE;4->EncodingChoice.Legacy("ISO-8859-1");else->EncodingChoice.AutoUnicode}
    val consent=EditorReadConsent(openCap,cap);buffer.isEnabled=false
-   io.launch{when(val opened=model.prepareOpen(SourceObject(s.source.location,s.source.evidence),consent,encoding)){
+   io.launch{when(val opened=if(observed)model.reopenObserved(s.handle,java.time.Instant.now(),cap,encoding)else model.prepareOpen(SourceObject(s.source.location,s.source.evidence),consent,encoding)){
     is Outcome.Success->{handle=opened.value;main.post{if(!isDestroyed){buffer.authorizeReset();buffer.isEnabled=true;model.documents.value[opened.value]?.let(::render)}};model.close(s.handle)}
     is Outcome.Failed->main.post{if(!isDestroyed){buffer.isEnabled=true;warning.text=opened.failure.message}}
    }}

@@ -11,14 +11,26 @@ data class EditorReadConsent(val maximumOpenBytes:Long,val maximumViewerBytes:Lo
  init{require(maximumOpenBytes in 0..(64L*1024*1024+1));require(maximumViewerBytes in 0..64L*1024*1024)}
 }
 enum class EditorMode{EDITABLE,TEXT_VIEWER,HEX_VIEWER}
+enum class ObservedEditorPurpose{EDITABLE_DRAFT,TEXT_VIEWER,HEX_VIEWER}
+data class EditorObservedStatus(val interpretation:ObservedPathInterpretation,val acceptedAt:java.time.Instant,
+ val maximumBytes:Long,val observedBytes:Long,val eofObserved:Boolean,val openingHadObjectToken:Boolean,val openingHadRevisionToken:Boolean)
+data class EditorPrivateInputSummary(val id:String,val bytes:Long,val digest:Digest)
+/** UI facts only; no private Location, full request, input source or cleanup authority. */
+data class EditorSaveStatus(val state:SaveState,val draftRevision:Long,val jobId:JobId?,val policy:SavePolicy,
+ val input:EditorPrivateInputSummary,val failure:Failure?)
+internal fun SaveAttempt.screenStatus()=EditorSaveStatus(state,draftRevision,jobId,policy,
+ EditorPrivateInputSummary(input.id,input.bytes,input.digest),failure?.copy(location=null))
+internal fun ObservedReadRequest.screenStatus(bytes:Long=0,eof:Boolean=false)=EditorObservedStatus(source.interpretation,acceptedAt,
+ maxObservedBytes,bytes,eof,source.expected.evidence.objectToken!=null,source.expected.evidence.revisionToken!=null)
 data class EditorWindow(val lease:String,val sequence:Long,val revision:Long,val start:Long,val text:String,val totalChars:Int?,val firstLine:Long=1,val selectionStart:Int=0,val selectionEnd:Int=0){
  override fun toString()="EditorWindow(start=$start, length=${text.length}, revision=$revision)"
 }
 data class EditorDocumentState(val handle:EditorDocumentHandle,val source:ObservedObject,val draft:DraftId?,val mode:EditorMode,
  val window:EditorWindow,val format:TextFormat?=null,val dirty:Boolean=false,val canUndo:Boolean=false,val canRedo:Boolean=false,
- val historyLimited:Boolean=false,val save:SaveAttempt?=null,val find:FindResult?=null,val findQuery:FindQuery?=null,val syntax:List<SyntaxSpan> = emptyList(),
+ val historyLimited:Boolean=false,val save:EditorSaveStatus?=null,val find:FindResult?=null,val findQuery:FindQuery?=null,val syntax:List<SyntaxSpan> = emptyList(),
  val readConsent:EditorReadConsent?=null,val busy:Boolean=false,val failure:Failure?=null,val notice:String?=null,val rejectedBuffer:String?=null,val rejectedEdit:EditorAction.Edit?=null,
- val viewerBytes:Long=0,val viewerLimit:Long=0,val pageReady:Boolean=false,val eof:Boolean=false,val closed:Boolean=false){
+ val viewerBytes:Long=0,val viewerLimit:Long=0,val pageReady:Boolean=false,val eof:Boolean=false,val closed:Boolean=false,
+ val observed:EditorObservedStatus?=null){
  override fun toString()="EditorDocumentState(handle=$handle, mode=$mode, dirty=$dirty, closed=$closed)"
 }
 sealed interface EditorAction{
