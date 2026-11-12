@@ -16,13 +16,15 @@ data class EditDelta(val offset: Int, val removed: String, val inserted: String,
     override fun toString() = "EditDelta(offset=$offset, removed=${removed.length}, inserted=${inserted.length})"
 }
 enum class SavePolicy { REQUIRE_ATOMIC, EXPLICIT_NON_ATOMIC_RISK }
-enum class SaveState { SUBMITTING, TRACKING_JOB, NEEDS_ATTENTION, COMPLETED }
+enum class SaveState { SUBMITTING, TRACKING_JOB, NEEDS_ATTENTION, COMPLETED, PREPARED }
 data class PrivateEditorInput(val id: String, val location: Location, val digest: Digest, val bytes: Long)
 data class SaveAttempt(val input: PrivateEditorInput, val source: SourceObject, val draftRevision: Long,
-    val policy: SavePolicy, val state: SaveState, val jobId: JobId? = null, val failure: Failure? = null)
+    val policy: SavePolicy, val state: SaveState, val jobId: JobId? = null, val failure: Failure? = null,
+    val observedAuthorization: ObservedSaveAuthorization? = null)
 data class DraftRecord(val id: DraftId, val source: ObservedObject, val text: String, val format: TextFormat,
     val revision: Long, val baselineDigest: Digest, val contentDigest: Digest,
-    val undo: List<EditDelta>, val redo: List<EditDelta>, val save: SaveAttempt? = null, val historyLimited: Boolean = false) {
+    val undo: List<EditDelta>, val redo: List<EditDelta>, val save: SaveAttempt? = null, val historyLimited: Boolean = false,
+    val observedOrigin: ObservedDraftOrigin? = null) {
     override fun toString() = "DraftRecord(id=$id, revision=$revision)"
 }
 
@@ -33,6 +35,10 @@ interface DraftStore : Closeable {
     suspend fun load(id: DraftId): DraftRecord?
     suspend fun commit(record: DraftRecord)
     suspend fun stage(bytes: ByteArray): PrivateEditorInput
+    /** Separate retained preparation seam. Legacy stage is never assumed delivery-safe. */
+    suspend fun stageOwned(bytes: ByteArray, retain: (OwnedEditorInput) -> Unit): PrivateEditorInput =
+        fail(FailureCode.UNSUPPORTED, "Owned private editor staging unavailable")
+    fun inputPreparations(): List<EditorInputSnapshot> = emptyList()
     suspend fun validate(input: PrivateEditorInput)
     /** Allowed only after editor has durably recorded verified job completion. */
     suspend fun release(input: PrivateEditorInput)
@@ -41,9 +47,11 @@ internal fun sha(bytes: ByteArray) = Digest(ChecksumAlgorithm.SHA256, MessageDig
 
 /** Use an app-private root with an existing durable parent. Lifetime lock excludes duplicate owners.
  * Private staging addresses use exact local locations solely for consumption by FileWorkspace jobs. */
-class FileDraftStore(private val root: Path) : DraftStore {
+class FileDraftStore internal constructor(private val root: Path, inputIo: CoroutineDispatcher) : DraftStore {
+    constructor(root: Path) : this(root, Dispatchers.IO)
     private val owner: FileChannel
     private val lock: java.nio.channels.FileLock
+    private val inputCustody: PrivateInputCustody
     init {
         val parent = root.toAbsolutePath().parent
         require(parent != null && Files.isDirectory(parent))
@@ -52,6 +60,9 @@ class FileDraftStore(private val root: Path) : DraftStore {
         sync(parent)
         owner = FileChannel.open(root.resolve("owner.lock"), CREATE, WRITE)
         try { lock = owner.tryLock() ?: error("Draft store already owned") } catch (e: Exception) { owner.close(); throw e }
+        try { inputCustody = PrivateInputCustody(root, inputIo) } catch (error: Throwable) {
+            try { lock.release() } finally { owner.close() }; throw error
+        }
     }
     private fun sync(path: Path) { FileChannel.open(path, READ).use { it.force(true) } }
     private fun record(id: DraftId) = root.resolve("draft-${id.value}.bin")
@@ -95,7 +106,11 @@ class FileDraftStore(private val root: Path) : DraftStore {
         sync(root)
         PrivateEditorInput(id, Location.Local(AbsolutePath(path.toAbsolutePath().toString())), sha(bytes), bytes.size.toLong())
     }
+    override suspend fun stageOwned(bytes: ByteArray, retain: (OwnedEditorInput) -> Unit) = inputCustody.stage(bytes, retain)
+    override fun inputPreparations() = inputCustody.snapshots()
     override suspend fun validate(input: PrivateEditorInput) = withContext(Dispatchers.IO) {
+        val context=currentCoroutineContext()
+        if(inputCustody.validateOwned(input){context.ensureActive()})return@withContext
         val path = input(input.id)
         require(input.location == Location.Local(AbsolutePath(path.toAbsolutePath().toString())))
         if (Files.size(path) != input.bytes) fail(FailureCode.CHANGED, "Private editor input length changed")
@@ -108,7 +123,7 @@ class FileDraftStore(private val root: Path) : DraftStore {
             fail(FailureCode.CHANGED, "Private editor input digest changed")
     }
     override suspend fun release(input: PrivateEditorInput) = withContext(Dispatchers.IO) {
-        validate(input); Files.delete(input(input.id)); sync(root)
+        inputCustody.requireReleasable(input); validate(input); Files.delete(input(input.id)); sync(root); inputCustody.released(input)
     }
-    override fun close() { try { lock.release() } finally { owner.close() } }
+    override fun close() { inputCustody.closeCustody(); try { lock.release() } finally { owner.close() } }
 }

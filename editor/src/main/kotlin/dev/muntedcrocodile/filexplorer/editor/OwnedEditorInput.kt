@@ -1,0 +1,213 @@
+package dev.muntedcrocodile.filexplorer.editor
+
+import dev.muntedcrocodile.filexplorer.core.*
+import kotlinx.coroutines.*
+import java.io.*
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.nio.file.*
+import java.nio.file.StandardOpenOption.*
+import java.nio.file.attribute.PosixFilePermissions
+import java.security.MessageDigest
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+enum class EditorInputPhase { PREPARING, SEALED, ATTENTION }
+data class EditorInputSnapshot(val id: String, val phase: EditorInputPhase, val expectedBytes: Long,
+    val input: PrivateEditorInput?, val recovered: Boolean, val failure: Failure?) {
+    override fun toString() = "EditorInputSnapshot(id=$id, phase=$phase, bytes=$expectedBytes, recovered=$recovered)"
+}
+/** Concrete private preparation owner, not user-content authority or a raw file descriptor. */
+interface OwnedEditorInput { fun snapshot(): EditorInputSnapshot }
+
+/** Private exclusive-owner state only. Never accepts a user path or traverses/removes unknown
+ * entries. The custody intent is fsynced BEFORE creating its unique input. Reopened descriptors
+ * are retention facts, not adopted immutable-file authority: validation/actual evidence is still
+ * mandatory. Same-UID hostile races are outside this private-directory trust boundary. */
+internal class PrivateInputCustody(private val root: Path, private val io: CoroutineDispatcher) {
+    private class Owner(val planned: PrivateEditorInput, recovered: Boolean = false) : OwnedEditorInput {
+        @Volatile var state = EditorInputSnapshot(planned.id, EditorInputPhase.PREPARING, planned.bytes, null, recovered, null)
+        @Volatile var file: FileChannel? = null
+        @Volatile var unconfirmedClose = false
+        override fun snapshot() = state
+    }
+    private val owners = ConcurrentHashMap<String, Owner>()
+    private val reserveLock = Any()
+    private val trackedChannels = ConcurrentHashMap.newKeySet<FileChannel>()
+    @Volatile private var uncertainChannelClose = false
+    @Volatile private var closed = false
+    private var channelReservations = 0
+    /** New staging/validation resources retain the actual FileChannel if close throws. Never
+     * retry that object's underlying possibly reused OS descriptor or clear it with a no-op. */
+    private fun <T> tracked(path: Path, vararg options: OpenOption, action: (FileChannel) -> T): T {
+        synchronized(reserveLock) {
+            if (closed || uncertainChannelClose || channelReservations >= 128) fail(FailureCode.IO, "Private input IO owner is unsettled or full")
+            channelReservations++
+        }
+        val file = try { FileChannel.open(path,*options) } catch (error: Throwable) {
+            synchronized(reserveLock) { channelReservations-- }; throw error
+        }
+        trackedChannels += file
+        var primary: Throwable? = null
+        try { return action(file) } catch (error: Throwable) { primary=error;throw error }
+        finally {
+            try { file.close();trackedChannels.remove(file);synchronized(reserveLock){channelReservations--} }
+            catch (error: Throwable) {
+                uncertainChannelClose=true
+                for(owner in owners.values) owner.state=owner.state.copy(phase=EditorInputPhase.ATTENTION,
+                    failure=Failure(FailureCode.IO,"Private input channel close unconfirmed; actual store owner retained"))
+                if(primary==null)throw error else primary.addSuppressed(IOException("Private input auxiliary channel close unconfirmed"))
+            }
+        }
+    }
+    init {
+        Files.newDirectoryStream(root, "input-custody-*.bin").use { entries ->
+            for (entry in entries) {
+                require(owners.size < 64) { "Private input custody capacity exceeded" }
+                val owner = load(entry)
+                require(entry.fileName.toString() == "input-custody-${owner.planned.id}.bin")
+                require(owners.putIfAbsent(owner.planned.id, owner) == null)
+            }
+        }
+    }
+    private fun input(id: String) = root.resolve("input-$id.bin")
+    private fun manifest(id: String) = root.resolve("input-custody-$id.bin")
+    private fun syncRoot() { tracked(root, READ) { it.force(true) } }
+    fun snapshots(): List<EditorInputSnapshot> = owners.values.map { it.snapshot() }
+    fun closeCustody() = synchronized(reserveLock) {
+        if (uncertainChannelClose || channelReservations != 0 || trackedChannels.isNotEmpty() ||
+            owners.values.any { it.file != null || it.unconfirmedClose || (it.state.phase == EditorInputPhase.PREPARING && !it.state.recovered) })
+            fail(FailureCode.IO, "Private input work/closure is unsettled; store owner retained")
+        closed=true
+    }
+    suspend fun stage(bytes: ByteArray, retain: (OwnedEditorInput) -> Unit): PrivateEditorInput {
+        require(bytes.size <= 64 * 1024 * 1024)
+        if (closed || uncertainChannelClose) fail(FailureCode.IO, "Private input owner is closed or unsettled")
+        val owned = bytes.copyOf() // BEFORE first suspension; caller buffer is never wiped
+        try {
+            val id = UUID.randomUUID().toString()
+            val planned = PrivateEditorInput(id, Location.Local(AbsolutePath(input(id).toAbsolutePath().toString())), sha(owned), owned.size.toLong())
+            val owner = Owner(planned)
+            synchronized(reserveLock) {
+                if (closed || uncertainChannelClose) fail(FailureCode.IO, "Private input owner is closed or unsettled")
+                if (owners.size >= 64) fail(FailureCode.UNSUPPORTED, "Retained private input capacity is full")
+                owners[id] = owner
+            }
+            try {
+                retain(owner) // actual holder BEFORE dispatch/filesystem effects
+                return withContext(io) {
+                    persist(owner)
+                    currentCoroutineContext().ensureActive()
+                    val file = FileChannel.open(input(id), CREATE_NEW, WRITE, LinkOption.NOFOLLOW_LINKS)
+                    owner.file = file // capture actual channel before any further suspension
+                    var primary: Throwable? = null
+                    try {
+                        Files.setPosixFilePermissions(input(id), PosixFilePermissions.fromString("rw-------"))
+                        var offset = 0
+                        while (offset < owned.size) {
+                            currentCoroutineContext().ensureActive()
+                            val n = minOf(65536, owned.size-offset); val buffer = ByteBuffer.wrap(owned, offset, n)
+                            while (buffer.hasRemaining()) {
+                                currentCoroutineContext().ensureActive()
+                                if (file.write(buffer) <= 0) fail(FailureCode.IO, "Private immutable input write made no progress")
+                            }
+                            offset += n
+                        }
+                        Files.setPosixFilePermissions(input(id), PosixFilePermissions.fromString("r--------"))
+                        file.force(true)
+                    } catch (error: Throwable) { primary = error; throw error }
+                    finally {
+                        try { file.close(); owner.file = null }
+                        catch (error: Throwable) {
+                            owner.unconfirmedClose = true // sticky; NEVER retry a possibly reused FD/no-op close
+                            if (primary == null) throw error else primary.addSuppressed(IOException("Private input channel close unconfirmed"))
+                        }
+                    }
+                    syncRoot()
+                    owner.state = EditorInputSnapshot(id, EditorInputPhase.SEALED, planned.bytes, planned, false, null)
+                    persist(owner)
+                    planned
+                }
+            } catch (error: Throwable) {
+                owner.state = owner.state.copy(phase = EditorInputPhase.ATTENTION,
+                    failure = Failure(FailureCode.IO, "Private input preparation/delivery failed; concrete custody retained"))
+                // Intent already names the actual private artifact. Never erase/clean it on failure.
+                // If attention persistence fails, the last durable PREPARING/SEALED record remains.
+                withContext(NonCancellable + io) {
+                    try { persist(owner) } catch (_: Throwable) { /* registry + prior intent retained; original failure stays primary */ }
+                }
+                throw error
+            }
+        } finally { owned.fill(0) }
+    }
+    /** Returns false only for a legacy input with no retained preparation record. */
+    fun validateOwned(input: PrivateEditorInput, checkpoint: () -> Unit): Boolean {
+        val owner=owners[input.id] ?: return false
+        synchronized(owner) {
+            require(owner.planned==input && owner.state.input==input)
+            if(owner.unconfirmedClose||uncertainChannelClose)fail(FailureCode.IO,"Private input channel close remains uncertain")
+            require(input.bytes in 0..64L*1024*1024)
+            val digest=MessageDigest.getInstance("SHA-256")
+            tracked(this.input(input.id),READ,LinkOption.NOFOLLOW_LINKS){file->
+                if(file.size()!=input.bytes)fail(FailureCode.CHANGED,"Private editor input length changed")
+                val buffer=ByteBuffer.allocate(65536);var count=0L
+                while(true){
+                    checkpoint();val allowed=minOf(65536L,input.bytes-count+1).toInt();buffer.clear();buffer.limit(allowed)
+                    val n=file.read(buffer)
+                    if(n < -1||n==0||n>allowed)fail(FailureCode.IO,"Private input validation returned invalid count")
+                    if(n==-1){if(count!=input.bytes)fail(FailureCode.CHANGED,"Private input ended early");break}
+                    if(n>input.bytes-count)fail(FailureCode.CHANGED,"Private input grew beyond retained byte bound")
+                    count+=n;buffer.flip();digest.update(buffer)
+                }
+            }
+            val actual=Digest(ChecksumAlgorithm.SHA256,digest.digest().joinToString(""){"%02x".format(it)})
+            if(actual!=input.digest)fail(FailureCode.CHANGED,"Private immutable input digest changed")
+        }
+        return true
+    }
+    fun requireReleasable(input: PrivateEditorInput) {
+        if(closed||uncertainChannelClose||trackedChannels.isNotEmpty())fail(FailureCode.IO,"Private input owner is closed or unsettled")
+        val owner = owners[input.id] ?: return
+        require(owner.planned == input && !owner.unconfirmedClose && owner.file == null)
+    }
+    fun released(input: PrivateEditorInput) {
+        val owner = owners[input.id] ?: return // legacy inputs have no new custody manifest
+        requireReleasable(input)
+        Files.delete(manifest(input.id)); syncRoot(); owners.remove(input.id, owner)
+    }
+    private fun persist(owner: Owner) {
+        val payload = ByteArrayOutputStream().also { bytes -> DataOutputStream(bytes).use {
+            it.writeInt(1); it.writeUTF(owner.planned.id); it.writeLong(owner.planned.bytes); it.writeUTF(owner.planned.digest.hex)
+            it.writeUTF(owner.state.phase.name); it.writeBoolean(owner.state.input != null)
+        } }.toByteArray()
+        val bytes = MessageDigest.getInstance("SHA-256").digest(payload) + payload
+        val pending = root.resolve("input-custody-pending-${UUID.randomUUID()}")
+        tracked(pending, CREATE_NEW, WRITE, LinkOption.NOFOLLOW_LINKS) { file ->
+            Files.setPosixFilePermissions(pending, PosixFilePermissions.fromString("rw-------"))
+            val buffer = ByteBuffer.wrap(bytes); while (buffer.hasRemaining()) if (file.write(buffer) <= 0) throw IOException("Private custody write stalled")
+            file.force(true)
+        }
+        Files.move(pending, manifest(owner.planned.id), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        syncRoot()
+    }
+    private fun load(path: Path): Owner {
+        val bytes = FileChannel.open(path, READ, LinkOption.NOFOLLOW_LINKS).use { file ->
+            require(file.size() in 36..4096)
+            val buffer = ByteBuffer.allocate(file.size().toInt()); while (buffer.hasRemaining()) require(file.read(buffer) > 0)
+            buffer.array()
+        }
+        val payload = bytes.copyOfRange(32, bytes.size)
+        require(MessageDigest.isEqual(bytes.copyOfRange(0,32),MessageDigest.getInstance("SHA-256").digest(payload)))
+        return DataInputStream(ByteArrayInputStream(payload)).use {
+            require(it.readInt() == 1)
+            val id = it.readUTF(); require(UUID.fromString(id).toString() == id)
+            val count = it.readLong(); require(count in 0..64L*1024*1024)
+            val digest = Digest(ChecksumAlgorithm.SHA256, it.readUTF()); val phase = EditorInputPhase.valueOf(it.readUTF())
+            val hasInput = when (it.readUnsignedByte()) { 0 -> false; 1 -> true; else -> error("Invalid private custody flag") }
+            require(it.available() == 0 && (phase != EditorInputPhase.SEALED || hasInput))
+            val planned = PrivateEditorInput(id, Location.Local(AbsolutePath(input(id).toAbsolutePath().toString())), digest, count)
+            Owner(planned, true).also { owner -> owner.state = EditorInputSnapshot(id, phase, count, if (hasInput) planned else null, true,
+                if (phase == EditorInputPhase.ATTENTION || phase == EditorInputPhase.PREPARING) Failure(FailureCode.AMBIGUOUS_OUTCOME,"Recovered private preparation requires explicit reconciliation; no automatic cleanup/adoption") else null) }
+        }
+    }
+}

@@ -4,13 +4,19 @@ import dev.muntedcrocodile.filexplorer.core.*
 import java.io.*
 import java.security.MessageDigest
 import java.time.Instant
+import java.math.BigInteger
 
 internal object DraftCodec {
     const val MAX_BYTES = 160 * 1024 * 1024L
     fun encode(record: DraftRecord): ByteArray {
-        val output = ByteArrayOutputStream()
+        val output = object : ByteArrayOutputStream() {
+            override fun write(value: Int) { require(count.toLong() + 1 + 32 <= MAX_BYTES); super.write(value) }
+            override fun write(value: ByteArray, offset: Int, length: Int) {
+                require(length >= 0 && count.toLong() + length + 32 <= MAX_BYTES); super.write(value, offset, length)
+            }
+        }
         Writer(DataOutputStream(output)).apply {
-            n(1); s(record.id.value); observed(record.source); s(record.text); s(record.format.charsetName); s(record.format.bom.name)
+            n(2); s(record.id.value); observed(record.source); s(record.text); s(record.format.charsetName); s(record.format.bom.name)
             l(record.revision); digest(record.baselineDigest); digest(record.contentDigest)
             this.output.writeBoolean(record.historyLimited)
             list(record.undo); list(record.redo)
@@ -18,7 +24,9 @@ internal object DraftCodec {
                 s(attempt.input.id); location(attempt.input.location); digest(attempt.input.digest); l(attempt.input.bytes)
                 location(attempt.source.location); evidence(attempt.source.expected); l(attempt.draftRevision); s(attempt.policy.name); s(attempt.state.name)
                 opt(attempt.jobId) { s(it.value) }; opt(attempt.failure) { s(it.code.name); s(it.message); opt(it.location, ::location) }
+                opt(attempt.observedAuthorization, ::authorization)
             }
+            opt(record.observedOrigin) { receipt(it.read); opt(it.operative, ::pathSource) }
         }
         val payload = output.toByteArray(); require(payload.size + 32 <= MAX_BYTES)
         return MessageDigest.getInstance("SHA-256").digest(payload) + payload
@@ -28,17 +36,27 @@ internal object DraftCodec {
         val payload = bytes.copyOfRange(32, bytes.size)
         require(MessageDigest.isEqual(bytes.copyOfRange(0, 32), MessageDigest.getInstance("SHA-256").digest(payload)))
         return Reader(DataInputStream(ByteArrayInputStream(payload))).run {
-            require(n() == 1)
+            val version = n(); require(version in 1..2); strictBooleans = version >= 2
             val id = DraftId(s()); val source = observed(); val text = s(); val format = TextFormat(s(), ByteOrderMark.valueOf(s()))
-            val revision = l(); val baseline = digest(); val content = digest(); val limited = input.readBoolean(); val undo = list(); val redo = list()
+            val revision = l(); val baseline = digest(); val content = digest(); val limited = boolean(); val undo = list(); val redo = list()
             val save = opt {
                 val input = PrivateEditorInput(s(), location(), digest(), l()); val sourceObject = SourceObject(location(), evidence())
                 SaveAttempt(input, sourceObject, l(), SavePolicy.valueOf(s()), SaveState.valueOf(s()), opt { JobId(s()) },
-                    opt { Failure(FailureCode.valueOf(s()), s(), opt { location() }) })
+                    opt { Failure(FailureCode.valueOf(s()), s(), opt { location() }) },
+                    if (version >= 2) opt(::authorization) else null)
             }
+            val origin = if (version >= 2) opt { val receipt = receipt(); val previous = fieldLimit; fieldLimit = 16384
+                try { ObservedDraftOrigin(receipt, opt(::pathSource)) } finally { fieldLimit = previous } } else null
             require(input.available() == 0 && revision >= 0)
+            require(origin == null || (origin.read.request.source.location == source.location && origin.read.request.source.expected.evidence == source.evidence))
+            require(save?.observedAuthorization == null || (origin != null && save.observedAuthorization.readId == origin.read.id &&
+                save.policy == SavePolicy.EXPLICIT_NON_ATOMIC_RISK && save.observedAuthorization.inputSource.location == save.input.location &&
+                save.source == save.observedAuthorization.consent.sources.single().let { SourceObject(it.location,it.expected.evidence) }))
+            require(save?.state != SaveState.PREPARED || save.observedAuthorization != null)
+            require(origin == null || save == null || save.observedAuthorization != null)
+            require(save?.observedAuthorization == null || save.observedAuthorization.inputSource.expected.sizeBytes.valueOrNull() == save.input.bytes)
             require(sha(TextCodec.encode(text, format)) == content)
-            DraftRecord(id, source, text, format, revision, baseline, content, undo, redo, save, limited)
+            DraftRecord(id, source, text, format, revision, baseline, content, undo, redo, save, limited, origin)
         }
     }
     private class Writer(val output: DataOutputStream) {
@@ -47,34 +65,98 @@ internal object DraftCodec {
         fun s(value: String) { require(value.length <= 64 * 1024 * 1024); n(value.length); value.forEach { output.writeChar(it.code) } }
         fun <T> opt(value: T?, write: (T) -> Unit) { output.writeBoolean(value != null); if (value != null) write(value) }
         fun format(value: TextFormat) { s(value.charsetName); s(value.bom.name) }
-        fun list(values: List<EditDelta>) { n(values.size); values.forEach { n(it.offset); s(it.removed); s(it.inserted); opt(it.beforeFormat, ::format); opt(it.afterFormat, ::format) } }
+        fun list(values: List<EditDelta>) { require(values.size <= 100_000); n(values.size); values.forEach { n(it.offset); s(it.removed); s(it.inserted); opt(it.beforeFormat, ::format); opt(it.afterFormat, ::format) } }
         fun instant(value: Instant) { l(value.epochSecond); n(value.nano) }
         fun digest(value: Digest) { s(value.algorithm.name); s(value.hex) }
         fun <T> metadata(value: Metadata<T>, write: (T) -> Unit) { when (value) {
             is Metadata.Reported -> { n(0); write(value.value) }; is Metadata.Synthetic -> { n(1); write(value.value); s(value.explanation) }; is Metadata.Unknown -> { n(2); s(value.reason.name) }
         } }
         fun evidence(value: ObjectEvidence) { opt(value.objectToken, ::s); opt(value.revisionToken, ::s); metadata(value.sizeBytes, ::l); metadata(value.modified, ::instant) }
+        fun integer(value: BigInteger) { require(value.bitLength() <= 65536); val bytes = value.toByteArray(); n(bytes.size); output.write(bytes) }
+        fun principal(value: Principal) { opt(value.numericId, ::l); opt(value.name, ::s) }
+        fun entryMetadata(value: EntryMetadata) {
+            metadata(value.type) { s(it.name) }; metadata(value.mode) { n(it.bits) }; metadata(value.linkCount, ::l)
+            metadata(value.owner, ::principal); metadata(value.group, ::principal); metadata(value.sizeBytes, ::l)
+            metadata(value.modified, ::instant); metadata(value.accessed, ::instant); metadata(value.changed, ::instant); metadata(value.created, ::instant)
+            metadata(value.symlinkTarget, ::s); metadata(value.resolvedLocalPath) { s(it.value) }
+            metadata(value.inode, ::integer); metadata(value.device, ::integer)
+            metadata(value.allocatedBlocks) { l(it.count); l(it.unitBytes) }
+        }
+        fun pathSource(value: ObservedPathSource) {
+            location(value.location); s(value.expected.rawName); evidence(value.expected.evidence); entryMetadata(value.expected.metadata); s(value.interpretation.name)
+        }
+        fun entry(value: DirectoryEntry) { location(value.location); s(value.rawName); evidence(value.evidence); entryMetadata(value.metadata) }
+        fun authorization(value: ObservedSaveAuthorization) {
+            s(value.readId.value); val c = value.consent
+            pathSource(c.sources.single()); val parent = requireNotNull(c.parent)
+            location(parent.location); s(parent.expected.rawName); evidence(parent.expected.evidence); entryMetadata(parent.expected.metadata)
+            instant(c.acceptedAt); n(c.limits.maxFiles); l(c.limits.maxBytes); n(c.limits.maxDirectoryEntries); s(c.outputInterpretation.name)
+            location(value.inputSource.location); evidence(value.inputSource.expected)
+        }
+        fun receipt(value: ObservedReadReceipt) {
+            // Constructor already owns/bounds every metadata field; preserve provenance and null tokens.
+            s(value.id.value); pathSource(value.request.source); instant(value.request.acceptedAt); l(value.request.maxObservedBytes); l(value.request.offsetBytes)
+            opt(value.before, ::entry); opt(value.after, ::entry); l(value.observedBytes); l(value.readCalls); output.writeBoolean(value.eofObserved)
+            n(value.checks.size); value.checks.forEach { s(it.name) }
+        }
         fun observed(value: ObservedObject) { location(value.location); evidence(value.evidence) }
-        fun location(value: Location) { when (value) {
+        fun location(value: Location) = locationAt(value, 0)
+        fun locationAt(value: Location, depth: Int) { require(depth < 16); when (value) {
             is Location.Local -> { n(0); s(value.navigationPath.value) }
             is Location.Document -> { n(1); s(value.documentUri); s(value.grantUri) }
             is Location.Remote -> { n(2); val e = value.endpoint; s(e.id.value); s(e.protocol.name); s(e.host); n(e.port); opt(e.share, ::s); s(value.path.value) }
-            is Location.Archive -> { n(3); location(value.container); s(value.memberPath) }
+            is Location.Archive -> { n(3); locationAt(value.container, depth + 1); s(value.memberPath) }
         } }
     }
     private class Reader(val input: DataInputStream) {
+        var strictBooleans = false
+        var fieldLimit = 64 * 1024 * 1024
+        fun boolean(): Boolean = if (!strictBooleans) input.readBoolean() else when (input.readUnsignedByte()) {
+            0 -> false; 1 -> true; else -> throw IllegalArgumentException("Invalid draft boolean")
+        }
         fun n() = input.readInt()
         fun l() = input.readLong()
-        fun s(): String { val size = n(); require(size in 0..64 * 1024 * 1024 && size <= input.available() / 2); return CharArray(size) { input.readChar() }.concatToString() }
-        fun <T> opt(read: () -> T): T? = if (input.readBoolean()) read() else null
+        fun s(): String { val size = n(); require(size in 0..fieldLimit && size <= input.available() / 2); return CharArray(size) { input.readChar() }.concatToString() }
+        fun <T> opt(read: () -> T): T? = if (boolean()) read() else null
         fun format() = TextFormat(s(), ByteOrderMark.valueOf(s()))
         fun list(): List<EditDelta> { val count = n(); require(count in 0..100_000); return List(count) { EditDelta(n(), s(), s(), opt(::format), opt(::format)) } }
-        fun instant() = Instant.ofEpochSecond(l(), n().toLong())
+        fun instant(): Instant { val seconds=l(); val nanos=n(); if(strictBooleans)require(nanos in 0..999999999); return Instant.ofEpochSecond(seconds,nanos.toLong()) }
         fun digest() = Digest(ChecksumAlgorithm.valueOf(s()), s())
         fun <T> metadata(read: () -> T): Metadata<T> = when (n()) {
-            0 -> Metadata.Reported(read()); 1 -> Metadata.Synthetic(read(), s()); 2 -> Metadata.Unknown(UnknownReason.valueOf(s())); else -> error("Invalid draft metadata")
+            0 -> Metadata.Reported(read()); 1 -> Metadata.Synthetic(read(), s()); 2 -> Metadata.Unknown(UnknownReason.valueOf(s())); else -> throw IllegalArgumentException("Invalid draft metadata")
         }
         fun evidence() = ObjectEvidence(opt(::s), opt(::s), metadata(::l), metadata(::instant))
+        fun principal() = Principal(opt(::l), opt(::s))
+        fun smallString(): String { val value = s(); require(value.length <= 16384); return value }
+        fun integer(): BigInteger { val count = n(); require(count in 1..8193 && count <= input.available()); val bytes = ByteArray(count); input.readFully(bytes); return BigInteger(bytes).also { require(it.bitLength() <= 65536) } }
+        fun entryMetadata() = EntryMetadata(
+            metadata { EntryType.valueOf(smallString()) }, metadata { PosixMode(n()) }, metadata(::l),
+            metadata(::principal), metadata(::principal), metadata(::l), metadata(::instant), metadata(::instant), metadata(::instant), metadata(::instant),
+            metadata(::smallString), metadata { AbsolutePath(smallString()) }, metadata(::integer), metadata(::integer), metadata { BlockCount(l(), l()) })
+        fun pathSource(): ObservedPathSource = ObservedPathSource(location(), PathObservation(smallString(), evidence(), entryMetadata()), ObservedPathInterpretation.valueOf(smallString()))
+        fun entry(): DirectoryEntry {
+            val at = location(); val name = smallString(); val e = evidence(); val m = entryMetadata()
+            return DirectoryEntry(at, name, m, e)
+        }
+        fun authorization(): ObservedSaveAuthorization {
+            val previous = fieldLimit; fieldLimit = 16384
+            try {
+                val id = ObservedReadId(smallString()); val chosen = pathSource()
+                val parent = ObservedPathDirectory(location(), PathObservation(smallString(),evidence(),entryMetadata()))
+                val at = instant(); val limits = ObservedPathLimits(n(),l(),n()); val kind = ObservedPathInterpretation.valueOf(smallString())
+                return ObservedSaveAuthorization.owned(id,ObservedPathConsent(listOf(chosen),parent,at,limits,kind),SourceObject(location(),evidence()))
+            } finally { fieldLimit = previous }
+        }
+        fun receipt(): ObservedReadReceipt {
+            val previous = fieldLimit; fieldLimit = 16384
+            try {
+            val id = ObservedReadId(smallString()); val source = pathSource(); val accepted = instant(); val cap = l(); val offset = l()
+            val request = ObservedReadRequest(source, accepted, cap, offset).owned()
+            val before = opt(::entry); val after = opt(::entry); val bytes = l(); val calls = l(); val eof = boolean()
+            val count = n(); require(count in 0..ObservedReadCheck.entries.size)
+            return ObservedReadReceipt(id, request, before, after, bytes, calls, eof, List(count) { ObservedReadCheck.valueOf(smallString()) })
+            } finally { fieldLimit = previous }
+        }
         fun observed() = ObservedObject(location(), evidence())
         fun location(): Location = locationAt(0)
         fun locationAt(depth: Int): Location { require(depth < 16); return when (n()) {

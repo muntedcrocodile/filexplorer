@@ -14,7 +14,7 @@ sealed interface OpenedDocument {
 enum class ReadOnlyReason { NOT_REGULAR, TOO_LARGE, BINARY, INVALID_ENCODING, WEAK_EVIDENCE }
 data class EditorSnapshot(val id: DraftId, val source: ObservedObject, val text: String, val format: TextFormat,
     val revision: Long, val dirty: Boolean, val canUndo: Boolean, val canRedo: Boolean,
-    val historyLimited: Boolean, val save: SaveAttempt?) {
+    val historyLimited: Boolean, val save: SaveAttempt?, val observedOrigin: ObservedDraftOrigin? = null) {
     override fun toString() = "EditorSnapshot(id=$id, revision=$revision, dirty=$dirty)"
 }
 enum class SaveAvailability { AVAILABLE_WITH_EXPLICIT_RISK, EXPLICIT_WEAKER_CHOICE_REQUIRED, UNAVAILABLE }
@@ -30,6 +30,15 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
     private val limits: EditorLimits = EditorLimits()) {
     private val mutex = Mutex()
     private val indexes = mutableMapOf<DraftId, Pair<Long, LineIndex>>()
+    private class ReadCustody(val handle: EditorReadHandle, val request: ObservedReadRequest) {
+        @Volatile var reader: OwnedObservedRead? = null
+        @Volatile var failure: Failure? = null
+    }
+    private val ownedReads = java.util.concurrent.ConcurrentHashMap<EditorReadHandle, ReadCustody>()
+    private val saveIssuer = Any()
+    private val preparedObserved = java.util.concurrent.ConcurrentHashMap<String, PreparedObservedSave>()
+    private val ownedInputs = java.util.concurrent.ConcurrentHashMap<String, OwnedEditorInput>()
+    private val inputFailures = java.util.concurrent.ConcurrentHashMap<String, Failure>()
     @Volatile private var unusable = false
     private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
     private suspend fun <T> operation(action: suspend () -> T): Outcome<T> = withContext(Dispatchers.IO) { result {
@@ -43,7 +52,7 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
         if (TextCodec.encode(it.text, it.format).size > limits.editingBytes) fail(FailureCode.UNSUPPORTED, "Draft exceeds the configured editing limit; retain it and increase the limit explicitly")
     } ?: fail(FailureCode.NOT_FOUND, "Draft not found")
     private fun snapshot(record: DraftRecord) = EditorSnapshot(record.id, record.source, record.text, record.format, record.revision,
-        record.contentDigest != record.baselineDigest, record.undo.isNotEmpty(), record.redo.isNotEmpty(), record.historyLimited, record.save)
+        record.contentDigest != record.baselineDigest, record.undo.isNotEmpty(), record.redo.isNotEmpty(), record.historyLimited, record.save, record.observedOrigin)
     suspend fun drafts(): Outcome<List<DraftId>> = operation { store.ids() }
     suspend fun snapshot(id: DraftId): Outcome<EditorSnapshot> = operation { snapshot(load(id)) }
     suspend fun open(location: Location, choice: EncodingChoice = EncodingChoice.AutoUnicode): Outcome<OpenedDocument> = openBound(location, null, choice)
@@ -87,6 +96,116 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
         commit(DraftRecord(id, observed, decoded.text, decoded.format, 0, digest, digest, emptyList(), emptyList()))
         OpenedDocument.Editable(id)
     }
+    /** Explicit as-observed import. No strong-open failure fallback or automatic viewer retry.
+     * Exact-cap exhaustion is partial: EOF needs its own actual read within the chosen cap. */
+    suspend fun openObservedDraft(request: ObservedReadRequest,
+        choice: EncodingChoice = EncodingChoice.AutoUnicode): Outcome<DraftId> {
+        val frozen = try { request.owned() } catch (_: IllegalArgumentException) {
+            return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Observed editor choice exceeds bounded contract"))
+        }
+        val frozenChoice = when (choice) {
+            is EncodingChoice.Legacy -> {
+                if (choice.charsetName.length > 128) return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Encoding choice exceeds bound"))
+                choice.copy()
+            }
+            else -> choice
+        }
+        return operation {
+            if (frozen.maxObservedBytes == 0L || frozen.offsetBytes != 0L || frozen.source.location is Location.Archive ||
+                !frozen.source.interpretation.accepts(frozen.source.location))
+                fail(FailureCode.UNSUPPORTED, "Observed editor requires positive explicit cap and supported initial context")
+            if (ownedReads.size >= 16) fail(FailureCode.UNSUPPORTED, "Retained reader attention capacity is full")
+            val slot = ReadCustody(EditorReadHandle(UUID.randomUUID().toString()), frozen)
+            ownedReads[slot.handle] = slot // reserve custody BEFORE acquisition/dispatch
+            var primary: Throwable? = null
+            val raw: ByteArray
+            val origin: ObservedDraftOrigin
+            try {
+                workspace.openReadObserved(frozen) { reader ->
+                    check(slot.reader == null) { "Observed editor acquisition callback repeated" }
+                    slot.reader = reader // actual holder first, even validation/return delivery fails
+                    val opening = reader.snapshot()
+                    check(opening.id == reader.id && opening.request == frozen && opening.state == ObservedReadState.OPENING &&
+                        opening.observedBytes == 0L && opening.readCalls == 0L && !opening.eofObserved)
+                }.get()
+                val reader = slot.reader ?: fail(FailureCode.IO, "Owned reader was not retained")
+                val ready = reader.snapshot()
+                if (ready.id != reader.id || ready.state != ObservedReadState.OPEN || ready.receipt != null || ready.request != frozen || ready.observedBytes != 0L || ready.readCalls != 0L || ready.eofObserved)
+                    fail(FailureCode.IO, "Owned reader did not establish an unused ready lease")
+                val output = ByteArrayOutputStream(); val buffer = ByteArray(65536)
+                var calls = 0L
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val remaining = frozen.maxObservedBytes - output.size()
+                    if (remaining == 0L) fail(FailureCode.UNSUPPORTED, "Observed editor byte limit reached; partial input, EOF not established")
+                    val allowed = minOf(buffer.size.toLong(), remaining, limits.editingBytes.toLong() - output.size() + 1).toInt()
+                    calls = Math.addExact(calls, 1)
+                    val n = reader.read(buffer, 0, allowed)
+                    if (n < -1 || n == 0 || n > allowed) fail(FailureCode.IO, "Owned editor reader returned invalid count; import stopped")
+                    if (n == -1) break
+                    if (n > limits.editingBytes - output.size()) fail(FailureCode.UNSUPPORTED, "Observed file exceeds editing limit; no automatic reread or viewer conversion")
+                    output.write(buffer, 0, n)
+                }
+                val receipt = reader.finish().get()
+                if (receipt.id != reader.id || receipt.request != frozen || receipt.observedBytes != output.size().toLong() || receipt.readCalls != calls)
+                    fail(FailureCode.IO, "Owned editor receipt does not match actual read calls/bytes")
+                origin = try { ObservedDraftOrigin(receipt) } catch (_: IllegalArgumentException) {
+                    fail(FailureCode.CHANGED, "Owned editor receipt lacks original checks, EOF or regular-file eligibility")
+                }
+                raw = output.toByteArray()
+            } catch (error: Throwable) { primary = error; throw error }
+            finally {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    val reader = slot.reader
+                    if (reader == null) ownedReads.remove(slot.handle, slot)
+                    else {
+                        val closed = settleObservedRead(slot, signalAbort = primary != null)
+                        when (closed) {
+                            is Outcome.Success -> ownedReads.remove(slot.handle, slot)
+                            is Outcome.Failed -> {
+                                slot.failure = Failure(closed.failure.code, "Owned reader close/join requires attention; actual holder retained")
+                                if (primary == null) fail(FailureCode.IO, "Owned reader did not settle; no editable draft committed")
+                            }
+                        }
+                    }
+                }
+            }
+            if (TextCodec.hasBinarySignature(raw)) fail(FailureCode.UNSUPPORTED, "Observed binary input is read-only; no automatic reopen")
+            val decoded = TextCodec.decode(raw, frozenChoice)
+            if (TextCodec.looksBinary(decoded.text)) fail(FailureCode.UNSUPPORTED, "Observed binary control input is read-only")
+            val id = DraftId(UUID.randomUUID().toString()); val digest = sha(raw)
+            val source = origin.read.request.source
+            commit(DraftRecord(id, ObservedObject(source.location, source.expected.evidence), decoded.text, decoded.format,
+                0, digest, digest, emptyList(), emptyList(), observedOrigin = origin))
+            id // durable draft stays discoverable in drafts() if return delivery is cancelled
+        }
+    }
+    /** A bare successful no-op cannot clear sticky uncertainty. Only this SAME concrete
+     * holder's positive CLOSED snapshot plus successful joined closure is acknowledged here.
+     * The issuer owns safe retry proof; the service never touches/retries raw FD integers. */
+    private suspend fun settleObservedRead(slot: ReadCustody, signalAbort: Boolean): Outcome<Unit> {
+        val reader = slot.reader ?: return Outcome.Failed(Failure(FailureCode.IO, "Actual opening holder unavailable"))
+        if (signalAbort) try { reader.abort() } catch (_: Throwable) { /* Signal is not closure proof. */ }
+        val result = try { reader.closeAndJoin() } catch (_: Throwable) {
+            Outcome.Failed(Failure(FailureCode.IO, "Owned reader close/join is uncertain"))
+        }
+        if (result is Outcome.Failed) return result
+        val snapshot = try { reader.snapshot() } catch (_: Throwable) { null }
+        return if (snapshot?.id == reader.id && snapshot.request == slot.request && snapshot.state == ObservedReadState.CLOSED)
+            Outcome.Success(Unit)
+        else Outcome.Failed(Failure(FailureCode.IO, "Successful close lacks same-holder settled CLOSED acknowledgement"))
+    }
+    fun observedReadAttention(): List<EditorReadAttention> = ownedReads.values.map {
+        EditorReadAttention(it.handle, it.reader?.snapshot(), it.failure)
+    }
+    /** Exact concrete failed owner only. Never re-resolve/reopen by address or reset its cap. */
+    suspend fun retryObservedReadClose(handle: EditorReadHandle): Outcome<Unit> = withContext(NonCancellable + Dispatchers.IO) { result { mutex.withLock {
+        val slot = ownedReads[handle] ?: fail(FailureCode.NOT_FOUND, "Retained reader not found")
+        when (val closed = settleObservedRead(slot, signalAbort = true)) {
+            is Outcome.Failed -> { slot.failure = Failure(closed.failure.code, "Owned reader close/join remains uncertain"); throw EditorFailure(slot.failure!!) }
+            is Outcome.Success -> { ownedReads.remove(handle, slot); Unit }
+        }
+    } } }
     private fun boundary(text: String, offset: Int) {
         require(offset in 0..text.length)
         if (offset > 0 && offset < text.length && text[offset - 1].isHighSurrogate() && text[offset].isLowSurrogate())
@@ -183,7 +302,144 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
     suspend fun syntax(id: DraftId, cursor: SyntaxCursor, chars: Int = 4096): Outcome<SyntaxChunk> = operation {
         val record = load(id); SyntaxScanner.scan(record.text, record.revision, cursor, chars)
     }
+    fun preparedObservedSaves(): List<PreparedObservedSave> = preparedObserved.values.toList()
+    fun inputPreparationAttention(): List<EditorInputSnapshot> =
+        (ownedInputs.entries.map { (token,owner) -> owner.snapshot().let { current ->
+            inputFailures[token]?.let { current.copy(phase=EditorInputPhase.ATTENTION,failure=it) } ?: current
+        } } + store.inputPreparations()).distinctBy { it.id }
+    /** Prepare only. Explicit non-atomic policy and separately chosen exact target consent are
+     * BOTH required. Private input custody/strong evidence commit happens before any submit. */
+    suspend fun prepareObservedSave(id: DraftId, policy: SavePolicy,
+        consent: ObservedPathConsent): Outcome<PreparedObservedSave> {
+        val frozen = try { ObservedSaveAuthorization.freezeConsent(consent) } catch (_: IllegalArgumentException) {
+            return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Invalid bounded per-save observed choice"))
+        }
+        return operation {
+            if (policy != SavePolicy.EXPLICIT_NON_ATOMIC_RISK) fail(FailureCode.UNSUPPORTED, "Atomic save is unavailable; separate non-atomic choice required")
+            val record = load(id); val origin = record.observedOrigin ?: fail(FailureCode.UNSUPPORTED, "Observed save requires an explicitly observed draft")
+            if (record.save != null && record.save.state != SaveState.COMPLETED) fail(FailureCode.AMBIGUOUS_OUTCOME, "Previous preparation/admission must settle; never resubmit")
+            val target = frozen.sources.single(); val baseline = origin.currentSource
+            if (target.interpretation != baseline.interpretation) fail(FailureCode.CHANGED, "Save interpretation differs from original chosen mode")
+            observedPathMismatch(DirectoryEntry(target.location,target.expected.rawName,target.expected.metadata,target.expected.evidence),baseline)?.let { throw EditorFailure(it) }
+            if (preparedObserved.size >= 64 || ownedInputs.size >= 64) fail(FailureCode.UNSUPPORTED, "Retained save preparation capacity is full")
+            val bytes = encoded(record.text,record.format)
+            if (frozen.limits.maxBytes < bytes.size.toLong() * 3) fail(FailureCode.UNSUPPORTED, "Save cap cannot cover known input hash/copy/final readback cost")
+            val token = UUID.randomUUID().toString()
+            try {
+            val input = try { store.stageOwned(bytes) { owner -> ownedInputs[token] = owner } } finally { bytes.fill(0) }
+            val owner = ownedInputs[token] ?: fail(FailureCode.IO, "Private stage returned without its actual retained owner")
+            val sealed = owner.snapshot()
+            if (sealed.phase != EditorInputPhase.SEALED || sealed.input != input || sealed.expectedBytes != input.bytes || input.location !is Location.Local)
+                fail(FailureCode.UNSUPPORTED, "Private stage lacks a sealed actual Local input; no remote/path fallback")
+            store.validate(input)
+            val actual = workspace.inspect(input.location).get()
+            if (actual.location != input.location || actual.metadata.type != Metadata.Reported(EntryType.REGULAR_FILE) ||
+                actual.evidence.objectToken.isNullOrBlank() || actual.evidence.revisionToken.isNullOrBlank() ||
+                actual.evidence.sizeBytes.valueOrNull() != input.bytes)
+                fail(FailureCode.UNSUPPORTED, "Private input lacks actual positive Local file evidence")
+            store.validate(input)
+            val after = workspace.inspect(input.location).get()
+            if (after.location != input.location || after.evidence != actual.evidence) fail(FailureCode.CHANGED, "Private immutable input changed during evidence capture")
+            val authorization = ObservedSaveAuthorization.owned(origin.read.id,frozen,SourceObject(actual.location,actual.evidence))
+            val attempt = SaveAttempt(input,SourceObject(target.location,target.expected.evidence),record.revision,policy,SaveState.PREPARED,
+                observedAuthorization = authorization)
+            val request = OperationRequest.ReplaceContent(attempt.source,input.location,false,authorization.consent)
+            val prepared = PreparedObservedSave(saveIssuer,token,id,request,authorization.inputSource,attempt)
+            preparedObserved[token] = prepared // actual retained before durable commit/return delivery
+            withContext(NonCancellable) { commit(record.copy(save = attempt)); prepared.committed = true }
+            prepared
+            } catch (error: Throwable) {
+                if (ownedInputs.containsKey(token)) inputFailures[token] = Failure(FailureCode.IO,
+                    "Private input qualification/draft commit failed; actual preparation retained")
+                throw error
+            }
+        }
+    }
+    /** Caller must compose the ORIGINAL runtime's actual invocation/admission witness around
+     * submit. No default naked gateway, equality-only ID inference, automatic policy or replay. */
+    suspend fun submitObservedSave(prepared: PreparedObservedSave,
+        submit: suspend (OperationRequest.ReplaceContent) -> Outcome<JobId>): Outcome<EditorSnapshot> = operation {
+        if (prepared.issuer !== saveIssuer || preparedObserved[prepared.token] !== prepared || !prepared.committed)
+            fail(FailureCode.CHANGED, "Prepared save is stale or belongs to another editor owner")
+        val record = load(prepared.draft)
+        if (record.save != prepared.attempt || !prepared.used.compareAndSet(false,true)) fail(FailureCode.AMBIGUOUS_OUTCOME, "Prepared save already attempted or changed; never replay")
+        store.validate(prepared.attempt.input)
+        val input = workspace.inspect(prepared.inputSource.location).get()
+        if (input.location != prepared.inputSource.location || input.evidence != prepared.inputSource.expected)
+            fail(FailureCode.CHANGED, "Original private input evidence changed before admission")
+        val submitting = record.copy(save = prepared.attempt.copy(state = SaveState.SUBMITTING))
+        withContext(NonCancellable) { commit(submitting) }
+        try {
+            when (val result = submit(prepared.request)) {
+                is Outcome.Success -> {
+                    val tracking = submitting.copy(save = submitting.save!!.copy(state=SaveState.TRACKING_JOB,jobId=result.value))
+                    withContext(NonCancellable) { commit(tracking) }; snapshot(tracking)
+                }
+                is Outcome.Failed -> {
+                    val attention = submitting.copy(save=submitting.save!!.copy(state=SaveState.NEEDS_ATTENTION,
+                        failure=Failure(result.failure.code,"Observed admission refused or unknown; input retained, never automatically resubmitted")))
+                    withContext(NonCancellable) { commit(attention) }; snapshot(attention)
+                }
+            }
+        } catch (error: Throwable) {
+            withContext(NonCancellable) {
+                try { commit(submitting.copy(save=submitting.save!!.copy(state=SaveState.NEEDS_ATTENTION,
+                    failure=Failure(FailureCode.AMBIGUOUS_OUTCOME,"Observed admission reply lost; actual input retained")))) }
+                catch (_: Throwable) { /* Last durable SUBMITTING and concrete input survive; primary preserved. */ }
+            }
+            throw error
+        }
+    }
+    /** An app adapter may supply ONLY an ID proved by its actual invocation witness, never a UI
+     * scalar or unique matching request. Reconciliation still checks the exact durable request. */
+    suspend fun confirmObservedAdmission(prepared: PreparedObservedSave, actualJob: JobId): Outcome<EditorSnapshot> = operation {
+        if (prepared.issuer !== saveIssuer || preparedObserved[prepared.token] !== prepared || !prepared.used.get())
+            fail(FailureCode.CHANGED,"Original attempted preparation is not retained")
+        val record=load(prepared.draft);val attempt=record.save ?: fail(FailureCode.CHANGED,"Save attempt missing")
+        if (attempt.input != prepared.attempt.input || attempt.observedAuthorization != prepared.attempt.observedAuthorization ||
+            (attempt.jobId != null && attempt.jobId != actualJob)) fail(FailureCode.CHANGED,"Actual admission does not match retained attempt")
+        val job=workspace.jobs().get().singleOrNull{it.id==actualJob&&it.request==prepared.request}
+            ?: fail(FailureCode.AMBIGUOUS_OUTCOME,"Actual witnessed job has no matching durable queue record")
+        val updated=record.copy(save=attempt.copy(state=SaveState.TRACKING_JOB,jobId=job.id,failure=null))
+        withContext(NonCancellable){commit(updated)};snapshot(updated)
+    }
+    private suspend fun reconcileObservedLocked(record: DraftRecord): EditorSnapshot {
+        val attempt=record.save!!;val authorization=attempt.observedAuthorization!!
+        suspend fun attention(message:String):EditorSnapshot {
+            val updated=record.copy(save=attempt.copy(state=SaveState.NEEDS_ATTENTION,failure=Failure(FailureCode.AMBIGUOUS_OUTCOME,message)))
+            withContext(NonCancellable){commit(updated)};return snapshot(updated)
+        }
+        val id=attempt.jobId ?: return attention("No actual admission ID; request equality cannot prove this invocation, input retained")
+        store.validate(attempt.input)
+        val request=OperationRequest.ReplaceContent(attempt.source,attempt.input.location,false,authorization.consent)
+        val job=workspace.jobs().get().singleOrNull{it.id==id&&it.request==request}
+            ?: return attention("Actual job ID/request is absent or changed; input retained")
+        if(job.state==JobState.COMPLETED&&(job.items.size!=1||job.items.single().state!=ItemState.COMPLETED))
+            return attention("Completed job has incoherent final item receipts; input retained")
+        if(job.state!=JobState.COMPLETED){
+            val state=if(job.state in setOf(JobState.NEEDS_ATTENTION,JobState.FAILED,JobState.CANCELLED,JobState.PARTIALLY_COMPLETED))SaveState.NEEDS_ATTENTION else SaveState.TRACKING_JOB
+            val next=record.copy(save=attempt.copy(state=state,failure=if(state==SaveState.NEEDS_ATTENTION) Failure(FailureCode.AMBIGUOUS_OUTCOME,"Actual observed job requires attention; immutable input retained") else null));withContext(NonCancellable){commit(next)};return snapshot(next)
+        }
+        val item=job.items.single();val checkpoint=item.checkpoint;val verified=checkpoint?.verification;val result=item.observedPathResult;val actual=result?.actual
+        if(checkpoint?.phase!=TransferPhase.FINISHED||verified==null||actual==null||result.verification!=verified||
+            verified.digest!=attempt.input.digest||verified.readBackBytes!=attempt.input.bytes||verified.destination.location!=attempt.source.location||
+            checkpoint.publishedObject!=verified.destination||actual.location!=attempt.source.location||actual.interpretation!=authorization.consent.outputInterpretation||
+            !result.checks.containsAll(listOf(ObservedPathCheck.DIRECT_NON_ATOMIC_WRITE,ObservedPathCheck.DESTINATION_SHA256_READ_BACK)))
+            return attention("Observed completion lacks exact final byte/check receipts; immutable input retained")
+        observedWriteResultMismatch(DirectoryEntry(actual.location,actual.expected.rawName,actual.expected.metadata,actual.expected.evidence),authorization.consent.sources.single())?.let {
+            return attention("Final result does not preserve the chosen original target constraints")
+        }
+        val origin=record.observedOrigin ?: return attention("Original observed opening authority missing")
+        val completed=record.copy(baselineDigest=attempt.input.digest,observedOrigin=origin.copy(operative=actual),
+            save=attempt.copy(state=SaveState.COMPLETED,failure=null))
+        withContext(NonCancellable){commit(completed)}
+        preparedObserved.entries.removeIf{it.value.draft==record.id&&it.value.attempt.input==attempt.input}
+        // NOT_CONFIRMED observed publication never frees the immutable recovery input automatically.
+        return snapshot(completed)
+    }
     private suspend fun capability(record: DraftRecord, policy: SavePolicy): SaveCapability {
+        if (record.observedOrigin != null) return SaveCapability(SaveAvailability.UNAVAILABLE,
+            "Observed draft requires a separate explicit per-save target consent and non-atomic save path")
         if (record.source.evidence.objectToken == null || record.source.evidence.revisionToken == null)
             return SaveCapability(SaveAvailability.UNAVAILABLE, "Storage has no strong object/revision evidence")
         val caps = workspace.capabilities(record.source.location).get()
@@ -219,6 +475,7 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
     suspend fun reconcileSave(id: DraftId): Outcome<EditorSnapshot> = operation {
         val record = load(id); val attempt = record.save ?: return@operation snapshot(record)
         if (attempt.state == SaveState.COMPLETED) return@operation snapshot(record)
+        if (attempt.observedAuthorization != null) return@operation reconcileObservedLocked(record)
         store.validate(attempt.input)
         val jobs = workspace.jobs().get()
         val matches = jobs.filter { job ->
@@ -253,5 +510,14 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
             commit(updated); snapshot(updated)
         }
     }
-    suspend fun close() = withContext(NonCancellable + Dispatchers.IO) { mutex.withLock { if (closed.compareAndSet(false, true)) { unusable = true; store.close() } } }
+    suspend fun close() = withContext(NonCancellable + Dispatchers.IO) { mutex.withLock {
+        unusable = true
+        for (slot in ownedReads.values) {
+            val outcome = settleObservedRead(slot, signalAbort = true)
+            if (outcome is Outcome.Success) ownedReads.remove(slot.handle, slot)
+            else slot.failure = Failure(FailureCode.IO, "Owned reader remains unsettled; editor store ownership retained")
+        }
+        if (ownedReads.isNotEmpty()) fail(FailureCode.IO, "Editor close requires actual reader attention; owner retained")
+        if (!closed.get()) { store.close(); closed.set(true) }
+    } }
 }
