@@ -76,8 +76,8 @@ internal class SmbScopeResolver(private val endpoint: RemoteEndpoint) : PathReso
 
 /** Covers both SocketFactory overloads and the unconnected Socket.connect API. No proxy,
  * alternate host/port or local-bind fallback. One TCP socket per owned connection. */
-internal class SmbSocketFactory(private val endpoint: RemoteEndpoint, private val timeout: Int) : SocketFactory(), AutoCloseable {
-    internal val socket = object : Socket(Proxy.NO_PROXY) {
+internal class SmbSocketFactory(private val endpoint: RemoteEndpoint, private val timeout: Int, private val owned: OwnedSmbSocket? = null) : SocketFactory(), AutoCloseable {
+    internal val socket = owned ?: object : Socket(Proxy.NO_PROXY) {
         override fun connect(address: SocketAddress) = connect(address, timeout)
         override fun connect(address: SocketAddress, timeoutMillis: Int) {
             val inet = address as? InetSocketAddress
@@ -104,11 +104,25 @@ internal class SmbSocketFactory(private val endpoint: RemoteEndpoint, private va
 /** Negotiated facts only; no credential/session key/handle values. */
 data class SmbProtection(val dialect: String, val encryptionActive: Boolean, val authenticatedIntegrity: Boolean)
 
-internal class SmbConnection(private val profile: SmbProfile, private val released: (SmbConnection) -> Unit) : AutoCloseable {
+private class SmbOwnedMode(val state: SmbOwnedState, val reservation: SmbOwnedCustody.Reservation)
+internal class SmbConnection private constructor(private val profile: SmbProfile, private val released: (SmbConnection) -> Unit,
+    private val mode: SmbOwnedMode?) : AutoCloseable {
+    constructor(profile: SmbProfile, released: (SmbConnection) -> Unit) : this(profile, released, null)
+    init { mode?.reservation?.attach(this) }
+    companion object {
+        fun owned(profile: SmbProfile, released: (SmbConnection) -> Unit, held: SmbOwnedCustody): SmbConnection {
+            val reservation = held.reserve()
+            val state = SmbOwnedState(held.socket(profile))
+            try { return SmbConnection(profile, released, SmbOwnedMode(state, reservation)) }
+            catch (failure: Throwable) { state.constructionFailed(reservation::retire); throw failure }
+        }
+    }
+    fun closeDisposition(): SmbOwnedCloseDisposition = mode?.state?.disposition() ?: error("Legacy SMB has no owned retirement authority")
+    suspend fun awaitLocalRetirement(): SmbOwnedCloseDisposition = mode?.state?.awaitRetirement() ?: error("Legacy SMB has no owned retirement authority")
     private val closed = AtomicBoolean()
     val isClosed: Boolean get() = closed.get()
     private val requireEncryptedResponses = AtomicBoolean()
-    private val sockets = SmbSocketFactory(profile.endpoint, profile.timeoutMillis)
+    private val sockets = SmbSocketFactory(profile.endpoint, profile.timeoutMillis, mode?.state?.socket)
     private val client: SMBClient
     private val config: SmbConfig
     private val bus = SMBEventBus()
@@ -143,16 +157,35 @@ internal class SmbConnection(private val profile: SmbProfile, private val releas
                     }
                     override fun handleError(error: Throwable) = handlers.receiver.handleError(error)
                 }
+                val serializer = if (mode == null) handlers.serializer else object : PacketSerializer<SMBPacket<*, *>, SMBBuffer> {
+                    override fun write(packet: SMBPacket<*, *>): SMBBuffer = try {
+                        val actual = handlers.serializer.write(packet) as? SMBBuffer ?: throw IOException("Owned SMB serializer buffer type refused")
+                        // Runs INSIDE DirectTcpTransport's actual write lock, before header buffering.
+                        val count = actual.available(); val start = actual.rpos()
+                        if (count !in 1..(1024 * 1024) || start < 0 || start > actual.array().size - count)
+                            throw IOException("Owned SMB serialized packet bounds refused")
+                        actual
+                    } catch (failure: Throwable) { mode.state.socket.revokeOutput(); throw failure }
+                }
                 DirectTcpTransport<SMBPacketData<*>, SMBPacket<*, *>>(cfg.socketFactory, cfg.soTimeout,
-                    PacketHandlers(handlers.serializer, receiver, handlers.packetFactory))
+                    PacketHandlers(serializer, receiver, handlers.packetFactory))
             }.build()
         client = SMBClient(config, bus)
+        mode?.state?.configured(cleanup = {
+            // NEVER run this on raw-close UNKNOWN. Attempt all actual local library resources.
+            var failure: Throwable? = null
+            try { connection?.close(true) } catch (error: Throwable) { failure = error }
+            try { client.close() } catch (error: Throwable) { if (failure == null) failure = error }
+            if (failure != null) throw IOException("Owned SMB library cleanup remains unconfirmed")
+        }, release = { released(this); mode.reservation.retire() })
     }
     fun connect() {
+        mode?.state?.requireCall()
         check(!closed.get())
         val c = client.connect(profile.endpoint.host, profile.endpoint.port)
         connection = c
-        if (closed.get()) { c.close(true); smbReject(FailureCode.DISCONNECTED, "SMB connection closed") }
+        if (mode != null && mode.state.socket.outputRevoked()) smbReject(FailureCode.DISCONNECTED, "Owned SMB connection revoked")
+        if (mode == null && closed.get()) { c.close(true); smbReject(FailureCode.DISCONNECTED, "SMB connection closed") }
         if (!c.negotiatedProtocol.dialect.isSmb3x || !c.connectionContext.supportsEncryption())
             smbReject(FailureCode.DENIED, "SMB3 encryption was not negotiated")
         val session = profile.credentials.acquire().use { credential ->
@@ -183,10 +216,12 @@ internal class SmbConnection(private val profile: SmbProfile, private val releas
         protection = SmbProtection(c.negotiatedProtocol.dialect.name, true, true)
     }
     suspend fun <T> io(mutation: Boolean = false, action: () -> T): T = try {
-        blocking({ close() }) { if (closed.get()) smbReject(FailureCode.DISCONNECTED, "SMB connection closed"); action() }
+        if (mode == null) blocking({ close() }) { if (closed.get()) smbReject(FailureCode.DISCONNECTED, "SMB connection closed"); action() }
+        else mode.state.call(action)
     } catch (e: CancellationException) { throw e
     } catch (e: Exception) { throw SmbIoException(smbFailure(e, mutation)) }
     override fun close() {
+        if (mode != null) { mode.state.close(); return }
         if (closed.compareAndSet(false, true)) {
             try { sockets.close() } finally {
                 // Abort TCP first: never wait for LOGOFF/CLOSE on a cancelled/paused peer.
