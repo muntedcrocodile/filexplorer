@@ -11,7 +11,9 @@ import java.util.UUID
 sealed interface OperationAssurance {
     data object Strong : OperationAssurance
     /** Caller must present ADR0008 risks and obtain this explicit per-operation choice. */
-    data class ObservedPath(val acceptedAt: Instant, val limits: ObservedPathLimits = ObservedPathLimits()) : OperationAssurance
+    data class ObservedPath(val acceptedAt: Instant, val limits: ObservedPathLimits = ObservedPathLimits(),
+        val sourceInterpretations: Map<Location, ObservedPathInterpretation> = emptyMap(),
+        val outputInterpretation: ObservedPathInterpretation = ObservedPathInterpretation.REPORTED_REGULAR_FILE) : OperationAssurance
 }
 /** Immutable source observations are copied at prepare(), before any dispatcher boundary. */
 sealed interface OperationOffer {
@@ -59,12 +61,32 @@ class ApplicationOperations internal constructor(private val custody: Applicatio
         var parent: DirectoryEntry? = null
         val bounds = OperationReviewBounds()
         try {
+            // Own the choices before consulting sources. Never trust a caller's Map.size or
+            // retain a mutable map as later authority. Unspecified sources stay strict.
+            val observed = assurance as? OperationAssurance.ObservedPath
+            val choices = linkedMapOf<Location, ObservedPathInterpretation>()
+            observed?.sourceInterpretations?.entries?.iterator()?.let { iterator ->
+                while (iterator.hasNext()) {
+                    require(choices.size < observed.limits.maxFiles)
+                    val entry = iterator.next(); val location = entry.key; val kind = entry.value
+                    bounds.location(location); require(location !in choices && kind.accepts(location))
+                    choices[location] = kind
+                }
+            }
+            fun interpretation(row: DirectoryEntry) = choices[row.location] ?: ObservedPathInterpretation.REPORTED_REGULAR_FILE
             fun sources(values: Iterable<DirectoryEntry>) = ownedApplicationList(values, 1000).also { require(it.isNotEmpty()); require(it.map { v -> v.location }.toSet().size == it.size) }
             fun source(row: DirectoryEntry): SourceObject {
                 bounds.entry(row)
                 require(row.rawName !in setOf(".", "..") && row.rawName.isNotEmpty())
                 if (assurance is OperationAssurance.Strong) require(!row.evidence.objectToken.isNullOrBlank() && !row.evidence.revisionToken.isNullOrBlank())
-                else require(row.metadata.type == Metadata.Reported(EntryType.REGULAR_FILE))
+                else {
+                    val kind = interpretation(row); require(kind.accepts(row.location))
+                    if (kind == ObservedPathInterpretation.REPORTED_REGULAR_FILE || kind == ObservedPathInterpretation.SFTP_PATH_RESOLUTION)
+                        require(row.metadata.type == Metadata.Reported(EntryType.REGULAR_FILE))
+                    else require(row.metadata.type.valueOrNull() == EntryType.REGULAR_FILE)
+                    // A proposal preserves Synthetic provenance. Actual held-handle/resource
+                    // eligibility is still established by the exact backend, never this row.
+                }
                 return SourceObject(row.location, row.evidence)
             }
             fun binding(row: DirectoryEntry, original: DirectoryBinding?): DirectoryBinding? {
@@ -79,9 +101,12 @@ class ApplicationOperations internal constructor(private val custody: Applicatio
             }
             fun consent(rows: List<DirectoryEntry>, parent: DirectoryEntry?): ObservedPathConsent? = (assurance as? OperationAssurance.ObservedPath)?.let {
                 require(rows.size <= it.limits.maxFiles)
+                require(choices.keys.all { location -> rows.any { row -> row.location == location } })
                 parent?.let { p -> require(p.metadata.type == Metadata.Reported(EntryType.DIRECTORY)) }
-                ObservedPathConsent(ownedApplicationList(rows.map { r -> ObservedPathSource(r.location, PathObservation.from(r)) }, it.limits.maxFiles),
-                    parent?.let { p -> ObservedPathDirectory(p.location, PathObservation.from(p)) }, it.acceptedAt, it.limits)
+                if (parent == null) require(it.outputInterpretation == ObservedPathInterpretation.REPORTED_REGULAR_FILE)
+                else require(it.outputInterpretation.accepts(parent.location))
+                ObservedPathConsent(ownedApplicationList(rows.map { r -> ObservedPathSource(r.location, PathObservation.from(r), interpretation(r)) }, it.limits.maxFiles),
+                    parent?.let { p -> ObservedPathDirectory(p.location, PathObservation.from(p)) }, it.acceptedAt, it.limits, it.outputInterpretation)
             }
             fun name(raw: String) { require(raw.isNotEmpty() && raw !in setOf(".", "..") && '/' !in raw && '\u0000' !in raw && raw.length <= 4096) }
             request = ownedApplicationRequest(when (offer) {
@@ -90,8 +115,13 @@ class ApplicationOperations internal constructor(private val custody: Applicatio
                 is OperationOffer.Create -> { name(offer.rawName); if (assurance is OperationAssurance.ObservedPath) require(offer.kind == CreationKind.EMPTY_FILE)
                     OperationRequest.Create(offer.parent.location, offer.rawName, offer.kind, binding(offer.parent, offer.binding), consent(emptyList(), offer.parent)) }
                 is OperationOffer.Rename -> { name(offer.newRawName); originals = listOf(offer.source)
+                    if (observed != null) {
+                        require(interpretation(offer.source) == observed.outputInterpretation)
+                        require(interpretation(offer.source) !in setOf(ObservedPathInterpretation.SFTP_PATH_RESOLUTION, ObservedPathInterpretation.DAV_NON_COLLECTION_REPRESENTATION))
+                    }
                     OperationRequest.Rename(source(offer.source), offer.newRawName, binding(offer.parent, offer.binding), consent(listOf(offer.source), offer.parent)) }
                 is OperationOffer.Delete -> { val rows = sources(offer.sources); originals = rows
+                    if (observed != null) require(rows.none { interpretation(it) in setOf(ObservedPathInterpretation.SFTP_PATH_RESOLUTION, ObservedPathInterpretation.DAV_NON_COLLECTION_REPRESENTATION) })
                     // Initial application model has no recursive-preview/consent builder.
                     require(rows.none { it.metadata.type == Metadata.Reported(EntryType.DIRECTORY) })
                     OperationRequest.Delete(PermanentDeletionConsent(rows.map(::source), offer.confirmedAt), consent(rows, null)) }
@@ -100,7 +130,10 @@ class ApplicationOperations internal constructor(private val custody: Applicatio
         val observed = request.observedPathConsent() != null
         val disclosures = if (observed) listOf("Explicit observed-path checks can affect a replacement at the same address despite rechecks.",
             "Direct new outputs/partial bytes may be visible; writes are non-atomic, reads are not snapshots and durability is NOT_CONFIRMED.",
-            "Unknown outcomes retain actual addresses; no automatic replay, cleanup, move-source deletion or permission bypass.")
+            "Unknown outcomes retain actual addresses; no automatic replay, cleanup, move-source deletion or permission bypass.") +
+            if (request.observedPathConsent()!!.let { c -> c.outputInterpretation == ObservedPathInterpretation.SFTP_PATH_RESOLUTION || c.sources.any { it.interpretation == ObservedPathInterpretation.SFTP_PATH_RESOLUTION } })
+                listOf("SFTP path components may become symlinks before OPEN. Even nontruncating OPEN can touch or block on a raced nonregular object before FSTAT; payload IO/truncation requires a positively regular handle and every original available fact. Abort does not prove remote termination.")
+            else emptyList()
             else listOf("Identity-bound operation; actual backend primitive and persisted job policy can still refuse.")
         val review = OperationReview(issuer, UUID.randomUUID().toString(), request,
             if (observed) OperationSemantics.OBSERVED_PATH else OperationSemantics.STRONG, policy, ownedApplicationList(disclosures, 4), ownedApplicationList(originals, 1000), parent)
@@ -113,6 +146,8 @@ class ApplicationOperations internal constructor(private val custody: Applicatio
     suspend fun availability(): Outcome<Unit> = custody.ready(lease)
     fun editorAvailability(choice: EditorSaveGuarantee) = EditorOperationAvailability(choice)
     fun snapshots(): List<OperationAdmission> = synchronized(lock) { ownedApplicationList(admissions.values, 64) }
+    /** Actual unconsumed one-use reviews, including a result whose outer delivery was lost. */
+    fun pendingReviews(): List<OperationReview> = synchronized(lock) { ownedApplicationList(reviews.values.map { it.review }, 64) }
     fun discardReview(review: OperationReview): Outcome<Unit> = synchronized(lock) {
         val actual = reviews[review.token]
         if (review.issuer !== issuer || actual?.review !== review || actual.consumed) failure(FailureCode.CHANGED, "Review is stale/consumed")

@@ -12,6 +12,10 @@ import java.time.Instant
 
 class ApplicationOperationsTest {
     private fun <T> Outcome<T>.ok(): T = (this as Outcome.Success).value
+    private fun remote(protocol: RemoteProtocol, path: String) = Location.Remote(
+        RemoteEndpoint(EndpointId("review-only-${protocol.name}"), protocol, "review.invalid",
+            if (protocol == RemoteProtocol.SFTP) 22 else if (protocol == RemoteProtocol.SMB3) 445 else 443,
+            if (protocol == RemoteProtocol.SMB3) "chosen-share" else null), AbsolutePath(path))
     private inner class Fixture {
         val root = Files.createTempDirectory("operation-model-")
         val input = Files.createDirectory(root.resolve("input")); val output = Files.createDirectory(root.resolve("output"))
@@ -204,6 +208,74 @@ class ApplicationOperationsTest {
         }
         assertTrue(f.model.prepare(OperationOffer.Copy(hostile, f.parent()), f.choice()) is Outcome.Failed)
         assertTrue(f.engine.jobs().ok().isEmpty()); assertEquals(0, f.backend.createCalls)
+    } }
+
+    @Test fun perSourceAndOutputInterpretationsFreezeExactFactsWithoutProtocolAcquisition() = runBlocking { fixture { f ->
+        val smb = f.row().copy(location = remote(RemoteProtocol.SMB3, "/raw β\n"),
+            metadata = f.row().metadata.copy(type = Metadata.Synthetic(EntryType.REGULAR_FILE, "SMB ordinary disk file; POSIX unknown")))
+        val sftp = f.row().copy(location = remote(RemoteProtocol.SFTP, "/chosen"),
+            evidence = f.row().evidence.copy(objectToken = "original available object", revisionToken = "original available revision"))
+        val destination = f.parent().copy(location = remote(RemoteProtocol.HTTPS_WEBDAV, "/chosen-output"))
+        val choices = linkedMapOf(smb.location to ObservedPathInterpretation.SMB_NON_REPARSE_DISK_FILE,
+            sftp.location to ObservedPathInterpretation.SFTP_PATH_RESOLUTION)
+        val review = f.model.prepare(OperationOffer.Copy(listOf(smb, sftp), destination,
+            options = TransferOptions(CopyVerification.SHA256_READ_BACK, false, false)),
+            f.choice().copy(sourceInterpretations = choices, outputInterpretation = ObservedPathInterpretation.DAV_NON_COLLECTION_REPRESENTATION)).ok()
+        choices.clear()
+        val consent = review.request.observedPathConsent()!!
+        assertEquals(listOf(ObservedPathInterpretation.SMB_NON_REPARSE_DISK_FILE, ObservedPathInterpretation.SFTP_PATH_RESOLUTION), consent.sources.map { it.interpretation })
+        assertEquals(ObservedPathInterpretation.DAV_NON_COLLECTION_REPRESENTATION, consent.outputInterpretation)
+        assertEquals(listOf(PathObservation.from(smb), PathObservation.from(sftp)), consent.sources.map { it.expected })
+        assertEquals(smb.metadata.type, consent.sources.first().expected.metadata.type)
+        assertEquals(sftp.evidence, (review.request as OperationRequest.Copy).sources.last().expected)
+        assertTrue(review.disclosures.any { "nonregular" in it && "OPEN" in it })
+        assertTrue(f.engine.jobs().ok().isEmpty()); assertEquals(0, f.backend.createCalls)
+    } }
+
+    @Test fun protocolChoicesNeverPromoteSyntheticFactsOrPermitDestructiveSftpDavScope() = runBlocking { fixture { f ->
+        for ((protocol, kind) in listOf(RemoteProtocol.SFTP to ObservedPathInterpretation.SFTP_PATH_RESOLUTION,
+            RemoteProtocol.HTTPS_WEBDAV to ObservedPathInterpretation.DAV_NON_COLLECTION_REPRESENTATION)) {
+            val row = f.row().copy(location = remote(protocol, "/chosen"))
+            val parent = f.parent().copy(location = remote(protocol, "/"))
+            val choice = f.choice().copy(sourceInterpretations = mapOf(row.location to kind))
+            assertTrue(f.model.prepare(OperationOffer.Delete(listOf(row), Instant.EPOCH), choice) is Outcome.Failed)
+            assertTrue(f.model.prepare(OperationOffer.Rename(row, parent, "next"), choice.copy(outputInterpretation = kind)) is Outcome.Failed)
+            assertTrue(f.model.prepare(OperationOffer.Create(parent, "fresh", CreationKind.EMPTY_FILE),
+                f.choice().copy(outputInterpretation = kind)) is Outcome.Success)
+        }
+        val synthetic = f.row().copy(metadata = f.row().metadata.copy(type = Metadata.Synthetic(EntryType.REGULAR_FILE, "Caller explanation is not eligibility")))
+        assertTrue(f.model.prepare(OperationOffer.Copy(listOf(synthetic), f.parent()), f.choice()) is Outcome.Failed)
+        assertTrue(f.model.prepare(f.offer(), f.choice().copy(sourceInterpretations = mapOf(f.row().location to ObservedPathInterpretation.SMB_NON_REPARSE_DISK_FILE))) is Outcome.Failed)
+        assertTrue(f.model.prepare(f.offer(), f.choice().copy(sourceInterpretations = mapOf(remote(RemoteProtocol.SFTP, "/unselected") to ObservedPathInterpretation.SFTP_PATH_RESOLUTION))) is Outcome.Failed)
+        assertTrue(f.engine.jobs().ok().isEmpty()); assertEquals(0, f.backend.createCalls)
+    } }
+
+    @Test fun interpretationMapIterationIsBoundedBeforeReviewOrAnyQueueEffects() = runBlocking { fixture { f ->
+        var visited = 0
+        val hostile = object : AbstractMap<Location, ObservedPathInterpretation>() {
+            override val entries: Set<Map.Entry<Location, ObservedPathInterpretation>> = object : AbstractSet<Map.Entry<Location, ObservedPathInterpretation>>() {
+                override val size: Int get() = error("Caller size is not a bound")
+                override fun iterator() = object : Iterator<Map.Entry<Location, ObservedPathInterpretation>> {
+                    override fun hasNext() = true
+                    override fun next(): Map.Entry<Location, ObservedPathInterpretation> {
+                        visited++; return java.util.AbstractMap.SimpleImmutableEntry(remote(RemoteProtocol.SFTP, "/$visited"), ObservedPathInterpretation.SFTP_PATH_RESOLUTION)
+                    }
+                }
+            }
+        }
+        assertTrue(f.model.prepare(f.offer(), f.choice().copy(sourceInterpretations = hostile)) is Outcome.Failed)
+        assertEquals(2, visited); assertTrue(f.model.pendingReviews().isEmpty())
+        assertTrue(f.engine.jobs().ok().isEmpty()); assertEquals(0, f.backend.createCalls)
+    } }
+
+    @Test fun pendingReviewsRecoverActualOneUseHandlesAndNeverReplayConsumedChoices() = runBlocking { fixture { f ->
+        val review = f.model.prepare(f.offer(), f.choice()).ok()
+        val retained = f.model.pendingReviews(); assertSame(review, retained.single())
+        f.model.discardReview(review).ok(); assertTrue(f.model.pendingReviews().isEmpty())
+        assertSame(review, retained.single()); assertTrue(f.model.submit(review) is Outcome.Failed)
+        val next = f.model.prepare(f.offer(), f.choice()).ok(); val job = f.model.submit(next).ok()
+        assertTrue(f.model.pendingReviews().isEmpty()); assertEquals(JobState.COMPLETED, f.done(job).state)
+        assertTrue(f.model.submit(next) is Outcome.Failed); assertEquals(1, f.backend.createCalls)
     } }
 
 }
