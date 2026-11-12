@@ -15,15 +15,31 @@ import java.util.IdentityHashMap
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
+/** Internal fixed-default fault boundary; never supplies use or witness authority. */
+internal interface SftpReservationHooks {
+ fun useCaptured() {}
+ fun requiredRegistered(actual:SftpNamespaceOwner.Required) {}
+ companion object { val NONE=object:SftpReservationHooks{} }
+}
+
 /** Required journal/actual issuers are injected ONCE. No helper owner/default factory is
  * installed here; no public facts-admit API, AvailableSsh or file identity upgrade.
  * All fsync/network/issuer work happens off the registry lock. Unknown records never evict.
  */
-class SftpNamespaceOwner internal constructor(private val routes:SshRouteAuthority,private val helpers:HelperAdmissionAuthority,private val journal:SshAdmissionJournal,private val sockets:()->OwnedSshSocket){
+class SftpNamespaceOwner internal constructor(private val routes:SshRouteAuthority,private val helpers:HelperAdmissionAuthority,private val journal:SshAdmissionJournal,private val sockets:()->OwnedSshSocket,private val reservationHooks:SftpReservationHooks=SftpReservationHooks.NONE){
  constructor(routes:SshRouteAuthority,helpers:HelperAdmissionAuthority,journal:SshAdmissionJournal):this(routes,helpers,journal,::OwnedSshSocket)
  private class Scope(val id:String,val route:SshRoutePermit,val helper:HelperAdmission,val profile:SftpProfile):SftpWitnessScope{
   var reference:HelperReference?=null;var observation:HelperNamespaceObservation?=null;var phase="RESERVED";var pending=0
   override fun toString()="SftpWitnessScope([opaque])"
+ }
+ private enum class UseStage { UNTOUCHED, RESERVE_STARTED, USE_CAPTURED, CLEANUP_STARTED }
+ private enum class UsePurpose { SFTP_CLIENT }
+ /** Exists before issuer call. Absent capability after a started call is UNKNOWN, not
+  * absence of a child. This actual row holds scope/helper/quota until positive transfer. */
+ private class PendingUse(val scope:Scope,val id:String,val route:SshRoutePermit,
+  val purpose:UsePurpose=UsePurpose.SFTP_CLIENT) {
+  var stage=UseStage.UNTOUCHED;var use:SshUsePermit?=null;var candidate:Required?=null
+  var primary:Throwable?=null;var secondary:Throwable?=null;var held=false
  }
  private class Report(val member:Required):SftpNamespaceReport {var consumed=false;var consuming=false;var consumeFailed=false;var retiring=false;var retireFailed=false;override fun toString()="SftpNamespaceReport([opaque])"}
  internal enum class Publication { PENDING, PUBLISHING, PUBLISHED, HELD }
@@ -34,6 +50,7 @@ class SftpNamespaceOwner internal constructor(private val routes:SshRouteAuthori
  }
  internal class Required internal constructor(internal val owner:SftpNamespaceOwner,internal val id:String,internal val scopeToken:SftpWitnessScope,internal val use:SshUsePermit,internal val request:ByteArray){
   internal var actual:SftpConnection?=null;internal var socket:OwnedSshSocket?=null;internal var retirement:SshLocalRetirement?=null
+  internal var constructionPrimary:Throwable?=null;internal var constructionSecondary:Throwable?=null
   internal var socketAllocated=false
   internal var dual:Dual?=null
   fun bindOwned(profile:SftpProfile,opening:SftpClientOpening,custody:SftpOwnedCustody.Reservation)=owner.bindOwned(this,profile,opening,custody)
@@ -59,6 +76,7 @@ class SftpNamespaceOwner internal constructor(private val routes:SshRouteAuthori
   fun constructionRetired()=owner.constructionRetired(this)
  }
  private val lock=Any();private val persistence=Any()
+ private val pendingUses=IdentityHashMap<PendingUse,PendingUse>()
  private val scopes=IdentityHashMap<SftpWitnessScope,Scope>();private val members=IdentityHashMap<Required,Required>();private val reports=IdentityHashMap<SftpNamespaceReport,Report>()
  // Bounded delivered local-publication history, never current namespace authority.
  private val retiredOwned=IdentityHashMap<Required,Dual>()
@@ -146,29 +164,48 @@ class SftpNamespaceOwner internal constructor(private val routes:SshRouteAuthori
   * No IO/journal here. Actual admission is durably persisted inside beforeConnect. */
  internal fun connection(token:SftpWitnessScope,profile:SftpProfile,released:(SftpConnection)->Unit):SftpConnection {
   val r=reserveConnection(token,profile)
-  try{return SftpConnection.witnessed(profile,released,r)}catch(e:Exception){constructionFailed(r);throw e}
+  try{reservationHooks.requiredRegistered(r);return SftpConnection.witnessed(profile,released,r)}
+  catch(primary:Throwable){try{constructionFailed(r,primary)}catch(_:Throwable){};throw primary}
  }
  /** Allocates a registered use, not an SSH client; kept internal for the central allocator. */
  internal fun reserveConnection(token:SftpWitnessScope,profile:SftpProfile):Required {
   val s=scope(token);if(profile!==s.profile)throw IOException("Namespace copied profile")
-  // Reserve count BEFORE use, payload, socket, SSHJ or connection allocation.
-  synchronized(lock){if(poisoned||scopes[s]!==s||s.phase!="READY"||members.size>=MAX_CLIENTS)throw IOException("Namespace client capacity")
-   // Count a placeholder before leaving lock for the actual issuer call.
-   pending++;if(members.size+pending>MAX_CLIENTS){pending--;throw IOException("Namespace client capacity")};s.pending++
+  val row=synchronized(lock){
+   if(poisoned||scopes[s]!==s||s.phase!="READY"||members.size+pendingUses.size>=MAX_CLIENTS)throw IOException("Namespace client capacity")
+   PendingUse(s,id(),s.route).also{pendingUses[it]=it;s.pending++}
   }
-  var r:Required?=null
-  var reservedUse:SshUsePermit?=null
   try{
-   check(s) // pending lifetime placeholder already holds scope BEFORE issuer/nonce work
-   val use=routes.reserveNewUse(s.route).value();reservedUse=use;val observation=checkNotNull(s.observation)
-   val identifier=synchronized(lock){id()}
+   check(s) // untouched row already retains original scope BEFORE checks/issuer/nonce
+   synchronized(lock){check(pendingUses[row]===row);row.stage=UseStage.RESERVE_STARTED}
+   val use=routes.reserveNewUse(row.route).value()
+   synchronized(lock){row.use=use;row.stage=UseStage.USE_CAPTURED}
+   reservationHooks.useCaptured() // actual row owns returned cap before any test/entropy callback
+   val observation=checkNotNull(s.observation)
    val request=SftpNamespaceWire.request(observation.nonce(),observation.namespace.policyBytes(),observation.namespace.policyGeneration)
-   r=synchronized(lock){Required(this,identifier,s,use,request).also{members[it]=it}}
-   return r
-  }catch(primary:Throwable){try{if(r!=null)constructionFailed(r)else reservedUse?.let{routes.completeUse(it,SshUseDisposition.LOCAL_NO_SEND)}}catch(_:Throwable){};throw primary}
-  finally{synchronized(lock){pending--;s.pending--}}
+   val actual=Required(this,row.id,s,use,request)
+   synchronized(lock){
+    row.candidate=actual // retain actual partial object before index publication
+    check(pendingUses[row]===row&&row.use===use)
+    members[actual]=actual // transfer lifetime atomically: no scope/quota gap
+    check(pendingUses.remove(row)===row);s.pending--
+   }
+   return actual
+  }catch(primary:Throwable){
+   synchronized(lock){if(row.primary==null)row.primary=primary}
+   // No finally drop: a started reserve without returned cap retains its actual row.
+   val stage=synchronized(lock){row.stage}
+   if(stage==UseStage.UNTOUCHED) {
+    synchronized(lock){check(pendingUses.remove(row)===row);s.pending--}
+   }else if(stage==UseStage.USE_CAPTURED) {
+    synchronized(lock){row.stage=UseStage.CLEANUP_STARTED}
+    try{
+     routes.completeUse(checkNotNull(row.use),SshUseDisposition.LOCAL_NO_SEND).value()
+     synchronized(lock){check(pendingUses.remove(row)===row);s.pending--}
+    }catch(secondary:Throwable){synchronized(lock){row.secondary=secondary;row.held=true}}
+   }else synchronized(lock){row.held=true}
+   throw primary // original CE/primary, never cleanup's replacement
+  }
  }
- private var pending=0
  private fun bindOwned(r:Required,profile:SftpProfile,opening:SftpClientOpening,custody:SftpOwnedCustody.Reservation):Dual{
   val s=scope(r.scopeToken);member(r)
   synchronized(lock){check(s.profile===profile&&r.actual==null&&!r.socketAllocated&&r.dual==null&&!r.closed&&!r.invalid)}
@@ -253,15 +290,17 @@ class SftpNamespaceOwner internal constructor(private val routes:SshRouteAuthori
   synchronized(lock){if(r.actual!=null||r.socket!=null)throw IOException("Namespace duplicate connection");r.actual=actual;r.socket=socket;r.retirement=cap}
   routes.bindRetirement(r.use,cap).value()
  }
- private fun constructionFailed(r:Required){
-  // Once the actual object is registered its lifecycle owns the ONE raw-close attempt.
-  // The throwing constructor's factory already latched constructionFailed on that owner.
-  r.actual?.let{it.close();return}
-  r.socket?.let{it.revokeOutput();try{if(it.rawCloseState()==OwnedSshSocket.RawClose.UNATTEMPTED)it.close();if(!it.rawCloseConfirmed())throw IOException("Namespace raw retirement held")}catch(_:Exception){synchronized(lock){r.closeFailed=true}}}
-  synchronized(lock){r.closed=true;r.invalid=true;r.phase=if(r.closeFailed)"UNKNOWN" else "LOCAL_NO_SEND"}
-  routes.completeUse(r.use,if(r.closeFailed)SshUseDisposition.UNKNOWN else SshUseDisposition.LOCAL_NO_SEND)
-  // Constructor has no network/credentials/file operation; no admitted journal to erase.
-  if(!r.closeFailed)synchronized(lock){members.remove(r)}
+ private fun constructionFailed(r:Required,primary:Throwable?=null){
+  synchronized(lock){if(r.constructionPrimary==null)r.constructionPrimary=primary}
+  try{
+   // Actual client/state owns the ONE raw attempt if registered; no early use release.
+   r.actual?.let{it.close();return}
+   r.socket?.let{it.revokeOutput();try{if(it.rawCloseState()==OwnedSshSocket.RawClose.UNATTEMPTED)it.close();if(!it.rawCloseConfirmed())throw IOException("Namespace raw retirement held")}catch(_:Throwable){synchronized(lock){r.closeFailed=true}}}
+   // A throwing opaque socket factory with no captured object is NOT no allocation.
+   synchronized(lock){if(r.socketAllocated&&r.socket==null)r.closeFailed=true;r.closed=true;r.invalid=true;r.phase=if(r.closeFailed)"UNKNOWN" else "LOCAL_NO_SEND"}
+   routes.completeUse(r.use,if(r.closeFailed)SshUseDisposition.UNKNOWN else SshUseDisposition.LOCAL_NO_SEND).value()
+   if(!r.closeFailed)synchronized(lock){check(members.remove(r)===r)}
+  }catch(secondary:Throwable){synchronized(lock){if(r.constructionSecondary==null)r.constructionSecondary=secondary;r.closeFailed=true;r.closed=true;r.invalid=true;r.phase="UNKNOWN"};throw secondary}
  }
  private fun constructionRetired(r:Required){
   member(r);synchronized(lock){check(r.dual==null)};check(r.socket?.rawCloseConfirmed()==true)
@@ -393,7 +432,7 @@ class SftpNamespaceOwner internal constructor(private val routes:SshRouteAuthori
    synchronized(lock){check(retiredOwned.size<MAX_JOURNAL_KEYS);retiredOwned[r]=d;check(members.remove(r)===r)}
   }catch(primary:Throwable){synchronized(lock){d.finalFailed=true};throw primary}
  }}
- fun custody():List<NamespaceCustodyFacts> = synchronized(lock){scopes.values.map{NamespaceCustodyFacts(it.id,it.phase,false,it.reference!=null)}+members.values.map{NamespaceCustodyFacts(it.id,it.phase,it.witness!=null,true)}}
+ fun custody():List<NamespaceCustodyFacts> = synchronized(lock){scopes.values.map{NamespaceCustodyFacts(it.id,it.phase,false,it.reference!=null)}+members.values.map{NamespaceCustodyFacts(it.id,it.phase,it.witness!=null,true)}+pendingUses.values.map{NamespaceCustodyFacts(it.id,"PENDING_USE_${if(it.held)"HELD_" else ""}${it.stage.name}",false,true)}}
  suspend fun invalidateNoNewUses(token:SftpWitnessScope):Outcome<Unit>{
   val s=try{scope(token)}catch(_:Exception){return Outcome.Failed(Failure(FailureCode.DENIED,"Namespace foreign scope"))}
   synchronized(lock){s.phase="NO_NEW_USES"}
@@ -430,7 +469,7 @@ class SftpNamespaceOwner internal constructor(private val routes:SshRouteAuthori
   synchronized(lock){reports.remove(report);members.remove(r)};Unit}
  }}
  suspend fun releaseScope(token:SftpWitnessScope):Outcome<HelperReleaseDisposition> = withContext(Dispatchers.IO){result{
-  val s=scope(token);synchronized(lock){if(s.pending!=0||members.values.any{it.scopeToken===s})throw IOException("Namespace clients/outcomes hold scope");s.phase="RELEASING"}
+  val s=scope(token);synchronized(lock){if(s.pending!=0||pendingUses.values.any{it.scope===s}||members.values.any{it.scopeToken===s})throw IOException("Namespace clients/outcomes hold scope");s.phase="RELEASING"}
   persist(s,null,NamespaceJournalPhase.SCOPE_RELEASED)
   val disposition=helpers.releaseHelper(checkNotNull(s.reference)).value()
   if(disposition==HelperReleaseDisposition.RELEASED_REFERENCE)synchronized(lock){scopes.remove(s)}
