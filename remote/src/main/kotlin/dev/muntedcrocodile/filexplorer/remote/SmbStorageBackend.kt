@@ -372,10 +372,14 @@ class SmbStorageBackend(profiles: List<SmbProfile>, private val observedLimits: 
             return held
         } catch (failure: Throwable) { throw failure }
     }
+    /** Keep exact original-fact failures typed BEFORE the actual connection IO mapper. */
+    private fun smbObservedCheck(entry: DirectoryEntry, source: ObservedPathSource, afterRead: Boolean = false) {
+        observedPathMismatch(entry, source, afterRead)?.let { throw SmbIoException(it) }
+    }
     private fun ordinary(file: DiskEntry, loc: Location.Remote, budget: ObservedRemoteBudget, source: ObservedPathSource? = null, afterRead: Boolean = false): DirectoryEntry {
         budget.metadata(); val a = attrs(file)
         if (reparse(a.basicInformation.fileAttributes) || directory(a.basicInformation.fileAttributes) || file !is File) smbUnsupported("Observed SMB handle is reparse/directory, never a byte file")
-        val e = entry(loc, a); source?.let { observedCheck(e, it, afterRead) }; return e
+        val e = entry(loc, a); source?.let { smbObservedCheck(e, it, afterRead) }; return e
     }
     private fun observedNames(c: SmbConnection, loc: Location.Remote, max: Int, budget: ObservedRemoteBudget, track: (DiskEntry) -> Unit): Set<String> {
         budget.metadata()
@@ -490,7 +494,7 @@ class SmbStorageBackend(profiles: List<SmbProfile>, private val observedLimits: 
             val held = c.io { heldAncestors(c, loc, budget) { lease.track(it) } }
             val parentHandle = held.last()
             suspend fun checkParent(afterRead: Boolean): DirectoryEntry = c.io {
-                budget.metadata(); entry(p, attrs(parentHandle)).also { observedCheck(it, ObservedPathSource(p, request.parent.expected), afterRead) }
+                budget.metadata(); entry(p, attrs(parentHandle)).also { smbObservedCheck(it, ObservedPathSource(p, request.parent.expected), afterRead) }
             }
             suspend fun checkFile(f: DiskEntry, source: ObservedPathSource? = null) = c.io { ordinary(f, loc, budget, source) }
             checkParent(request.afterOwnDirectoryRead)
@@ -564,9 +568,9 @@ class SmbStorageBackend(profiles: List<SmbProfile>, private val observedLimits: 
             val c = connection(loc, ConnectionPurpose.OWNED_IO); lease.attach(c)
             c.io(true) {
                 c.connect(); val b = ObservedRemoteBudget(observedLimits); val held = heldAncestors(c, loc, b) { lease.track(it) }
-                b.metadata(); observedCheck(entry(p, attrs(held.last())), ObservedPathSource(p, parent.expected), afterOwnDirectoryRead)
+                b.metadata(); smbObservedCheck(entry(p, attrs(held.last())), ObservedPathSource(p, parent.expected), afterOwnDirectoryRead)
                 val names = observedNames(c, p, maxDirectoryEntries, b) { lease.track(it) }
-                b.metadata(); observedCheck(entry(p, attrs(held.last())), ObservedPathSource(p, parent.expected), true)
+                b.metadata(); smbObservedCheck(entry(p, attrs(held.last())), ObservedPathSource(p, parent.expected), true)
                 if (rawName in names) smbReject(FailureCode.CONFLICT, "SMB rename destination exists")
                 b.metadata(); val f = lease.track(c.share.openFile(SmbNames.parts(loc).joinToString("\\"), readAttrs + AccessMask.DELETE, EnumSet.noneOf(FileAttributes::class.java), sharedRead,
                     SMB2CreateDisposition.FILE_OPEN, noFollow + SMB2CreateOptions.FILE_NON_DIRECTORY_FILE))
