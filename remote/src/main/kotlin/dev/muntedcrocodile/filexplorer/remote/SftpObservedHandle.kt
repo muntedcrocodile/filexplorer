@@ -5,27 +5,30 @@ import net.schmizz.sshj.sftp.*
 import java.util.concurrent.TimeUnit
 
 /** V3 frames decoded with bounds BEFORE allocation/copy. Opaque handles stay private/live. */
-internal class SftpObservedHandle(connection: SftpConnection, private val budget: ObservedRemoteBudget) {
+internal class SftpObservedHandle(private val connection: SftpConnection, private val budget: ObservedRemoteBudget) {
     private val engine = connection.sftp.sftpEngine
     private var handle: ByteArray? = null
     private fun request(type: PacketType, data: (Request) -> Unit): Response {
         val req = engine.newRequest(type); data(req)
         return engine.request(req).retrieve(engine.timeoutMs.toLong(), TimeUnit.MILLISECONDS)
     }
-    fun open(path: String, flags: Int) {
+    suspend fun open(path: String, flags: Int) = connection.io(true) {
         budget.metadata()
         val r = request(PacketType.OPEN) { it.putString(path).putUInt32(flags.toLong()).putUInt32(4).putUInt32(384) }
         r.ensurePacketTypeIs(PacketType.HANDLE); handle = boundedBytes(r, 4096, false)
         if (r.available() != 0) unsupported("Unexpected SFTP handle payload")
+
     }
-    fun stat(): FileAttributes {
+    suspend fun stat(): FileAttributes = connection.io(false) {
         budget.metadata()
-        return attributes(request(PacketType.FSTAT) { it.putString(handle ?: error("No handle")) }.ensurePacketTypeIs(PacketType.ATTRS))
+        return@io attributes(request(PacketType.FSTAT) { it.putString(handle ?: error("No handle")) }.ensurePacketTypeIs(PacketType.ATTRS))
+
     }
-    fun lstat(path: String): FileAttributes {
-        budget.metadata(); return attributes(request(PacketType.LSTAT) { it.putString(path) }.ensurePacketTypeIs(PacketType.ATTRS))
+    suspend fun lstat(path: String): FileAttributes = connection.io(false) {
+        budget.metadata(); return@io attributes(request(PacketType.LSTAT) { it.putString(path) }.ensurePacketTypeIs(PacketType.ATTRS))
+
     }
-    fun names(path: String, max: Int): Set<String> {
+    suspend fun names(path: String, max: Int): Set<String> = connection.io(false) {
         budget.metadata()
         val h = boundedBytes(request(PacketType.OPENDIR) { it.putString(path) }.ensurePacketTypeIs(PacketType.HANDLE), 4096, false)
         val names = HashSet<String>()
@@ -33,7 +36,7 @@ internal class SftpObservedHandle(connection: SftpConnection, private val budget
             while (true) {
                 budget.metadata()
                 val r = request(PacketType.READDIR) { it.putString(h) }
-                if (r.type == PacketType.STATUS) { r.ensureStatusIs(Response.StatusCode.EOF); return names }
+                if (r.type == PacketType.STATUS) { r.ensureStatusIs(Response.StatusCode.EOF); break }
                 r.ensurePacketTypeIs(PacketType.NAME)
                 val count = r.readUInt32(); if (count !in 1..1024) unsupported("SFTP directory batch count exceeds bound")
                 repeat(count.toInt()) {
@@ -49,30 +52,37 @@ internal class SftpObservedHandle(connection: SftpConnection, private val budget
                 if (r.available() != 0) unsupported("Unexpected SFTP name trailer")
             }
         } finally { request(PacketType.CLOSE) { it.putString(h) }.ensureStatusPacketIsOK() }
+        names
+
     }
-    fun truncate() {
+    suspend fun truncate() = connection.io(true) {
         budget.metadata()
         request(PacketType.FSETSTAT) { it.putString(handle ?: error("No handle")).putUInt32(1).putUInt64(0) }.ensureStatusPacketIsOK()
+
     }
-    fun read(position: Long, buffer: ByteArray, offset: Int, length: Int): Int {
+    suspend fun read(position: Long, buffer: ByteArray, offset: Int, length: Int): Int = connection.io(false) {
         val count = budget.readRequest(minOf(length, 32768))
         val r = request(PacketType.READ) { it.putString(handle ?: error("No handle")).putUInt64(position).putUInt32(count.toLong()) }
-        if (r.type == PacketType.STATUS) { r.ensureStatusIs(Response.StatusCode.EOF); return -1 }
+        if (r.type == PacketType.STATUS) { r.ensureStatusIs(Response.StatusCode.EOF); return@io -1 }
         r.ensurePacketTypeIs(PacketType.DATA)
         val n = dataLength(r, count); budget.data(n)
         r.readRawBytes(buffer, offset, n)
         if (r.available() != 0) unsupported("Unexpected SFTP data trailer")
-        return n
+        return@io n
+
     }
-    fun write(position: Long, buffer: ByteArray, offset: Int, length: Int) {
+    suspend fun write(position: Long, buffer: ByteArray, offset: Int, length: Int) = connection.io(true) {
         var start = offset; var left = length; var at = position
         while (left > 0) {
             val n = minOf(left, 32768); budget.request(); budget.data(n)
             request(PacketType.WRITE) { it.putString(handle ?: error("No handle")).putUInt64(at).putString(buffer, start, n) }.ensureStatusPacketIsOK()
             left -= n; start += n; at += n
         }
+
     }
-    fun close() { handle?.let { h -> request(PacketType.CLOSE) { it.putString(h) }.ensureStatusPacketIsOK(); handle = null } }
+    suspend fun close(): Unit = connection.io(true) {
+        handle?.let { h -> request(PacketType.CLOSE) { it.putString(h) }.ensureStatusPacketIsOK(); handle = null }
+    }
     companion object {
         internal fun dataLength(r: Buffer<*>, requested: Int): Int {
             val n = r.readUInt32()

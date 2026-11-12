@@ -12,7 +12,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /** SFTP-only storage adapter. No shell/PTY, trust discovery or durable identity inference. */
-class SftpStorageBackend(profiles: List<SftpProfile>, private val observedLimits: ObservedRemoteLimits = ObservedRemoteLimits()) : StorageBackend, AutoCloseable {
+class SftpStorageBackend(profiles: List<SftpProfile>, private val observedLimits: ObservedRemoteLimits = ObservedRemoteLimits()) : StorageBackend, AutoCloseable, OwnedIoInspection {
     override val id = "sftp-v3-v1"
     private val profiles = profiles.associateBy { it.endpoint.id }
     private val lock = Any()
@@ -57,13 +57,19 @@ class SftpStorageBackend(profiles: List<SftpProfile>, private val observedLimits
         component(name)
         return parent.copy(path = AbsolutePath(parent.path.value.trimEnd('/') + "/" + name))
     }
-    private fun connection(loc: Location.Remote): SftpConnection = synchronized(lock) {
+    private enum class ConnectionPurpose { LEGACY, OWNED_IO }
+    private val ownedTransport = SftpOwnedCustody()
+    private val ownedIo = OwnedIoRegistry(id, maxWriters = observedLimits.maxLiveWriters)
+    override fun inspectOwnedIo(limit: Int) = ownedIo.inspectOwnedIo(limit)
+    private fun connection(loc: Location.Remote, purpose: ConnectionPurpose = ConnectionPurpose.LEGACY): SftpConnection = synchronized(lock) {
         if (closed) reject(FailureCode.DISCONNECTED, "SFTP backend closed")
-        SftpConnection(profiles.getValue(loc.endpoint.id)) { released -> synchronized(lock) {
-            connections.remove(released)
-            stages.entries.removeIf { it.value.connection === released }
+        val released: (SftpConnection) -> Unit = { actual -> synchronized(lock) {
+            connections.remove(actual)
+            stages.entries.removeIf { it.value.connection === actual }
         } }
-            .also { connections.add(it) }
+        val profile = profiles.getValue(loc.endpoint.id)
+        (if (purpose == ConnectionPurpose.OWNED_IO) SftpConnection.owned(profile, released, ownedTransport)
+            else SftpConnection(profile, released)).also { connections.add(it) }
     }
     private suspend fun <T> connected(loc: Location.Remote, block: suspend (SftpConnection) -> T): T {
         val c = connection(loc)
@@ -353,11 +359,10 @@ class SftpStorageBackend(profiles: List<SftpProfile>, private val observedLimits
         Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "SFTP link creation needs an explicit server ordering policy and source evidence; existing links are read without traversal", parent))
     /** Only transport/handle release. Does not claim to remove remote staging pathnames. */
     override fun observedPathInterpretations() = setOf(ObservedPathInterpretation.SFTP_PATH_RESOLUTION)
-    override fun observedPathCapabilities() = setOf(ObservedPathVerb.READ, ObservedPathVerb.CREATE_FILE_OWNED, ObservedPathVerb.REPLACE_FILE_OWNED)
+    override fun observedPathCapabilities() = setOf(ObservedPathVerb.READ, ObservedPathVerb.READ_OWNED, ObservedPathVerb.CREATE_FILE_OWNED, ObservedPathVerb.REPLACE_FILE_OWNED)
     private val observedKind = ObservedPathInterpretation.SFTP_PATH_RESOLUTION
-    private var observedWriters = 0
     private fun observedLocation(location: Location, directory: Boolean = false) = remote(location).also { observedPath(it, observedLimits, directory) }
-    private fun pathEntry(raw: SftpObservedHandle, loc: Location.Remote): DirectoryEntry {
+    private suspend fun pathEntry(raw: SftpObservedHandle, loc: Location.Remote): DirectoryEntry {
         var prefix = ""
         for (part in loc.path.value.trimEnd('/').split('/').filter { it.isNotEmpty() }.dropLast(1)) {
             prefix += "/$part"
@@ -366,39 +371,87 @@ class SftpStorageBackend(profiles: List<SftpProfile>, private val observedLimits
         }
         return entry(loc, raw.lstat(loc.path.value))
     }
-    private fun regular(raw: SftpObservedHandle, loc: Location.Remote, source: ObservedPathSource?, afterRead: Boolean = false): DirectoryEntry {
+    private suspend fun regular(raw: SftpObservedHandle, loc: Location.Remote, source: ObservedPathSource?, afterRead: Boolean = false): DirectoryEntry {
         val e = entry(loc, raw.stat())
         if (e.metadata.type != Metadata.Reported(EntryType.REGULAR_FILE)) unsupported("SFTP actual handle is not positively REGULAR")
         source?.let { observedCheck(e, it, afterRead) }
         return e
     }
     override suspend fun inspectObservedFile(source: ObservedPathSource, afterOwnRead: Boolean) = outcome(source.location) {
-        observedKind(source, observedKind); val loc = observedLocation(source.location); val c = connection(loc)
-        try { observedIo(c::close) {
-            c.connect(); val raw = SftpObservedHandle(c, ObservedRemoteBudget(observedLimits))
+        observedKind(source, observedKind); val loc = observedLocation(source.location)
+        val lease = SftpBackendLease(ownedIo, id, OwnedIoOperation.OTHER, source)
+        var primary: Throwable? = null
+        try {
+            val c = connection(loc, ConnectionPurpose.OWNED_IO); lease.attach(c)
+            c.io { c.connect() }; val raw = SftpObservedHandle(c, ObservedRemoteBudget(observedLimits))
             val e = pathEntry(raw, loc); observedCheck(e, source, afterOwnRead)
             if (e.metadata.type != Metadata.Reported(EntryType.REGULAR_FILE)) unsupported("Known SFTP link/nonregular source refused")
             e
-        } } finally { c.close() }
+        } catch (failure: Throwable) { primary = failure; throw failure }
+        finally { try { lease.close() } catch (close: Throwable) {
+            if (primary == null) throw close else primary.addSuppressed(IllegalStateException("Owned SFTP metadata retirement unconfirmed"))
+        } }
     }
     override suspend fun openReadObserved(source: ObservedPathSource, offset: Long) = outcome(source.location) {
         observedKind(source, observedKind); require(offset >= 0)
-        val loc = observedLocation(source.location); val c = connection(loc)
-        try { observedIo(c::close) {
-            c.connect(); val raw = SftpObservedHandle(c, ObservedRemoteBudget(observedLimits))
+        val loc = observedLocation(source.location)
+        val lease = SftpBackendLease(ownedIo, id, OwnedIoOperation.READ, source)
+        try {
+            val c = connection(loc, ConnectionPurpose.OWNED_IO); lease.attach(c)
+            c.io { c.connect() }; val raw = SftpObservedHandle(c, ObservedRemoteBudget(observedLimits))
             val before = pathEntry(raw, loc); observedCheck(before, source)
             if (before.metadata.type != Metadata.Reported(EntryType.REGULAR_FILE)) unsupported("Known SFTP link/nonregular source refused")
-            raw.open(loc.path.value, 1) // READ only: no CREAT/TRUNC, unavoidable OPEN-before-FSTAT residual.
-            regular(raw, loc, source)
+            raw.open(loc.path.value, 1); regular(raw, loc, source)
             object : ContentReader {
                 var at = offset
                 override suspend fun read(buffer: ByteArray, offset: Int, length: Int): Int {
                     checkBounds(buffer, offset, length); if (length == 0) return 0
-                    return observedIo(c::close) { raw.read(at, buffer, offset, length).also { if (it > 0) at = Math.addExact(at, it.toLong()) } }
+                    return raw.read(at, buffer, offset, length).also { if (it > 0) at = Math.addExact(at, it.toLong()) }
                 }
-                override fun close() { try { raw.close() } finally { c.close() } }
+                override fun close() { runBlocking(Dispatchers.IO) { lease.close() } }
             }
-        } } catch (e: Throwable) { c.close(); throw e }
+        } catch (e: Throwable) {
+            try { lease.close() } catch (_: Throwable) { e.addSuppressed(IllegalStateException("Owned SFTP read retirement unconfirmed")) }
+            throw e
+        }
+    }
+    override suspend fun openReadOwnedObserved(request: ObservedReadRequest, retain: (OwnedObservedRead) -> Unit): Outcome<Unit> {
+        val frozen = try { request.owned() } catch (_: Exception) { return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Invalid owned SFTP read request")) }
+        if (frozen.maxObservedBytes == 0L || frozen.offsetBytes != 0L || frozen.source.interpretation != observedKind || !accepts(frozen.source.location))
+            return Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Exact owned SFTP read context unavailable"))
+        val loc = try { observedLocation(frozen.source.location) } catch (e: Exception) { return Outcome.Failed(safeFailure(e, false)) }
+        val slot = when (val r = ownedIo.reserve(OwnedIoOperation.READ)) { is Outcome.Success -> r.value; is Outcome.Failed -> return r }
+        val holder = object : OwnedObservedReadOwner(frozen, id, ownedIo, slot) {
+            var c: SftpConnection? = null
+            var allocating = false
+            var raw: SftpObservedHandle? = null
+            var position = 0L
+            override fun classifyFailure(error: Exception): Failure = if (error is SftpIoException) error.failure else super.classifyFailure(error)
+            override suspend fun acquire(): DirectoryEntry {
+                allocating = true
+                c = connection(loc, ConnectionPurpose.OWNED_IO)
+                val actual = c!!; actual.io { actual.connect() }
+                val handle = SftpObservedHandle(actual, ObservedRemoteBudget(observedLimits)); raw = handle
+                val current = pathEntry(handle, loc); observedCheck(current, frozen.source)
+                if (current.metadata.type != Metadata.Reported(EntryType.REGULAR_FILE)) unsupported("Known SFTP link/nonregular source refused")
+                handle.open(loc.path.value, 1)
+                return regular(handle, loc, frozen.source)
+            }
+            override suspend fun readActual(buffer: ByteArray, length: Int): Int = raw!!.read(position, buffer, 0, length).also { if (it > 0) position += it }
+            override suspend fun inspectAfter(): DirectoryEntry {
+                val afterRead = snapshot().readCalls > 0
+                val handle = raw!!
+                observedCheck(pathEntry(handle, loc), frozen.source, afterRead)
+                return regular(handle, loc, frozen.source, afterRead)
+            }
+            override fun abortActual() { c?.close() }
+            override suspend fun closeActualAndJoin() {
+                val actual = c
+                if (actual != null) retireSftp(actual)
+                else if (allocating) reject(FailureCode.AMBIGUOUS_OUTCOME, "Owned SFTP construction remains retained in transport custody")
+            }
+        }
+        return holder.open(retain)
     }
     private fun observedChecks(ownRead: Boolean) = listOf(ObservedPathCheck.ORIGINAL_AVAILABLE_FACTS_BEFORE_EFFECT,
         ObservedPathCheck.EXACT_PARENT_OBSERVATION, ObservedPathCheck.COMPLETE_BOUNDED_NAME_SCAN,
@@ -414,12 +467,12 @@ class SftpStorageBackend(profiles: List<SftpProfile>, private val observedLimits
         if (request.interpretation != observedKind) unsupported("Explicit SFTP path resolution choice required")
         val p = observedLocation(request.parent.location, true); val loc = child(p, request.rawName); observedLocation(loc)
         replacing?.let { observedKind(it, observedKind); if (it.location != loc) reject(FailureCode.INVALID_INPUT, "Replacement address mismatch"); observedParent(loc, p) }
-        synchronized(lock) { if (observedWriters >= observedLimits.maxLiveWriters) unsupported("SFTP owned writer bound reached"); observedWriters++ }
-        val c = try { connection(loc) } catch (e: Throwable) { synchronized(lock) { observedWriters-- }; throw e }
-        try { observedIo(c::close) {
-            c.connect(); val raw = SftpObservedHandle(c, ObservedRemoteBudget(observedLimits))
+        val lease = SftpBackendLease(ownedIo, id, OwnedIoOperation.WRITER_PREFLIGHT, replacing, request.parent, loc, request.operationId)
+        try {
+            val actual = connection(loc, ConnectionPurpose.OWNED_IO); lease.attach(actual)
+            actual.io { actual.connect() }; val raw = SftpObservedHandle(actual, ObservedRemoteBudget(observedLimits))
             val parentSource = ObservedPathSource(p, request.parent.expected)
-            fun checkParent(afterRead: Boolean) {
+            suspend fun checkParent(afterRead: Boolean) {
                 val e = pathEntry(raw, p); observedCheck(e, parentSource, afterRead)
                 if (e.metadata.type != Metadata.Reported(EntryType.DIRECTORY)) unsupported("SFTP parent not an ordinary directory")
             }
@@ -436,7 +489,7 @@ class SftpStorageBackend(profiles: List<SftpProfile>, private val observedLimits
             object : RemoteObservedWriter() {
                 var started = false; var count = 0L
                 val cap = minOf(request.maxPayloadBytes, observedLimits.maxPayloadBytes)
-                override fun abortTransport() { c.close() }
+                override fun abortTransport() { actual.close() }
                 suspend fun start() {
                     if (started) return
                     checkParent(true)
@@ -471,11 +524,14 @@ class SftpStorageBackend(profiles: List<SftpProfile>, private val observedLimits
                         ObservedPathDirectory(p, PathObservation.from(parent)), observedChecks(true) + if (replacing == null) listOf(ObservedPathCheck.OWNED_EXCLUSIVE_FILE_CREATE) else emptyList()))
                 }
                 override suspend fun closeOwned() {
-                    try { if (!c.isClosed) raw.close() } finally { c.close() }
+                    lease.close()
                 }
-                override fun closedConfirmed() { synchronized(lock) { observedWriters-- } }
             }
-        } } catch (e: Throwable) { c.close(); synchronized(lock) { observedWriters-- }; throw e }
+        } catch (e: Throwable) {
+            // Keep primary cancellation/failure; actual preflight remains inspectable if close fails.
+            try { lease.close() } catch (_: Throwable) { e.addSuppressed(IllegalStateException("Owned SFTP preflight retirement unconfirmed")) }
+            throw e
+        }
     }
     override fun close() {
         val current = synchronized(lock) { closed = true; stages.clear(); connections.toList() }
