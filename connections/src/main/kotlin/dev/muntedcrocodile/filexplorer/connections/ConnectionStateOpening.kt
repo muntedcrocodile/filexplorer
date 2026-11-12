@@ -32,6 +32,14 @@ private object NioConnectionOpeningIo:ConnectionOpeningIo
  * OS exclusion, not a replacement. No IO/callbacks under this membership monitor. */
 internal class ConnectionStateClaims {
     private val gate=Any();private val members=mutableMapOf<Path,ConnectionStateOpening>()
+    internal class Reservation
+    private val reservations=IdentityHashMap<Reservation,ConnectionStateOpening?>()
+    fun reserveOpening():Reservation=synchronized(gate){
+        if(reservations.size>=64)throw ConnectionException(ConnectionCode.LIMIT)
+        Reservation().also{reservations[it]=null}
+    }
+    fun bind(reservation:Reservation,actual:ConnectionStateOpening)=synchronized(gate){check(reservations.containsKey(reservation)&&reservations[reservation]==null);reservations[reservation]=actual}
+    fun releaseOpening(reservation:Reservation,actual:ConnectionStateOpening?)=synchronized(gate){check(reservations.containsKey(reservation)&&reservations[reservation]===actual);reservations.remove(reservation);Unit}
     fun reserve(path:Path,actual:ConnectionStateOpening)=synchronized(gate){
         if(path in members)throw ConnectionException(ConnectionCode.LOCKED)
         if(members.size>=64)throw ConnectionException(ConnectionCode.LIMIT)
@@ -51,14 +59,18 @@ internal class ConnectionStateOpeningOwner(private val io:ConnectionOpeningIo=Ni
     private val actual=IdentityHashMap<ConnectionStateOpening,ConnectionStateOpening>()
     fun begin():ConnectionStateOpening=synchronized(gate){
         if(actual.size>=64||next==Long.MAX_VALUE)throw ConnectionException(ConnectionCode.LIMIT)
-        ConnectionStateOpening(++next,io,claims,::retired).also{actual[it]=it}
+        val reservation=claims.reserveOpening() // GLOBAL bound before partial service/store/FS allocation
+        var member:ConnectionStateOpening?=null
+        try{
+            ConnectionStateOpening(++next,io,claims,reservation,::retired).also{member=it;claims.bind(reservation,it);actual[it]=it}
+        }catch(primary:Throwable){if(member==null)claims.releaseOpening(reservation,null);throw primary}
     }
     private fun retired(member:ConnectionStateOpening)=synchronized(gate){check(actual.remove(member)===member)}
     fun inspect():List<ConnectionOpeningSnapshot>{val held=synchronized(gate){actual.keys.toList()};return held.map{it.snapshot()}}
 }
 
-internal class ConnectionStateOpening(private val id:Long,private val io:ConnectionOpeningIo,
-    private val claims:ConnectionStateClaims,private val retired:(ConnectionStateOpening)->Unit){
+internal class ConnectionStateOpening(internal val id:Long,private val io:ConnectionOpeningIo,
+    private val claims:ConnectionStateClaims,private val reservation:ConnectionStateClaims.Reservation,private val retired:(ConnectionStateOpening)->Unit){
     private class Resource(val primary:Boolean){
         var actual:FileChannel?=null;var lease:FileLock?=null
         var running=false;var attempted=false;var confirmed=false;var uncertain=false
@@ -66,6 +78,7 @@ internal class ConnectionStateOpening(private val id:Long,private val io:Connect
     private val gate=Any();private val closeExecutor=Any()
     private val resources=mutableListOf<Resource>()
     private var primary:Resource?=null;private var key:Path?=null
+    private var closeCancellation:java.util.concurrent.CancellationException?=null
     private var service:Any?=null;private var state:Any?=null;private var firstFailure:Throwable?=null
     private var phase=ConnectionOpeningPhase.OPENING
     private var exclusion=ConnectionOpeningExclusion.NOT_ACQUIRED
@@ -75,6 +88,7 @@ internal class ConnectionStateOpening(private val id:Long,private val io:Connect
     fun attachState(actual:Any)=synchronized(gate){check(service!=null&&state==null&&phase==ConnectionOpeningPhase.OPENING);state=actual}
     fun failure(primary:Throwable){synchronized(gate){if(firstFailure==null)firstFailure=primary}}
     internal fun originalFailureForTest():Throwable?=synchronized(gate){firstFailure}
+    internal fun closeCancellation():java.util.concurrent.CancellationException?=synchronized(gate){closeCancellation}
     fun snapshot()=synchronized(gate){ConnectionOpeningSnapshot(id,phase,resources.count{it.actual!=null&&!it.confirmed},
         resources.count{it.uncertain},resources.count{it.running},primary?.attempted==true,service!=null,state!=null,firstFailure!=null,exclusion)}
 
@@ -141,7 +155,7 @@ internal class ConnectionStateOpening(private val id:Long,private val io:Connect
         finally{
             synchronized(gate){resource.running=false}
             if(closeOnce(resource))synchronized(gate){resources.remove(resource)}
-            else if(original==null)throw IOException("Connections auxiliary descriptor close unconfirmed")
+            else if(original==null){closeCancellation()?.let{throw it};throw IOException("Connections auxiliary descriptor close unconfirmed")}
             // Existing caller primary (including cancellation) is never replaced.
         }
     }
@@ -172,6 +186,7 @@ internal class ConnectionStateOpening(private val id:Long,private val io:Connect
         return try{io.close(actual);synchronized(gate){resource.confirmed=true};true}
         catch(error:Throwable){
             synchronized(gate){resource.uncertain=true;uncertain=true;phase=ConnectionOpeningPhase.HELD
+                if(error is java.util.concurrent.CancellationException)closeCancellation=error
                 if(resource.primary)exclusion=ConnectionOpeningExclusion.UNKNOWN}
             failure(error);false
         }
@@ -191,6 +206,7 @@ internal class ConnectionStateOpening(private val id:Long,private val io:Connect
         val originalKey=synchronized(gate){key}
         try{
             originalKey?.let{claims.release(it,this)}
+            claims.releaseOpening(reservation,this)
             retired(this)
             synchronized(gate){exclusion=if(primary==null)ConnectionOpeningExclusion.NOT_ACQUIRED else ConnectionOpeningExclusion.RELEASED;phase=ConnectionOpeningPhase.CLOSED}
             ConnectionOpeningClose.RELEASED

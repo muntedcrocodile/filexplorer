@@ -7,24 +7,41 @@ import java.util.UUID
 
 /** Serialized explicit operations. Call disk/crypto operations on a worker thread. No timers,
  * automatic jobs, remote connections, trust discovery or silent recovery are installed. */
-class Connections private constructor(private val disk: PrivateState, private val cipher: CredentialCipher, private var state: State) : AutoCloseable {
+class Connections private constructor(private val owner:ConnectionsOwner,private val opening:ConnectionStateOpening,
+ directory:Path,keys:CredentialKeys,fault:(String)->Unit) : AutoCloseable {
+ private val disk:PrivateState
+ private val cipher:CredentialCipher
+ private var state:State
+ init {
+  opening.attachService(this) // actual partial service BEFORE PrivateState/FS/crypto
+  disk=PrivateState(directory,opening,fault)
+  val bytes=disk.load()
+  state=bytes?.let(Codec::state)?:State(UUID.randomUUID().toString(),emptyMap()).also{disk.save(Codec.state(it))}
+  cipher=CredentialCipher(keys)
+ }
  private val memory = mutableMapOf<String,ConnectionCredentials>()
  private val prepared = mutableMapOf<String,MutableList<PreparedConnection>>()
  private val claims = PreparedClaims()
  private var closed = false
+ @Volatile private var closeRequested=false
+ private var activeOperations=0
+ private var closeFailed=false
+ private val closeExecutor=Any()
+ private var legacyLease:ConnectionServiceLease?=null
+ internal val admissionOpen:Boolean get()=!closeRequested
+ internal fun bindLegacy(lease:ConnectionServiceLease){check(legacyLease==null);legacyLease=lease}
  private var poisoned = false
  companion object {
   fun open(directory: Path, keys: CredentialKeys = AndroidKeyStoreKeys()): ConnectionResult<Connections> = openForTest(directory,keys) {}
-  internal fun openForTest(directory: Path, keys: CredentialKeys, fault: (String) -> Unit): ConnectionResult<Connections> = result {
-   val disk = PrivateState(directory,fault)
-   try {
-    val bytes = disk.load()
-    val loaded = bytes?.let(Codec::state) ?: State(UUID.randomUUID().toString(), emptyMap()).also { disk.save(Codec.state(it)) }
-    Connections(disk,CredentialCipher(keys),loaded)
-   } catch (e: Exception) { disk.close(); throw e }
-  }
+  internal fun openForTest(directory: Path, keys: CredentialKeys, fault: (String) -> Unit): ConnectionResult<Connections> = ConnectionsOwner.legacy.legacy(directory,keys,fault)
+  fun inspectOpenings():List<ConnectionsOpeningFacts> = ConnectionsOwner.legacy.inspect()
+  internal fun construct(owner:ConnectionsOwner,opening:ConnectionStateOpening,directory:Path,keys:CredentialKeys,fault:(String)->Unit)=Connections(owner,opening,directory,keys,fault)
  }
- private fun available() { if (closed) fail(ConnectionCode.CLOSED); if (poisoned) fail(ConnectionCode.RECOVERY_REQUIRED) }
+ private fun available() { if (closed||closeRequested) fail(ConnectionCode.CLOSED); if (poisoned) fail(ConnectionCode.RECOVERY_REQUIRED) }
+ private inline fun <T> operation(action:()->T):ConnectionResult<T> = result {
+  available();activeOperations++
+  try{action()}finally{activeOperations--}
+ }
  private fun record(id: String, expected: Long? = null): Record {
   available()
   val r = state.records[id] ?: fail(ConnectionCode.NOT_FOUND)
@@ -34,7 +51,8 @@ class Connections private constructor(private val disk: PrivateState, private va
  private fun revoke(id: String) { prepared.remove(id)?.forEach { it.close() }; claims.revoke(id) }
  private fun commit(next: State) {
   try { disk.save(Codec.state(next)); state = next }
-  catch (_: Exception) { poisoned = true; claims.invalidateAll(); fail(ConnectionCode.AMBIGUOUS) }
+  catch (cancel: java.util.concurrent.CancellationException) { opening.failure(cancel);poisoned=true;claims.invalidateAll();throw cancel }
+  catch (failure: Exception) { opening.failure(failure);poisoned = true; claims.invalidateAll(); fail(ConnectionCode.AMBIGUOUS) }
  }
  private fun clearCredential(id: String): ConnectionCredentials {
   val r = record(id)
@@ -51,8 +69,8 @@ class Connections private constructor(private val disk: PrivateState, private va
   val clear = Codec.secret(secret)
   return try { cipher.seal(clear,Codec.binding(state.id,p)) } finally { clear.fill(0) }
  }
- @Synchronized fun list(): ConnectionResult<List<SavedConnection>> = result { available(); state.records.values.map { it.profile } }
- @Synchronized fun create(spec: ConnectionSpec, approval: TrustApproval): ConnectionResult<SavedConnection> = result {
+ @Synchronized fun list(): ConnectionResult<List<SavedConnection>> = operation { available(); state.records.values.map { it.profile } }
+ @Synchronized fun create(spec: ConnectionSpec, approval: TrustApproval): ConnectionResult<SavedConnection> = operation {
   available(); spec.validate(); require(approval == TrustApproval.EXPLICIT_CALLER_APPROVAL)
   if (state.records.size >= 128) fail(ConnectionCode.INVALID)
   val p = SavedConnection(UUID.randomUUID().toString(),1,spec,false)
@@ -60,7 +78,7 @@ class Connections private constructor(private val disk: PrivateState, private va
  }
  /** Any spec edit requires explicit approval and rebinds retained ciphertext with fresh key/IV.
   * Locked/invalid keys refuse before state mutation, preserving the existing secret record. */
- @Synchronized fun replace(id: String, revision: Long, spec: ConnectionSpec, approval: TrustApproval): ConnectionResult<SavedConnection> = result {
+ @Synchronized fun replace(id: String, revision: Long, spec: ConnectionSpec, approval: TrustApproval): ConnectionResult<SavedConnection> = operation {
   val r = record(id,revision); spec.validate(); require(approval == TrustApproval.EXPLICIT_CALLER_APPROVAL)
   val p = SavedConnection(id,Math.addExact(revision,1),spec,r.encrypted != null)
   val blob = if (r.encrypted != null) clearCredential(id).use { encrypt(p,it) } else null
@@ -68,7 +86,7 @@ class Connections private constructor(private val disk: PrivateState, private va
   commit(state.copy(records=state.records + (id to Record(p,blob)))); revoke(id); p
  }
  /** Explicit replacement. Saving is OFF unless the caller deliberately passes remember=true. */
- @Synchronized fun replaceCredentials(id: String, revision: Long, input: ConnectionCredentials, remember: Boolean = false): ConnectionResult<SavedConnection> = result {
+ @Synchronized fun replaceCredentials(id: String, revision: Long, input: ConnectionCredentials, remember: Boolean = false): ConnectionResult<SavedConnection> = operation {
   val r = record(id,revision); input.validate(r.profile.spec)
   val owned = input.duplicate()
   try {
@@ -80,7 +98,7 @@ class Connections private constructor(private val disk: PrivateState, private va
    p
   } finally { owned.close() }
  }
- @Synchronized fun rotate(id: String, revision: Long): ConnectionResult<SavedConnection> = result {
+ @Synchronized fun rotate(id: String, revision: Long): ConnectionResult<SavedConnection> = operation {
   val r = record(id,revision)
   if (r.encrypted == null) fail(ConnectionCode.INVALID)
   clearCredential(id).use { secret ->
@@ -89,19 +107,19 @@ class Connections private constructor(private val disk: PrivateState, private va
    commit(state.copy(records=state.records + (id to Record(p,blob)))); revoke(id); p
   }
  }
- @Synchronized fun forgetCredentials(id: String, revision: Long): ConnectionResult<SavedConnection> = result {
+ @Synchronized fun forgetCredentials(id: String, revision: Long): ConnectionResult<SavedConnection> = operation {
   val r = record(id,revision)
   if (r.encrypted == null && memory[id] == null) fail(ConnectionCode.NOT_FOUND)
   val p = SavedConnection(id,Math.addExact(revision,1),r.profile.spec,false)
   commit(state.copy(records=state.records + (id to Record(p,null)))); revoke(id); memory.remove(id)?.close(); p
  }
- @Synchronized fun forgetProfile(id: String, revision: Long): ConnectionResult<Unit> = result {
+ @Synchronized fun forgetProfile(id: String, revision: Long): ConnectionResult<Unit> = operation {
   record(id,revision); commit(state.copy(records=state.records - id)); revoke(id); memory.remove(id)?.close()
  }
  @Synchronized fun prepare(id: String): ConnectionResult<PreparedConnection> = prepareRecord(id,null)
  /** Exact persisted revision is checked BEFORE secret/key acquisition. */
  @Synchronized fun prepare(context: ConnectionAccountContext): ConnectionResult<PreparedConnection> = prepareRecord(context.profileId,context.revision)
- private fun prepareRecord(id: String, revision: Long?): ConnectionResult<PreparedConnection> = result {
+ private fun prepareRecord(id: String, revision: Long?): ConnectionResult<PreparedConnection> = operation {
   val r = record(id,revision); prepared[id]?.removeAll { it.isClosed }; if ((prepared[id]?.size ?: 0) >= 128) fail(ConnectionCode.CONFLICT); r.profile.spec.validate() // static validation before secret/key acquisition
   if (r.profile.spec.protocol == RemoteProtocol.SMB3 && org.slf4j.LoggerFactory.getILoggerFactory() !is org.slf4j.helpers.NOPLoggerFactory) fail(ConnectionCode.KEY_UNAVAILABLE)
   val secret = clearCredential(id)
@@ -111,7 +129,7 @@ class Connections private constructor(private val disk: PrivateState, private va
   } catch (e: Exception) { secret.close(); throw e }
  }
  /** Actual object membership and persisted revision checked before any claim allocation. */
- @Synchronized fun claimPrepared(actual:PreparedConnection):ConnectionResult<PreparedClaim> = result {
+ @Synchronized fun claimPrepared(actual:PreparedConnection):ConnectionResult<PreparedClaim> = operation {
   available()
   if(prepared[actual.context.profileId]?.any{it===actual}!=true||actual.isClosed)fail(ConnectionCode.INVALID)
   record(actual.context.profileId,actual.context.revision)
@@ -119,16 +137,44 @@ class Connections private constructor(private val disk: PrivateState, private va
  }
  @Synchronized fun resolvePrepared(claim:PreparedClaim):ConnectionResult<PreparedClaimFacts> = result {claims.resolve(claim)}
  fun releasePreparedClaim(claim:PreparedClaim):ConnectionResult<Unit> = result {claims.release(claim)}
- @Synchronized fun watchPreparedClaims():ConnectionResult<PreparedWatchStart> = result {available();claims.watch()}
+ @Synchronized fun watchPreparedClaims():ConnectionResult<PreparedWatchStart> = operation {available();claims.watch()}
  /** Wait never holds the Connections store monitor; no user callback is invoked. */
  fun awaitPreparedClaims(watch:PreparedClaimWatch,afterSequence:Long,maxWaitMillis:Int):ConnectionResult<PreparedClaimBatch> = result {claims.await(watch,afterSequence,maxWaitMillis)}
  fun releasePreparedWatch(watch:PreparedClaimWatch):ConnectionResult<Unit> = result {claims.releaseWatch(watch)}
- @Synchronized override fun close() {
-  if (!closed) {
-   closed=true; claims.close(); prepared.values.flatten().forEach { it.close() }; prepared.clear()
-   memory.values.forEach { it.close() }; memory.clear(); disk.close()
+ /** Close request stops NEW admission, but original actual children remain until explicit release.
+  * No registry/claims/store monitor is held during native descriptor closure. */
+ internal fun finishClose(excluding:ConnectionServiceLease?):ConnectionServiceRelease=synchronized(closeExecutor){
+  synchronized(this){
+   closeRequested=true
+   if(closeFailed)return ConnectionServiceRelease.HeldUnconfirmed(owner.facts(opening))
+   if(closed)return ConnectionServiceRelease.ReleasedService
+  }
+  if(owner.otherLeases(this,excluding)!=0)return ConnectionServiceRelease.HeldReferences(owner.facts(opening))
+  synchronized(this){
+   if(activeOperations!=0||prepared.values.any{rows->rows.any{!it.isClosed}}||claims.hasMembers())return ConnectionServiceRelease.HeldReferences(owner.facts(opening))
+  }
+  try {
+   disk.close() // actual prior store operations settled; no new admission possible
+   synchronized(this){
+    claims.close();prepared.values.flatten().forEach{it.close()};prepared.clear()
+    memory.values.forEach{it.close()};memory.clear();closed=true
+   }
+   ConnectionServiceRelease.ReleasedService
+  }catch(primary:Throwable){
+   opening.failure(primary);synchronized(this){closeFailed=true;poisoned=true}
+   if(primary is java.util.concurrent.CancellationException)throw primary
+   if(primary !is Exception)throw primary
+   ConnectionServiceRelease.HeldUnconfirmed(owner.facts(opening))
   }
  }
+ override fun close() {
+  synchronized(this){if(closed)return;if(closeFailed)throw ConnectionException(ConnectionCode.IO)}
+  val result=legacyLease?.let{owner.closeLegacy(it)}?:finishClose(null)
+  when(result){ConnectionServiceRelease.ReleasedService,ConnectionServiceRelease.ReleasedReference->Unit
+   is ConnectionServiceRelease.HeldReferences->throw ConnectionException(ConnectionCode.CONFLICT)
+   is ConnectionServiceRelease.HeldUnconfirmed->throw ConnectionException(ConnectionCode.IO)}
+ }
+
  override fun toString() = "Connections([private state])"
 }
 

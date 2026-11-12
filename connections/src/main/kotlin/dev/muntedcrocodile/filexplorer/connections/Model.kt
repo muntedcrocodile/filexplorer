@@ -16,6 +16,7 @@ sealed interface ConnectionResult<out T> {
  data class Failed(val code: ConnectionCode) : ConnectionResult<Nothing>
 }
 internal inline fun <T> result(action: () -> T): ConnectionResult<T> = try { ConnectionResult.Success(action()) }
+ catch (e: java.util.concurrent.CancellationException) { throw e }
  catch (e: ConnectionException) { ConnectionResult.Failed(e.code) }
  catch (_: Exception) { ConnectionResult.Failed(ConnectionCode.IO) }
 enum class Authentication { PASSWORD, PRIVATE_KEY }

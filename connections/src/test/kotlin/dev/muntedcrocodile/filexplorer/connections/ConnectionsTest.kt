@@ -38,15 +38,16 @@ class ConnectionsTest {
   Connections.open(path,keys).ok().use { s -> s.prepare(id).ok().use { assertNotNull(it.webDav); assertNull(it.smb) } }
   assertEquals(before,Security.getProviders().map { it.name })
  }
- @Test fun memoryOnlyIsDefaultAndCloseRevokesPreparedCopies() {
-  var id=""; lateinit var prepared:PreparedConnection
-  Connections.open(path,keys).ok().use { s ->
-   val p=s.create(spec(),approval).ok(); id=p.id
-   secret().use { assertFalse(s.replaceCredentials(id,p.revision,it).ok().remembered) }
-   prepared=s.prepare(id).ok()
-   assertEquals(0,keys.acquisitions)
-  }
-  Connections.open(path,keys).ok().use { it.prepare(id).bad(ConnectionCode.KEY_UNAVAILABLE) }
+ @Test fun memoryOnlyIsDefaultAndHeldClosePreservesPreparedUntilExplicitDrain() {
+  val s=Connections.open(path,keys).ok()
+  val p=s.create(spec(),approval).ok()
+  secret().use { assertFalse(s.replaceCredentials(p.id,p.revision,it).ok().remembered) }
+  val prepared=s.prepare(p.id).ok()
+  try{s.close();fail("Live actual prepared must hold close")}catch(e:ConnectionException){assertEquals(ConnectionCode.CONFLICT,e.code)}
+  assertFalse(prepared.isClosed);assertEquals(0,keys.acquisitions)
+  s.prepare(p.id).bad(ConnectionCode.CLOSED)
+  prepared.close();s.close();s.close() // only confirmed close permits idempotent success
+  Connections.open(path,keys).ok().use { it.prepare(p.id).bad(ConnectionCode.KEY_UNAVAILABLE) }
   assertTrue(prepared.toString().contains("redacted"))
  }
  @Test fun rotateUpdateAndForgetAreRealPersistedChangesWithFreshKeys() {

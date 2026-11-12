@@ -23,11 +23,11 @@ class AndroidKeyStoreKeys : CredentialKeys {
     .setKeySize(256).setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
     .setRandomizedEncryptionRequired(true).setUnlockedDeviceRequired(true).build())
   }.generateKey()
- } catch (e: ConnectionException) { throw e } catch (_: Exception) { fail(ConnectionCode.KEY_UNAVAILABLE) }
+ } catch (cancel: java.util.concurrent.CancellationException) { throw cancel } catch (e: ConnectionException) { throw e } catch (_: Exception) { fail(ConnectionCode.KEY_UNAVAILABLE) }
  override fun existing(id: String): SecretKey = try {
   (KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.getKey(alias(id), null) as? SecretKey)
    ?: fail(ConnectionCode.KEY_UNAVAILABLE)
- } catch (e: ConnectionException) { throw e } catch (_: Exception) { fail(ConnectionCode.KEY_UNAVAILABLE) }
+ } catch (cancel: java.util.concurrent.CancellationException) { throw cancel } catch (e: ConnectionException) { throw e } catch (_: Exception) { fail(ConnectionCode.KEY_UNAVAILABLE) }
 }
 internal data class Encrypted(val key: String, val nonce: ByteArray, val bytes: ByteArray)
 internal class CredentialCipher(private val keys: CredentialKeys) {
@@ -43,7 +43,7 @@ internal class CredentialCipher(private val keys: CredentialKeys) {
    if (nonce.size != 12 || cipher.parameters.getParameterSpec(GCMParameterSpec::class.java).tLen != 128) fail(ConnectionCode.KEY_UNAVAILABLE)
    cipher.updateAAD(aad)
    return Encrypted(id, nonce.copyOf(), cipher.doFinal(clear))
-  } catch (e: ConnectionException) { throw e } catch (_: Exception) { fail(ConnectionCode.KEY_UNAVAILABLE) }
+  } catch (cancel: java.util.concurrent.CancellationException) { throw cancel } catch (e: ConnectionException) { throw e } catch (_: Exception) { fail(ConnectionCode.KEY_UNAVAILABLE) }
  }
  fun open(blob: Encrypted, aad: ByteArray): ByteArray {
   if (blob.nonce.size != 12 || blob.bytes.size !in 16..1200000) fail(ConnectionCode.CORRUPT)
@@ -52,7 +52,7 @@ internal class CredentialCipher(private val keys: CredentialKeys) {
    cipher.init(Cipher.DECRYPT_MODE, keys.existing(blob.key), GCMParameterSpec(128, blob.nonce))
    cipher.updateAAD(aad)
    return cipher.doFinal(blob.bytes)
-  } catch (e: ConnectionException) { throw e }
+  } catch (cancel: java.util.concurrent.CancellationException) { throw cancel } catch (e: ConnectionException) { throw e }
   catch (_: AEADBadTagException) { fail(ConnectionCode.AUTHENTICATION_FAILED) }
   catch (_: Exception) { fail(ConnectionCode.KEY_UNAVAILABLE) }
  }

@@ -62,5 +62,6 @@ internal class PreparedClaims {
   PreparedClaimBatch(w.delivered,Collections.unmodifiableList(events),w.lost)
  }
  fun releaseWatch(token:PreparedClaimWatch)=synchronized(monitor){if(watches.remove(token)==null)fail(ConnectionCode.INVALID);monitor.notifyAll();Unit}
+ internal fun hasMembers():Boolean=synchronized(monitor){refresh();members.isNotEmpty()||watches.isNotEmpty()}
  fun close()=synchronized(monitor){stopped=true;for((claim,m)in members)phase(claim,m,PreparedClaimPhase.SERVICE_CLOSED);monitor.notifyAll()}
 }
