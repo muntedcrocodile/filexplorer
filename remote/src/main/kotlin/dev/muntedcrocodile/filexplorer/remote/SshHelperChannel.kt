@@ -154,8 +154,9 @@ class SshHelperChannel private constructor(private val profile:SftpProfile,priva
             val bytes=ByteArray(16384)
             while(!stopped.get()){
                 val n=sub.inputStream.read(bytes)
-                if(n<0){identityLost();emit(HelperChannelEvent.Eof);break}
-                if(n>0)emit(HelperChannelEvent.Bytes(bytes.copyOf(n)))
+                if(n==-1){identityLost();emit(HelperChannelEvent.Eof);break}
+                if(n !in 1..bytes.size)throw IOException("Invalid helper stream read count")
+                emit(HelperChannelEvent.Bytes(bytes.copyOf(n)))
             }
             Outcome.Success(Unit)
         }finally{reading.set(false)}
@@ -163,8 +164,12 @@ class SshHelperChannel private constructor(private val profile:SftpProfile,priva
     /** Fair independent bounded stderr discard. NEVER decoded as control or joined to DATA. */
     suspend fun drainStderr():Outcome<Unit> = try {actual {
         val stream=io.stderr();val bytes=ByteArray(16384)
-        while(!stopped.get()&&stream.read(bytes)>=0){};Outcome.Success(Unit)
-    }}catch(_:Exception){Outcome.Failed(Failure(FailureCode.DISCONNECTED,"Helper stderr unavailable"))}
+        while(!stopped.get()){
+            val n=stream.read(bytes)
+            if(n==-1)break
+            if(n !in 1..bytes.size)throw IOException("Invalid helper stderr read count")
+        };Outcome.Success(Unit)
+    }}catch(_:Exception){identityLost();Outcome.Failed(Failure(FailureCode.DISCONNECTED,"Helper stderr unavailable"))}
     fun identityLost(){
         synchronized(lock){loss=true};requestLocalRetirement() // revoke/close before any external callback
         runCatching{routes.completeUse(use,SshUseDisposition.UNKNOWN)}

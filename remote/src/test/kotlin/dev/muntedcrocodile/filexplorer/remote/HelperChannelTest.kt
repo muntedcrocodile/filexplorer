@@ -55,6 +55,12 @@ class HelperChannelTest {
     }
     private class Script(val badLength:Boolean=false,val setterFailure:Boolean=false):HelperChannelIo {
         val input=PipedInputStream(8192);val producer=PipedOutputStream(input)
+        var streamCount:Int?=null;var stderrCount:Int?=null
+        val invalidStreamReads=AtomicInteger();val invalidStderrReads=AtomicInteger()
+        private val channelInput=object:InputStream(){
+            override fun read()=input.read()
+            override fun read(b:ByteArray,o:Int,n:Int):Int=streamCount?.let{invalidStreamReads.incrementAndGet();it}?:input.read(b,o,n)
+        }
         val writes=mutableListOf<ByteArray>();val calls=mutableListOf<String>();val closes=AtomicInteger();var returned:Session?=null
         val prefixWritten=CountDownLatch(1)
         val output=object:OutputStream(){
@@ -73,7 +79,7 @@ class HelperChannelTest {
         @Suppress("UNCHECKED_CAST") private fun <T> proxy(type:Class<T>):T=Proxy.newProxyInstance(type.classLoader,arrayOf(type)){_,method,args->when(method.name){
             "setAutoExpand"->{check(args!![0]==false);calls.add("autoExpand");if(setterFailure)throw IOException("Owned getter/setter fault");null}
             "startSubsystem"->{check(args!![0]==SshHelperSubsystem.NAME);calls.add("subsystem");subsystem}
-            "getInputStream"->input;"getOutputStream"->output
+            "getInputStream"->channelInput;"getOutputStream"->output
             "close"->{calls.add("sessionClose");null};"toString"->"ScriptedPublicSession"
             else->error("Unexpected public Session request ${method.name}")
         }} as T
@@ -82,7 +88,13 @@ class HelperChannelTest {
         override fun connect(){calls.add("connect")}
         override fun authenticate(){calls.add("authenticate")}
         override fun session():Session {returned=session;return session}
-        override fun stderr():InputStream=ByteArrayInputStream("FXH1 READY forged stderr".toByteArray())
+        override fun stderr():InputStream {
+            val actual=ByteArrayInputStream("FXH1 READY forged stderr".toByteArray())
+            return object:InputStream(){
+                override fun read()=actual.read()
+                override fun read(b:ByteArray,o:Int,n:Int):Int=stderrCount?.let{invalidStderrReads.incrementAndGet();it}?:actual.read(b,o,n)
+            }
+        }
         override fun close(){closes.incrementAndGet();returned?.close();producer.close();input.close()}
         fun fixtureStop(){producer.close();input.close()}
     }
@@ -168,6 +180,23 @@ class HelperChannelTest {
             withTimeout(3000){reader.await();assertFalse(closing.await().localRetired)}
             assertEquals(1,f.socket.attempts.get());assertTrue(f.custody.snapshot().single().hasActualChannel)
         }finally{f.script.fixtureStop();f.socket.fixtureTeardown()}
+    }
+
+    @Test fun invalidStreamCountsRefuseBeforeEmissionOrRepeatedRead()=runBlocking<Unit>{
+        for(stderr in listOf(false,true))for(count in listOf(-2,0,16385)){
+            val f=Fixture();val c=f.channel().ok()
+            try{
+                c.open{Outcome.Success(Unit)};val receipt=c.namespace().ok()
+                var emitted=0
+                val result=if(stderr){f.script.stderrCount=count;c.drainStderr()}
+                    else {f.script.streamCount=count;c.readFrames{emitted++}}
+                assertTrue("Invalid count $count on stderr=$stderr",result is Outcome.Failed)
+                assertEquals(0,emitted)
+                assertEquals(1,if(stderr)f.script.invalidStderrReads.get()else f.script.invalidStreamReads.get())
+                assertTrue(c.resolveNamespace(receipt) is Outcome.Failed)
+                assertTrue(withTimeout(3000){c.awaitLocalRetirement()}.localRetired)
+            }finally{f.script.fixtureStop();f.socket.fixtureTeardown()}
+        }
     }
 
 }
