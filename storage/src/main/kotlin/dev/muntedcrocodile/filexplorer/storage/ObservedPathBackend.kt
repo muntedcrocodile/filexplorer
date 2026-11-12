@@ -9,7 +9,7 @@ data class ObservedPathOutput(val backendId: String, val operationId: String, va
     val interpretation: ObservedPathInterpretation = ObservedPathInterpretation.REPORTED_REGULAR_FILE) {
     init { require(backendId.isNotBlank() && operationId.isNotBlank()) }
 }
-enum class ObservedPathVerb { READ, CREATE_FILE, WRITE_FRESH, REPLACE_FILE, RENAME, DELETE, CREATE_FILE_STREAM, CREATE_FILE_OWNED, REPLACE_FILE_OWNED }
+enum class ObservedPathVerb { READ, CREATE_FILE, WRITE_FRESH, REPLACE_FILE, RENAME, DELETE, CREATE_FILE_STREAM, CREATE_FILE_OWNED, REPLACE_FILE_OWNED, READ_OWNED }
 sealed interface ObservedPathDestinationExpectation {
     data object Absent : ObservedPathDestinationExpectation
     data class Existing(val source: ObservedPathSource) : ObservedPathDestinationExpectation

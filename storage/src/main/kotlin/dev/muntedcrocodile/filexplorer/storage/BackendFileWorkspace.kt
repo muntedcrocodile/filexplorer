@@ -39,6 +39,37 @@ class BackendFileWorkspace(
             throw e
         }
     }
+    /** Pure refusal gates precede the dispatcher and every backend acquisition. No preliminary
+     * inspect client: actual reported/protocol eligibility belongs INSIDE the owned lease. */
+    override suspend fun openReadObserved(request: ObservedReadRequest,
+        retain: (OwnedObservedRead) -> Unit): Outcome<Unit> {
+        fun refuse(message:String)=Outcome.Failed(Failure(FailureCode.UNSUPPORTED,message))
+        if(request.maxObservedBytes==0L)return refuse("Observed read cap is zero; content acquisition refused")
+        if(request.offsetBytes!=0L)return refuse("Owned observed offset read is not implemented; no resume inferred")
+        if(request.source.location is Location.Archive||!request.source.interpretation.accepts(request.source.location))
+            return refuse("Observed interpretation does not serve this exact context")
+        val owned=try{request.owned()}catch(_:IllegalArgumentException){return Outcome.Failed(Failure(FailureCode.INVALID_INPUT,"Observed read input exceeds bounded contract"))}
+        val backend=when(val resolved=registry.resolve(owned.source.location)) {is Outcome.Failed->return resolved;is Outcome.Success->resolved.value}
+        if(ObservedPathVerb.READ_OWNED !in backend.observedPathCapabilities()||owned.source.interpretation !in backend.observedPathInterpretations())
+            return refuse("Exact owned-read port/interpretation unavailable; no legacy or strong fallback")
+        return withContext(io) {
+            var captured=false;var registered=false;var capturedLease:OwnedObservedRead?=null
+            val result=backend.openReadOwnedObserved(owned){lease->
+                val snapshot=lease.snapshot()
+                check(!captured&&lease.id==snapshot.id&&snapshot.request==owned&&snapshot.state==ObservedReadState.OPENING&&snapshot.observedBytes==0L&&snapshot.readCalls==0L&&!snapshot.eofObserved&&snapshot.receipt==null) { "Owned observed reader must be registered before acquisition" }
+                captured=true;capturedLease=lease
+                retain(lease) // NONSUSPENDING acceptance, BEFORE actual backend IO/return delivery.
+                registered=true
+            }
+            if(result is Outcome.Success){
+                val ready=capturedLease?.snapshot()
+                if(!registered||ready==null||ready.id!=capturedLease?.id||ready.request!=owned||ready.state!=ObservedReadState.OPEN||ready.observedBytes!=0L||ready.readCalls!=0L||ready.eofObserved)
+                    Outcome.Failed(Failure(FailureCode.IO,"Backend returned without an accepted ready owned reader"))else result
+            }else result
+        }
+        // A registered owner survives cancellation/failed reply. Its issuer and consumer retain
+        // actual close/join attention; never runCatching(close) and discard a failed resource.
+    }
     override suspend fun submit(request: OperationRequest): Outcome<JobId> {
         val owned = try { request.freezeObservedPath() }
         catch (_: IllegalArgumentException) { return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Invalid bounded observed-path request")) }

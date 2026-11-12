@@ -38,6 +38,11 @@ interface StorageBackend {
         retain: suspend (ObservedPathOutput) -> Unit): Outcome<ObservedPathStreamWriter> = observedUnavailable()
     suspend fun openReplaceOwnedObserved(request: ObservedPathReplaceRequest,
         retain: suspend (ObservedPathOutput) -> Unit): Outcome<ObservedPathStreamWriter> = observedUnavailable()
+    /** Separate custody contract. NEVER forward legacy read: its cancelled-return/failed-close
+     * lifecycle is not an owned-reader proof. Actual opening holder must be retained before
+     * ANY backend IO, and actual resources captured before await delivery. */
+    suspend fun openReadOwnedObserved(request: ObservedReadRequest,
+        retain: (OwnedObservedRead) -> Unit): Outcome<Unit> = observedUnavailable()
     suspend fun openReadObserved(source: ObservedPathSource, offset: Long = 0): Outcome<ContentReader> = observedUnavailable()
     suspend fun createFileObserved(parent: ObservedPathDirectory, rawName: String, operationId: String, maxDirectoryEntries: Int, afterOwnDirectoryRead: Boolean = false,
         retain: suspend (ObservedPathOutput) -> Unit): Outcome<ObservedPathMutationReceipt> = observedUnavailable()
