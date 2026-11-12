@@ -10,12 +10,14 @@ import okio.BufferedSource
 import okio.ForwardingSource
 import okio.buffer
 
-/** Actual call/task/response custody ONLY. Not wired into a backend yet. In particular,
+/** Actual call/task/response custody ONLY. Network use is owned by DavOwnedTransport.
+ * Its production beforeCancel hook is mandatory; default{} is only for private-file tests.
+ * In particular,
  * CALL_AND_RESPONSE_SETTLED is NOT raw socket/TLS retirement, remote CLOSE, or durability.
  * The future backend must retain this object before invoking execute or any call factory.
  * It must keep it after uncertainty and additionally establish actual transport retirement.
  */
-internal class DavOwnedCall(private val create: ((Response) -> Response) -> Call) {
+internal class DavOwnedCall(private val beforeCancel: () -> Unit = {}, private val create: ((Response) -> Response) -> Call) {
     enum class Phase { RESERVED, ACTIVE, STOPPING, CALL_AND_RESPONSE_SETTLED, CLOSE_FAILED }
     data class Snapshot(val phase: Phase, val actualCallCaptured: Boolean, val actualResponseCaptured: Boolean,
         val actualTaskRunning: Boolean, val cancelAttempted: Boolean, val responseSourceCloseAttempted: Boolean)
@@ -116,6 +118,10 @@ internal class DavOwnedCall(private val create: ((Response) -> Response) -> Call
             if (phase != Phase.CALL_AND_RESPONSE_SETTLED && phase != Phase.CLOSE_FAILED) phase = Phase.STOPPING
             call?.takeIf { !cancelAttempted }?.also { cancelAttempted = true }
         }
+        // Production always supplies the actual nonblocking revoke-first transport hook.
+        // Returning from this hook is never raw-close confirmation.
+        try { beforeCancel() }
+        catch (_: Throwable) { synchronized(lock) { failure = true; phase = Phase.CLOSE_FAILED } }
         if (actual != null) try { actual.cancel() }
         catch (_: Throwable) { synchronized(lock) { failure = true; phase = Phase.CLOSE_FAILED } }
     }
@@ -124,8 +130,8 @@ internal class DavOwnedCall(private val create: ((Response) -> Response) -> Call
 
     /** One actual response SOURCE close attempt, after actual work/callbacks have settled.
      * NETWORK integration MUST establish confirmed raw retirement before calling this:
-     * a response-source close can itself trigger provider cleanup. This helper is not yet
-     * connected to any production network path; its current tests own private file sources.
+     * a response-source close can itself trigger provider cleanup. The transport's typed
+     * retirement combines this with actual raw/TLS/cleanup evidence.
      * Response.close/ResponseBody.close use closeQuietly and cannot certify source closure.
      * A source close failure is sticky; the same actual response remains strongly retained.
      * Even success here conveys no raw socket/TLS closure or cleanup-write permission.

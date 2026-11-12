@@ -15,7 +15,7 @@ import java.util.Base64
 /** Raw DAV facts, not a promise of immutable object identity or filesystem durability. */
 data class WebDavProperties(val entry: DirectoryEntry, val strongETag: String?, val weakETag: String?, val resourceId: String?)
 
-class WebDavStorageBackend(profiles: List<WebDavProfile>, private val observedLimits: ObservedRemoteLimits = ObservedRemoteLimits()) : StorageBackend, AutoCloseable {
+class WebDavStorageBackend(profiles: List<WebDavProfile>, private val observedLimits: ObservedRemoteLimits = ObservedRemoteLimits()) : StorageBackend, AutoCloseable, OwnedIoInspection {
     override val id = "https-webdav-v1"
     private val profiles = profiles.associateBy { it.endpoint.id }
     private val transports: Map<EndpointId, DavTransport>
@@ -283,120 +283,214 @@ class WebDavStorageBackend(profiles: List<WebDavProfile>, private val observedLi
     override suspend fun setOwner(source: SourceObject, uid: Int?, gid: Int?): Outcome<DirectoryEntry> = refused(source.location)
     override suspend fun setModified(source: SourceObject, time: Instant): Outcome<DirectoryEntry> = refused(source.location)
     override suspend fun createLink(parent: Location, rawName: String, target: LinkTarget, guarantee: MutationGuarantee): Outcome<DirectoryEntry> = refused(parent)
+    private val ownedIo = OwnedIoRegistry(id, maxWriters = observedLimits.maxLiveWriters)
+    private val leaseLock = Any()
+    private val leases = java.util.IdentityHashMap<DavBackendLease, Unit>()
+    private var ownedClosed = false
+    override fun inspectOwnedIo(limit: Int) = ownedIo.inspectOwnedIo(limit)
+    private fun lease(kind: OwnedIoOperation, source: ObservedPathSource? = null, parent: ObservedPathDirectory? = null,
+        attribution: Location? = source?.location, operationId: String? = null): DavBackendLease = synchronized(leaseLock) {
+        if (ownedClosed) davReject(FailureCode.DISCONNECTED, "DAV backend closed")
+        DavBackendLease(ownedIo, id, kind, source, parent, attribution, operationId).also { leases[it] = Unit }
+    }
+    private suspend fun closeLease(held: DavBackendLease) { held.close(); synchronized(leaseLock) { leases.remove(held) } }
+    private fun ownedRequest(held: DavBackendLease, loc: Location.Remote, method: String, headers: Map<String, String> = emptyMap(),
+        data: ByteArray? = null, body: okhttp3.RequestBody? = null): DavOwnedTransport {
+        if (DavPaths.components(loc.path.value).size > observedLimits.maxComponents) davReject(FailureCode.UNSUPPORTED, "Owned DAV component budget exhausted")
+        return held.adopt(transports.getValue(loc.endpoint.id).ownedRequest(loc, method, headers, data, body))
+    }
+    private suspend fun <T> observedDavOutcome(location: Location?, action: suspend () -> T): Outcome<T> = davOutcome(location) {
+        try { action() } catch (error: SftpIoException) { throw WebDavIoException(error.failure) }
+    }
+    private suspend fun propfindOwned(loc: Location.Remote, depth: Int, held: DavBackendLease, budget: ObservedRemoteBudget,
+        emit: (Location.Remote, DavResponse) -> Unit) {
+        budget.metadata()
+        val actual = ownedRequest(held, loc, "PROPFIND", mapOf("Depth" to depth.toString(), "Content-Type" to "application/xml; charset=utf-8"), xml)
+        var primary: Throwable? = null
+        try {
+            val response = actual.execute(); davStatus(response, expected = setOf(207)); xmlResponse(response)
+            val profile = profiles.getValue(loc.endpoint.id)
+            actual.io { DavXml.parse(it.body.byteStream(), profile.maxXmlBytes, profile.maxResponses) { event -> emit(DavPaths.href(profile, loc, event.href), event) } }
+        } catch (error: Throwable) { primary = error; throw error }
+        finally { try { held.retire(actual) } catch (close: Throwable) { if (primary == null) throw close else primary.addSuppressed(IllegalStateException("Owned DAV retirement unconfirmed")) } }
+    }
+    private suspend fun propertiesOwned(loc: Location.Remote, held: DavBackendLease, budget: ObservedRemoteBudget): WebDavProperties {
+        var value: WebDavProperties? = null
+        propfindOwned(loc, 0, held, budget) { address, response ->
+            if (!DavPaths.samePath(address.path.value, loc.path.value) || value != null) davReject(FailureCode.IO, "Owned DAV Depth:0 unexpected/duplicate resource")
+            value = facts(loc, response)
+        }
+        return value ?: davReject(FailureCode.IO, "Owned DAV Depth:0 omitted requested resource")
+    }
+    private suspend fun namesOwned(loc: Location.Remote, held: DavBackendLease, budget: ObservedRemoteBudget, max: Int): Set<String> {
+        val seen = HashSet<String>(); val names = HashSet<String>(); var self = false
+        propfindOwned(loc, 1, held, budget) { address, response ->
+            if (!seen.add(DavPaths.components(address.path.value).joinToString("\u0000") + address.path.value.endsWith('/'))) davReject(FailureCode.IO, "Owned DAV duplicate href")
+            val value = facts(address, response)
+            if (DavPaths.samePath(address.path.value, loc.path.value)) {
+                if (value.entry.metadata.type != Metadata.Reported(EntryType.DIRECTORY)) davReject(FailureCode.UNSUPPORTED, "Owned DAV parent is not collection")
+                self = true
+            } else {
+                val parent = DavPaths.components(loc.path.value); val child = DavPaths.components(address.path.value)
+                if (child.size != parent.size + 1 || child.take(parent.size) != parent) davReject(FailureCode.IO, "Owned DAV Depth:1 non-child")
+                if (!names.add(value.entry.rawName) || names.size > max) davReject(FailureCode.UNSUPPORTED, "Owned DAV complete name scan duplicate/over budget")
+            }
+        }
+        if (!self) davReject(FailureCode.IO, "Owned DAV scan omitted parent")
+        return names
+    }
     override fun observedPathInterpretations() = setOf(ObservedPathInterpretation.DAV_NON_COLLECTION_REPRESENTATION)
-    override fun observedPathCapabilities() = setOf(ObservedPathVerb.READ, ObservedPathVerb.CREATE_FILE_STREAM)
-    private var observedWriters = 0
-    private val observedLock = Any()
+    override fun observedPathCapabilities() = setOf(ObservedPathVerb.READ, ObservedPathVerb.READ_OWNED, ObservedPathVerb.CREATE_FILE_STREAM)
     private val observedKind = ObservedPathInterpretation.DAV_NON_COLLECTION_REPRESENTATION
     private fun checkObservedDav(actual: WebDavProperties, source: ObservedPathSource, afterRead: Boolean = false) {
         observedKind(source, observedKind)
         observedPathMismatch(actual.entry, source, afterRead)?.let { throw WebDavIoException(it) }
         if (actual.entry.metadata.type.valueOrNull() != EntryType.REGULAR_FILE) davReject(FailureCode.UNSUPPORTED, "DAV collection is not an eligible representation")
     }
-    override suspend fun inspectObservedFile(source: ObservedPathSource, afterOwnRead: Boolean) = davOutcome(source.location) {
-        observedKind(source, observedKind); val loc = remote(source.location)
-        ObservedRemoteBudget(observedLimits).metadata()
-        properties(loc).also { checkObservedDav(it, source, afterOwnRead) }.entry
+    override suspend fun inspectObservedFile(source: ObservedPathSource, afterOwnRead: Boolean) = observedDavOutcome(source.location) {
+        observedKind(source, observedKind); val loc = remote(source.location); val held = lease(OwnedIoOperation.OTHER, source)
+        var primary: Throwable? = null
+        try { propertiesOwned(loc, held, ObservedRemoteBudget(observedLimits)).also { checkObservedDav(it, source, afterOwnRead) }.entry }
+        catch (error: Throwable) { primary = error; throw error }
+        finally { try { closeLease(held) } catch (close: Throwable) { if (primary == null) throw close else primary.addSuppressed(IllegalStateException("Owned DAV inspection retirement unconfirmed")) } }
     }
-    override suspend fun openReadObserved(source: ObservedPathSource, offset: Long) = davOutcome(source.location) {
-        observedKind(source, observedKind); if (offset != 0L) davReject(FailureCode.UNSUPPORTED, "Observed DAV offset/resume is unsupported")
-        val loc = remote(source.location); val budget = ObservedRemoteBudget(observedLimits); budget.metadata(); val original = properties(loc); checkObservedDav(original, source)
+    private fun checkGet(response: Response, loc: Location.Remote, source: ObservedPathSource): Long {
+        davStatus(response, expected = setOf(200))
+        if (response.header("Content-Encoding")?.lowercase()?.let { it != "identity" } == true) davReject(FailureCode.UNSUPPORTED, "Encoded observed DAV representation refused")
+        source.expected.evidence.revisionToken?.let { if (response.header("ETag") != expectedTag(loc, source.expected.evidence)) davReject(FailureCode.CHANGED, "DAV lost original representation validator") }
+        val expected = source.expected.evidence.sizeBytes.valueOrNull() ?: source.expected.metadata.sizeBytes.valueOrNull()
+        val declared = response.body.contentLength()
+        if (declared > observedLimits.maxPayloadBytes || expected != null && declared >= 0 && declared != expected) davReject(FailureCode.CHANGED, "Observed DAV response size changed/exceeds budget")
+        return declared
+    }
+    private fun getOwned(held: DavBackendLease, loc: Location.Remote, source: ObservedPathSource): DavOwnedTransport {
         val headers = source.expected.evidence.revisionToken?.let { mapOf("If-Match" to expectedTag(loc, source.expected.evidence)) } ?: emptyMap()
-        val call = request(loc, "GET", headers)
+        return ownedRequest(held, loc, "GET", headers)
+    }
+    private fun readGet(input: java.io.InputStream, buffer: ByteArray, offset: Int, length: Int, budget: ObservedRemoteBudget,
+        count: Long, declared: Long, source: ObservedPathSource): Int {
+        val requested = budget.readRequest(minOf(length, 32768)); val n = input.read(buffer, offset, requested)
+        if (n != -1 && n !in 1..requested) davReject(FailureCode.IO, "Invalid observed DAV read count")
+        if (n > 0) budget.data(n)
+        val expected = source.expected.evidence.sizeBytes.valueOrNull() ?: source.expected.metadata.sizeBytes.valueOrNull()
+        if (n == -1 && (expected != null && count != expected || declared >= 0 && count != declared)) davReject(FailureCode.CHANGED, "Observed DAV response length differs")
+        return n
+    }
+    override suspend fun openReadObserved(source: ObservedPathSource, offset: Long) = observedDavOutcome(source.location) {
+        observedKind(source, observedKind); if (offset != 0L) davReject(FailureCode.UNSUPPORTED, "Observed DAV offset unsupported")
+        val loc = remote(source.location); val held = lease(OwnedIoOperation.READ, source); val budget = ObservedRemoteBudget(observedLimits)
         try {
-            val response = call.executeJoined(); davStatus(response, expected = setOf(200))
-            if (response.header("Content-Encoding")?.lowercase()?.let { it != "identity" } == true) davReject(FailureCode.UNSUPPORTED, "Encoded observed DAV representation refused")
-            headers["If-Match"]?.let { if (response.header("ETag") != it) davReject(FailureCode.CHANGED, "DAV lost original representation validator") }
-            val expectedSize = source.expected.evidence.sizeBytes.valueOrNull() ?: source.expected.metadata.sizeBytes.valueOrNull()
-            val declared = response.body.contentLength()
-            if (declared > observedLimits.maxPayloadBytes || (expectedSize != null && declared >= 0 && declared != expectedSize)) davReject(FailureCode.CHANGED, "Observed DAV response size changed/exceeds budget")
+            checkObservedDav(propertiesOwned(loc, held, budget), source)
+            val actual = getOwned(held, loc, source); val response = actual.execute(); val declared = checkGet(response, loc, source)
             val input = response.body.byteStream()
             object : ContentReader {
-                var count = 0L; var requests = 0
+                var count = 0L; var eof = false
                 override suspend fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-                    checkBounds(buffer, offset, length); if (length == 0) return 0
-                    return observedIo({ call.close() }) {
-                        if (++requests > observedLimits.maxDataRequests) davReject(FailureCode.UNSUPPORTED, "DAV read request budget exhausted")
-                        val remaining = observedLimits.maxPayloadBytes - count
-                        if (remaining <= 0) davReject(FailureCode.UNSUPPORTED, "DAV read cap exhausted before next read; EOF unknown")
-                        val n = input.read(buffer, offset, minOf(length.toLong(), 32768L, remaining).toInt())
-                        if (n == 0 || n < -1) davReject(FailureCode.IO, "Invalid observed DAV read")
-                        if (n > 0) { if (n.toLong() > observedLimits.maxPayloadBytes - count) davReject(FailureCode.UNSUPPORTED, "Observed DAV payload cap exhausted"); count += n }
-                        if (n == -1 && ((expectedSize != null && count != expectedSize) || (declared >= 0 && count != declared))) davReject(FailureCode.CHANGED, "Observed DAV response length differs")
-                        n
-                    }
+                    checkBounds(buffer, offset, length); if (length == 0) return 0; if (eof) return -1
+                    return actual.io { readGet(input, buffer, offset, length, budget, count, declared, source).also { if (it > 0) count += it; if (it == -1) eof = true } }
                 }
-                override fun close() { call.close() }
+                override fun close() { runBlocking(Dispatchers.IO) { closeLease(held) } }
             }
-        } catch (e: Throwable) { call.close(); throw e }
+        } catch (error: Throwable) { try { closeLease(held) } catch (_: Throwable) { error.addSuppressed(IllegalStateException("Owned DAV read retirement unconfirmed")) }; throw error }
     }
-    override suspend fun openCreateObserved(request: ObservedPathCreateRequest, retain: suspend (ObservedPathOutput) -> Unit): Outcome<ObservedPathStreamWriter> = davOutcome(request.parent.location) {
+    override suspend fun openReadOwnedObserved(request: ObservedReadRequest, retain: (OwnedObservedRead) -> Unit): Outcome<Unit> {
+        val frozen = try { request.owned() } catch (_: Exception) { return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Invalid owned DAV request")) }
+        if (frozen.maxObservedBytes == 0L || frozen.offsetBytes != 0L || frozen.source.interpretation != observedKind || !accepts(frozen.source.location))
+            return Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Exact owned DAV context unavailable"))
+        val loc = try { remote(frozen.source.location) } catch (error: Exception) { return Outcome.Failed(davFailure(error, false)) }
+        val slot = when (val r = ownedIo.reserve(OwnedIoOperation.READ)) { is Outcome.Success -> r.value; is Outcome.Failed -> return r }
+        val holder = object : OwnedObservedReadOwner(frozen, id, ownedIo, slot) {
+            var held: DavBackendLease? = null; var get: DavOwnedTransport? = null
+            var count = 0L; var declared = -1L; lateinit var input: java.io.InputStream
+            val budget = ObservedRemoteBudget(observedLimits)
+            override fun classifyFailure(error: Exception) = when(error) { is WebDavIoException -> error.failure; is SftpIoException -> error.failure; else -> super.classifyFailure(error) }
+            override suspend fun acquire(): DirectoryEntry {
+                val lease = lease(OwnedIoOperation.OTHER, frozen.source); held = lease
+                val original = propertiesOwned(loc, lease, budget); checkObservedDav(original, frozen.source)
+                val actual = getOwned(lease, loc, frozen.source); get = actual
+                val response = actual.execute(); declared = checkGet(response, loc, frozen.source); input = response.body.byteStream()
+                return original.entry
+            }
+            override suspend fun readActual(buffer: ByteArray, length: Int): Int = get!!.io {
+                readGet(input, buffer, 0, length, budget, count, declared, frozen.source).also { if (it > 0) count += it }
+            }
+            override suspend fun inspectAfter(): DirectoryEntry {
+                get?.let { held!!.retire(it); get = null }
+                return propertiesOwned(loc, held!!, budget).also { checkObservedDav(it, frozen.source, snapshot().readCalls > 0) }.entry
+            }
+            override fun abortActual() { held?.abort() }
+            override suspend fun closeActualAndJoin() { held?.let { closeLease(it) } }
+        }
+        return holder.open(retain)
+    }
+    override suspend fun openCreateObserved(request: ObservedPathCreateRequest, retain: suspend (ObservedPathOutput) -> Unit): Outcome<ObservedPathStreamWriter> = observedDavOutcome(request.parent.location) {
         if (request.interpretation != observedKind) davReject(FailureCode.UNSUPPORTED, "Explicit DAV representation interpretation required")
         val p = remote(request.parent.location)
         if (!p.path.value.endsWith('/')) davReject(FailureCode.INVALID_INPUT, "Exact collection address required")
         val target = remote(p.copy(path = AbsolutePath(p.path.value + DavPaths.encode(request.rawName))))
-        val budget = ObservedRemoteBudget(observedLimits)
-        suspend fun current(location: Location.Remote): WebDavProperties { budget.metadata(); return properties(location) }
-        val original = current(p).entry
-        observedPathMismatch(original, ObservedPathSource(p, request.parent.expected), request.afterOwnDirectoryRead)?.let { throw WebDavIoException(it) }
-        if (original.metadata.type != Metadata.Reported(EntryType.DIRECTORY)) davReject(FailureCode.UNSUPPORTED, "DAV parent must be collection")
-        var count = 0; var complete = false
-        budget.metadata()
-        val listed = list(p) { event -> when (event) {
-            is ListingEvent.Entries -> for (e in event.entries) {
-                if (++count > request.maxDirectoryEntries) davReject(FailureCode.UNSUPPORTED, "DAV complete name scan budget exhausted")
-                if (e.rawName == request.rawName) davReject(FailureCode.CONFLICT, "DAV destination exists")
-            }
-            is ListingEvent.Incomplete -> throw WebDavIoException(event.failure)
-            is ListingEvent.Totals -> complete = true
-        } }
-        if (listed is Outcome.Failed) throw WebDavIoException(listed.failure)
-        if (!complete) davReject(FailureCode.IO, "DAV name scan not complete")
-        observedPathMismatch(current(p).entry, ObservedPathSource(p, request.parent.expected), true)?.let { throw WebDavIoException(it) }
-        synchronized(observedLock) { if (observedWriters >= observedLimits.maxLiveWriters) davReject(FailureCode.UNSUPPORTED, "DAV owned writer bound reached"); observedWriters++ }
-        DavObservedWriter(minOf(request.maxPayloadBytes, observedLimits.maxPayloadBytes),
-            beforeRequest = {
-                observedPathMismatch(current(p).entry, ObservedPathSource(p, request.parent.expected), true)?.let { throw WebDavIoException(it) }
-            }, open = { body -> transports.getValue(p.endpoint.id).requestBody(target, "PUT", mapOf("If-None-Match" to "*"), body) },
-            complete = { response, bodyCount ->
-                var actualAddress = target
-                if (response.code == 201) {
-                    // Capture a safely representable returned address BEFORE scope/metadata validation.
-                    // Attribution only: never resolve it through a different backend or perform IO there.
-                    val returned = response.header("Location")?.let { header ->
-                        runCatching {
-                            require(header.length <= 32768)
-                            val uri = URI(header)
-                            require(uri.rawUserInfo == null && uri.rawQuery == null && uri.rawFragment == null && !uri.isOpaque)
-                            val resolved = URI(DavPaths.url(profiles.getValue(p.endpoint.id), target.path.value).toString()).resolve(uri)
-                            require(resolved.scheme == "https" && resolved.host?.lowercase() == p.endpoint.host.lowercase() &&
-                                (if (resolved.port == -1) 443 else resolved.port) == p.endpoint.port)
-                            val rawPath = uri.rawPath ?: error("Missing path")
-                            DavPaths.validatePath(if (rawPath.startsWith('/')) rawPath else "/$rawPath") // reject dots BEFORE resolve normalization
-                            DavPaths.validatePath(resolved.rawPath)
-                            target.copy(path = AbsolutePath(resolved.rawPath))
-                        }.getOrNull()
+        val held = lease(OwnedIoOperation.WRITER_PREFLIGHT, parent = request.parent, attribution = target, operationId = request.operationId)
+        try {
+            val budget = ObservedRemoteBudget(observedLimits)
+            suspend fun current(location: Location.Remote): WebDavProperties = propertiesOwned(location, held, budget)
+            val original = current(p).entry
+            observedPathMismatch(original, ObservedPathSource(p, request.parent.expected), request.afterOwnDirectoryRead)?.let { throw WebDavIoException(it) }
+            if (original.metadata.type != Metadata.Reported(EntryType.DIRECTORY)) davReject(FailureCode.UNSUPPORTED, "DAV parent must be collection")
+            val names = namesOwned(p, held, budget, request.maxDirectoryEntries)
+            if (request.rawName in names) davReject(FailureCode.CONFLICT, "DAV destination exists")
+            observedPathMismatch(current(p).entry, ObservedPathSource(p, request.parent.expected), true)?.let { throw WebDavIoException(it) }
+            var actualAddress = target
+            DavObservedWriter(minOf(request.maxPayloadBytes, observedLimits.maxPayloadBytes),
+                beforeRequest = {
+                    observedPathMismatch(current(p).entry, ObservedPathSource(p, request.parent.expected), true)?.let { throw WebDavIoException(it) }
+                }, open = { body -> ownedRequest(held, target, "PUT", mapOf("If-None-Match" to "*"), body = body) },
+                abortOwner = held::abort, closeOwner = { closeLease(held) }, retire = held::retire,
+                capture = { response ->
+                    if (response.code == 201) {
+                        // Capture a safely representable returned address BEFORE scope/metadata validation.
+                        // Attribution only: never resolve it through a different backend or perform IO there.
+                        val returned = response.header("Location")?.let { header ->
+                            runCatching {
+                                require(header.length <= 32768)
+                                val uri = URI(header)
+                                require(uri.rawUserInfo == null && uri.rawQuery == null && uri.rawFragment == null && !uri.isOpaque)
+                                val resolved = URI(DavPaths.url(profiles.getValue(p.endpoint.id), target.path.value).toString()).resolve(uri)
+                                require(resolved.scheme == "https" && resolved.host?.lowercase() == p.endpoint.host.lowercase() &&
+                                    (if (resolved.port == -1) 443 else resolved.port) == p.endpoint.port)
+                                val rawPath = uri.rawPath ?: error("Missing path")
+                                DavPaths.validatePath(if (rawPath.startsWith('/')) rawPath else "/$rawPath") // reject dots BEFORE resolve normalization
+                                DavPaths.validatePath(resolved.rawPath)
+                                target.copy(path = AbsolutePath(resolved.rawPath))
+                            }.getOrNull()
+                        }
+                        actualAddress = returned ?: target
+                        withContext(NonCancellable) { retain(ObservedPathOutput(id, request.operationId, actualAddress, interpretation = observedKind)) }
+                        if (response.header("Location") != null && returned == null)
+                            davReject(FailureCode.AMBIGUOUS_OUTCOME, "DAV returned address cannot be safely represented; requested address retained")
                     }
-                    actualAddress = returned ?: target
-                    withContext(NonCancellable) { retain(ObservedPathOutput(id, request.operationId, actualAddress, interpretation = observedKind)) }
-                    if (response.header("Location") != null && returned == null)
-                        davReject(FailureCode.AMBIGUOUS_OUTCOME, "DAV returned address cannot be safely represented; requested address retained")
-                }
-                if (response.code == 412) davReject(FailureCode.CONFLICT, "DAV conditional create found an occupant")
-                davStatus(response, true, setOf(201))
-                if (bodyCount == null) davReject(FailureCode.AMBIGUOUS_OUTCOME, "DAV response arrived without a confirmed complete body sink; returned address retained")
-                // Redirect/location headers never become an alternate IO authority.
-                val locationHeader = response.header("Location")
-                if (locationHeader != null && !DavPaths.samePath(DavPaths.href(profiles.getValue(p.endpoint.id), target, locationHeader).path.value, target.path.value))
-                    davReject(FailureCode.AMBIGUOUS_OUTCOME, "DAV returned a different creation address; original retained")
-                val final = current(actualAddress); checkObservedDav(final, ObservedPathSource(actualAddress, PathObservation.from(final.entry), observedKind))
-                if (final.entry.evidence.sizeBytes.valueOrNull()?.let { it != bodyCount } == true) davReject(FailureCode.AMBIGUOUS_OUTCOME, "DAV stored size differs from completed body")
-                val parentAfter = current(p).entry
-                ObservedPathMutationReceipt(ObservedPathResult(ObservedPathSource(actualAddress, PathObservation.from(final.entry), observedKind), ObservedPathDirectory(p, PathObservation.from(parentAfter)),
-                    listOf(ObservedPathCheck.ORIGINAL_AVAILABLE_FACTS_BEFORE_EFFECT, ObservedPathCheck.EXACT_PARENT_OBSERVATION, ObservedPathCheck.COMPLETE_BOUNDED_NAME_SCAN,
-                        ObservedPathCheck.READ_ACCESS_TIME_MAY_CHANGE, ObservedPathCheck.DAV_NON_COLLECTION_REPRESENTATION_CHECKED, ObservedPathCheck.SINGLE_REQUEST_CONDITIONAL_CREATE,
-                        ObservedPathCheck.DIRECT_NON_ATOMIC_WRITE), streamedBodyBytesWritten = bodyCount))
-            }, released = { synchronized(observedLock) { observedWriters-- } })
+                }, complete = { response, bodyCount ->
+                    if (response.code == 412) davReject(FailureCode.CONFLICT, "DAV conditional create found an occupant")
+                    davStatus(response, true, setOf(201))
+                    if (bodyCount == null) davReject(FailureCode.AMBIGUOUS_OUTCOME, "DAV response arrived without a confirmed complete body sink; returned address retained")
+                    // Redirect/location headers never become an alternate IO authority.
+                    val locationHeader = response.header("Location")
+                    if (locationHeader != null && !DavPaths.samePath(DavPaths.href(profiles.getValue(p.endpoint.id), target, locationHeader).path.value, target.path.value))
+                        davReject(FailureCode.AMBIGUOUS_OUTCOME, "DAV returned a different creation address; original retained")
+                    val final = current(actualAddress); checkObservedDav(final, ObservedPathSource(actualAddress, PathObservation.from(final.entry), observedKind))
+                    if (final.entry.evidence.sizeBytes.valueOrNull()?.let { it != bodyCount } == true) davReject(FailureCode.AMBIGUOUS_OUTCOME, "DAV stored size differs from completed body")
+                    val parentAfter = current(p).entry
+                    ObservedPathMutationReceipt(ObservedPathResult(ObservedPathSource(actualAddress, PathObservation.from(final.entry), observedKind), ObservedPathDirectory(p, PathObservation.from(parentAfter)),
+                        listOf(ObservedPathCheck.ORIGINAL_AVAILABLE_FACTS_BEFORE_EFFECT, ObservedPathCheck.EXACT_PARENT_OBSERVATION, ObservedPathCheck.COMPLETE_BOUNDED_NAME_SCAN,
+                            ObservedPathCheck.READ_ACCESS_TIME_MAY_CHANGE, ObservedPathCheck.DAV_NON_COLLECTION_REPRESENTATION_CHECKED, ObservedPathCheck.SINGLE_REQUEST_CONDITIONAL_CREATE,
+                            ObservedPathCheck.DIRECT_NON_ATOMIC_WRITE), streamedBodyBytesWritten = bodyCount))
+                })
+        } catch (error: Throwable) {
+            try { closeLease(held) } catch (_: Throwable) { error.addSuppressed(IllegalStateException("Owned DAV preflight retirement unconfirmed")) }
+            throw error
+        }
     }
-    override fun close() { transports.values.forEach { it.close() } }
+    override fun close() {
+        val current = synchronized(leaseLock) { ownedClosed = true; leases.keys.toList() }
+        current.forEach { it.abort() }
+        transports.values.forEach { it.close() }
+    }
 }

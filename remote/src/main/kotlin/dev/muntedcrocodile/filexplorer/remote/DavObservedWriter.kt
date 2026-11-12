@@ -14,22 +14,25 @@ import java.util.concurrent.atomic.AtomicBoolean
  * are descendants of task and closeAndJoin waits them. Sink count is exact only after finish. */
 internal class DavObservedWriter(private val cap: Long,
     private val beforeRequest: suspend () -> Unit,
-    private val open: (RequestBody) -> DavCall,
-    private val complete: suspend (okhttp3.Response, Long?) -> ObservedPathMutationReceipt,
-    private val released: () -> Unit) : ObservedPathStreamWriter {
+    private val open: (RequestBody) -> DavOwnedTransport,
+    private val capture: suspend (okhttp3.Response) -> Unit,
+    private val retire: suspend (DavOwnedTransport) -> Unit,
+    private val abortOwner: () -> Unit,
+    private val closeOwner: suspend () -> Unit,
+    private val complete: suspend (okhttp3.Response, Long?) -> ObservedPathMutationReceipt) : ObservedPathStreamWriter {
     private data class Chunk(val bytes: ByteArray, val done: CompletableDeferred<Unit>)
     private val chunks = Channel<Chunk>(1)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutex = Mutex()
     private val stopped = AtomicBoolean()
-    @Volatile private var call: DavCall? = null
+    @Volatile private var call: DavOwnedTransport? = null
     private var task: Deferred<ObservedPathMutationReceipt>? = null
     private var count = 0L
     private var joined = false
     @Volatile private var closeFailure: Throwable? = null
     private fun start(): Deferred<ObservedPathMutationReceipt> {
         check(!stopped.get()) { "DAV writer aborted" }
-        return task ?: scope.async {
+        return task ?: scope.async(start = CoroutineStart.LAZY) {
             var actualCount = 0L; var bodyFinished = false
             val body = object : RequestBody() {
                 override fun contentType(): okhttp3.MediaType? = null
@@ -42,15 +45,19 @@ internal class DavObservedWriter(private val cap: Long,
                     bodyFinished = true
                 }
             }
-            beforeRequest()
-            val actual = open(body); call = actual
-            if (stopped.get()) actual.close()
-            try { val response = actual.executeJoined(); withContext(NonCancellable) { complete(response, if (bodyFinished) actualCount else null) } }
-            finally {
-                try { actual.close() } catch (failure: Throwable) { closeFailure = failure; throw failure }
-                finally { chunks.cancel() }
+            try {
+                check(!stopped.get()) { "DAV stopped before preflight" }
+                beforeRequest()
+                val actual = open(body); call = actual
+                if (stopped.get()) actual.signalClose()
+                val response = actual.execute(capture)
+                retire(actual) // Actual raw/TLS/body retirement before final metadata requests.
+                withContext(NonCancellable) { complete(response, if (bodyFinished) actualCount else null) }
+            } finally {
+                abortOwner() // Revoke/signal actual raw FIRST; body cancellation may flush HTTP cleanup.
+                chunks.cancel()
             }
-        }.also { task = it }
+        }.also { task = it; it.start() }
     }
     override suspend fun write(buffer: ByteArray, offset: Int, length: Int) = mutex.withLock {
         checkBounds(buffer, offset, length); check(!stopped.get())
@@ -77,15 +84,17 @@ internal class DavObservedWriter(private val cap: Long,
         try { active.await() } catch (e: CancellationException) { abort(); throw e }
     }
     override fun abort() {
-        stopped.set(true); chunks.cancel()
-        try { call?.close() } catch (failure: Throwable) { closeFailure = failure; throw failure }
+        stopped.set(true)
+        try { abortOwner(); call?.signalClose() } catch (failure: Throwable) { closeFailure = failure }
+        chunks.cancel()
     }
     override suspend fun closeAndJoin() = withContext(NonCancellable) { mutex.withLock {
         if (!joined) try {
             try { abort() } catch (_: Throwable) { } // signal failure remains sticky below
             task?.join(); scope.cancel()
+            closeOwner()
             closeFailure?.let { throw IllegalStateException("DAV writer closure unconfirmed") }
-            joined = true; released()
+            joined = true
         } catch (failure: Throwable) { closeFailure = failure; throw failure }
     } }
 }

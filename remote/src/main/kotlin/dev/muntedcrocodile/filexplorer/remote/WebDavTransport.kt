@@ -83,6 +83,19 @@ internal class DavTransport(val profile: WebDavProfile) : AutoCloseable {
             return DavCall(client.newCall(builder.build()).also { calls.add(it) }) { call -> synchronized(lock) { calls.remove(call) } }
         }
     }
+    /** Constructed/adopted by the actual backend lease BEFORE execution/credentials/socket
+     * allocation. Derived owned clients have separate pools/dispatchers; legacy is unchanged. */
+    fun ownedRequest(location: Location.Remote, method: String, headers: Map<String, String> = emptyMap(),
+        data: ByteArray? = null, body: RequestBody? = null): DavOwnedTransport {
+        val url = DavPaths.url(profile, location.path.value)
+        return DavOwnedTransport(profile, client, {
+            synchronized(lock) { if (closed) davReject(FailureCode.DISCONNECTED, "DAV backend closed") }
+            val builder = Request.Builder().url(url).header("Accept-Encoding", "identity").header("Cache-Control", "no-store")
+            profile.credentials.acquire().use { builder.header("Authorization", Credentials.basic(it.username, String(it.password), Charsets.UTF_8)) }
+            headers.forEach { (name, value) -> builder.header(name, value) }
+            builder.method(method, body ?: data?.toRequestBody()).build()
+        })
+    }
     override fun close() {
         val current = synchronized(lock) { closed = true; calls.toList() }
         current.forEach { it.cancel() }
