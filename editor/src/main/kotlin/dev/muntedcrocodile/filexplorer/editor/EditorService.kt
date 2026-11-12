@@ -37,6 +37,7 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
     }
     private val ownedReads = java.util.concurrent.ConcurrentHashMap<EditorReadHandle, ReadCustody>()
     private val readLifecycleLock = Any()
+    private val viewerCustody=OwnedObservedViewers(workspace)
     private val saveIssuer = Any()
     private val preparedObserved = java.util.concurrent.ConcurrentHashMap<String, PreparedObservedSave>()
     private val ownedInputs = java.util.concurrent.ConcurrentHashMap<String, OwnedEditorInput>()
@@ -205,6 +206,13 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
     fun observedReadAttention(): List<EditorReadAttention> = ownedReads.values.map {
         EditorReadAttention(it.handle, it.reader?.snapshot(), it.failure)
     }
+    suspend fun openObservedViewer(request:ObservedReadRequest,
+        retain:(ObservedViewerSession)->Unit):Outcome<ObservedViewerSession> {
+        if(unusable||closed.get())return Outcome.Failed(Failure(FailureCode.IO,"Editor owner is unavailable"))
+        return viewerCustody.open(request,retain)
+    }
+    fun observedViewerSessions():List<ObservedViewerSnapshot> = viewerCustody.snapshots()
+    suspend fun closeObservedViewer(id:ObservedViewerId):Outcome<Unit> = viewerCustody.close(id)
     /** Exact concrete failed owner only. Never re-resolve/reopen by address or reset its cap. */
     suspend fun retryObservedReadClose(handle: EditorReadHandle): Outcome<Unit> = withContext(NonCancellable + Dispatchers.IO) { result { mutex.withLock {
         val slot = ownedReads[handle] ?: fail(FailureCode.NOT_FOUND, "Retained reader not found")
@@ -586,6 +594,7 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
                 unusable = true // prevent queued/just-starting acquisitions before shutdown snapshot
                 ownedReads.values.toList()
             }
+            val viewerClosure=viewerCustody.closeAndJoin() // cancel/join before editor mutex / UI ACK wait
             for (slot in active) try { slot.reader?.abort() } catch (_: Throwable) { /* join/closure still required */ }
             for (job in active.mapNotNull { it.operation }.distinct()) {
                 if (job === caller) fail(FailureCode.IO, "Cannot join the calling owned-read operation; close from its external owner")
@@ -597,7 +606,7 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
                     if (outcome is Outcome.Success) ownedReads.remove(slot.handle, slot)
                     else slot.failure = Failure(FailureCode.IO, "Owned reader remains unsettled; editor store ownership retained")
                 }
-                if (ownedReads.isNotEmpty()) fail(FailureCode.IO, "Editor close requires actual reader attention; owner retained")
+                if (ownedReads.isNotEmpty()||viewerClosure is Outcome.Failed) fail(FailureCode.IO, "Editor close requires actual reader attention; owner retained")
                 if (!closed.get()) { store.close(); closed.set(true) }
             }
         }
