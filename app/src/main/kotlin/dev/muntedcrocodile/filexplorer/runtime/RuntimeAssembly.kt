@@ -15,9 +15,20 @@ import java.nio.file.*
 internal class RuntimeAssembly(private val root: () -> Path, private val backends: () -> List<StorageBackend>,
     private val journal: (Path) -> JobJournal, private val keys: CredentialKeys = AndroidKeyStoreKeys(),
     private val checkpoint: suspend (String) -> Unit = {}, private val admissionFault: (String) -> Unit = {},
-    private val beforeClose: suspend (String) -> Unit = {}, override val terminals: ApplicationTerminals? = null) : RuntimeAssembler {
+    private val beforeClose: suspend (String) -> Unit = {}, override val terminals: ApplicationTerminals? = null,
+    private val draftFactory: suspend (Path, (DraftStoreOpening) -> Unit) -> FileDraftStore = { path, retain -> FileDraftStore.open(path, retain) }) : RuntimeAssembler {
     override val jobCustody = ApplicationJobCustody()
     override val ioCustody = ApplicationIoCustody()
+    private val draftOpeningLock = Any()
+    @Volatile private var draftOpening: DraftStoreOpening? = null
+    override val editorOpeningSnapshot: EditorOpeningSnapshot? get() = draftOpening?.snapshot()
+    private fun requireReleasedDraftOpening() = synchronized(draftOpeningLock) {
+        if (draftOpening?.snapshot()?.state?.let { it != EditorOpeningState.CLOSED } == true) throw RuntimeUnavailable()
+    }
+    private fun captureDraftOpening(actual: DraftStoreOpening) = synchronized(draftOpeningLock) {
+        requireReleasedDraftOpening()
+        draftOpening = actual
+    }
     companion object {
         fun android(context: Context): RuntimeAssembly {
             val app = context.applicationContext
@@ -39,6 +50,7 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
             return withContext(Dispatchers.IO) {
                 val owned = ResourceStack(beforeClose)
                 try {
+                    requireReleasedDraftOpening() // Before a new global root/factory can have effects.
                     val ioLease = ioCustody.reserve().value()
                     owned.add("backend-io") { ioCustody.releaseIfEmpty(ioLease).value() }
                     val private = PrivateRuntimeRoot(root()); owned.add("root") { private.close() }; checkpoint("root")
@@ -54,7 +66,14 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                     val registry = BackendRegistry(actualBackends)
                     val jobs = AttachedJobs(configuration.jobs)
                     val files = BackendFileWorkspace(registry, jobs)
-                    val drafts = FileDraftStore(private.directory("drafts")); owned.add("drafts") { drafts.close() }
+                    val drafts = draftFactory(private.directory("drafts")) { opening ->
+                        captureDraftOpening(opening) // Actual holder before draft constructor IO.
+                        owned.add("drafts-opening") {
+                            if (opening.closeAndJoin() !is Outcome.Success) throw RuntimeUnavailable()
+                        }
+                    }
+                    owned.add("drafts") { drafts.close() }
+                    owned.remove("drafts-opening") // Completed-store closer is registered first.
                     val editor = EditorService(files, drafts, configuration.editor)
                     owned.remove("drafts"); owned.add("editor") { editor.close() }; checkpoint("editor")
                     val ids = editor.drafts().value(); require(ids.size <= 256)
@@ -122,7 +141,7 @@ internal class ResourceStack(private val beforeClose: suspend (String) -> Unit =
     fun remove(name: String) { closers.remove(name) }
     suspend fun close() {
         var failed = false
-        val order = listOf("operations", "workspace", "workspace-store", "editor", "drafts", "jobs", "archives", "remotes", "backend-io", "connections", "journal", "root")
+        val order = listOf("operations", "workspace", "workspace-store", "editor", "drafts", "drafts-opening", "jobs", "archives", "remotes", "backend-io", "connections", "journal", "root")
         for (name in order) {
             val close = closers[name] ?: continue
             if (name == "root" && failed) continue // retain global exclusion if some ownership is uncertain

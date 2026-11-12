@@ -48,6 +48,7 @@ internal fun interface RuntimeAssembler {
     val terminals: ApplicationTerminals? get() = null
     val jobCustody: ApplicationJobCustody? get() = null
     val ioCustody: ApplicationIoCustody? get() = null
+    val editorOpeningSnapshot: EditorOpeningSnapshot? get() = null
     suspend fun assemble(configuration: RuntimeConfiguration): ApplicationRuntime
 }
 
@@ -66,6 +67,9 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
         assembler.jobCustody?.inspect(limit) ?: Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Job custody integration unavailable"))
     fun inspectOwnedIo(limit: Int = 128): Outcome<ApplicationIoInspection> =
         assembler.ioCustody?.inspect(limit) ?: Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Backend IO custody integration unavailable"))
+    /** Actual original factory facts remain accessible after failed assembly or shutdown.
+     * No private path, close/retry capability or reconstructed store is exposed. */
+    fun inspectEditorOpening(): EditorOpeningSnapshot? = assembler.editorOpeningSnapshot
     suspend fun acknowledgeJobAddressFacts(inspection: ApplicationJobInspection, disposition: AddressFactDisposition): Outcome<JobCustodyDispositionReceipt> =
         assembler.jobCustody?.acknowledgeFacts(inspection, disposition) ?: Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Job custody integration unavailable"))
     /** Metadata/read-only reconciliation from the ORIGINAL retained model, even after services close. */
@@ -89,6 +93,8 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
             }
             if (assembler.jobCustody?.holdsOwner() == true) return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT, "Prior job owner/address custody is retained"))
             if (assembler.ioCustody?.holdsOwner() == true) return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT, "Prior actual backend IO ownership is retained"))
+            if (assembler.editorOpeningSnapshot?.state?.let { it != EditorOpeningState.CLOSED } == true)
+                return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT, "Original private draft opening remains retained"))
             mutable.value = RuntimeStatus(RuntimePhase.OPENING, configuration)
             try {
                 val runtime = assembler.assemble(configuration)
