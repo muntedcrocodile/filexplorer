@@ -11,6 +11,11 @@ import java.util.UUID
 
 /** Opt-in actual protocol bytes. No synthetic transport success or Android execution. */
 class ObservedRemoteFixtureTest {
+    companion object {
+        // Actual failed owners, not just their copied facts, remain held until worker exit.
+        // Exit/reset is NOT a successful production close or reconciliation acknowledgement.
+        private val rejectedCustody = java.util.concurrent.CopyOnWriteArrayList<Pair<StorageBackend, ObservedPathStreamWriter>>()
+    }
     private lateinit var state: Path
     private val owned = ArrayList<AutoCloseable>()
     private data class Fixture(val backend: StorageBackend, val root: Location.Remote, val disk: Path, val kind: ObservedPathInterpretation)
@@ -128,18 +133,49 @@ class ObservedRemoteFixtureTest {
         }
     }
     @Test fun rejectedKnownResultDeliveryRetainsActualFileAndJoinedWriterNeverReplaysOrDeletes() = runBlocking {
-        for (protocol in listOf(RemoteProtocol.SFTP, RemoteProtocol.SMB3, RemoteProtocol.HTTPS_WEBDAV)) {
+        val notes = ArrayList<String>()
+        try { for (protocol in listOf(RemoteProtocol.SFTP, RemoteProtocol.SMB3, RemoteProtocol.HTTPS_WEBDAV)) {
             val f = fixture(protocol); val name = "capture-${UUID.randomUUID()}"; var actual: ObservedPathOutput? = null
-            val writer = f.backend.openCreateObserved(ObservedPathCreateRequest(parent(f), name, "capture-op", f.kind, 10000, 100)) {
+            val chosenParent = parent(f)
+            val writer = f.backend.openCreateObserved(ObservedPathCreateRequest(chosenParent, name, "capture-op", f.kind, 10000, 100)) {
                 actual = it; throw java.io.IOException("Injected journal-result custody failure")
             }.ok()
+            var closeFailure: Exception? = null
             try {
                 try { writer.write("bytes".toByteArray()); writer.finish(); fail("Callback failure cannot become success") } catch (_: Exception) { }
                 assertNotNull(actual); assertEquals("capture-op", actual!!.operationId); assertEquals(f.backend.id, actual!!.backendId)
-                assertTrue(Files.exists(f.disk.resolve(name)))
-            } finally { writer.abort(); writer.closeAndJoin() }
+                assertEquals(child(f, name), actual!!.location); assertTrue(Files.exists(f.disk.resolve(name)))
+            } finally {
+                writer.abort()
+                try { writer.closeAndJoin() } catch (error: Exception) { closeFailure = error; rejectedCustody += f.backend to writer }
+            }
+            val bytes = Files.readAllBytes(f.disk.resolve(name))
+            val names = Files.list(f.disk).use { files -> files.map { it.fileName.toString() }.toList().toSet() }
+            val inspector = f.backend as OwnedIoInspection
+            if (protocol == RemoteProtocol.HTTPS_WEBDAV) {
+                // A known-result callback failure is sticky even after native cleanup. Never
+                // turn repeated close/no-op or a still-existing file into healthy closure.
+                assertNotNull(closeFailure); assertTrue(closeFailure is WebDavIoException)
+                assertEquals(FailureCode.AMBIGUOUS_OUTCOME, (closeFailure as WebDavIoException).failure.code)
+                val first = inspector.inspectOwnedIo().ok(); assertFalse(first.truncated)
+                val held = first.entries.single()
+                assertEquals(ObservedReadState.CLOSE_FAILED, held.phase); assertNotNull(held.cleanupFailure)
+                assertEquals("capture-op", held.operationId); assertEquals(actual!!.location, held.attribution); assertEquals(chosenParent, held.parent)
+                repeat(2) {
+                    try { writer.closeAndJoin(); fail("Failed owner must remain failed") } catch (_: Exception) { }
+                    val again = inspector.inspectOwnedIo().ok().entries.single()
+                    assertEquals(held.owner, again.owner); assertEquals(ObservedReadState.CLOSE_FAILED, again.phase)
+                }
+                notes += "protocol=$protocol actual=${actual!!.location} operation=capture-op owner=${held.owner.value} phase=CLOSE_FAILED retainedActualOwner=true noHealthyCloseClaim=true"
+            } else {
+                assertNull(closeFailure); assertTrue(inspector.inspectOwnedIo().ok().entries.isEmpty())
+                notes += "protocol=$protocol actual=${actual!!.location} operation=capture-op closeAndJoinReturned=true inspectorEmpty=true"
+            }
+            try { writer.write("MUST NOT REPLAY".toByteArray()); fail("Stopped writer must refuse") } catch (_: Exception) { }
+            assertArrayEquals(bytes, Files.readAllBytes(f.disk.resolve(name)))
+            assertEquals(names, Files.list(f.disk).use { files -> files.map { it.fileName.toString() }.toList().toSet() })
             assertTrue(Files.exists(f.disk.resolve(name)))
-        }
+        } } finally { Files.write(Paths.get("/tmp/test.txt"), notes) }
     }
     @Test fun nonmutatingOpenCanBeAbandonedAndChangedRegularPathBeforeTruncateRetainsBothFiles() = runBlocking {
         for (protocol in listOf(RemoteProtocol.SFTP, RemoteProtocol.SMB3)) {
