@@ -70,7 +70,9 @@ internal class SftpClientOpening internal constructor() {
     }
     /** Pure actual-reference capture BEFORE any consumer/Required callback. */
     fun captureConnection(actual: SftpConnection) = synchronized(lock) {
-        check(begun && !finished && state != null && client == null); client = actual
+        check(begun && !finished && client == null)
+        actual.requireOpeningState(checkNotNull(state), checkNotNull(socket))
+        client = actual
     }
     fun constructorReturned(actual: SftpConnection) {
         synchronized(lock) {

@@ -56,9 +56,17 @@ internal suspend fun <T> blocking(cancel: () -> Unit, action: () -> T): T = susp
     })
 }
 
+/** Internal observation seam, fixed no-op in production. Never an admission issuer. */
+internal fun interface SftpOpeningHook {
+    fun captured(actual: SftpConnection, state: SftpOwnedState, socket: OwnedSshSocket)
+    companion object { val NONE = SftpOpeningHook { _, _, _ -> } }
+}
+
 /** Null is deliberately the original legacy branch, never owned/witness authority. */
 private sealed class OwnedSftpMode(val state: SftpOwnedState) {
-    class OwnedIo(val custody: SftpOwnedCustody.Reservation, state: SftpOwnedState) : OwnedSftpMode(state)
+    class OwnedIo(val custody: SftpOwnedCustody.Reservation, state: SftpOwnedState,
+        val opening: SftpClientOpening? = null, val capture: ((SftpConnection) -> Unit)? = null,
+        val hook: SftpOpeningHook = SftpOpeningHook.NONE) : OwnedSftpMode(state)
     class Witnessed(val required: SftpNamespaceOwner.Required, state: SftpOwnedState) : OwnedSftpMode(state)
 }
 
@@ -73,6 +81,36 @@ internal class SftpConnection private constructor(private val profile: SftpProfi
             try { return SftpConnection(profile,released,OwnedSftpMode.OwnedIo(reservation,state)) }
             catch(failure:Exception) { state.constructionFailed(reservation::held,reservation::retire);throw failure }
         }
+        /** Central allocator's already-reserved actual opening, not another allocator.
+         * Partial construction is HELD even when old state cleanup reports retired. */
+        internal fun owned(profile: SftpProfile, released: (SftpConnection) -> Unit,
+            held: SftpOwnedCustody, opening: SftpClientOpening,
+            capture: (SftpConnection) -> Unit, hook: SftpOpeningHook = SftpOpeningHook.NONE): SftpConnection {
+            opening.beginAcquisition()
+            var reservation: SftpOwnedCustody.Reservation? = null
+            var state: SftpOwnedState? = null
+            try {
+                val actualReservation = held.reserve().also { reservation = it }
+                val socket = held.socket().also { opening.captureSocket(it) }
+                val actualState = SftpOwnedState(socket).also { state = it; opening.captureState(it) }
+                val actual = SftpConnection(profile, released,
+                    OwnedSftpMode.OwnedIo(actualReservation, actualState, opening, capture, hook))
+                opening.constructorReturned(actual)
+                return actual
+            } catch (primary: Throwable) {
+                // Never replace the original cancellation/failure with cleanup failure.
+                try { opening.constructionFailed(primary) }
+                catch (_: Throwable) { /* primary and captured refs precede close scheduling */ }
+                val actualState = state
+                val actualReservation = reservation
+                if (actualState != null && actualReservation != null) {
+                    try { actualState.constructionFailed(actualReservation::held, actualReservation::retire) }
+                    catch (_: Throwable) { /* opening retains original actual refs and primary */ }
+                }
+                // No no-effect inference from a throwing allocator without an actual ref.
+                throw primary
+            }
+        }
         internal fun witnessed(profile:SftpProfile,released:(SftpConnection)->Unit,required:SftpNamespaceOwner.Required):SftpConnection {
             val state=SftpOwnedState(required.newSocket())
             try { return SftpConnection(profile,released,OwnedSftpMode.Witnessed(required,state)) }
@@ -80,7 +118,21 @@ internal class SftpConnection private constructor(private val profile: SftpProfi
         }
     }
     // Canonical actual-object registration is pure and precedes SSHJ construction/network.
-    init { (mode as? OwnedSftpMode.OwnedIo)?.custody?.attach(this) }
+    init {
+        (mode as? OwnedSftpMode.OwnedIo)?.let { selected ->
+            selected.custody.attach(this)
+            selected.opening?.let { opening ->
+                opening.captureConnection(this)
+                selected.hook.captured(this, selected.state, selected.state.socket)
+                selected.capture?.invoke(this)
+            }
+        }
+    }
+    /** Pure check against this FINAL client's private constructor mode, not caller facts.
+     * The first-init hook precedes socket val initialization; use mode.state.socket. */
+    internal fun requireOpeningState(expected: SftpOwnedState, socket: OwnedSshSocket) {
+        check(mode != null && mode.state === expected && mode.state.socket === socket)
+    }
     private val socket:Socket = mode?.state?.socket ?: Socket()
     private val requiredWitness get()=(mode as? OwnedSftpMode.Witnessed)?.required
     private val closed = AtomicBoolean()
