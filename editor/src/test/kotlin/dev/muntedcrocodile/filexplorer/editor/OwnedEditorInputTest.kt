@@ -19,7 +19,7 @@ class OwnedEditorInputTest {
   try{executor.submit{release.await()};val state=root.resolve("drafts");val store=FileDraftStore(state,io);val caller=Caller();val bytes="original immutable bytes".toByteArray();var retained:OwnedEditorInput?=null
    val operation=async(caller){store.stageOwned(bytes){retained=it;bytes.fill(0)}}
    caller.next().run()
-   try{store.close();fail("Store released owner while actual preparation was queued")}catch(_:EditorFailure){}
+   try{store.close();fail("Store released owner while actual preparation was queued")}catch(_:java.io.IOException){}
    release.countDown();while(!operation.isCompleted){caller.next().run()}
    val input=operation.await();assertTrue(bytes.all{it==0.toByte()});assertEquals(EditorInputPhase.SEALED,retained!!.snapshot().phase)
    assertArrayEquals("original immutable bytes".toByteArray(),Files.readAllBytes(Paths.get((input.location as Location.Local).navigationPath.value)));store.validate(input);store.close()

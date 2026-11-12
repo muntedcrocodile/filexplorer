@@ -24,7 +24,8 @@ interface OwnedEditorInput { fun snapshot(): EditorInputSnapshot }
  * entries. The custody intent is fsynced BEFORE creating its unique input. Reopened descriptors
  * are retention facts, not adopted immutable-file authority: validation/actual evidence is still
  * mandatory. Same-UID hostile races are outside this private-directory trust boundary. */
-internal class PrivateInputCustody(private val root: Path, private val io: CoroutineDispatcher) {
+internal class PrivateInputCustody(private val root: Path, private val io: CoroutineDispatcher,
+    private val opening: DraftStoreOpening) {
     private class Owner(val planned: PrivateEditorInput, recovered: Boolean = false) : OwnedEditorInput {
         @Volatile var state = EditorInputSnapshot(planned.id, EditorInputPhase.PREPARING, planned.bytes, null, recovered, null)
         @Volatile var file: FileChannel? = null
@@ -61,7 +62,7 @@ internal class PrivateInputCustody(private val root: Path, private val io: Corou
         }
     }
     init {
-        Files.newDirectoryStream(root, "input-custody-*.bin").use { entries ->
+        opening.queryDirectory("input-custody-*.bin") { entries ->
             for (entry in entries) {
                 require(owners.size < 64) { "Private input custody capacity exceeded" }
                 val owner = load(entry)
@@ -80,10 +81,10 @@ internal class PrivateInputCustody(private val root: Path, private val io: Corou
             fail(FailureCode.IO, "Private input work/closure is unsettled; store owner retained")
         closed=true
     }
-    suspend fun stage(bytes: ByteArray, retain: (OwnedEditorInput) -> Unit): PrivateEditorInput {
-        require(bytes.size <= 64 * 1024 * 1024)
+    /** Takes an already-owned copy frozen by FileDraftStore BEFORE its operation scope. */
+    suspend fun stageFrozen(owned: ByteArray, retain: (OwnedEditorInput) -> Unit): PrivateEditorInput {
+        require(owned.size <= 64 * 1024 * 1024)
         if (closed || uncertainChannelClose) fail(FailureCode.IO, "Private input owner is closed or unsettled")
-        val owned = bytes.copyOf() // BEFORE first suspension; caller buffer is never wiped
         try {
             val id = UUID.randomUUID().toString()
             val planned = PrivateEditorInput(id, Location.Local(AbsolutePath(input(id).toAbsolutePath().toString())), sha(owned), owned.size.toLong())
@@ -191,9 +192,10 @@ internal class PrivateInputCustody(private val root: Path, private val io: Corou
         syncRoot()
     }
     private fun load(path: Path): Owner {
-        val bytes = FileChannel.open(path, READ, LinkOption.NOFOLLOW_LINKS).use { file ->
-            require(file.size() in 36..4096)
-            val buffer = ByteBuffer.allocate(file.size().toInt()); while (buffer.hasRemaining()) require(file.read(buffer) > 0)
+        val bytes = opening.queryFile(path,arrayOf<OpenOption>(READ,LinkOption.NOFOLLOW_LINKS)) { file ->
+            val count=file.size();require(count in 36..4096)
+            val buffer = ByteBuffer.allocate(count.toInt()); while (buffer.hasRemaining()) require(file.read(buffer) > 0)
+            require(file.read(ByteBuffer.allocate(1)) == -1)
             buffer.array()
         }
         val payload = bytes.copyOfRange(32, bytes.size)

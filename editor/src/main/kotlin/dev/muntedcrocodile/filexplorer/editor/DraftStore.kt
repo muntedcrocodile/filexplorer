@@ -47,54 +47,87 @@ internal fun sha(bytes: ByteArray) = Digest(ChecksumAlgorithm.SHA256, MessageDig
 
 /** Use an app-private root with an existing durable parent. Lifetime lock excludes duplicate owners.
  * Private staging addresses use exact local locations solely for consumption by FileWorkspace jobs. */
-class FileDraftStore internal constructor(private val root: Path, inputIo: CoroutineDispatcher) : DraftStore {
-    constructor(root: Path) : this(root, Dispatchers.IO)
-    private val owner: FileChannel
-    private val lock: java.nio.channels.FileLock
-    private val inputCustody: PrivateInputCustody
+class FileDraftStore internal constructor(private val root: Path, inputIo: CoroutineDispatcher,
+    private val opening: DraftStoreOpening) : DraftStore {
+    constructor(root: Path) : this(root, Dispatchers.IO, DraftStoreOpening(root))
+    internal constructor(root: Path, inputIo: CoroutineDispatcher) : this(root,inputIo,DraftStoreOpening(root))
+    private var inputCustody: PrivateInputCustody? = null
+    private fun inputs() = inputCustody ?: fail(FailureCode.IO,"Private draft construction did not complete")
     init {
-        val parent = root.toAbsolutePath().parent
-        require(parent != null && Files.isDirectory(parent))
-        if (!Files.exists(root)) Files.createDirectory(root)
-        Files.setPosixFilePermissions(root, java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))
-        sync(parent)
-        owner = FileChannel.open(root.resolve("owner.lock"), CREATE, WRITE)
-        try { lock = owner.tryLock() ?: error("Draft store already owned") } catch (e: Exception) { owner.close(); throw e }
-        try { inputCustody = PrivateInputCustody(root, inputIo) } catch (error: Throwable) {
-            try { lock.release() } finally { owner.close() }; throw error
+        opening.attach(this)
+        try {
+            opening.initializeRoot()
+            inputCustody = PrivateInputCustody(root,inputIo,opening)
+            opening.completed()
+        } catch(error:Throwable) { opening.failed(error); throw error }
+    }
+    companion object {
+        /** Retain actual opening BEFORE dispatch/root/cursor/manifest/owner-FD IO. Parent keeps
+         * this closer until completed store registration; cancellation never discards custody. */
+        suspend fun open(root: Path, retain: (DraftStoreOpening) -> Unit): FileDraftStore =
+            openOwned(root,Dispatchers.IO,NioDraftOpeningIo,retain)
+        internal suspend fun openOwned(root: Path,inputIo: CoroutineDispatcher,io: DraftOpeningIo,
+            retain: (DraftStoreOpening) -> Unit): FileDraftStore {
+            val opening=DraftStoreOpening(root,io)
+            try {
+                retain(opening)
+                return withContext(inputIo) {
+                    opening.factory(currentCoroutineContext()[Job]!!)
+                    FileDraftStore(root,inputIo,opening)
+                }
+            } catch(primary:Throwable) {
+                withContext(NonCancellable+Dispatchers.IO) {
+                    if(opening.closeAndJoin() is Outcome.Failed)opening.attachRetention(primary)
+                }
+                throw primary
+            }
         }
     }
-    private fun sync(path: Path) { FileChannel.open(path, READ).use { it.force(true) } }
+    private suspend fun <T> state(action:suspend()->T):T = withContext(Dispatchers.IO) {
+        val token=opening.begin(currentCoroutineContext()[Job])
+        try{action()}finally{opening.end(token)}
+    }
+    private fun sync(path: Path) { opening.queryFile(path,arrayOf<OpenOption>(READ)){it.force(true)} }
+    internal fun closeInputCustody() { inputCustody?.closeCustody() }
     private fun record(id: DraftId) = root.resolve("draft-${id.value}.bin")
     private fun input(id: String): Path { UUID.fromString(id); return root.resolve("input-$id.bin") }
-    override suspend fun ids(): List<DraftId> = withContext(Dispatchers.IO) {
-        Files.newDirectoryStream(root, "draft-*.bin").use { stream -> stream.map { DraftId(it.fileName.toString().removePrefix("draft-").removeSuffix(".bin")) } }
+    override suspend fun ids(): List<DraftId> = state {
+        opening.queryDirectory("draft-*.bin") { stream -> stream.map { DraftId(it.fileName.toString().removePrefix("draft-").removeSuffix(".bin")) } }
     }
-    override suspend fun load(id: DraftId): DraftRecord? = withContext(Dispatchers.IO) {
+    override suspend fun load(id: DraftId): DraftRecord? = state {
         val path = record(id)
         if (!Files.exists(path)) null else {
-            require(Files.size(path) <= DraftCodec.MAX_BYTES)
-            DraftCodec.decode(Files.readAllBytes(path)).also { require(it.id == id) }
+            val context=currentCoroutineContext()
+            val bytes=opening.queryFile(path,arrayOf<OpenOption>(READ,LinkOption.NOFOLLOW_LINKS)){file->
+                val count=file.size();require(count in 36..DraftCodec.MAX_BYTES)
+                val buffer=ByteBuffer.allocate(count.toInt())
+                while(buffer.hasRemaining()){context.ensureActive();require(file.read(buffer)>0)}
+                context.ensureActive();require(file.read(ByteBuffer.allocate(1)) == -1)
+                buffer.array()
+            }
+            DraftCodec.decode(bytes).also { require(it.id == id) }
         }
     }
-    override suspend fun commit(record: DraftRecord) = withContext(Dispatchers.IO) {
+    override suspend fun commit(record: DraftRecord) = state {
         val bytes = DraftCodec.encode(record)
         val pending = root.resolve("pending-${UUID.randomUUID()}")
-        FileChannel.open(pending, CREATE_NEW, WRITE).use { file ->
+        val context=currentCoroutineContext()
+        opening.queryFile(pending,arrayOf<OpenOption>(CREATE_NEW,WRITE,LinkOption.NOFOLLOW_LINKS)) { file ->
             Files.setPosixFilePermissions(pending, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))
             val buffer = ByteBuffer.wrap(bytes)
-            while (buffer.hasRemaining()) { currentCoroutineContext().ensureActive(); file.write(buffer) }
+            while (buffer.hasRemaining()) { context.ensureActive(); file.write(buffer) }
             file.force(true)
         }
         Files.move(pending, record(record.id), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
         sync(root)
     }
-    override suspend fun stage(bytes: ByteArray): PrivateEditorInput = withContext(Dispatchers.IO) {
+    override suspend fun stage(bytes: ByteArray): PrivateEditorInput = state {
         val id = UUID.randomUUID().toString(); val path = input(id)
-        FileChannel.open(path, CREATE_NEW, WRITE).use { file ->
+        val context=currentCoroutineContext()
+        opening.queryFile(path,arrayOf<OpenOption>(CREATE_NEW,WRITE,LinkOption.NOFOLLOW_LINKS)) { file ->
             var offset = 0
             while (offset < bytes.size) {
-                currentCoroutineContext().ensureActive()
+                context.ensureActive()
                 val count = minOf(64 * 1024, bytes.size - offset); val buffer = ByteBuffer.wrap(bytes, offset, count)
                 while (buffer.hasRemaining()) file.write(buffer)
                 offset += count
@@ -106,24 +139,31 @@ class FileDraftStore internal constructor(private val root: Path, inputIo: Corou
         sync(root)
         PrivateEditorInput(id, Location.Local(AbsolutePath(path.toAbsolutePath().toString())), sha(bytes), bytes.size.toLong())
     }
-    override suspend fun stageOwned(bytes: ByteArray, retain: (OwnedEditorInput) -> Unit) = inputCustody.stage(bytes, retain)
-    override fun inputPreparations() = inputCustody.snapshots()
-    override suspend fun validate(input: PrivateEditorInput) = withContext(Dispatchers.IO) {
+    override suspend fun stageOwned(bytes: ByteArray, retain: (OwnedEditorInput) -> Unit):PrivateEditorInput {
+        opening.available();require(bytes.size<=64*1024*1024)
+        val owned=bytes.copyOf() // freeze before even entering the per-operation coroutine scope
+        try{return coroutineScope {
+            val token=opening.begin(currentCoroutineContext()[Job])
+            try{inputs().stageFrozen(owned,retain)}finally{opening.end(token)}
+        }}finally{owned.fill(0)}
+    }
+    override fun inputPreparations() = inputs().snapshots()
+    override suspend fun validate(input: PrivateEditorInput) = state {
         val context=currentCoroutineContext()
-        if(inputCustody.validateOwned(input){context.ensureActive()})return@withContext
+        if(inputs().validateOwned(input){context.ensureActive()})return@state
         val path = input(input.id)
         require(input.location == Location.Local(AbsolutePath(path.toAbsolutePath().toString())))
         if (Files.size(path) != input.bytes) fail(FailureCode.CHANGED, "Private editor input length changed")
         val digest = MessageDigest.getInstance("SHA-256")
-        FileChannel.open(path, READ).use { file ->
+        opening.queryFile(path,arrayOf<OpenOption>(READ,LinkOption.NOFOLLOW_LINKS)) { file ->
             val buffer = ByteBuffer.allocate(64 * 1024)
-            while (true) { currentCoroutineContext().ensureActive(); val n = file.read(buffer); if (n < 0) break; buffer.flip(); digest.update(buffer); buffer.clear() }
+            while (true) { context.ensureActive(); val n = file.read(buffer); if (n < 0) break; buffer.flip(); digest.update(buffer); buffer.clear() }
         }
         if (Digest(ChecksumAlgorithm.SHA256, digest.digest().joinToString("") { "%02x".format(it) }) != input.digest)
             fail(FailureCode.CHANGED, "Private editor input digest changed")
     }
-    override suspend fun release(input: PrivateEditorInput) = withContext(Dispatchers.IO) {
-        inputCustody.requireReleasable(input); validate(input); Files.delete(input(input.id)); sync(root); inputCustody.released(input)
+    override suspend fun release(input: PrivateEditorInput) = state {
+        inputs().requireReleasable(input); validate(input); Files.delete(input(input.id)); sync(root); inputs().released(input)
     }
-    override fun close() { inputCustody.closeCustody(); try { lock.release() } finally { owner.close() } }
+    override fun close() { opening.closeSynchronously() }
 }

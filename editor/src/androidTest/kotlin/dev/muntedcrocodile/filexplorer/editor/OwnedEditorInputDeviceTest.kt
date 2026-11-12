@@ -18,7 +18,15 @@ class OwnedEditorInputDeviceTest : InstrumentationTestCase() {
         var store: FileDraftStore? = null
         try {
             val state = File(root,"drafts").toPath(); val original = "private UTF8 café\r\n".toByteArray()
-            val caller = original.copyOf(); store = FileDraftStore(state)
+            val caller = original.copyOf(); var opening: DraftStoreOpening? = null
+            store = FileDraftStore.open(state) {
+                opening=it
+                assertFalse(Files.exists(state))
+                assertEquals(EditorOpeningState.OPENING,it.snapshot().state)
+                assertEquals(EditorStoreExclusion.NOT_ACQUIRED,it.snapshot().exclusion)
+            }
+            assertEquals(EditorOpeningState.OPEN,opening!!.snapshot().state)
+            assertTrue(opening!!.snapshot().ownerChannelRetained)
             var owner: OwnedEditorInput? = null
             val input = store.stageOwned(caller) { owner = it; caller.fill(0) }
             assertTrue(caller.all { it == 0.toByte() }); assertEquals(EditorInputPhase.SEALED,owner!!.snapshot().phase)
@@ -28,7 +36,10 @@ class OwnedEditorInputDeviceTest : InstrumentationTestCase() {
             assertNotNull(actual.evidence.objectToken); assertNotNull(actual.evidence.revisionToken)
             assertEquals(input.bytes,actual.evidence.sizeBytes.valueOrNull())
             assertTrue(original.contentEquals(Files.readAllBytes(Paths.get((input.location as Location.Local).navigationPath.value))))
-            store.validate(input); store.close(); store = FileDraftStore(state)
+            store.validate(input); store.close()
+            assertEquals(EditorOpeningState.CLOSED,opening!!.snapshot().state)
+            assertFalse(opening!!.snapshot().ownerChannelRetained)
+            store = FileDraftStore.open(state) { opening=it }
             val reopened = store.inputPreparations().single(); assertTrue(reopened.recovered); assertEquals(input,reopened.input)
             store.validate(input)
         } finally { store?.close(); root.deleteRecursively() }
