@@ -1,0 +1,144 @@
+package dev.muntedcrocodile.filexplorer.storage
+
+import dev.muntedcrocodile.filexplorer.core.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.io.IOException
+import java.util.UUID
+
+/** Lifecycle implementation, not a legacy reader adapter. Concrete acquisition MUST adopt
+ * actual resources into this object before further suspension, and actual closure must join
+ * all its work. Construct through a reserved backend slot before invoking retain/open. */
+abstract class OwnedObservedReadOwner(request: ObservedReadRequest,
+    private val backendId: String, private val registry: OwnedIoRegistry,
+    private val slot: OwnedIoRegistry.Slot) : OwnedObservedRead {
+    private val request = request.owned()
+    final override val id = ObservedReadId(UUID.randomUUID().toString())
+    private val lock = Any()
+    private val calls = Mutex()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var current = ObservedReadSnapshot(id, this.request, ObservedReadState.OPENING)
+    private var task: Deferred<*>? = null
+    private var stopped = false
+    private var started = false
+    private var poisoned = false
+    private var closeFailure: Failure? = null
+    private var before: DirectoryEntry? = null
+    init {
+        require(this.request.maxObservedBytes > 0 && this.request.offsetBytes == 0L)
+        registry.attach(slot) { val state = snapshot(); OwnedIoCustodyFact(slot.id, backendId,
+            OwnedIoOperation.READ, null, state, state.request.source, null, state.request.source.location,
+            state.state, if (state.state == ObservedReadState.CLOSE_FAILED) state.failure else null) }
+    }
+    protected abstract suspend fun acquire(): DirectoryEntry
+    protected abstract suspend fun readActual(buffer: ByteArray, length: Int): Int
+    protected abstract suspend fun inspectAfter(): DirectoryEntry
+    protected abstract fun abortActual()
+    protected abstract suspend fun closeActualAndJoin()
+    final override fun snapshot(): ObservedReadSnapshot = synchronized(lock) { current.copy(request = request.owned()) }
+    private fun failed(message: String) = Failure(FailureCode.IO, message)
+    private fun change(block: (ObservedReadSnapshot) -> ObservedReadSnapshot) = synchronized(lock) { current = block(current) }
+    /** Must be called before any acquisition. Callback cannot start a task reentrantly. */
+    suspend fun open(retain: (OwnedObservedRead) -> Unit): Outcome<Unit> {
+        try {
+            retain(this)
+            calls.withLock {
+                synchronized(lock) { check(!started && !stopped); started = true }
+                perform {
+                    val entry = acquire()
+                    observedPathMismatch(entry, request.source)?.let { throw StorageFailure(it) }
+                    synchronized(lock) { if (stopped) throw StorageFailure(Failure(FailureCode.CANCELLED, "Owned opening stopped")) }
+                    before = entry
+                    change { it.copy(state = if (stopped) ObservedReadState.CLOSING else ObservedReadState.OPEN) }
+                }
+            }
+            return Outcome.Success(Unit)
+        } catch (cancel: CancellationException) {
+            abort(); withContext(NonCancellable) { closeAndJoin() }; throw cancel
+        } catch (error: Exception) {
+            val reason = if (error is StorageFailure) error.failure else failed("Owned read acquisition failed")
+            change { it.copy(failure = reason) }
+            withContext(NonCancellable) { closeAndJoin() }
+            return Outcome.Failed(reason)
+        }
+    }
+    private suspend fun <T> perform(action: suspend () -> T): T {
+        val actual = synchronized(lock) {
+            check(!stopped)
+            scope.async(start = CoroutineStart.LAZY) { synchronized(lock) { check(!stopped) }; action() }.also { task = it }
+        }
+        try { actual.start(); return actual.await() }
+        catch (cancel: CancellationException) { abort(); throw cancel }
+        finally { withContext(NonCancellable) { actual.join() }; synchronized(lock) { if (task === actual) task = null } }
+    }
+    final override suspend fun read(buffer: ByteArray, offset: Int, length: Int): Int = calls.withLock {
+        require(offset >= 0 && length >= 0 && offset <= buffer.size - length)
+        synchronized(lock) { check(!stopped && !poisoned && current.state == ObservedReadState.OPEN) }
+        if (length == 0) return@withLock 0
+        val remaining = request.maxObservedBytes - snapshot().observedBytes
+        if (remaining <= 0) throw IOException("Observed read budget exhausted; EOF unknown")
+        val privateBuffer = ByteArray(minOf(length.toLong(), remaining, 32768L).toInt())
+        try {
+            val count = perform {
+                change { it.copy(readCalls = Math.addExact(it.readCalls, 1)) }
+                val n = readActual(privateBuffer, privateBuffer.size)
+                if (n != -1 && n !in 1..privateBuffer.size) throw IOException("Invalid owned read count")
+                change { it.copy(observedBytes = it.observedBytes + maxOf(n, 0), eofObserved = n == -1) }
+                n
+            }
+            currentCoroutineContext().ensureActive()
+            synchronized(lock) { check(!stopped) }
+            if (count > 0) privateBuffer.copyInto(buffer, offset, 0, count)
+            count
+        } catch (error: Exception) {
+            synchronized(lock) { poisoned = true }
+            change { it.copy(failure = failed("Owned read failed; allowance cannot be retried")) }
+            throw error
+        }
+    }
+    final override suspend fun finish(): Outcome<ObservedReadReceipt> = calls.withLock {
+        synchronized(lock) { if (stopped || poisoned || current.state != ObservedReadState.OPEN)
+            return@withLock Outcome.Failed(current.failure ?: failed("Owned reader not available for finish")) }
+        try {
+            val after = perform { inspectAfter() }
+            val state = snapshot()
+            synchronized(lock) { check(!stopped) }
+            observedPathMismatch(after, request.source, state.readCalls > 0)?.let { throw StorageFailure(it) }
+            val checks = listOf(ObservedReadCheck.ORIGINAL_AVAILABLE_FACTS_BEFORE_READ,
+                ObservedReadCheck.ACTUAL_ELIGIBILITY_ON_OWNED_READER, ObservedReadCheck.ORIGINAL_AVAILABLE_FACTS_AFTER_READ) +
+                if (state.readCalls > 0) listOf(ObservedReadCheck.READ_ACCESS_TIME_MAY_CHANGE) else emptyList()
+            val receipt = ObservedReadReceipt(id, request, before, after, state.observedBytes, state.readCalls, state.eofObserved, checks)
+            change { it.copy(state = ObservedReadState.FINISHED, receipt = receipt) }
+            Outcome.Success(receipt)
+        } catch (cancel: CancellationException) { throw cancel }
+        catch (error: Exception) { synchronized(lock) { poisoned = true }; val reason = if (error is StorageFailure) error.failure else failed("Owned post-read check failed")
+            change { it.copy(failure = reason) }; Outcome.Failed(reason) }
+    }
+    final override fun abort() {
+        synchronized(lock) {
+            if (current.state in setOf(ObservedReadState.CLOSED, ObservedReadState.CLOSE_FAILED)) return
+            stopped = true; if (current.state !in setOf(ObservedReadState.CLOSED, ObservedReadState.CLOSE_FAILED)) current = current.copy(state = ObservedReadState.CLOSING) }
+        try { abortActual() } catch (_: Exception) { synchronized(lock) { closeFailure = failed("Owned read abort closure unconfirmed") } }
+    }
+    final override suspend fun closeAndJoin(): Outcome<Unit> = withContext(NonCancellable) {
+        abort()
+        calls.withLock {
+            val state = snapshot()
+            if (state.state == ObservedReadState.CLOSED) return@withLock Outcome.Success(Unit)
+            if (state.state == ObservedReadState.CLOSE_FAILED) return@withLock Outcome.Failed(state.failure!!)
+            try {
+                synchronized(lock) { task }?.join()
+                closeActualAndJoin()
+                synchronized(lock) { closeFailure }?.let { throw StorageFailure(it) }
+                scope.cancel(); scope.coroutineContext[Job]!!.join()
+                change { it.copy(state = ObservedReadState.CLOSED) }; registry.closed(slot)
+                Outcome.Success(Unit)
+            } catch (_: Exception) {
+                val failure = failed("Owned read closure remains unconfirmed")
+                change { it.copy(state = ObservedReadState.CLOSE_FAILED, failure = failure) }
+                Outcome.Failed(failure)
+            }
+        }
+    }
+}
