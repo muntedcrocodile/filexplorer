@@ -38,6 +38,7 @@ abstract class OwnedStrictReadOwner(request: StrictReadRequest, private val back
     }
     private class Resource(val close: (Any) -> Unit) {
         @Volatile var actual: Any? = null
+        var allocationFailure: Throwable? = null // Original opaque failure, never exposed as user text.
         var attempted = false; var confirmed = false
     }
     private val resources = ArrayList<Resource>()
@@ -60,17 +61,28 @@ abstract class OwnedStrictReadOwner(request: StrictReadRequest, private val back
     /** Optional actual extra owned work; throwing means join unconfirmed, no FD cleanup. */
     protected open suspend fun joinAdditionalStrictWork() {}
 
-    /** Opener must return the actual object directly, not allocate it then throw before
-     * returning. Close record/function/capacity are reserved BEFORE opener invocation. */
+    /** Return the actual object directly before subsequent work. A throwing opaque
+     * opener remains UNKNOWN: missing delivery does not prove no allocation. Close
+     * record/function/capacity are reserved BEFORE opener invocation. */
     protected suspend fun <T : Any> ownResource(open: () -> T, close: (T) -> Unit): T {
         check(isOwnedJob(currentCoroutineContext()[Job], uncertainIsOwned = false)) { "Resources require actual owned operation" }
         @Suppress("UNCHECKED_CAST") val record = Resource { close(it as T) }
         synchronized(lock) {
             check(!stopped); require(resources.size < 64) { "Strict resource capacity reached" }; resources += record
         }
-        val actual = open()
-        record.actual = actual // immediate actual capture, even if cancellation already won
-        return actual
+        try {
+            val actual = checkNotNull(open())
+            record.actual = actual // immediate actual capture, even if cancellation already won
+            return actual
+        } catch (primary: Throwable) {
+            synchronized(lock) {
+                record.allocationFailure = primary
+                if (firstCloseFailure == null) firstCloseFailure = failure("Strict resource allocation remains unconfirmed")
+                poisoned = true
+                state = state.copy(failure = firstCloseFailure)
+            }
+            throw primary
+        }
     }
     final override fun snapshot(): StrictReadSnapshot = synchronized(lock) {
         val s = state
@@ -137,7 +149,10 @@ abstract class OwnedStrictReadOwner(request: StrictReadRequest, private val back
                     val entry = acquireStrict(); validate(entry)
                     val bounded = StrictReadReceipt(id, request, entry, null, 0, 0, false,
                         listOf(StrictReadCheck.ORIGINAL_EVIDENCE_BEFORE_READ, StrictReadCheck.ACTUAL_FILE_ON_OWNED_READER)).before!!
-                    synchronized(lock) { check(!stopped); before = bounded; state = state.copy(phase = StrictReadState.OPEN) }
+                    synchronized(lock) {
+                        requireUsable()
+                        before = bounded; state = state.copy(phase = StrictReadState.OPEN)
+                    }
                 }
             }
             return Outcome.Success(Unit)
@@ -173,7 +188,7 @@ abstract class OwnedStrictReadOwner(request: StrictReadRequest, private val back
                     }; n
                 }
                 currentCoroutineContext().ensureActive()
-                synchronized(lock) { check(!stopped) }
+                synchronized(lock) { requireUsable() }
                 if (count > 0) owned.copyInto(buffer, offset, 0, count)
                 count
             } catch (error: Throwable) {
@@ -192,7 +207,7 @@ abstract class OwnedStrictReadOwner(request: StrictReadRequest, private val back
             try {
                 val after = perform { inspectStrictAfter() }; validate(after)
                 synchronized(lock) {
-                    check(!stopped)
+                    requireUsable()
                     val receipt = StrictReadReceipt(id, request, before, after, state.bytes, state.calls, state.eof, StrictReadCheck.entries)
                     state = state.copy(phase = StrictReadState.FINISHED, receipt = receipt); Outcome.Success(receipt)
                 }
@@ -201,6 +216,13 @@ abstract class OwnedStrictReadOwner(request: StrictReadRequest, private val back
         } } catch (cancel: CancellationException) {
             withContext(NonCancellable) { try { closeAndJoin() } catch (_: Throwable) {} }; throw cancel
         }
+    }
+    /** Called under lock before publishing a successful acquisition/read/receipt. An
+     * opaque allocation cannot become healthy merely because a hook swallowed it. */
+    private fun requireUsable() {
+        check(!stopped)
+        if (poisoned || firstCloseFailure != null)
+            throw StorageFailure(firstCloseFailure ?: state.failure ?: failure("Strict resource custody unconfirmed"))
     }
     final override fun abort() {
         val job = synchronized(lock) {
@@ -239,7 +261,11 @@ abstract class OwnedStrictReadOwner(request: StrictReadRequest, private val back
                             catch (_: Throwable) { synchronized(lock) { if (firstCloseFailure == null) firstCloseFailure = failure("Strict resource close unconfirmed") } }
                         }
                     }
-                    val reason = synchronized(lock) { firstCloseFailure }
+                    val reason = synchronized(lock) {
+                        if (firstCloseFailure == null && resources.any { it.actual == null || !it.confirmed })
+                            firstCloseFailure = failure("Strict resource settlement remains unconfirmed")
+                        firstCloseFailure
+                    }
                     if (reason != null) {
                         synchronized(lock) { state = state.copy(phase = StrictReadState.CLOSE_FAILED, failure = reason) }
                         return@withLock Outcome.Failed(reason)

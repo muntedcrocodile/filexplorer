@@ -31,6 +31,7 @@ class OwnedStrictReadOwnerTest {
         var openGate: (suspend () -> Unit)? = null; var readGate: (suspend () -> Unit)? = null
         var afterRead: (suspend () -> Unit)? = null; var onAcquire: (suspend () -> Unit)? = null
         var overrideCount: Int? = null; var actualReads = 0; var largest = 0; var joins = 0
+        var opaqueFailure: Throwable? = null; var hiddenChannel: FileChannel? = null; var swallowOpaqueFailure = false
         private suspend fun channel(): FileChannel {
             val n = channels.size + 1
             return ownResource({ FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS) }) { actual ->
@@ -41,7 +42,16 @@ class OwnedStrictReadOwnerTest {
             }.also { channels += it }
         }
         override suspend fun acquireStrict(): DirectoryEntry {
-            channel(); if (auxiliary) channel(); openGate?.invoke(); onAcquire?.invoke(); return entry(path)
+            channel()
+            opaqueFailure?.let { primary ->
+                try {
+                    ownResource<FileChannel>({
+                        hiddenChannel = FileChannel.open(path, StandardOpenOption.READ)
+                        throw primary // Models an opaque allocating factory that never delivers its actual result.
+                    }) { it.close() }
+                } catch (failure: Throwable) { if (!swallowOpaqueFailure) throw failure }
+            }
+            if (auxiliary) channel(); openGate?.invoke(); onAcquire?.invoke(); return entry(path)
         }
         override suspend fun readStrictActual(buffer: ByteArray, length: Int): Int {
             actualReads++; largest = maxOf(largest, length); readGate?.invoke()
@@ -57,6 +67,40 @@ class OwnedStrictReadOwnerTest {
         val file = Files.createTempFile("strict-lifecycle-", ".bin"); Files.write(file, bytes)
         try { withTimeout(10000) { action(file) } } finally { Files.delete(file) }
     }
+    @Test fun opaqueAllocatingFailureCannotAcknowledgeClosedFromAnEmptyResourceRecord() = runBlocking { fixture(byteArrayOf(1)) { path ->
+        for (primary in listOf(java.io.IOException("Opaque allocation failed"), CancellationException("Opaque allocation cancelled"))) {
+            val registry = OwnedIoRegistry("strict-test"); val r = Reader(path, registry); r.opaqueFailure = primary
+            try {
+                try {
+                    val result = r.open {}
+                    assertTrue(result is Outcome.Failed)
+                    if (primary is CancellationException) fail("Original cancellation swallowed")
+                } catch (actual: CancellationException) {
+                    var cause: Throwable? = actual; var retained = false
+                    repeat(16) { if (cause === primary) retained = true; cause = cause?.cause?.takeUnless { it === cause } }
+                    assertTrue("Coroutine cancellation lost its original cause", retained)
+                }
+                assertNotNull(r.hiddenChannel); assertTrue(r.hiddenChannel!!.isOpen)
+                assertFalse(r.channels.single().isOpen); assertEquals(1, r.attempts[1])
+                assertEquals("Opaque allocation must retain uncertain ownership", StrictReadState.CLOSE_FAILED, r.snapshot().state)
+                assertEquals(r.id, registry.inspectOwnedIo().ok().entries.single().strictRead!!.id)
+                repeat(2) { assertTrue(r.closeAndJoin() is Outcome.Failed) }
+                assertEquals(1, r.attempts[1]); assertTrue(r.hiddenChannel!!.isOpen)
+            } finally { r.hiddenChannel?.close(); r.externalTestCleanup() } // Exact test delegate cleanup is NOT issuer acknowledgement.
+        }
+    } }
+    @Test fun swallowedOpaqueAcquisitionCannotBecomeReadyReaderSuccess() = runBlocking { fixture(byteArrayOf(1)) { path ->
+        val registry = OwnedIoRegistry("strict-test"); val r = Reader(path, registry)
+        r.opaqueFailure = java.io.IOException("Opaque failure swallowed by acquisition hook"); r.swallowOpaqueFailure = true
+        try {
+            assertTrue("Unconfirmed allocation cannot establish ready OPEN", r.open {} is Outcome.Failed)
+            assertEquals(StrictReadState.CLOSE_FAILED, r.snapshot().state)
+            assertTrue(r.hiddenChannel!!.isOpen); assertFalse(r.channels.single().isOpen)
+            assertTrue(r.finish() is Outcome.Failed); assertEquals(0, r.actualReads)
+            assertEquals(1, registry.inspectOwnedIo().ok().entries.size)
+            assertTrue(r.closeAndJoin() is Outcome.Failed)
+        } finally { r.hiddenChannel?.close(); r.externalTestCleanup() }
+    } }
     @Test fun actualBytesPrivateBufferEofReceiptAndSameRegistryRelease() = runBlocking { fixture(byteArrayOf(1,2,3)) { path ->
         val registry = OwnedIoRegistry("strict-test"); val r = Reader(path, registry)
         r.open { assertTrue(r.channels.isEmpty()); assertEquals(StrictReadState.OPENING, it.snapshot().state)
