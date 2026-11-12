@@ -32,7 +32,34 @@ class RuntimeRemotesTest {
   val readers=linkedSetOf<ContentReader>();val writers=linkedSetOf<ContentWriter>();val stages=IdentityHashMap<StagedObject,StagedObject>()
   override val id=when(endpoint.protocol){RemoteProtocol.SFTP->"sftp-v3-v1";RemoteProtocol.SMB3->"smb3-v1";RemoteProtocol.HTTPS_WEBDAV->"https-webdav-v1"}
   val ownedIo=OwnedIoRegistry(id);var inspectionFails=false
+  var enableOwnedRead=false;var ownedCloseFails=false;var ownedAcquisitions=0;var ownedCloseAttempts=0
+  var ownedAcquireGate:(suspend()->Unit)?=null
+  val ownedAborted=CompletableDeferred<Unit>();val ownedChannels=mutableListOf<java.nio.channels.FileChannel>()
   override fun inspectOwnedIo(limit:Int):Outcome<OwnedIoCustodySnapshot> = if(inspectionFails)Outcome.Failed(Failure(FailureCode.IO,"Injected inspection failure"))else ownedIo.inspectOwnedIo(limit)
+  override fun observedPathCapabilities()=if(enableOwnedRead)setOf(ObservedPathVerb.READ_OWNED)else emptySet()
+  override suspend fun openReadOwnedObserved(request:ObservedReadRequest,retain:(OwnedObservedRead)->Unit):Outcome<Unit>{
+   if(!enableOwnedRead)return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Owned read not selected by fixture"))
+   val raw=path(request.source.location)
+   val slot=ownedIo.reserve(OwnedIoOperation.READ).ok()
+   val owner=object:OwnedObservedReadOwner(request,id,ownedIo,slot){
+    var channel:java.nio.channels.FileChannel?=null;var closeAttempted=false;var closeUnknown=false
+    override suspend fun acquire():DirectoryEntry{
+     channel=java.nio.channels.FileChannel.open(raw,StandardOpenOption.READ).also{ownedChannels+=it};ownedAcquisitions++
+     ownedAcquireGate?.invoke();return entry(disk.inspect(local(request.source.location)).ok())
+    }
+    override suspend fun readActual(buffer:ByteArray,length:Int)=channel!!.read(java.nio.ByteBuffer.wrap(buffer,0,length))
+    override suspend fun inspectAfter()=entry(disk.inspect(local(request.source.location)).ok())
+    private fun closeActual(){
+     if(closeAttempted){if(closeUnknown)throw java.io.IOException("Sticky fixture close failure");return}
+     closeAttempted=true;ownedCloseAttempts++
+     if(ownedCloseFails){closeUnknown=true;throw java.io.IOException("Injected actual channel close failure")}
+     channel?.close()
+    }
+    override fun abortActual(){ownedAborted.complete(Unit);closeActual()}
+    override suspend fun closeActualAndJoin()=closeActual()
+   }
+   return owner.open(retain)
+  }
   override fun accepts(location:Location)=location is Location.Remote&&location.endpoint==endpoint
   fun path(location:Location):Path {check(accepts(location));val raw=(location as Location.Remote).path.value;require(raw.split('/').none{it in setOf(".","..")});return root.resolve(raw.removePrefix("/"))}
   fun local(location:Location)=disk.location(path(location))
@@ -77,7 +104,7 @@ class RuntimeRemotesTest {
    val p=store.create(spec,TrustApproval.EXPLICIT_CALLER_APPROVAL).ok();return ConnectionCredentials("private-account",charArrayOf('p')).use{store.replaceCredentials(p.id,p.revision,it).ok()}
   }
   fun root(p:SavedConnection)=Location.Remote(RemoteEndpoint(p.context.endpointId,p.spec.protocol,p.spec.host,p.spec.port,p.spec.share),AbsolutePath("/"))
-  suspend fun done(){try{remotes.shutdown()}catch(_:RemoteRouteException){/* Tests deliberately retain attention, not claim cleanup success. */};clients.filter{!it.closed}.forEach{it.closeFails=false;it.close()};store.close();Files.walk(parent).use{it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists)}}
+  suspend fun done(){try{remotes.shutdown()}catch(_:RemoteRouteException){/* Tests deliberately retain attention, not claim cleanup success. */};clients.filter{!it.closed}.forEach{it.closeFails=false;it.close()};clients.forEach{c->c.ownedChannels.forEach{it.close()}};store.close();Files.walk(parent).use{it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists)}}
  }
  private suspend fun fixture(block:suspend CoroutineScope.(Fixture)->Unit)=coroutineScope{val f=Fixture();try{withTimeout(15000){block(f)}}finally{f.done()}}
  private fun <T> Outcome<T>.failed(code:FailureCode){assertTrue(this is Outcome.Failed);assertEquals(code,(this as Outcome.Failed).failure.code)}
@@ -110,6 +137,53 @@ class RuntimeRemotesTest {
   val port=f.remotes.backends.single{it.accepts(f.root(profile))} as OwnedIoInspection
   assertTrue(port.inspectOwnedIo().ok().entries.isEmpty())
   assertEquals(RemoteRoutePhase.CLOSE_FAILED,f.remotes.states.value.getValue(handle).phase)
+ }}
+
+ @Test fun ownedReadCapturesBeforeActualFileOpenAndRetainsOriginalStreamAcrossProfileEdit()=runBlocking{fixture{f->
+  Files.writeString(f.diskRoot.resolve("chosen"),"actual bound stream")
+  f.setup={it.enableOwnedRead=true};val profile=f.profile();val handle=f.remotes.connect(profile.context).ok();val actual=f.clients.single()
+  val location=Location.Remote(f.root(profile).endpoint,AbsolutePath("/chosen"));val row=f.files.inspect(location).ok()
+  val request=ObservedReadRequest(ObservedPathSource(location,PathObservation.from(row)),java.time.Instant.EPOCH,128)
+  var captured:OwnedObservedRead?=null
+  f.files.openReadObserved(request){captured=it;assertEquals(0,actual.ownedAcquisitions);assertEquals(ObservedReadState.OPENING,it.snapshot().state)}.ok()
+  val lease=checkNotNull(captured);assertEquals(1,actual.ownedAcquisitions)
+  assertEquals(lease.id,(f.remotes.backends.single{it.accepts(location)} as OwnedIoInspection).inspectOwnedIo().ok().entries.single().read!!.id)
+  ConnectionCredentials("changed-user",charArrayOf('n')).use{f.store.replaceCredentials(profile.id,profile.revision,it).ok()};f.remotes.refreshContexts()
+  assertEquals(RemoteRoutePhase.NO_NEW_CALLS,f.remotes.states.value.getValue(handle).phase)
+  val bytes=ByteArray(64);val count=lease.read(bytes);assertEquals("actual bound stream",String(bytes,0,count));assertEquals(-1,lease.read(bytes))
+  val receipt=lease.finish().ok();assertEquals(request,receipt.request);assertEquals(lease.id,receipt.id);assertTrue(receipt.eofObserved)
+  lease.closeAndJoin().ok();assertEquals(0,f.remotes.states.value.getValue(handle).streams)
+  assertTrue(actual.ownedIo.inspectOwnedIo().ok().entries.isEmpty());assertEquals(1,actual.ownedCloseAttempts)
+ }}
+
+ @Test fun cancelledOwnedOpeningJoinsActualLateAcquisitionAndNeverRebindsItsLease()=runBlocking{fixture{f->
+  Files.writeString(f.diskRoot.resolve("chosen"),"actual delayed open")
+  val entered=CompletableDeferred<Unit>();val release=CompletableDeferred<Unit>()
+  f.setup={it.enableOwnedRead=true;it.ownedAcquireGate={entered.complete(Unit);release.await()}}
+  val profile=f.profile();val handle=f.remotes.connect(profile.context).ok();val actual=f.clients.single()
+  val location=Location.Remote(f.root(profile).endpoint,AbsolutePath("/chosen"));val row=f.files.inspect(location).ok()
+  var captured:OwnedObservedRead?=null
+  val opening=launch{f.files.openReadObserved(ObservedReadRequest(ObservedPathSource(location,PathObservation.from(row)),java.time.Instant.EPOCH,128)){captured=it}}
+  entered.await();opening.cancel();actual.ownedAborted.await();assertFalse(opening.isCompleted)
+  assertNotNull(captured);assertEquals(1,f.remotes.states.value.getValue(handle).streams)
+  release.complete(Unit);opening.join();assertTrue(opening.isCancelled)
+  assertEquals(ObservedReadState.CLOSED,captured!!.snapshot().state)
+  assertTrue(actual.ownedIo.inspectOwnedIo().ok().entries.isEmpty());assertEquals(0,f.remotes.states.value.getValue(handle).streams)
+ }}
+
+ @Test fun failedOwnedReadCloseRetainsActualLeaseAndCannotBecomeLaterNoOpSuccess()=runBlocking{fixture{f->
+  Files.writeString(f.diskRoot.resolve("chosen"),"actual retained file")
+  f.setup={it.enableOwnedRead=true;it.ownedCloseFails=true};val profile=f.profile();val handle=f.remotes.connect(profile.context).ok();val actual=f.clients.single()
+  val location=Location.Remote(f.root(profile).endpoint,AbsolutePath("/chosen"));val row=f.files.inspect(location).ok()
+  var lease:OwnedObservedRead?=null
+  f.files.openReadObserved(ObservedReadRequest(ObservedPathSource(location,PathObservation.from(row)),java.time.Instant.EPOCH,128)){lease=it}.ok()
+  lease!!.closeAndJoin().failed(FailureCode.IO);assertTrue(actual.ownedChannels.single().isOpen)
+  val port=f.remotes.backends.single{it.accepts(location)} as OwnedIoInspection
+  assertEquals(lease!!.id,port.inspectOwnedIo().ok().entries.single().read!!.id)
+  assertEquals(RemoteRoutePhase.CLOSE_FAILED,f.remotes.states.value.getValue(handle).phase)
+  actual.ownedCloseFails=false;lease!!.closeAndJoin().failed(FailureCode.IO);assertEquals(1,actual.ownedCloseAttempts)
+  f.remotes.disconnect(handle).failed(FailureCode.IO);f.remotes.connect(profile.context).failed(FailureCode.CONFLICT)
+  assertEquals(1,f.remotes.states.value.getValue(handle).streams)
  }}
 
  @Test fun exactRootOpeningCannotAdoptReconnectedHolderOrForeignHandle()=runBlocking{fixture{f->

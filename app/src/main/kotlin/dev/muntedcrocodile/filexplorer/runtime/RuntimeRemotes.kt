@@ -53,7 +53,7 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
   val permit=RoutePermit(this)
   val context=prepared.context;val endpoint=prepared.endpoint
   var phase=RemoteRoutePhase.PROBING;var root:DirectoryEntry?=null;var failure:Failure?=null
-  val calls=linkedMapOf<String,Job>();val resources=linkedSetOf<Resource>();val attempts=linkedMapOf<String,RemoteMutationAttempt>()
+  val calls=linkedMapOf<String,Job>();val resources=linkedSetOf<Resource>();val asyncResources=linkedSetOf<AsyncResource>();val attempts=linkedMapOf<String,RemoteMutationAttempt>()
   val closeLock=Mutex();var backendClosed=false;var ioRetirementPending=false
  }
  private class RoutePermit(val holder:Holder):SshRoutePermit
@@ -61,6 +61,7 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
  private class Use(val holder:Holder,var phase:String="RESERVED",var retirement:SshLocalRetirement?=null)
  private class StageOwner(val holder:Holder,val attempt:String,var consumed:Boolean=false)
  private interface Resource:AutoCloseable { val holder:Holder;fun discardAfterClose() }
+ private interface AsyncResource {val holder:Holder;fun abort();suspend fun closeAndJoin():Outcome<Unit>}
  private val lock=Any();private val holders=linkedMapOf<RemoteRouteHandle,Holder>()
  private val rootOpenings=IdentityHashMap<Holder,Int>()
  private val uses=IdentityHashMap<SshUsePermit,Use>()
@@ -75,7 +76,7 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
  private fun denied(code:FailureCode):Nothing=throw Reject(code)
  private fun id()=UUID.randomUUID().toString()
  private fun publish() {
-  mutable.value=java.util.Collections.unmodifiableMap(holders.mapValues { (_,h)->RemoteRouteSnapshot(h.handle,h.context,h.endpoint,h.phase,h.root,h.calls.size,h.resources.size,
+  mutable.value=java.util.Collections.unmodifiableMap(holders.mapValues { (_,h)->RemoteRouteSnapshot(h.handle,h.context,h.endpoint,h.phase,h.root,h.calls.size,h.resources.size+h.asyncResources.size,
    stages.values.count{it.holder===h&&!it.consumed},java.util.Collections.unmodifiableList(h.attempts.values.toList()),h.failure) })
  }
  private fun contextFailure(context:ConnectionAccountContext):FailureCode?=when(val rows=connections.list()) {
@@ -309,8 +310,11 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
     if(h.phase==RemoteRoutePhase.CLOSE_FAILED)return Outcome.Failed(failure(FailureCode.IO))
     h.phase=RemoteRoutePhase.CLOSING;active.remove(h.endpoint,h);publish();h.calls.values.distinct()
    }
-   calls.forEach{it.cancel(RouteDisconnect())}
    var failed=false
+   // Abort actual asynchronous resources before waiting on calls that can be backpressured
+   // by those same resources. Abort is a signal; settlement is verified below.
+   synchronized(lock){h.asyncResources.toList()}.forEach{try{it.abort()}catch(_:Exception){failed=true}}
+   calls.forEach{it.cancel(RouteDisconnect())}
    // A late backend attaches ONLY to this original closing Holder. No retry on failure.
    h.factoryWork.await()
    val owned=h.ownedOrNull
@@ -318,6 +322,7 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
    calls.forEach{it.join()}
    val resources=synchronized(lock){h.resources.toList()}
    for(resource in resources)try{resource.close()}catch(_:Exception){failed=true}
+   for(resource in synchronized(lock){h.asyncResources.toList()})if(resource.closeAndJoin() is Outcome.Failed)failed=true
    // A synchronous close return is not proof that newly owned backend tasks/late results
    // retired. Keep the ORIGINAL holder until its actual registry confirms no owned IO.
    var ioHeld=false
@@ -401,13 +406,47 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
   override fun discardAfterClose(){synchronized(lock){done=true;holder.resources.remove(this);publish()}}
  }
  private suspend fun <T> stream(h:Holder,action:suspend()->T):T=try{held(h,continuation=true,action=action)}catch(e:CancellationException){throw e}catch(e:Reject){throw RemoteRouteException(e.code)}catch(_:Exception){throw RemoteRouteException(FailureCode.IO)}
- private fun reserveStream(){synchronized(lock){if(holders.values.sumOf{it.resources.size}+pendingStreams>=MAX_STREAMS)denied(FailureCode.UNSUPPORTED);pendingStreams++}}
+ private fun reserveStream(){synchronized(lock){if(holders.values.sumOf{it.resources.size+it.asyncResources.size}+pendingStreams>=MAX_STREAMS)denied(FailureCode.UNSUPPORTED);pendingStreams++}}
  private fun releaseStreamReservation(){synchronized(lock){pendingStreams--}}
  private fun register(resource:Resource){synchronized(lock){
   if(resource.holder.phase !in setOf(RemoteRoutePhase.ACTIVE,RemoteRoutePhase.NO_NEW_CALLS))denied(FailureCode.DISCONNECTED)
-  if(holders.values.sumOf{it.resources.size}>=MAX_STREAMS)denied(FailureCode.UNSUPPORTED)
+  if(holders.values.sumOf{it.resources.size+it.asyncResources.size}>=MAX_STREAMS)denied(FailureCode.UNSUPPORTED)
   resource.holder.resources+=resource;publish()
  }}
+ private inner class OwnedReader(override val holder:Holder,private val actual:OwnedObservedRead,
+  private val request:ObservedReadRequest):OwnedObservedRead,AsyncResource {
+  override val id=actual.id
+  private val closeLock=Mutex();private var done=false;private var failed=false
+  override fun snapshot()=actual.snapshot()
+  override suspend fun read(buffer:ByteArray,offset:Int,length:Int):Int {
+   if(synchronized(lock){done||failed})throw RemoteRouteException(FailureCode.DISCONNECTED)
+   return stream(holder){actual.read(buffer,offset,length)}
+  }
+  override suspend fun finish():Outcome<ObservedReadReceipt> {
+   if(synchronized(lock){done||failed})return Outcome.Failed(failure(FailureCode.DISCONNECTED))
+   return try{stream(holder){actual.finish()}}catch(e:CancellationException){throw e}catch(_:Exception){Outcome.Failed(failure(FailureCode.IO))}
+  }
+  override fun abort(){
+   if(synchronized(lock){done||failed})return
+   try{actual.abort()}catch(_:Exception){synchronized(lock){failed=true};closeFailure(holder)}
+  }
+  override suspend fun closeAndJoin():Outcome<Unit> = withContext(NonCancellable+Dispatchers.IO){
+   closeLock.lock()
+   try{
+    if(synchronized(lock){failed})return@withContext Outcome.Failed(failure(FailureCode.IO))
+    if(synchronized(lock){done})return@withContext Outcome.Success(Unit)
+    abort()
+    if(synchronized(lock){failed})return@withContext Outcome.Failed(failure(FailureCode.IO))
+    val result=try{actual.closeAndJoin()}catch(_:Exception){Outcome.Failed(failure(FailureCode.IO))}
+    val state=try{actual.snapshot()}catch(_:Exception){null}
+    if(result is Outcome.Success&&state?.id==id&&state.request==request&&state.state==ObservedReadState.CLOSED){
+     synchronized(lock){done=true;holder.asyncResources.remove(this@OwnedReader);publish()};Outcome.Success(Unit)
+    }else{
+     synchronized(lock){failed=true};closeFailure(holder);Outcome.Failed(failure(FailureCode.IO))
+    }
+   }finally{closeLock.unlock()}
+  }
+ }
  /** Facts from exact retained holders, including retired endpoints. Never choose(location),
   * open a client, refresh a context or re-resolve an old resource into a new activation. */
  private fun inspectOwnedIo(protocol:RemoteProtocol,limit:Int):Outcome<OwnedIoCustodySnapshot> {
@@ -436,6 +475,41 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
   override val id=protocolId(protocol)
   override fun accepts(location:Location)=location is Location.Remote&&location.endpoint.protocol==protocol
   override fun inspectOwnedIo(limit:Int)=this@RuntimeRemotes.inspectOwnedIo(protocol,limit)
+  // This wrapper implements only the new owned read here. Mutation availability remains
+  // closed until the separate v7 asynchronous-writer route integration is complete.
+  private fun ownedReadBackends()=synchronized(lock){holders.values.filter{it.endpoint.protocol==protocol&&it.phase==RemoteRoutePhase.ACTIVE}.mapNotNull{it.ownedOrNull?.backend}}
+   .filter{it is OwnedIoInspection&&ObservedPathVerb.READ_OWNED in it.observedPathCapabilities()}
+  override fun observedPathCapabilities()=if(ownedReadBackends().isEmpty())emptySet()else setOf(ObservedPathVerb.READ_OWNED)
+  override fun observedPathInterpretations()=ownedReadBackends().flatMap{it.observedPathInterpretations()}.toSet()
+  override suspend fun openReadOwnedObserved(request:ObservedReadRequest,retain:(OwnedObservedRead)->Unit):Outcome<Unit> {
+   val owned=try{request.owned()}catch(_:Exception){return Outcome.Failed(failure(FailureCode.INVALID_INPUT))}
+   if(owned.maxObservedBytes==0L||owned.offsetBytes!=0L||!accepts(owned.source.location)||!owned.source.interpretation.accepts(owned.source.location))
+    return Outcome.Failed(failure(FailureCode.UNSUPPORTED))
+   return result{
+    val h=choose(owned.source.location);val backend=h.owned.backend
+    if(backend !is OwnedIoInspection||ObservedPathVerb.READ_OWNED !in backend.observedPathCapabilities()||owned.source.interpretation !in backend.observedPathInterpretations())
+     return@result Outcome.Failed(failure(FailureCode.UNSUPPORTED))
+    reserveStream();var captured:OwnedReader?=null;var opened=false
+    try{held(h){
+     val result=backend.openReadOwnedObserved(owned){actual->
+      val state=actual.snapshot()
+      check(captured==null&&state.id==actual.id&&state.request==owned&&state.state==ObservedReadState.OPENING&&state.observedBytes==0L&&state.readCalls==0L&&!state.eofObserved&&state.receipt==null)
+      val reader=OwnedReader(h,actual,owned);captured=reader
+      synchronized(lock){
+       // A late callback still belongs to THIS closing holder. Calls are joined before its
+       // final resource scan; never resolve it through an equal endpoint/new activation.
+       check(holders[h.handle]===h);h.asyncResources+=reader;publish()
+      }
+      if(synchronized(lock){h.phase !in setOf(RemoteRoutePhase.ACTIVE,RemoteRoutePhase.NO_NEW_CALLS)})denied(FailureCode.DISCONNECTED)
+      retain(reader)
+     }
+     opened=result is Outcome.Success;result
+    }}finally{
+     releaseStreamReservation()
+     if(!opened)captured?.closeAndJoin() // Sticky failure remains in both actual registries.
+    }
+   }
+  }
   override suspend fun inspect(location:Location)=result{val h=choose(location);held(h){when(val value=h.owned.backend.inspect(location)){is Outcome.Failed->value;is Outcome.Success->{same(h,value.value.location);value}}}}
   override suspend fun capabilities(location:Location)=result{val h=choose(location);held(h){h.owned.backend.capabilities(location)}}
   override suspend fun parent(location:Location)=result{val h=choose(location);held(h){when(val value=h.owned.backend.parent(location)){is Outcome.Failed->value;is Outcome.Success->{(value.value as? ParentNavigation.Available)?.let{same(h,it.location)};value}}}}
