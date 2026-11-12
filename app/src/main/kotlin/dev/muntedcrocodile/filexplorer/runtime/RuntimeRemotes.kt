@@ -390,13 +390,13 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
   }}
  }
  private fun closeFailure(h:Holder){synchronized(lock){h.failure=failure(FailureCode.IO);h.phase=RemoteRoutePhase.CLOSE_FAILED;active.remove(h.endpoint,h);publish()}}
- private inner class Reader(override val holder:Holder,private val delegate:ContentReader):ContentReader,Resource {
+ private inner class Reader(override val holder:Holder,private val delegate:ContentReader,private val observed:Boolean=false):ContentReader,Resource {
   private var done=false
   override suspend fun read(buffer:ByteArray,offset:Int,length:Int):Int {
    if(synchronized(lock){done})throw RemoteRouteException(FailureCode.DISCONNECTED)
-   return stream(holder){delegate.read(buffer,offset,length)}
+   return if(observed)observedStream(holder){delegate.read(buffer,offset,length)}else stream(holder){delegate.read(buffer,offset,length)}
   }
-  @Synchronized override fun close(){if(done)return;try{delegate.close();discardAfterClose()}catch(_:Exception){closeFailure(holder);throw RemoteRouteException(FailureCode.IO)}}
+  @Synchronized override fun close(){if(done)return;try{delegate.close();discardAfterClose()}catch(error:Exception){closeFailure(holder);throw RemoteRouteException(if(observed)observedFailureCode(error)else FailureCode.IO)}}
   override fun discardAfterClose(){synchronized(lock){done=true;holder.resources.remove(this);publish()}}
  }
  private inner class Writer(override val holder:Holder,private val delegate:ContentWriter):ContentWriter,Resource {
@@ -407,6 +407,19 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
   override fun discardAfterClose(){synchronized(lock){done=true;holder.resources.remove(this);publish()}}
  }
  private suspend fun <T> stream(h:Holder,action:suspend()->T):T=try{held(h,continuation=true,action=action)}catch(e:CancellationException){throw e}catch(e:Reject){throw RemoteRouteException(e.code)}catch(_:Exception){throw RemoteRouteException(FailureCode.IO)}
+ /** Only declared observed ports use these typed, sanitized module failures. Preserve
+  * pre-effect refusal versus post-effect ambiguity without exporting library text/cause. */
+ private fun observedFailureCode(error:Exception):FailureCode=when(error){
+  is SftpIoException->error.failure.code
+  is SmbIoException->error.failure.code
+  is WebDavIoException->error.failure.code
+  is RemoteRouteException->error.code
+  else->FailureCode.IO
+ }
+ private suspend fun <T> observedStream(h:Holder,action:suspend()->T):T=try{held(h,continuation=true,action=action)}
+  catch(cancel:CancellationException){throw cancel}
+  catch(rejected:Reject){throw RemoteRouteException(rejected.code)}
+  catch(error:Exception){throw RemoteRouteException(observedFailureCode(error))}
  private fun reserveStream(){synchronized(lock){if(holders.values.sumOf{it.resources.size+it.asyncResources.size}+pendingStreams>=MAX_STREAMS)denied(FailureCode.UNSUPPORTED);pendingStreams++}}
  private fun releaseStreamReservation(){synchronized(lock){pendingStreams--}}
  private fun register(resource:Resource){synchronized(lock){
@@ -421,11 +434,11 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
   override fun snapshot()=actual.snapshot()
   override suspend fun read(buffer:ByteArray,offset:Int,length:Int):Int {
    if(synchronized(lock){done||failed})throw RemoteRouteException(FailureCode.DISCONNECTED)
-   return stream(holder){actual.read(buffer,offset,length)}
+   return observedStream(holder){actual.read(buffer,offset,length)}
   }
   override suspend fun finish():Outcome<ObservedReadReceipt> {
    if(synchronized(lock){done||failed})return Outcome.Failed(failure(FailureCode.DISCONNECTED))
-   return try{stream(holder){actual.finish()}}catch(e:CancellationException){throw e}catch(_:Exception){Outcome.Failed(failure(FailureCode.IO))}
+   return try{observedStream(holder){actual.finish()}}catch(e:CancellationException){throw e}catch(error:RemoteRouteException){Outcome.Failed(failure(error.code))}catch(_:Exception){Outcome.Failed(failure(FailureCode.IO))}
   }
   override fun abort(){
    if(synchronized(lock){done||failed})return
@@ -459,12 +472,12 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
    val owned=buffer.copyOfRange(offset,offset+length)
    try{
     if(synchronized(lock){done||failed})throw RemoteRouteException(FailureCode.DISCONNECTED)
-    stream(holder){actual.write(owned,0,owned.size)}
+    observedStream(holder){actual.write(owned,0,owned.size)}
    }finally{owned.fill(0)}
   }
   override suspend fun finish():ObservedPathMutationReceipt {
    if(synchronized(lock){done||failed})throw RemoteRouteException(FailureCode.DISCONNECTED)
-   return stream(holder){actual.finish().also{receipt->
+   return observedStream(holder){actual.finish().also{receipt->
     receipt.result.actual?.location?.let{location->
      if(synchronized(lock){holder.attempts.getValue(attempt).actual==null})returned(holder,attempt,location,true)
      same(holder,location)
@@ -580,7 +593,7 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
    return result{val h=choose(owned.location);val backend=observedBackend(h,ObservedPathVerb.READ,owned.interpretation)
     reserveStream();try{held(h){when(val opened=backend.openReadObserved(owned,offset)){
      is Outcome.Failed->opened
-     is Outcome.Success->{val reader=Reader(h,opened.value);try{register(reader);Outcome.Success(reader)}catch(e:Exception){try{reader.close()}catch(close:Exception){e.addSuppressed(close)};throw e}}
+     is Outcome.Success->{val reader=Reader(h,opened.value,observed=true);try{register(reader);Outcome.Success(reader)}catch(e:Exception){try{reader.close()}catch(close:Exception){e.addSuppressed(close)};throw e}}
     }}}finally{releaseStreamReservation()}}
   }
   override suspend fun openCreateObserved(request:ObservedPathCreateRequest,retain:suspend(ObservedPathOutput)->Unit):Outcome<ObservedPathStreamWriter> {

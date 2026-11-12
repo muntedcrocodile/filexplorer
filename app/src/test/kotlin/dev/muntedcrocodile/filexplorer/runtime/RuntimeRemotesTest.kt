@@ -41,6 +41,7 @@ class RuntimeRemotesTest {
   var ownedAcquireGate:(suspend()->Unit)?=null
   var enableOwnedWriters=false;var ownedWriterCloseFails=false;var ownedWriterCloses=0;var ownedWriterOpens=0
   var ownedWriterOpenGate:(suspend()->Unit)?=null;var ownedWriteGate:(suspend()->Unit)?=null
+  var ownedFinishFailure:Pair<FailureCode,Boolean>?=null
   val ownedAborted=CompletableDeferred<Unit>();val ownedChannels=mutableListOf<java.nio.channels.FileChannel>()
   override fun inspectOwnedIo(limit:Int):Outcome<OwnedIoCustodySnapshot> = if(inspectionFails)Outcome.Failed(Failure(FailureCode.IO,"Injected inspection failure"))else ownedIo.inspectOwnedIo(limit)
   override fun observedPathCapabilities()=(if(enableOwnedRead)setOf(ObservedPathVerb.READ_OWNED)else emptySet())+
@@ -75,7 +76,9 @@ class RuntimeRemotesTest {
      withContext(NonCancellable){ownedWriteGate?.invoke();val bytes=java.nio.ByteBuffer.wrap(buffer,offset,length);while(bytes.hasRemaining())check(channel!!.write(bytes)>0);count+=length}
     }
     override suspend fun finish():ObservedPathMutationReceipt{
+     ownedFinishFailure?.takeIf{!it.second}?.let{throw SftpIoException(Failure(it.first,"DO NOT EXPOSE protocol response"))}
      start();channel!!.force(true)
+     ownedFinishFailure?.takeIf{it.second}?.let{throw SftpIoException(Failure(it.first,"DO NOT EXPOSE protocol response"))}
      val file=entry(disk.inspect(local(location)).ok());val parent=entry(disk.inspect(local(request.parent.location)).ok())
      return ObservedPathMutationReceipt(ObservedPathResult(ObservedPathSource(location,PathObservation.from(file),request.interpretation),ObservedPathDirectory(parent.location,PathObservation.from(parent)),listOf(ObservedPathCheck.ORIGINAL_AVAILABLE_FACTS_BEFORE_EFFECT)))
     }
@@ -252,6 +255,21 @@ class RuntimeRemotesTest {
   try{writer.write("no replay".toByteArray());fail("Closed writer accepted replay")}catch(_:RemoteRouteException){}
   assertEquals(0,Files.size(f.diskRoot.resolve("callback")));assertEquals(1,f.clients.single().ownedWriterCloses)
  }}
+ @Test fun observedWriterPreservesTypedRefusalAndAcknowledgedEffectAmbiguityWithoutLibraryText()=runBlocking{
+  for((code,effect) in listOf(FailureCode.CHANGED to false,FailureCode.UNSUPPORTED to false,FailureCode.AMBIGUOUS_OUTCOME to true))fixture(true){f->
+   f.setup={it.enableOwnedWriters=true;it.ownedFinishFailure=code to effect}
+   val p=f.profile();val route=f.remotes.connect(p.context).ok();val port=f.remotes.backends.single{it.accepts(f.root(p))}
+   val request=ObservedPathCreateRequest(chosenParent(f,p),"classified","typed-error",ObservedPathInterpretation.REPORTED_REGULAR_FILE,128,128)
+   var output:ObservedPathOutput?=null;val writer=port.openCreateObserved(request){output=it}.ok()
+   try{writer.finish();fail("Typed backend failure cannot succeed")}catch(error:RemoteRouteException){
+    assertEquals(code,error.code);assertFalse(error.message!!.contains("DO NOT EXPOSE"));assertNull(error.cause)
+   }
+   assertEquals(effect,Files.exists(f.diskRoot.resolve("classified")))
+   assertEquals(output?.location,f.remotes.states.value.getValue(route).attempts.single().actual)
+   if(effect){assertNotNull(output);assertEquals(0,Files.size(f.diskRoot.resolve("classified")))}else assertNull(output)
+   writer.closeAndJoin();assertEquals(1,f.clients.single().ownedWriterCloses)
+  }
+ }
  @Test fun disconnectAbortsOwnedWriterAndJoinsDelayedActualWriteWithoutCancellingCallerWorker()=runBlocking{fixture(true){f->
   val entered=CompletableDeferred<Unit>();val release=CompletableDeferred<Unit>()
   f.setup={it.enableOwnedWriters=true;it.ownedWriteGate={entered.complete(Unit);release.await()}}
