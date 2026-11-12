@@ -265,7 +265,11 @@ class SftpNamespaceOwner internal constructor(private val routes:SshRouteAuthori
   val d=synchronized(lock){if(members[r]===r)checkNotNull(r.dual)else retiredOwned[r]?:throw IOException("Namespace foreign publication")}
   actual.requireWitnessedOwned(r,state,opening,d.custody)
   check(d.state===state&&d.opening===opening&&r.actual===actual)
-  if(d.done.await()!=Publication.PUBLISHED)throw IOException("Namespace joint retirement held")
+  val observer=synchronized(lock){checkNotNull(d.observer)}
+  check(currentCoroutineContext()[Job]!==observer){"Namespace observer cannot join itself"}
+  val publication=d.done.await()
+  observer.join() // Result delivery alone is not actual callback-task settlement.
+  if(publication!=Publication.PUBLISHED)throw IOException("Namespace joint retirement held")
  }
  private fun publishOwned(r:Required,d:Dual,state:SftpOwnedState,local:SftpLocalDisposition){
   member(r);val actual=synchronized(lock){r.actual}

@@ -127,6 +127,7 @@ class SftpWitnessedOwnedTest {
   val observed=async{o.state.observeLocalRetirement()};yield();assertFalse(observed.isCompleted);observed.cancelAndJoin()
   assertFalse(o.actual.isClosed)
   assertEquals(SftpClientOpening.Phase.RETIRED,withTimeout(3000){o.opening.awaitRetirement()}.phase)
+  assertTrue(o.required.dual!!.observer!!.isCompleted)
   assertTrue(o.state.disposition().retired);assertEquals(0,o.custody.reservedCount())
   assertEquals(SftpNamespaceOwner.Publication.PUBLISHED,o.required.dual!!.publication)
   assertTrue(f.owner.releaseScope(scope) is Outcome.Failed)
@@ -234,6 +235,7 @@ class SftpWitnessedOwnedTest {
    assertEquals(1,o.custody.reservedCount());assertEquals(SftpNamespaceOwner.Publication.PUBLISHING,o.required.dual!!.publication)
    assertTrue(f.owner.releaseScope(scope) is Outcome.Failed)
    proceed.countDown();assertEquals(SftpClientOpening.Phase.RETIRED,withTimeout(3000){o.opening.awaitRetirement()}.phase)
+   assertTrue(o.required.dual!!.observer!!.isCompleted)
    f.owner.retireOwnedNoSend(o.required).ok();f.owner.releaseScope(scope).ok()
   }finally{proceed.countDown();waiter.cancelAndJoin();withTimeout(3000){o.actual.awaitLocalRetirement()}}
  }
