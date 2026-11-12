@@ -19,6 +19,9 @@ data class ObservedDraftOrigin(val read: ObservedReadReceipt, val operative: Obs
             afterRead = ObservedReadCheck.READ_ACCESS_TIME_MAY_CHANGE in read.checks) == null)
         if (operative != null) {
             require(operative.location == read.request.source.location && operative.interpretation == read.request.source.interpretation)
+            require(read.request.source.expected.evidence.revisionToken == null || operative.expected.evidence.revisionToken != null) {
+                "Own write cannot erase an originally available revision expectation"
+            }
             require(observedWriteResultMismatch(DirectoryEntry(operative.location, operative.expected.rawName, operative.expected.metadata, operative.expected.evidence), read.request.source) == null)
             ObservedReadRequest(operative,read.request.acceptedAt,1).owned()
         }

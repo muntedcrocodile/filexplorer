@@ -13,12 +13,14 @@ internal class ObservedSaveDiskBackend(val disk: DiskBackend, private val target
     var writes = 0
     var beforeWrite: (suspend () -> Unit)? = null
     var afterFinish: (() -> Unit)? = null
+    var retainTargetEvidence = false
+    var dropResultRevision = false
     override fun observedPathCapabilities() = setOf(ObservedPathVerb.READ,ObservedPathVerb.REPLACE_FILE)
     override suspend fun inspect(location: Location): Outcome<DirectoryEntry> {
         val actual = disk.inspect(location).get()
         if (disk.path(location) != target) return Outcome.Success(actual)
         val access = Files.readAttributes(target,BasicFileAttributes::class.java,LinkOption.NOFOLLOW_LINKS).lastAccessTime().toInstant()
-        return Outcome.Success(actual.copy(evidence=actual.evidence.copy(objectToken=null,revisionToken=null),metadata=actual.metadata.copy(accessed=Metadata.Reported(access))))
+        return Outcome.Success(actual.copy(evidence=if(retainTargetEvidence)actual.evidence else actual.evidence.copy(objectToken=null,revisionToken=null),metadata=actual.metadata.copy(accessed=Metadata.Reported(access))))
     }
     override suspend fun openReadObserved(source: ObservedPathSource,offset:Long):Outcome<ContentReader> {
         require(offset==0L)
@@ -36,7 +38,8 @@ internal class ObservedSaveDiskBackend(val disk: DiskBackend, private val target
         return Outcome.Success(object:ObservedPathWriter {
             override suspend fun write(buffer:ByteArray,offset:Int,length:Int){beforeWrite?.invoke();val data=ByteBuffer.wrap(buffer,offset,length);while(data.hasRemaining())check(channel.write(data)>0);writes+=length}
             override suspend fun finish():ObservedPathMutationReceipt {
-                channel.force(true);channel.close();afterFinish?.invoke();val actual=inspect(source.location).get()
+                channel.force(true);channel.close();afterFinish?.invoke();val observed=inspect(source.location).get()
+                val actual=if(dropResultRevision)observed.copy(evidence=observed.evidence.copy(revisionToken=null))else observed
                 return ObservedPathMutationReceipt(ObservedPathResult(ObservedPathSource(actual.location,PathObservation.from(actual)),null,
                     listOf(ObservedPathCheck.ORIGINAL_AVAILABLE_FACTS_BEFORE_EFFECT,ObservedPathCheck.DIRECT_NON_ATOMIC_WRITE)))
             }

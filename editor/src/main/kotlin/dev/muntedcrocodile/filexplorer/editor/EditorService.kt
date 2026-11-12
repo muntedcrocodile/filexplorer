@@ -432,6 +432,8 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
             checkpoint.publishedObject!=verified.destination||actual.location!=attempt.source.location||actual.interpretation!=authorization.consent.outputInterpretation||
             !result.checks.containsAll(listOf(ObservedPathCheck.DIRECT_NON_ATOMIC_WRITE,ObservedPathCheck.DESTINATION_SHA256_READ_BACK)))
             return attention("Observed completion lacks exact final byte/check receipts; immutable input retained")
+        if(authorization.consent.sources.single().expected.evidence.revisionToken!=null&&actual.expected.evidence.revisionToken==null)
+            return attention("Acknowledged write lost the chosen revision observation; no weaker operative baseline adopted")
         observedWriteResultMismatch(DirectoryEntry(actual.location,actual.expected.rawName,actual.expected.metadata,actual.expected.evidence),authorization.consent.sources.single())?.let {
             return attention("Final result does not preserve the chosen original target constraints")
         }

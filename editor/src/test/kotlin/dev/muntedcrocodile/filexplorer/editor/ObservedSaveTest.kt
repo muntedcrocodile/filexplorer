@@ -109,4 +109,24 @@ class ObservedSaveTest {
   assertTrue(Files.exists(Paths.get((prepared.inputSource.location as Location.Local).navigationPath.value)))
  }}
 
+ @Test fun completedActualWriteWithLostRevisionCannotWeakenTheNextSaveBaseline()=runBlocking{fixture{f->
+  f.editor.close();f.port.retainTargetEvidence=true
+  f.editor=EditorService(f.files,FileDraftStore(f.root.resolve("drafts")))
+  val chosen=f.files.observation(f.disk.location(f.target))
+  f.id=f.editor.openObservedDraft(ObservedReadRequest(ObservedPathSource(chosen.location,PathObservation.from(chosen)),Instant.EPOCH,1024)).ok()
+  val original=f.editor.snapshot(f.id).ok().observedOrigin!!.read
+  assertNotNull(original.request.source.expected.evidence.revisionToken)
+  f.editor.edit(f.id,TextRange(0,3),"new").ok()
+  val prepared=f.editor.prepareObservedSave(f.id,SavePolicy.EXPLICIT_NON_ATOMIC_RISK,f.consent()).ok()
+  f.port.dropResultRevision=true
+  f.editor.submitObservedSave(prepared){f.files.submit(it)}.ok()
+  val result=f.settle();val actualJob=f.files.jobs().ok().single()
+  assertEquals(JobState.COMPLETED,actualJob.state);assertEquals("new café\r\n",Files.readString(f.target))
+  assertEquals(SaveState.NEEDS_ATTENTION,result.save!!.state);assertTrue(result.dirty)
+  assertEquals(original,result.observedOrigin!!.read);assertNull(result.observedOrigin.operative)
+  assertTrue(Files.exists(Paths.get((prepared.inputSource.location as Location.Local).navigationPath.value)))
+  f.editor.close();f.editor=EditorService(f.files,FileDraftStore(f.root.resolve("drafts")))
+  assertEquals(result,f.editor.snapshot(f.id).ok());assertEquals(1,f.files.jobs().ok().size)
+ }}
+
 }

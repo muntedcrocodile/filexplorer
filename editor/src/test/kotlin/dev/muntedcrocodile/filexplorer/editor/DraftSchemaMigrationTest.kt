@@ -54,4 +54,18 @@ class DraftSchemaMigrationTest {
    try{DraftCodec.decode(candidate);fail("Corrupt draft accepted")}catch(_:IllegalArgumentException){}
   }
  }
+
+ @Test fun acknowledgedWriteCanAdvanceReportedRevisionButCannotEraseOriginalRevisionExpectation(){
+  val location=Location.Local(AbsolutePath("/private-test/source"))
+  val metadata=EntryMetadata(type=Metadata.Reported(EntryType.REGULAR_FILE),sizeBytes=Metadata.Reported(3))
+  val evidence=ObjectEvidence("original-object","original-revision",metadata.sizeBytes)
+  val before=DirectoryEntry(location,"source",metadata,evidence)
+  val request=ObservedReadRequest(ObservedPathSource(location,PathObservation.from(before)),Instant.EPOCH,4)
+  val receipt=ObservedReadReceipt(ObservedReadId("44444444-4444-4444-4444-444444444444"),request,before,before,3,2,true,ObservedReadCheck.entries.toList())
+  val origin=ObservedDraftOrigin(receipt)
+  val next=origin.currentSource.copy(expected=origin.currentSource.expected.copy(evidence=evidence.copy(revisionToken="actual-own-write-revision")))
+  assertEquals("actual-own-write-revision",origin.copy(operative=next).currentSource.expected.evidence.revisionToken)
+  val lost=next.copy(expected=next.expected.copy(evidence=next.expected.evidence.copy(revisionToken=null)))
+  try{origin.copy(operative=lost);fail("Acknowledged write erased the original revision expectation")}catch(_:IllegalArgumentException){}
+ }
 }

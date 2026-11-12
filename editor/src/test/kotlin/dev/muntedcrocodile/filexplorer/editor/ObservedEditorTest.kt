@@ -28,7 +28,13 @@ class ObservedEditorTest {
  }}
  @Test fun unavailableOwnedPortAndZeroCapNeverFallbackOrCreateDraft()=runBlocking{fixture{root,files,base->
   val path=Files.writeString(root.resolve("source"),"abc");val chosen=request(files,path)
-  val editor=EditorService(base,FileDraftStore(root.resolve("drafts")))
+  // Explicitly exercise the facade default. The integrated Local backend now implements
+  // READ_OWNED, so delegating this method to base would test a different concrete port.
+  val unavailable=object:FileWorkspace by base {
+   override suspend fun openReadObserved(request:ObservedReadRequest,retain:(OwnedObservedRead)->Unit)=
+    super<FileWorkspace>.openReadObserved(request,retain)
+  }
+  val editor=EditorService(unavailable,FileDraftStore(root.resolve("drafts")))
   try{assertEquals(FailureCode.UNSUPPORTED,(editor.openObservedDraft(chosen) as Outcome.Failed).failure.code);assertTrue(editor.drafts().ok().isEmpty())}finally{editor.close()}
   val observed=EditorService(files,FileDraftStore(root.resolve("zero")))
   try{assertEquals(FailureCode.UNSUPPORTED,(observed.openObservedDraft(chosen.copy(maxObservedBytes=0)) as Outcome.Failed).failure.code);assertEquals(0,files.opens);assertTrue(observed.drafts().ok().isEmpty())}finally{observed.close()}
