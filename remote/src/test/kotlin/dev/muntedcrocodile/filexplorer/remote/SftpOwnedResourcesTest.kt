@@ -69,6 +69,30 @@ class SftpOwnedResourcesTest {
         } as SessionFactory
         return Channel(factory, actual as Session, closes)
     }
+    @Test fun earlyWrapperCloseRevokesAndSignalsActualOwnerWithoutDisposingUnderTheCallerLock() = runBlocking<Unit> {
+        val socket = Raw(); val ledger = SftpOwnedResources(socket); val ch = channel()
+        val state = SftpOwnedState(socket, ledger)
+        val factory = ownedSftpSessions(ch.factory, socket, ledger)
+        val sub = factory.startSession().startSubsystem("sftp")
+        state.configured({}, {}, {})
+        val entered = CountDownLatch(1); val proceed = CountDownLatch(1)
+        val call = async(Dispatchers.IO) { state.call { entered.countDown(); check(proceed.await(4, TimeUnit.SECONDS)) } }
+        try {
+            withContext(Dispatchers.IO) { check(entered.await(2, TimeUnit.SECONDS)) }
+            // Models a public SSHJ wrapper close outside c.io / while a library lock is held.
+            synchronized(sub) { try { sub.close(); fail("Early close must refuse disposal") } catch (_: IOException) {} }
+            assertTrue("Early library cleanup must revoke before returning", socket.outputRevoked())
+            withTimeout(3000) { while (!socket.rawCloseConfirmed()) delay(5) }
+            assertEquals(0, ch.closes.get()); assertFalse(call.isCompleted)
+            proceed.countDown(); call.await()
+            assertTrue(withTimeout(3000) { state.awaitRetirement() }.retired)
+            assertEquals(1, ch.closes.get())
+        } finally {
+            proceed.countDown(); call.join()
+            withTimeout(3000) { state.awaitRetirement() }
+            socket.teardown()
+        }
+    }
     @Test fun sharedActualSessionSubsystemIdentityClosesOnceAndFutureAllocationRefuses() {
         val socket = Raw(); val ledger = SftpOwnedResources(socket); val ch = channel()
         try {

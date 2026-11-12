@@ -71,6 +71,7 @@ internal class SftpOwnedCustody internal constructor(
  * the consumer: late OPEN values remain here until actual local disposal/held refusal.
  * Closing is a request; only awaitRetirement's result describes actual settlement. */
 internal class SftpOwnedState(val socket: OwnedSshSocket, internal val resources: SftpOwnedResources? = null) {
+    init { resources?.bindOwner(this) } // Pure reference capture, never an early callback.
     private val lock = Any()
     private val settled = CompletableDeferred<SftpLocalDisposition>()
     private var requested = false

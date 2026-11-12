@@ -24,6 +24,12 @@ internal class SftpOwnedResources(private val socket: OwnedSshSocket) {
     private val entries = ArrayList<Entry>(8)
     private val identities = IdentityHashMap<Any, Entry>()
     private var fenced = false
+    private var owner: SftpOwnedState? = null
+    /** Bind only this ledger's actual final state; no caller boolean grants cleanup. */
+    internal fun bindOwner(actual: SftpOwnedState) = synchronized(lock) {
+        check(owner == null && actual.resources === this && actual.socket === socket)
+        owner = actual
+    }
     private var firstFailure: Throwable? = null
     private fun reserve(role: Role): Entry = synchronized(lock) {
         if (fenced || entries.size >= 8 || entries.any { it.role == role }) throw IOException("SFTP resource admission refused")
@@ -85,8 +91,15 @@ internal class SftpOwnedResources(private val socket: OwnedSshSocket) {
     /** Wrapper close before the actual owner cleanup phase cannot dispose a shared channel. */
     fun closeCaptured(actual: Any) {
         val entry = synchronized(lock) {
-            if (!fenced || !socket.rawCloseConfirmed()) throw IOException("SFTP resource cleanup not admitted")
-            identities[actual] ?: throw IOException("SFTP foreign resource")
+            if (!fenced || !socket.rawCloseConfirmed()) null
+            else identities[actual] ?: throw IOException("SFTP foreign resource")
+        }
+        if (entry == null) {
+            // A library caller can hold its own channel lock here. Revoke and signal
+            // the actual owner outside our monitor; never wait for raw close/calls.
+            socket.revokeOutput()
+            synchronized(lock) { owner }?.requestClose()
+            throw IOException("SFTP resource cleanup not admitted")
         }
         closeEntry(entry)
     }
