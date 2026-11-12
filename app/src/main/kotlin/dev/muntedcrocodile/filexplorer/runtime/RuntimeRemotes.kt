@@ -32,7 +32,8 @@ internal fun interface WitnessedSftpBackendFactory { fun create(prepared:Prepare
  * secret/key acquisition, DNS, socket, trust discovery or reconnection. Endpoint IDs are stable
  * profile+revision contexts; the UUID of each holder is PRIVATE transport/resource lifetime. */
 class RuntimeRemotes internal constructor(private val connections:Connections,
- private val factory:RemoteBackendFactory, private val witnessedSftpFactory:WitnessedSftpBackendFactory?) {
+ private val factory:RemoteBackendFactory, private val witnessedSftpFactory:WitnessedSftpBackendFactory?,
+ private val ownedMutationRouting:Boolean=false) {
  internal constructor(connections:Connections, factory:RemoteBackendFactory=RemoteBackendFactory { p ->
   val backend:StorageBackend=when {
    p.sftp!=null->SftpStorageBackend(listOf(p.sftp!!))
@@ -41,7 +42,7 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
    else->throw IllegalArgumentException("Unsupported profile")
   }
   OwnedRemoteBackend(backend){(backend as AutoCloseable).close()}
- }) : this(connections,factory,null)
+ }, ownedMutationRouting:Boolean=false) : this(connections,factory,null,ownedMutationRouting)
  companion object { const val MAX_ROUTES=16;const val MAX_CALLS=64;const val MAX_STREAMS=64;const val MAX_ATTEMPTS=64;const val MAX_ATTEMPT_UNITS=1048576L }
  private class Reject(val code:FailureCode):Exception()
  private class RouteDisconnect:CancellationException("Explicit remote route disconnect")
@@ -61,7 +62,7 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
  private class Use(val holder:Holder,var phase:String="RESERVED",var retirement:SshLocalRetirement?=null)
  private class StageOwner(val holder:Holder,val attempt:String,var consumed:Boolean=false)
  private interface Resource:AutoCloseable { val holder:Holder;fun discardAfterClose() }
- private interface AsyncResource {val holder:Holder;fun abort();suspend fun closeAndJoin():Outcome<Unit>}
+ private interface AsyncResource {val holder:Holder;fun abort();suspend fun settle():Outcome<Unit>}
  private val lock=Any();private val holders=linkedMapOf<RemoteRouteHandle,Holder>()
  private val rootOpenings=IdentityHashMap<Holder,Int>()
  private val uses=IdentityHashMap<SshUsePermit,Use>()
@@ -322,7 +323,7 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
    calls.forEach{it.join()}
    val resources=synchronized(lock){h.resources.toList()}
    for(resource in resources)try{resource.close()}catch(_:Exception){failed=true}
-   for(resource in synchronized(lock){h.asyncResources.toList()})if(resource.closeAndJoin() is Outcome.Failed)failed=true
+   for(resource in synchronized(lock){h.asyncResources.toList()})if(resource.settle() is Outcome.Failed)failed=true
    // A synchronous close return is not proof that newly owned backend tasks/late results
    // retired. Keep the ORIGINAL holder until its actual registry confirms no owned IO.
    var ioHeld=false
@@ -430,6 +431,7 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
    if(synchronized(lock){done||failed})return
    try{actual.abort()}catch(_:Exception){synchronized(lock){failed=true};closeFailure(holder)}
   }
+  override suspend fun settle()=closeAndJoin()
   override suspend fun closeAndJoin():Outcome<Unit> = withContext(NonCancellable+Dispatchers.IO){
    closeLock.lock()
    try{
@@ -445,6 +447,89 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
      synchronized(lock){failed=true};closeFailure(holder);Outcome.Failed(failure(FailureCode.IO))
     }
    }finally{closeLock.unlock()}
+  }
+ }
+ /** Registered on the ORIGINAL holder before any scalar return. Abort is only a signal;
+  * a failed actual join remains sticky even if the delegate later returns a no-op. */
+ private inner class OwnedWriter(override val holder:Holder,private val actual:ObservedPathStreamWriter,
+  private val attempt:String):ObservedPathStreamWriter,AsyncResource {
+  private val closeLock=Mutex();private var done=false;private var failed=false;private var joinAttempted=false
+  override suspend fun write(buffer:ByteArray,offset:Int,length:Int){
+   require(offset>=0&&length>=0&&offset<=buffer.size-length&&length<=65536)
+   val owned=buffer.copyOfRange(offset,offset+length)
+   try{
+    if(synchronized(lock){done||failed})throw RemoteRouteException(FailureCode.DISCONNECTED)
+    stream(holder){actual.write(owned,0,owned.size)}
+   }finally{owned.fill(0)}
+  }
+  override suspend fun finish():ObservedPathMutationReceipt {
+   if(synchronized(lock){done||failed})throw RemoteRouteException(FailureCode.DISCONNECTED)
+   return stream(holder){actual.finish().also{receipt->
+    receipt.result.actual?.location?.let{location->
+     if(synchronized(lock){holder.attempts.getValue(attempt).actual==null})returned(holder,attempt,location,true)
+     same(holder,location)
+    }
+   }}
+  }
+  override fun abort(){
+   if(synchronized(lock){done||failed})return
+   try{actual.abort()}catch(_:Exception){synchronized(lock){failed=true};closeFailure(holder)}
+  }
+  override suspend fun closeAndJoin(){if(settle() is Outcome.Failed)throw RemoteRouteException(FailureCode.IO)}
+  override suspend fun settle():Outcome<Unit> = withContext(NonCancellable+Dispatchers.IO){
+   closeLock.lock()
+   try{
+    if(synchronized(lock){done})return@withContext Outcome.Success(Unit)
+    if(joinAttempted)return@withContext Outcome.Failed(failure(FailureCode.IO))
+    joinAttempted=true
+    abort()
+    try{actual.closeAndJoin()}catch(_:Exception){synchronized(lock){failed=true}}
+    if(synchronized(lock){failed}){closeFailure(holder);Outcome.Failed(failure(FailureCode.IO))}
+    else{synchronized(lock){done=true;holder.asyncResources.remove(this@OwnedWriter);publish()};Outcome.Success(Unit)}
+   }finally{closeLock.unlock()}
+  }
+ }
+ private fun frozen(source:ObservedPathSource)=ObservedReadRequest(source,Instant.EPOCH,1).owned().source
+ private fun frozen(parent:ObservedPathDirectory)=frozen(ObservedPathSource(parent.location,parent.expected)).let{ObservedPathDirectory(it.location,it.expected)}
+ private fun observedBackend(h:Holder,verb:ObservedPathVerb,kind:ObservedPathInterpretation):StorageBackend {
+  val backend=h.owned.backend
+  if(!ownedMutationRouting||backend !is OwnedIoInspection||verb !in backend.observedPathCapabilities()||kind !in backend.observedPathInterpretations())denied(FailureCode.UNSUPPORTED)
+  return backend
+ }
+ private suspend fun openObservedWriter(location:Location,others:List<Location>,kind:ObservedPathInterpretation,
+  verb:ObservedPathVerb,operationId:String,rawName:String,
+  retain:suspend(ObservedPathOutput)->Unit,
+  open:suspend(StorageBackend,suspend(ObservedPathOutput)->Unit)->Outcome<ObservedPathStreamWriter>):Outcome<ObservedPathStreamWriter> {
+  if(!ownedMutationRouting)return Outcome.Failed(failure(FailureCode.UNSUPPORTED))
+  var captured:OwnedWriter?=null;var delivered=false;var reserved=false
+  try{
+   val answer:Outcome<ObservedPathStreamWriter> = result{
+    val h=choose(location);same(h,*others.toTypedArray());val backend=observedBackend(h,verb,kind)
+    reserveStream();reserved=true
+    held(h){
+     val attempt=begin(h,verb.name,location,operationId,others.firstOrNull(),rawName)
+     when(val opened=open(backend){output->
+      // Actual known address is custody BEFORE callback/context validation, not permission
+      // to follow it. The engine callback must see the original port's returned facts.
+      returned(h,attempt,output.location,true)
+      retain(output)
+      if(output.backendId!=backend.id||output.operationId!=operationId||output.interpretation!=kind)denied(FailureCode.AMBIGUOUS_OUTCOME)
+      same(h,output.location)
+     }){
+      is Outcome.Failed->opened
+      is Outcome.Success->{
+       val writer=OwnedWriter(h,opened.value,attempt);captured=writer
+       synchronized(lock){check(holders[h.handle]===h);h.asyncResources+=writer;publish()}
+       if(synchronized(lock){h.phase !in setOf(RemoteRoutePhase.ACTIVE,RemoteRoutePhase.NO_NEW_CALLS)})denied(FailureCode.DISCONNECTED)
+       Outcome.Success(writer)
+      }
+     }
+    }
+   }
+   currentCoroutineContext().ensureActive();delivered=true;return answer
+  }finally{
+   if(reserved)releaseStreamReservation()
+   if(!delivered)captured?.settle() // Failed cleanup remains held by original route.
   }
  }
  /** Facts from exact retained holders, including retired endpoints. Never choose(location),
@@ -475,12 +560,38 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
   override val id=protocolId(protocol)
   override fun accepts(location:Location)=location is Location.Remote&&location.endpoint.protocol==protocol
   override fun inspectOwnedIo(limit:Int)=this@RuntimeRemotes.inspectOwnedIo(protocol,limit)
-  // This wrapper implements only the new owned read here. Mutation availability remains
-  // closed until the separate v7 asynchronous-writer route integration is complete.
+  // Production composition keeps mutation routing closed. The explicitly selected internal
+  // route integration is exercised independently before enabling any app mutation choices.
   private fun ownedReadBackends()=synchronized(lock){holders.values.filter{it.endpoint.protocol==protocol&&it.phase==RemoteRoutePhase.ACTIVE}.mapNotNull{it.ownedOrNull?.backend}}
    .filter{it is OwnedIoInspection&&ObservedPathVerb.READ_OWNED in it.observedPathCapabilities()}
-  override fun observedPathCapabilities()=if(ownedReadBackends().isEmpty())emptySet()else setOf(ObservedPathVerb.READ_OWNED)
-  override fun observedPathInterpretations()=ownedReadBackends().flatMap{it.observedPathInterpretations()}.toSet()
+  private fun mutationBackends()=if(!ownedMutationRouting)emptyList()else synchronized(lock){holders.values.filter{it.endpoint.protocol==protocol&&it.phase==RemoteRoutePhase.ACTIVE}.mapNotNull{it.ownedOrNull?.backend}.filterIsInstance<OwnedIoInspection>().filterIsInstance<StorageBackend>()}
+  override fun observedPathCapabilities():Set<ObservedPathVerb> {
+   val allowed=setOf(ObservedPathVerb.READ,ObservedPathVerb.CREATE_FILE_STREAM,ObservedPathVerb.CREATE_FILE_OWNED,ObservedPathVerb.REPLACE_FILE_OWNED)
+   return (if(ownedReadBackends().isEmpty())emptySet()else setOf(ObservedPathVerb.READ_OWNED))+mutationBackends().flatMap{it.observedPathCapabilities().filter{verb->verb in allowed}}
+  }
+  override fun observedPathInterpretations()=(ownedReadBackends()+mutationBackends()).flatMap{it.observedPathInterpretations()}.toSet()
+  override suspend fun inspectObservedFile(source:ObservedPathSource,afterOwnRead:Boolean):Outcome<DirectoryEntry> {
+   val owned=try{frozen(source)}catch(_:Exception){return Outcome.Failed(failure(FailureCode.INVALID_INPUT))}
+   return result{val h=choose(owned.location);val backend=observedBackend(h,ObservedPathVerb.READ,owned.interpretation)
+    held(h){when(val actual=backend.inspectObservedFile(owned,afterOwnRead)){is Outcome.Failed->actual;is Outcome.Success->{same(h,actual.value.location);if(actual.value.location!=owned.location)denied(FailureCode.CHANGED);actual}}}}
+  }
+  override suspend fun openReadObserved(source:ObservedPathSource,offset:Long):Outcome<ContentReader> {
+   val owned=try{frozen(source)}catch(_:Exception){return Outcome.Failed(failure(FailureCode.INVALID_INPUT))}
+   return result{val h=choose(owned.location);val backend=observedBackend(h,ObservedPathVerb.READ,owned.interpretation)
+    reserveStream();try{held(h){when(val opened=backend.openReadObserved(owned,offset)){
+     is Outcome.Failed->opened
+     is Outcome.Success->{val reader=Reader(h,opened.value);try{register(reader);Outcome.Success(reader)}catch(e:Exception){try{reader.close()}catch(close:Exception){e.addSuppressed(close)};throw e}}
+    }}}finally{releaseStreamReservation()}}
+  }
+  override suspend fun openCreateObserved(request:ObservedPathCreateRequest,retain:suspend(ObservedPathOutput)->Unit):Outcome<ObservedPathStreamWriter> {
+   val owned=try{request.copy(parent=frozen(request.parent))}catch(_:Exception){return Outcome.Failed(failure(FailureCode.INVALID_INPUT))}
+   val verb=if(owned.interpretation==ObservedPathInterpretation.DAV_NON_COLLECTION_REPRESENTATION)ObservedPathVerb.CREATE_FILE_STREAM else ObservedPathVerb.CREATE_FILE_OWNED
+   return openObservedWriter(owned.parent.location,listOf(owned.parent.location),owned.interpretation,verb,owned.operationId,owned.rawName,retain){backend,callback->backend.openCreateObserved(owned,callback)}
+  }
+  override suspend fun openReplaceOwnedObserved(request:ObservedPathReplaceRequest,retain:suspend(ObservedPathOutput)->Unit):Outcome<ObservedPathStreamWriter> {
+   val owned=try{request.copy(source=frozen(request.source),parent=frozen(request.parent))}catch(_:Exception){return Outcome.Failed(failure(FailureCode.INVALID_INPUT))}
+   return openObservedWriter(owned.source.location,listOf(owned.parent.location),owned.source.interpretation,ObservedPathVerb.REPLACE_FILE_OWNED,owned.operationId,owned.source.expected.rawName,retain){backend,callback->backend.openReplaceOwnedObserved(owned,callback)}
+  }
   override suspend fun openReadOwnedObserved(request:ObservedReadRequest,retain:(OwnedObservedRead)->Unit):Outcome<Unit> {
    val owned=try{request.owned()}catch(_:Exception){return Outcome.Failed(failure(FailureCode.INVALID_INPUT))}
    if(owned.maxObservedBytes==0L||owned.offsetBytes!=0L||!accepts(owned.source.location)||!owned.source.interpretation.accepts(owned.source.location))

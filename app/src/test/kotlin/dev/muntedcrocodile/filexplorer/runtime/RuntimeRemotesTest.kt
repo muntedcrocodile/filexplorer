@@ -34,9 +34,56 @@ class RuntimeRemotesTest {
   val ownedIo=OwnedIoRegistry(id);var inspectionFails=false
   var enableOwnedRead=false;var ownedCloseFails=false;var ownedAcquisitions=0;var ownedCloseAttempts=0
   var ownedAcquireGate:(suspend()->Unit)?=null
+  var enableOwnedWriters=false;var ownedWriterCloseFails=false;var ownedWriterCloses=0;var ownedWriterOpens=0
+  var ownedWriterOpenGate:(suspend()->Unit)?=null;var ownedWriteGate:(suspend()->Unit)?=null
   val ownedAborted=CompletableDeferred<Unit>();val ownedChannels=mutableListOf<java.nio.channels.FileChannel>()
   override fun inspectOwnedIo(limit:Int):Outcome<OwnedIoCustodySnapshot> = if(inspectionFails)Outcome.Failed(Failure(FailureCode.IO,"Injected inspection failure"))else ownedIo.inspectOwnedIo(limit)
-  override fun observedPathCapabilities()=if(enableOwnedRead)setOf(ObservedPathVerb.READ_OWNED)else emptySet()
+  override fun observedPathCapabilities()=(if(enableOwnedRead)setOf(ObservedPathVerb.READ_OWNED)else emptySet())+
+   (if(enableOwnedWriters)setOf(ObservedPathVerb.READ,ObservedPathVerb.CREATE_FILE_OWNED,ObservedPathVerb.REPLACE_FILE_OWNED)else emptySet())
+  override suspend fun inspectObservedFile(source:ObservedPathSource,afterOwnRead:Boolean):Outcome<DirectoryEntry>{
+   val actual=entry(disk.inspect(local(source.location)).ok())
+   return observedPathMismatch(actual,source,afterOwnRead)?.let{Outcome.Failed(it)}?:Outcome.Success(actual)
+  }
+  override suspend fun openReadObserved(source:ObservedPathSource,offset:Long)=openRead(source.location,source.expected.evidence,offset)
+  override suspend fun openCreateObserved(request:ObservedPathCreateRequest,retain:suspend(ObservedPathOutput)->Unit)=ownedWriter(request,null,retain)
+  override suspend fun openReplaceOwnedObserved(request:ObservedPathReplaceRequest,retain:suspend(ObservedPathOutput)->Unit)=
+   ownedWriter(ObservedPathCreateRequest(request.parent,request.source.expected.rawName,request.operationId,request.source.interpretation,request.maxDirectoryEntries,request.maxPayloadBytes,request.afterOwnDirectoryRead),request.source,retain)
+  private suspend fun ownedWriter(request:ObservedPathCreateRequest,replacing:ObservedPathSource?,retain:suspend(ObservedPathOutput)->Unit):Outcome<ObservedPathStreamWriter>{
+   if(!enableOwnedWriters)return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Owned writer not selected by fixture"))
+   val slot=ownedIo.reserve(OwnedIoOperation.WRITER_PREFLIGHT).ok();ownedWriterOpens++
+   val location=Location.Remote(endpoint,AbsolutePath((request.parent.location as Location.Remote).path.value.trimEnd('/')+"/"+request.rawName))
+   var phase=ObservedReadState.OPEN;var failure:Failure?=null
+   ownedIo.attach(slot){OwnedIoCustodyFact(slot.id,id,OwnedIoOperation.WRITER_PREFLIGHT,request.operationId,null,replacing,request.parent,location,phase,failure)}
+   val writer=object:ObservedPathStreamWriter{
+    var channel:java.nio.channels.FileChannel?=null;var joined=false;var attempted=false;var count=0L;var aborted=false
+    suspend fun start(){
+     check(!aborted)
+     if(channel!=null)return
+     replacing?.let{inspectObservedFile(it,false).ok()}
+     val raw=java.nio.channels.FileChannel.open(path(location),*(if(replacing==null)arrayOf(StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE)else arrayOf(StandardOpenOption.WRITE)))
+     channel=raw;ownedChannels+=raw
+     retain(ObservedPathOutput(id,request.operationId,location,interpretation=request.interpretation))
+     if(replacing!=null)raw.truncate(0)
+    }
+    override suspend fun write(buffer:ByteArray,offset:Int,length:Int){
+     require(length.toLong()<=request.maxPayloadBytes-count);start()
+     withContext(NonCancellable){ownedWriteGate?.invoke();val bytes=java.nio.ByteBuffer.wrap(buffer,offset,length);while(bytes.hasRemaining())check(channel!!.write(bytes)>0);count+=length}
+    }
+    override suspend fun finish():ObservedPathMutationReceipt{
+     start();channel!!.force(true)
+     val file=entry(disk.inspect(local(location)).ok());val parent=entry(disk.inspect(local(request.parent.location)).ok())
+     return ObservedPathMutationReceipt(ObservedPathResult(ObservedPathSource(location,PathObservation.from(file),request.interpretation),ObservedPathDirectory(parent.location,PathObservation.from(parent)),listOf(ObservedPathCheck.ORIGINAL_AVAILABLE_FACTS_BEFORE_EFFECT)))
+    }
+    override fun abort(){aborted=true}
+    override suspend fun closeAndJoin(){
+     if(joined)return;check(!attempted);attempted=true;ownedWriterCloses++
+     if(ownedWriterCloseFails){phase=ObservedReadState.CLOSE_FAILED;failure=Failure(FailureCode.IO,"Injected actual writer close failure");throw java.io.IOException("Injected actual writer close failure")}
+     channel?.close();joined=true;phase=ObservedReadState.CLOSED;ownedIo.closed(slot)
+    }
+   }
+   withContext(NonCancellable){ownedWriterOpenGate?.invoke()}
+   return Outcome.Success(writer)
+  }
   override suspend fun openReadOwnedObserved(request:ObservedReadRequest,retain:(OwnedObservedRead)->Unit):Outcome<Unit>{
    if(!enableOwnedRead)return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Owned read not selected by fixture"))
    val raw=path(request.source.location)
@@ -92,10 +139,10 @@ class RuntimeRemotesTest {
   override suspend fun create(parent:Location,rawName:String,kind:CreationKind):Outcome<DirectoryEntry> = when(val value=disk.create(local(parent),rawName,kind)){is Outcome.Failed->value;is Outcome.Success->Outcome.Success(entry(value.value))}
   override fun close(){closes++;closed=true;synchronized(readers){readers.toList()}.forEach{it.close()};synchronized(writers){writers.toList()}.forEach{it.close()};if(closeFails)throw java.io.IOException("Injected close failure; never expose this detail")}
  }
- private class Fixture {
+ private class Fixture(ownedMutationRouting:Boolean=false) {
   val parent=Files.createTempDirectory("runtime-routes-");val diskRoot=Files.createDirectory(parent.resolve("data"));val keys=Keys();val store=Connections.open(parent.resolve("profiles"),keys).ok()
   var nextRoot=diskRoot;var setup:(DiskRemote)->Unit={};val clients=mutableListOf<DiskRemote>();val factories=AtomicInteger()
-  val remotes=RuntimeRemotes(store,RemoteBackendFactory{p->factories.incrementAndGet();val client=DiskRemote(p.endpoint,nextRoot);setup(client);clients+=client;OwnedRemoteBackend(client){client.close()}})
+  val remotes=RuntimeRemotes(store,RemoteBackendFactory{p->factories.incrementAndGet();val client=DiskRemote(p.endpoint,nextRoot);setup(client);clients+=client;OwnedRemoteBackend(client){client.close()}},ownedMutationRouting=ownedMutationRouting)
   val files=BackendFileWorkspace(BackendRegistry(remotes.backends))
   suspend fun profile(protocol:RemoteProtocol=RemoteProtocol.HTTPS_WEBDAV):SavedConnection {
    val pinBytes=java.io.ByteArrayOutputStream();java.io.DataOutputStream(pinBytes).apply{writeInt(11);write("ssh-ed25519".toByteArray());writeInt(32);write(ByteArray(32))}
@@ -106,9 +153,94 @@ class RuntimeRemotesTest {
   fun root(p:SavedConnection)=Location.Remote(RemoteEndpoint(p.context.endpointId,p.spec.protocol,p.spec.host,p.spec.port,p.spec.share),AbsolutePath("/"))
   suspend fun done(){try{remotes.shutdown()}catch(_:RemoteRouteException){/* Tests deliberately retain attention, not claim cleanup success. */};clients.filter{!it.closed}.forEach{it.closeFails=false;it.close()};clients.forEach{c->c.ownedChannels.forEach{it.close()}};store.close();Files.walk(parent).use{it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists)}}
  }
- private suspend fun fixture(block:suspend CoroutineScope.(Fixture)->Unit)=coroutineScope{val f=Fixture();try{withTimeout(15000){block(f)}}finally{f.done()}}
+ private suspend fun fixture(ownedMutationRouting:Boolean=false,block:suspend CoroutineScope.(Fixture)->Unit)=coroutineScope{val f=Fixture(ownedMutationRouting);try{withTimeout(15000){block(f)}}finally{f.done()}}
  private fun <T> Outcome<T>.failed(code:FailureCode){assertTrue(this is Outcome.Failed);assertEquals(code,(this as Outcome.Failed).failure.code)}
  private suspend fun read(reader:ContentReader):String=reader.use{val bytes=ByteArray(256);val count=it.read(bytes);check(count>0);String(bytes,0,count)}
+
+ private suspend fun chosenParent(f:Fixture,p:SavedConnection):ObservedPathDirectory {
+  val row=f.files.inspect(f.root(p)).ok();return ObservedPathDirectory(row.location,PathObservation.from(row))
+ }
+ @Test fun productionMutationGateRefusesBeforeWriterOpeningOrAttemptRegistration()=runBlocking{fixture{f->
+  f.setup={it.enableOwnedWriters=true};val p=f.profile();val route=f.remotes.connect(p.context).ok()
+  val port=f.remotes.backends.single{it.accepts(f.root(p))}
+  val request=ObservedPathCreateRequest(chosenParent(f,p),"out","closed-gate",ObservedPathInterpretation.REPORTED_REGULAR_FILE,128,128)
+  assertTrue(port.observedPathCapabilities().isEmpty())
+  port.openCreateObserved(request){error("No result before admission")}.failed(FailureCode.UNSUPPORTED)
+  assertEquals(0,f.clients.single().ownedWriterOpens);assertTrue(f.remotes.states.value.getValue(route).attempts.isEmpty())
+  assertFalse(Files.exists(f.diskRoot.resolve("out")))
+ }}
+ @Test fun ownedWriterPinsActualHolderAndCreatesOnlyOnExplicitWriteWithRealReadback()=runBlocking{fixture(true){f->
+  f.setup={it.enableOwnedWriters=true};val p=f.profile();val route=f.remotes.connect(p.context).ok();val actual=f.clients.single()
+  val port=f.remotes.backends.single{it.accepts(f.root(p))};val request=ObservedPathCreateRequest(chosenParent(f,p),"out","owned-create",ObservedPathInterpretation.REPORTED_REGULAR_FILE,128,128)
+  var output:ObservedPathOutput?=null
+  val writer=port.openCreateObserved(request){output=it;assertEquals(it.location,f.remotes.states.value.getValue(route).attempts.single().actual)}.ok()
+  assertEquals(1,f.remotes.states.value.getValue(route).streams);assertFalse(Files.exists(f.diskRoot.resolve("out")));assertNull(output)
+  writer.write("actual bytes".toByteArray());val receipt=writer.finish();writer.closeAndJoin()
+  assertEquals(output!!.location,receipt.result.actual!!.location);assertEquals(0,f.remotes.states.value.getValue(route).streams)
+  val row=port.inspectObservedFile(receipt.result.actual!!).ok()
+  assertEquals("actual bytes",read(port.openReadObserved(ObservedPathSource(row.location,PathObservation.from(row))).ok()))
+  assertEquals(1,actual.ownedWriterCloses);assertTrue(actual.ownedIo.inspectOwnedIo().ok().entries.isEmpty())
+  // Exact effect custody remains; no implicit durable adoption/disposal is implemented.
+  assertEquals(output!!.location,f.remotes.states.value.getValue(route).attempts.single().actual)
+ }}
+ @Test fun ownedReplacementStaysNontruncatingUntilWriteAndContinuesOriginalHolderAfterProfileEdit()=runBlocking{fixture(true){f->
+  Files.writeString(f.diskRoot.resolve("target"),"original target")
+  f.setup={it.enableOwnedWriters=true};val p=f.profile();val route=f.remotes.connect(p.context).ok()
+  val port=f.remotes.backends.single{it.accepts(f.root(p))};val location=Location.Remote(f.root(p).endpoint,AbsolutePath("/target"));val row=f.files.inspect(location).ok()
+  val writer=port.openReplaceOwnedObserved(ObservedPathReplaceRequest(ObservedPathSource(location,PathObservation.from(row)),chosenParent(f,p),"owned-replace",128,128)){}.ok()
+  assertEquals("original target",Files.readString(f.diskRoot.resolve("target")))
+  ConnectionCredentials("new-account",charArrayOf('n')).use{f.store.replaceCredentials(p.id,p.revision,it).ok()};f.remotes.refreshContexts()
+  assertEquals(RemoteRoutePhase.NO_NEW_CALLS,f.remotes.states.value.getValue(route).phase)
+  writer.write("new".toByteArray());writer.finish();writer.closeAndJoin()
+  assertEquals("new",Files.readString(f.diskRoot.resolve("target")));assertEquals(1,f.clients.size)
+  assertEquals(0,f.remotes.states.value.getValue(route).streams)
+ }}
+ @Test fun cancelledOwnedWriterOpeningCapturesLateWriterAndJoinsBeforeReturningCancellation()=runBlocking{fixture(true){f->
+  val entered=CompletableDeferred<Unit>();val release=CompletableDeferred<Unit>()
+  f.setup={it.enableOwnedWriters=true;it.ownedWriterOpenGate={entered.complete(Unit);release.await()}}
+  val p=f.profile();val route=f.remotes.connect(p.context).ok();val port=f.remotes.backends.single{it.accepts(f.root(p))}
+  val request=ObservedPathCreateRequest(chosenParent(f,p),"late","late-open",ObservedPathInterpretation.REPORTED_REGULAR_FILE,128,128)
+  val opening=launch{port.openCreateObserved(request){error("No write")}}
+  entered.await();opening.cancel();assertFalse(opening.isCompleted);assertEquals(1,f.clients.single().ownedIo.inspectOwnedIo().ok().entries.size)
+  release.complete(Unit);opening.join();assertTrue(opening.isCancelled)
+  assertEquals(1,f.clients.single().ownedWriterCloses);assertTrue(f.clients.single().ownedIo.inspectOwnedIo().ok().entries.isEmpty())
+  assertEquals(0,f.remotes.states.value.getValue(route).streams);assertFalse(Files.exists(f.diskRoot.resolve("late")))
+ }}
+ @Test fun ownedWriterCloseFailureCannotBecomeLaterDelegateNoOpOrReplacementRoute()=runBlocking{fixture(true){f->
+  f.setup={it.enableOwnedWriters=true;it.ownedWriterCloseFails=true};val p=f.profile();val route=f.remotes.connect(p.context).ok()
+  val port=f.remotes.backends.single{it.accepts(f.root(p))};val request=ObservedPathCreateRequest(chosenParent(f,p),"held","held-writer",ObservedPathInterpretation.REPORTED_REGULAR_FILE,128,128)
+  val writer=port.openCreateObserved(request){}.ok();writer.write("partial".toByteArray())
+  repeat(2){try{writer.closeAndJoin();fail("Unconfirmed close accepted")}catch(error:RemoteRouteException){assertEquals(FailureCode.IO,error.code)}}
+  val actual=f.clients.single();actual.ownedWriterCloseFails=false
+  try{writer.closeAndJoin();fail("Later no-op close upgraded custody")}catch(_:RemoteRouteException){}
+  assertEquals(1,actual.ownedWriterCloses);assertTrue(actual.ownedChannels.single().isOpen)
+  assertEquals(1,f.remotes.states.value.getValue(route).streams);assertEquals(RemoteRoutePhase.CLOSE_FAILED,f.remotes.states.value.getValue(route).phase)
+  f.remotes.connect(p.context).failed(FailureCode.CONFLICT)
+ }}
+ @Test fun ownedWriterKnownOutputSurvivesRejectedConsumerCallbackWithoutReplayOrCleanup()=runBlocking{fixture(true){f->
+  f.setup={it.enableOwnedWriters=true};val p=f.profile();val route=f.remotes.connect(p.context).ok();val port=f.remotes.backends.single{it.accepts(f.root(p))}
+  val parent=chosenParent(f,p);val request=ObservedPathCreateRequest(parent,"callback","callback-held",ObservedPathInterpretation.REPORTED_REGULAR_FILE,128,128)
+  var actual:ObservedPathOutput?=null
+  val writer=port.openCreateObserved(request){actual=it;throw java.io.IOException("Injected actual consumer journal failure")}.ok()
+  try{writer.write("not replayed".toByteArray());fail("Rejected custody callback cannot report write success")}catch(_:RemoteRouteException){}
+  val known=checkNotNull(actual);assertEquals("callback-held",known.operationId);assertEquals(port.id,known.backendId)
+  val attempt=f.remotes.states.value.getValue(route).attempts.single();assertEquals(known.location,attempt.actual);assertEquals(parent.location,attempt.requestedParent)
+  writer.closeAndJoin();assertTrue(Files.exists(f.diskRoot.resolve("callback")));assertEquals(0,Files.size(f.diskRoot.resolve("callback")))
+  try{writer.write("no replay".toByteArray());fail("Closed writer accepted replay")}catch(_:RemoteRouteException){}
+  assertEquals(0,Files.size(f.diskRoot.resolve("callback")));assertEquals(1,f.clients.single().ownedWriterCloses)
+ }}
+ @Test fun disconnectAbortsOwnedWriterAndJoinsDelayedActualWriteWithoutCancellingCallerWorker()=runBlocking{fixture(true){f->
+  val entered=CompletableDeferred<Unit>();val release=CompletableDeferred<Unit>()
+  f.setup={it.enableOwnedWriters=true;it.ownedWriteGate={entered.complete(Unit);release.await()}}
+  val p=f.profile();val route=f.remotes.connect(p.context).ok();val port=f.remotes.backends.single{it.accepts(f.root(p))}
+  val request=ObservedPathCreateRequest(chosenParent(f,p),"during","disconnect-write",ObservedPathInterpretation.REPORTED_REGULAR_FILE,128,128)
+  val writer=port.openCreateObserved(request){}.ok();var alive=false
+  val work=async{try{writer.write("late bytes".toByteArray());error("Write should be disconnected")}catch(error:RemoteRouteException){assertEquals(FailureCode.DISCONNECTED,error.code)};currentCoroutineContext().ensureActive();alive=true}
+  entered.await();val closing=async{f.remotes.disconnect(route)};delay(20);assertFalse(closing.isCompleted)
+  release.complete(Unit);work.await();closing.await().ok();assertTrue(alive)
+  assertEquals("late bytes",Files.readString(f.diskRoot.resolve("during")));assertEquals(0,f.remotes.states.value.getValue(route).streams)
+  assertEquals(RemoteRoutePhase.CLOSED_HELD,f.remotes.states.value.getValue(route).phase)
+ }}
 
  @Test fun actualOwnedIoReservationsPinOriginalClosedHolderUntilKnownRetirementWithoutCloseReplay()=runBlocking{fixture{f->
   val profile=f.profile();val handle=f.remotes.connect(profile.context).ok();val first=f.clients.single()
