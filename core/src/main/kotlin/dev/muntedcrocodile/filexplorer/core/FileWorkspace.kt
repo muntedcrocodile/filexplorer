@@ -31,6 +31,11 @@ interface FileWorkspace {
     suspend fun list(location: Location, emit: suspend (ListingEvent) -> Unit): Outcome<Unit>
     /** Validate expected evidence before reading. Unsupported offset access fails explicitly. */
     suspend fun openRead(location: Location, expected: ObjectEvidence?, offsetBytes: Long = 0): Outcome<ContentReader>
+    /** Distinct genuine identity/revision-bound owned read. Default refuses without IO or
+     * callback; never forwards legacy or observed reads. Real dispatch must refuse cap0
+     * before acquisition and retain the ACTUAL opening before metadata/network/OPEN. */
+    suspend fun openReadStrict(request: StrictReadRequest, retain: (OwnedStrictRead) -> Unit): Outcome<Unit> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Owned strict read is not implemented"))
     /** Explicit owned read only. Default refuses without IO/callback; never forwards legacy
      * openRead. The nonsuspending callback accepts the actual opening holder BEFORE backend
      * IO/cancellable delivery. Outcome carries no naked reader; discarded replies leave the
