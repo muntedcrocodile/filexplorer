@@ -56,6 +56,14 @@ _Avoid_: Filesystem path when referring to a document URI
 A live interactive view of a real local or remote shell, where typing reaches the shell or its foreground program directly.
 _Avoid_: Command-and-send form, root shell when no root privileges are available
 
+**Raw SSH terminal**:
+A persistent remote interactive shell using standard SSH PTY and shell requests, without claiming synchronized explorer navigation.
+_Avoid_: Synchronized terminal merely because SSH or SFTP connected
+
+**Helper SSH terminal**:
+A remote interactive shell served by an explicitly configured, manually installed helper over authenticated SSH, with a real inner PTY. Sharing an explorer location additionally requires verified authority and namespace mapping.
+_Avoid_: Automatic server installation, repeated command execution, mapped terminal based only on a helper report
+
 **Safe shell boundary**:
 A point at which the parent shell can apply an automatic directory request without consuming or interrupting unfinished user input. Ordinary foreground input remains available while such a request waits.
 _Avoid_: Apparent prompt, reusable idle permission
