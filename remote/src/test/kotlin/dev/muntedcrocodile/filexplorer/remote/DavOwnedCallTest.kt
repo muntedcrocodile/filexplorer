@@ -84,4 +84,20 @@ class DavOwnedCallTest {
         assertEquals(0, allocations.get()); assertFalse(owner.snapshot().actualCallCaptured)
         assertEquals(DavOwnedCall.Phase.CALL_AND_RESPONSE_SETTLED, owner.snapshot().phase)
     }
+
+    @Test fun failedKnownResultCallbackKeepsActualResponseAndStickyFailureAfterTaskJoin() = runBlocking {
+        val body = FileBody("known acknowledged output".toByteArray())
+        val owner = DavOwnedCall { guard -> client(body, guard = guard).newCall(request) }
+        val callbacks = AtomicInteger()
+        try {
+            try { owner.execute { callbacks.incrementAndGet(); throw IOException("Injected custody capture failure") }; fail() }
+            catch (_: IOException) { }
+            assertEquals(1, callbacks.get()); assertTrue(owner.snapshot().actualResponseCaptured)
+            repeat(2) { try { owner.settleCallAndResponse(); fail("Failed capture cannot become settled success") }
+                catch (_: IllegalStateException) { } }
+            assertEquals(1, body.closes.get())
+            assertEquals(DavOwnedCall.Phase.CLOSE_FAILED, owner.snapshot().phase)
+            assertFalse(owner.snapshot().actualTaskRunning)
+        } finally { body.teardown() }
+    }
 }

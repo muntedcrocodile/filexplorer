@@ -100,7 +100,13 @@ internal class DavOwnedCall(private val create: ((Response) -> Response) -> Call
         val callback = synchronized(lock) { responseCallback } ?: error("No owned DAV response callback")
         // Synchronous OkHttp interceptor, on the already registered actual execute task.
         // No monitor is held; outer settle joins this exact callback even after caller cancel.
-        runBlocking(NonCancellable) { callback(guarded) }
+        try { runBlocking(NonCancellable) { callback(guarded) } }
+        catch (error: Throwable) {
+            // A known response with failed custody delivery must never become a healthy
+            // settled owner merely because the execute task and source later close.
+            synchronized(lock) { failure = true; phase = Phase.CLOSE_FAILED }
+            throw error
+        }
         return guarded
     }
     /** Only a cancellation signal. OkHttp can swallow raw native-close errors internally. */
