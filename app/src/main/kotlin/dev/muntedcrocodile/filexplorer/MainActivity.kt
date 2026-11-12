@@ -1021,6 +1021,7 @@ class MainActivity : Activity() {
                     val presentation = jobCustodyPresentation(inspection)
                     val content = column(); content.full(label(presentation.summary))
                     content.full(control("Inspect original admission records…") { inspectOperationAdmissions(owner) })
+                    content.full(control("Inspect actual backend IO custody…") { inspectBackendIo(owner) })
                     val addresses = inspection.owner?.unconfirmed?.entries.orEmpty()
                     if (addresses.isNotEmpty()) content.full(ListView(this@MainActivity).apply {
                         adapter = TextRows<dev.muntedcrocodile.filexplorer.jobs.ObservedPathCustody>(this@MainActivity, {
@@ -1049,6 +1050,21 @@ class MainActivity : Activity() {
             recorded.setOnCheckedChangeListener { _, checked -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = checked }
         }
         showDialog(dialog)
+    }
+    private fun inspectBackendIo(owner: ApplicationRuntimeOwner) {
+        when (val inspected = owner.inspectOwnedIo(1000)) {
+            is Outcome.Failed -> model.report(inspected.failure)
+            is Outcome.Success -> {
+                val value = inspected.value; val content = column()
+                content.full(label("Original backend generation ${value.generation ?: "none"}\n${value.entries.size} actual owned IO record(s)${if (value.truncated) " · TRUNCATED" else ""}\nFacts only: no retry, file cleanup, adoption or close acknowledgement. An uncertain concrete resource blocks runtime release. Legacy ports are not relabeled owned by this inspection."))
+                content.full(ListView(this).apply {
+                    adapter = TextRows<dev.muntedcrocodile.filexplorer.storage.OwnedIoCustodyFact>(this@MainActivity, { fact ->
+                        "${fact.operation} · ${fact.phase}\n${visible(fact.backendId)} · ${visible(fact.owner.value)}\n${fact.attribution?.let(::displayIdentity) ?: "Address unavailable"}\n${fact.cleanupFailure?.message ?: ""}"
+                    }, { fact -> information("Original IO facts", "${fact.phase} · ${fact.operation}\n${fact.read?.let { "Observed bytes ${it.observedBytes}; actual read calls ${it.readCalls}; EOF ${it.eofObserved}" } ?: "No reader receipt"}\n${fact.source?.let { details(DirectoryEntry(it.location, it.expected.rawName, it.expected.metadata, it.expected.evidence), settings()) } ?: "No source observation"}") }).apply { update(value.entries) }
+                }, dp(300))
+                AlertDialog.Builder(this).setTitle("Actual backend IO custody").setView(content).setPositiveButton("Close", null).create().let(::showDialog)
+            }
+        }
     }
     private fun inspectOperationAdmissions(owner: ApplicationRuntimeOwner) {
         when (val result = owner.operationAdmissions()) {

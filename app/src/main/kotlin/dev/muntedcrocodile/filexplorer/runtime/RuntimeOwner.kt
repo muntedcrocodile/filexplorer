@@ -47,6 +47,7 @@ internal fun retainedOwnership(failure: Throwable): RetainedRuntimeFailure? {
 internal fun interface RuntimeAssembler {
     val terminals: ApplicationTerminals? get() = null
     val jobCustody: ApplicationJobCustody? get() = null
+    val ioCustody: ApplicationIoCustody? get() = null
     suspend fun assemble(configuration: RuntimeConfiguration): ApplicationRuntime
 }
 
@@ -63,6 +64,8 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
     /** Available even after poison, cancelled opening, closed services or failed shutdown. */
     suspend fun inspectJobCustody(limit: Int = 128): Outcome<ApplicationJobInspection> =
         assembler.jobCustody?.inspect(limit) ?: Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Job custody integration unavailable"))
+    fun inspectOwnedIo(limit: Int = 128): Outcome<ApplicationIoInspection> =
+        assembler.ioCustody?.inspect(limit) ?: Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Backend IO custody integration unavailable"))
     suspend fun acknowledgeJobAddressFacts(inspection: ApplicationJobInspection, disposition: AddressFactDisposition): Outcome<JobCustodyDispositionReceipt> =
         assembler.jobCustody?.acknowledgeFacts(inspection, disposition) ?: Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Job custody integration unavailable"))
     /** Metadata/read-only reconciliation from the ORIGINAL retained model, even after services close. */
@@ -85,6 +88,7 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
                 else Outcome.Failed(Failure(FailureCode.CONFLICT, "Shutdown and await the current owner before choosing a new configuration"))
             }
             if (assembler.jobCustody?.holdsOwner() == true) return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT, "Prior job owner/address custody is retained"))
+            if (assembler.ioCustody?.holdsOwner() == true) return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT, "Prior actual backend IO ownership is retained"))
             mutable.value = RuntimeStatus(RuntimePhase.OPENING, configuration)
             try {
                 val runtime = assembler.assemble(configuration)
