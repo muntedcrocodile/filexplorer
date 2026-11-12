@@ -142,7 +142,8 @@ internal class CanonicalIoOwners(private val backendId: String, private val regi
             }
             override fun returnedAddress(address: Location.Remote) {
                 val owned = CanonicalIoRequest(CanonicalIoKind.INSPECT, address).owned().location
-                require(owned.endpoint == request.location.endpoint)
+                // Capture reported attribution BEFORE rejecting its context. It remains
+                // untrusted metadata and is never followed as another IO target.
                 // Pure bounded metadata capture is atomic with the producer's live gate:
                 // even an external known-result callback cannot add facts after CLOSED.
                 synchronized(state) {
@@ -153,6 +154,7 @@ internal class CanonicalIoOwners(private val backendId: String, private val regi
                         effects[id] = before.copy(returnedAddress = owned)
                     }
                 }
+                require(owned.endpoint == request.location.endpoint)
             }
         }
         override suspend fun <T> call(produce: suspend CanonicalIoProducer.() -> T): T = calls.withLock {
@@ -201,7 +203,27 @@ internal class CanonicalIoOwners(private val backendId: String, private val regi
             pending.second.forEach(::signal)
             pending.first?.start() // A retained LAZY task must settle its pre-effect gate too.
         }
-        suspend fun retire(): Outcome<CanonicalIoRetirement> = withContext(NonCancellable) { closing.withLock {
+        @OptIn(ExperimentalCoroutinesApi::class)
+        suspend fun retire(): Outcome<CanonicalIoRetirement> {
+            // Check BEFORE NonCancellable changes the Job context. Joining from the
+            // actual producer (or one of its children) would wait on that same task.
+            val actual = synchronized(state) { task }
+            if (actual != null) {
+                var caller = currentCoroutineContext()[Job]
+                var depth = 0
+                while (caller != null && depth++ < 64) {
+                    if (caller === actual) {
+                        signalClose()
+                        return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Canonical producer cannot join itself"))
+                    }
+                    caller = caller.parent
+                }
+                if (caller != null) {
+                    signalClose()
+                    return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Canonical caller ancestry is unresolved"))
+                }
+            }
+            return withContext(NonCancellable) { closing.withLock {
             synchronized(state) { closedReceipt }?.let { return@withLock Outcome.Success(it) }
             signalClose()
             synchronized(state) { task }?.join()
@@ -229,6 +251,7 @@ internal class CanonicalIoOwners(private val backendId: String, private val regi
             synchronized(state) { closedReceipt = receipt; resources.clear(); task = null }
             synchronized(lock) { owners.remove(this@Owner) }
             Outcome.Success(receipt)
-        } }
+            } }
+        }
     }
 }

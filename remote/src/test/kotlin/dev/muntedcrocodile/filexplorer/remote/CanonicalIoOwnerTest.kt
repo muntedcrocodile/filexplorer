@@ -29,6 +29,48 @@ class CanonicalIoOwnerTest {
             if(fault == 2) throw IOException("Private fault after native close")
         }
     }
+    @Test fun actualReturnedAddressIsRetainedBeforeForeignContextRefusal() = runBlocking<Unit> {
+        val owners = CanonicalIoOwners("canonical-test", OwnedIoRegistry("canonical-test"))
+        val owner = owners.reserve(request(CanonicalIoKind.CREATE)).ok()
+        val foreign = Location.Remote(location.endpoint.copy(id = EndpointId("foreign-report")), AbsolutePath("/reported"))
+        val path = Files.createTempFile("canonical-foreign-result", ".private")
+        var actual: DiskResource? = null
+        try {
+            try {
+                owner.call {
+                    actual = acquire({ DiskResource(FileChannel.open(path, StandardOpenOption.WRITE)) }, { it.close() })
+                    actual!!.channel.write(ByteBuffer.wrap(byteArrayOf(23))); actual!!.channel.force(true)
+                    returnedAddress(foreign)
+                }
+                fail("Out-of-context report cannot succeed")
+            } catch (_: IllegalArgumentException) {}
+            val fact = owners.inspectCanonicalIo(10).ok().effects.single()
+            assertEquals(location, fact.request.location)
+            assertEquals(foreign, fact.returnedAddress) // Untrusted attribution only; never followed/adopted.
+            assertArrayEquals(byteArrayOf(23), Files.readAllBytes(path))
+            assertFalse(actual!!.channel.isOpen); assertEquals(1, actual!!.closes.get())
+        } finally { actual?.channel?.close(); Files.delete(path) }
+    }
+    @Test fun actualProducerCannotJoinItselfAndExternalCleanupWaitsForProducerReturn() = runBlocking<Unit> {
+        val registry = OwnedIoRegistry("canonical-test"); val owners = CanonicalIoOwners("canonical-test", registry)
+        val owner = owners.reserve(request()).ok(); val path = Files.createTempFile("canonical-self-join", ".private")
+        var actual: DiskResource? = null
+        try {
+            try {
+                withTimeout(3000) { owner.call {
+                    actual = acquire({ DiskResource(FileChannel.open(path, StandardOpenOption.WRITE)) }, { it.close() })
+                    val refused = coroutineScope { owners.retire(owner) }
+                    assertTrue(refused is Outcome.Failed)
+                    assertTrue(actual!!.channel.isOpen); assertEquals(0, actual!!.closes.get())
+                    assertEquals(1, registry.inspectOwnedIo(10).ok().entries.size)
+                } }
+                fail("Stop request cannot become healthy producer success")
+            } catch (error: CanonicalIoException) { assertEquals(FailureCode.DISCONNECTED, error.failure.code) }
+            assertFalse(actual!!.channel.isOpen); assertEquals(1, actual!!.closes.get())
+            assertTrue(owners.retire(owner).ok().localResourcesRetired)
+            assertTrue(registry.inspectOwnedIo(10).ok().entries.isEmpty())
+        } finally { actual?.channel?.close(); Files.delete(path) }
+    }
     @Test fun actualChannelCloseAndSameOwnerRetirementReleaseOnlyItsSharedSlot() = runBlocking<Unit> {
         val registry = OwnedIoRegistry("canonical-test"); val owners = CanonicalIoOwners("canonical-test", registry)
         val other = registry.reserve(OwnedIoOperation.OTHER).ok()
