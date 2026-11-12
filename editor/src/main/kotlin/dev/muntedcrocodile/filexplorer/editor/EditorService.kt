@@ -41,6 +41,7 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
     private val preparedObserved = java.util.concurrent.ConcurrentHashMap<String, PreparedObservedSave>()
     private val ownedInputs = java.util.concurrent.ConcurrentHashMap<String, OwnedEditorInput>()
     private val inputFailures = java.util.concurrent.ConcurrentHashMap<String, Failure>()
+    private val inputReviews = linkedMapOf<String, PrivateInputDispositionReview>()
     @Volatile private var unusable = false
     private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
     private suspend fun <T> operation(action: suspend () -> T): Outcome<T> = withContext(Dispatchers.IO) { result {
@@ -308,6 +309,57 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
     suspend fun syntax(id: DraftId, cursor: SyntaxCursor, chars: Int = 4096): Outcome<SyntaxChunk> = operation {
         val record = load(id); SyntaxScanner.scan(record.text, record.revision, cursor, chars)
     }
+    fun privateInputLedger(): List<PrivateInputFacts> = store.privateInputFacts()
+    private suspend fun retainInputAuthority(value:EditorInputAuthority) {
+        try{store.recordInputAuthority(value)}catch(error:Throwable){unusable=true;throw error}
+    }
+    /** Preserve actual original authority/known receipt BEFORE replacing the sole SaveAttempt.
+     * Sparse orphan metadata is never upgraded from its pathname/hash or queue equality. */
+    private suspend fun preservePriorInput(record:DraftRecord) {
+        val attempt=record.save ?: return
+        val auth=attempt.observedAuthorization ?: fail(FailureCode.UNSUPPORTED,"Original observed input authority is unavailable")
+        val existing=store.inputAuthority(attempt.input.id)
+        if(existing!=null&&existing.phase==PrivateInputPhase.COMPLETED){
+            require(existing.input==attempt.input&&existing.draft==record.id&&existing.revision==attempt.draftRevision&&existing.authorization==auth&&existing.job==attempt.jobId)
+            return
+        }
+        val id=attempt.jobId ?: fail(FailureCode.AMBIGUOUS_OUTCOME,"Original input has no actual known job ID; prior facts retained")
+        val exact=OperationRequest.ReplaceContent(attempt.source,attempt.input.location,false,auth.consent)
+        val actualJob=workspace.jobs().get().singleOrNull{it.id==id&&it.request==exact}
+            ?: fail(FailureCode.AMBIGUOUS_OUTCOME,"Original known job/input facts are unavailable; no new preparation")
+        store.validate(attempt.input)
+        val actualInput=workspace.inspect(auth.inputSource.location).get()
+        if(actualInput.location!=auth.inputSource.location||actualInput.evidence!=auth.inputSource.expected)
+            fail(FailureCode.CHANGED,"Recorded prior immutable input changed; authority is not refreshed")
+        val retained=EditorInputAuthority.retained(record,attempt,actualJob)
+        withContext(NonCancellable){
+            if(existing?.phase==PrivateInputPhase.UNKNOWN)retainInputAuthority(existing.update(PrivateInputPhase.TRACKING,id,actualJob.state))
+            retainInputAuthority(retained)
+        }
+    }
+    /** Metadata review only. Even genuine own-service non-admission cannot prove absence of
+     * copied request/read consumers. No positive cleanup until the shared enforced barrier. */
+    suspend fun reviewPrivateInputDisposition(inputId:String):Outcome<PrivateInputDispositionReview> = operation {
+        val authority=store.inputAuthority(inputId) ?: fail(FailureCode.UNSUPPORTED,"Legacy sparse input has no recorded positive authority; no pathname adoption")
+        val prepared=preparedObserved.values.singleOrNull{it.attempt.input.id==inputId}
+        val never=authority.phase==PrivateInputPhase.PREPARED&&prepared!=null&&prepared.committed&&!prepared.used.get()&&!prepared.gatewayEntered.get()&&
+            prepared.attempt.observedAuthorization==authority.authorization&&prepared.attempt.input==authority.input
+        val facts=store.privateInputFacts().single{it.inputId==inputId}
+        val review=PrivateInputDispositionReview(saveIssuer,UUID.randomUUID().toString(),facts,authority,prepared?.token ?: "",never)
+        // Reviews are bounded metadata, not retained resource/cleanup authority. Expiration does
+        // not remove input data, persistence or unfinished admission facts.
+        if(inputReviews.size>=16)inputReviews.remove(inputReviews.keys.first())
+        inputReviews[review.token]=review;review
+    }
+    suspend fun discardPrivateInput(review:PrivateInputDispositionReview,choice:ExplicitPrivateInputDiscard):Outcome<PrivateInputDispositionReceipt> {
+        // Mandatory pure gate. A producer CAS, queue state or caller checkbox is not a genuine
+        // engine/facade read-admission reservation. No metadata IO/unlink/intent is attempted.
+        return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Actual input consumer reservation/settlement is unavailable; private copy retained"))
+    }
+    suspend fun closePrivateInputReview(review:PrivateInputDispositionReview):Outcome<Boolean> = operation {
+        if(review.issuer!==saveIssuer)return@operation false
+        inputReviews.remove(review.token)===review
+    }
     fun preparedObservedSaves(): List<PreparedObservedSave> = preparedObserved.values.toList()
     fun inputPreparationAttention(): List<EditorInputSnapshot> =
         (ownedInputs.entries.map { (token,owner) -> owner.snapshot().let { current ->
@@ -322,8 +374,10 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
         }
         return operation {
             if (policy != SavePolicy.EXPLICIT_NON_ATOMIC_RISK) fail(FailureCode.UNSUPPORTED, "Atomic save is unavailable; separate non-atomic choice required")
+            if(!store.supportsInputLedger())fail(FailureCode.UNSUPPORTED,"Owned private input authority ledger is unavailable")
             val record = load(id); val origin = record.observedOrigin ?: fail(FailureCode.UNSUPPORTED, "Observed save requires an explicitly observed draft")
             if (record.save != null && record.save.state != SaveState.COMPLETED) fail(FailureCode.AMBIGUOUS_OUTCOME, "Previous preparation/admission must settle; never resubmit")
+            if(record.save!=null)preservePriorInput(record)
             val target = frozen.sources.single(); val baseline = origin.currentSource
             if (target.interpretation != baseline.interpretation) fail(FailureCode.CHANGED, "Save interpretation differs from original chosen mode")
             observedPathMismatch(DirectoryEntry(target.location,target.expected.rawName,target.expected.metadata,target.expected.evidence),baseline)?.let { throw EditorFailure(it) }
@@ -352,7 +406,7 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
             val request = OperationRequest.ReplaceContent(attempt.source,input.location,false,authorization.consent)
             val prepared = PreparedObservedSave(saveIssuer,token,id,request,authorization.inputSource,attempt)
             preparedObserved[token] = prepared // actual retained before durable commit/return delivery
-            withContext(NonCancellable) { commit(record.copy(save = attempt)); prepared.committed = true }
+            withContext(NonCancellable) { retainInputAuthority(EditorInputAuthority.prepared(record,attempt));commit(record.copy(save = attempt)); prepared.committed = true }
             prepared
             } catch (error: Throwable) {
                 if (ownedInputs.containsKey(token)) inputFailures[token] = Failure(FailureCode.IO,
@@ -373,24 +427,28 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
         val input = workspace.inspect(prepared.inputSource.location).get()
         if (input.location != prepared.inputSource.location || input.evidence != prepared.inputSource.expected)
             fail(FailureCode.CHANGED, "Original private input evidence changed before admission")
+        val priorAuthority=store.inputAuthority(prepared.attempt.input.id) ?: fail(FailureCode.IO,"Exact private authority ledger is missing")
+        if(priorAuthority.phase!=PrivateInputPhase.PREPARED||priorAuthority.authorization!=prepared.attempt.observedAuthorization)fail(FailureCode.CHANGED,"Private preparation ledger changed")
+        val submittingAuthority=priorAuthority.update(PrivateInputPhase.SUBMITTING)
         val submitting = record.copy(save = prepared.attempt.copy(state = SaveState.SUBMITTING))
-        withContext(NonCancellable) { commit(submitting) }
+        withContext(NonCancellable) { retainInputAuthority(submittingAuthority);commit(submitting) }
         try {
+            prepared.gatewayEntered.set(true)
             when (val result = submit(prepared.request)) {
                 is Outcome.Success -> {
                     val tracking = submitting.copy(save = submitting.save!!.copy(state=SaveState.TRACKING_JOB,jobId=result.value))
-                    withContext(NonCancellable) { commit(tracking) }; snapshot(tracking)
+                    withContext(NonCancellable) { retainInputAuthority(submittingAuthority.update(PrivateInputPhase.TRACKING,result.value));commit(tracking) }; snapshot(tracking)
                 }
                 is Outcome.Failed -> {
                     val attention = submitting.copy(save=submitting.save!!.copy(state=SaveState.NEEDS_ATTENTION,
                         failure=Failure(result.failure.code,"Observed admission refused or unknown; input retained, never automatically resubmitted")))
-                    withContext(NonCancellable) { commit(attention) }; snapshot(attention)
+                    withContext(NonCancellable) { retainInputAuthority(submittingAuthority.update(PrivateInputPhase.UNKNOWN));commit(attention) }; snapshot(attention)
                 }
             }
         } catch (error: Throwable) {
             withContext(NonCancellable) {
-                try { commit(submitting.copy(save=submitting.save!!.copy(state=SaveState.NEEDS_ATTENTION,
-                    failure=Failure(FailureCode.AMBIGUOUS_OUTCOME,"Observed admission reply lost; actual input retained")))) }
+                try { if(!unusable){retainInputAuthority(submittingAuthority.update(PrivateInputPhase.UNKNOWN));commit(submitting.copy(save=submitting.save!!.copy(state=SaveState.NEEDS_ATTENTION,
+                    failure=Failure(FailureCode.AMBIGUOUS_OUTCOME,"Observed admission reply lost; actual input retained"))))} }
                 catch (_: Throwable) { /* Last durable SUBMITTING and concrete input survive; primary preserved. */ }
             }
             throw error
@@ -399,7 +457,7 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
     /** An app adapter may supply ONLY an ID proved by its actual invocation witness, never a UI
      * scalar or unique matching request. Reconciliation still checks the exact durable request. */
     suspend fun confirmObservedAdmission(prepared: PreparedObservedSave, actualJob: JobId): Outcome<EditorSnapshot> = operation {
-        if (prepared.issuer !== saveIssuer || preparedObserved[prepared.token] !== prepared || !prepared.used.get())
+        if (prepared.issuer !== saveIssuer || preparedObserved[prepared.token] !== prepared || !prepared.used.get() || !prepared.gatewayEntered.get())
             fail(FailureCode.CHANGED,"Original attempted preparation is not retained")
         val record=load(prepared.draft);val attempt=record.save ?: fail(FailureCode.CHANGED,"Save attempt missing")
         if (attempt.input != prepared.attempt.input || attempt.observedAuthorization != prepared.attempt.observedAuthorization ||
@@ -407,7 +465,8 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
         val job=workspace.jobs().get().singleOrNull{it.id==actualJob&&it.request==prepared.request}
             ?: fail(FailureCode.AMBIGUOUS_OUTCOME,"Actual witnessed job has no matching durable queue record")
         val updated=record.copy(save=attempt.copy(state=SaveState.TRACKING_JOB,jobId=job.id,failure=null))
-        withContext(NonCancellable){commit(updated)};snapshot(updated)
+        val authority=store.inputAuthority(attempt.input.id) ?: fail(FailureCode.IO,"Private input authority missing")
+        withContext(NonCancellable){retainInputAuthority(authority.update(PrivateInputPhase.TRACKING,job.id,job.state));commit(updated)};snapshot(updated)
     }
     private suspend fun reconcileObservedLocked(record: DraftRecord): EditorSnapshot {
         val attempt=record.save!!;val authorization=attempt.observedAuthorization!!
@@ -440,7 +499,9 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
         val origin=record.observedOrigin ?: return attention("Original observed opening authority missing")
         val completed=record.copy(baselineDigest=attempt.input.digest,observedOrigin=origin.copy(operative=actual),
             save=attempt.copy(state=SaveState.COMPLETED,failure=null))
-        withContext(NonCancellable){commit(completed)}
+        val priorAuthority=store.inputAuthority(attempt.input.id) ?: return attention("Private input ledger missing; final facts retained in draft")
+        val completedAuthority=priorAuthority.update(PrivateInputPhase.COMPLETED,id,job.state,verified,result)
+        withContext(NonCancellable){retainInputAuthority(completedAuthority);commit(completed)}
         preparedObserved.entries.removeIf{it.value.draft==record.id&&it.value.attempt.input==attempt.input}
         // NOT_CONFIRMED observed publication never frees the immutable recovery input automatically.
         return snapshot(completed)

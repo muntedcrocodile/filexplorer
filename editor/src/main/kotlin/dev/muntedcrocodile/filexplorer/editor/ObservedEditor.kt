@@ -78,6 +78,7 @@ class PreparedObservedSave internal constructor(internal val issuer: Any, val to
     val draft: DraftId, val request: OperationRequest.ReplaceContent, val inputSource: SourceObject,
     internal val attempt: SaveAttempt) {
     internal val used = java.util.concurrent.atomic.AtomicBoolean(false)
+    internal val gatewayEntered = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile internal var committed = false
     override fun toString() = "PreparedObservedSave(token=$token, draft=$draft)"
 }

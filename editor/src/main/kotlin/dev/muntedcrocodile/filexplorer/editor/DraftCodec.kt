@@ -8,6 +8,24 @@ import java.math.BigInteger
 
 internal object DraftCodec {
     const val MAX_BYTES = 160 * 1024 * 1024L
+    const val MAX_INPUT_AUTHORITY_BYTES = 4 * 1024 * 1024
+    fun encodeInputAuthority(record: EditorInputAuthority): ByteArray {
+        val bytes=object:ByteArrayOutputStream(){
+            override fun write(value:Int){require(count.toLong()+1+32<=MAX_INPUT_AUTHORITY_BYTES);super.write(value)}
+            override fun write(value:ByteArray,offset:Int,length:Int){require(length>=0&&count.toLong()+length+32<=MAX_INPUT_AUTHORITY_BYTES);super.write(value,offset,length)}
+        }
+        Writer(DataOutputStream(bytes)).inputAuthority(record)
+        val payload=bytes.toByteArray();return MessageDigest.getInstance("SHA-256").digest(payload)+payload
+    }
+    fun decodeInputAuthority(bytes: ByteArray): EditorInputAuthority {
+        require(bytes.size in 36..MAX_INPUT_AUTHORITY_BYTES)
+        val payload=bytes.copyOfRange(32,bytes.size)
+        require(MessageDigest.isEqual(bytes.copyOfRange(0,32),MessageDigest.getInstance("SHA-256").digest(payload)))
+        return Reader(DataInputStream(ByteArrayInputStream(payload))).run {
+            strictBooleans=true;fieldLimit=16384
+            val value=inputAuthority();require(input.available()==0);value
+        }
+    }
     fun encode(record: DraftRecord): ByteArray {
         val output = object : ByteArrayOutputStream() {
             override fun write(value: Int) { require(count.toLong() + 1 + 32 <= MAX_BYTES); super.write(value) }
@@ -86,6 +104,19 @@ internal object DraftCodec {
             location(value.location); s(value.expected.rawName); evidence(value.expected.evidence); entryMetadata(value.expected.metadata); s(value.interpretation.name)
         }
         fun entry(value: DirectoryEntry) { location(value.location); s(value.rawName); evidence(value.evidence); entryMetadata(value.metadata) }
+        fun verification(value: VerificationReceipt) { observed(value.destination);digest(value.digest);l(value.readBackBytes) }
+        fun pathResult(value: ObservedPathResult) {
+            opt(value.actual,::pathSource);opt(value.parentAfter){p->location(p.location);s(p.expected.rawName);evidence(p.expected.evidence);entryMetadata(p.expected.metadata)}
+            n(value.checks.size);value.checks.forEach{s(it.name)};opt(value.verification,::verification);s(value.durability.name);l(value.observedReadBytes);opt(value.streamedBodyBytesWritten,::l)
+        }
+        fun disposition(value: PrivateInputDispositionReceipt) {
+            s(value.inputId);s(value.draft.value);l(value.bytes);digest(value.digest);instant(value.acceptedAt);instant(value.completedAt);s(value.acknowledgement.name)
+        }
+        fun inputAuthority(value: EditorInputAuthority) {
+            n(1);s(value.input.id);location(value.input.location);digest(value.input.digest);l(value.input.bytes);s(value.draft.value);l(value.revision)
+            receipt(value.opening);authorization(value.authorization);s(value.phase.name);opt(value.job){s(it.value)};opt(value.jobState){s(it.name)}
+            opt(value.verification,::verification);opt(value.result,::pathResult);opt(value.discardAcceptedAt,::instant);opt(value.disposition,::disposition)
+        }
         fun authorization(value: ObservedSaveAuthorization) {
             s(value.readId.value); val c = value.consent
             pathSource(c.sources.single()); val parent = requireNotNull(c.parent)
@@ -137,6 +168,19 @@ internal object DraftCodec {
         fun entry(): DirectoryEntry {
             val at = location(); val name = smallString(); val e = evidence(); val m = entryMetadata()
             return DirectoryEntry(at, name, m, e)
+        }
+        fun verification()=VerificationReceipt(observed(),digest(),l()).also{require(it.readBackBytes>=0)}
+        fun pathResult():ObservedPathResult {
+            val actual=opt(::pathSource);val parent=opt{ObservedPathDirectory(location(),PathObservation(smallString(),evidence(),entryMetadata()))}
+            val count=n();require(count in 0..ObservedPathCheck.entries.size)
+            val checks=List(count){ObservedPathCheck.valueOf(smallString())};require(checks.distinct().size==checks.size)
+            return ObservedPathResult(actual,parent,checks,opt(::verification),ObservedPathDurability.valueOf(smallString()),l(),opt(::l))
+        }
+        fun disposition()=PrivateInputDispositionReceipt(smallString(),DraftId(smallString()),l(),digest(),instant(),instant(),PrivateInputDispositionAck.valueOf(smallString()))
+        fun inputAuthority():EditorInputAuthority {
+            require(n()==1)
+            val input=PrivateEditorInput(smallString(),location(),digest(),l());val draft=DraftId(smallString());val revision=l();val opening=receipt();val authorization=authorization()
+            return EditorInputAuthority.stored(input,draft,revision,opening,authorization,PrivateInputPhase.valueOf(smallString()),opt{JobId(smallString())},opt{JobState.valueOf(smallString())},opt(::verification),opt(::pathResult),opt(::instant),opt(::disposition))
         }
         fun authorization(): ObservedSaveAuthorization {
             val previous = fieldLimit; fieldLimit = 16384

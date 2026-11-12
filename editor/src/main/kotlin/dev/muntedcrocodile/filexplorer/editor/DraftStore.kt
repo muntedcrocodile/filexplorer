@@ -39,6 +39,10 @@ interface DraftStore : Closeable {
     suspend fun stageOwned(bytes: ByteArray, retain: (OwnedEditorInput) -> Unit): PrivateEditorInput =
         fail(FailureCode.UNSUPPORTED, "Owned private editor staging unavailable")
     fun inputPreparations(): List<EditorInputSnapshot> = emptyList()
+    fun supportsInputLedger():Boolean = false
+    suspend fun recordInputAuthority(authority:EditorInputAuthority):Unit = fail(FailureCode.UNSUPPORTED,"Private input ledger unavailable")
+    suspend fun inputAuthority(inputId:String):EditorInputAuthority? = fail(FailureCode.UNSUPPORTED,"Private input ledger unavailable")
+    fun privateInputFacts():List<PrivateInputFacts> = emptyList()
     suspend fun validate(input: PrivateEditorInput)
     /** Allowed only after editor has durably recorded verified job completion. */
     suspend fun release(input: PrivateEditorInput)
@@ -148,6 +152,10 @@ class FileDraftStore internal constructor(private val root: Path, inputIo: Corou
         }}finally{owned.fill(0)}
     }
     override fun inputPreparations() = inputs().snapshots()
+    override fun supportsInputLedger() = true
+    override suspend fun recordInputAuthority(authority:EditorInputAuthority) = state { inputs().recordAuthority(authority) }
+    override suspend fun inputAuthority(inputId:String):EditorInputAuthority? = state { inputs().authority(inputId) }
+    override fun privateInputFacts() = inputs().facts()
     override suspend fun validate(input: PrivateEditorInput) = state {
         val context=currentCoroutineContext()
         if(inputs().validateOwned(input){context.ensureActive()})return@state

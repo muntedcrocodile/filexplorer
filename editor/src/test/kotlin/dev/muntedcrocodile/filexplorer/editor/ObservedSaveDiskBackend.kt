@@ -15,12 +15,13 @@ internal class ObservedSaveDiskBackend(val disk: DiskBackend, private val target
     var afterFinish: (() -> Unit)? = null
     var retainTargetEvidence = false
     var dropResultRevision = false
+    var reportAccess = true
     override fun observedPathCapabilities() = setOf(ObservedPathVerb.READ,ObservedPathVerb.REPLACE_FILE)
     override suspend fun inspect(location: Location): Outcome<DirectoryEntry> {
         val actual = disk.inspect(location).get()
         if (disk.path(location) != target) return Outcome.Success(actual)
         val access = Files.readAttributes(target,BasicFileAttributes::class.java,LinkOption.NOFOLLOW_LINKS).lastAccessTime().toInstant()
-        return Outcome.Success(actual.copy(evidence=if(retainTargetEvidence)actual.evidence else actual.evidence.copy(objectToken=null,revisionToken=null),metadata=actual.metadata.copy(accessed=Metadata.Reported(access))))
+        return Outcome.Success(actual.copy(evidence=if(retainTargetEvidence)actual.evidence else actual.evidence.copy(objectToken=null,revisionToken=null),metadata=actual.metadata.copy(accessed=if(reportAccess)Metadata.Reported(access)else Metadata.Unknown(UnknownReason.UNSUPPORTED))))
     }
     override suspend fun openReadObserved(source: ObservedPathSource,offset:Long):Outcome<ContentReader> {
         require(offset==0L)

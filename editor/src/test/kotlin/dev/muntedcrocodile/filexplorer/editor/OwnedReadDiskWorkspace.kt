@@ -18,11 +18,13 @@ internal class OwnedReadDiskWorkspace(val disk: DiskBackend, private val base: F
     var beforeAcquire: (suspend () -> Unit)? = null
     var beforeRead: (suspend () -> Unit)? = null
     var afterOpen: (suspend () -> Unit)? = null
+    // Test-only honest absence of access-time metadata, for independent repeated-save tests.
+    var reportAccess = true
     val live = linkedMapOf<ObservedReadId, Reader>()
     suspend fun observation(location: Location): DirectoryEntry {
         val entry = base.inspect(location).get()
         val access = Files.readAttributes(disk.path(location), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).lastAccessTime().toInstant()
-        return entry.copy(metadata = entry.metadata.copy(accessed = Metadata.Reported(access)))
+        return entry.copy(metadata = entry.metadata.copy(accessed = if(reportAccess) Metadata.Reported(access) else Metadata.Unknown(UnknownReason.UNSUPPORTED)))
     }
     inner class Reader(val request: ObservedReadRequest): OwnedObservedRead {
         override val id = ObservedReadId(UUID.randomUUID().toString())
