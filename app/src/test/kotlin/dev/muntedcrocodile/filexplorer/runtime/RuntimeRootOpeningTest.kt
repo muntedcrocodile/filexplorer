@@ -71,6 +71,27 @@ class RuntimeRootOpeningTest {
         }
     }
 
+    @Test fun unexpectedJvmOverlapAfterDescriptorAcquisitionRetainsItWithoutDroppingAnotherOwnerLock() {
+        val parent = Files.createTempDirectory("runtime-root-external-owner-"); val path = parent.resolve("runtime")
+        PrivateRuntimeRoot(path).close() // genuine committed layout, no active canonical member
+        val external = FileChannel.open(path.resolve("runtime.owner"), java.nio.file.StandardOpenOption.WRITE)
+        val lock = external.lock(); val io = FaultIo(); val opening = RuntimeRootOpening(io, RuntimeRootClaims())
+        try {
+            assertTrue(blocked(path))
+            try { PrivateRuntimeRoot.openOwned({ path }, opening) {}; fail() }
+            catch (_: java.nio.channels.OverlappingFileLockException) { }
+            assertEquals(0, io.attempts("runtime.owner")); assertTrue(blocked(path))
+            repeat(2) { try { opening.close(); fail() } catch (_: IOException) { } }
+            assertEquals(0, io.attempts("runtime.owner")); assertTrue(opening.snapshot().ownerChannelRetained)
+            assertEquals(RuntimeRootExclusion.UNKNOWN, opening.snapshot().exclusion)
+            assertEquals(RuntimeRootOpeningState.CLOSE_FAILED, opening.snapshot().state)
+        } finally {
+            // Test owns this unrelated raw lock and the refused descriptor. Cleanup is not
+            // a production ownership upgrade or a permission to close either on overlap.
+            io.testOnlyNativeCleanup(); lock.release(); external.close(); parent.toFile().deleteRecursively()
+        }
+    }
+
     @Test fun uncertainLastOwnerCloseCannotBecomeKnownClosedFromLaterNoOp() {
         for (after in listOf(false, true)) {
             val parent = Files.createTempDirectory("runtime-root-last-"); val path = parent.resolve("runtime")

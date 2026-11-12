@@ -4,6 +4,7 @@ import dev.muntedcrocodile.filexplorer.core.*
 import java.io.IOException
 import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
+import java.nio.channels.OverlappingFileLockException
 import java.nio.file.*
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.IdentityHashMap
@@ -66,7 +67,13 @@ internal class RuntimeRootOpening(private val io: RuntimeRootIo = NioRuntimeRoot
     fun acquireOwner(path: Path) {
         val file = io.channel(path, setOf(StandardOpenOption.CREATE, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS))
         synchronized(monitor) { check(owner == null); owner = file; exclusion = RuntimeRootExclusion.UNKNOWN }
-        val locked = file.tryLock() ?: run {
+        val locked = try { file.tryLock() } catch (overlap: OverlappingFileLockException) {
+            // A noncanonical in-process owner may exist. Closing this refused descriptor
+            // could release THEIR POSIX record lock; keep the actual descriptor instead.
+            synchronized(monitor) { uncertain = true; state = RuntimeRootOpeningState.CLOSE_FAILED
+                failure = Failure(FailureCode.IO, "Unexpected process lock overlap; actual descriptor retained") }
+            throw overlap
+        } ?: run {
             synchronized(monitor) { exclusion = RuntimeRootExclusion.NOT_ACQUIRED }
             error("Runtime already owned")
         }
