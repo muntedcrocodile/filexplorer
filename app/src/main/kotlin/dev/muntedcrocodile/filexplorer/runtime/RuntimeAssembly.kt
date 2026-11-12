@@ -16,14 +16,19 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
     private val journal: (Path) -> JobJournal, private val keys: CredentialKeys = AndroidKeyStoreKeys(),
     private val checkpoint: suspend (String) -> Unit = {}, private val admissionFault: (String) -> Unit = {},
     private val beforeClose: suspend (String) -> Unit = {}, override val terminals: ApplicationTerminals? = null,
-    private val draftFactory: suspend (Path, (DraftStoreOpening) -> Unit) -> FileDraftStore = { path, retain -> FileDraftStore.open(path, retain) }) : RuntimeAssembler {
+    private val draftFactory: suspend (Path, (DraftStoreOpening) -> Unit) -> FileDraftStore = { path, retain -> FileDraftStore.open(path, retain) },
+    private val connectionFactory: suspend (ConnectionsOwner, Path, CredentialKeys) -> ConnectionsOwnedOpen = { owner, path, keys -> owner.open(path, keys) }) : RuntimeAssembler {
     override val jobCustody = ApplicationJobCustody()
     override val ioCustody = ApplicationIoCustody()
     private val draftOpeningLock = Any()
     @Volatile private var draftOpening: DraftStoreOpening? = null
     @Volatile private var rootOpening: RuntimeRootOpening? = null
+    @Volatile private var connectionsOpening: Pair<String, ConnectionsOwner>? = null
+    @Volatile override var retainedCleanupOwnership: Any? = null
+        private set
     override val editorOpeningSnapshot: EditorOpeningSnapshot? get() = draftOpening?.snapshot()
     override val rootOpeningSnapshot: RuntimeRootOpeningSnapshot? get() = rootOpening?.snapshot()
+    override val connectionsOpeningSnapshot: RuntimeConnectionsOpeningSnapshot? get() = connectionsOpening?.let { RuntimeConnectionsOpeningSnapshot(it.first, it.second.inspect()) }
     private fun requireReleasedRootOpening() {
         if (rootOpening?.snapshot()?.state?.let { it != RuntimeRootOpeningState.CLOSED } == true) throw RuntimeUnavailable()
     }
@@ -57,6 +62,8 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                 try {
                     requireReleasedDraftOpening() // Before a new global root/factory can have effects.
                     requireReleasedRootOpening()
+                    if (retainedCleanupOwnership != null) throw RuntimeUnavailable()
+                    if (connectionsOpening?.second?.inspect()?.isNotEmpty() == true) throw RuntimeUnavailable()
                     val ioLease = ioCustody.reserve().value()
                     owned.add("backend-io") { ioCustody.releaseIfEmpty(ioLease).value() }
                     val private = PrivateRuntimeRoot.open(root) { opening ->
@@ -67,11 +74,33 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                     owned.add("root") { private.close() }
                     owned.remove("root-opening")
                     checkpoint("root")
-                    val connectionStore = when (val result = Connections.open(private.directory("connections"), keys)) {
-                        is ConnectionResult.Success -> result.value
-                        is ConnectionResult.Failed -> error("Connection state unavailable")
+                    val connectionOwner = ConnectionsOwner()
+                    connectionsOpening = java.util.UUID.randomUUID().toString() to connectionOwner
+                    var connectionLease: ConnectionServiceLease? = null
+                    val closeConnections:suspend()->Unit = {
+                        val actual = connectionLease
+                        if (actual == null) {
+                            // No scalar lease was delivered. The SAME pre-IO owner still knows
+                            // whether a partial/late service or native resource remains held.
+                            if (connectionOwner.inspect().isNotEmpty()) throw RuntimeUnavailable()
+                        } else when (connectionOwner.release(actual)) {
+                            ConnectionServiceRelease.ReleasedService -> connectionLease = null
+                            ConnectionServiceRelease.ReleasedReference -> {
+                                connectionLease = null
+                                throw RuntimeUnavailable() // Other actual service ownership remains.
+                            }
+                            is ConnectionServiceRelease.HeldReferences,
+                            is ConnectionServiceRelease.HeldUnconfirmed -> throw RuntimeUnavailable()
+                        }
                     }
-                    owned.add("connections") { connectionStore.close() }; checkpoint("connections")
+                    owned.add("connections-opening", closeConnections) // BEFORE child-directory/factory IO.
+                    val connectionStore = when (val result = connectionFactory(connectionOwner, private.directory("connections"), keys)) {
+                        is ConnectionsOwnedOpen.Ready -> { connectionLease = result.lease; result.service }
+                        is ConnectionsOwnedOpen.Held, is ConnectionsOwnedOpen.Refused -> throw RuntimeUnavailable()
+                    }
+                    owned.add("connections", closeConnections)
+                    owned.remove("connections-opening") // Completed closer registered BEFORE transfer.
+                    checkpoint("connections")
                     val remotes = RuntimeRemotes(connectionStore)
                     owned.add("remotes") { remotes.shutdown() }
                     val actualBackends = backends() + remotes.backends
@@ -115,7 +144,10 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                         .also { opened = it }
                 } catch (failure: Throwable) {
                     withContext(NonCancellable) {
-                        try { owned.close() } catch (_: Throwable) { retainCleanupFailure(failure, owned) }
+                        try { owned.close() } catch (_: Throwable) {
+                            retainedCleanupOwnership = owned // Independent of cancellable exception delivery.
+                            retainCleanupFailure(failure, owned)
+                        }
                     }
                     throw failure
                 }
@@ -124,7 +156,10 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
             // Covers a completed assembly discarded during return dispatch. Ownership has not yet
             // transferred to the Application owner, so the entire runtime must be quiesced here.
             withContext(NonCancellable + Dispatchers.IO) {
-                try { opened?.shutdown() } catch (_: Throwable) { retainCleanupFailure(failure, opened!!) }
+                try { opened?.shutdown() } catch (_: Throwable) {
+                    retainedCleanupOwnership = opened
+                    retainCleanupFailure(failure, opened!!)
+                }
             }
             throw failure
         }
@@ -154,7 +189,7 @@ internal class ResourceStack(private val beforeClose: suspend (String) -> Unit =
     fun remove(name: String) { closers.remove(name) }
     suspend fun close() {
         var failed = false
-        val order = listOf("operations", "workspace", "workspace-store", "editor", "drafts", "drafts-opening", "jobs", "archives", "remotes", "backend-io", "connections", "journal", "root", "root-opening")
+        val order = listOf("operations", "workspace", "workspace-store", "editor", "drafts", "drafts-opening", "jobs", "archives", "remotes", "backend-io", "connections", "connections-opening", "journal", "root", "root-opening")
         for (name in order) {
             val close = closers[name] ?: continue
             if (name in setOf("root", "root-opening") && failed) continue // retain global exclusion if some ownership is uncertain
@@ -167,5 +202,6 @@ internal class ResourceStack(private val beforeClose: suspend (String) -> Unit =
 private fun retainCleanupFailure(primary: Throwable, ownership: Any): Nothing {
     val retained = RetainedRuntimeFailure(ownership)
     if (primary is CancellationException) { primary.addSuppressed(retained); throw primary }
+    retained.initCause(primary) // Keep the original private failure; user-facing error stays sanitized.
     throw retained
 }

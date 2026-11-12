@@ -5,6 +5,7 @@ import dev.muntedcrocodile.filexplorer.jobs.JobPolicy
 import dev.muntedcrocodile.filexplorer.editor.*
 import dev.muntedcrocodile.filexplorer.search.SearchService
 import dev.muntedcrocodile.filexplorer.connections.Connections
+import dev.muntedcrocodile.filexplorer.connections.ConnectionsOpeningFacts
 import dev.muntedcrocodile.filexplorer.archives.ArchiveLimits
 import dev.muntedcrocodile.filexplorer.workspace.*
 import kotlinx.coroutines.*
@@ -39,10 +40,15 @@ internal fun retainedOwnership(failure: Throwable): RetainedRuntimeFailure? {
     var current: Throwable? = failure
     repeat(16) {
         val value = current ?: return null
+        if (value is RetainedRuntimeFailure) return value
         value.suppressed.filterIsInstance<RetainedRuntimeFailure>().firstOrNull()?.let { return it }
         current = value.cause?.takeUnless { it === value }
     }
     return null
+}
+/** Pure facts from one actual Application assembly generation; IDs grant no store authority. */
+class RuntimeConnectionsOpeningSnapshot(val generation:String,openings:List<ConnectionsOpeningFacts>) {
+    val openings:List<ConnectionsOpeningFacts> = java.util.Collections.unmodifiableList(ArrayList(openings))
 }
 internal fun interface RuntimeAssembler {
     val terminals: ApplicationTerminals? get() = null
@@ -50,6 +56,8 @@ internal fun interface RuntimeAssembler {
     val ioCustody: ApplicationIoCustody? get() = null
     val editorOpeningSnapshot: EditorOpeningSnapshot? get() = null
     val rootOpeningSnapshot: RuntimeRootOpeningSnapshot? get() = null
+    val connectionsOpeningSnapshot: RuntimeConnectionsOpeningSnapshot? get() = null
+    val retainedCleanupOwnership: Any? get() = null
     suspend fun assemble(configuration: RuntimeConfiguration): ApplicationRuntime
 }
 
@@ -72,6 +80,7 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
      * No private path, close/retry capability or reconstructed store is exposed. */
     fun inspectEditorOpening(): EditorOpeningSnapshot? = assembler.editorOpeningSnapshot
     fun inspectRootOpening(): RuntimeRootOpeningSnapshot? = assembler.rootOpeningSnapshot
+    fun inspectConnectionsOpening(): RuntimeConnectionsOpeningSnapshot? = assembler.connectionsOpeningSnapshot
     suspend fun acknowledgeJobAddressFacts(inspection: ApplicationJobInspection, disposition: AddressFactDisposition): Outcome<JobCustodyDispositionReceipt> =
         assembler.jobCustody?.acknowledgeFacts(inspection, disposition) ?: Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Job custody integration unavailable"))
     /** Metadata/read-only reconciliation from the ORIGINAL retained model, even after services close. */
@@ -99,6 +108,8 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
                 return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT, "Original private draft opening remains retained"))
             if (assembler.rootOpeningSnapshot?.state?.let { it != RuntimeRootOpeningState.CLOSED } == true)
                 return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT, "Original private runtime root remains retained"))
+            if (assembler.connectionsOpeningSnapshot?.openings?.isNotEmpty() == true)
+                return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT, "Original Connections opening remains retained"))
             mutable.value = RuntimeStatus(RuntimePhase.OPENING, configuration)
             try {
                 val runtime = assembler.assemble(configuration)
@@ -107,7 +118,7 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
                 current = runtime; mutable.value = RuntimeStatus(RuntimePhase.OPEN, configuration)
                 Outcome.Success(runtime)
             } catch (e: CancellationException) {
-                if (retainedOwnership(e) != null) {
+                if (retainedOwnership(e) != null || assembler.retainedCleanupOwnership != null) {
                     retainedFailure = e
                     mutable.value = RuntimeStatus(RuntimePhase.FAILED, configuration,
                         Failure(FailureCode.IO, "Cancelled runtime opening retained uncertain ownership; replacement refused"))
