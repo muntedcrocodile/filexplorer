@@ -44,6 +44,7 @@ internal class SftpClientOpening internal constructor() {
     private var returned = false
     private var closing = false
     private var retired = false
+    private var jointHeld = false
     private var primary: Throwable? = null
     private var socket: OwnedSshSocket? = null
     private var state: SftpOwnedState? = null
@@ -121,11 +122,18 @@ internal class SftpClientOpening internal constructor() {
         if (captured.second == null && captured.first != null) {
             rawDone.await(); captured.first!!.awaitNativeOutputSettlement()
         }
+        val actual=synchronized(lock){client}
+        var jointComplete=true
+        if(captured.third&&local?.retired==true&&actual!=null) {
+            try{actual.requireJointRetirement(this,checkNotNull(captured.second))}
+            catch(cancel:kotlinx.coroutines.CancellationException){throw cancel}
+            catch(_:Exception){jointComplete=false;synchronized(lock){jointHeld=true}}
+        }
         synchronized(lock) {
             // A failed partial client can have allocated opaque library resources before
             // state.configured(). Existing state's default cleanup is NOT proof of that
             // partial client's disposal. Keep it until reviewed integration supplies custody.
-            if (captured.third && local?.retired == true) retired = true
+            if (captured.third && local?.retired == true && jointComplete) retired = true
         }
         return snapshot()
     }
@@ -133,6 +141,7 @@ internal class SftpClientOpening internal constructor() {
         val refs = synchronized(lock) {
             Facts(when {
                 retired -> Phase.RETIRED
+                jointHeld -> Phase.HELD
                 finished && !returned -> Phase.HELD
                 closing -> Phase.CLOSE_REQUESTED
                 returned -> Phase.RETURNED

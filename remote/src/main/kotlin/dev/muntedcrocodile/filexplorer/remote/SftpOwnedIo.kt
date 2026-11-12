@@ -128,6 +128,8 @@ internal class SftpOwnedState(val socket: OwnedSshSocket, internal val resources
         }
     }
     suspend fun awaitRetirement(): SftpLocalDisposition { requestClose(); return settled.await() }
+    /** Observation only: independent namespace custodian, never an admitted IO call. */
+    internal suspend fun observeLocalRetirement(): SftpLocalDisposition = settled.await()
 
     private fun notifyHeld() {
         val notification = synchronized(lock) {

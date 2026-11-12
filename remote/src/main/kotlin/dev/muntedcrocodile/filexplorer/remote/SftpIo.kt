@@ -59,6 +59,8 @@ internal suspend fun <T> blocking(cancel: () -> Unit, action: () -> T): T = susp
 /** Internal observation seam, fixed no-op in production. Never an admission issuer. */
 internal fun interface SftpOpeningHook {
     fun captured(actual: SftpConnection, state: SftpOwnedState, socket: OwnedSshSocket)
+    /** Internal scripted boundary only; canonical App admission must require NONE. */
+    fun ownedSsh(config:DefaultSecurityProviderConfig):SSHClient = SSHClient(config)
     companion object { val NONE = SftpOpeningHook { _, _, _ -> } }
 }
 
@@ -67,6 +69,10 @@ private sealed class OwnedSftpMode(val state: SftpOwnedState) {
     class OwnedIo(val custody: SftpOwnedCustody.Reservation, state: SftpOwnedState,
         val opening: SftpClientOpening? = null, val capture: ((SftpConnection) -> Unit)? = null,
         val hook: SftpOpeningHook = SftpOpeningHook.NONE) : OwnedSftpMode(state)
+    class WitnessedOwned(val required: SftpNamespaceOwner.Required,
+        val custody: SftpOwnedCustody.Reservation, state: SftpOwnedState,
+        val opening: SftpClientOpening, val capture: (SftpConnection) -> Unit,
+        val hook: SftpOpeningHook) : OwnedSftpMode(state)
     class Witnessed(val required: SftpNamespaceOwner.Required, state: SftpOwnedState) : OwnedSftpMode(state)
 }
 
@@ -112,11 +118,48 @@ internal class SftpConnection private constructor(private val profile: SftpProfi
                 catch (_: Throwable) { /* primary and captured refs precede close scheduling */ }
                 val actualState = state
                 val actualReservation = reservation
-                if (actualState != null && actualReservation != null) {
+                if (actualState != null) {
                     try { actualState.constructionFailed(actualReservation::held, actualReservation::retire) }
                     catch (_: Throwable) { /* opening retains original actual refs and primary */ }
                 }
                 // No no-effect inference from a throwing allocator without an actual ref.
+                throw primary
+            }
+        }
+        /** Unselected dual primitive; no backend factory is installed. Required is an
+         * actual original issuer member already reserved before allocation/issuer work. */
+        internal fun witnessedOwned(profile:SftpProfile,released:(SftpConnection)->Unit,
+            required:SftpNamespaceOwner.Required,held:SftpOwnedCustody,opening:SftpClientOpening,
+            capture:(SftpConnection)->Unit,hook:SftpOpeningHook=SftpOpeningHook.NONE):SftpConnection {
+            val reservation=when(val admission=held.reserveForOpening()) {
+                is SftpOwnedCustody.OpeningAdmission.Admitted->admission.reservation
+                SftpOwnedCustody.OpeningAdmission.Full->{
+                    opening.requestClose();required.noAllocationOwned()
+                    throw IOException("Owned SFTP custody capacity")
+                }
+            }
+            var state:SftpOwnedState?=null
+            var binding:SftpNamespaceOwner.Dual?=null
+            try {
+                required.bindOwned(profile,opening,reservation).also{binding=it}
+                opening.beginAcquisition()
+                val socket=required.allocateOwnedSocket()
+                val actualState=SftpOwnedState(socket,SftpOwnedResources(socket)).also{state=it;opening.captureState(it)}
+                required.bindOwnedState(actualState)
+                val actual=SftpConnection(profile,released,
+                    OwnedSftpMode.WitnessedOwned(required,reservation,actualState,opening,capture,hook))
+                opening.constructorReturned(actual);required.returnedOwned(actual)
+                return actual
+            } catch(primary:Throwable) {
+                try{opening.constructionFailed(primary)}catch(_:Throwable){}
+                val capturedBinding=binding
+                if(capturedBinding!=null)try{required.failedOwned(capturedBinding,primary)}catch(_:Throwable){}
+                else reservation.retire() // pure binding refusal, BEFORE any socket allocator
+                state?.let { actualState ->
+                    try{actualState.constructionFailed({facts->
+                        runCatching{reservation.held(facts)}
+                    },{ /* actual reservation stays until namespace publication */ })}catch(_:Throwable){}
+                }
                 throw primary
             }
         }
@@ -128,6 +171,13 @@ internal class SftpConnection private constructor(private val profile: SftpProfi
     }
     // Canonical actual-object registration is pure and precedes SSHJ construction/network.
     init {
+        (mode as? OwnedSftpMode.WitnessedOwned)?.let { selected ->
+            selected.custody.attach(this)
+            selected.opening.captureConnection(this)
+            selected.required.captureOwned(this) // pure canonical capture before callbacks
+            selected.hook.captured(this,selected.state,selected.state.socket)
+            selected.capture(this)
+        }
         (mode as? OwnedSftpMode.OwnedIo)?.let { selected ->
             selected.custody.attach(this)
             selected.opening?.let { opening ->
@@ -142,8 +192,32 @@ internal class SftpConnection private constructor(private val profile: SftpProfi
     internal fun requireOpeningState(expected: SftpOwnedState, socket: OwnedSshSocket) {
         check(mode != null && mode.state === expected && mode.state.socket === socket)
     }
+    internal fun requireWitnessedOwned(required:SftpNamespaceOwner.Required,state:SftpOwnedState,
+        opening:SftpClientOpening,reservation:SftpOwnedCustody.Reservation) {
+        val selected=mode as? OwnedSftpMode.WitnessedOwned ?: throw IOException("Foreign witnessed mode")
+        check(selected.required===required&&selected.state===state&&selected.opening===opening&&
+            selected.custody===reservation&&state.socket===required.socket&&state.resources!=null)
+    }
+    internal fun requireOwnedChannel(required:SftpNamespaceOwner.Required,resources:SftpOwnedResources,ssh:SSHClient) {
+        val selected=mode as? OwnedSftpMode.WitnessedOwned ?: throw IOException("Foreign witnessed channel")
+        check(selected.required===required&&selected.state.resources===resources&&this.ssh===ssh)
+    }
+    internal fun requireCanonicalOwnedWitness() {
+        val selected=mode as? OwnedSftpMode.WitnessedOwned ?: throw IOException("Historical witness is not canonical")
+        check(selected.hook===SftpOpeningHook.NONE)
+        requireWitnessedOwned(selected.required,selected.state,selected.opening,selected.custody)
+        selected.required.requireCanonicalOwned(this,profile)
+    }
+    internal suspend fun requireJointRetirement(opening:SftpClientOpening,state:SftpOwnedState) {
+        val selected=mode as? OwnedSftpMode.WitnessedOwned ?: return
+        selected.required.awaitOwned(this,state,opening)
+    }
     private val socket:Socket = mode?.state?.socket ?: Socket()
-    private val requiredWitness get()=(mode as? OwnedSftpMode.Witnessed)?.required
+    private val requiredWitness get()=when(mode){
+        is OwnedSftpMode.Witnessed->mode.required
+        is OwnedSftpMode.WitnessedOwned->mode.required
+        else->null
+    }
     private val closed = AtomicBoolean()
     /** Admission latch only; owned consumers MUST await actual local retirement. */
     val isClosed: Boolean get() = mode?.state?.closing() ?: closed.get()
@@ -158,7 +232,7 @@ internal class SftpConnection private constructor(private val profile: SftpProfi
     lateinit var sftp: SFTPClient
         private set
     init {
-        requiredWitness?.attach(this,socket as OwnedSshSocket)
+        (mode as? OwnedSftpMode.Witnessed)?.required?.attach(this,socket as OwnedSshSocket)
         // This SSHJ config disables BC registration, using the platform JCA selection.
         // It does NOT remove/replace any process security provider.
         val config = DefaultSecurityProviderConfig()
@@ -179,7 +253,9 @@ internal class SftpConnection private constructor(private val profile: SftpProfi
             it.name in setOf("ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "rsa-sha2-256", "rsa-sha2-512")
         }
         val resources = mode?.state?.resources
-        ssh = if (resources == null) SSHClient(config) else resources.ssh { SSHClient(config) }
+        ssh = if (resources == null) SSHClient(config) else resources.ssh {
+            if(mode is OwnedSftpMode.WitnessedOwned) mode.hook.ownedSsh(config) else SSHClient(config)
+        }
         ssh.connectTimeout = profile.timeoutMillis
         ssh.timeout = profile.timeoutMillis
         ssh.socketFactory = object : SocketFactory() {
@@ -201,17 +277,18 @@ internal class SftpConnection private constructor(private val profile: SftpProfi
         mode?.state?.configured(
             cleanup={
                 ssh.close() // only after actual raw CONFIRMED and actual calls settled
-                requiredWitness?.let { check(it.close(this)) }
+                (mode as? OwnedSftpMode.Witnessed)?.required?.let { check(it.close(this)) }
             },
             held={facts->
                 when(val selected=mode) {
                     is OwnedSftpMode.OwnedIo -> selected.custody.held(facts)
                     is OwnedSftpMode.Witnessed -> selected.required.lost()
+                    is OwnedSftpMode.WitnessedOwned -> runCatching { selected.custody.held(facts) }
                 }
             },
             retired={
                 released(this)
-                requiredWitness?.localReleased(this)
+                (mode as? OwnedSftpMode.Witnessed)?.required?.localReleased(this)
                 (mode as? OwnedSftpMode.OwnedIo)?.custody?.retire()
             },
         )
@@ -260,6 +337,8 @@ internal class SftpConnection private constructor(private val profile: SftpProfi
             }
             sftp.sftpEngine.timeoutMs=profile.timeoutMillis
             if(sftp.sftpEngine.operativeProtocolVersion!=3)unsupported("Only negotiated SFTP v3 is supported")
+        } else if(mode is OwnedSftpMode.WitnessedOwned) {
+            sftp=mode.required.startOwned(ssh,this,profile.timeoutMillis,checkNotNull(mode.state.resources))
         } else {
             sftp=checkNotNull(requiredWitness).start(ssh,this,profile.timeoutMillis)
         }
