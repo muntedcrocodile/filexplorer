@@ -15,6 +15,15 @@ interface StorageBackend {
     suspend fun parent(location: Location): Outcome<ParentNavigation>
     suspend fun list(location: Location, emit: suspend (ListingEvent) -> Unit): Outcome<Unit>
     suspend fun openRead(location: Location, expected: ObjectEvidence?, offset: Long): Outcome<ContentReader>
+    /** Pure availability only, separate from every observed/legacy capability. No backend
+     * gains strict lifecycle/identity guarantees merely by exposing those other ports. */
+    fun supportsOwnedStrictRead(): Boolean = false
+    /** Actual issuer must retain its opening BEFORE callback and before any metadata/network/
+     * OPEN, even if the callback rejects/throws or delivery is cancelled. Default refuses;
+     * never forward legacy or observed reads and claim genuine strict ownership/join proof. */
+    suspend fun openReadOwnedStrict(request: StrictReadRequest,
+        retain: (OwnedStrictRead) -> Unit): Outcome<Unit> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Owned strict backend read is not implemented"))
     suspend fun create(parent: Location, rawName: String, kind: CreationKind): Outcome<DirectoryEntry>
     suspend fun stage(parent: Location, operationId: String): Outcome<StagedObject>
     /** Never truncate on reopen. Verify identity, revision, size AND retained prefix digest. */

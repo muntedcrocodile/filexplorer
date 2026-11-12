@@ -23,6 +23,59 @@ class BackendFileWorkspace(
     override suspend fun list(location: Location, emit: suspend (ListingEvent) -> Unit) = dispatch(location) { it.list(location, emit) }
     override suspend fun openRead(location: Location, expected: ObjectEvidence?, offsetBytes: Long): Outcome<ContentReader> =
         openReader(location, expected, offsetBytes)
+    /** Structural dispatch only. Real eligibility/identity and resource custody belong to the
+     * explicitly supporting issuer. No preliminary inspect or facade-owned cleanup fallback. */
+    override suspend fun openReadStrict(request: StrictReadRequest,
+        retain: (OwnedStrictRead) -> Unit): Outcome<Unit> {
+        fun refused(message: String) = Outcome.Failed(Failure(FailureCode.UNSUPPORTED, message))
+        val owned = try { request.owned() } catch (_: IllegalArgumentException) {
+            return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Strict read input exceeds bounded contract"))
+        }
+        if (owned.maxObservedBytes == 0L) return refused("Strict read cap is zero; acquisition refused")
+        if (owned.offsetBytes != 0L) return refused("Owned strict offset read is not implemented")
+        if (owned.source.location is Location.Archive) return refused("Owned strict archive read is not implemented")
+        val backend = when (val resolved = registry.resolve(owned.source.location)) {
+            is Outcome.Failed -> return resolved
+            is Outcome.Success -> resolved.value
+        }
+        if (!backend.supportsOwnedStrictRead()) return refused("Exact owned strict read port unavailable")
+        return withContext(io) {
+            class InvalidOpening : Exception()
+            var seen = false; var accepted = false; var violated = false
+            val boundary = Any(); var callbackClosed = false
+            var captured: OwnedStrictRead? = null; var originalId: StrictReadId? = null
+            var consumerFailure: Throwable? = null
+            fun reject(): Nothing { violated = true; throw InvalidOpening() }
+            try {
+                val result = try { backend.openReadOwnedStrict(owned) { actual -> synchronized(boundary) {
+                    if (callbackClosed || seen) reject()
+                    seen = true
+                    // The issuer ALREADY owns this holder; malformed snapshots/callback failure
+                    // cannot transfer its cleanup obligation to a facade runCatching(close).
+                    val id = actual.id; val opening = actual.snapshot()
+                    if (opening.id != id || opening.request != owned || opening.state != StrictReadState.OPENING ||
+                        opening.observedBytes != 0L || opening.readCalls != 0L || opening.eofObserved || opening.receipt != null) reject()
+                    captured = actual; originalId = id
+                    try { retain(actual) } catch (error: Throwable) { consumerFailure = error; throw error }
+                    accepted = true
+                } } } finally { synchronized(boundary) { callbackClosed = true } }
+                consumerFailure?.let { throw it } // Even a misbehaving issuer cannot swallow the consumer's primary failure.
+                if (result is Outcome.Failed && !violated) return@withContext result
+                val ready = captured?.snapshot()
+                if (violated || !accepted || ready == null || captured?.id != originalId || ready.id != originalId ||
+                    ready.request != owned || ready.state != StrictReadState.OPEN || ready.observedBytes != 0L ||
+                    ready.readCalls != 0L || ready.eofObserved || ready.receipt != null)
+                    Outcome.Failed(Failure(FailureCode.IO, "Strict backend did not establish one accepted unused ready holder"))
+                else result
+            } catch (_: InvalidOpening) {
+                consumerFailure?.let { throw it }
+                Outcome.Failed(Failure(FailureCode.IO, "Strict backend opening ownership contract violated"))
+            } catch (error: Throwable) {
+                consumerFailure?.let { throw it }
+                throw error
+            }
+        }
+    }
     private suspend fun openReader(location: Location, expected: ObjectEvidence?, offsetBytes: Long): Outcome<ContentReader> {
         var opened: ContentReader? = null
         try { return dispatch(location) { backend ->
