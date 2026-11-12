@@ -13,6 +13,7 @@ import dev.muntedcrocodile.filexplorer.search.SearchScreenHandle
 import dev.muntedcrocodile.filexplorer.connections.ConnectionScreenHandle
 import dev.muntedcrocodile.filexplorer.archive.ArchiveScreenHandle
 import dev.muntedcrocodile.filexplorer.archives.CreationSource
+import dev.muntedcrocodile.filexplorer.operations.*
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
@@ -503,6 +504,7 @@ class MainActivity : Activity() {
         content.full(control("Owned searches…") { closeDrawer(); ownedSearches() })
         content.full(control("Connections / retained routes…") { closeDrawer(); connectionScreens() })
         content.full(control("Archives / retained outputs…") { closeDrawer(); archiveScreens() })
+        content.full(control("Prepared operation reviews…") { closeDrawer(); operationReviews() })
         val w = snapshot.workspace
         val items = w?.tabs.orEmpty().map { DrawerItem(tab = it) } + w?.bookmarks.orEmpty().map { DrawerItem(bookmark = it) } + model.heldTerminals().map { DrawerItem(held = it) }
         val adapter = TextRows<DrawerItem>(this, { item -> item.tab?.let { "${if (it.state.id == w?.active) "● " else ""}${displayIdentity(it.state.navigation.current)}\n${it.listing.status} · ${terminalDescription(it)}" }
@@ -535,6 +537,157 @@ class MainActivity : Activity() {
         choose("Exact history", history.map { displayIdentity(it) }) { action(ScreenAction.History(tab.state.id, it)) }
     }
     private fun sources(tab: WorkspaceTab) = tab.selected.map { it.source }
+    private fun operationRuntime(action: (ApplicationRuntime) -> Unit) {
+        io.launch {
+            when (val result = (application as FileXplorerApplication).runtime.currentRuntime()) {
+                is Outcome.Failed -> model.report(result.failure)
+                is Outcome.Success -> onMain { action(result.value) }
+            }
+        }
+    }
+    private fun operationReviews() = operationRuntime { runtime -> io.launch {
+        try {
+            val reviews = runtime.withServices { operations?.pendingReviews().orEmpty() }
+            onMain {
+                if (reviews.isEmpty()) information("Prepared reviews", "No unconsumed review in this original runtime. Admissions and unknown outcomes remain separately inspectable under Jobs custody.")
+                else choose("Prepared one-use reviews", reviews.map { "${operationName(it.request)} · ${it.semantics} · ${visible(it.token)}" }) { showOperationReview(runtime, reviews[it]) }
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { model.report(Failure(FailureCode.DISCONNECTED, "Original review runtime is closed; no reopen or replay")) }
+    } }
+    private fun observedRows(tab: WorkspaceTab): List<DirectoryEntry>? {
+        val selected = sources(tab)
+        if (tab.listing.status != ListingStatus.COMPLETE || tab.state.navigation.pending != null || selected.isEmpty() || selected.size > 128) {
+            model.report(Failure(FailureCode.UNSUPPORTED, "Choose 1–128 regular-file observations from a complete listing")); return null
+        }
+        val rows = selected.map { source -> tab.listing.entries.singleOrNull { it.location == source.location && it.evidence == source.expected } }
+        if (rows.any { it == null || it.metadata.type.valueOrNull() != EntryType.REGULAR_FILE }) {
+            model.report(Failure(FailureCode.CHANGED, "Original regular-file observations are unavailable; no replacement or recursive scope adopted")); return null
+        }
+        return rows.filterNotNull().toList()
+    }
+    private fun observeOperationParent(runtime: ApplicationRuntime, tab: WorkspaceTab, offer: (DirectoryEntry) -> OperationOffer) {
+        val chosen = tab.state.navigation.current; val identity = tab.listing.directoryIdentity
+        if (tab.listing.status != ListingStatus.COMPLETE || tab.state.navigation.pending != null) {
+            model.report(Failure(FailureCode.UNSUPPORTED, "Choose a complete destination listing first")); return
+        }
+        io.launch {
+            try {
+                val result = runtime.withServices {
+                    when (val inspected = files.inspect(chosen)) {
+                        is Outcome.Failed -> inspected
+                        is Outcome.Success -> {
+                            val row = inspected.value
+                            if (row.location != chosen || row.metadata.type != Metadata.Reported(EntryType.DIRECTORY) ||
+                                (identity != null && (identity.location != chosen || row.evidence.objectToken != identity.objectToken)))
+                                Outcome.Failed(Failure(FailureCode.CHANGED, "Chosen parent changed; original available identity is still required"))
+                            else Outcome.Success(row)
+                        }
+                    }
+                }
+                when (result) {
+                    is Outcome.Failed -> model.report(result.failure)
+                    is Outcome.Success -> onMain { observedOffer(runtime, offer(result.value)) }
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { model.report(Failure(FailureCode.DISCONNECTED, "Original operation runtime is closed")) }
+        }
+    }
+    private fun observedSelection(tab: WorkspaceTab) {
+        val rows = observedRows(tab) ?: return
+        choose("Explicit observed-path file operation", listOf("Copy to a chosen tab…", "Rename one file…", "Permanently delete chosen files…")) { option ->
+            when (option) {
+                0 -> {
+                    val choices = snapshot.workspace?.tabs.orEmpty().filter { it.state.id != tab.state.id && it.listing.status == ListingStatus.COMPLETE && it.state.navigation.pending == null }.toList()
+                    if (choices.isEmpty()) { model.report(Failure(FailureCode.UNSUPPORTED, "Open a complete destination tab first")); return@choose }
+                    choose("Exact observed output directory", choices.map { displayIdentity(it.state.navigation.current) }) { index ->
+                        operationRuntime { runtime -> observeOperationParent(runtime, choices[index]) { parent ->
+                            OperationOffer.Copy(rows, parent, options = TransferOptions(CopyVerification.SHA256_READ_BACK, false, false))
+                        } }
+                    }
+                }
+                1 -> {
+                    if (rows.size != 1) { model.report(Failure(FailureCode.INVALID_INPUT, "Choose exactly one file")); return@choose }
+                    prompt("Observed rename", "New raw single name") { name -> operationRuntime { runtime ->
+                        observeOperationParent(runtime, tab) { parent -> OperationOffer.Rename(rows.single(), parent, name) }
+                    } }
+                }
+                2 -> operationRuntime { observedOffer(it, OperationOffer.Delete(rows, Instant.EPOCH)) }
+            }
+        }
+    }
+    private fun interpretationChoices(location: Location): List<ObservedPathInterpretation> = listOf(ObservedPathInterpretation.REPORTED_REGULAR_FILE) +
+        when ((location as? Location.Remote)?.endpoint?.protocol) {
+            RemoteProtocol.SFTP -> listOf(ObservedPathInterpretation.SFTP_PATH_RESOLUTION)
+            RemoteProtocol.SMB3 -> listOf(ObservedPathInterpretation.SMB_NON_REPARSE_DISK_FILE)
+            RemoteProtocol.HTTPS_WEBDAV -> listOf(ObservedPathInterpretation.DAV_NON_COLLECTION_REPRESENTATION)
+            null -> emptyList()
+        }
+    private fun observedOffer(runtime: ApplicationRuntime, offer: OperationOffer) {
+        val rows = when (offer) { is OperationOffer.Copy -> offer.sources; is OperationOffer.Rename -> listOf(offer.source); is OperationOffer.Delete -> offer.sources; is OperationOffer.Create -> emptyList() }
+        val parent = when (offer) { is OperationOffer.Copy -> offer.destination; is OperationOffer.Rename -> offer.parent; is OperationOffer.Create -> offer.parent; is OperationOffer.Delete -> null }
+        val content = column()
+        content.full(label("Explicit observed-path choice · ${operationNameForOffer(offer)}\nA replacement at the same address may be affected despite rechecks. Reads are not snapshots; output/partial bytes can be visible and writes non-atomic. Durability is NOT_CONFIRMED. Every original available fact remains required. No Move, recursive effects or policy upgrade."))
+        val kinds = rows.map { row ->
+            content.full(label("${displayIdentity(row.location)}\nOriginal type: ${row.metadata.type}"))
+            val choices = interpretationChoices(row.location)
+            val field = Spinner(this).apply { adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, choices.map { it.name }) }
+            content.full(field); Triple(row.location, choices, field)
+        }
+        val outputChoices = parent?.let { interpretationChoices(it.location) }
+        val output = outputChoices?.let { choices ->
+            content.full(label("Chosen output parent ${displayIdentity(parent.location)}"))
+            Spinner(this).apply { adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, choices.map { it.name }); content.full(this) }
+        }
+        content.full(label("SFTP_PATH_RESOLUTION explicitly accepts raced symlink components: even nontruncating OPEN may touch/block on a raced nonregular object before FSTAT. Positive regular handle and all original facts gate bytes/truncation; abort does not certify remote termination. SMB/DAV choices preserve synthetic provenance and require actual backend eligibility. Unsupported ports refuse. Copy requests SHA256 read-back and does not preserve mode/mtime."))
+        val bytes = EditText(this).apply { hint = "Total source / prehash / read-back bytes"; setSingleLine(); inputType = android.text.InputType.TYPE_CLASS_NUMBER; filters = arrayOf(android.text.InputFilter.LengthFilter(19)); setText("268435456") }
+        val entries = EditText(this).apply { hint = "Directory scan entries, 1–100000"; setSingleLine(); inputType = android.text.InputType.TYPE_CLASS_NUMBER; filters = arrayOf(android.text.InputFilter.LengthFilter(6)); setText("10000") }
+        content.full(label("Explicit application byte and name-scan bounds; not wire/RPC/provider cost limits")); content.full(bytes); content.full(entries)
+        val accepted = CheckBox(this).apply { text = if (offer is OperationOffer.Delete) "I accept these risks and permanently deleting these exact chosen file observations" else "I accept these explicit observed-path risks and bounds" }; content.full(accepted)
+        val dialog = AlertDialog.Builder(this).setTitle("Choose observed semantics").setView(ScrollView(this).apply { addView(content) }).setNegativeButton("Cancel", null)
+            .setPositiveButton("Prepare one-use review") { _, _ ->
+                val cap = bytes.text.toString().toLongOrNull(); val scan = entries.text.toString().toIntOrNull()
+                if (!accepted.isChecked || cap == null || cap < 0 || scan == null || scan !in 1..100000) { model.report(Failure(FailureCode.INVALID_INPUT, "Explicit valid bounds and consent are required")); return@setPositiveButton }
+                val at = Instant.now(); val chosen = if (offer is OperationOffer.Delete) offer.copy(confirmedAt = at) else offer
+                val assurance = OperationAssurance.ObservedPath(at, ObservedPathLimits(maxOf(1, rows.size), cap, scan),
+                    kinds.associate { (location, options, field) -> location to options[field.selectedItemPosition] },
+                    outputChoices?.get(output!!.selectedItemPosition) ?: ObservedPathInterpretation.REPORTED_REGULAR_FILE)
+                io.launch {
+                    try {
+                        val result = runtime.withServices {
+                            val actual = operations ?: return@withServices Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Operation model unavailable"))
+                            when (val available = actual.availability()) { is Outcome.Failed -> available; is Outcome.Success -> actual.prepare(chosen, assurance) }
+                        }
+                        when (result) { is Outcome.Failed -> model.report(result.failure); is Outcome.Success -> onMain { showOperationReview(runtime, result.value) } }
+                    } catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { model.report(Failure(FailureCode.DISCONNECTED, "Original runtime closed; inspect retained reviews/admissions, no automatic retry")) }
+                }
+            }.create()
+        dialog.setOnShowListener { dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false; accepted.setOnCheckedChangeListener { _, checked -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = checked } }
+        showDialog(dialog)
+    }
+    private fun operationNameForOffer(offer: OperationOffer) = when (offer) { is OperationOffer.Copy -> "Copy"; is OperationOffer.Create -> "Create file"; is OperationOffer.Rename -> "Rename"; is OperationOffer.Delete -> "Permanent deletion" }
+    private fun showOperationReview(runtime: ApplicationRuntime, review: OperationReview) {
+        val consent = review.request.observedPathConsent()
+        val content = column(); content.full(label("${operationName(review.request)} · ${review.semantics}\nActual new-job policy ${review.newJobPolicy}\n${review.disclosures.joinToString("\n\n")}\nOriginal caps: ${consent?.limits}\nOutput interpretation: ${consent?.outputInterpretation}"))
+        val rows = review.originalSources + listOfNotNull(review.chosenParent)
+        content.full(ListView(this).apply { adapter = TextRows<DirectoryEntry>(this@MainActivity, { row ->
+            "${consent?.sources?.firstOrNull { it.location == row.location }?.interpretation ?: "OUTPUT PARENT"}\n${details(row, settings())}"
+        }, {}).apply { update(rows) } }, dp(280))
+        AlertDialog.Builder(this).setTitle("Queue this exact review once?").setView(ScrollView(this).apply { addView(content) })
+            .setNegativeButton("Keep review", null).setNeutralButton("Discard review") { _, _ -> io.launch {
+                try { runtime.withServices { operations?.discardReview(review) } } catch (e: CancellationException) { throw e } catch (_: Exception) { model.report(Failure(FailureCode.DISCONNECTED, "Original review owner closed")) }
+            } }.setPositiveButton("Queue once") { _, _ -> io.launch {
+                try {
+                    val result = runtime.withServices { operations?.submit(review) ?: Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Operation model unavailable")) }
+                    when (result) {
+                        is Outcome.Failed -> model.report(result.failure)
+                        is Outcome.Success -> { model.notice("Actual admitted job ${result.value.value}; inspect actual items/receipts in Jobs"); model.refreshJobs(); model.page(WorkspacePage.JOBS) }
+                    }
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { model.report(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Submission delivery unavailable; inspect original admission custody, never replay")) }
+            } }.create().let(::showDialog)
+    }
     private fun boundParent(tab: WorkspaceTab): DirectoryIdentity? {
         val identity = tab.listing.directoryIdentity
         if (tab.listing.status != ListingStatus.COMPLETE || tab.state.navigation.pending != null || identity?.location != tab.state.navigation.current) {
@@ -543,8 +696,12 @@ class MainActivity : Activity() {
         return identity
     }
     private fun newObject(tab: WorkspaceTab) {
-        val parent = boundParent(tab) ?: return
-        choose("Create in ${displayIdentity(parent.location)}", listOf("Empty file", "Directory", "Symbolic link…")) { kind ->
+        choose("Create in ${displayIdentity(tab.state.navigation.current)}", listOf("Empty file", "Directory", "Symbolic link…", "Explicit observed-path empty file…")) { kind ->
+            if (kind == 3) {
+                prompt("Observed new empty file", "Raw single name") { name -> operationRuntime { runtime -> observeOperationParent(runtime, tab) { OperationOffer.Create(it, name, CreationKind.EMPTY_FILE) } } }
+                return@choose
+            }
+            val parent = boundParent(tab) ?: return@choose
             prompt("Create · ${snapshot.policy} (no automatic downgrade)", "Raw single name") { name ->
                 if (kind < 2) action(ScreenAction.Create(parent, name, if (kind == 0) CreationKind.EMPTY_FILE else CreationKind.DIRECTORY))
                 else prompt("Symbolic link target (stored as supplied)", "Raw target; not traversed") { target ->
@@ -575,7 +732,7 @@ class MainActivity : Activity() {
     }
     private fun selectionMenu(tab: WorkspaceTab) {
         val sources = sources(tab)
-        choose("Selected objects", listOf("Details", "Rename one object", "SHA256", "SHA512", "Set numeric mode…", "Set numeric owner/group…", "Create hard link…", "Create archive from original regular files…")) { option -> when (option) {
+        choose("Selected objects", listOf("Details", "Rename one object", "SHA256", "SHA512", "Set numeric mode…", "Set numeric owner/group…", "Create hard link…", "Create archive from original regular files…", "Explicit observed-path file operation…")) { option -> when (option) {
             0 -> information("Exact selected objects", sources.joinToString("\n\n") { displayIdentity(it.location) } + "\n\nSelection is revalidated before destructive consent and submission.")
             1 -> {
                 if (sources.size != 1) { model.report(Failure(FailureCode.INVALID_INPUT, "Select exactly one object for rename")); return@choose }
@@ -620,6 +777,7 @@ class MainActivity : Activity() {
                 if (entries.any { it == null || it.metadata.type != Metadata.Reported(EntryType.REGULAR_FILE) }) { model.report(Failure(FailureCode.CHANGED, "Original selected regular-file rows are unavailable; no replacement or guessed names adopted")); return@choose }
                 prepareArchive(creation = entries.map { row -> CreationSource(row!!.rawName, SourceObject(row.location, row.evidence)) })
             }
+            8 -> observedSelection(tab)
         } }
     }
     private fun deletionOptions(tab: WorkspaceTab) {

@@ -70,6 +70,13 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
         current?.operationAdmissions() ?: Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "No original operation model retained"))
     suspend fun reconcileOperationAdmission(attempt: String): Outcome<JobId> =
         current?.reconcileOperationAdmission(attempt) ?: Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "No original operation model retained"))
+    /** Borrow only the already-open actual instance. This never opens, reconstructs, changes
+     * policy, or binds an old screen/review to a later runtime generation. */
+    suspend fun currentRuntime(): Outcome<ApplicationRuntime> = mutex.withLock {
+        val actual = current
+        if (mutable.value.phase == RuntimePhase.OPEN && actual != null) Outcome.Success(actual)
+        else Outcome.Failed(Failure(FailureCode.DISCONNECTED, "Original requested runtime is not open"))
+    }
     suspend fun open(configuration: RuntimeConfiguration = RuntimeConfiguration()): Outcome<ApplicationRuntime> = try {
         withContext(Dispatchers.IO) { mutex.withLock {
             if (mutable.value.phase == RuntimePhase.FAILED) return@withLock Outcome.Failed(mutable.value.failure!!)

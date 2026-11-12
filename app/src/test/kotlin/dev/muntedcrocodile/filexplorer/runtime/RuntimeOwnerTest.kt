@@ -43,6 +43,21 @@ class RuntimeOwnerTest {
     }
     private suspend fun fixture(block: suspend (Fixture) -> Unit) { val f = Fixture(); try { withTimeout(20_000) { block(f) } } finally { f.cleanup() } }
 
+    @Test fun currentRuntimeNeverAcquiresAndCannotRebindAnOldReviewAfterReopen() = runBlocking { fixture { f ->
+        val owner = f.newOwner()
+        assertTrue(owner.currentRuntime() is Outcome.Failed); assertFalse(Files.exists(f.root))
+        val original = owner.open().ok(); assertSame(original, owner.currentRuntime().ok())
+        val file = Files.writeString(f.user.resolve("original"), "real bytes")
+        val review = original.withServices {
+            val source = files.inspect(f.location(file)).ok(); val parent = files.inspect(f.location(f.destination)).ok()
+            operations!!.prepare(dev.muntedcrocodile.filexplorer.operations.OperationOffer.Copy(listOf(source), parent)).ok()
+        }
+        owner.shutdown().ok(); assertTrue(owner.currentRuntime() is Outcome.Failed)
+        val reopened = owner.open().ok(); assertNotSame(original, reopened)
+        assertTrue(reopened.withServices { operations!!.submit(review) } is Outcome.Failed)
+        assertTrue(reopened.withServices { files.jobs().ok() }.isEmpty()); assertFalse(Files.exists(f.destination.resolve("original")))
+    } }
+
     @Test fun discardedOuterArchiveHandlesStayDiscoverableAndExplicitlyReleasable() = runBlocking { fixture { f ->
         val input = Files.writeString(f.user.resolve("input"), "owned actual bytes")
         val archive = f.user.resolve("input.zip")
