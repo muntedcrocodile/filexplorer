@@ -147,6 +147,8 @@ class RuntimeOwnedOperationsFixtureTest {
             observedPathMismatch(now, ObservedPathSource(original.location, original.expected), afterRead = true)?.let { mismatches += it; demonstrated += "pre-effect-original-parent" }
         }
         if(mismatches.isEmpty()) return false
+        // An unrelated unsupported port is not excused by a later changed observation.
+        if(failures.none { failed -> mismatches.any { it.code == failed.code } || failed.code == FailureCode.AMBIGUOUS_OUTCOME }) return false
         if(exists) {
             val actual = item.destination ?: return false
             if(attempts.none { it.operationId == "${job.id.value}:${item.id.value}" && it.actual == actual }) return false
@@ -172,6 +174,13 @@ class RuntimeOwnedOperationsFixtureTest {
         assertEquals(result.actual!!.location, verification.destination.location); assertEquals(rawName, result.actual!!.expected.rawName)
         assertEquals(f.kind, result.actual!!.interpretation); assertEquals(ObservedPathDurability.NOT_CONFIRMED, result.durability)
         assertTrue(ObservedPathCheck.DESTINATION_SHA256_READ_BACK in result.checks); assertFalse(item.checkpoint?.sourceDeletionConfirmed == true)
+        val required = when(f.protocol) {
+            RemoteProtocol.SFTP -> setOf(ObservedPathCheck.SFTP_PATH_RESOLUTION_ACCEPTED, ObservedPathCheck.SFTP_REQUEST_PATH_ATTRIBUTION,
+                ObservedPathCheck.SFTP_OPEN_HANDLE_REGULAR_FILE_CHECKED)
+            RemoteProtocol.SMB3 -> setOf(ObservedPathCheck.SMB_NON_REPARSE_DISK_FILE_CHECKED)
+            RemoteProtocol.HTTPS_WEBDAV -> setOf(ObservedPathCheck.DAV_NON_COLLECTION_REPRESENTATION_CHECKED, ObservedPathCheck.SINGLE_REQUEST_CONDITIONAL_CREATE)
+        }
+        assertTrue("Actual protocol eligibility checks missing from final job result", result.checks.containsAll(required))
         assertEquals(f.profile.context.endpointId, (verification.destination.location as Location.Remote).endpoint.id)
         assertTrue("Actual output bytes differ", expected.contentEquals(Files.readAllBytes(output))); assertEquals(setOf(rawName), names(caseDir))
         if(f.protocol == RemoteProtocol.HTTPS_WEBDAV) assertEquals(expected.size.toLong(), result.streamedBodyBytesWritten) else assertNull(result.streamedBodyBytesWritten)
@@ -204,6 +213,8 @@ class RuntimeOwnedOperationsFixtureTest {
         FileChannel.open(input, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).use { fd ->
             val bytes = java.nio.ByteBuffer.wrap(edited); while(bytes.hasRemaining()) check(fd.write(bytes) > 0); fd.force(true)
         }
+        Files.setPosixFilePermissions(input, java.nio.file.attribute.PosixFilePermissions.fromString("r--------"))
+        FileChannel.open(f.privateRoot, StandardOpenOption.READ).use { it.force(true) }
         f.inputs += input to edited.copyOf()
         val inputLocation = f.disk.location(input); val before = f.files.inspect(inputLocation).ok().evidence
         val replace = OperationRequest.ReplaceContent(SourceObject(target.location, target.expected.evidence), inputLocation, requireAtomic = false,
