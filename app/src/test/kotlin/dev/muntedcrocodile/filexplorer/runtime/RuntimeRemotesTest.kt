@@ -26,11 +26,13 @@ class RuntimeRemotesTest {
   override fun create(id:String)=KeyGenerator.getInstance("AES").apply{init(256)}.generateKey().also{keys[id]=it;acquired++}
   override fun existing(id:String)=keys.getValue(id).also{acquired++}
  }
- private class DiskRemote(val endpoint:RemoteEndpoint,val root:Path):StorageBackend by DiskBackend(),AutoCloseable {
+ private class DiskRemote(val endpoint:RemoteEndpoint,val root:Path):StorageBackend by DiskBackend(),AutoCloseable,OwnedIoInspection {
   val disk=DiskBackend();var inspectGate:(suspend()->Unit)?=null;var readGate:(suspend()->Unit)?=null;var stageGate:(suspend(StagedObject)->Unit)?=null
   var inspectFailure:FailureCode?=null;var closeFails=false;var closed=false;var closes=0;var inspected=0;var writerCalls=0
   val readers=linkedSetOf<ContentReader>();val writers=linkedSetOf<ContentWriter>();val stages=IdentityHashMap<StagedObject,StagedObject>()
   override val id=when(endpoint.protocol){RemoteProtocol.SFTP->"sftp-v3-v1";RemoteProtocol.SMB3->"smb3-v1";RemoteProtocol.HTTPS_WEBDAV->"https-webdav-v1"}
+  val ownedIo=OwnedIoRegistry(id);var inspectionFails=false
+  override fun inspectOwnedIo(limit:Int):Outcome<OwnedIoCustodySnapshot> = if(inspectionFails)Outcome.Failed(Failure(FailureCode.IO,"Injected inspection failure"))else ownedIo.inspectOwnedIo(limit)
   override fun accepts(location:Location)=location is Location.Remote&&location.endpoint==endpoint
   fun path(location:Location):Path {check(accepts(location));val raw=(location as Location.Remote).path.value;require(raw.split('/').none{it in setOf(".","..")});return root.resolve(raw.removePrefix("/"))}
   fun local(location:Location)=disk.location(path(location))
@@ -80,6 +82,35 @@ class RuntimeRemotesTest {
  private suspend fun fixture(block:suspend CoroutineScope.(Fixture)->Unit)=coroutineScope{val f=Fixture();try{withTimeout(15000){block(f)}}finally{f.done()}}
  private fun <T> Outcome<T>.failed(code:FailureCode){assertTrue(this is Outcome.Failed);assertEquals(code,(this as Outcome.Failed).failure.code)}
  private suspend fun read(reader:ContentReader):String=reader.use{val bytes=ByteArray(256);val count=it.read(bytes);check(count>0);String(bytes,0,count)}
+
+ @Test fun actualOwnedIoReservationsPinOriginalClosedHolderUntilKnownRetirementWithoutCloseReplay()=runBlocking{fixture{f->
+  val profile=f.profile();val handle=f.remotes.connect(profile.context).ok();val first=f.clients.single()
+  val reservation=first.ownedIo.reserve(OwnedIoOperation.READ).ok()
+  val port=f.remotes.backends.single{it.accepts(f.root(profile))} as OwnedIoInspection
+  assertEquals(reservation.id,port.inspectOwnedIo().ok().entries.single().owner)
+  f.remotes.disconnect(handle).failed(FailureCode.AMBIGUOUS_OUTCOME)
+  assertEquals(RemoteRoutePhase.CLOSED_HELD,f.remotes.states.value.getValue(handle).phase)
+  assertEquals(reservation.id,port.inspectOwnedIo().ok().entries.single().owner)
+  f.remotes.connect(profile.context).failed(FailureCode.CONFLICT);assertEquals(1,first.closes)
+  // This reservation never allocated a descriptor; its actual registry confirms safe release.
+  first.ownedIo.closed(reservation);f.remotes.disconnect(handle).ok();assertEquals(1,first.closes)
+  assertTrue(port.inspectOwnedIo().ok().entries.isEmpty())
+  val next=f.remotes.connect(profile.context).ok();assertNotEquals(handle,next)
+  val second=f.clients.last();val nextReservation=second.ownedIo.reserve(OwnedIoOperation.READ).ok()
+  assertEquals(nextReservation.id,port.inspectOwnedIo().ok().entries.single().owner)
+  assertNotEquals(reservation.id,nextReservation.id);second.ownedIo.closed(nextReservation)
+ }}
+
+ @Test fun failedOwnedInspectionCannotBeUpgradedByLaterBackendCloseNoOpOrEmptySnapshot()=runBlocking{fixture{f->
+  val profile=f.profile();val handle=f.remotes.connect(profile.context).ok();val actual=f.clients.single()
+  actual.inspectionFails=true;f.remotes.disconnect(handle).failed(FailureCode.IO)
+  assertEquals(RemoteRoutePhase.CLOSE_FAILED,f.remotes.states.value.getValue(handle).phase)
+  actual.inspectionFails=false;f.remotes.disconnect(handle).failed(FailureCode.IO)
+  assertEquals(1,actual.closes);f.remotes.connect(profile.context).failed(FailureCode.CONFLICT)
+  val port=f.remotes.backends.single{it.accepts(f.root(profile))} as OwnedIoInspection
+  assertTrue(port.inspectOwnedIo().ok().entries.isEmpty())
+  assertEquals(RemoteRoutePhase.CLOSE_FAILED,f.remotes.states.value.getValue(handle).phase)
+ }}
 
  @Test fun exactRootOpeningCannotAdoptReconnectedHolderOrForeignHandle()=runBlocking{fixture{f->
   val profile=f.profile();val first=f.remotes.connect(profile.context).ok()

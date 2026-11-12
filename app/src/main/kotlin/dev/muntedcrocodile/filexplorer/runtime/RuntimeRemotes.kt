@@ -54,7 +54,7 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
   val context=prepared.context;val endpoint=prepared.endpoint
   var phase=RemoteRoutePhase.PROBING;var root:DirectoryEntry?=null;var failure:Failure?=null
   val calls=linkedMapOf<String,Job>();val resources=linkedSetOf<Resource>();val attempts=linkedMapOf<String,RemoteMutationAttempt>()
-  val closeLock=Mutex();var backendClosed=false
+  val closeLock=Mutex();var backendClosed=false;var ioRetirementPending=false
  }
  private class RoutePermit(val holder:Holder):SshRoutePermit
  private class UsePermit:SshUsePermit
@@ -224,7 +224,7 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
    synchronized(lock){
     if(closed)denied(FailureCode.DISCONNECTED)
     if(holders.size+opening>=MAX_ROUTES)denied(FailureCode.UNSUPPORTED)
-    if(rootOpenings.keys.any{it.context==selected}||selected in pendingContexts||holders.values.any{it.context==selected&&it.phase !in setOf(RemoteRoutePhase.CLOSED_HELD,RemoteRoutePhase.NO_NEW_CALLS)})denied(FailureCode.CONFLICT)
+    if(rootOpenings.keys.any{it.context==selected}||selected in pendingContexts||holders.values.any{it.context==selected&&(it.ioRetirementPending||it.phase !in setOf(RemoteRoutePhase.CLOSED_HELD,RemoteRoutePhase.NO_NEW_CALLS))})denied(FailureCode.CONFLICT)
     opening++;pendingContexts+=selected;reserved=true
    }
    ensureClaimWatch()
@@ -318,15 +318,29 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
    calls.forEach{it.join()}
    val resources=synchronized(lock){h.resources.toList()}
    for(resource in resources)try{resource.close()}catch(_:Exception){failed=true}
+   // A synchronous close return is not proof that newly owned backend tasks/late results
+   // retired. Keep the ORIGINAL holder until its actual registry confirms no owned IO.
+   var ioHeld=false
+   (owned?.backend as? OwnedIoInspection)?.let { inspector ->
+    when(val inspected=inspector.inspectOwnedIo(1)) {
+     is Outcome.Failed->{failed=true;ioHeld=true}
+     is Outcome.Success->{
+      ioHeld=inspected.value.entries.isNotEmpty()||inspected.value.truncated
+      if(inspected.value.entries.any{it.phase==ObservedReadState.CLOSE_FAILED||it.cleanupFailure!=null})failed=true
+     }
+    }
+   }
    h.prepared.close()
    synchronized(lock){
+    h.ioRetirementPending=ioHeld
     if(failed||h.failure?.code==FailureCode.IO){h.phase=RemoteRoutePhase.CLOSE_FAILED;h.failure=failure(FailureCode.IO)}
-    else if(h.factoryFailed||h.attempts.isNotEmpty()||stages.values.any{it.holder===h}||uses.values.any{it.holder===h})h.phase=RemoteRoutePhase.CLOSED_HELD
+    else if(ioHeld||h.factoryFailed||h.attempts.isNotEmpty()||stages.values.any{it.holder===h}||uses.values.any{it.holder===h})h.phase=RemoteRoutePhase.CLOSED_HELD
     else holders.remove(h.handle)
     publish()
    }
    if(synchronized(lock){holders[h.handle]!==h})connections.releasePreparedClaim(h.claim)
    if(h.factoryFailed)return Outcome.Failed(failure(FailureCode.AMBIGUOUS_OUTCOME))
+   if(ioHeld&&!failed)return Outcome.Failed(failure(FailureCode.AMBIGUOUS_OUTCOME))
    return if(failed||h.phase==RemoteRoutePhase.CLOSE_FAILED)Outcome.Failed(failure(FailureCode.IO))else Outcome.Success(Unit)
   }finally{h.closeLock.unlock()}
  }
@@ -394,9 +408,34 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
   if(holders.values.sumOf{it.resources.size}>=MAX_STREAMS)denied(FailureCode.UNSUPPORTED)
   resource.holder.resources+=resource;publish()
  }}
- private inner class Port(private val protocol:RemoteProtocol):StorageBackend {
+ /** Facts from exact retained holders, including retired endpoints. Never choose(location),
+  * open a client, refresh a context or re-resolve an old resource into a new activation. */
+ private fun inspectOwnedIo(protocol:RemoteProtocol,limit:Int):Outcome<OwnedIoCustodySnapshot> {
+  if(limit !in 1..1000)return Outcome.Failed(Failure(FailureCode.INVALID_INPUT,"Owned remote inspection limit must be 1–1000"))
+  val original=synchronized(lock){holders.values.filter{it.endpoint.protocol==protocol}.toList()}
+  val facts=ArrayList<OwnedIoCustodyFact>();var truncated=false
+  for(h in original) {
+   val inspector=h.ownedOrNull?.backend as? OwnedIoInspection?:continue
+   when(val inspected=inspector.inspectOwnedIo(maxOf(1,limit-facts.size))) {
+    is Outcome.Failed->return Outcome.Failed(failure(inspected.failure.code))
+    is Outcome.Success->{
+     val iterator=inspected.value.entries.iterator()
+     while(iterator.hasNext()) {
+      if(facts.size==limit){truncated=true;break}
+      val fact=iterator.next()
+      if(fact.backendId!=protocolId(protocol))return Outcome.Failed(failure(FailureCode.CHANGED))
+      facts+=fact
+     }
+     truncated=truncated||inspected.value.truncated
+    }
+   }
+  }
+  return Outcome.Success(OwnedIoCustodySnapshot(facts,truncated))
+ }
+ private inner class Port(private val protocol:RemoteProtocol):StorageBackend,OwnedIoInspection {
   override val id=protocolId(protocol)
   override fun accepts(location:Location)=location is Location.Remote&&location.endpoint.protocol==protocol
+  override fun inspectOwnedIo(limit:Int)=this@RuntimeRemotes.inspectOwnedIo(protocol,limit)
   override suspend fun inspect(location:Location)=result{val h=choose(location);held(h){when(val value=h.owned.backend.inspect(location)){is Outcome.Failed->value;is Outcome.Success->{same(h,value.value.location);value}}}}
   override suspend fun capabilities(location:Location)=result{val h=choose(location);held(h){h.owned.backend.capabilities(location)}}
   override suspend fun parent(location:Location)=result{val h=choose(location);held(h){when(val value=h.owned.backend.parent(location)){is Outcome.Failed->value;is Outcome.Success->{(value.value as? ParentNavigation.Available)?.let{same(h,it.location)};value}}}}
