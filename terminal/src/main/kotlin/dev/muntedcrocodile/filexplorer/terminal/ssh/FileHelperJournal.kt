@@ -28,8 +28,8 @@ internal class FileHelperJournal internal constructor(private val parent: Path, 
     private val lockLease: HelperJournalOpening.Resource
     private var records:Map<String,HelperJournalRecord> = emptyMap()
     private var revision=0L
-    private var poisoned=false
-    private var closed=false
+    @Volatile private var poisoned=false
+    @Volatile private var closed=false
     init {
         opening.attach(this) // actual partial store captured BEFORE any filesystem acquisition
         privateDirectory(parent)
@@ -58,6 +58,10 @@ internal class FileHelperJournal internal constructor(private val parent: Path, 
     fun snapshot():HelperRecoverySnapshot=synchronized(mutex){
         HelperRecoverySnapshot(revision,Collections.unmodifiableList(records.values.toList()),poisoned)
     }
+    /** Pure fail-closed gate on THIS actual shared store. No FS/mutex acquisition on
+     * current-authority paths; one cohort's poison immediately blocks all cohorts.
+     * This is neither a persistence receipt nor authority to reconstruct an owner. */
+    internal fun allowsNewControl():Boolean = !poisoned&&!closed
     fun transact(expectedRevision:Long,record:HelperJournalRecord):HelperPersistResult {
         // Own a possibly adversarial caller collection BEFORE the store mutex/aggregate.
         val owned=try{HelperJournalRecords.freeze(record)}catch(_:Exception){return HelperPersistResult.RefusedNoWrite("Invalid bounded helper metadata")}

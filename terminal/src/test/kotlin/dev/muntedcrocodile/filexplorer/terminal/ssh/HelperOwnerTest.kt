@@ -256,6 +256,32 @@ class HelperOwnerTest {
             assertEquals(1,f.owner.custody().single().inputItems)
         }
     }
+    @Test fun sharedJournalPoisonRevokesEveryCohortControlBeforeItsNextWriteButKeepsOriginalRawInput()=runBlocking {
+        Fixture().use{f->
+            val (_,_,sourceA)=f.ready()
+            val second=SshHelperOwner(f.routes,f.deployments,f.journals,f.ui,f.scope,HelperOwnerBudget(),f.factory)
+            val openB=second.admit(f.route,f.p,f.permit,TerminalSize(80,24,0,0)).ok()
+            val memberB=withTimeout(5000){second.awaitAdmission(openB)}.ok()
+            val sourceB=second.retainSource(memberB).ok()
+            eventually{f.journal!!.snapshot().records.filterIsInstance<HelperJournalRecord.Observation>().size==2}
+            assertTrue(second.resolveHelper(memberB,f.route) is Outcome.Success)
+            f.failStore.set(true)
+            val a=registered(f,sourceA);val ta=ticket(a)
+            assertEquals(InputWriteOutcome.Written,withTimeout(3000){a.flushInput(ta)})
+            eventually{f.journal!!.snapshot().poisoned}
+            // B has not attempted a journal write since A poisoned their actual shared store.
+            assertTrue(second.resolveHelper(memberB,f.route) is Outcome.Failed)
+            assertTrue(second.custody().single().rawOnlyHeld)
+            assertTrue(second.enqueueNativeDirectory(sourceB,NavigationRequestId("shared-poison"),AbsolutePath("/new")) is Outcome.Failed)
+            assertTrue(f.channels[1].control().isEmpty())
+            val b=second.sourceSession(sourceB).ok() as RegisteredTerminalInput
+            val tb=ticket(b,text="original B")
+            assertEquals(InputWriteOutcome.Written,withTimeout(3000){b.flushInput(tb)})
+            eventually{second.custody().single().inputItems==0}
+            assertEquals(HelperInputKnowledge.MEMORY_ONLY,second.inputStatus(tb).ok().knowledge)
+            assertTrue(second.custody().single().framingUsable)
+        }
+    }
     @Test fun originalTicketsNeverRerouteAcrossTwoIdenticalNativeIdsOrCohorts()=runBlocking {
         Fixture().use{f->
             val (openA,_,sourceA)=f.ready();val (openB,_,sourceB)=f.ready()

@@ -77,7 +77,7 @@ class SshHelperOwner internal constructor(private val routes:SshRouteAuthority,
     fun admissions():List<HelperOpenToken> = synchronized(gate){opens.keys.toList()}
     fun status(open:HelperOpenToken):Outcome<HelperAdmissionStatus> = synchronized(gate){opens[open]?.let{Outcome.Success(it.status)}?:refused("Foreign helper admission")}
     fun custody():List<HelperOwnerCustody> = synchronized(gate){opens.values.map{HelperOwnerCustody(it.identity?.let{_->it.sessionId},it.status,
-        sources.values.count{c->c===it}+references.values.count{c->c===it},it.actions.size,it.bytes,it.rawOnly||poisoned&&it.epoch,it.framing,it.pty,it.parentExited)}}
+        sources.values.count{c->c===it}+references.values.count{c->c===it},it.actions.size,it.bytes,it.rawOnly||it.epoch&&!controlAllowed(it),it.framing,it.pty,it.parentExited)}}
     fun admit(route:SshRoutePermit,profile:SftpProfile,deployment:HelperDeploymentPermit,size:TerminalSize):Outcome<HelperOpenToken> = synchronized(gate){
         if(!accepting||poisoned||opens.size>=64||size.columns !in 1..65535||size.rows !in 1..65535||size.pixelWidth !in 0..65535||size.pixelHeight !in 0..65535)return refused("Helper admission unavailable/capacity",FailureCode.IO)
         val allocation=budget.reserveContext()?:return refused("Retained helper context capacity",FailureCode.IO)
@@ -89,8 +89,9 @@ class SshHelperOwner internal constructor(private val routes:SshRouteAuthority,
         val c=synchronized(gate){opens[open]}?:return refused("Foreign helper admission")
         return c.complete.await() // waiter cancellation never cancels producer or drops custody
     }
+    private fun controlAllowed(c:Open):Boolean = !poisoned&&!c.rawOnly&&c.journal?.allowsNewControl()==true
     private suspend fun store(c:Open,r:HelperJournalRecord):Boolean {
-        if(poisoned||c.rawOnly)return false
+        if(!controlAllowed(c))return false
         val j=c.journal?:return false
         return withContext(NonCancellable+Dispatchers.IO){
             repeat(8){when(val result=j.transact(j.snapshot().revision,r)){
@@ -216,7 +217,7 @@ class SshHelperOwner internal constructor(private val routes:SshRouteAuthority,
     }
     override fun resolveHelper(member:HelperAdmission,route:SshRoutePermit):Outcome<HelperNamespaceObservation>{
         val c=synchronized(gate){members[member]}?:return refused("Foreign helper member")
-        if(c.route!==route||!c.control||!c.framing||!c.nativeReady||poisoned||c.rawOnly)return refused("Helper current authority unavailable")
+        if(c.route!==route||!c.control||!c.framing||!c.nativeReady||!controlAllowed(c))return refused("Helper current authority unavailable")
         return checkNotNull(c.channel).resolve(checkNotNull(c.prefix))
     }
     override fun retainHelper(member:HelperAdmission):Outcome<HelperReference> = synchronized(gate){
@@ -420,7 +421,7 @@ class SshHelperOwner internal constructor(private val routes:SshRouteAuthority,
      * Public TerminalSession/TerminalOwner keep navigation refused until H3M/S admission. */
     internal suspend fun enqueueNativeDirectory(source:HelperSourceLease,navigation:NavigationRequestId,target:AbsolutePath):Outcome<NativeDirectoryToken>{
         val c=synchronized(gate){sources[source]}?:return refused("Foreign source lease")
-        if(poisoned||c.rawOnly||!c.control||!c.framing)return refused("Helper directory authority unavailable")
+        if(!controlAllowed(c)||!c.control||!c.framing)return refused("Helper directory authority unavailable")
         when(val verified=routes.verifyProfile(c.route,c.profile)){is Outcome.Failed->return verified;is Outcome.Success->Unit}
         val token=synchronized(gate){
             val current=c.cwd?:return refused("No actual native cwd")
@@ -445,7 +446,7 @@ class SshHelperOwner internal constructor(private val routes:SshRouteAuthority,
         try {
             while(true){
                 val prior=synchronized(gate){
-                    if(op.cancel)-2 else if(poisoned||c.rawOnly||!c.framing||!c.control)-3
+                    if(op.cancel)-2 else if(!controlAllowed(c)||!c.framing||!c.control)-3
                     else if(c.actions.values.any{it.id<=op.barrier&&it.ticket?.state in setOf(HelperInputState.MISSING_RESULT,HelperInputState.UNKNOWN)})-1
                     else if(c.actions.values.any{it.id<=op.barrier&&(it.ticket==null||it.ticket?.state!=HelperInputState.FULL)})0
                     else if(c.directory.values.any{it.id<op.id&&!it.consumed&&it.status !is NativeDirectoryStatus.LocalNoSend})0
@@ -484,7 +485,7 @@ class SshHelperOwner internal constructor(private val routes:SshRouteAuthority,
     internal suspend fun consumeNativeDirectory(token:NativeDirectoryToken):Outcome<Unit>{
         val op=token as? SshHelperOwner.NativeDirectory?:return refused("Foreign directory token")
         synchronized(gate){
-            if(op.c.directory[op.id]!==op||op.finalBody==null||!op.finalDurable||poisoned||op.c.rawOnly||!op.c.framing||!op.c.control||op.consumeStarting)return refused("Native directory final not consumable")
+            if(op.c.directory[op.id]!==op||op.finalBody==null||!op.finalDurable||!controlAllowed(op.c)||!op.c.framing||!op.c.control||op.consumeStarting)return refused("Native directory final not consumable")
             op.consumeStarting=true // reserve exactly once before any suspension/possible effect
         }
         // This internal entry is for an actual coordinator after its confirmed-location persistence.
@@ -498,7 +499,7 @@ class SshHelperOwner internal constructor(private val routes:SshRouteAuthority,
     internal suspend fun retireNativeDirectory(token:NativeDirectoryToken):Outcome<NativeDirectoryStatus>{
         val op=token as? SshHelperOwner.NativeDirectory?:return refused("Foreign native directory token")
         val local=synchronized(gate){
-            if(op.c.directory[op.id]!==op||poisoned||op.c.rawOnly||op.retiring)return refused("Directory retirement unavailable")
+            if(op.c.directory[op.id]!==op||!controlAllowed(op.c)||op.retiring)return refused("Directory retirement unavailable")
             val noSend=op.status is NativeDirectoryStatus.LocalNoSend
             if(!noSend&&!op.consumed)return refused("Actual native consume not delivered")
             op.retiring=true;noSend
