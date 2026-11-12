@@ -50,6 +50,14 @@ internal class SftpOwnedCustody internal constructor(
         }
         fun retire() { synchronized(lock) { check(entries.remove(this) === this) } }
     }
+    internal sealed interface OpeningAdmission {
+        class Admitted(val reservation: SftpOwnedCustody.Reservation) : OpeningAdmission
+        data object Full : OpeningAdmission
+    }
+    internal fun reserveForOpening(): OpeningAdmission = synchronized(lock) {
+        if (entries.size >= limit) OpeningAdmission.Full
+        else OpeningAdmission.Admitted(Reservation().also { entries[it] = it })
+    }
     internal fun reserve(): Reservation = synchronized(lock) {
         if (entries.size >= limit) throw IOException("Owned SFTP custody capacity")
         Reservation().also { entries[it] = it }
@@ -62,7 +70,7 @@ internal class SftpOwnedCustody internal constructor(
 /** Owns the actual calls even after coroutine cancellation. No task scope is cancelled by
  * the consumer: late OPEN values remain here until actual local disposal/held refusal.
  * Closing is a request; only awaitRetirement's result describes actual settlement. */
-internal class SftpOwnedState(val socket: OwnedSshSocket) {
+internal class SftpOwnedState(val socket: OwnedSshSocket, internal val resources: SftpOwnedResources? = null) {
     private val lock = Any()
     private val settled = CompletableDeferred<SftpLocalDisposition>()
     private var requested = false
@@ -138,12 +146,12 @@ internal class SftpOwnedState(val socket: OwnedSshSocket) {
             socket.awaitNativeOutputSettlement()
             if (socket.rawCloseConfirmed()) {
                 // Actual resources only, including OPEN produced after cancellation.
-                val resources = synchronized(lock) { lost.values.toList() }
-                for (resource in resources) {
+                val lostResources = synchronized(lock) { lost.values.toList() }
+                for (resource in lostResources) {
                     try { resource.close(); synchronized(lock) { lost.remove(resource) } }
                     catch (_: Exception) { synchronized(lock) { failed = true } }
                 }
-                try { cleanup(); synchronized(lock) { cleanupComplete = true } }
+                try { if (resources != null) resources.closeAll() else cleanup(); synchronized(lock) { cleanupComplete = true } }
                 catch (_: Exception) { synchronized(lock) { failed = true } }
                 val canRelease = synchronized(lock) { !failed && lost.isEmpty() && cleanupComplete }
                 if (canRelease) {

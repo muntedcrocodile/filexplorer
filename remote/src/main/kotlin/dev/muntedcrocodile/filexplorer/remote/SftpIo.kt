@@ -86,13 +86,22 @@ internal class SftpConnection private constructor(private val profile: SftpProfi
         internal fun owned(profile: SftpProfile, released: (SftpConnection) -> Unit,
             held: SftpOwnedCustody, opening: SftpClientOpening,
             capture: (SftpConnection) -> Unit, hook: SftpOpeningHook = SftpOpeningHook.NONE): SftpConnection {
-            opening.beginAcquisition()
-            var reservation: SftpOwnedCustody.Reservation? = null
+            val reservation = when (val admitted = held.reserveForOpening()) {
+                is SftpOwnedCustody.OpeningAdmission.Admitted -> admitted.reservation
+                SftpOwnedCustody.OpeningAdmission.Full -> {
+                    opening.requestClose() // typed definite no socket/library allocation stage
+                    throw IOException("Owned SFTP custody capacity")
+                }
+            }
+            try { opening.beginAcquisition() } catch (primary: Throwable) {
+                reservation.retire() // actual pure reservation only, no allocator invoked
+                throw primary
+            }
             var state: SftpOwnedState? = null
             try {
-                val actualReservation = held.reserve().also { reservation = it }
+                val actualReservation = reservation
                 val socket = held.socket().also { opening.captureSocket(it) }
-                val actualState = SftpOwnedState(socket).also { state = it; opening.captureState(it) }
+                val actualState = SftpOwnedState(socket, SftpOwnedResources(socket)).also { state = it; opening.captureState(it) }
                 val actual = SftpConnection(profile, released,
                     OwnedSftpMode.OwnedIo(actualReservation, actualState, opening, capture, hook))
                 opening.constructorReturned(actual)
@@ -169,7 +178,8 @@ internal class SftpConnection private constructor(private val profile: SftpProfi
         config.keyAlgorithms = config.keyAlgorithms.filter {
             it.name in setOf("ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "rsa-sha2-256", "rsa-sha2-512")
         }
-        ssh = SSHClient(config)
+        val resources = mode?.state?.resources
+        ssh = if (resources == null) SSHClient(config) else resources.ssh { SSHClient(config) }
         ssh.connectTimeout = profile.timeoutMillis
         ssh.timeout = profile.timeoutMillis
         ssh.socketFactory = object : SocketFactory() {
@@ -240,7 +250,14 @@ internal class SftpConnection private constructor(private val profile: SftpProfi
             sftp.sftpEngine.timeoutMs = profile.timeoutMillis
             if (sftp.sftpEngine.operativeProtocolVersion != 3) unsupported("Only negotiated SFTP v3 is supported")
         } else if(mode is OwnedSftpMode.OwnedIo) {
-            sftp=SFTPClient(ownedSftpSessions(ssh,mode.state.socket))
+            val resources = mode.state.resources
+            if (resources == null) sftp=SFTPClient(ownedSftpSessions(ssh,mode.state.socket))
+            else {
+                val engine = resources.engine { OwnedSftpEngine(ownedSftpSessions(ssh, mode.state.socket, resources), resources) }
+                engine.timeoutMs = profile.timeoutMillis
+                engine.init()
+                sftp = resources.client(engine) { SFTPClient(engine) }
+            }
             sftp.sftpEngine.timeoutMs=profile.timeoutMillis
             if(sftp.sftpEngine.operativeProtocolVersion!=3)unsupported("Only negotiated SFTP v3 is supported")
         } else {

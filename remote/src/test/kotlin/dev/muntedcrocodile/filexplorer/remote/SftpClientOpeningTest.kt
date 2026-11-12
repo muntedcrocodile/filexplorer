@@ -188,4 +188,39 @@ class SftpClientOpeningTest {
         }
     }
 
+    @Test fun typedCustodyFullIsNoAllocationButThrowingSocketProducerRemainsUnknown() = runBlocking<Unit> {
+        val socket = Socket(); val allocations = AtomicInteger()
+        val custody = SftpOwnedCustody(1, { allocations.incrementAndGet(); socket }, { _, _ -> })
+        val first = SftpConnection.owned(profile(), {}, custody)
+        val registry = SftpClientOpenings(1); val opening = registry.reserve()
+        try {
+            try { SftpConnection.owned(profile(), {}, custody, opening, {}); fail("Full") } catch (_: IOException) {}
+            assertEquals(1,allocations.get())
+            assertEquals(SftpClientOpening.Phase.RETIRED,opening.awaitRetirement().phase)
+            registry.retire(opening); assertTrue(registry.inspect().isEmpty())
+        } finally { withTimeout(3000) { first.awaitLocalRetirement() }; socket.teardown() }
+        val unknown = registry.reserve(); val primary = CancellationException("Opaque socket allocation")
+        val throwing = SftpOwnedCustody(1, { throw primary }, { _, _ -> })
+        try { SftpConnection.owned(profile(), {}, throwing, unknown, {}); fail("Throw") }
+        catch (caught: CancellationException) { assertSame(primary,caught) }
+        assertSame(primary,unknown.primaryFailure())
+        assertEquals(SftpClientOpening.Phase.HELD,unknown.awaitRetirement().phase)
+        assertEquals(1,throwing.reservedCount()) // cannot release an unknown allocation
+    }
+    @Test fun newResourceModeStillWaitsForActualAdmittedCallBeforeLibraryCleanup() = runBlocking<Unit> {
+        val socket = Socket(); val custody = SftpOwnedCustody(1, { socket }, { _, _ -> })
+        val opening = SftpClientOpenings(1).reserve(); var state: SftpOwnedState? = null
+        val c = SftpConnection.owned(profile(), {}, custody, opening, {}, SftpOpeningHook { _, s, _ -> state = s })
+        val entered = CountDownLatch(1); val proceed = CountDownLatch(1)
+        val call = async { c.io { entered.countDown(); check(proceed.await(4,TimeUnit.SECONDS)); 17 } }
+        try {
+            withContext(Dispatchers.IO) { check(entered.await(2,TimeUnit.SECONDS)) }
+            val waiting = async { opening.awaitRetirement() }
+            withTimeout(3000) { while (!socket.rawCloseConfirmed()) delay(5) }
+            assertFalse(waiting.isCompleted); assertFalse(checkNotNull(state).resources!!.facts().fenced)
+            proceed.countDown(); assertEquals(17,call.await())
+            assertEquals(SftpClientOpening.Phase.RETIRED,withTimeout(3000) { waiting.await() }.phase)
+        } finally { proceed.countDown(); call.cancelAndJoin(); withTimeout(3000) { c.awaitLocalRetirement() }; socket.teardown() }
+    }
+
 }

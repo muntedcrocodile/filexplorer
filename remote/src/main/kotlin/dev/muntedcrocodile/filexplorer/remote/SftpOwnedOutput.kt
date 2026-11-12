@@ -36,3 +36,23 @@ internal fun ownedSftpSessions(factory: SessionFactory, socket: OwnedSshSocket):
         }
     }
 }
+
+/** B1 only: actual capture precedes every getter/wrapper; opaque failure stays held. */
+internal fun ownedSftpSessions(factory: SessionFactory, socket: OwnedSshSocket,
+    resources: SftpOwnedResources): SessionFactory = object : SessionFactory by factory {
+    override fun startSession(): Session {
+        val actual = resources.session { factory.startSession() }
+        return object : Session by actual {
+            override fun close() = resources.closeCaptured(actual)
+            override fun startSubsystem(name: String): Session.Subsystem {
+                check(name == "sftp")
+                val sub = resources.subsystem { actual.startSubsystem(name) }
+                val output = ownedSftpOutput(sub.outputStream, socket)
+                return object : Session.Subsystem by sub {
+                    override fun getOutputStream() = output
+                    override fun close() = resources.closeCaptured(sub)
+                }
+            }
+        }
+    }
+}
