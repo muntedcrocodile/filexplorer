@@ -7,6 +7,8 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.io.*
 import java.net.Socket
+import java.net.SocketOption
+import java.net.StandardSocketOptions
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -56,6 +58,9 @@ class DavOwnedTransportTest {
         override fun getEnableSessionCreation() = actual.enableSessionCreation
         override fun getSSLParameters() = actual.sslParameters
         override fun setSSLParameters(v: SSLParameters) { actual.sslParameters = v }
+        override fun <T : Any?> setOption(name: SocketOption<T>, value: T): Socket = actual.setOption(name, value)
+        override fun <T : Any?> getOption(name: SocketOption<T>): T = actual.getOption(name)
+        override fun supportedOptions(): Set<SocketOption<*>> = actual.supportedOptions()
     }
     private fun factory(tls: SSLSocket) = object : SSLSocketFactory() {
         override fun getDefaultCipherSuites() = tls.enabledCipherSuites
@@ -198,6 +203,20 @@ class DavOwnedTransportTest {
             release.countDown(); assertEquals(23, read.await()); assertTrue(withTimeout(3000) { closing.await() })
             assertEquals(0, owner.actualCalls()); assertEquals(1, actual.closes.get())
         } finally { release.countDown(); read.join(); input.close(); Files.delete(file); raw.teardown() }
+    }
+
+    @Test fun genericSocketOptionsUseActualTlsDelegateWithoutReturningIt() = runBlocking {
+        val raw = Raw(); val owner = DavTlsCustody(raw); val actual = CleanupTls(raw)
+        val wrapped = owner.create(factory(actual), "example.invalid", 443)
+        try {
+            actual.setOption(StandardSocketOptions.TCP_NODELAY, false)
+            assertSame(wrapped, wrapped.setOption(StandardSocketOptions.TCP_NODELAY, true))
+            assertTrue(actual.getOption(StandardSocketOptions.TCP_NODELAY))
+            assertEquals(actual.getOption(StandardSocketOptions.TCP_NODELAY), wrapped.getOption(StandardSocketOptions.TCP_NODELAY))
+            assertEquals(actual.supportedOptions(), wrapped.supportedOptions()); assertEquals(0, owner.actualCalls())
+            wrapped.close(); assertTrue(owner.awaitTlsCleanup())
+            try { wrapped.getOption(StandardSocketOptions.TCP_NODELAY); fail() } catch (_: IOException) { }
+        } finally { owner.awaitTlsCleanup(); raw.teardown() }
     }
 
 }

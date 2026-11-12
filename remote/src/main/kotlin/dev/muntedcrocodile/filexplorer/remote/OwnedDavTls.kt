@@ -181,6 +181,14 @@ internal class OwnedDavTls(private val actual: SSLSocket, private val owner: Dav
     override fun getOOBInline() = owner.call { actual.oobInline }
     override fun setTrafficClass(value: Int) = owner.call { actual.trafficClass = value }
     override fun getTrafficClass() = owner.call { actual.trafficClass }
+    // Inheriting Socket's generic option methods would address the wrapper's own socket
+    // implementation, potentially allocating a second untracked descriptor. Never return
+    // the delegate from fluent setters; it would bypass every admission/close wrapper.
+    override fun <T : Any?> setOption(name: SocketOption<T>, value: T): Socket = owner.call {
+        actual.setOption(name, value); this
+    }
+    override fun <T : Any?> getOption(name: SocketOption<T>): T = owner.call { actual.getOption(name) }
+    override fun supportedOptions(): Set<SocketOption<*>> = owner.call { actual.supportedOptions() }
     override fun sendUrgentData(value: Int) { throw IOException("Owned DAV TLS urgent data refused") }
     override fun setPerformancePreferences(connectionTime: Int, latency: Int, bandwidth: Int) = owner.call { actual.setPerformancePreferences(connectionTime, latency, bandwidth) }
 }
