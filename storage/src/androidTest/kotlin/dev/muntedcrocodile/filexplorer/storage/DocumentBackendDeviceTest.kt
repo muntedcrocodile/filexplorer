@@ -160,4 +160,34 @@ class DocumentBackendDeviceTest : InstrumentationTestCase() {
         assertTrue(receipt.eofObserved); value(actual!!.closeAndJoin()); assertTrue(value(backend.inspectOwnedIo()).entries.isEmpty())
     }
 
+    fun testOwnedFirstAndFinalQueryCursorCloseFailureRetainsSameOwnerAndNeverRetriesCursor() = runBlocking {
+        for (failureAt in listOf(1, 2)) {
+            observedControl()
+            val entry = value(backend.inspect(location(ContractDocumentsProvider.FILE)))
+            val request = ObservedReadRequest(ObservedPathSource(entry.location, PathObservation.from(entry)), java.time.Instant.now(), 100)
+            val before = fixtureCall("fixture_observed_status")
+            fixtureCall("fixture_observed_control", android.os.Bundle().apply { putInt("cursorCloseFailQuery", failureAt) })
+            var actual: OwnedObservedRead? = null
+            val opened = workspace.openReadObserved(request) { actual = it }
+            if (failureAt == 1) assertTrue(opened is Outcome.Failed)
+            else {
+                value(opened)
+                while (actual!!.read(ByteArray(32)) != -1) { }
+                assertTrue(actual!!.finish() is Outcome.Failed)
+            }
+            assertTrue(actual!!.closeAndJoin() is Outcome.Failed)
+            val fact = value(backend.inspectOwnedIo()).entries.single { it.read?.id == actual!!.id }
+            assertEquals(ObservedReadState.CLOSE_FAILED, fact.phase)
+            val failed = fixtureCall("fixture_observed_status")
+            assertEquals(failureAt, failed.getInt("failedCursorSerial")); assertEquals(1, failed.getInt("failedCursorAttempts"))
+            assertTrue(actual!!.closeAndJoin() is Outcome.Failed)
+            assertEquals(1, fixtureCall("fixture_observed_status").getInt("failedCursorAttempts"))
+            assertEquals(actual!!.id, value(backend.inspectOwnedIo()).entries.single { it.read?.id == actual!!.id }.read!!.id)
+            if (failureAt == 2) kotlinx.coroutines.withTimeout(5000) {
+                while (fixtureCall("fixture_observed_status").getInt("readClosed") < before.getInt("readClosed") + 1) kotlinx.coroutines.delay(10)
+            }
+            else assertEquals(before.getInt("readOpened"), failed.getInt("readOpened"))
+        }
+    }
+
 }

@@ -301,8 +301,38 @@ class DocumentStorageBackend(private val resolver: ContentResolver) : StorageBac
         val holder = object : OwnedObservedReadOwner(frozen, id, ownedReads, slot) {
             val signal = android.os.CancellationSignal()
             var parcel: ParcelFileDescriptor? = null
+            // Exact client cursors stay in this actual holder, including uncertain close.
+            val cursors = ArrayList<Cursor>()
+            val closeAttempted = java.util.IdentityHashMap<Cursor, Boolean>()
+            var cursorCloseFailed = false
+            fun closeCursor(cursor: Cursor) {
+                if (closeAttempted.put(cursor, true) != null) return
+                try { cursor.close() } catch (_: Exception) {
+                    cursorCloseFailed = true
+                    throw java.io.IOException("Owned SAF cursor close remains unconfirmed")
+                }
+            }
+            suspend fun ownedQuery(): Row {
+                authorize(location)
+                signal.throwIfCanceled()
+                val cursor = resolver.query(Uri.parse(location.documentUri), projection, null, null, null, signal)
+                    ?: fail(FailureCode.IO, "Provider returned no owned query cursor")
+                cursors += cursor // Capture BEFORE traversal, any suspension or close attempt.
+                var primary: Throwable? = null
+                try {
+                    if (!cursor.moveToFirst()) fail(FailureCode.NOT_FOUND, "Document not found")
+                    return row(cursor, location)
+                } catch (failure: Throwable) { primary = failure; throw failure }
+                finally {
+                    try { closeCursor(cursor) }
+                    catch (close: Exception) { if (primary == null) throw close else primary.addSuppressed(close) }
+                }
+            }
             override suspend fun acquire(): DirectoryEntry {
-                val row = observedFile(frozen.source)
+                val row = ownedQuery()
+                checkObserved(row.entry, frozen.source)
+                if (row.entry.metadata.type != Metadata.Reported(EntryType.REGULAR_FILE) || row.flags and Doc.FLAG_VIRTUAL_DOCUMENT != 0)
+                    unsupported("Owned SAF scope is ordinary nonvirtual byte files only")
                 // Do not use providerIo/resourceIo lost-delivery cleanup. This actual task is
                 // retained and joined; capture returned PFD before any later query/suspension.
                 signal.throwIfCanceled()
@@ -312,9 +342,16 @@ class DocumentStorageBackend(private val resolver: ContentResolver) : StorageBac
                 return row.entry
             }
             override suspend fun readActual(buffer: ByteArray, length: Int): Int = Os.read(parcel!!.fileDescriptor, buffer, 0, length).let { if (it == 0) -1 else it }
-            override suspend fun inspectAfter(): DirectoryEntry { authorize(location); return query(location).entry }
+            override suspend fun inspectAfter(): DirectoryEntry = ownedQuery().entry
             override fun abortActual() { signal.cancel() }
-            override suspend fun closeActualAndJoin() { parcel?.close(); parcel = null }
+            override suspend fun closeActualAndJoin() {
+                // Settle EVERY remaining actual resource even when a cursor close is sticky.
+                var failed = cursorCloseFailed
+                for (cursor in cursors) try { closeCursor(cursor) } catch (_: Exception) { failed = true }
+                try { parcel?.close(); parcel = null } catch (_: Exception) { failed = true }
+                if (failed) throw java.io.IOException("Owned SAF query/descriptor cleanup remains unconfirmed")
+                cursors.clear()
+            }
         }
         return holder.open(retain)
     }

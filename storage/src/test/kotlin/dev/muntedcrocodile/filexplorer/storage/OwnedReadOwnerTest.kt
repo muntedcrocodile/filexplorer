@@ -105,4 +105,17 @@ class OwnedReadOwnerTest {
         } finally { Files.delete(file) }
     }
 
+    @Test fun actualEofRemainsTerminalWhenExternalFileGrowsWithoutAnotherUnderlyingRead() = runBlocking {
+        val file = Files.createTempFile("owned-terminal-eof-", ".bin")
+        try {
+            val r = Reader(file, OwnedIoRegistry("actual-test")); r.open { }.ok()
+            assertEquals(-1, r.read(ByteArray(4))); assertEquals(1, r.actualReads)
+            Files.writeString(file, "new external bytes")
+            repeat(2) { assertEquals(-1, r.read(ByteArray(4))) }
+            assertEquals(1, r.actualReads); assertEquals(1L, r.snapshot().readCalls); assertTrue(r.snapshot().eofObserved)
+            assertEquals(FailureCode.CHANGED, (r.finish() as Outcome.Failed).failure.code)
+            r.closeAndJoin().ok()
+        } finally { Files.delete(file) }
+    }
+
 }

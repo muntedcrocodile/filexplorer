@@ -25,18 +25,29 @@ class ContractDocumentsProvider : DocumentsProvider() {
     }
     private data class Node(val name: String, val mime: String, val flags: Int, val file: File?, val created: Boolean = false)
     private val nodes = ConcurrentHashMap<String, Node>()
+    private var closeFailQuery = 0
+    private var documentQueries = 0
+    private var failedCursorSerial = 0
+    private var failedCursorAttempts = 0
+    private var failedCursor: Cursor? = null
+    private var ownedReadOpened = 0
+    private val ownedReadClosed = java.util.concurrent.atomic.AtomicInteger()
     private var adjusted = false
     private var duplicated = false
     private var queryFailure = false
     private var createCalls = 0; private var renameCalls = 0; private var deleteCalls = 0; private var writeCalls = 0
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         if (method == "fixture_observed_control") {
+            closeFailQuery = extras?.getInt("cursorCloseFailQuery", 0) ?: 0
+            documentQueries = 0; failedCursorSerial = 0; failedCursorAttempts = 0; failedCursor = null
             adjusted = extras?.getBoolean("adjusted", false) ?: false
             duplicated = extras?.getBoolean("duplicated", false) ?: false
             queryFailure = extras?.getBoolean("queryFailure", false) ?: false
             return Bundle()
         }
         if (method == "fixture_observed_status") return Bundle().apply {
+            putInt("failedCursorSerial", failedCursorSerial); putInt("failedCursorAttempts", failedCursorAttempts)
+            putInt("readOpened", ownedReadOpened); putInt("readClosed", ownedReadClosed.get())
             putInt("created", createCalls); putInt("renamed", renameCalls); putInt("deleted", deleteCalls); putInt("writes", writeCalls)
         }
         return super.call(method, arg, extras)
@@ -55,9 +66,17 @@ class ContractDocumentsProvider : DocumentsProvider() {
         val values = columnNames.map { if (it == DocumentsContract.Root.COLUMN_ROOT_ID) "fixture" else if (it == DocumentsContract.Root.COLUMN_DOCUMENT_ID) ROOT else null }
         addRow(values)
     }
-    private fun cursor(ids: List<String>, projection: Array<out String>?): Cursor {
+    private fun cursor(ids: List<String>, projection: Array<out String>?, faultSerial: Int = 0): Cursor {
         val columns = projection ?: arrayOf(Doc.COLUMN_DOCUMENT_ID, Doc.COLUMN_DISPLAY_NAME, Doc.COLUMN_MIME_TYPE, Doc.COLUMN_FLAGS, Doc.COLUMN_SIZE, Doc.COLUMN_LAST_MODIFIED)
-        return MatrixCursor(columns).apply {
+        return object : MatrixCursor(columns) {
+            override fun close() {
+                if (faultSerial != 0) {
+                    failedCursor = this; failedCursorSerial = faultSerial; failedCursorAttempts++
+                    throw IllegalStateException("Injected owned query cursor close failure")
+                }
+                super.close()
+            }
+        }.apply {
             ids.forEach { id ->
                 val node = nodes[id] ?: throw FileNotFoundException()
                 addRow(columns.map { column -> when (column) {
@@ -70,7 +89,8 @@ class ContractDocumentsProvider : DocumentsProvider() {
     }
     override fun queryDocument(documentId: String, projection: Array<out String>?): Cursor {
         if (queryFailure && nodes[documentId]?.created == true) throw FileNotFoundException("Injected post-create query failure")
-        return cursor(listOf(documentId), projection)
+        val serial = ++documentQueries
+        return cursor(listOf(documentId), projection, if (serial == closeFailQuery) serial else 0)
     }
     override fun queryChildDocuments(parentDocumentId: String, projection: Array<out String>?, sortOrder: String?): Cursor {
         if (parentDocumentId != ROOT) throw FileNotFoundException()
@@ -104,7 +124,13 @@ class ContractDocumentsProvider : DocumentsProvider() {
         }
         val node = nodes[documentId] ?: throw FileNotFoundException()
         if (mode != "r") writeCalls++
-        return ParcelFileDescriptor.open(node.file ?: throw FileNotFoundException(), ParcelFileDescriptor.parseMode(mode))
+        val file = node.file ?: throw FileNotFoundException()
+        if (mode == "r" && closeFailQuery > 0) {
+            ownedReadOpened++
+            return ParcelFileDescriptor.open(file, ParcelFileDescriptor.parseMode(mode),
+                android.os.Handler(android.os.Looper.getMainLooper())) { ownedReadClosed.incrementAndGet(); Unit }
+        }
+        return ParcelFileDescriptor.open(file, ParcelFileDescriptor.parseMode(mode))
     }
     override fun deleteDocument(documentId: String) {
         val node = nodes[documentId] ?: throw FileNotFoundException()

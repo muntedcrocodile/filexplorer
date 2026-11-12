@@ -90,6 +90,7 @@ abstract class OwnedObservedReadOwner(request: ObservedReadRequest,
         require(offset >= 0 && length >= 0 && offset <= buffer.size - length)
         synchronized(lock) { check(!stopped && !poisoned && current.state == ObservedReadState.OPEN) }
         if (length == 0) return@withLock 0
+        if (snapshot().eofObserved) return@withLock -1 // Existing EOF fact; no new IO/call/permission.
         val remaining = request.maxObservedBytes - snapshot().observedBytes
         if (remaining <= 0) throw IOException("Observed read budget exhausted; EOF unknown")
         val privateBuffer = ByteArray(minOf(length.toLong(), remaining, 32768L).toInt())
