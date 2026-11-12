@@ -17,6 +17,7 @@ import java.net.InetSocketAddress
 import java.nio.ByteBuffer
 import java.util.Base64
 import java.util.IdentityHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /** SCRIPTED public SSHJ interface boundaries, not SSH/authentication/kernel-namespace proof.
@@ -41,7 +42,7 @@ class SftpNamespaceTest {
   }
  }
  private inner class Fixture(val socketFactory:()->OwnedSshSocket={OwnedSshSocket()}) {
-  val profile=profile();val route=object:SshRoutePermit{};val helper=object:HelperAdmission{};var live=true;var references=0
+  val profile=profile();val route=object:SshRoutePermit{};val helper=object:HelperAdmission{};var live=true;var references=0;var refuseBind=false
   val request=SftpNamespaceWire.request(ByteArray(32){1},ByteArray(16){2},1)
   val observation=SftpNamespaceWire.decode(frame(request),request)
   val journal=Journal();val useStates=IdentityHashMap<SshUsePermit,String>();val caps=IdentityHashMap<SshUsePermit,SshLocalRetirement>()
@@ -49,7 +50,7 @@ class SftpNamespaceTest {
    override fun resolveRoute(permit:SshRoutePermit):Outcome<SshRouteFacts> = if(permit===route&&live)Outcome.Success(SshRouteFacts(profile.endpoint,SshRouteAdmissionPhase.ACTIVE))else Outcome.Failed(Failure(FailureCode.CHANGED,"Scripted revoked member"))
    override fun verifyProfile(permit:SshRoutePermit,profile:SftpProfile):Outcome<Unit> = if(permit===route&&profile===this@Fixture.profile&&live)Outcome.Success(Unit)else Outcome.Failed(Failure(FailureCode.DENIED,"Scripted foreign profile"))
    override fun reserveNewUse(route:SshRoutePermit):Outcome<SshUsePermit>{resolveRoute(route).ok();return Outcome.Success(object:SshUsePermit{}.also{useStates[it]="RESERVED"})}
-   override fun bindRetirement(use:SshUsePermit,capability:SshLocalRetirement):Outcome<Unit>{check(useStates[use]=="RESERVED"&&caps[use]==null&&capability.canBindBeforeConnect());caps[use]=capability;return Outcome.Success(Unit)}
+   override fun bindRetirement(use:SshUsePermit,capability:SshLocalRetirement):Outcome<Unit>{check(useStates[use]=="RESERVED"&&caps[use]==null&&capability.canBindBeforeConnect());if(refuseBind)return Outcome.Failed(Failure(FailureCode.CHANGED,"Scripted binding refusal"));caps[use]=capability;return Outcome.Success(Unit)}
    override fun checkStartup(use:SshUsePermit):Outcome<Unit>{check(live&&useStates[use] in setOf("RESERVED","STARTING"));useStates[use]="STARTING";return Outcome.Success(Unit)}
    override fun completeUse(use:SshUsePermit,disposition:SshUseDisposition,retirement:SshLocalRetirement?):Outcome<Unit>{
     check(useStates.containsKey(use));if(disposition==SshUseDisposition.LOCAL_RETIRED)check(caps[use]===retirement&&retirement!!.confirmed()&&useStates[use]!="UNKNOWN")
@@ -126,7 +127,7 @@ class SftpNamespaceTest {
    // Existing admitted stream stays its original client; invalidation adds no per-read gate.
    try{client.stat("/still-scripted");fail("Scripted absent")}catch(_:SFTPException){}
    assertEquals(listOf(1,200,17,17),script.types)
-   withContext(Dispatchers.IO){c.close()};assertEquals(1,released)
+   assertTrue(withTimeout(2000){c.awaitLocalRetirement()}.retired);assertEquals(1,released)
    assertTrue(f.owner.resolve(report) is Outcome.Failed);f.owner.historical(report).ok()
    assertTrue(f.owner.retire(report) is Outcome.Failed);f.owner.consume(report).ok();f.owner.retire(report).ok()
    assertTrue(f.owner.historical(report) is Outcome.Failed);assertEquals(HelperReleaseDisposition.RELEASED_REFERENCE,f.owner.releaseScope(scope).ok());assertEquals(0,f.references)
@@ -140,20 +141,20 @@ class SftpNamespaceTest {
     withContext(Dispatchers.IO){fails{r.start(script.ssh,c,1000)}}
     assertTrue(f.owner.reports(scope).ok().isEmpty());assertTrue(f.owner.custody().any{it.phase=="UNKNOWN"})
     assertTrue(f.owner.releaseScope(scope) is Outcome.Failed)
-    withContext(Dispatchers.IO){fails{r.start(script.ssh,c,1000)};runCatching{c.close()}}
+    withContext(Dispatchers.IO){fails{r.start(script.ssh,c,1000)}};withTimeout(2000){c.awaitLocalRetirement()}
     assertEquals(listOf(1,200),script.types)
    }
   }
  }
  @Test fun journalFailureBeforeConnectStopsAllNewAdmissionWithoutCredentialUse()=runBlocking<Unit>{
   val f=Fixture();val scope=f.scope();val(c,r)=f.actual(scope);f.journal.fail=NamespaceJournalPhase.ADMITTED_BEFORE_CONNECT
-  withContext(Dispatchers.IO){fails{r.beforeConnect(c)};runCatching{c.close()}}
+  withContext(Dispatchers.IO){fails{r.beforeConnect(c)}};withTimeout(2000){c.awaitLocalRetirement()}
   assertTrue(f.owner.issueScope(f.route,f.helper,f.profile) is Outcome.Failed);assertTrue(f.owner.custody().any{it.phase=="UNKNOWN"})
  }
  @Test fun journalFailureAfterReceivedWitnessKeepsKnowledgeWithoutStreamRelease()=runBlocking<Unit>{
   val f=Fixture();val scope=f.scope();val(c,r)=f.actual(scope);f.journal.fail=NamespaceJournalPhase.STREAM_RELEASED
   Script().use{script->
-   withContext(Dispatchers.IO){fails{r.start(script.ssh,c,1000)};runCatching{c.close()}}
+   withContext(Dispatchers.IO){fails{r.start(script.ssh,c,1000)}};withTimeout(2000){c.awaitLocalRetirement()}
    val report=f.owner.reports(scope).ok().single();f.owner.historical(report).ok();assertTrue(f.owner.resolve(report) is Outcome.Failed)
    assertTrue(f.owner.consume(report) is Outcome.Failed);assertTrue(f.owner.retire(report) is Outcome.Failed)
    assertEquals(listOf(1,200),script.types)
@@ -164,7 +165,7 @@ class SftpNamespaceTest {
    val socket=object:OwnedSshSocket(){var attempts=0;override fun closeNativeSocket(){attempts++;if(after)super.closeNativeSocket();throw IOException("Scripted raw close fault")};fun fixtureTeardown()=super.closeNativeSocket()}
    try{
     val f=Fixture{socket};val scope=f.scope();var releases=0;val(c,_)=f.actual(scope){releases++}
-    withContext(Dispatchers.IO){fails{c.close()};fails{c.close()}}
+    assertEquals(SftpLocalDisposition.Phase.HELD,withTimeout(2000){c.awaitLocalRetirement()}.phase);c.close();assertFalse(c.awaitLocalRetirement().retired)
     assertTrue(socket.outputRevoked());assertFalse(socket.rawCloseConfirmed());assertEquals(after,socket.isClosed);assertEquals(1,socket.attempts);assertEquals(0,releases)
     assertTrue(f.owner.custody().any{it.phase=="UNKNOWN"});assertTrue(f.owner.releaseScope(scope) is Outcome.Failed)
    }finally{socket.fixtureTeardown()}
@@ -179,7 +180,37 @@ class SftpNamespaceTest {
   val actual=List(64){f.actual(scope).first}
   fails{f.owner.connection(scope,f.profile){}}
   assertTrue(f.owner.releaseScope(scope) is Outcome.Failed)
-  withContext(Dispatchers.IO){actual.forEach{it.close()}}
+  withTimeout(4000){actual.forEach{assertTrue(it.awaitLocalRetirement().retired)}}
   f.owner.releaseScope(scope).ok()
+ }
+ @Test fun reportCannotRetireBeforeActualLocalCleanupAndReleaseCallbackSettle()=runBlocking<Unit>{
+  val f=Fixture();val scope=f.scope();val releasing=CountDownLatch(1);val proceed=CountDownLatch(1)
+  val(c,r)=f.actual(scope){releasing.countDown();check(proceed.await(4,TimeUnit.SECONDS))}
+  Script().use{script->
+   try{
+    withContext(Dispatchers.IO){r.start(script.ssh,c,1000)}
+    val report=f.owner.reports(scope).ok().single();f.owner.consume(report).ok()
+    c.close();withContext(Dispatchers.IO){check(releasing.await(2,TimeUnit.SECONDS))}
+    assertTrue(f.owner.retire(report) is Outcome.Failed)
+    assertTrue(f.owner.releaseScope(scope) is Outcome.Failed)
+    assertFalse(c.closeDisposition().retired)
+    proceed.countDown();assertTrue(withTimeout(3000){c.awaitLocalRetirement()}.retired)
+    f.owner.retire(report).ok();f.owner.releaseScope(scope).ok()
+   }finally{proceed.countDown();withTimeout(3000){c.awaitLocalRetirement()}}
+  }
+ }
+ @Test fun constructorRefusalKeepsRegisteredActualObjectUntilItsSingleCloseSettles()=runBlocking<Unit>{
+  for(fault in listOf(false,true)){
+   val socket=object:OwnedSshSocket(){var attempts=0;override fun closeNativeSocket(){attempts++;if(fault)throw IOException("Scripted raw close refusal");super.closeNativeSocket()};fun fixtureTeardown()=super.closeNativeSocket()}
+   try{
+    val f=Fixture{socket};val scope=f.scope();val r=f.owner.reserveConnection(scope,f.profile);f.refuseBind=true
+    fails{SftpConnection.witnessed(f.profile,{error("Never returned to caller")},r)}
+    val actual=checkNotNull(r.actual) // registered BEFORE the injected issuer refusal
+    val final=withTimeout(3000){actual.awaitLocalRetirement()}
+    assertEquals(!fault,final.retired);assertEquals(1,socket.attempts)
+    if(fault){assertTrue(f.owner.custody().any{it.phase=="UNKNOWN"});assertTrue(f.owner.releaseScope(scope) is Outcome.Failed)}
+    else f.owner.releaseScope(scope).ok()
+   }finally{socket.fixtureTeardown()}
+  }
  }
 }

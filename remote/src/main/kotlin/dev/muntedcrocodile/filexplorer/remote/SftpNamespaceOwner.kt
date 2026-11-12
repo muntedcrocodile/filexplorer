@@ -31,7 +31,7 @@ class SftpNamespaceOwner internal constructor(private val routes:SshRouteAuthori
   internal var actual:SftpConnection?=null;internal var socket:OwnedSshSocket?=null;internal var retirement:SshLocalRetirement?=null
   internal var socketAllocated=false
   internal var engine:SFTPEngine?=null;internal var subsystem:Session.Subsystem?=null;internal var gate:SftpNamespaceStartupGate?=null
-  internal var witness:NamespaceObservation?=null;internal var phase="RESERVED";internal var admitted=false;internal var invalid=false;internal var closed=false;internal var closeFailed=false
+  internal var witness:NamespaceObservation?=null;internal var phase="RESERVED";internal var admitted=false;internal var invalid=false;internal var closed=false;internal var closeFailed=false;internal var localSettled=false
   internal val closeLock=Any()
   fun attach(actual:SftpConnection,socket:OwnedSshSocket)=owner.attach(this,actual,socket)
   fun newSocket():OwnedSshSocket=owner.newSocket(this)
@@ -39,6 +39,8 @@ class SftpNamespaceOwner internal constructor(private val routes:SshRouteAuthori
   fun start(ssh:SSHClient,actual:SftpConnection,timeout:Int):SFTPClient=owner.start(this,ssh,actual,timeout)
   fun lost()=owner.lost(this)
   fun close(actual:SftpConnection):Boolean=owner.close(this,actual)
+  fun localReleased(actual:SftpConnection)=owner.localReleased(this,actual)
+  fun constructionRetired()=owner.constructionRetired(this)
  }
  private val lock=Any();private val persistence=Any()
  private val scopes=IdentityHashMap<SftpWitnessScope,Scope>();private val members=IdentityHashMap<Required,Required>();private val reports=IdentityHashMap<SftpNamespaceReport,Report>()
@@ -114,11 +116,19 @@ class SftpNamespaceOwner internal constructor(private val routes:SshRouteAuthori
   routes.bindRetirement(r.use,cap).value()
  }
  private fun constructionFailed(r:Required){
-  r.socket?.let{it.revokeOutput();try{it.close()}catch(_:Exception){synchronized(lock){r.closeFailed=true}}}
+  // Once the actual object is registered its lifecycle owns the ONE raw-close attempt.
+  // The throwing constructor's factory already latched constructionFailed on that owner.
+  r.actual?.let{it.close();return}
+  r.socket?.let{it.revokeOutput();try{if(it.rawCloseState()==OwnedSshSocket.RawClose.UNATTEMPTED)it.close();if(!it.rawCloseConfirmed())throw IOException("Namespace raw retirement held")}catch(_:Exception){synchronized(lock){r.closeFailed=true}}}
   synchronized(lock){r.closed=true;r.invalid=true;r.phase=if(r.closeFailed)"UNKNOWN" else "LOCAL_NO_SEND"}
   routes.completeUse(r.use,if(r.closeFailed)SshUseDisposition.UNKNOWN else SshUseDisposition.LOCAL_NO_SEND)
   // Constructor has no network/credentials/file operation; no admitted journal to erase.
   if(!r.closeFailed)synchronized(lock){members.remove(r)}
+ }
+ private fun constructionRetired(r:Required){
+  member(r);check(r.socket?.rawCloseConfirmed()==true)
+  routes.completeUse(r.use,SshUseDisposition.LOCAL_NO_SEND).value()
+  synchronized(lock){r.closed=true;r.invalid=true;r.phase="LOCAL_NO_SEND";members.remove(r)}
  }
  private fun beforeStartup(r:Required,actual:SftpConnection)=synchronized(r.closeLock){
   if(member(r).actual!==actual)throw IOException("Namespace connection identity")
@@ -145,7 +155,8 @@ class SftpNamespaceOwner internal constructor(private val routes:SshRouteAuthori
       require(name=="sftp");beforeStartup(r,actual);val sub=session.startSubsystem(name)
       val gate=SftpNamespaceStartupGate(sub.inputStream,r.request,{source,facts->ingress(r,source,facts)},{lost(r)})
       synchronized(lock){if(r.gate!=null||r.subsystem!=null||r.invalid||r.closed)throw IOException("Namespace duplicate channel");r.subsystem=sub;r.gate=gate}
-      return object:Session.Subsystem by sub{override fun getInputStream():InputStream=gate}
+      val output=ownedSftpOutput(sub.outputStream,checkNotNull(r.socket))
+      return object:Session.Subsystem by sub{override fun getInputStream():InputStream=gate;override fun getOutputStream()=output}
      }
     }
    }
@@ -177,7 +188,7 @@ class SftpNamespaceOwner internal constructor(private val routes:SshRouteAuthori
   member(r);if(r.actual!==actual)throw IOException("Namespace close identity")
   val socket=checkNotNull(r.socket);socket.revokeOutput()
   // Raw close is outside journal/operation locks too; never wait behind blocked startup.
-  try{socket.close()}catch(_:Exception){synchronized(lock){r.closed=true;r.closeFailed=true;r.invalid=true;r.phase="UNKNOWN"};routes.completeUse(r.use,SshUseDisposition.UNKNOWN);try{persist(scope(r.scopeToken),r,NamespaceJournalPhase.UNKNOWN)}catch(_:Exception){};throw IOException("Namespace close unconfirmed; no retry")}
+  try{if(socket.rawCloseState()==OwnedSshSocket.RawClose.UNATTEMPTED)socket.close();if(!socket.rawCloseConfirmed())throw IOException("Namespace raw retirement held")}catch(_:Exception){synchronized(lock){r.closed=true;r.closeFailed=true;r.invalid=true;r.phase="UNKNOWN"};routes.completeUse(r.use,SshUseDisposition.UNKNOWN);try{persist(scope(r.scopeToken),r,NamespaceJournalPhase.UNKNOWN)}catch(_:Exception){};throw IOException("Namespace close unconfirmed; no retry")}
   synchronized(r.closeLock){
    if(r.closed){if(r.closeFailed)throw IOException("Namespace close remains unconfirmed");return socket.rawCloseConfirmed()}
    synchronized(lock){r.closed=true;r.invalid=true}
@@ -187,10 +198,18 @@ class SftpNamespaceOwner internal constructor(private val routes:SshRouteAuthori
    try{
     persist(scope(r.scopeToken),r,if(known||noSend)NamespaceJournalPhase.LOCAL_RETIRED else NamespaceJournalPhase.UNKNOWN)
     routes.completeUse(r.use,if(noSend)SshUseDisposition.LOCAL_NO_SEND else if(known)SshUseDisposition.LOCAL_RETIRED else SshUseDisposition.UNKNOWN,r.retirement).value()
-    synchronized(lock){r.phase=if(noSend)"LOCAL_NO_SEND" else if(known)"LOCAL_IO_RETIRED_OUTCOME_HELD" else "UNKNOWN";if(noSend)members.remove(r)}
+    synchronized(lock){r.phase=if(noSend)"LOCAL_NO_SEND" else if(known)"LOCAL_IO_RETIRED_OUTCOME_HELD" else "UNKNOWN"}
    }catch(_:Exception){synchronized(lock){r.closeFailed=true;r.phase="UNKNOWN"};throw IOException("Namespace close outcome held")}
    return true
   }
+ }
+ /** Pure reference retirement after actual call settlement, SSHJ cleanup and successful
+  * caller release. A failed callback must not erase the only preflight custody member. */
+ private fun localReleased(r:Required,actual:SftpConnection)=synchronized(lock){
+  check(members[r]===r&&r.actual===actual&&r.closed&&!r.closeFailed)
+  r.localSettled=true
+  if(r.phase=="LOCAL_NO_SEND")members.remove(r)
+  Unit
  }
  fun custody():List<NamespaceCustodyFacts> = synchronized(lock){scopes.values.map{NamespaceCustodyFacts(it.id,it.phase,false,it.reference!=null)}+members.values.map{NamespaceCustodyFacts(it.id,it.phase,it.witness!=null,true)}}
  suspend fun invalidateNoNewUses(token:SftpWitnessScope):Outcome<Unit>{
@@ -212,7 +231,7 @@ class SftpNamespaceOwner internal constructor(private val routes:SshRouteAuthori
  suspend fun retire(report:SftpNamespaceReport):Outcome<Unit> = withContext(Dispatchers.IO){result{
   val entry=synchronized(lock){reports[report]?:throw IOException("Namespace foreign report")};val r=entry.member
   synchronized(r.closeLock){
-  synchronized(lock){if(!entry.consumed||!r.closed||r.closeFailed||r.phase!="LOCAL_IO_RETIRED_OUTCOME_HELD")throw IOException("Namespace pending/unknown report held")}
+  synchronized(lock){if(!entry.consumed||!r.closed||!r.localSettled||r.closeFailed||r.phase!="LOCAL_IO_RETIRED_OUTCOME_HELD")throw IOException("Namespace pending/unknown report held")}
   persist(scope(r.scopeToken),r,NamespaceJournalPhase.RETIRED)
   synchronized(lock){reports.remove(report);members.remove(r)};Unit}
  }}

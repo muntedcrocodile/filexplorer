@@ -56,16 +56,42 @@ internal suspend fun <T> blocking(cancel: () -> Unit, action: () -> T): T = susp
     })
 }
 
+/** Null is deliberately the original legacy branch, never owned/witness authority. */
+private sealed class OwnedSftpMode(val state: SftpOwnedState) {
+    class OwnedIo(val custody: SftpOwnedCustody.Reservation, state: SftpOwnedState) : OwnedSftpMode(state)
+    class Witnessed(val required: SftpNamespaceOwner.Required, state: SftpOwnedState) : OwnedSftpMode(state)
+}
+
 internal class SftpConnection private constructor(private val profile: SftpProfile, private val released: (SftpConnection) -> Unit,
-                                                private val requiredWitness:SftpNamespaceOwner.Required?) : AutoCloseable {
+                                                private val mode: OwnedSftpMode?) : AutoCloseable {
     constructor(profile:SftpProfile,released:(SftpConnection)->Unit):this(profile,released,null)
     companion object {
-        internal fun witnessed(profile:SftpProfile,released:(SftpConnection)->Unit,required:SftpNamespaceOwner.Required)=SftpConnection(profile,released,required)
+        /** held must outlive every call/close waiter. No witness, mapping or file authority. */
+        internal fun owned(profile:SftpProfile,released:(SftpConnection)->Unit,held:SftpOwnedCustody):SftpConnection {
+            val reservation=held.reserve() // BEFORE socket/connection/SSHJ allocation
+            val state=try { SftpOwnedState(held.socket()) } catch(failure:Exception) { reservation.retire();throw failure }
+            try { return SftpConnection(profile,released,OwnedSftpMode.OwnedIo(reservation,state)) }
+            catch(failure:Exception) { state.constructionFailed(reservation::held,reservation::retire);throw failure }
+        }
+        internal fun witnessed(profile:SftpProfile,released:(SftpConnection)->Unit,required:SftpNamespaceOwner.Required):SftpConnection {
+            val state=SftpOwnedState(required.newSocket())
+            try { return SftpConnection(profile,released,OwnedSftpMode.Witnessed(required,state)) }
+            catch(failure:Exception) { state.constructionFailed({required.lost()},required::constructionRetired);throw failure }
+        }
     }
-    private val socket:Socket = if(requiredWitness==null) Socket() else requiredWitness.newSocket()
-    @Volatile private var optInClose:String?=null
+    // Canonical actual-object registration is pure and precedes SSHJ construction/network.
+    init { (mode as? OwnedSftpMode.OwnedIo)?.custody?.attach(this) }
+    private val socket:Socket = mode?.state?.socket ?: Socket()
+    private val requiredWitness get()=(mode as? OwnedSftpMode.Witnessed)?.required
     private val closed = AtomicBoolean()
-    val isClosed: Boolean get() = closed.get()
+    /** Admission latch only; owned consumers MUST await actual local retirement. */
+    val isClosed: Boolean get() = mode?.state?.closing() ?: closed.get()
+    fun closeDisposition(): SftpLocalDisposition {
+        return mode?.state?.disposition() ?: throw IllegalStateException("Legacy SFTP has no owned retirement authority")
+    }
+    suspend fun awaitLocalRetirement(): SftpLocalDisposition {
+        return mode?.state?.awaitRetirement() ?: throw IllegalStateException("Legacy SFTP has no owned retirement authority")
+    }
     private val trustRejected = AtomicBoolean()
     private val ssh: SSHClient
     lateinit var sftp: SFTPClient
@@ -110,8 +136,26 @@ internal class SftpConnection private constructor(private val profile: SftpProfi
             }
             override fun findExistingAlgorithms(hostname: String, port: Int) = profile.hostKeys.map { it.algorithm }
         })
+        mode?.state?.configured(
+            cleanup={
+                ssh.close() // only after actual raw CONFIRMED and actual calls settled
+                requiredWitness?.let { check(it.close(this)) }
+            },
+            held={facts->
+                when(val selected=mode) {
+                    is OwnedSftpMode.OwnedIo -> selected.custody.held(facts)
+                    is OwnedSftpMode.Witnessed -> selected.required.lost()
+                }
+            },
+            retired={
+                released(this)
+                requiredWitness?.localReleased(this)
+                (mode as? OwnedSftpMode.OwnedIo)?.custody?.retire()
+            },
+        )
     }
     fun connect() {
+        mode?.state?.requireAdmittedCall()
         requiredWitness?.beforeConnect(this)
         try { ssh.connect(profile.endpoint.host, profile.endpoint.port) }
         catch (_: Exception) {
@@ -139,40 +183,30 @@ internal class SftpConnection private constructor(private val profile: SftpProfi
                 }
             }
         } catch (_: Exception) { reject(FailureCode.DENIED, "SFTP authentication or private key unlock failed") }
-        if(requiredWitness==null) {
+        if(mode==null) {
             sftp = ssh.newSFTPClient()
             sftp.sftpEngine.timeoutMs = profile.timeoutMillis
             if (sftp.sftpEngine.operativeProtocolVersion != 3) unsupported("Only negotiated SFTP v3 is supported")
+        } else if(mode is OwnedSftpMode.OwnedIo) {
+            sftp=SFTPClient(ownedSftpSessions(ssh,mode.state.socket))
+            sftp.sftpEngine.timeoutMs=profile.timeoutMillis
+            if(sftp.sftpEngine.operativeProtocolVersion!=3)unsupported("Only negotiated SFTP v3 is supported")
         } else {
-            sftp=requiredWitness.start(ssh,this,profile.timeoutMillis)
+            sftp=checkNotNull(requiredWitness).start(ssh,this,profile.timeoutMillis)
         }
     }
     suspend fun <T> io(mutation: Boolean = false, action: () -> T): T = try {
-        blocking({ close() }) { check(!closed.get()); action() }
+        if(mode==null) blocking({ close() }) { check(!closed.get()); action() }
+        else mode.state.call(action)
     } catch (e: CancellationException) { throw e
     } catch (e: Exception) {
-        if(requiredWitness!=null&&(socket as OwnedSshSocket).outputRevoked())requiredWitness.lost()
+        if(mode!=null&&(socket as OwnedSshSocket).outputRevoked())requiredWitness?.let { required ->
+            withContext(NonCancellable+Dispatchers.IO) { required.lost() }
+        }
         throw SftpIoException(safeFailure(e, mutation))
     }
     override fun close() {
-        if(requiredWitness!=null){
-            if(!closed.compareAndSet(false,true)) {
-                if(optInClose=="DONE")return
-                reject(FailureCode.AMBIGUOUS_OUTCOME,"Witnessed SFTP close remains held; no retry")
-            }
-            optInClose="IN_PROGRESS"
-            try {
-                check(requiredWitness.close(this))
-                optInClose="DONE";released(this)
-            } catch(_:Exception) {
-                optInClose="FAILED"
-                reject(FailureCode.AMBIGUOUS_OUTCOME,"Witnessed SFTP close remains held; no retry")
-            } finally {
-                // Revocation preceded raw close; no library cleanup if that close failed.
-                if((socket as OwnedSshSocket).rawCloseConfirmed())runCatching{ssh.close()}
-            }
-            return
-        }
+        if(mode!=null) { mode.state.requestClose(); return }
         if (closed.compareAndSet(false, true)) {
             try { socket.close() } finally {
                 // Socket closure invalidates every server handle, even if CLOSE cannot be sent.
