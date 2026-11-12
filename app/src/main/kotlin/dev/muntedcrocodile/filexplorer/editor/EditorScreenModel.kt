@@ -18,6 +18,7 @@ class EditorScreenModel(private val runtimeOwner:ApplicationRuntimeOwner) {
   val demand=Channel<Unit>(1);var producer:Job?=null;var observer:Job?=null;var observedJob:JobId?=null
   var ownedViewer:ObservedViewerSession?=null
   var observedOpening:ObservedReadRequest?=null
+  var preparedSave:PreparedObservedSave?=null;var admission:EditorObservedAdmission?=null
  }
  private val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
  private val shutdownMutex=Mutex();private var shutdownFailed=false
@@ -25,9 +26,14 @@ class EditorScreenModel(private val runtimeOwner:ApplicationRuntimeOwner) {
  private val lock=Any();private val entries=linkedMapOf<EditorDocumentHandle,Entry>();private var opening=0
  private val mutable=MutableStateFlow<Map<EditorDocumentHandle,EditorDocumentState>>(emptyMap())
  val documents:StateFlow<Map<EditorDocumentHandle,EditorDocumentState>> = mutable.asStateFlow()
- private data class Task(val work:suspend()->Unit,val done:CompletableDeferred<Unit>?=null)
+ private data class Task(val work:suspend()->Unit,val done:CompletableDeferred<Unit>?=null,val cancelOnShutdown:Boolean=false)
+ private var currentTask:Pair<Task,Job>?=null
  private val tasks=Channel<Task>(32)
- init{scope.launch{for(task in tasks){try{task.work();task.done?.complete(Unit)}catch(f:Throwable){task.done?.completeExceptionally(f)}}}}
+ init{scope.launch{for(task in tasks){try{
+  coroutineScope{val job=currentCoroutineContext()[Job]!!;synchronized(lock){currentTask=task to job}
+   try{task.work()}finally{synchronized(lock){if(currentTask?.second===job)currentTask=null}}}
+  task.done?.complete(Unit)
+ }catch(f:Throwable){task.done?.completeExceptionally(f)}}}}
  private fun publish(){mutable.value=java.util.Collections.unmodifiableMap(entries.mapValues{it.value.state})}
  private fun update(e:Entry,change:(EditorDocumentState)->EditorDocumentState)=synchronized(lock){if(entries[e.state.handle]===e){e.state=change(e.state);publish()}}
  private fun entry(h:EditorDocumentHandle)=synchronized(lock){entries[h]}?:throw ScreenFailure(Failure(FailureCode.NOT_FOUND,"Prepared editor document not found"))
@@ -51,7 +57,7 @@ class EditorScreenModel(private val runtimeOwner:ApplicationRuntimeOwner) {
   val spans=try{if(w.text.isEmpty())emptyList()else e.runtime.withServices{editor.syntax(s.id,SyntaxCursor(s.revision,w.start.toInt()),minOf(8192,w.text.length)).ok().spans.take(4096)}}
    catch(f:CancellationException){update(e){it.copy(source=s.source,window=w,dirty=s.dirty,save=s.save?.screenStatus(),closed=true,busy=false,failure=Failure(FailureCode.DISCONNECTED,"Original runtime cancelled; actual draft retained"))};throw f}
    catch(f:Throwable){highlightFailure=if(f is ScreenFailure)f.failure else Failure(FailureCode.IO,"Lexical highlight unavailable; actual draft remains retained");emptyList()}
-  update(e){it.copy(source=s.source,window=w,format=s.format,dirty=s.dirty,canUndo=s.canUndo,canRedo=s.canRedo,historyLimited=s.historyLimited,save=s.save?.screenStatus(),observed=s.observedOrigin?.read?.let{r->r.request.screenStatus(r.observedBytes,r.eofObserved)},syntax=java.util.Collections.unmodifiableList(spans.toList()),busy=false,failure=highlightFailure,
+  update(e){it.copy(source=s.source,window=w,format=s.format,dirty=s.dirty,canUndo=s.canUndo,canRedo=s.canRedo,historyLimited=s.historyLimited,save=s.save?.screenStatus(),observed=s.observedOrigin?.read?.let{r->r.request.screenStatus(r.observedBytes,r.eofObserved)},syntax=java.util.Collections.unmodifiableList(spans.toList()),busy=false,failure=highlightFailure ?: s.save?.failure?.copy(location=null),
    notice="Lexical highlight limited to first8192 UTF16 units of window; earlier multiline state unavailable"+(if(s.historyLimited)"; older undo history was bounded"else""))}
  }
  /** Separate explicit mode, never a fallback from failed strong open/editable import.
@@ -140,18 +146,75 @@ class EditorScreenModel(private val runtimeOwner:ApplicationRuntimeOwner) {
   val runtime=try{requestedRuntime()}catch(f:Throwable){return Outcome.Failed(if(f is ScreenFailure)f.failure else Failure(FailureCode.IO,"Runtime unavailable"))}
   synchronized(lock){entries.values.firstOrNull{it.draft==actual&&it.runtime===runtime&&!it.state.closed}?.let{return Outcome.Success(it.state.handle)}}
   return acquire{ready->runtime.withServices{
-   val s=editor.snapshot(actual).ok();val h=EditorDocumentHandle(uuid());val e=Entry(runtime,actual,EditorDocumentState(h,s.source,actual,EditorMode.EDITABLE,window(s)));register(e);project(e,s,e.state.window);ready.complete(Outcome.Success(h))
+   val s=editor.snapshot(actual).ok();val h=EditorDocumentHandle(uuid());val e=Entry(runtime,actual,EditorDocumentState(h,s.source,actual,EditorMode.EDITABLE,window(s)));register(e)
+   val saved=s.save
+   if(saved?.state==SaveState.PREPARED&&saved.observedAuthorization!=null){
+    // Live issuer lookup only, never adoption from reopened pathname/hash/request equality.
+    val retained=editor.preparedObservedSaves().singleOrNull{it.draft==actual&&it.inputId==saved.input.id&&!it.wasAttemptedByService}
+    val c=jobCustody;val lease=custodyLease
+    if(retained!=null&&c!=null&&lease!=null){
+     e.preparedSave=retained
+     val gate=EditorObservedAdmission(c,lease,retained){facts->update(e){it.copy(admission=facts)}};e.admission=gate
+     update(e){it.copy(preparedSave=EditorPreparedSaveFacts(retained.token,retained.draftRevision,
+      EditorPrivateInputSummary(retained.inputId,retained.inputBytes,retained.inputDigest),retained.policy),admission=gate.snapshot())}
+    }
+   }
+   project(e,s,e.state.window);ready.complete(Outcome.Success(h))
   }}
  }
  suspend fun drafts():Outcome<List<DraftId>> = try{Outcome.Success(requestedRuntime().withServices{editor.drafts().ok().toList()})}catch(f:Throwable){Outcome.Failed(if(f is ScreenFailure)f.failure else Failure(FailureCode.IO,"Actual drafts unavailable"))}
+ /** Pure caller-data snapshot before queueing. Exact new target choice is independent of
+  * non-atomic policy; failed original checks are never replaced with weaker observations. */
+ suspend fun prepareObservedSave(handle:EditorDocumentHandle,policy:SavePolicy,
+  consent:ObservedPathConsent):Outcome<EditorPreparedSaveFacts>{
+  if(policy!=SavePolicy.EXPLICIT_NON_ATOMIC_RISK)return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Atomic observed save unavailable; separate explicit non-atomic choice required"))
+  val frozen=try{
+   val i=consent.sources.iterator();require(i.hasNext());val first=i.next();require(!i.hasNext())
+   val source=ObservedReadRequest(first,consent.acceptedAt,1).owned().source
+   val parent=requireNotNull(consent.parent)
+   val p=ObservedReadRequest(ObservedPathSource(parent.location,parent.expected),consent.acceptedAt,1).owned().source
+   consent.copy(sources=java.util.Collections.singletonList(source),parent=ObservedPathDirectory(p.location,p.expected))
+  }catch(_:IllegalArgumentException){return Outcome.Failed(Failure(FailureCode.INVALID_INPUT,"Per-save observed target choice exceeds bound"))}
+  if(disposed)return Outcome.Failed(Failure(FailureCode.DISCONNECTED,"Editor screen owner closed"))
+  val reply=CompletableDeferred<Outcome<EditorPreparedSaveFacts>>()
+  val task=Task(work={
+   var current:Entry?=null
+   try{
+    if(disposed)throw ScreenFailure(Failure(FailureCode.DISCONNECTED,"Editor screen owner closed before preparation"))
+    val e=entry(handle);current=e
+    val id=e.draft ?: throw ScreenFailure(Failure(FailureCode.UNSUPPORTED,"Viewer cannot become a save source"))
+    if(e.state.rejectedBuffer!=null)throw ScreenFailure(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Resolve retained native edits before preparing save"))
+    update(e){it.copy(busy=true)}
+    val data=e.runtime.withServices{
+     val c=jobCustody ?: throw ScreenFailure(Failure(FailureCode.UNSUPPORTED,"Original runtime admission custody unavailable"))
+     val lease=custodyLease ?: throw ScreenFailure(Failure(FailureCode.UNSUPPORTED,"Original runtime admission lease unavailable"))
+     c.ready(lease).ok()
+     val prepared=editor.prepareObservedSave(id,policy,frozen).ok()
+     // Actual owner/bridge registered BEFORE this inner task's cancellable scalar delivery.
+     e.preparedSave=prepared
+     val gate=EditorObservedAdmission(c,lease,prepared){facts->update(e){it.copy(admission=facts)}}
+     e.admission=gate
+     val status=EditorSaveStatus(SaveState.PREPARED,prepared.draftRevision,null,prepared.policy,
+      EditorPrivateInputSummary(prepared.inputId,prepared.inputBytes,prepared.inputDigest),null)
+     val facts=EditorPreparedSaveFacts(prepared.token,status.draftRevision,status.input,status.policy)
+     update(e){it.copy(save=status,preparedSave=facts,admission=gate.snapshot(),busy=false,failure=null)}
+     facts
+    }
+    reply.complete(Outcome.Success(data))
+   }catch(error:Throwable){current?.let{fail(it,error)};reply.complete(Outcome.Failed(if(error is ScreenFailure)error.failure else Failure(FailureCode.IO,"Observed preparation unavailable; actual private inputs retained")))}
+  },cancelOnShutdown=true)
+  if(!tasks.trySend(task).isSuccess)return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Editor action queue is full"))
+  return reply.await() // cancellation detaches caller only; actual prepared owner remains registered
+ }
  fun dispatch(action:EditorAction):Boolean{
   if(disposed)return false
   val frozen=when(action){is EditorAction.Edit->action.copy();is EditorAction.Find->action.copy(query=when(val q=action.query){is FindQuery.Literal->q.copy();is FindQuery.BoundedRegex->q.copy()});is EditorAction.Replace->action.copy(expected=action.expected.copy(ranges=java.util.Collections.unmodifiableList(action.expected.ranges.take(4097))));else->action}
   val invalid=when(frozen){is EditorAction.Edit->frozen.before.length>WINDOW_CHARS||frozen.after.length>WINDOW_CHARS
    is EditorAction.Find->when(val q=frozen.query){is FindQuery.Literal->q.text.length !in 1..8192;is FindQuery.BoundedRegex->q.pattern.length !in 1..256}
-   is EditorAction.Replace->frozen.replacement.length>WINDOW_CHARS||frozen.expected.ranges.size>4096;else->false}
+   is EditorAction.Replace->frozen.replacement.length>WINDOW_CHARS||frozen.expected.ranges.size>4096
+   is EditorAction.SubmitObserved->frozen.preparedToken.length!=36;else->false}
   if(invalid){val h=when(frozen){is EditorAction.Edit->frozen.handle;is EditorAction.Find->frozen.handle;is EditorAction.Replace->frozen.handle;else->null};h?.let{runCatching{update(entry(it)){state->state.copy(failure=Failure(FailureCode.INVALID_INPUT,"Editor action exceeds its bounded input limit"))}}};return false}
-  if(tasks.trySend(Task(work={process(frozen)})).isSuccess)return true
+  if(tasks.trySend(Task(work={process(frozen)},cancelOnShutdown=frozen is EditorAction.SubmitObserved)).isSuccess)return true
   if(frozen is EditorAction.Edit)runCatching{val e=entry(frozen.handle);rejected(e,frozen);update(e){it.copy(failure=Failure(FailureCode.UNSUPPORTED,"Editor action queue full; newest native buffer retained for attention"))}}
   return false
  }
@@ -161,7 +224,7 @@ class EditorScreenModel(private val runtimeOwner:ApplicationRuntimeOwner) {
   else{val held=if(old?.lease==a.lease&&old.sequence<a.sequence)a.copy(before=old.before,windowStart=old.windowStart)else a;it.copy(rejectedBuffer=held.after,rejectedEdit=held)}
  }}
  private suspend fun process(a:EditorAction){
-  val handle=when(a){is EditorAction.Edit->a.handle;is EditorAction.Undo->a.handle;is EditorAction.Redo->a.handle;is EditorAction.GoToLine->a.handle;is EditorAction.WindowAt->a.handle;is EditorAction.Find->a.handle;is EditorAction.Replace->a.handle;is EditorAction.Format->a.handle;is EditorAction.Newlines->a.handle;is EditorAction.Save->a.handle;is EditorAction.Reconcile->a.handle;is EditorAction.NextPage->a.handle;is EditorAction.DiscardRejected->a.handle;is EditorAction.RetryRejected->a.handle}
+  val handle=when(a){is EditorAction.Edit->a.handle;is EditorAction.Undo->a.handle;is EditorAction.Redo->a.handle;is EditorAction.GoToLine->a.handle;is EditorAction.WindowAt->a.handle;is EditorAction.Find->a.handle;is EditorAction.Replace->a.handle;is EditorAction.Format->a.handle;is EditorAction.Newlines->a.handle;is EditorAction.Save->a.handle;is EditorAction.Reconcile->a.handle;is EditorAction.NextPage->a.handle;is EditorAction.DiscardRejected->a.handle;is EditorAction.RetryRejected->a.handle;is EditorAction.SubmitObserved->a.handle}
   val e=try{entry(handle)}catch(_:ScreenFailure){return}
   try{
    if(a is EditorAction.DiscardRejected){update(e){it.copy(rejectedBuffer=null,rejectedEdit=null,failure=null,window=it.window.copy(lease=uuid(),sequence=0))};return}
@@ -179,6 +242,16 @@ class EditorScreenModel(private val runtimeOwner:ApplicationRuntimeOwner) {
     update(e){if(it.rejectedEdit==candidate)it.copy(rejectedBuffer=null,rejectedEdit=null)else it};return
    }
    if(a is EditorAction.NextPage){if(e.producer?.isActive!=true||!e.state.pageReady)throw ScreenFailure(Failure(FailureCode.UNSUPPORTED,"No pending viewer page; explicit reopening repeats content cost"));e.demand.trySend(Unit);return}
+   if(a is EditorAction.SubmitObserved){
+    if(disposed)throw ScreenFailure(Failure(FailureCode.DISCONNECTED,"Editor screen owner closed before submission"))
+    if(e.state.rejectedBuffer!=null)throw ScreenFailure(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Resolve retained native edits before submission"))
+    val prepared=e.preparedSave ?: throw ScreenFailure(Failure(FailureCode.UNSUPPORTED,"No actual prepared input retained in this screen generation"))
+    val gate=e.admission ?: throw ScreenFailure(Failure(FailureCode.UNSUPPORTED,"Original admission bridge unavailable"))
+    if(prepared.token!=a.preparedToken)throw ScreenFailure(Failure(FailureCode.CHANGED,"Prepared input selection changed"))
+    update(e){it.copy(busy=true)}
+    val s=e.runtime.withServices{editor.submitObservedSave(prepared){request->gate.submit(this,request)}.ok()}
+    project(e,s,window(s,e.state.window.start.toInt(),length=e.state.window.text.length));observeSave(e,s);return
+   }
    val id=e.draft?:throw ScreenFailure(Failure(FailureCode.UNSUPPORTED,"Read-only viewer; no edit/save conversion"));update(e){it.copy(busy=true)}
    val before=e.state.window
    val s=e.runtime.withServices{
@@ -194,7 +267,17 @@ class EditorScreenModel(private val runtimeOwner:ApplicationRuntimeOwner) {
     }else when(a){
      is EditorAction.Undo->editor.undo(id).ok();is EditorAction.Redo->editor.redo(id).ok()
      is EditorAction.Format->editor.changeFormat(id,a.format).ok();is EditorAction.Newlines->editor.changeNewlines(id,a.newline).ok()
-     is EditorAction.Save->editor.save(id,a.policy).ok();is EditorAction.Reconcile->{val current=editor.snapshot(id).ok();if(current.save?.state==SaveState.PREPARED)current else editor.reconcileSave(id).ok()}
+     is EditorAction.Save->editor.save(id,a.policy).ok();is EditorAction.Reconcile->{
+      val current=editor.snapshot(id).ok();val saved=current.save
+      if(saved?.state==SaveState.PREPARED)current else{
+       if(saved?.observedAuthorization!=null&&saved.jobId==null){
+        val actual=e.admission?.reconcile()?.ok() ?: throw ScreenFailure(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original actual invocation witness unavailable; never infer by equality"))
+        val prepared=e.preparedSave ?: throw ScreenFailure(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original prepared owner unavailable"))
+        editor.confirmObservedAdmission(prepared,actual).ok()
+       }
+       editor.reconcileSave(id).ok()
+      }
+     }
      is EditorAction.Find->{val found=editor.find(id,a.query).ok();update(e){it.copy(findQuery=a.query,find=found.copy(ranges=java.util.Collections.unmodifiableList(found.ranges.toList())),notice=if(found.documentExhaustive)"Document literal matches"else"NONEXHAUSTIVE fixed8192-unit regex windows; boundary matches may be missed",busy=false)};return@withServices editor.snapshot(id).ok()}
      is EditorAction.Replace->{val found=a.expected;if(found!=e.state.find)throw ScreenFailure(Failure(FailureCode.CHANGED,"Chosen find results changed; replacement refused"));if(a.explicitWindowScope)editor.replaceWindowMatches(id,found,a.replacement).ok()else editor.replaceFound(id,found,a.replacement).ok()}
      else->editor.snapshot(id).ok()
@@ -250,6 +333,9 @@ class EditorScreenModel(private val runtimeOwner:ApplicationRuntimeOwner) {
   if(disposed)return@withLock
   synchronized(lock){disposed=true}
   try{
+   // Cancel only the currently owned preparation/admission child, not the queue actor,
+   // other documents' clients or caller scope. Queued such effects refuse before IO.
+   synchronized(lock){currentTask?.takeIf{it.first.cancelOnShutdown}?.second}?.cancelAndJoin()
    awaitIdle()
    for(handle in documents.value.keys.toList())close(handle)
    tasks.close();scope.coroutineContext[Job]!!.cancelAndJoin();synchronized(lock){entries.clear();publish()}
@@ -257,6 +343,10 @@ class EditorScreenModel(private val runtimeOwner:ApplicationRuntimeOwner) {
  }
  suspend fun close(handle:EditorDocumentHandle){
   val done=CompletableDeferred<Unit>();tasks.send(Task({val e=synchronized(lock){entries[handle]};if(e!=null){e.producer?.cancelAndJoin();e.observer?.cancelAndJoin();
+   val admission=e.admission?.snapshot()
+   if(admission?.phase in setOf(EditorAdmissionPhase.SUBMITTING,EditorAdmissionPhase.UNKNOWN)||
+    (admission?.phase==EditorAdmissionPhase.ADMITTED&&e.state.save?.jobId==null))
+    throw ScreenFailure(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original observed admission remains unresolved; concrete screen/input custody retained"))
    e.ownedViewer?.closeAndJoin()?.ok();synchronized(lock){entries.remove(handle);publish()}}},done));done.await()
  }
 }

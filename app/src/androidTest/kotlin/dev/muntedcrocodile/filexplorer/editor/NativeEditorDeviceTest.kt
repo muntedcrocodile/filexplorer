@@ -24,6 +24,56 @@ class NativeEditorDeviceTest:InstrumentationTestCase(){
  private fun location(file:File)=Location.Local(AbsolutePath(file.absolutePath))
  private fun isolated():Pair<Context,File>{val base=instrumentation.targetContext;val root=Files.createTempDirectory(base.noBackupFilesDir.toPath(),"native-editor-device-").toFile();return object:ContextWrapper(base){override fun getApplicationContext():Context=this;override fun getNoBackupFilesDir():File=root} to root}
  private suspend fun state(model:EditorScreenModel,h:EditorDocumentHandle,predicate:(EditorDocumentState)->Boolean)=withTimeout(15000){model.documents.first{it[h]?.let(predicate)==true}.getValue(h)}
+ /** Compiled only; requires the separately owned genuine Local READ_OWNED implementation.
+  * DefaultUnsupported is a real failure prerequisite, never a skip or legacy-read fallback. */
+ fun testObservedLocalOwnedImportSeparateChoiceAndActualSqliteAdmissionFinalBytes()=runBlocking{
+  val(context,root)=isolated();val owner=ApplicationRuntimeOwner(RuntimeAssembly.android(context));val model=EditorScreenModel(owner)
+  try{
+   val user=File(root,"user").apply{check(mkdir())};val file=File(user,"source").apply{writeText("original café\r\n")}
+   // Explicit TEST policy only. Observed consent and non-atomic save are separate choices.
+   val runtime=owner.open(RuntimeConfiguration(jobs=JobPolicy(MutationGuarantee.CHECKED))).ok()
+   val selected=runtime.withServices{files.inspect(location(file)).ok()}
+   val request=ObservedReadRequest(ObservedPathSource(selected.location,PathObservation.from(selected)),java.time.Instant.now(),4096)
+   val handle=model.prepareObserved(request,ObservedEditorPurpose.EDITABLE_DRAFT).ok()
+   val initial=model.documents.value.getValue(handle);assertNotNull(initial.observed)
+   instrumentation.runOnMainSync{
+    val buffer=NativeEditorBuffer(instrumentation.targetContext){lease,seq,before,after,caret->model.dispatch(EditorAction.Edit(handle,lease,seq,before,after,caret))}
+    buffer.show(initial.window,true,emptyList(),null);buffer.setSelection(buffer.length())
+    buffer.onCreateInputConnection(EditorInfo())!!.commitText("雪",1)
+   }
+   model.awaitIdle();val edited=model.documents.value.getValue(handle)
+   val choice=runtime.withServices{
+    val original=editor.snapshot(edited.draft!!).ok().observedOrigin!!.currentSource
+    val parent=(files.parent(original.location).ok() as ParentNavigation.Available).location
+    val observedParent=files.inspect(parent).ok()
+    ObservedPathConsent(listOf(original),ObservedPathDirectory(parent,PathObservation.from(observedParent)),java.time.Instant.now())
+   }
+   val atomic=model.prepareObservedSave(handle,SavePolicy.REQUIRE_ATOMIC,choice)
+   assertEquals(FailureCode.UNSUPPORTED,(atomic as Outcome.Failed).failure.code)
+   val prepared=model.prepareObservedSave(handle,SavePolicy.EXPLICIT_NON_ATOMIC_RISK,choice).ok()
+   assertTrue(runtime.withServices{files.jobs().ok()}.isEmpty())
+   model.dispatch(EditorAction.SubmitObserved(handle,prepared.token));model.awaitIdle()
+   val final=state(model,handle){it.save?.state==SaveState.COMPLETED};assertFalse(final.dirty)
+   assertEquals(EditorAdmissionPhase.ADMITTED,final.admission!!.phase)
+   val job=runtime.withServices{files.jobs().ok().single{it.id==final.save!!.jobId}}
+   val receipt=job.items.single().checkpoint!!.verification!!
+   assertEquals(prepared.input.digest,receipt.digest);assertEquals(location(file),receipt.destination.location)
+   val bytes=runtime.withServices{
+    files.openRead(receipt.destination.location,receipt.destination.evidence,0).ok().use{reader->
+     val result=java.io.ByteArrayOutputStream();val b=ByteArray(4096)
+     while(true){val n=reader.read(b);check(n in -1..b.size&&n!=0);if(n==-1)break;result.write(b,0,n)}
+     result.toByteArray()
+    }
+   }
+   assertTrue(TextCodec.encode(final.window.text,final.format!!).contentEquals(bytes))
+   assertEquals(setOf("source"),user.list()!!.toSet()) // no hidden stage aliases silently filtered
+   assertEquals(PrivateInputPhase.COMPLETED,runtime.withServices{editor.privateInputLedger().single().phase})
+   val draft=final.draft!!;model.close(handle);owner.shutdown().ok();owner.open().ok()
+   val restored=model.restoreDraft(draft).ok();assertEquals(final.window.text,model.documents.value.getValue(restored).window.text)
+   assertNotNull(model.documents.value.getValue(restored).observed)
+   assertEquals(1,owner.open().ok().withServices{files.jobs().ok().size}) // no restore/save replay
+  }finally{model.shutdown();owner.shutdown().ok();root.deleteRecursively()}
+ }
  fun testProductionNativeBufferInputConnectionActualDraftHistoryAndSQLiteSave()=runBlocking{
   val(context,root)=isolated();val owner=ApplicationRuntimeOwner(RuntimeAssembly.android(context));val model=EditorScreenModel(owner)
   try{

@@ -62,7 +62,7 @@ class EditorActivity:Activity(){
   encoding.onItemSelectedListener=object:AdapterView.OnItemSelectedListener{override fun onNothingSelected(parent:AdapterView<*>?){};override fun onItemSelected(parent:AdapterView<*>?,view:View?,position:Int,id:Long){if(!rendering&&position in formats.indices&&state?.format!=formats[position])safe{val h=handle;val chosen=formats[position];if(h!=null)AlertDialog.Builder(this@EditorActivity).setTitle("Explicit encoding/BOM conversion").setMessage("Convert the actual draft to ${chosen.charsetName} / ${chosen.bom}? Unrepresentable text refuses; no save is submitted.").setNegativeButton("Preserve current",null).setPositiveButton("Convert draft"){_,_->action(EditorAction.Format(h,chosen))}.show().also(::track)}}}
   newline.onItemSelectedListener=object:AdapterView.OnItemSelectedListener{override fun onNothingSelected(parent:AdapterView<*>?){};override fun onItemSelected(parent:AdapterView<*>?,view:View?,position:Int,id:Long){if(!rendering&&position>0)safe{val h=handle;val chosen=Newline.entries[position-1];if(h!=null)AlertDialog.Builder(this@EditorActivity).setTitle("Explicit newline conversion").setMessage("Convert every original terminator to ${chosen.name}? This changes draft bytes; no save is submitted.").setNegativeButton("Preserve original",null).setPositiveButton("Convert draft"){_,_->action(EditorAction.Newlines(h,chosen))}.show().also(::track)}}}
   foot.addView(encoding);foot.addView(newline);save=control("Save (atomic)"){safe{handle?.let{action(EditorAction.Save(it))}}}.apply{tag="editor_save"};foot.addView(save)
-  weaker=control("Explicit non-atomic choice…"){safe{AlertDialog.Builder(this).setTitle("Non-atomic save risk").setMessage("This explicitly permits a non-atomic save attempt. The current job policy is unchanged; CHECKED is never enabled here. Refusal or uncertainty retains your draft and input. Continue?").setNegativeButton("Cancel",null).setPositiveButton("Attempt non-atomic save"){_,_->handle?.let{action(EditorAction.Save(it,SavePolicy.EXPLICIT_NON_ATOMIC_RISK))}}.show().also(::track)}};foot.addView(weaker)
+  weaker=control("Explicit non-atomic choice…"){safe{explicitSave()}};foot.addView(weaker)
   foot.addView(control("Reopen with explicit content budget…"){safe{reopen()}});sheet.full(foot)
   status=label(size=9.5f,tone=R.color.wrap_muted).apply{tag="editor_status"};sheet.full(status)
   sheet.setOnApplyWindowInsetsListener{view,insets->val bars=insets.getInsets(WindowInsets.Type.systemBars()or WindowInsets.Type.displayCutout()or WindowInsets.Type.ime());view.setPadding(dp(10)+bars.left,dp(7)+bars.top,dp(10)+bars.right,dp(7)+bars.bottom);insets};setContentView(sheet);sheet.requestApplyInsets()
@@ -101,15 +101,29 @@ class EditorActivity:Activity(){
    formats=(listOfNotNull(current)+listOf(TextFormat("UTF-8",ByteOrderMark.NONE),TextFormat("UTF-8",ByteOrderMark.UTF8),TextFormat("UTF-16LE",ByteOrderMark.UTF16_LE),TextFormat("UTF-16LE",ByteOrderMark.NONE),TextFormat("UTF-16BE",ByteOrderMark.UTF16_BE),TextFormat("ISO-8859-1",ByteOrderMark.NONE))).distinct()
    if(encoding.adapter?.count!=formats.size||encoding.tag!=formats){encoding.tag=formats;encoding.adapter=ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,formats.map{"${it.charsetName} · ${it.bom}"})}
    encoding.setSelection(0);newline.setSelection(0);encoding.isEnabled=s.mode==EditorMode.EDITABLE;newline.isEnabled=s.mode==EditorMode.EDITABLE;save.isEnabled=s.mode==EditorMode.EDITABLE&&!s.busy
-   weaker.isEnabled=s.mode==EditorMode.EDITABLE&&!s.busy&&s.observed==null
-   weaker.text=if(s.observed!=null)"Observed save target choice not yet connected"else"Explicit non-atomic choice…"
+   weaker.isEnabled=s.mode==EditorMode.EDITABLE&&!s.busy&&(s.observed==null||(s.preparedSave!=null&&s.admission?.phase==EditorAdmissionPhase.PREPARED))
+   weaker.text=if(s.observed==null)"Explicit non-atomic choice…"else if(s.preparedSave!=null&&s.admission?.phase==EditorAdmissionPhase.PREPARED)"Submit prepared observed save…"else"Choose exact observed save target first"
    val saved=when(s.save?.state){SaveState.COMPLETED->if(s.dirty)"Verified saved revision${s.save.draftRevision}; newer edits remain DIRTY"else"Verified actual save completed";null->if(s.dirty)"DIRTY draft retained"else"Unmodified draft";else->"Save ${s.save.state} · actual job ${s.save.jobId?.value?:"unknown"} · retain draft/input"}
    val visible=buffer.visibleWindow?:s.window
    status.text=if(s.mode==EditorMode.EDITABLE)"$saved · global UTF16[${visible.start},${visible.start+visible.text.length})/${visible.totalChars?.toString()?:"pending-overlay"} · revision${visible.revision} · ${if(s.busy||!buffer.settled())"native/private commit pending"else"acknowledged"} · ${s.format} · lexical highlight≤8192 UTF16/window"else"READ ONLY · observed content ${s.viewerBytes}/${s.viewerLimit} bytes (not wire/RPC cost) · ${if(s.eof)"EOF verified"else if(s.pageReady)"Next page requires action"else"partial/reading"} · global offset ${s.window.start}"
    s.readConsent?.let{status.append(" · consent open≤${it.maximumOpenBytes}, viewer reread≤${it.maximumViewerBytes} bytes")}
    s.observed?.let{status.append(" · AS-OBSERVED ${it.observedBytes}/${it.maximumBytes} content bytes; opening ID=${if(it.openingHadObjectToken)"available"else"unavailable"}, revision=${if(it.openingHadRevisionToken)"available"else"unavailable"}; no identity promotion")}
+   s.admission?.let{status.append(" · original admission ${it.phase}; actual job ${it.actualJob?.value?:"unknown"}; no replay")}
+   if(s.observed!=null&&s.save?.state==SaveState.COMPLETED)status.append(" · verified bytes only; publication durability NOT_CONFIRMED; recovery input retained")
    if(lastLease!=s.window.lease){lastLease=s.window.lease;buffer.invalidate()}
   }finally{rendering=false}
+ }
+ private fun explicitSave(){
+  val selected=state?:return;val prepared=selected.preparedSave
+  if(selected.observed!=null){
+   if(prepared==null||selected.admission?.phase!=EditorAdmissionPhase.PREPARED){warning.text="Select a separate exact per-save target choice first; non-atomic policy alone is not observed consent";return}
+   AlertDialog.Builder(this).setTitle("Submit prepared observed save?")
+    .setMessage("Submit only this retained revision${prepared.draftRevision}, ${prepared.input.bytes} bytes, SHA256 ${prepared.input.digest.hex}. The separately chosen observed target may affect a replacement at the same address; direct partial/non-atomic bytes may be visible. Current job policy remains unchanged; no CHECKED choice, durability or cleanup is implied. Unknown admission retains input and never replays.")
+    .setNegativeButton("Keep prepared",null).setPositiveButton("Submit this prepared save"){_,_->action(EditorAction.SubmitObserved(selected.handle,prepared.token))}.show().also(::track)
+  }else{
+   AlertDialog.Builder(this).setTitle("Non-atomic save risk").setMessage("This explicitly permits a non-atomic save attempt. The current job policy is unchanged; CHECKED is never enabled here. Refusal or uncertainty retains your draft and input. Continue?")
+    .setNegativeButton("Cancel",null).setPositiveButton("Attempt non-atomic save"){_,_->action(EditorAction.Save(selected.handle,SavePolicy.EXPLICIT_NON_ATOMIC_RISK))}.show().also(::track)
+  }
  }
  private fun findNext(){val s=state?:return;val text=find.text.toString();if(text.isEmpty())return
   if(s.mode!=EditorMode.EDITABLE){if(regex.isChecked){warning.text="Read-only page regex unavailable; literal searches this displayed page only";return};val at=s.window.text.indexOf(text,buffer.selectionEnd.coerceAtLeast(0));if(at>=0)buffer.setSelection(at,at+text.length)else warning.text="No literal match in displayed page; not an exhaustive file search";return}

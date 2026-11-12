@@ -80,5 +80,12 @@ class PreparedObservedSave internal constructor(internal val issuer: Any, val to
     internal val used = java.util.concurrent.atomic.AtomicBoolean(false)
     internal val gatewayEntered = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile internal var committed = false
+    val draftRevision:Long get()=attempt.draftRevision
+    val inputId:String get()=attempt.input.id
+    val inputBytes:Long get()=attempt.input.bytes
+    val inputDigest:Digest get()=attempt.input.digest
+    val policy:SavePolicy get()=attempt.policy
+    /** Own service only; copied request/read consumers are NOT excluded by this fact. */
+    val wasAttemptedByService:Boolean get()=used.get()
     override fun toString() = "PreparedObservedSave(token=$token, draft=$draft)"
 }

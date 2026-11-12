@@ -34,6 +34,11 @@ class ObservedEditorScreenTest {
         suspend fun until(handle:EditorDocumentHandle,predicate:(EditorDocumentState)->Boolean)=withTimeout(5000){
             model.documents.first{it[handle]?.let(predicate)==true}.getValue(handle)
         }
+        suspend fun consent(id:DraftId):ObservedPathConsent=runtime.withServices{
+            val snapshot=editor.snapshot(id).ok();val parent=(files.parent(snapshot.source.location).ok() as ParentNavigation.Available).location
+            val p=files.inspect(parent).ok()
+            ObservedPathConsent(listOf(snapshot.observedOrigin!!.currentSource),ObservedPathDirectory(p.location,PathObservation.from(p)),Instant.EPOCH)
+        }
         suspend fun close(){port.failClose=false;port.noOpClose=false;model.shutdown();owner.shutdown().ok();root.toFile().deleteRecursively()}
     }
     private suspend fun fixture(block:suspend(Fixture)->Unit){val f=Fixture();try{f.start();block(f)}finally{f.close()}}
@@ -132,5 +137,98 @@ class ObservedEditorScreenTest {
         f.model.dispatch(EditorAction.NextPage(h));f.model.awaitIdle()
         assertEquals(reads,f.port.reads);assertTrue(f.model.documents.value.getValue(h).closed)
         assertEquals(1,f.port.acquisitions)
+    } }
+    @Test fun nativePreparationIsSeparateFromActualAdmissionAndFinalByteReceiptKeepsNewerEdits()=runBlocking { fixture { f ->
+        val request=f.request("old café\n",100)
+        val h=f.model.prepareObserved(request,ObservedEditorPurpose.EDITABLE_DRAFT).ok()
+        val initial=f.model.documents.value.getValue(h);val id=initial.draft!!
+        f.model.dispatch(EditorAction.Edit(h,initial.window.lease,1,initial.window.text,"saved café\n",5));f.model.awaitIdle()
+        val choice=f.consent(id)
+        assertEquals(FailureCode.UNSUPPORTED,(f.model.prepareObservedSave(h,SavePolicy.REQUIRE_ATOMIC,choice) as Outcome.Failed).failure.code)
+        val prepared=f.model.prepareObservedSave(h,SavePolicy.EXPLICIT_NON_ATOMIC_RISK,choice).ok()
+        assertEquals("old café\n",Files.readString(f.disk.path(request.source.location)))
+        assertTrue(f.runtime.withServices{files.jobs().ok()}.isEmpty())
+        assertEquals(prepared,f.model.documents.value.getValue(h).preparedSave)
+        val entered=CompletableDeferred<Unit>();val release=CompletableDeferred<Unit>()
+        f.port.beforeWrite={entered.complete(Unit);release.await()}
+        f.model.dispatch(EditorAction.SubmitObserved(h,prepared.token));f.model.awaitIdle();entered.await()
+        val current=f.model.documents.value.getValue(h)
+        f.model.dispatch(EditorAction.Edit(h,current.window.lease,current.window.sequence+1,current.window.text,"newer pending café\n",5,current.window.start));f.model.awaitIdle()
+        release.complete(Unit)
+        val final=f.until(h){it.save?.state==SaveState.COMPLETED}
+        assertTrue(final.dirty);assertEquals("newer pending café\n",final.window.text)
+        assertEquals("saved café\n",Files.readString(f.disk.path(request.source.location)))
+        assertEquals(EditorAdmissionPhase.ADMITTED,final.admission!!.phase)
+        assertEquals(final.save!!.jobId,final.admission.actualJob)
+        val actual=f.runtime.withServices{files.jobs().ok().single()}
+        assertEquals(final.save.jobId,actual.id);assertEquals(prepared.input.digest,actual.items.single().checkpoint!!.verification!!.digest)
+        assertEquals(dev.muntedcrocodile.filexplorer.storage.MutationGuarantee.CONDITIONAL,f.owner.state.value.configuration!!.jobs.mutationGuarantee)
+        assertEquals(choice,(actual.request as OperationRequest.ReplaceContent).observedPath)
+        assertEquals(ObservedPathDurability.NOT_CONFIRMED,actual.items.single().observedPathResult!!.durability)
+        assertTrue(f.runtime.withServices{editor.privateInputLedger().single().hasFinalByteReceipt})
+        f.model.dispatch(EditorAction.SubmitObserved(h,prepared.token));f.model.awaitIdle()
+        assertEquals(FailureCode.CHANGED,f.model.documents.value.getValue(h).failure!!.code)
+        assertEquals(1,f.runtime.withServices{files.jobs().ok().size})
+    } }
+    @Test fun cancelledPreparationAwaitRetainsExactOpaqueInputAndFrozenPerSaveChoice()=runBlocking { fixture { f ->
+        val request=f.request("actual original",100)
+        val h=f.model.prepareObserved(request,ObservedEditorPurpose.EDITABLE_DRAFT).ok()
+        val id=f.model.documents.value.getValue(h).draft!!;val choice=f.consent(id)
+        val mutable=choice.sources.toMutableList()
+        val gateSource=Files.writeString(f.root.resolve("gate"),"gate")
+        val entered=CompletableDeferred<Unit>();val release=CompletableDeferred<Unit>()
+        f.disk.beforeRead={location,_->if(location==f.disk.location(gateSource)){entered.complete(Unit);release.await()}}
+        val lock=launch{f.runtime.withServices{editor.open(f.disk.location(gateSource)).ok()}}
+        try{
+         withTimeout(5000){entered.await()}
+         val preparing=launch{f.model.prepareObservedSave(h,SavePolicy.EXPLICIT_NON_ATOMIC_RISK,choice.copy(sources=mutable))}
+         yield();preparing.cancelAndJoin();mutable.clear();release.complete(Unit);lock.join();f.model.awaitIdle()
+        }finally{release.complete(Unit);lock.cancelAndJoin()}
+        val retained=f.model.documents.value.getValue(h).preparedSave!!
+        assertTrue(retained.input.bytes>0)
+        assertEquals(choice,f.runtime.withServices{editor.preparedObservedSaves().single().request.observedPath})
+        assertTrue(f.runtime.withServices{files.jobs().ok()}.isEmpty())
+        assertEquals(EditorAdmissionPhase.PREPARED,f.model.documents.value.getValue(h).admission!!.phase)
+        f.model.close(h)
+        val restored=f.model.restoreDraft(id).ok()
+        assertEquals(retained,f.model.documents.value.getValue(restored).preparedSave)
+        assertEquals(EditorAdmissionPhase.PREPARED,f.model.documents.value.getValue(restored).admission!!.phase)
+    } }
+    @Test fun actualEnginePreRecordRefusalIsCapturedWithoutInferringFromAnEmptyQueue()=runBlocking { fixture { f ->
+        val request=f.request("unchanged original",100)
+        val h=f.model.prepareObserved(request,ObservedEditorPurpose.EDITABLE_DRAFT).ok()
+        val id=f.model.documents.value.getValue(h).draft!!
+        val prepared=f.model.prepareObservedSave(h,SavePolicy.EXPLICIT_NON_ATOMIC_RISK,f.consent(id)).ok()
+        f.port.supportReplacement=false
+        f.model.dispatch(EditorAction.SubmitObserved(h,prepared.token));f.model.awaitIdle()
+        val refused=f.model.documents.value.getValue(h)
+        assertEquals(EditorAdmissionPhase.REJECTED,refused.admission!!.phase)
+        assertEquals(SaveState.NEEDS_ATTENTION,refused.save!!.state);assertNull(refused.save.jobId)
+        assertEquals(FailureCode.UNSUPPORTED,refused.failure!!.code)
+        assertEquals("unchanged original",Files.readString(f.disk.path(request.source.location)))
+        assertEquals(0,f.port.written);assertTrue(f.runtime.withServices{files.jobs().ok()}.isEmpty())
+        assertEquals(0,f.owner.inspectJobCustody().ok().pendingAdmissions)
+        val input=f.runtime.withServices{editor.privateInputLedger().single()}
+        assertEquals(PrivateInputPhase.UNKNOWN,input.phase);assertFalse(input.hasFinalByteReceipt)
+        val review=f.runtime.withServices{editor.reviewPrivateInputDisposition(input.inputId).ok()}
+        assertEquals(FailureCode.UNSUPPORTED,f.runtime.withServices{(editor.discardPrivateInput(review,ExplicitPrivateInputDiscard(Instant.EPOCH,true)) as Outcome.Failed).failure.code})
+    } }
+    @Test fun screenShutdownCancelsOwnedPreparationWaitingBehindIndependentActualRead()=runBlocking { fixture { f ->
+        val h=f.model.prepareObserved(f.request("actual original",100),ObservedEditorPurpose.EDITABLE_DRAFT).ok()
+        val id=f.model.documents.value.getValue(h).draft!!;val choice=f.consent(id)
+        val gate=Files.writeString(f.root.resolve("independent"),"independent bytes")
+        val entered=CompletableDeferred<Unit>();val release=CompletableDeferred<Unit>()
+        f.disk.beforeRead={location,_->if(location==f.disk.location(gate)){entered.complete(Unit);release.await()}}
+        val independent=launch{f.runtime.withServices{editor.open(f.disk.location(gate)).ok()}}
+        try{
+            withTimeout(5000){entered.await()}
+            val prepare=async{f.model.prepareObservedSave(h,SavePolicy.EXPLICIT_NON_ATOMIC_RISK,choice)}
+            f.until(h){it.busy}
+            withTimeout(5000){f.model.shutdown()}
+            assertTrue(prepare.await() is Outcome.Failed);assertTrue(independent.isActive)
+            assertTrue(f.model.documents.value.isEmpty());assertTrue(currentCoroutineContext().isActive)
+        }finally{release.complete(Unit);independent.cancelAndJoin()}
+        assertTrue(f.runtime.withServices{editor.privateInputLedger().isEmpty()})
+        assertTrue(f.runtime.withServices{files.jobs().ok()}.isEmpty())
     } }
 }

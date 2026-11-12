@@ -30,7 +30,7 @@ data class EditorDocumentState(val handle:EditorDocumentHandle,val source:Observ
  val historyLimited:Boolean=false,val save:EditorSaveStatus?=null,val find:FindResult?=null,val findQuery:FindQuery?=null,val syntax:List<SyntaxSpan> = emptyList(),
  val readConsent:EditorReadConsent?=null,val busy:Boolean=false,val failure:Failure?=null,val notice:String?=null,val rejectedBuffer:String?=null,val rejectedEdit:EditorAction.Edit?=null,
  val viewerBytes:Long=0,val viewerLimit:Long=0,val pageReady:Boolean=false,val eof:Boolean=false,val closed:Boolean=false,
- val observed:EditorObservedStatus?=null){
+ val observed:EditorObservedStatus?=null,val preparedSave:EditorPreparedSaveFacts?=null,val admission:EditorAdmissionFacts?=null){
  override fun toString()="EditorDocumentState(handle=$handle, mode=$mode, dirty=$dirty, closed=$closed)"
 }
 sealed interface EditorAction{
@@ -48,4 +48,5 @@ sealed interface EditorAction{
  data class RetryRejected(val handle:EditorDocumentHandle,val lease:String,val sequence:Long):EditorAction
  data class DiscardRejected(val handle:EditorDocumentHandle):EditorAction
  data class NextPage(val handle:EditorDocumentHandle):EditorAction
+ data class SubmitObserved(val handle:EditorDocumentHandle,val preparedToken:String):EditorAction
 }

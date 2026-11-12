@@ -13,10 +13,12 @@ import java.util.UUID
  * Android FD, SAF, remote or hostile concurrent ancestry guarantees. */
 internal class ObservedScreenDiskBackend(val disk:DiskBackend,private val userRoot:Path):StorageBackend by disk {
     var acquisitions=0;var reads=0;var closed=0
+    var written=0;var beforeWrite:(suspend()->Unit)?=null
+    var supportReplacement=true
     var failClose=false;var noOpClose=false
     var beforeAcquire:(suspend()->Unit)?=null
     val live=linkedMapOf<ObservedReadId,Lease>()
-    override fun observedPathCapabilities()=setOf(ObservedPathVerb.READ_OWNED)
+    override fun observedPathCapabilities()=setOf(ObservedPathVerb.READ_OWNED,ObservedPathVerb.READ)+if(supportReplacement)setOf(ObservedPathVerb.REPLACE_FILE)else emptySet()
     override suspend fun inspect(location:Location):Outcome<DirectoryEntry> {
         val actual=disk.inspect(location)
         return if(actual is Outcome.Success&&disk.path(location).startsWith(userRoot))
@@ -60,5 +62,37 @@ internal class ObservedScreenDiskBackend(val disk:DiskBackend,private val userRo
         check(chosen.metadata.type==Metadata.Reported(EntryType.REGULAR_FILE))
         actual.before=chosen;actual.channel=FileChannel.open(disk.path(chosen.location),StandardOpenOption.READ,LinkOption.NOFOLLOW_LINKS)
         actual.state=ObservedReadState.OPEN;return Outcome.Success(Unit)
+    }
+    // Actual legacy reported-file job IO used only by host composition tests. This does NOT
+    // establish the future owned-STRICT consumer settlement/admission reservation barrier.
+    override suspend fun openReadObserved(source:ObservedPathSource,offset:Long):Outcome<ContentReader> {
+        require(offset==0L)
+        val actual=(inspect(source.location) as Outcome.Success).value
+        observedPathMismatch(actual,source)?.let{return Outcome.Failed(it)}
+        val channel=FileChannel.open(disk.path(source.location),StandardOpenOption.READ,LinkOption.NOFOLLOW_LINKS)
+        return Outcome.Success(object:ContentReader{
+            override suspend fun read(buffer:ByteArray,offset:Int,length:Int)=channel.read(ByteBuffer.wrap(buffer,offset,length))
+            override fun close(){channel.close()}
+        })
+    }
+    override suspend fun openReplaceObserved(source:ObservedPathSource):Outcome<ObservedPathWriter> {
+        val actual=(inspect(source.location) as Outcome.Success).value
+        observedPathMismatch(actual,source)?.let{return Outcome.Failed(it)}
+        val channel=FileChannel.open(disk.path(source.location),StandardOpenOption.WRITE,LinkOption.NOFOLLOW_LINKS)
+        channel.truncate(0)
+        return Outcome.Success(object:ObservedPathWriter{
+            override suspend fun write(buffer:ByteArray,offset:Int,length:Int){
+                beforeWrite?.invoke();val data=ByteBuffer.wrap(buffer,offset,length)
+                while(data.hasRemaining())check(channel.write(data)>0)
+                written+=length
+            }
+            override suspend fun finish():ObservedPathMutationReceipt {
+                channel.force(true);channel.close()
+                val after=(inspect(source.location) as Outcome.Success).value
+                return ObservedPathMutationReceipt(ObservedPathResult(ObservedPathSource(after.location,PathObservation.from(after)),null,
+                    listOf(ObservedPathCheck.ORIGINAL_AVAILABLE_FACTS_BEFORE_EFFECT,ObservedPathCheck.DIRECT_NON_ATOMIC_WRITE)))
+            }
+            override fun close(){channel.close()}
+        })
     }
 }
