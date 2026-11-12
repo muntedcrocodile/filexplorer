@@ -108,4 +108,15 @@ class ObservedEditorTest {
   }finally{editor.close()}
  }}
 
+ @Test fun directServiceShutdownCancelsAndJoinsBlockedActualAcquisitionBeforeTakingMutex()=runBlocking{fixture{root,files,_->
+  val path=Files.writeString(root.resolve("source"),"abc");val captured=CompletableDeferred<Unit>();files.afterOpen={captured.complete(Unit);awaitCancellation()}
+  val state=root.resolve("drafts");val editor=EditorService(files,FileDraftStore(state));val chosen=request(files,path)
+  val opening=launch{editor.openObservedDraft(chosen)};captured.await()
+  val queued=async{editor.openObservedDraft(chosen)}
+  withTimeout(5000){editor.close();opening.join()}
+  assertEquals(FailureCode.IO,(queued.await() as Outcome.Failed).failure.code);assertEquals(1,files.opens)
+  assertTrue(opening.isCancelled);assertTrue(files.live.isEmpty());assertTrue(editor.observedReadAttention().isEmpty())
+  val reopened=FileDraftStore(state);try{assertTrue(reopened.ids().isEmpty())}finally{reopened.close()}
+ }}
+
 }

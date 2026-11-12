@@ -33,8 +33,10 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
     private class ReadCustody(val handle: EditorReadHandle, val request: ObservedReadRequest) {
         @Volatile var reader: OwnedObservedRead? = null
         @Volatile var failure: Failure? = null
+        @Volatile var operation: Job? = null
     }
     private val ownedReads = java.util.concurrent.ConcurrentHashMap<EditorReadHandle, ReadCustody>()
+    private val readLifecycleLock = Any()
     private val saveIssuer = Any()
     private val preparedObserved = java.util.concurrent.ConcurrentHashMap<String, PreparedObservedSave>()
     private val ownedInputs = java.util.concurrent.ConcurrentHashMap<String, OwnedEditorInput>()
@@ -116,7 +118,11 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
                 fail(FailureCode.UNSUPPORTED, "Observed editor requires positive explicit cap and supported initial context")
             if (ownedReads.size >= 16) fail(FailureCode.UNSUPPORTED, "Retained reader attention capacity is full")
             val slot = ReadCustody(EditorReadHandle(UUID.randomUUID().toString()), frozen)
-            ownedReads[slot.handle] = slot // reserve custody BEFORE acquisition/dispatch
+            slot.operation = currentCoroutineContext()[Job]
+            synchronized(readLifecycleLock) {
+                if (unusable || closed.get()) fail(FailureCode.IO, "Editor shutdown already owns reader custody")
+                ownedReads[slot.handle] = slot // linearized BEFORE acquisition/dispatch and shutdown snapshot
+            }
             var primary: Throwable? = null
             val raw: ByteArray
             val origin: ObservedDraftOrigin
@@ -510,14 +516,27 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
             commit(updated); snapshot(updated)
         }
     }
-    suspend fun close() = withContext(NonCancellable + Dispatchers.IO) { mutex.withLock {
-        unusable = true
-        for (slot in ownedReads.values) {
-            val outcome = settleObservedRead(slot, signalAbort = true)
-            if (outcome is Outcome.Success) ownedReads.remove(slot.handle, slot)
-            else slot.failure = Failure(FailureCode.IO, "Owned reader remains unsettled; editor store ownership retained")
+    suspend fun close() {
+        val caller = currentCoroutineContext()[Job]
+        withContext(NonCancellable + Dispatchers.IO) {
+            val active = synchronized(readLifecycleLock) {
+                unusable = true // prevent queued/just-starting acquisitions before shutdown snapshot
+                ownedReads.values.toList()
+            }
+            for (slot in active) try { slot.reader?.abort() } catch (_: Throwable) { /* join/closure still required */ }
+            for (job in active.mapNotNull { it.operation }.distinct()) {
+                if (job === caller) fail(FailureCode.IO, "Cannot join the calling owned-read operation; close from its external owner")
+                job.cancelAndJoin()
+            }
+            mutex.withLock {
+                for (slot in ownedReads.values) {
+                    val outcome = settleObservedRead(slot, signalAbort = true)
+                    if (outcome is Outcome.Success) ownedReads.remove(slot.handle, slot)
+                    else slot.failure = Failure(FailureCode.IO, "Owned reader remains unsettled; editor store ownership retained")
+                }
+                if (ownedReads.isNotEmpty()) fail(FailureCode.IO, "Editor close requires actual reader attention; owner retained")
+                if (!closed.get()) { store.close(); closed.set(true) }
+            }
         }
-        if (ownedReads.isNotEmpty()) fail(FailureCode.IO, "Editor close requires actual reader attention; owner retained")
-        if (!closed.get()) { store.close(); closed.set(true) }
-    } }
+    }
 }
