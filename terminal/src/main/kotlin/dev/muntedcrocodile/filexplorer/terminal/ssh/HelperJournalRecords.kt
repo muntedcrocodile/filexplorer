@@ -81,13 +81,16 @@ internal object HelperJournalRecords {
             }
             is HelperJournalRecord.InputWindow -> {
                 require(r.highWater in 0..LIMIT && r.retiredThrough in 0..r.highWater && (r.firstUnknown==null || r.firstUnknown in 1..r.highWater))
-                require(r.pending.size<=64 && r.pending.map{it.id}.toSet().size==r.pending.size)
-                r.pending.forEach { require(it.id in 1..r.highWater && it.origin in 0..5 && it.length in 0..16384)
+                val owned=ArrayList<HelperInputMetadata>(64)
+                val iterator=r.pending.iterator()
+                while(iterator.hasNext()){require(owned.size<64);owned.add(iterator.next())}
+                require(owned.map{it.id}.toSet().size==owned.size)
+                owned.forEach { require(it.id in 1..r.highWater && it.origin in 0..5 && it.length in 0..16384)
                     require(it.ack==HelperInputAck.NONE || it.state==HelperInputState.FULL)
                     if(it.id<=r.retiredThrough)require(it.state!=HelperInputState.FULL||it.ack!=HelperInputAck.CONSUMED)
                 }
-                require(r.pending.sumOf{it.length.toLong()}<=1024*1024)
-                return r.copy(pending=Collections.unmodifiableList(ArrayList(r.pending)))
+                require(owned.sumOf{it.length.toLong()}<=1024*1024)
+                return r.copy(pending=Collections.unmodifiableList(owned))
             }
             is HelperJournalRecord.Directory -> {
                 require(r.id in 1..LIMIT && r.priorInput in 0..LIMIT);text(r.navigation,256);require(r.navigation.isNotEmpty())
