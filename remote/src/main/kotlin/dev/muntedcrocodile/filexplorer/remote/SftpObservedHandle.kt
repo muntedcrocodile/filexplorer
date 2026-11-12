@@ -4,7 +4,8 @@ import net.schmizz.sshj.common.Buffer
 import net.schmizz.sshj.sftp.*
 import java.util.concurrent.TimeUnit
 
-/** V3 frames decoded with bounds BEFORE allocation/copy. Opaque handles stay private/live. */
+/** AFTER SSHJ frame allocation: bound our strings/DATA before local allocation/copy.
+ * Not a transport heap cap (PacketReader accepts up to 1 GiB); see allocation audit. */
 internal class SftpObservedHandle(private val connection: SftpConnection, private val budget: ObservedRemoteBudget) {
     private val engine = connection.sftp.sftpEngine
     private var handle: ByteArray? = null
