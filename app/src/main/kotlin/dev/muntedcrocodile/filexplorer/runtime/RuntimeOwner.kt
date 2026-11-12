@@ -49,6 +49,7 @@ internal fun interface RuntimeAssembler {
     val jobCustody: ApplicationJobCustody? get() = null
     val ioCustody: ApplicationIoCustody? get() = null
     val editorOpeningSnapshot: EditorOpeningSnapshot? get() = null
+    val rootOpeningSnapshot: RuntimeRootOpeningSnapshot? get() = null
     suspend fun assemble(configuration: RuntimeConfiguration): ApplicationRuntime
 }
 
@@ -70,6 +71,7 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
     /** Actual original factory facts remain accessible after failed assembly or shutdown.
      * No private path, close/retry capability or reconstructed store is exposed. */
     fun inspectEditorOpening(): EditorOpeningSnapshot? = assembler.editorOpeningSnapshot
+    fun inspectRootOpening(): RuntimeRootOpeningSnapshot? = assembler.rootOpeningSnapshot
     suspend fun acknowledgeJobAddressFacts(inspection: ApplicationJobInspection, disposition: AddressFactDisposition): Outcome<JobCustodyDispositionReceipt> =
         assembler.jobCustody?.acknowledgeFacts(inspection, disposition) ?: Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Job custody integration unavailable"))
     /** Metadata/read-only reconciliation from the ORIGINAL retained model, even after services close. */
@@ -95,6 +97,8 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
             if (assembler.ioCustody?.holdsOwner() == true) return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT, "Prior actual backend IO ownership is retained"))
             if (assembler.editorOpeningSnapshot?.state?.let { it != EditorOpeningState.CLOSED } == true)
                 return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT, "Original private draft opening remains retained"))
+            if (assembler.rootOpeningSnapshot?.state?.let { it != RuntimeRootOpeningState.CLOSED } == true)
+                return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT, "Original private runtime root remains retained"))
             mutable.value = RuntimeStatus(RuntimePhase.OPENING, configuration)
             try {
                 val runtime = assembler.assemble(configuration)

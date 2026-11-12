@@ -21,7 +21,12 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
     override val ioCustody = ApplicationIoCustody()
     private val draftOpeningLock = Any()
     @Volatile private var draftOpening: DraftStoreOpening? = null
+    @Volatile private var rootOpening: RuntimeRootOpening? = null
     override val editorOpeningSnapshot: EditorOpeningSnapshot? get() = draftOpening?.snapshot()
+    override val rootOpeningSnapshot: RuntimeRootOpeningSnapshot? get() = rootOpening?.snapshot()
+    private fun requireReleasedRootOpening() {
+        if (rootOpening?.snapshot()?.state?.let { it != RuntimeRootOpeningState.CLOSED } == true) throw RuntimeUnavailable()
+    }
     private fun requireReleasedDraftOpening() = synchronized(draftOpeningLock) {
         if (draftOpening?.snapshot()?.state?.let { it != EditorOpeningState.CLOSED } == true) throw RuntimeUnavailable()
     }
@@ -51,9 +56,17 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                 val owned = ResourceStack(beforeClose)
                 try {
                     requireReleasedDraftOpening() // Before a new global root/factory can have effects.
+                    requireReleasedRootOpening()
                     val ioLease = ioCustody.reserve().value()
                     owned.add("backend-io") { ioCustody.releaseIfEmpty(ioLease).value() }
-                    val private = PrivateRuntimeRoot(root()); owned.add("root") { private.close() }; checkpoint("root")
+                    val private = PrivateRuntimeRoot.open(root) { opening ->
+                        requireReleasedRootOpening()
+                        rootOpening = opening
+                        owned.add("root-opening") { opening.close() }
+                    }
+                    owned.add("root") { private.close() }
+                    owned.remove("root-opening")
+                    checkpoint("root")
                     val connectionStore = when (val result = Connections.open(private.directory("connections"), keys)) {
                         is ConnectionResult.Success -> result.value
                         is ConnectionResult.Failed -> error("Connection state unavailable")
@@ -141,10 +154,10 @@ internal class ResourceStack(private val beforeClose: suspend (String) -> Unit =
     fun remove(name: String) { closers.remove(name) }
     suspend fun close() {
         var failed = false
-        val order = listOf("operations", "workspace", "workspace-store", "editor", "drafts", "drafts-opening", "jobs", "archives", "remotes", "backend-io", "connections", "journal", "root")
+        val order = listOf("operations", "workspace", "workspace-store", "editor", "drafts", "drafts-opening", "jobs", "archives", "remotes", "backend-io", "connections", "journal", "root", "root-opening")
         for (name in order) {
             val close = closers[name] ?: continue
-            if (name == "root" && failed) continue // retain global exclusion if some ownership is uncertain
+            if (name in setOf("root", "root-opening") && failed) continue // retain global exclusion if some ownership is uncertain
             try { beforeClose(name); close(); closers.remove(name) } catch (_: Throwable) { failed = true }
         }
         if (failed) throw RuntimeUnavailable()

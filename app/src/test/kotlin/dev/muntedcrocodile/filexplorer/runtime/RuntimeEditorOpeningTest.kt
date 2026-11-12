@@ -41,16 +41,20 @@ class RuntimeEditorOpeningTest {
             }
         }))
         try {
-            assertNull(owner.inspectEditorOpening()); assertFalse(Files.exists(f.root))
+            assertNull(owner.inspectEditorOpening()); assertNull(owner.inspectRootOpening()); assertFalse(Files.exists(f.root))
             owner.open().ok(); val first = owner.inspectEditorOpening()!!
+            val originalRoot = owner.inspectRootOpening()!!; assertEquals(RuntimeRootOpeningState.OPEN, originalRoot.state)
             assertEquals(EditorOpeningState.OPEN, first.state); assertTrue(first.ready)
             assertTrue(first.ownerChannelRetained); assertEquals(1, captures)
             owner.shutdown().ok(); val closed = owner.inspectEditorOpening()!!
+            assertEquals(originalRoot.id, owner.inspectRootOpening()!!.id)
+            assertEquals(RuntimeRootOpeningState.CLOSED, owner.inspectRootOpening()!!.state)
             assertEquals(first.id, closed.id); assertEquals(EditorOpeningState.CLOSED, closed.state)
             assertEquals(EditorStoreExclusion.RELEASED, closed.exclusion); assertFalse(closed.ownerChannelRetained)
             assertTrue("Completed editor owns the transferred closer", "editor" in closes)
             assertFalse("Opening closer removed after completed-store capture", "drafts-opening" in closes)
             owner.open().ok(); assertNotEquals(first.id, owner.inspectEditorOpening()!!.id)
+            assertNotEquals(originalRoot.id, owner.inspectRootOpening()!!.id)
             assertEquals(2, captures)
         } finally { owner.shutdown(); f.removeTestFiles() }
     }
