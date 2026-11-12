@@ -7,8 +7,7 @@ import android.content.ClipboardManager
 import android.view.inputmethod.InputMethodManager
 import dev.muntedcrocodile.filexplorer.runtime.*
 import dev.muntedcrocodile.filexplorer.terminal.*
-import dev.muntedcrocodile.filexplorer.editor.EditorDocumentHandle
-import dev.muntedcrocodile.filexplorer.editor.EditorReadConsent
+import dev.muntedcrocodile.filexplorer.editor.*
 import dev.muntedcrocodile.filexplorer.search.SearchScreenHandle
 import dev.muntedcrocodile.filexplorer.connections.ConnectionScreenHandle
 import dev.muntedcrocodile.filexplorer.archive.ArchiveScreenHandle
@@ -336,9 +335,10 @@ class MainActivity : Activity() {
             view.full(selection)
         }
         private fun activate(row: ListingRow) {
+            val origin = tab ?: return
             when (row) {
                 is ListingRow.Parent -> action(ScreenAction.Parent(id))
-                is ListingRow.Item -> if (row.entry.metadata.type.valueOrNull() == EntryType.DIRECTORY) action(ScreenAction.Navigate(id, row.entry.location)) else fileActions(row.entry, settings(tab))
+                is ListingRow.Item -> if (row.entry.metadata.type.valueOrNull() == EntryType.DIRECTORY) action(ScreenAction.Navigate(id, row.entry.location)) else fileActions(row.entry, settings(origin), origin)
             }
         }
         fun render(next: WorkspaceTab, workspace: WorkspaceSnapshot) {
@@ -566,7 +566,9 @@ class MainActivity : Activity() {
         }
         return rows.filterNotNull().toList()
     }
-    private fun observeOperationParent(runtime: ApplicationRuntime, tab: WorkspaceTab, offer: (DirectoryEntry) -> OperationOffer) {
+    private fun observeOperationParent(runtime: ApplicationRuntime, tab: WorkspaceTab, offer: (DirectoryEntry) -> OperationOffer) =
+        observeChosenParent(runtime, tab) { observedOffer(runtime, offer(it)) }
+    private fun observeChosenParent(runtime: ApplicationRuntime, tab: WorkspaceTab, accept: (DirectoryEntry) -> Unit) {
         val chosen = tab.state.navigation.current; val identity = tab.listing.directoryIdentity
         if (tab.listing.status != ListingStatus.COMPLETE || tab.state.navigation.pending != null) {
             model.report(Failure(FailureCode.UNSUPPORTED, "Choose a complete destination listing first")); return
@@ -587,7 +589,7 @@ class MainActivity : Activity() {
                 }
                 when (result) {
                     is Outcome.Failed -> model.report(result.failure)
-                    is Outcome.Success -> onMain { observedOffer(runtime, offer(result.value)) }
+                    is Outcome.Success -> onMain { accept(result.value) }
                 }
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { model.report(Failure(FailureCode.DISCONNECTED, "Original operation runtime is closed")) }
@@ -896,12 +898,18 @@ class MainActivity : Activity() {
             }
         }
     }
-    private fun fileActions(entry: DirectoryEntry, settings: ViewSettings) {
+    private fun fileActions(entry: DirectoryEntry, settings: ViewSettings, origin: WorkspaceTab) {
         if (entry.metadata.type.valueOrNull() != EntryType.REGULAR_FILE) { showDetails(entry, settings); return }
         // The displayed row is the chosen authority; never resolve a later list position.
         val source = SourceObject(entry.location, entry.evidence)
-        choose(visible(entry.rawName), listOf("Details", "Open editor / read-only viewer…", "Archive browse / extract…")) { option ->
-            when (option) { 0 -> showDetails(entry, settings); 1 -> editorReadConsent(source); 2 -> prepareArchive(source) }
+        choose(visible(entry.rawName), listOf("Details", "Open editor / read-only viewer…", "Archive browse / extract…", "Explicit observed open…", "Prepare observed save to this chosen file…")) { option ->
+            when (option) {
+                0 -> showDetails(entry, settings)
+                1 -> editorReadConsent(source)
+                2 -> prepareArchive(source)
+                3 -> observedEditorChoice(entry)
+                4 -> chooseObservedSave(entry, origin)
+            }
         }
     }
     private fun launchEditor(handle: EditorDocumentHandle) {
@@ -941,6 +949,73 @@ class MainActivity : Activity() {
                     }
                 }
             }.create().let(::showDialog)
+    }
+    /** Separate explicit choices use the ACTUAL full row, never SourceObject/display parsing.
+     * Parent observation comes from the originating pane, including an inactive split pane. */
+    private fun chooseObservedSave(row: DirectoryEntry, origin: WorkspaceTab) {
+        if (origin.listing.status != ListingStatus.COMPLETE || origin.state.navigation.pending != null ||
+            origin.listing.entries.none { it == row }) {
+            model.report(Failure(FailureCode.CHANGED, "Original complete file row unavailable; no new target inferred")); return
+        }
+        val editors = (application as FileXplorerApplication).editorScreens
+        val choices = editors.documents.value.values.filter { !it.closed && it.mode == EditorMode.EDITABLE &&
+            it.observed != null && it.source.location == row.location }.toList()
+        if (choices.isEmpty()) { information("Observed save preparation", "Open an explicit observed editable draft for this exact address first. This action never converts a strong draft or viewer."); return }
+        choose("Choose retained observed draft", choices.map { "${it.handle.value} · revision${it.window.revision}${if (it.dirty) " · DIRTY" else ""}" }) { index ->
+            operationRuntime { runtime -> observeChosenParent(runtime, origin) { parent -> observedEditorChoice(row, choices[index], parent) } }
+        }
+    }
+    private fun observedEditorChoice(row: DirectoryEntry, document: EditorDocumentState? = null, parent: DirectoryEntry? = null) {
+        val app = application as FileXplorerApplication
+        val form = column(); val saving = document != null
+        form.full(label("${displayIdentity(row.location)}\nOriginal full metadata and every available ID/revision remain required. ${row.metadata.type}"))
+        form.full(label(if (saving) "Prepare only this retained draft for a separately confirmed non-atomic save. A replacement at the same address may be affected; partial bytes may be visible. Policy stays unchanged, durability NOT_CONFIRMED. No cleanup is authorized."
+            else "Read this exact observation without snapshot or durable-identity claims. The chosen content cap belongs to one actual reader across pages. Editable draft requires actual EOF within its editing limit; refusal never reopens as a viewer."))
+        val kinds = interpretationChoices(row.location)
+        val interpretation = Spinner(this).apply { adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, kinds.map { it.name }) }
+        form.full(interpretation)
+        form.full(label("SFTP path resolution accepts raced symlink components: nontruncating OPEN can touch/block on a raced nonregular object before FSTAT; positive regular-handle checks gate bytes/truncation. SMB/DAV interpretations retain synthetic provenance. Unsupported concrete ports refuse; no fallback."))
+        val purposes = listOf(ObservedEditorPurpose.TEXT_VIEWER, ObservedEditorPurpose.HEX_VIEWER, ObservedEditorPurpose.EDITABLE_DRAFT)
+        val purpose = Spinner(this).apply { adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, purposes.map { it.name }) }
+        if (!saving) { form.full(label("Explicit mode · Unicode BOM/strict UTF decoding; hex displays bytes")); form.full(purpose) }
+        val cap = EditText(this).apply { setSingleLine(); inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            filters = arrayOf(android.text.InputFilter.LengthFilter(19)); setText(if (saving) "268435456" else "1048576") }
+        form.full(label(if (saving) "Total source/prehash/read-back byte bound; not wire/provider cost" else "Maximum observed content bytes, 1..64MiB (editable allows one extra probe byte); not wire/provider cost")); form.full(cap)
+        val scan = EditText(this).apply { setSingleLine(); inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            filters = arrayOf(android.text.InputFilter.LengthFilter(6)); setText("10000") }
+        if (saving) { form.full(label("Chosen parent ${displayIdentity(requireNotNull(parent).location)}\n${parent.metadata}\nDirectory scan bound, 1..100000")); form.full(scan) }
+        val accepted = CheckBox(this).apply { text = if (saving) "I choose this exact target/parent and accept non-atomic observed-save risks" else "I choose these observed-read semantics and content costs" }; form.full(accepted)
+        val dialog = AlertDialog.Builder(this).setTitle(if (saving) "Prepare exact observed save" else "Explicit observed editor / viewer")
+            .setView(ScrollView(this).apply { addView(form) }).setNegativeButton("Cancel", null)
+            .setPositiveButton(if (saving) "Prepare only" else "Open chosen observation") { _, _ ->
+                val bytes = cap.text.toString().toLongOrNull(); val chosen = kinds[interpretation.selectedItemPosition]
+                val mode = purposes[purpose.selectedItemPosition]; val count = scan.text.toString().toIntOrNull()
+                val maximum = 64L * 1024 * 1024 + if (mode == ObservedEditorPurpose.EDITABLE_DRAFT) 1 else 0
+                if (!accepted.isChecked || bytes == null || bytes <= 0 || (!saving && bytes > maximum) ||
+                    (saving && (count == null || count !in 1..100000))) {
+                    model.report(Failure(FailureCode.INVALID_INPUT, "Explicit valid bounds and choice required")); return@setPositiveButton
+                }
+                val source = ObservedPathSource(row.location, PathObservation.from(row), chosen)
+                val at = Instant.now()
+                if (document == null) {
+                    val request = ObservedReadRequest(source, at, bytes)
+                    io.launch { when (val result = app.editorScreens.prepareObserved(request, mode)) {
+                        is Outcome.Failed -> model.report(result.failure)
+                        is Outcome.Success -> onMain { launchEditor(result.value) }
+                    } }
+                } else {
+                    val actualParent = requireNotNull(parent)
+                    val consent = ObservedPathConsent(listOf(source), ObservedPathDirectory(actualParent.location, PathObservation.from(actualParent)),
+                        at, ObservedPathLimits(1, bytes, requireNotNull(count)), chosen)
+                    io.launch { when (val result = app.editorScreens.prepareObservedSave(document.handle, SavePolicy.EXPLICIT_NON_ATOMIC_RISK, consent)) {
+                        is Outcome.Failed -> model.report(result.failure)
+                        is Outcome.Success -> onMain { launchEditor(document.handle) } // Submission remains a separate actual-token confirmation.
+                    } }
+                }
+            }.create()
+        dialog.setOnShowListener { dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false
+            accepted.setOnCheckedChangeListener { _, checked -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = checked } }
+        showDialog(dialog)
     }
     private fun editorDocuments() {
         val editor = (application as FileXplorerApplication).editorScreens
