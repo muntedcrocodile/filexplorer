@@ -213,4 +213,18 @@ class LocalBackendDeviceTest : InstrumentationTestCase() {
         assertTrue(directory.list()!!.isEmpty())
     }
 
+    fun testOwnedReadCapturesBeforeOpenAndReleasesActualDescriptors() = runBlocking {
+        val file = File(directory, "owned-read").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val entry = value(backend.inspect(location(file)))
+        val request = ObservedReadRequest(ObservedPathSource(entry.location, PathObservation.from(entry)), java.time.Instant.now(), 10)
+        var actual: OwnedObservedRead? = null
+        value(workspace.openReadObserved(request) {
+            actual = it; assertEquals(ObservedReadState.OPENING, it.snapshot().state)
+            assertEquals(it.id, value(backend.inspectOwnedIo()).entries.single().read!!.id)
+        })
+        val buffer = ByteArray(8); assertEquals(3, actual!!.read(buffer)); assertEquals(-1, actual!!.read(buffer))
+        val receipt = value(actual!!.finish()); assertTrue(receipt.eofObserved); assertEquals(3L, receipt.observedBytes)
+        value(actual!!.closeAndJoin()); assertTrue(value(backend.inspectOwnedIo()).entries.isEmpty())
+    }
+
 }

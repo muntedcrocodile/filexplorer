@@ -150,4 +150,14 @@ class DocumentBackendDeviceTest : InstrumentationTestCase() {
         assertEquals(before, fixtureCall("fixture_observed_status").getInt("writes"))
     }
 
+    fun testOwnedRegularProviderReadHasActualRetainedHolderAndZeroByteEof() = runBlocking {
+        val entry = value(backend.create(location(ContractDocumentsProvider.ROOT), "owned-empty", CreationKind.EMPTY_FILE))
+        val request = ObservedReadRequest(ObservedPathSource(entry.location, PathObservation.from(entry)), java.time.Instant.now(), 10)
+        var actual: OwnedObservedRead? = null
+        value(workspace.openReadObserved(request) { actual = it; assertEquals(ObservedReadState.OPENING, it.snapshot().state) })
+        assertEquals(-1, actual!!.read(ByteArray(2)))
+        val receipt = value(actual!!.finish()); assertEquals(0L, receipt.observedBytes); assertEquals(1L, receipt.readCalls)
+        assertTrue(receipt.eofObserved); value(actual!!.closeAndJoin()); assertTrue(value(backend.inspectOwnedIo()).entries.isEmpty())
+    }
+
 }

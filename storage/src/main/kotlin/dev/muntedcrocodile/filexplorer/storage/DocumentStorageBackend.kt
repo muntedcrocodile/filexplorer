@@ -20,7 +20,7 @@ import java.util.concurrent.ConcurrentHashMap
 /** Exact persisted-grant SAF backend. IDs/URIs are never parsed as filesystem paths.
  * No generic provider has an object revision or conditional rename/delete operation.
  */
-class DocumentStorageBackend(private val resolver: ContentResolver) : StorageBackend {
+class DocumentStorageBackend(private val resolver: ContentResolver) : StorageBackend, OwnedIoInspection {
     override val id = "android-documents-v1"
     override fun accepts(location: Location) = location is Location.Document
     private val freshStages = ConcurrentHashMap<Location, StagedObject>()
@@ -247,7 +247,7 @@ class DocumentStorageBackend(private val resolver: ContentResolver) : StorageBac
     override suspend fun setModified(source: SourceObject, time: Instant): Outcome<DirectoryEntry> = noPosix(source.location)
     override suspend fun createLink(parent: Location, rawName: String, target: LinkTarget, guarantee: MutationGuarantee): Outcome<DirectoryEntry> = noPosix(parent)
     private fun noPosix(location: Location) = Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Document API has no POSIX/link/time setter", location))
-    override fun observedPathCapabilities() = setOf(ObservedPathVerb.READ, ObservedPathVerb.CREATE_FILE, ObservedPathVerb.WRITE_FRESH, ObservedPathVerb.REPLACE_FILE, ObservedPathVerb.RENAME, ObservedPathVerb.DELETE)
+    override fun observedPathCapabilities() = setOf(ObservedPathVerb.READ, ObservedPathVerb.READ_OWNED, ObservedPathVerb.CREATE_FILE, ObservedPathVerb.WRITE_FRESH, ObservedPathVerb.REPLACE_FILE, ObservedPathVerb.RENAME, ObservedPathVerb.DELETE)
     private val observedFreshDocs = ConcurrentHashMap<Location, ObservedPathOutput>()
     private suspend fun observedFile(source: ObservedPathSource, write: Boolean = false): Row {
         val loc = document(source.location); authorize(loc, write)
@@ -289,6 +289,35 @@ class DocumentStorageBackend(private val resolver: ContentResolver) : StorageBac
     private fun observedResult(actual: DirectoryEntry?, parent: DirectoryEntry?, checks: List<ObservedPathCheck>) =
         ObservedPathMutationReceipt(ObservedPathResult(actual?.let { ObservedPathSource(it.location, PathObservation.from(it)) },
             parent?.let { ObservedPathDirectory(it.location, PathObservation.from(it)) }, checks + listOf(ObservedPathCheck.GRANT_AND_ANCESTRY)))
+    private val ownedReads = OwnedIoRegistry(id)
+    override fun inspectOwnedIo(limit: Int) = ownedReads.inspectOwnedIo(limit)
+    override suspend fun openReadOwnedObserved(request: ObservedReadRequest, retain: (OwnedObservedRead) -> Unit): Outcome<Unit> {
+        val frozen = try { request.owned() } catch (_: Exception) { return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Invalid owned read request")) }
+        val location = frozen.source.location as? Location.Document
+            ?: return Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Owned SAF context unavailable"))
+        if (frozen.maxObservedBytes == 0L || frozen.offsetBytes != 0L || frozen.source.interpretation != ObservedPathInterpretation.REPORTED_REGULAR_FILE)
+            return Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Owned SAF read request unavailable"))
+        val slot = when (val r = ownedReads.reserve(OwnedIoOperation.READ)) { is Outcome.Success -> r.value; is Outcome.Failed -> return r }
+        val holder = object : OwnedObservedReadOwner(frozen, id, ownedReads, slot) {
+            val signal = android.os.CancellationSignal()
+            var parcel: ParcelFileDescriptor? = null
+            override suspend fun acquire(): DirectoryEntry {
+                val row = observedFile(frozen.source)
+                // Do not use providerIo/resourceIo lost-delivery cleanup. This actual task is
+                // retained and joined; capture returned PFD before any later query/suspension.
+                signal.throwIfCanceled()
+                parcel = resolver.openFileDescriptor(Uri.parse(location.documentUri), "r", signal)
+                    ?: fail(FailureCode.IO, "Provider returned no owned descriptor")
+                if (!S_ISREG(Os.fstat(parcel!!.fileDescriptor).st_mode)) unsupported("Owned SAF currently requires regular delivery FD; pipes/virtual unsupported")
+                return row.entry
+            }
+            override suspend fun readActual(buffer: ByteArray, length: Int): Int = Os.read(parcel!!.fileDescriptor, buffer, 0, length).let { if (it == 0) -1 else it }
+            override suspend fun inspectAfter(): DirectoryEntry { authorize(location); return query(location).entry }
+            override fun abortActual() { signal.cancel() }
+            override suspend fun closeActualAndJoin() { parcel?.close(); parcel = null }
+        }
+        return holder.open(retain)
+    }
     override suspend fun openReadObserved(source: ObservedPathSource, offset: Long): Outcome<ContentReader> = resourceIo { guarded(source.location) {
         if (offset != 0L) unsupported("Observed SAF reads are not resumable snapshots")
         observedFile(source)

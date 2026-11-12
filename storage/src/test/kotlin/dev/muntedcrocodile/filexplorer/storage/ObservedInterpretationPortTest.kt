@@ -8,7 +8,7 @@ import org.junit.Test
 class ObservedInterpretationPortTest {
     @Test fun newNonStrictAndStreamingDefaultsRefuseBeforeAndroidOrCallbacks() = runBlocking {
         val backend = LocalStorageBackend()
-        assertEquals(setOf(ObservedPathVerb.READ, ObservedPathVerb.CREATE_FILE, ObservedPathVerb.WRITE_FRESH,
+        assertEquals(setOf(ObservedPathVerb.READ, ObservedPathVerb.READ_OWNED, ObservedPathVerb.CREATE_FILE, ObservedPathVerb.WRITE_FRESH,
             ObservedPathVerb.REPLACE_FILE, ObservedPathVerb.RENAME, ObservedPathVerb.DELETE), backend.observedPathCapabilities())
         val location = Location.Remote(RemoteEndpoint(EndpointId("dav"), RemoteProtocol.HTTPS_WEBDAV, "example.invalid", 443), AbsolutePath("/root/"))
         val parent = ObservedPathDirectory(location, PathObservation("root", ObjectEvidence(null, null), EntryMetadata(type = Metadata.Reported(EntryType.DIRECTORY))))

@@ -31,6 +31,20 @@ abstract class OwnedObservedReadOwner(request: ObservedReadRequest,
             OwnedIoOperation.READ, null, state, state.request.source, null, state.request.source.location,
             state.state, if (state.state == ObservedReadState.CLOSE_FAILED) state.failure else null) }
     }
+    protected open fun classifyFailure(error: Exception): Failure = when (error) {
+        is StorageFailure -> error.failure
+        is SecurityException -> Failure(FailureCode.DENIED, "Owned read access denied")
+        is java.io.FileNotFoundException, is java.nio.file.NoSuchFileException -> Failure(FailureCode.NOT_FOUND, "Owned read object missing")
+        is java.nio.file.AccessDeniedException -> Failure(FailureCode.DENIED, "Owned read access denied")
+        is android.os.OperationCanceledException -> Failure(FailureCode.CANCELLED, "Owned provider read cancelled")
+        is android.system.ErrnoException -> Failure(when (error.errno) {
+            android.system.OsConstants.EACCES, android.system.OsConstants.EPERM -> FailureCode.DENIED
+            android.system.OsConstants.ENOENT -> FailureCode.NOT_FOUND
+            android.system.OsConstants.ELOOP -> FailureCode.UNSUPPORTED
+            else -> FailureCode.IO
+        }, "Owned read syscall refused")
+        else -> failed("Owned read operation failed")
+    }
     protected abstract suspend fun acquire(): DirectoryEntry
     protected abstract suspend fun readActual(buffer: ByteArray, length: Int): Int
     protected abstract suspend fun inspectAfter(): DirectoryEntry
@@ -57,7 +71,7 @@ abstract class OwnedObservedReadOwner(request: ObservedReadRequest,
         } catch (cancel: CancellationException) {
             abort(); withContext(NonCancellable) { closeAndJoin() }; throw cancel
         } catch (error: Exception) {
-            val reason = if (error is StorageFailure) error.failure else failed("Owned read acquisition failed")
+            val reason = classifyFailure(error)
             change { it.copy(failure = reason) }
             withContext(NonCancellable) { closeAndJoin() }
             return Outcome.Failed(reason)
@@ -112,7 +126,7 @@ abstract class OwnedObservedReadOwner(request: ObservedReadRequest,
             change { it.copy(state = ObservedReadState.FINISHED, receipt = receipt) }
             Outcome.Success(receipt)
         } catch (cancel: CancellationException) { throw cancel }
-        catch (error: Exception) { synchronized(lock) { poisoned = true }; val reason = if (error is StorageFailure) error.failure else failed("Owned post-read check failed")
+        catch (error: Exception) { synchronized(lock) { poisoned = true }; val reason = classifyFailure(error)
             change { it.copy(failure = reason) }; Outcome.Failed(reason) }
     }
     final override fun abort() {

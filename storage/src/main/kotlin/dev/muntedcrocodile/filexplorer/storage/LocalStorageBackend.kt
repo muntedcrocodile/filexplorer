@@ -18,7 +18,7 @@ import java.util.UUID
  * lstat + unlink/rename is a conditional syscall. Parents are pinned through /proc/self/fd.
  * Object evidence is scoped to this boot, avoiding accidental inode reuse across reboots.
  */
-class LocalStorageBackend(private val principalNames: PrincipalNames = AndroidPrincipalNames()) : StorageBackend {
+class LocalStorageBackend(private val principalNames: PrincipalNames = AndroidPrincipalNames()) : StorageBackend, OwnedIoInspection {
     override val id = "android-local-v1"
     private val bootId by lazy { runCatching { File("/proc/sys/kernel/random/boot_id").readText().trim() }.getOrElse { "process-${UUID.randomUUID()}" } }
     override fun accepts(location: Location) = location is Location.Local
@@ -623,7 +623,7 @@ class LocalStorageBackend(private val principalNames: PrincipalNames = AndroidPr
         // No symlink durability acknowledgement: a transfer must retain its source.
     }
 
-    override fun observedPathCapabilities() = setOf(ObservedPathVerb.READ, ObservedPathVerb.CREATE_FILE, ObservedPathVerb.WRITE_FRESH, ObservedPathVerb.REPLACE_FILE, ObservedPathVerb.RENAME, ObservedPathVerb.DELETE)
+    override fun observedPathCapabilities() = setOf(ObservedPathVerb.READ, ObservedPathVerb.READ_OWNED, ObservedPathVerb.CREATE_FILE, ObservedPathVerb.WRITE_FRESH, ObservedPathVerb.REPLACE_FILE, ObservedPathVerb.RENAME, ObservedPathVerb.DELETE)
     private fun observedAdmission() { if (retainedRenamePins.isNotEmpty()) fail(FailureCode.AMBIGUOUS_OUTCOME, "Prior descriptor ownership uncertain; observed mutation refused") }
     private fun observedEncoding(value: String) {
         try { Charsets.UTF_8.newEncoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
@@ -687,6 +687,51 @@ class LocalStorageBackend(private val principalNames: PrincipalNames = AndroidPr
             try { caller.ensureActive() } catch (cancel: CancellationException) { if (failure !is CancellationException) cancel.addSuppressed(java.io.IOException("Observed operation requires reconciliation")); throw cancel }
             throw failure
         }
+    }
+    private val ownedReads = OwnedIoRegistry(id)
+    override fun inspectOwnedIo(limit: Int) = ownedReads.inspectOwnedIo(limit)
+    override suspend fun openReadOwnedObserved(request: ObservedReadRequest, retain: (OwnedObservedRead) -> Unit): Outcome<Unit> {
+        val frozen = try { request.owned() } catch (_: Exception) { return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Invalid owned read request")) }
+        val location = frozen.source.location as? Location.Local
+            ?: return Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Owned Local context unavailable"))
+        val raw = location.navigationPath.value
+        val parts = raw.removePrefix("/").split('/')
+        if (frozen.maxObservedBytes == 0L || frozen.offsetBytes != 0L || frozen.source.interpretation != ObservedPathInterpretation.REPORTED_REGULAR_FILE ||
+            parts.size > 64 || parts.any { it.isEmpty() || it in setOf(".", "..") || '\u0000' in it })
+            return Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Owned Local read request unavailable"))
+        val slot = when (val r = ownedReads.reserve(OwnedIoOperation.READ)) { is Outcome.Success -> r.value; is Outcome.Failed -> return r }
+        val holder = object : OwnedObservedReadOwner(frozen, id, ownedReads, slot) {
+            val resources = ArrayList<() -> Unit>()
+            var fd: FileDescriptor? = null
+            fun adopt(rawFd: FileDescriptor): android.os.ParcelFileDescriptor {
+                resources += { Os.close(rawFd) }
+                if (type(Os.fstat(rawFd)) != EntryType.DIRECTORY) unsupported("Owned Local ancestry is not an ordinary directory")
+                val parcel = android.os.ParcelFileDescriptor.dup(rawFd)
+                resources += { parcel.close() }; return parcel
+            }
+            override suspend fun acquire(): DirectoryEntry {
+                fileObservation(frozen.source)
+                var parent = adopt(Os.open("/", O_RDONLY or O_NONBLOCK or O_NOFOLLOW or O_CLOEXEC, 0))
+                for (part in parts.dropLast(1)) parent = adopt(Os.open("/proc/self/fd/${parent.fd}/$part", O_RDONLY or O_NONBLOCK or O_NOFOLLOW or O_CLOEXEC, 0))
+                fd = Os.open("/proc/self/fd/${parent.fd}/${parts.last()}", O_RDONLY or O_NOFOLLOW or O_CLOEXEC or O_NONBLOCK, 0)
+                val opened = fd!!; resources += { Os.close(opened) }
+                val stat = Os.fstat(opened)
+                if (type(stat) != EntryType.REGULAR_FILE) unsupported("Owned Local reader requires regular file")
+                return entry(location, stat)
+            }
+            override suspend fun readActual(buffer: ByteArray, length: Int): Int = Os.read(fd!!, buffer, 0, length).let { if (it == 0) -1 else it }
+            override suspend fun inspectAfter(): DirectoryEntry {
+                val actual = entry(location, Os.fstat(fd!!)); checkAt(path(location), actual.evidence); return actual
+            }
+            override fun abortActual() { } // Actual regular/nonblocking read task is joined; no unsafe close/reused-FD retry.
+            override suspend fun closeActualAndJoin() {
+                var failed = false
+                for (close in resources.asReversed()) try { close() } catch (_: Exception) { failed = true }
+                if (failed) throw java.io.IOException("Owned Local descriptor close unconfirmed")
+                resources.clear(); fd = null
+            }
+        }
+        return holder.open(retain)
     }
     override suspend fun openReadObserved(source: ObservedPathSource, offset: Long): Outcome<ContentReader> = resourceIo { guarded(source.location) {
         if (offset != 0L) unsupported("Observed-path reads cannot resume a weak snapshot")
