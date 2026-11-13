@@ -85,4 +85,30 @@ class ArchivePrivateContentsTest {
             f.close()
         }catch(failure:Throwable){f.teardownUnknown();throw failure}
     }
+    @Test fun futureAdmissionBudgetChangesKeepEveryOriginalReservationAndArtifactUnchanged()=runBlocking {
+        val f=Fixture();val held=ArrayList<ArchivePrivateArtifact>()
+        suspend fun refused(){
+            val captures=f.captures.size
+            try{f.pool.produce("refused",1,1,f.budget(),{fail("No reservation callback beyond new aggregate limit")}){write(byteArrayOf(1))};fail("Future admission refused")}
+            catch(error:ArchiveException){assertEquals(ArchiveCode.LIMIT,error.code)}
+            assertEquals(captures,f.captures.size)
+        }
+        try{
+            val first=f.pool.produce("first",512L*1024,1024,f.budget(),{}){write(byteArrayOf(7))};held+=first
+            val original=first.source()
+            f.pool.setAdmissionBudget(256L*1024);refused()
+            assertEquals(original,first.source());assertEquals(512L*1024,f.pool.inspect().ok().entries.single().reservedBytes)
+            f.pool.setAdmissionBudget(2L*1024*1024)
+            val larger=Budget(ArchiveLimits(cacheBytes=2L*1024*1024),null)
+            val second=f.pool.produce("second",1536L*1024,1024,larger,{}){write(byteArrayOf(13))};held+=second
+            assertEquals(setOf(512L*1024,1536L*1024),f.pool.inspect().ok().entries.map{it.reservedBytes}.toSet())
+            f.pool.setAdmissionBudget(1024L*1024);refused();first.closeAndJoin().ok();refused()
+            assertEquals(1L,second.source().expected.sizeBytes.valueOrNull())
+            second.closeAndJoin().ok();assertTrue(f.pool.inspect().ok().entries.isEmpty())
+            f.pool.setAdmissionBudget(4L*1024*1024*1024)
+            val third=f.pool.produce("third",2L*1024*1024,1024,larger,{}){write(byteArrayOf(19))};held+=third
+            for(invalid in listOf(0L,4L*1024*1024*1024+1))try{f.pool.setAdmissionBudget(invalid);fail("Budget bounds") }catch(_:IllegalArgumentException){}
+            assertEquals(1L,third.source().expected.sizeBytes.valueOrNull());third.closeAndJoin().ok();f.close()
+        }catch(error:Throwable){held.forEach{it.closeAndJoin()};f.teardownUnknown();throw error}
+    }
 }

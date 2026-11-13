@@ -24,7 +24,7 @@ class ArchivePrivateSnapshot internal constructor(entries:List<ArchivePrivateFac
  * source facts, caller Boolean or public type grants App-cohort membership. The App
  * must supply its four already-issued namespaces BEFORE its Local router freezes. */
 class ArchivePrivateContents private constructor(private val namespaces:List<PrivateContentNamespace>,
-    private val maximum:Long,private val producerCaptured:(ArchivePrivateArtifact,PrivateContentProducer)->Unit,
+    private var maximum:Long,private val producerCaptured:(ArchivePrivateArtifact,PrivateContentProducer)->Unit,
     private val sealedCaptured:(ArchivePrivateArtifact,PrivateContentSeal)->Unit){
     private val lock=Any();private val slots=arrayOfNulls<ArchivePrivateArtifact>(namespaces.size)
     private var reserved=0L;private var stopped=false
@@ -40,6 +40,13 @@ class ArchivePrivateContents private constructor(private val namespaces:List<Pri
             require(owned.isNotEmpty())
             return ArchivePrivateContents(owned.toList(),maxCacheBytes,onProducerCaptured,onSealed).also(retain)
         }
+    }
+    /** Future aggregate admission only. The Root must use its SAME original pool;
+     * this changes no existing artifact cap, reservation, owner or IO authority.
+     * A lower budget may remain exceeded until actual positive disposition frees it. */
+    fun setAdmissionBudget(maxCacheBytes:Long){
+        require(maxCacheBytes in 1..4L*1024*1024*1024)
+        synchronized(lock){check(!stopped);maximum=maxCacheBytes}
     }
     internal suspend fun produce(rawName:String,maxBytes:Long,maxBorrowBytes:Long,budget:Budget,
         retain:(ArchivePrivateArtifact)->Unit,action:suspend ArchivePrivateArtifact.Writer.()->Unit):ArchivePrivateArtifact {
