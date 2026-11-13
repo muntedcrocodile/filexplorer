@@ -6,7 +6,7 @@ import java.io.IOException
 import java.util.Collections
 
 /** Canonical request facts only. Transport ownership grants no observed-path consent. */
-enum class CanonicalIoKind { INSPECT, PROPERTIES, PROTECTION, PARENT, CAPABILITIES, LIST, READ, CREATE, STAGE, WRITE, RELEASE_STAGE, REFUSAL_VALIDATION, REPLACE }
+enum class CanonicalIoKind { INSPECT, PROPERTIES, PROTECTION, PARENT, CAPABILITIES, LIST, READ, CREATE, STAGE, WRITE, RELEASE_STAGE, REFUSAL_VALIDATION, REPLACE, RENAME, DELETE }
 data class CanonicalIoRequest(val kind: CanonicalIoKind, val location: Location.Remote,
     val expected: ObjectEvidence? = null, val offsetBytes: Long? = null, val rawName: String? = null,
     val creationKind: CreationKind? = null, val operationId: String? = null,
@@ -29,10 +29,11 @@ data class CanonicalIoRequest(val kind: CanonicalIoKind, val location: Location.
         require(offsetBytes == null || (kind == CanonicalIoKind.READ && offsetBytes >= 0))
         require((kind == CanonicalIoKind.READ) == (offsetBytes != null))
         require((kind == CanonicalIoKind.CREATE) == (rawName != null && creationKind != null))
-        require(rawName == null || kind == CanonicalIoKind.CREATE)
+        require(rawName == null || kind in setOf(CanonicalIoKind.CREATE, CanonicalIoKind.RENAME))
+        require(kind != CanonicalIoKind.RENAME || rawName != null)
         require(creationKind == null || kind == CanonicalIoKind.CREATE)
         rawName?.let { text(it); require(it.isNotEmpty() && it !in setOf(".", "..") && '\u0000' !in it) }
-        require(expected == null || kind in setOf(CanonicalIoKind.READ, CanonicalIoKind.REFUSAL_VALIDATION, CanonicalIoKind.REPLACE))
+        require(expected == null || kind in setOf(CanonicalIoKind.READ, CanonicalIoKind.REFUSAL_VALIDATION, CanonicalIoKind.REPLACE, CanonicalIoKind.RENAME, CanonicalIoKind.DELETE))
         require((kind in setOf(CanonicalIoKind.WRITE, CanonicalIoKind.RELEASE_STAGE)) == (stage != null))
         require(resume == null || kind == CanonicalIoKind.WRITE)
         require(kind !in setOf(CanonicalIoKind.STAGE, CanonicalIoKind.WRITE, CanonicalIoKind.RELEASE_STAGE, CanonicalIoKind.REPLACE) || operationId != null)
@@ -48,10 +49,10 @@ data class CanonicalIoRequest(val kind: CanonicalIoKind, val location: Location.
     }
     internal val operation: OwnedIoOperation get() = when(kind) {
         CanonicalIoKind.READ -> OwnedIoOperation.READ
-        CanonicalIoKind.CREATE, CanonicalIoKind.STAGE, CanonicalIoKind.WRITE, CanonicalIoKind.RELEASE_STAGE, CanonicalIoKind.REPLACE -> OwnedIoOperation.WRITER_PREFLIGHT
+        CanonicalIoKind.CREATE, CanonicalIoKind.STAGE, CanonicalIoKind.WRITE, CanonicalIoKind.RELEASE_STAGE, CanonicalIoKind.REPLACE, CanonicalIoKind.RENAME, CanonicalIoKind.DELETE -> OwnedIoOperation.WRITER_PREFLIGHT
         else -> OwnedIoOperation.OTHER
     }
-    internal val effect: Boolean get() = kind in setOf(CanonicalIoKind.CREATE, CanonicalIoKind.STAGE, CanonicalIoKind.WRITE, CanonicalIoKind.REPLACE)
+    internal val effect: Boolean get() = kind in setOf(CanonicalIoKind.CREATE, CanonicalIoKind.STAGE, CanonicalIoKind.WRITE, CanonicalIoKind.REPLACE, CanonicalIoKind.RENAME, CanonicalIoKind.DELETE)
     override fun toString() = "CanonicalIoRequest(kind=$kind, protocol=${location.endpoint.protocol})"
 }
 data class CanonicalIoFact(val owner: OwnedIoOwnerId, val backendId: String, val request: CanonicalIoRequest,

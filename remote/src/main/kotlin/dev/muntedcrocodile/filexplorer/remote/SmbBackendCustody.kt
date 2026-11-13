@@ -31,17 +31,25 @@ internal class SmbBackendLease(private val registry: OwnedIoRegistry, private va
     @Volatile private var failure: Failure? = null
     @Volatile var actual: SmbConnection? = null
         private set
+    @Volatile private var canonicalRetirement: (suspend () -> Unit)? = null
     init { registry.attach(slot) { OwnedIoCustodyFact(slot.id, backendId, kind, operationId, null,
         source, parent, attribution, phase, failure) } }
     fun attach(c: SmbConnection) { check(actual == null); actual = c; phase = ObservedReadState.OPEN }
+    fun bindCanonicalRetirement(retire: suspend () -> Unit) {
+        check(actual == null && canonicalRetirement == null); canonicalRetirement = retire
+    }
     fun failed() { failure = Failure(FailureCode.AMBIGUOUS_OUTCOME, "SMB preflight/local retirement remains unconfirmed"); phase = ObservedReadState.CLOSE_FAILED }
     suspend fun close() = withContext(NonCancellable) { closing.withLock {
         if (phase == ObservedReadState.CLOSED) return@withLock
         if (phase == ObservedReadState.CLOSE_FAILED) throw SmbIoException(failure!!)
         phase = ObservedReadState.CLOSING
         try {
-            val c = actual ?: run { failed(); throw SmbIoException(failure!!) }
-            retireSmb(c)
+            val canonical = canonicalRetirement
+            if(canonical != null) canonical()
+            else {
+                val c = actual ?: run { failed(); throw SmbIoException(failure!!) }
+                retireSmb(c)
+            }
             resources.clear(); phase = ObservedReadState.CLOSED; registry.closed(slot)
         } catch (error: Throwable) { failed(); throw error }
     } }

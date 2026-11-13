@@ -62,14 +62,49 @@ class SmbClientOpeningTest {
         try{SmbConnection.owned(profile,{},held,opening){fail("No constructor")};fail("Stopped") }catch(_:IOException){}
         withTimeout(3000){opening.retire()};assertEquals(0,allocations.get());assertEquals(0,held.size())
     }
-    @Test fun canonicalDefaultGuardsDoNotAllocateLegacyObservedClients()=runBlocking {
+    @Test fun strictInterpretationStillDoesNotAllocateLegacyObservedClients()=runBlocking {
         val backend=SmbStorageBackend.configuredCanonical(listOf(profile));val loc=Location.Remote(profile.endpoint,AbsolutePath("/input"))
-        val source=ObservedPathSource(loc,PathObservation("input",ObjectEvidence(null,null),EntryMetadata()),ObservedPathInterpretation.SMB_NON_REPARSE_DISK_FILE)
+        val source=ObservedPathSource(loc,PathObservation("input",ObjectEvidence(null,null),EntryMetadata()),ObservedPathInterpretation.REPORTED_REGULAR_FILE)
         try{
-            assertTrue(backend.observedPathCapabilities().isEmpty())
+            assertTrue(ObservedPathVerb.READ_OWNED in backend.observedPathCapabilities())
             assertEquals(FailureCode.UNSUPPORTED,(backend.openReadObserved(source,0) as Outcome.Failed).failure.code)
             assertEquals(FailureCode.UNSUPPORTED,(backend.openReadOwnedObserved(ObservedReadRequest(source,java.time.Instant.EPOCH,10)){fail("No legacy holder")} as Outcome.Failed).failure.code)
             assertTrue((backend.inspectOwnedIo(10) as Outcome.Success).value.entries.isEmpty());assertEquals(0,backend.activeConnectionCount)
         }finally{backend.close()}
     }
+    @Test fun observedOpeningAbortBeforeAcquireCreatesNoCanonicalSocket()=runBlocking {
+        val allocations=AtomicInteger();val transport=SmbOwnedCustody(64){allocations.incrementAndGet();error("No socket allocation")}
+        val backend=SmbStorageBackend.canonicalForTests(listOf(profile),SmbStorageBackend.CanonicalTestHooks(transport))
+        val loc=Location.Remote(profile.endpoint,AbsolutePath("/input"))
+        val source=ObservedPathSource(loc,PathObservation("input",ObjectEvidence(null,null),EntryMetadata()),ObservedPathInterpretation.SMB_NON_REPARSE_DISK_FILE)
+        var actual:OwnedObservedRead?=null
+        try{
+            val result=backend.openReadOwnedObserved(ObservedReadRequest(source,java.time.Instant.EPOCH,16)){kept->
+                actual=kept;assertEquals(ObservedReadState.OPENING,kept.snapshot().state)
+                assertEquals(kept.id,(backend.inspectOwnedIo(10) as Outcome.Success).value.entries.single().read!!.id);kept.abort()
+            }
+            assertTrue(result is Outcome.Failed);assertEquals(ObservedReadState.CLOSED,actual!!.snapshot().state)
+            assertEquals(0,allocations.get());assertTrue((backend.inspectOwnedIo(10) as Outcome.Success).value.entries.isEmpty())
+        }finally{backend.close()}
+    }
+    @Test fun cancelledActualWriterPreflightKeepsSameConstructorAndJoinsWithoutEffect()=runBlocking {
+        val raw=Probe();val transport=SmbOwnedCustody(64){raw};val captured=java.util.concurrent.CopyOnWriteArrayList<SmbConnection>()
+        val entered=CompletableDeferred<Unit>();val release=CompletableDeferred<Unit>()
+        val hooks=SmbStorageBackend.CanonicalTestHooks(transport,{c,_->captured+=c;assertSame(c,transport.connections().single())},{withContext(NonCancellable){entered.complete(Unit);release.await()}})
+        val backend=SmbStorageBackend.canonicalForTests(listOf(profile),hooks)
+        val loc=Location.Remote(profile.endpoint,AbsolutePath("/chosen"))
+        val parent=ObservedPathDirectory(loc,PathObservation("chosen",ObjectEvidence(null,null),EntryMetadata(type=Metadata.Reported(EntryType.DIRECTORY))))
+        val request=ObservedPathCreateRequest(parent,"new","original-operation",ObservedPathInterpretation.SMB_NON_REPARSE_DISK_FILE,32,64)
+        val original=CancellationException("Original SMB preflight cancellation");var caught:Throwable?=null;var outputs=0
+        try{
+            val caller=launch{try{backend.openCreateObserved(request){outputs++};fail("Cancelled preflight")}catch(e:CancellationException){caught=e;throw e}}
+            withTimeout(3000){entered.await()};assertSame(captured.single(),transport.connections().single())
+            assertEquals(2,(backend.inspectOwnedIo(10) as Outcome.Success).value.entries.size)
+            caller.cancel(original);release.complete(Unit);withTimeout(3000){caller.join()}
+            assertTrue(generateSequence(caught){it.cause}.any{it===original});assertEquals(0,outputs);assertEquals(1,raw.closes.get())
+            assertTrue((backend.inspectOwnedIo(10) as Outcome.Success).value.entries.isEmpty())
+            val fact=(backend.inspectCanonicalIo(10) as Outcome.Success).value.effects.single();assertEquals("original-operation",fact.request.operationId);assertNull(fact.returnedAddress)
+        }finally{release.complete(Unit);backend.close();raw.teardown()}
+    }
+
 }
