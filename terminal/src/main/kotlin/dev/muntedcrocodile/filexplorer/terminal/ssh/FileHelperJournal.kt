@@ -15,7 +15,7 @@ import java.util.Collections
  * parent; no public UI File/Location constructor. All methods doing IO run on an IO owner.
  * Store lock contains only validation/fs IO, never issuer/caller/network callbacks. */
 internal class FileHelperJournal internal constructor(private val parent: Path, private val opening: HelperJournalOpening,
-    private val fixture: Boolean, private val fault: (CommitPoint)->Unit) : SshAdmissionJournal {
+    private val fixture: Boolean, private val fault: (CommitPoint)->Unit) : HelperJournalStore {
     internal enum class CommitPoint { TEMP_FORCED, RENAMED, DIRECTORY_FORCED }
     private val directory=parent.resolve("terminal-ssh-owner")
     private val anchor=parent.resolve("terminal-ssh-owner.anchor")
@@ -55,14 +55,14 @@ internal class FileHelperJournal internal constructor(private val parent: Path, 
             }
         }catch(e:Exception){throw IOException("Helper state blocked; no reset",e)}
     }
-    fun snapshot():HelperRecoverySnapshot=synchronized(mutex){
+    override fun snapshot():HelperRecoverySnapshot=synchronized(mutex){
         HelperRecoverySnapshot(revision,Collections.unmodifiableList(records.values.toList()),poisoned)
     }
     /** Pure fail-closed gate on THIS actual shared store. No FS/mutex acquisition on
      * current-authority paths; one cohort's poison immediately blocks all cohorts.
      * This is neither a persistence receipt nor authority to reconstruct an owner. */
-    internal fun allowsNewControl():Boolean = !poisoned&&!closed
-    fun transact(expectedRevision:Long,record:HelperJournalRecord):HelperPersistResult {
+    override fun allowsNewControl():Boolean = !poisoned&&!closed
+    override fun transact(expectedRevision:Long,record:HelperJournalRecord):HelperPersistResult {
         // Own a possibly adversarial caller collection BEFORE the store mutex/aggregate.
         val owned=try{HelperJournalRecords.freeze(record)}catch(_:Exception){return HelperPersistResult.RefusedNoWrite("Invalid bounded helper metadata")}
         return synchronized(mutex){
@@ -94,7 +94,7 @@ internal class FileHelperJournal internal constructor(private val parent: Path, 
             is HelperPersistResult.Uncertain->Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Helper journal uncertain; original custody held"))
         }
     }
-    fun closeLocalLock():HelperJournalCloseResult=synchronized(mutex){
+    override fun closeLocalLock():HelperJournalCloseResult=synchronized(mutex){
         if(closed)return HelperJournalCloseResult.ReleasedLocalLock
         if(poisoned||records.values.any{holds(it)})return HelperJournalCloseResult.Held
         if(opening.closeStoreExclusion()) {closed=true;HelperJournalCloseResult.ReleasedLocalLock} else {poisoned=true;HelperJournalCloseResult.Held}

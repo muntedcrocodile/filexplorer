@@ -33,7 +33,7 @@ class SshHelperOwner internal constructor(private val routes:SshRouteAuthority,
         val size:TerminalSize,val allocation:Any):HelperOpenToken,HelperSessionPort {
         var status:HelperAdmissionStatus=HelperAdmissionStatus.Admitted
         val complete=CompletableDeferred<Outcome<HelperAdmission>>()
-        var identity:HelperIdentity?=null;var record:HelperJournalRecord.Open?=null;var journal:FileHelperJournal?=null
+        var identity:HelperIdentity?=null;var record:HelperJournalRecord.Open?=null;var journal:HelperJournalStore?=null
         @Volatile var channel:HelperOwnerChannel?=null;val custody=HelperChannelCustody();var workerFinished=false
         var prefix:HelperIngressReceipt?=null;var admission:Admission?=null
         @Volatile var outer:ByteArray?=null;var clientNonce:ByteArray?=null;@Volatile var epoch=false;@Volatile var pty=false;@Volatile var parentExited=false;@Volatile var framing=true;@Volatile var control=true;@Volatile var rawOnly=false

@@ -10,9 +10,11 @@ import java.util.IdentityHashMap
 import java.util.Collections
 
 /** Actual native member resources. No path, raw FD or release/reset capability in facts. */
-data class HelperMemberJournalFacts(val phase:String,val retainedResources:Int,val uncertainResources:Int,val ownerRetained:Boolean,val hasPrimaryFailure:Boolean)
+data class HelperMemberJournalFacts(val identity:Long,val phase:String,val retainedResources:Int,val uncertainResources:Int,val ownerRetained:Boolean,val hasPrimaryFailure:Boolean,val published:Boolean)
 class HelperMemberJournalOpening internal constructor(private val modes:HelperJournalModeClaims,
     private val closeFile:(PrivateIoFileOpening)->Outcome<Unit> = {it.close()}) {
+    private val identity=identities.updateAndGet{check(it<Long.MAX_VALUE);it+1}
+    internal companion object{private val identities=java.util.concurrent.atomic.AtomicLong()}
     private class Resource {var close:(()->Outcome<Unit>)?=null;var attempted=false;var unknown=false}
     private val monitor=Any()
     private val resources=IdentityHashMap<Resource,Resource>()
@@ -21,17 +23,19 @@ class HelperMemberJournalOpening internal constructor(private val modes:HelperJo
     private var journal:MemberHelperJournal?=null
     private var directory:PrivateIoMember?=null
     private var phase="CAPTURED"
+    private var everPublished=false
     private var mode=false
     private var primary:Throwable?=null
     internal fun hasFailure()=synchronized(monitor){primary!=null}
-    fun snapshot()=synchronized(monitor){HelperMemberJournalFacts(phase,resources.size,resources.values.count{it.unknown},owner!=null,primary!=null)}
+    fun snapshot()=synchronized(monitor){HelperMemberJournalFacts(identity,phase,resources.size,resources.values.count{it.unknown},owner!=null,primary!=null,everPublished)}
     internal fun reserveMode():Boolean {
-        if(!modes.reserveMember(this))return false
-        synchronized(monitor){check(!mode&&phase=="CAPTURED");mode=true;phase="OPENING"};return true
+        synchronized(monitor){if(mode||phase!="CAPTURED")return false;phase="RESERVING"}
+        if(!modes.reserveMember(this)){synchronized(monitor){phase="CAPTURED"};return false}
+        synchronized(monitor){check(!mode&&phase=="RESERVING");mode=true;phase="OPENING"};return true
     }
     internal fun attach(actual:MemberHelperJournal)=synchronized(monitor){check(journal==null&&phase=="OPENING");journal=actual}
     internal fun failed(original:Throwable)=synchronized(monitor){if(primary==null)primary=original;phase="HELD"}
-    internal fun published()=synchronized(monitor){check(phase=="OPENING");phase="OPEN"}
+    internal fun published()=synchronized(monitor){check(phase=="OPENING");everPublished=true;phase="OPEN"}
     private fun reserve()=synchronized(monitor){check(phase in setOf("OPENING","OPEN")&&resources.size<16);Resource().also{resources[it]=it}}
     private fun settle(row:Resource){
         val action=synchronized(monitor){check(resources[row]===row&&!row.attempted);row.attempted=true;row.close}
@@ -70,7 +74,10 @@ class HelperMemberJournalOpening internal constructor(private val modes:HelperJo
     suspend fun closeAndJoin():HelperShutdownDisposition=withContext(Dispatchers.IO){
         val actual=synchronized(monitor){journal}
         if(actual!=null){if(actual.closeLocalLock()==HelperJournalCloseResult.ReleasedLocalLock)HelperShutdownDisposition.ReleasedLocalReferences else HelperShutdownDisposition.HeldUnknown}
-        else if(synchronized(monitor){phase=="CAPTURED"&&!mode&&resources.isEmpty()&&owner==null})HelperShutdownDisposition.ReleasedLocalReferences
+        else if(synchronized(monitor){
+            if(phase=="CLOSED")true
+            else if(phase=="CAPTURED"&&!mode&&resources.isEmpty()&&owner==null){phase="CLOSED";true}else false
+        })HelperShutdownDisposition.ReleasedLocalReferences
         else HelperShutdownDisposition.HeldUnknown
     }
     private fun held()=Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original helper resource remains held"))
@@ -79,7 +86,7 @@ class HelperMemberJournalOpening internal constructor(private val modes:HelperJo
 /** Same v1 metadata/anchor, Native member IO only. It supplies no mapped lease,
  * custodian continuity, remote exit or recovery authority. */
 internal class MemberHelperJournal private constructor(private val parent:PrivateIoMember,
-    private val opening:HelperMemberJournalOpening):SshAdmissionJournal {
+    private val opening:HelperMemberJournalOpening):HelperJournalStore {
     private val serial=Any()
     private var records:Map<String,HelperJournalRecord> = emptyMap()
     private var revision=0L
@@ -138,13 +145,14 @@ internal class MemberHelperJournal private constructor(private val parent:Privat
         opening.force(member)
     }
     private fun writeState(value:Map<String,HelperJournalRecord>,revision:Long)=write(directory,"state-v1.next","state-v1.bin",HelperJournalImageCodec.encode(value,revision))
-    fun snapshot()=synchronized(serial){HelperRecoverySnapshot(revision,Collections.unmodifiableList(records.values.toList()),poisoned)}
-    fun allowsNewControl()=!poisoned&&!closed&&!stopping&&!opening.hasFailure()
-    fun transact(expectedRevision:Long,record:HelperJournalRecord):HelperPersistResult {
+    override fun snapshot()=synchronized(serial){HelperRecoverySnapshot(revision,Collections.unmodifiableList(records.values.toList()),poisoned)}
+    override fun allowsNewControl()=!poisoned&&!closed&&!stopping&&!opening.hasFailure()
+    override fun transact(expectedRevision:Long,record:HelperJournalRecord):HelperPersistResult {
         val owned=try{HelperJournalRecords.freeze(record)}catch(_:Exception){return HelperPersistResult.RefusedNoWrite("Invalid helper metadata")}
         return synchronized(serial){
             if(!allowsNewControl())return@synchronized HelperPersistResult.Uncertain(revision)
-            if(expectedRevision!=revision||revision==Long.MAX_VALUE)return@synchronized HelperPersistResult.RefusedNoWrite("Helper revision differs/exhausted")
+            if(expectedRevision!=revision)return@synchronized HelperPersistResult.RefusedNoWrite("Helper local revision changed")
+            if(revision==Long.MAX_VALUE)return@synchronized HelperPersistResult.RefusedNoWrite("Helper revision exhausted")
             val candidate=try{
                 require(owned.key in records||records.size<HelperJournalImageCodec.MAX_RECORDS)
                 LinkedHashMap(records).also{it[owned.key]=HelperJournalRecords.advance(records[owned.key],owned);HelperJournalImageCodec.encode(it,revision+1)}
@@ -161,7 +169,7 @@ internal class MemberHelperJournal private constructor(private val parent:Privat
             is HelperPersistResult.Uncertain->Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original helper journal remains held"))
         }
     }
-    fun closeLocalLock():HelperJournalCloseResult=synchronized(serial){
+    override fun closeLocalLock():HelperJournalCloseResult=synchronized(serial){
         if(closed)return@synchronized HelperJournalCloseResult.ReleasedLocalLock
         if(poisoned||opening.hasFailure()||records.values.any(HelperJournalImageCodec::holds))return@synchronized HelperJournalCloseResult.Held
         stopping=true

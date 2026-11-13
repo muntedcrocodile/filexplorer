@@ -8,6 +8,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.nio.file.Path
+import dev.muntedcrocodile.filexplorer.storage.PrivateIoMember
 import java.util.IdentityHashMap
 
 /** Requested-only Application singleton. A file-runtime reopen may register a distinct
@@ -29,7 +30,7 @@ class ApplicationHelperOwners private constructor(private val journals:HelperJou
         domains[routes]=Domain(deployments,owner);Outcome.Success(owner)
     }
     fun storeCustody():HelperStoreCustody=journals.custody() // inspection only; never opens storage
-    suspend fun inspectRecovery():TerminalRecoveryState = when(val loaded=journals.requested()){
+    suspend fun inspectRecovery():TerminalRecoveryState = withContext(Dispatchers.IO){when(val loaded=journals.requested()){
         is Outcome.Failed->TerminalRecoveryState.Blocked("Private helper owner opening/root remains held; no reset")
         is Outcome.Success->{val snapshot=loaded.value.snapshot()
             if(snapshot.poisoned)TerminalRecoveryState.Blocked("Private helper journal uncertain; original records retained")
@@ -38,6 +39,7 @@ class ApplicationHelperOwners private constructor(private val journals:HelperJou
                 (r as? HelperJournalRecord.Directory)?.finalBody?.substringBefore(',')?.takeIf{it in setOf("APPLIED","FAILED","CANCELLED","REJECTED")},
                 (r as? HelperJournalRecord.Directory)?.consumed?:false)})
         }
+    }
     }
     suspend fun shutdownDisposition():HelperShutdownDisposition {
         val owned=synchronized(gate){stopped=true;domains.values.map{it.owner}}
@@ -48,22 +50,32 @@ class ApplicationHelperOwners private constructor(private val journals:HelperJou
         return journals.closeDisposition()
     }
     companion object {
+        /** Pure construction from an actual original member; capture the actual opening
+         * BEFORE any helper store/metadata/descriptor effect. No Context/path fallback. */
+        fun usingMember(member:PrivateIoMember,ui:CoroutineDispatcher,scope:CoroutineScope,
+            retainOpening:(HelperMemberJournalOpening)->Unit):ApplicationHelperOwners {
+            val opening=HelperMemberJournalOpening(HelperJournalModeClaims.process)
+            retainOpening(opening) // outside all provider/store/route monitors
+            return ApplicationHelperOwners(MemberJournals(member,opening),ui,scope,HelperOwnerChannelFactory.production())
+        }
         internal fun fixture(root:Path,ui:CoroutineDispatcher,scope:CoroutineScope,channels:HelperOwnerChannelFactory,
             opening:HelperJournalOpeningOwner=HelperJournalOpeningOwner.fixture()):ApplicationHelperOwners=
             ApplicationHelperOwners(FixtureJournals(root,opening),ui,scope,channels)
     }
 }
 internal interface HelperJournalProvider {
-    suspend fun requested():Outcome<FileHelperJournal>
+    suspend fun requested():Outcome<HelperJournalStore>
     fun inherited():Boolean
     suspend fun closeDisposition():HelperShutdownDisposition
     fun custody():HelperStoreCustody
 }
 private abstract class SharedJournals:HelperJournalProvider {
-    private val gate=Mutex();private var ready:Outcome<FileHelperJournal>?=null;private var closed=false
+    private val gate=Mutex();private var ready:Outcome<HelperJournalStore>?=null;private var closed=false
     @Volatile private var inherited=false
-    protected abstract suspend fun openActual():Outcome<FileHelperJournal>
-    override suspend fun requested():Outcome<FileHelperJournal> = withContext(NonCancellable+Dispatchers.IO){gate.withLock{
+    protected abstract suspend fun openActual():Outcome<HelperJournalStore>
+    protected open suspend fun closeUnpublished():HelperShutdownDisposition=HelperShutdownDisposition.ReleasedLocalReferences
+    protected open suspend fun closeFailed():HelperShutdownDisposition=HelperShutdownDisposition.HeldUnknown
+    override suspend fun requested():Outcome<HelperJournalStore> = withContext(NonCancellable+Dispatchers.IO){gate.withLock{
         ready?.let{return@withLock it}
         if(closed)return@withLock Outcome.Failed(Failure(FailureCode.DENIED,"Helper store admission stopped; no new opening"))
         openActual().also{result->
@@ -81,10 +93,28 @@ private abstract class SharedJournals:HelperJournalProvider {
     override fun inherited()=inherited
     override suspend fun closeDisposition():HelperShutdownDisposition=withContext(NonCancellable+Dispatchers.IO){gate.withLock{
         closed=true // even an unused facade cannot later acquire storage after released shutdown
-        when(val r=ready){null->HelperShutdownDisposition.ReleasedLocalReferences
-            is Outcome.Failed->HelperShutdownDisposition.HeldUnknown
+        when(val r=ready){null->closeUnpublished()
+            is Outcome.Failed->closeFailed()
             is Outcome.Success->if(r.value.closeLocalLock()==HelperJournalCloseResult.ReleasedLocalLock)HelperShutdownDisposition.ReleasedLocalReferences else HelperShutdownDisposition.HeldUnknown}
     }}
+}
+private class MemberJournals(private val member:PrivateIoMember,private val opening:HelperMemberJournalOpening):SharedJournals(){
+    private var attempted=false
+    private var originalFailure:Throwable?=null
+    override suspend fun openActual():Outcome<HelperJournalStore> {
+        if(attempted)return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original native helper opening remains held; no replay"))
+        attempted=true
+        try{return Outcome.Success(MemberHelperJournal.openOwned(member,opening){})}
+        catch(original:CancellationException){originalFailure=original;throw original}
+        catch(original:Throwable){originalFailure=original;return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original native helper journal opening remains held"))}
+    }
+    override suspend fun closeUnpublished()=opening.closeAndJoin()
+    override suspend fun closeFailed()=opening.closeAndJoin()
+    override fun custody():HelperStoreCustody {
+        val facts=opening.snapshot()
+        return HelperStoreCustody(false,listOf(HelperStoreOpening(facts.identity,facts.retainedResources+if(facts.ownerRetained)1 else 0,
+            facts.uncertainResources,facts.hasPrimaryFailure,facts.published,facts.phase!="CLOSED")))
+    }
 }
 private class AndroidJournals(context:Context):SharedJournals(){
     // Actual opening owner is strongly retained BEFORE Android root/FS preparation.
@@ -95,7 +125,7 @@ private class AndroidJournals(context:Context):SharedJournals(){
 }
 private class FixtureJournals(private val root:Path,private val openings:HelperJournalOpeningOwner):SharedJournals(){
     override fun custody()=storeFacts(false,openings)
-    override suspend fun openActual():Outcome<FileHelperJournal> =when(val r=openings.open(root)){
+    override suspend fun openActual():Outcome<HelperJournalStore> =when(val r=openings.open(root)){
         is HelperJournalOpenResult.Ready->Outcome.Success(r.journal)
         is HelperJournalOpenResult.Held->Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Owned fixture opening held"))
         is HelperJournalOpenResult.RefusedNoAllocation->Outcome.Failed(Failure(FailureCode.IO,"Owned fixture opening capacity"))
