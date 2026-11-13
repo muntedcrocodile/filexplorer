@@ -3,6 +3,9 @@ import dev.muntedcrocodile.filexplorer.core.*
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
 import org.junit.Test
 import java.nio.file.Files
@@ -65,5 +68,18 @@ class PrivateArchiveTreeTest {
   }}
   assertTrue(w.snapshot().sealedAndClosed);assertTrue(w.snapshot().closeConfirmed)
   assertEquals(1,p.snapshot().sealedFiles);p.freezeAndJoin().ok()
+ }}
+ @Test fun blockedActualSealHasResponsiveFactsAndAbortWithoutConcurrentRawClose()=runBlocking{fixture{ns,_,_,_->
+  val p=ns.begin("tree",limits()){};val w=p.file(p.root,"actual",1){};w.write(byteArrayOf(7))
+  val entered=CountDownLatch(1);val release=CountDownLatch(1)
+  val sealing=async(Dispatchers.IO){try{w.sealAndClose{entered.countDown();check(release.await(5,TimeUnit.SECONDS))};false}catch(_:Exception){true}}
+  try{
+   assertTrue(entered.await(5,TimeUnit.SECONDS))
+   assertTrue(w.snapshot().acquisitionDelivered);assertFalse(w.snapshot().closeConfirmed)
+   w.abort();assertEquals(PrivateArchiveTreeState.UNKNOWN,p.snapshot().state)
+   assertTrue(p.freezeAndJoin() is Outcome.Failed);assertFalse(w.snapshot().closeConfirmed)
+   release.countDown();assertTrue(sealing.await());w.closeAndJoin().ok();assertTrue(w.snapshot().closeConfirmed)
+   assertFalse(w.snapshot().sealedAndClosed);p.freezeAndJoin().ok()
+  }finally{release.countDown()}
  }}
 }
