@@ -65,7 +65,7 @@ class ResidentRuntimeAssemblyTest {
    val id=original.snapshot()!!.id
    val row=dev.muntedcrocodile.filexplorer.workspace.WorkspaceRecord()
    view.commit(row)
-   val fake=ApplicationInfrastructure.Borrow(ApplicationInfrastructure.Generation(capsule),first.root,first.connections,first.remotes,first.privateDirectories)
+   val fake=ApplicationInfrastructure.Borrow(first.generation,first.root,first.connections,first.remotes,first.privateDirectories)
    try{original.borrow(fake,{_,_->error("No factory before registry membership")}){};fail("Unregistered generation") }catch(_:IllegalStateException){}
    try{capsule.release(first.generation);fail("Actual workspace view still held") }catch(_:IllegalStateException){}
    view.close();view.close()

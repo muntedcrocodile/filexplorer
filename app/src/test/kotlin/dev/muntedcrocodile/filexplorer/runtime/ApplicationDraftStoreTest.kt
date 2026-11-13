@@ -20,6 +20,8 @@ class ApplicationDraftStoreTest {
   var lease:ApplicationResidentJobs.Lease?=null;var view:DraftStore?=null
   try{
    lease=resident.borrow(borrow,JobPolicy(),custody,{emptyList()}){}
+   val copy=ApplicationInfrastructure.Borrow(borrow.generation,borrow.root,borrow.connections,borrow.remotes,borrow.privateDirectories)
+   try{owner.residentDrafts.borrow(copy,lease){};fail("Caller-constructed Borrow") }catch(_:IllegalStateException){}
    view=owner.residentDrafts.borrow(borrow,lease){}
    val first=view;val firstLease=lease;val id=owner.residentDrafts.snapshot()!!.id
    val input=view.stageOwned("original Native".toByteArray()){}

@@ -23,6 +23,9 @@ class ApplicationResidentJobsTest {
   val f=Fixture();val first=f.owner.borrow{};val resident=f.owner.residentJobs
   var lease:ApplicationResidentJobs.Lease?=null;var current=first
   try{
+   val fake=ApplicationInfrastructure.Borrow(first.generation,first.root,first.connections,first.remotes,first.privateDirectories)
+   try{resident.borrow(fake,JobPolicy(),f.custody,{error("No caller-field factory")}){error("No copied-borrow lease")};fail("Same generation and fields are not an issued Borrow") }catch(_:IllegalStateException){}
+   assertNull(resident.openingSnapshot());assertFalse(Files.exists(f.path.resolve("runtime/jobs/jobs.bin")))
    val policy=JobPolicy();lease=resident.borrow(first,policy,f.custody,{emptyList()}){}
    val original=resident.primaryLease();val registry=resident.registry();val local=f.owner.localPort(first.generation)
    assertTrue(local.supportsPrivateOwnedStrictRead());assertSame(policy,lease.policy)

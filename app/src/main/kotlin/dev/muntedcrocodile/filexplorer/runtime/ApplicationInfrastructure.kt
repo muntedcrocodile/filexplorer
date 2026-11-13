@@ -36,6 +36,7 @@ internal class ApplicationInfrastructure(
         val connections:Connections,val remotes:RuntimeRemotes,val privateDirectories:Map<String,PrivateIoMember>)
     private val serial=Mutex();private val monitor=Any()
     private val generations=IdentityHashMap<Generation,Generation>()
+    private val issuedBorrows=IdentityHashMap<Generation,Borrow>()
     private val connectionOwner=ConnectionsOwner()
     private val helperScope=CoroutineScope(SupervisorJob()+Dispatchers.IO+ApplicationHelperOperation())
     private var helpers:ApplicationHelperOwners?=null
@@ -81,7 +82,9 @@ internal class ApplicationInfrastructure(
             is ConnectionResult.Success->token.serviceLease=acquired.value
             is ConnectionResult.Failed->throw RuntimeUnavailable()
         }
-        Borrow(token,checkNotNull(root),checkNotNull(service),checkNotNull(remotes),java.util.Collections.unmodifiableMap(LinkedHashMap(privateDirectories)))
+        Borrow(token,checkNotNull(root),checkNotNull(service),checkNotNull(remotes),java.util.Collections.unmodifiableMap(LinkedHashMap(privateDirectories))).also{actual->
+            synchronized(monitor){check(generations[token]===token&&issuedBorrows.put(token,actual)==null)}
+        }
       }}catch(cancel:CancellationException){original=cancel;throw cancel}}}
       catch(cancel:CancellationException){throw original?:cancel}
     }
@@ -150,13 +153,17 @@ internal class ApplicationInfrastructure(
                 ConnectionServiceRelease.ReleasedReference->actual.serviceLease=null
                 else->throw RuntimeUnavailable() // Application's original reference must survive.
             }
-            synchronized(monitor){check(generations.remove(actual)===actual)}
+            synchronized(monitor){check(generations.remove(actual)===actual);issuedBorrows.remove(actual)}
         }catch(primary:Throwable){phase="HELD_GENERATION";throw primary}
     }}
     fun helperOpeningSnapshot():HelperMemberJournalFacts?=helperOpening?.snapshot()
     internal fun helpers(actual:Generation):ApplicationHelperOwners {
         verifyGeneration(actual)
         return checkNotNull(helpers){"Original native helper infrastructure is unavailable"}
+    }
+    internal fun verifyBorrow(actual:Borrow)=synchronized(monitor){
+        val generation=actual.generation
+        check(generation.owner===this&&generations[generation]===generation&&!generation.releasing&&phase=="OPEN"&&issuedBorrows[generation]===actual)
     }
     internal fun verifyGeneration(actual:Generation)=synchronized(monitor){
         check(actual.owner===this&&generations[actual]===actual&&!actual.releasing&&phase=="OPEN")

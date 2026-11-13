@@ -43,7 +43,7 @@ internal class ApplicationDraftStore(private val owner:ApplicationInfrastructure
     fun snapshot()=synchronized(monitor){opening}?.snapshot()
     fun reopenReady()=synchronized(monitor){views.isEmpty()&&(phase=="NEW"||(phase=="OPEN"&&opening?.snapshot()?.phase=="OPEN"))}
     fun borrow(actual:ApplicationInfrastructure.Borrow,jobs:ApplicationResidentJobs.Lease,retain:(DraftStore)->Unit):DraftStore=synchronized(construction){
-        owner.verifyGeneration(actual.generation);owner.residentJobs.verifyLease(jobs,actual.generation)
+        owner.verifyBorrow(actual);owner.residentJobs.verifyLease(jobs,actual.generation)
         check(phase in setOf("NEW","OPEN"))
         if(phase=="NEW"){
             phase="OPENING"

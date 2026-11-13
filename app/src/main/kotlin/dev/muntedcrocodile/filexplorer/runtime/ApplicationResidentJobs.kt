@@ -128,7 +128,7 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
     internal fun permitsGenerationBorrow()=phase=="READY"&&synchronized(monitor){leases.isEmpty()}
     internal suspend fun borrow(actual:ApplicationInfrastructure.Borrow,policy:JobPolicy,actualCustody:ApplicationJobCustody,
         suppliedBackends:()->List<StorageBackend>,retain:(Lease)->Unit):Lease=serial.withLock {
-        owner.verifyGeneration(actual.generation)
+        owner.verifyBorrow(actual)
         if(phase=="NEW"){
             phase="OPENING";custody=actualCustody
             try{

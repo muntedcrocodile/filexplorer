@@ -27,7 +27,7 @@ internal class ApplicationWorkspaceStore(private val owner:ApplicationInfrastruc
     fun borrow(actual:ApplicationInfrastructure.Borrow,
         factory:(PrivateIoMember,(GateWorkspaceOpening)->Unit)->GateWorkspaceStore,
         retain:(WorkspaceStore)->Unit):WorkspaceStore=synchronized(serial){
-        owner.verifyGeneration(actual.generation)
+        owner.verifyBorrow(actual)
         check(phase in setOf("NEW","OPEN"))
         if(phase=="NEW"){
             phase="OPENING"
