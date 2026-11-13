@@ -18,6 +18,7 @@
 #define FX_SLOTS 64
 static pthread_mutex_t bridge = PTHREAD_MUTEX_INITIALIZER;
 static struct fx_private_gate gate;
+static struct fx_metadata_removal metadata_removals[FX_METADATA_REMOVALS];
 static struct fx_private_tree_node tree_manifest[FX_PRIVATE_TREE_NODES];
 static int tree_order[FX_PRIVATE_TREE_NODES],tree_scratch[FX_PRIVATE_TREE_NODES];
 static int initialized;
@@ -58,7 +59,7 @@ JNIEXPORT jlong JNICALL JNI(create0)(JNIEnv *env, jobject self) {
     else if (serial == INT64_MAX) error = EOVERFLOW;
     else {
         if (!initialized) { error = fx_private_init(&gate); if (!error) initialized = 1; }
-        if (!error) { memset(&tree_catalog,0,sizeof(tree_catalog));memset(tree_permits,0,sizeof(tree_permits));gate.count = 0; gate.tree = tree_manifest; gate.tree_order=tree_order; gate.tree_count = 0; gate.tree_frozen = 0; gate.content_count = 0; gate.poisoned = 0; memset(catalogs, 0, sizeof(catalogs)); memset(managed_permits, 0, sizeof(managed_permits)); gate_id = ++serial; active = 1; }
+        if (!error) { memset(&tree_catalog,0,sizeof(tree_catalog));memset(tree_permits,0,sizeof(tree_permits));memset(metadata_removals,0,sizeof(metadata_removals));gate.metadata=metadata_removals;gate.count = 0; gate.tree = tree_manifest; gate.tree_order=tree_order; gate.tree_count = 0; gate.tree_frozen = 0; gate.content_count = 0; gate.poisoned = 0; memset(catalogs, 0, sizeof(catalogs)); memset(managed_permits, 0, sizeof(managed_permits)); gate_id = ++serial; active = 1; }
     }
     int64_t result = error ? -(int64_t)error : gate_id;
     pthread_mutex_unlock(&bridge); return result;
@@ -182,6 +183,11 @@ JNIEXPORT jint JNICALL JNI(closeSlot0)(JNIEnv *env, jobject self, jlong slot) {
         }
     }
     if (!error && lease) {
+        for(unsigned i=0;i<FX_METADATA_REMOVALS;i++){struct fx_metadata_removal *m=&metadata_removals[i];
+            if(m->phase>0&&m->phase<3){if(m->file==slot)m->file_closed=1;if(m->directory==slot)m->directory_closed=1;
+                if(m->phase==2&&m->file_closed&&m->directory_closed){m->phase=3;gate.denied[m->control_index].metadata_busy=0;gate.denied[m->control_index].retired=1;}}}
+    }
+    if (!error && lease) {
         for (unsigned i = 0; i < FX_SLOTS; i++) if (slots[i].id == slot) { slots[i].id = 0; break; }
         compact_confirmed_snapshots();
     }
@@ -274,7 +280,9 @@ JNIEXPORT jint JNICALL JNI(replace0)(JNIEnv *env, jobject self, jlong parent, jl
     else {
         struct stat parent_stat;
         if (fstat(root->fd[0], &parent_stat)) error = errno;
-        else if (fx_private_content_name(&gate, &parent_stat, new_name) >= 0) error = EACCES;
+        else if (fx_private_content_name(&gate, &parent_stat, new_name) >= 0 ||
+            fx_private_metadata_name(&gate, &parent_stat, old_name) ||
+            fx_private_metadata_name(&gate, &parent_stat, new_name)) error = EACCES;
         target->opened = 1;
         if (!error) target->fd[0] = (int)syscall(SYS_openat, root->fd[0], new_name, O_PATH | O_NOFOLLOW | O_CLOEXEC, 0);
         if (!error && target->fd[0] < 0 && errno != ENOENT) error = errno;
@@ -284,7 +292,8 @@ JNIEXPORT jint JNICALL JNI(replace0)(JNIEnv *env, jobject self, jlong parent, jl
             else if (!S_ISREG(prior.st_mode)) error = ENOTSUP;
             else if (fx_private_content_inode(&gate, &prior, 0)) error = EACCES;
             else for (size_t i = 0; i < gate.count; i++) {
-                if (gate.denied[i].dev == prior.st_dev && gate.denied[i].ino == prior.st_ino && gate.denied[i].active_control) { error = EBUSY; break; }
+                if (!gate.denied[i].retired && gate.denied[i].dev == prior.st_dev && gate.denied[i].ino == prior.st_ino &&
+                    (gate.denied[i].active_control || gate.denied[i].metadata_busy)) { error = EBUSY; break; }
             }
         }
         /* Private exclusive-owner boundary: fstatat is NOT an atomic conditional
@@ -781,5 +790,41 @@ JNIEXPORT jint JNICALL JNI(treeRetire0)(JNIEnv *env,jobject self,jlong session,j
 JNIEXPORT jint JNICALL JNI(treeInspectCurrent0)(JNIEnv *env,jobject self,jlong session,jlong slot,jint node){
  (void)env;(void)self;pthread_mutex_lock(&bridge);struct fx_private_lease *l=find(slot),*a=find(tree_catalog.anchor);int error=EACCES;
  if(tree_catalog_valid(session)&&l&&a){error=fx_private_tree_inspect(&gate,l,a,node,2);}
+ pthread_mutex_unlock(&bridge);return error;
+}
+
+JNIEXPORT jint JNICALL JNI(metadataRemove0)(JNIEnv *env,jobject self,jlong file,jlong parent,jlong directory,jbyteArray raw){
+ (void)self;char name[FX_PRIVATE_PATH+1];int error=path_bytes(env,raw,name);if(error)return error;
+ if(strchr(name,'/')||!strcmp(name,".")||!strcmp(name,"..")||strlen(name)>255)return EINVAL;
+ pthread_mutex_lock(&bridge);struct fx_private_lease *f=find(file),*p=find(parent),*d=find(directory);struct stat current,root,target;struct fx_metadata_removal *m=NULL;
+ if(!f||!p||!d||f->error||p->error||d->opened||gate.poisoned||f->fd[2]<0||f->control_claim<0||(f->control_mode!=0&&f->control_mode!=1))error=EACCES;
+ else if(fstat(f->fd[2],&current)||fstat(p->fd[0],&root))error=errno;
+ else if(!S_ISREG(current.st_mode)||current.st_nlink!=1||root.st_dev!=f->parent_dev||root.st_ino!=f->parent_ino||fx_private_content_inode(&gate,&current,0)||fx_private_tree_inode(&gate,&current)||fx_private_metadata_name(&gate,&root,name))error=EACCES;
+ else{struct fx_private_inode *entry=&gate.denied[f->control_claim];
+  if(entry->retired||entry->pinned||entry->aliases||entry->metadata_busy||!entry->active_control||entry->dev!=current.st_dev||entry->ino!=current.st_ino)error=EACCES;}
+ /* All other actual Native descriptions, including metadata-only probes, block removal. */
+ for(unsigned s=0;!error&&s<FX_SLOTS;s++)if(slots[s].id&&slots[s].id!=file)for(unsigned k=0;!error&&k<3;k++)if(slots[s].lease.fd[k]>=0){struct stat held;
+  if(fstat(slots[s].lease.fd[k],&held))error=errno;else if(held.st_dev==current.st_dev&&held.st_ino==current.st_ino)error=EBUSY;}
+ if(!error){for(unsigned i=0;i<FX_METADATA_REMOVALS;i++)if(metadata_removals[i].phase==0||metadata_removals[i].phase==4){m=&metadata_removals[i];break;}if(!m)error=ENOSPC;}
+ if(!error){memset(m,0,sizeof(*m));m->phase=1;m->file=file;m->directory=directory;m->control_index=f->control_claim;
+  m->parent_dev=root.st_dev;m->parent_ino=root.st_ino;m->dev=current.st_dev;m->ino=current.st_ino;memcpy(m->name,name,strlen(name)+1);
+  gate.denied[m->control_index].metadata_busy=1;d->opened=1; /* Intent BEFORE target check/effect. */
+  if(fstatat(p->fd[0],name,&target,AT_SYMLINK_NOFOLLOW))error=errno;
+  else if(!S_ISREG(target.st_mode)||target.st_dev!=current.st_dev||target.st_ino!=current.st_ino||target.st_nlink!=1||target.st_mode!=current.st_mode||target.st_uid!=current.st_uid||target.st_gid!=current.st_gid||target.st_size!=current.st_size||target.st_mtim.tv_sec!=current.st_mtim.tv_sec||target.st_mtim.tv_nsec!=current.st_mtim.tv_nsec||target.st_ctim.tv_sec!=current.st_ctim.tv_sec||target.st_ctim.tv_nsec!=current.st_ctim.tv_nsec)error=ESTALE;
+  if(!error){char path[64];int n=snprintf(path,sizeof(path),"/proc/self/fd/%d",p->fd[0]);if(n<=0||(size_t)n>=sizeof(path))error=EOVERFLOW;
+   else{d->fd[2]=(int)syscall(SYS_openat,AT_FDCWD,path,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NONBLOCK,0);if(d->fd[2]<0)error=errno;else d->ordinary_opens++;}
+   struct stat held;if(!error&&(fstat(d->fd[2],&held)||held.st_dev!=root.st_dev||held.st_ino!=root.st_ino))error=ESTALE;
+   /* Private exclusive owner boundary: no atomic same-UID compare+unlink claim. */
+   if(!error&&unlinkat(p->fd[0],name,0))error=errno;
+   if(!error&&fsync(d->fd[2]))error=errno;
+   if(!error)m->phase=2;
+  }
+ }
+ if(error&&d&&!d->error)d->error=error;
+ pthread_mutex_unlock(&bridge);return error;
+}
+JNIEXPORT jint JNICALL JNI(metadataRetire0)(JNIEnv *env,jobject self,jlong file,jlong directory){
+ (void)env;(void)self;pthread_mutex_lock(&bridge);int error=EACCES;
+ for(unsigned i=0;i<FX_METADATA_REMOVALS;i++){struct fx_metadata_removal *m=&metadata_removals[i];if(m->file==file&&m->directory==directory&&m->phase==3&&m->file_closed&&m->directory_closed){m->phase=4;error=0;break;}}
  pthread_mutex_unlock(&bridge);return error;
 }

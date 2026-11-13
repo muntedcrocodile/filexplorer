@@ -19,7 +19,7 @@ struct fx_private_tree_node {
     unsigned depth; unsigned child_count; unsigned child_name_bytes; int64_t writer;
     char name[256]; struct stat actual; unsigned char sha256[32];
 };
-struct fx_private_inode { dev_t dev; ino_t ino; unsigned active_control; int retired; int pinned; int unlinked_snapshot; int aliases; };
+struct fx_private_inode { dev_t dev; ino_t ino; unsigned active_control; int retired; int pinned; int unlinked_snapshot; int aliases; int metadata_busy; };
 struct fx_private_lease {
     int fd[3]; /* traversal current, traversal next, ordinary reader */
     int failed_close;
@@ -56,6 +56,11 @@ struct fx_private_content {
     struct stat sealed_stat;
     unsigned char sha256[32];
 };
+#define FX_METADATA_REMOVALS 64
+struct fx_metadata_removal {
+ int phase,control_index,file_closed,directory_closed;
+ int64_t file,directory;dev_t parent_dev,dev;ino_t parent_ino,ino;char name[256];
+};
 struct fx_private_gate {
     pthread_mutex_t mutex;
     struct fx_private_inode denied[FX_PRIVATE_INODES];
@@ -63,6 +68,7 @@ struct fx_private_gate {
     struct fx_private_content content[FX_PRIVATE_CONTENTS];
     size_t content_count;
     int poisoned;
+    struct fx_metadata_removal *metadata;
     struct fx_private_tree_node *tree; /* bridge-owned fixed table; no large per-thread stack allocation */
     size_t tree_count; int tree_frozen; int *tree_order;
     dev_t tree_parent_dev; ino_t tree_parent_ino;
@@ -93,6 +99,7 @@ int fx_private_metadata_stat(struct fx_private_lease *lease, struct stat *stat);
 int fx_private_stat(struct fx_private_lease *lease, struct stat *stat);
 int fx_private_read(struct fx_private_lease *lease, unsigned char *bytes, size_t count, int64_t offset, ssize_t *result);
 int fx_private_close(struct fx_private_gate *gate, struct fx_private_lease *lease);
+int fx_private_metadata_name(const struct fx_private_gate *gate,const struct stat *parent,const char *name);
 int fx_private_tree_inode(const struct fx_private_gate *gate, const struct stat *stat);
 int fx_private_tree_name(const struct fx_private_gate *gate, const struct stat *parent, const char *name);
 int fx_private_tree_create(struct fx_private_gate *gate, struct fx_private_lease *lease,

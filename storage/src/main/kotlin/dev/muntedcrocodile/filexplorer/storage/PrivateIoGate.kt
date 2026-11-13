@@ -48,22 +48,26 @@ class PrivateIoGate private constructor(private val opening: PrivateIoGateOpenin
     private var evidenceContext: LocalStrictEvidenceContext? = null
     private val resources = ArrayList<PrivateIoResource>()
     private val dispositions = java.util.IdentityHashMap<PrivateContentDisposition, Unit>()
+    private val metadataDispositions = java.util.IdentityHashMap<PrivateMetadataDisposition,Unit>()
+    internal fun retainMetadataDisposition(owner:PrivateMetadataDisposition)=synchronized(monitor){usable();check(dispositions.size+managedDispositions.size+treeDispositions.size+metadataDispositions.size<32);metadataDispositions[owner]=Unit}
+    internal fun retireMetadataDisposition(owner:PrivateMetadataDisposition)=synchronized(monitor){metadataDispositions.remove(owner);Unit}
     private val treeDispositions = java.util.IdentityHashMap<ManagedTreeDisposition, Unit>()
-    internal fun retainTreeDisposition(owner:ManagedTreeDisposition)=synchronized(monitor){usable();check(dispositions.size+managedDispositions.size+treeDispositions.size<32);treeDispositions[owner]=Unit}
+    internal fun retainTreeDisposition(owner:ManagedTreeDisposition)=synchronized(monitor){usable();check(dispositions.size+managedDispositions.size+treeDispositions.size+metadataDispositions.size<32);treeDispositions[owner]=Unit}
     internal fun retireTreeDisposition(owner:ManagedTreeDisposition)=synchronized(monitor){treeDispositions.remove(owner);Unit}
     private val managedDispositions = java.util.IdentityHashMap<ManagedInputDisposition, Unit>()
     private val seekActors = java.util.IdentityHashMap<OwnedPrivateSeekable, Unit>()
-    internal fun retainDisposition(owner: PrivateContentDisposition) = synchronized(monitor) { usable(); check(dispositions.size + managedDispositions.size + treeDispositions.size < 32); dispositions[owner] = Unit }
+    internal fun retainDisposition(owner: PrivateContentDisposition) = synchronized(monitor) { usable(); check(dispositions.size + managedDispositions.size + treeDispositions.size + metadataDispositions.size < 32); dispositions[owner] = Unit }
     internal fun retireDisposition(owner: PrivateContentDisposition) = synchronized(monitor) { dispositions.remove(owner); Unit }
-    internal fun retainManagedDisposition(owner: ManagedInputDisposition) = synchronized(monitor) { usable(); check(dispositions.size + managedDispositions.size + treeDispositions.size < 32); managedDispositions[owner] = Unit }
+    internal fun retainManagedDisposition(owner: ManagedInputDisposition) = synchronized(monitor) { usable(); check(dispositions.size + managedDispositions.size + treeDispositions.size + metadataDispositions.size < 32); managedDispositions[owner] = Unit }
     internal fun retireManagedDisposition(owner: ManagedInputDisposition) = synchronized(monitor) { managedDispositions.remove(owner); Unit }
     internal fun retainSeek(owner: OwnedPrivateSeekable) = synchronized(monitor) { usable(); check(seekActors.size < 32); seekActors[owner] = Unit }
     internal fun retireSeek(owner: OwnedPrivateSeekable) = synchronized(monitor) { seekActors.remove(owner); Unit }
-    internal fun onSeekThread(): Boolean = synchronized(monitor) { seekActors.keys.any { it.onOperationThread() } || treeDispositions.keys.any{it.onOperationThread()} }
+    internal fun onSeekThread(): Boolean = synchronized(monitor) { seekActors.keys.any { it.onOperationThread() } || treeDispositions.keys.any{it.onOperationThread()} || metadataDispositions.keys.any{it.onOperationThread()} }
     internal suspend fun closeSeekActors(): Outcome<Unit> {
         // Refuse new factories/actors/FD reservations BEFORE snapshotting actual
         // children. A child must not slip between that snapshot and root closure.
         synchronized(monitor) { if (phase == PrivateIoGatePhase.DENY_ALL) phase = PrivateIoGatePhase.CLOSING }
+        for(owner in synchronized(monitor){metadataDispositions.keys.toList()})if(owner.closeAndJoin() is Outcome.Failed){synchronized(monitor){failedClose()};return Outcome.Failed(Failure(FailureCode.IO,"Actual metadata disposition remains unconfirmed"))}
         for(owner in synchronized(monitor){treeDispositions.keys.toList()})if(owner.closeAndJoin() is Outcome.Failed){synchronized(monitor){failedClose()};return Outcome.Failed(Failure(FailureCode.IO,"Actual TREE disposition remains unconfirmed"))}
         for (owner in synchronized(monitor) { managedDispositions.keys.toList() }) if (owner.closeAndJoin() is Outcome.Failed) {
             synchronized(monitor) { failedClose() }
@@ -314,15 +318,27 @@ class PrivateIoMember internal constructor(internal val gate: PrivateIoGate, pri
         require(source.member === this && source.rawName.isNotEmpty())
         val from = privateComponentBytes(source.rawName); val to = privateComponentBytes(targetName)
         val target = synchronized(gate.monitor) {
+            check(source.metadataDisposition==null)
             resource.requireOpen(); source.resource.requireOpen()
             PrivateIoFile(this, PrivateIoFilePurpose.SNAPSHOT_READ, targetName).also { gate.reserve(it.resource) }
         }
         retain(target.opening)
         synchronized(gate.monitor) {
+            check(source.metadataDisposition==null)
             target.resource.requireOpen(); source.resource.requireOpen(); resource.requireOpen()
             nativeResult(NativePrivateIo.replace0(resource.token, source.resource.token, target.resource.token, from, to))
         }
         target.close()
+    }
+    /** Private CONTROL cleanup only; original store privately proves its cap/row
+     * post-native and durable-disposition authority before invoking this sink. */
+    suspend fun removeMetadata(file:PrivateIoFile,retain:(PrivateMetadataDisposition)->Unit):Outcome<Unit> {
+        val actual=try{synchronized(gate.monitor){
+            require(file.member===this && file.rawName.isNotEmpty());file.requireMetadataPurpose()
+            if(file.metadataDisposition!=null)return Outcome.Failed(Failure(FailureCode.IO,"Metadata disposition already attempted; no retry"))
+            PrivateMetadataDisposition(this,file).also{file.metadataDisposition=it}
+        }}catch(cancel:java.util.concurrent.CancellationException){throw cancel}catch(_:Exception){return Outcome.Failed(Failure(FailureCode.DENIED,"Original private metadata authority unavailable"))}
+        return actual.start(retain)
     }
     fun claimFile(rawName: String, purpose: PrivateIoFilePurpose, retain: (PrivateIoFileOpening) -> Unit): PrivateIoFile {
         val bytes = privateComponentBytes(rawName)
@@ -348,20 +364,24 @@ class PrivateIoFileOpening internal constructor(private val file: PrivateIoFile)
 
 /** Exact native channel. No FD/PFD/FileChannel escapes. Each synchronous operation is
  * serialized with closure; async consumers must retain/join their actual task. */
-class PrivateIoFile internal constructor(internal val member: PrivateIoMember, private val purpose: PrivateIoFilePurpose, internal val rawName: String) : AutoCloseable {
-    internal val resource = PrivateIoResource(member.gate, if (purpose == PrivateIoFilePurpose.OWNER_LOCK) PrivateIoResourceKind.OWNER_LOCK else PrivateIoResourceKind.AUXILIARY)
+class PrivateIoFile internal constructor(internal val member: PrivateIoMember, private val purpose: PrivateIoFilePurpose, internal val rawName: String,closeActual:(Long)->Int=NativePrivateIo::closeSlot0) : AutoCloseable {
+    internal val resource = PrivateIoResource(member.gate, if (purpose == PrivateIoFilePurpose.OWNER_LOCK) PrivateIoResourceKind.OWNER_LOCK else PrivateIoResourceKind.AUXILIARY,closeActual)
+    @Volatile internal var metadataDisposition:PrivateMetadataDisposition?=null
+    internal fun requireMetadataPurpose(){require(purpose==PrivateIoFilePurpose.SNAPSHOT_READ || purpose==PrivateIoFilePurpose.SNAPSHOT_UPDATE)}
+    fun verifyMetadataDisposition(actual:PrivateMetadataDisposition):Outcome<Unit> =
+        if(metadataDisposition===actual)actual.verifyOriginal(this)else Outcome.Failed(Failure(FailureCode.INVALID_INPUT,"Foreign metadata disposition"))
     internal val opening = PrivateIoFileOpening(this)
     internal fun requireActualOwnerLock() {
         check(purpose == PrivateIoFilePurpose.OWNER_LOCK)
         resource.stat(false).requireRegular() // Confirms actual successful native acquisition; opening callback cannot bind early.
     }
-    fun size(): Long = synchronized(member.gate.monitor) { resource.stat(false).size }
+    fun size(): Long = synchronized(member.gate.monitor) { check(metadataDisposition==null);resource.stat(false).size }
     fun read(position: Long, buffer: ByteArray, offset: Int = 0, length: Int = buffer.size - offset): Int {
         require(position >= 0); bounds(buffer, offset, length); require(length <= 32768)
         if (length == 0) return 0
         val owned = ByteArray(length)
         return try { synchronized(member.gate.monitor) {
-            resource.requireOpen()
+            check(metadataDisposition==null);resource.requireOpen()
             val n = NativePrivateIo.read0(resource.token, owned, length, position)
             if (n < 0) nativeError(-n)
             check(n <= length)
@@ -375,14 +395,14 @@ class PrivateIoFile internal constructor(internal val member: PrivateIoMember, p
         if (length == 0) return 0
         val owned = bytes.copyOfRange(offset, offset + length)
         return try { synchronized(member.gate.monitor) {
-            resource.requireOpen()
+            check(metadataDisposition==null);resource.requireOpen()
             val n = NativePrivateIo.write0(resource.token, owned, position)
             if (n < 0) nativeError(-n)
             check(n in 1..length); n
         } } finally { owned.fill(0) }
     }
     fun force() = synchronized(member.gate.monitor) {
-        resource.requireOpen(); nativeResult(NativePrivateIo.force0(resource.token))
+        check(metadataDisposition==null);resource.requireOpen(); nativeResult(NativePrivateIo.force0(resource.token))
     }
     override fun close() { if (resource.closeNow() is Outcome.Failed) nativeError(5) }
     suspend fun closeAndJoin(): Outcome<Unit> = withContext(NonCancellable + Dispatchers.IO) {
@@ -456,6 +476,8 @@ internal object NativePrivateIo {
     external fun managedFreeze0(session: Long, producer: Long, consumer: Long): Int
     external fun treeValidateHash0(slot:Long,digest:ByteArray):Int
     external fun treeWork0(node:Int):Int
+    external fun metadataRemove0(file:Long,parent:Long,directory:Long,name:ByteArray):Int
+    external fun metadataRetire0(file:Long,directory:Long):Int
     external fun treeInspectCurrent0(session:Long,slot:Long,node:Int):Int
     external fun treeFutureFreeze0(session:Long,consumer:Long,neverClaimed:Boolean):Int
     external fun treeRemove0(session:Long,consumer:Long,slot:Long,node:Int):Int

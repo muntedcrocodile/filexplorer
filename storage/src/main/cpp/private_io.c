@@ -51,7 +51,7 @@ static int add_protected(struct fx_private_gate *gate, const struct stat *stat) 
     for (size_t i = 0; i < gate->count; i++) if (gate->denied[i].retired) { index = i; break; }
     if (index == FX_PRIVATE_INODES) return -1;
     if (index == gate->count) gate->count++;
-    gate->denied[index] = (struct fx_private_inode){ stat->st_dev, stat->st_ino, 0, 0, 0, 0, S_ISREG(stat->st_mode) && stat->st_nlink > 1 };
+    gate->denied[index] = (struct fx_private_inode){ stat->st_dev, stat->st_ino, 0, 0, 0, 0, S_ISREG(stat->st_mode) && stat->st_nlink > 1, 0 };
     return (int)index;
 }
 static int safe_path(const char *path) {
@@ -137,7 +137,7 @@ int fx_private_child(struct fx_private_gate *gate, struct fx_private_lease *leas
     else if (lease->opened || !component(name)) error = EINVAL;
     else if (fstat(parent->fd[0], &stat)) error = errno;
     else if (!S_ISDIR(stat.st_mode)) error = ENOTDIR;
-    else if (fx_private_tree_inode(gate, &stat) || fx_private_tree_name(gate, &stat, name)) error = EACCES;
+    else if (fx_private_tree_inode(gate, &stat) || fx_private_tree_name(gate, &stat, name) || fx_private_metadata_name(gate, &stat, name)) error = EACCES;
     else {
         lease->opened = 1;
         /* Creation is explicit trusted bootstrap work, never generic read admission.
@@ -169,6 +169,7 @@ static int register_content(struct fx_private_gate *gate, struct fx_private_leas
     else if (!component(name) || producer <= 0) error = EINVAL;
     else if (fstat(parent->fd[0], &root)) error = errno;
     else if (!S_ISDIR(root.st_mode)) error = ENOTDIR;
+    else if (fx_private_metadata_name(gate, &root, name)) error = EACCES;
     else if (fx_private_content_name(gate, &root, name) >= 0) error = EEXIST;
     else {
         size_t index = gate->content_count;
@@ -198,7 +199,7 @@ static int claim_control(struct fx_private_gate *gate, struct fx_private_lease *
     if (fx_private_content_inode(gate, stat, allowed_producer) || fx_private_tree_inode(gate, stat)) return EACCES;
     for (size_t i = 0; i < gate->count; i++) {
         if (!gate->denied[i].retired && gate->denied[i].dev == stat->st_dev && gate->denied[i].ino == stat->st_ino) {
-            if (gate->denied[i].active_control) return EBUSY;
+            if (gate->denied[i].active_control || gate->denied[i].metadata_busy) return EBUSY;
             gate->denied[i].active_control = 1; lease->control_claim = (int)i; return 0;
         }
     }
@@ -211,7 +212,7 @@ static int control_internal(struct fx_private_gate *gate, struct fx_private_leas
     else if (lease->opened || !component(name) || mode < 0 || mode > 3) error = EINVAL;
     else if (fstat(parent->fd[0], &stat)) error = errno;
     else if (!S_ISDIR(stat.st_mode)) error = ENOTDIR;
-    else if (fx_private_tree_inode(gate, &stat) || fx_private_tree_name(gate, &stat, name)) error = EACCES;
+    else if (fx_private_tree_inode(gate, &stat) || fx_private_tree_name(gate, &stat, name) || fx_private_metadata_name(gate, &stat, name)) error = EACCES;
     else if (producer && (mode != 2 || fx_private_content_name(gate, &stat, name) < 0 ||
         gate->content[fx_private_content_name(gate, &stat, name)].producer != producer ||
         gate->content[fx_private_content_name(gate, &stat, name)].created)) error = EACCES;
@@ -436,7 +437,7 @@ void fx_private_compact_controls(struct fx_private_gate *gate, struct fx_private
     pthread_mutex_lock(&gate->mutex);
     if (!gate->poisoned) for (size_t i = 0; i < gate->count; i++) {
         struct fx_private_inode *entry = &gate->denied[i];
-        if (entry->retired || entry->pinned || entry->aliases || entry->active_control || !entry->unlinked_snapshot) continue;
+        if (entry->metadata_busy || entry->retired || entry->pinned || entry->aliases || entry->active_control || !entry->unlinked_snapshot) continue;
         struct stat candidate = { .st_dev = entry->dev, .st_ino = entry->ino };
         if (fx_private_content_inode(gate, &candidate, 0)) continue;
         int held = 0;
@@ -492,6 +493,7 @@ int fx_private_tree_create(struct fx_private_gate *gate, struct fx_private_lease
         if(!error) { lease->fd[0]=lease->fd[1]; lease->fd[1]=-1; }
     }
     if(!error && fstat(lease->fd[0],&st)) error=errno;
+    if(!error && fx_private_metadata_name(gate,&st,name))error=EACCES;
     if(!error && fx_private_tree_name(gate,&st,name)) error=EEXIST;
     if(!error) {
         size_t index=gate->tree_count++; struct fx_private_tree_node *node=&gate->tree[index];
@@ -623,4 +625,11 @@ int fx_private_tree_remove(struct fx_private_gate *gate,struct fx_private_lease 
  }
  if(error){remember_error(lease,error);}
  pthread_mutex_unlock(&gate->mutex);return error;
+}
+
+int fx_private_metadata_name(const struct fx_private_gate *gate,const struct stat *parent,const char *name){
+ if(!gate->metadata)return 0;
+ for(unsigned i=0;i<FX_METADATA_REMOVALS;i++){const struct fx_metadata_removal *m=&gate->metadata[i];
+  if(m->phase>0&&m->phase<4&&m->parent_dev==parent->st_dev&&m->parent_ino==parent->st_ino&&!strcmp(m->name,name))return 1;}
+ return 0;
 }
