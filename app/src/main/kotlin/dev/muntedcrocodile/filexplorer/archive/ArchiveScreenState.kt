@@ -40,7 +40,7 @@ data class ArchiveScreenSnapshot(val id:ArchiveScreenHandle,val limits:ArchiveLi
     val admissions:List<ArchiveAdmission> = emptyList(),val cleanup:List<RetainedArchiveCleanup> = emptyList(),
     val report:ArchiveReportPage?=null,val jobs:List<ArchiveJobReport> = emptyList(),val preview:ArchivePreview?=null,
     val readerAttention:List<ArchiveReaderAttention> = emptyList(),val runtimeAvailable:Boolean=true,
-    val blocked:Boolean=false,val poisoned:Boolean=false,val failure:Failure?=null)
+    val blocked:Boolean=false,val poisoned:Boolean=false,val failure:Failure?=null,val nativeReport:ArchiveNativeReportPage?=null)
 
 data class ArchiveReportPage(val output:String,val offset:Int,val totalEntries:Int,val totalSkipped:Int,val totalLosses:Int,
     val entries:List<ExtractedArchiveEntry>,val skipped:List<SkippedArchiveMember>,val losses:List<ExtractionMetadataLoss>,
@@ -48,3 +48,8 @@ data class ArchiveReportPage(val output:String,val offset:Int,val totalEntries:I
 data class ArchiveItemReport(val id:ItemId,val state:ItemState,val destination:Location?,val verification:VerificationReceipt?,
     val failures:List<Failure>,val metadataLosses:List<String>)
 data class ArchiveJobReport(val id:JobId,val state:JobState,val totalItems:Int,val items:List<ArchiveItemReport>)
+
+/** Private preparation/desired target facts, not actual destination application or a Source/capability. */
+data class ArchiveNativeReportPage(val output:String,val offset:Int,val totalEntries:Int,val totalSkipped:Int,val totalLosses:Int,
+    val rootName:String,val entries:List<ArchiveTreeTargetMetadata>,val skipped:List<SkippedArchiveMember>,
+    val losses:List<ExtractionMetadataLoss>,val regularBytes:Long,val options:ExtractionOptions,val sourceOrigins:List<ArchiveSourceOrigin>)

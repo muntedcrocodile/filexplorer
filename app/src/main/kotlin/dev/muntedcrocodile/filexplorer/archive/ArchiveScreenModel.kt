@@ -203,10 +203,30 @@ class ArchiveScreenModel(private val owner:ApplicationRuntimeOwner) {
         val selected=chosen(a.screen,row);val output=archives.materialize(row.session,member(row.session,selected.entry.location as Location.Archive));record(a){it.copy(output=output)}
     }
     private suspend fun RuntimeServices.reportInto(s:Screen,output:String,offset:Int) {
-        require(offset>=0);val report=archives.extractionReport(output)
+        require(offset>=0)
+        when(val native=archives.nativeTreeReport(output)){
+            is Outcome.Success->{
+                val report=native.value
+                val entries=frozen(report.targetMetadata.drop(offset).take(REPORT_PAGE))
+                val skipped=frozen(report.skipped.drop(offset).take(REPORT_PAGE));val losses=frozen(report.knownSourceLosses.drop(offset).take(REPORT_PAGE))
+                val origins=frozen(report.sourceOrigins,8)
+                require(entries.sumOf{(it.archiveLocation?.memberPath?.length?:0).toLong()+it.archiveMetadata.toString().length+4096}+
+                    skipped.sumOf{it.location.memberPath.length.toLong()+1024}+losses.sumOf{it.location.memberPath.length.toLong()+1024}+
+                    origins.sumOf{when(it){is ArchiveSourceOrigin.Strict->archiveSourceUnits(it.request.source)
+                        is ArchiveSourceOrigin.Observed->it.request.source.expected.toString().length.toLong()+it.request.source.location.toString().length
+                        is ArchiveSourceOrigin.Member->archiveSourceUnits(it.privateSource)+it.member.location.memberPath.length}}<=MAX_ROW_UNITS)
+                update(s){it.copy(report=null,nativeReport=ArchiveNativeReportPage(output,offset,report.targetMetadata.size,
+                    report.skipped.size,report.knownSourceLosses.size,report.rootName,entries,skipped,losses,report.regularBytes,report.options.copy(),origins))}
+                return
+            }
+            is Outcome.Failed->if(native.failure.code!=FailureCode.UNSUPPORTED)throw Failed(native.failure)
+        }
+        // Only an explicit legacy Unsupported selects the historical report path.
+        // Unknown/malformed Native knowledge cannot become a legacy success.
+        val report=archives.extractionReport(output)
         val entries=frozen(report.entries.drop(offset).take(REPORT_PAGE));val skipped=frozen(report.skipped.drop(offset).take(REPORT_PAGE));val losses=frozen(report.metadataLosses.drop(offset).take(REPORT_PAGE))
         require(entries.sumOf{it.location.memberPath.length.toLong()+2048}+skipped.sumOf{it.location.memberPath.length.toLong()+1024}+losses.sumOf{it.location.memberPath.length.toLong()+1024}<=MAX_ROW_UNITS)
-        update(s){it.copy(report=ArchiveReportPage(output,offset,report.entries.size,report.skipped.size,report.metadataLosses.size,entries,skipped,losses,report.regularBytes,report.options,frozen(report.acquisitionChain)))}
+        update(s){it.copy(report=ArchiveReportPage(output,offset,report.entries.size,report.skipped.size,report.metadataLosses.size,entries,skipped,losses,report.regularBytes,report.options,frozen(report.acquisitionChain)),nativeReport=null)}
     }
     fun report(handle:ArchiveScreenHandle,output:String,offset:Int=0)=submit(handle,ArchiveActionKind.REFRESH){a->reportInto(a.screen,output,offset)}
     /** Whole member materialization consent is independent of this prefix read cap. */
