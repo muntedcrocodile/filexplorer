@@ -50,7 +50,7 @@ internal class ApplicationArchiveStore(private val owner:ApplicationInfrastructu
         val view=borrow(actual,jobs)
         // Constructors below are IO-free in native mode. Register the SAME returned
         // actor before any foreign callback, operation or cancellable delivery.
-        val actor=RuntimeArchives(jobs.files,pool,limits,view,policy,jobs,owner.residentJobs.archiveInputs)
+        val actor=RuntimeArchives(jobs.files,pool,limits,view,policy,jobs,owner.residentJobs.archiveInputs,owner.residentJobs.archiveTreeInputs)
         synchronized(monitor){check(views[view]===view&&actors.size<16);actors[actor]=view}
         owner.residentJobs.archiveInputs.attach(actor,jobs,view) // Actual private rows only; never decoded metadata adoption.
         retain(actor)

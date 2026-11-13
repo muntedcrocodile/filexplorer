@@ -10,7 +10,7 @@ import java.util.UUID
 
 data class NativeArchiveRuntimeFacts(val id:String,val sessions:Outcome<ArchiveNativeCustodySnapshot>,
     val outputs:Outcome<ArchiveCreationCustodySnapshot>,val pool:Outcome<ArchivePrivateSnapshot>)
-enum class OwnedArchiveKind { SESSION, OUTPUT, MANAGED_INPUT }
+enum class OwnedArchiveKind { SESSION, OUTPUT, MANAGED_INPUT, TREE }
 data class OwnedArchiveResource(val id: String, val kind: OwnedArchiveKind, val submissionHeld: Boolean, val cleanupId: ArchiveCleanupId? = null)
 
 /** Explicit archive acquisitions only. Unknown retained cache is not adopted or deleted.
@@ -21,14 +21,15 @@ class RuntimeArchives private constructor(
     private val admissions:ArchiveAdmissionStore,private val service:ArchiveService,
     private val creator:ArchiveCreator,private val nativePool:ArchivePrivateContents?,
     private val nativeJobs:ApplicationResidentJobs.Lease?=null,private val nativeInputs:ApplicationArchiveInputs?=null,
+    private val nativeTrees:ApplicationArchiveTrees?=null,
 ) {
     internal constructor(files:FileWorkspace,root:Path,limits:ArchiveLimits,admissionFault:(String)->Unit={},
         policy:dev.muntedcrocodile.filexplorer.jobs.JobPolicy):this(files,limits,policy,
         ArchiveAdmissions(root,admissionFault),ArchiveService(files,root,limits),ArchiveCreator(files,root,limits),null)
     internal constructor(files:FileWorkspace,pool:ArchivePrivateContents,limits:ArchiveLimits,
         admissions:ArchiveAdmissionStore,policy:dev.muntedcrocodile.filexplorer.jobs.JobPolicy,
-        jobs:ApplicationResidentJobs.Lease?=null,inputs:ApplicationArchiveInputs?=null):this(files,limits,policy,
-        admissions,ArchiveService(files,pool,limits),ArchiveCreator(files,pool,limits),pool,jobs,inputs)
+        jobs:ApplicationResidentJobs.Lease?=null,inputs:ApplicationArchiveInputs?=null,trees:ApplicationArchiveTrees?=null):this(files,limits,policy,
+        admissions,ArchiveService(files,pool,limits),ArchiveCreator(files,pool,limits),pool,jobs,inputs,trees)
     private val identity=UUID.randomUUID().toString()
     internal fun nativeFacts(limit:Int)=NativeArchiveRuntimeFacts(identity,inspectNativeSessions(limit),inspectNativeOutputs(limit),inspectNativePool(limit))
     /** Independent immutable issuer observations remain available while runtime IO is blocked. */
@@ -38,6 +39,7 @@ class RuntimeArchives private constructor(
         ?:Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original native archive pool unavailable"))
     internal fun locallyReleased()=closed
     internal fun ownsNativeOutput(id:String,actual:PrivateArchiveOutput)=nativePool!=null&&outputs[id]===actual
+    fun inspectTreePreparations():List<ArchiveTreeRuntimeFacts> = nativeTrees?.facts(this)?:emptyList()
     fun inspectRecoveryInputs():List<ArchiveRecoveryInputFacts> = nativeInputs?.facts(this)?:emptyList()
     private val sessions = linkedMapOf<String, ArchiveSession>()
     private val outputs = linkedMapOf<String, PreparedArchiveOutput>()
@@ -65,7 +67,7 @@ class RuntimeArchives private constructor(
         sessions.keys.map { OwnedArchiveResource(it, OwnedArchiveKind.SESSION, false) } +
             outputs.map { (id, output) -> OwnedArchiveResource(id, OwnedArchiveKind.OUTPUT,
                 submissionHeld(id), (output as? PrivateExtractionTree)?.cleanupId) } +
-            (nativeInputs?.facts(this@RuntimeArchives)?.filter{it.id !in outputs}?.map{OwnedArchiveResource(it.id,OwnedArchiveKind.MANAGED_INPUT,true)}?:emptyList())
+            (nativeInputs?.facts(this@RuntimeArchives)?.filter{it.id !in outputs}?.map{OwnedArchiveResource(it.id,OwnedArchiveKind.MANAGED_INPUT,true)}?:emptyList()) + (nativeTrees?.facts(this@RuntimeArchives)?.map{OwnedArchiveResource(it.id,OwnedArchiveKind.TREE,true)}?:emptyList())
     } }
     suspend fun releaseUnsubmitted(id: String): Outcome<Unit> = withContext(NonCancellable + Dispatchers.IO) { mutex.withLock {
         mutable()
@@ -191,7 +193,12 @@ class RuntimeArchives private constructor(
         val ownedOptions = options.copy()
         return withContext(Dispatchers.IO) { mutex.withLock {
             available(true); check(sessions.size + outputs.size < 32)
-            val output = (sessions[id] ?: throw RuntimeUnavailable()).extract(selection, outputName, ownedOptions, consent)
+            val session=sessions[id]?:throw RuntimeUnavailable()
+            if(nativePool!=null){
+                val handle=UUID.randomUUID().toString()
+                return@withLock checkNotNull(nativeTrees).stage(this@RuntimeArchives,handle,checkNotNull(nativeJobs),admissions,session,selection,outputName,ownedOptions)
+            }
+            val output = session.extract(selection, outputName, ownedOptions, consent)
             val handle = UUID.randomUUID().toString(); outputs[handle] = output; handle
         } }
     }
@@ -199,7 +206,14 @@ class RuntimeArchives private constructor(
         val ownedOptions = options.copy()
         return withContext(Dispatchers.IO) { mutex.withLock {
             available(true); check(sessions.size + outputs.size < 32)
-            val output = (sessions[id] ?: throw RuntimeUnavailable()).extractAll(outputName, ownedOptions, consent)
+            val session=sessions[id]?:throw RuntimeUnavailable()
+            if(nativePool!=null){
+                val locations=ArrayList<Location.Archive>();session.list{member->check(locations.size<limits.entries);locations+=member.location}
+                val selection=session.selectForExtraction(locations)
+                val handle=UUID.randomUUID().toString()
+                return@withLock checkNotNull(nativeTrees).stage(this@RuntimeArchives,handle,checkNotNull(nativeJobs),admissions,session,selection,outputName,ownedOptions)
+            }
+            val output = session.extractAll(outputName, ownedOptions, consent)
             val handle = UUID.randomUUID().toString(); outputs[handle] = output; handle
         } }
     }
@@ -255,6 +269,7 @@ class RuntimeArchives private constructor(
         val ownedBinding = binding.copy(descendants = binding.descendants.toList())
         return withContext(Dispatchers.IO) { mutex.withLock {
         mutable()
+        if(nativeTrees?.facts(this@RuntimeArchives)?.any{it.id==id}==true)return@withLock nativeTrees.submit(this@RuntimeArchives,id,destination,ownedBinding)
         if(nativePool!=null){
             if(nativeInputs==null||nativeJobs==null)return@withLock Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"No original Application managed input issuer"))
             if(submissionHeld(id))return@withLock Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original Native Copy already reserved; never replay"))
@@ -289,6 +304,15 @@ class RuntimeArchives private constructor(
         val output=outputs[id] as? PrivateArchiveOutput?:return@withLock Outcome.Failed(Failure(FailureCode.NOT_FOUND,"Original regular Native output unavailable"))
         checkNotNull(nativeInputs).submit(this@RuntimeArchives,id,output,checkNotNull(nativeJobs),admissions,destination,null,choice)
     }}
+    suspend fun reviewTreeDisposition(id:String):Outcome<ArchiveTreeDiscardReview> = withContext(Dispatchers.IO){mutex.withLock{
+        mutable();nativeTrees?.review(this@RuntimeArchives,id)?:Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original tree controller unavailable"))
+    }}
+    suspend fun closeTreeDispositionReview(id:String,review:ArchiveTreeDiscardReview):Outcome<Unit> = withContext(Dispatchers.IO){mutex.withLock{
+        mutable();nativeTrees?.closeReview(this@RuntimeArchives,id,review)?:Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original tree controller unavailable"))
+    }}
+    suspend fun discardTree(id:String,review:ArchiveTreeDiscardReview,choice:dev.muntedcrocodile.filexplorer.jobs.ManagedTreeDiscardChoice):Outcome<dev.muntedcrocodile.filexplorer.jobs.ManagedTreeDiscardReceipt> = withContext(Dispatchers.IO){mutex.withLock{
+        mutable();nativeTrees?.discard(this@RuntimeArchives,id,review,choice)?:Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original tree controller unavailable"))
+    }}
     suspend fun recoverPreparedInput(id:String):Outcome<ArchiveAdmission> = withContext(Dispatchers.IO){mutex.withLock{
         mutable();nativeInputs?.recoverPreparation(this@RuntimeArchives,id,checkNotNull(nativeJobs),admissions)
             ?:Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original Native preparation unavailable"))
@@ -318,6 +342,7 @@ class RuntimeArchives private constructor(
     /** Match actual durable queue facts. Zero/multiple matches stay UNKNOWN, without replay or cleanup. */
     suspend fun reconcile(id: String): Outcome<ArchiveAdmission> = withContext(Dispatchers.IO) { mutex.withLock { mutable(); reconcileLocked(id) } }
     private suspend fun reconcileLocked(id: String): Outcome<ArchiveAdmission> {
+        if(nativeTrees?.facts(this)?.any{it.id==id}==true)return nativeTrees.reconcile(this,id)
         if(nativePool!=null)return checkNotNull(nativeInputs).reconcile(this,id,checkNotNull(nativeJobs),admissions)
         val record = admissions.records.find { it.id == id } ?: return Outcome.Failed(Failure(FailureCode.NOT_FOUND, "Admission not found"))
         if (record.phase == AdmissionPhase.RELEASING) return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Interrupted cache release requires separate reconciliation; cleanup not replayed"))
@@ -373,7 +398,7 @@ class RuntimeArchives private constructor(
                 try{if(creator.quiesceNativeOutputs() is Outcome.Failed)failed(RuntimeUnavailable())}catch(error:Throwable){failed(error)}
                 try{if(service.closeNativeSessionsAndJoin() is Outcome.Failed)failed(RuntimeUnavailable())}catch(error:Throwable){failed(error)}
             }
-            if(outputs.isNotEmpty()||sessions.isNotEmpty()||sessionCalls.isNotEmpty()||nativeInputs?.canDetach(this@RuntimeArchives)==false)failed(RuntimeUnavailable())
+            if(outputs.isNotEmpty()||sessions.isNotEmpty()||sessionCalls.isNotEmpty()||nativeInputs?.canDetach(this@RuntimeArchives)==false||nativeTrees?.hasRows(this@RuntimeArchives)==true)failed(RuntimeUnavailable())
             primary?.let{throw it}
             if(nativePool==null)admissions.close() // Native primary/view belongs to original Application registry.
             closed=true

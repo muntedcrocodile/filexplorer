@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.runtime
 import dev.muntedcrocodile.filexplorer.core.*
 import dev.muntedcrocodile.filexplorer.storage.MutationGuarantee
 import dev.muntedcrocodile.filexplorer.jobs.OperationRequestPersistenceCodec
+import dev.muntedcrocodile.filexplorer.jobs.ManagedTreeRef
 import java.io.*
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
@@ -17,7 +18,9 @@ enum class AdmissionPhase { PREPARING_MANAGED, MANAGED_READY, INPUT_DISPOSING, I
 data class ArchiveManagedCopyFacts(val originalSource:SourceObject,val rawName:String,val sizeBytes:Long,val sha256:String,
     val inputRef:ManagedInputRef?=null,val observedOrigin:Boolean=false,
     val preparedSha256:String?=null,val preparedSizeBytes:Long?=null)
-data class ArchiveAdmission(val id: String, val request: OperationRequest.Copy, val phase: AdmissionPhase, val job: JobId? = null, val attemptPolicy: MutationGuarantee = MutationGuarantee.CONDITIONAL,val managed:ArchiveManagedCopyFacts?=null) {
+/** Powerless linkage to the original tree catalogue; never reconstructs its live cap. */
+data class ArchiveManagedTreeFacts(val ref:ManagedTreeRef,val rawName:String,val manifestSha256:String,val nodeCount:Int,val regularBytes:Long)
+data class ArchiveAdmission(val id: String, val request: OperationRequest.Copy, val phase: AdmissionPhase, val job: JobId? = null, val attemptPolicy: MutationGuarantee = MutationGuarantee.CONDITIONAL,val managed:ArchiveManagedCopyFacts?=null,val tree:ArchiveManagedTreeFacts?=null) {
     override fun toString() = "ArchiveAdmission(id=$id, phase=$phase)"
 }
 /** Records are retention facts, never replay instructions or permission to adopt/delete cache paths. */
@@ -80,7 +83,7 @@ internal class ArchiveAdmissions(private val root: Path, private val fault: (Str
         try {
             // This Path constructor remains the historical strong-only writer.
             // Native full-request v3 publication is selected only by the actual member store.
-            require(next.all{it.managed==null&&it.request.observedPath==null&&it.request.destinationRawName==null&&it.phase in LEGACY_PHASES})
+            require(next.all{it.managed==null&&it.tree==null&&it.request.observedPath==null&&it.request.destinationRawName==null&&it.phase in LEGACY_PHASES})
             val bytes = encode(next); val pending = root.resolve("admissions.pending-${UUID.randomUUID()}")
             FileChannel.open(pending, CREATE_NEW, WRITE, LinkOption.NOFOLLOW_LINKS).use {
                 val data = ByteBuffer.wrap(bytes); while (data.hasRemaining()) it.write(data); it.force(true)
@@ -112,7 +115,7 @@ internal class ArchiveAdmissions(private val root: Path, private val fault: (Str
         internal const val MAX = 4 * 1024 * 1024
         internal fun encode(records: List<ArchiveAdmission>): ByteArray {
             val owned=ownedApplicationList(records,32)
-            if(owned.any{it.managed!=null||it.request.destinationRawName!=null||it.request.observedPath!=null||it.phase !in LEGACY_PHASES})return encodeNative(owned)
+            if(owned.any{it.tree!=null||it.managed!=null||it.request.destinationRawName!=null||it.request.observedPath!=null||it.phase !in LEGACY_PHASES})return encodeNative(owned)
             val output = ByteArrayOutputStream()
             val bounded = object : FilterOutputStream(output) {
                 private var size = 0
@@ -146,7 +149,7 @@ internal class ArchiveAdmissions(private val root: Path, private val fault: (Str
             val payload = bytes.copyOfRange(32, bytes.size)
             require(MessageDigest.isEqual(bytes.copyOfRange(0, 32), MessageDigest.getInstance("SHA-256").digest(payload)))
             val input = DataInputStream(ByteArrayInputStream(payload))
-            val version = input.readInt(); if(version==3)return decodeNative(input)
+            val version = input.readInt(); if(version==3||version==4)return decodeNative(input,version)
             require(version == 1 || version == 2)
             return Reader(input, strictBooleans = version == 2).run {
                 val count = n(); require(count in 0..32)
@@ -169,17 +172,23 @@ internal class ArchiveAdmissions(private val root: Path, private val fault: (Str
             }
             val writer=Writer(DataOutputStream(bounded))
             fun blob(value:ByteArray){require(value.size<=MAX);writer.n(value.size);writer.output.write(value)}
-            writer.n(3);writer.n(records.size)
+            val version=if(records.any{it.tree!=null})4 else 3
+            writer.n(version);writer.n(records.size)
             for(record in records){
                 UUID.fromString(record.id);require(record.request.sources.size==1&&record.request.options.copyVerification==CopyVerification.SHA256_READ_BACK)
                 writer.text(record.id);writer.text(record.phase.name);writer.text(record.attemptPolicy.name);writer.opt(record.job){writer.text(it.value)}
                 blob(OperationRequestPersistenceCodec.encode(ownedApplicationRequest(record.request)))
+                require(record.managed==null||record.tree==null)
                 writer.opt(record.managed){facts->
                     validateManagedFacts(facts)
                     blob(OperationRequestPersistenceCodec.encode(OperationRequest.Checksum(listOf(facts.originalSource),ChecksumAlgorithm.SHA256)))
                     writer.text(facts.rawName);writer.output.writeLong(facts.sizeBytes);writer.text(facts.sha256)
                     writer.opt(facts.inputRef){writer.text(it.value)};writer.output.writeBoolean(facts.observedOrigin)
                     writer.opt(facts.preparedSha256){writer.text(it)};writer.opt(facts.preparedSizeBytes){writer.output.writeLong(it)}
+                }
+                if(version==4)writer.opt(record.tree){facts->
+                    validateTreeFacts(facts);writer.text(facts.ref.value);writer.text(facts.rawName);writer.text(facts.manifestSha256)
+                    writer.n(facts.nodeCount);writer.output.writeLong(facts.regularBytes)
                 }
             }
             val body=bytes.toByteArray();return MessageDigest.getInstance("SHA-256").digest(body)+body
@@ -194,7 +203,13 @@ internal class ArchiveAdmissions(private val root: Path, private val fault: (Str
             require((value.preparedSha256==null)==(value.preparedSizeBytes==null))
             value.preparedSha256?.let{require(it.matches(Regex("[a-f0-9]{64}"))&&value.preparedSizeBytes in 0..4L*1024*1024*1024&&value.inputRef!=null)}
         }
-        private fun decodeNative(input:DataInputStream):List<ArchiveAdmission> {
+        private fun validateTreeFacts(value:ArchiveManagedTreeFacts){
+            require(value.manifestSha256.matches(Regex("[a-f0-9]{64}"))&&value.nodeCount in 1..10001&&value.regularBytes in 0..4L*1024*1024*1024)
+            require(value.rawName.isNotEmpty()&&value.rawName.length<=255&&value.rawName !in setOf(".","..")&&value.rawName.none{it=='/'||it=='\u0000'})
+            val bytes=Charsets.UTF_8.newEncoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT).encode(java.nio.CharBuffer.wrap(value.rawName))
+            require(bytes.remaining() in 1..255)
+        }
+        private fun decodeNative(input:DataInputStream,version:Int):List<ArchiveAdmission> {
             val reader=Reader(input,true)
             fun blob():ByteArray{val size=reader.n();require(size in 1..MAX&&size<=input.available());return ByteArray(size).also(input::readFully)}
             val count=reader.n();require(count in 0..32)
@@ -208,7 +223,9 @@ internal class ArchiveAdmissions(private val root: Path, private val fault: (Str
                     require(original.sources.size==1&&original.algorithm==ChecksumAlgorithm.SHA256)
                     ArchiveManagedCopyFacts(original.sources.single(),reader.text(),input.readLong(),reader.text(),reader.opt{ManagedInputRef(reader.text())},reader.boolean(),reader.opt{reader.text()},reader.opt{input.readLong()}).also(::validateManagedFacts)
                 }
-                ArchiveAdmission(id,request,phase,job,policy,managed)
+                val tree=if(version==4)reader.opt{ArchiveManagedTreeFacts(ManagedTreeRef(reader.text()),reader.text(),reader.text(),reader.n(),input.readLong()).also(::validateTreeFacts)}else null
+                require(managed==null||tree==null)
+                ArchiveAdmission(id,request,phase,job,policy,managed,tree)
             }
             require(input.available()==0&&records.map{it.id}.distinct().size==records.size)
             return java.util.Collections.unmodifiableList(records)

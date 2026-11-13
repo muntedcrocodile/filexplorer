@@ -74,6 +74,28 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
         internal suspend fun reconcileArchiveInput(attempt:String)=call{
             checkNotNull(resident.custody).reconcile(resident.primaryLease(),attempt)
         }
+        internal suspend fun prepareArchiveTree(producer:PrivateArchiveTreeProducer,manifest:PrivateArchiveTreeManifest,
+            metadata:List<ManagedTreeTargetMetadata>,retain:(PreparedManagedTree)->Unit)=call{it.prepareManagedTree(producer,manifest,metadata,retain)}
+        internal suspend fun inspectArchiveTree(actual:PreparedManagedTree)=call{it.inspectManagedTree(actual)}
+        internal suspend fun reviewArchiveTree(actual:PreparedManagedTree,captured:(ManagedTreeDiscardReview)->Unit)=call{engine->
+            withContext(NonCancellable){engine.reviewManagedTreeDiscard(actual).also{if(it is Outcome.Success)captured(it.value)}}
+        }
+        internal suspend fun closeArchiveTreeReview(actual:ManagedTreeDiscardReview,captured:()->Unit)=call{engine->
+            withContext(NonCancellable){engine.closeManagedTreeDiscardReview(actual).also{if(it is Outcome.Success)captured()}}
+        }
+        internal suspend fun discardArchiveTree(actual:ManagedTreeDiscardReview,choice:ManagedTreeDiscardChoice)=call{it.discardManagedTree(actual,choice)}
+        internal suspend fun submitArchiveTree(request:OperationRequest.Copy,admission:PreparedManagedTree,attempt:String,captured:(JobId)->Unit):Outcome<JobId> = call{engine->
+            val custody=checkNotNull(resident.custody);val primary=resident.primaryLease()
+            val held=custody.hold(primary,attempt,request,emptySet(),exactInvocation=true,resolved=captured)
+            if(held is Outcome.Failed)return@call held
+            try{
+                val returned=withContext(JobAdmissionCapture(attempted={custody.captureAttempt(primary,attempt,it)},rejected={custody.captureRefusal(primary,attempt,it)})){
+                    engine.submitManagedTree(request,admission,policy)
+                }
+                if(returned is Outcome.Success){policies[returned.value]=policy;custody.returned(primary,attempt,returned.value)}
+                custody.reconcile(primary,attempt)
+            }catch(primaryFailure:Throwable){withContext(NonCancellable){try{custody.reconcile(primary,attempt)}catch(secondary:Throwable){primaryFailure.addSuppressed(secondary)}};throw primaryFailure}
+        }
         override suspend fun managedInputs()=call{it.managedInputs()}
         override suspend fun inspectManagedInput(admission:ManagedInputAdmission)=call{it.inspectManagedInput(admission)}
         override suspend fun inspectManagedInputDiscard(ref:ManagedInputRef)=call{it.inspectManagedInputDiscard(ref)}
@@ -124,6 +146,7 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
     }
     private val serial=Mutex();private val monitor=Any()
     internal val archiveInputs=ApplicationArchiveInputs(owner,this)
+    internal val archiveTreeInputs=ApplicationArchiveTrees(owner,this)
     private val inputRetirements=IdentityHashMap<ManagedInputAdmission,ManagedInputRetirement>()
     private fun inputRetired(event:ManagedInputRetirement){
         val engine=checkNotNull(actualEngine)
@@ -132,6 +155,12 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
         archiveInputs.inputRetired(engine,event) // pure capture/quota only; no metadata IO.
         owner.residentDrafts.inputRetired(engine,event) // Same actual store/input membership; no facts adoption.
     }
+    private suspend fun treeRetired(event:ManagedTreeRetirement){
+        val engine=checkNotNull(actualEngine)
+        check(engine.recognizesManagedTreeRetirement(event,event.admission))
+        archiveTreeInputs.retired(engine,event)
+    }
+    internal fun treePoolFor(actual:Lease):ArchivePrivateTrees{verifyLease(actual,actual.generation);return checkNotNull(archiveTrees)}
     internal fun bindDraftRetirementIssuer(lease:Lease,actual:GateDraftStore){
         verifyLease(lease,lease.generation)
         actual.bindRetirementIssuer(checkNotNull(actualEngine)) // Original concrete issuer, no callback/IO under owner monitor.
@@ -173,6 +202,7 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
     private var wrapped:OwnedJobJournal?=null
     private var nativeSession:ManagedContentCatalogSession?=null
     private var effectSession:JobEffectSession?=null
+    private var treeSession:ManagedTreeCatalogSession?=null
     private var actualEngine:DurableJobEngine?=null
     private var registry:BackendRegistry?=null
     private var originalBackends:List<StorageBackend>?=null
@@ -211,7 +241,8 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
                 port.archiveTreeNamespace(checkNotNull(treeSlot.namespace),proof)
                 ArchivePrivateTrees.open(checkNotNull(treeSlot.namespace),checkNotNull(archiveContents),{actual->
                     check(archiveTrees==null);archiveTrees=actual
-                }) // SAME original namespace/cache, captured before any producer/Native begin.
+                },onProducerCaptured=archiveTreeInputs::producerCaptured,onManifestCaptured=archiveTreeInputs::manifestCaptured)
+                // SAME original namespace/cache, captured before any producer/Native begin.
                 val external=ArrayList<StorageBackend>()
                 val iterator=suppliedBackends().iterator()
                 while(iterator.hasNext()){
@@ -231,7 +262,9 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
                 wrapped=OwnedJobJournal(original)
                 val factory=original.managedInputsWithRetirement(context,retainSession={session->
                     check(nativeSession==null);nativeSession=session;port.retainSession(session,proof)
-                },onSessionReady={session->check(nativeSession===session);port.sessionReady(session,proof)},onInputRetired=::inputRetired)
+                },onSessionReady={session->check(nativeSession===session);port.sessionReady(session,proof)},onInputRetired=::inputRetired).withTrees(checkNotNull(treeSlot.namespace),retainSession={session->
+                    check(treeSession==null);treeSession=session
+                },onTreeRetired=::treeRetired)
                 val effects=original.jobEffects(retainSession={session->
                     check(effectSession==null);effectSession=session
                 },onSessionReady={session->

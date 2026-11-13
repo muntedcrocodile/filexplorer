@@ -1,0 +1,164 @@
+package dev.muntedcrocodile.filexplorer.runtime
+
+import dev.muntedcrocodile.filexplorer.archives.*
+import dev.muntedcrocodile.filexplorer.core.*
+import dev.muntedcrocodile.filexplorer.jobs.*
+import dev.muntedcrocodile.filexplorer.storage.*
+import kotlinx.coroutines.*
+import java.util.IdentityHashMap
+
+data class ArchiveTreeRuntimeFacts(val id:String,val status:ManagedTreeStatus?,val job:JobId?,
+    val sourceReturned:Boolean,val nativeManifestCaptured:Boolean,val retired:Boolean,val uncertain:Boolean)
+class ArchiveTreeDiscardReview private constructor(private val issuer:Any,private val original:ManagedTreeDiscardReview){
+    val facts:ManagedTreeStatus get()=original.facts
+    internal fun resolve(actual:Any):ManagedTreeDiscardReview{check(issuer===actual);return original}
+    internal companion object{fun issue(issuer:Any,original:ManagedTreeDiscardReview)=ArchiveTreeDiscardReview(issuer,original)}
+}
+
+/** ONE original namespace/stage. No Path, decoded ref, source facts or public
+ * disposition actor may enter this registry as a live preparation/retirement. */
+internal class ApplicationArchiveTrees(private val infrastructure:ApplicationInfrastructure,private val resident:ApplicationResidentJobs){
+    private class Row(val actor:RuntimeArchives,val id:String,val lease:ApplicationResidentJobs.Lease,val store:ArchiveAdmissionStore){
+        var stage:ArchivePrivateTreeStage?=null;var producer:PrivateArchiveTreeProducer?=null
+        var manifest:PrivateArchiveTreeManifest?=null;var targets:List<ManagedTreeTargetMetadata>?=null
+        var prepared:PreparedManagedTree?=null;var returned=false;var attempted=false;var job:JobId?=null
+        var record:ArchiveAdmission?=null;var removal:ArchiveAdmissionRemoval?=null;var retirement:ManagedTreeRetirement?=null;var disposed=false;var uncertain=false
+        val reviews=IdentityHashMap<ArchiveTreeDiscardReview,Boolean>()
+    }
+    private val monitor=Any();private val reviewIssuer=Any()
+    private var row:Row?=null
+    private fun actual(actor:RuntimeArchives,id:String):Row=synchronized(monitor){checkNotNull(row).also{check(it.actor===actor&&it.id==id)}}
+    private fun verify(actor:RuntimeArchives,lease:ApplicationResidentJobs.Lease,store:ArchiveAdmissionStore)=infrastructure.residentArchives.verifyActor(actor,lease,store)
+    fun hasRows(actor:RuntimeArchives)=synchronized(monitor){row?.actor===actor}
+    fun facts(actor:RuntimeArchives?=null):List<ArchiveTreeRuntimeFacts>{
+        val held=synchronized(monitor){row?.takeIf{actor==null||it.actor===actor}}?:return emptyList()
+        val status=held.prepared?.snapshot()
+        return synchronized(monitor){listOf(ArchiveTreeRuntimeFacts(held.id,status,held.job,held.returned,held.manifest!=null,held.disposed,held.uncertain))}
+    }
+    fun producerCaptured(stage:ArchivePrivateTreeStage,producer:PrivateArchiveTreeProducer)=synchronized(monitor){
+        val actual=checkNotNull(row);check(actual.stage===stage&&actual.producer==null);actual.producer=producer
+    }
+    fun manifestCaptured(stage:ArchivePrivateTreeStage,producer:PrivateArchiveTreeProducer,manifest:PrivateArchiveTreeManifest,metadata:List<ArchiveTreeTargetMetadata>){
+        val actual=synchronized(monitor){checkNotNull(row).also{check(it.stage===stage&&it.producer===producer&&it.manifest==null);it.manifest=manifest}}
+        // Opaque original result retained FIRST. Values are bounded/powerless intent.
+        val owned=ArrayList<ManagedTreeTargetMetadata>();val iterator=metadata.iterator()
+        while(iterator.hasNext()){
+            check(owned.size<10001);val item=iterator.next();check(item.nativeIndex==owned.size)
+            val losses=ArrayList<ManagedTreeMetadataLoss>();val sourceLosses=item.knownSourceLosses.iterator()
+            while(sourceLosses.hasNext()){
+                check(losses.size<2);val loss=sourceLosses.next()
+                losses+=ManagedTreeMetadataLoss(when(loss.field){ExtractionMetadataField.POSIX_MODE->ManagedTreeMetadataField.POSIX_MODE;ExtractionMetadataField.MODIFIED_TIME->ManagedTreeMetadataField.MODIFIED_TIME},
+                    when(loss.reason){ExtractionLossReason.NOT_REPORTED->ManagedTreeSourceLoss.NOT_REPORTED;ExtractionLossReason.SYNTHETIC_TIME->ManagedTreeSourceLoss.SYNTHETIC_TIME;else->throw ArchiveException(ArchiveCode.UNSUPPORTED)})
+            }
+            owned+=ManagedTreeTargetMetadata(item.nativeIndex,item.archiveLocation,item.syntheticDirectory,item.archiveMetadata,
+                item.options.preservePosixMode,item.options.preserveModificationTime,
+                when(item.options.metadata){ExtractionMetadataPolicy.REPORT_LOSSES->ManagedTreeMetadataPolicy.REPORT_LOSSES;ExtractionMetadataPolicy.REQUIRE_EXACT->ManagedTreeMetadataPolicy.REQUIRE_EXACT},java.util.Collections.unmodifiableList(losses))
+        }
+        synchronized(monitor){check(row===actual);actual.targets=java.util.Collections.unmodifiableList(owned)}
+    }
+    suspend fun stage(actor:RuntimeArchives,id:String,lease:ApplicationResidentJobs.Lease,store:ArchiveAdmissionStore,session:ArchiveSession,
+        selection:ArchiveSelection,name:String,options:ExtractionOptions):String{
+        verify(actor,lease,store)
+        val actual=synchronized(monitor){check(row==null){"Original tree remains held; no namespace replacement"};Row(actor,id,lease,store).also{row=it}}
+        try{
+            val original=session.stageNativeTree(selection,name,options,resident.treePoolFor(lease)){stage->
+                synchronized(monitor){check(actual.stage==null);actual.stage=stage}
+            }
+            synchronized(monitor){check(actual.stage===original);actual.returned=true}
+            // Normal stage return ALREADY joined original worker/loans/writers. Do
+            // not call quiesce/freeze here: a future genuine Native claim needs OPEN.
+            prepare(actual).value()
+            return id
+        }catch(primary:Throwable){synchronized(monitor){actual.uncertain=true};throw primary}
+    }
+    private suspend fun prepare(actual:Row):Outcome<PreparedManagedTree>{
+        synchronized(monitor){actual.prepared}?.let{known->
+            return when(val inspected=actual.lease.inspectArchiveTree(known)){is Outcome.Failed->inspected;is Outcome.Success->Outcome.Success(known)}
+        }
+        val producer=synchronized(monitor){actual.producer}?:return failed(FailureCode.AMBIGUOUS_OUTCOME,"Original Native producer unavailable")
+        val manifest=synchronized(monitor){actual.manifest}?:return failed(FailureCode.AMBIGUOUS_OUTCOME,"Original Native manifest unavailable")
+        val targets=synchronized(monitor){actual.targets}?:return failed(FailureCode.AMBIGUOUS_OUTCOME,"Original target intent unavailable")
+        return actual.lease.prepareArchiveTree(producer,manifest,targets){cap->synchronized(monitor){check(actual.prepared==null);actual.prepared=cap}}
+    }
+    private fun publish(actual:Row,record:ArchiveAdmission):ArchiveAdmission{
+        synchronized(monitor){actual.record=record};return actual.store.upsert(record)
+    }
+    suspend fun submit(actor:RuntimeArchives,id:String,destination:Location,binding:DirectoryBinding):Outcome<JobId>{
+        val actual=actual(actor,id);verify(actor,actual.lease,actual.store)
+        synchronized(monitor){if(actual.attempted||!actual.returned||actual.uncertain)return failed(FailureCode.CONFLICT,"Original tree not known ready, or already attempted; never replay")}
+        val cap=when(val prepared=prepare(actual)){is Outcome.Failed->return prepared;is Outcome.Success->prepared.value}
+        val status=when(val inspected=actual.lease.inspectArchiveTree(cap)){is Outcome.Failed->return inspected;is Outcome.Success->inspected.value}
+        val source=checkNotNull(status.root);val targets=checkNotNull(actual.targets);val options=targets.first()
+        val request=ownedApplicationRequest(OperationRequest.Copy(listOf(source),destination,
+            TransferOptions(CopyVerification.SHA256_READ_BACK,options.preserveModificationTime,options.preservePosixMode),binding)) as OperationRequest.Copy
+        val manifest=checkNotNull(actual.manifest)
+        val record=ArchiveAdmission(id,request,AdmissionPhase.SUBMITTING,attemptPolicy=actual.lease.policy.mutationGuarantee,
+            tree=ArchiveManagedTreeFacts(cap.ref,manifest.entries.first().rawName,manifest.sha256,status.nodeCount,status.regularBytes))
+        synchronized(monitor){check(!actual.attempted);actual.attempted=true}
+        publish(actual,record)
+        try{
+            val result=actual.lease.submitArchiveTree(request,cap,id){job->synchronized(monitor){check(actual.job==null||actual.job==job);actual.job=job}}
+            withContext(NonCancellable){withContext(Dispatchers.IO){publish(actual,record.copy(phase=if(actual.job!=null)AdmissionPhase.TRACKING else AdmissionPhase.UNKNOWN,job=actual.job))}}
+            return result
+        }catch(primary:Throwable){
+            synchronized(monitor){actual.uncertain=true}
+            withContext(NonCancellable){withContext(Dispatchers.IO){if(!actual.store.poisoned)try{publish(actual,record.copy(phase=AdmissionPhase.UNKNOWN,job=actual.job))}catch(secondary:Throwable){primary.addSuppressed(secondary)}}}
+            throw primary
+        }
+    }
+    suspend fun reconcile(actor:RuntimeArchives,id:String):Outcome<ArchiveAdmission>{
+        val actual=actual(actor,id);verify(actor,actual.lease,actual.store)
+        if(!actual.attempted)return failed(FailureCode.CONFLICT,"Original tree has no submitted invocation")
+        val known=actual.lease.reconcileArchiveInput(id)
+        if(known is Outcome.Success)synchronized(monitor){check(actual.job==null||actual.job==known.value);actual.job=known.value}
+        val record=checkNotNull(actual.record)
+        return Outcome.Success(publish(actual,record.copy(phase=if(actual.disposed)AdmissionPhase.INPUT_DISPOSED else if(actual.job!=null)AdmissionPhase.TRACKING else AdmissionPhase.UNKNOWN,job=actual.job)))
+    }
+    suspend fun review(actor:RuntimeArchives,id:String):Outcome<ArchiveTreeDiscardReview>{
+        val actual=actual(actor,id);verify(actor,actual.lease,actual.store)
+        synchronized(monitor){actual.reviews.entries.firstOrNull{!it.value}?.let{return Outcome.Success(it.key)};if(actual.reviews.size>=16)return failed(FailureCode.CONFLICT,"Original tree review custody full")}
+        val cap=when(val prepared=prepare(actual)){is Outcome.Failed->return prepared;is Outcome.Success->prepared.value}
+        var retained:ArchiveTreeDiscardReview?=null
+        val result=actual.lease.reviewArchiveTree(cap){review->
+            val wrapper=ArchiveTreeDiscardReview.issue(reviewIssuer,review)
+            synchronized(monitor){check(actual.reviews.size<16);actual.reviews[wrapper]=false;retained=wrapper}
+        }
+        return when(result){is Outcome.Failed->result;is Outcome.Success->Outcome.Success(checkNotNull(retained))}
+    }
+    suspend fun closeReview(actor:RuntimeArchives,id:String,review:ArchiveTreeDiscardReview):Outcome<Unit>{
+        val actual=actual(actor,id);verify(actor,actual.lease,actual.store)
+        synchronized(monitor){if(actual.reviews[review]!=false)return failed(FailureCode.CHANGED,"Original unused tree review required")}
+        return actual.lease.closeArchiveTreeReview(review.resolve(reviewIssuer)){synchronized(monitor){check(actual.reviews.remove(review)==false)}}
+    }
+    suspend fun discard(actor:RuntimeArchives,id:String,review:ArchiveTreeDiscardReview,choice:ManagedTreeDiscardChoice):Outcome<ManagedTreeDiscardReceipt>{
+        val actual=actual(actor,id);verify(actor,actual.lease,actual.store)
+        if(!choice.acceptLossOfRecoveryTree)return failed(FailureCode.INVALID_INPUT,"Explicit recovery-tree loss choice required")
+        synchronized(monitor){if(actual.reviews[review]!=false)return failed(FailureCode.CHANGED,"Original unused tree review required");actual.reviews[review]=true}
+        actual.record?.let{publish(actual,it.copy(phase=AdmissionPhase.INPUT_DISPOSING))}
+        var primary:Throwable?=null
+        try{return actual.lease.discardArchiveTree(review.resolve(reviewIssuer),choice)}catch(error:Throwable){primary=error;throw error}
+        finally{withContext(NonCancellable){withContext(Dispatchers.IO){
+            if(actual.disposed)try{finish(actual)}catch(error:Throwable){if(primary==null)throw error else primary!!.addSuppressed(error)}
+        }}}
+    }
+    suspend fun retired(engine:DurableJobEngine,event:ManagedTreeRetirement){
+        check(engine.recognizesManagedTreeRetirement(event,event.admission))
+        val actual=synchronized(monitor){checkNotNull(row).also{check(it.prepared===event.admission&&it.retirement==null);it.retirement=event}}
+        val stage=checkNotNull(actual.stage)
+        when(val ack=stage.acknowledgeDisposition(event.disposition)){
+            is Outcome.Failed->{synchronized(monitor){actual.uncertain=true};throw ContentCloseException(ack.failure)}
+            is Outcome.Success->synchronized(monitor){actual.disposed=true}
+        }
+    }
+    private fun finish(actual:Row){
+        check(actual.retirement!=null&&actual.disposed)
+        actual.record?.let{record->
+            val confirmed=publish(actual,record.copy(phase=AdmissionPhase.INPUT_DISPOSED,job=actual.job))
+            val ack=actual.store.removeExact(confirmed).also{issued->synchronized(monitor){check(actual.removal==null);actual.removal=issued}}
+            when(val retired=actual.store.retireRemoval(ack)){is Outcome.Failed->throw ContentCloseException(retired.failure);is Outcome.Success->Unit}
+        }
+        synchronized(monitor){check(row===actual);row=null}
+    }
+    private fun <T> Outcome<T>.value():T=when(this){is Outcome.Success->value;is Outcome.Failed->throw ContentCloseException(failure)}
+    private fun failed(code:FailureCode,message:String)=Outcome.Failed(Failure(code,message))
+}
