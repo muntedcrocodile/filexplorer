@@ -28,6 +28,7 @@ android.testOptions.unitTests.all { test -> test.doFirst { test.systemProperty("
 // Same actual Linux JNI used by storage tests; this does not execute Android code.
 tasks.withType<Test>().configureEach {
  dependsOn(":storage:compileNoReplaceHost")
+ inputs.file(project(":storage").layout.buildDirectory.file("native-host/libfilexplorer_storage_noreplace.so"))
  jvmArgs("-Djava.library.path=${project(":storage").layout.buildDirectory.dir("native-host").get().asFile.absolutePath}")
 }
 tasks.register("verifyArchiveCodecConvergence") {
