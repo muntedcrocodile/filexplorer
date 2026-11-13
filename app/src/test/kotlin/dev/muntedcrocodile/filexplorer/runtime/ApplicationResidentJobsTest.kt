@@ -69,5 +69,28 @@ class ApplicationResidentJobsTest {
    if(f.owner.closeAndJoin() is Outcome.Success)f.path.toFile().deleteRecursively()else held+=f
   }
  }
+
+ @Test fun currentLeaseRoutesActualDiscardAndRetiredLeaseCannotReuseReview()=runBlocking<Unit>{
+  val f=Fixture();var borrow=f.owner.borrow{};val resident=f.owner.residentJobs
+  var lease:ApplicationResidentJobs.Lease?=resident.borrow(borrow,JobPolicy(),f.custody,{emptyList()}){}
+  try{
+   val cap=lease!!.files.prepareManagedInput("explicit discard".toByteArray()){}.ok()
+   val review=lease.files.reviewManagedInputDiscard(cap).ok()
+   assertEquals(ManagedDiscardEligibility.NEVER_ADMITTED,review.facts.eligibility)
+   val old=lease
+   resident.release(lease);lease=null;f.owner.release(borrow.generation)
+   assertTrue(old.files.discardManagedInput(review,ManagedInputDiscardChoice(java.time.Instant.EPOCH,true)) is Outcome.Failed)
+   borrow=f.owner.borrow{};lease=resident.borrow(borrow,JobPolicy(),f.custody,{error("No replacement")}){}
+   val receipt=lease.files.discardManagedInput(review,ManagedInputDiscardChoice(java.time.Instant.EPOCH,true)).ok()
+   assertEquals(cap.seal.ref,receipt.ref);assertEquals(cap.seal.sha256,receipt.sha256)
+   assertEquals(ManagedDiscardPhase.DISPOSED,review.snapshot().phase)
+   assertTrue(lease.files.inspectManagedInput(cap) is Outcome.Failed)
+   resident.release(lease);lease=null;f.owner.release(borrow.generation);f.owner.closeAndJoin().ok()
+  }finally{
+   lease?.let{resident.release(it)}
+   if(f.owner.snapshot().generations!=0)f.owner.release(borrow.generation)
+   if(f.owner.closeAndJoin() is Outcome.Success)f.path.toFile().deleteRecursively()else held+=f
+  }
+ }
  companion object{private val held=ArrayList<Any>()}
 }

@@ -39,6 +39,8 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
         override suspend fun prepareManagedInput(bytes:ByteArray,retain:(ManagedInputPreparation)->Unit)=call{it.prepareManagedInput(bytes,retain)}
         override suspend fun managedInputs()=call{it.managedInputs()}
         override suspend fun inspectManagedInput(admission:ManagedInputAdmission)=call{it.inspectManagedInput(admission)}
+        override suspend fun reviewManagedInputDiscard(admission:ManagedInputAdmission)=call{it.reviewManagedInputDiscard(admission)}
+        override suspend fun discardManagedInput(review:ManagedInputDiscardReview,choice:ManagedInputDiscardChoice)=call{it.discardManagedInput(review,choice)}
         override suspend fun observe(id:JobId,emit:suspend(JobSnapshot)->Unit)=call{it.observe(id,emit)}
         override suspend fun jobs()=call{it.jobs()}
         override suspend fun control(id:JobId,control:JobControl)=call{it.control(id,control)}
