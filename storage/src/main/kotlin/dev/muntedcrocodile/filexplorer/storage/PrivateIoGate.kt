@@ -36,6 +36,7 @@ class PrivateIoGate private constructor(private val opening: PrivateIoGateOpenin
     private var phase = PrivateIoGatePhase.OPENING
     private var failure: Failure? = null
     private var root: PrivateIoMember? = null
+    private var evidenceContext: LocalStrictEvidenceContext? = null
     private val resources = ArrayList<PrivateIoResource>()
     companion object {
         fun open(retain: (PrivateIoGateOpening) -> Unit): PrivateIoGate {
@@ -56,6 +57,7 @@ class PrivateIoGate private constructor(private val opening: PrivateIoGateOpenin
         resources += resource // BEFORE native slot allocation; no descriptor yet.
         resource.token = nativeHandle(NativePrivateIo.reserve0(nativeId))
     }
+    internal fun requireEvidence(context: LocalStrictEvidenceContext) = synchronized(monitor) { usable(); check(evidenceContext === context) }
     internal fun forget(resource: PrivateIoResource) { resources.remove(resource) }
     internal fun failedClose() {
         if (failure == null) failure = Failure(FailureCode.IO, "Private descriptor closure remains unconfirmed")
@@ -75,6 +77,27 @@ class PrivateIoGate private constructor(private val opening: PrivateIoGateOpenin
             member.resource.requireOpen()
             nativeResult(NativePrivateIo.open0(member.resource.token, bytes, true))
             member.resource.stat(true).requireDirectory(); member
+        }
+    }
+    /** Bounded actual kernel context, retained before IO; missing/uncertain fails closed. */
+    fun initializeEvidence(retain: (PrivateIoEvidenceOpening) -> Unit): LocalStrictEvidenceContext {
+        val owner = synchronized(monitor) {
+            usable(); check(evidenceContext == null)
+            PrivateIoEvidenceOpening(this).also { reserve(it.resource) }
+        }
+        retain(owner)
+        return synchronized(monitor) {
+            owner.resource.requireOpen()
+            val bytes = ByteArray(38)
+            try {
+                val count = NativePrivateIo.boot0(owner.resource.token, bytes)
+                if (count < 0) nativeError(-count)
+                check(count == 37 && bytes[36] == 10.toByte())
+                val text = String(bytes, 0, 36, Charsets.US_ASCII)
+                require(java.util.UUID.fromString(text).toString() == text)
+                if (owner.resource.closeNow() is Outcome.Failed) nativeError(5)
+                LocalStrictEvidenceContext(this, text).also { evidenceContext = it }
+            } finally { bytes.fill(0) }
         }
     }
     internal fun closeNow(): Outcome<Unit> = synchronized(monitor) {
@@ -115,11 +138,41 @@ class PrivateIoMember internal constructor(internal val gate: PrivateIoGate, pri
             child.resource.stat(true).requireDirectory(); child
         }
     }
+    /** Exact held directory sync. Opening is retained before ordinary directory IO. */
+    fun forceDirectory(retain: (PrivateIoFileOpening) -> Unit) {
+        val directory = synchronized(gate.monitor) {
+            resource.requireOpen()
+            PrivateIoFile(this, PrivateIoFilePurpose.SNAPSHOT_READ, "").also { gate.reserve(it.resource) }
+        }
+        retain(directory.opening)
+        synchronized(gate.monitor) {
+            resource.requireOpen(); directory.resource.requireOpen()
+            nativeResult(NativePrivateIo.directory0(directory.resource.token, resource.token))
+            directory.force()
+        }
+        directory.close()
+    }
+    /** Private snapshot replacement only. Caller persists intent before this operation.
+     * Same-UID stat/rename races and uncertain submission are not eliminated. */
+    fun replace(source: PrivateIoFile, targetName: String, retain: (PrivateIoFileOpening) -> Unit) {
+        require(source.member === this && source.rawName.isNotEmpty())
+        val from = privateComponentBytes(source.rawName); val to = privateComponentBytes(targetName)
+        val target = synchronized(gate.monitor) {
+            resource.requireOpen(); source.resource.requireOpen()
+            PrivateIoFile(this, PrivateIoFilePurpose.SNAPSHOT_READ, targetName).also { gate.reserve(it.resource) }
+        }
+        retain(target.opening)
+        synchronized(gate.monitor) {
+            target.resource.requireOpen(); source.resource.requireOpen(); resource.requireOpen()
+            nativeResult(NativePrivateIo.replace0(resource.token, source.resource.token, target.resource.token, from, to))
+        }
+        target.close()
+    }
     fun claimFile(rawName: String, purpose: PrivateIoFilePurpose, retain: (PrivateIoFileOpening) -> Unit): PrivateIoFile {
         val bytes = privateComponentBytes(rawName)
         val file = synchronized(gate.monitor) {
             gate.usable(); resource.requireOpen()
-            PrivateIoFile(this, purpose).also { gate.reserve(it.resource) }
+            PrivateIoFile(this, purpose, rawName).also { gate.reserve(it.resource) }
         }
         retain(file.opening) // Before metadata/ordinary OPEN and outside locks.
         return synchronized(gate.monitor) {
@@ -137,7 +190,7 @@ class PrivateIoFileOpening internal constructor(private val file: PrivateIoFile)
 
 /** Exact native channel. No FD/PFD/FileChannel escapes. Each synchronous operation is
  * serialized with closure; async consumers must retain/join their actual task. */
-class PrivateIoFile internal constructor(internal val member: PrivateIoMember, private val purpose: PrivateIoFilePurpose) : AutoCloseable {
+class PrivateIoFile internal constructor(internal val member: PrivateIoMember, private val purpose: PrivateIoFilePurpose, internal val rawName: String) : AutoCloseable {
     internal val resource = PrivateIoResource(member.gate)
     internal val opening = PrivateIoFileOpening(this)
     fun size(): Long = synchronized(member.gate.monitor) { resource.stat(false).size }
@@ -224,6 +277,9 @@ private fun privateComponentBytes(value: String): ByteArray {
 internal object NativePrivateIo {
     private var loaded = false
     @Synchronized fun load() { if (!loaded) { System.loadLibrary("filexplorer_storage_noreplace"); loaded = true } }
+    external fun directory0(slot: Long, parent: Long): Int
+    external fun replace0(parent: Long, source: Long, target: Long, from: ByteArray, to: ByteArray): Int
+    external fun boot0(slot: Long, output: ByteArray): Int
     external fun create0(): Long
     external fun reserve0(owner: Long): Long
     external fun open0(slot: Long, path: ByteArray, protect: Boolean): Int
@@ -236,4 +292,16 @@ internal object NativePrivateIo {
     external fun closeSlot0(slot: Long): Int
     external fun closeGate0(owner: Long): Int
     external fun facts0(owner: Long): Long
+}
+
+/** Genuine held context only, never a graph/admission/disposal permit. */
+class LocalStrictEvidenceContext internal constructor(internal val issuer: PrivateIoGate, internal val bootId: String) {
+    override fun toString() = "LocalStrictEvidenceContext(kernelBootObserved=true)"
+}
+class PrivateIoEvidenceOpening internal constructor(private val gate: PrivateIoGate) {
+    internal val resource = PrivateIoResource(gate)
+    fun snapshot(): PrivateIoGateSnapshot = gate.snapshot()
+    suspend fun closeAndJoin(): Outcome<Unit> = withContext(NonCancellable + Dispatchers.IO) {
+        synchronized(gate.monitor) { resource.closeNow() }
+    }
 }

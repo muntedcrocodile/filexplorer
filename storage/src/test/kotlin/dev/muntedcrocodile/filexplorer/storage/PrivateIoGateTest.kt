@@ -44,6 +44,26 @@ class PrivateIoGateTest {
             Files.deleteIfExists(root.resolve("jobs/record")); Files.deleteIfExists(root.resolve("jobs")); Files.delete(root)
         }
     }
+    @Test fun ownedSnapshotReplaceAndHeldDirectorySyncUseActualPrivateBytes() = runBlocking {
+        val root = Files.createTempDirectory("private-gate-replace-")
+        var opening: PrivateIoGateOpening? = null
+        try {
+            val gate = PrivateIoGate.open { opening = it }; val member = gate.enrollRoot(root) {}
+            val owner = member.claimFile("owner.lock", PrivateIoFilePurpose.OWNER_LOCK) {}
+            val pending = member.claimFile("pending", PrivateIoFilePurpose.TEMP_NEW) {}
+            assertEquals(3, pending.write(0, byteArrayOf(8, 9, 10))); pending.force()
+            var target: PrivateIoFileOpening? = null
+            try { member.replace(pending, "owner.lock") { target = it }; fail() }
+            catch (failure: StorageFailure) { assertEquals(FailureCode.CONFLICT, failure.failure.code) }
+            target!!.closeAndJoin().ok(); assertEquals(0L, owner.size())
+            member.replace(pending, "snapshot") {}; member.forceDirectory {}
+            pending.close(); owner.close()
+            val read = member.claimFile("snapshot", PrivateIoFilePurpose.SNAPSHOT_READ) {}
+            val bytes = ByteArray(3); assertEquals(3, read.read(0, bytes)); assertArrayEquals(byteArrayOf(8, 9, 10), bytes)
+            read.close(); gate.closeAndJoin().ok()
+            assertFalse(Files.exists(root.resolve("pending")))
+        } finally { opening?.closeAndJoin(); Files.deleteIfExists(root.resolve("snapshot")); Files.deleteIfExists(root.resolve("pending")); Files.deleteIfExists(root.resolve("owner.lock")); Files.delete(root) }
+    }
     @Test fun throwingConsumerLeavesActualOpeningDiscoverableWithoutFileEffects() = runBlocking {
         val root = Files.createTempDirectory("private-gate-callback-")
         var opening: PrivateIoGateOpening? = null

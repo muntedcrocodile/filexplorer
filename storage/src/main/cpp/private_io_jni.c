@@ -6,7 +6,11 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <string.h>
+#include <stdio.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+#include <sys/vfs.h>
+#include <linux/magic.h>
 
 /* Process singleton: no unregistered parallel gate can authorize another Local
  * backend. Native slots exist BEFORE any descriptor allocation. Even Java OOME or
@@ -176,4 +180,84 @@ JNIEXPORT jlong JNICALL JNI(facts0)(JNIEnv *env, jobject self, jlong owner) {
         result = ((int64_t)(unsigned)gate.poisoned << 32) | count;
     }
     pthread_mutex_unlock(&bridge); return result;
+}
+
+JNIEXPORT jint JNICALL JNI(boot0)(JNIEnv *env, jobject self, jlong slot, jbyteArray output) {
+    (void)self;
+    if (!output || (*env)->GetArrayLength(env, output) != 38) return -EINVAL;
+    unsigned char bytes[38] = {0}; ssize_t n = 0; size_t total = 0;
+    pthread_mutex_lock(&bridge);
+    struct fx_private_lease *lease = find(slot);
+    int error = lease ? fx_private_open_read(&gate, lease, "/proc/sys/kernel/random/boot_id") : EBADF;
+    struct statfs fs;
+    if (!error && fstatfs(lease->fd[2], &fs)) error = errno;
+    if (!error && fs.f_type != PROC_SUPER_MAGIC) error = ENOTSUP;
+    /* Fixed known kernel record; at most38 actual bytes, two calls for valid37B.
+     * No second path open, lazy file helper, caller override or random fallback. */
+    while (!error && total < sizeof(bytes)) {
+        error = fx_private_read(lease, bytes + total, sizeof(bytes) - total, (int64_t)total, &n);
+        if (error || n == 0) break;
+        total += (size_t)n;
+    }
+    if (!error && (total != 37 || n != 0 || bytes[36] != '\n')) error = EINVAL;
+    if (error && lease && !lease->error) lease->error = error;
+    pthread_mutex_unlock(&bridge);
+    if (!error) (*env)->SetByteArrayRegion(env, output, 0, (jsize)total, (jbyte *)bytes);
+    memset(bytes, 0, sizeof(bytes));
+    return error ? -error : (jint)total;
+}
+
+JNIEXPORT jint JNICALL JNI(directory0)(JNIEnv *env, jobject self, jlong slot, jlong parent) {
+    (void)env; (void)self;
+    pthread_mutex_lock(&bridge);
+    struct fx_private_lease *lease = find(slot), *root = find(parent);
+    int error = 0; struct stat stat;
+    if (!lease || !root || root->error || root->fd[0] < 0 || gate.poisoned) error = EBADF;
+    else if (lease->opened) error = EALREADY;
+    else if (fstat(root->fd[0], &stat)) error = errno;
+    else if (!S_ISDIR(stat.st_mode)) error = ENOTDIR;
+    else {
+        lease->opened = 1;
+        char path[64]; int n = snprintf(path, sizeof(path), "/proc/self/fd/%d", root->fd[0]);
+        if (n <= 0 || (size_t)n >= sizeof(path)) error = EOVERFLOW;
+        else {
+            lease->fd[2] = (int)syscall(SYS_openat, AT_FDCWD, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK, 0);
+            if (lease->fd[2] < 0) error = errno; else lease->ordinary_opens++;
+        }
+    }
+    if (error && lease && !lease->error) lease->error = error;
+    pthread_mutex_unlock(&bridge); return error;
+}
+JNIEXPORT jint JNICALL JNI(replace0)(JNIEnv *env, jobject self, jlong parent, jlong source, jlong target_slot, jbyteArray from, jbyteArray to) {
+    (void)self;
+    char old_name[FX_PRIVATE_PATH + 1], new_name[FX_PRIVATE_PATH + 1];
+    int error = path_bytes(env, from, old_name);
+    if (!error) error = path_bytes(env, to, new_name);
+    if (error) return error;
+    if (strchr(old_name, '/') || strchr(new_name, '/') || !strcmp(old_name, ".") || !strcmp(old_name, "..") ||
+        !strcmp(new_name, ".") || !strcmp(new_name, "..") || !strcmp(old_name, new_name) || strlen(old_name) > 255 || strlen(new_name) > 255) return EINVAL;
+    pthread_mutex_lock(&bridge);
+    struct fx_private_lease *root = find(parent), *src = find(source), *target = find(target_slot);
+    struct stat held, named, prior;
+    if (!root || !src || !target || root->error || src->error || gate.poisoned || target->opened) error = EBADF;
+    else if (fstat(src->fd[2], &held) || fstatat(root->fd[0], old_name, &named, AT_SYMLINK_NOFOLLOW)) error = errno;
+    else if (held.st_dev != named.st_dev || held.st_ino != named.st_ino || !S_ISREG(named.st_mode)) error = ESTALE;
+    else {
+        target->opened = 1;
+        target->fd[0] = (int)syscall(SYS_openat, root->fd[0], new_name, O_PATH | O_NOFOLLOW | O_CLOEXEC, 0);
+        if (target->fd[0] < 0 && errno != ENOENT) error = errno;
+        else if (target->fd[0] >= 0) {
+            target->metadata_opens++;
+            if (fstat(target->fd[0], &prior)) error = errno;
+            else if (!S_ISREG(prior.st_mode)) error = ENOTSUP;
+            else for (size_t i = 0; i < gate.count; i++) {
+                if (gate.denied[i].dev == prior.st_dev && gate.denied[i].ino == prior.st_ino && gate.denied[i].active_control) { error = EBUSY; break; }
+            }
+        }
+        /* Private exclusive-owner boundary: fstatat is NOT an atomic conditional
+         * rename. No user target or same-UID adversary safety claim. */
+        if (!error && renameat(root->fd[0], old_name, root->fd[0], new_name)) error = errno;
+    }
+    if (error && target && !target->error) target->error = error;
+    pthread_mutex_unlock(&bridge); return error;
 }
