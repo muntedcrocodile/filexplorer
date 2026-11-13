@@ -110,6 +110,7 @@ class ApplicationTerminalsTest {
         until{model.state.value.workspace!=null && !model.state.value.starting}
         assertNotNull(model.state.value.workspace!!.tabs.single().heldTerminal);assertEquals(1,issuer.opens)
         model.dispatch(ScreenAction.EnableTerminal(tab,TerminalSize(80,24,0,0))).join()
+        until{model.activeTerminalRoute() is Outcome.Success} // Action join precedes ordered screen projection delivery.
         assertEquals(original.session,ok(model.activeTerminalRoute()).session);assertEquals(1,issuer.opens)
         model.dispatch(ScreenAction.Close(tab)).join();model.showHeldTerminal(tab,original.session)
         withContext(ui){assertEquals(original.session,ok(model.terminalEngine(model.state.value.terminalSelection!!)).second.session.id)}
