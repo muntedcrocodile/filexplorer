@@ -30,14 +30,16 @@ internal class DavObservedWriter(private val cap: Long,
     private var count = 0L
     private var joined = false
     @Volatile private var closeFailure: Throwable? = null
-    private fun start(): Deferred<ObservedPathMutationReceipt> {
+    private suspend fun start(): Deferred<ObservedPathMutationReceipt> {
         check(!stopped.get()) { "DAV writer aborted" }
-        return task ?: scope.async(start = CoroutineStart.LAZY) {
+        val caller=currentCoroutineContext()
+        val negative=caller.negativeRetirementContext() + (caller[CanonicalProducer] ?: CanonicalProducer.onThread() ?: kotlin.coroutines.EmptyCoroutineContext)
+        return task ?: scope.async(context=negative,start = CoroutineStart.LAZY) {
             var actualCount = 0L; var bodyFinished = false
             val body = object : RequestBody() {
                 override fun contentType(): okhttp3.MediaType? = null
                 override fun isOneShot() = true
-                override fun writeTo(sink: BufferedSink) = runBlocking {
+                override fun writeTo(sink: BufferedSink) = runBlocking(negative) {
                     for (chunk in chunks) {
                         try { sink.write(chunk.bytes); actualCount += chunk.bytes.size; chunk.done.complete(Unit) }
                         catch (e: Throwable) { chunk.done.completeExceptionally(e); throw e }

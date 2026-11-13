@@ -74,4 +74,24 @@ class CanonicalProviderContextTest {
             assertFalse(body.fd.isOpen);assertEquals(1,body.closes);assertTrue(actual!!.disposition().retired)
         }finally{actual?.awaitLocalRetirement();body.fd.close();Files.delete(body.file);base.connectionPool.evictAll();base.dispatcher.executorService.shutdown()}
     }
+    @Test fun davIndependentWriterPreflightPreservesNegativeWithoutCallerAuthority()=runBlocking {
+        val file=Files.createTempFile("canonical-writer-context-", ".private");Files.write(file,byteArrayOf(23))
+        val manager=CanonicalIoOwners("context",OwnedIoRegistry("context"))
+        val owner=manager.reserve(CanonicalIoRequest(CanonicalIoKind.INSPECT,location)).ok()
+        val other=OtherNegative();var fd:FileChannel?=null;var preflights=0
+        val writer=DavObservedWriter(8,beforeRequest={
+            assertNull(currentCoroutineContext()[Positive]);assertSame(other,currentCoroutineContext()[OtherNegative])
+            assertNotNull(manager.globalRetirementRefusal())
+            assertEquals(1,fd!!.read(ByteBuffer.allocate(1)));preflights++
+            throw java.io.IOException("Controlled pre-effect stop")
+        },open={error("No network/request allocation")},capture={error("No response")},retire={},
+            abortOwner={},closeOwner={},complete={_,_->error("No receipt")})
+        try{
+            withContext(Positive()+other){owner.call{
+                fd=acquire({FileChannel.open(file)},{it.close()})
+                try{writer.finish();fail("Controlled preflight must fail")}catch(_:java.io.IOException){}
+            }}
+            assertEquals(1,preflights);writer.closeAndJoin();manager.retire(owner).ok();assertFalse(fd!!.isOpen)
+        }finally{writer.closeAndJoin();fd?.close();Files.delete(file)}
+    }
 }
