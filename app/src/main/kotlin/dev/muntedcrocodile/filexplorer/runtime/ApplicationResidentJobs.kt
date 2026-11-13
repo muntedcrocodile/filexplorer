@@ -156,7 +156,11 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
         owner.verifyBorrow(actual);check(phase=="READY")
         return checkNotNull(archiveContents)
     }
+    /** Audited concrete abort paths stop NEW production and signal only original
+     * archive worker/codec tasks. They do not call Native producer/consumer freeze. */
+    internal fun stopArchiveAdmission(){archiveTrees?.abort();archiveContents?.abort()}
     internal suspend fun closeArchiveContents():Outcome<Unit> {
+        if(phase !in setOf("NEW","QUIESCED","CLOSED"))return Outcome.Failed(Failure(FailureCode.CONFLICT,"Original Engine work must join before physical archive quiescence"))
         val tree=archiveTrees?.closeAndJoin()
         if(tree is Outcome.Failed)return tree
         return archiveContents?.closeAndJoin()?:Outcome.Success(Unit)

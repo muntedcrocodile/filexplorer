@@ -70,7 +70,7 @@ internal class ApplicationInfrastructure(
     private var privateBootstrap:ApplicationPrivateLocal.Bootstrap?=null
     private var evidence:LocalStrictEvidenceContext?=null
     private var evidenceOpening:PrivateIoEvidenceOpening?=null
-    private enum class FinalStage { TERMINALS, ARCHIVES, WORK, REMOTE_IO, EFFECTS, REMOTES, JOBS, STORES, HELPERS, CONNECTIONS, GATE, ROOT, DONE }
+    private enum class FinalStage { TERMINALS, ARCHIVE_ADMISSION, WORK, ARCHIVES, REMOTE_IO, EFFECTS, REMOTES, JOBS, STORES, HELPERS, CONNECTIONS, GATE, ROOT, DONE }
     private var finalStage=FinalStage.TERMINALS
     fun contextSnapshot():ApplicationPrivateContextSnapshot?=androidContext?.snapshot()
     fun snapshot()=InfrastructureSnapshot(phase,synchronized(monitor){generations.size},rootOpening?.snapshot(),
@@ -214,14 +214,18 @@ internal class ApplicationInfrastructure(
         try{
             if(finalStage==FinalStage.TERMINALS){
                 if(terminals?.shutdownPrivateStores() is dev.muntedcrocodile.filexplorer.core.ReleaseDisposition.Held){phase="WAITING_CHILDREN";return@withLock held()}
-                finalStage=FinalStage.ARCHIVES
+                finalStage=FinalStage.ARCHIVE_ADMISSION
             }
-            if(finalStage==FinalStage.ARCHIVES){
-                if(residentJobs.closeArchiveContents() is Outcome.Failed){phase="WAITING_CHILDREN";return@withLock held()}
+            if(finalStage==FinalStage.ARCHIVE_ADMISSION){
+                residentJobs.stopArchiveAdmission() // Signal only; admitted Native source consumers remain untouched.
                 finalStage=FinalStage.WORK
             }
             if(finalStage==FinalStage.WORK){
                 if(residentJobs.quiesceWorkAndJoin() is Outcome.Failed){phase="WAITING_CHILDREN";return@withLock held()}
+                finalStage=FinalStage.ARCHIVES
+            }
+            if(finalStage==FinalStage.ARCHIVES){
+                if(residentJobs.closeArchiveContents() is Outcome.Failed){phase="WAITING_CHILDREN";return@withLock held()}
                 finalStage=FinalStage.REMOTE_IO
             }
             if(finalStage==FinalStage.REMOTE_IO){
