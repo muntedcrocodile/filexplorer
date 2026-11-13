@@ -84,7 +84,7 @@ class ProductionOwnerHostTest {
             f.input(lease, "cd /; printf 'NEW_CWD\\n'\r"); f.text(session.id, "NEW_CWD")
             until { (success(f.owner.latest(lease)).address as? AddressEvidence.Known)?.logical?.value == "/" }
             assertTrue(f.owner.resolve(commit, tab.id, request.navigation) is Outcome.Failed)
-            success(f.owner.consume(final.receipt)); until { f.owner.recoveryMetadata().any { it.key.endsWith(":${request.nativeId}") && it.consumed } }
+            success(f.owner.consume(final.receipt)); until { f.owner.recoveryMetadata().any { it.key=="${request.observed.owner.session.value}:${request.nativeId}" && it.consumed } }
             success(f.owner.retire(operation)); assertTrue(f.owner.resolve(final.receipt, request) is Outcome.Failed)
             assertTrue(f.owner.recoveryMetadata().any { it.stage == "RETIRED_FINAL" && it.receipt.startsWith("APPLIED,") })
             observer.cancelAndJoin(); f.finish(lease, session)
@@ -106,7 +106,7 @@ class ProductionOwnerHostTest {
             val ticket = success(f.owner.enqueueInput(intent, "printf 'ORIGINAL_PTY\\n'\r".toByteArray()))
             assertEquals(InputWriteOutcome.Written, f.owner.flush(ticket)); assertTrue(f.owner.flush(ticket) is InputWriteOutcome.Refused)
             f.text(a.id, "ORIGINAL_PTY"); assertFalse(withContext(f.ui) { f.owner.engine(b.id)!!.emulator.screen.screen.transcriptText.contains("ORIGINAL_PTY") })
-            success(f.owner.consume(final.receipt)); until { f.owner.recoveryMetadata().any { it.key.endsWith(":${request.nativeId}") && it.consumed } }; success(f.owner.retire(op))
+            success(f.owner.consume(final.receipt)); until { f.owner.recoveryMetadata().any { it.key=="${request.expected.owner.session.value}:${request.nativeId}" && it.consumed } }; success(f.owner.retire(op))
             success(f.owner.releaseWriter(writer))
             val obs = success(f.owner.latest(source)); f.input(source, "exec ")
             val cd = DirectoryRequestFacts(NavigationRequestId("unknown"), success(f.owner.nextNativeId(source)), obs.at, obs.address as AddressEvidence.Known, AbsolutePath("/"))
@@ -146,7 +146,7 @@ class ProductionOwnerHostTest {
             }
             suspend fun consume(pair: Pair<OwnerOperationToken, OwnershipStatus.Final>) {
                 success(f.owner.consume(pair.second.receipt))
-                until { f.owner.recoveryMetadata().any { it.key.endsWith(":${pair.second.facts.request.nativeId}") && it.consumed } }
+                until { f.owner.recoveryMetadata().any { it.key=="${pair.second.facts.request.expected.owner.session.value}:${pair.second.facts.request.nativeId}" && it.consumed } }
                 success(f.owner.retire(pair.first))
             }
             val retained = operation(OwnerOperation.RETAIN, 77); assertEquals(OwnerRole.RETAINED, retained.second.facts.to!!.role); consume(retained)
@@ -280,7 +280,7 @@ class ProductionOwnerHostTest {
                     val screen=f.owner.engine(session.id)!!.emulator.screen
                     assertFalse(screen.isAlternateBufferActive);assertTrue(screen.screen.transcriptText.contains("MAIN_RESTORED"))
                 }
-                success(f.owner.consume(final.receipt));until { f.owner.recoveryMetadata().any { it.key.endsWith(":${request.nativeId}") && it.consumed } };success(f.owner.retire(operation))
+                success(f.owner.consume(final.receipt));until { f.owner.recoveryMetadata().any { it.key=="${request.observed.owner.session.value}:${request.nativeId}" && it.consumed } };success(f.owner.retire(operation))
                 f.finish(lease,session)
             }
         }
@@ -304,19 +304,19 @@ class ProductionOwnerHostTest {
             assertTrue(f.owner.resumeAttachment(tab,lease,location) is Outcome.Failed)
             success(f.owner.cancel(op));until { success(f.owner.resolve(op)) is DirectoryStatus.Final }
             val final = success(f.owner.resolve(op)) as DirectoryStatus.Final
-            success(f.owner.consume(final.receipt));until { f.owner.recoveryMetadata().any { it.key.endsWith(":${request.nativeId}") && it.consumed } };success(f.owner.retire(op))
+            success(f.owner.consume(final.receipt));until { f.owner.recoveryMetadata().any { it.key=="${request.observed.owner.session.value}:${request.nativeId}" && it.consumed } };success(f.owner.retire(op))
             f.input(lease,"done\r");f.text(session.id,"PARTIAL:done")
             val observed=success(f.owner.refresh(lease))
             val retain=OwnerRequest(NavigationRequestId("changed-owner"),success(f.owner.nextNativeId(lease)),OwnerOperation.RETAIN,observed.at,77,observed.address as AddressEvidence.Known)
             val owned=success(f.owner.enqueueOwnership(lease,retain));until { success(f.owner.resolve(owned)) is OwnershipStatus.Final }
             assertTrue(f.owner.resumeAttachment(tab,lease,location) is Outcome.Failed)
             val retained=success(f.owner.resolve(owned)) as OwnershipStatus.Final
-            success(f.owner.consume(retained.receipt));until { f.owner.recoveryMetadata().any { it.key.endsWith(":${retain.nativeId}") && it.consumed } };success(f.owner.retire(owned))
+            success(f.owner.consume(retained.receipt));until { f.owner.recoveryMetadata().any { it.key=="${retain.expected.owner.session.value}:${retain.nativeId}" && it.consumed } };success(f.owner.retire(owned))
             val next=success(f.owner.refresh(lease))
             val rejoin=OwnerRequest(NavigationRequestId("changed-active-owner"),success(f.owner.nextNativeId(lease)),OwnerOperation.REJOIN,next.at,78,next.address as AddressEvidence.Known)
             val active=success(f.owner.enqueueOwnership(lease,rejoin));until { success(f.owner.resolve(active)) is OwnershipStatus.Final }
             val rejoined=success(f.owner.resolve(active)) as OwnershipStatus.Final
-            success(f.owner.consume(rejoined.receipt));until { f.owner.recoveryMetadata().any { it.key.endsWith(":${rejoin.nativeId}") && it.consumed } };success(f.owner.retire(active))
+            success(f.owner.consume(rejoined.receipt));until { f.owner.recoveryMetadata().any { it.key=="${rejoin.expected.owner.session.value}:${rejoin.nativeId}" && it.consumed } };success(f.owner.retire(active))
             assertEquals(OwnerRole.ACTIVE,success(f.owner.latest(lease)).at.owner.role)
             assertTrue(f.owner.resumeAttachment(tab,lease,location) is Outcome.Failed) // new active generation is not old claim
             f.finish(lease,session)
@@ -352,7 +352,7 @@ class ProductionOwnerHostTest {
                 val next="[[ \$PWD == "+quote(target.path)+" ]] && print -r -- LATER_INPUT_NEW_CWD\r"
                 assertEquals(InputWriteOutcome.Written,f.owner.flush(success(f.owner.enqueueInput(later,next.toByteArray()))))
                 f.text(session.id,"LATER_INPUT_NEW_CWD")
-                success(f.owner.consume(final.receipt));until{f.owner.recoveryMetadata().any{it.key.endsWith(":${request.nativeId}")&&it.consumed}};success(f.owner.retire(op))
+                success(f.owner.consume(final.receipt));until{f.owner.recoveryMetadata().any{it.key=="${request.observed.owner.session.value}:${request.nativeId}"&&it.consumed}};success(f.owner.retire(op))
                 success(f.owner.releaseWriter(writer));f.finish(lease,session)
             } finally {release.complete(Unit)}
         }
@@ -375,13 +375,13 @@ class ProductionOwnerHostTest {
             val abandoned=success(f.owner.beginInput(writer));val (applied,r)=enqueue("abandon-progress")
             success(f.owner.abandonInput(abandoned));until{success(f.owner.resolve(applied)) is DirectoryStatus.Final}
             val final=success(f.owner.resolve(applied)) as DirectoryStatus.Final;assertEquals(DirectoryEffect.APPLIED,final.facts.effect)
-            success(f.owner.consume(final.receipt));until{f.owner.recoveryMetadata().any{it.key.endsWith(":${r.nativeId}")&&it.consumed}};success(f.owner.retire(applied))
+            success(f.owner.consume(final.receipt));until{f.owner.recoveryMetadata().any{it.key=="${r.observed.owner.session.value}:${r.nativeId}"&&it.consumed}};success(f.owner.retire(applied))
             val lossIntent=success(f.owner.beginInput(writer));val (unknown,_) = enqueue("loss-before-send")
             f.custody.disconnectControl();until{success(f.owner.resolve(unknown)) is DirectoryStatus.Unknown}
             assertTrue(f.owner.cancel(unknown) is Outcome.Failed);success(f.owner.abandonInput(lossIntent))
             assertTrue(f.owner.retire(unknown) is Outcome.Failed)
             success(f.owner.releaseWriter(writer));f.input(lease,"print -r -- RAW_LIVE_AFTER_CONTROL_LOSS\r");f.text(session.id,"RAW_LIVE_AFTER_CONTROL_LOSS")
-            assertTrue(f.owner.recoveryMetadata().any{it.key.endsWith(":${request.nativeId}")&&it.stage=="RETIRED_FINAL"})
+            assertTrue(f.owner.recoveryMetadata().any{it.key=="${request.observed.owner.session.value}:retired:${request.nativeId}"&&it.stage=="RETIRED_FINAL"})
             f.finish(lease,session)
         }
     }
