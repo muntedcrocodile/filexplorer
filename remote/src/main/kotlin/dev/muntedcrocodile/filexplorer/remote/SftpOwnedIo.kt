@@ -8,6 +8,7 @@ import java.io.IOException
 import java.util.IdentityHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.resumeWithException
 
 /** LOCAL custody only. No remote close, request outcome, namespace or file evidence. */
@@ -88,6 +89,11 @@ internal class SftpOwnedState(val socket: OwnedSshSocket, internal val resources
     private var onHeld: (SftpLocalDisposition) -> Unit = {}
     private var onRetired: () -> Unit = {}
     private val running = ThreadLocal<Boolean>()
+    private val callProducer = ThreadLocal<CanonicalProducer?>()
+    internal fun callbackContext():CoroutineContext {
+        requireAdmittedCall()
+        return callProducer.get()?:EmptyCoroutineContext
+    }
     fun requireAdmittedCall() { check(running.get() == true) { "Owned SFTP requires registered IO" } }
 
     fun configured(cleanup: () -> Unit, held: (SftpLocalDisposition) -> Unit, retired: () -> Unit) {
@@ -184,6 +190,7 @@ internal class SftpOwnedState(val socket: OwnedSshSocket, internal val resources
         }
     }
     suspend fun <T> call(action: () -> T): T {
+        val negative=currentCoroutineContext()[CanonicalProducer]?:CanonicalProducer.onThread()
         synchronized(lock) {
             if (requested || constructing || socket.outputRevoked()) throw IOException("Owned SFTP closed")
             if (active >= MAX_CALLS) throw IOException("Owned SFTP call capacity")
@@ -195,7 +202,10 @@ internal class SftpOwnedState(val socket: OwnedSshSocket, internal val resources
                 if (!continuation.isActive) { finish(); return@io }
                 try {
                     running.set(true)
-                    val result = try { Delivery(action()) } finally { running.remove() }
+                    val previous=callProducer.get()
+                    if(negative==null)callProducer.remove()else callProducer.set(negative)
+                    val result = try { withCanonicalProducerOnThread(negative){Delivery(action())} }
+                    finally { running.remove();if(previous==null)callProducer.remove()else callProducer.set(previous) }
                     continuation.resume(result) { _, discarded, _ -> discarded.discard() }
                 } catch (failure: Throwable) {
                     // A framed server STATUS is a completed response; a transport/parser/

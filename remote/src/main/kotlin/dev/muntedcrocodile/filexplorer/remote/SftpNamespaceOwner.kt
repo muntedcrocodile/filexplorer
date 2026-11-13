@@ -389,7 +389,7 @@ class SftpNamespaceOwner internal constructor(private val routes:SshRouteAuthori
   actual.requireOwnedChannel(r,resources,ssh)
   synchronized(lock){val d=checkNotNull(r.dual);check(!d.startEntered);d.startEntered=true}
   beforeOwnedStartup(r,actual);val s=scope(r.scopeToken)
-  val captured=ownedSftpSessions(ssh,checkNotNull(r.socket),resources)
+  val captured=boundedSftpSessions(ownedSftpSessions(ssh,checkNotNull(r.socket),resources),checkNotNull(r.dual?.state))
   val factory=object:SessionFactory by captured{
    override fun startSession():Session{
     beforeOwnedStartup(r,actual);val session=captured.startSession()

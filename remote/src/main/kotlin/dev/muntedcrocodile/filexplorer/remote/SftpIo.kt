@@ -330,7 +330,8 @@ internal class SftpConnection private constructor(private val profile: SftpProfi
             val resources = mode.state.resources
             if (resources == null) sftp=SFTPClient(ownedSftpSessions(ssh,mode.state.socket))
             else {
-                val engine = resources.engine { OwnedSftpEngine(ownedSftpSessions(ssh, mode.state.socket, resources), resources) }
+                val captured = ownedSftpSessions(ssh, mode.state.socket, resources)
+                val engine = resources.engine { OwnedSftpEngine(boundedSftpSessions(captured, mode.state), resources) }
                 engine.timeoutMs = profile.timeoutMillis
                 engine.init()
                 sftp = resources.client(engine) { SFTPClient(engine) }
@@ -343,6 +344,10 @@ internal class SftpConnection private constructor(private val profile: SftpProfi
             sftp=checkNotNull(requiredWitness).start(ssh,this,profile.timeoutMillis)
         }
     }
+    /** NEGATIVE dependency context only, available solely inside SAME registered IO.
+     * Explicit runBlocking callbacks must pass this alongside NonCancellable. */
+    internal fun ownedCallbackContext():kotlin.coroutines.CoroutineContext =
+        checkNotNull(mode).state.callbackContext()
     suspend fun <T> io(mutation: Boolean = false, action: () -> T): T = try {
         if(mode==null) blocking({ close() }) { check(!closed.get()); action() }
         else mode.state.call(action)
