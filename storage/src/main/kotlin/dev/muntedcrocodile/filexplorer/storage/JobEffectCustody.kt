@@ -155,7 +155,8 @@ class JobEffectSession private constructor(private val member:PrivateIoMember,pr
     fun close(actualOwner:Any):Outcome<Unit>{
         require(actualOwner===this.actualOwner)
         return synchronized(monitor){
-            if(failed||units.isNotEmpty())return@synchronized Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original effect session remains held"))
+            if(failed)return@synchronized Outcome.Failed(Failure(FailureCode.IO,"Original effect publication is unconfirmed"))
+            if(units.isNotEmpty())return@synchronized Outcome.Failed(Failure(FailureCode.CONFLICT,"Original effect execution references remain held"))
             closed=true;Outcome.Success(Unit)
         }
     }
@@ -210,7 +211,8 @@ private class ForwardedJobEffectUse(val actual:CapturedJobEffectUse):AbstractCor
     companion object Key:CoroutineContext.Key<ForwardedJobEffectUse>
 }
 class CapturedJobEffectUse internal constructor(private val session:JobEffectSession,internal val use:JobEffectUse,
-    internal val member:JobEffectBackendMember){
+    internal val member:JobEffectBackendMember,private val forwardedAcknowledgements:List<()->Unit> = emptyList(),
+    private val forwardedReservations:List<()->Unit> = emptyList()){
     fun belongsTo(actualSession:JobEffectSession)=session===actualSession
     /** Root captures before its independent task switch, then explicitly carries this exact
      * per-backend reference around ONLY that delegated call. Producers still copy negatives. */
@@ -219,9 +221,34 @@ class CapturedJobEffectUse internal constructor(private val session:JobEffectSes
         session.member(member,actualBackend)
         return withContext(ForwardedJobEffectUse(this)){action()}
     }
+    suspend fun <T> call(actualBackend:StorageBackend,onEffectMetadataAcknowledged:()->Unit,action:suspend()->T):T{
+        require(member.backend===actualBackend&&!use.sealed&&forwardedAcknowledgements.size<8)
+        session.member(member,actualBackend)
+        val call=CapturedJobEffectUse(session,use,member,forwardedAcknowledgements+onEffectMetadataAcknowledged,forwardedReservations)
+        return withContext(ForwardedJobEffectUse(call)){action()}
+    }
+    suspend fun <T> call(actualBackend:StorageBackend,onEffectReserved:()->Unit,
+        onEffectMetadataAcknowledged:()->Unit,action:suspend()->T):T{
+        require(member.backend===actualBackend&&!use.sealed&&forwardedAcknowledgements.size<8&&forwardedReservations.size<8)
+        session.member(member,actualBackend)
+        val call=CapturedJobEffectUse(session,use,member,forwardedAcknowledgements+onEffectMetadataAcknowledged,
+            forwardedReservations+onEffectReserved)
+        return withContext(ForwardedJobEffectUse(call)){action()}
+    }
     fun reserve(actualBackend:StorageBackend,actualSlot:OwnedIoRegistry.Slot,request:JobRemoteIoRequest,
-        onMetadataAcknowledged:()->Unit):JobEffectEntry{
-        require(member.backend===actualBackend);return session.register(use,member,actualSlot,request,onMetadataAcknowledged)
+        onMetadataAcknowledged:()->Unit):JobEffectEntry = reserve(actualBackend,actualSlot,request,onMetadataAcknowledged,{})
+    fun reserve(actualBackend:StorageBackend,actualSlot:OwnedIoRegistry.Slot,request:JobRemoteIoRequest,
+        onMetadataAcknowledged:()->Unit,retainActualEntry:(JobEffectEntry)->Unit):JobEffectEntry{
+        require(member.backend===actualBackend)
+        val callbacks=listOf(onMetadataAcknowledged)+if(request.hasEffect)forwardedAcknowledgements else emptyList()
+        val entry=session.register(use,member,actualSlot,request){
+            var failure:Throwable?=null
+            for(callback in callbacks)try{callback()}catch(error:Throwable){if(failure==null)failure=error else if(failure!==error)failure.addSuppressed(error)}
+            failure?.let{throw it}
+        }
+        retainActualEntry(entry) // Actual owner captures it BEFORE Root reservation hook can throw.
+        if(request.hasEffect)for(callback in forwardedReservations)callback() // Outside Session monitor, before producer allocation.
+        return entry
     }
 }
 class JobEffectEntry internal constructor(private val session:JobEffectSession,internal val use:JobEffectUse,

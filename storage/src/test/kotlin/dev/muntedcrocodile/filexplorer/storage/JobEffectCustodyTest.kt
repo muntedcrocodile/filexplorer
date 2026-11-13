@@ -32,12 +32,13 @@ class JobEffectCustodyTest{
   val request=JobRemoteIoRequest("CREATE",address,rawName="Unicode café",creationKind=CreationKind.EMPTY_FILE)
   val registry=OwnedIoRegistry(backend.id)
   private val slots=java.util.IdentityHashMap<JobEffectEntry,OwnedIoRegistry.Slot>()
+  var lastEntry:JobEffectEntry?=null
   private val phases=java.util.IdentityHashMap<OwnedIoRegistry.Slot,ObservedReadState>()
   fun reserve(captured:CapturedJobEffectUse,ack:()->Unit):JobEffectEntry{
    val slot=registry.reserve(OwnedIoOperation.WRITER_PREFLIGHT).ok()
    phases[slot]=ObservedReadState.OPEN
    registry.attach(slot){OwnedIoCustodyFact(slot.id,backend.id,OwnedIoOperation.WRITER_PREFLIGHT,null,null,null,null,address,phases[slot]!!,null)}
-   return captured.reserve(backend,slot,request,ack).also{slots[it]=slot}
+   return captured.reserve(backend,slot,request,ack){actual->slots[actual]=slot;lastEntry=actual}
   }
   fun retire(entry:JobEffectEntry){val slot=checkNotNull(slots[entry]);phases[slot]=ObservedReadState.CLOSED;entry.localRetirementConfirmed(registry.closedWithReceipt(slot))}
   init{assertSame(retained,session);membership.bindRegistry(backend,registry);if(start)session.start(issuer)}
@@ -178,6 +179,45 @@ class JobEffectCustodyTest{
    assertTrue(f.session.publish(f.issuer,use,scope){} is Outcome.Success)
    assertTrue(factory.retireMetadata(originalRoot,delegate,member) is Outcome.Success)
    try{f.session.registerBackend(delegate);fail("Late direct enrollment bypassed original Root issuer")}catch(_:IllegalStateException){}
+  }finally{f.close()}
+ }
+
+ @Test fun forwardedRootAttemptAcknowledgementRunsOnlyForEffectAfterActualSave()=runBlocking{
+  val f=Fixture()
+  try{
+   var rootAcknowledgements=0;var backendAcknowledgements=0
+   val(use,scope)=f.unit{
+    val original=f.membership.capture(f.backend).ok()!!
+    original.call(f.backend,{rootAcknowledgements++}){
+     val carried=f.membership.capture(f.backend).ok()!!
+     assertNotSame(original,carried)
+     f.retire(f.reserve(carried){backendAcknowledgements++})
+    }
+   }
+   assertEquals(0,rootAcknowledgements);assertEquals(0,backendAcknowledgements)
+   f.session.publish(f.issuer,use,scope){assertEquals(0,rootAcknowledgements);assertEquals(0,backendAcknowledgements)}.ok()
+   assertEquals(1,backendAcknowledgements);assertEquals(1,rootAcknowledgements)
+  }finally{f.close()}
+ }
+
+ @Test fun rootReservationHookCannotLoseIndexedEntryOrRunBeforeOwnerCapture()=runBlocking{
+  val f=Fixture()
+  try{
+   val primary=java.io.IOException("Controlled Root reservation hook failure");var acknowledged=false
+   val(use,scope)=f.unit{
+    val captured=f.membership.capture(f.backend).ok()!!
+    try{captured.call(f.backend,{
+        assertNotNull(f.lastEntry);assertTrue(f.session.close(f.issuer) is Outcome.Failed)
+        throw primary
+      },{acknowledged=true}){
+        f.reserve(f.membership.capture(f.backend).ok()!!){}
+      };fail("Reservation hook swallowed")
+    }catch(error:java.io.IOException){assertSame(primary,error)}
+    assertFalse(acknowledged)
+    f.retire(checkNotNull(f.lastEntry)) // Actual untouched original slot, not another/no-op receipt.
+   }
+   f.session.publish(f.issuer,use,scope){assertEquals(1,it.size);assertFalse(acknowledged)}.ok()
+   assertTrue(acknowledged)
   }finally{f.close()}
  }
 
