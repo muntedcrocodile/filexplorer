@@ -187,6 +187,8 @@ interface JobControlPort {
      * never a fresh post-close path observation or future-consumer permission. */
     suspend fun inspectManagedInput(admission: ManagedInputAdmission): Outcome<ManagedInputSeal> =
         Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Original managed input inspection unavailable"))
+    suspend fun inspectManagedInputClaim(admission:ManagedInputAdmission):Outcome<ManagedInputClaimFacts> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original managed claim inspection unavailable"))
     /** Facts-only review; no freeze, native acquisition or cleanup on this call. */
     /** Read-only acknowledged historical receipt. A lookup never reconstructs a live
      * producer/review, claims future consumers or authorizes another deletion. */

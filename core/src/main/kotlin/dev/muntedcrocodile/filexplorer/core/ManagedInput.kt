@@ -35,6 +35,11 @@ class ManagedInputSeal(val ref: ManagedInputRef, source: SourceObject, val sha25
 }
 interface PreparedManagedInput : ManagedInputAdmission { val seal: ManagedInputSeal }
 
+/** Read-only association returned ONLY after the actual live catalog resolves the
+ * SAME admission and its committed claim. These fields grant no new consumer/read,
+ * retry, cleanup or recovery adoption authority. A copied ref/request is insufficient. */
+data class ManagedInputClaimFacts(val seal:ManagedInputSeal,val actualJob:JobId,val request:OperationRequest)
+
 /** A review is issuer-resolved by identity; public facts and marker implementations
  * cannot freeze another producer, submit a job or authorize private unlink. */
 enum class ManagedDiscardEligibility { NEVER_ADMITTED, VERIFIED_COMPLETED_JOB }

@@ -224,7 +224,7 @@ class EditorBehaviorTest {
         assertEquals("draft edit", value(f.editor!!.snapshot(id)).text); assertEquals("external", Files.readString(f.disk.path(location)))
         assertTrue(value(f.workspace.jobs()).isEmpty())
     } }
-    @Test fun lostSubmitAcknowledgementIsReconciledFromActualReopenedJobAndNeverResubmitted() = runBlocking { fixture { f ->
+    @Test fun lostSubmitAcknowledgementCannotBeReconstructedFromUniqueEqualReopenedJobAndNeverResubmits() = runBlocking { fixture { f ->
         val location = f.file("original".toByteArray()); val id = f.open(location)
         value(f.editor!!.edit(id, TextRange(0, 8), "edited"))
         var submits = 0
@@ -241,7 +241,10 @@ class EditorBehaviorTest {
         f.engine = DurableJobEngine.open(f.registry, FileJobJournal(f.root.resolve("jobs")))
         f.workspace = BackendFileWorkspace(f.registry, f.engine!!)
         f.reopen()
-        assertEquals(SaveState.COMPLETED, f.reconciled(id).save!!.state)
+        val retained=f.reconciled(id)
+        assertEquals(SaveState.NEEDS_ATTENTION,retained.save!!.state)
+        assertNull(retained.save.jobId)
+        assertTrue(Files.exists(f.disk.path(retained.save!!.input.location)))
         assertEquals(1, submits); assertEquals(1, value(f.workspace.jobs()).size)
         assertEquals("edited", Files.readString(f.disk.path(location)))
     } }

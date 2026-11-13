@@ -424,6 +424,20 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
             throw ManagedInputFailure(Failure(FailureCode.CHANGED, "Original managed seal changed; never refreshed"))
         return sealed
     }
+    /** No metadata/FD/read. Actual source identity plus the same successful journal
+     * claim, never a search for an equal request or serialized input ref. */
+    fun inspectClaim(admission:ManagedInputAdmission,committed:(JobId)->OperationRequest?):ManagedInputClaimFacts=synchronized(monitor){
+        val actual=admission as? ManagedInputController.Preparation
+            ?:throw ManagedInputFailure(Failure(FailureCode.INVALID_INPUT,"Foreign managed claim admission"))
+        if(!preparations.containsKey(actual))throw ManagedInputFailure(Failure(FailureCode.CHANGED,"Original managed claim is unavailable"))
+        val row=rows[actual.ref]?:throw ManagedInputFailure(failed("Original managed row unavailable"))
+        val id=row.jobId?:throw ManagedInputFailure(Failure(FailureCode.NOT_FOUND,"No acknowledged original managed claim"))
+        val request=committed(id)?:throw ManagedInputFailure(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original claim has no successful full-image acknowledgement"))
+        val seal=checkNotNull(actual.committedSeal)
+        if(row.source!=seal.source||row.sha256!=seal.sha256||row.sizeBytes!=seal.sizeBytes)
+            throw ManagedInputFailure(Failure(FailureCode.CHANGED,"Original managed claim facts changed"))
+        ManagedInputClaimFacts(seal,id,canonicalOperationRequest(request))
+    }
     /** Validate process-local SAME object before any metadata, plan or credential IO. */
     fun selected(admission: ManagedInputAdmission): Pair<ManagedInputRef, ManagedInputSeal> = synchronized(monitor) {
         val actual = admission as? ManagedInputController.Preparation

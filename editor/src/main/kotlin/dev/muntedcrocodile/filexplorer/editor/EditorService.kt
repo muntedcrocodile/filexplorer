@@ -654,20 +654,33 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
         val record = load(id); val attempt = record.save ?: return@operation snapshot(record)
         if (attempt.state == SaveState.COMPLETED) return@operation snapshot(record)
         if (attempt.observedAuthorization != null) return@operation reconcileObservedLocked(record)
-        store.validate(attempt.input)
-        val jobs = workspace.jobs().get()
-        val matches = jobs.filter { job ->
-            val request = job.request as? OperationRequest.ReplaceContent
-            request != null && request.observedPath == null && request.source == attempt.source && request.stagedContent == attempt.input.location &&
-                request.requireAtomic == (attempt.policy == SavePolicy.REQUIRE_ATOMIC)
-        }
         suspend fun attention(message: String): EditorSnapshot {
             val updated = record.copy(save = attempt.copy(state = SaveState.NEEDS_ATTENTION, failure = Failure(FailureCode.AMBIGUOUS_OUTCOME, message)))
             commit(updated); return snapshot(updated)
         }
-        if (matches.size != 1) return@operation attention("Save job is missing or ambiguous; no automatic resubmit")
-        val job = matches.single()
-        if (attempt.jobId != null && job.id != attempt.jobId) return@operation attention("Save job acknowledgement does not match staged input")
+        val expected=OperationRequest.ReplaceContent(attempt.source,attempt.input.location,attempt.policy==SavePolicy.REQUIRE_ATOMIC)
+        val managed=store.managedInput(attempt.input)
+        var actualJob=attempt.jobId
+        if(managed!=null) {
+            val seal=managed.seal
+            if(seal.source.location!=attempt.input.location||seal.sha256!=attempt.input.digest.hex||seal.sizeBytes!=attempt.input.bytes||
+                (attempt.input.managedRef!=null&&attempt.input.managedRef!=seal.ref))
+                return@operation attention("Original managed input seal differs; no path adoption")
+            val claim=when(val inspected=workspace.inspectManagedInputClaim(managed)){
+                is Outcome.Failed->return@operation attention("Original managed claim association is unavailable; no equal-request inference")
+                is Outcome.Success->inspected.value
+            }
+            if(claim.seal!==seal||claim.request!=expected||(actualJob!=null&&actualJob!=claim.actualJob))
+                return@operation attention("Original managed claim does not match this exact save")
+            actualJob=claim.actualJob // Same live private capability + acknowledged catalog claim, never a request/ref search.
+        }else {
+            if(attempt.input.managedRef!=null)return@operation attention("Original managed input issuer is unavailable; recovered facts retained")
+            if(actualJob==null)return@operation attention("No actual save admission ID; a unique equal request cannot identify this invocation")
+            if(attempt.input.location !is Location.Local)return@operation attention("Private editor input is not Local; no backend fallback")
+            store.validate(attempt.input)
+        }
+        val job=workspace.jobs().get().singleOrNull{it.id==actualJob&&it.request==expected}
+            ?:return@operation attention("Actual acknowledged save job/request is absent or changed; input retained")
         if (job.state == JobState.COMPLETED && job.items.size == 1 && job.items.single().state == ItemState.COMPLETED) {
             val checkpoint = job.items.single().checkpoint
             val verified = checkpoint?.verification
@@ -679,7 +692,9 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
             val completed = record.copy(source = verified.destination, baselineDigest = attempt.input.digest,
                 save = attempt.copy(state = SaveState.COMPLETED, jobId = job.id, failure = null))
             commit(completed) // durable completion BEFORE freeing immutable input; draft/history are retained
-            try { store.release(attempt.input) } catch (e: java.io.IOException) { /* Retained orphan is safer than discarding recovery facts. */ }
+            if(managed==null)try { store.release(attempt.input) } catch (e: java.io.IOException) { /* Retained orphan is safer than discarding recovery facts. */ }
+            // Genuine managed recovery bytes require their separate original reviewed
+            // native/durable disposition; a completed save is not an unlink receipt.
             snapshot(completed)
         } else {
             val state = if (job.state in setOf(JobState.NEEDS_ATTENTION, JobState.FAILED, JobState.CANCELLED, JobState.PARTIALLY_COMPLETED)) SaveState.NEEDS_ATTENTION else SaveState.TRACKING_JOB

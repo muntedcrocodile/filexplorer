@@ -371,6 +371,10 @@ class DurableJobEngine private constructor(
     override suspend fun inspectManagedInput(admission: ManagedInputAdmission): Outcome<ManagedInputSeal> = custodyPort {
         (managedController ?: reject(FailureCode.UNSUPPORTED, "Original managed catalog unavailable")).inspectPrepared(admission)
     }
+    override suspend fun inspectManagedInputClaim(admission:ManagedInputAdmission):Outcome<ManagedInputClaimFacts> = custodyPort {
+        mutex.withLock{(managedController?:reject(FailureCode.UNSUPPORTED,"Original managed catalog unavailable"))
+            .inspectClaim(admission){id->committedRequests[id]}}
+    }
     suspend fun prepareManagedTree(producer:PrivateArchiveTreeProducer,manifest:PrivateArchiveTreeManifest,
         metadata:List<ManagedTreeTargetMetadata>,retain:(PreparedManagedTree)->Unit):Outcome<PreparedManagedTree> = port {
         mutex.withLock{requireUsable();check(admissionEnabled)}

@@ -73,6 +73,7 @@ class ManagedCopyTest {
             }.ok()
             assertNotEquals(seal.source.location,prepared.seal.source.location)
             assertEquals(seal.sha256,prepared.seal.sha256)
+            assertEquals(FailureCode.NOT_FOUND,(f.engine.inspectManagedInputClaim(prepared) as Outcome.Failed).failure.code)
             val request=f.request(prepared,"chosen 界.zip")
             assertEquals(FailureCode.DENIED,(f.engine.submit(request) as Outcome.Failed).failure.code)
             f.remote.beforeEffect={
@@ -85,6 +86,9 @@ class ManagedCopyTest {
             val id=f.engine.submitManagedInput(request,prepared).ok()
             val result=f.done(id)
             assertEquals(result.items.flatMap{it.failures}.toString(),JobState.COMPLETED,result.state)
+            val claim=f.engine.inspectManagedInputClaim(prepared).ok()
+            assertSame(prepared.seal,claim.seal);assertEquals(id,claim.actualJob);assertEquals(request,claim.request)
+            assertTrue(f.engine.inspectManagedInputClaim(object:PreparedManagedInput{override val seal=prepared.seal}) is Outcome.Failed)
             withTimeout(5000){while(JournalCodec.decodeImage(f.journal.load()!!).managedInputs.single().phase!=ManagedInputPhase.SETTLED)delay(2)}
             assertArrayEquals(bytes,Files.readAllBytes(f.user.resolve("chosen 界.zip")))
             assertEquals(1,Files.list(f.user).use{it.count()})
