@@ -35,6 +35,7 @@ internal class ApplicationInfrastructure(
     private val connectionOwner=ConnectionsOwner()
     internal val residentJobs=ApplicationResidentJobs(this)
     internal val residentWorkspace=ApplicationWorkspaceStore(this)
+    internal val residentDrafts=ApplicationDraftStore(this)
     private val identity=UUID.randomUUID().toString()
     @Volatile private var phase="NEW"
     @Volatile private var rootOpening:RuntimeRootOpening?=null
@@ -129,6 +130,7 @@ internal class ApplicationInfrastructure(
     suspend fun release(actual:Generation)=withContext(NonCancellable+Dispatchers.IO){serial.withLock{
         residentJobs.requireGenerationReleased(actual)
         residentWorkspace.requireGenerationReleased(actual)
+        residentDrafts.requireGenerationReleased(actual)
         synchronized(monitor){check(actual.owner===this@ApplicationInfrastructure&&generations[actual]===actual&&!actual.releasing);actual.releasing=true}
         try{
             val lease=actual.serviceLease
@@ -179,6 +181,7 @@ internal class ApplicationInfrastructure(
                 finalStage=FinalStage.STORES
             }
             if(finalStage==FinalStage.STORES){
+                if(residentDrafts.close() is Outcome.Failed){phase="HELD_CLOSE";return@withLock held()}
                 if(residentWorkspace.close() is Outcome.Failed){phase="HELD_CLOSE";return@withLock held()}
                 finalStage=FinalStage.REMOTES
             }

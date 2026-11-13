@@ -27,6 +27,7 @@ class ResidentRuntimeAssemblyTest {
    check(opened is Outcome.Success){"stage=$stage root=${owner.inspectRootOpening()} editor=${owner.inspectEditorOpening()} journal=${owner.inspectJobJournalOpening()}"}
    val first=opened.value
    val prepared=first.withServices{files.prepareManagedInput("original engine".toByteArray()){}.ok()}
+   val draftId=owner.inspectPrivateDraftOpening()!!.id
    val workspaceId=owner.inspectWorkspaceOpening()!!.id
    val id=owner.inspectJobJournalOpening()!!.id
    val original=owner.inspectJobCustody().ok().generation
@@ -35,6 +36,7 @@ class ResidentRuntimeAssemblyTest {
    val selected=JobPolicy(mutationGuarantee=MutationGuarantee.CHECKED)
    val second=owner.open(RuntimeConfiguration(jobs=selected)).ok()
    assertNotSame(first,second);assertEquals(1,calls.get())
+   assertEquals(draftId,owner.inspectPrivateDraftOpening()!!.id)
    assertEquals(workspaceId,owner.inspectWorkspaceOpening()!!.id)
    assertEquals(id,owner.inspectJobJournalOpening()!!.id);assertEquals(original,owner.inspectJobCustody().ok().generation)
    second.withServices{

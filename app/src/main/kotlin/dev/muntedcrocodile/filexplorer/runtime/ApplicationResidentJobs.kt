@@ -20,6 +20,7 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
             override fun updateThreadContext(context:CoroutineContext)=current.get().also{current.set(this)}
             override fun restoreThreadContext(context:CoroutineContext,oldState:Call?){current.set(oldState)}
         }
+        internal val files=BackendFileWorkspace(resident.registry(),this)
         internal var closing=false
         internal var calls=0
         internal var settled=CompletableDeferred<Unit>().also{it.complete(Unit)}
@@ -37,6 +38,7 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
         }
         override suspend fun prepareManagedInput(bytes:ByteArray,retain:(ManagedInputPreparation)->Unit)=call{it.prepareManagedInput(bytes,retain)}
         override suspend fun managedInputs()=call{it.managedInputs()}
+        override suspend fun inspectManagedInput(admission:ManagedInputAdmission)=call{it.inspectManagedInput(admission)}
         override suspend fun observe(id:JobId,emit:suspend(JobSnapshot)->Unit)=call{it.observe(id,emit)}
         override suspend fun jobs()=call{it.jobs()}
         override suspend fun control(id:JobId,control:JobControl)=call{it.control(id,control)}
@@ -78,6 +80,10 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
     internal fun backends():List<StorageBackend> = checkNotNull(originalBackends)
     internal fun registry():BackendRegistry=checkNotNull(registry)
     internal fun primaryLease():JobCustodyLease=checkNotNull(primary)
+    internal fun verifyLease(actual:Lease,generation:ApplicationInfrastructure.Generation){
+        owner.verifyGeneration(generation)
+        synchronized(monitor){check(actual.resident===this&&actual.generation===generation&&leases[actual]===actual&&!actual.closing&&phase=="READY")}
+    }
     internal fun requireGenerationReleased(generation:ApplicationInfrastructure.Generation)=synchronized(monitor){
         check(leases.keys.none{it.generation===generation}){"Original job generation lease remains registered"}
     }

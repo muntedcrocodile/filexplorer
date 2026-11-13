@@ -35,6 +35,7 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
     @Volatile private var connectionsOpening: Pair<String, ConnectionsOwner>? = null
     @Volatile override var retainedCleanupOwnership: Any? = null
         private set
+    override val privateDraftOpeningSnapshot:GateDraftOpeningSnapshot? get()=if(residentManagedJobs)infrastructure?.residentDrafts?.snapshot()else null
     override val editorOpeningSnapshot: EditorOpeningSnapshot? get() = draftOpening?.snapshot()
     override val rootOpeningSnapshot: RuntimeRootOpeningSnapshot? get() = infrastructure?.snapshot()?.root ?: rootOpening?.snapshot()
     override val connectionsOpeningSnapshot: RuntimeConnectionsOpeningSnapshot? get() = infrastructure?.snapshot()?.connections ?: connectionsOpening?.let { RuntimeConnectionsOpeningSnapshot(it.first, it.second.inspect()) }
@@ -66,7 +67,7 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
             return withContext(Dispatchers.IO) {
                 val owned = ResourceStack(beforeClose)
                 try {
-                    requireReleasedDraftOpening() // Before a new global root/factory can have effects.
+                    if(!residentManagedJobs)requireReleasedDraftOpening() // Before a new global root/factory can have effects.
                     if(!residentManagedJobs)requireReleasedJobJournalOpening()
                     if(!residentManagedJobs)requireReleasedWorkspaceOpening()
                     if (infrastructure == null) requireReleasedRootOpening()
@@ -131,14 +132,18 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                     val attached=if(generationJobs==null)AttachedJobs(configuration.jobs)else null
                     val jobs:JobControlPort=generationJobs?:checkNotNull(attached)
                     val policy:(JobId)->Outcome<JobPolicy> = generationJobs?.let{it::policy}?:checkNotNull(attached)::policy
-                    val files = BackendFileWorkspace(registry, jobs)
-                    val drafts = draftFactory(private.directory("drafts")) { opening ->
+                    val files = generationJobs?.files?:BackendFileWorkspace(registry, jobs)
+                    val drafts:DraftStore = if(residentManagedJobs){
+                        checkNotNull(infrastructure).residentDrafts.borrow(checkNotNull(infrastructureBorrow),checkNotNull(generationJobs)){view->
+                            owned.add("drafts"){view.close()}
+                        }
+                    }else draftFactory(private.directory("drafts")) { opening ->
                         captureDraftOpening(opening) // Actual holder before draft constructor IO.
                         owned.add("drafts-opening") {
                             if (opening.closeAndJoin() !is Outcome.Success) throw RuntimeUnavailable()
                         }
                     }
-                    owned.add("drafts") { drafts.close() }
+                    if(!residentManagedJobs)owned.add("drafts") { drafts.close() }
                     owned.remove("drafts-opening") // Completed-store closer is registered first.
                     val editor = EditorService(files, drafts, configuration.editor)
                     owned.remove("drafts"); owned.add("editor") { editor.close() }; checkpoint("editor")
@@ -228,7 +233,7 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
     /** Concrete actual original custody is retained intentionally by the resident engine.
      * This never excuses held file-generation tasks, IO or failed partial initialization. */
     internal fun permitsResidentReopen()=residentManagedJobs&&infrastructure?.let{
-        it.permitsBorrow()&&it.residentJobs.reopenReady(jobCustody)&&it.residentWorkspace.reopenReady()
+        it.permitsBorrow()&&it.residentJobs.reopenReady(jobCustody)&&it.residentWorkspace.reopenReady()&&it.residentDrafts.reopenReady()
     }==true
     private fun requireReleasedWorkspaceOpening(){
         if(workspaceOpening?.snapshot()?.phase?.let{it!="CLOSED"}==true)throw RuntimeUnavailable()

@@ -50,7 +50,10 @@ class GateDraftStoreTest {
    val cap=checkNotNull(store.actualManagedInput(input))
    assertEquals(input,captured!!.snapshot().input);assertEquals(EditorInputPhase.SEALED,captured!!.snapshot().phase)
    assertEquals(expected.size.toLong(),cap.seal.sizeBytes);assertEquals(input.digest.hex,cap.seal.sha256)
+   store.validateThrough(files,input)
+   assertSame(cap,store.managedInput(input))
    assertNull(store.actualManagedInput(input.copy()))
+   try{store.validateThrough(files,input.copy());fail("Copied facts cannot validate") }catch(_:java.io.IOException){}
    assertEquals(listOf(cap.seal.ref),files.managedInputs().ok().map{it.ref})
    resident.release(lease);released=true;owner.release(borrow.generation)
    resident.closeAndJoin().ok() // Actual managed AUX must settle BEFORE store primary

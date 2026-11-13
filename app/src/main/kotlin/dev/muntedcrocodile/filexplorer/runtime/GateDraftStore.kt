@@ -10,7 +10,7 @@ import java.util.UUID
 import java.security.MessageDigest
 
 /** Private facts; no pathname/FD/lease/input admission is exposed. */
-data class GateDraftOpeningSnapshot(val id:String,val phase:String,val resources:Int,val uncertain:Int,val ownerRetained:Boolean,val preparations:Int)
+data class GateDraftOpeningSnapshot(val id:String,val phase:String,val resources:Int,val uncertain:Int,val ownerRetained:Boolean,val activeOperations:Int)
 class GateDraftOpening internal constructor(private val closeFile:(PrivateIoFileOpening)->Outcome<Unit> = {it.close()}) {
     private class Resource{var close:(()->Outcome<Unit>)?=null;var attempted=false;var unknown=false}
     private val monitor=Any();private val serial=Any()
@@ -18,10 +18,12 @@ class GateDraftOpening internal constructor(private val closeFile:(PrivateIoFile
     private var primary:PrivateIoFileOpening?=null
     private var owner:PrivateIoFile?=null
     private var store:GateDraftStore?=null
-    private var phase="OPENING"
+    private var issuedBinding:PrivateIoStoreBinding?=null
+    @Volatile private var phase="OPENING"
     private var operations=0
     private var primaryFailure:Throwable?=null
     private val id=UUID.randomUUID().toString()
+    internal fun allowsNewControl()=phase=="OPEN"
     fun snapshot()=synchronized(monitor){GateDraftOpeningSnapshot(id,phase,rows.size,rows.values.count{it.unknown},primary!=null,operations)}
     internal fun attach(actual:GateDraftStore)=synchronized(monitor){check(store==null);store=actual}
     private fun reserve()=synchronized(monitor){
@@ -55,11 +57,19 @@ class GateDraftOpening internal constructor(private val closeFile:(PrivateIoFile
         // same format remains readable; custody migration needs its actual issuer.
         for(name in names(member)){
             if(name=="owner.lock")continue
-            check(name.startsWith("draft-")&&name.endsWith(".bin")){"Draft custody requires explicit migration/recovery"}
-            DraftId(name.removePrefix("draft-").removeSuffix(".bin"))
+            check(name.endsWith(".bin")){"Draft custody requires explicit migration/recovery"}
+            when{
+                name.startsWith("draft-")->DraftId(name.removePrefix("draft-").removeSuffix(".bin"))
+                name.startsWith("input-authority-")->UUID.fromString(name.removePrefix("input-authority-").removeSuffix(".bin"))
+                else->error("Draft custody requires explicit migration/recovery")
+            }
         }
         synchronized(monitor){check(store===actual);phase="OPEN"}
-        member.bindStore(checkNotNull(owner),actual)
+        member.bindStore(checkNotNull(owner),actual).also{synchronized(monitor){issuedBinding=it}}
+    }
+    internal fun validateBinding(actual:GateDraftStore,token:PrivateIoStoreBinding){
+        val original=synchronized(monitor){check(store===actual&&issuedBinding===token&&phase=="OPEN");checkNotNull(owner)}
+        original.size() // actual retained native owner fstat, outside registry monitor
     }
     internal fun begin()=synchronized(monitor){check(phase=="OPEN"&&operations<64);operations++}
     internal fun end()=synchronized(monitor){check(operations>0);operations--}
@@ -96,16 +106,49 @@ internal class GateDraftStore private constructor(private val member:PrivateIoMe
     }
     private val monitor=Any()
     private val preparations=ArrayList<Preparation>()
+    private class CommittedInput(val generation:Long,val bytes:ByteArray,val input:PrivateEditorInput,val capability:PreparedManagedInput)
+    private val committedInputs=linkedMapOf<DraftId,CommittedInput>()
+    private val committedGenerations=linkedMapOf<DraftId,Long>()
+    private var nextCommitGeneration=0L
+    private var committedInputBytes=0L
+    private val commitSerial=kotlinx.coroutines.sync.Mutex()
+    private val authorities=linkedMapOf<String,EditorInputAuthority>()
+    private val recovered=linkedMapOf<String,EditorInputAuthority>()
     private var encodingBytes=0L
     private val inputs=IdentityHashMap<PrivateEditorInput,Preparation>()
     val binding:PrivateIoStoreBinding
-    init{opening.attach(this);binding=opening.initialize(member,this)}
+    init{
+        opening.attach(this);binding=opening.initialize(member,this)
+        for(name in opening.names(member))if(name.startsWith("input-authority-")){
+            val id=name.removePrefix("input-authority-").removeSuffix(".bin");UUID.fromString(id)
+            val authority=DraftPersistenceCodec.decodeInputAuthority(readBytes(name,DraftPersistenceCodec.MAX_INPUT_AUTHORITY_BYTES.toLong()))
+            require(DraftPersistenceCodec.inputAuthorityFacts(authority,true).inputId==id&&recovered.size<64)
+            recovered[id]=authority // historical values only; never a live prepared capability
+        }
+    }
     companion object {
         fun open(member:PrivateIoMember,retain:(GateDraftOpening)->Unit):GateDraftStore=openOwned(member,GateDraftOpening(),retain)
         internal fun openOwned(member:PrivateIoMember,opening:GateDraftOpening,retain:(GateDraftOpening)->Unit):GateDraftStore {
             retain(opening) // BEFORE any FS/owner/list/constructor IO
             try{return GateDraftStore(member,opening)}catch(primary:Throwable){opening.failed(primary);throw primary}
         }
+    }
+    private fun readBytes(name:String,max:Long):ByteArray {
+        val metadata=opening.probe(member,name)
+        require(metadata is PrivateIoProbe.Present&&metadata.type==PrivateIoNodeType.REGULAR&&metadata.mode and 0x3f==0)
+        return opening.file(member,name,PrivateIoFilePurpose.SNAPSHOT_READ){file->
+            val size=file.size();require(size in 36..max)
+            val bytes=ByteArray(size.toInt());var offset=0
+            while(offset<bytes.size){val n=file.read(offset.toLong(),bytes,offset,minOf(32768,bytes.size-offset));check(n>0);offset+=n}
+            require(file.read(size,ByteArray(1))==-1);bytes
+        }
+    }
+    private fun writeBytes(name:String,bytes:ByteArray){
+        opening.file(member,"pending-${UUID.randomUUID()}",PrivateIoFilePurpose.TEMP_NEW){file->
+            var offset=0;while(offset<bytes.size){val n=file.write(offset.toLong(),bytes,offset,minOf(32768,bytes.size-offset));check(n>0);offset+=n}
+            file.force();opening.replace(member,file,name)
+        }
+        opening.force(member)
     }
     private fun name(id:DraftId)="draft-${id.value}.bin"
     override suspend fun ids():List<DraftId> = withContext(Dispatchers.IO){opening.operation{
@@ -114,25 +157,74 @@ internal class GateDraftStore private constructor(private val member:PrivateIoMe
     override suspend fun load(id:DraftId):DraftRecord?=withContext(Dispatchers.IO){opening.operation{
         val metadata=opening.probe(member,name(id))
         if(metadata is PrivateIoProbe.Missing)null else{
-            require(metadata is PrivateIoProbe.Present&&metadata.type==PrivateIoNodeType.REGULAR&&metadata.mode and 0x3f==0)
-            opening.file(member,name(id),PrivateIoFilePurpose.SNAPSHOT_READ){file->
-                val size=file.size();require(size in 36..DraftPersistenceCodec.MAX_BYTES)
-                val bytes=ByteArray(size.toInt());var offset=0
-                while(offset<bytes.size){val n=file.read(offset.toLong(),bytes,offset,minOf(32768,bytes.size-offset));check(n>0);offset+=n}
-                require(file.read(size,ByteArray(1))==-1)
-                DraftPersistenceCodec.decode(bytes).also{require(it.id==id)}
+            val bytes=readBytes(name(id),DraftPersistenceCodec.MAX_BYTES)
+            val decoded=DraftPersistenceCodec.decode(bytes).also{require(it.id==id)}
+            val known=synchronized(monitor){committedInputs[id]}
+            if(known==null)decoded else{
+                opening.validateBinding(this@GateDraftStore,binding)
+                check(synchronized(monitor){committedGenerations[id]==known.generation&&inputs[known.input]?.capability===known.capability})
+                check(bytes.contentEquals(known.bytes)){"Actual committed draft bytes changed; original binding held"}
+                check(decoded.save?.input==known.input)
+                decoded.copy(save=checkNotNull(decoded.save).copy(input=known.input))
             }
         }
     }}
-    override suspend fun commit(record:DraftRecord){
-        val bytes=DraftPersistenceCodec.encode(record) // own bounded values BEFORE dispatch
-        withContext(Dispatchers.IO){opening.operation{
-            opening.file(member,"pending-${UUID.randomUUID()}",PrivateIoFilePurpose.TEMP_NEW){file->
-                var offset=0;while(offset<bytes.size){val n=file.write(offset.toLong(),bytes,offset,minOf(32768,bytes.size-offset));check(n>0);offset+=n}
-                file.force();opening.replace(member,file,name(record.id))
+    override suspend fun commit(record:DraftRecord)=withContext(Dispatchers.IO){
+        // At most one bounded encoder/full-byte candidate at once; no IO under the
+        // private registry monitor. Only actual staged reference membership can be captured.
+        commitSerial.lock()
+        try{
+            val original=record.save?.input
+            val capability=synchronized(monitor){original?.let{input->inputs[input]?.takeIf{it.input===input&&it.failure==null}?.capability}}
+            val bytes=DraftPersistenceCodec.encode(record)
+            val generation=synchronized(monitor){
+                check(nextCommitGeneration<Long.MAX_VALUE&& (record.id in committedGenerations||committedGenerations.size<256))
+                if(capability!=null){
+                    check(committedInputs.size<64||record.id in committedInputs)
+                    check(bytes.size.toLong()<=DraftPersistenceCodec.MAX_BYTES-committedInputBytes+(committedInputs[record.id]?.bytes?.size?:0))
+                }
+                ++nextCommitGeneration // private/nonreused; never reconstructed from persisted facts
             }
-            opening.force(member)
+            opening.operation{
+                writeBytes(name(record.id),bytes) // replace, source/dir resource closures, force ACK
+                synchronized(monitor){
+                    committedGenerations[record.id]=generation
+                    committedInputs.remove(record.id)?.let{committedInputBytes-=it.bytes.size}
+                    // A copied input commits facts only, even when encoded bytes are identical.
+                    if(original!=null&&capability!=null){
+                        check(inputs[original]?.capability===capability)
+                        committedInputs[record.id]=CommittedInput(generation,bytes,original,capability)
+                        committedInputBytes+=bytes.size
+                    }
+                }
+            }
+        }finally{commitSerial.unlock()}
+    }
+    override fun supportsInputLedger()=true
+    override suspend fun recordInputAuthority(authority:EditorInputAuthority){
+        val facts=DraftPersistenceCodec.inputAuthorityFacts(authority,false)
+        val bytes=DraftPersistenceCodec.encodeInputAuthority(authority)
+        withContext(Dispatchers.IO){opening.operation{
+            val row=synchronized(monitor){preparations.singleOrNull{it.id==facts.inputId}}
+                ?:throw IOException("Original input preparation is not retained")
+            val original=checkNotNull(row.input)
+            check(row.capability!=null&&row.failure==null)
+            val previous=synchronized(monitor){authorities[facts.inputId]}
+            DraftPersistenceCodec.validateAuthorityTransition(previous,authority,original,false)
+            writeBytes("input-authority-${facts.inputId}.bin",bytes)
+            synchronized(monitor){authorities[facts.inputId]=authority}
         }}
+    }
+    override suspend fun inputAuthority(inputId:String):EditorInputAuthority? {
+        UUID.fromString(inputId)
+        return synchronized(monitor){authorities[inputId]?:recovered[inputId]}
+    }
+    override fun privateInputFacts():List<PrivateInputFacts> = synchronized(monitor){
+        recovered.values.map{DraftPersistenceCodec.inputAuthorityFacts(it,true)}+preparations.mapNotNull{row->
+            val input=row.input?:return@mapNotNull null
+            authorities[row.id]?.let{DraftPersistenceCodec.inputAuthorityFacts(it,false)}?:PrivateInputFacts(row.id,null,null,row.expected,
+                input.digest,null,false,null,null,false,false,null,row.failure?.code)
+        }
     }
     internal suspend fun stageThrough(files:FileWorkspace,bytes:ByteArray,retain:(OwnedEditorInput)->Unit):PrivateEditorInput {
         require(bytes.size<=32*1024*1024)
@@ -143,7 +235,7 @@ internal class GateDraftStore private constructor(private val member:PrivateIoMe
             // Both count and in-flight byte admission precede copying/hashing. Unknown
             // outcome rows never evict; wiping a local encoding buffer is not outcome retirement.
             val row=synchronized(monitor){
-                check(preparations.size<64&&bytes.size.toLong()<=64L*1024*1024-encodingBytes)
+                check(preparations.size+recovered.size<64&&bytes.size.toLong()<=64L*1024*1024-encodingBytes)
                 Preparation(UUID.randomUUID().toString(),bytes.size.toLong()).also{
                     preparations+=it;encodingBytes+=it.expected;reserved=true
                 }
@@ -165,10 +257,22 @@ internal class GateDraftStore private constructor(private val member:PrivateIoMe
             opening.end()
         }
     }
-    internal fun actualManagedInput(input:PrivateEditorInput):PreparedManagedInput?=synchronized(monitor){inputs[input]?.takeIf{it.input===input&&it.failure==null}?.capability}
+    internal fun actualManagedInput(input:PrivateEditorInput):PreparedManagedInput?=synchronized(monitor){if(!opening.allowsNewControl())null else inputs[input]?.takeIf{it.input===input&&it.failure==null}?.capability}
+    override fun managedInput(input:PrivateEditorInput):PreparedManagedInput?=actualManagedInput(input)
+    internal suspend fun validateThrough(files:FileWorkspace,input:PrivateEditorInput){
+        val cap=actualManagedInput(input)?:throw IOException("Original prepared input capability is unavailable; no lookup adoption")
+        val actual=when(val result=files.inspectManagedInput(cap)){is Outcome.Success->result.value;is Outcome.Failed->throw IOException(result.failure.code.name)}
+        check(actual.ref==cap.seal.ref&&actual.source==cap.seal.source&&actual.sha256==input.digest.hex&&actual.sizeBytes==input.bytes&&actual.source.location==input.location)
+    }
     override fun inputPreparations():List<EditorInputSnapshot> = synchronized(monitor){preparations.map{it.snapshot()}}
     override suspend fun stage(bytes:ByteArray):PrivateEditorInput=throw IOException("Actual generation routing is required")
     override suspend fun validate(input:PrivateEditorInput):Unit=throw IOException("Original native validation requires current generation routing")
     override suspend fun release(input:PrivateEditorInput):Unit=throw IOException("Original managed disposition acknowledgement is required")
-    override fun close(){if(opening.close() is Outcome.Failed)throw IOException("Actual draft owner remains held")}
+    override fun close(){
+        if(opening.close() is Outcome.Failed)throw IOException("Actual draft owner remains held")
+        synchronized(monitor){
+            committedInputs.values.forEach{it.bytes.fill(0)}
+            committedInputs.clear();committedGenerations.clear();committedInputBytes=0
+        } // only confirmed physical close; unknown openings retain their original bindings
+    }
 }

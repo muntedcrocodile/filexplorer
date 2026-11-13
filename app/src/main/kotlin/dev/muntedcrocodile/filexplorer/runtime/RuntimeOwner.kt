@@ -78,6 +78,7 @@ internal fun interface RuntimeAssembler {
     val jobCustody: ApplicationJobCustody? get() = null
     val ioCustody: ApplicationIoCustody? get() = null
     val editorOpeningSnapshot: EditorOpeningSnapshot? get() = null
+    val privateDraftOpeningSnapshot:GateDraftOpeningSnapshot? get()=null
     val jobJournalOpeningSnapshot: OwnedFileJournalFacts? get() = null
     val workspaceOpeningSnapshot:GateWorkspaceOpeningSnapshot? get()=null
     val rootOpeningSnapshot: RuntimeRootOpeningSnapshot? get() = null
@@ -104,6 +105,7 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
     /** Actual original factory facts remain accessible after failed assembly or shutdown.
      * No private path, close/retry capability or reconstructed store is exposed. */
     fun inspectEditorOpening(): EditorOpeningSnapshot? = assembler.editorOpeningSnapshot
+    fun inspectPrivateDraftOpening():GateDraftOpeningSnapshot?=assembler.privateDraftOpeningSnapshot
     fun inspectRootOpening(): RuntimeRootOpeningSnapshot? = assembler.rootOpeningSnapshot
     fun inspectConnectionsOpening(): RuntimeConnectionsOpeningSnapshot? = assembler.connectionsOpeningSnapshot
     fun inspectInfrastructure(): InfrastructureSnapshot? = assembler.infrastructure?.snapshot()
@@ -137,6 +139,8 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
                 return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT, "Original private job journal opening remains retained"))
             if(assembler.workspaceOpeningSnapshot?.phase?.let{it!="CLOSED"}==true && (assembler as? RuntimeAssembly)?.permitsResidentReopen()!=true)
                 return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT,"Original private workspace opening remains retained"))
+            if(assembler.privateDraftOpeningSnapshot?.phase?.let{it!="CLOSED"}==true && (assembler as? RuntimeAssembly)?.permitsResidentReopen()!=true)
+                return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT,"Original native draft opening remains retained"))
             if (assembler.editorOpeningSnapshot?.state?.let { it != EditorOpeningState.CLOSED } == true)
                 return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT, "Original private draft opening remains retained"))
             if (assembler.rootOpeningSnapshot?.state?.let { it != RuntimeRootOpeningState.CLOSED } == true && assembler.infrastructure?.permitsBorrow() != true)
