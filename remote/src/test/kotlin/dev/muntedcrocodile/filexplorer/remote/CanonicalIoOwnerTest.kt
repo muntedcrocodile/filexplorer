@@ -173,17 +173,50 @@ class CanonicalIoOwnerTest {
         } finally { gate.complete(Unit); resource?.channel?.close(); Files.delete(path) }
     }
     @Test fun delayedCallbackCannotArriveAfterClosedAcknowledgement() = runBlocking<Unit> {
-        val owners = CanonicalIoOwners("canonical-test", OwnedIoRegistry("canonical-test"))
+        val registry = OwnedIoRegistry("canonical-test")
+        val owners = CanonicalIoOwners("canonical-test", registry)
         val owner = owners.reserve(request(CanonicalIoKind.CREATE)).ok()
-        val entered = CompletableDeferred<Unit>(); val allow = CompletableDeferred<Unit>()
-        var escaped: CanonicalIoProducer? = null
-        val caller = async { runCatching { owner.call { escaped = this; coroutineScope { launch { entered.complete(Unit); allow.await(); returnedAddress(location) } }; Unit } } }
-        withTimeout(3000) { entered.await() }
-        val retiring = async { owners.retire(owner) }; yield(); assertFalse(retiring.isCompleted)
-        allow.complete(Unit); withTimeout(3000) { assertTrue(caller.await().isFailure); retiring.await().ok() }
-        val frozen = owners.inspectCanonicalIo(10).ok().effects.single()
-        try { escaped!!.returnedAddress(location.copy(path = AbsolutePath("/late"))); fail() } catch (_: IllegalStateException) { }
-        assertEquals(frozen, owners.inspectCanonicalIo(10).ok().effects.single())
+        val entered = CompletableDeferred<Unit>(); val cancelled = CompletableDeferred<Unit>(); val allow = CompletableDeferred<Unit>()
+        val path = Files.createTempFile("canonical-delayed-known-result", ".private")
+        var escaped: CanonicalIoProducer? = null; var resource: DiskResource? = null
+        try {
+            val caller = async { runCatching { owner.call {
+                escaped = this
+                resource = acquire({ DiskResource(FileChannel.open(path, StandardOpenOption.WRITE)) }, { it.close() })
+                coroutineScope { launch {
+                    entered.complete(Unit)
+                    try { awaitCancellation() }
+                    finally { withContext(NonCancellable) {
+                        // Model a real known-result callback already in flight. Stop
+                        // must cancel its actual task, then join this same child;
+                        // a cancellable allow.await() could simply skip the result.
+                        cancelled.complete(Unit); allow.await(); returnedAddress(location)
+                    } }
+                } }
+                Unit
+            } } }
+            withTimeout(3000) { entered.await() }
+            val retiring = async { owners.retire(owner) }
+            withTimeout(3000) { cancelled.await() }
+            assertFalse(retiring.isCompleted); assertFalse(caller.isCompleted)
+            val pending = owners.inspectCanonicalIo(10).ok()
+            assertTrue(pending.entries.single().actualTaskUnsettled)
+            assertEquals(ObservedReadState.CLOSING, pending.entries.single().phase)
+            assertNull(pending.effects.single().returnedAddress)
+            assertTrue(resource!!.channel.isOpen); assertEquals(0, resource!!.closes.get())
+            allow.complete(Unit)
+            withTimeout(3000) {
+                val failure = caller.await().exceptionOrNull()
+                assertTrue(failure is CancellationException)
+                assertTrue(retiring.await().ok().localResourcesRetired)
+            }
+            assertFalse(resource!!.channel.isOpen); assertEquals(1, resource!!.closes.get())
+            assertTrue(registry.inspectOwnedIo(10).ok().entries.isEmpty())
+            val frozen = owners.inspectCanonicalIo(10).ok().effects.single()
+            assertEquals(location, frozen.returnedAddress)
+            try { escaped!!.returnedAddress(location.copy(path = AbsolutePath("/late"))); fail() } catch (_: IllegalStateException) { }
+            assertEquals(frozen, owners.inspectCanonicalIo(10).ok().effects.single())
+        } finally { allow.complete(Unit); resource?.channel?.close(); Files.delete(path) }
     }
     @Test fun stopBeforeProducerStartsAcquiresNothing() = runBlocking<Unit> {
         val registry = OwnedIoRegistry("canonical-test"); val owners = CanonicalIoOwners("canonical-test", registry)
