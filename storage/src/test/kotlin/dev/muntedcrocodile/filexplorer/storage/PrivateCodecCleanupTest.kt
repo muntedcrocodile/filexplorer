@@ -125,4 +125,43 @@ class PrivateCodecCleanupTest {
             assertTrue(producer.freezeAndJoin() is Outcome.Failed)
         }
     }
+    @Test fun confirmedSequentialZipChildrenReclaimOnlyLiveCapacityAndTicketsStayConsumed() = runBlocking { fixture { producer ->
+        lateinit var owner: OwnedPrivateSeekable; var closes = 0
+        producer.openBorrowedSeekable(bounds()) { owner = it }.ok()
+        owner.io { channel ->
+            repeat(64) {
+                channel.position(0)
+                val ticket = owner.beginCodecAcquisition()
+                // Child reference preserves the parent channel. Zip.close still
+                // actually retires this child's Inflater and input reference.
+                val ref = object : java.io.FilterInputStream(Channels.newInputStream(channel)) {
+                    override fun close() { /* Borrow reference only, no parent FD authority. */ }
+                }
+                val zip = ZipInputStream(ref)
+                ticket.capture(zip) { closes++; zip.close() }
+                assertEquals("entry", zip.nextEntry.name)
+                assertArrayEquals(byteArrayOf(1, 2), zip.readBytes())
+                ticket.closeCaptured()
+                try { ticket.capture(Any()) {}; fail("Retired ticket recaptured") } catch (_: IllegalArgumentException) {}
+                try { ticket.closeCaptured(); fail("Retired ticket replayed") } catch (_: IllegalArgumentException) {}
+            }
+        }
+        assertEquals(64, closes); assertTrue(owner.snapshot().observedBytes > 64)
+        owner.finish().ok(); producer.settleBorrowedSeekable(owner).ok()
+        assertEquals(64, closes); producer.freezeAndJoin().ok()
+    } }
+    @Test fun failedNormalCloserStaysAtCapacityAndNeverRetriesOrReclaimsUnknownClaims() = runBlocking { fixture { producer ->
+        lateinit var owner: OwnedPrivateSeekable; var attempts = 0
+        producer.openBorrowedSeekable(bounds()) { owner = it }.ok()
+        owner.io {
+            val failed = owner.beginCodecAcquisition()
+            failed.capture(Any()) { attempts++; throw java.io.IOException("Controlled actual closer failure") }
+            try { failed.closeCaptured(); fail() } catch (_: java.io.IOException) {}
+            repeat(7) { owner.beginCodecAcquisition() } // Opaque, unfulfilled claims remain held.
+            try { owner.beginCodecAcquisition(); fail("Unknown child capacity evicted") } catch (_: IllegalArgumentException) {}
+        }
+        assertTrue(owner.closeAndJoin() is Outcome.Failed); assertEquals(1, attempts)
+        assertTrue(owner.closeAndJoin() is Outcome.Failed); assertEquals(1, attempts)
+        assertTrue(producer.freezeAndJoin() is Outcome.Failed)
+    } }
 }

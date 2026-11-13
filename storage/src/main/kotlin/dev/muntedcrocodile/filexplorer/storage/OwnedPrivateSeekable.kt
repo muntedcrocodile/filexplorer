@@ -74,6 +74,13 @@ class OwnedPrivateSeekable internal constructor(private val producer: PrivateCon
         aliasOperation(false)
         synchronized(lock) { require(codecs.any { it === ticket }) }
         closeCodecActual(ticket)
+        synchronized(lock) {
+            // SAME actual operation thread, after the tracked closer returned.
+            // Reclaim live-child capacity, never work allowance or ticket identity.
+            check(ticket.confirmed && ticket.attempted && ticket.failure == null)
+            check(codecs.remove(ticket))
+            ticket.actual = null; ticket.closer = null
+        }
     }
     private fun closeCodecActual(ticket: PrivateCodecAcquisition) {
         synchronized(lock) {
