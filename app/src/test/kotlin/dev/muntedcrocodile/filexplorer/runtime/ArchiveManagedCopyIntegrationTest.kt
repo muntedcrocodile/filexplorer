@@ -56,11 +56,15 @@ class ArchiveManagedCopyIntegrationTest {
  @Test fun originalNativeArchiveToDistinctRecoveryInputAndScriptedDavCopyRetiresQuotaOnlyOnOriginalEvent()=runBlocking<Unit>{exercise(false)}
  @Test fun cancelledOuterJobAndDiscardDeliveriesRetainOriginalIssuerKnowledgeWithoutReplay()=runBlocking<Unit>{exercise(true)}
  @Test fun healthyRecoveryInputBorrowsNewGenerationOnSameResidentIssuerWithoutReopeningNativeStore()=runBlocking<Unit>{exercise(false,true)}
- private suspend fun exercise(lostDelivery:Boolean,reopen:Boolean=false){
+ @Test fun cancelledAfterActualSealRecoversSameInputThenRequiresExplicitFirstSubmitWithoutNewProduction()=runBlocking<Unit>{exercise(false,false,true)}
+ @Test fun explicitNeverAdmittedDiscardReleasesOriginalSourceOnlyAfterNativeInputRetirementEvent()=runBlocking<Unit>{exercise(false,false,true,true)}
+ private suspend fun exercise(lostDelivery:Boolean,reopen:Boolean=false,recoverPreparation:Boolean=false,abandonPreparation:Boolean=false){
   val path=Files.createTempDirectory("app-archive-managed-");val script=Script(path)
+  val cancelled=CancellationException("Actual prepared capability captured; cancel before source-scope return")
+  var preparedCaptures=0
   val owner=ApplicationInfrastructure({path.resolve("runtime")},Keys(),privateIoRoot={path},remoteFactory={connections->
    RuntimeRemotes(connections,RemoteBackendFactory{prepared->OwnedRemoteBackend.canonical(script.backend(prepared.webDav!!))},ownedMutationRouting=true)
-  })
+  },archiveInputPreparedObserver={preparedCaptures++;if(recoverPreparation)throw cancelled})
   val external=NativeArchiveSourceBackend();val custody=ApplicationJobCustody();var borrow=owner.borrow{}
   var lease:ApplicationResidentJobs.Lease?=null;var actor:RuntimeArchives?=null
   try{
@@ -77,7 +81,32 @@ class ArchiveManagedCopyIntegrationTest {
    val choice=ObservedPathConsent(emptyList(),ObservedPathDirectory(destination,PathObservation.from(parent)),Instant.EPOCH,
     ObservedPathLimits(maxBytes=2*1024*1024,maxFiles=1),ObservedPathInterpretation.DAV_NON_COLLECTION_REPRESENTATION,ObservedParentPolicy.DAV_SINGLE_CHILD_CREATION_TIME_RISK)
    val actualActor=actor
-   val id=if(!lostDelivery)actor.submitObservedCopy(output,destination,choice).ok() else coroutineScope{
+   val id=if(recoverPreparation){
+    try{actor.submitObservedCopy(output,destination,choice);fail("Actual captured-seal cancellation required")}
+    catch(actual:CancellationException){assertTrue(generateSequence<Throwable>(actual){it.cause}.any{it===cancelled})}
+    assertEquals(0,script.methods.count{it=="PUT"});assertTrue(lease.jobs().ok().isEmpty())
+    assertEquals(AdmissionPhase.UNKNOWN,actor.retained().single().phase)
+    val originalRef=actor.retained().single().managed!!.inputRef
+    assertTrue(actor.reconcile(output) is Outcome.Failed) // Never automatically queue a prepared input.
+    val recovered=actor.recoverPreparedInput(output).ok()
+    assertEquals(AdmissionPhase.MANAGED_READY,recovered.phase);assertEquals(originalRef,recovered.managed!!.inputRef)
+    assertEquals(0,script.methods.count{it=="PUT"});assertEquals(1,preparedCaptures)
+    if(abandonPreparation){
+     assertTrue(actor.releaseUnsubmitted(output) is Outcome.Failed)
+     val review=actor.reviewRecoveryInput(output).ok()
+     assertEquals(ManagedDiscardEligibility.NEVER_ADMITTED,review.facts.eligibility)
+     assertTrue(actor.discardRecoveryInput(output,review,ManagedInputDiscardChoice(Instant.now(),false)) is Outcome.Failed)
+     actor.discardRecoveryInput(output,review,ManagedInputDiscardChoice(Instant.now(),true)).ok()
+     assertTrue(actor.inspectRecoveryInputs().single().retired)
+     assertFalse(actor.inspectRecoveryInputs().single().recoveryBytesCharged)
+     assertNull(lease.inspectManagedInputDiscard(originalRef!!).ok().actualJob)
+     actor.releaseUnsubmitted(output).ok()
+     assertTrue(actor.inspectRecoveryInputs().isEmpty());assertTrue(actor.retained().isEmpty())
+     assertTrue(lease.jobs().ok().isEmpty());assertEquals(0,script.methods.count{it=="PUT"})
+     return
+    }
+    actor.submitPreparedRecoveryCopy(output).ok()
+   }else if(!lostDelivery)actor.submitObservedCopy(output,destination,choice).ok() else coroutineScope{
     val completed=CompletableDeferred<Unit>();val delivery=CompletableDeferred<Unit>();var delivered=false
     val caller=launch{withContext(Dispatchers.IO){
      actualActor.submitObservedCopy(output,destination,choice).ok();completed.complete(Unit);withContext(NonCancellable){delivery.await()}
@@ -95,6 +124,8 @@ class ArchiveManagedCopyIntegrationTest {
    assertEquals(12,java.nio.ByteBuffer.wrap(Files.readAllBytes(path.resolve("runtime/jobs/jobs.bin")),32,4).int)
    assertTrue(actor.inspectRecoveryInputs().single().recoveryBytesCharged)
    assertTrue(actor.submitObservedCopy(output,destination,choice) is Outcome.Failed) // No replay.
+   assertTrue(actor.submitPreparedRecoveryCopy(output) is Outcome.Failed)
+   assertTrue(actor.recoverPreparedInput(output) is Outcome.Failed)
    actor.releaseCompleted(output).ok()
    assertTrue(actor.ownedResources().any{it.kind==OwnedArchiveKind.MANAGED_INPUT&&it.id==output})
    if(reopen){

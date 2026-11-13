@@ -32,6 +32,7 @@ internal class ApplicationArchiveInputs(private val infrastructure:ApplicationIn
         var lease:ApplicationResidentJobs.Lease?=lease
         var store:ArchiveAdmissionStore?=store
         var sourceSettled=false
+        var settlement:ArchiveManagedSourceSettlement?=null
         var debit:ArchiveExternalCacheDebit?=null
         var borrow:ArchiveManagedCopySource?=null
         var preparation:ManagedInputPreparation?=null
@@ -141,6 +142,7 @@ internal class ApplicationArchiveInputs(private val infrastructure:ApplicationIn
                     // SAME actual Engine result captured INSIDE its lease action, before
                     // a caller cancellation can discard successful withContext delivery.
                     synchronized(monitor){check(actual.prepared==null);actual.prepared=prepared}
+                    infrastructure.archiveInputPrepared(id) // Fixed default-absent diagnostic, never under a registry monitor.
                 }
                 if(prepared is Outcome.Failed)return@withManagedCopySource prepared
                 val cap=(prepared as Outcome.Success).value
@@ -161,26 +163,78 @@ internal class ApplicationArchiveInputs(private val infrastructure:ApplicationIn
                 actual.attemptedRecord?.let{publish(actual,it.copy(phase=AdmissionPhase.UNKNOWN))}
                 return copied
             }
-            check(actual.borrow?.snapshot()?.state==ArchiveManagedSourceState.CLOSED)
-            synchronized(monitor){actual.sourceSettled=true} // Successful SAME source scope return, not copied CLOSED facts.
-            val cap=checkNotNull(sealed)
-            val ready=publish(actual,checkNotNull(actual.attemptedRecord).copy(phase=AdmissionPhase.MANAGED_READY))
-            publish(actual,ready.copy(phase=AdmissionPhase.SUBMITTING))
-            synchronized(monitor){check(!actual.attempted);actual.attempted=true}
-            val result=lease.submitArchiveInput(ready.request,cap,id){job->synchronized(monitor){
-                check(actual.job==null||actual.job==job);actual.job=job
-            }}
-            withContext(NonCancellable){withContext(Dispatchers.IO){
-                val job=synchronized(monitor){actual.job}
-                publish(actual,checkNotNull(actual.attemptedRecord).copy(phase=if(job!=null)AdmissionPhase.TRACKING else AdmissionPhase.UNKNOWN,job=job))
-            }}
-            return result
+            val settlement=when(val result=checkNotNull(actual.borrow).settlement()){
+                is Outcome.Failed->return result;is Outcome.Success->result.value
+            }
+            check(checkNotNull(actual.borrow).verifiesSettlement(settlement) is Outcome.Success)
+            synchronized(monitor){actual.sourceSettled=true;actual.settlement=settlement}
+            check(actual.prepared===checkNotNull(sealed))
+            publish(actual,checkNotNull(actual.attemptedRecord).copy(phase=AdmissionPhase.MANAGED_READY))
+            return queue(actual)
         }catch(primary:Throwable){
             synchronized(monitor){actual.uncertain=true}
             withContext(NonCancellable){withContext(Dispatchers.IO){
                 if(!store.poisoned)try{actual.attemptedRecord?.let{publish(actual,it.copy(phase=AdmissionPhase.UNKNOWN,job=synchronized(monitor){actual.job}))}}
                 catch(secondary:Throwable){primary.addSuppressed(secondary)}
             }}
+            throw primary
+        }
+    }
+    private suspend fun queue(actual:Row):Outcome<JobId>{
+        val lease=checkNotNull(actual.lease)
+        val record=checkNotNull(actual.attemptedRecord)
+        val cap=checkNotNull(actual.prepared)
+        synchronized(monitor){check(!actual.attempted&&actual.sourceSettled&&!actual.uncertain);actual.attempted=true}
+        publish(actual,record.copy(phase=AdmissionPhase.SUBMITTING))
+        val result=lease.submitArchiveInput(record.request,cap,actual.id){job->synchronized(monitor){
+            check(actual.job==null||actual.job==job);actual.job=job
+        }}
+        withContext(NonCancellable){withContext(Dispatchers.IO){
+            val job=synchronized(monitor){actual.job}
+            publish(actual,checkNotNull(actual.attemptedRecord).copy(phase=if(job!=null)AdmissionPhase.TRACKING else AdmissionPhase.UNKNOWN,job=job))
+        }}
+        return result
+    }
+    /** Resolve only SAME private preparation/capability through SAME actual Engine.
+     * No input read, new production, queue invocation or target mutation is performed. */
+    internal suspend fun recoverPreparation(actor:RuntimeArchives,id:String,lease:ApplicationResidentJobs.Lease,store:ArchiveAdmissionStore):Outcome<ArchiveAdmission>{
+        verify(actor,lease,store);val actual=row(actor,id)?:return failed(FailureCode.UNSUPPORTED,"No original live preparation to recover")
+        current(actual,lease,store)
+        synchronized(monitor){if(actual.attempted||actual.sourceDispositionAttempted||actual.retired!=null)
+            return failed(FailureCode.CONFLICT,"Original input already attempted; reconcile its actual outcome")}
+        val borrow=synchronized(monitor){actual.borrow}?:return failed(FailureCode.AMBIGUOUS_OUTCOME,"Original source scope unavailable")
+        val settled=when(val result=borrow.settlement()){is Outcome.Failed->return result;is Outcome.Success->result.value}
+        when(val result=borrow.verifiesSettlement(settled)){is Outcome.Failed->return result;is Outcome.Success->Unit}
+        synchronized(monitor){actual.settlement=settled}
+        val cap=synchronized(monitor){actual.prepared?:actual.preparation as? PreparedManagedInput}
+            ?:return failed(FailureCode.AMBIGUOUS_OUTCOME,"Original issuer preparation has no prepared capability yet")
+        var seal:ManagedInputSeal?=null
+        val inspected=lease.inspectArchivePreparation(cap){original->synchronized(monitor){actual.prepared=cap;seal=original}}
+        if(inspected is Outcome.Failed)return inspected
+        val original=checkNotNull(seal)
+        val before=checkNotNull(actual.attemptedRecord);val facts=checkNotNull(before.managed)
+        if(original.sha256!=borrow.sha256||original.sizeBytes!=borrow.sizeBytes||original.ref!=checkNotNull(actual.preparation).ref||
+            original.source.location==facts.originalSource.location)
+            return failed(FailureCode.CHANGED,"Actual recovered preparation differs; both copies remain held")
+        val record=before.copy(request=before.request.copy(sources=listOf(original.source)),phase=AdmissionPhase.MANAGED_READY,
+            managed=facts.copy(inputRef=original.ref,preparedSha256=original.sha256,preparedSizeBytes=original.sizeBytes))
+        val committed=publish(actual,record)
+        synchronized(monitor){actual.sourceSettled=true;actual.uncertain=false}
+        return Outcome.Success(committed)
+    }
+    /** Explicit first submission only. Recovery never invokes this automatically. */
+    internal suspend fun submitRecovered(actor:RuntimeArchives,id:String,lease:ApplicationResidentJobs.Lease,store:ArchiveAdmissionStore):Outcome<JobId>{
+        verify(actor,lease,store);val actual=row(actor,id)?:return failed(FailureCode.UNSUPPORTED,"Original live recovered preparation unavailable")
+        current(actual,lease,store)
+        synchronized(monitor){if(actual.attempted||actual.uncertain||!actual.sourceSettled||actual.prepared==null||actual.attemptedRecord?.phase!=AdmissionPhase.MANAGED_READY)
+            return failed(FailureCode.CONFLICT,"Original input is not a known unsubmitted preparation; never replay")}
+        val borrow=checkNotNull(actual.borrow);val settlement=checkNotNull(actual.settlement)
+        when(val verified=borrow.verifiesSettlement(settlement)){is Outcome.Failed->return verified;is Outcome.Success->Unit}
+        try{return queue(actual)}catch(primary:Throwable){
+            synchronized(monitor){actual.uncertain=true}
+            withContext(NonCancellable){withContext(Dispatchers.IO){if(!store.poisoned)try{
+                publish(actual,checkNotNull(actual.attemptedRecord).copy(phase=AdmissionPhase.UNKNOWN,job=synchronized(monitor){actual.job}))
+            }catch(secondary:Throwable){primary.addSuppressed(secondary)}}}
             throw primary
         }
     }
@@ -252,10 +306,18 @@ internal class ApplicationArchiveInputs(private val infrastructure:ApplicationIn
             catch(error:Throwable){if(primary==null)throw error else primary!!.addSuppressed(error)}
         }}}
     }
+    /** No-job release is authorized by the SAME original Engine's actual retirement
+     * event, never by missing job facts, a failed submit or public receipt lookup. */
+    internal fun permitsUnsubmittedRelease(actor:RuntimeArchives,id:String,output:PrivateArchiveOutput):Boolean{
+        val actual=row(actor,id)?:return false
+        return synchronized(monitor){actual.output===output&&actual.sourceSettled&&!actual.sourceDispositionAttempted&&
+            actual.retired?.receipt?.actualJob==null&&actual.retired!=null&&actual.debitReleased&&actual.job==null}
+    }
     internal fun beginSourceDisposition(actor:RuntimeArchives,id:String,output:PrivateArchiveOutput){
         val actual=checkNotNull(row(actor,id))
         synchronized(monitor){
-            check(actual.output===output&&actual.sourceSettled&&actual.job!=null&&!actual.sourceDispositionAttempted)
+            check(actual.output===output&&actual.sourceSettled&&!actual.sourceDispositionAttempted&&
+                (actual.job!=null||(actual.retired!=null&&actual.retired!!.receipt.actualJob==null&&actual.debitReleased)))
             actual.sourceDispositionAttempted=true // Original attempt retained BEFORE metadata/Native dispatch.
         }
         publish(actual,checkNotNull(actual.attemptedRecord).copy(phase=AdmissionPhase.RELEASING))

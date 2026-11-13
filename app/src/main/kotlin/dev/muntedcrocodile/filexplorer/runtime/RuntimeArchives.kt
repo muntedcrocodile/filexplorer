@@ -72,6 +72,14 @@ class RuntimeArchives private constructor(
         releaseUnsubmittedLocked(id)
     } }
     private suspend fun releaseUnsubmittedLocked(id: String): Outcome<Unit> {
+        val original=outputs[id]
+        if(nativeInputs!=null&&original is PrivateArchiveOutput&&nativeInputs.permitsUnsubmittedRelease(this,id,original)){
+            nativeInputs.beginSourceDisposition(this,id,original)
+            original.closeContent();outputs.remove(id)
+            nativeInputs.sourceDisposed(this,id,original)
+            check(nativeInputs.finishMetadata(this,id))
+            return Outcome.Success(Unit)
+        }
         if (submissionHeld(id))
             return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Submitted output retained; reconcile its actual job"))
         val output = outputs[id] ?: return Outcome.Failed(Failure(FailureCode.NOT_FOUND, "Owned unsubmitted output not found"))
@@ -280,6 +288,14 @@ class RuntimeArchives private constructor(
         if(submissionHeld(id))return@withLock Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original Native Copy already reserved; never replay"))
         val output=outputs[id] as? PrivateArchiveOutput?:return@withLock Outcome.Failed(Failure(FailureCode.NOT_FOUND,"Original regular Native output unavailable"))
         checkNotNull(nativeInputs).submit(this@RuntimeArchives,id,output,checkNotNull(nativeJobs),admissions,destination,null,choice)
+    }}
+    suspend fun recoverPreparedInput(id:String):Outcome<ArchiveAdmission> = withContext(Dispatchers.IO){mutex.withLock{
+        mutable();nativeInputs?.recoverPreparation(this@RuntimeArchives,id,checkNotNull(nativeJobs),admissions)
+            ?:Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original Native preparation unavailable"))
+    }}
+    suspend fun submitPreparedRecoveryCopy(id:String):Outcome<JobId> = withContext(Dispatchers.IO){mutex.withLock{
+        mutable();nativeInputs?.submitRecovered(this@RuntimeArchives,id,checkNotNull(nativeJobs),admissions)
+            ?:Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original Native preparation unavailable"))
     }}
     suspend fun reviewRecoveryInput(id:String):Outcome<ArchiveInputDiscardReview> = withContext(Dispatchers.IO){mutex.withLock{
         mutable();nativeInputs?.review(this@RuntimeArchives,id,checkNotNull(nativeJobs),admissions)

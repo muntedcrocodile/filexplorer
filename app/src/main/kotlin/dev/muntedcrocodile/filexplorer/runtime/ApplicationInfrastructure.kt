@@ -27,7 +27,11 @@ internal class ApplicationInfrastructure(
     private val connectionFactory:suspend(ConnectionsOwner,Path,CredentialKeys)->ConnectionsOwnedOpen = {o,p,k->o.open(p,k)},
     private val remoteFactory:(Connections)->RuntimeRemotes = {RuntimeRemotes.canonical(it)},
     private val privateIoRoot:(()->Path)?=null,
-    private val androidContext:ApplicationPrivateContext?=null) {
+    private val androidContext:ApplicationPrivateContext?=null,
+    private val archiveInputPreparedObserver:((String)->Unit)?=null) {
+    /** Fixed-construction diagnostic callback, default absent. Called only AFTER the
+     * actual original prepared capability is retained, outside all owner monitors. */
+    internal fun archiveInputPrepared(id:String){archiveInputPreparedObserver?.invoke(id)}
     internal class Generation internal constructor(internal val owner:ApplicationInfrastructure) {
         internal var serviceLease:ConnectionServiceLease?=null
         internal var releasing=false
