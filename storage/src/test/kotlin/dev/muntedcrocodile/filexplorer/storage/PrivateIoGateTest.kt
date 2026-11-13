@@ -18,6 +18,10 @@ class PrivateIoGateTest {
             val member = gate.enrollRoot(root) {}
             val store = member.child("jobs", true) {}
             val owner = store.claimFile("owner.lock", PrivateIoFilePurpose.OWNER_LOCK) {}
+            val actualStore = Any()
+            val binding = store.bindStore(owner, actualStore)
+            gate.validateStoreBinding(binding, actualStore)
+            try { gate.validateStoreBinding(binding, Any()); fail() } catch (_: IllegalArgumentException) {}
             val content = "actual-界-file".toByteArray()
             val output = store.claimFile("record", PrivateIoFilePurpose.TEMP_NEW) {}
             assertEquals(content.size, output.write(0, content)); output.force(); output.close()
@@ -33,7 +37,9 @@ class PrivateIoGateTest {
             } catch (expected: StorageFailure) { assertEquals(FailureCode.CONFLICT, expected.failure.code) }
             assertNotNull(rejected); rejected!!.closeAndJoin().ok()
             assertEquals(0L, owner.size())
-            owner.close(); gate.closeAndJoin().ok()
+            owner.close()
+            try { gate.validateStoreBinding(binding, actualStore); fail() } catch (_: IllegalStateException) {}
+            gate.closeAndJoin().ok()
             assertEquals(PrivateIoGatePhase.CLOSED, opening!!.snapshot().phase)
             // New generation only after actual prior native context/resources closed.
             val next = PrivateIoGate.open {}

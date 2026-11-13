@@ -58,6 +58,10 @@ class PrivateIoGate private constructor(private val opening: PrivateIoGateOpenin
         resource.token = nativeHandle(NativePrivateIo.reserve0(nativeId))
     }
     internal fun requireEvidence(context: LocalStrictEvidenceContext) = synchronized(monitor) { usable(); check(evidenceContext === context) }
+    /** Binding continuity ONLY, never a whole-graph seal or absence-of-plain-IO proof. */
+    fun validateStoreBinding(binding: PrivateIoStoreBinding, actualStore: Any) = synchronized(monitor) {
+        usable(); binding.validate(this, actualStore)
+    }
     internal fun forget(resource: PrivateIoResource) { resources.remove(resource) }
     internal fun failedClose() {
         if (failure == null) failure = Failure(FailureCode.IO, "Private descriptor closure remains unconfirmed")
@@ -138,6 +142,14 @@ class PrivateIoMember internal constructor(internal val gate: PrivateIoGate, pri
             child.resource.stat(true).requireDirectory(); child
         }
     }
+    /** Factory must bind its SAME concrete returned store before exposure. A caller
+     * object or this token alone cannot establish audited whole-graph coverage. */
+    fun bindStore(ownerLock: PrivateIoFile, actualStore: Any): PrivateIoStoreBinding = synchronized(gate.monitor) {
+        resource.requireOpen()
+        require(ownerLock.member === this)
+        ownerLock.requireActualOwnerLock()
+        PrivateIoStoreBinding.issue(this, ownerLock, actualStore)
+    }
     /** Exact held directory sync. Opening is retained before ordinary directory IO. */
     fun forceDirectory(retain: (PrivateIoFileOpening) -> Unit) {
         val directory = synchronized(gate.monitor) {
@@ -193,6 +205,10 @@ class PrivateIoFileOpening internal constructor(private val file: PrivateIoFile)
 class PrivateIoFile internal constructor(internal val member: PrivateIoMember, private val purpose: PrivateIoFilePurpose, internal val rawName: String) : AutoCloseable {
     internal val resource = PrivateIoResource(member.gate)
     internal val opening = PrivateIoFileOpening(this)
+    internal fun requireActualOwnerLock() {
+        check(purpose == PrivateIoFilePurpose.OWNER_LOCK)
+        resource.stat(false).requireRegular() // Confirms actual successful native acquisition; opening callback cannot bind early.
+    }
     fun size(): Long = synchronized(member.gate.monitor) { resource.stat(false).size }
     fun read(position: Long, buffer: ByteArray, offset: Int = 0, length: Int = buffer.size - offset): Int {
         require(position >= 0); bounds(buffer, offset, length); require(length <= 32768)
@@ -304,4 +320,22 @@ class PrivateIoEvidenceOpening internal constructor(private val gate: PrivateIoG
     suspend fun closeAndJoin(): Outcome<Unit> = withContext(NonCancellable + Dispatchers.IO) {
         synchronized(gate.monitor) { resource.closeNow() }
     }
+}
+
+/** Opaque exact factory/store/resource linkage. Not a capability granting IO, a route
+ * certificate, managed-input authority or proof of coverage beyond these resources. */
+class PrivateIoStoreBinding private constructor(
+    private val member: PrivateIoMember,
+    private val owner: PrivateIoFile,
+    private val actualStore: Any,
+) {
+    internal fun validate(gate: PrivateIoGate, store: Any) {
+        require(member.gate === gate && actualStore === store)
+        member.resource.requireOpen()
+        owner.requireActualOwnerLock()
+    }
+    internal companion object {
+        fun issue(member: PrivateIoMember, owner: PrivateIoFile, store: Any) = PrivateIoStoreBinding(member, owner, store)
+    }
+    override fun toString() = "PrivateIoStoreBinding(opaque)"
 }
