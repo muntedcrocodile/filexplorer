@@ -15,10 +15,9 @@ import javax.crypto.SecretKey
 
 /** Real Application/native wrapper/lazy-task/codec custody. Source document
  * namespace is a controlled real FileChannel fixture, not an Android provider. */
-class ArchiveOwnedCaptureIntegrationTest {
- private fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error("${failure.code}:${failure.message}")}
+private fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error("${failure.code}:${failure.message}")}
  private fun zip(name:String,bytes:ByteArray)=ByteArrayOutputStream().also{out->ZipOutputStream(out).use{zip->zip.putNextEntry(ZipEntry(name));zip.write(bytes);zip.closeEntry()}}.toByteArray()
- private class Fixture {
+ private class ArchiveOwnedCaptureFixture {
   val path=Files.createTempDirectory("app-archive-owned-capture-")
   val keys=object:CredentialKeys{override fun create(id:String):SecretKey=error("No crypto");override fun existing(id:String):SecretKey=error("No crypto")}
   val owner=ApplicationInfrastructure({path.resolve("runtime")},keys,privateIoRoot={path})
@@ -36,8 +35,9 @@ class ArchiveOwnedCaptureIntegrationTest {
    if(owner.closeAndJoin() is Outcome.Success){source.cleanup();path.toFile().deleteRecursively()}else held.addAll(listOf(owner,source))
   }
  }
+class ArchiveOwnedCaptureIntegrationTest {
  @Test fun originalRootCapturesMemberAndNestedOpeningThenRetiresActualWrappers()=runBlocking<Unit>{
-  val f=Fixture();val(b,l,a)=f.open()
+  val f=ArchiveOwnedCaptureFixture();val(b,l,a)=f.open()
   try{
    val payload="real nested payload 雪🐊".toByteArray();val inner=zip("inside-🐊",payload)
    val original=f.source.source(zip("inner.zip",inner))
@@ -55,8 +55,13 @@ class ArchiveOwnedCaptureIntegrationTest {
    assertTrue(a.ownedResources().isEmpty());assertTrue(l.jobs().ok().isEmpty())
   }finally{f.close(b,l,a)}
  }
+}
+
+/** This class deliberately retains uncertain Native ownership; class-level JVM isolation
+ * prevents that real held gate from contaminating the independent healthy scenario. */
+class ArchiveOwnedCaptureUnknownIntegrationTest {
  @Test fun opaqueNestedConstructorFailureStillExposesSameOriginalRootSessionAndHoldsCustody()=runBlocking<Unit>{
-  val f=Fixture();val(b,l,a)=f.open()
+  val f=ArchiveOwnedCaptureFixture();val(b,l,a)=f.open()
   try{
    val encrypted=Files.readAllBytes(java.nio.file.Path.of("..","archives","src","test","resources","sevenz","hidden-aes.7z"))
    val original=f.source.source(zip("hidden.7z",encrypted))
@@ -72,5 +77,5 @@ class ArchiveOwnedCaptureIntegrationTest {
   }finally{f.close(b,l,a)}
   // Exact actual references remain in the test fixture. JVM exit is not typed retirement.
  }
- companion object{private val held=mutableListOf<Any>()}
 }
+private val held=mutableListOf<Any>()
