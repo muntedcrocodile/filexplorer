@@ -61,7 +61,7 @@ class Client:
   return ENV.pack(self.service,b'\0'*32 if zero else p.source,b'\0'*32 if zero else p.attachment,0 if zero else p.generation,id,0 if zero else p.cursor)
  def hello(self):
   challenge=os.urandom(32);self.send(1,challenge);f=self.wait(101);assert f.body[:32]==challenge and f.source==b'\0'*32 and f.generation==0 and f.cursor==0
-  assert struct.unpack('!QQ',f.body[48:])==(1,51);self.service=f.service
+  assert struct.unpack('!QQ',f.body[48:])==(1,19);self.service=f.service
  def open(self):
   self.id+=1;self.send(2,self.envelope(self.id,True)+struct.pack('!HHHH',24,80,0,0)+os.urandom(16));f=self.wait(102)
   assert f.id==self.id and f.body[0]==1 and len(f.body)==17;self.wait(107,lambda f:f.body.startswith(b'READY|'));return f

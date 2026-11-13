@@ -85,7 +85,7 @@ static int handle(unsigned type,const unsigned char *p,size_t size){
  if(type==FXC_HELLO){
   if(greeted||size!=32)return 0;
   greeted=1;
-  unsigned char reply[64];memcpy(reply,p,32);memcpy(reply+32,policy_id,16);fxc_p64(reply+48,1);fxc_p64(reply+56,51); /* NEW,INPUT_RESULT,DURABLE_EPOCH,CONTROL_ID only */
+  unsigned char reply[64];memcpy(reply,p,32);memcpy(reply+32,policy_id,16);fxc_p64(reply+48,1);fxc_p64(reply+56,19); /* Only complete NEW,INPUT_RESULT,DURABLE_EPOCH feature bits. */
   return enqueue(FXC_HELLO_REPLY,0,reply,sizeof(reply),0);
  }
  struct fxc_envelope e;if(!greeted||!fxc_envelope_read(p,size,&e)||memcmp(e.service,service_id,32))return 0;
