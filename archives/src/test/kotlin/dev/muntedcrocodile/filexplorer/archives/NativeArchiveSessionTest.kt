@@ -113,4 +113,21 @@ class NativeArchiveSessionTest {
             service.closeNativeSessionsAndJoin().ok();f.teardown()
         }catch(error:Throwable){f.teardown(false);throw error}
     }
+    @Test fun explicitNestedArchiveTransfersSameActualOwnerAndKeepsFullObservedOrigin()=runBlocking {
+        val data="nested actual bytes 雪".toByteArray();val compressed=zip(zip(data),"dir/inner.zip")
+        val f=ArchiveSourcesTest().Fixture(compressed);val service=ArchiveService(f.files,f.pool)
+        try{
+            val parent=service.openObserved(f.request(compressed.size.toLong()+1),ArchiveFormat.ZIP,ArchiveConsent.EXPLICIT_UNVERSIONED_STAGING,retain={})
+            val rows=ArrayList<ArchiveMember>();parent.list{rows+=it};assertEquals(1,f.opens)
+            val child=parent.openNested(rows.single(),ArchiveFormat.ZIP,ArchiveConsent.EXPLICIT_STAGING)
+            assertEquals(rows.single().location,child.container);assertArrayEquals(data,read(child));assertEquals(1,f.opens)
+            assertEquals(2,child.sourceOrigins.size);assertTrue(child.sourceOrigins.first() is ArchiveSourceOrigin.Observed)
+            val origin=child.sourceOrigins.last() as ArchiveSourceOrigin.Member
+            assertSame(rows.single(),origin.member);assertNotNull(origin.privateSource.expected.objectToken);assertEquals(64,origin.sha256.length)
+            assertEquals(listOf(f.location,rows.single().location),child.acquisitionChain.map{it.location})
+            assertTrue((child.workspace().parent(Location.Archive(child.container,"" )).ok() as ParentNavigation.Boundary).kind==BoundaryKind.ARCHIVE_ROOT)
+            (child as AsyncContentClose).closeAndJoin().ok();(parent as AsyncContentClose).closeAndJoin().ok()
+            service.closeNativeSessionsAndJoin().ok();f.teardown()
+        }catch(error:Throwable){f.teardown(false);throw error}
+    }
 }

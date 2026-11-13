@@ -16,6 +16,11 @@ sealed class ArchiveSourceOrigin {
         val nonSnapshot:Boolean get()=true
         override fun toString()="ArchiveSourceOrigin.Observed(nonSnapshot=true, receipt=${receipt!=null})"
     }
+    /** Explicit decoded member, not another observation of the original remote inode. */
+    class Member internal constructor(val member:ArchiveMember,privateSource:SourceObject,val sha256:String):ArchiveSourceOrigin(){
+        val privateSource=privateSource.copy(expected=privateSource.expected.copy())
+        override fun toString()="ArchiveSourceOrigin.Member([explicit archive member])"
+    }
 }
 
 /** Actual process owner retained BEFORE staging. Inspection remains available after

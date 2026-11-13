@@ -12,7 +12,7 @@ import java.util.zip.CRC32
 
 enum class ArchiveNativePhase { OPENING, OPEN, CLOSING, CLOSED }
 class ArchiveNativeCustodyFact internal constructor(val id:String,val phase:ArchiveNativePhase,
-    origins:List<ArchiveSourceOrigin>,val pendingCodecs:Int,val independentOutputs:Int){
+    origins:List<ArchiveSourceOrigin>,val pendingCodecs:Int,val independentOutputs:Int,val nestedSessions:Int){
     val origins:List<ArchiveSourceOrigin> = Collections.unmodifiableList(ArrayList(origins))
     override fun toString()="ArchiveNativeCustodyFact(phase=$phase, codecs=$pendingCodecs, outputs=$independentOutputs)"
 }
@@ -29,6 +29,7 @@ internal class NativeArchiveSession private constructor(private val delegate:Fil
     private val mutex=Mutex();private val lock=Any();private val content=ArchiveContentOwners()
     private val id=java.util.UUID.randomUUID().toString()
     private val outputs=IdentityHashMap<NativePrivateArchiveOutput,Unit>()
+    private val children=IdentityHashMap<NativeArchiveSession,Unit>()
     private var codecs:OwnedArchiveCodecs?=null;private var sourceSeal:PrivateContentSeal?=null
     private var rows:List<ArchiveMember> = emptyList();private var ready=false;private var stopped=false;private var disposed=false
     private var expanded=0L;private var expandedPoisoned=false
@@ -36,11 +37,12 @@ internal class NativeArchiveSession private constructor(private val delegate:Fil
     internal fun positivelyClosed()=synchronized(lock){disposed}
     internal fun fact():ArchiveNativeCustodyFact=synchronized(lock){ArchiveNativeCustodyFact(id,
         if(disposed)ArchiveNativePhase.CLOSED else if(stopped)ArchiveNativePhase.CLOSING else if(ready)ArchiveNativePhase.OPEN else ArchiveNativePhase.OPENING,
-        sourceOrigins,codecs?.pendingCount()?:0,outputs.size)}
+        sourceOrigins,codecs?.pendingCount()?:0,outputs.size,children.size)}
     override val sourceOrigins:List<ArchiveSourceOrigin> get()=Collections.unmodifiableList(ancestors+staged.origin)
     override val acquisitionChain:List<ArchiveAcquisition> get()=sourceOrigins.map{when(it){
         is ArchiveSourceOrigin.Strict->ArchiveAcquisition(it.request.source.location,it.request.source.expected)
         is ArchiveSourceOrigin.Observed->ArchiveAcquisition(it.request.source.location,it.request.source.expected.evidence)
+        is ArchiveSourceOrigin.Member->ArchiveAcquisition(it.member.location,null)
     }}
     companion object {
         suspend fun openStrict(workspace:FileWorkspace,pool:ArchivePrivateContents,limits:ArchiveLimits,
@@ -60,7 +62,7 @@ internal class NativeArchiveSession private constructor(private val delegate:Fil
             val pass=ownedPassword(password);var original:NativeArchiveSession?=null
             try{
                 stage{source->
-                    val location=when(val origin=source.origin){is ArchiveSourceOrigin.Strict->origin.request.source.location;is ArchiveSourceOrigin.Observed->origin.request.source.location}
+                    val location=when(val origin=source.origin){is ArchiveSourceOrigin.Strict->origin.request.source.location;is ArchiveSourceOrigin.Observed->origin.request.source.location;is ArchiveSourceOrigin.Member->origin.member.location}
                     NativeArchiveSession(workspace,pool,source,format,pass,location).also{original=it;retain(it)}
                 }
                 val actual=checkNotNull(original);actual.initialize();currentCoroutineContext().ensureActive();return actual
@@ -208,11 +210,34 @@ internal class NativeArchiveSession private constructor(private val delegate:Fil
         }
     }
     override suspend fun openNested(member:ArchiveMember,nestedFormat:ArchiveFormat,consent:ArchiveConsent,password:CharArray?):ArchiveSession {
-        // A native nested snapshot borrows the SAME actual materialized owner; it must
-        // not re-open a copied private Location through a generic strict port.
-        reject(ArchiveCode.UNSUPPORTED) // implemented after shared source-owner handoff, no identity/Path adoption.
+        val pass=ownedPassword(password);var child:NativeArchiveSession?=null;var intermediate:NativePrivateArchiveOutput?=null
+        try{
+            if(sourceOrigins.size>=budget.limits.depth)reject(ArchiveCode.LIMIT)
+            // Explicit operation; no new source/cost/interpretation inferred. The actual
+            // same output owner is transferred, never re-opened by a copied Location.
+            val output=materialize(member,"nested.container") as NativePrivateArchiveOutput;intermediate=output
+            val source=output.transferToNested(member,budget)
+            val actual=NativeArchiveSession(delegate,pool,source,nestedFormat,pass,member.location,sourceOrigins)
+            child=actual
+            synchronized(lock){children[actual]=Unit;check(outputs.remove(output)!=null)}
+            actual.initialize();currentCoroutineContext().ensureActive();return actual
+        }catch(primary:Throwable){
+            withContext(NonCancellable+Dispatchers.IO){
+                val actual=child
+                if(actual!=null){
+                    try{if(actual.closeAndJoin() is Outcome.Success)synchronized(lock){children.remove(actual)}
+                        else primary.addSuppressed(ArchiveException(ArchiveCode.ATTENTION))}
+                    catch(_:Throwable){primary.addSuppressed(ArchiveException(ArchiveCode.ATTENTION))}
+                }else{
+                    pass?.fill('\u0000')
+                    intermediate?.let{output->try{if(output.closeAndJoin() is Outcome.Success)synchronized(lock){outputs.remove(output)}
+                        else primary.addSuppressed(ArchiveException(ArchiveCode.ATTENTION))}catch(_:Throwable){primary.addSuppressed(ArchiveException(ArchiveCode.ATTENTION))}}
+                }
+            }
+            archiveFailure(primary)
+        }
     }
-    override fun abort(){synchronized(lock){stopped=true};content.stop();codecs?.abort();staged.abort();synchronized(lock){outputs.keys.toList()}.forEach{it.abort()}}
+    override fun abort(){synchronized(lock){stopped=true};content.stop();codecs?.abort();staged.abort();synchronized(lock){outputs.keys.toList()}.forEach{it.abort()};synchronized(lock){children.keys.toList()}.forEach{it.abort()}}
     override suspend fun closeAndJoin():Outcome<Unit>{
         if(synchronized(lock){disposed})return Outcome.Success(Unit)
         if(currentCoroutineContext().fold(false){found,e->found||e is NegativeRetirementContext})
@@ -227,6 +252,8 @@ internal class NativeArchiveSession private constructor(private val delegate:Fil
                 if(actual.disposed())synchronized(lock){outputs.remove(actual)}
             }
             if(synchronized(lock){outputs.isNotEmpty()})return@withLock failed("Original archive outputs remain independently owned")
+            for(actual in synchronized(lock){children.keys.toList()})if(actual.positivelyClosed())synchronized(lock){children.remove(actual)}
+            if(synchronized(lock){children.isNotEmpty()})return@withLock failed("Actual explicitly opened nested sessions remain owned")
             val result=staged.closeAndJoin();if(result is Outcome.Success){password?.fill('\u0000');synchronized(lock){disposed=true}}
             result
         }}
@@ -238,11 +265,20 @@ internal class NativeArchiveSession private constructor(private val delegate:Fil
 }
 
 internal class NativePrivateArchiveOutput(private val workspace:FileWorkspace,private val actual:ArchivePrivateArtifact):PrivateArchiveOutput(),AsyncContentClose {
+    private val ownership=Any();private var transferred=false
     @Volatile private var positiveDisposed=false
     internal fun disposed()=positiveDisposed
-    override suspend fun source()=actual.source()
-    override suspend fun prepareCopy(destination:Location,binding:DirectoryBinding)=actual.prepareCopy(destination,binding)
+    private fun requireOriginal(){synchronized(ownership){if(transferred)reject(ArchiveCode.ATTENTION)}}
+    override suspend fun source():SourceObject{requireOriginal();return actual.source()}
+    override suspend fun prepareCopy(destination:Location,binding:DirectoryBinding):OperationRequest.Copy{requireOriginal();return actual.prepareCopy(destination,binding)}
+    internal fun transferToNested(member:ArchiveMember,budget:Budget):ArchiveStagedSource=synchronized(ownership){
+        check(!transferred&&!positiveDisposed);val (_,seal)=actual.sealedActual()
+        ArchiveStagedSource(ArchiveSourceOrigin.Member(member,seal.source,seal.sha256),budget.forOperation(null)).also{
+            it.capture(actual);it.completed();transferred=true
+        }
+    }
     internal suspend fun openStrict(owner:ArchiveContentOwners.Owner):ContentReader{
+        requireOriginal()
         val (producer,seal)=actual.sealedActual();val request=StrictReadRequest(seal.source,seal.sizeBytes+1)
         owner.inputOpeningStarted();var input:OwnedStrictRead?=null
         workspace.openReadPrivateStrict(request,producer.borrowReadAdmission(request.maxObservedBytes)){reader->
@@ -263,9 +299,12 @@ internal class NativePrivateArchiveOutput(private val workspace:FileWorkspace,pr
             override fun close(){reader.abort();reject(ArchiveCode.ATTENTION)}
         }
     }
-    override fun abort()=actual.abort()
-    override suspend fun closeAndJoin():Outcome<Unit>{val result=actual.closeAndJoin();if(result is Outcome.Success)positiveDisposed=true;return result}
-    override fun close()=actual.close()
+    override fun abort(){if(!synchronized(ownership){transferred})actual.abort()}
+    override suspend fun closeAndJoin():Outcome<Unit>{
+        if(synchronized(ownership){transferred})return Outcome.Failed(Failure(FailureCode.CONFLICT,"Actual output is owned by its explicit nested session"))
+        val result=actual.closeAndJoin();if(result is Outcome.Success)positiveDisposed=true;return result
+    }
+    override fun close(){requireOriginal();actual.close()}
     private fun <T> Outcome<T>.required():T=when(this){is Outcome.Success->value;is Outcome.Failed->throw ContentCloseException(failure)}
 }
 
