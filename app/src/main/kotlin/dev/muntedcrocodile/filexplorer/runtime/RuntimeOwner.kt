@@ -131,11 +131,11 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
                 return@withLock if (mutable.value.configuration == configuration) Outcome.Success(it)
                 else Outcome.Failed(Failure(FailureCode.CONFLICT, "Shutdown and await the current owner before choosing a new configuration"))
             }
-            if (assembler.jobCustody?.holdsOwner() == true) return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT, "Prior job owner/address custody is retained"))
+            if (assembler.jobCustody?.holdsOwner() == true && (assembler as? RuntimeAssembly)?.permitsResidentReopen()!=true) return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT, "Prior job owner/address custody is retained"))
             if (assembler.ioCustody?.holdsOwner() == true) return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT, "Prior actual backend IO ownership is retained"))
-            if (assembler.jobJournalOpeningSnapshot?.phase?.let { it != OwnedFileJournalPhase.CLOSED } == true)
+            if (assembler.jobJournalOpeningSnapshot?.phase?.let { it != OwnedFileJournalPhase.CLOSED } == true && (assembler as? RuntimeAssembly)?.permitsResidentReopen()!=true)
                 return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT, "Original private job journal opening remains retained"))
-            if(assembler.workspaceOpeningSnapshot?.phase?.let{it!="CLOSED"}==true)
+            if(assembler.workspaceOpeningSnapshot?.phase?.let{it!="CLOSED"}==true && (assembler as? RuntimeAssembly)?.permitsResidentReopen()!=true)
                 return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT,"Original private workspace opening remains retained"))
             if (assembler.editorOpeningSnapshot?.state?.let { it != EditorOpeningState.CLOSED } == true)
                 return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT, "Original private draft opening remains retained"))
@@ -155,7 +155,7 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
                     retainedFailure = e
                     mutable.value = RuntimeStatus(RuntimePhase.FAILED, configuration,
                         Failure(FailureCode.IO, "Cancelled runtime opening retained uncertain ownership; replacement refused"))
-                } else if (assembler.jobCustody?.holdsOwner() == true) {
+                } else if (assembler.jobCustody?.holdsOwner() == true && (assembler as? RuntimeAssembly)?.permitsResidentReopen()!=true) {
                     custodyOnlyFailure = true
                     mutable.value = RuntimeStatus(RuntimePhase.FAILED, configuration,
                         Failure(FailureCode.AMBIGUOUS_OUTCOME, "Cancelled opening retained process-only job custody; inspect original owner"))
@@ -178,7 +178,7 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
         mutable.value = mutable.value.copy(phase = RuntimePhase.STOPPING)
         try {
             runtime.shutdown()
-            if (assembler.jobCustody?.holdsOwner() == true) {
+            if (assembler.jobCustody?.holdsOwner() == true && (assembler as? RuntimeAssembly)?.permitsResidentReopen()!=true) {
                 custodyOnlyFailure = true
                 val failure = Failure(FailureCode.AMBIGUOUS_OUTCOME, "Closed runtime retains unaccounted process-only job custody; replacement refused")
                 mutable.value = RuntimeStatus(RuntimePhase.FAILED, failure = failure); Outcome.Failed(failure)

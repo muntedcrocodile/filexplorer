@@ -20,7 +20,8 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
     private val connectionFactory: suspend (ConnectionsOwner, Path, CredentialKeys) -> ConnectionsOwnedOpen = { owner, path, keys -> owner.open(path, keys) },
     override val infrastructure: ApplicationInfrastructure? = null,
     private val privateJournal: ((PrivateIoMember, (OwnedFileJobJournalOpening) -> Unit) -> OwnedFileJobJournal)? = null,
-    private val privateWorkspace: ((PrivateIoMember,(GateWorkspaceOpening)->Unit)->GateWorkspaceStore)?=null) : RuntimeAssembler {
+    private val privateWorkspace: ((PrivateIoMember,(GateWorkspaceOpening)->Unit)->GateWorkspaceStore)?=null,
+    private val residentManagedJobs:Boolean=false) : RuntimeAssembler {
     override val jobCustody = ApplicationJobCustody()
     override val ioCustody = ApplicationIoCustody()
     private val draftOpeningLock = Any()
@@ -28,9 +29,9 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
     @Volatile private var rootOpening: RuntimeRootOpening? = null
     @Volatile private var jobJournalOpening: OwnedFileJobJournalOpening? = null
     @Volatile private var workspaceOpening:GateWorkspaceOpening?=null
-    override val workspaceOpeningSnapshot:GateWorkspaceOpeningSnapshot? get()=workspaceOpening?.snapshot()
+    override val workspaceOpeningSnapshot:GateWorkspaceOpeningSnapshot? get()=if(residentManagedJobs)infrastructure?.residentWorkspace?.snapshot()else workspaceOpening?.snapshot()
     @Volatile private var migrationProbe: PrivateIoProbeOpening? = null
-    override val jobJournalOpeningSnapshot: OwnedFileJournalFacts? get() = jobJournalOpening?.snapshot()
+    override val jobJournalOpeningSnapshot: OwnedFileJournalFacts? get() = if(residentManagedJobs)infrastructure?.residentJobs?.openingSnapshot()else jobJournalOpening?.snapshot()
     @Volatile private var connectionsOpening: Pair<String, ConnectionsOwner>? = null
     @Volatile override var retainedCleanupOwnership: Any? = null
         private set
@@ -56,7 +57,7 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                     throw RuntimeUnavailable() // Android never falls back to a plain-FD/SQLite factory.
                 }, terminals = ApplicationTerminals.get(app), infrastructure = ApplicationInfrastructure(
                     { privateContext.originalNoBackupPath().resolve("runtime-v1") }, AndroidKeyStoreKeys(),
-                    androidContext = privateContext), privateJournal = OwnedFileJobJournal::open, privateWorkspace=GateWorkspaceStore::open)
+                    androidContext = privateContext), privateJournal = OwnedFileJobJournal::open, privateWorkspace=GateWorkspaceStore::open,residentManagedJobs=true)
         }
     }
     override suspend fun assemble(configuration: RuntimeConfiguration): ApplicationRuntime {
@@ -66,8 +67,8 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                 val owned = ResourceStack(beforeClose)
                 try {
                     requireReleasedDraftOpening() // Before a new global root/factory can have effects.
-                    requireReleasedJobJournalOpening()
-                    requireReleasedWorkspaceOpening()
+                    if(!residentManagedJobs)requireReleasedJobJournalOpening()
+                    if(!residentManagedJobs)requireReleasedWorkspaceOpening()
                     if (infrastructure == null) requireReleasedRootOpening()
                     if (retainedCleanupOwnership != null) throw RuntimeUnavailable()
                     if (infrastructure == null && connectionsOpening?.second?.inspect()?.isNotEmpty() == true) throw RuntimeUnavailable()
@@ -119,10 +120,17 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                         Triple(private, connectionStore, remotes)
                     }
                     val (private, connectionStore, remotes) = resources
-                    val actualBackends = backends() + remotes.backends
-                    ioCustody.capture(ioLease, actualBackends)
-                    val registry = BackendRegistry(actualBackends)
-                    val jobs = AttachedJobs(configuration.jobs)
+                    val resident=if(residentManagedJobs)checkNotNull(infrastructure).residentJobs else null
+                    val generationJobs=resident?.borrow(checkNotNull(infrastructureBorrow),configuration.jobs,jobCustody,
+                        {backends().filterNot{it is LocalStorageBackend}}){actual->
+                        owned.add("job-generation"){resident.release(actual)}
+                    }
+                    val actualBackends=resident?.backends()?: (backends()+remotes.backends)
+                    ioCustody.capture(ioLease,actualBackends)
+                    val registry=resident?.registry()?:BackendRegistry(actualBackends)
+                    val attached=if(generationJobs==null)AttachedJobs(configuration.jobs)else null
+                    val jobs:JobControlPort=generationJobs?:checkNotNull(attached)
+                    val policy:(JobId)->Outcome<JobPolicy> = generationJobs?.let{it::policy}?:checkNotNull(attached)::policy
                     val files = BackendFileWorkspace(registry, jobs)
                     val drafts = draftFactory(private.directory("drafts")) { opening ->
                         captureDraftOpening(opening) // Actual holder before draft constructor IO.
@@ -136,11 +144,15 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                     owned.remove("drafts"); owned.add("editor") { editor.close() }; checkpoint("editor")
                     val ids = editor.drafts().value(); require(ids.size <= 256)
                     for (id in ids) editor.snapshot(id).value() // validate existing private state, never user content or a save
-                    val store:WorkspaceStore = privateWorkspace?.let{factory->
+                    val store:WorkspaceStore = if(residentManagedJobs){
+                        checkNotNull(infrastructure).residentWorkspace.borrow(checkNotNull(infrastructureBorrow),checkNotNull(privateWorkspace)){view->
+                            owned.add("workspace-store"){view.close()}
+                        }
+                    }else privateWorkspace?.let{factory->
                         val actualBorrow=checkNotNull(infrastructureBorrow)
                         val selected=checkNotNull(actualBorrow.privateDirectories["workspace"])
                         val actual=factory(selected){opening->
-                            requireReleasedWorkspaceOpening();workspaceOpening=opening
+                            if(!residentManagedJobs)requireReleasedWorkspaceOpening();workspaceOpening=opening
                             owned.add("workspace-opening"){if(opening.close() !is Outcome.Success)throw RuntimeUnavailable()}
                         }
                         // Register actual completed closer before any binding validation/callback.
@@ -153,7 +165,11 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                     owned.remove("workspace-store"); owned.add("workspace") { workspace.shutdown() }; checkpoint("workspace")
                     val archives = RuntimeArchives(files, private.directory("archives"), configuration.archives, admissionFault, configuration.jobs)
                     owned.add("archives") { archives.shutdown() }; checkpoint("archives")
-                    val lease = jobCustody.reserve().value()
+                    val lease:JobCustodyLease
+                    if(resident!=null){
+                        lease=resident.primaryLease();checkpoint("jobs")
+                    }else{
+                    lease = jobCustody.reserve().value()
                     var durable: OwnedJobJournal? = null
                     // Reserve cleanup BEFORE journal construction/factory recovery can have effects.
                     owned.add("jobs") {
@@ -168,7 +184,7 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                         val member = checkNotNull(activeBorrow.privateDirectories["jobs"])
                         refuseUnimportedSQLite(member, owned)
                         val actual = privateFactory(member) { opening ->
-                            requireReleasedJobJournalOpening()
+                            if(!residentManagedJobs)requireReleasedJobJournalOpening()
                             jobJournalOpening = opening // SAME partial store BEFORE any journal IO.
                             owned.add("job-journal-opening") {
                                 if (opening.closeAndJoin() !is Outcome.Success) throw RuntimeUnavailable()
@@ -179,12 +195,13 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                         owned.remove("job-journal-opening")
                     }
                     val engine = DurableJobEngine.open(registry, durable, configuration.jobs) { jobCustody.capture(lease, it) }
-                    jobs.attach(engine); checkpoint("jobs")
+                    checkNotNull(attached).attach(engine); checkpoint("jobs")
                     jobCustody.activate(lease)
                     jobCustody.ready(lease).value()
+                    }
                     val operations = dev.muntedcrocodile.filexplorer.operations.ApplicationOperations(jobCustody, lease, files, configuration.jobs)
                     owned.add("operations") { operations.shutdown() }
-                    ApplicationRuntime(RuntimeServices(files, workspace, editor, SearchService(files), archives, connectionStore, configuration.jobs, jobs::policy, terminals, remotes, jobCustody, lease, operations)) { owned.close() }
+                    ApplicationRuntime(RuntimeServices(files, workspace, editor, SearchService(files), archives, connectionStore, configuration.jobs, policy, terminals, remotes, jobCustody, lease, operations)) { owned.close() }
                         .also { opened = it }
                 } catch (failure: Throwable) {
                     withContext(NonCancellable) {
@@ -208,6 +225,11 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
             throw failure
         }
     }
+    /** Concrete actual original custody is retained intentionally by the resident engine.
+     * This never excuses held file-generation tasks, IO or failed partial initialization. */
+    internal fun permitsResidentReopen()=residentManagedJobs&&infrastructure?.let{
+        it.permitsBorrow()&&it.residentJobs.reopenReady(jobCustody)&&it.residentWorkspace.reopenReady()
+    }==true
     private fun requireReleasedWorkspaceOpening(){
         if(workspaceOpening?.snapshot()?.phase?.let{it!="CLOSED"}==true)throw RuntimeUnavailable()
     }
@@ -256,13 +278,14 @@ internal class ResourceStack(private val beforeClose: suspend (String) -> Unit =
     fun remove(name: String) { closers.remove(name) }
     suspend fun close() {
         var failed = false
-        val order = listOf("operations", "workspace", "workspace-store", "workspace-opening", "editor", "drafts", "drafts-opening", "jobs", "job-journal-opening", "jobs-migration-probe", "archives", "remotes", "backend-io", "connections", "connections-opening", "journal", "root", "root-opening", "infrastructure")
+        var primary:Throwable?=null
+        val order = listOf("operations", "workspace", "workspace-store", "workspace-opening", "editor", "drafts", "drafts-opening", "jobs", "job-journal-opening", "jobs-migration-probe", "archives", "job-generation", "remotes", "backend-io", "connections", "connections-opening", "journal", "root", "root-opening", "infrastructure")
         for (name in order) {
             val close = closers[name] ?: continue
             if (name in setOf("root", "root-opening", "infrastructure") && failed) continue // retain global exclusion if some ownership is uncertain
-            try { beforeClose(name); close(); closers.remove(name) } catch (_: Throwable) { failed = true }
+            try { beforeClose(name); close(); closers.remove(name) } catch (failure: Throwable) { failed = true;if(primary==null)primary=failure }
         }
-        if (failed) throw RuntimeUnavailable()
+        if (failed) throw RuntimeUnavailable().also{it.initCause(primary)}
     }
 }
 

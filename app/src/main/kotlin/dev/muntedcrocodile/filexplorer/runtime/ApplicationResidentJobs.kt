@@ -130,7 +130,7 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
         lease
     }
     private fun admit(actual:Lease):DurableJobEngine? {
-        owner.verifyGeneration(actual.generation)
+        try{owner.verifyGeneration(actual.generation)}catch(_:IllegalStateException){return null}
         return synchronized(monitor){
             if(phase!="READY"||leases[actual]!==actual||actual.closing||actual.calls>=64)null
             else{if(actual.calls++==0)actual.settled=CompletableDeferred();actualEngine}
