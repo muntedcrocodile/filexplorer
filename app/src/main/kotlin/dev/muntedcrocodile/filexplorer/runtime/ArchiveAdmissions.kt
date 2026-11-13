@@ -46,6 +46,10 @@ internal class ArchiveAdmissions(private val root: Path, private val fault: (Str
     @Volatile override var poisoned = false; private set
     private var closed = false
     override var records: List<ArchiveAdmission> = emptyList(); private set
+    // Constructor initialization publishes the first empty image through commit().
+    // Every state object reached by that call must already exist on the JVM.
+    private var publication=0L
+    private val removals=java.util.IdentityHashMap<ArchiveAdmissionRemoval,Boolean>()
     init {
         try { lock = channel.tryLock() ?: error("Archive cache already owned") } catch (e: Throwable) { channel.close(); throw e }
         try {
@@ -70,12 +74,13 @@ internal class ArchiveAdmissions(private val root: Path, private val fault: (Str
             channel.write(ByteBuffer.wrap(byteArrayOf(1))); channel.force(true); force(root)
         } catch (_: Throwable) { blocked = true; poisoned = true }
     }
-    private var publication=0L
-    private val removals=java.util.IdentityHashMap<ArchiveAdmissionRemoval,Boolean>()
     private fun invalidateReintroduced(){for(ack in removals.keys)if(records.any{it.id==ack.id})removals[ack]=false}
     @Synchronized override fun commit(next: List<ArchiveAdmission>) {
         check(!closed && !poisoned); require(next.size <= 32 && next.map { it.id }.distinct().size == next.size)
         try {
+            // This Path constructor remains the historical strong-only writer.
+            // Native full-request v3 publication is selected only by the actual member store.
+            require(next.all{it.managed==null&&it.request.observedPath==null&&it.request.destinationRawName==null&&it.phase in LEGACY_PHASES})
             val bytes = encode(next); val pending = root.resolve("admissions.pending-${UUID.randomUUID()}")
             FileChannel.open(pending, CREATE_NEW, WRITE, LinkOption.NOFOLLOW_LINKS).use {
                 val data = ByteBuffer.wrap(bytes); while (data.hasRemaining()) it.write(data); it.force(true)
