@@ -13,25 +13,39 @@ import kotlin.coroutines.CoroutineContext
 
 /** Actual gate-backed primitives, NOT a graph seal or selected product backend. No
  * path IO at construction; original App cohort selection is a separate gate. */
-class NativeLocalIo private constructor(internal val gate:PrivateIoGate,internal val context:LocalStrictEvidenceContext):OwnedIoInspection{
+class NativeLocalIo private constructor(internal val gate:PrivateIoGate,internal val context:LocalStrictEvidenceContext,
+    internal val reads:OwnedIoRegistry):OwnedIoInspection{
     private val operations=IdentityHashMap<NativeLocalOpening,Unit>()
     private val readers=IdentityHashMap<RegisteredLocalStrict,Unit>()
-    private val reads=OwnedIoRegistry("android-local-v1")
+    private val privateReaders=IdentityHashMap<OwnedStrictRead,Unit>()
     private var stopped=false
+    private var active=false
+    private var retirementFailure:Failure?=null
     companion object{
         fun create(gate:PrivateIoGate,context:LocalStrictEvidenceContext,retain:(NativeLocalIo)->Unit):NativeLocalIo{
-            val actual=NativeLocalIo(gate,context);retain(actual)
-            gate.retainNativeLocal(actual,context);return actual
+            return createWithRegistry(gate,context,OwnedIoRegistry("android-local-v1"),retain)
+        }
+        internal fun createWithRegistry(gate:PrivateIoGate,context:LocalStrictEvidenceContext,reads:OwnedIoRegistry,retain:(NativeLocalIo)->Unit):NativeLocalIo{
+            val actual=NativeLocalIo(gate,context,reads);retain(actual)
+            synchronized(gate.monitor){check(!actual.stopped);gate.retainNativeLocal(actual,context);actual.active=true};return actual
         }
     }
-    internal fun attach(actual:NativeLocalOpening)=synchronized(gate.monitor){
-        gate.requireEvidence(context);check(!stopped&&operations.size<64);operations[actual]=Unit
+    private fun reserveOpening():Outcome<OwnedIoRegistry.Slot> = synchronized(gate.monitor){
+        if(!active||stopped)return unavailable()
+        try{gate.requireEvidence(context)}catch(_:IllegalStateException){return unavailable()}
+        reads.reserve(OwnedIoOperation.OTHER)
     }
+    internal fun attach(actual:NativeLocalOpening,slot:OwnedIoRegistry.Slot,location:Location.Local)=synchronized(gate.monitor){
+        gate.requireEvidence(context);check(active&&!stopped&&operations.size<64);operations[actual]=Unit
+        reads.attach(slot){actual.custody(slot,location)}
+    }
+    internal fun retireSlot(slot:OwnedIoRegistry.Slot)=reads.closed(slot)
     internal fun retire(actual:NativeLocalOpening)=synchronized(gate.monitor){check(operations.remove(actual)!=null)}
     suspend fun inspect(location:Location.Local,retain:(NativeLocalOpening)->Unit):Outcome<DirectoryEntry> = inspectOwned(location,retain)
     internal suspend fun inspectOwned(location:Location.Local,retain:(NativeLocalOpening)->Unit,beforeMetadata:()->Unit={},closeActual:(Long)->Int=NativePrivateIo::closeSlot0):Outcome<DirectoryEntry>{
         val bytes=userPathBytes(location.navigationPath.value) // before dispatch/holder; no FS
-        val owner=NativeLocalOpening(this,closeActual)
+        val slot=when(val r=reserveOpening()){is Outcome.Success->r.value;is Outcome.Failed->return r}
+        val owner=NativeLocalOpening(this,slot,location,closeActual)
         try{
             retain(owner)
             val result=owner.perform{
@@ -43,7 +57,8 @@ class NativeLocalIo private constructor(internal val gate:PrivateIoGate,internal
     }
     suspend fun openDirectory(location:Location.Local,bounds:NativeLocalDirectoryBounds,retain:(NativeLocalDirectory)->Unit):Outcome<Unit>{
         val bytes=userPathBytes(location.navigationPath.value);val frozen=bounds.copy()
-        val owner=NativeLocalDirectory(this,location,frozen)
+        val slot=when(val r=reserveOpening()){is Outcome.Success->r.value;is Outcome.Failed->return r}
+        val owner=NativeLocalDirectory(this,slot,location,frozen)
         try{retain(owner);owner.acquire(bytes);return Outcome.Success(Unit)}catch(primary:Throwable){return owner.failed(primary)}
     }
     suspend fun openStrict(request:StrictReadRequest,retain:(OwnedStrictRead)->Unit):Outcome<Unit>{
@@ -52,7 +67,8 @@ class NativeLocalIo private constructor(internal val gate:PrivateIoGate,internal
             return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Native Local strict bounds unavailable"))
         userPathBytes((frozen.source.location as Location.Local).navigationPath.value)
         val owner=synchronized(gate.monitor){
-            gate.requireEvidence(context);check(!stopped)
+            if(!active||stopped)return unavailable()
+            try{gate.requireEvidence(context)}catch(_:IllegalStateException){return unavailable()}
             if(readers.size>=32)return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Actual Local reader custody capacity retained"))
             val slot=when(val r=reads.reserve(OwnedIoOperation.READ)){is Outcome.Success->r.value;is Outcome.Failed->return r}
             RegisteredLocalStrict(this,LocalStrictReadOwner(frozen,context,"android-local-v1",reads,slot)).also{readers[it]=Unit}
@@ -65,6 +81,31 @@ class NativeLocalIo private constructor(internal val gate:PrivateIoGate,internal
     suspend fun settleRead(actual:OwnedStrictRead):Outcome<Unit>{
         require(actual is RegisteredLocalStrict && actual.issuer===this)
         return actual.closeAndJoin()
+    }
+    internal suspend fun readPrivate(routes:LocalPrivateReadRouter,request:StrictReadRequest,admission:PrivateReadAdmission,
+        retain:(OwnedStrictRead)->Unit):Outcome<Unit>{
+        val frozen=request.owned()
+        if(frozen.maxObservedBytes==0L||frozen.offsetBytes!=0L||frozen.source.location !is Location.Local)
+            return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Native private strict bounds unavailable"))
+        synchronized(gate.monitor){
+            if(!active||stopped)return unavailable()
+            try{gate.requireEvidence(context)}catch(_:IllegalStateException){return unavailable()}
+            require(routes.gate===gate&&routes.context===context)
+        }
+        // CLOSED is only a hint to ask the SAME actual issuer for typed settlement.
+        for(actual in synchronized(gate.monitor){privateReaders.keys.toList()}){
+            if(actual.snapshot().state==StrictReadState.CLOSED && actual.closeAndJoin() is Outcome.Success)
+                synchronized(gate.monitor){privateReaders.remove(actual)}
+        }
+        return routes.read(frozen,admission,reads){actual->
+            synchronized(gate.monitor){
+                // Atomic with root's stop+snapshot. A late callback refuses BEFORE
+                // the actual backend begins metadata/acquisition; issuer still owns it.
+                if(stopped)throw CancellationException("Original Local issuer is shutting down")
+                check(privateReaders.size<32);privateReaders[actual]=Unit
+            }
+            retain(actual) // Preserve SAME actual holder for producer settlement.
+        }
     }
     private class RegisteredLocalStrict(val issuer:NativeLocalIo,val actual:LocalStrictReadOwner):OwnedStrictRead by actual{
         private var acknowledgement:Outcome<Unit>?=null
@@ -79,6 +120,7 @@ class NativeLocalIo private constructor(internal val gate:PrivateIoGate,internal
         }
     }
     override fun inspectOwnedIo(limit:Int)=reads.inspectOwnedIo(limit)
+    private fun <T> unavailable():Outcome<T> = Outcome.Failed(Failure(FailureCode.DISCONNECTED,"Original Native Local issuer is unavailable"))
     fun inspectOpenings(limit:Int=32):List<NativeLocalOpeningSnapshot> = synchronized(gate.monitor){
         require(limit in 1..64);Collections.unmodifiableList(operations.keys.take(limit).map{it.snapshot()})
     }
@@ -88,12 +130,22 @@ class NativeLocalIo private constructor(internal val gate:PrivateIoGate,internal
             synchronized(gate.monitor){operations.keys.any{it.onThread()}})
             return Outcome.Failed(Failure(FailureCode.IO,"Cannot retire Local issuer from its owned operation"))
         return withContext(NonCancellable+Dispatchers.IO){
-            val selected=synchronized(gate.monitor){stopped=true;operations.keys.toList() to readers.keys.toList()}
-            selected.first.forEach{it.abort()};selected.second.forEach{it.abort()}
+            val selected=synchronized(gate.monitor){stopped=true;Triple(operations.keys.toList(),readers.keys.toList(),privateReaders.keys.toList())}
+            selected.first.forEach{it.abort()};selected.second.forEach{it.abort()};selected.third.forEach{it.abort()}
             var failed=false
             for(actual in selected.first)if(actual.closeAndJoin() is Outcome.Failed)failed=true
             for(actual in selected.second)if(settleRead(actual) is Outcome.Failed)failed=true
-            if(failed)Outcome.Failed(Failure(FailureCode.IO,"Actual Local work or closure retained"))else Outcome.Success(Unit)
+            for(actual in selected.third){if(actual.closeAndJoin() is Outcome.Failed)failed=true else synchronized(gate.monitor){privateReaders.remove(actual)}}
+            // Negative consistency guard AFTER actual owners/tasks/resources joined;
+            // an empty index is never itself proof of resource/consumer settlement.
+            when(val index=reads.inspectOwnedIo(100)){
+                is Outcome.Failed->failed=true
+                is Outcome.Success->if(index.value.truncated||index.value.entries.isNotEmpty())failed=true
+            }
+            synchronized(gate.monitor){
+                if(failed && retirementFailure==null)retirementFailure=Failure(FailureCode.IO,"Actual Local work, closure or index publication retained")
+                retirementFailure?.let{Outcome.Failed(it)}?:Outcome.Success(Unit)
+            }
         }
     }
 }
@@ -102,6 +154,7 @@ data class NativeLocalOpeningSnapshot(val closed:Boolean,val failed:Boolean,val 
 /** Issuer retains actual holder BEFORE task/resource allocation. Every operation
  * uses captured work and private buffers; root retirement joins that SAME work. */
 open class NativeLocalOpening internal constructor(internal val issuer:NativeLocalIo,
+    private val slot:OwnedIoRegistry.Slot,location:Location.Local,
     private val closeActual:(Long)->Int=NativePrivateIo::closeSlot0){
     private val lock=Any();private val calls=Mutex();private val closure=Mutex()
     private val resources=ArrayList<PrivateIoResource>()
@@ -110,10 +163,19 @@ open class NativeLocalOpening internal constructor(internal val issuer:NativeLoc
     @Volatile private var stopped=false
     @Volatile private var closed=false
     @Volatile private var failure:Failure?=null
+    @Volatile private var cleanupFailure:Failure?=null
     @Volatile internal var observed:DirectoryEntry?=null
     private class Marker(val owner:NativeLocalOpening):AbstractCoroutineContextElement(Key),NegativeRetirementContext{companion object Key:CoroutineContext.Key<Marker>}
-    init{issuer.attach(this)}
+    init{issuer.attach(this,slot,location)}
     fun snapshot()=NativeLocalOpeningSnapshot(closed,failure!=null,observed)
+    internal fun custody(slot:OwnedIoRegistry.Slot,location:Location.Local)=OwnedIoCustodyFact(slot.id,"android-local-v1",OwnedIoOperation.OTHER,
+        null,null,null,null,location,when{
+            cleanupFailure!=null->ObservedReadState.CLOSE_FAILED
+            closed->ObservedReadState.CLOSED
+            stopped->ObservedReadState.CLOSING
+            observed!=null->ObservedReadState.OPEN
+            else->ObservedReadState.OPENING
+        },cleanupFailure)
     internal fun onThread()=thread===Thread.currentThread()
     internal suspend fun <T> perform(action:()->T):T = calls.withLock{
         val negative=currentCoroutineContext().negativeRetirementContext()
@@ -158,9 +220,10 @@ open class NativeLocalOpening internal constructor(internal val issuer:NativeLoc
             calls.withLock{
                 var bad=false
                 for(r in synchronized(lock){resources.toList().asReversed()})if(r.closeNow() is Outcome.Failed)bad=true
-                if(bad){failure=Failure(FailureCode.IO,"Actual Local descriptor closure retained");return@withLock Outcome.Failed(failure!!)}
-                try{issuer.retire(this@NativeLocalOpening);closed=true;Outcome.Success(Unit)}
-                catch(_:Throwable){failure=Failure(FailureCode.IO,"Local owner retirement retained");synchronized(issuer.gate.monitor){issuer.gate.failedClose()};Outcome.Failed(failure!!)}
+                if(bad){failure=Failure(FailureCode.IO,"Actual Local descriptor closure retained");cleanupFailure=failure;return@withLock Outcome.Failed(failure!!)}
+                cleanupFailure?.let{return@withLock Outcome.Failed(it)}
+                try{closed=true;issuer.retireSlot(slot);issuer.retire(this@NativeLocalOpening);Outcome.Success(Unit)}
+                catch(_:Throwable){closed=false;failure=Failure(FailureCode.IO,"Local owner retirement retained");cleanupFailure=failure;synchronized(issuer.gate.monitor){issuer.gate.failedClose()};Outcome.Failed(failure!!)}
             }
         }}
     }

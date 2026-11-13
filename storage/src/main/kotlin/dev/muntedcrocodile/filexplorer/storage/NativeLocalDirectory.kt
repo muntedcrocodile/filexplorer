@@ -14,8 +14,8 @@ class NativeLocalDirectoryPage(entries:List<DirectoryEntry>,val eofObserved:Bool
 }
 /** Retains actual getdents cursor and SAME held directory, never resumes by name or
  * caller offset. Page results are observations; earlier pages survive later errors. */
-class NativeLocalDirectory internal constructor(issuer:NativeLocalIo,private val location:Location.Local,
-    private val bounds:NativeLocalDirectoryBounds):NativeLocalOpening(issuer){
+class NativeLocalDirectory internal constructor(issuer:NativeLocalIo,slot:OwnedIoRegistry.Slot,private val location:Location.Local,
+    private val bounds:NativeLocalDirectoryBounds):NativeLocalOpening(issuer,slot,location){
     private var directory:PrivateIoResource?=null
     private var original:DirectoryEntry?=null
     private var entries=0;private var names=0L;private var pages=0

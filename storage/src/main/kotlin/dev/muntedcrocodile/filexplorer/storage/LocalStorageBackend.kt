@@ -28,6 +28,15 @@ class LocalStorageBackend(private val principalNames: PrincipalNames = AndroidPr
             routes.select(gate, context)
             return PrivateOnlyLocalStorageBackend(routes)
         }
+        /** Explicit original-cohort composition only, not a graph certificate. Root
+         * retains the actual IO owner before work. Existing defaults stay unchanged. */
+        fun configuredNativeUserAndPrivate(gate:PrivateIoGate,context:LocalStrictEvidenceContext,
+            routes:LocalPrivateReadRouter,retain:(NativeLocalIo)->Unit):StorageBackend{
+            val shared=OwnedIoRegistry("android-local-v1")
+            routes.select(gate,context)
+            val io=NativeLocalIo.createWithRegistry(gate,context,shared,retain)
+            return NativeUserLocalStorageBackend(io,routes)
+        }
     }
     override val id = "android-local-v1"
     private val bootId by lazy { runCatching { File("/proc/sys/kernel/random/boot_id").readText().trim() }.getOrElse { "process-${UUID.randomUUID()}" } }
