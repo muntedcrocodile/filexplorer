@@ -15,6 +15,7 @@ internal class ApplicationPrivateLocal(private val owner:ApplicationInfrastructu
     private val monitor=Any()
     private val routes=LocalPrivateReadRouter.create(gate,context)
     private var retained:ManagedContentCatalogSession?=null
+    private var archives:List<PrivateContentNamespace>?=null
     private var binding=false
     @Volatile private var delegate:StorageBackend?=null
     @Volatile private var held=false
@@ -22,11 +23,17 @@ internal class ApplicationPrivateLocal(private val owner:ApplicationInfrastructu
         owner.verifyPrivateBootstrap(this,proof,gate,context)
         synchronized(monitor){check(!held&&retained==null&&delegate==null&&!binding);retained=actual}
     }
+    internal fun archiveNamespaces(actual:List<PrivateContentNamespace>,proof:Bootstrap){
+        owner.verifyPrivateBootstrap(this,proof,gate,context)
+        require(actual.size==4&&actual.distinct().size==4)
+        synchronized(monitor){check(archives==null&&!binding&&delegate==null);archives=java.util.Collections.unmodifiableList(actual.toList())}
+    }
     internal fun sessionReady(actual:ManagedContentCatalogSession,proof:Bootstrap){
         owner.verifyPrivateBootstrap(this,proof,gate,context)
         synchronized(monitor){check(!held&&!binding&&retained===actual&&delegate==null);binding=true}
         try{
             // Native validation/fstat happens OUTSIDE Application/adapter monitors.
+            archives?.forEach{routes.register(it)}
             routes.register(actual)
             val selected=LocalStorageBackend.configuredPrivateOnly(gate,context,routes)
             synchronized(monitor){check(retained===actual&&delegate==null);delegate=selected;binding=false}

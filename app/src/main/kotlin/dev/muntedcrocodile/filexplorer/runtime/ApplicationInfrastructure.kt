@@ -33,6 +33,7 @@ internal class ApplicationInfrastructure(
     private val serial=Mutex();private val monitor=Any()
     private val generations=IdentityHashMap<Generation,Generation>()
     private val connectionOwner=ConnectionsOwner()
+    internal val residentJobs=ApplicationResidentJobs(this)
     private val identity=UUID.randomUUID().toString()
     @Volatile private var phase="NEW"
     @Volatile private var rootOpening:RuntimeRootOpening?=null
@@ -51,8 +52,8 @@ internal class ApplicationInfrastructure(
     private var privateBootstrap:ApplicationPrivateLocal.Bootstrap?=null
     private var evidence:LocalStrictEvidenceContext?=null
     private var evidenceOpening:PrivateIoEvidenceOpening?=null
-    private enum class FinalStage { REMOTES, CONNECTIONS, GATE, ROOT, DONE }
-    private var finalStage=FinalStage.REMOTES
+    private enum class FinalStage { JOBS, REMOTES, CONNECTIONS, GATE, ROOT, DONE }
+    private var finalStage=FinalStage.JOBS
     fun contextSnapshot():ApplicationPrivateContextSnapshot?=androidContext?.snapshot()
     fun snapshot()=InfrastructureSnapshot(phase,synchronized(monitor){generations.size},rootOpening?.snapshot(),
         RuntimeConnectionsOpeningSnapshot(identity,connectionOwner.inspect()),gateOpening?.snapshot())
@@ -125,6 +126,7 @@ internal class ApplicationInfrastructure(
     /** Called only after SAME generation's consumers/jobs/owned IO have joined. No helper,
      * route, prepared supplier or root is closed by a file-policy generation release. */
     suspend fun release(actual:Generation)=withContext(NonCancellable+Dispatchers.IO){serial.withLock{
+        residentJobs.requireGenerationReleased(actual)
         synchronized(monitor){check(actual.owner===this@ApplicationInfrastructure&&generations[actual]===actual&&!actual.releasing);actual.releasing=true}
         try{
             val lease=actual.serviceLease
@@ -135,6 +137,9 @@ internal class ApplicationInfrastructure(
             synchronized(monitor){check(generations.remove(actual)===actual)}
         }catch(primary:Throwable){phase="HELD_GENERATION";throw primary}
     }}
+    internal fun verifyGeneration(actual:Generation)=synchronized(monitor){
+        check(actual.owner===this&&generations[actual]===actual&&!actual.releasing&&phase=="OPEN")
+    }
     internal fun localPort(actual:Generation):ApplicationPrivateLocal {
         synchronized(monitor){check(actual.owner===this&&generations[actual]===actual&&!actual.releasing&&phase=="OPEN")}
         return checkNotNull(privateLocal)
@@ -167,6 +172,10 @@ internal class ApplicationInfrastructure(
         if(phase !in setOf("OPEN","WAITING_CHILDREN")||synchronized(monitor){generations.isNotEmpty()})return@withLock held()
         phase="CLOSING"
         try{
+            if(finalStage==FinalStage.JOBS){
+                if(residentJobs.closeAndJoin() is Outcome.Failed){phase="WAITING_CHILDREN";return@withLock held()}
+                finalStage=FinalStage.REMOTES
+            }
             if(finalStage==FinalStage.REMOTES){
                 try{checkNotNull(remotes).shutdownIfUnreferenced()}
                 catch(refusal:RemoteRouteException){

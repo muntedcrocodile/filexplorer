@@ -1,0 +1,165 @@
+package dev.muntedcrocodile.filexplorer.runtime
+
+import dev.muntedcrocodile.filexplorer.core.*
+import dev.muntedcrocodile.filexplorer.jobs.*
+import dev.muntedcrocodile.filexplorer.storage.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import java.util.IdentityHashMap
+
+/** One actual Application journal/controller/session/engine, never a file-generation
+ * resource. Construction performs no IO. All partial openings stay reachable here. */
+internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructure) {
+    internal class Lease private constructor(internal val resident:ApplicationResidentJobs,
+        internal val generation:ApplicationInfrastructure.Generation,internal val policy:JobPolicy):JobControlPort {
+        private class Call(val lease:Lease):ThreadContextElement<Call?>,AbstractCoroutineContextElement(Key) {
+            companion object Key:CoroutineContext.Key<Call>{private val current=ThreadLocal<Call?>();fun onThread()=current.get()}
+            override fun updateThreadContext(context:CoroutineContext)=current.get().also{current.set(this)}
+            override fun restoreThreadContext(context:CoroutineContext,oldState:Call?){current.set(oldState)}
+        }
+        internal var closing=false
+        internal var calls=0
+        internal var settled=CompletableDeferred<Unit>().also{it.complete(Unit)}
+        private val policies=java.util.concurrent.ConcurrentHashMap<JobId,JobPolicy>()
+        internal companion object {fun issue(owner:ApplicationResidentJobs,generation:ApplicationInfrastructure.Generation,policy:JobPolicy)=Lease(owner,generation,policy)}
+        private suspend fun <T> call(action:suspend(DurableJobEngine)->Outcome<T>):Outcome<T> {
+            val engine=resident.admit(this)?:return Outcome.Failed(Failure(FailureCode.CHANGED,"Original job generation is not admitted"))
+            try{return withContext(Call(this)){action(engine)}}finally{resident.settled(this)}
+        }
+        override suspend fun submit(request:OperationRequest):Outcome<JobId> = call{actual->
+            actual.submitWithPolicy(request,policy).also{if(it is Outcome.Success)policies[it.value]=policy}
+        }
+        override suspend fun submitManagedInput(request:OperationRequest,admission:ManagedInputAdmission):Outcome<JobId> = call{actual->
+            actual.submitManagedInputWithPolicy(request,admission,policy).also{if(it is Outcome.Success)policies[it.value]=policy}
+        }
+        override suspend fun prepareManagedInput(bytes:ByteArray,retain:(ManagedInputPreparation)->Unit)=call{it.prepareManagedInput(bytes,retain)}
+        override suspend fun managedInputs()=call{it.managedInputs()}
+        override suspend fun observe(id:JobId,emit:suspend(JobSnapshot)->Unit)=call{it.observe(id,emit)}
+        override suspend fun jobs()=call{it.jobs()}
+        override suspend fun control(id:JobId,control:JobControl)=call{it.control(id,control)}
+        fun policy(id:JobId):Outcome<JobPolicy> = policies[id]?.let{Outcome.Success(it)}?:Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original admission policy is not observed by this generation"))
+        internal suspend fun calledFromSelf()=currentCoroutineContext()[Call]?.lease===this||Call.onThread()?.lease===this
+    }
+    /** Four actual owner/member/namespace slots, before router freeze; content remains lazy.
+     * The root owns these references. Neither pathname equality nor a snapshot reuses one. */
+    internal class ArchiveSlot {
+        var member:PrivateIoMember?=null;private set
+        var opening:PrivateIoFileOpening?=null;private set
+        var lock:PrivateIoFile?=null;private set
+        var namespace:PrivateContentNamespace?=null;private set
+        fun initialize(parent:PrivateIoMember,index:Int,context:LocalStrictEvidenceContext){
+            check(member==null)
+            val selected=parent.child("owned-slot-$index",true){member=it}
+            val owned=selected.claimFile("owner",PrivateIoFilePurpose.OWNER_LOCK){opening=it};lock=owned
+            val binding=selected.bindStore(owned,this)
+            PrivateContentNamespace.openArchive(selected,binding,this,context){namespace=it}
+        }
+    }
+    private val serial=Mutex();private val monitor=Any()
+    private val leases=IdentityHashMap<Lease,Lease>()
+    private val slots=ArrayList<ArchiveSlot>(4)
+    @Volatile private var phase="NEW"
+    private var custody:ApplicationJobCustody?=null
+    private var primary:JobCustodyLease?=null
+    private var journalOpening:OwnedFileJobJournalOpening?=null
+    private var journal:OwnedFileJobJournal?=null
+    private var wrapped:OwnedJobJournal?=null
+    private var nativeSession:ManagedContentCatalogSession?=null
+    private var actualEngine:DurableJobEngine?=null
+    private var registry:BackendRegistry?=null
+    private var originalBackends:List<StorageBackend>?=null
+    private var probe:PrivateIoProbeOpening?=null
+    internal fun ownsCustody(actual:ApplicationJobCustody)=custody===actual&&phase=="READY"
+    internal fun reopenReady(actual:ApplicationJobCustody)=ownsCustody(actual)&&synchronized(monitor){leases.isEmpty()}
+    fun openingSnapshot()=journalOpening?.snapshot()
+    internal fun backends():List<StorageBackend> = checkNotNull(originalBackends)
+    internal fun registry():BackendRegistry=checkNotNull(registry)
+    internal fun primaryLease():JobCustodyLease=checkNotNull(primary)
+    internal fun requireGenerationReleased(generation:ApplicationInfrastructure.Generation)=synchronized(monitor){
+        check(leases.keys.none{it.generation===generation}){"Original job generation lease remains registered"}
+    }
+    internal fun permitsGenerationBorrow()=phase=="READY"&&synchronized(monitor){leases.isEmpty()}
+    internal suspend fun borrow(actual:ApplicationInfrastructure.Borrow,policy:JobPolicy,actualCustody:ApplicationJobCustody,
+        suppliedBackends:()->List<StorageBackend>,retain:(Lease)->Unit):Lease=serial.withLock {
+        owner.verifyGeneration(actual.generation)
+        if(phase=="NEW"){
+            phase="OPENING";custody=actualCustody
+            try{
+                primary=actualCustody.reserve().value()
+                val port=owner.localPort(actual.generation)
+                val proof=owner.reservePrivateBootstrap(actual.generation)
+                val context=owner.issuedContext(actual.generation)
+                // Store the actual slot BEFORE child/lock/namespace operations.
+                val archiveParent=actual.privateDirectories.getValue("archives")
+                repeat(4){index->ArchiveSlot().also{slots+=it}.initialize(archiveParent,index,context)}
+                port.archiveNamespaces(slots.map{checkNotNull(it.namespace)},proof)
+                val external=ArrayList<StorageBackend>()
+                val iterator=suppliedBackends().iterator()
+                while(iterator.hasNext()){
+                    check(external.size<16);val backend=iterator.next()
+                    check(backend !is LocalStorageBackend && backend.id!=port.id){"Original Local member cannot be replaced"};external+=backend
+                }
+                originalBackends=java.util.Collections.unmodifiableList(listOf(port)+external+actual.remotes.backends)
+                registry=BackendRegistry(checkNotNull(originalBackends))
+                val member=actual.privateDirectories.getValue("jobs")
+                for(name in listOf("jobs.sqlite","jobs.sqlite.owner","jobs.sqlite-wal","jobs.sqlite-shm","jobs.sqlite-journal")){
+                    val result=member.probe(name){probe=it};probe=null
+                    check(result is PrivateIoProbe.Missing){"Original SQLite journal requires explicit maintenance"}
+                }
+                journal=OwnedFileJobJournal.open(member){journalOpening=it}
+                val original=checkNotNull(journal)
+                owner.verifyStore(actual.generation,original.binding,original)
+                wrapped=OwnedJobJournal(original)
+                val factory=original.managedInputs(context,retainSession={session->
+                    check(nativeSession==null);nativeSession=session;port.retainSession(session,proof)
+                },onSessionReady={session->check(nativeSession===session);port.sessionReady(session,proof)})
+                val opened=DurableJobEngine.openManaged(checkNotNull(registry),checkNotNull(wrapped),factory,policy){engine->
+                    check(actualEngine==null);actualEngine=engine;actualCustody.capture(checkNotNull(primary),engine)
+                }
+                check(actualEngine===opened)
+                actualCustody.activate(checkNotNull(primary));actualCustody.ready(checkNotNull(primary)).value()
+                phase="READY"
+            }catch(original:Throwable){phase="HELD";throw original}
+        }
+        check(phase=="READY"&&custody===actualCustody)
+        val lease=synchronized(monitor){check(leases.size<16);Lease.issue(this,actual.generation,policy).also{leases[it]=it}}
+        retain(lease) // Before cancellable return; cleanup can release SAME actual lease.
+        lease
+    }
+    private fun admit(actual:Lease):DurableJobEngine? {
+        owner.verifyGeneration(actual.generation)
+        return synchronized(monitor){
+            if(phase!="READY"||leases[actual]!==actual||actual.closing||actual.calls>=64)null
+            else{if(actual.calls++==0)actual.settled=CompletableDeferred();actualEngine}
+        }
+    }
+    private fun settled(actual:Lease)=synchronized(monitor){
+        check(leases[actual]===actual&&actual.calls>0)
+        if(--actual.calls==0)actual.settled.complete(Unit)
+    }
+    internal suspend fun release(actual:Lease){
+        check(!actual.calledFromSelf()){"Job call cannot join its own generation"}
+        withContext(NonCancellable+Dispatchers.IO){
+            val settled=synchronized(monitor){check(leases[actual]===actual);actual.closing=true;actual.settled}
+            settled.await()
+            synchronized(monitor){check(actual.calls==0&&leases.remove(actual)===actual)}
+        }
+    }
+    /** Explicit Application retirement only; never file-policy release. No partial
+     * opening reset/retry or unknown reference eviction. */
+    internal suspend fun closeAndJoin():Outcome<Unit> {
+        if(runtimeRetirementDependency())return Outcome.Failed(Failure(FailureCode.CONFLICT,"Active operation cannot close resident jobs"))
+        return withContext(NonCancellable+Dispatchers.IO){serial.withLock{
+            if(phase=="CLOSED"||phase=="NEW"){phase="CLOSED";return@withLock Outcome.Success(Unit)}
+            if(phase!="READY"||synchronized(monitor){leases.isNotEmpty()})return@withLock held()
+            phase="CLOSING"
+            val result=checkNotNull(custody).quiesce(checkNotNull(primary))
+            if(result is Outcome.Success){phase="CLOSED";Outcome.Success(Unit)}else{phase="HELD";result}
+        }}
+    }
+    private fun held()=Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original resident job resources remain held"))
+    private fun <T> Outcome<T>.value():T=when(this){is Outcome.Success->value;is Outcome.Failed->throw RuntimeUnavailable()}
+}
