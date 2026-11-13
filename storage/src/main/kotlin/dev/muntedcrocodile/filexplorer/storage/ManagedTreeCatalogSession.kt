@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.storage
 import dev.muntedcrocodile.filexplorer.core.*
 import java.util.IdentityHashMap
 import kotlinx.coroutines.currentCoroutineContext
+import java.util.concurrent.CancellationException
 
 /** SAME concrete journal catalog + actual tree namespace. Private postcommit sink;
  * objects/facts alone never prove schema13 PLAN/request/JobID or readINTENT ordering. */
@@ -10,6 +11,14 @@ class ManagedTreeCatalogSession private constructor(internal val managed:Managed
     private val catalog:Any,internal val namespace:PrivateArchiveTreeNamespace) {
     internal var native=0L;private set
     private var consumer:ManagedTreeConsumer?=null
+    private enum class ClaimState { NEW, OPENING, CLAIMED, UNKNOWN }
+    private var claimState=ClaimState.NEW
+    private var frozenForDisposition=false
+    private var disposition:ManagedTreeDisposition?=null
+    private var completedProducer:PrivateArchiveTreeProducer?=null
+    private fun currentProduction(p:PrivateArchiveTreeProducer){
+        completedProducer?.let{check(it!==p);disposition=null;completedProducer=null}
+    }
     companion object {
         fun open(actualManagedSession:ManagedContentCatalogSession,actualCatalog:Any,namespace:PrivateArchiveTreeNamespace,
             retain:(ManagedTreeCatalogSession)->Unit):ManagedTreeCatalogSession {
@@ -28,7 +37,7 @@ class ManagedTreeCatalogSession private constructor(internal val managed:Managed
     /** Facts only, before atomic PLAN admission; no consumer/grant is created. */
     fun inspectManifest(actualCatalog:Any,producer:PrivateArchiveTreeProducer,manifest:PrivateArchiveTreeManifest,
         maxAddressBytes:Long=8L*1024*1024):Outcome<List<ManagedTreePlanNode>> = try {
-        synchronized(namespace.member.gate.monitor){validate(actualCatalog);namespace.requireProducer(producer);producer.requireManifest(manifest)
+        synchronized(namespace.member.gate.monitor){validate(actualCatalog);namespace.requireProducer(producer);producer.requireManifestForFreeze(manifest)
             Outcome.Success(producer.planNodes(maxAddressBytes))}
     }catch(cancel:java.util.concurrent.CancellationException){throw cancel}
      catch(f:StorageFailure){Outcome.Failed(f.failure)}
@@ -36,12 +45,49 @@ class ManagedTreeCatalogSession private constructor(internal val managed:Managed
     fun claim(actualCatalog:Any,claimTicket:Any,producer:PrivateArchiveTreeProducer,manifest:PrivateArchiveTreeManifest,
         aggregateMaxBytes:Long,retain:(ManagedTreeConsumer)->Unit):ManagedTreeConsumer {
         require(aggregateMaxBytes>0)
-        val c=synchronized(namespace.member.gate.monitor){validate(actualCatalog);check(consumer==null)
-            namespace.requireProducer(producer);producer.requireManifest(manifest);check(producer.actualConsumer==null)
-            ManagedTreeConsumer(this,producer,manifest,claimTicket).also{consumer=it;producer.actualConsumer=it}}
-        retain(c)
-        synchronized(namespace.member.gate.monitor){validate(actualCatalog);c.native=treeHandle(NativePrivateIo.treeClaim0(native,aggregateMaxBytes))}
-        return c
+        val c=synchronized(namespace.member.gate.monitor){validate(actualCatalog);check(consumer==null && claimState==ClaimState.NEW && !frozenForDisposition)
+            namespace.requireProducer(producer);producer.requireManifest(manifest);currentProduction(producer);check(producer.actualConsumer==null)
+            ManagedTreeConsumer(this,producer,manifest,claimTicket).also{claimState=ClaimState.OPENING;consumer=it;producer.actualConsumer=it}}
+        try {
+            retain(c)
+            synchronized(namespace.member.gate.monitor){validate(actualCatalog);c.native=treeHandle(NativePrivateIo.treeClaim0(native,aggregateMaxBytes));claimState=ClaimState.CLAIMED}
+            return c
+        }catch(primary:Throwable){synchronized(namespace.member.gate.monitor){claimState=ClaimState.UNKNOWN};throw primary}
+    }
+    /** Parent durably freezes future admission first; this is not job-scope proof. */
+    suspend fun freezeForDisposition(actualCatalog:Any,producer:PrivateArchiveTreeProducer,manifest:PrivateArchiveTreeManifest):Outcome<Unit> {
+        if(currentCoroutineContext().fold(false){v,e->v||e is NegativeRetirementContext})return Outcome.Failed(Failure(FailureCode.IO,"Cannot retire TREE from owned operation"))
+        try {
+            synchronized(namespace.member.gate.monitor){
+                validate(actualCatalog);namespace.requireProducer(producer);currentProduction(producer)
+                if(frozenForDisposition){producer.requireDisposableManifest(manifest);return Outcome.Success(Unit)}
+                producer.requireManifestForFreeze(manifest)
+                check(claimState==ClaimState.NEW || claimState==ClaimState.CLAIMED) // Explicit original attempt state, NEVER null inference.
+                nativeResult(NativePrivateIo.treeFutureFreeze0(native,consumer?.native?:0L,claimState==ClaimState.NEW))
+            }
+            val closed=producer.freezeAndJoin();if(closed is Outcome.Failed)return closed
+            synchronized(namespace.member.gate.monitor){producer.requireDisposableManifest(manifest);frozenForDisposition=true}
+            return Outcome.Success(Unit)
+        }catch(cancel:CancellationException){throw cancel}catch(_:Exception){return Outcome.Failed(Failure(FailureCode.IO,"Original TREE freeze unconfirmed"))}
+    }
+    /** ONLY original private post-DISPOSING-commit sink may invoke mutation. */
+    suspend fun disposeTree(actualCatalog:Any,producer:PrivateArchiveTreeProducer,manifest:PrivateArchiveTreeManifest,
+        dispositionTicket:Any,retain:(ManagedTreeDisposition)->Unit):Outcome<Unit> =
+        disposeTreeOwned(actualCatalog,producer,manifest,dispositionTicket,retain,NativePrivateIo::closeSlot0)
+    internal suspend fun disposeTreeOwned(actualCatalog:Any,producer:PrivateArchiveTreeProducer,manifest:PrivateArchiveTreeManifest,
+        dispositionTicket:Any,retain:(ManagedTreeDisposition)->Unit,closeActual:(Long)->Int):Outcome<Unit> {
+        if(currentCoroutineContext().fold(false){v,e->v||e is NegativeRetirementContext})return Outcome.Failed(Failure(FailureCode.IO,"Cannot dispose TREE from owned operation"))
+        val actual=try{synchronized(namespace.member.gate.monitor){
+            validate(actualCatalog);namespace.requireProducer(producer);producer.requireDisposableManifest(manifest)
+            if(!frozenForDisposition||disposition!=null)return Outcome.Failed(Failure(FailureCode.IO,"Original TREE disposition unavailable; no replay"))
+            ManagedTreeDisposition(this,producer,manifest,dispositionTicket,consumer?.native?:0L,closeActual).also{disposition=it}
+        }}catch(cancel:CancellationException){throw cancel}catch(_:Exception){return Outcome.Failed(Failure(FailureCode.IO,"Original TREE disposition refused"))}
+        return actual.start(retain)
+    }
+    internal fun confirmDisposition(actual:ManagedTreeDisposition,producer:PrivateArchiveTreeProducer){
+        check(disposition===actual && frozenForDisposition)
+        producer.dispositionConfirmed(actual);completedProducer=producer;consumer=null;claimState=ClaimState.NEW;frozenForDisposition=false
+        // Keep original completed disposition until next producer is actually claimed/registered.
     }
     internal suspend fun openRead(request:StrictReadRequest,permit:ManagedTreeReadPermit,registry:OwnedIoRegistry,
         slot:OwnedIoRegistry.Slot,retain:(OwnedStrictRead)->Unit):Outcome<Unit> {

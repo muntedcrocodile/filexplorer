@@ -341,6 +341,7 @@ int fx_private_close(struct fx_private_gate *gate, struct fx_private_lease *leas
     if (!lease->failed_close && lease->tree_node > 0) gate->tree[lease->tree_node-1].closed = 1;
     if (!lease->failed_close && !lease->error && lease->tree_validation_ready && lease->tree_validation_node > 0) gate->tree[lease->tree_validation_node-1].validated = 1;
     if (!lease->failed_close && lease->tree_reader_node > 0) { gate->tree[lease->tree_reader_node-1].readers--; lease->tree_reader_node=0; }
+    if (!lease->failed_close && !lease->error && lease->tree_disposition_node > 0 && gate->tree[lease->tree_disposition_node-1].disposition==2) gate->tree[lease->tree_disposition_node-1].disposition=3;
     int error = lease->failed_close;
     pthread_mutex_unlock(&gate->mutex);
     return error;
@@ -454,7 +455,7 @@ void fx_private_compact_controls(struct fx_private_gate *gate, struct fx_private
 /* ARCHIVE_TREE: bounded independent manifest. Caller holds bridge, then gate mutex.
  * Tokens are indexes into this SAME gate, never supplied paths to adopt. */
 int fx_private_tree_inode(const struct fx_private_gate *gate, const struct stat *st) {
-    for (size_t i=0;i<gate->tree_count;i++) if (gate->tree[i].created && gate->tree[i].actual.st_dev==st->st_dev && gate->tree[i].actual.st_ino==st->st_ino) return 1;
+    for (size_t i=0;i<gate->tree_count;i++) if (gate->tree[i].created && gate->tree[i].disposition!=3 && gate->tree[i].actual.st_dev==st->st_dev && gate->tree[i].actual.st_ino==st->st_ino) return 1;
     return 0;
 }
 int fx_private_tree_name(const struct fx_private_gate *gate, const struct stat *p, const char *name) {
@@ -587,4 +588,38 @@ int fx_private_tree_inspect(struct fx_private_gate *gate, struct fx_private_leas
     if(!error && !for_read){n->actual=st;lease->tree_validation_node=node+1;lease->tree_validation_ready=n->directory;}
     else remember_error(lease,error);
     pthread_mutex_unlock(&gate->mutex);return error;
+}
+
+/* Exact private node removal only. Caller has frozen original catalog admission,
+ * joined readers and durably recorded DISPOSING; Native alone cannot prove that. */
+int fx_private_tree_remove(struct fx_private_gate *gate,struct fx_private_lease *lease,struct fx_private_lease *anchor,int node){
+ pthread_mutex_lock(&gate->mutex);int error=0;struct stat st,actual;int chain[257];unsigned depth=0;
+ if(gate->poisoned||gate->tree_frozen!=2||node<0||(size_t)node>=gate->tree_count||lease->opened||anchor->error)error=EACCES;
+ struct fx_private_tree_node *n=error?NULL:&gate->tree[node];
+ if(!error&&(!n->validated||n->disposition||n->readers))error=EACCES;
+ for(size_t i=0;!error&&i<gate->tree_count;i++)if(gate->tree[i].parent==node&&gate->tree[i].disposition!=3)error=EBUSY;
+ if(!error&&(fstat(anchor->fd[0],&st)||st.st_dev!=gate->tree_parent_dev||st.st_ino!=gate->tree_parent_ino))error=ESTALE;
+ for(int p=error?-1:n->parent;!error&&p>=0;p=gate->tree[p].parent){if(depth>=256)error=EOVERFLOW;else chain[depth++]=p;}
+ if(!error){lease->opened=1;lease->fd[0]=(int)syscall(SYS_openat,anchor->fd[0],".",O_PATH|O_NOFOLLOW|O_DIRECTORY|O_CLOEXEC,0);if(lease->fd[0]<0)error=errno;}
+ while(!error&&depth){struct fx_private_tree_node *p=&gate->tree[chain[--depth]];
+  lease->fd[1]=(int)syscall(SYS_openat,lease->fd[0],p->name,O_PATH|O_NOFOLLOW|O_DIRECTORY|O_CLOEXEC,0);
+  if(lease->fd[1]<0)error=errno;else if(fstat(lease->fd[1],&st))error=errno;else if(p->disposition||st.st_dev!=p->actual.st_dev||st.st_ino!=p->actual.st_ino)error=ESTALE;
+  if(!error&&close_field(lease,0)){gate->poisoned=1;error=EIO;}if(!error){lease->fd[0]=lease->fd[1];lease->fd[1]=-1;}}
+ if(!error){n->disposition=1;lease->tree_disposition_node=node+1; /* Intent BEFORE target check/effect; no replay. */
+  if(fstatat(lease->fd[0],n->name,&actual,AT_SYMLINK_NOFOLLOW))error=errno;
+  else if(actual.st_dev!=n->actual.st_dev||actual.st_ino!=n->actual.st_ino||actual.st_mode!=n->actual.st_mode||actual.st_uid!=n->actual.st_uid||actual.st_gid!=n->actual.st_gid)error=ESTALE;
+  else if(!n->directory&&(actual.st_nlink!=1||actual.st_size!=n->actual.st_size||actual.st_mtim.tv_sec!=n->actual.st_mtim.tv_sec||actual.st_mtim.tv_nsec!=n->actual.st_mtim.tv_nsec||actual.st_ctim.tv_sec!=n->actual.st_ctim.tv_sec||actual.st_ctim.tv_nsec!=n->actual.st_ctim.tv_nsec))error=ESTALE;
+  if(!error){char path[64];int length=snprintf(path,sizeof(path),"/proc/self/fd/%d",lease->fd[0]);
+   if(length<=0||(size_t)length>=sizeof(path))error=EOVERFLOW;
+   else{lease->fd[2]=(int)syscall(SYS_openat,AT_FDCWD,path,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NONBLOCK,0);if(lease->fd[2]<0)error=errno;else lease->ordinary_opens++;}
+   if(!error&&fstat(lease->fd[0],&st))error=errno;
+   if(!error&&(fstat(lease->fd[2],&actual)||actual.st_dev!=st.st_dev||actual.st_ino!=st.st_ino))error=ESTALE;
+   /* Exclusive same-UID private ownership required: stat+unlink is not atomic inode compare. */
+   if(!error&&unlinkat(lease->fd[0],n->name,n->directory?AT_REMOVEDIR:0))error=errno;
+   if(!error&&fsync(lease->fd[2]))error=errno;
+   if(!error)n->disposition=2;
+  }
+ }
+ if(error){remember_error(lease,error);}
+ pthread_mutex_unlock(&gate->mutex);return error;
 }

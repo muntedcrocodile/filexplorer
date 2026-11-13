@@ -27,7 +27,7 @@ static int64_t gate_id;
 static struct { int64_t id, root, owner; } catalogs[8];
 static struct { int64_t id, producer, consumer; int used; } managed_permits[64];
 static struct { int64_t id; struct fx_private_lease lease; } slots[FX_SLOTS];
-static struct {int64_t id,catalog,anchor,owner,consumer,cap,reserved;int frozen;} tree_catalog;
+static struct {int64_t id,catalog,anchor,owner,consumer,cap,reserved;int frozen,claim_attempted;} tree_catalog;
 static struct {int64_t id;int node,used;} tree_permits[64];
 
 static struct fx_private_lease *find(int64_t id) {
@@ -726,6 +726,7 @@ JNIEXPORT jlong JNICALL JNI(treeCatalog0)(JNIEnv *env,jobject self,jlong catalog
 }
 JNIEXPORT jlong JNICALL JNI(treeClaim0)(JNIEnv *env,jobject self,jlong session,jlong cap){
  (void)env;(void)self;pthread_mutex_lock(&bridge);int64_t result=-EACCES;struct stat s;struct fx_private_lease *a=find(tree_catalog.anchor);
+ if(tree_catalog_valid(session)&&!tree_catalog.claim_attempted&&!tree_catalog.frozen){tree_catalog.claim_attempted=1;}else{pthread_mutex_unlock(&bridge);return -EACCES;}
  if(tree_catalog_valid(session)&&gate.tree_frozen==2&&!tree_catalog.consumer&&cap>0&&a&&!fstat(a->fd[0],&s)&&s.st_dev==gate.tree_parent_dev&&s.st_ino==gate.tree_parent_ino){
   if(serial==INT64_MAX)result=-EOVERFLOW;else{tree_catalog.consumer=result=++serial;tree_catalog.cap=cap;}}
  pthread_mutex_unlock(&bridge);return result;
@@ -747,5 +748,32 @@ JNIEXPORT jint JNICALL JNI(treeBorrow0)(JNIEnv *env,jobject self,jlong session,j
 JNIEXPORT jint JNICALL JNI(treeConsumerFreeze0)(JNIEnv *env,jobject self,jlong session,jlong consumer){
  (void)env;(void)self;pthread_mutex_lock(&bridge);int error=EACCES;
  if(tree_catalog_valid(session)&&tree_catalog.consumer==consumer&&consumer>0){tree_catalog.frozen=1;error=0;}
+ pthread_mutex_unlock(&bridge);return error;
+}
+
+JNIEXPORT jint JNICALL JNI(treeFutureFreeze0)(JNIEnv *env,jobject self,jlong session,jlong consumer,jboolean never_claimed){
+ (void)env;(void)self;pthread_mutex_lock(&bridge);int error=EACCES;
+ if(tree_catalog_valid(session)&&gate.tree_frozen==2&&((never_claimed&&!tree_catalog.claim_attempted&&!tree_catalog.consumer)||(!never_claimed&&consumer>0&&tree_catalog.consumer==consumer))){tree_catalog.frozen=1;error=0;}
+ pthread_mutex_unlock(&bridge);return error;
+}
+JNIEXPORT jint JNICALL JNI(treeRemove0)(JNIEnv *env,jobject self,jlong session,jlong consumer,jlong slot,jint node){
+ (void)env;(void)self;pthread_mutex_lock(&bridge);struct fx_private_lease *l=find(slot),*a=find(tree_catalog.anchor);int error=EACCES;
+ if(tree_catalog_valid(session)&&tree_catalog.frozen&&tree_catalog.consumer==consumer&&l&&a&&node>=0&&(size_t)node<gate.tree_count){error=0;for(size_t i=0;i<gate.tree_count;i++)if(gate.tree[i].readers){error=EBUSY;break;}
+  /* Before unlink, require no other actual Native description of this leaf. After
+   * unlink+sync+once-close ACK the dead inode may be reused by healthy controls;
+   * do not deny that new allocation by stale historical inode numbers. Name/node
+   * history stays retained until WHOLE disposition acknowledgement. */
+  for(unsigned s=0;!error&&s<FX_SLOTS;s++)if(slots[s].id)for(unsigned f=0;!error&&f<3;f++)if(slots[s].lease.fd[f]>=0){struct stat st;
+   if(fstat(slots[s].lease.fd[f],&st))error=errno;else if(st.st_dev==gate.tree[node].actual.st_dev&&st.st_ino==gate.tree[node].actual.st_ino)error=EBUSY;}
+  if(!error)error=fx_private_tree_remove(&gate,l,a,node);}
+ pthread_mutex_unlock(&bridge);return error;
+}
+JNIEXPORT jint JNICALL JNI(treeRetire0)(JNIEnv *env,jobject self,jlong session,jlong consumer){
+ (void)env;(void)self;pthread_mutex_lock(&bridge);int error=EACCES;
+ if(tree_catalog_valid(session)&&tree_catalog.frozen&&tree_catalog.consumer==consumer&&gate.tree_count){error=0;
+  for(size_t i=0;!error&&i<gate.tree_count;i++)if(gate.tree[i].disposition!=3||gate.tree[i].readers)error=EBUSY;
+  for(unsigned s=0;!error&&s<FX_SLOTS;s++)if(slots[s].id)for(unsigned f=0;!error&&f<3;f++)if(slots[s].lease.fd[f]>=0){struct stat st;
+   if(fstat(slots[s].lease.fd[f],&st))error=errno;else if(fx_private_tree_inode(&gate,&st))error=EBUSY;}
+  if(!error){gate.tree_count=0;gate.tree_frozen=0;memset(tree_permits,0,sizeof(tree_permits));tree_catalog.consumer=0;tree_catalog.claim_attempted=0;tree_catalog.cap=0;tree_catalog.reserved=0;tree_catalog.frozen=0;}}
  pthread_mutex_unlock(&bridge);return error;
 }

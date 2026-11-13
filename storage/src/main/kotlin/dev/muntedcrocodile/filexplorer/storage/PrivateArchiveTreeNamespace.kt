@@ -17,6 +17,7 @@ class PrivateArchiveTreeNamespace private constructor(internal val member:Privat
     internal fun requireCatalog(s:ManagedTreeCatalogSession){check(actualCatalog===s)}
     internal fun catalogOwner()=binding.catalogOwner(member,owner)
     internal fun requireProducer(p:PrivateArchiveTreeProducer){check(production===p)}
+    internal fun retired(p:PrivateArchiveTreeProducer){check(production===p && p.state()==PrivateArchiveTreeState.DISPOSED);production=null}
     internal suspend fun openRead(request:StrictReadRequest,p:ManagedTreeReadPermit,registry:OwnedIoRegistry,slot:OwnedIoRegistry.Slot,retain:(OwnedStrictRead)->Unit):Outcome<Unit>{
         return p.consumer.session.openRead(request,p,registry,slot,retain)
     }
@@ -34,7 +35,7 @@ class PrivateArchiveTreeNamespace private constructor(internal val member:Privat
         retain(p);p.createRoot(rawRootName);return p
     }
 }
-enum class PrivateArchiveTreeState { OPENING, BUILDING, SEALING, SEALED, UNKNOWN }
+enum class PrivateArchiveTreeState { OPENING, BUILDING, SEALING, SEALED, FROZEN, DISPOSED, UNKNOWN }
 data class PrivateArchiveTreeSnapshot(val state:PrivateArchiveTreeState,val attemptedMembers:Int,val sealedFiles:Int)
 data class PrivateArchiveTreeWriterSnapshot(val acquisitionDelivered:Boolean,val sealedAndClosed:Boolean,
     val retirementRequested:Boolean,val closeConfirmed:Boolean)
@@ -46,10 +47,13 @@ class PrivateArchiveTreeFile internal constructor(internal val producer:PrivateA
     val rawName:String,val sizeBytes:Long,val sha256:String,val actualMetadata:EntryMetadata)
 class PrivateArchiveTreeProducer internal constructor(internal val namespace:PrivateArchiveTreeNamespace,private val bounds:PrivateArchiveTreeBounds) {
     private val resources=ArrayList<PrivateIoResource>()
+    private val metadataOpenings=ArrayList<PrivateIoFileOpening>()
     private val nodeNames=java.util.TreeMap<Int,String>()
     private var actualPlan:List<ManagedTreePlanNode>?=null
     private var planAddressBytes=0L
     private var actualManifest:PrivateArchiveTreeManifest?=null
+    private var disposalAcknowledged=false
+    @Volatile private var acknowledgedDisposition:ManagedTreeDisposition?=null
     internal var actualConsumer:ManagedTreeConsumer?=null
     private val writers=ArrayList<PrivateArchiveTreeWriter>()
     private val files=ArrayList<PrivateArchiveTreeFile>()
@@ -113,10 +117,20 @@ class PrivateArchiveTreeProducer internal constructor(internal val namespace:Pri
         val v=LongArray(16);nativeResult(NativePrivateIo.treeStat0(node,v));return PrivateArchiveTreeCreationFacts(v[6],v[2].toInt(),v[4],v[5],v[0],v[1])
     }
     internal fun sealed(file:PrivateArchiveTreeFile){files+=file;filesByNode[file.node]=file;sealedCount=files.size}
+    internal fun requireManifestForFreeze(m:PrivateArchiveTreeManifest){check((state==PrivateArchiveTreeState.SEALED || state==PrivateArchiveTreeState.FROZEN) && actualManifest===m && m.producer===this)}
+    internal fun requireDisposableManifest(m:PrivateArchiveTreeManifest){check(state==PrivateArchiveTreeState.FROZEN && actualManifest===m && m.producer===this)}
+    internal fun dispositionConfirmed(actual:ManagedTreeDisposition){check(state==PrivateArchiveTreeState.FROZEN);acknowledgedDisposition=actual;state=PrivateArchiveTreeState.DISPOSED;disposalAcknowledged=true;namespace.retired(this)}
+    /** Original concrete acknowledgement only; NOT snapshots, ids or caller facts.
+     * Parent still owns durable DISPOSED before the archive clears its cache debit. */
+    fun verifyDisposition(actual:ManagedTreeDisposition):Outcome<Unit> {
+        if(acknowledgedDisposition!==actual)return Outcome.Failed(Failure(FailureCode.INVALID_INPUT,"Foreign TREE disposition acknowledgement"))
+        val original=actualManifest?:return Outcome.Failed(Failure(FailureCode.IO,"Original TREE manifest unavailable"))
+        return actual.verifyOriginal(this,original)
+    }
     internal fun requireManifest(m:PrivateArchiveTreeManifest){check(state==PrivateArchiveTreeState.SEALED && actualManifest===m && m.producer===this)}
     internal fun planNodes(maxAddressBytes:Long):List<ManagedTreePlanNode> {
         require(maxAddressBytes in 1..64L*1024*1024)
-        val m=checkNotNull(actualManifest);requireManifest(m)
+        val m=checkNotNull(actualManifest);requireManifestForFreeze(m)
         actualPlan?.let{require(planAddressBytes<=maxAddressBytes);return it}
         val prefix=namespace.member.sourceLocation.navigationPath.value.trimEnd('/')
         val lengths=LongArray(m.entries.size);var total=0L
@@ -170,6 +184,7 @@ class PrivateArchiveTreeProducer internal constructor(internal val namespace:Pri
                 catch(primary:Throwable){if(r.closeNow() is Outcome.Failed)primary.addSuppressed(java.io.IOException("Tree validation resource retained"));throw primary}
                 if(r.closeNow() is Outcome.Failed)error("Tree validation close unconfirmed")
             }
+            chargeWork(1);checkpoint();namespace.member.forceDirectory{metadataOpenings+=it}
             chargeWork(0);checkpoint();nativeResult(NativePrivateIo.treeFinish0())
             val digest=MessageDigest.getInstance("SHA-256");val output=ArrayList<PrivateArchiveTreeManifestEntry>()
             for((node,name) in nodeNames){
@@ -196,11 +211,13 @@ class PrivateArchiveTreeProducer internal constructor(internal val namespace:Pri
         // The original source owner must first join that actual worker, then retry.
         if(operationInProgress())return Outcome.Failed(Failure(FailureCode.IO,"Tree operation remains active; no close attempted"))
         if(currentCoroutineContext().fold(false){v,e->v||e is NegativeRetirementContext})return Outcome.Failed(Failure(FailureCode.IO,"Cannot retire tree from owned operation"))
+        if(disposalAcknowledged)return checkNotNull(acknowledgedDisposition).closeAndJoin()
         actualConsumer?.let{val closed=it.freezeAndJoin();if(closed is Outcome.Failed)return closed}
         return withContext(NonCancellable+Dispatchers.IO){synchronized(namespace.member.gate.monitor){
-            unknown();var failed=false
+            val before=state;unknown();var failed=false
             for(r in resources)if(r.closeNow() is Outcome.Failed)failed=true
-            if(failed)Outcome.Failed(Failure(FailureCode.IO,"Actual tree resource close unconfirmed"))else Outcome.Success(Unit)
+            for(o in metadataOpenings)if(o.close() is Outcome.Failed)failed=true
+            if(failed)Outcome.Failed(Failure(FailureCode.IO,"Actual tree resource close unconfirmed"))else {if(before==PrivateArchiveTreeState.SEALED || before==PrivateArchiveTreeState.FROZEN)state=PrivateArchiveTreeState.FROZEN;Outcome.Success(Unit)}
         }}
     }
 }

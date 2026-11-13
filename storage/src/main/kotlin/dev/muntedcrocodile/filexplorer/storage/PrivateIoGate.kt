@@ -48,19 +48,23 @@ class PrivateIoGate private constructor(private val opening: PrivateIoGateOpenin
     private var evidenceContext: LocalStrictEvidenceContext? = null
     private val resources = ArrayList<PrivateIoResource>()
     private val dispositions = java.util.IdentityHashMap<PrivateContentDisposition, Unit>()
+    private val treeDispositions = java.util.IdentityHashMap<ManagedTreeDisposition, Unit>()
+    internal fun retainTreeDisposition(owner:ManagedTreeDisposition)=synchronized(monitor){usable();check(dispositions.size+managedDispositions.size+treeDispositions.size<32);treeDispositions[owner]=Unit}
+    internal fun retireTreeDisposition(owner:ManagedTreeDisposition)=synchronized(monitor){treeDispositions.remove(owner);Unit}
     private val managedDispositions = java.util.IdentityHashMap<ManagedInputDisposition, Unit>()
     private val seekActors = java.util.IdentityHashMap<OwnedPrivateSeekable, Unit>()
-    internal fun retainDisposition(owner: PrivateContentDisposition) = synchronized(monitor) { usable(); check(dispositions.size + managedDispositions.size < 32); dispositions[owner] = Unit }
+    internal fun retainDisposition(owner: PrivateContentDisposition) = synchronized(monitor) { usable(); check(dispositions.size + managedDispositions.size + treeDispositions.size < 32); dispositions[owner] = Unit }
     internal fun retireDisposition(owner: PrivateContentDisposition) = synchronized(monitor) { dispositions.remove(owner); Unit }
-    internal fun retainManagedDisposition(owner: ManagedInputDisposition) = synchronized(monitor) { usable(); check(dispositions.size + managedDispositions.size < 32); managedDispositions[owner] = Unit }
+    internal fun retainManagedDisposition(owner: ManagedInputDisposition) = synchronized(monitor) { usable(); check(dispositions.size + managedDispositions.size + treeDispositions.size < 32); managedDispositions[owner] = Unit }
     internal fun retireManagedDisposition(owner: ManagedInputDisposition) = synchronized(monitor) { managedDispositions.remove(owner); Unit }
     internal fun retainSeek(owner: OwnedPrivateSeekable) = synchronized(monitor) { usable(); check(seekActors.size < 32); seekActors[owner] = Unit }
     internal fun retireSeek(owner: OwnedPrivateSeekable) = synchronized(monitor) { seekActors.remove(owner); Unit }
-    internal fun onSeekThread(): Boolean = synchronized(monitor) { seekActors.keys.any { it.onOperationThread() } }
+    internal fun onSeekThread(): Boolean = synchronized(monitor) { seekActors.keys.any { it.onOperationThread() } || treeDispositions.keys.any{it.onOperationThread()} }
     internal suspend fun closeSeekActors(): Outcome<Unit> {
         // Refuse new factories/actors/FD reservations BEFORE snapshotting actual
         // children. A child must not slip between that snapshot and root closure.
         synchronized(monitor) { if (phase == PrivateIoGatePhase.DENY_ALL) phase = PrivateIoGatePhase.CLOSING }
+        for(owner in synchronized(monitor){treeDispositions.keys.toList()})if(owner.closeAndJoin() is Outcome.Failed){synchronized(monitor){failedClose()};return Outcome.Failed(Failure(FailureCode.IO,"Actual TREE disposition remains unconfirmed"))}
         for (owner in synchronized(monitor) { managedDispositions.keys.toList() }) if (owner.closeAndJoin() is Outcome.Failed) {
             synchronized(monitor) { failedClose() }
             return Outcome.Failed(Failure(FailureCode.IO, "Actual managed disposition remains unconfirmed"))
@@ -452,6 +456,9 @@ internal object NativePrivateIo {
     external fun managedFreeze0(session: Long, producer: Long, consumer: Long): Int
     external fun treeValidateHash0(slot:Long,digest:ByteArray):Int
     external fun treeWork0(node:Int):Int
+    external fun treeFutureFreeze0(session:Long,consumer:Long,neverClaimed:Boolean):Int
+    external fun treeRemove0(session:Long,consumer:Long,slot:Long,node:Int):Int
+    external fun treeRetire0(session:Long,consumer:Long):Int
     external fun treeCatalog0(catalog:Long,anchor:Long,owner:Long):Long
     external fun treeClaim0(session:Long,cap:Long):Long
     external fun treePermit0(session:Long,consumer:Long,node:Int,cap:Long):Long
