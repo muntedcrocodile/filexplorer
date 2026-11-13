@@ -93,5 +93,27 @@ class ApplicationResidentJobsTest {
    if(f.owner.closeAndJoin() is Outcome.Success)f.path.toFile().deleteRecursively()else held+=f
   }
  }
+ @Test fun originalUnusedReviewCloseRoutesOnlyThroughCurrentActualLeaseWithoutInputDisposition()=runBlocking<Unit>{
+  val f=Fixture();var borrow=f.owner.borrow{};val resident=f.owner.residentJobs
+  var lease:ApplicationResidentJobs.Lease?=resident.borrow(borrow,JobPolicy(),f.custody,{emptyList()}){}
+  try{
+   val cap=lease!!.files.prepareManagedInput("keep actual private input".toByteArray()){}.ok()
+   val review=lease.files.reviewManagedInputDiscard(cap).ok();val old=lease
+   resident.release(lease);lease=null;f.owner.release(borrow.generation)
+   assertTrue(old.files.closeManagedInputDiscardReview(review) is Outcome.Failed)
+   borrow=f.owner.borrow{};lease=resident.borrow(borrow,JobPolicy(),f.custody,{error("No replacement controller")}){}
+   assertTrue(lease.files.closeManagedInputDiscardReview(review).ok())
+   assertFalse(lease.files.closeManagedInputDiscardReview(review).ok())
+   assertTrue(lease.files.discardManagedInput(review,ManagedInputDiscardChoice(java.time.Instant.EPOCH,true)) is Outcome.Failed)
+   assertEquals(cap.seal,lease.files.inspectManagedInput(cap).ok())
+   assertEquals(ManagedPreparationPhase.SEALED,lease.files.managedInputs().ok().single().phase)
+   assertTrue(lease.files.jobs().ok().isEmpty())
+   resident.release(lease);lease=null;f.owner.release(borrow.generation);f.owner.closeAndJoin().ok()
+  }finally{
+   lease?.let{resident.release(it)}
+   if(f.owner.snapshot().generations!=0)f.owner.release(borrow.generation)
+   if(f.owner.closeAndJoin() is Outcome.Success)f.path.toFile().deleteRecursively()else held+=f
+  }
+ }
  companion object{private val held=ArrayList<Any>()}
 }
