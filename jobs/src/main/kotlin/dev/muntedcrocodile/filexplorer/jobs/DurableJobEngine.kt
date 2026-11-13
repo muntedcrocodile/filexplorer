@@ -25,7 +25,8 @@ class DurableJobEngine private constructor(
 ) : JobControlPort {
     private val mutex = Mutex()
     private val records = initial.map { it.copy(request = canonicalOperationRequest(it.request)) }.associateByTo(linkedMapOf()) { it.id }
-    private val managedInputs = initialInputs.associateByTo(linkedMapOf()) { it.ref }
+    private val managedInputs = initialInputs.associateByTo(java.util.concurrent.ConcurrentHashMap()) { it.ref }
+    private val managedAdmitting = HashSet<JobId>() // Engine mutex; actual native consumer before worker admission.
     private val snapshots = MutableStateFlow(records.mapValues { it.value.snapshot() })
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val managedController = managedFactory?.let {
@@ -35,6 +36,9 @@ class DurableJobEngine private constructor(
     private val active = MutableStateFlow<JobId?>(null)
     private val closing = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile private var unusable = false
+    @Volatile private var workerFailure: Throwable? = null
+    /** Actual retained primary for module-owned diagnostics/tests; never an IO/cleanup capability. */
+    internal fun actualWorkerFailure(): Throwable? = workerFailure
     private val observedStreams = ObservedStreamOwnership { unusable = true }
     @Volatile private var admissionEnabled = false
     @Volatile private var journalCloseConfirmed = false
@@ -74,17 +78,25 @@ class DurableJobEngine private constructor(
             for (signal in wake) {
                 while (true) {
                     val job = mutex.withLock {
-                        records.values.firstOrNull { it.state == JobState.QUEUED || it.state == JobState.CANCELLING }?.also {
+                        records.values.firstOrNull { it.id !in managedAdmitting && (it.state == JobState.QUEUED || it.state == JobState.CANCELLING) }?.also {
                             if (it.state == JobState.QUEUED) it.state = JobState.RUNNING
                             active.value = it.id
                             commit()
                         }
                     } ?: break
-                    try { execute(job) } finally { active.value = null }
+                    try {
+                        var actualScope: Job? = null
+                        coroutineScope {
+                            actualScope = currentCoroutineContext()[Job]
+                            execute(job)
+                            if (job.state != JobState.PAUSED) managedController?.freezeJob(job)
+                        }
+                        actualScope?.let { managedController?.confirmJobScopeJoined(job, it) }
+                    } finally { active.value = null }
                 }
             }
         } catch (e: CancellationException) { throw e }
-        catch (e: Exception) { unusable = true; active.value = null } // no further side effects after a journal/worker fault
+        catch (e: Exception) { if (workerFailure == null) workerFailure = e; unusable = true; active.value = null } // retain original, no further effects
     }
     companion object {
         suspend fun open(registry: BackendRegistry, journal: JobJournal, policy: JobPolicy = JobPolicy(),
@@ -170,6 +182,7 @@ class DurableJobEngine private constructor(
                     opened = it
                     onOwnerOpened(it) // synchronous custody publication BEFORE native catalog/wake/return
                     it.managedController?.open()
+                    check(!it.closing.get() && !it.journalCloseConfirmed && it.worker.isActive) { "Original job owner was retired during opening" }
                     currentCoroutineContext().ensureActive() // cancellation can still race the wake
                     it.admissionEnabled = true; it.wake.trySend(Unit)
                 }
@@ -184,7 +197,7 @@ class DurableJobEngine private constructor(
         val canonical = records.mapValues { canonicalOperationRequest(it.value.request) }
         val addresses = addressKeys()
         try { journal.save(JournalCodec.encodeImage(JobJournalImage(records.values.toList(), managedInputs.values.toList()))) }
-        catch (e: Exception) { unusable = true; observedStreams.abortAll(); throw JournalFault(e) }
+        catch (e: Exception) { if (workerFailure == null) workerFailure = e; unusable = true; observedStreams.abortAll(); throw JournalFault(e) }
         committedRequests = canonical; confirmedAddresses = addresses
         snapshots.value = records.mapValues { it.value.snapshot() }
     }
@@ -229,19 +242,51 @@ class DurableJobEngine private constructor(
                 ManagedInputPhase.FROZEN, ManagedInputPhase.DISPOSING, ManagedInputPhase.DISPOSED -> ManagedPreparationPhase.FROZEN
                 ManagedInputPhase.UNKNOWN -> ManagedPreparationPhase.UNKNOWN
             }, original.sha256, original.sizeBytes)
-        } + live.values.filter { it.ref !in managedInputs }
+        } + live.values.filter { !managedInputs.containsKey(it.ref) }
         Outcome.Success(java.util.Collections.unmodifiableList(facts))
     }
-    override suspend fun submit(request: OperationRequest): Outcome<JobId> {
+    override suspend fun submit(request: OperationRequest): Outcome<JobId> = submitActual(request, null, policy)
+    override suspend fun submitManagedInput(request: OperationRequest, admission: ManagedInputAdmission): Outcome<JobId> = submitActual(request, admission, policy)
+    /** Actual App generation lease supplies its already chosen policy; existing jobs keep
+     * their persisted guarantee/plan. No mutable engine-wide default or fallback. */
+    suspend fun submitWithPolicy(request: OperationRequest, selectedPolicy: JobPolicy): Outcome<JobId> = submitActual(request, null, selectedPolicy)
+    suspend fun submitManagedInputWithPolicy(request: OperationRequest, admission: ManagedInputAdmission, selectedPolicy: JobPolicy): Outcome<JobId> = submitActual(request, admission, selectedPolicy)
+    private suspend fun submitActual(request: OperationRequest, admission: ManagedInputAdmission?, selectedPolicy: JobPolicy): Outcome<JobId> {
+        val capturedPolicy = JobPolicy(selectedPolicy.mutationGuarantee, selectedPolicy.recursiveLimits.copy())
         val capture = currentCoroutineContext()[JobAdmissionCapture]
         var frozen: OperationRequest? = null
         var recordAttempted = false
         var claimed = false
-        val result = port {
+        var managedSelection: ManagedInputAdmission? = null
+        val result = try { port {
             if (capture != null) { claimed = capture.claim(); if (!claimed) reject(FailureCode.INVALID_INPUT, "Admission capture already used") }
-            val owned = canonicalOperationRequest(freezeRequest(canonicalOperationRequest(request)))
+            val owned = canonicalOperationRequest(freezeRequest(canonicalOperationRequest(request), capturedPolicy))
             frozen = owned
-            submitFrozen(owned) { id ->
+            var managed: ObservedObject? = null
+            if (admission != null) {
+                val controller = managedController ?: reject(FailureCode.UNSUPPORTED, "Original native managed catalog unavailable")
+                val selected = controller.selected(admission).second
+                managedSelection = admission
+                val replace = owned as? OperationRequest.ReplaceContent ?: reject(FailureCode.UNSUPPORTED, "Managed admission currently requires exact ReplaceContent")
+                if (replace.stagedContent != selected.source.location) reject(FailureCode.CHANGED, "Managed input differs from exact requested staged content")
+                if (!backend(selected.source.location).supportsPrivateOwnedStrictRead()) reject(FailureCode.UNSUPPORTED, "Genuine private owned reader unavailable; no queue effects")
+                managed = ObservedObject(selected.source.location, selected.source.expected)
+            } else {
+                val protected = managedInputs.values.mapNotNull { it.source?.location }.toSet()
+                val submitted = when (owned) {
+                    is OperationRequest.ReplaceContent -> listOf(owned.stagedContent, owned.source.location)
+                    is OperationRequest.Copy -> owned.sources.map { it.location }
+                    is OperationRequest.Move -> owned.sources.map { it.location }
+                    is OperationRequest.Checksum -> owned.sources.map { it.location }
+                    is OperationRequest.Delete -> owned.consent.sources.map { it.location }
+                    is OperationRequest.Rename -> listOf(owned.source.location)
+                    is OperationRequest.SetMode -> listOf(owned.source.location)
+                    is OperationRequest.SetOwner -> listOf(owned.source.location)
+                    else -> emptyList()
+                }
+                if (submitted.any { it in protected }) reject(FailureCode.DENIED, "Copied private input request requires its original catalog admission")
+            }
+            submitFrozen(owned, managed, admission, capturedPolicy) { id ->
                 recordAttempted = true
                 if (capture != null) {
                     val token = synchronized(admissionRefusals) {
@@ -251,7 +296,7 @@ class DurableJobEngine private constructor(
                     runCatching { capture.attempted(token) }
                 }
             }
-        }
+        } } finally { managedSelection?.let { managedController?.releaseUncommittedSelection(it) } }
         if (capture != null && claimed && result is Outcome.Failed && !recordAttempted) frozen?.let { owned ->
             val token = synchronized(admissionRefusals) {
                 if (admissionRefusals.size + admissionAttempts.size >= 64) null else JobAdmissionRefusal().also {
@@ -262,19 +307,35 @@ class DurableJobEngine private constructor(
         }
         return result
     }
-    private suspend fun submitObserved(request: OperationRequest, recordAttempt: (JobId) -> Unit): JobId {
-        val items = observedExecutor.prepare(request)
+    private suspend fun submitObserved(request: OperationRequest, managed: ObservedObject?, admission: ManagedInputAdmission?, capturedPolicy: JobPolicy, recordAttempt: (JobId) -> Unit): JobId {
+        val items = observedExecutor.prepare(request, managed)
         val id = JobId(UUID.randomUUID().toString())
         mutex.withLock {
             requireUsable(); if (records.size >= 1000) reject(FailureCode.INVALID_INPUT, "Job history limit reached")
             recordAttempt(id)
-            records[id] = WorkJob(id, request, policy.mutationGuarantee, JobState.QUEUED, items)
+            if (admission != null) { checkNotNull(managedController).recordClaim(admission, id); managedAdmitting += id }
+            records[id] = WorkJob(id, request, capturedPolicy.mutationGuarantee, JobState.QUEUED, items)
             commit()
         }
+        if (admission != null) admitManagedCommitted(admission, id)
         wake.trySend(Unit); return id
     }
-    private suspend fun submitFrozen(request: OperationRequest, recordAttempt: (JobId) -> Unit): JobId {
-        if (request.observedPathConsent() != null) return submitObserved(request, recordAttempt)
+    private suspend fun admitManagedCommitted(admission: ManagedInputAdmission, id: JobId) {
+        try { checkNotNull(managedController).admitCommitted(admission, id) }
+        catch (primary: Throwable) {
+            withContext(NonCancellable) { change {
+                val job = records.getValue(id)
+                job.state = JobState.NEEDS_ATTENTION
+                job.items.forEach { it.snapshot = it.snapshot.copy(state = ItemState.NEEDS_ATTENTION,
+                    failures = it.snapshot.failures + Failure(FailureCode.AMBIGUOUS_OUTCOME, "Committed managed consumer admission held; never replayed")) }
+            } }
+            if (primary is CancellationException) throw primary
+        } finally {
+            withContext(NonCancellable) { mutex.withLock { managedAdmitting.remove(id) } }
+        }
+    }
+    private suspend fun submitFrozen(request: OperationRequest, managed: ObservedObject?, admission: ManagedInputAdmission?, capturedPolicy: JobPolicy, recordAttempt: (JobId) -> Unit): JobId {
+        if (request.observedPathConsent() != null) return submitObserved(request, managed, admission, capturedPolicy, recordAttempt)
         var editorInput: ObservedObject? = null
         val sources = when (request) {
             is OperationRequest.Copy -> request.sources
@@ -299,22 +360,27 @@ class DurableJobEngine private constructor(
                 if (request.requireAtomic) reject(FailureCode.UNSUPPORTED, "Guaranteed atomic editor replacement is not implemented; original retained", request.source.location)
                 if (request.stagedContent == request.source.location) reject(FailureCode.INVALID_INPUT, "Editor input must be separate from the original", request.source.location)
                 // Input is read-only, never claimed as engine-owned or deleted. Capture BEFORE queue acceptance.
-                val input = backend(request.stagedContent).inspect(request.stagedContent).value()
-                strong(input.evidence, input.evidence, input.location)
-                if (input.metadata.type.valueOrNull() != EntryType.REGULAR_FILE)
-                    reject(FailureCode.UNSUPPORTED, "Editor input must be a strongly identified regular file", input.location)
-                editorInput = ObservedObject(input.location, input.evidence)
+                if (managed != null) {
+                    require(managed.location == request.stagedContent)
+                    editorInput = managed // Genuine native sealed producer, not a metadata/path fallback.
+                } else {
+                    val input = backend(request.stagedContent).inspect(request.stagedContent).value()
+                    strong(input.evidence, input.evidence, input.location)
+                    if (input.metadata.type.valueOrNull() != EntryType.REGULAR_FILE)
+                        reject(FailureCode.UNSUPPORTED, "Editor input must be a strongly identified regular file", input.location)
+                    editorInput = ObservedObject(input.location, input.evidence)
+                }
                 listOf(request.source)
             }
         }.toList()
         if (sources.size > 10_000) reject(FailureCode.INVALID_INPUT, "Too many items for bounded journal")
         if (sources.map { it.location }.distinct().size != sources.size) reject(FailureCode.INVALID_INPUT, "Duplicate source locations")
         val plan = try { when (request) {
-            is OperationRequest.Copy, is OperationRequest.Move -> RecursivePlanner(registry, policy.recursiveLimits).build(sources)
+            is OperationRequest.Copy, is OperationRequest.Move -> RecursivePlanner(registry, capturedPolicy.recursiveLimits).build(sources)
             is OperationRequest.Delete -> request.consent.recursiveScope?.let { scope ->
-                if (scope.size > policy.recursiveLimits.maxItems || scope.map { it.location }.distinct().size != scope.size)
+                if (scope.size > capturedPolicy.recursiveLimits.maxItems || scope.map { it.location }.distinct().size != scope.size)
                     reject(FailureCode.INVALID_INPUT, "Recursive consent has duplicate or excessive members")
-                val prepared = RecursivePlanner(registry, policy.recursiveLimits).build(sources)
+                val prepared = RecursivePlanner(registry, capturedPolicy.recursiveLimits).build(sources)
                 if (prepared.nodes.map { it.source }.toSet() != scope.toSet())
                     reject(FailureCode.CHANGED, "Recursive consent does not match exact complete tree membership")
                 prepared
@@ -360,9 +426,11 @@ class DurableJobEngine private constructor(
         mutex.withLock {
             if (records.size >= 1000) reject(FailureCode.INVALID_INPUT, "Job history limit reached")
             recordAttempt(id)
-            records[id] = WorkJob(id, canonicalOperationRequest(ownedRequest), policy.mutationGuarantee, JobState.QUEUED, items, binding = binding, plan = plan)
+            if (admission != null) { checkNotNull(managedController).recordClaim(admission, id); managedAdmitting += id }
+            records[id] = WorkJob(id, canonicalOperationRequest(ownedRequest), capturedPolicy.mutationGuarantee, JobState.QUEUED, items, binding = binding, plan = plan)
             commit()
         }
+        if (admission != null) admitManagedCommitted(admission, id)
         wake.trySend(Unit); return id
     }
     override suspend fun jobs(): Outcome<List<JobSnapshot>> = port { mutex.withLock { records.values.map { it.snapshot() } } }
@@ -375,6 +443,8 @@ class DurableJobEngine private constructor(
         mutex.withLock {
             val job = records[id] ?: reject(FailureCode.NOT_FOUND, "Unknown job")
             if (job.state in terminalJobs) reject(FailureCode.INVALID_INPUT, "Job is terminal")
+            if (managedInputs.values.any { it.jobId == id && it.futureReadsFrozen } && control != JobControl.Cancel)
+                reject(FailureCode.UNSUPPORTED, "Original managed consumer is frozen; no future input reads admitted")
             when (control) {
                 JobControl.Pause -> {
                     if (job.state !in setOf(JobState.QUEUED, JobState.RUNNING)) reject(FailureCode.INVALID_INPUT, "Job cannot pause")
@@ -509,7 +579,12 @@ class DurableJobEngine private constructor(
         if (journalCloseConfirmed) throw JournalFault(IOException("Result capture after confirmed close is not permitted"))
         action(); commit(permitClosingCapture = true)
     } }
-    private val observedExecutor by lazy { ObservedPathExecutor(registry, ::change, ::captureObserved, ::running, observedStreams) }
+    private suspend fun inspectJobInput(job: WorkJob, source: SourceObject): DirectoryEntry =
+        managedController?.inspectInput(job, source) ?: inspect(source)
+    private suspend fun openJobInput(job: WorkJob, input: ObservedObject): ContentReader =
+        managedController?.openInput(job, input, registry) ?: backend(input.location).openRead(input.location, input.evidence, 0).value()
+    private val observedExecutor by lazy { ObservedPathExecutor(registry, ::change, ::captureObserved, ::running, observedStreams,
+        ::openJobInput, { job, input -> managedController?.checkInput(job, input) == true }) }
 
     private suspend fun phase(job: WorkJob, item: WorkItem, phase: TransferPhase, intent: String? = null) {
         change {
@@ -777,7 +852,7 @@ class DurableJobEngine private constructor(
             completePublication(job, item, source, parent, options, move, verifyFinal)
             return
         }
-        val entry = inspect(source)
+        val entry = inspectJobInput(job, source)
         if (entry.metadata.type.valueOrNull() != EntryType.REGULAR_FILE)
             reject(FailureCode.UNSUPPORTED, "This transfer slice handles regular files only; links/directories are retained", source.location)
         if (item.name == null) change { item.name = entry.rawName }
@@ -810,7 +885,7 @@ class DurableJobEngine private constructor(
         }
         val hash = hash(); var count = 0L
         writer.value().use { output ->
-            backend(source.location).openRead(source.location, source.expected, 0).value().useJobInput { input ->
+            openJobInput(job, ObservedObject(source.location, source.expected)).useJobInput { input ->
                 val buffer = ByteArray(64 * 1024)
                 // Rebuild digest from original source prefix; stage.openWrite separately validated retained bytes.
                 while (count < cp.retainedBytes) {
@@ -840,7 +915,7 @@ class DurableJobEngine private constructor(
             }
         }
         val sourceDigest = digest(hash)
-        inspect(source)
+        inspectJobInput(job, source)
         val total = entry.metadata.sizeBytes.valueOrNull()
         if (total != null && total != count) reject(FailureCode.CHANGED, "Source byte count changed", source.location)
         phase(job, item, TransferPhase.VERIFYING)
@@ -856,7 +931,7 @@ class DurableJobEngine private constructor(
         }
         preserve(job, item, metadataSource ?: entry, options)
         destination(job, item, source, parent)
-        inspect(source)
+        inspectJobInput(job, source)
         phase(job, item, TransferPhase.PUBLISHING, "PUBLISH")
         val expectation = item.replacement?.let { DestinationExpectation.Existing(it.evidence) } ?: DestinationExpectation.Absent
         val result = dest.publish(stage, item.snapshot.checkpoint!!.stagingObject!!.evidence, outputBinding(job, item, parent), item.name!!, expectation, job.guarantee).value()
@@ -901,14 +976,14 @@ class DurableJobEngine private constructor(
         }
         if (item.stageCleanup != StageCleanupState.DONE) reject(FailureCode.AMBIGUOUS_OUTCOME, "Owned stage cleanup unfinished")
         if (item.abandoned.isNotEmpty()) reject(FailureCode.UNSUPPORTED, "Abandoned nonpublished stages retained; exact namespace needs separate bound disposal")
-        inspect(source)
+        inspectJobInput(job, source)
         if (move) {
             if (item.durability != PublicationDurability.DATA_AND_NAMESPACE_SYNCED)
                 reject(FailureCode.UNSUPPORTED, "Destination data and namespace durability were not acknowledged; source retained", published.location)
             // Read final destination, not merely the stage. Always SHA-256 even for BYTE_COUNT options.
             val verified = readBack(job, ObservedObject(published.location, published.evidence), sourceDigest, count)
             change { item.snapshot = item.snapshot.copy(checkpoint = item.snapshot.checkpoint!!.copy(verification = verified)) }
-            inspect(source)
+            inspectJobInput(job, source)
             strong(backend(published.location).inspect(published.location).value().evidence, verified.destination.evidence, published.location)
             outputBinding(job, item, parent)
             checkSourceParent(job, item)
@@ -1229,10 +1304,10 @@ class DurableJobEngine private constructor(
         validateFinalDirectory(item)
     }
 
-    private fun freezeRequest(request: OperationRequest): OperationRequest {
+    private fun freezeRequest(request: OperationRequest, capturedPolicy: JobPolicy = policy): OperationRequest {
         fun binding(value: DirectoryBinding?) = value?.copy(descendants = value.descendants.toList())
         fun sources(values: List<SourceObject>): List<SourceObject> {
-            if (values.size > policy.recursiveLimits.maxItems) reject(FailureCode.INVALID_INPUT, "Request item budget exhausted")
+            if (values.size > capturedPolicy.recursiveLimits.maxItems) reject(FailureCode.INVALID_INPUT, "Request item budget exhausted")
             return values.toList()
         }
         return when (request) {

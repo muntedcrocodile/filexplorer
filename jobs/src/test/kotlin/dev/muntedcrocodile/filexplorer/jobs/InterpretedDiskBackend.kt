@@ -40,6 +40,7 @@ internal class InterpretedDiskBackend(val root: Path, val protocol: RemoteProtoc
     var beforeOpenStream: (suspend () -> Unit)? = null
     var reportedAddress: Location? = null
     var failJoin = false
+    var maxReadChunk = 7 // Default preserves existing adversarial short-read fixtures.
     var onAbort: (() -> Unit)? = null
     var cancelFinishOnAbort = false
     var creates = 0; var streamOpens = 0; var uploads = 0L; var eligibleInspections = 0; var readOpens = 0; var joins = 0
@@ -91,7 +92,10 @@ internal class InterpretedDiskBackend(val root: Path, val protocol: RemoteProtoc
         checked(source); require(offset == 0L); readOpens++
         val channel = FileChannel.open(path(source.location), StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
         object : ContentReader {
-            override suspend fun read(buffer: ByteArray, offset: Int, length: Int) = channel.read(ByteBuffer.wrap(buffer, offset, minOf(length, 7)))
+            override suspend fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                require(maxReadChunk > 0)
+                return channel.read(ByteBuffer.wrap(buffer, offset, minOf(length, maxReadChunk)))
+            }
             override fun close() = channel.close()
         }
     }

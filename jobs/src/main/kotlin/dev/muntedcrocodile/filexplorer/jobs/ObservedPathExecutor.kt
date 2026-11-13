@@ -13,7 +13,9 @@ internal class ObservedPathFailure(val failure: Failure) : Exception()
  * Saved original observations stay frozen; only acknowledged own parent effects advance progress. */
 internal class ObservedPathExecutor(private val registry: BackendRegistry,
     private val save: suspend (() -> Unit) -> Unit, private val retain: suspend (() -> Unit) -> Unit,
-    private val running: suspend (WorkJob) -> Unit, private val streams: ObservedStreamOwnership) {
+    private val running: suspend (WorkJob) -> Unit, private val streams: ObservedStreamOwnership,
+    private val openInput: (suspend (WorkJob, ObservedObject) -> ContentReader)? = null,
+    private val managedInputCheck: ((WorkJob, ObservedObject) -> Boolean)? = null) {
     private fun fail(code: FailureCode, message: String, location: Location? = null): Nothing = throw ObservedPathFailure(Failure(code, message, location))
     private fun <T> Outcome<T>.get(): T = when (this) { is Outcome.Success -> value; is Outcome.Failed -> throw ObservedPathFailure(failure) }
     private fun backend(location: Location) = registry.resolve(location).get()
@@ -67,7 +69,7 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
     private suspend fun parentOf(location: Location) = (backend(location).parent(location).get() as? ParentNavigation.Available)?.location
         ?: fail(FailureCode.UNSUPPORTED, "Backend cannot establish parent within original context", location)
     private fun consent(request: OperationRequest) = request.observedPathConsent() ?: error("Missing explicit observed consent")
-    suspend fun prepare(request: OperationRequest): MutableList<WorkItem> {
+    suspend fun prepare(request: OperationRequest, managedInput: ObservedObject? = null): MutableList<WorkItem> {
         val c = consent(request)
         request.validateObservedParentPolicy()
         if (c.sources.any { !it.interpretation.accepts(it.location) } || c.parent?.let { !c.outputInterpretation.accepts(it.location) } == true)
@@ -115,8 +117,16 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
                 if (request.requireAtomic) fail(FailureCode.UNSUPPORTED, "Atomic editor save remains unsupported independently of observed consent")
                 expectedSources = listOf(request.source); outputParent = parentOf(request.source.location)
                 need(request.source.location, if (c.outputInterpretation in ownedKinds) ObservedPathVerb.REPLACE_FILE_OWNED else ObservedPathVerb.REPLACE_FILE, ObservedPathVerb.READ)
-                val actual = backend(request.stagedContent).inspect(request.stagedContent).get()
-                if (actual.evidence.objectToken == null || actual.evidence.revisionToken == null || actual.metadata.type != Metadata.Reported(EntryType.REGULAR_FILE))
+                val actual = if (managedInput != null) {
+                    require(managedInput.location == request.stagedContent)
+                    managedInput // Actual native sealed regular producer; no invented entry/facts.
+                } else {
+                    val entry = backend(request.stagedContent).inspect(request.stagedContent).get()
+                    if (entry.metadata.type != Metadata.Reported(EntryType.REGULAR_FILE))
+                        fail(FailureCode.UNSUPPORTED, "Immutable editor input requires a reported regular file")
+                    ObservedObject(entry.location, entry.evidence)
+                }
+                if (actual.evidence.objectToken == null || actual.evidence.revisionToken == null)
                     fail(FailureCode.UNSUPPORTED, "Immutable editor input still requires strong object/version evidence")
                 if (actual.location == request.source.location || (backend(actual.location).id == backend(request.source.location).id && actual.evidence.objectToken == request.source.expected.objectToken))
                     fail(FailureCode.INVALID_INPUT, "Editor input and original target overlap")
@@ -541,8 +551,8 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
                 lease = streams.register(writer, job.id)
             }
             var count = 0L
-            strongInput(input); file(target); need(target.location, ObservedPathVerb.READ, ObservedPathVerb.REPLACE_FILE_OWNED)
-            backend(input.location).openRead(input.location, input.evidence, 0).get().useJobInput { reader ->
+            strongInput(job, input); file(target); need(target.location, ObservedPathVerb.READ, ObservedPathVerb.REPLACE_FILE_OWNED)
+            inputReader(job, input).useJobInput { reader ->
                 val buffer = ByteArray(65536)
                 while (true) {
                     val n = read(job, item, reader, buffer); if (n < 0) break
@@ -551,7 +561,7 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
                     lease!!.writer.write(buffer, 0, n); hash.update(buffer, 0, n); count += n; progress(n)
                 }
             }
-            strongInput(input)
+            strongInput(job, input)
             val result = lease!!.writer.finish().result
             if (result.streamedBodyBytesWritten != null || result.actual?.location != target.location ||
                 item.observedOutput?.location != target.location || result.actual?.interpretation != target.interpretation)
@@ -569,19 +579,23 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
             } }
         }
     }
-    private suspend fun strongInput(input: ObservedObject): DirectoryEntry = backend(input.location).inspect(input.location).get().also {
-        if (input.evidence.objectToken == null || input.evidence.revisionToken == null || it.evidence.objectToken != input.evidence.objectToken || it.evidence.revisionToken != input.evidence.revisionToken)
+    private suspend fun strongInput(job: WorkJob, input: ObservedObject) {
+        if (managedInputCheck?.invoke(job, input) == true) return
+        val actual = backend(input.location).inspect(input.location).get()
+        if (input.evidence.objectToken == null || input.evidence.revisionToken == null || actual.evidence.objectToken != input.evidence.objectToken || actual.evidence.revisionToken != input.evidence.revisionToken)
             fail(FailureCode.CHANGED, "Immutable editor input changed; never refreshed or deleted")
     }
+    private suspend fun inputReader(job: WorkJob, input: ObservedObject): ContentReader =
+        openInput?.invoke(job, input) ?: backend(input.location).openRead(input.location, input.evidence, 0).get()
     private suspend fun replace(job: WorkJob, item: WorkItem, request: OperationRequest.ReplaceContent) {
         if (request.requireAtomic) fail(FailureCode.UNSUPPORTED, "Atomic save is unsupported")
         val target = consent(request).sources.single(); val input = item.editorInput ?: fail(FailureCode.AMBIGUOUS_OUTCOME, "Captured immutable editor input missing")
-        need(target.location, replacementVerb(item), ObservedPathVerb.READ); checkedParent(job); file(target); strongInput(input)
+        need(target.location, replacementVerb(item), ObservedPathVerb.READ); checkedParent(job); file(target); strongInput(job, input)
         val original = MessageDigest.getInstance("SHA-256"); var size = 0L
-        backend(input.location).openRead(input.location, input.evidence, 0).get().useJobInput { reader ->
+        inputReader(job, input).useJobInput { reader ->
             val buffer = ByteArray(65536); while (true) { val n = read(job, item, reader, buffer); if (n < 0) break; original.update(buffer, 0, n); size += n }
         }
-        strongInput(input); file(target); checkedParent(job)
+        strongInput(job, input); file(target); checkedParent(job)
         val expected = digest(original)
         checkpoint(item, input, ObservedObject(target.location, target.expected.evidence))
         intent(job, item, "OBS_OPEN_TRUNCATE")
@@ -593,7 +607,7 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
                 save { item.snapshot = item.snapshot.copy(completedBytes = count, checkpoint = item.snapshot.checkpoint?.copy(retainedBytes = count)) }
             }
         } else backend(target.location).openReplaceObserved(target).get().use { writer ->
-            backend(input.location).openRead(input.location, input.evidence, 0).get().useJobInput { reader ->
+            inputReader(job, input).useJobInput { reader ->
                 val buffer = ByteArray(65536); while (true) { val n = read(job, item, reader, buffer); if (n < 0) break
                     running(job); writer.write(buffer, 0, n); copied.update(buffer, 0, n); count += n
                     save { item.snapshot = item.snapshot.copy(completedBytes = count, checkpoint = item.snapshot.checkpoint?.copy(retainedBytes = count)) }
@@ -603,11 +617,11 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
         }
         val actualWrite = result.actual ?: fail(FailureCode.AMBIGUOUS_OUTCOME, "Written editor target facts unavailable")
         observedWriteResultMismatch(DirectoryEntry(actualWrite.location, actualWrite.expected.rawName, actualWrite.expected.metadata, actualWrite.expected.evidence), target)?.let { throw ObservedPathFailure(it) }
-        receipt(job, item, result); strongInput(input)
+        receipt(job, item, result); strongInput(job, input)
         if (count != size || digest(copied) != expected) fail(FailureCode.CHANGED, "Immutable input bytes changed during save")
         phase(item, TransferPhase.VERIFYING)
         val verification = readback(job, item, result.actual ?: fail(FailureCode.AMBIGUOUS_OUTCOME, "No final target facts"), expected, size)
-        strongInput(input)
+        strongInput(job, input)
         save { val prior = item.snapshot.observedPathResult!!
             item.snapshot = item.snapshot.copy(checkpoint = item.snapshot.checkpoint?.copy(verification = verification, publishedObject = verification.destination), observedPathResult = prior.copy(verification = verification,
                 checks = (prior.checks + listOf(ObservedPathCheck.DIRECT_NON_ATOMIC_WRITE, ObservedPathCheck.DESTINATION_SHA256_READ_BACK,

@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.jobs
 import dev.muntedcrocodile.filexplorer.core.*
 import dev.muntedcrocodile.filexplorer.storage.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.withLock
 import java.io.IOException
 import java.util.IdentityHashMap
 import java.util.UUID
@@ -46,12 +47,16 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
         override val ref = ManagedInputRef(UUID.randomUUID().toString())
         val rawName = "managed-${ref.value}"
         val productionTicket = Any()
+        val claimTicket = Any()
         var task: Deferred<PreparedManagedInput>? = null
+        var claimTask: Deferred<Unit>? = null
         var producer: ManagedInputProducer? = null
+        var consumer: ManagedInputConsumer? = null
         var committedSeal: ManagedInputSeal? = null
         var phase = ManagedPreparationPhase.RESERVED
         var failure: Failure? = null
         var abortRequested = false
+        var selecting = false
         var taskAllocationUnknown = false
         override val seal: ManagedInputSeal get() = synchronized(monitor) { checkNotNull(committedSeal) }
         override fun snapshot() = synchronized(monitor) {
@@ -147,13 +152,204 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
             ?: throw ManagedInputFailure(Failure(FailureCode.INVALID_INPUT, "Foreign managed input admission"))
         if (stopped || !preparations.containsKey(actual) || actual.phase != ManagedPreparationPhase.SEALED || actual.abortRequested)
             throw ManagedInputFailure(Failure(FailureCode.CHANGED, "Original managed preparation unavailable or already used"))
+        if (actual.selecting) throw ManagedInputFailure(Failure(FailureCode.CONFLICT, "Original managed input admission is already in progress"))
+        if (rows[actual.ref]?.phase != ManagedInputPhase.SEALED)
+            throw ManagedInputFailure(Failure(FailureCode.CHANGED, "Original managed input is already claimed or uncertain"))
+        actual.selecting = true
         actual.ref to checkNotNull(actual.committedSeal)
+    }
+    fun releaseUncommittedSelection(admission: ManagedInputAdmission) = synchronized(monitor) {
+        val actual = admission as? ManagedInputController.Preparation ?: return@synchronized
+        if (preparations.containsKey(actual) && rows[actual.ref]?.phase == ManagedInputPhase.SEALED && actual.claimTask == null)
+            actual.selecting = false // Process admission reservation only; never a consumer/disposal proof.
+    }
+    /** Runs INSIDE the engine's atomic jobs+catalog mutation, before the single save. */
+    fun recordClaim(admission: ManagedInputAdmission, id: JobId) {
+        val actual = admission as? ManagedInputController.Preparation ?: error("Foreign managed claim")
+        synchronized(monitor) { check(preparations.containsKey(actual) && actual.selecting && actual.phase == ManagedPreparationPhase.SEALED && !stopped) }
+        val original = rows.getValue(actual.ref)
+        check(original.phase == ManagedInputPhase.SEALED && original.jobId == null)
+        rows[actual.ref] = original.copy(phase = ManagedInputPhase.CLAIMED, jobId = id)
+    }
+    /** Actual native consumer admission occurs ONLY after that commit succeeded. */
+    suspend fun admitCommitted(admission: ManagedInputAdmission, id: JobId) {
+        val actual = admission as? ManagedInputController.Preparation ?: error("Foreign managed claim")
+        val sealed = synchronized(monitor) { check(preparations.containsKey(actual) && actual.selecting); checkNotNull(actual.committedSeal) }
+        val original = rows.getValue(actual.ref)
+        check(original.phase == ManagedInputPhase.CLAIMED && original.jobId == id && original.source == sealed.source)
+        synchronized(monitor) { actual.phase = ManagedPreparationPhase.CLAIMED }
+        val negative = currentCoroutineContext().negativeRetirementContext()
+        val task = try { scope.async(context = negative + ManagedPreparationContext(this), start = CoroutineStart.LAZY) {
+            checkNotNull(session).claimSingleConsumer(this@ManagedInputController, actual.claimTicket, checkNotNull(actual.producer),
+                Math.multiplyExact(Math.addExact(sealed.sizeBytes, 1L), 2L)) { consumer ->
+                synchronized(monitor) { check(actual.consumer == null); actual.consumer = consumer }
+            }
+            Unit
+        } } catch (primary: Throwable) {
+            synchronized(monitor) { actual.taskAllocationUnknown = true; actual.failure = failed("Managed claim task allocation unconfirmed") }
+            throw primary
+        }
+        synchronized(monitor) { check(actual.claimTask == null); actual.claimTask = task }
+        task.start()
+        // Admission is already committed. Caller-await cancellation does not cancel it;
+        // shutdown still cancels/joins this exact registered engine task before raw close.
+        withContext(NonCancellable) { task.await() }
+    }
+    private fun original(job: WorkJob, input: ObservedObject): Preparation? {
+        val record = rows.values.singleOrNull { it.jobId == job.id } ?: return null
+        if (record.source != SourceObject(input.location, input.evidence))
+            throw ManagedInputFailure(Failure(FailureCode.CHANGED, "Managed request input differs from original catalog"))
+        return synchronized(monitor) {
+            preparations.keys.singleOrNull { it.ref == record.ref && it.committedSeal?.source == record.source && it.consumer != null }
+        } ?: throw ManagedInputFailure(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Original live managed consumer unavailable; no reopen/adoption"))
+    }
+    fun checkInput(job: WorkJob, input: ObservedObject): Boolean {
+        val record = rows.values.singleOrNull { it.jobId == job.id }
+        if (record?.futureReadsFrozen == true) throw ManagedInputFailure(Failure(FailureCode.CHANGED, "Original managed consumer is frozen; no future read authority"))
+        val actual = original(job, input) ?: return false
+        when (val checked = checkNotNull(actual.producer).inspectSealed()) {
+            is Outcome.Failed -> throw ManagedInputFailure(checked.failure)
+            is Outcome.Success -> if (checked.value.source != actual.seal.source || checked.value.sha256 != actual.seal.sha256 || checked.value.sizeBytes != actual.seal.sizeBytes)
+                throw ManagedInputFailure(Failure(FailureCode.CHANGED, "Original managed seal changed; never refreshed"))
+        }
+        return true
+    }
+    fun inspectInput(job: WorkJob, source: SourceObject): DirectoryEntry? {
+        val input = ObservedObject(source.location, source.expected)
+        val actual = original(job, input) ?: return null
+        checkInput(job, input)
+        return when (val result = checkNotNull(actual.producer).inspectSealedEntry()) {
+            is Outcome.Failed -> throw ManagedInputFailure(result.failure)
+            is Outcome.Success -> result.value
+        }
+    }
+    suspend fun freezeJob(job: WorkJob) {
+        val row = rows.values.singleOrNull { it.jobId == job.id } ?: return
+        val source = row.source ?: throw ManagedInputFailure(failed("Managed original source missing"))
+        val input = original(job, ObservedObject(source.location, source.expected)) ?: return
+        val consumer = checkNotNull(input.consumer)
+        val result = consumer.freezeAndJoin()
+        if (result is Outcome.Failed) {
+            synchronized(monitor) { input.phase = ManagedPreparationPhase.UNKNOWN; input.failure = input.failure ?: result.failure }
+            throw ManagedInputFailure(result.failure)
+        }
+        val producerClose = checkNotNull(input.producer).freezeAndJoin()
+        if (producerClose is Outcome.Failed) {
+            synchronized(monitor) { input.phase = ManagedPreparationPhase.UNKNOWN; input.failure = input.failure ?: producerClose.failure }
+            throw ManagedInputFailure(producerClose.failure)
+        }
+        change {
+            val original = rows.getValue(input.ref)
+            rows[input.ref] = original.copy(futureReadsFrozen = true)
+        }
+        synchronized(monitor) { input.phase = if (input.failure == null) ManagedPreparationPhase.FROZEN else ManagedPreparationPhase.UNKNOWN }
+    }
+    suspend fun confirmJobScopeJoined(job: WorkJob, actualScope: Job) {
+        check(actualScope.isCompleted) { "Original managed job scope has not actually joined" }
+        val row = rows.values.singleOrNull { it.jobId == job.id } ?: return
+        if (!row.futureReadsFrozen) return // Safe paused work retains its original, bounded consumer.
+        change {
+            val original = rows.getValue(row.ref)
+            val allClosed = original.reads.all { it.phase == ManagedReadPhase.CLOSE_CONFIRMED }
+            rows[row.ref] = original.copy(phase = if (allClosed) ManagedInputPhase.SETTLED else ManagedInputPhase.UNKNOWN,
+                jobScopeJoined = allClosed)
+        }
+    }
+    suspend fun openInput(job: WorkJob, input: ObservedObject, registry: BackendRegistry): ContentReader? {
+        val actual = original(job, input) ?: return null
+        checkInput(job, input)
+        val backend = when (val resolved = registry.resolve(input.location)) {
+            is Outcome.Failed -> throw ManagedInputFailure(resolved.failure)
+            is Outcome.Success -> resolved.value
+        }
+        if (!backend.supportsPrivateOwnedStrictRead()) throw ManagedInputFailure(Failure(FailureCode.UNSUPPORTED, "Genuine private owned reader unavailable"))
+        val cap = Math.addExact(actual.seal.sizeBytes, 1L)
+        val id = UUID.randomUUID().toString(); val ticket = Any()
+        change {
+            val record = rows.getValue(actual.ref)
+            check(record.phase == ManagedInputPhase.CLAIMED && record.jobId == job.id && !record.futureReadsFrozen)
+            check(record.reads.size < 64)
+            rows[actual.ref] = record.copy(reads = record.reads + ManagedReadRecord(id, ManagedReadPhase.INTENT, cap))
+        }
+        val reader = ManagedReader(actual, id, cap)
+        try {
+            val permit = checkNotNull(actual.consumer).readIntent(this, actual.claimTicket, ticket, cap)
+            val result = backend.openReadPrivateOwnedStrict(StrictReadRequest(actual.seal.source, cap), permit) { owned -> reader.capture(owned) }
+            if (result is Outcome.Failed) throw ManagedInputFailure(result.failure)
+            reader.ready()
+            return reader
+        } catch (primary: Throwable) {
+            withContext(NonCancellable) {
+                val result = reader.closeAndJoin()
+                if (result is Outcome.Failed) primary.addSuppressed(ContentCloseException(result.failure))
+            }
+            throw primary
+        }
+    }
+    private inner class ManagedReader(private val input: Preparation, private val scopeId: String, cap: Long) : ContentReader, AsyncContentClose {
+        private val expected = StrictReadRequest(input.seal.source, cap)
+        private var actual: OwnedStrictRead? = null
+        private var opening: StrictReadSnapshot? = null
+        private val closing = kotlinx.coroutines.sync.Mutex()
+        private var closed = false
+        private var firstFailure: Failure? = null
+        fun capture(value: OwnedStrictRead) {
+            check(actual == null)
+            actual = value // Actual holder retained before any validation can fail.
+            val original = value.snapshot(); opening = original
+            check(original.state == StrictReadState.OPENING && original.request == expected && original.observedBytes == 0L && original.readCalls == 0L && !original.eofObserved && original.receipt == null)
+        }
+        suspend fun ready() {
+            val state = checkNotNull(actual).snapshot()
+            check(state.id == opening?.id && state.request == expected && state.state == StrictReadState.OPEN && state.observedBytes == 0L && state.readCalls == 0L)
+            changeRead(ManagedReadPhase.OPEN, state)
+        }
+        private suspend fun changeRead(phase: ManagedReadPhase, snapshot: StrictReadSnapshot) = change {
+            val record = rows.getValue(input.ref)
+            val original = record.reads.single { it.scopeId == scopeId }
+            rows[input.ref] = record.copy(reads = record.reads.map {
+                if (it.scopeId != scopeId) it else original.copy(phase = phase, readId = snapshot.id,
+                    observedBytes = snapshot.observedBytes, readCalls = snapshot.readCalls, eofObserved = snapshot.eofObserved)
+            })
+        }
+        override suspend fun read(buffer: ByteArray, offset: Int, length: Int) = checkNotNull(actual).read(buffer, offset, length)
+        override fun abort() { actual?.abort() }
+        override fun close() { abort(); if (!closed) throw ContentCloseException(failed("Actual managed read requires asynchronous close/join")) }
+        override suspend fun closeAndJoin(): Outcome<Unit> = closing.withLock {
+            firstFailure?.let { return@withLock Outcome.Failed(it) }
+            if (closed) return@withLock Outcome.Success(Unit)
+            val holder = actual ?: return@withLock Outcome.Failed(failed("Managed actual opening was not delivered; read INTENT retained"))
+            val before = holder.snapshot()
+            try {
+                val result = holder.finish()
+                if (result is Outcome.Failed) firstFailure = result.failure
+                else if (result is Outcome.Success) {
+                    val receipt = result.value
+                    if (receipt.id != opening?.id || receipt.request != expected || !receipt.checks.containsAll(StrictReadCheck.entries))
+                        firstFailure = failed("Actual managed read eligibility/receipt mismatch")
+                }
+                val retirement = checkNotNull(input.consumer).settleRead(holder)
+                if (retirement is Outcome.Failed) firstFailure = firstFailure ?: retirement.failure
+                val after = holder.snapshot()
+                if (after.id != before.id || after.request != expected || after.state != StrictReadState.CLOSED)
+                    firstFailure = firstFailure ?: failed("Actual managed reader closure remains unconfirmed")
+                changeRead(if (firstFailure == null) ManagedReadPhase.CLOSE_CONFIRMED else ManagedReadPhase.UNKNOWN, after)
+            } catch (primary: Throwable) {
+                firstFailure = firstFailure ?: failed("Actual managed read settlement/journal acknowledgement retained")
+                if (primary is CancellationException) throw primary
+            }
+            firstFailure?.let { reason -> synchronized(monitor) { input.failure = input.failure ?: reason; input.phase = ManagedPreparationPhase.UNKNOWN } }
+            firstFailure?.let { Outcome.Failed(it) } ?: Outcome.Success(Unit).also { closed = true }
+        }
     }
     suspend fun closeAndJoin(): Outcome<Unit> {
         retirementRefusal()?.let { return Outcome.Failed(it) } // BEFORE any admission stop/signal/join/NC.
         val actual = synchronized(monitor) { stopped = true; preparations.keys.toList() }
         actual.forEach { it.abort() }
-        for (input in actual) synchronized(monitor) { input.task }?.join()
+        for (input in actual) {
+            synchronized(monitor) { input.task }?.join()
+            synchronized(monitor) { input.claimTask }?.join()
+        }
         var failure: Failure? = null
         for (input in actual) {
             var inputFailure = synchronized(monitor) { if (input.taskAllocationUnknown) input.failure else null }
