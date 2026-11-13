@@ -6,6 +6,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.IOException
 import java.util.UUID
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 
 /** Lifecycle implementation, not a legacy reader adapter. Concrete acquisition MUST adopt
  * actual resources into this object before further suspension, and actual closure must join
@@ -25,6 +27,9 @@ abstract class OwnedObservedReadOwner(request: ObservedReadRequest,
     private var poisoned = false
     private var closeFailure: Failure? = null
     private var before: DirectoryEntry? = null
+    private class Operation(val owner:OwnedObservedReadOwner):AbstractCoroutineContextElement(Key),NegativeRetirementContext {
+        companion object Key:CoroutineContext.Key<Operation>
+    }
     init {
         require(this.request.maxObservedBytes > 0 && this.request.offsetBytes == 0L)
         registry.attach(slot) { val state = snapshot(); OwnedIoCustodyFact(slot.id, backendId,
@@ -85,7 +90,7 @@ abstract class OwnedObservedReadOwner(request: ObservedReadRequest,
         val negative=currentCoroutineContext().negativeRetirementContext()
         val actual = synchronized(lock) {
             check(!stopped)
-            scope.async(context=negative,start = CoroutineStart.LAZY) { synchronized(lock) { check(!stopped) }; action() }.also { task = it }
+            scope.async(context=negative+Operation(this),start = CoroutineStart.LAZY) { synchronized(lock) { check(!stopped) }; action() }.also { task = it }
         }
         try { actual.start(); return actual.await() }
         catch (cancel: CancellationException) { abort(); throw cancel }
@@ -135,13 +140,28 @@ abstract class OwnedObservedReadOwner(request: ObservedReadRequest,
         catch (error: Exception) { synchronized(lock) { poisoned = true }; val reason = classifyFailure(error)
             change { it.copy(failure = reason) }; Outcome.Failed(reason) }
     }
-    final override fun abort() {
-        synchronized(lock) {
+    private fun requestStop(cancelActual:Boolean) {
+        val actual=synchronized(lock) {
             if (current.state in setOf(ObservedReadState.CLOSED, ObservedReadState.CLOSE_FAILED)) return
-            stopped = true; if (current.state !in setOf(ObservedReadState.CLOSED, ObservedReadState.CLOSE_FAILED)) current = current.copy(state = ObservedReadState.CLOSING) }
+            stopped = true; if (current.state !in setOf(ObservedReadState.CLOSED, ObservedReadState.CLOSE_FAILED)) current = current.copy(state = ObservedReadState.CLOSING)
+            task
+        }
         try { abortActual() } catch (_: Exception) { synchronized(lock) { closeFailure = failed("Owned read abort closure unconfirmed") } }
+        // The SAME independently registered task must also observe cooperative stop.
+        // Signalling a resource alone does not cancel an acquire/read suspension. This
+        // remains signal-only: perform/closeAndJoin still join actual settlement.
+        if(cancelActual)actual?.cancel()
     }
-    final override suspend fun closeAndJoin(): Outcome<Unit> = withContext(NonCancellable) {
+    final override fun abort()=requestStop(true)
+    final override suspend fun closeAndJoin(): Outcome<Unit> {
+        // Check the ORIGINAL caller before NC or cancelling this task. The immutable
+        // denial marker survives NC and structured children; it grants no IO authority.
+        val caller=currentCoroutineContext()
+        if(caller[Operation]?.owner===this||ownsJob(caller[Job])){
+            requestStop(false)
+            return Outcome.Failed(failed("Cannot join this observed owner's own operation"))
+        }
+        return withContext(NonCancellable) {
         abort()
         calls.withLock {
             val state = snapshot()
@@ -169,5 +189,20 @@ abstract class OwnedObservedReadOwner(request: ObservedReadRequest,
                 Outcome.Failed(failure)
             }
         }
+        }
+    }
+    private fun ownsJob(caller:Job?):Boolean{
+        if(caller==null)return false
+        val original=synchronized(lock){task}?:return false
+        val pending=java.util.ArrayDeque<Job>();val seen=java.util.IdentityHashMap<Job,Unit>()
+        pending.add(original)
+        while(pending.isNotEmpty()){
+            val actual=pending.removeFirst();if(actual===caller)return true
+            if(seen.put(actual,Unit)!=null)continue
+            if(seen.size>=1024)return true // Refuse uncertain ancestry, never guess safe retirement.
+            val children=actual.children.iterator()
+            while(children.hasNext()){if(pending.size>=1024)return true;pending.add(children.next())}
+        }
+        return false
     }
 }
