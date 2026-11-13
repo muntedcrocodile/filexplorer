@@ -96,6 +96,7 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
     private var task:Deferred<Unit>?=null;private var stopped=false;private var resourcesJoined=false
     private var producer:PrivateArchiveTreeProducer?=null;private var failure:Failure?=null
     private var manifest:PrivateArchiveTreeManifest?=null
+    private var report:ArchiveNativeTreeReport?=null
     private var dispositionFailure:Failure?=null
     private var verifiedDisposition:ManagedTreeDisposition?=null
     private var codecLoansCaptured=0
@@ -107,6 +108,11 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
     private class Writer(val actual:PrivateArchiveTreeWriter){var attempted=false;var closed=false}
     private class Loan(val actual:OwnedArchiveCodecs.Loan){var attempted=false;var closed=false}
     internal fun fact()=synchronized(lock){ArchiveTreeCustodyFact(id,phase,task?.isCompleted==false,producer!=null,writers.size,sealed.size,plan.regularBytes,resourcesJoined,codecLoansCaptured,manifest!=null,manifest?.sha256)}
+    /** Pure retained preparation facts; phase/hash alone never supplies a report.
+     * Callback failure/disposal does not erase the validated original target intent. */
+    fun extractionReport():Outcome<ArchiveNativeTreeReport> = synchronized(lock){
+        report?.let{Outcome.Success(it)}?:Outcome.Failed(Failure(FailureCode.CONFLICT,"Original native tree report is not validated"))
+    }
     internal fun positivelyDisposed()=synchronized(lock){phase==ArchiveTreePhase.DISPOSED}
     internal fun metadataRetired()=synchronized(lock){check(verifiedDisposition!=null&&resourcesJoined);phase=ArchiveTreePhase.DISPOSED}
     internal fun metadataPublicationFailed()=synchronized(lock){
@@ -175,6 +181,9 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
                 val finalized=original.sealManifest{operation.check(it.toLong())}.required()
                 synchronized(lock){manifest=finalized} // Known actual result before later plan/callback rejection.
                 val target=targetMetadata(finalized,operation)
+                val validated=ArchiveNativeTreeReport(plan.rootName,plan.options,plan.regularBytes,target,
+                    plan.skipped,plan.knownMetadataLosses,sourceOrigins)
+                synchronized(lock){check(report==null);report=validated} // BEFORE foreign consumer callback/delivery.
                 manifestCaptured(this@ArchivePrivateTreeStage,original,finalized,target)
                 work.check();synchronized(lock){phase=ArchiveTreePhase.AWAITING_ADMISSION}
             }.also{task=it}
