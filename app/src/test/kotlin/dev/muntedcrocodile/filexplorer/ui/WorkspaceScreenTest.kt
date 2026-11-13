@@ -212,7 +212,10 @@ class WorkspaceScreenTest {
         assertEquals(FailureCode.CHANGED, f.model.state.value.failure!!.code); assertNull(f.model.state.value.deletion)
         f.model.dispatch(ScreenAction.Checksum(tab.state.id, listOf(selected), ChecksumAlgorithm.SHA256)).join()
         assertTrue(f.model.state.value.jobs.isEmpty()); assertEquals("replacement with changed bytes", Files.readString(source))
-        assertEquals(SelectionValidity.STALE, f.model.state.value.workspace!!.tabs.single().selected.single().validity)
+        // Controller mutation and the screen's StateFlow projection are separate tasks.
+        // Await the actual stale projection, never refresh the original chosen source.
+        val stale=f.await { it.workspace!!.tabs.single().selected.single().validity==SelectionValidity.STALE }
+        assertEquals(SelectionValidity.STALE,stale.workspace!!.tabs.single().selected.single().validity)
     } }
     @Test fun deletePreviewDoesNothingUntilConfirmedAndDuplicateConfirmationNeverReplays() = runBlocking { fixture { f ->
         val source = Files.writeString(f.user.resolve("file"), "explicit delete")
