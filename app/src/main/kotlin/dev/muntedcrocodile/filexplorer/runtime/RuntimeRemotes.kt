@@ -28,6 +28,15 @@ internal class OwnedRemoteBackend private constructor(val backend:StorageBackend
  private val joined:(suspend()->Outcome<Unit>)?) {
  constructor(backend:StorageBackend,close:()->Unit):this(backend,close,null)
  suspend fun closeAndJoin():Outcome<Unit> = joined?.invoke()?:run{close();Outcome.Success(Unit)}
+ fun bindJobEffects(member:JobEffectBackendMember):Outcome<Unit> {
+  if(joined==null)return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Historical wrapper has no actual canonical retirement source"))
+  return when(val actual=backend){
+   is SftpStorageBackend->actual.bindJobEffects(member)
+   is SmbStorageBackend->actual.bindJobEffects(member)
+   is WebDavStorageBackend->actual.bindJobEffects(member)
+   else->Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Actual canonical backend required"))
+  }
+ }
  companion object {
   fun canonical(actual:SftpStorageBackend)=OwnedRemoteBackend(actual,{throw IllegalStateException("Canonical backend requires joined close")},actual::closeCanonicalAndJoin)
   fun canonical(actual:SmbStorageBackend)=OwnedRemoteBackend(actual,{throw IllegalStateException("Canonical backend requires joined close")},actual::closeCanonicalAndJoin)
@@ -83,6 +92,12 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
  private class StageOwner(val holder:Holder,val attempt:String,var consumed:Boolean=false)
  private interface Resource:AutoCloseable { val holder:Holder;fun discardAfterClose() }
  private interface AsyncResource {val holder:Holder;fun abort();suspend fun settle():Outcome<Unit>}
+ private val effects=RuntimeRemoteEffects(this)
+ /** Original engine callback only, before any route/factory work. The issuer later
+  * verifies SAME this Root before registering an actual canonical delegate. */
+ internal fun installJobEffectIssuer(actual:JobEffectBackendIssuer)=synchronized(lock){
+  check(!closed&&opening==0&&holders.isEmpty()&&pendingContexts.isEmpty());effects.install(actual)
+ }
  private val lock=Any();private val holders=linkedMapOf<RemoteRouteHandle,Holder>()
  private val rootOpenings=IdentityHashMap<Holder,Int>()
  private val uses=IdentityHashMap<SshUsePermit,Use>()
@@ -139,7 +154,10 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
  private fun release(call:Call){synchronized(lock){call.h.calls.remove(call.id);publish()}}
  private suspend fun <T> held(h:Holder,probing:Boolean=false,continuation:Boolean=false,action:suspend()->T):T {
   val caller=currentCoroutineContext()
-  try{return coroutineScope{val call=acquire(h,probing,continuation);try{action()}finally{release(call)}}}
+  val captured=when(val actual=effects.capture(h.owned)){is Outcome.Success->actual.value;is Outcome.Failed->denied(actual.failure.code)}
+  try{return coroutineScope{val call=acquire(h,probing,continuation);try{
+   if(captured==null)action()else captured.call(h.owned.backend){action()}
+  }finally{release(call)}}}
   catch(e:CancellationException){
    // Disconnect cancels this ONE scoped call, not a long-lived durable-job worker or its
    // caller. Genuine caller/runtime cancellation retains the original CancellationException.
@@ -265,6 +283,7 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
      val owned=if(witnessedSftpFactory!=null&&prepared.sftp!=null)
        witnessedSftpFactory.create(prepared,acquired.permit,sshAuthority) else factory.create(prepared)
      synchronized(lock){check(acquired.ownedOrNull==null);acquired.ownedOrNull=owned;publish()}
+     effects.bind(owned) // actual backend/row BEFORE any probe, client or credentials
     }catch(_:Exception){synchronized(lock){acquired.factoryFailed=true;acquired.failure=failure(FailureCode.AMBIGUOUS_OUTCOME);publish()}}
     finally{factoryRoot.complete()}
    }
@@ -345,7 +364,7 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
    h.factoryWork.await()
    val owned=h.ownedOrNull
    if(owned!=null&&!h.backendClosed)try{
-    when(val retired=owned.closeAndJoin()){is Outcome.Success->h.backendClosed=true;is Outcome.Failed->if(retired.failure.code==FailureCode.CONFLICT)backendHeld=true else failed=true}
+    when(val retired=effects.closeAndRetire(owned)){is Outcome.Success->h.backendClosed=true;is Outcome.Failed->if(retired.failure.code==FailureCode.CONFLICT)backendHeld=true else failed=true}
    }catch(_:Exception){failed=true}
    calls.forEach{it.join()}
    val resources=synchronized(lock){h.resources.toList()}
@@ -419,6 +438,9 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
  private fun attemptCost(a:RemoteMutationAttempt)=512L+16384+(a.requested as Location.Remote).path.value.length+((a.requestedParent as? Location.Remote)?.path?.value?.length?:0)+(a.rawName?.length?:0)+(a.operationId?.length?:0)
 
  private fun begin(h:Holder,verb:String,location:Location,operationId:String?=null,parent:Location?=null,rawName:String?=null):String=synchronized(lock){
+  // Until the actual per-entry reservation/ACK overload is connected, bound calls
+  // must refuse BEFORE creating an attempt, never infer no-effect from absent rows.
+  if(effects.selected())denied(FailureCode.UNSUPPORTED)
   if(h.attempts.size>=MAX_ATTEMPTS)denied(FailureCode.UNSUPPORTED)
   if((operationId?.length?:0)>256)denied(FailureCode.INVALID_INPUT)
   if((rawName?.length?:0)>16384)denied(FailureCode.INVALID_INPUT)
@@ -432,7 +454,7 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
  private suspend fun <T> mutation(location:Location,verb:String,other:List<Location> = emptyList(),operationId:String?=null,rawName:String?=null,actual:(T)->Location?,action:suspend(Holder)->Outcome<T>):Outcome<T> = result{
   val h=choose(location);same(h,*other.toTypedArray());held(h){val attempt=begin(h,verb,location,operationId,other.firstOrNull(),rawName);when(val value=action(h)){
    is Outcome.Failed->value // Conservatively retain unknown effect; never infer a missing address.
-   is Outcome.Success->{actual(value.value)?.let{same(h,it)};returned(h,attempt,actual(value.value));value}
+   is Outcome.Success->{val address=actual(value.value);returned(h,attempt,address);address?.let{same(h,it)};value}
   }}
  }
  private fun closeFailure(h:Holder){synchronized(lock){h.failure=failure(FailureCode.IO);h.phase=RemoteRoutePhase.CLOSE_FAILED;active.remove(h.endpoint,h);publish()}}
