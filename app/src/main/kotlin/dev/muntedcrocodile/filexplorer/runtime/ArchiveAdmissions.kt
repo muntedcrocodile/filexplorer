@@ -16,13 +16,21 @@ data class ArchiveAdmission(val id: String, val request: OperationRequest.Copy, 
     override fun toString() = "ArchiveAdmission(id=$id, phase=$phase)"
 }
 /** Records are retention facts, never replay instructions or permission to adopt/delete cache paths. */
-internal class ArchiveAdmissions(private val root: Path, private val fault: (String) -> Unit = {}) : AutoCloseable {
+internal sealed interface ArchiveAdmissionStore:AutoCloseable {
+    val blocked:Boolean
+    val poisoned:Boolean
+    val records:List<ArchiveAdmission>
+    fun commit(next:List<ArchiveAdmission>)
+}
+internal class ArchiveAdmissions(private val root: Path, private val fault: (String) -> Unit = {},
+    private val modes:ArchiveAdmissionModes=ArchiveAdmissionModes.process) : ArchiveAdmissionStore {
+    private val modeReserved=modes.legacy(this).also{check(it){"Actual native archive admission store remains held"}}
     private val channel = FileChannel.open(root.resolve("admissions.owner"), CREATE, WRITE, LinkOption.NOFOLLOW_LINKS)
     private val lock: java.nio.channels.FileLock
-    @Volatile var blocked = false; private set
-    @Volatile var poisoned = false; private set
+    @Volatile override var blocked = false; private set
+    @Volatile override var poisoned = false; private set
     private var closed = false
-    var records: List<ArchiveAdmission> = emptyList(); private set
+    override var records: List<ArchiveAdmission> = emptyList(); private set
     init {
         try { lock = channel.tryLock() ?: error("Archive cache already owned") } catch (e: Throwable) { channel.close(); throw e }
         try {
@@ -47,7 +55,7 @@ internal class ArchiveAdmissions(private val root: Path, private val fault: (Str
             channel.write(ByteBuffer.wrap(byteArrayOf(1))); channel.force(true); force(root)
         } catch (_: Throwable) { blocked = true; poisoned = true }
     }
-    fun commit(next: List<ArchiveAdmission>) {
+    override fun commit(next: List<ArchiveAdmission>) {
         check(!closed && !poisoned); require(next.size <= 32 && next.map { it.id }.distinct().size == next.size)
         try {
             val bytes = encode(next); val pending = root.resolve("admissions.pending-${UUID.randomUUID()}")
@@ -60,10 +68,10 @@ internal class ArchiveAdmissions(private val root: Path, private val fault: (Str
             force(root); records = next.toList()
         } catch (failure: Throwable) { blocked = true; poisoned = true; throw failure }
     }
-    override fun close() { if (!closed) { closed = true; try { lock.release() } finally { channel.close() } } }
+    override fun close() { if (!closed) { closed = true; try { lock.release() } finally { channel.close() };modes.releaseLegacy(this) } }
     companion object {
-        private const val MAX = 4 * 1024 * 1024
-        private fun encode(records: List<ArchiveAdmission>): ByteArray {
+        internal const val MAX = 4 * 1024 * 1024
+        internal fun encode(records: List<ArchiveAdmission>): ByteArray {
             val output = ByteArrayOutputStream()
             val bounded = object : FilterOutputStream(output) {
                 private var size = 0
@@ -92,7 +100,7 @@ internal class ArchiveAdmissions(private val root: Path, private val fault: (Str
             val payload = output.toByteArray(); require(payload.size + 32 <= MAX)
             return MessageDigest.getInstance("SHA-256").digest(payload) + payload
         }
-        private fun decode(bytes: ByteArray): List<ArchiveAdmission> {
+        internal fun decode(bytes: ByteArray): List<ArchiveAdmission> {
             val payload = bytes.copyOfRange(32, bytes.size)
             require(MessageDigest.isEqual(bytes.copyOfRange(0, 32), MessageDigest.getInstance("SHA-256").digest(payload)))
             val input = DataInputStream(ByteArrayInputStream(payload))
