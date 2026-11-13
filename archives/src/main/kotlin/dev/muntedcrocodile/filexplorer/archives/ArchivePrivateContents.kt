@@ -11,7 +11,8 @@ import java.util.UUID
 
 enum class ArchivePrivatePhase { RESERVED, WRITING, SEALED, QUIESCING, DISPOSING, DISPOSED, ATTENTION }
 class ArchivePrivateFact internal constructor(val id:String,val slot:Int,val rawName:String,val phase:ArchivePrivatePhase,
-    val workerRunning:Boolean,val actualProducerCaptured:Boolean,val sealedSource:SourceObject?,val reservedBytes:Long){
+    val workerRunning:Boolean,val actualProducerCaptured:Boolean,val sealedSource:SourceObject?,val reservedBytes:Long,
+    val managedSourceScopes:Int=0){
     override fun toString()="ArchivePrivateFact(slot=$slot, phase=$phase, workerRunning=$workerRunning)"
 }
 class ArchivePrivateSnapshot internal constructor(entries:List<ArchivePrivateFact>,val truncated:Boolean){
@@ -141,8 +142,9 @@ class ArchivePrivateArtifact internal constructor(private val pool:ArchivePrivat
     private var seal:PrivateContentSeal?=null;private var disposition:PrivateContentDisposition?=null
     private var failure:Failure?=null;private var callbackFailed=false;private var cleanupSeal:PrivateCleanupSealReceipt?=null;private var nativeUncertain=false
     private val inputs=LinkedHashSet<Input>()
+    private val managedSources=IdentityHashMap<ArchiveManagedCopySource,Unit>()
     internal class Input {var actual:Any?=null;var signal:(()->Unit)?=null;var close:(suspend()->Outcome<Unit>)?=null;var signalled=false;var attempted=false;var failed=false}
-    internal fun fact()=synchronized(lock){ArchivePrivateFact(id,slot,rawName,phase,task?.isCompleted==false,producer!=null,seal?.source,reservation)}
+    internal fun fact()=synchronized(lock){ArchivePrivateFact(id,slot,rawName,phase,task?.isCompleted==false,producer!=null,seal?.source,reservation,managedSources.size)}
     private fun attention(message:String):Outcome.Failed=synchronized(lock){
         if(failure==null)failure=Failure(FailureCode.AMBIGUOUS_OUTCOME,message)
         phase=ArchivePrivatePhase.ATTENTION;Outcome.Failed(failure!!)
@@ -257,6 +259,10 @@ class ArchivePrivateArtifact internal constructor(private val pool:ArchivePrivat
             requestStop(false);return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Owned operation cannot join its artifact"))
         }
         if(synchronized(lock){phase==ArchivePrivatePhase.DISPOSED})return Outcome.Success(Unit)
+        synchronized(lock){
+            if(managedSources.isNotEmpty())return Outcome.Failed(Failure(FailureCode.CONFLICT,"Actual managed source borrow scope remains active or unconfirmed"))
+            stopped=true // Atomic with source-scope admission BEFORE producer freeze/disposal.
+        }
         abort()
         return withContext(NonCancellable+Dispatchers.IO){closing.withLock{
             if(synchronized(lock){phase==ArchivePrivatePhase.DISPOSED})return@withLock Outcome.Success(Unit)
@@ -307,6 +313,21 @@ class ArchivePrivateArtifact internal constructor(private val pool:ArchivePrivat
     internal fun sealedActual():Pair<PrivateContentProducer,PrivateContentSeal> = synchronized(lock){
         if(phase!=ArchivePrivatePhase.SEALED||stopped)reject(ArchiveCode.ATTENTION)
         checkNotNull(producer) to checkNotNull(seal)
+    }
+    internal fun sealedForTransfer():Pair<PrivateContentProducer,PrivateContentSeal> = synchronized(lock){
+        if(managedSources.isNotEmpty())reject(ArchiveCode.ATTENTION)
+        sealedActual()
+    }
+    internal fun reserveManagedSource():ArchiveManagedCopySource = synchronized(lock){
+        val (original,seal)=sealedActual()
+        if(managedSources.size>=32)reject(ArchiveCode.LIMIT)
+        ArchiveManagedCopySource(this,original,seal,rawName).also{managedSources[it]=Unit}
+    }
+    internal fun managedSourceSettled(actual:ArchiveManagedCopySource)=synchronized(lock){check(managedSources.remove(actual)!=null)}
+    internal fun managedSourceFailed(actual:ArchiveManagedCopySource)=synchronized(lock){
+        check(actual.belongsTo(this))
+        managedSources[actual]=Unit // Restore SAME actual holder if index publication failed after removal.
+        attention("Original managed source borrow remains unconfirmed")
     }
     override suspend fun prepareCopy(destination:Location,binding:DirectoryBinding):OperationRequest.Copy{
         val descendants=ArrayList<DirectoryIdentity>();val iterator=binding.descendants.iterator()

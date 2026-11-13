@@ -271,8 +271,12 @@ internal class NativePrivateArchiveOutput(private val workspace:FileWorkspace,pr
     private fun requireOriginal(){synchronized(ownership){if(transferred)reject(ArchiveCode.ATTENTION)}}
     override suspend fun source():SourceObject{requireOriginal();return actual.source()}
     override suspend fun prepareCopy(destination:Location,binding:DirectoryBinding):OperationRequest.Copy{requireOriginal();return actual.prepareCopy(destination,binding)}
+    override suspend fun <T> withManagedCopySource(retainActualBorrow:(ArchiveManagedCopySource)->Unit,action:suspend(ArchiveManagedCopySource)->T):T {
+        val original=synchronized(ownership){if(transferred||positiveDisposed)reject(ArchiveCode.ATTENTION);actual.reserveManagedSource()}
+        return original.use(retainActualBorrow,action)
+    }
     internal fun transferToNested(member:ArchiveMember,budget:Budget):ArchiveStagedSource=synchronized(ownership){
-        check(!transferred&&!positiveDisposed);val (_,seal)=actual.sealedActual()
+        check(!transferred&&!positiveDisposed);val (_,seal)=actual.sealedForTransfer()
         ArchiveStagedSource(ArchiveSourceOrigin.Member(member,seal.source,seal.sha256),budget.forOperation(null)).also{
             it.capture(actual);it.completed();transferred=true
         }

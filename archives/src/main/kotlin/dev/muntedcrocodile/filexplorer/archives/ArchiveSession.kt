@@ -28,4 +28,6 @@ abstract class ArchiveSession:AutoCloseable {
  * managed-job authority; those are granted separately by its concrete original issuer. */
 abstract class PrivateArchiveOutput:PreparedArchiveOutput {
     open val sourceOrigins:List<ArchiveSourceOrigin> get()=emptyList()
+    open suspend fun <T> withManagedCopySource(retainActualBorrow:(ArchiveManagedCopySource)->Unit,
+        action:suspend(ArchiveManagedCopySource)->T):T=reject(ArchiveCode.UNSUPPORTED)
 }
