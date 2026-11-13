@@ -22,6 +22,7 @@ struct fx_private_lease {
     unsigned ordinary_opens;
     unsigned metadata_opens;
     int control_claim;
+    int64_t borrowed_from;
 };
 struct fx_private_content {
     int64_t producer;
@@ -30,6 +31,8 @@ struct fx_private_content {
     dev_t dev; ino_t ino;
     int created;
     int sealed;
+    int frozen;
+    unsigned readers;
     unsigned char sha256[32];
 };
 struct fx_private_gate {
@@ -42,6 +45,7 @@ struct fx_private_gate {
     /* This low-level field is not a product graph seal. The JNI layer does not
      * expose a public set-sealed boolean; graph authority is a separate layer. */
 };
+int fx_private_android_child_permissions(const struct stat *parent, const struct stat *child, uid_t uid);
 int fx_private_android_ancestor(const struct stat *stat);
 int fx_private_android_root(struct fx_private_gate *gate, struct fx_private_lease *lease, struct fx_private_lease *anchor, const char *package, int uid, const char *data_dir);
 int fx_private_init(struct fx_private_gate *gate);

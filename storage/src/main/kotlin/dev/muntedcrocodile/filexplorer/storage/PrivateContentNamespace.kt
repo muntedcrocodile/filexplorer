@@ -2,6 +2,9 @@ package dev.muntedcrocodile.filexplorer.storage
 
 import dev.muntedcrocodile.filexplorer.core.*
 import java.security.MessageDigest
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.util.IdentityHashMap
 
 /** Actual ARCHIVE_OUTPUT issuer only. This does not issue managed-job admission, seal
  * the App graph, authorize a control read or adopt a preexisting private pathname. */
@@ -22,16 +25,22 @@ class PrivateContentNamespace private constructor(
             return namespace
         }
     }
+    internal suspend fun openBorrowedStrict(request: StrictReadRequest, admission: PrivateReadAdmission,
+        registry: OwnedIoRegistry, slot: OwnedIoRegistry.Slot, retain: (OwnedStrictRead) -> Unit): Outcome<Unit> {
+        val holder = ArchiveBorrowedStrictOwner(this, request.owned(), admission, registry, slot)
+        if (admission is ArchiveBorrowAdmission && admission.namespace === this) admission.producer.attach(admission, holder)
+        return holder.open(retain)
+    }
     internal fun validate() {
         member.gate.requireEvidence(context)
         binding.requireMember(member)
         member.gate.validateStoreBinding(binding, actualProducerOwner)
     }
-    fun createArchiveOutput(rawName: String, maxBytes: Long, retain: (PrivateContentProducer) -> Unit): PrivateContentProducer {
-        val name = privateComponentBytes(rawName); require(maxBytes >= 0)
+    fun createArchiveOutput(rawName: String, maxBytes: Long, maxBorrowBytes: Long = 0, retain: (PrivateContentProducer) -> Unit): PrivateContentProducer {
+        val name = privateComponentBytes(rawName); require(maxBytes >= 0 && maxBorrowBytes >= 0)
         val producer = synchronized(member.gate.monitor) {
             validate(); require(producers.size < 64)
-            PrivateContentProducer(this, rawName, maxBytes).also { producers += it; member.gate.reserve(it.resource) }
+            PrivateContentProducer(this, rawName, maxBytes, maxBorrowBytes).also { producers += it; member.gate.reserve(it.resource) }
         }
         retain(producer)
         synchronized(member.gate.monitor) {
@@ -43,15 +52,53 @@ class PrivateContentNamespace private constructor(
     }
 }
 
-enum class PrivateContentProducerState { OPENING, WRITING, SEALING, SEALED, UNKNOWN }
+enum class PrivateContentProducerState { OPENING, WRITING, SEALING, SEALED, FROZEN, UNKNOWN }
 /** A hash is actual readback evidence, not immutable object identity or durability. */
 data class PrivateContentSeal(val source: SourceObject, val sizeBytes: Long, val sha256: String)
 class PrivateContentProducer internal constructor(private val namespace: PrivateContentNamespace,
-    private val rawName: String, private val maxBytes: Long) {
+    private val rawName: String, private val maxBytes: Long, private var borrowBudget: Long) {
     internal val resource = PrivateIoResource(namespace.member.gate)
     private var state = PrivateContentProducerState.OPENING
     private var written = 0L
     private var actualSeal: PrivateContentSeal? = null
+    private val permits = IdentityHashMap<ArchiveBorrowAdmission, OwnedStrictRead?>()
+    private var frozen = false
+    /** Explicit one-operation upper bound, nonrefundable across unused/cancelled permits. */
+    fun borrowReadAdmission(maxObservedBytes: Long): PrivateReadAdmission {
+        require(maxObservedBytes > 0)
+        return synchronized(namespace.member.gate.monitor) {
+            namespace.validate(); check(!frozen && state == PrivateContentProducerState.SEALED)
+            val iterator = permits.entries.iterator()
+            while (iterator.hasNext()) if (iterator.next().value?.snapshot()?.state == StrictReadState.CLOSED) iterator.remove()
+            require(permits.size < 32 && maxObservedBytes <= borrowBudget)
+            borrowBudget -= maxObservedBytes // Reserve before granting, never refund/reopen/reset.
+            ArchiveBorrowAdmission(namespace, this, actualSeal!!.source, maxObservedBytes).also { permits[it] = null }
+        }
+    }
+    internal fun attach(admission: ArchiveBorrowAdmission, holder: OwnedStrictRead) = synchronized(namespace.member.gate.monitor) {
+        if (!permits.containsKey(admission) || permits[admission] != null || admission.used || frozen) return@synchronized
+        admission.used = true; permits[admission] = holder // BEFORE callback/actual task/acquisition.
+    }
+    internal fun validateRead(admission: ArchiveBorrowAdmission, holder: OwnedStrictRead, request: StrictReadRequest) {
+        require(!frozen && state == PrivateContentProducerState.SEALED && permits[admission] === holder && admission.used)
+        require(admission.namespace === namespace && admission.producer === this && request.source == actualSeal!!.source && request.maxObservedBytes <= admission.cap && request.offsetBytes == 0L)
+        namespace.validate(); resource.requireOpen()
+    }
+    /** Freeze first, then join SAME actual readers. No output disposal on any failure. */
+    suspend fun freezeAndJoin(): Outcome<Unit> {
+        val readers = synchronized(namespace.member.gate.monitor) {
+            frozen = true
+            val error = NativePrivateIo.contentFreeze0(resource.token)
+            if (error != 0) return Outcome.Failed(Failure(FailureCode.IO, "Private producer freeze remains unconfirmed"))
+            state = PrivateContentProducerState.FROZEN
+            permits.values.filterNotNull().toList()
+        }
+        readers.forEach { it.abort() }
+        for (reader in readers) if (reader.closeAndJoin() is Outcome.Failed)
+            return Outcome.Failed(Failure(FailureCode.IO, "Actual private reader closure remains unconfirmed"))
+        return withContext(Dispatchers.IO) { resource.closeNow() }
+    }
+
     internal fun created() { check(state == PrivateContentProducerState.OPENING); state = PrivateContentProducerState.WRITING }
     fun state(): PrivateContentProducerState = synchronized(namespace.member.gate.monitor) { state }
     /** Sequential bounded owned writes; original caller array is never retained. */
@@ -97,4 +144,41 @@ class PrivateContentProducer internal constructor(private val namespace: Private
         } catch (primary: Throwable) { state = PrivateContentProducerState.UNKNOWN; throw primary }
         finally { bytes.fill(0) }
     }
+}
+
+/** Concrete actual membership, not facts implementing the public marker. */
+internal class ArchiveBorrowAdmission internal constructor(val namespace: PrivateContentNamespace,
+    val producer: PrivateContentProducer, val source: SourceObject, val cap: Long) : PrivateReadAdmission {
+    var used = false
+    override fun toString() = "ArchiveBorrowAdmission(opaque)"
+}
+internal class ArchiveBorrowedStrictOwner(private val namespace: PrivateContentNamespace,
+    private val request: StrictReadRequest, private val admission: PrivateReadAdmission,
+    registry: OwnedIoRegistry, slot: OwnedIoRegistry.Slot) : OwnedStrictReadOwner(request, "android-local-v1", registry, slot) {
+    private var actual: PrivateIoResource? = null
+    private var position = 0L
+    override suspend fun acquireStrict(): DirectoryEntry {
+        val permit = admission as? ArchiveBorrowAdmission ?: unsupported("Concrete private output admission unavailable")
+        synchronized(namespace.member.gate.monitor) { permit.producer.validateRead(permit, this, request) }
+        val resource = ownResource({ PrivateIoResource(namespace.member.gate).also { namespace.member.gate.reserve(it) } }) {
+            if (it.closeNow() is Outcome.Failed) fail(FailureCode.IO, "Private borrowed reader close unconfirmed")
+        }
+        actual = resource
+        return synchronized(namespace.member.gate.monitor) {
+            permit.producer.validateRead(permit, this, request); resource.requireOpen()
+            nativeResult(NativePrivateIo.contentBorrow0(resource.token, permit.producer.resource.token))
+            heldEntry(request.source.location as Location.Local, resource.stat(false), namespace.context.bootId, "android-local-v1")
+        }
+    }
+    override suspend fun readStrictActual(buffer: ByteArray, length: Int): Int = synchronized(namespace.member.gate.monitor) {
+        val resource = actual!!; resource.requireOpen()
+        val n = NativePrivateIo.read0(resource.token, buffer, length, position)
+        if (n < 0) nativeResult(-n)
+        if (n > 0) position = Math.addExact(position, n.toLong())
+        if (n == 0) -1 else n
+    }
+    override suspend fun inspectStrictAfter(): DirectoryEntry = synchronized(namespace.member.gate.monitor) {
+        heldEntry(request.source.location as Location.Local, actual!!.stat(false), namespace.context.bootId, "android-local-v1")
+    }
+    override fun signalStrictAbort() {}
 }

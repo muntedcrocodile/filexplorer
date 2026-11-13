@@ -137,7 +137,7 @@ JNIEXPORT jint JNICALL JNI(write0)(JNIEnv *env, jobject self, jlong slot, jbyteA
     ssize_t n = -1;
     if (!error && lease->fd[2] < 0) error = EBADF;
     if (!error) for (size_t i = 0; i < gate.content_count; i++) {
-        if (gate.content[i].producer == slot && gate.content[i].sealed) { error = EACCES; break; }
+        if (gate.content[i].producer == slot && (gate.content[i].sealed || gate.content[i].frozen)) { error = EACCES; break; }
     }
     if (!error) { n = pwrite(lease->fd[2], bytes, (size_t)length, (off_t)offset); if (n < 0) error = errno; }
     if (error && lease && !lease->error) lease->error = error;
@@ -158,7 +158,11 @@ JNIEXPORT jint JNICALL JNI(closeSlot0)(JNIEnv *env, jobject self, jlong slot) {
     (void)env; (void)self;
     pthread_mutex_lock(&bridge);
     struct fx_private_lease *lease = find(slot);
-    int error = lease ? fx_private_close(&gate, lease) : EBADF;
+    int busy = 0;
+    for (size_t i = 0; i < gate.content_count; i++) if (gate.content[i].producer == slot && gate.content[i].readers) busy = 1;
+    /* Negative EBUSY is an explicit NO-CLOSE dependency refusal, distinct from a
+     * positive raw close errno. It never upgrades an attempted uncertain close. */
+    int error = busy ? -EBUSY : (lease ? fx_private_close(&gate, lease) : EBADF);
     if (!error && lease) for (unsigned i = 0; i < FX_SLOTS; i++) if (slots[i].id == slot) { slots[i].id = 0; break; }
     pthread_mutex_unlock(&bridge); return error;
 }
@@ -329,5 +333,45 @@ JNIEXPORT jint JNICALL JNI(androidRoot0)(JNIEnv *env, jobject self, jlong slot, 
     pthread_mutex_lock(&bridge);
     struct fx_private_lease *lease = find(slot), *anchor = find(anchor_slot);
     error = lease && anchor ? fx_private_android_root(&gate, lease, anchor, package, uid, path) : EBADF;
+    pthread_mutex_unlock(&bridge); return error;
+}
+
+JNIEXPORT jint JNICALL JNI(contentBorrow0)(JNIEnv *env, jobject self, jlong slot, jlong producer) {
+    (void)env; (void)self;
+    pthread_mutex_lock(&bridge);
+    struct fx_private_lease *reader = find(slot), *output = find(producer);
+    struct fx_private_content *content = NULL;
+    for (size_t i = 0; i < gate.content_count; i++) if (gate.content[i].producer == producer) { content = &gate.content[i]; break; }
+    int error = 0; struct stat actual;
+    if (!reader || !output || !content || gate.poisoned || reader->opened || output->error) error = EBADF;
+    else if (content->created != 1 || !content->sealed || content->frozen || content->readers >= 32) error = EACCES;
+    else if (fstat(output->fd[2], &actual)) error = errno;
+    else if (actual.st_dev != content->dev || actual.st_ino != content->ino) error = ESTALE;
+    else {
+        reader->opened = 1;
+        char path[64]; int n = snprintf(path, sizeof(path), "/proc/self/fd/%d", output->fd[2]);
+        if (n <= 0 || (size_t)n >= sizeof(path)) error = EOVERFLOW;
+        else {
+            reader->fd[2] = (int)syscall(SYS_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC | O_NONBLOCK, 0);
+            if (reader->fd[2] < 0) error = errno;
+            else { reader->ordinary_opens++; reader->borrowed_from = producer; content->readers++; }
+        }
+    }
+    if (error && reader && !reader->error) reader->error = error;
+    pthread_mutex_unlock(&bridge); return error;
+}
+JNIEXPORT jint JNICALL JNI(contentFreeze0)(JNIEnv *env, jobject self, jlong producer) {
+    (void)env; (void)self;
+    pthread_mutex_lock(&bridge); int error = EBADF;
+    for (size_t i = 0; i < gate.content_count; i++) if (gate.content[i].producer == producer) { gate.content[i].frozen = 1; error = 0; break; }
+    pthread_mutex_unlock(&bridge); return error;
+}
+JNIEXPORT jint JNICALL JNI(androidChild0)(JNIEnv *env, jobject self, jlong slot, jlong parent, jint uid) {
+    (void)env; (void)self; pthread_mutex_lock(&bridge);
+    struct fx_private_lease *child = find(slot), *app = find(parent); struct stat p, c;
+    int error = !child || !app || uid < 0 || (uid_t)uid != getuid() ? EPERM : 0;
+    if (!error) error = fx_private_metadata_stat(app, &p);
+    if (!error) error = fx_private_metadata_stat(child, &c);
+    if (!error) error = fx_private_android_child_permissions(&p, &c, (uid_t)uid);
     pthread_mutex_unlock(&bridge); return error;
 }

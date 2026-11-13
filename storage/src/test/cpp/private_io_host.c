@@ -47,6 +47,16 @@ int main(void) {
     modeled.st_mode = S_IFDIR | 0771; modeled.st_gid = 9999; assert(fx_private_android_ancestor(&modeled) == EACCES);
     modeled.st_mode = S_IFDIR | 0755; modeled.st_uid = 9999; assert(fx_private_android_ancestor(&modeled) == EACCES);
     puts("PASS modeled Android ancestor permission policy (NOT device/UID/mount proof)");
+    struct stat app = { .st_mode = S_IFDIR | 0700, .st_uid = 12345 };
+    struct stat backup = { .st_mode = S_IFDIR | 0771, .st_uid = 12345 };
+    assert(fx_private_android_child_permissions(&app, &backup, 12345) == 0);
+    backup.st_mode = S_IFDIR | 0700; assert(fx_private_android_child_permissions(&app, &backup, 12345) == 0);
+    backup.st_mode = S_IFDIR | 0777; assert(fx_private_android_child_permissions(&app, &backup, 12345) == EACCES);
+    backup.st_mode = S_IFDIR | 0771; app.st_mode = S_IFDIR | 0755;
+    assert(fx_private_android_child_permissions(&app, &backup, 12345) == EACCES);
+    app.st_mode = S_IFDIR | 0700; backup.st_uid = 54321;
+    assert(fx_private_android_child_permissions(&app, &backup, 12345) == EACCES);
+    puts("PASS modeled own-UID0771 child requires SAME0700 app parent (NOT device proof)");
     char root[] = "/tmp/fx-private-native-XXXXXX"; assert(mkdtemp(root));
     char owner[FX_PRIVATE_PATH], alias[FX_PRIVATE_PATH], data[FX_PRIVATE_PATH];
     char hidden[FX_PRIVATE_PATH], child[FX_PRIVATE_PATH], symlink_path[FX_PRIVATE_PATH], fifo[FX_PRIVATE_PATH];

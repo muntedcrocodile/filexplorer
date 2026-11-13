@@ -92,9 +92,14 @@ class PrivateIoGate private constructor(private val opening: PrivateIoGateOpenin
             owner.appDirectory.requireOpen(); owner.platformAnchor.requireOpen(); owner.member.resource.requireOpen()
             nativeResult(NativePrivateIo.androidRoot0(owner.appDirectory.token, owner.platformAnchor.token, packageBytes, expectedUid, path))
             nativeResult(NativePrivateIo.child0(owner.member.resource.token, owner.appDirectory.token, "no_backup".toByteArray(Charsets.US_ASCII), true))
+            nativeResult(NativePrivateIo.androidChild0(owner.member.resource.token, owner.appDirectory.token, expectedUid))
             val actual = owner.member.resource.stat(true)
             actual.requireDirectory()
-            check(actual.values[4] == expectedUid.toLong() && actual.values[2].toInt() and 0x3F == 0) { "Private no_backup owner/access invalid" }
+            val parent = owner.appDirectory.stat(true); parent.requireDirectory()
+            check(parent.values[4] == expectedUid.toLong() && parent.values[2].toInt() and 0x1FF == 0x1C0) { "Actual app parent privacy changed" }
+            val permissions = actual.values[2].toInt() and 0x1FF
+            check(actual.values[4] == expectedUid.toLong() && permissions in setOf(0x1C0, 0x1F9)) { "Private no_backup owner/access invalid" }
+            owner.recordFacts(parent, actual)
         }
         return owner.member
     }
@@ -335,6 +340,7 @@ internal class PrivateIoResource(private val gate: PrivateIoGate, val kind: Priv
         val result = try { if (actual > 0) closeActual(actual) else 0 } catch (_: Throwable) { -1 }
         return synchronized(gate.monitor) {
             if (result == 0) { closed = true; gate.forget(this); Outcome.Success(Unit) }
+            else if (result == -16) { closeAttempted = false; Outcome.Failed(Failure(FailureCode.IO, "Actual private readers remain; no close attempted")) }
             else { failedClose = true; gate.failedClose(); Outcome.Failed(Failure(FailureCode.IO, "Private resource closure remains unconfirmed")) }
         }
     }
@@ -365,7 +371,10 @@ internal fun privateComponentBytes(value: String): ByteArray {
 internal object NativePrivateIo {
     private var loaded = false
     @Synchronized fun load() { if (!loaded) { System.loadLibrary("filexplorer_storage_noreplace"); loaded = true } }
+    external fun androidChild0(slot: Long, parent: Long, uid: Int): Int
     external fun androidRoot0(slot: Long, anchor: Long, packageName: ByteArray, uid: Int, dataDir: ByteArray): Int
+    external fun contentBorrow0(slot: Long, producer: Long): Int
+    external fun contentFreeze0(producer: Long): Int
     external fun contentCreate0(slot: Long, parent: Long, name: ByteArray): Int
     external fun contentSeal0(slot: Long, expected: LongArray, digest: ByteArray): Int
     external fun probe0(slot: Long, parent: Long, name: ByteArray): Int
@@ -430,7 +439,16 @@ class PrivateIoProbeOpening internal constructor(private val gate: PrivateIoGate
     suspend fun closeAndJoin(): Outcome<Unit> = withContext(NonCancellable + Dispatchers.IO) { resource.closeNow() }
 }
 
+data class PrivateIoAndroidRootFacts(val appMode: Int, val appUid: Long, val appDevice: Long, val appInode: Long,
+    val childMode: Int, val childUid: Long, val childDevice: Long, val childInode: Long)
 class PrivateIoAndroidRootOpening internal constructor(private val gate: PrivateIoGate, internal val member: PrivateIoMember) {
+    @Volatile private var observedFacts: PrivateIoAndroidRootFacts? = null
+    internal fun recordFacts(app: PrivateIoStat, child: PrivateIoStat) {
+        observedFacts = PrivateIoAndroidRootFacts(app.values[2].toInt(), app.values[4], app.values[0], app.values[1],
+            child.values[2].toInt(), child.values[4], child.values[0], child.values[1])
+    }
+    /** Actual held numeric facts only; never a graph or exported-FD absence proof. */
+    fun facts(): PrivateIoAndroidRootFacts? = observedFacts
     internal val appDirectory = PrivateIoResource(gate, PrivateIoResourceKind.METADATA)
     internal val platformAnchor = PrivateIoResource(gate, PrivateIoResourceKind.METADATA)
     fun snapshot(): PrivateIoGateSnapshot = gate.snapshot()

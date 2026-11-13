@@ -302,7 +302,11 @@ int fx_private_close(struct fx_private_gate *gate, struct fx_private_lease *leas
     /* Settle ALL remaining actual resources even after the first failed raw close. */
     for (int i = 2; i >= 0; i--) (void)close_field(lease, (unsigned)i);
     if (lease->failed_close) gate->poisoned = 1;
-    else if (lease->control_claim >= 0) {
+    else if (lease->borrowed_from) {
+        for (size_t i = 0; i < gate->content_count; i++) if (gate->content[i].producer == lease->borrowed_from && gate->content[i].readers) gate->content[i].readers--;
+        lease->borrowed_from = 0;
+    }
+    if (!lease->failed_close && lease->control_claim >= 0) {
         gate->denied[lease->control_claim].active_control = 0; lease->control_claim = -1;
     }
     int error = lease->failed_close;
@@ -375,4 +379,9 @@ int fx_private_android_root(struct fx_private_gate *gate, struct fx_private_leas
     if (error) remember_error(lease, error);
     if (lease->failed_close) gate->poisoned = 1;
     pthread_mutex_unlock(&gate->mutex); return error;
+}
+int fx_private_android_child_permissions(const struct stat *parent, const struct stat *child, uid_t uid) {
+    if (!S_ISDIR(parent->st_mode) || !S_ISDIR(child->st_mode) || parent->st_uid != uid || child->st_uid != uid || (parent->st_mode & 0777) != 0700) return EACCES;
+    mode_t mode = child->st_mode & 0777;
+    return mode == 0700 || mode == 0771 ? 0 : EACCES;
 }
