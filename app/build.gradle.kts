@@ -81,3 +81,9 @@ dependencies {
     implementation(libs.coroutines.core)
     testImplementation(libs.junit)
 }
+
+// Host-only JNI for actual private-gate/storage regressions, never Android execution.
+tasks.withType<Test>().configureEach {
+    dependsOn(":storage:compileNoReplaceHost")
+    jvmArgs("-Djava.library.path=${project(":storage").layout.buildDirectory.dir("native-host").get().asFile.absolutePath}")
+}
