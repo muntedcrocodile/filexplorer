@@ -47,6 +47,8 @@ internal class ApplicationInfrastructure(
     private var rootProbe:PrivateIoProbeOpening?=null
     private val privateDirectories=linkedMapOf<String,PrivateIoMember>()
     private var connectionBinding:PrivateIoStoreBinding?=null
+    private var evidence:LocalStrictEvidenceContext?=null
+    private var evidenceOpening:PrivateIoEvidenceOpening?=null
     private enum class FinalStage { REMOTES, CONNECTIONS, GATE, ROOT, DONE }
     private var finalStage=FinalStage.REMOTES
     fun contextSnapshot():ApplicationPrivateContextSnapshot?=androidContext?.snapshot()
@@ -84,6 +86,7 @@ internal class ApplicationInfrastructure(
                 gate=PrivateIoGate.open{actual->gateOpening=actual}
                 member=gate!!.enrollRoot(source()){actual->member=actual}
             }
+            if(gate!=null)evidence=checkNotNull(gate).initializeEvidence{actual->check(evidenceOpening==null);evidenceOpening=actual}
             val parentMember=member
             if(parentMember==null)root=PrivateRuntimeRoot.open(rootSource){actual->rootOpening=actual}
             else{
@@ -127,6 +130,10 @@ internal class ApplicationInfrastructure(
             synchronized(monitor){check(generations.remove(actual)===actual)}
         }catch(primary:Throwable){phase="HELD_GENERATION";throw primary}
     }}
+    internal fun issuedContext(actual:Generation):LocalStrictEvidenceContext {
+        synchronized(monitor){check(actual.owner===this&&generations[actual]===actual&&!actual.releasing&&phase=="OPEN")}
+        return checkNotNull(evidence)
+    }
     internal fun verifyStore(actual:Generation,binding:PrivateIoStoreBinding,store:Any){
         synchronized(monitor){check(actual.owner===this&&generations[actual]===actual&&!actual.releasing&&phase=="OPEN")}
         checkNotNull(gate).validateStoreBinding(binding,store)

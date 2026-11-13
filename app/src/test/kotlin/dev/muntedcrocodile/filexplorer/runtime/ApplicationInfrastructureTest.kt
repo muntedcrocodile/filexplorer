@@ -154,10 +154,16 @@ class ApplicationInfrastructureTest {
             assertEquals(dev.muntedcrocodile.filexplorer.storage.PrivateIoGatePhase.DENY_ALL,capsule.snapshot().privateIo!!.phase)
             assertEquals(setOf("jobs","workspace","drafts","connections","archives"),first.privateDirectories.keys)
             first.connections.privateIoBinding().ok()
+            val issued=capsule.issuedContext(first.generation)
+            val foreign=Fixture()
+            try{foreign.capsule.issuedContext(first.generation);fail("Foreign generation context") }catch(_:IllegalStateException){}
+            finally{foreign.capsule.closeAndJoin();foreign.remove()}
             val record=first.connections.create(ConnectionSpec(RemoteProtocol.HTTPS_WEBDAV,"example.invalid",443),TrustApproval.EXPLICIT_CALLER_APPROVAL).ok()
             capsule.release(first.generation)
             val next=capsule.borrow{}
             assertSame(first.connections,next.connections)
+            assertSame(issued,capsule.issuedContext(next.generation))
+            try{capsule.issuedContext(first.generation);fail("Retired generation") }catch(_:IllegalStateException){}
             assertSame(first.privateDirectories.getValue("connections"),next.privateDirectories.getValue("connections"))
             assertEquals(record.id,next.connections.list().ok().single().id)
             capsule.release(next.generation);capsule.closeAndJoin().ok()
@@ -174,14 +180,16 @@ class ApplicationInfrastructureTest {
                     assertEquals(dev.muntedcrocodile.filexplorer.jobs.OwnedFileJournalPhase.OPENING,actual.snapshot().phase)
                     assertEquals(0,actual.snapshot().retainedResources);retain(actual);capturedBeforeIo=true
                 }
-            })
+            },privateWorkspace=GateWorkspaceStore::open)
         val owner=ApplicationRuntimeOwner(assembler)
         try{
             owner.open().ok();assertTrue(capturedBeforeIo)
+            assertEquals("OPEN",owner.inspectWorkspaceOpening()!!.phase)
             assertEquals(dev.muntedcrocodile.filexplorer.jobs.OwnedFileJournalPhase.READY,owner.inspectJobJournalOpening()!!.phase)
             assertFalse(Files.exists(f.path.resolve("jobs/jobs.sqlite")));assertTrue(Files.size(f.path.resolve("jobs/jobs.bin"))>0)
             owner.shutdown().ok()
             assertEquals(dev.muntedcrocodile.filexplorer.jobs.OwnedFileJournalPhase.CLOSED,owner.inspectJobJournalOpening()!!.phase)
+            assertEquals("CLOSED",owner.inspectWorkspaceOpening()!!.phase)
             val id=owner.inspectJobJournalOpening()!!.id
             owner.open().ok();assertNotEquals(id,owner.inspectJobJournalOpening()!!.id)
             owner.shutdown().ok();capsule.closeAndJoin().ok()

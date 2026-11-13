@@ -19,13 +19,16 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
     private val draftFactory: suspend (Path, (DraftStoreOpening) -> Unit) -> FileDraftStore = { path, retain -> FileDraftStore.open(path, retain) },
     private val connectionFactory: suspend (ConnectionsOwner, Path, CredentialKeys) -> ConnectionsOwnedOpen = { owner, path, keys -> owner.open(path, keys) },
     override val infrastructure: ApplicationInfrastructure? = null,
-    private val privateJournal: ((PrivateIoMember, (OwnedFileJobJournalOpening) -> Unit) -> OwnedFileJobJournal)? = null) : RuntimeAssembler {
+    private val privateJournal: ((PrivateIoMember, (OwnedFileJobJournalOpening) -> Unit) -> OwnedFileJobJournal)? = null,
+    private val privateWorkspace: ((PrivateIoMember,(GateWorkspaceOpening)->Unit)->GateWorkspaceStore)?=null) : RuntimeAssembler {
     override val jobCustody = ApplicationJobCustody()
     override val ioCustody = ApplicationIoCustody()
     private val draftOpeningLock = Any()
     @Volatile private var draftOpening: DraftStoreOpening? = null
     @Volatile private var rootOpening: RuntimeRootOpening? = null
     @Volatile private var jobJournalOpening: OwnedFileJobJournalOpening? = null
+    @Volatile private var workspaceOpening:GateWorkspaceOpening?=null
+    override val workspaceOpeningSnapshot:GateWorkspaceOpeningSnapshot? get()=workspaceOpening?.snapshot()
     @Volatile private var migrationProbe: PrivateIoProbeOpening? = null
     override val jobJournalOpeningSnapshot: OwnedFileJournalFacts? get() = jobJournalOpening?.snapshot()
     @Volatile private var connectionsOpening: Pair<String, ConnectionsOwner>? = null
@@ -53,7 +56,7 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                     throw RuntimeUnavailable() // Android never falls back to a plain-FD/SQLite factory.
                 }, terminals = ApplicationTerminals.get(app), infrastructure = ApplicationInfrastructure(
                     { privateContext.originalNoBackupPath().resolve("runtime-v1") }, AndroidKeyStoreKeys(),
-                    androidContext = privateContext), privateJournal = OwnedFileJobJournal::open)
+                    androidContext = privateContext), privateJournal = OwnedFileJobJournal::open, privateWorkspace=GateWorkspaceStore::open)
         }
     }
     override suspend fun assemble(configuration: RuntimeConfiguration): ApplicationRuntime {
@@ -64,6 +67,7 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                 try {
                     requireReleasedDraftOpening() // Before a new global root/factory can have effects.
                     requireReleasedJobJournalOpening()
+                    requireReleasedWorkspaceOpening()
                     if (infrastructure == null) requireReleasedRootOpening()
                     if (retainedCleanupOwnership != null) throw RuntimeUnavailable()
                     if (infrastructure == null && connectionsOpening?.second?.inspect()?.isNotEmpty() == true) throw RuntimeUnavailable()
@@ -132,7 +136,19 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                     owned.remove("drafts"); owned.add("editor") { editor.close() }; checkpoint("editor")
                     val ids = editor.drafts().value(); require(ids.size <= 256)
                     for (id in ids) editor.snapshot(id).value() // validate existing private state, never user content or a save
-                    val store = FileWorkspaceStore(private.directory("workspace")); owned.add("workspace-store") { store.close() }
+                    val store:WorkspaceStore = privateWorkspace?.let{factory->
+                        val actualBorrow=checkNotNull(infrastructureBorrow)
+                        val selected=checkNotNull(actualBorrow.privateDirectories["workspace"])
+                        val actual=factory(selected){opening->
+                            requireReleasedWorkspaceOpening();workspaceOpening=opening
+                            owned.add("workspace-opening"){if(opening.close() !is Outcome.Success)throw RuntimeUnavailable()}
+                        }
+                        // Register actual completed closer before any binding validation/callback.
+                        owned.add("workspace-store"){actual.close()}
+                        checkNotNull(infrastructure).verifyStore(actualBorrow.generation,actual.binding,actual)
+                        owned.remove("workspace-opening")
+                        actual
+                    }?:FileWorkspaceStore(private.directory("workspace")).also{actual->owned.add("workspace-store"){actual.close()}}
                     val workspace = WorkspaceController.open(files, store, configuration.workspace, terminal = terminals?.driver).value()
                     owned.remove("workspace-store"); owned.add("workspace") { workspace.shutdown() }; checkpoint("workspace")
                     val archives = RuntimeArchives(files, private.directory("archives"), configuration.archives, admissionFault, configuration.jobs)
@@ -192,6 +208,9 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
             throw failure
         }
     }
+    private fun requireReleasedWorkspaceOpening(){
+        if(workspaceOpening?.snapshot()?.phase?.let{it!="CLOSED"}==true)throw RuntimeUnavailable()
+    }
     private fun requireReleasedJobJournalOpening() {
         if(jobJournalOpening?.snapshot()?.phase?.let{it!=OwnedFileJournalPhase.CLOSED}==true)throw RuntimeUnavailable()
     }
@@ -237,7 +256,7 @@ internal class ResourceStack(private val beforeClose: suspend (String) -> Unit =
     fun remove(name: String) { closers.remove(name) }
     suspend fun close() {
         var failed = false
-        val order = listOf("operations", "workspace", "workspace-store", "editor", "drafts", "drafts-opening", "jobs", "job-journal-opening", "jobs-migration-probe", "archives", "remotes", "backend-io", "connections", "connections-opening", "journal", "root", "root-opening", "infrastructure")
+        val order = listOf("operations", "workspace", "workspace-store", "workspace-opening", "editor", "drafts", "drafts-opening", "jobs", "job-journal-opening", "jobs-migration-probe", "archives", "remotes", "backend-io", "connections", "connections-opening", "journal", "root", "root-opening", "infrastructure")
         for (name in order) {
             val close = closers[name] ?: continue
             if (name in setOf("root", "root-opening", "infrastructure") && failed) continue // retain global exclusion if some ownership is uncertain
