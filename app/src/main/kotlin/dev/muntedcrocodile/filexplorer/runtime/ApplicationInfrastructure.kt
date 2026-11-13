@@ -47,6 +47,8 @@ internal class ApplicationInfrastructure(
     private var rootProbe:PrivateIoProbeOpening?=null
     private val privateDirectories=linkedMapOf<String,PrivateIoMember>()
     private var connectionBinding:PrivateIoStoreBinding?=null
+    private var privateLocal:ApplicationPrivateLocal?=null
+    private var privateBootstrap:ApplicationPrivateLocal.Bootstrap?=null
     private var evidence:LocalStrictEvidenceContext?=null
     private var evidenceOpening:PrivateIoEvidenceOpening?=null
     private enum class FinalStage { REMOTES, CONNECTIONS, GATE, ROOT, DONE }
@@ -86,7 +88,10 @@ internal class ApplicationInfrastructure(
                 gate=PrivateIoGate.open{actual->gateOpening=actual}
                 member=gate!!.enrollRoot(source()){actual->member=actual}
             }
-            if(gate!=null)evidence=checkNotNull(gate).initializeEvidence{actual->check(evidenceOpening==null);evidenceOpening=actual}
+            if(gate!=null){
+                evidence=checkNotNull(gate).initializeEvidence{actual->check(evidenceOpening==null);evidenceOpening=actual}
+                privateLocal=ApplicationPrivateLocal(this,checkNotNull(gate),checkNotNull(evidence))
+            }
             val parentMember=member
             if(parentMember==null)root=PrivateRuntimeRoot.open(rootSource){actual->rootOpening=actual}
             else{
@@ -130,6 +135,20 @@ internal class ApplicationInfrastructure(
             synchronized(monitor){check(generations.remove(actual)===actual)}
         }catch(primary:Throwable){phase="HELD_GENERATION";throw primary}
     }}
+    internal fun localPort(actual:Generation):ApplicationPrivateLocal {
+        synchronized(monitor){check(actual.owner===this&&generations[actual]===actual&&!actual.releasing&&phase=="OPEN")}
+        return checkNotNull(privateLocal)
+    }
+    internal fun reservePrivateBootstrap(actual:Generation):ApplicationPrivateLocal.Bootstrap = synchronized(monitor){
+        check(actual.owner===this&&generations[actual]===actual&&!actual.releasing&&phase=="OPEN"&&privateBootstrap==null&&privateLocal!=null)
+        ApplicationPrivateLocal.Bootstrap.reserve(actual).also{privateBootstrap=it}
+    }
+    internal fun verifyPrivateBootstrap(port:ApplicationPrivateLocal,proof:ApplicationPrivateLocal.Bootstrap,
+        actualGate:PrivateIoGate,context:LocalStrictEvidenceContext)=synchronized(monitor){
+        val actual=proof.generation
+        check(privateBootstrap===proof&&privateLocal===port&&gate===actualGate&&evidence===context&&
+            actual.owner===this&&generations[actual]===actual&&!actual.releasing&&phase=="OPEN")
+    }
     internal fun issuedContext(actual:Generation):LocalStrictEvidenceContext {
         synchronized(monitor){check(actual.owner===this&&generations[actual]===actual&&!actual.releasing&&phase=="OPEN")}
         return checkNotNull(evidence)
