@@ -44,6 +44,7 @@ internal class ApplicationInfrastructure(
     private var gate:PrivateIoGate?=null
     private var member:PrivateIoMember?=null
     private var runtimeMember:PrivateIoMember?=null
+    private var rootProbe:PrivateIoProbeOpening?=null
     private val privateDirectories=linkedMapOf<String,PrivateIoMember>()
     private var connectionBinding:PrivateIoStoreBinding?=null
     private enum class FinalStage { REMOTES, CONNECTIONS, GATE, ROOT, DONE }
@@ -83,13 +84,17 @@ internal class ApplicationInfrastructure(
                 gate=PrivateIoGate.open{actual->gateOpening=actual}
                 member=gate!!.enrollRoot(source()){actual->member=actual}
             }
-            root=PrivateRuntimeRoot.open(rootSource){actual->rootOpening=actual}
             val parentMember=member
-            if(parentMember!=null){
-                runtimeMember=parentMember.child(root!!.path.fileName.toString()){actual->runtimeMember=actual}
-                for(name in listOf("jobs","workspace","drafts","connections","archives")){
-                    checkNotNull(runtimeMember).child(name){actual->privateDirectories[name]=actual}
-                }
+            if(parentMember==null)root=PrivateRuntimeRoot.open(rootSource){actual->rootOpening=actual}
+            else{
+                // Original logical path is a navigation hint only. All metadata/bytes and
+                // root owner acquisition use SAME held actual member; no Path fallback.
+                val hint=rootSource();val name=hint.fileName.toString()
+                val prior=parentMember.probe(name){actual->rootProbe=actual}
+                val selected=parentMember.child(name,prior==PrivateIoProbe.Missing){actual->runtimeMember=actual}
+                root=PrivateRuntimeRoot.openPrivate({hint},selected,parentMember,prior==PrivateIoProbe.Missing){actual->rootOpening=actual}
+                checkNotNull(gate).validateStoreBinding(checkNotNull(root!!.binding),checkNotNull(root))
+                privateDirectories.putAll(root!!.privateDirectories)
             }
             val connectionMember=privateDirectories["connections"]
             val opened=if(connectionMember==null)connectionFactory(connectionOwner,root!!.directory("connections"),keys)

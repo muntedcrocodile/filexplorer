@@ -1,5 +1,6 @@
 package dev.muntedcrocodile.filexplorer.runtime
 
+import dev.muntedcrocodile.filexplorer.storage.*
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.*
@@ -7,14 +8,21 @@ import java.nio.file.StandardOpenOption.*
 import java.nio.file.attribute.PosixFilePermissions
 
 /** App-state IO only. Android supplies a noBackupFilesDir child, never a user-selected location. */
-internal class PrivateRuntimeRoot private constructor(source: () -> Path, private val opening: RuntimeRootOpening) : AutoCloseable {
+internal class PrivateRuntimeRoot private constructor(source: () -> Path, private val opening: RuntimeRootOpening, private val privateResources:GateRuntimeRootResources?=null, private val freshPrivate:Boolean=false) : AutoCloseable {
     constructor(path: Path) : this({ path }, RuntimeRootOpening())
     val path: Path
+    internal var binding:PrivateIoStoreBinding?=null;private set
+    internal val privateDirectories:Map<String,PrivateIoMember> get()=privateResources?.directories?:emptyMap()
     private val names = listOf("jobs", "workspace", "drafts", "connections", "archives")
     init {
         opening.attach(this)
         try {
             path = source().toAbsolutePath().normalize()
+            if(privateResources!=null){
+                opening.attachPrivate(privateResources)
+                privateResources.initialize(freshPrivate,names)
+                binding=privateResources.bind(this)
+            }else{
             require(Files.isDirectory(path.parent))
             // A second descriptor's close can release this process's original POSIX record
             // lock even after tryLock refused it. Reserve before opening that descriptor.
@@ -44,9 +52,15 @@ internal class PrivateRuntimeRoot private constructor(source: () -> Path, privat
                 names.forEach { checkPrivateDirectory(path.resolve(it)) }
             }
             opening.completed()
+            }
         } catch (primary: Throwable) { opening.failed(primary); throw primary }
     }
     companion object {
+        internal fun openPrivate(source:()->Path,member:PrivateIoMember,parent:PrivateIoMember,fresh:Boolean,retain:(RuntimeRootOpening)->Unit):PrivateRuntimeRoot {
+            val opening=RuntimeRootOpening()
+            try{retain(opening);return PrivateRuntimeRoot(source,opening,GateRuntimeRootResources(member,parent),fresh)}
+            catch(primary:Throwable){opening.failed(primary);throw primary}
+        }
         /** Retain the actual partial root BEFORE source invocation or filesystem IO. */
         fun open(source: () -> Path, retain: (RuntimeRootOpening) -> Unit): PrivateRuntimeRoot =
             openOwned(source, RuntimeRootOpening(), retain)

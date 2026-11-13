@@ -30,8 +30,13 @@ private object NioRuntimeRootIo : RuntimeRootIo
 internal class RuntimeRootClaims {
     private val lock = Any()
     private val claims = mutableMapOf<Path, RuntimeRootOpening>()
+    private var privateOwner:RuntimeRootOpening?=null
+    fun reservePrivate(actual:RuntimeRootOpening)=synchronized(lock){
+        check(privateOwner==null&&claims.isEmpty()){ "Original private runtime root remains owned" };privateOwner=actual
+    }
+    fun releasePrivate(actual:RuntimeRootOpening)=synchronized(lock){check(privateOwner===actual);privateOwner=null}
     fun reserve(path: Path, actual: RuntimeRootOpening) = synchronized(lock) {
-        check(path !in claims && claims.size < 64) { "Original private runtime root remains owned" }
+        check(privateOwner==null&&path !in claims && claims.size < 64) { "Original private runtime root remains owned" }
         claims[path] = actual
     }
     fun release(path: Path, actual: RuntimeRootOpening) = synchronized(lock) {
@@ -55,7 +60,13 @@ internal class RuntimeRootOpening(private val io: RuntimeRootIo = NioRuntimeRoot
     private var exclusion = RuntimeRootExclusion.NOT_ACQUIRED
     private var failure: Failure? = null; private var uncertain = false
     private val id = UUID.randomUUID().toString()
-    fun snapshot() = synchronized(monitor) { RuntimeRootOpeningSnapshot(id, state, queries.size,
+    @Volatile private var privateResources:GateRuntimeRootResources?=null
+    private var privateClaimReleased=false
+    fun attachPrivate(actual:GateRuntimeRootResources){
+        claims.reservePrivate(this)
+        synchronized(monitor){check(privateResources==null);privateResources=actual}
+    }
+    fun snapshot():RuntimeRootOpeningSnapshot = privateResources?.snapshot(id)?:synchronized(monitor) { RuntimeRootOpeningSnapshot(id, state, queries.size,
         queries.values.count { it.uncertain }, owner != null, exclusion, failure) }
     fun attach(value: PrivateRuntimeRoot) = synchronized(monitor) {
         check(actual == null && state == RuntimeRootOpeningState.OPENING); actual = value
@@ -111,7 +122,13 @@ internal class RuntimeRootOpening(private val io: RuntimeRootIo = NioRuntimeRoot
                 primary.addSuppressed(RetainedRuntimeRootOpening(this))
         }
     }
-    fun close() = synchronized(closing) outer@{
+    fun close() {
+        privateResources?.let{actual->synchronized(closing){
+            if(!privateClaimReleased){actual.close();claims.releasePrivate(this);privateClaimReleased=true}
+        };return}
+        closeLegacy()
+    }
+    private fun closeLegacy() = synchronized(closing) outer@{
         val captured = synchronized(monitor) capture@{
             if (state == RuntimeRootOpeningState.CLOSED) return@capture null
             if (uncertain || queries.isNotEmpty() || reservations != 0 || ownerCloseAttempted) {
