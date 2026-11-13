@@ -1,7 +1,7 @@
 package dev.muntedcrocodile.filexplorer.storage
 
 import dev.muntedcrocodile.filexplorer.core.*
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.*
 import org.junit.Assert.*
 import org.junit.Test
 import java.nio.ByteBuffer
@@ -57,6 +57,19 @@ class OwnedPrivateSeekableTest {
         }
         assertEquals(PrivateContentProducerState.SEALED, producer.state())
         producer.freezeAndJoin().ok(); assertEquals(PrivateSeekState.CLOSED, owner!!.snapshot().state)
+    } }
+    @Test fun actualCodecWorkCheckpointObservesProducerAbortAndJoins() = runBlocking { fixture { producer, _ ->
+        producer.write(byteArrayOf(1)); producer.seal()
+        var owner: OwnedPrivateSeekable? = null
+        producer.openBorrowedSeekable(bounds()) { owner = it }.ok()
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val decoder = async(Dispatchers.IO) {
+            owner!!.io { _ -> entered.countDown(); while (true) { owner!!.checkpoint(); Thread.yield() } }
+        }
+        assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        producer.freezeAndJoin().ok()
+        try { decoder.await(); fail() } catch (_: CancellationException) {}
+        assertTrue(decoder.isCompleted); assertEquals(PrivateSeekState.CLOSED, owner!!.snapshot().state)
     } }
     @Test fun frozenDeadlineAndByteAllowanceNeverResetAcrossIoCalls() = runBlocking { fixture { producer, _ ->
         producer.write(byteArrayOf(1, 2, 3)); producer.seal()

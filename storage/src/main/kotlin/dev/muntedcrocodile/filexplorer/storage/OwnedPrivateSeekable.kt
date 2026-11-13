@@ -41,18 +41,22 @@ class OwnedPrivateSeekable internal constructor(private val producer: PrivateCon
     fun snapshot(): PrivateSeekSnapshot = synchronized(lock) { PrivateSeekSnapshot(id, state, bytes, reads, seeks, unsupported) }
     internal fun onOperationThread() = synchronized(lock) { operation?.thread === Thread.currentThread() }
     private fun failed(message: String) = Failure(FailureCode.IO, message)
-    private fun checkpoint() {
-        check(!stopped && failed == null)
+    private fun checkBounds() {
+        if (stopped) throw CancellationException("Private codec operation aborted")
+        failed?.let { throw StorageFailure(it) }
         if (unsupported) throw IOException("Private codec foreign worker use remains unconfirmed")
         if (System.nanoTime() - bounds.deadlineNanos >= 0) throw IOException("Original private seek deadline exhausted")
         if (Thread.currentThread().isInterrupted) throw CancellationException("Private codec thread interrupted")
     }
-    private fun aliasOperation() = synchronized(lock) {
+    private fun aliasOperation(requireOpenAlias: Boolean = true) = synchronized(lock) {
         if (operation?.thread !== Thread.currentThread()) {
             unsupported = true; throw IOException("Private codec asynchronous/escaped channel use unsupported")
         }
-        operation!!.job.ensureActive(); checkpoint(); check(!aliasClosed)
+        operation!!.job.ensureActive(); checkBounds(); if (requireOpenAlias) check(!aliasClosed)
     }
+    /** Decoder/KDF work hooks call this INSIDE io, so actual owned-task abort and
+     * original frozen deadline apply even between preads. Never a positive permit. */
+    fun checkpoint() { aliasOperation(false) }
     private val alias = object : SeekableByteChannel {
         override fun isOpen() = synchronized(lock) { !aliasClosed && state != PrivateSeekState.CLOSED }
         override fun close() { synchronized(lock) { aliasClosed = true } } // Reference only, NO raw close.
@@ -90,7 +94,7 @@ class OwnedPrivateSeekable internal constructor(private val producer: PrivateCon
     private suspend fun <T> perform(action: suspend () -> T): T {
         val negative = currentCoroutineContext().negativeRetirementContext()
         val actual = synchronized(lock) {
-            checkpoint()
+            checkBounds()
             if (scope == null) { val job = SupervisorJob(); scopeJob = job; scope = CoroutineScope(job + Dispatchers.IO) }
             scope!!.async(negative + Marker(operationKey, this), start = CoroutineStart.LAZY) { action() }.also { task = it }
         }
@@ -104,7 +108,7 @@ class OwnedPrivateSeekable internal constructor(private val producer: PrivateCon
             try { retain(this) } catch (primary: Throwable) { callbackFailure = true; throw primary }
             calls.withLock { perform {
                 synchronized(namespace.member.gate.monitor) {
-                    producer.validateSeek(this); checkpoint(); namespace.member.gate.reserve(resource)
+                    producer.validateSeek(this); checkBounds(); namespace.member.gate.reserve(resource)
                     nativeResult(NativePrivateIo.contentBorrow0(resource.token, producer.resource.token))
                     val observed = validateHeld(); synchronized(lock) { before = observed; opened = true; state = PrivateSeekState.OPEN }
                 }
@@ -126,10 +130,10 @@ class OwnedPrivateSeekable internal constructor(private val producer: PrivateCon
     suspend fun <T> io(action: (SeekableByteChannel) -> T): T {
         if (onOperationThread() || currentCoroutineContext()[operationKey]?.owner === this) throw IOException("Cannot reenter owned private codec operation")
         return calls.withLock {
-            synchronized(lock) { check(opened && state == PrivateSeekState.OPEN); checkpoint() }
+            synchronized(lock) { check(opened && state == PrivateSeekState.OPEN); checkBounds() }
             perform {
                 val actual = Operation(Thread.currentThread(), currentCoroutineContext()[Job]!!)
-                synchronized(lock) { checkpoint(); operation = actual }
+                synchronized(lock) { checkBounds(); operation = actual }
                 try { action(alias) } finally { synchronized(lock) { operation = null } }
             }
         }
@@ -140,7 +144,7 @@ class OwnedPrivateSeekable internal constructor(private val producer: PrivateCon
         return calls.withLock {
         try {
             val after = perform { synchronized(namespace.member.gate.monitor) { validateHeld() } }
-            synchronized(lock) { checkpoint(); check(state == PrivateSeekState.OPEN); state = PrivateSeekState.FINISHED; Outcome.Success(PrivateSeekReceipt(id, seal.source, before!!, after, bytes, reads, seeks)) }
+            synchronized(lock) { checkBounds(); check(state == PrivateSeekState.OPEN); state = PrivateSeekState.FINISHED; Outcome.Success(PrivateSeekReceipt(id, seal.source, before!!, after, bytes, reads, seeks)) }
         } catch (cancel: CancellationException) { throw cancel }
           catch (_: Exception) {
               val reason = failed("Private seek original-source finish failed")
