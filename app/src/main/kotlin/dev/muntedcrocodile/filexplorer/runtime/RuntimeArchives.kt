@@ -248,6 +248,7 @@ class RuntimeArchives private constructor(
         return withContext(Dispatchers.IO) { mutex.withLock {
         mutable()
         if(nativePool!=null){
+            if(nativeInputs==null||nativeJobs==null)return@withLock Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"No original Application managed input issuer"))
             if(submissionHeld(id))return@withLock Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original Native Copy already reserved; never replay"))
             val output=outputs[id] as? PrivateArchiveOutput?:return@withLock Outcome.Failed(Failure(FailureCode.NOT_FOUND,"Original regular Native output unavailable"))
             return@withLock checkNotNull(nativeInputs).submit(this@RuntimeArchives,id,output,checkNotNull(nativeJobs),admissions,destination,ownedBinding,null)
@@ -275,24 +276,27 @@ class RuntimeArchives private constructor(
     }
     /** Explicit observed target choice; never derived from a null strong binding. */
     suspend fun submitObservedCopy(id:String,destination:Location,choice:ObservedPathConsent):Outcome<JobId> = withContext(Dispatchers.IO){mutex.withLock{
-        mutable();if(nativePool==null)return@withLock Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Legacy archive output has no managed input issuer"))
+        mutable();if(nativePool==null||nativeInputs==null||nativeJobs==null)return@withLock Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Legacy archive output has no managed input issuer"))
         if(submissionHeld(id))return@withLock Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original Native Copy already reserved; never replay"))
         val output=outputs[id] as? PrivateArchiveOutput?:return@withLock Outcome.Failed(Failure(FailureCode.NOT_FOUND,"Original regular Native output unavailable"))
         checkNotNull(nativeInputs).submit(this@RuntimeArchives,id,output,checkNotNull(nativeJobs),admissions,destination,null,choice)
     }}
-    suspend fun reviewRecoveryInput(id:String):Outcome<ManagedInputDiscardReview> = withContext(Dispatchers.IO){mutex.withLock{
+    suspend fun reviewRecoveryInput(id:String):Outcome<ArchiveInputDiscardReview> = withContext(Dispatchers.IO){mutex.withLock{
         mutable();nativeInputs?.review(this@RuntimeArchives,id,checkNotNull(nativeJobs),admissions)
             ?:Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original Native recovery input unavailable"))
     }}
-    suspend fun closeRecoveryInputReview(id:String,review:ManagedInputDiscardReview):Outcome<Boolean> = withContext(Dispatchers.IO){mutex.withLock{
+    suspend fun closeRecoveryInputReview(id:String,review:ArchiveInputDiscardReview):Outcome<Boolean> = withContext(Dispatchers.IO){mutex.withLock{
         mutable();nativeInputs?.closeReview(this@RuntimeArchives,id,review,checkNotNull(nativeJobs),admissions)
             ?:Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original Native recovery input unavailable"))
     }}
-    suspend fun discardRecoveryInput(id:String,review:ManagedInputDiscardReview,choice:ManagedInputDiscardChoice):Outcome<ManagedInputDiscardReceipt> = withContext(Dispatchers.IO){mutex.withLock{
+    suspend fun discardRecoveryInput(id:String,review:ArchiveInputDiscardReview,choice:ManagedInputDiscardChoice):Outcome<ManagedInputDiscardReceipt> = withContext(Dispatchers.IO){mutex.withLock{
         mutable();val inputs=nativeInputs?:return@withLock Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original Native recovery input unavailable"))
-        val result=inputs.discard(this@RuntimeArchives,id,review,choice,checkNotNull(nativeJobs),admissions)
-        if(result is Outcome.Success)inputs.finishMetadata(this@RuntimeArchives,id)
-        result
+        var primary:Throwable?=null
+        try{inputs.discard(this@RuntimeArchives,id,review,choice,checkNotNull(nativeJobs),admissions)}
+        catch(error:Throwable){primary=error;throw error}
+        finally{withContext(NonCancellable){withContext(Dispatchers.IO){
+            try{inputs.finishMetadata(this@RuntimeArchives,id)}catch(error:Throwable){if(primary==null)throw error else primary!!.addSuppressed(error)}
+        }}}
     }}
     private fun update(record: ArchiveAdmission) = admissions.upsert(record)
     /** Match actual durable queue facts. Zero/multiple matches stay UNKNOWN, without replay or cleanup. */
@@ -318,7 +322,9 @@ class RuntimeArchives private constructor(
         if (job?.state != JobState.COMPLETED || job.items.any { it.state != ItemState.COMPLETED })
             return@withLock Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Archive copy has not completed; output retained"))
         withContext(NonCancellable) {
-            update(record.copy(phase = AdmissionPhase.RELEASING)); live.closeContent(); outputs.remove(id)
+            if(nativePool!=null)checkNotNull(nativeInputs).beginSourceDisposition(this@RuntimeArchives,id,live as PrivateArchiveOutput)
+            else update(record.copy(phase = AdmissionPhase.RELEASING))
+            live.closeContent(); outputs.remove(id)
             if(nativePool!=null){
                 checkNotNull(nativeInputs).sourceDisposed(this@RuntimeArchives,id,live as PrivateArchiveOutput)
                 nativeInputs.finishMetadata(this@RuntimeArchives,id)
@@ -351,7 +357,7 @@ class RuntimeArchives private constructor(
                 try{if(creator.quiesceNativeOutputs() is Outcome.Failed)failed(RuntimeUnavailable())}catch(error:Throwable){failed(error)}
                 try{if(service.closeNativeSessionsAndJoin() is Outcome.Failed)failed(RuntimeUnavailable())}catch(error:Throwable){failed(error)}
             }
-            if(outputs.isNotEmpty()||sessions.isNotEmpty()||sessionCalls.isNotEmpty()||nativeInputs?.hasRows(this@RuntimeArchives)==true)failed(RuntimeUnavailable())
+            if(outputs.isNotEmpty()||sessions.isNotEmpty()||sessionCalls.isNotEmpty()||nativeInputs?.canDetach(this@RuntimeArchives)==false)failed(RuntimeUnavailable())
             primary?.let{throw it}
             if(nativePool==null)admissions.close() // Native primary/view belongs to original Application registry.
             closed=true

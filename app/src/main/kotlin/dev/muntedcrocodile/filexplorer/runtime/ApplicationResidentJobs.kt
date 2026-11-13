@@ -45,8 +45,11 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
             retain:(ManagedInputPreparation)->Unit,captured:(PreparedManagedInput)->Unit):Outcome<PreparedManagedInput> = call{engine->
             engine.prepareManagedInputFrom(request,admission,retain).also{if(it is Outcome.Success)captured(it.value)}
         }
-        internal suspend fun reviewArchiveInput(admission:ManagedInputAdmission,captured:(ManagedInputDiscardReview)->Unit)=call{engine->
-            engine.reviewManagedInputDiscard(admission).also{if(it is Outcome.Success)captured(it.value)}
+        internal suspend fun reviewArchiveInput(admission:ManagedInputAdmission,captured:(Outcome<ManagedInputDiscardReview>)->Unit)=call{engine->
+            withContext(NonCancellable){engine.reviewManagedInputDiscard(admission).also(captured)}
+        }
+        internal suspend fun closeArchiveReview(review:ManagedInputDiscardReview,captured:(Boolean)->Unit)=call{engine->
+            withContext(NonCancellable){engine.closeManagedInputDiscardReview(review).also{if(it is Outcome.Success)captured(it.value)}}
         }
         internal suspend fun submitArchiveInput(request:OperationRequest.Copy,admission:ManagedInputAdmission,attempt:String,
             captured:(JobId)->Unit):Outcome<JobId> = call{engine->

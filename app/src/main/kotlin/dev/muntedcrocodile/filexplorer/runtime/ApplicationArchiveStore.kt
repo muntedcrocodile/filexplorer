@@ -52,6 +52,7 @@ internal class ApplicationArchiveStore(private val owner:ApplicationInfrastructu
         // actor before any foreign callback, operation or cancellable delivery.
         val actor=RuntimeArchives(jobs.files,pool,limits,view,policy,jobs,owner.residentJobs.archiveInputs)
         synchronized(monitor){check(views[view]===view&&actors.size<16);actors[actor]=view}
+        owner.residentJobs.archiveInputs.attach(actor,jobs,view) // Actual private rows only; never decoded metadata adoption.
         retain(actor)
         return actor
     }
@@ -62,6 +63,7 @@ internal class ApplicationArchiveStore(private val owner:ApplicationInfrastructu
     internal fun retire(actual:RuntimeArchives){
         val view=synchronized(monitor){checkNotNull(actors[actual])}
         check(actual.locallyReleased()){"Actual archive actor has not completed typed retirement"}
+        owner.residentJobs.archiveInputs.detach(actual)
         synchronized(monitor){check(actors.remove(actual)===view)}
         view.close()
     }

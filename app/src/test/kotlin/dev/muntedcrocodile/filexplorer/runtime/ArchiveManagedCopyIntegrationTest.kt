@@ -55,12 +55,13 @@ class ArchiveManagedCopyIntegrationTest {
  }
  @Test fun originalNativeArchiveToDistinctRecoveryInputAndScriptedDavCopyRetiresQuotaOnlyOnOriginalEvent()=runBlocking<Unit>{exercise(false)}
  @Test fun cancelledOuterJobAndDiscardDeliveriesRetainOriginalIssuerKnowledgeWithoutReplay()=runBlocking<Unit>{exercise(true)}
- private suspend fun exercise(lostDelivery:Boolean){
+ @Test fun healthyRecoveryInputBorrowsNewGenerationOnSameResidentIssuerWithoutReopeningNativeStore()=runBlocking<Unit>{exercise(false,true)}
+ private suspend fun exercise(lostDelivery:Boolean,reopen:Boolean=false){
   val path=Files.createTempDirectory("app-archive-managed-");val script=Script(path)
   val owner=ApplicationInfrastructure({path.resolve("runtime")},Keys(),privateIoRoot={path},remoteFactory={connections->
    RuntimeRemotes(connections,RemoteBackendFactory{prepared->OwnedRemoteBackend.canonical(script.backend(prepared.webDav!!))},ownedMutationRouting=true)
   })
-  val external=NativeArchiveSourceBackend();val custody=ApplicationJobCustody();val borrow=owner.borrow{}
+  val external=NativeArchiveSourceBackend();val custody=ApplicationJobCustody();var borrow=owner.borrow{}
   var lease:ApplicationResidentJobs.Lease?=null;var actor:RuntimeArchives?=null
   try{
    lease=owner.residentJobs.borrow(borrow,JobPolicy(),custody,{listOf(external)}){}
@@ -96,6 +97,26 @@ class ArchiveManagedCopyIntegrationTest {
    assertTrue(actor.submitObservedCopy(output,destination,choice) is Outcome.Failed) // No replay.
    actor.releaseCompleted(output).ok()
    assertTrue(actor.ownedResources().any{it.kind==OwnedArchiveKind.MANAGED_INPUT&&it.id==output})
+   if(reopen){
+    val oldActor=actor;val oldLease=lease;val originalOpening=owner.residentJobs.openingSnapshot()!!.id
+    val unused=actor.reviewRecoveryInput(output).ok();assertSame(unused,actor.reviewRecoveryInput(output).ok())
+    assertFalse((unused as Any) is ManagedInputDiscardReview) // Cannot bypass App DISPOSING ordering through FileWorkspace.
+    try{actor.shutdown();fail("Original unused review must retain its generation") }catch(_:IllegalStateException){}
+    assertFalse(actor.locallyReleased());assertTrue(actor.closeRecoveryInputReview(output,unused).ok())
+    actor.shutdown();owner.residentArchives.retire(actor);actor=null
+    owner.residentJobs.release(lease);lease=null;owner.release(borrow.generation)
+    assertFalse(owner.residentJobs.archiveInputs.inspect(64).ok().single().attachedToFileGeneration)
+    borrow=owner.borrow{}
+    lease=owner.residentJobs.borrow(borrow,JobPolicy(dev.muntedcrocodile.filexplorer.storage.MutationGuarantee.CHECKED),custody,{error("No replacement backend or Native Engine")}){}
+    actor=owner.residentArchives.open(borrow,lease,ArchiveLimits(cacheBytes=8*1024*1024),JobPolicy()){}
+    assertSame(pool,owner.residentJobs.archiveContents(borrow));assertEquals(originalOpening,owner.residentJobs.openingSnapshot()!!.id)
+    assertTrue(oldActor.inspectRecoveryInputs().isEmpty());assertEquals(output,actor.inspectRecoveryInputs().single().id)
+    assertTrue(actor.inspectRecoveryInputs().single().attachedToFileGeneration)
+    assertTrue(oldLease.jobs() is Outcome.Failed)
+    assertEquals(record.request,actor.retained().single().request)
+    assertEquals(record.attemptPolicy,actor.retained().single().attemptPolicy)
+    assertTrue(actor.ownedResources().any{it.kind==OwnedArchiveKind.MANAGED_INPUT&&it.id==output})
+   }
    assertTrue(pool.closeAndJoin() is Outcome.Failed) // Actual distinct recovery bytes still charged.
    val review=actor.reviewRecoveryInput(output).ok()
    assertEquals(ManagedDiscardEligibility.VERIFIED_COMPLETED_JOB,review.facts.eligibility)

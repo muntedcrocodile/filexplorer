@@ -112,6 +112,9 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
     fun inspectConnectionsOpening(): RuntimeConnectionsOpeningSnapshot? = assembler.connectionsOpeningSnapshot
     fun inspectInfrastructure(): InfrastructureSnapshot? = assembler.infrastructure?.snapshot()
     fun inspectNativeArchiveTree():dev.muntedcrocodile.filexplorer.archives.ArchiveTreeCustodySnapshot?=assembler.infrastructure?.residentJobs?.treeSnapshot()
+    fun inspectArchiveRecoveryInputs(limit:Int=64):Outcome<List<ArchiveRecoveryInputFacts>> =
+        assembler.infrastructure?.residentJobs?.archiveInputs?.inspect(limit)
+            ?:Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original archive recovery ownership unavailable"))
     fun inspectArchiveAdmissionOpening():GateArchiveAdmissionFacts?=assembler.infrastructure?.residentArchives?.snapshot()
     fun inspectNativeArchives(limit:Int=100):Outcome<List<NativeArchiveRuntimeFacts>> {
         if(limit !in 1..1000)return Outcome.Failed(Failure(FailureCode.INVALID_INPUT,"Invalid archive inspection limit"))

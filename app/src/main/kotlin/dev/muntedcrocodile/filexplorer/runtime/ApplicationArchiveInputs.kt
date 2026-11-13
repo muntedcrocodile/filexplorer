@@ -8,15 +8,30 @@ import java.util.IdentityHashMap
 
 /** Inspection contains no prepared capability, Native grant, debit or cleanup permission. */
 data class ArchiveRecoveryInputFacts(val id:String,val preparation:ManagedInputStatus?,val sourceScope:ArchiveManagedSourceState?,
-    val job:JobId?,val recoveryBytesCharged:Boolean,val retired:Boolean,val sourceDisposed:Boolean,val uncertain:Boolean)
+    val job:JobId?,val recoveryBytesCharged:Boolean,val retired:Boolean,val sourceDisposed:Boolean,val uncertain:Boolean,val attachedToFileGeneration:Boolean=true)
+
+/** App-private issuer wrapper. Its public facts cannot be passed directly to the
+ * Engine as a discard capability, bypassing this archive metadata ordering. */
+class ArchiveInputDiscardReview private constructor(private val issuer:Any,private val original:ManagedInputDiscardReview){
+    val facts:ManagedInputDiscardFacts get()=original.facts
+    fun snapshot():ManagedInputDiscardSnapshot=original.snapshot()
+    internal fun resolve(actual:Any):ManagedInputDiscardReview{check(issuer===actual);return original}
+    internal companion object{fun issue(actual:Any,original:ManagedInputDiscardReview)=ArchiveInputDiscardReview(actual,original)}
+}
 
 /** Original Application registry, never a reconstructed store view. Rows own exact objects
  * before each asynchronous delivery. The only quota release path is the original Engine's
  * opaque post-Native/post-durable retirement event. Unknown rows are never evicted. */
 internal class ApplicationArchiveInputs(private val infrastructure:ApplicationInfrastructure,
     private val resident:ApplicationResidentJobs) {
-    private class Row(val actor:RuntimeArchives,val id:String,val output:PrivateArchiveOutput,
-        val lease:ApplicationResidentJobs.Lease,val pool:ArchivePrivateContents,val store:ArchiveAdmissionStore) {
+    private class Row(actor:RuntimeArchives,val id:String,val output:PrivateArchiveOutput,
+        lease:ApplicationResidentJobs.Lease,val pool:ArchivePrivateContents,store:ArchiveAdmissionStore) {
+        val originalActor=actor
+        val originalLease=lease
+        var actor:RuntimeArchives?=actor
+        var lease:ApplicationResidentJobs.Lease?=lease
+        var store:ArchiveAdmissionStore?=store
+        var sourceSettled=false
         var debit:ArchiveExternalCacheDebit?=null
         var borrow:ArchiveManagedCopySource?=null
         var preparation:ManagedInputPreparation?=null
@@ -26,29 +41,65 @@ internal class ApplicationArchiveInputs(private val infrastructure:ApplicationIn
         var retired:ManagedInputRetirement?=null
         var debitReleased=false
         var sourceDisposed=false
+        var sourceDispositionAttempted=false
         var removal:ArchiveAdmissionRemoval?=null
         var uncertain=false
         var attempted=false
-        val reviews=IdentityHashMap<ManagedInputDiscardReview,Boolean>()
+        val reviews=IdentityHashMap<ArchiveInputDiscardReview,Boolean>()
+        var reviewOpenings=0
     }
-    private val monitor=Any()
+    private val monitor=Any();private val reviewIssuer=Any()
     private val rows=ArrayList<Row>()
     private fun verify(actor:RuntimeArchives,lease:ApplicationResidentJobs.Lease,store:ArchiveAdmissionStore)=
         infrastructure.residentArchives.verifyActor(actor,lease,store)
     private fun row(actor:RuntimeArchives,id:String)=synchronized(monitor){rows.singleOrNull{it.actor===actor&&it.id==id}}
+    private fun current(row:Row,lease:ApplicationResidentJobs.Lease,store:ArchiveAdmissionStore)=synchronized(monitor){
+        check(row.lease===lease&&row.store===store)
+    }
     internal fun hasRows(actor:RuntimeArchives)=synchronized(monitor){rows.any{it.actor===actor}}
-    internal fun facts(actor:RuntimeArchives):List<ArchiveRecoveryInputFacts> {
+    /** A healthy recovery-only row can lend control to a later actual generation.
+     * Its original Engine/capability/Native producer/debit stay in THIS registry. */
+    internal fun canDetach(actor:RuntimeArchives):Boolean {
         val actual=synchronized(monitor){rows.filter{it.actor===actor}}
+        return actual.all{row->
+            val healthy=synchronized(monitor){row.sourceDisposed&&row.sourceSettled&&row.prepared!=null&&row.job!=null&&
+                !row.uncertain&&row.reviews.isEmpty()&&row.reviewOpenings==0&&row.removal==null}
+            healthy&&row.store?.poisoned==false
+        }
+    }
+    internal fun detach(actor:RuntimeArchives){
+        check(actor.locallyReleased()&&canDetach(actor))
+        synchronized(monitor){for(row in rows)if(row.actor===actor){row.actor=null;row.lease=null;row.store=null}}
+    }
+    internal fun attach(actor:RuntimeArchives,lease:ApplicationResidentJobs.Lease,store:ArchiveAdmissionStore){
+        verify(actor,lease,store)
+        val pool=resident.archivePoolFor(lease)
+        synchronized(monitor){for(row in rows)if(row.actor==null){
+            check(row.originalLease.resident===resident&&row.pool===pool&&row.lease==null&&row.store==null)
+            check(row.sourceDisposed&&row.sourceSettled&&row.prepared!=null&&row.job!=null&&!row.uncertain&&row.reviews.isEmpty()&&row.reviewOpenings==0)
+            row.actor=actor;row.lease=lease;row.store=store
+        }}
+    }
+    internal fun facts(actor:RuntimeArchives):List<ArchiveRecoveryInputFacts> = describe(synchronized(monitor){rows.filter{it.actor===actor}})
+    internal fun inspect(limit:Int):Outcome<List<ArchiveRecoveryInputFacts>> {
+        if(limit !in 1..64)return failed(FailureCode.INVALID_INPUT,"Archive recovery inspection limit must be 1..64")
+        val actual=synchronized(monitor){
+            if(rows.size>limit)return failed(FailureCode.UNSUPPORTED,"Inspection bound would omit original archive recovery owners")
+            rows.toList()
+        }
+        return Outcome.Success(java.util.Collections.unmodifiableList(describe(actual)))
+    }
+    private fun describe(actual:List<Row>):List<ArchiveRecoveryInputFacts> {
         return actual.map{row->
             val captured=synchronized(monitor){Triple(row.preparation,row.borrow,row.job)}
             val preparation=captured.first?.snapshot();val borrow=captured.second?.snapshot()?.state
             synchronized(monitor){ArchiveRecoveryInputFacts(row.id,preparation,borrow,captured.third,
-                row.debit!=null&&!row.debitReleased,row.retired!=null,row.sourceDisposed,row.uncertain)}
+                row.debit!=null&&!row.debitReleased,row.retired!=null,row.sourceDisposed,row.uncertain,row.actor!=null)}
         }
     }
     private fun publish(row:Row,record:ArchiveAdmission):ArchiveAdmission {
         synchronized(monitor){row.attemptedRecord=record} // Retained even if durable publication fails.
-        return row.store.upsert(record)
+        return checkNotNull(row.store).upsert(record)
     }
     internal suspend fun submit(actor:RuntimeArchives,id:String,output:PrivateArchiveOutput,
         lease:ApplicationResidentJobs.Lease,store:ArchiveAdmissionStore,destination:Location,
@@ -111,6 +162,7 @@ internal class ApplicationArchiveInputs(private val infrastructure:ApplicationIn
                 return copied
             }
             check(actual.borrow?.snapshot()?.state==ArchiveManagedSourceState.CLOSED)
+            synchronized(monitor){actual.sourceSettled=true} // Successful SAME source scope return, not copied CLOSED facts.
             val cap=checkNotNull(sealed)
             val ready=publish(actual,checkNotNull(actual.attemptedRecord).copy(phase=AdmissionPhase.MANAGED_READY))
             publish(actual,ready.copy(phase=AdmissionPhase.SUBMITTING))
@@ -144,48 +196,81 @@ internal class ApplicationArchiveInputs(private val infrastructure:ApplicationIn
     }
     internal suspend fun reconcile(actor:RuntimeArchives,id:String,lease:ApplicationResidentJobs.Lease,store:ArchiveAdmissionStore):Outcome<ArchiveAdmission>{
         verify(actor,lease,store);val actual=row(actor,id)?:return failed(FailureCode.UNSUPPORTED,"No original live archive input authority; decoded facts cannot recreate it")
+        current(actual,lease,store)
         if(!synchronized(monitor){actual.attempted})return failed(FailureCode.AMBIGUOUS_OUTCOME,"Original preparation has no submitted invocation; never replay")
+        if(synchronized(monitor){actual.sourceDispositionAttempted&&!actual.sourceDisposed})
+            return failed(FailureCode.AMBIGUOUS_OUTCOME,"Original source disposition remains unknown; never repeat it")
         val result=lease.reconcileArchiveInput(id)
         if(result is Outcome.Success)synchronized(monitor){check(actual.job==null||actual.job==result.value);actual.job=result.value}
         val job=synchronized(monitor){actual.job}
-        return Outcome.Success(publish(actual,checkNotNull(actual.attemptedRecord).copy(phase=if(synchronized(monitor){actual.retired!=null})AdmissionPhase.INPUT_DISPOSED else if(job!=null)AdmissionPhase.TRACKING else AdmissionPhase.UNKNOWN,job=job)))
+        return Outcome.Success(publish(actual,checkNotNull(actual.attemptedRecord).copy(phase=if(synchronized(monitor){actual.retired!=null})AdmissionPhase.INPUT_DISPOSED else if(synchronized(monitor){actual.sourceDisposed})AdmissionPhase.RELEASING else if(job!=null)AdmissionPhase.TRACKING else AdmissionPhase.UNKNOWN,job=job)))
     }
-    internal suspend fun review(actor:RuntimeArchives,id:String,lease:ApplicationResidentJobs.Lease,store:ArchiveAdmissionStore):Outcome<ManagedInputDiscardReview>{
+    internal suspend fun review(actor:RuntimeArchives,id:String,lease:ApplicationResidentJobs.Lease,store:ArchiveAdmissionStore):Outcome<ArchiveInputDiscardReview>{
         verify(actor,lease,store);val actual=row(actor,id)?:return failed(FailureCode.UNSUPPORTED,"Original archive recovery input unavailable")
+        current(actual,lease,store)
         val cap=synchronized(monitor){actual.prepared}?:return failed(FailureCode.AMBIGUOUS_OUTCOME,"Original managed preparation outcome remains unknown")
-        return lease.reviewArchiveInput(cap){review->synchronized(monitor){check(actual.reviews.size<16);actual.reviews[review]=false}}
+        synchronized(monitor){
+            actual.reviews.entries.firstOrNull{!it.value}?.let{return Outcome.Success(it.key)}
+            if(actual.reviews.size+actual.reviewOpenings>=16)return failed(FailureCode.CONFLICT,"Original archive review custody is full")
+            actual.reviewOpenings++ // Actual reservation BEFORE Engine review allocation.
+        }
+        var captured:ArchiveInputDiscardReview?=null;var completed=false
+        try{
+            val result=lease.reviewArchiveInput(cap){outcome->
+                if(outcome is Outcome.Success){
+                    val issued=ArchiveInputDiscardReview.issue(reviewIssuer,outcome.value)
+                    synchronized(monitor){actual.reviews[issued]=false;captured=issued}
+                }
+                // This specific Engine review has no external allocations: a returned
+                // refusal is pre-review, a success was captured above. Throws remain held.
+                completed=true
+            }
+            if(result is Outcome.Failed)return result
+            return Outcome.Success(checkNotNull(captured))
+        }finally{if(completed)synchronized(monitor){check(actual.reviewOpenings>0);actual.reviewOpenings--}}
     }
-    internal suspend fun closeReview(actor:RuntimeArchives,id:String,review:ManagedInputDiscardReview,lease:ApplicationResidentJobs.Lease,store:ArchiveAdmissionStore):Outcome<Boolean>{
+    internal suspend fun closeReview(actor:RuntimeArchives,id:String,review:ArchiveInputDiscardReview,lease:ApplicationResidentJobs.Lease,store:ArchiveAdmissionStore):Outcome<Boolean>{
         verify(actor,lease,store);val actual=row(actor,id)?:return failed(FailureCode.UNSUPPORTED,"Original recovery input unavailable")
+        current(actual,lease,store)
         synchronized(monitor){if(actual.reviews[review]!=false)return failed(FailureCode.CHANGED,"Original unused archive review required")}
-        val result=lease.closeManagedInputDiscardReview(review)
-        if(result is Outcome.Success&&result.value)synchronized(monitor){actual.reviews.remove(review)}
-        return result
+        return lease.closeArchiveReview(review.resolve(reviewIssuer)){closed->
+            if(closed)synchronized(monitor){check(actual.reviews.remove(review)==false)}
+        }
     }
-    internal suspend fun discard(actor:RuntimeArchives,id:String,review:ManagedInputDiscardReview,choice:ManagedInputDiscardChoice,
+    internal suspend fun discard(actor:RuntimeArchives,id:String,review:ArchiveInputDiscardReview,choice:ManagedInputDiscardChoice,
         lease:ApplicationResidentJobs.Lease,store:ArchiveAdmissionStore):Outcome<ManagedInputDiscardReceipt>{
         verify(actor,lease,store);val actual=row(actor,id)?:return failed(FailureCode.UNSUPPORTED,"Original archive recovery input unavailable")
+        current(actual,lease,store)
         if(!choice.acceptLossOfRecoveryCopy)return failed(FailureCode.INVALID_INPUT,"Explicit recovery-copy loss choice required")
         synchronized(monitor){if(actual.reviews[review]!=false)return failed(FailureCode.CHANGED,"Original unused archive review required");actual.reviews[review]=true}
         publish(actual,checkNotNull(actual.attemptedRecord).copy(phase=AdmissionPhase.INPUT_DISPOSING))
         var primary:Throwable?=null
-        try{return lease.discardManagedInput(review,choice)}catch(error:Throwable){primary=error;throw error}
+        try{return lease.discardManagedInput(review.resolve(reviewIssuer),choice)}catch(error:Throwable){primary=error;throw error}
         finally{withContext(NonCancellable){withContext(Dispatchers.IO){
             val retired=synchronized(monitor){actual.retired}
             if(retired!=null&&!store.poisoned)try{publish(actual,checkNotNull(actual.attemptedRecord).copy(phase=AdmissionPhase.INPUT_DISPOSED))}
             catch(error:Throwable){if(primary==null)throw error else primary!!.addSuppressed(error)}
         }}}
     }
+    internal fun beginSourceDisposition(actor:RuntimeArchives,id:String,output:PrivateArchiveOutput){
+        val actual=checkNotNull(row(actor,id))
+        synchronized(monitor){
+            check(actual.output===output&&actual.sourceSettled&&actual.job!=null&&!actual.sourceDispositionAttempted)
+            actual.sourceDispositionAttempted=true // Original attempt retained BEFORE metadata/Native dispatch.
+        }
+        publish(actual,checkNotNull(actual.attemptedRecord).copy(phase=AdmissionPhase.RELEASING))
+    }
     internal fun sourceDisposed(actor:RuntimeArchives,id:String,output:PrivateArchiveOutput){
-        val actual=checkNotNull(row(actor,id));synchronized(monitor){check(actual.output===output&&!actual.sourceDisposed);actual.sourceDisposed=true}
+        val actual=checkNotNull(row(actor,id));synchronized(monitor){check(actual.output===output&&actual.sourceDispositionAttempted&&!actual.sourceDisposed);actual.sourceDisposed=true}
     }
     internal fun finishMetadata(actor:RuntimeArchives,id:String):Boolean{
         val actual=row(actor,id)?:return false
         synchronized(monitor){if(actual.retired==null||!actual.debitReleased||!actual.sourceDisposed)return false}
-        val record=checkNotNull(actual.store.records.singleOrNull{it.id==id})
-        val ack=actual.store.removeExact(record)
+        val store=checkNotNull(actual.store)
+        val record=checkNotNull(store.records.singleOrNull{it.id==id})
+        val ack=store.removeExact(record)
         synchronized(monitor){check(actual.removal==null);actual.removal=ack}
-        val retired=actual.store.retireRemoval(ack)
+        val retired=store.retireRemoval(ack)
         if(retired is Outcome.Failed){synchronized(monitor){actual.uncertain=true};throw ContentCloseException(retired.failure)}
         synchronized(monitor){check(rows.remove(actual))}
         return true
