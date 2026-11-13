@@ -57,9 +57,11 @@ class PrivateContentNamespace private constructor(
     }
 }
 
-enum class PrivateContentProducerState { OPENING, WRITING, SEALING, SEALED, FROZEN, DISPOSED, UNKNOWN }
+enum class PrivateContentProducerState { OPENING, WRITING, SEALING, SEALED, CLEANUP_SEALED, FROZEN, DISPOSED, UNKNOWN }
 /** A hash is actual readback evidence, not immutable object identity or durability. */
 data class PrivateContentSeal(val source: SourceObject, val sizeBytes: Long, val sha256: String)
+/** Disposal evidence ONLY: intentionally no SourceObject, Location or read permit. */
+data class PrivateCleanupSealReceipt(val sizeBytes: Long, val sha256: String)
 class PrivateContentProducer internal constructor(internal val namespace: PrivateContentNamespace,
     private val rawName: String, private val maxBytes: Long, private var borrowBudget: Long) {
     internal val resource = PrivateIoResource(namespace.member.gate)
@@ -74,7 +76,7 @@ class PrivateContentProducer internal constructor(internal val namespace: Privat
         if (currentCoroutineContext().fold(false) { denied, element -> denied || element is NegativeRetirementContext } || namespace.member.gate.onSeekThread())
             return Outcome.Failed(Failure(FailureCode.IO, "Cannot dispose private output from owned codec operation"))
         val actual = synchronized(namespace.member.gate.monitor) {
-            if (disposition != null || state !in setOf(PrivateContentProducerState.SEALED, PrivateContentProducerState.FROZEN))
+            if (disposition != null || state !in setOf(PrivateContentProducerState.SEALED, PrivateContentProducerState.CLEANUP_SEALED, PrivateContentProducerState.FROZEN))
                 return Outcome.Failed(Failure(FailureCode.IO, "Private output disposal already attempted or source unknown; no replay"))
             PrivateContentDisposition(this, namespace).also { disposition = it }
         }
@@ -191,31 +193,66 @@ class PrivateContentProducer internal constructor(internal val namespace: Privat
     }
     /** Private implementation readback only; no caller path, expected hash or supplied
      * identity can substitute for actual native held stat and actual streamed bytes. */
-    fun seal(): PrivateContentSeal = synchronized(namespace.member.gate.monitor) {
+    fun seal(chargeReadback: (requestedBytes: Int) -> Unit = {}): PrivateContentSeal = synchronized(namespace.member.gate.monitor) {
         namespace.validate(); resource.requireOpen(); check(state == PrivateContentProducerState.WRITING)
         state = PrivateContentProducerState.SEALING
+        try {
+            val readback = readbackSeal(chargeReadback)
+            val location = Location.Local(AbsolutePath(namespace.member.sourceLocation.navigationPath.value.trimEnd('/') + "/" + rawName))
+            val entry = heldEntry(location, readback.stat, namespace.context.bootId, "android-local-v1")
+            PrivateContentSeal(SourceObject(entry.location, entry.evidence), readback.size, readback.sha256).also {
+                actualSeal = it; state = PrivateContentProducerState.SEALED
+            }
+        } catch (primary: Throwable) { state = PrivateContentProducerState.UNKNOWN; throw primary }
+    }
+    /** Call only after the SAME worker joined and actual input/codec closes typed
+     * success. The caller's original ledger reserves each requested private read
+     * BEFORE work, including EOF probe; zero invokes its deadline/cancel check.
+     * Callback facts never establish those positive ownership prerequisites. */
+    fun sealForDisposal(chargeReadback: (requestedBytes: Int) -> Unit): Outcome<PrivateCleanupSealReceipt> = synchronized(namespace.member.gate.monitor) {
+        if (state != PrivateContentProducerState.WRITING)
+            return Outcome.Failed(Failure(FailureCode.IO, "Private partial is not acknowledged writing state; cleanup seal refused"))
+        state = PrivateContentProducerState.SEALING
+        try {
+            chargeReadback(0); namespace.validate(); resource.requireOpen()
+            // Freeze Native grants/writes BEFORE readback: a cleanup seal never
+            // creates even a temporary sourceable/borrowable native interval.
+            nativeResult(NativePrivateIo.contentFreeze0(resource.token)); frozen = true
+            val readback = readbackSeal(chargeReadback)
+            state = PrivateContentProducerState.CLEANUP_SEALED
+            Outcome.Success(PrivateCleanupSealReceipt(readback.size, readback.sha256))
+        } catch (primary: Throwable) {
+            state = PrivateContentProducerState.UNKNOWN
+            if (primary is java.util.concurrent.CancellationException || primary !is Exception) throw primary
+            Outcome.Failed(if (primary is StorageFailure) primary.failure else Failure(FailureCode.IO, "Private cleanup seal remains unconfirmed; original partial retained"))
+        }
+    }
+    private data class Readback(val size: Long, val stat: PrivateIoStat, val sha256: String)
+    private fun readbackSeal(charge: (Int) -> Unit): Readback {
         val bytes = ByteArray(32768)
         try {
+            charge(0)
             nativeResult(NativePrivateIo.force0(resource.token))
+            charge(0)
             val before = resource.stat(false); before.requireRegular(); check(before.size == written)
             val digest = MessageDigest.getInstance("SHA-256"); var read = 0L
             while (read < written) {
                 val request = minOf(bytes.size.toLong(), written - read).toInt()
+                charge(request)
                 val n = NativePrivateIo.read0(resource.token, bytes, request, read)
                 if (n < 0) nativeResult(-n)
                 check(n in 1..request); digest.update(bytes, 0, n); read = Math.addExact(read, n.toLong())
             }
+            charge(1)
             check(NativePrivateIo.read0(resource.token, bytes, 1, read) == 0) // Actual EOF, not length inference.
+            charge(0)
             val after = resource.stat(false)
             for (i in listOf(0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13)) check(before.values[i] == after.values[i])
             val hash = digest.digest()
+            charge(0)
             nativeResult(NativePrivateIo.contentSeal0(resource.token, after.values, hash))
-            val location = Location.Local(AbsolutePath(namespace.member.sourceLocation.navigationPath.value.trimEnd('/') + "/" + rawName))
-            val entry = heldEntry(location, after, namespace.context.bootId, "android-local-v1")
-            PrivateContentSeal(SourceObject(entry.location, entry.evidence), read, hash.joinToString("") { "%02x".format(it) }).also {
-                actualSeal = it; state = PrivateContentProducerState.SEALED
-            }
-        } catch (primary: Throwable) { state = PrivateContentProducerState.UNKNOWN; throw primary }
+            return Readback(read, after, hash.joinToString("") { "%02x".format(it) })
+        }
         finally { bytes.fill(0) }
     }
 }
