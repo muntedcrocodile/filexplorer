@@ -177,7 +177,7 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
         }} // Lost caller delivery leaves SAME task/receipt retained.
     }
 
-    private inner class Preparation : ManagedInputPreparation, PreparedManagedInput {
+    private inner class Preparation(val reservedBytes:Long) : ManagedInputPreparation, PreparedManagedInput {
         override val ref = ManagedInputRef(UUID.randomUUID().toString())
         val rawName = "managed-${ref.value}"
         val productionTicket = Any()
@@ -191,6 +191,7 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
         var discardReceipt: ManagedInputDiscardReceipt? = null
         var producer: ManagedInputProducer? = null
         var consumer: ManagedInputConsumer? = null
+        var sourceReader: OwnedStrictRead? = null
         var committedSeal: ManagedInputSeal? = null
         var phase = ManagedPreparationPhase.RESERVED
         var failure: Failure? = null
@@ -234,17 +235,81 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
     }
     suspend fun prepare(bytes: ByteArray, retain: (ManagedInputPreparation) -> Unit): PreparedManagedInput {
         if (bytes.size > 32 * 1024 * 1024) throw ManagedInputFailure(Failure(FailureCode.UNSUPPORTED, "Private input exceeds preparation bound"))
-        val owned = bytes.copyOf() // BEFORE any callback/dispatch; caller mutation cannot retarget input.
-        try { compactDisposed() } catch(primary:Throwable){owned.fill(0);throw primary}
+        val owned = bytes.copyOf()
+        return prepareActual(owned.size.toLong(), retain, { owned.fill(0) }) { _, producer ->
+            var offset = 0
+            while (offset < owned.size) {
+                currentCoroutineContext().ensureActive()
+                val n = producer.write(owned, offset, minOf(32768, owned.size - offset))
+                check(n in 1..minOf(32768, owned.size - offset)); offset += n
+            }
+        }
+    }
+    /** Copies bytes through a genuine original private read grant into a DISTINCT managed
+     * production. This is not adoption or a managed consumer claim for the archive source. */
+    suspend fun prepareFrom(request: StrictReadRequest, admission: PrivateReadAdmission,
+        registry: BackendRegistry, retain: (ManagedInputPreparation) -> Unit): PreparedManagedInput {
+        val original = request.owned()
+        val size = (original.source.expected.sizeBytes as? Metadata.Reported)?.value
+            ?: throw ManagedInputFailure(Failure(FailureCode.UNSUPPORTED,"Private copy source requires an original reported size"))
+        if(size !in 0..(4L*1024*1024*1024) || original.source.location !is Location.Local || original.offsetBytes!=0L || original.maxObservedBytes!=Math.addExact(size,1L))
+            throw ManagedInputFailure(Failure(FailureCode.INVALID_INPUT,"Exact private source size plus EOF allowance required"))
+        return prepareActual(size,retain,{}) { input, producer ->
+            var primary:Throwable?=null
+            try {
+                val opened=BackendFileWorkspace(registry).openReadPrivateStrict(original,admission) { actual ->
+                    synchronized(monitor){check(input.sourceReader==null);input.sourceReader=actual}
+                }
+                if(opened is Outcome.Failed)throw ManagedInputFailure(opened.failure)
+                val reader=checkNotNull(input.sourceReader);val bytes=ByteArray(32768);var count=0L
+                try {
+                    while(true){
+                        currentCoroutineContext().ensureActive()
+                        val requested=minOf(bytes.size.toLong(),original.maxObservedBytes-count).toInt()
+                        check(requested>0)
+                        val n=reader.read(bytes,0,requested)
+                        if(n == -1)break
+                        if(n !in 1..requested || n.toLong()>size-count)throw ManagedInputFailure(Failure(FailureCode.CHANGED,"Private copy source count changed"))
+                        var offset=0
+                        while(offset<n){val written=producer.write(bytes,offset,n-offset);check(written in 1..n-offset);offset+=written}
+                        count+=n
+                    }
+                }finally{bytes.fill(0)}
+                val receipt=when(val finished=reader.finish()){
+                    is Outcome.Failed->throw ManagedInputFailure(finished.failure)
+                    is Outcome.Success->finished.value
+                }
+                if(count!=size||receipt.id!=reader.id||receipt.request!=original||receipt.observedBytes!=size||!receipt.eofObserved||!receipt.checks.containsAll(StrictReadCheck.entries))
+                    throw ManagedInputFailure(Failure(FailureCode.CHANGED,"Original private copy EOF/finish evidence unavailable"))
+            }catch(failure:Throwable){primary=failure;throw failure}
+            finally{
+                withContext(NonCancellable){withContext(Dispatchers.IO){
+                    input.sourceReader?.let { actual ->
+                        try {
+                            when(val closed=actual.closeAndJoin()){
+                                is Outcome.Failed->throw ContentCloseException(closed.failure)
+                                is Outcome.Success->check(actual.snapshot().state==StrictReadState.CLOSED)
+                            }
+                        }catch(cleanup:Throwable){if(primary==null)throw cleanup else primary!!.addSuppressed(cleanup)}
+                    }
+                }}
+            }
+        }
+    }
+    private suspend fun prepareActual(maxBytes:Long,retain:(ManagedInputPreparation)->Unit,wipe:()->Unit,
+        write:suspend(Preparation,ManagedInputProducer)->Unit):PreparedManagedInput {
+        try { compactDisposed() } catch(primary:Throwable){wipe();throw primary}
         val input = try { synchronized(monitor) {
             check(!stopped && session != null)
             if (preparations.size >= 64) throw ManagedInputFailure(Failure(FailureCode.UNSUPPORTED, "Managed input custody capacity reached"))
-            Preparation().also { preparations[it] = Unit }
-        } } catch (primary: Throwable) { owned.fill(0); throw primary }
+            val reserved=preparations.keys.sumOf{it.reservedBytes}
+            if(maxBytes>4L*1024*1024*1024-reserved)throw ManagedInputFailure(Failure(FailureCode.UNSUPPORTED,"Original managed input byte capacity reached"))
+            Preparation(maxBytes).also { preparations[it] = Unit }
+        } } catch (primary: Throwable) { wipe(); throw primary }
         try { retain(input) } catch (primary: Throwable) {
             // Literal no-task/no-journal/no-native state. No effect has been dispatched.
             synchronized(monitor) { check(input.task == null && input.producer == null); preparations.remove(input) }
-            owned.fill(0); throw primary
+            wipe(); throw primary
         }
         val negative = currentCoroutineContext().negativeRetirementContext()
         val task = try { scope.async(context = negative + ManagedPreparationContext(this), start = CoroutineStart.LAZY) {
@@ -252,19 +317,14 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
                 currentCoroutineContext().ensureActive()
                 change {
                     check(!rows.containsKey(input.ref) && rows.size < 64)
-                    rows[input.ref] = ManagedInputRecord(input.ref, input.rawName, owned.size.toLong(), ManagedInputPhase.PRODUCING)
+                    rows[input.ref] = ManagedInputRecord(input.ref, input.rawName, maxBytes, ManagedInputPhase.PRODUCING)
                 } // Actual durable PRODUCING commit BEFORE native registration/CREATE.
                 synchronized(monitor) { input.phase = ManagedPreparationPhase.PRODUCING }
                 val producer = checkNotNull(session).beginProducing(this@ManagedInputController,
-                    input.productionTicket, input.rawName, owned.size.toLong()) { actual ->
+                    input.productionTicket, input.rawName, maxBytes) { actual ->
                     synchronized(monitor) { check(input.producer == null); input.producer = actual }
                 }
-                var offset = 0
-                while (offset < owned.size) {
-                    currentCoroutineContext().ensureActive()
-                    val n = producer.write(owned, offset, minOf(32768, owned.size - offset))
-                    check(n in 1..minOf(32768, owned.size - offset)); offset += n
-                }
+                write(input, producer)
                 currentCoroutineContext().ensureActive()
                 val actual = producer.seal()
                 val exposed = ManagedInputSeal(input.ref, actual.source, actual.sha256, actual.sizeBytes)
@@ -283,15 +343,15 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
                     catch (_: Throwable) { primary.addSuppressed(ContentCloseException(failed("Managed preparation journal acknowledgement held"))) }
                 }
                 throw primary
-            } finally { owned.fill(0) }
+            } finally { wipe() }
         } } catch (primary: Throwable) {
-            owned.fill(0)
+            wipe()
             synchronized(monitor) { input.taskAllocationUnknown = true; input.phase = ManagedPreparationPhase.UNKNOWN; input.failure = failed("Managed task allocation unconfirmed") }
             throw primary
         }
         val abort = synchronized(monitor) { input.task = task; stopped || input.abortRequested }
         // A cancelled LAZY task never enters its body/finally. Completion still wipes its copy.
-        task.invokeOnCompletion { owned.fill(0) }
+        task.invokeOnCompletion { wipe() }
         if (abort) task.cancel() else task.start()
         return try { task.await() } catch (primary: Throwable) {
             task.cancel()
@@ -346,6 +406,16 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
             throw ManagedInputFailure(Failure(FailureCode.CHANGED, "Original managed input is already claimed or uncertain"))
         actual.selecting = true
         actual.ref to checkNotNull(actual.committedSeal)
+    }
+    fun inspectSelected(admission:ManagedInputAdmission):DirectoryEntry {
+        val actual=synchronized(monitor){
+            val input=admission as? ManagedInputController.Preparation?:error("Foreign managed selection")
+            check(preparations.containsKey(input)&&input.selecting&&rows[input.ref]?.phase==ManagedInputPhase.SEALED);input
+        }
+        return when(val inspected=checkNotNull(actual.producer).inspectSealedEntry()){
+            is Outcome.Failed->throw ManagedInputFailure(inspected.failure)
+            is Outcome.Success->inspected.value
+        }
     }
     fun releaseUncommittedSelection(admission: ManagedInputAdmission) = synchronized(monitor) {
         val actual = admission as? ManagedInputController.Preparation ?: return@synchronized
@@ -550,6 +620,11 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
                 if(closed is Outcome.Failed)inputFailure=inputFailure?:closed.failure
                 if(input.dispositionPublicationFailed || input.discardReceipt==null || disposition.snapshot().state!=PrivateDispositionState.DISPOSED)
                     inputFailure=inputFailure?:failed("Original managed disposition publication is unconfirmed")
+            }
+            val source=synchronized(monitor){input.sourceReader}
+            if(source!=null){
+                val result=source.closeAndJoin()
+                if(result is Outcome.Failed)inputFailure=inputFailure?:result.failure
             }
             val producer = synchronized(monitor) { input.producer }
             if (producer != null && disposition==null) {

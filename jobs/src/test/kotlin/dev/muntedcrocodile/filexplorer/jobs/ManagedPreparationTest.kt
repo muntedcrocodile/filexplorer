@@ -12,6 +12,15 @@ import java.util.concurrent.Executors
 import kotlin.coroutines.CoroutineContext
 
 class ManagedPreparationTest {
+    private class ProductionFence(val caller:Thread,val ready:java.util.concurrent.CountDownLatch,
+        val captured:java.util.concurrent.atomic.AtomicReference<ManagedInputPreparation>):
+        ThreadContextElement<Unit>,kotlin.coroutines.AbstractCoroutineContextElement(Key),NegativeRetirementContext {
+        companion object Key:CoroutineContext.Key<ProductionFence>
+        override fun updateThreadContext(context:CoroutineContext){
+            if(Thread.currentThread()!==caller&&captured.get()!=null)check(ready.await(5,java.util.concurrent.TimeUnit.SECONDS))
+        }
+        override fun restoreThreadContext(context:CoroutineContext,oldState:Unit){}
+    }
     private suspend fun fixture(action: suspend (DurableJobEngine, OwnedFileJobJournal, BackendFileWorkspace) -> Unit) {
         val root = Files.createTempDirectory("managed-preparation-")
         val gate = PrivateIoGate.open {}
@@ -74,6 +83,8 @@ class ManagedPreparationTest {
             var callbacks = 0
             val files = BackendFileWorkspace(registry, engine)
             assertEquals(FailureCode.UNSUPPORTED, (files.prepareManagedInput(byteArrayOf(1)) { callbacks++ } as Outcome.Failed).failure.code)
+            val source=StrictReadRequest(SourceObject(Location.Local(AbsolutePath("/unused/private-source")),ObjectEvidence("object","revision",Metadata.Reported(0L))),1)
+            assertEquals(FailureCode.UNSUPPORTED,(files.prepareManagedInputFrom(source,object:PrivateReadAdmission{}){callbacks++} as Outcome.Failed).failure.code)
             assertEquals(0, callbacks); assertTrue((engine.jobs() as Outcome.Success).value.isEmpty())
         } finally { engine?.shutdown(); Files.walk(root).use { it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists) } }
     }
@@ -88,18 +99,25 @@ class ManagedPreparationTest {
                     Unit
                 }
             }
-            val parent = SupervisorJob(); val callerScope = CoroutineScope(parent + dispatcher)
+            val parent = SupervisorJob()
             val actual = java.util.concurrent.atomic.AtomicReference<ManagedInputPreparation>()
+            val releaseProducer=java.util.concurrent.CountDownLatch(1)
+            val callerThread=executor.submit<Thread>{Thread.currentThread()}.get(5,java.util.concurrent.TimeUnit.SECONDS)
+            val callerScope = CoroutineScope(parent + dispatcher + ProductionFence(callerThread,releaseProducer,actual))
             val caller = callerScope.launch {
                 engine.prepareManagedInput("discarded actual return".toByteArray()) {
                     actual.set(it); synchronized(lock) { held = true }
                 }
             }
+            // Queued behind the original caller. The producer cannot finish until that
+            // caller has suspended in await and this exact executor runs the fence.
+            executor.execute{releaseProducer.countDown()}
             try {
                 withTimeout(5000) { while (actual.get()?.snapshot()?.phase != ManagedPreparationPhase.SEALED) delay(2) }
                 assertFalse(caller.isCompleted)
                 caller.cancel()
             } finally {
+                releaseProducer.countDown()
                 synchronized(lock) { held = false; while (true) executor.execute(pending.poll() ?: break) }
                 withTimeout(5000) { caller.cancelAndJoin() }
                 parent.cancel(); executor.shutdown()

@@ -100,5 +100,10 @@ internal data class JobJournalImage(val jobs: List<WorkJob>, val managedInputs: 
         require(disposedInputs.none { history -> managedInputs.any { it.ref==history.original.ref || it.rawName==history.original.rawName || it.source==history.original.source } })
         disposedInputs.forEach { it.validate(jobs) }
         managedInputs.forEach { it.validate(jobs) }
+        for(job in jobs)if(job.request is OperationRequest.Copy&&job.items.any{it.editorInput!=null}){
+            val input=checkNotNull(job.items.single().editorInput)
+            require(job.request.sources==listOf(SourceObject(input.location,input.evidence)))
+            require((managedInputs+disposedInputs.map{it.original}).single{it.jobId==job.id}.source==job.request.sources.single())
+        }
     }
 }

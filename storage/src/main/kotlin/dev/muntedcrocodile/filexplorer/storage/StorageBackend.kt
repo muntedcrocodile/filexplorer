@@ -174,6 +174,11 @@ interface JobControlPort {
     suspend fun submit(request: OperationRequest): Outcome<JobId>
     suspend fun prepareManagedInput(bytes: ByteArray, retain: (ManagedInputPreparation) -> Unit): Outcome<PreparedManagedInput> =
         Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Managed input preparation unavailable"))
+    /** Distinct managed production from the exact live private source grant; no path
+     * adoption. Requires actual EOF/finish and typed source retirement before sealing. */
+    suspend fun prepareManagedInputFrom(request: StrictReadRequest, admission: PrivateReadAdmission,
+        retain: (ManagedInputPreparation) -> Unit): Outcome<PreparedManagedInput> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Private source managed preparation unavailable"))
     suspend fun submitManagedInput(request: OperationRequest, admission: ManagedInputAdmission): Outcome<JobId> =
         Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Managed input admission unavailable"))
     /** SAME live issuer validates its retained sealed native producer. Facts returned by

@@ -22,6 +22,11 @@ class BackendFileWorkspace(
         val owned = bytes.copyOf() // BEFORE first dispatch; never retain the caller's array.
         return try { withContext(io) { jobPort.prepareManagedInput(owned, retain) } } finally { owned.fill(0) }
     }
+    override suspend fun prepareManagedInputFrom(request:StrictReadRequest,admission:PrivateReadAdmission,
+        retain:(ManagedInputPreparation)->Unit):Outcome<PreparedManagedInput> {
+        val owned=try{request.owned()}catch(_:IllegalArgumentException){return Outcome.Failed(Failure(FailureCode.INVALID_INPUT,"Invalid private copy source request"))}
+        return withContext(io){jobPort.prepareManagedInputFrom(owned,admission,retain)}
+    }
     override suspend fun submitManagedInput(request: OperationRequest, admission: ManagedInputAdmission): Outcome<JobId> {
         val owned = try { request.freezeObservedPath() }
         catch (_: IllegalArgumentException) { return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Invalid bounded managed request")) }

@@ -95,7 +95,14 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
                 if (request.expectedDestinationDirectory != null) fail(FailureCode.INVALID_INPUT, "Choose strong binding OR observed parent; neither is ignored")
                 expectedSources = request.sources; outputParent = request.destinationDirectory
                 creationPlan = creation(outputParent, c.outputInterpretation, c.limits.maxBytes)
-                c.sources.forEach { need(it.location, ObservedPathVerb.READ) }
+                if(managedInput!=null){
+                    if(request.sources!=listOf(SourceObject(managedInput.location,managedInput.evidence))||c.sources.isNotEmpty()||request.destinationRawName==null)
+                        fail(FailureCode.INVALID_INPUT,"Managed Copy input is separately catalog-bound; observed consent chooses only output")
+                    if(creationPlan.method==ObservedCreationMethod.SPLIT_FRESH)fail(FailureCode.UNSUPPORTED,"Managed Copy requires an actual owned/streamed output")
+                    input=managedInput
+                    if((input.evidence.sizeBytes.valueOrNull()?:Long.MAX_VALUE)>c.limits.maxBytes/3)
+                        fail(FailureCode.UNSUPPORTED,"Managed prehash/copy/readback exceeds chosen budget")
+                }else c.sources.forEach { need(it.location, ObservedPathVerb.READ) }
             }
             is OperationRequest.Create -> {
                 if (request.expectedParent != null || request.kind != CreationKind.EMPTY_FILE) fail(FailureCode.UNSUPPORTED, "Observed Create is empty-file only with explicit observed parent")
@@ -135,7 +142,7 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
             }
             else -> fail(FailureCode.UNSUPPORTED, "Observed mode not supported for this operation")
         }
-        if (expectedSources != c.sources.map { SourceObject(it.location, it.expected.evidence) }) fail(FailureCode.INVALID_INPUT, "Consent must exactly preserve original request addresses/evidence")
+        if (!(request is OperationRequest.Copy && managedInput!=null) && expectedSources != c.sources.map { SourceObject(it.location, it.expected.evidence) }) fail(FailureCode.INVALID_INPUT, "Consent must exactly preserve original request addresses/evidence")
         if (outputParent != c.parent?.location) fail(FailureCode.INVALID_INPUT, "Exact separately observed chosen parent required")
         c.parent?.let {
             val actual = checked(ObservedPathSource(it.location, it.expected))
@@ -149,7 +156,7 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
         }
         if (request is OperationRequest.Copy && knownBytes > c.limits.maxBytes / 2) fail(FailureCode.UNSUPPORTED, "Source plus mandatory output readback exceeds chosen byte budget")
         return (if (c.sources.isEmpty()) listOf<ObservedPathSource?>(null) else c.sources).map { source ->
-            WorkItem(ItemSnapshot(ItemId(UUID.randomUUID().toString()), source?.location, null, ItemState.PENDING, 0,
+            WorkItem(ItemSnapshot(ItemId(UUID.randomUUID().toString()), source?.location ?: input?.location, null, ItemState.PENDING, 0,
                 input?.evidence?.sizeBytes?.valueOrNull() ?: source?.expected?.evidence?.sizeBytes?.valueOrNull(), null, emptyList(), emptyList()), editorInput = input,
                 observedCreation = creationPlan, observedReplacementPlan = if (request is OperationRequest.Copy || request is OperationRequest.ReplaceContent)
                     replacementPlan(c.outputInterpretation, c.limits.maxBytes) else null)
@@ -266,6 +273,9 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
         return entries.singleOrNull()
     }
     private suspend fun destination(job: WorkJob, item: WorkItem, source: ObservedPathSource, name: String): ObservedPathSource? {
+        return destinationSource(job,item,SourceObject(source.location,source.expected.evidence),name)
+    }
+    private suspend fun destinationSource(job:WorkJob,item:WorkItem,source:SourceObject,name:String):ObservedPathSource? {
         val found = named(job, name)
         if (item.replacement != null) {
             val expected = item.observedReplacement ?: fail(FailureCode.CHANGED, "Observed conflict metadata was not retained")
@@ -276,7 +286,7 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
         val offered = ObservedPathSource(found.location, PathObservation.from(found), consent(job.request).outputInterpretation)
         save {
             item.observedReplacement = offered
-            job.conflicts += JobConflict(ConflictId(UUID.randomUUID().toString()), SourceObject(source.location, source.expected.evidence),
+            job.conflicts += JobConflict(ConflictId(UUID.randomUUID().toString()), source,
                 ObservedObject(found.location, found.evidence), offered)
         }
         fail(FailureCode.CONFLICT, "Destination exists; explicit exact observed conflict choice required", found.location)
@@ -343,7 +353,8 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
             c.parent?.let { c.outputInterpretation !in backend(it.location).observedPathInterpretations() } == true)
             fail(FailureCode.UNSUPPORTED, "Saved interpretation no longer available; no fallback")
         when (val request = job.request) {
-            is OperationRequest.Copy -> copy(job, item, consent(request).sources[index], request.options)
+            is OperationRequest.Copy -> if(item.editorInput!=null)copyManaged(job,item,request)
+                else copy(job, item, consent(request).sources[index], request.options, request.destinationRawName)
             is OperationRequest.Create -> copy(job, item, null, TransferOptions(CopyVerification.SHA256_READ_BACK, false, false), request.rawName)
             is OperationRequest.ReplaceContent -> replace(job, item, request)
             is OperationRequest.Delete -> {
@@ -461,8 +472,28 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
         }
         complete(item)
     }
+    private suspend fun copyManaged(job:WorkJob,item:WorkItem,request:OperationRequest.Copy){
+        val input=checkNotNull(item.editorInput)
+        if(managedInputCheck?.invoke(job,input)!=true||request.sources!=listOf(SourceObject(input.location,input.evidence))||consent(request).sources.isNotEmpty())
+            fail(FailureCode.AMBIGUOUS_OUTCOME,"Original managed Copy consumer unavailable; no fallback")
+        val name=item.name?:checkNotNull(request.destinationRawName);raw(name)
+        strongInput(job,input);checkedParent(job)
+        val hash=MessageDigest.getInstance("SHA-256");var bytes=0L
+        inputReader(job,input).useJobInput { reader ->
+            val buffer=ByteArray(32768)
+            try{while(true){val n=read(job,item,reader,buffer);if(n<0)break;hash.update(buffer,0,n);bytes+=n}}finally{buffer.fill(0)}
+        }
+        strongInput(job,input)
+        if(bytes!=input.evidence.sizeBytes.valueOrNull())fail(FailureCode.CHANGED,"Original managed Copy size changed")
+        val replacing=destinationSource(job,item,request.sources.single(),name)
+        if(replacing!=null&&item.observedReplacementPlan?.method!=ObservedReplacementMethod.OWNED_HANDLE)
+            fail(FailureCode.UNSUPPORTED,"Selected managed Copy replacement requires an owned target handle")
+        checkpoint(item,input,replacing?.let{ObservedObject(it.location,it.expected.evidence)})
+        streamCopy(job,item,null,request.options,name,checkNotNull(item.observedCreation),replacing,input,digest(hash))
+        strongInput(job,input)
+    }
     private suspend fun streamCopy(job: WorkJob, item: WorkItem, source: ObservedPathSource?, options: TransferOptions,
-        name: String, plan: ObservedCreationPlan, replacing: ObservedPathSource? = null) {
+        name: String, plan: ObservedCreationPlan, replacing: ObservedPathSource? = null, managed:ObservedObject?=null, managedDigest:Digest?=null) {
         val c = consent(job.request)
         val owned = replacing != null || plan.method == ObservedCreationMethod.OWNED_HANDLE_CREATE_IF_ABSENT
         if (if (owned) c.outputInterpretation !in ownedKinds else c.outputInterpretation != ObservedPathInterpretation.DAV_NON_COLLECTION_REPRESENTATION)
@@ -493,7 +524,7 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
                 if (owned) "Owned remote progress counts acknowledged application payload, not wire transfer, snapshot or persistence" else "Stream progress counts request-body sink accepted bytes, not wire transfer or persistence") }
             need(chosen.location, ObservedPathVerb.READ, verb)
             source?.let { need(it.location, ObservedPathVerb.READ); file(it) }
-            if (source != null) backend(source.location).openReadObserved(source).get().useJobInput { input ->
+            if (source != null || managed!=null) (if(managed!=null)inputReader(job,managed) else backend(checkNotNull(source).location).openReadObserved(source).get()).useJobInput { input ->
                 val buffer = ByteArray(65536)
                 while (true) {
                     val n = read(job, item, input, buffer); if (n < 0) break
@@ -504,6 +535,11 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
                 }
             }
             source?.let { file(it, afterRead = true) }
+            managed?.let {
+                strongInput(job,it)
+                if(count!=it.evidence.sizeBytes.valueOrNull()||digest(hash.clone() as MessageDigest)!=managedDigest)
+                    fail(FailureCode.CHANGED,"Managed Copy bytes differ from original prehash")
+            }
             need(chosen.location, ObservedPathVerb.READ, verb)
             result = writer.finish().result
             running(job)

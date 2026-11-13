@@ -211,7 +211,7 @@ class DurableJobEngine private constructor(
                         job.items.filter { it.snapshot.state !in settledItems }.forEach { it.snapshot = it.snapshot.copy(state = ItemState.CANCELLED) }
                     }
                 }
-                journal.save(JournalCodec.encodeImage(JobJournalImage(records, managed, image.disposedInputs,image.effects),if(effects!=null||image.effects.isNotEmpty())11 else 10))
+                journal.save(JournalCodec.encodeImage(JobJournalImage(records, managed, image.disposedInputs,image.effects,image.requiresEffectCustody),if(image.jobs.any{(it.request as? OperationRequest.Copy)?.destinationRawName!=null})12 else if(effects!=null||image.effects.isNotEmpty())11 else 10))
                 DurableJobEngine(registry, journal, policy, records, managed, factory, image.disposedInputs,effects,image.effects).also {
                     opened = it
                     onOwnerOpened(it) // synchronous custody publication BEFORE native catalog/wake/return
@@ -237,7 +237,7 @@ class DurableJobEngine private constructor(
         if (!permitClosingCapture || unusable) requireUsable()
         val canonical = records.mapValues { canonicalOperationRequest(it.value.request) }
         val addresses = addressKeys()
-        try { journal.save(JournalCodec.encodeImage(JobJournalImage(records.values.toList(), managedInputs.values.toList(), disposedInputs.toList(),effectRecords.values.toList()),if(effectFactory!=null||effectRecords.isNotEmpty())11 else 10)) }
+        try { journal.save(JournalCodec.encodeImage(JobJournalImage(records.values.toList(), managedInputs.values.toList(), disposedInputs.toList(),effectRecords.values.toList(),effectFactory!=null),if(records.values.any{(it.request as? OperationRequest.Copy)?.destinationRawName!=null})12 else if(effectFactory!=null||effectRecords.isNotEmpty())11 else 10)) }
         catch (e: Exception) { if (workerFailure == null) workerFailure = e; unusable = true; observedStreams.abortAll(); throw JournalFault(e) }
         committedRequests = canonical; confirmedAddresses = addresses
         confirmedDispositions = dispositionReceipts(managedInputs.values.toList(),disposedInputs)
@@ -275,6 +275,12 @@ class DurableJobEngine private constructor(
     override suspend fun prepareManagedInput(bytes: ByteArray, retain: (ManagedInputPreparation) -> Unit): Outcome<PreparedManagedInput> = port {
         val actual = managedController ?: reject(FailureCode.UNSUPPORTED, "Actual native managed catalog is not installed")
         actual.prepare(bytes, retain)
+    }
+    override suspend fun prepareManagedInputFrom(request:StrictReadRequest,admission:PrivateReadAdmission,
+        retain:(ManagedInputPreparation)->Unit):Outcome<PreparedManagedInput> = port {
+        mutex.withLock{requireUsable()}
+        val actual=managedController?:reject(FailureCode.UNSUPPORTED,"Original native managed catalog unavailable")
+        actual.prepareFrom(request,admission,registry,retain)
     }
     override suspend fun managedInputs(): Outcome<List<ManagedInputStatus>> = mutex.withLock {
         val live = managedController?.inspection().orEmpty().associateBy { it.ref }
@@ -328,8 +334,12 @@ class DurableJobEngine private constructor(
                 val controller = managedController ?: reject(FailureCode.UNSUPPORTED, "Original native managed catalog unavailable")
                 val selected = controller.selected(admission).second
                 managedSelection = admission
-                val replace = owned as? OperationRequest.ReplaceContent ?: reject(FailureCode.UNSUPPORTED, "Managed admission currently requires exact ReplaceContent")
-                if (replace.stagedContent != selected.source.location) reject(FailureCode.CHANGED, "Managed input differs from exact requested staged content")
+                when(owned){
+                    is OperationRequest.ReplaceContent -> if(owned.stagedContent!=selected.source.location)reject(FailureCode.CHANGED,"Managed input differs from exact requested staged content")
+                    is OperationRequest.Copy -> if(owned.sources!=listOf(selected.source)||owned.destinationRawName==null||owned.options.copyVerification!=CopyVerification.SHA256_READ_BACK)
+                        reject(FailureCode.CHANGED,"Managed Copy requires its exact single source, explicit output name and SHA-256 readback")
+                    else -> reject(FailureCode.UNSUPPORTED,"Managed admission requires exact ReplaceContent or single regular Copy")
+                }
                 if (!backend(selected.source.location).supportsPrivateOwnedStrictRead()) reject(FailureCode.UNSUPPORTED, "Genuine private owned reader unavailable; no queue effects")
                 managed = ObservedObject(selected.source.location, selected.source.expected)
             } else {
@@ -438,7 +448,14 @@ class DurableJobEngine private constructor(
         if (sources.size > 10_000) reject(FailureCode.INVALID_INPUT, "Too many items for bounded journal")
         if (sources.map { it.location }.distinct().size != sources.size) reject(FailureCode.INVALID_INPUT, "Duplicate source locations")
         val plan = try { when (request) {
-            is OperationRequest.Copy, is OperationRequest.Move -> RecursivePlanner(registry, capturedPolicy.recursiveLimits).build(sources)
+            is OperationRequest.Copy, is OperationRequest.Move -> if(managed!=null){
+                val entry=checkNotNull(managedController).inspectSelected(checkNotNull(admission))
+                if(sources!=listOf(SourceObject(entry.location,entry.evidence))||entry.metadata.type!=Metadata.Reported(EntryType.REGULAR_FILE))
+                    reject(FailureCode.CHANGED,"Managed plan differs from actual sealed regular source")
+                RecursivePlan(listOf(PlannedNode(0,null,0,sources.single(),entry.rawName,EntryType.REGULAR_FILE,
+                    entry.metadata.mode,entry.metadata.modified,null,entry.metadata.owner,entry.metadata.group)),capturedPolicy.recursiveLimits,
+                    checkNotNull(entry.metadata.sizeBytes.valueOrNull()),0)
+            }else RecursivePlanner(registry, capturedPolicy.recursiveLimits).build(sources)
             is OperationRequest.Delete -> request.consent.recursiveScope?.let { scope ->
                 if (scope.size > capturedPolicy.recursiveLimits.maxItems || scope.map { it.location }.distinct().size != scope.size)
                     reject(FailureCode.INVALID_INPUT, "Recursive consent has duplicate or excessive members")
@@ -449,6 +466,10 @@ class DurableJobEngine private constructor(
             }
             else -> null
         } } catch (e: PlanFailure) { throw Rejected(e.failure) }
+        (request as? OperationRequest.Copy)?.destinationRawName?.let {
+            if(plan?.nodes?.singleOrNull()?.type != EntryType.REGULAR_FILE)
+                reject(FailureCode.UNSUPPORTED,"Explicit Copy output name requires one regular source; no effects")
+        }
         val parent = when (request) {
             is OperationRequest.Copy -> request.destinationDirectory
             is OperationRequest.Move -> request.destinationDirectory
@@ -999,7 +1020,7 @@ class DurableJobEngine private constructor(
         val entry = inspectJobInput(job, source)
         if (entry.metadata.type.valueOrNull() != EntryType.REGULAR_FILE)
             reject(FailureCode.UNSUPPORTED, "This transfer slice handles regular files only; links/directories are retained", source.location)
-        if (item.name == null) change { item.name = entry.rawName }
+        if (item.name == null) change { item.name = (job.request as? OperationRequest.Copy)?.destinationRawName ?: entry.rawName }
         destination(job, item, source, parent)
         val dest = backend(parent)
         if (item.snapshot.checkpoint == null) change {
@@ -1282,7 +1303,7 @@ class DurableJobEngine private constructor(
                 if (item.intent != null) reject(FailureCode.AMBIGUOUS_OUTCOME, "Unresolved tree mutation intent cannot be replayed", node.source.location)
                 change { item.snapshot = item.snapshot.copy(state = ItemState.RUNNING) }
                 val source = withEffectUnit(job,item){
-                    plannedSource(job,node).also{if(node.type==EntryType.DIRECTORY)sourceDirectory(job,node)else inspect(it)}
+                    plannedSource(job,node).also{if(node.type==EntryType.DIRECTORY)sourceDirectory(job,node)else inspectJobInput(job,it)}
                 }
                 if (job.request is OperationRequest.Delete) {
                     for (child in plan.nodes.filter { it.parent == node.index }) executeNode(child)

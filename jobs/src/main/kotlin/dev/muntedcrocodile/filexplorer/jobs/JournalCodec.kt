@@ -39,13 +39,14 @@ internal object JournalCodec {
     fun encode(jobs: List<WorkJob>, version: Int = 10): ByteArray = encodeImage(JobJournalImage(jobs, emptyList()), version)
     fun encodeImage(image: JobJournalImage, version: Int = 10): ByteArray {
         val jobs = image.jobs
+        require(version >= 12 || jobs.none { (it.request as? OperationRequest.Copy)?.destinationRawName != null }) { "Cannot drop explicit Copy output name" }
         image.validate()
         require(version>=11||(image.effects.isEmpty()&&!image.requiresEffectCustody)) { "Cannot discard original job effect custody into an older envelope" }
         require(version >= 10 || (image.disposedInputs.isEmpty()&&image.managedInputs.all { it.discardAcceptedAt==null&&it.discardCompletedAt==null })) { "Cannot drop actual disposition acknowledgements into an older schema" }
         require(version >= 9 || image.managedInputs.isEmpty()) { "Cannot drop managed catalog into an older schema" }
         require(version >= 5 || jobs.none { it.request.observedPathConsent() != null }) { "Cannot drop observed-path authority into an older schema" }
         require(version >= 6 || jobs.none(::hasV6Facts)) { "Cannot discard v6 interpretation/stream facts" }
-        require(version in 3..11) // v3/v4 writers retained for exact migration regression fixtures only.
+        require(version in 3..12) // v3/v4 writers retained for exact migration regression fixtures only.
         require(version >= 7 || jobs.none(::hasV7Facts)) { "Cannot discard v7 owned method/interpretation authority" }
         require(version >= 8 || jobs.none(::hasV8Facts)) { "Cannot discard v8 parent-risk consent" }
         validate(jobs)
@@ -53,7 +54,7 @@ internal object JournalCodec {
             override fun write(b: Int) { require(count.toLong() + 33 <= 64L * 1024 * 1024); super.write(b) }
             override fun write(b: ByteArray, off: Int, len: Int) { require(count.toLong() + len + 32 <= 64L * 1024 * 1024); super.write(b, off, len) }
         }.also { bytes -> Out(DataOutputStream(bytes), version).apply {
-            n(version); list(jobs) { job ->
+            n(version); if(version>=12)b(image.requiresEffectCustody||image.effects.isNotEmpty()); list(jobs) { job ->
                 s(job.id.value); request(job.request); s(job.guarantee.name); s(job.state.name)
                 list(job.items) { item ->
                     val v = item.snapshot
@@ -109,7 +110,8 @@ internal object JournalCodec {
         return In(DataInputStream(ByteArrayInputStream(payload))).run {
             val version = n()
             this.version = version
-            require(version in 1..11) { "Unsupported journal version" }
+            require(version in 1..12) { "Unsupported journal version" }
+            val requiresEffects=if(version>=12)b()else version>=11
             val jobs = list {
                 val id = JobId(s()); val request = request(version); val guarantee = MutationGuarantee.valueOf(s()); val state = JobState.valueOf(s())
                 val items = list {
@@ -150,7 +152,7 @@ internal object JournalCodec {
             validate(jobs)
             require(version >= 7 || jobs.none(::hasV7Facts)) { "New authority in older journal" }
             require(version >= 8 || jobs.none(::hasV8Facts)) { "Parent-risk authority in older journal" }
-            JobJournalImage(jobs, managed, disposed, effects,version>=11).also { it.validate() }
+            JobJournalImage(jobs, managed, disposed, effects,requiresEffects).also { it.validate() }
         }
     }
     private val parentRiskChecks = setOf(ObservedPathCheck.DAV_PARENT_SUBSTITUTION_RISK_ACCEPTED, ObservedPathCheck.DAV_PARENT_CREATION_TIME_CHANGED_AFTER_ACK)
@@ -230,7 +232,11 @@ internal object JournalCodec {
                     is OperationRequest.ReplaceContent -> { require(!request.requireAtomic && observedConsent.parent != null); listOf(request.source) }
                     else -> error("Observed request outside file scope")
                 }
-                require(selected == observedConsent.sources.map { SourceObject(it.location, it.expected.evidence) })
+                val managedCopy=job.request is OperationRequest.Copy && job.items.singleOrNull()?.editorInput!=null
+                if(managedCopy){
+                    require(observedConsent.sources.isEmpty()&&selected==listOf(checkNotNull(job.items.single().editorInput).let{SourceObject(it.location,it.evidence)}))
+                    require(job.request.destinationRawName!=null)
+                }else require(selected == observedConsent.sources.map { SourceObject(it.location, it.expected.evidence) })
                 require(selected.map { it.location }.distinct().size == selected.size)
                 require(job.items.size == maxOf(1, selected.size))
                 require(job.items.map { it.snapshot.source } == if (selected.isEmpty()) listOf(null) else selected.map { it.location })
@@ -348,7 +354,7 @@ internal object JournalCodec {
         fun request(v: OperationRequest) { when (v) {
             is OperationRequest.Create -> { n(0); location(v.parent); s(v.rawName); s(v.kind.name); opt(v.expectedParent, ::binding) }
             is OperationRequest.Checksum -> { n(1); list(v.sources, ::source); s(v.algorithm.name) }
-            is OperationRequest.Copy -> { n(2); list(v.sources, ::source); location(v.destinationDirectory); options(v.options); opt(v.expectedDestinationDirectory, ::binding) }
+            is OperationRequest.Copy -> { n(2); list(v.sources, ::source); location(v.destinationDirectory); options(v.options); opt(v.expectedDestinationDirectory, ::binding); if(version>=12)opt(v.destinationRawName,::s) }
             is OperationRequest.Move -> { n(3); list(v.sources, ::source); location(v.destinationDirectory); options(v.options); opt(v.expectedDestinationDirectory, ::binding) }
             is OperationRequest.Rename -> { n(4); source(v.source); s(v.newRawName); opt(v.expectedParent, ::binding) }
             is OperationRequest.Delete -> { n(5); list(v.consent.sources, ::source); instant(v.consent.confirmedAt); opt(v.consent.recursiveScope) { list(it, ::source) } }
@@ -428,7 +434,7 @@ internal object JournalCodec {
         fun request(version: Int): OperationRequest { val request = when (n()) {
             0 -> OperationRequest.Create(location(), s(), CreationKind.valueOf(s()), if (version >= 3) opt(::binding) else null)
             1 -> OperationRequest.Checksum(list(::source), ChecksumAlgorithm.valueOf(s()))
-            2 -> OperationRequest.Copy(list(::source), location(), options(), if (version >= 3) opt(::binding) else null)
+            2 -> OperationRequest.Copy(list(::source), location(), options(), if (version >= 3) opt(::binding) else null, destinationRawName = if(version>=12)opt(::s)else null)
             3 -> OperationRequest.Move(list(::source), location(), options(), if (version >= 3) opt(::binding) else null)
             4 -> OperationRequest.Rename(source(), s(), if (version >= 3) opt(::binding) else null)
             5 -> OperationRequest.Delete(PermanentDeletionConsent(list(::source), instant(), if (version >= 3) opt { list(::source) } else null))

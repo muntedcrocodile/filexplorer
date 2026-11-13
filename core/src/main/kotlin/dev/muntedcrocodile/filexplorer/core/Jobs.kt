@@ -17,8 +17,22 @@ data class TransferOptions(
 enum class ChecksumAlgorithm { SHA256, SHA512 }
 sealed interface OperationRequest {
     data class Copy(val sources: List<SourceObject>, val destinationDirectory: Location, val options: TransferOptions = TransferOptions(),
-        val expectedDestinationDirectory: DirectoryBinding? = null, val observedPath: ObservedPathConsent? = null) : OperationRequest {
-        init { require(sources.isNotEmpty()) }
+        val expectedDestinationDirectory: DirectoryBinding? = null, val observedPath: ObservedPathConsent? = null,
+        /** Explicit output component for ONE regular source. Original source evidence/name
+         * is unchanged; this choice is part of the frozen durable request. */
+        val destinationRawName: String? = null) : OperationRequest {
+        init {
+            require(sources.isNotEmpty())
+            destinationRawName?.let { name ->
+                require(sources.size == 1 && name.length in 1..255 && name !in setOf(".", "..") &&
+                    name.none { it == '/' || it == '\u0000' } && name.toByteArray(Charsets.UTF_8).size <= 255)
+                val encoded = try { Charsets.UTF_8.newEncoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .encode(java.nio.CharBuffer.wrap(name)) } catch (_: java.nio.charset.CharacterCodingException) {
+                    throw IllegalArgumentException("Copy output name must be valid UTF-8")
+                }
+                require(encoded.remaining() <= 255)
+            }
+        }
     }
     /** Cross-backend moves ALWAYS require destination read-back SHA-256 and unchanged,
      * positively identified source before deletion, independent of copyVerification. */
