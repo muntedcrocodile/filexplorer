@@ -29,17 +29,27 @@ internal class SftpBackendLease(private val registry: OwnedIoRegistry, private v
     @Volatile private var failure: Failure? = null
     @Volatile var actual: SftpConnection? = null
         private set
+    @Volatile private var canonicalRetirement: (suspend () -> Unit)? = null
     init { registry.attach(slot) { OwnedIoCustodyFact(slot.id, backendId, kind, operationId, null,
         source, parent, attribution, phase, failure) } }
     fun attach(c: SftpConnection) { check(actual == null); actual = c; phase = ObservedReadState.OPEN }
+    /** Trusted backend binds its SAME already-reserved canonical owner BEFORE allocation.
+     * This is an actual issuer closure, never caller facts or a replacement pathname. */
+    fun bindCanonicalRetirement(retire: suspend () -> Unit) {
+        check(actual == null && canonicalRetirement == null); canonicalRetirement = retire
+    }
     fun failed() { failure = Failure(FailureCode.AMBIGUOUS_OUTCOME, "SFTP preflight/local retirement remains unconfirmed"); phase = ObservedReadState.CLOSE_FAILED }
     suspend fun close() = withContext(NonCancellable) { closing.withLock {
         if (phase == ObservedReadState.CLOSED) return@withLock
         if (phase == ObservedReadState.CLOSE_FAILED) throw SftpIoException(failure!!)
         phase = ObservedReadState.CLOSING
         try {
-            val c = actual ?: run { failed(); throw SftpIoException(failure!!) }
-            retireSftp(c)
+            val canonical = canonicalRetirement
+            if(canonical != null) canonical()
+            else {
+                val c = actual ?: run { failed(); throw SftpIoException(failure!!) }
+                retireSftp(c)
+            }
             phase = ObservedReadState.CLOSED; registry.closed(slot)
         } catch (error: Throwable) { failed(); throw error }
     } }

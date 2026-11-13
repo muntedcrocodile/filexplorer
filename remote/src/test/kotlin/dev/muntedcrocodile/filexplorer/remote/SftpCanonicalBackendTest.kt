@@ -78,13 +78,41 @@ class SftpCanonicalBackendTest {
         assertEquals(FailureCode.UNSUPPORTED,answer.failure.code);assertEquals(1,k.actuals.size);assertEquals(1,k.sockets.single().closes)
         assertTrue(b.inspectOwnedIo(10).ok().entries.isEmpty());assertEquals(0,k.credentials.get())
     }finally{b.close();k.teardown()}}
-    @Test fun unimplementedSelectedObservedPathsAndForeignStagesRefuseWithoutLegacyAllocation()=runBlocking{val k=Kit();val b=k.backend();try{
-        val obs=ObservedPathSource(k.location,PathObservation("chosen",ObjectEvidence(null,null),EntryMetadata()),ObservedPathInterpretation.SFTP_PATH_RESOLUTION)
-        assertTrue(b.observedPathCapabilities().isEmpty());assertTrue(b.observedPathInterpretations().isEmpty())
+    @Test fun strictInterpretationAndForeignStagesRefuseWithoutLegacyAllocation()=runBlocking{val k=Kit();val b=k.backend();try{
+        val obs=ObservedPathSource(k.location,PathObservation("chosen",ObjectEvidence(null,null),EntryMetadata()),ObservedPathInterpretation.REPORTED_REGULAR_FILE)
+        assertTrue(ObservedPathVerb.READ_OWNED in b.observedPathCapabilities());assertEquals(setOf(ObservedPathInterpretation.SFTP_PATH_RESOLUTION),b.observedPathInterpretations())
         assertEquals(FailureCode.UNSUPPORTED,(b.openReadObserved(obs,0) as Outcome.Failed).failure.code)
         assertEquals(FailureCode.UNSUPPORTED,(b.openReadOwnedObserved(ObservedReadRequest(obs,java.time.Instant.EPOCH,16)){fail("No legacy holder")} as Outcome.Failed).failure.code)
         assertEquals(FailureCode.UNSUPPORTED,(b.openCanonicalAnchor(k.location) as Outcome.Failed).failure.code)
         assertEquals(FailureCode.UNSUPPORTED,(b.openWrite(StagedObject(b.id,"foreign",k.location,ObjectEvidence(null,null)),null) as Outcome.Failed).failure.code)
         assertEquals(0,k.actuals.size);assertTrue(k.sockets.isEmpty());assertEquals(0,k.credentials.get())
     }finally{b.close();k.teardown()}}
+    @Test fun actualObservedReadOpeningRetainedBeforeAnyCanonicalConstructor()=runBlocking{val k=Kit();val b=k.backend();try{
+        val source=ObservedPathSource(k.location,PathObservation("chosen",ObjectEvidence(null,null),EntryMetadata()),ObservedPathInterpretation.SFTP_PATH_RESOLUTION)
+        var actual:OwnedObservedRead?=null
+        val result=b.openReadOwnedObserved(ObservedReadRequest(source,java.time.Instant.EPOCH,16)){kept->
+            actual=kept;assertEquals(ObservedReadState.OPENING,kept.snapshot().state)
+            assertEquals(kept.id,b.inspectOwnedIo(10).ok().entries.single().read!!.id)
+            kept.abort()
+        }
+        assertTrue(result is Outcome.Failed);assertEquals(ObservedReadState.CLOSED,actual!!.snapshot().state)
+        assertEquals(0,k.actuals.size);assertTrue(k.sockets.isEmpty());assertTrue(b.inspectOwnedIo(10).ok().entries.isEmpty())
+    }finally{b.close();k.teardown()}}
+    @Test fun cancelledWriterPreflightRetainsSameCanonicalOpeningBeforeAnyEffect()=runBlocking{val k=Kit()
+        val entered=CompletableDeferred<Unit>();val release=CompletableDeferred<Unit>()
+        val b=k.backend({withContext(NonCancellable){entered.complete(Unit);release.await()}})
+        val parent=ObservedPathDirectory(k.location,PathObservation("chosen",ObjectEvidence(null,null),EntryMetadata(type=Metadata.Reported(EntryType.DIRECTORY))))
+        val request=ObservedPathCreateRequest(parent,"new","original-operation",ObservedPathInterpretation.SFTP_PATH_RESOLUTION,32,64)
+        var caught:Throwable?=null;var retainedOutputs=0;val original=CancellationException("Original writer preflight caller")
+        try{
+            val caller=launch{try{b.openCreateObserved(request){retainedOutputs++};fail("Cancelled preflight")}catch(e:CancellationException){caught=e;throw e}}
+            withTimeout(3000){entered.await()};assertSame(k.actuals.single(),k.held.connections().single())
+            assertEquals(2,b.inspectOwnedIo(10).ok().entries.size) // same shared registry, conservative two actual owners
+            caller.cancel(original);release.complete(Unit);withTimeout(3000){caller.join()}
+            assertTrue(generateSequence(caught){it.cause}.any{it===original});assertEquals(0,retainedOutputs)
+            assertTrue(b.inspectOwnedIo(10).ok().entries.isEmpty());assertEquals(1,k.sockets.single().closes)
+            val fact=b.inspectCanonicalIo(10).ok().effects.single();assertEquals("original-operation",fact.request.operationId);assertNull(fact.returnedAddress)
+            assertEquals(0,k.credentials.get())
+        }finally{release.complete(Unit);b.close();k.teardown()}
+    }
 }
