@@ -70,6 +70,27 @@ class ManagedContentCatalogSession private constructor(internal val member: Priv
         if (admission is ManagedReadPermit && admission.consumer.session === this) admission.consumer.attach(admission, holder)
         return holder.open(retain)
     }
+    /** Parent-private post-DISPOSING-commit sink ONLY. This does not establish
+     * future-admission freeze, catalog settlement or original job-scope join. */
+    suspend fun disposeInput(catalog: Any, producer: ManagedInputProducer, dispositionTicket: Any,
+        retain: (ManagedInputDisposition) -> Unit): Outcome<Unit> {
+        if (currentCoroutineContext().fold(false) { denied, e -> denied || e is NegativeRetirementContext })
+            return Outcome.Failed(Failure(FailureCode.IO, "Cannot dispose managed input from an owned operation"))
+        val actual = synchronized(member.gate.monitor) {
+            // Pure exact identity gates, BEFORE actual owner/task/metadata work.
+            if (catalog !== actualCatalog || productions[producer.productionTicket] !== producer || producer.session !== this)
+                return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Original managed catalog/production unavailable"))
+            if (!producer.frozenForDisposal || producer.disposition != null)
+                return Outcome.Failed(Failure(FailureCode.IO, "Managed input is not confirmed frozen or disposition already attempted"))
+            ManagedInputDisposition(this, producer, dispositionTicket).also { producer.disposition = it }
+        }
+        return actual.start(retain)
+    }
+    internal fun dispositionConfirmed(producer: ManagedInputProducer, actual: ManagedInputDisposition) {
+        check(productions[producer.productionTicket] === producer && producer.disposition === actual && producer.frozenForDisposal)
+        producer.disposed = true
+        productions.remove(producer.productionTicket)
+    }
     internal fun validateOriginal() = validate(actualCatalog)
 }
 
@@ -82,6 +103,9 @@ class ManagedInputProducer internal constructor(internal val session: ManagedCon
     private var poisoned = false
     private var written = 0L
     private var seal: PrivateContentSeal? = null
+    internal var frozenForDisposal = false; private set
+    internal var disposition: ManagedInputDisposition? = null
+    internal var disposed = false
     internal fun requireSealed(): PrivateContentSeal { check(created && !poisoned); return checkNotNull(seal) }
     fun write(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size - offset): Int {
         bounds(bytes, offset, length); require(length in 1..32768)
@@ -140,10 +164,18 @@ class ManagedInputProducer internal constructor(internal val session: ManagedCon
     suspend fun freezeAndJoin(): Outcome<Unit> {
         if (currentCoroutineContext().fold(false) { denied, element -> denied || element is NegativeRetirementContext })
             return Outcome.Failed(Failure(FailureCode.IO, "Cannot retire a private producer/consumer from an owned operation"))
+        synchronized(session.member.gate.monitor) {
+            if (disposed) return Outcome.Failed(Failure(FailureCode.IO, "Managed input already disposed; no replay"))
+            if (frozenForDisposal) return Outcome.Success(Unit) // SAME actual writer close already acknowledged.
+        }
         consumer?.let { if (it.freezeAndJoin() is Outcome.Failed) return Outcome.Failed(Failure(FailureCode.IO, "Managed consumer closure unconfirmed")) }
         val frozen = synchronized(session.member.gate.monitor) { poisoned = true; NativePrivateIo.contentFreeze0(resource.token) }
         if (frozen != 0) return Outcome.Failed(Failure(FailureCode.IO, "Managed producer freeze remains unconfirmed"))
-        return withContext(Dispatchers.IO) { resource.closeNow() }
+        return withContext(Dispatchers.IO) {
+            val closed = resource.closeNow()
+            if (closed is Outcome.Success) synchronized(session.member.gate.monitor) { frozenForDisposal = true }
+            closed
+        }
     }
 }
 

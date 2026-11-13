@@ -518,13 +518,14 @@ JNIEXPORT jint JNICALL JNI(listNames0)(JNIEnv *env, jobject self, jlong slot, ji
     return error ? -error : (jint)used;
 }
 
-JNIEXPORT jint JNICALL JNI(contentDispose0)(JNIEnv *env, jobject self, jlong producer, jlong parent, jlong slot) {
-    (void)env; (void)self; pthread_mutex_lock(&bridge);
+/* Caller holds bridge; role and original session/consumer are never caller paths. */
+static int dispose_content(int64_t producer, int64_t parent, int64_t slot, int role, int64_t catalog, int64_t consumer) {
     struct fx_private_content *c = NULL;
     for (size_t i = 0; i < gate.content_count; i++) if (gate.content[i].producer == producer) { c = &gate.content[i]; break; }
     struct fx_private_lease *root = find(parent), *closing = find(slot); struct stat directory, target;
     int error = 0;
-    if (!c || !root || !closing || gate.poisoned || root->error || closing->opened || c->role != 1 || c->created != 1 || !c->sealed || !c->frozen || !c->writer_closed || c->readers || c->disposition) error = EACCES;
+    if (!c || !root || !closing || gate.poisoned || root->error || closing->opened || c->role != role || c->created != 1 || !c->sealed || !c->frozen || !c->writer_closed || c->readers || c->disposition) error = EACCES;
+    else if (role == 2 && (!valid_catalog(catalog) || c->catalog != catalog || c->consumer != consumer || (consumer && !c->consumer_frozen))) error = EACCES;
     else if (fstat(root->fd[0], &directory)) error = errno;
     else if (directory.st_dev != c->root_dev || directory.st_ino != c->root_ino) error = ESTALE;
     else {
@@ -552,24 +553,42 @@ JNIEXPORT jint JNICALL JNI(contentDispose0)(JNIEnv *env, jobject self, jlong pro
         }
     }
     if (error && closing && !closing->error) closing->error = error;
+    return error;
+}
+JNIEXPORT jint JNICALL JNI(contentDispose0)(JNIEnv *env, jobject self, jlong producer, jlong parent, jlong slot) {
+    (void)env; (void)self; pthread_mutex_lock(&bridge);
+    int error = dispose_content(producer, parent, slot, 1, 0, 0);
     pthread_mutex_unlock(&bridge); return error;
 }
-JNIEXPORT jint JNICALL JNI(contentDisposed0)(JNIEnv *env, jobject self, jlong producer) {
-    (void)env; (void)self; pthread_mutex_lock(&bridge); int error = EACCES;
+JNIEXPORT jint JNICALL JNI(managedDispose0)(JNIEnv *env, jobject self, jlong session, jlong producer, jlong parent, jlong slot, jlong consumer) {
+    (void)env; (void)self; pthread_mutex_lock(&bridge); int exact = 0;
+    for (unsigned i = 0; i < 8; i++) if (catalogs[i].id == session && catalogs[i].root == parent) exact = 1;
+    int error = exact ? dispose_content(producer, parent, slot, 2, session, consumer) : EACCES;
+    pthread_mutex_unlock(&bridge); return error;
+}
+static int confirm_disposed(int64_t producer, int role, int64_t catalog) {
+    int error = EACCES;
     for (size_t i = 0; i < gate.content_count; i++) {
         struct fx_private_content *c = &gate.content[i];
-        if (c->producer == producer && c->role == 1 && c->disposition == 2 && c->disposition_dir_closed && c->writer_closed && !c->readers) {
+        if (c->producer == producer && c->role == role && (role != 2 || (valid_catalog(catalog) && c->catalog == catalog)) && c->disposition == 2 && c->disposition_dir_closed && c->writer_closed && !c->readers) {
             c->disposition = 3; error = 0; break;
         }
     }
-    pthread_mutex_unlock(&bridge); return error;
+    return error;
 }
-
-JNIEXPORT jint JNICALL JNI(contentRetired0)(JNIEnv *env, jobject self, jlong producer) {
-    (void)env; (void)self; pthread_mutex_lock(&bridge); int error = EACCES;
+JNIEXPORT jint JNICALL JNI(contentDisposed0)(JNIEnv *env, jobject self, jlong producer) {
+    (void)env; (void)self; pthread_mutex_lock(&bridge);
+    int error = confirm_disposed(producer, 1, 0); pthread_mutex_unlock(&bridge); return error;
+}
+JNIEXPORT jint JNICALL JNI(managedDisposed0)(JNIEnv *env, jobject self, jlong session, jlong producer) {
+    (void)env; (void)self; pthread_mutex_lock(&bridge);
+    int error = confirm_disposed(producer, 2, session); pthread_mutex_unlock(&bridge); return error;
+}
+static int retire_disposed(int64_t producer, int role, int64_t catalog) {
+    int error = EACCES;
     for (size_t i = 0; i < gate.content_count; i++) {
         struct fx_private_content *c = &gate.content[i];
-        if (c->producer == producer && c->role == 1 && c->disposition == 3 && c->writer_closed && !c->readers) {
+        if (c->producer == producer && c->role == role && (role != 2 || (valid_catalog(catalog) && c->catalog == catalog)) && c->disposition == 3 && c->writer_closed && !c->readers) {
             /* A separate captured metadata opening is not a borrowed reader. Do
              * not forget its inode denial while any actual native description
              * remains, even when it is only O_PATH. Unknown fstat retains too. */
@@ -589,9 +608,20 @@ JNIEXPORT jint JNICALL JNI(contentRetired0)(JNIEnv *env, jobject self, jlong pro
                     gate.denied[k].retired = 1; error = 0;
                 }
             }
-            if (!error) c->disposition = 4;
+            if (!error) {
+                c->disposition = 4;
+                for (unsigned k = 0; k < 64; k++) if (managed_permits[k].producer == producer) memset(&managed_permits[k], 0, sizeof(managed_permits[k]));
+            }
             break;
         }
     }
-    pthread_mutex_unlock(&bridge); return error;
+    return error;
+}
+JNIEXPORT jint JNICALL JNI(contentRetired0)(JNIEnv *env, jobject self, jlong producer) {
+    (void)env; (void)self; pthread_mutex_lock(&bridge);
+    int error = retire_disposed(producer, 1, 0); pthread_mutex_unlock(&bridge); return error;
+}
+JNIEXPORT jint JNICALL JNI(managedRetired0)(JNIEnv *env, jobject self, jlong session, jlong producer) {
+    (void)env; (void)self; pthread_mutex_lock(&bridge);
+    int error = retire_disposed(producer, 2, session); pthread_mutex_unlock(&bridge); return error;
 }
