@@ -36,6 +36,26 @@ internal data class WorkJob(val id: JobId, val request: OperationRequest, val gu
 
 /** Versioned bounded binary records with a checksum. No Java object deserialization or display-address parsing. */
 internal object JournalCodec {
+    /** Powerless request envelope, sharing the exact request writer/reader of schema 12. */
+    fun encodeRequest(request:OperationRequest):ByteArray {
+        val owned=canonicalOperationRequest(request)
+        val output=object:ByteArrayOutputStream(){
+            override fun write(b:Int){require(count<OperationRequestPersistenceCodec.MAX_BYTES-32);super.write(b)}
+            override fun write(b:ByteArray,off:Int,len:Int){require(len>=0&&len<=OperationRequestPersistenceCodec.MAX_BYTES-32-count);super.write(b,off,len)}
+        }
+        Out(DataOutputStream(output),12).apply{n(0x46584f52);n(12);request(owned)}
+        val payload=output.toByteArray()
+        return MessageDigest.getInstance("SHA-256").digest(payload)+payload
+    }
+    fun decodeRequest(bytes:ByteArray):OperationRequest {
+        require(bytes.size in 40..OperationRequestPersistenceCodec.MAX_BYTES)
+        val owned=bytes.copyOf();val payload=owned.copyOfRange(32,owned.size)
+        require(MessageDigest.isEqual(owned.copyOfRange(0,32),MessageDigest.getInstance("SHA-256").digest(payload)))
+        return In(DataInputStream(ByteArrayInputStream(payload))).run{
+            require(n()==0x46584f52);version=n();require(version==12)
+            canonicalOperationRequest(request(version)).also{require(input.available()==0)}
+        }
+    }
     fun encode(jobs: List<WorkJob>, version: Int = 10): ByteArray = encodeImage(JobJournalImage(jobs, emptyList()), version)
     fun encodeImage(image: JobJournalImage, version: Int = 10): ByteArray {
         val jobs = image.jobs

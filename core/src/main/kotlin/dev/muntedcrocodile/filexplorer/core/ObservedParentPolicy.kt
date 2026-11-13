@@ -21,7 +21,11 @@ fun OperationRequest.validateObservedParentPolicy() {
     require(parent.expected.metadata.type == Metadata.Reported(EntryType.DIRECTORY))
     when (this) {
         is OperationRequest.Create -> require(kind == CreationKind.EMPTY_FILE && this.parent == parent.location && choice.sources.isEmpty())
-        is OperationRequest.Copy -> require(sources.size == 1 && choice.sources.size == 1 && destinationDirectory == parent.location)
+        is OperationRequest.Copy -> require(sources.size == 1 && destinationDirectory == parent.location &&
+            (choice.sources.size == 1 || (choice.sources.isEmpty() && destinationRawName != null)))
+        // Empty observed sources is only a structural shape for a separately catalog-bound
+        // managed regular source. Engine/authoritative image validation still requires that
+        // actual admission; this does not grant a private read or weaken parent checks.
         else -> error("Parent risk is limited to one-file Create/Copy")
     }
 }
