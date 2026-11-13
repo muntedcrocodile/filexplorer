@@ -3,6 +3,8 @@ package dev.muntedcrocodile.filexplorer.archives
 import dev.muntedcrocodile.filexplorer.core.*
 import dev.muntedcrocodile.filexplorer.storage.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.apache.commons.compress.archivers.zip.ZipFile
 import org.apache.commons.compress.archivers.sevenz.SevenZFile
 import org.tukaani.xz.XZInputStream
@@ -16,19 +18,34 @@ import java.util.zip.GZIPInputStream
  * Callers reserve each immutable operation bound from their original aggregate budget. */
 internal class OwnedArchiveCodecs(private val producer:PrivateContentProducer,
     private val seal:PrivateContentSeal,private val limits:ArchiveLimits) {
-    private class Borrow {var actual:OwnedPrivateSeekable?=null;var unknown=false}
-    private val lock=Any();private val borrows=IdentityHashMap<Borrow,Unit>();private var stopped=false
+    internal inner class Loan internal constructor(){
+        internal var actual:OwnedPrivateSeekable?=null;private val closure=Mutex()
+        private var stopped=false;private var settled=false;private var unknown=false
+        internal fun captured(value:OwnedPrivateSeekable){val stop=synchronized(lock){check(actual==null);actual=value;stopped};if(stop)value.abort()}
+        fun abort(){val value=synchronized(lock){stopped=true;actual};value?.abort()}
+        suspend fun closeAndJoin():Outcome<Unit> = closure.withLock {
+            if(synchronized(lock){settled})return@withLock Outcome.Success(Unit)
+            if(synchronized(lock){unknown})return@withLock Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original codec settlement remains uncertain"))
+            val value=synchronized(lock){actual}?:return@withLock Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original codec opening remains unconfirmed"))
+            val result=try{producer.settleBorrowedSeekable(value)}catch(_:Throwable){Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Actual codec settlement failed"))}
+            if(result is Outcome.Success&&!synchronized(lock){unknown})synchronized(lock){settled=true;borrows.remove(this)}
+            else synchronized(lock){unknown=true}
+            result
+        }
+    }
+    private val lock=Any();private val borrows=IdentityHashMap<Loan,Unit>();private var stopped=false
     fun pendingCount():Int=synchronized(lock){borrows.size}
-    fun abort(){val actuals=synchronized(lock){stopped=true;borrows.keys.mapNotNull{it.actual}};actuals.forEach{it.abort()}}
+    fun abort(){val actuals=synchronized(lock){stopped=true;borrows.keys.toList()};actuals.forEach{it.abort()}}
     private fun <T> Outcome<T>.required():T=when(this){is Outcome.Success->value;is Outcome.Failed->throw ContentCloseException(failure)}
-    private suspend fun <T> borrowed(bounds:PrivateSeekBounds,operation:Budget,
+    private suspend fun <T> borrowed(bounds:PrivateSeekBounds,operation:Budget,retain:(Loan)->Unit,
         action:(OwnedPrivateSeekable,SeekableByteChannel)->T):T {
         // All checks precede the reservation/dispatch. No new deadline or byte allowance.
         require(bounds.maxReadBytes<=limits.workBytes&&bounds.deadlineNanos-operation.deadlineNanos<=0)
-        val record=synchronized(lock){check(!stopped);if(borrows.size>=32)reject(ArchiveCode.LIMIT);Borrow().also{borrows[it]=Unit}}
+        val record=synchronized(lock){check(!stopped);if(borrows.size>=32)reject(ArchiveCode.LIMIT);Loan().also{borrows[it]=Unit}}
         var primary:Throwable?=null;var answer:T?=null
         try{
-            producer.openBorrowedSeekable(bounds){actual->synchronized(lock){record.actual=actual};if(synchronized(lock){stopped})actual.abort()}.required()
+            retain(record) // Actual dependency BEFORE constructor/native opening/work.
+            producer.openBorrowedSeekable(bounds,record::captured).required()
             val actual=synchronized(lock){checkNotNull(record.actual)}
             answer=actual.io{channel->
                 operation.check();actual.checkpoint()
@@ -43,11 +60,7 @@ internal class OwnedArchiveCodecs(private val producer:PrivateContentProducer,
             // Lower actual owner accounts the producer task, constructor tickets and
             // captured codec closers. Null after opening began is never "unused".
             withContext(NonCancellable+Dispatchers.IO){
-                val actual=synchronized(lock){record.actual}
-                val settled=if(actual==null)false else try{producer.settleBorrowedSeekable(actual) is Outcome.Success}catch(_:Throwable){false}
-                if(settled)synchronized(lock){borrows.remove(record)}
-                else{
-                    synchronized(lock){record.unknown=true}
+                if(record.closeAndJoin() is Outcome.Failed){
                     val secondary=ArchiveException(ArchiveCode.ATTENTION)
                     if(primary==null)primary=secondary else primary!!.addSuppressed(secondary)
                 }
@@ -70,7 +83,7 @@ internal class OwnedArchiveCodecs(private val producer:PrivateContentProducer,
             return closing({ticket.closeCaptured()}){action(input)}
         }
     }
-    suspend fun <T> zip(bounds:PrivateSeekBounds,operation:Budget,action:(ZipFile,Work)->T):T=borrowed(bounds,operation){actual,channel->
+    suspend fun <T> zip(bounds:PrivateSeekBounds,operation:Budget,retain:(Loan)->Unit={},action:(ZipFile,Work)->T):T=borrowed(bounds,operation,retain){actual,channel->
         ZipGuard.header(channel,limits){operation.check();actual.checkpoint()};channel.position(0)
         val ticket=actual.beginCodecAcquisition() // Actual unknown acquisition BEFORE builder.
         val codec=ZipFile.builder().setSeekableByteChannel(channel).setCharset(java.nio.charset.Charset.forName("CP437"))
@@ -78,7 +91,7 @@ internal class OwnedArchiveCodecs(private val producer:PrivateContentProducer,
         ticket.capture(codec){codec.close()} // No getters/suspension between constructor and capture.
         closing({ticket.closeCaptured()}){action(codec,Work(actual))}
     }
-    suspend fun <T> seven(bounds:PrivateSeekBounds,operation:Budget,password:CharArray?,action:(SevenZFile,Work)->T):T=borrowed(bounds,operation){actual,channel->
+    suspend fun <T> seven(bounds:PrivateSeekBounds,operation:Budget,password:CharArray?,retain:(Loan)->Unit={},action:(SevenZFile,Work)->T):T=borrowed(bounds,operation,retain){actual,channel->
         SevenZGuard.header(channel,allowEncoded=true)
         val ticket=actual.beginCodecAcquisition()
         val codec=SevenZFile.builder().setReadBudget(operation.codecOperation{actual.checkpoint()})
@@ -87,7 +100,7 @@ internal class OwnedArchiveCodecs(private val producer:PrivateContentProducer,
         ticket.capture(codec){codec.close()}
         closing({ticket.closeCaptured()}){action(codec,Work(actual))}
     }
-    suspend fun <T> tar(bounds:PrivateSeekBounds,operation:Budget,format:ArchiveFormat,action:(GuardedTar)->T):T=borrowed(bounds,operation){actual,channel->
+    suspend fun <T> tar(bounds:PrivateSeekBounds,operation:Budget,format:ArchiveFormat,retain:(Loan)->Unit={},action:(GuardedTar)->T):T=borrowed(bounds,operation,retain){actual,channel->
         if(format !in setOf(ArchiveFormat.TAR,ArchiveFormat.TAR_GZ,ArchiveFormat.TAR_XZ))reject(ArchiveCode.INVALID)
         val ticket=actual.beginCodecAcquisition()
         val raw=operation.input(Channels.newInputStream(channel),limits.compressedBytes)

@@ -118,6 +118,10 @@ class ArchivePrivateArtifact internal constructor(private val pool:ArchivePrivat
         }
     }
     internal inner class InputCapture internal constructor(private val entry:Input){
+        fun codec(actual:OwnedArchiveCodecs.Loan){
+            synchronized(lock){check(entry.actual==null);entry.actual=actual;entry.signal=actual::abort;entry.close=actual::closeAndJoin}
+            if(synchronized(lock){stopped})signal(entry)
+        }
         fun strict(actual:OwnedStrictRead,settle:suspend()->Outcome<Unit> = {actual.closeAndJoin()}){
             synchronized(lock){check(entry.actual==null);entry.actual=actual;entry.signal=actual::abort;entry.close=settle}
             val original=try{actual.snapshot()}catch(primary:Throwable){synchronized(lock){entry.failed=true};throw primary}
@@ -234,6 +238,10 @@ class ArchivePrivateArtifact internal constructor(private val pool:ArchivePrivat
     override suspend fun source():SourceObject=synchronized(lock){
         if(phase!=ArchivePrivatePhase.SEALED||stopped)reject(ArchiveCode.ATTENTION)
         checkNotNull(seal).source.copy(expected=checkNotNull(seal).source.expected.copy())
+    }
+    internal fun sealedActual():Pair<PrivateContentProducer,PrivateContentSeal> = synchronized(lock){
+        if(phase!=ArchivePrivatePhase.SEALED||stopped)reject(ArchiveCode.ATTENTION)
+        checkNotNull(producer) to checkNotNull(seal)
     }
     override suspend fun prepareCopy(destination:Location,binding:DirectoryBinding):OperationRequest.Copy{
         val descendants=ArrayList<DirectoryIdentity>();val iterator=binding.descendants.iterator()

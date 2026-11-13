@@ -1,0 +1,29 @@
+package dev.muntedcrocodile.filexplorer.archives
+
+import dev.muntedcrocodile.filexplorer.core.*
+
+/** One explicitly acquired archive and its original owners. Concrete native and legacy
+ * lifecycles remain distinct; AsyncContentClose is implemented ONLY by native sessions. */
+abstract class ArchiveSession:AutoCloseable {
+    abstract val container:Location
+    abstract val format:ArchiveFormat
+    abstract val acquisitionChain:List<ArchiveAcquisition>
+    open val sourceOrigins:List<ArchiveSourceOrigin> get()=emptyList()
+    internal abstract fun reserveContentOwner():ArchiveContentOwners.Owner
+    abstract fun inspectContentOwners(limit:Int=100):Outcome<ArchiveContentCustodySnapshot>
+    abstract suspend fun selectForExtraction(locations:List<Location.Archive>):ArchiveSelection
+    abstract suspend fun extract(selection:ArchiveSelection,outputName:String,options:ExtractionOptions=ExtractionOptions(),consent:ArchiveConsent):PrivateExtractionTree
+    abstract suspend fun extractAll(outputName:String,options:ExtractionOptions=ExtractionOptions(),consent:ArchiveConsent):PrivateExtractionTree
+    internal abstract suspend fun extractionContext(selection:ArchiveSelection):ExtractionContext
+    abstract suspend fun workspace():ArchiveWorkspace
+    internal abstract suspend fun validateOpen()
+    internal abstract suspend fun readerAllowance(wanted:Int):Int
+    internal abstract suspend fun readerWork(bytes:Long)
+    abstract suspend fun list(emit:suspend(ArchiveMember)->Unit)
+    abstract suspend fun materialize(member:ArchiveMember,rawOutputName:String=member.location.memberPath.removeSuffix("/").substringAfterLast('/')):PrivateArchiveOutput
+    abstract suspend fun openNested(member:ArchiveMember,nestedFormat:ArchiveFormat,consent:ArchiveConsent,password:CharArray?=null):ArchiveSession
+}
+
+/** Actual private output owner. A positive SourceObject never supplies private read or
+ * managed-job authority; those are granted separately by its concrete original issuer. */
+abstract class PrivateArchiveOutput:PreparedArchiveOutput

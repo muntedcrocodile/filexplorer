@@ -16,7 +16,7 @@ import java.time.Instant
  * not certify Android Local/provider or remote transport behavior. */
 class ArchiveSourcesTest {
     private fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error("Fixture ${failure.code}")}
-    private inner class Fixture(bytes:ByteArray,val badRead:Boolean=false,val failClose:Boolean=false){
+    internal inner class Fixture(bytes:ByteArray,val badRead:Boolean=false,val failClose:Boolean=false){
         val root=Files.createTempDirectory("archive-source-native-");val input=root.resolve("external")
         lateinit var opening:PrivateIoGateOpening
         val gate=PrivateIoGate.open{opening=it};val member=gate.enrollRoot(root.resolve("private").also(Files::createDirectory)){}

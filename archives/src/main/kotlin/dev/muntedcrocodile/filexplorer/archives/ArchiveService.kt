@@ -16,16 +16,58 @@ import java.util.zip.GZIPInputStream
 import org.tukaani.xz.XZInputStream
 
 /** Caller owns the dedicated app-private cache parent. No raw user-path access. */
-class ArchiveService private constructor(private val workspace:FileWorkspace,private val cacheParent:Path,private val limits:ArchiveLimits,private val trees:PrivateTreeFactory,marker:Unit) {
+class ArchiveService private constructor(private val workspace:FileWorkspace,private val cacheParent:Path?,private val limits:ArchiveLimits,private val trees:PrivateTreeFactory,marker:Unit,
+ private val contents:ArchivePrivateContents?=null) {
+ private val nativeLock=Any();private val nativeSessions=java.util.IdentityHashMap<NativeArchiveSession,Unit>()
+ private var nativeStopped=false
  constructor(workspace:FileWorkspace,cacheParent:Path,limits:ArchiveLimits=ArchiveLimits()):this(workspace,cacheParent,limits,AndroidPrivateTrees,Unit)
  internal constructor(workspace:FileWorkspace,cacheParent:Path,limits:ArchiveLimits,trees:PrivateTreeFactory):this(workspace,cacheParent,limits,trees,Unit)
- fun retainedCleanupFailures():List<RetainedArchiveCleanup> = ExtractionOwners.failures(cacheParent)
- suspend fun retryCleanup(id:ArchiveCleanupId)=withContext(NonCancellable+Dispatchers.IO){ExtractionOwners.retry(cacheParent,id)}
+ constructor(workspace:FileWorkspace,contents:ArchivePrivateContents,limits:ArchiveLimits=ArchiveLimits()):this(workspace,null,limits,AndroidPrivateTrees,Unit,contents)
+ private fun legacyCache():Path=cacheParent?:reject(ArchiveCode.UNSUPPORTED)
+ fun retainedCleanupFailures():List<RetainedArchiveCleanup> = ExtractionOwners.failures(legacyCache())
+ suspend fun retryCleanup(id:ArchiveCleanupId)=withContext(NonCancellable+Dispatchers.IO){ExtractionOwners.retry(legacyCache(),id)}
+ /** Explicit source interpretation/cost cap required; old null-evidence open never infers it. */
+ suspend fun openObserved(request:ObservedReadRequest,format:ArchiveFormat,consent:ArchiveConsent,password:CharArray?=null,
+  retain:(ArchiveSession)->Unit):ArchiveSession = NativeArchiveSession.openObserved(workspace,contents?:reject(ArchiveCode.UNSUPPORTED),limits,request,format,consent,password){captureNative(it,retain)}
+ suspend fun openStrict(request:StrictReadRequest,format:ArchiveFormat,consent:ArchiveConsent,password:CharArray?=null,
+  retain:(ArchiveSession)->Unit):ArchiveSession = NativeArchiveSession.openStrict(workspace,contents?:reject(ArchiveCode.UNSUPPORTED),limits,request,format,consent,password){captureNative(it,retain)}
+ private fun captureNative(value:ArchiveSession,retain:(ArchiveSession)->Unit){
+  val actual=value as NativeArchiveSession
+  synchronized(nativeLock){
+   if(nativeStopped)reject(ArchiveCode.CLOSED)
+   nativeSessions.keys.removeAll{it.positivelyClosed()}
+   if(nativeSessions.size>=4)reject(ArchiveCode.LIMIT)
+   nativeSessions[actual]=Unit // Original manager retains BEFORE foreign callback or effects.
+  }
+  retain(actual)
+ }
+ fun inspectNativeSessions(limit:Int=100):Outcome<ArchiveNativeCustodySnapshot>{
+  if(contents==null)return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"This archive service has no native owner pool"))
+  if(limit !in 1..1000)return Outcome.Failed(Failure(FailureCode.INVALID_INPUT,"Invalid archive inspection limit"))
+  val actuals=synchronized(nativeLock){nativeSessions.keys.toList()}
+  return Outcome.Success(ArchiveNativeCustodySnapshot(actuals.take(limit).map{it.fact()},actuals.size>limit))
+ }
+ suspend fun closeNativeSessionsAndJoin():Outcome<Unit>{
+  if(contents==null)return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"This archive service has no native owner pool"))
+  if(currentCoroutineContext().fold(false){found,e->found||e is NegativeRetirementContext})
+   return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Owned operation cannot retire archive sessions"))
+  val actuals=synchronized(nativeLock){nativeStopped=true;nativeSessions.keys.toList()}
+  actuals.forEach{it.abort()};var failed:Failure?=null
+  for(actual in actuals){
+   val result=try{actual.closeAndJoin()}catch(_:Throwable){Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Actual archive session remains held"))}
+   when(result){is Outcome.Success->synchronized(nativeLock){nativeSessions.remove(actual)};is Outcome.Failed->if(failed==null)failed=result.failure}
+  }
+  return failed?.let{Outcome.Failed(it)}?:Outcome.Success(Unit)
+ }
  suspend fun open(container:Location,expected:ObjectEvidence?,format:ArchiveFormat,consent:ArchiveConsent,password:CharArray?=null):ArchiveSession {
+  if(contents!=null){
+   if(expected==null)reject(ArchiveCode.UNSUPPORTED)
+   return openStrict(StrictReadRequest(SourceObject(container,expected),limits.compressedBytes+1),format,consent,password){}
+  }
   val pass=ownedPassword(password)
   try { return ownedArchiveIo {
   if(expected==null&&consent!=ArchiveConsent.EXPLICIT_UNVERSIONED_STAGING)reject(ArchiveCode.SOURCE_FAILED)
-  val budget=Budget(limits,currentCoroutineContext()[Job]);val directory=privateDirectory(cacheParent,limits.cacheBytes)
+  val budget=Budget(limits,currentCoroutineContext()[Job]);val directory=privateDirectory(legacyCache(),limits.cacheBytes)
   try {
    val file=privateFile(directory,"container")
    workspace.openRead(container,expected,0).value().useContent({ actual -> withContext(NonCancellable) { withContext(Dispatchers.IO) { actual.closeContent() } } }) { reader ->
@@ -36,23 +78,23 @@ class ArchiveService private constructor(private val workspace:FileWorkspace,pri
    }
    if(expected!=null&&workspace.inspect(container).value().evidence!=expected)reject(ArchiveCode.SOURCE_FAILED)
    budget.check()
-   val session=ArchiveSession(workspace,directory,file,container,expected,format,pass,budget.forOperation(null),trees)
+   val session=LegacyArchiveSession(workspace,directory,file,container,expected,format,pass,budget.forOperation(null),trees)
    try{session.index(budget);session}catch(e:Throwable){cleanupAfterFailure(e){session.close()};throw e}
   }catch(e:Throwable){cleanupAfterFailure(e){CacheQuota.remove(directory)};archiveFailure(e)}
   } } catch(e:Throwable){pass?.fill('\u0000');throw e}
  }
 }
 
-class ArchiveSession internal constructor(private val workspace:FileWorkspace,private val directory:Path,private val file:Path,
- container:Location,expected:ObjectEvidence?,val format:ArchiveFormat,private val password:CharArray?,private val budget:Budget,private val trees:PrivateTreeFactory=AndroidPrivateTrees):AutoCloseable {
+internal class LegacyArchiveSession internal constructor(private val workspace:FileWorkspace,private val directory:Path,private val file:Path,
+ container:Location,expected:ObjectEvidence?,override val format:ArchiveFormat,private val password:CharArray?,private val budget:Budget,private val trees:PrivateTreeFactory=AndroidPrivateTrees):ArchiveSession() {
  private var acquisitions=listOf(ArchiveAcquisition(container,expected))
- val acquisitionChain:List<ArchiveAcquisition> get()=acquisitions.toList()
+ override val acquisitionChain:List<ArchiveAcquisition> get()=acquisitions.toList()
  private var displayContainer=container
- val container:Location get()=displayContainer
+ override val container:Location get()=displayContainer
  private val mutex=Mutex();@Volatile private var closed=false;@Volatile private var closing=false
  private val contentOwners=ArchiveContentOwners();private val cleanupLock=Any();private var cleanupFailed=false
- internal fun reserveContentOwner()=contentOwners.reserve()
- fun inspectContentOwners(limit:Int=100)=contentOwners.inspect(limit)
+ override fun reserveContentOwner()=contentOwners.reserve()
+ override fun inspectContentOwners(limit:Int)=contentOwners.inspect(limit)
  private var indexed=listOf<ArchiveMember>();private var expanded=0L;private var expandedPoisoned=false
  private val indexKeys=java.util.TreeMap<String,Boolean>();private var declaredTotal=0L
  private val compressed=Files.size(file)
@@ -143,41 +185,41 @@ class ArchiveSession internal constructor(private val workspace:FileWorkspace,pr
   }
   indexed=rows.toList()
  }
- suspend fun selectForExtraction(locations:List<Location.Archive>):ArchiveSelection {
+ override suspend fun selectForExtraction(locations:List<Location.Archive>):ArchiveSelection {
   val frozen=locations.take(budget.limits.entries+1)
   if(frozen.isEmpty()||frozen.size>budget.limits.entries||frozen.distinct().size!=frozen.size)reject(ArchiveCode.INVALID)
   return withContext(Dispatchers.IO){mutex.withLock {
    val operation=budget.forOperation(currentCoroutineContext()[Job]);check(operation)
-   ArchiveWorkspace.build(this@ArchiveSession,workspace,indexed,operation).selection(frozen)
+   ArchiveWorkspace.build(this@LegacyArchiveSession,workspace,indexed,operation).selection(frozen)
   }}
  }
- suspend fun extract(selection:ArchiveSelection,outputName:String,options:ExtractionOptions=ExtractionOptions(),consent:ArchiveConsent):PrivateExtractionTree {
+ override suspend fun extract(selection:ArchiveSelection,outputName:String,options:ExtractionOptions,consent:ArchiveConsent):PrivateExtractionTree {
   val frozen=options.copy()
   if(selection.issuer!==this)reject(ArchiveCode.INVALID)
   return stageExtraction(this,selection,outputName,frozen,consent)
  }
- suspend fun extractAll(outputName:String,options:ExtractionOptions=ExtractionOptions(),consent:ArchiveConsent):PrivateExtractionTree {
+ override suspend fun extractAll(outputName:String,options:ExtractionOptions,consent:ArchiveConsent):PrivateExtractionTree {
   val frozen=options.copy()
   val selection=selectForExtraction(listOf(Location.Archive(container,"")))
   return extract(selection,outputName,frozen,consent)
  }
- internal suspend fun extractionContext(selection:ArchiveSelection):ExtractionContext=mutex.withLock {
+ override suspend fun extractionContext(selection:ArchiveSelection):ExtractionContext=mutex.withLock {
   val operation=budget.forOperation(currentCoroutineContext()[Job]);check(operation)
   if(selection.issuer!==this)reject(ArchiveCode.INVALID)
   ExtractionContext(workspace,directory.parent,operation,trees,acquisitions.toList())
  }
  /** Borrowed facade for this explicitly opened snapshot. It never opens other containers. */
- suspend fun workspace():ArchiveWorkspace=withContext(Dispatchers.IO){mutex.withLock {
+ override suspend fun workspace():ArchiveWorkspace=withContext(Dispatchers.IO){mutex.withLock {
   val operation=budget.forOperation(currentCoroutineContext()[Job]);check(operation)
-  ArchiveWorkspace.build(this@ArchiveSession,workspace,indexed,operation)
+  ArchiveWorkspace.build(this@LegacyArchiveSession,workspace,indexed,operation)
  } }
- internal suspend fun validateOpen()=mutex.withLock {currentCoroutineContext().ensureActive();check()}
+ override suspend fun validateOpen()=mutex.withLock {currentCoroutineContext().ensureActive();check()}
  // Delivered readers own their output, and pending/failed composites block snapshot
  // disposal. Budget reads remain accounted until their actual task has settled.
- internal suspend fun readerAllowance(wanted:Int)=mutex.withLock {currentCoroutineContext().ensureActive();budget.reserveRead(wanted)}
- internal suspend fun readerWork(bytes:Long)=mutex.withLock {currentCoroutineContext().ensureActive();budget.check(bytes)}
- suspend fun list(emit:suspend(ArchiveMember)->Unit)=mutex.withLock {val operation=budget.forOperation(currentCoroutineContext()[Job]);check(operation);for(member in indexed){check(operation);emit(member)}}
- suspend fun materialize(member:ArchiveMember,rawOutputName:String=member.location.memberPath.removeSuffix("/").substringAfterLast('/')):PrivateArchiveOutput=ownedArchiveIo {mutex.withLock {
+ override suspend fun readerAllowance(wanted:Int)=mutex.withLock {currentCoroutineContext().ensureActive();budget.reserveRead(wanted)}
+ override suspend fun readerWork(bytes:Long)=mutex.withLock {currentCoroutineContext().ensureActive();budget.check(bytes)}
+ override suspend fun list(emit:suspend(ArchiveMember)->Unit)=mutex.withLock {val operation=budget.forOperation(currentCoroutineContext()[Job]);check(operation);for(member in indexed){check(operation);emit(member)}}
+ override suspend fun materialize(member:ArchiveMember,rawOutputName:String):PrivateArchiveOutput=ownedArchiveIo {mutex.withLock {
   val operation=budget.forOperation(currentCoroutineContext()[Job]);check(operation);if(indexed.getOrNull(member.ordinal)!==member||!member.supported||member.directory)reject(ArchiveCode.UNSUPPORTED)
   if(rawOutputName.endsWith('/')||safeName(rawOutputName,budget.limits).size!=1)reject(ArchiveCode.UNSAFE)
   if(expandedPoisoned||member.size>budget.limits.expandedBytes-expanded)reject(ArchiveCode.LIMIT)
@@ -199,10 +241,10 @@ class ArchiveSession internal constructor(private val workspace:FileWorkspace,pr
      CacheQuota.reserve(parent,n.toLong());out.write(b,0,n)
     };if(nbytes!=member.size)reject(ArchiveCode.CORRUPT_OR_PASSWORD)
    } }
-   syncPrivate(output);PrivateArchiveOutput(workspace,parent,output)
+   syncPrivate(output);LegacyPrivateArchiveOutput(workspace,parent,output)
   }catch(e:Throwable){cleanupAfterFailure(e){CacheQuota.remove(parent)};archiveFailure(e)}
  } }
- suspend fun openNested(member:ArchiveMember,nestedFormat:ArchiveFormat,consent:ArchiveConsent,password:CharArray?=null):ArchiveSession {
+ override suspend fun openNested(member:ArchiveMember,nestedFormat:ArchiveFormat,consent:ArchiveConsent,password:CharArray?):ArchiveSession {
   // Own the password before materialize's first dispatch. Intermediate cleanup or logical
   // mapping failure must also release an already opened child, not discard its owner.
   val pass=ownedPassword(password)
@@ -212,9 +254,10 @@ class ArchiveSession internal constructor(private val workspace:FileWorkspace,pr
    output=materialize(member,"nested.container")
    val source=output.source()
    child=ArchiveService(workspace,directory.parent,budget.limits,trees).open(source.location,source.expected,nestedFormat,consent,pass)
-   child.displayContainer=member.location
-   child.acquisitions=acquisitions+child.acquisitions
-   child.indexed=child.indexed.map{it.copy(location=Location.Archive(member.location,it.location.memberPath))}
+   val legacyChild=child as? LegacyArchiveSession?:reject(ArchiveCode.UNSUPPORTED)
+   legacyChild.displayContainer=member.location
+   legacyChild.acquisitions=acquisitions+legacyChild.acquisitions
+   legacyChild.indexed=legacyChild.indexed.map{it.copy(location=Location.Archive(member.location,it.location.memberPath))}
    output.close();output=null
    return child
   }catch(failure:Throwable){
@@ -243,7 +286,7 @@ class ArchiveSession internal constructor(private val workspace:FileWorkspace,pr
 
 /** Completed regular bytes owned by private cache, NEVER an archive identity token.
  * Keep alive until the caller has reconciled/finished any submitted real facade job. */
-class PrivateArchiveOutput internal constructor(private val workspace:FileWorkspace,private val directory:Path,private val file:Path):PreparedArchiveOutput {
+internal class LegacyPrivateArchiveOutput internal constructor(private val workspace:FileWorkspace,private val directory:Path,private val file:Path):PrivateArchiveOutput() {
  @Volatile private var closed=false
  override suspend fun source():SourceObject {
   if(closed)reject(ArchiveCode.CLOSED)

@@ -73,7 +73,7 @@ class ArchiveCreator(private val workspace:FileWorkspace,private val privateCach
      }
     }
    }
-   syncPrivate(path);PrivateArchiveOutput(workspace,directory,path)
+   syncPrivate(path);LegacyPrivateArchiveOutput(workspace,directory,path)
   }catch(e:Throwable){cleanupAfterFailure(e){CacheQuota.remove(directory)};archiveFailure(e)}
   } }finally{pass?.fill('\u0000')}
  }

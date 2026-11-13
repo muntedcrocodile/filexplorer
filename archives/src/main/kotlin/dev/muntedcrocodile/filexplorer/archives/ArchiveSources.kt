@@ -20,7 +20,7 @@ sealed class ArchiveSourceOrigin {
 
 /** Actual process owner retained BEFORE staging. Inspection remains available after
  * cancellation/failed delivery; it grants no reader, retry, adoption or job capability. */
-class ArchiveStagedSource internal constructor(origin:ArchiveSourceOrigin):PreparedArchiveOutput,AsyncContentClose {
+class ArchiveStagedSource internal constructor(origin:ArchiveSourceOrigin,internal val budget:Budget):PreparedArchiveOutput,AsyncContentClose {
     private val lock=Any();private var original=origin
     private var actual:ArchivePrivateArtifact?=null;private var delivered=false
     val origin:ArchiveSourceOrigin get()=synchronized(lock){original}
@@ -53,8 +53,8 @@ class ArchiveSources(private val workspace:FileWorkspace,private val contents:Ar
         retain:(ArchiveStagedSource)->Unit):ArchiveStagedSource {
         val frozen=request.owned()
         validate(frozen.source.location,frozen.maxObservedBytes,frozen.offsetBytes)
-        val staged=ArchiveStagedSource(ArchiveSourceOrigin.Strict(frozen,null));retain(staged)
         val budget=Budget(limits,currentCoroutineContext()[Job])
+        val staged=ArchiveStagedSource(ArchiveSourceOrigin.Strict(frozen,null),budget.forOperation(null));retain(staged)
         return stage(staged,frozen.maxObservedBytes,budget){
             val capture=inputOpening();var reader:OwnedStrictRead?=null
             workspace.openReadStrict(frozen){actual->
@@ -76,8 +76,8 @@ class ArchiveSources(private val workspace:FileWorkspace,private val contents:Ar
         validate(frozen.source.location,frozen.maxObservedBytes,frozen.offsetBytes)
         if(consent!=ArchiveConsent.EXPLICIT_UNVERSIONED_STAGING)reject(ArchiveCode.INVALID)
         if(!frozen.source.interpretation.accepts(frozen.source.location))reject(ArchiveCode.INVALID)
-        val staged=ArchiveStagedSource(ArchiveSourceOrigin.Observed(frozen,null));retain(staged)
         val budget=Budget(limits,currentCoroutineContext()[Job])
+        val staged=ArchiveStagedSource(ArchiveSourceOrigin.Observed(frozen,null),budget.forOperation(null));retain(staged)
         return stage(staged,frozen.maxObservedBytes,budget){
             val capture=inputOpening();var reader:OwnedObservedRead?=null
             workspace.openReadObserved(frozen){actual->

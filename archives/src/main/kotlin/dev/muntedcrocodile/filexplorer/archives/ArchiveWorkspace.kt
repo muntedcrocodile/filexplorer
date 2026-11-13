@@ -162,11 +162,12 @@ class ArchiveWorkspace private constructor(
                 Outcome.Success(withContext(Dispatchers.IO){owner.call{
                     owner.outputOpeningStarted()
                     val output=session.materialize(member)
-                    owner.captureOutput(output){output.close();Outcome.Success(Unit)}
-                    val source=output.source()
-                    owner.inputOpeningStarted()
-                    val input=delegate.openRead(source.location,source.expected,0).value()
-                    owner.captureInput(input) // SAME actual return, before the next suspension/delivery.
+                    owner.captureOutput(output){if(output is AsyncContentClose)output.closeAndJoin()else{output.close();Outcome.Success(Unit)}}
+                    val input=if(output is NativePrivateArchiveOutput)output.openStrict(owner)else{
+                        val source=output.source()
+                        owner.inputOpeningStarted()
+                        delegate.openRead(source.location,source.expected,0).value().also(owner::captureInput)
+                    }
                     var skipped=0L;val buffer=ByteArray(32768)
                     while(skipped<offsetBytes){
                         session.readerWork(0)
@@ -191,11 +192,15 @@ class ArchiveWorkspace private constructor(
         private val session:ArchiveSession,private val input:ContentReader,
         private val owner:ArchiveContentOwners.Owner,private var remaining:Long,
     ):ContentReader,AsyncContentClose {
+        private var endVerified=false
         override suspend fun read(buffer:ByteArray,offset:Int,length:Int):Int=owner.call{
             require(offset>=0&&length>=0&&offset<=buffer.size-length)
             if(length==0)return@call 0
             session.readerWork(0)
-            if(remaining==0L)return@call -1 // Bounded member segment, not a fresh underlying EOF observation.
+            if(remaining==0L){
+                if(input is ArchiveEndRead&&!endVerified){session.readerAllowance(1);input.verifyEnd();endVerified=true}
+                return@call -1 // Legacy segment bound; native input also verifies actual EOF/finish.
+            }
             val requested=session.readerAllowance(minOf(length.toLong(),remaining,32768).toInt())
             val n=try{input.read(buffer,offset,requested)}catch(cancel:CancellationException){throw cancel}
                 catch(_:Exception){reject(ArchiveCode.SOURCE_FAILED)}

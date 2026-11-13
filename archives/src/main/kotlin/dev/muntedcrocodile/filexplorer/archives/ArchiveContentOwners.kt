@@ -81,9 +81,14 @@ internal class ArchiveContentOwners {
             if(synchronized(state){stopped})signalInputOnce()
         }
         fun captureStrict(actual:OwnedStrictRead,settleActual:suspend()->Outcome<Unit> = {actual.closeAndJoin()}){
-            val original=actual.snapshot();check(original.id==actual.id)
             synchronized(state){
-                check(inputStarted&&input==null);input=actual;abortInput={actual.abort()}
+                check(inputStarted&&input==null);input=actual
+                abortInput={actual.abort()};releaseInput=settleActual
+            }
+            val original=try{actual.snapshot().also{check(it.id==actual.id)}}catch(primary:Throwable){
+                failed("Actual strict input metadata remains unconfirmed");throw primary
+            }
+            synchronized(state){
                 releaseInput={
                     when(val closed=settleActual()){
                         is Outcome.Failed->closed

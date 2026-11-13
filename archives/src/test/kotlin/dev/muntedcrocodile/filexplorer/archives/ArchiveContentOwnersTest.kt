@@ -30,6 +30,28 @@ class ArchiveContentOwnersTest {
         }
     }
     private fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error("Fixture ${failure.code}")}
+    @Test fun actualStrictInputCapturedBeforeFaultingSnapshotKeepsOutputAndSettlesChannelOnce()=runBlocking {
+        val output=Files.createTempFile("archive-strict-snapshot-", ".private");Files.write(output,byteArrayOf(8,13))
+        val fd=FileChannel.open(output);val owners=ArchiveContentOwners();val owner=owners.reserve();var closes=0;var disposed=0
+        val actual=object:OwnedStrictRead{
+            override val id=StrictReadId(java.util.UUID.randomUUID().toString())
+            override fun snapshot():StrictReadSnapshot=throw IOException("Controlled original snapshot failure")
+            override suspend fun read(buffer:ByteArray,offset:Int,length:Int)=fd.read(ByteBuffer.wrap(buffer,offset,length))
+            override suspend fun finish():Outcome<StrictReadReceipt> = error("No source finish on failed acquisition")
+            override fun abort(){}
+            override suspend fun closeAndJoin():Outcome<Unit>{closes++;fd.close();return Outcome.Success(Unit)}
+        }
+        try{
+            try{owner.call{
+                owner.outputOpeningStarted();owner.captureOutput(output){disposed++;Files.delete(output);Outcome.Success(Unit)}
+                owner.inputOpeningStarted();owner.captureStrict(actual)
+            };fail("Snapshot failure") }catch(_:IOException){}
+            repeat(2){assertTrue(owner.closeAndJoin() is Outcome.Failed)}
+            assertFalse(fd.isOpen);assertEquals(1,closes);assertEquals(0,disposed)
+            val fact=owners.inspect(1).ok().entries.single();assertTrue(fact.inputCaptured);assertEquals(ArchiveContentPhase.ATTENTION,fact.phase)
+            assertArrayEquals(byteArrayOf(8,13),Files.readAllBytes(output))
+        }finally{fd.close();Files.delete(output)}
+    }
     @Test fun failedInputCloseRetainsActualCacheBytesAndNeverDisposesOutput()=runBlocking {
         for(fault in 1..2){
             val output=Files.createTempFile("archive-composite-", ".private");val bytes=byteArrayOf(3,9,17);Files.write(output,bytes)
