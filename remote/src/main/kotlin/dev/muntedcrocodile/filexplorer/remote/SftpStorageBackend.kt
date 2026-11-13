@@ -334,6 +334,9 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
         }
     private suspend fun canonicalRead(loc: Location.Remote, expected: ObjectEvidence?, offset: Long): ContentReader {
         if (offset < 0) reject(FailureCode.INVALID_INPUT, "Negative SFTP read offset")
+        // This generic signature carries no explicit raced-path interpretation. Neither
+        // null evidence nor a namespace witness supplies ADR0009 file-read consent.
+        if(expected==null)unsupported("Canonical generic SFTP read requires original evidence; choose explicit observed source interpretation")
         val session = canonicalSession(loc, CanonicalIoRequest(CanonicalIoKind.READ, loc, expected, offset))
         try {
             val observed = session.entry(loc)

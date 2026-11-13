@@ -79,6 +79,17 @@ class SftpCanonicalBackendTest {
         assertEquals(FailureCode.UNSUPPORTED,answer.failure.code);assertEquals(1,k.actuals.size);assertEquals(1,k.sockets.single().closes)
         assertTrue(b.inspectOwnedIo(10).ok().entries.isEmpty());assertEquals(0,k.credentials.get())
     }finally{b.close();k.teardown()}}
+    @Test fun genericNullEvidenceRefusesBeforeActualAllocatorCredentialsOrMetadata()=runBlocking {
+        val k=Kit();val b=k.backend(kind=FileMode.Type.REGULAR)
+        try{
+            assertEquals(FailureCode.UNSUPPORTED,(b.openRead(k.location,null,0) as Outcome.Failed).failure.code)
+            assertTrue(k.actuals.isEmpty());assertTrue(k.sockets.isEmpty());assertEquals(0,k.credentials.get())
+            assertTrue(b.inspectOwnedIo(100).ok().entries.isEmpty())
+            assertTrue(b.inspectCanonicalIo(100).ok().entries.isEmpty())
+            assertTrue(b.inspectCanonicalIo(100).ok().effects.isEmpty())
+            b.closeCanonicalAndJoin().ok()
+        }finally{b.close();k.teardown()}
+    }
     @Test fun strictInterpretationAndForeignStagesRefuseWithoutLegacyAllocation()=runBlocking{val k=Kit();val b=k.backend();try{
         val obs=ObservedPathSource(k.location,PathObservation("chosen",ObjectEvidence(null,null),EntryMetadata()),ObservedPathInterpretation.REPORTED_REGULAR_FILE)
         assertTrue(ObservedPathVerb.READ_OWNED in b.observedPathCapabilities());assertEquals(setOf(ObservedPathInterpretation.SFTP_PATH_RESOLUTION),b.observedPathInterpretations())
