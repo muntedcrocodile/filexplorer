@@ -33,5 +33,6 @@ val compileNoReplaceHost by tasks.registering(Exec::class) {
 }
 tasks.withType<Test>().configureEach {
     dependsOn(compileNoReplaceHost)
+    inputs.file(layout.buildDirectory.file("native-host/libfilexplorer_storage_noreplace.so"))
     jvmArgs("-Djava.library.path=${layout.buildDirectory.dir("native-host").get().asFile.absolutePath}")
 }
