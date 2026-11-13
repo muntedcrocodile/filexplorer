@@ -53,6 +53,42 @@ class NativeOwnedNestedTest {
             (child as AsyncContentClose).closeAndJoin().ok();p.closeAndJoin().ok();f.teardown()
         }catch(error:Throwable){f.teardown(false);throw error}
     }
+    @Test fun hiddenEncryptedSevenZOwnedNestedRetainsExactObservedOriginAndAuthenticatesRealBytes()=runBlocking {
+        val inner=javaClass.getResourceAsStream("/sevenz/hidden-aes.7z")!!.use{it.readBytes()}
+        val bytes=zip(inner,"inner.7z");val f=ArchiveSourcesTest().Fixture(bytes);val service=ArchiveService(f.files,f.pool)
+        val password="FixtureOnly".toCharArray();var captured:ArchiveSession?=null
+        try{
+            val p=parent(f,bytes,service);val item=member(p)
+            val child=p.openNestedOwned(item,ArchiveFormat.SEVEN_Z,ArchiveConsent.EXPLICIT_STAGING,password){captured=it}
+            assertSame(captured,child);assertArrayEquals("archive fixture: café 雪\n".toByteArray(),read(child))
+            assertEquals(p.sourceOrigins.first(),child.sourceOrigins.first())
+            assertSame(item,(child.sourceOrigins.last() as ArchiveSourceOrigin.Member).member)
+            assertEquals(1,f.opens);assertArrayEquals(bytes,Files.readAllBytes(f.input))
+            assertArrayEquals("FixtureOnly".toCharArray(),password)
+            (child as AsyncContentClose).closeAndJoin().ok();(p as AsyncContentClose).closeAndJoin().ok();f.teardown()
+        }catch(error:Throwable){f.teardown(false);throw error}finally{password.fill('\u0000')}
+    }
+    @Test fun aesZipOwnedNestedRetainsOriginalPasswordCopyAndChecksActualPayload()=runBlocking {
+        val payload="encrypted owned nested 雪".toByteArray();val password="FixtureOnly".toCharArray()
+        val inner=ByteArrayOutputStream().also{output->
+            net.lingala.zip4j.io.outputstream.ZipOutputStream(output,password).use{encrypted->
+                encrypted.putNextEntry(net.lingala.zip4j.model.ZipParameters().apply{
+                    fileNameInZip="file";entrySize=payload.size.toLong();isEncryptFiles=true
+                    encryptionMethod=net.lingala.zip4j.model.enums.EncryptionMethod.AES
+                    aesKeyStrength=net.lingala.zip4j.model.enums.AesKeyStrength.KEY_STRENGTH_256
+                });encrypted.write(payload);encrypted.closeEntry()
+            }
+        }.toByteArray()
+        val bytes=zip(inner,"inner.zip");val f=ArchiveSourcesTest().Fixture(bytes);val service=ArchiveService(f.files,f.pool)
+        try{
+            val p=parent(f,bytes,service);val item=member(p);var captured:ArchiveSession?=null
+            val child=p.openNestedOwned(item,ArchiveFormat.ZIP,ArchiveConsent.EXPLICIT_STAGING,password){captured=it}
+            assertSame(captured,child);assertArrayEquals(payload,read(child))
+            assertEquals(1,f.opens);assertSame(item,(child.sourceOrigins.last() as ArchiveSourceOrigin.Member).member)
+            assertArrayEquals("FixtureOnly".toCharArray(),password);assertArrayEquals(bytes,Files.readAllBytes(f.input))
+            (child as AsyncContentClose).closeAndJoin().ok();(p as AsyncContentClose).closeAndJoin().ok();f.teardown()
+        }catch(error:Throwable){f.teardown(false);throw error}finally{password.fill('\u0000')}
+    }
     @Test fun cancellationAtEarlyRetentionJoinsActualNeverStartedTaskAndKeepsConcreteClosedOwner()=runBlocking {
         val bytes=zip(zip(byteArrayOf(3,5,8),"file"),"inner.zip");val f=ArchiveSourcesTest().Fixture(bytes)
         val service=ArchiveService(f.files,f.pool);val original=CancellationException("Original nested retention cancellation")
