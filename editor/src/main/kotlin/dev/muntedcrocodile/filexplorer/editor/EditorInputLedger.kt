@@ -61,8 +61,8 @@ class EditorInputAuthority private constructor(internal val input:PrivateEditorI
         return stored(input,draft,revision,opening,authorization,phase,job,jobState,verification,result,null,null,capture)
     }
     internal fun disposing(acceptedAt:Instant):EditorInputAuthority {
-        require(phase==PrivateInputPhase.PREPARED&&job==null)
-        return stored(input,draft,revision,opening,authorization,PrivateInputPhase.DISPOSING,null,null,null,null,acceptedAt,null,capture)
+        require(phase==PrivateInputPhase.PREPARED||phase==PrivateInputPhase.COMPLETED)
+        return stored(input,draft,revision,opening,authorization,PrivateInputPhase.DISPOSING,job,jobState,verification,result,acceptedAt,null,capture)
     }
     internal fun disposed(receipt:PrivateInputDispositionReceipt):EditorInputAuthority {
         require(phase==PrivateInputPhase.DISPOSING)
@@ -104,8 +104,11 @@ class EditorInputAuthority private constructor(internal val input:PrivateEditorI
 
 class PrivateInputDispositionReview internal constructor(internal val issuer:Any,val token:String,val facts:PrivateInputFacts,
     internal val authority:EditorInputAuthority,internal val preparationToken:String,
-    val neverInvokedByThisService:Boolean) {
-    val refusal=Failure(FailureCode.UNSUPPORTED,"Actual input admission/read reservation is not integrated; private disposition unavailable")
+    val neverInvokedByThisService:Boolean,
+    internal val managed:PreparedManagedInput?=null,internal val actualReview:ManagedInputDiscardReview?=null,
+    val refusal:Failure?=Failure(FailureCode.UNSUPPORTED,"Original managed input admission/read reservation is unavailable; private copy retained")) {
+    val eligibility:ManagedDiscardEligibility? get()=actualReview?.facts?.eligibility
+    val destinationDurability:ManagedDiscardDestinationDurability? get()=actualReview?.facts?.destinationDurability
     internal val used=java.util.concurrent.atomic.AtomicBoolean(false)
     override fun toString()="PrivateInputDispositionReview(token=$token, input=${facts.inputId})"
 }

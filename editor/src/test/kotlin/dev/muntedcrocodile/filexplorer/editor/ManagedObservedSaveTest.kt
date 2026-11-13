@@ -44,11 +44,13 @@ class ManagedObservedSaveTest {
         lateinit var engine:DurableJobEngine
         lateinit var files:OwnedReadDiskWorkspace
         lateinit var editor:EditorService
+        lateinit var store:DraftStore
         val actualDrafts=FileDraftStore(root.resolve("drafts"))
         val prepared=mutableMapOf<String,PreparedManagedInput>()
         val inputs=mutableMapOf<String,PrivateEditorInput>()
         val authorities=mutableMapOf<String,EditorInputAuthority>()
         var forgetAdmission=false
+        var loseDisposedLedgerAck=false
         var draft:DraftId by kotlin.properties.Delegates.notNull()
         suspend fun open() {
             var held:ManagedContentCatalogSession?=null
@@ -58,7 +60,7 @@ class ManagedObservedSaveTest {
                 nativeLocal=LocalStorageBackend.configuredPrivateOnly(gate,context,routes)
             }))
             files=OwnedReadDiskWorkspace(disk,BackendFileWorkspace(registry,engine)).apply { reportAccess=false }
-            val store=object:DraftStore by actualDrafts {
+            store=object:DraftStore by actualDrafts {
                 override suspend fun stageOwned(bytes:ByteArray,retain:(OwnedEditorInput)->Unit):PrivateEditorInput {
                     val id=UUID.randomUUID().toString()
                     var state=EditorInputSnapshot(id,EditorInputPhase.PREPARING,bytes.size.toLong(),null,false,null)
@@ -77,6 +79,7 @@ class ManagedObservedSaveTest {
                     require(actual.source.location==input.location&&actual.sizeBytes==input.bytes&&actual.sha256==input.digest.hex)
                 }
                 override suspend fun recordInputAuthority(authority:EditorInputAuthority) {
+                    if(loseDisposedLedgerAck&&authority.phase==PrivateInputPhase.DISPOSED)throw java.io.IOException("Controlled editor receipt acknowledgement loss")
                     DraftPersistenceCodec.validateAuthorityTransition(authorities[authority.input.id],authority,checkNotNull(inputs[authority.input.id]))
                     authorities[authority.input.id]=authority
                 }
@@ -129,4 +132,58 @@ class ManagedObservedSaveTest {
             assertEquals(0,f.genericPrivateCalls);assertTrue(f.files.jobs().ok().isEmpty())
         } finally { f.close() }
     }
+    @Test fun neverAdmittedPrivateCopyRequiresOriginalReviewAndExplicitChoice()=runBlocking {
+        val f=Fixture();f.open()
+        try {
+            val prepared=f.editor.prepareObservedSave(f.draft,SavePolicy.EXPLICIT_NON_ATOMIC_RISK,f.choice()).ok()
+            val id=prepared.attempt.input.id
+            val review=f.editor.reviewPrivateInputDisposition(id).ok()
+            assertNull(review.refusal);assertEquals(ManagedDiscardEligibility.NEVER_ADMITTED,review.eligibility)
+            assertTrue(f.editor.discardPrivateInput(review,ExplicitPrivateInputDiscard(Instant.EPOCH,false)) is Outcome.Failed)
+            assertEquals(PrivateInputPhase.PREPARED,f.authorities[id]!!.phase)
+            val receipt=f.editor.discardPrivateInput(review,ExplicitPrivateInputDiscard(Instant.EPOCH,true)).ok()
+            assertEquals(id,receipt.inputId);assertEquals(PrivateInputPhase.DISPOSED,f.authorities[id]!!.phase)
+            assertEquals(receipt,f.editor.reconcilePrivateInputDisposition(id).ok())
+            assertNull(f.editor.snapshot(f.draft).ok().save)
+            assertEquals("old text",Files.readString(f.target));assertEquals(0,f.genericPrivateCalls)
+            assertTrue(f.editor.submitObservedSave(prepared){prepared.submitOriginalInput(f.files,it)} is Outcome.Failed)
+            assertTrue(f.editor.discardPrivateInput(review,ExplicitPrivateInputDiscard(Instant.EPOCH,true)) is Outcome.Failed)
+            val next=f.editor.prepareObservedSave(f.draft,SavePolicy.EXPLICIT_NON_ATOMIC_RISK,f.choice()).ok()
+            assertNotEquals(id,next.attempt.input.id)
+        } finally { f.close() }
+    }
+    @Test fun verifiedCompletedCopyCanBeDiscardedWithoutTouchingTargetOrNewEdits()=runBlocking {
+        val f=Fixture();f.open()
+        try {
+            val prepared=f.editor.prepareObservedSave(f.draft,SavePolicy.EXPLICIT_NON_ATOMIC_RISK,f.choice()).ok()
+            f.editor.submitObservedSave(prepared){prepared.submitOriginalInput(f.files,it)}.ok()
+            withTimeout(10_000){while(f.editor.reconcileSave(f.draft).ok().save!!.state==SaveState.TRACKING_JOB)delay(2)}
+            f.editor.edit(f.draft,TextRange(0,3),"later").ok()
+            val review=f.editor.reviewPrivateInputDisposition(prepared.attempt.input.id).ok()
+            assertNull(review.refusal);assertEquals(ManagedDiscardEligibility.VERIFIED_COMPLETED_JOB,review.eligibility)
+            f.editor.discardPrivateInput(review,ExplicitPrivateInputDiscard(Instant.EPOCH,true)).ok()
+            val after=f.editor.snapshot(f.draft).ok()
+            assertEquals("later text",after.text);assertTrue(after.dirty);assertNull(after.save)
+            assertEquals("new text",Files.readString(f.target));assertEquals(0,f.genericPrivateCalls)
+            assertEquals(PrivateInputPhase.DISPOSED,f.authorities[prepared.attempt.input.id]!!.phase)
+        } finally { f.close() }
+    }
+    @Test fun lostEditorReceiptAcknowledgementUsesHistoricalQueryWithoutRepeatingNativeUnlink()=runBlocking {
+        val f=Fixture();f.open()
+        try {
+            val prepared=f.editor.prepareObservedSave(f.draft,SavePolicy.EXPLICIT_NON_ATOMIC_RISK,f.choice()).ok()
+            val id=prepared.attempt.input.id;val review=f.editor.reviewPrivateInputDisposition(id).ok()
+            f.loseDisposedLedgerAck=true
+            assertEquals(FailureCode.IO,(f.editor.discardPrivateInput(review,ExplicitPrivateInputDiscard(Instant.EPOCH,true)) as Outcome.Failed).failure.code)
+            assertEquals(PrivateInputPhase.DISPOSING,f.authorities[id]!!.phase)
+            assertNotNull(f.files.inspectManagedInputDiscard(prepared.attempt.input.managedRef!!).ok())
+            f.loseDisposedLedgerAck=false
+            f.editor=EditorService(f.files,f.store) // Same original store, metadata reconciliation only.
+            val receipt=f.editor.reconcilePrivateInputDisposition(id).ok()
+            assertEquals(receipt,f.editor.reconcilePrivateInputDisposition(id).ok())
+            assertEquals(PrivateInputPhase.DISPOSED,f.authorities[id]!!.phase)
+            assertEquals("old text",Files.readString(f.target));assertEquals(0,f.genericPrivateCalls)
+        } finally { f.close() }
+    }
+
 }

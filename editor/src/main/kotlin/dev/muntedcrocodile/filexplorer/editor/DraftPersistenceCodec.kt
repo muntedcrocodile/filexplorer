@@ -27,12 +27,13 @@ object DraftPersistenceCodec {
         }else{
             require(previous.sameContext(next)&&(previous.job==null||previous.job==next.job))
             val allowed=when(previous.phase){
-                PrivateInputPhase.PREPARED->setOf(PrivateInputPhase.PREPARED,PrivateInputPhase.SUBMITTING)
+                PrivateInputPhase.PREPARED->setOf(PrivateInputPhase.PREPARED,PrivateInputPhase.SUBMITTING,PrivateInputPhase.DISPOSING)
                 PrivateInputPhase.SUBMITTING->setOf(PrivateInputPhase.TRACKING,PrivateInputPhase.UNKNOWN)
                 PrivateInputPhase.TRACKING->setOf(PrivateInputPhase.TRACKING,PrivateInputPhase.UNKNOWN,PrivateInputPhase.COMPLETED)
                 PrivateInputPhase.UNKNOWN->setOf(PrivateInputPhase.UNKNOWN,PrivateInputPhase.TRACKING)
-                PrivateInputPhase.COMPLETED->setOf(PrivateInputPhase.COMPLETED)
-                PrivateInputPhase.DISPOSING,PrivateInputPhase.DISPOSED->emptySet()
+                PrivateInputPhase.COMPLETED->setOf(PrivateInputPhase.COMPLETED,PrivateInputPhase.DISPOSING)
+                PrivateInputPhase.DISPOSING->setOf(PrivateInputPhase.DISPOSED)
+                PrivateInputPhase.DISPOSED->emptySet()
             }
             require(next.phase in allowed)
         }

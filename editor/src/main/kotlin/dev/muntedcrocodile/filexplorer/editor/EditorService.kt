@@ -345,24 +345,80 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
             retainInputAuthority(retained)
         }
     }
-    /** Metadata review only. Even genuine own-service non-admission cannot prove absence of
-     * copied request/read consumers. No positive cleanup until the shared enforced barrier. */
+    /** The engine's original issuer enforces consumer admission; own-service CAS facts
+     * alone never authorize cleanup. Reopened/legacy records remain facts-only. */
     suspend fun reviewPrivateInputDisposition(inputId:String):Outcome<PrivateInputDispositionReview> = operation {
         val authority=store.inputAuthority(inputId) ?: fail(FailureCode.UNSUPPORTED,"Legacy sparse input has no recorded positive authority; no pathname adoption")
         val prepared=preparedObserved.values.singleOrNull{it.attempt.input.id==inputId}
         val never=authority.phase==PrivateInputPhase.PREPARED&&prepared!=null&&prepared.committed&&!prepared.used.get()&&!prepared.gatewayEntered.get()&&
             prepared.attempt.observedAuthorization==authority.authorization&&prepared.attempt.input==authority.input
         val facts=store.privateInputFacts().single{it.inputId==inputId}
-        val review=PrivateInputDispositionReview(saveIssuer,UUID.randomUUID().toString(),facts,authority,prepared?.token ?: "",never)
-        // Reviews are bounded metadata, not retained resource/cleanup authority. Expiration does
-        // not remove input data, persistence or unfinished admission facts.
+        val managed=if(authority.capture!=InputAuthorityCapture.REOPENED)store.managedInput(authority.input) else null
+        var actual:ManagedInputDiscardReview?=null
+        var refusal:Failure?=Failure(FailureCode.UNSUPPORTED,"Original managed input authority is unavailable; private copy retained")
+        if(managed!=null&&authority.phase in setOf(PrivateInputPhase.PREPARED,PrivateInputPhase.COMPLETED)){
+            requireManagedSeal(authority,managed)
+            when(val result=workspace.reviewManagedInputDiscard(managed)){
+                is Outcome.Failed->refusal=result.failure
+                is Outcome.Success->{
+                    val candidate=result.value;val proof=candidate.facts
+                    if(proof.ref!=managed.seal.ref||proof.sha256!=authority.input.digest.hex||proof.sizeBytes!=authority.input.bytes||
+                        (authority.phase==PrivateInputPhase.PREPARED&&(proof.eligibility!=ManagedDiscardEligibility.NEVER_ADMITTED||proof.actualJob!=null))||
+                        (authority.phase==PrivateInputPhase.COMPLETED&&(proof.eligibility!=ManagedDiscardEligibility.VERIFIED_COMPLETED_JOB||proof.actualJob!=authority.job)))
+                        fail(FailureCode.CHANGED,"Managed disposition review does not match original editor authority")
+                    actual=candidate;refusal=null
+                }
+            }
+        }
+        val review=PrivateInputDispositionReview(saveIssuer,UUID.randomUUID().toString(),facts,authority,prepared?.token ?: "",never,managed,actual,refusal)
         if(inputReviews.size>=16)inputReviews.remove(inputReviews.keys.first())
         inputReviews[review.token]=review;review
     }
-    suspend fun discardPrivateInput(review:PrivateInputDispositionReview,choice:ExplicitPrivateInputDiscard):Outcome<PrivateInputDispositionReceipt> {
-        // Mandatory pure gate. A producer CAS, queue state or caller checkbox is not a genuine
-        // engine/facade read-admission reservation. No metadata IO/unlink/intent is attempted.
-        return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Actual input consumer reservation/settlement is unavailable; private copy retained"))
+    private fun requireManagedSeal(authority:EditorInputAuthority,managed:PreparedManagedInput){
+        val seal=managed.seal
+        if(authority.input.managedRef!=seal.ref||seal.source!=authority.authorization.inputSource||seal.sha256!=authority.input.digest.hex||seal.sizeBytes!=authority.input.bytes)
+            fail(FailureCode.CHANGED,"Original managed input seal differs; no adoption or refresh")
+    }
+    private suspend fun acknowledgePrivateDisposition(authority:EditorInputAuthority,receipt:ManagedInputDiscardReceipt):PrivateInputDispositionReceipt{
+        if(authority.phase!=PrivateInputPhase.DISPOSING||receipt.ref!=authority.input.managedRef||receipt.sha256!=authority.input.digest.hex||
+            receipt.sizeBytes!=authority.input.bytes||receipt.acceptedAt!=authority.discardAcceptedAt||receipt.actualJob!=authority.job)
+            fail(FailureCode.CHANGED,"Acknowledged disposition differs from original editor intent")
+        val own=PrivateInputDispositionReceipt(authority.input.id,authority.draft,authority.input.bytes,authority.input.digest,
+            receipt.acceptedAt,receipt.completedAt,PrivateInputDispositionAck.PRIVATE_ALIAS_UNLINKED_AND_NAMESPACE_SYNCED)
+        retainInputAuthority(authority.disposed(own))
+        val record=load(authority.draft)
+        if(record.save?.input?.id==authority.input.id)commit(record.copy(save=null))
+        preparedObserved.entries.filter{it.value.attempt.input.id==authority.input.id}.forEach{(token,prepared)->
+            preparedObserved.remove(token,prepared);ownedInputs.remove(token);inputFailures.remove(token)
+        }
+        return own
+    }
+    suspend fun discardPrivateInput(review:PrivateInputDispositionReview,choice:ExplicitPrivateInputDiscard):Outcome<PrivateInputDispositionReceipt> = operation {
+        if(review.issuer!==saveIssuer||inputReviews[review.token]!==review)fail(FailureCode.CHANGED,"Private input review belongs to another or expired owner")
+        review.refusal?.let{throw EditorFailure(it)}
+        if(!choice.acceptLossOfRecoveryCopy)fail(FailureCode.INVALID_INPUT,"Explicit loss-of-recovery-copy choice is required")
+        val managed=review.managed ?: fail(FailureCode.UNSUPPORTED,"Original managed input is unavailable")
+        val actual=review.actualReview ?: fail(FailureCode.UNSUPPORTED,"Original engine disposition review is unavailable")
+        val authority=store.inputAuthority(review.facts.inputId) ?: fail(FailureCode.CHANGED,"Original input authority is missing")
+        if(authority!==review.authority||store.managedInput(authority.input)!==managed)fail(FailureCode.CHANGED,"Private input review is stale; no copied capability adoption")
+        requireManagedSeal(authority,managed)
+        if(!review.used.compareAndSet(false,true))fail(FailureCode.AMBIGUOUS_OUTCOME,"Disposition already attempted; inspect acknowledged receipt instead of replaying")
+        val disposing=authority.disposing(choice.acceptedAt)
+        withContext(NonCancellable){
+            retainInputAuthority(disposing) // Durable editor intent BEFORE the engine can unlink.
+            val receipt=workspace.discardManagedInput(actual,ManagedInputDiscardChoice(choice.acceptedAt,true)).get()
+            acknowledgePrivateDisposition(disposing,receipt)
+        }
+    }
+    /** Read-only lookup can acknowledge a lost response; it never repeats native deletion
+     * or reconstructs a managed admission from persisted lookup metadata. */
+    suspend fun reconcilePrivateInputDisposition(inputId:String):Outcome<PrivateInputDispositionReceipt> = operation {
+        val authority=store.inputAuthority(inputId) ?: fail(FailureCode.NOT_FOUND,"Private input authority is unavailable")
+        authority.disposition?.let{return@operation it}
+        if(authority.phase!=PrivateInputPhase.DISPOSING)fail(FailureCode.UNSUPPORTED,"No original durable private disposition intent")
+        val ref=authority.input.managedRef ?: fail(FailureCode.UNSUPPORTED,"Legacy private input has no managed receipt lookup")
+        val receipt=workspace.inspectManagedInputDiscard(ref).get()
+        withContext(NonCancellable){acknowledgePrivateDisposition(authority,receipt)}
     }
     suspend fun closePrivateInputReview(review:PrivateInputDispositionReview):Outcome<Boolean> = operation {
         if(review.issuer!==saveIssuer)return@operation false
