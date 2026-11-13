@@ -36,7 +36,7 @@ void fx_private_lease_init(struct fx_private_lease *lease) {
     lease->control_mode = -1;
 }
 static int denied(const struct fx_private_gate *gate, const struct stat *stat) {
-    if (fx_private_content_inode(gate, stat, 0)) return 1;
+    if (fx_private_content_inode(gate, stat, 0) || fx_private_tree_inode(gate, stat)) return 1;
     for (size_t i = 0; i < gate->count; i++)
         if (!gate->denied[i].retired && gate->denied[i].dev == stat->st_dev && gate->denied[i].ino == stat->st_ino) return 1;
     return 0;
@@ -137,6 +137,7 @@ int fx_private_child(struct fx_private_gate *gate, struct fx_private_lease *leas
     else if (lease->opened || !component(name)) error = EINVAL;
     else if (fstat(parent->fd[0], &stat)) error = errno;
     else if (!S_ISDIR(stat.st_mode)) error = ENOTDIR;
+    else if (fx_private_tree_inode(gate, &stat) || fx_private_tree_name(gate, &stat, name)) error = EACCES;
     else {
         lease->opened = 1;
         /* Creation is explicit trusted bootstrap work, never generic read admission.
@@ -194,7 +195,7 @@ int fx_private_register_managed_content(struct fx_private_gate *gate, struct fx_
     return register_content(gate, parent, name, producer, 2, catalog);
 }
 static int claim_control(struct fx_private_gate *gate, struct fx_private_lease *lease, const struct stat *stat, int64_t allowed_producer) {
-    if (fx_private_content_inode(gate, stat, allowed_producer)) return EACCES;
+    if (fx_private_content_inode(gate, stat, allowed_producer) || fx_private_tree_inode(gate, stat)) return EACCES;
     for (size_t i = 0; i < gate->count; i++) {
         if (!gate->denied[i].retired && gate->denied[i].dev == stat->st_dev && gate->denied[i].ino == stat->st_ino) {
             if (gate->denied[i].active_control) return EBUSY;
@@ -210,6 +211,7 @@ static int control_internal(struct fx_private_gate *gate, struct fx_private_leas
     else if (lease->opened || !component(name) || mode < 0 || mode > 3) error = EINVAL;
     else if (fstat(parent->fd[0], &stat)) error = errno;
     else if (!S_ISDIR(stat.st_mode)) error = ENOTDIR;
+    else if (fx_private_tree_inode(gate, &stat) || fx_private_tree_name(gate, &stat, name)) error = EACCES;
     else if (producer && (mode != 2 || fx_private_content_name(gate, &stat, name) < 0 ||
         gate->content[fx_private_content_name(gate, &stat, name)].producer != producer ||
         gate->content[fx_private_content_name(gate, &stat, name)].created)) error = EACCES;
@@ -336,6 +338,7 @@ int fx_private_close(struct fx_private_gate *gate, struct fx_private_lease *leas
     if (!lease->failed_close && lease->control_claim >= 0) {
         gate->denied[lease->control_claim].active_control = 0; lease->control_claim = -1;
     }
+    if (!lease->failed_close && lease->tree_node > 0) gate->tree[lease->tree_node-1].closed = 1;
     int error = lease->failed_close;
     pthread_mutex_unlock(&gate->mutex);
     return error;
@@ -444,4 +447,74 @@ void fx_private_compact_controls(struct fx_private_gate *gate, struct fx_private
         if (!held) entry->retired = 1;
     }
     pthread_mutex_unlock(&gate->mutex);
+}
+
+/* ARCHIVE_TREE: bounded independent manifest. Caller holds bridge, then gate mutex.
+ * Tokens are indexes into this SAME gate, never supplied paths to adopt. */
+int fx_private_tree_inode(const struct fx_private_gate *gate, const struct stat *st) {
+    for (size_t i=0;i<gate->tree_count;i++) if (gate->tree[i].created && gate->tree[i].actual.st_dev==st->st_dev && gate->tree[i].actual.st_ino==st->st_ino) return 1;
+    return 0;
+}
+int fx_private_tree_name(const struct fx_private_gate *gate, const struct stat *p, const char *name) {
+    for (size_t i=0;i<gate->tree_count;i++) {
+        const struct fx_private_tree_node *n=&gate->tree[i];
+        dev_t dev=n->parent<0?gate->tree_parent_dev:gate->tree[n->parent].actual.st_dev;
+        ino_t ino=n->parent<0?gate->tree_parent_ino:gate->tree[n->parent].actual.st_ino;
+        if(dev==p->st_dev && ino==p->st_ino && !strcmp(name,n->name)) return 1;
+    }
+    return 0;
+}
+int fx_private_tree_create(struct fx_private_gate *gate, struct fx_private_lease *lease,
+    struct fx_private_lease *anchor, int parent, const char *name, int directory, int64_t writer) {
+    pthread_mutex_lock(&gate->mutex);
+    int error=0; struct stat st; int chain[257]; unsigned depth=0;
+    if(!gate->tree || gate->poisoned || gate->tree_frozen || lease->opened || anchor->error || !component(name) || strchr(name,'\\') || gate->tree_count>=FX_PRIVATE_TREE_NODES) error=EACCES;
+    else if(parent < -1 || (parent>=0 && ((size_t)parent>=gate->tree_count || !gate->tree[parent].directory || gate->tree[parent].created!=1 || !gate->tree[parent].closed))) error=EINVAL;
+    else if(parent<0 && gate->tree_count) error=EEXIST;
+    if(!error && fstat(anchor->fd[0],&st)) error=errno;
+    if(!error && parent>=0 && (st.st_dev!=gate->tree_parent_dev || st.st_ino!=gate->tree_parent_ino)) error=ESTALE;
+    for(int p=parent;!error && p>=0;p=gate->tree[p].parent) { if(depth>=256) error=EOVERFLOW; else chain[depth++]=p; }
+    if(!error) {
+        lease->opened=1;
+        lease->fd[0]=(int)syscall(SYS_openat,anchor->fd[0],".",O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC,0);
+        if(lease->fd[0]<0) error=errno;
+    }
+    while(!error && depth) {
+        struct fx_private_tree_node *p=&gate->tree[chain[--depth]];
+        lease->fd[1]=(int)syscall(SYS_openat,lease->fd[0],p->name,O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC,0);
+        if(lease->fd[1]<0) error=errno;
+        else if(fstat(lease->fd[1],&st)) error=errno;
+        else if(st.st_dev!=p->actual.st_dev || st.st_ino!=p->actual.st_ino) error=ESTALE;
+        if(!error && close_field(lease,0)) { gate->poisoned=1; error=EIO; }
+        if(!error) { lease->fd[0]=lease->fd[1]; lease->fd[1]=-1; }
+    }
+    if(!error && fstat(lease->fd[0],&st)) error=errno;
+    if(!error && fx_private_tree_name(gate,&st,name)) error=EEXIST;
+    if(!error) {
+        size_t index=gate->tree_count++; struct fx_private_tree_node *node=&gate->tree[index];
+        memset(node,0,sizeof(*node)); node->parent=parent; node->directory=directory; node->writer=writer;
+        node->depth=parent<0?0:gate->tree[parent].depth+1; memcpy(node->name,name,strlen(name)+1);
+        if(parent<0) { gate->tree_parent_dev=st.st_dev; gate->tree_parent_ino=st.st_ino; }
+        lease->tree_node=(int)index+1; /* Reservation BEFORE mkdir/open. Unknown never evicted. */
+        if(directory) {
+            if(mkdirat(lease->fd[0],name,0700)) error=errno;
+            else {
+                lease->fd[1]=(int)syscall(SYS_openat,lease->fd[0],name,O_PATH|O_NOFOLLOW|O_DIRECTORY|O_CLOEXEC,0);
+                if(lease->fd[1]<0) { gate->poisoned=1; error=errno; }
+                else if(fstat(lease->fd[1],&node->actual)) { gate->poisoned=1; error=errno; }
+                else node->created=1;
+            }
+        } else {
+            lease->fd[2]=(int)syscall(SYS_openat,lease->fd[0],name,O_CREAT|O_EXCL|O_RDWR|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK,0600);
+            if(lease->fd[2]<0) error=errno;
+            else if(fstat(lease->fd[2],&node->actual)) { gate->poisoned=1; error=errno; }
+            else { node->created=1; lease->ordinary_opens++; }
+        }
+        if(error) {
+            /* Never adopt existing object; deny its inode/aliases if metadata available. */
+            if(!node->created && fstatat(lease->fd[0],name,&node->actual,AT_SYMLINK_NOFOLLOW)==0) node->created=-1;
+        }
+    }
+    if(error) remember_error(lease,error);
+    pthread_mutex_unlock(&gate->mutex); return error;
 }

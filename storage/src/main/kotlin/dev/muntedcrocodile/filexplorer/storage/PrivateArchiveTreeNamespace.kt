@@ -1,0 +1,143 @@
+package dev.muntedcrocodile.filexplorer.storage
+
+import dev.muntedcrocodile.filexplorer.core.*
+import kotlinx.coroutines.*
+import java.security.MessageDigest
+import java.util.Collections
+
+/** One private tree per original gate; independent 10001-node manifest, <=64 live FDs. */
+data class PrivateArchiveTreeBounds(val maxEntries:Int=10000,val maxDepth:Int=256,
+    val maxNameBytes:Long,val maxTotalBytes:Long,val deadlineNanos:Long) {
+    init { require(maxEntries in 1..10000 && maxDepth in 1..256 && maxNameBytes in 1..2560000 && maxTotalBytes>=0) }
+}
+class PrivateArchiveTreeNamespace private constructor(internal val member:PrivateIoMember,
+    private val binding:PrivateIoStoreBinding,private val owner:Any,internal val context:LocalStrictEvidenceContext) {
+    private var production:PrivateArchiveTreeProducer?=null
+    companion object {
+        fun open(member:PrivateIoMember,binding:PrivateIoStoreBinding,actualReturnedOwner:Any,
+            issuedContext:LocalStrictEvidenceContext,retain:(PrivateArchiveTreeNamespace)->Unit):PrivateArchiveTreeNamespace {
+            val n=PrivateArchiveTreeNamespace(member,binding,actualReturnedOwner,issuedContext);retain(n);n.validate();return n
+        }
+    }
+    internal fun validate() { member.gate.requireEvidence(context);binding.requireMember(member);member.gate.validateStoreBinding(binding,owner) }
+    fun begin(rawRootName:String,bounds:PrivateArchiveTreeBounds,retain:(PrivateArchiveTreeProducer)->Unit):PrivateArchiveTreeProducer {
+        privateComponentBytes(rawRootName)
+        val p=synchronized(member.gate.monitor) { validate();check(production==null);PrivateArchiveTreeProducer(this,bounds).also{production=it} }
+        retain(p);p.createRoot(rawRootName);return p
+    }
+}
+enum class PrivateArchiveTreeState { OPENING, BUILDING, UNKNOWN }
+/** Tokens carry actual issuer linkage; neither paths nor manifest facts can construct one. */
+data class PrivateArchiveTreeCreationFacts(val sizeBytes:Long,val mode:Int,val uid:Long,val gid:Long,val device:Long,val inode:Long)
+class PrivateArchiveTreeDirectory internal constructor(internal val producer:PrivateArchiveTreeProducer,internal val node:Int,
+    val rawName:String,val depth:Int,val creationFacts:PrivateArchiveTreeCreationFacts)
+class PrivateArchiveTreeFile internal constructor(internal val producer:PrivateArchiveTreeProducer,internal val node:Int,
+    val rawName:String,val sizeBytes:Long,val sha256:String,val actualMetadata:EntryMetadata)
+class PrivateArchiveTreeProducer internal constructor(internal val namespace:PrivateArchiveTreeNamespace,private val bounds:PrivateArchiveTreeBounds) {
+    private val resources=ArrayList<PrivateIoResource>()
+    private val writers=ArrayList<PrivateArchiveTreeWriter>()
+    private val files=ArrayList<PrivateArchiveTreeFile>()
+    private val directories=java.util.IdentityHashMap<PrivateArchiveTreeDirectory,Unit>()
+    private var entries=0;private var names=0L;private var reservedBytes=0L
+    private var state=PrivateArchiveTreeState.OPENING
+    @Volatile private var actualThread:Thread?=null
+    internal fun onOperationThread()=actualThread===Thread.currentThread()
+    internal fun <T> operation(action:()->T):T {
+        check(!onOperationThread()){ "Cannot reenter actual tree operation" }
+        return synchronized(namespace.member.gate.monitor){actualThread=Thread.currentThread();try{action()}finally{actualThread=null}}
+    }
+    private var rootToken:PrivateArchiveTreeDirectory?=null
+    val root:PrivateArchiveTreeDirectory get()=synchronized(namespace.member.gate.monitor){checkNotNull(rootToken)}
+    fun state()=synchronized(namespace.member.gate.monitor){state}
+    fun files():List<PrivateArchiveTreeFile> = synchronized(namespace.member.gate.monitor){Collections.unmodifiableList(files.toList())}
+    internal fun checkpoint() { check(state!=PrivateArchiveTreeState.UNKNOWN);check(System.nanoTime()-bounds.deadlineNanos<0);if(Thread.currentThread().isInterrupted)throw java.util.concurrent.CancellationException("Private tree interrupted") }
+    internal fun unknown(){state=PrivateArchiveTreeState.UNKNOWN}
+    private fun create(parent:PrivateArchiveTreeDirectory?,name:String,directory:Boolean,maxBytes:Long,capture:(PrivateIoResource)->Unit={}):Pair<PrivateIoResource,Int> {
+        val raw=privateComponentBytes(name);require('\\' !in name)
+        checkpoint();namespace.validate()
+        require(parent==null || (parent.producer===this && directories.containsKey(parent)))
+        require(parent==null || parent.depth<bounds.maxDepth)
+        require(parent==null || entries<bounds.maxEntries)
+        require(raw.size.toLong()<=bounds.maxNameBytes-names && maxBytes>=0 && maxBytes<=bounds.maxTotalBytes-reservedBytes)
+        names+=raw.size;reservedBytes+=maxBytes;if(parent!=null)entries++ // Never refund attempted work.
+        val r=PrivateIoResource(namespace.member.gate);resources+=r;capture(r);namespace.member.gate.reserve(r)
+        try {
+            nativeResult(NativePrivateIo.treeCreate0(r.token,namespace.member.resource.token,parent?.node?:-1,raw,directory))
+            val node=NativePrivateIo.treeNode0(r.token);check(node>=0)
+            return r to node
+        } catch(t:Throwable){unknown();throw t}
+    }
+    internal fun createRoot(name:String)=operation {
+        val (r,node)=create(null,name,true,0)
+        if(r.closeNow() is Outcome.Failed){unknown();error("Private tree root close unconfirmed")}
+        rootToken=PrivateArchiveTreeDirectory(this,node,name,0,creationFacts(node)).also{directories[it]=Unit};state=PrivateArchiveTreeState.BUILDING
+    }
+    fun directory(parent:PrivateArchiveTreeDirectory,rawName:String,retain:(PrivateArchiveTreeDirectory)->Unit):PrivateArchiveTreeDirectory = operation {
+        check(state==PrivateArchiveTreeState.BUILDING)
+        require(parent.producer===this && directories.containsKey(parent))
+        val (r,node)=create(parent,rawName,true,0)
+        val token=PrivateArchiveTreeDirectory(this,node,rawName,parent.depth+1,creationFacts(node))
+        try { directories[token]=Unit;retain(token);if(r.closeNow() is Outcome.Failed)error("Private tree directory close unconfirmed");token }
+        catch(t:Throwable){unknown();throw t}
+    }
+    fun file(parent:PrivateArchiveTreeDirectory,rawName:String,maxBytes:Long,retain:(PrivateArchiveTreeWriter)->Unit):PrivateArchiveTreeWriter = operation {
+        check(state==PrivateArchiveTreeState.BUILDING)
+        privateComponentBytes(rawName);require('\\' !in rawName)
+        require(parent.producer===this && directories.containsKey(parent))
+        // Actual writer retained by producer AND caller before ANY native acquisition.
+        val w=PrivateArchiveTreeWriter(this,parent,rawName,maxBytes);writers+=w
+        try { retain(w);val (r,node)=create(parent,rawName,false,maxBytes){w.attach(it,-1)};w.attach(r,node);w }
+        catch(t:Throwable){unknown();throw t}
+    }
+    private fun creationFacts(node:Int):PrivateArchiveTreeCreationFacts {
+        val v=LongArray(16);nativeResult(NativePrivateIo.treeStat0(node,v));return PrivateArchiveTreeCreationFacts(v[6],v[2].toInt(),v[4],v[5],v[0],v[1])
+    }
+    internal fun sealed(file:PrivateArchiveTreeFile){files+=file}
+    /** Stops future writes/creation, joins actual captured synchronous work under the
+     * original gate lock, then attempts every actual resource once. Incomplete tree
+     * remains UNKNOWN; no manifest/source/publication/disposal success inferred. */
+    suspend fun freezeAndJoin():Outcome<Unit> {
+        if(onOperationThread())return Outcome.Failed(Failure(FailureCode.IO,"Cannot join tree on actual operation thread"))
+        if(currentCoroutineContext().fold(false){v,e->v||e is NegativeRetirementContext})return Outcome.Failed(Failure(FailureCode.IO,"Cannot retire tree from owned operation"))
+        return withContext(NonCancellable+Dispatchers.IO){synchronized(namespace.member.gate.monitor){
+            unknown();var failed=false
+            for(r in resources)if(r.closeNow() is Outcome.Failed)failed=true
+            if(failed)Outcome.Failed(Failure(FailureCode.IO,"Actual tree resource close unconfirmed"))else Outcome.Success(Unit)
+        }}
+    }
+}
+class PrivateArchiveTreeWriter internal constructor(private val producer:PrivateArchiveTreeProducer,
+    private val parent:PrivateArchiveTreeDirectory,private val rawName:String,private val maxBytes:Long) {
+    private var resource:PrivateIoResource?=null;private var node=-1;private var written=0L;private var sealed=false;private var stopped=false
+    internal fun attach(r:PrivateIoResource,n:Int){resource=r;node=n}
+    fun write(bytes:ByteArray,offset:Int=0,length:Int=bytes.size-offset):Int {
+        bounds(bytes,offset,length);require(length in 1..32768);val owned=bytes.copyOfRange(offset,offset+length)
+        try{return producer.operation{
+            producer.checkpoint();check(!stopped && !sealed);require(length.toLong()<=maxBytes-written)
+            val n=NativePrivateIo.write0(checkNotNull(resource).token,owned,written);if(n<0)nativeResult(-n);check(n in 1..length);written=Math.addExact(written,n.toLong());n
+        }}catch(t:Throwable){producer.unknown();throw t}finally{owned.fill(0)}
+    }
+    fun sealAndClose(chargeReadback:(Int)->Unit):PrivateArchiveTreeFile = producer.operation{
+        producer.checkpoint();check(!stopped && !sealed);val r=checkNotNull(resource);val buffer=ByteArray(32768)
+        try{
+            chargeReadback(0);nativeResult(NativePrivateIo.force0(r.token));val before=r.stat(false);before.requireRegular();check(before.size==written)
+            val digest=MessageDigest.getInstance("SHA-256");var read=0L
+            while(read<written){producer.checkpoint();val count=minOf(32768L,written-read).toInt();chargeReadback(count)
+                val n=NativePrivateIo.read0(r.token,buffer,count,read);if(n<0)nativeResult(-n);check(n in 1..count);digest.update(buffer,0,n);read+=n}
+            chargeReadback(1);check(NativePrivateIo.read0(r.token,buffer,1,read)==0);chargeReadback(0)
+            val after=r.stat(false);for(i in listOf(0,1,2,3,4,5,6,10,11,12,13))check(before.values[i]==after.values[i])
+            val hash=digest.digest();nativeResult(NativePrivateIo.treeSeal0(r.token,after.values,hash));if(r.closeNow() is Outcome.Failed)error("Actual tree writer close unconfirmed")
+            // Real file metadata; location used only for numeric projection, NEVER exported as tree authority.
+            val metadata=heldEntry(producer.namespace.member.sourceLocation,after,producer.namespace.context.bootId,"android-local-v1").metadata
+            PrivateArchiveTreeFile(producer,node,rawName,written,hash.joinToString(""){"%02x".format(it)},metadata).also{sealed=true;stopped=true;producer.sealed(it)}
+        }catch(t:Throwable){producer.unknown();throw t}finally{buffer.fill(0)}
+    }
+    fun abort(){synchronized(producer.namespace.member.gate.monitor){stopped=true;producer.unknown()}}
+    suspend fun closeAndJoin():Outcome<Unit> {
+        if(producer.onOperationThread())return Outcome.Failed(Failure(FailureCode.IO,"Cannot join actual tree writer from itself"))
+        return withContext(NonCancellable+Dispatchers.IO){synchronized(producer.namespace.member.gate.monitor){
+        stopped=true;if(!sealed)producer.unknown()
+        resource?.closeNow()?:Outcome.Failed(Failure(FailureCode.IO,"Actual tree writer acquisition unconfirmed"))
+    }}
+    }
+}

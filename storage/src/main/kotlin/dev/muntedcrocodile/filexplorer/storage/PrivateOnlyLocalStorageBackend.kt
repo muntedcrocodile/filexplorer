@@ -9,6 +9,7 @@ import java.util.IdentityHashMap
 class LocalPrivateReadRouter private constructor(internal val gate: PrivateIoGate, internal val context: LocalStrictEvidenceContext) {
     private val managed = IdentityHashMap<ManagedContentCatalogSession, Unit>()
     private val archives = IdentityHashMap<PrivateContentNamespace, Unit>()
+    private val trees = IdentityHashMap<PrivateArchiveTreeNamespace, Unit>()
     private var selected = false
     companion object {
         fun create(gate: PrivateIoGate, context: LocalStrictEvidenceContext): LocalPrivateReadRouter {
@@ -23,6 +24,9 @@ class LocalPrivateReadRouter private constructor(internal val gate: PrivateIoGat
     fun register(namespace: PrivateContentNamespace) = synchronized(gate.monitor) {
         check(!selected); require(namespace.member.gate === gate && namespace.context === context)
         namespace.validate(); archives[namespace] = Unit
+    }
+    fun register(namespace:PrivateArchiveTreeNamespace) = synchronized(gate.monitor) {
+        check(!selected);require(namespace.member.gate===gate && namespace.context===context);namespace.validate();trees[namespace]=Unit
     }
     internal fun select(gate: PrivateIoGate, context: LocalStrictEvidenceContext) = synchronized(this.gate.monitor) {
         require(this.gate === gate && this.context === context)

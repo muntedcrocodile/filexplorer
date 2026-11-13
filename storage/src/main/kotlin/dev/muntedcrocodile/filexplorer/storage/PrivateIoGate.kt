@@ -450,6 +450,10 @@ internal object NativePrivateIo {
     external fun managedPermit0(session: Long, producer: Long, consumer: Long, cap: Long): Long
     external fun managedBorrow0(session: Long, slot: Long, producer: Long, consumer: Long, permit: Long): Int
     external fun managedFreeze0(session: Long, producer: Long, consumer: Long): Int
+    external fun treeCreate0(slot:Long,anchor:Long,parent:Int,name:ByteArray,directory:Boolean):Int
+    external fun treeNode0(slot:Long):Int
+    external fun treeStat0(node:Int,out:LongArray):Int
+    external fun treeSeal0(slot:Long,expected:LongArray,digest:ByteArray):Int
     external fun contentDispose0(producer: Long, parent: Long, slot: Long): Int
     external fun managedDispose0(session: Long, producer: Long, parent: Long, slot: Long, consumer: Long): Int
     external fun managedDisposed0(session: Long, producer: Long): Int

@@ -18,6 +18,7 @@
 #define FX_SLOTS 64
 static pthread_mutex_t bridge = PTHREAD_MUTEX_INITIALIZER;
 static struct fx_private_gate gate;
+static struct fx_private_tree_node tree_manifest[FX_PRIVATE_TREE_NODES];
 static int initialized;
 static int active;
 static int64_t serial;
@@ -54,7 +55,7 @@ JNIEXPORT jlong JNICALL JNI(create0)(JNIEnv *env, jobject self) {
     else if (serial == INT64_MAX) error = EOVERFLOW;
     else {
         if (!initialized) { error = fx_private_init(&gate); if (!error) initialized = 1; }
-        if (!error) { gate.count = 0; gate.content_count = 0; gate.poisoned = 0; memset(catalogs, 0, sizeof(catalogs)); memset(managed_permits, 0, sizeof(managed_permits)); gate_id = ++serial; active = 1; }
+        if (!error) { gate.count = 0; gate.tree = tree_manifest; gate.tree_count = 0; gate.tree_frozen = 0; gate.content_count = 0; gate.poisoned = 0; memset(catalogs, 0, sizeof(catalogs)); memset(managed_permits, 0, sizeof(managed_permits)); gate_id = ++serial; active = 1; }
     }
     int64_t result = error ? -(int64_t)error : gate_id;
     pthread_mutex_unlock(&bridge); return result;
@@ -143,6 +144,7 @@ JNIEXPORT jint JNICALL JNI(write0)(JNIEnv *env, jobject self, jlong slot, jbyteA
     int error = !lease ? EBADF : lease->error;
     ssize_t n = -1;
     if (!error && lease->fd[2] < 0) error = EBADF;
+    if (!error && lease->tree_node > 0 && (gate.tree_frozen || gate.tree[lease->tree_node-1].sealed || gate.tree[lease->tree_node-1].closed)) error = EACCES;
     if (!error) for (size_t i = 0; i < gate.content_count; i++) {
         if (gate.content[i].producer == slot && (gate.content[i].sealed || gate.content[i].frozen)) { error = EACCES; break; }
     }
@@ -624,4 +626,32 @@ JNIEXPORT jint JNICALL JNI(contentRetired0)(JNIEnv *env, jobject self, jlong pro
 JNIEXPORT jint JNICALL JNI(managedRetired0)(JNIEnv *env, jobject self, jlong session, jlong producer) {
     (void)env; (void)self; pthread_mutex_lock(&bridge);
     int error = retire_disposed(producer, 2, session); pthread_mutex_unlock(&bridge); return error;
+}
+
+JNIEXPORT jint JNICALL JNI(treeCreate0)(JNIEnv *env,jobject self,jlong slot,jlong anchor,jint parent,jbyteArray name,jboolean directory) {
+    (void)self; char raw[FX_PRIVATE_PATH+1]; int error=path_bytes(env,name,raw); if(error) return error;
+    pthread_mutex_lock(&bridge); struct fx_private_lease *l=find(slot),*a=find(anchor);
+    error=l&&a?fx_private_tree_create(&gate,l,a,parent,raw,directory,slot):EBADF;
+    pthread_mutex_unlock(&bridge); return error;
+}
+JNIEXPORT jint JNICALL JNI(treeNode0)(JNIEnv *env,jobject self,jlong slot) {
+    (void)env;(void)self;pthread_mutex_lock(&bridge);struct fx_private_lease *l=find(slot);
+    int result=l&&l->tree_node>0?l->tree_node-1:-1;pthread_mutex_unlock(&bridge);return result;
+}
+JNIEXPORT jint JNICALL JNI(treeStat0)(JNIEnv *env,jobject self,jint node,jlongArray out) {
+    (void)self; if(!out || (*env)->GetArrayLength(env,out)!=16) return EINVAL;
+    pthread_mutex_lock(&bridge); int error=node<0||(size_t)node>=gate.tree_count||gate.tree[node].created!=1?EACCES:0;
+    struct stat s; if(!error) s=gate.tree[node].actual;pthread_mutex_unlock(&bridge);if(error)return error;
+    jlong v[16]={s.st_dev,s.st_ino,s.st_mode,s.st_nlink,s.st_uid,s.st_gid,s.st_size,s.st_blocks,s.st_atim.tv_sec,s.st_atim.tv_nsec,s.st_mtim.tv_sec,s.st_mtim.tv_nsec,s.st_ctim.tv_sec,s.st_ctim.tv_nsec,0,0};
+    (*env)->SetLongArrayRegion(env,out,0,16,v);return 0;
+}
+JNIEXPORT jint JNICALL JNI(treeSeal0)(JNIEnv *env,jobject self,jlong slot,jlongArray expected,jbyteArray digest) {
+    (void)self;if(!expected||(*env)->GetArrayLength(env,expected)!=16||!digest||(*env)->GetArrayLength(env,digest)!=32)return EINVAL;
+    unsigned char hash[32];(*env)->GetByteArrayRegion(env,digest,0,32,(jbyte*)hash);
+    jlong v[16];(*env)->GetLongArrayRegion(env,expected,0,16,v);if((*env)->ExceptionCheck(env))return EINVAL;
+    pthread_mutex_lock(&bridge);struct fx_private_lease *l=find(slot);struct stat s;int error=EACCES;
+    if(l&&!l->error&&l->tree_node>0&&!fstat(l->fd[2],&s)&&S_ISREG(s.st_mode)&&s.st_nlink==1&&s.st_dev==(dev_t)v[0]&&s.st_ino==(ino_t)v[1]&&s.st_size==v[6]&&s.st_mtim.tv_sec==v[10]&&s.st_mtim.tv_nsec==v[11]&&s.st_ctim.tv_sec==v[12]&&s.st_ctim.tv_nsec==v[13]) {
+        struct fx_private_tree_node *n=&gate.tree[l->tree_node-1];if(n->created==1&&!n->sealed){n->actual=s;memcpy(n->sha256,hash,32);n->sealed=1;error=0;}
+    }
+    pthread_mutex_unlock(&bridge);return error;
 }
