@@ -80,6 +80,14 @@ dependencies {
     implementation(libs.kotlin.stdlib)
     implementation(libs.coroutines.core)
     testImplementation(libs.junit)
+    testImplementation("com.squareup.okhttp3:okhttp:5.5.1")
+    testImplementation("com.squareup.okio:okio:3.18.1")
+}
+
+configurations.matching { it.name.contains("UnitTest") }.configureEach {
+    resolutionStrategy.dependencySubstitution {
+        substitute(module("com.squareup.okhttp3:okhttp")).using(module("com.squareup.okhttp3:okhttp-jvm:5.5.1"))
+    }
 }
 
 // Host-only JNI for actual private-gate/storage regressions, never Android execution.
