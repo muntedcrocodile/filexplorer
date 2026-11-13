@@ -60,6 +60,10 @@ class ApplicationTreeCopyIntegrationTest {
    assertEquals(job.toString(),JobState.COMPLETED,job.state)
    assertArrayEquals(payload,Files.readAllBytes(targetRoot.resolve("chosen-家/目录/🐊")));assertEquals(0,Files.size(targetRoot.resolve("chosen-家/empty")))
    assertTrue(actor.submitCopy(tree,destination,DirectoryBinding(DirectoryIdentity(destination,parent.evidence.objectToken!!))) is Outcome.Failed)
+   // Saved target completion precedes the actual consumer/scope settlement.
+   // Wait for that observable boundary; the subsequent original review still
+   // verifies the private Native/journal proof before any disposition.
+   withTimeout(5000){while(actor.inspectTreePreparations().single().status!!.phase!=ManagedTreePhase.SETTLED)delay(2)}
    assertEquals(ManagedTreePhase.SETTLED,actor.inspectTreePreparations().single().status!!.phase)
    assertEquals(AdmissionPhase.TRACKING,actor.reconcile(tree).ok().phase)
    val record=actor.retained().single();assertNotNull(record.tree);assertEquals(id,record.job)
