@@ -35,7 +35,7 @@ class ArchiveAdmission3CodecTest {
   val encoded=ArchiveAdmissions.encode(listOf(record()))
   fun image(body:ByteArray)=MessageDigest.getInstance("SHA-256").digest(body)+body
   val body=encoded.copyOfRange(32,encoded.size)
-  for(bytes in listOf(image(body+byteArrayOf(0)),image(body.copyOf().also{java.nio.ByteBuffer.wrap(it).putInt(4)}))){
+  for(bytes in listOf(image(body+byteArrayOf(0)),image(body.copyOf().also{java.nio.ByteBuffer.wrap(it).putInt(5)}))){
    try{ArchiveAdmissions.decode(bytes);fail()}catch(_:IllegalArgumentException){}
   }
   val unexpected=object:AbstractList<ArchiveAdmission>(){
