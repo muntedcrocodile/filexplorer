@@ -517,6 +517,53 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
   @Synchronized override fun close(){if(done)return;try{delegate.close();discardAfterClose()}catch(error:Exception){closeFailure(holder);throw RemoteRouteException(if(observed)observedFailureCode(error)else FailureCode.IO)}}
   override fun discardAfterClose(){synchronized(lock){done=true;holder.resources.remove(this);publish()}}
  }
+ /** Preserve the marker only for the SAME actual async delegate. A legacy
+  * synchronous reader never becomes an owned-success source by wrapping. */
+ private inner class AsyncReader(override val holder:Holder,private val actual:ContentReader,
+  private val lifecycle:AsyncContentClose,private val observed:Boolean):ContentReader,AsyncContentClose,AsyncResource {
+  private val closing=Mutex();private var done=false;private var attempted=false;private var failed=false
+  override suspend fun read(buffer:ByteArray,offset:Int,length:Int):Int {
+   if(synchronized(lock){done||failed})throw RemoteRouteException(FailureCode.DISCONNECTED)
+   return if(observed)observedStream(holder){actual.read(buffer,offset,length)}else stream(holder){actual.read(buffer,offset,length)}
+  }
+  override fun close(){throw IllegalStateException("Actual canonical reader requires typed closeAndJoin")}
+  override fun abort(){if(synchronized(lock){!done&&!failed})try{lifecycle.abort()}catch(_:Exception){synchronized(lock){failed=true};closeFailure(holder)}}
+  override suspend fun settle()=closeAndJoin()
+  // IO only: the issuer must see original caller ancestry/self-denial BEFORE NC.
+  override suspend fun closeAndJoin():Outcome<Unit> = withContext(Dispatchers.IO){
+   closing.lock()
+   try{
+    if(synchronized(lock){done})return@withContext Outcome.Success(Unit)
+    if(attempted||synchronized(lock){failed})return@withContext Outcome.Failed(failure(FailureCode.IO))
+    attempted=true
+    val result=try{lifecycle.closeAndJoin()}catch(cancel:CancellationException){
+     synchronized(lock){failed=true};closeFailure(holder);throw cancel
+    }catch(_:Exception){Outcome.Failed(failure(FailureCode.IO))}
+    if(result is Outcome.Success){synchronized(lock){done=true;holder.asyncResources.remove(this@AsyncReader);publish()};result}
+    else{synchronized(lock){failed=true};closeFailure(holder);Outcome.Failed(failure((result as Outcome.Failed).failure.code))}
+   }finally{closing.unlock()}
+  }
+ }
+ private suspend fun returnedReader(h:Holder,actual:ContentReader,observed:Boolean):ContentReader {
+  if(actual !is AsyncContentClose){
+   val wrapped=Reader(h,actual,observed)
+   try{register(wrapped);return wrapped}catch(primary:Throwable){
+    try{withContext(NonCancellable+Dispatchers.IO){wrapped.close()}}catch(close:Throwable){if(close!==primary)primary.addSuppressed(close)}
+    throw primary
+   }
+  }
+  val wrapped=AsyncReader(h,actual,actual,observed)
+  // Original holder captures BEFORE validation/cancellable return/foreign callback.
+  synchronized(lock){check(holders[h.handle]===h);h.asyncResources+=wrapped;publish()}
+  try{
+   if(synchronized(lock){h.phase !in setOf(RemoteRoutePhase.ACTIVE,RemoteRoutePhase.NO_NEW_CALLS)})denied(FailureCode.DISCONNECTED)
+   return wrapped
+  }catch(primary:Throwable){
+   val result=try{withContext(NonCancellable+Dispatchers.IO){wrapped.closeAndJoin()}}catch(_:Throwable){Outcome.Failed(failure(FailureCode.IO))}
+   if(result is Outcome.Failed)primary.addSuppressed(ContentCloseException(result.failure))
+   throw primary
+  }
+ }
  private inner class Writer(override val holder:Holder,private val delegate:ContentWriter):ContentWriter,Resource {
   private var done=false
   override suspend fun write(buffer:ByteArray,offset:Int,length:Int){if(synchronized(lock){done})throw RemoteRouteException(FailureCode.DISCONNECTED);stream(holder){delegate.write(buffer,offset,length)}}
@@ -713,7 +760,7 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
    return result{val h=choose(owned.location);val backend=observedBackend(h,ObservedPathVerb.READ,owned.interpretation)
     reserveStream();try{held(h){when(val opened=backend.openReadObserved(owned,offset)){
      is Outcome.Failed->opened
-     is Outcome.Success->{val reader=Reader(h,opened.value,observed=true);try{register(reader);Outcome.Success(reader)}catch(e:Exception){try{reader.close()}catch(close:Exception){e.addSuppressed(close)};throw e}}
+     is Outcome.Success->{Outcome.Success(returnedReader(h,opened.value,true))}
     }}}finally{releaseStreamReservation()}}
   }
   override suspend fun openCreateObserved(request:ObservedPathCreateRequest,retain:suspend(ObservedPathOutput)->Unit):Outcome<ObservedPathStreamWriter> {
@@ -761,7 +808,7 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
   override suspend fun openRead(location:Location,expected:ObjectEvidence?,offset:Long):Outcome<ContentReader> = result{
    val h=choose(location);reserveStream();try{held(h){when(val opened=h.owned.backend.openRead(location,expected,offset)){
     is Outcome.Failed->opened
-    is Outcome.Success->{val reader=Reader(h,opened.value);try{register(reader);Outcome.Success(reader)}catch(e:Exception){try{reader.close()}catch(close:Exception){e.addSuppressed(close)};throw e}}
+    is Outcome.Success->{Outcome.Success(returnedReader(h,opened.value,false))}
    }}}finally{releaseStreamReservation()}
   }
   override suspend fun create(parent:Location,rawName:String,kind:CreationKind)=mutation(parent,"CREATE",rawName=rawName,actual={it.location}){h->h.owned.backend.create(parent,rawName,kind)}
