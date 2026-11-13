@@ -28,7 +28,10 @@ data class SmbProperties(val fileIndex: Long, val attributes: Long, val changeTi
 
 /** SMB3-only adapter. It cannot supply durable source identity/revision, publication or
  * namespace durability. Existing jobs must retain sources and refuse those operations. */
-class SmbStorageBackend(profiles: List<SmbProfile>, private val observedLimits: ObservedRemoteLimits = ObservedRemoteLimits()) : StorageBackend, AutoCloseable, OwnedIoInspection {
+class SmbStorageBackend private constructor(profiles: List<SmbProfile>, private val observedLimits: ObservedRemoteLimits,
+    private val canonical:Boolean) : StorageBackend, AutoCloseable, OwnedIoInspection, CanonicalRemoteIoInspection {
+    constructor(profiles:List<SmbProfile>,observedLimits:ObservedRemoteLimits=ObservedRemoteLimits()):this(profiles,observedLimits,false)
+    companion object { fun configuredCanonical(profiles:List<SmbProfile>,observedLimits:ObservedRemoteLimits=ObservedRemoteLimits())=SmbStorageBackend(profiles,observedLimits,true) }
     override val id = "smb3-v1"
     private val profiles = profiles.associateBy { it.endpoint.id }
     private val lock = Any()
@@ -46,11 +49,19 @@ class SmbStorageBackend(profiles: List<SmbProfile>, private val observedLimits: 
         if (!accepts(location)) smbReject(FailureCode.INVALID_INPUT, "Unregistered SMB endpoint/share")
         return (location as Location.Remote).also { SmbNames.parts(it) }
     }
-    private enum class ConnectionPurpose { LEGACY, OWNED_IO }
+    private enum class ConnectionPurpose { LEGACY, OWNED_IO, CANONICAL_OWNED }
     private val ownedTransport = SmbOwnedCustody()
     private val ownedIo = OwnedIoRegistry(id, maxWriters = observedLimits.maxLiveWriters)
     override fun inspectOwnedIo(limit: Int) = ownedIo.inspectOwnedIo(limit)
-    private fun connection(loc: Location.Remote, purpose: ConnectionPurpose = ConnectionPurpose.LEGACY): SmbConnection = synchronized(lock) {
+    private fun connection(loc: Location.Remote, purpose: ConnectionPurpose = ConnectionPurpose.LEGACY,
+        opening:SmbClientOpening?=null,capture:((SmbConnection)->Unit)?=null): SmbConnection {
+        if(purpose==ConnectionPurpose.CANONICAL_OWNED){
+            val profile=synchronized(lock){if(closed)smbReject(FailureCode.DISCONNECTED,"SMB backend closed");check(canonical&&opening!=null&&capture!=null);profiles.getValue(loc.endpoint.id)}
+            val released:(SmbConnection)->Unit={actual->synchronized(lock){connections.remove(actual)};Unit}
+            return SmbConnection.owned(profile,released,ownedTransport,checkNotNull(opening)){actual->synchronized(lock){connections.add(actual)};checkNotNull(capture)(actual)}
+        }
+        if(canonical)smbUnsupported("Canonical SMB requires an actual pre-reserved opening; no legacy allocator fallback")
+        return synchronized(lock) {
         if (closed) smbReject(FailureCode.DISCONNECTED, "SMB backend closed")
         val release: (SmbConnection) -> Unit = { actual -> synchronized(lock) {
             connections.remove(actual); stages.entries.removeIf { it.value.connection === actual }
@@ -59,7 +70,143 @@ class SmbStorageBackend(profiles: List<SmbProfile>, private val observedLimits: 
         (if (purpose == ConnectionPurpose.OWNED_IO) SmbConnection.owned(profile, release, ownedTransport)
             else SmbConnection(profile, release)).also { connections.add(it) }
     }
+    }
+    private fun canonicalStreamFailure(error:Throwable):Throwable=when(error){
+        is CanonicalIoException->SmbIoException(error.failure)
+        is SftpIoException->SmbIoException(error.failure)
+        else->error // original CancellationException is NEVER wrapped
+    }
+    private fun pathAllowance(loc:Location.Remote)=maxOf(1,SmbNames.parts(loc).size)*3+4
+    private val canonicalIo=CanonicalIoOwners(id,ownedIo)
+    private val canonicalOwners=java.util.IdentityHashMap<CanonicalIoOwner,Unit>()
+    override fun inspectCanonicalIo(limit:Int)=canonicalIo.inspectCanonicalIo(limit)
+    private inner class CanonicalSession(val owner:CanonicalIoOwner,val opening:SmbClientOpening){
+        lateinit var c:SmbConnection
+        val budget=ObservedRemoteBudget(observedLimits)
+        private val handles=ArrayList<DiskEntry>()
+        fun hold(actual:DiskEntry){synchronized(handles){check(handles.size<128);handles+=actual}}
+        suspend fun retire(){opening.retire();synchronized(handles){handles.clear()}}
+        suspend fun <T> call(mutation:Boolean=false,allowance:Int=1,action:()->T):T=try{
+            owner.call{repeat(allowance){budget.metadata()};c.io(mutation,action)}
+        }catch(error:Throwable){throw canonicalStreamFailure(error)}
+    }
+    private suspend fun canonicalSession(loc:Location.Remote,request:CanonicalIoRequest):CanonicalSession {
+        val owner=synchronized(lock){
+            if(closed)smbReject(FailureCode.DISCONNECTED,"SMB backend closed")
+            if(SmbNames.parts(loc).size>observedLimits.maxComponents)smbUnsupported("Canonical SMB component allowance exceeded")
+            when(val reserved=canonicalIo.reserve(request)){
+                is Outcome.Failed->throw SmbIoException(reserved.failure)
+                is Outcome.Success->reserved.value.also{canonicalOwners[it]=Unit}
+            }
+        }
+        try{return owner.call{
+            val session=acquire({CanonicalSession(owner,SmbClientOpening())},{it.retire()},{it.opening.requestClose()})
+            val actual=connection(loc,ConnectionPurpose.CANONICAL_OWNED,session.opening){session.c=it}
+            check(session.c===actual);actual.io{actual.connect()};session
+        }}catch(primary:Throwable){val safe=canonicalStreamFailure(primary);retireCanonical(owner,safe);throw safe}
+    }
+    private suspend fun retireCanonical(owner:CanonicalIoOwner,primary:Throwable?=null){
+        when(val result=canonicalIo.retire(owner)){
+            is Outcome.Success->synchronized(lock){canonicalOwners.remove(owner)}
+            is Outcome.Failed->if(primary==null)throw SmbIoException(result.failure)else primary.addSuppressed(ContentCloseException(result.failure))
+        }
+    }
+    private suspend fun <T> canonicalUse(loc:Location.Remote,request:CanonicalIoRequest,block:suspend(CanonicalSession)->T):T {
+        val actual=canonicalSession(loc,request);var primary:Throwable?=null
+        try{return block(actual)}catch(error:Throwable){val safe=canonicalStreamFailure(error);primary=safe;throw safe}finally{retireCanonical(actual.owner,primary)}
+    }
+    private suspend fun canonicalList(loc:Location.Remote,emit:suspend(ListingEvent)->Unit)=
+        canonicalUse(loc,CanonicalIoRequest(CanonicalIoKind.LIST,loc)){session->
+            val c=session.c
+            val dir=session.call(allowance=pathAllowance(loc)) { ancestors(c,loc){
+                val actual=c.share.openDirectory(SmbNames.parts(loc).joinToString("\\"),readAttrs+AccessMask.FILE_LIST_DIRECTORY,
+                    EnumSet.noneOf(FileAttributes::class.java),sharedRead,SMB2CreateDisposition.FILE_OPEN,noFollow).also{session.hold(it)}
+                if(reparse(attrs(actual).basicInformation.fileAttributes))smbUnsupported("SMB reparse directory traversal refused")
+                actual
+            }}
+            var previous:ByteArray?=null;var pages=0
+            while(true){
+                val batch=session.call {
+                    val tree=c.share.treeConnect
+                    val flags=if(pages==0)setOf(SMB2QueryDirectoryRequest.SMB2QueryDirectoryFlags.SMB2_RESTART_SCANS)else emptySet()
+                    val request=SMB2QueryDirectoryRequest(tree.negotiatedProtocol.dialect,tree.session.sessionId,tree.treeId,dir.fileId,
+                        FileInformationClass.FileDirectoryInformation,flags,0,null,65536)
+                    val response=tree.session.send<SMB2QueryDirectoryResponse>(request).get(profiles.getValue(loc.endpoint.id).timeoutMillis.toLong(),TimeUnit.MILLISECONDS)
+                    if(response.header.statusCode==NtStatus.STATUS_NO_MORE_FILES.value)null else{
+                        if(response.header.statusCode!=NtStatus.STATUS_SUCCESS.value)smbReject(FailureCode.IO,"SMB directory query failed before completion")
+                        val buffer=response.outputBuffer?:smbReject(FailureCode.IO,"SMB empty page without completion")
+                        if(++pages>100000||buffer.contentEquals(previous))smbReject(FailureCode.IO,"SMB repeated/excessive pages")
+                        previous=buffer
+                        SmbDirectoryPage.decode(buffer).map{a->entry(SmbNames.child(loc,a.fileName),metadata(a.fileAttributes,a.endOfFile,a.lastWriteTime,a.lastAccessTime,a.changeTime,a.creationTime))}
+                    }
+                }?:break
+                // Backpressure runs on the original cancellable caller, not under the
+                // independent actual network producer being joined during cancellation.
+                for(batchPart in batch.chunked(128)){currentCoroutineContext().ensureActive();emit(ListingEvent.Entries(batchPart))}
+            }
+            emit(ListingEvent.Totals(Metadata.Unknown(UnknownReason.UNSUPPORTED)))
+        }
+    private suspend fun canonicalRead(loc:Location.Remote,expected:ObjectEvidence?,offset:Long):ContentReader {
+        if(offset<0)smbReject(FailureCode.INVALID_INPUT,"Negative SMB read offset")
+        val session=canonicalSession(loc,CanonicalIoRequest(CanonicalIoKind.READ,loc,expected,offset));val c=session.c
+        try{
+            val file=session.call(allowance=pathAllowance(loc)) {ancestors(c,loc){
+                val actual=open(c,loc,true).also{session.hold(it)};val a=attrs(actual)
+                if(actual !is File||reparse(a.basicInformation.fileAttributes)||directory(a.basicInformation.fileAttributes))smbUnsupported("SMB read requires actual non-directory non-reparse file")
+                expected?.let{validate(entry(loc,a).evidence,it)}
+                actual
+            }}
+            var position=offset
+            return CanonicalReader(canonicalIo,session.owner,observedLimits,{synchronized(lock){canonicalOwners.remove(session.owner)}},classify=::canonicalStreamFailure){buffer,allowed->
+                c.io{file.read(buffer,position,0,allowed).also{if(it>0)position=Math.addExact(position,it.toLong())}}
+            }
+        }catch(primary:Throwable){retireCanonical(session.owner,primary);throw primary}
+    }
+    private suspend fun canonicalCreate(parent:Location.Remote,name:String,kind:CreationKind):DirectoryEntry {
+        val target=SmbNames.child(parent,name)
+        return canonicalUse(parent,CanonicalIoRequest(CanonicalIoKind.CREATE,parent,rawName=name,creationKind=kind)){session->session.owner.call{
+            repeat(pathAllowance(target)){session.budget.metadata()}
+            session.c.io(true){
+                val actual=exclusive(session.c,target,kind){known->session.hold(known);returnedAddress(target)}
+                entry(target,attrs(actual))
+            }
+        }}
+    }
+    private data class CanonicalStage(val value:StagedObject,val session:CanonicalSession,val file:File,var consumed:Boolean=false)
+    private val canonicalStages=java.util.IdentityHashMap<StagedObject,CanonicalStage>()
+    private suspend fun canonicalStage(parent:Location.Remote,op:String):StagedObject {
+        if(op.isBlank())smbReject(FailureCode.INVALID_INPUT,"Stage operation attribution required")
+        val session=canonicalSession(parent,CanonicalIoRequest(CanonicalIoKind.STAGE,parent,operationId=op))
+        try{return session.owner.call{
+            val target=SmbNames.child(parent,".filexplorer-${UUID.randomUUID()}.partial");repeat(pathAllowance(target)){session.budget.metadata()}
+            session.c.io(true){
+                val actual=exclusive(session.c,target,CreationKind.EMPTY_FILE){known->session.hold(known);returnedAddress(target)}
+                if(actual !is File)smbReject(FailureCode.AMBIGUOUS_OUTCOME,"SMB created stage not an actual file handle")
+                val value=StagedObject(id,op,target,entry(target,attrs(actual)).evidence)
+                synchronized(lock){if(closed)smbReject(FailureCode.AMBIGUOUS_OUTCOME,"SMB actual stage retained at shutdown");canonicalStages[value]=CanonicalStage(value,session,actual)}
+                value
+            }
+        }}catch(primary:Throwable){retireCanonical(session.owner,primary);throw primary}
+    }
+    private fun canonicalWrite(stage:StagedObject,resume:ResumePoint?):ContentWriter {
+        if(resume!=null)smbUnsupported("SMB has no durable stage identity/version resume")
+        val held=synchronized(lock){
+            if(closed)smbReject(FailureCode.DISCONNECTED,"SMB backend closed")
+            val actual=canonicalStages[stage]
+            if(actual==null||actual.value!==stage||actual.consumed)smbUnsupported("Only SAME original live SMB stage may be written once")
+            actual.consumed=true;actual
+        }
+        var position=0L
+        return CanonicalWriter(canonicalIo,held.session.owner,observedLimits.maxPayloadBytes,
+            {synchronized(lock){canonicalStages.remove(stage);canonicalOwners.remove(held.session.owner)}},{bytes->
+                held.session.budget.request()
+                val n=held.session.c.io(true){held.file.write(bytes,position,0,bytes.size)}
+                if(n!=bytes.size.toLong())smbReject(FailureCode.AMBIGUOUS_OUTCOME,"SMB actual partial write; no replay")
+                position=Math.addExact(position,n.toLong())
+            },{smbUnsupported("SMB durable object/revision checkpoint unavailable; retain partial")},::canonicalStreamFailure)
+    }
     private suspend fun <T> connected(loc: Location.Remote, action: suspend (SmbConnection) -> T): T {
+        if(canonical)return canonicalUse(loc,CanonicalIoRequest(CanonicalIoKind.INSPECT,loc)){session->session.owner.call{repeat(pathAllowance(loc)){session.budget.metadata()};action(session.c)}}
         val c = connection(loc)
         try { c.io { c.connect() }; return action(c) } finally { c.close() }
     }
@@ -157,6 +304,7 @@ class SmbStorageBackend(profiles: List<SmbProfile>, private val observedLimits: 
     override suspend fun list(location: Location, emit: suspend (ListingEvent) -> Unit): Outcome<Unit> {
         val result = smbOutcome {
             val loc = remote(location)
+            if(canonical)return@smbOutcome canonicalList(loc,emit)
             connected(loc) { c ->
                 // Each page remains bounded; no recursive walk and no whole-directory collector.
                 val dir = c.io { ancestors(c, loc) {
@@ -212,6 +360,7 @@ class SmbStorageBackend(profiles: List<SmbProfile>, private val observedLimits: 
     }
     override suspend fun openRead(location: Location, expected: ObjectEvidence?, offset: Long): Outcome<ContentReader> = smbOutcome {
         val loc = remote(location)
+        if(canonical)return@smbOutcome canonicalRead(loc,expected,offset)
         if (offset < 0) smbReject(FailureCode.INVALID_INPUT, "Negative SMB offset")
         val c = connection(loc)
         try {
@@ -241,7 +390,7 @@ class SmbStorageBackend(profiles: List<SmbProfile>, private val observedLimits: 
             }
         } catch (e: Exception) { c.close(); throw e }
     }
-    private fun exclusive(c: SmbConnection, loc: Location.Remote, kind: CreationKind): DiskEntry {
+    private fun exclusive(c: SmbConnection, loc: Location.Remote, kind: CreationKind, capture:(DiskEntry)->Unit = {}): DiskEntry {
         var acknowledged = false
         try {
             return ancestors(c, loc) {
@@ -249,7 +398,7 @@ class SmbStorageBackend(profiles: List<SmbProfile>, private val observedLimits: 
                     if (kind == CreationKind.DIRECTORY) setOf(FileAttributes.FILE_ATTRIBUTE_DIRECTORY) else setOf(FileAttributes.FILE_ATTRIBUTE_NORMAL),
                     emptySet(), SMB2CreateDisposition.FILE_CREATE,
                     noFollow + if (kind == CreationKind.DIRECTORY) SMB2CreateOptions.FILE_DIRECTORY_FILE else SMB2CreateOptions.FILE_NON_DIRECTORY_FILE)
-                    .also { acknowledged = true }
+                    .also { acknowledged = true; capture(it) }
             }
         } catch (e: Exception) {
             if (acknowledged) smbReject(FailureCode.AMBIGUOUS_OUTCOME, "SMB create acknowledged; handle release failed; reconcile parent")
@@ -257,6 +406,7 @@ class SmbStorageBackend(profiles: List<SmbProfile>, private val observedLimits: 
         }
     }
     override suspend fun create(parent: Location, rawName: String, kind: CreationKind) = smbOutcome(true) {
+        if(canonical)return@smbOutcome canonicalCreate(remote(parent),rawName,kind)
         val loc = SmbNames.child(remote(parent), rawName)
         connected(loc) { c -> c.io(true) {
             val f = exclusive(c, loc, kind)
@@ -267,6 +417,7 @@ class SmbStorageBackend(profiles: List<SmbProfile>, private val observedLimits: 
     }
     override suspend fun stage(parent: Location, operationId: String) = smbOutcome(true) {
         val loc = remote(parent)
+        if(canonical)return@smbOutcome canonicalStage(loc,operationId)
         if (operationId.isBlank()) smbReject(FailureCode.INVALID_INPUT, "Stage operation attribution required")
         val c = connection(loc)
         try {
@@ -287,6 +438,7 @@ class SmbStorageBackend(profiles: List<SmbProfile>, private val observedLimits: 
     }
     override suspend fun openWrite(stage: StagedObject, resume: ResumePoint?): Outcome<ContentWriter> = smbOutcome {
         remote(stage.location)
+        if(canonical)return@smbOutcome canonicalWrite(stage,resume)
         if (stage.backendId != id) smbReject(FailureCode.INVALID_INPUT, "SMB stage backend mismatch")
         if (resume != null) smbUnsupported("SMB durable resume is unimplemented; retain partial and restart into a new stage")
         val held = synchronized(lock) {
@@ -330,6 +482,12 @@ class SmbStorageBackend(profiles: List<SmbProfile>, private val observedLimits: 
     /** Release handles only; explicitly no removal of a remote partial pathname. */
     suspend fun releaseStage(stage: StagedObject): Outcome<Unit> = smbOutcome {
         remote(stage.location)
+        if(canonical){
+            val actual=synchronized(lock){canonicalStages[stage]}?:smbUnsupported("Original live stage unavailable")
+            if(actual.consumed)smbUnsupported("Stage writer owns actual retirement")
+            retireCanonical(actual.session.owner);synchronized(lock){canonicalStages.remove(stage)}
+            return@smbOutcome Unit // actual local handle retirement, not pathname cleanup
+        }
         val held = synchronized(lock) {
             val s = stages[stage.location]
             if (s == null || s.value !== stage || !stages.remove(stage.location, s)) smbUnsupported("SMB stage handle unavailable")
@@ -352,10 +510,11 @@ class SmbStorageBackend(profiles: List<SmbProfile>, private val observedLimits: 
     override suspend fun setModified(source: SourceObject, time: Instant) = noMutation(source.location)
     override suspend fun createLink(parent: Location, rawName: String, target: LinkTarget, guarantee: MutationGuarantee) = noMutation(parent)
     private suspend fun <T> observedSmbOutcome(mutation: Boolean = false, action: suspend () -> T): Outcome<T> = smbOutcome(mutation) {
+        if(canonical)smbUnsupported("Canonical SMB observed preflight integration pending; no legacy allocation fallback")
         try { action() } catch (e: SftpIoException) { throw SmbIoException(e.failure) }
     }
-    override fun observedPathInterpretations() = setOf(ObservedPathInterpretation.SMB_NON_REPARSE_DISK_FILE)
-    override fun observedPathCapabilities() = setOf(ObservedPathVerb.READ, ObservedPathVerb.READ_OWNED, ObservedPathVerb.CREATE_FILE_OWNED, ObservedPathVerb.REPLACE_FILE_OWNED, ObservedPathVerb.RENAME, ObservedPathVerb.DELETE)
+    override fun observedPathInterpretations() = if(canonical)emptySet()else setOf(ObservedPathInterpretation.SMB_NON_REPARSE_DISK_FILE)
+    override fun observedPathCapabilities() = if(canonical)emptySet()else setOf(ObservedPathVerb.READ, ObservedPathVerb.READ_OWNED, ObservedPathVerb.CREATE_FILE_OWNED, ObservedPathVerb.REPLACE_FILE_OWNED, ObservedPathVerb.RENAME, ObservedPathVerb.DELETE)
     private val observedKind = ObservedPathInterpretation.SMB_NON_REPARSE_DISK_FILE
     private fun observedLocation(location: Location) = remote(location).also { observedPath(it, observedLimits, it.path.value == "/") }
     private fun heldAncestors(c: SmbConnection, loc: Location.Remote, budget: ObservedRemoteBudget, track: (DiskEntry) -> Unit): List<DiskEntry> {
@@ -442,6 +601,7 @@ class SmbStorageBackend(profiles: List<SmbProfile>, private val observedLimits: 
         } catch (error: Throwable) { try { lease.close() } catch (_: Throwable) { error.addSuppressed(IllegalStateException("Owned SMB read retirement unconfirmed")) }; throw error }
     }
     override suspend fun openReadOwnedObserved(request: ObservedReadRequest, retain: (OwnedObservedRead) -> Unit): Outcome<Unit> {
+        if(canonical)return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Canonical SMB observed holder integration pending"))
         val frozen = try { request.owned() } catch (_: Exception) { return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Invalid owned SMB request")) }
         if (frozen.maxObservedBytes == 0L || frozen.offsetBytes != 0L || frozen.source.interpretation != observedKind || !accepts(frozen.source.location))
             return Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Exact owned SMB context unavailable"))
@@ -605,6 +765,10 @@ class SmbStorageBackend(profiles: List<SmbProfile>, private val observedLimits: 
         finally { try { lease.close() } catch (close: Throwable) { if (primary == null) throw close else primary.addSuppressed(IllegalStateException("Owned SMB delete retirement unconfirmed")) } }
     }
     override fun close() {
+        if(canonical){
+            val originals=synchronized(lock){closed=true;canonicalOwners.keys.toList()}
+            originals.forEach{it.signalClose()};return
+        }
         val all = synchronized(lock) { closed = true; stages.clear(); connections.toList() }
         all.forEach { it.close() }
     }

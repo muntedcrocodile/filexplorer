@@ -30,7 +30,7 @@ class CanonicalContentTest {
     private suspend fun reader(f:Fixture,limits:ObservedRemoteLimits=ObservedRemoteLimits(),read:suspend(ByteArray,Int)->Int):CanonicalReader {
         val owner=f.manager.reserve(CanonicalIoRequest(CanonicalIoKind.READ,location,offsetBytes=0)).ok()
         owner.call{f.capture(this)}
-        return CanonicalReader(f.manager,owner,limits,{f.released++},read)
+        return CanonicalReader(f.manager,owner,limits,{f.released++},readActual=read)
     }
     @Test fun realBytesTerminalEofAndActualRetirement()=runBlocking{Fixture().use{f->
         val bytes=ByteArray(70001){(it%251).toByte()};Files.write(f.path,bytes)

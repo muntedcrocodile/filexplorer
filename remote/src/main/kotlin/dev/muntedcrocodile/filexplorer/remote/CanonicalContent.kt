@@ -54,6 +54,7 @@ internal abstract class CanonicalContent(
 
 internal class CanonicalReader(manager: CanonicalIoOwners, owner: CanonicalIoOwner,
     limits: ObservedRemoteLimits, retired: () -> Unit,
+    private val classify: (Throwable) -> Throwable = { it },
     private val readActual: suspend (ByteArray, Int) -> Int,
 ) : CanonicalContent(manager, owner, retired), ContentReader {
     // This is only shared payload/RPC arithmetic, NOT observed consent or identity.
@@ -77,7 +78,7 @@ internal class CanonicalReader(manager: CanonicalIoOwners, owner: CanonicalIoOwn
             }
             if(count == -1) eof = true else privateBytes.copyInto(buffer, offset, 0, count)
             count
-        } catch(error: Throwable) { failed(error) }
+        } catch(error: Throwable) { failed(classify(error)) }
         finally { privateBytes.fill(0) } // owner.call joins actual work before returning/throwing.
     }
     override fun close() = synchronousClose()
@@ -87,6 +88,7 @@ internal class CanonicalWriter(manager: CanonicalIoOwners, owner: CanonicalIoOwn
     private val maximumPayload: Long, retired: () -> Unit,
     private val writeActual: suspend (ByteArray) -> Unit,
     private val checkpointActual: suspend () -> ObjectEvidence,
+    private val classify: (Throwable) -> Throwable = { it },
 ) : CanonicalContent(manager, owner, retired), ContentWriter {
     init { require(maximumPayload >= 0) }
     private var accepted = 0L
@@ -95,7 +97,7 @@ internal class CanonicalWriter(manager: CanonicalIoOwners, owner: CanonicalIoOwn
         currentCoroutineContext().ensureActive(); check(!stopped) { "Canonical writer stopped" }
         if(length == 0) return@withLock
         if(length.toLong() > maximumPayload - accepted) {
-            failed(CanonicalIoException(Failure(FailureCode.UNSUPPORTED, "Original canonical upload allowance exhausted")))
+            failed(classify(CanonicalIoException(Failure(FailureCode.UNSUPPORTED, "Original canonical upload allowance exhausted"))))
         }
         // Reserve BEFORE any write. Unknown work never refunds/retries this allowance.
         accepted += length
@@ -103,14 +105,14 @@ internal class CanonicalWriter(manager: CanonicalIoOwners, owner: CanonicalIoOwn
         while(position < length) {
             val bytes = buffer.copyOfRange(offset + position, offset + minOf(length, position + 32768))
             try { owner.call { writeActual(bytes) }; position += bytes.size }
-            catch(error: Throwable) { failed(error) }
+            catch(error: Throwable) { failed(classify(error)) }
             finally { bytes.fill(0) }
         }
     }
     override suspend fun checkpoint(): ObjectEvidence = calls.withLock {
         currentCoroutineContext().ensureActive(); check(!stopped) { "Canonical writer stopped" }
         try { owner.call { checkpointActual() } }
-        catch(error: Throwable) { failed(error) }
+        catch(error: Throwable) { failed(classify(error)) }
     }
     override fun close() = synchronousClose()
 }

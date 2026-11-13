@@ -15,7 +15,17 @@ import java.util.Base64
 /** Raw DAV facts, not a promise of immutable object identity or filesystem durability. */
 data class WebDavProperties(val entry: DirectoryEntry, val strongETag: String?, val weakETag: String?, val resourceId: String?)
 
-class WebDavStorageBackend(profiles: List<WebDavProfile>, private val observedLimits: ObservedRemoteLimits = ObservedRemoteLimits()) : StorageBackend, AutoCloseable, OwnedIoInspection {
+class WebDavStorageBackend private constructor(profiles: List<WebDavProfile>, private val observedLimits: ObservedRemoteLimits,
+    private val canonical: Boolean, private val canonicalTests: CanonicalRequestFactory? = null) : StorageBackend, AutoCloseable, OwnedIoInspection, CanonicalRemoteIoInspection {
+    constructor(profiles: List<WebDavProfile>, observedLimits: ObservedRemoteLimits = ObservedRemoteLimits()):this(profiles,observedLimits,false)
+    companion object {
+        fun configuredCanonical(profiles: List<WebDavProfile>, observedLimits: ObservedRemoteLimits = ObservedRemoteLimits()) = WebDavStorageBackend(profiles,observedLimits,true)
+        internal fun canonicalForTests(profiles:List<WebDavProfile>,requests:CanonicalRequestFactory)=WebDavStorageBackend(profiles,ObservedRemoteLimits(),true,requests)
+    }
+    /** Null in production. Scripted responses prove no authentication/protocol success. */
+    internal fun interface CanonicalRequestFactory {
+        fun create(profile:WebDavProfile,location:Location.Remote,method:String,headers:Map<String,String>,data:ByteArray?,body:okhttp3.RequestBody?):DavOwnedTransport
+    }
     override val id = "https-webdav-v1"
     private val profiles = profiles.associateBy { it.endpoint.id }
     private val transports: Map<EndpointId, DavTransport>
@@ -34,8 +44,10 @@ class WebDavStorageBackend(profiles: List<WebDavProfile>, private val observedLi
         DavPaths.url(profiles.getValue(loc.endpoint.id), loc.path.value)
         return loc
     }
-    private fun request(loc: Location.Remote, method: String, headers: Map<String, String> = emptyMap(), data: ByteArray? = null) =
-        transports.getValue(loc.endpoint.id).request(loc, method, headers, data)
+    private fun request(loc: Location.Remote, method: String, headers: Map<String, String> = emptyMap(), data: ByteArray? = null): DavCall {
+        if(canonical)davReject(FailureCode.UNSUPPORTED,"Canonical DAV never falls back to legacy request IO")
+        return transports.getValue(loc.endpoint.id).request(loc, method, headers, data)
+    }
     private val xml = ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
         "<d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/>" +
         "<d:getetag/><d:creationdate/><d:resource-id/></d:prop></d:propfind>").toByteArray(Charsets.UTF_8)
@@ -91,6 +103,7 @@ class WebDavStorageBackend(profiles: List<WebDavProfile>, private val observedLi
             davReject(FailureCode.UNSUPPORTED, "DAV encoded representations are not supported")
     }
     private suspend fun propfind(loc: Location.Remote, depth: Int, emit: suspend (Location.Remote, DavResponse) -> Unit) = coroutineScope {
+        if(canonical)return@coroutineScope canonicalPropfind(loc,depth,emit)
         val profile = profiles.getValue(loc.endpoint.id)
         val call = request(loc, "PROPFIND", mapOf("Depth" to depth.toString(), "Content-Type" to "application/xml; charset=utf-8"), xml)
         try {
@@ -166,11 +179,13 @@ class WebDavStorageBackend(profiles: List<WebDavProfile>, private val observedLi
         val caps = Capability.entries.associateWith<Capability, CapabilitySupport> {
             CapabilitySupport.Unavailable("DAV identity/durability or operation guarantee unavailable")
         }.toMutableMap()
+        val methods = if(canonical)canonicalOptions(loc)else {
         val call = request(loc, "OPTIONS")
-        val methods = try {
+        try {
             val response = call.execute(); davStatus(response, expected = setOf(200, 204))
             response.headers.values("Allow").flatMap { it.split(',') }.map { it.trim().uppercase() }.toSet()
         } finally { call.close() }
+        }
         if (value.entry.metadata.type.valueOrNull() == EntryType.DIRECTORY) {
             caps[Capability.LIST] = CapabilitySupport.RequiresAuthorization("PROPFIND Depth:1 must be authorized")
             if ("PUT" in methods) caps[Capability.CREATE_FILE] = CapabilitySupport.RequiresAuthorization("Server must honor exclusive PUT precondition and authorize creation")
@@ -193,6 +208,7 @@ class WebDavStorageBackend(profiles: List<WebDavProfile>, private val observedLi
     }
     override suspend fun openRead(location: Location, expected: ObjectEvidence?, offset: Long): Outcome<ContentReader> = davOutcome(location) {
         val loc = remote(location)
+        if(canonical)return@davOutcome canonicalRead(loc,expected,offset)
         if (offset < 0) davReject(FailureCode.INVALID_INPUT, "Negative DAV offset")
         val current = properties(loc)
         if (current.entry.metadata.type.valueOrNull() == EntryType.DIRECTORY) davReject(FailureCode.UNSUPPORTED, "DAV collection has no byte reader")
@@ -252,6 +268,7 @@ class WebDavStorageBackend(profiles: List<WebDavProfile>, private val observedLi
     }
     override suspend fun create(parent: Location, rawName: String, kind: CreationKind) = davOutcome(parent, true) {
         val loc = remote(parent)
+        if(canonical)return@davOutcome canonicalCreate(loc,rawName,kind)
         if (!loc.path.value.endsWith('/')) davReject(FailureCode.INVALID_INPUT, "DAV parent must be a collection address")
         if (properties(loc).entry.metadata.type.valueOrNull() != EntryType.DIRECTORY) davReject(FailureCode.UNSUPPORTED, "DAV parent is not a collection")
         val target = loc.copy(path = AbsolutePath(loc.path.value + DavPaths.encode(rawName) + if (kind == CreationKind.DIRECTORY) "/" else ""))
@@ -284,6 +301,128 @@ class WebDavStorageBackend(profiles: List<WebDavProfile>, private val observedLi
     override suspend fun setModified(source: SourceObject, time: Instant): Outcome<DirectoryEntry> = refused(source.location)
     override suspend fun createLink(parent: Location, rawName: String, target: LinkTarget, guarantee: MutationGuarantee): Outcome<DirectoryEntry> = refused(parent)
     private val ownedIo = OwnedIoRegistry(id, maxWriters = observedLimits.maxLiveWriters)
+    private fun canonicalStreamFailure(error:Throwable):Throwable=when(error){
+        is CanonicalIoException->WebDavIoException(error.failure)
+        is SftpIoException->WebDavIoException(error.failure)
+        else->error
+    }
+    private val canonicalIo = CanonicalIoOwners(id, ownedIo)
+    private val canonicalLock = Any()
+    private var canonicalClosed = false
+    private val canonicalOwners = java.util.IdentityHashMap<CanonicalIoOwner, Unit>()
+    override fun inspectCanonicalIo(limit: Int) = canonicalIo.inspectCanonicalIo(limit)
+    private data class CanonicalDav(val owner: CanonicalIoOwner, val lease: DavBackendLease)
+    private suspend fun canonicalSession(request: CanonicalIoRequest): CanonicalDav {
+        val owner = synchronized(canonicalLock) {
+            if(canonicalClosed) davReject(FailureCode.DISCONNECTED, "Canonical DAV backend closed")
+            when(val reserved = canonicalIo.reserve(request)) {
+                is Outcome.Failed -> throw WebDavIoException(reserved.failure)
+                is Outcome.Success -> reserved.value.also { canonicalOwners[it] = Unit }
+            }
+        }
+        try {
+            return owner.call {
+                val held = acquire({ lease(request.operation, attribution=request.location, operationId=request.operationId) },
+                    { closeLease(it) }, { it.abort() })
+                CanonicalDav(owner, held)
+            }
+        } catch(primary: Throwable) { retireCanonical(owner, primary); throw primary }
+    }
+    private suspend fun retireCanonical(owner: CanonicalIoOwner, primary: Throwable? = null) {
+        when(val retired=canonicalIo.retire(owner)) {
+            is Outcome.Success -> synchronized(canonicalLock) { canonicalOwners.remove(owner) }
+            is Outcome.Failed -> if(primary == null) throw WebDavIoException(retired.failure)
+                else primary.addSuppressed(ContentCloseException(retired.failure))
+        }
+    }
+    private suspend fun <T> canonicalUse(request: CanonicalIoRequest, block: suspend(CanonicalDav)->T):T {
+        val actual=canonicalSession(request);var primary:Throwable?=null
+        try{return block(actual)}catch(error:Throwable){val safe=canonicalStreamFailure(error);primary=safe;throw safe}
+        finally{retireCanonical(actual.owner,primary)}
+    }
+    /** The actual parser is retained under the canonical producer; the suspending
+     * consumer stays in the ORIGINAL caller scope so backpressure can be cancelled.
+     * Cancellation unblocks the channel and revokes transport before parser joining. */
+    private suspend fun canonicalPropfind(loc:Location.Remote,depth:Int,emit:suspend(Location.Remote,DavResponse)->Unit) =
+        canonicalUse(CanonicalIoRequest(if(depth==1)CanonicalIoKind.LIST else CanonicalIoKind.PROPERTIES,loc)){session->
+            coroutineScope {
+                val profile=profiles.getValue(loc.endpoint.id);val events=Channel<DavResponse>(1)
+                val parser=launch {
+                    try {
+                        session.owner.call {
+                            val budget=ObservedRemoteBudget(observedLimits);budget.metadata()
+                            val actual=ownedRequest(session.lease,loc,"PROPFIND",mapOf("Depth" to depth.toString(),"Content-Type" to "application/xml; charset=utf-8"),xml)
+                            val response=actual.execute();davStatus(response,expected=setOf(207));xmlResponse(response)
+                            actual.io{DavXml.parse(it.body.byteStream(),profile.maxXmlBytes,profile.maxResponses){event->events.trySendBlocking(event).getOrThrow()}}
+                        }
+                        events.close()
+                    } catch(error:Throwable) { events.close(error) }
+                }
+                try{for(event in events)emit(DavPaths.href(profile,loc,event.href),event);parser.join()}
+                finally{events.cancel();session.lease.abort();withContext(NonCancellable){parser.cancelAndJoin()}}
+            }
+        }
+    private suspend fun canonicalOptions(loc:Location.Remote):Set<String> =
+        canonicalUse(CanonicalIoRequest(CanonicalIoKind.CAPABILITIES,loc)){session->session.owner.call{
+            val actual=ownedRequest(session.lease,loc,"OPTIONS");val response=actual.execute();davStatus(response,expected=setOf(200,204))
+            response.headers.values("Allow").flatMap{it.split(',')}.map{it.trim().uppercase()}.toSet()
+        }}
+    private suspend fun canonicalRead(loc:Location.Remote,expected:ObjectEvidence?,offset:Long):ContentReader {
+        if(offset<0)davReject(FailureCode.INVALID_INPUT,"Negative DAV offset")
+        val session=canonicalSession(CanonicalIoRequest(CanonicalIoKind.READ,loc,expected,offset))
+        try{
+            val responseAndLength=session.owner.call {
+                val current=propertiesOwned(loc,session.lease,ObservedRemoteBudget(observedLimits))
+                if(current.entry.metadata.type.valueOrNull()==EntryType.DIRECTORY)davReject(FailureCode.UNSUPPORTED,"DAV collection has no byte reader")
+                val tag=if(expected!=null)checkExpected(loc,current,expected)else if(offset>0)
+                    current.strongETag?:davReject(FailureCode.UNSUPPORTED,"DAV range requires strong representation evidence")else null
+                val headers=mutableMapOf<String,String>();if(tag!=null)headers["If-Match"]=tag;if(offset>0)headers["Range"]="bytes=$offset-"
+                val actual=ownedRequest(session.lease,loc,"GET",headers);val response=actual.execute()
+                if(offset>0&&response.code==200)davReject(FailureCode.UNSUPPORTED,"DAV ignored range; no resume inferred")
+                davStatus(response,expected=setOf(if(offset>0)206 else 200))
+                if(response.header("Content-Encoding")?.lowercase()?.let{it!="identity"}==true)davReject(FailureCode.UNSUPPORTED,"Encoded DAV byte ranges unsupported")
+                if(tag!=null&&response.header("ETag")!=tag)davReject(FailureCode.CHANGED,"DAV response changed original strong ETag")
+                val length=if(offset>0){
+                    val match=Regex("bytes ([0-9]+)-([0-9]+)/([0-9]+)").matchEntire(response.header("Content-Range")?:"")?:davReject(FailureCode.IO,"DAV range omitted valid Content-Range")
+                    val first=match.groupValues[1].toLongOrNull();val last=match.groupValues[2].toLongOrNull();val total=match.groupValues[3].toLongOrNull()
+                    if(first==null||first!=offset||last==null||total==null||last<first||last!=total-1||total<=offset||
+                        (current.entry.evidence.sizeBytes.valueOrNull()!=null&&total!=current.entry.evidence.sizeBytes.valueOrNull()))davReject(FailureCode.CHANGED,"DAV returned inconsistent range/object bounds")
+                    val count=total-offset;if(response.body.contentLength()>=0&&response.body.contentLength()!=count)davReject(FailureCode.IO,"DAV range length mismatch");count
+                }else{
+                    val size=response.body.contentLength();val observed=if(tag!=null)current.entry.evidence.sizeBytes.valueOrNull()else null
+                    if(observed!=null&&size>=0&&size!=observed)davReject(FailureCode.CHANGED,"DAV response length differs from original representation")
+                    observed?:size
+                }
+                actual to length
+            }
+            val actual=responseAndLength.first;val length=responseAndLength.second;var consumed=0L
+            return CanonicalReader(canonicalIo,session.owner,observedLimits,{synchronized(canonicalLock){canonicalOwners.remove(session.owner)}},classify=::canonicalStreamFailure){buffer,allowed->
+                actual.io{response->
+                    val n=response.body.byteStream().read(buffer,0,allowed)
+                    if(n>0){consumed=Math.addExact(consumed,n.toLong());if(length>=0&&consumed>length)davReject(FailureCode.IO,"DAV exceeded original response length")}
+                    if(n == -1&&length>=0&&consumed!=length)davReject(FailureCode.IO,"DAV truncated original response")
+                    n
+                }
+            }
+        }catch(primary:Throwable){retireCanonical(session.owner,primary);throw primary}
+    }
+    private suspend fun canonicalCreate(loc:Location.Remote,rawName:String,kind:CreationKind):DirectoryEntry {
+        if(!loc.path.value.endsWith('/'))davReject(FailureCode.INVALID_INPUT,"DAV parent must be a collection")
+        val target=loc.copy(path=AbsolutePath(loc.path.value+DavPaths.encode(rawName)+if(kind==CreationKind.DIRECTORY)"/" else ""))
+        return canonicalUse(CanonicalIoRequest(CanonicalIoKind.CREATE,loc,rawName=rawName,creationKind=kind)){session->
+            session.owner.call {
+                val actual=ownedRequest(session.lease,target,if(kind==CreationKind.DIRECTORY)"MKCOL" else "PUT",mapOf("If-None-Match" to "*"),if(kind==CreationKind.EMPTY_FILE)byteArrayOf()else null)
+                val response=actual.execute{known->if(known.code==201){returnedAddress(target)};Unit}
+                if(response.code==412)davReject(FailureCode.CONFLICT,"DAV exclusive create found existing resource")
+                davStatus(response,true,setOf(201))
+                session.lease.retire(actual) // SAME actual typed close before another metadata request
+                try{propertiesOwned(target,session.lease,ObservedRemoteBudget(observedLimits)).entry}
+                catch(cancel:CancellationException){throw cancel}
+                catch(_:Exception){davReject(FailureCode.AMBIGUOUS_OUTCOME,"DAV actual created resource retained; reconcile parent")}
+            }
+        }
+    }
+
     private val leaseLock = Any()
     private val leases = java.util.IdentityHashMap<DavBackendLease, Unit>()
     private var ownedClosed = false
@@ -297,7 +436,7 @@ class WebDavStorageBackend(profiles: List<WebDavProfile>, private val observedLi
     private fun ownedRequest(held: DavBackendLease, loc: Location.Remote, method: String, headers: Map<String, String> = emptyMap(),
         data: ByteArray? = null, body: okhttp3.RequestBody? = null): DavOwnedTransport {
         if (DavPaths.components(loc.path.value).size > observedLimits.maxComponents) davReject(FailureCode.UNSUPPORTED, "Owned DAV component budget exhausted")
-        return held.adopt(transports.getValue(loc.endpoint.id).ownedRequest(loc, method, headers, data, body))
+        return held.adopt(canonicalTests?.create(profiles.getValue(loc.endpoint.id),loc,method,headers,data,body) ?: transports.getValue(loc.endpoint.id).ownedRequest(loc, method, headers, data, body))
     }
     private suspend fun <T> observedDavOutcome(location: Location?, action: suspend () -> T): Outcome<T> = davOutcome(location) {
         try { action() } catch (error: SftpIoException) { throw WebDavIoException(error.failure) }
@@ -489,6 +628,10 @@ class WebDavStorageBackend(profiles: List<WebDavProfile>, private val observedLi
         }
     }
     override fun close() {
+        if(canonical){
+            val actuals=synchronized(canonicalLock){canonicalClosed=true;canonicalOwners.keys.toList()}
+            actuals.forEach{it.signalClose()}
+        }
         val current = synchronized(leaseLock) { ownedClosed = true; leases.keys.toList() }
         current.forEach { it.abort() }
         transports.values.forEach { it.close() }

@@ -104,11 +104,12 @@ internal class SmbSocketFactory(private val endpoint: RemoteEndpoint, private va
 /** Negotiated facts only; no credential/session key/handle values. */
 data class SmbProtection(val dialect: String, val encryptionActive: Boolean, val authenticatedIntegrity: Boolean)
 
-private class SmbOwnedMode(val state: SmbOwnedState, val reservation: SmbOwnedCustody.Reservation)
+private class SmbOwnedMode(val state: SmbOwnedState, val reservation: SmbOwnedCustody.Reservation,
+    val opening: SmbClientOpening? = null, val capture: ((SmbConnection)->Unit)? = null)
 internal class SmbConnection private constructor(private val profile: SmbProfile, private val released: (SmbConnection) -> Unit,
     private val mode: SmbOwnedMode?) : AutoCloseable {
     constructor(profile: SmbProfile, released: (SmbConnection) -> Unit) : this(profile, released, null)
-    init { mode?.reservation?.attach(this) }
+    init { mode?.reservation?.attach(this); mode?.opening?.captureClient(this); mode?.capture?.invoke(this) }
     companion object {
         fun owned(profile: SmbProfile, released: (SmbConnection) -> Unit, held: SmbOwnedCustody): SmbConnection {
             val reservation = held.reserve()
@@ -116,6 +117,32 @@ internal class SmbConnection private constructor(private val profile: SmbProfile
             try { return SmbConnection(profile, released, SmbOwnedMode(state, reservation)) }
             catch (failure: Throwable) { state.constructionFailed(reservation::retire); throw failure }
         }
+        /** Explicit canonical constructor: caller retained actual opening/task BEFORE this
+         * call. The original owned overload and public two-argument path stay unchanged. */
+        fun owned(profile:SmbProfile,released:(SmbConnection)->Unit,held:SmbOwnedCustody,
+            opening:SmbClientOpening,capture:(SmbConnection)->Unit):SmbConnection {
+            val reservation=try{when(val admitted=held.reserveForOpening()){
+                is SmbOwnedCustody.OpeningAdmission.Admitted->admitted.reservation
+                SmbOwnedCustody.OpeningAdmission.Full->{opening.noAllocation();throw IOException("Owned SMB capacity retained")}
+            }}catch(primary:Throwable){opening.seal();throw primary}
+            if(!opening.begin()){
+                // Actual constructor gate refused BEFORE socket/state/library work.
+                // Release only the pure reservation just acquired by this invocation.
+                try{reservation.retire();opening.noAllocation()}
+                catch(primary:Throwable){opening.failed();opening.seal();throw primary}
+                opening.seal();throw IOException("Actual SMB opening admission stopped")
+            }
+            var state:SmbOwnedState?=null
+            try{
+                val raw=held.socket(profile).also{opening.captureSocket(it)}
+                val actualState=SmbOwnedState(raw).also{state=it;opening.captureState(it)}
+                return SmbConnection(profile,released,SmbOwnedMode(actualState,reservation,opening,capture)).also{opening.returned(it)}
+            }catch(primary:Throwable){
+                opening.failed();state?.constructionFailed(reservation::retire)
+                throw primary
+            }finally{opening.seal()}
+        }
+
     }
     fun closeDisposition(): SmbOwnedCloseDisposition = mode?.state?.disposition() ?: error("Legacy SMB has no owned retirement authority")
     suspend fun awaitLocalRetirement(): SmbOwnedCloseDisposition = mode?.state?.awaitRetirement() ?: error("Legacy SMB has no owned retirement authority")

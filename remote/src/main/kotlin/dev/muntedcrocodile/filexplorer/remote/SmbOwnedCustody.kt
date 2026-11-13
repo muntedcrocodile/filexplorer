@@ -23,6 +23,15 @@ internal class SmbOwnedCustody(private val limit: Int = 64,
         if (members.size >= limit) throw IOException("Owned SMB capacity retained")
         Reservation().also { members[it] = Unit }
     }
+    sealed interface OpeningAdmission {
+        class Admitted(val reservation: SmbOwnedCustody.Reservation) : OpeningAdmission
+        data object Full : OpeningAdmission
+    }
+    /** Only this explicit full result certifies no allocator/constructor was entered. */
+    fun reserveForOpening(): OpeningAdmission = synchronized(lock) {
+        if(members.size >= limit) OpeningAdmission.Full
+        else OpeningAdmission.Admitted(Reservation().also { members[it] = Unit })
+    }
     fun socket(profile: SmbProfile) = sockets(profile)
     fun connections() = synchronized(lock) { members.keys.mapNotNull { it.actual } }
     fun size() = synchronized(lock) { members.size }

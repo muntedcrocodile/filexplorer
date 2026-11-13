@@ -39,6 +39,7 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
     private fun refusePendingCanonicalObserved() {
         if (canonical) unsupported("Canonical SFTP observed preflight producer integration pending; no legacy allocation fallback")
     }
+    private fun canonicalStreamFailure(error:Throwable):Throwable=if(error is CanonicalIoException)SftpIoException(error.failure)else error
     private val canonical get() = mode == Mode.OWNED_CANONICAL
     private val scalarOnly get() = mode == Mode.OWNED_SCALAR_ONLY
     private fun refuseScalarData() { if(scalarOnly) unsupported("Owned scalar-only SFTP does not implement content, listings or effects") }
@@ -322,7 +323,7 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
             }
             var position = offset
             return CanonicalReader(canonicalIo, session.owner, observedLimits,
-                { synchronized(lock) { scalarCalls.remove(session.owner) } }) { buffer, length ->
+                { synchronized(lock) { scalarCalls.remove(session.owner) } }, classify=::canonicalStreamFailure) { buffer, length ->
                 session.c.io {
                     val count = file.read(position, buffer, 0, length)
                     if (count > 0) position = Math.addExact(position, count.toLong())
@@ -387,7 +388,7 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
                 held.session.budget.request()
                 held.session.c.io(true) { held.file.write(position, bytes, 0, bytes.size) }
                 position = Math.addExact(position, bytes.size.toLong())
-            }, { unsupported("SFTP has no durable identity/revision checkpoint; retain partial") })
+            }, { unsupported("SFTP has no durable identity/revision checkpoint; retain partial") }, ::canonicalStreamFailure)
     }
     private val canonicalAnchors = java.util.IdentityHashMap<SftpCanonicalAnchor, CanonicalSession>()
     /** Retained startup anchor, never a metadata root probe or a public-facts witness. */
