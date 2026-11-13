@@ -26,7 +26,7 @@ class ArchiveFullHeaderTest {
     for(member in actual) {
      assertEquals(member.location,(facade.inspect(member.location) as Outcome.Success).value.location)
      val reader=(facade.openRead(member.location,null) as Outcome.Success).value
-     reader.use{val out=java.io.ByteArrayOutputStream();val b=ByteArray(65536);while(true){val n=it.read(b);if(n<0)break;out.write(b,0,n)};assertEquals("archive fixture: café 雪\n",String(out.toByteArray()))}
+     reader.useContent({ actual -> withContext(NonCancellable+Dispatchers.IO){actual.closeContent()} }){val out=java.io.ByteArrayOutputStream();val b=ByteArray(65536);while(true){val n=it.read(b);if(n<0)break;out.write(b,0,n)};assertEquals("archive fixture: café 雪\n",String(out.toByteArray()))}
     }
     assertEquals(src.expected,session.acquisitionChain.single().expected)
    }

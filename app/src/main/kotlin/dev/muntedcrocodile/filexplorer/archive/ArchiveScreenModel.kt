@@ -233,7 +233,7 @@ class ArchiveScreenModel(private val owner:ApplicationRuntimeOwner) {
                 }catch(t:Throwable){primary=t;throw t}
                 finally {
                     withContext(NonCancellable+Dispatchers.IO){
-                        try{reader?.close()}catch(closeFailure:Exception){
+                        try{reader?.closeContent()}catch(closeFailure:Exception){
                             val held=reader!!;val id=ArchiveReaderCleanupHandle(id())
                             synchronized(lock){val attention=ArchiveReaderAttention(id,row.session,selected.entry.location as Location.Archive);a.screen.readers[id]=attention to held;update(a.screen){it.copy(readerAttention=frozen(a.screen.readers.values.map{it.first}))}}
                             val safe=ArchiveException(ArchiveCode.ATTENTION)
@@ -258,7 +258,7 @@ class ArchiveScreenModel(private val owner:ApplicationRuntimeOwner) {
     }
     fun retryReaderCleanup(handle:ArchiveScreenHandle,cleanup:ArchiveReaderCleanupHandle)=submit(handle,ArchiveActionKind.RETRY_CLEANUP,localCleanup={a->
         val concrete=synchronized(lock){a.screen.readers[cleanup]}?:throw ArchiveException(ArchiveCode.INVALID)
-        withContext(NonCancellable+Dispatchers.IO){try{concrete.second.close()}catch(e:CancellationException){e.addSuppressed(ArchiveException(ArchiveCode.ATTENTION));throw e}catch(_:Exception){throw ArchiveException(ArchiveCode.ATTENTION)}}
+        withContext(NonCancellable+Dispatchers.IO){try{concrete.second.closeContent()}catch(e:CancellationException){e.addSuppressed(ArchiveException(ArchiveCode.ATTENTION));throw e}catch(_:Exception){throw ArchiveException(ArchiveCode.ATTENTION)}}
         synchronized(lock){a.screen.readers.remove(cleanup);update(a.screen){it.copy(readerAttention=frozen(a.screen.readers.values.map{it.first}))}}
     }){ }
     fun submitCopy(handle:ArchiveScreenHandle,output:String,binding:DirectoryBinding):Outcome<ArchiveActionHandle> {

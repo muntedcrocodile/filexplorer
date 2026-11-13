@@ -111,15 +111,22 @@ internal class ArchiveContentOwners {
             val signal=synchronized(state){if(input==null||inputSignalAttempted)null else{inputSignalAttempted=true;abortInput}}
             try{signal?.invoke()}catch(_:Throwable){failed("Actual archive input stop remains unconfirmed")}
         }
-        fun abort(){
-            synchronized(state){stopped=true;if(phase !in setOf(ArchiveContentPhase.CLOSED,ArchiveContentPhase.ATTENTION))phase=ArchiveContentPhase.CLOSING}
+        fun abort()=requestStop(cancelActual=true)
+        private fun requestStop(cancelActual:Boolean){
+            val actual=synchronized(state){
+                stopped=true
+                if(phase !in setOf(ArchiveContentPhase.CLOSED,ArchiveContentPhase.ATTENTION))phase=ArchiveContentPhase.CLOSING
+                task
+            }
             signalInputOnce()
+            if(cancelActual)actual?.cancel() // Registered original task; requests are not join receipts.
         }
         suspend fun closeAndJoin():Outcome<Unit>{
             // A conservative negative-only refusal, before NC/mutex. Native producer
             // freeze also receives this marker and cannot join its own dependency.
             if(currentCoroutineContext().fold(false){found,element->found||element is NegativeRetirementContext}){
-                abort();return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Owned operation cannot join archive dependencies"))
+                requestStop(cancelActual=false)
+                return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Owned operation cannot join archive dependencies"))
             }
             abort()
             return withContext(NonCancellable+Dispatchers.IO){calls.withLock{

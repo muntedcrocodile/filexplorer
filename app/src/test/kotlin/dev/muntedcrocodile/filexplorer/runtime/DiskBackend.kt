@@ -4,6 +4,7 @@ import dev.muntedcrocodile.filexplorer.core.*
 import dev.muntedcrocodile.filexplorer.storage.*
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.asContextElement
+import kotlinx.coroutines.sync.withLock
 import java.nio.file.*
 import java.nio.file.attribute.BasicFileAttributes
 import java.io.RandomAccessFile
@@ -104,14 +105,37 @@ internal class DiskBackend : StorageBackend by LocalStorageBackend() {
     override suspend fun openRead(location: Location, expected: ObjectEvidence?, offset: Long): Outcome<ContentReader> = result {
         expected?.let { validate(entry(location).evidence, it) }
         val file = RandomAccessFile(path(location).toFile(), "r"); file.seek(offset)
-        object : ContentReader {
-            var position = offset
-            override suspend fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        object : ContentReader, AsyncContentClose {
+            private val operation = kotlinx.coroutines.sync.Mutex()
+            private val stopped = java.util.concurrent.atomic.AtomicBoolean()
+            private var attempted = false
+            private var failure: Failure? = null
+            private var position = offset
+            override suspend fun read(buffer: ByteArray, offset: Int, length: Int): Int = operation.withLock {
+                check(!stopped.get())
                 beforeRead?.invoke(location, position)
+                check(!stopped.get())
                 val n = file.read(buffer, offset, length); if (n > 0) position += n
-                return n
+                n
             }
-            override fun close() { file.close(); afterReadClose?.invoke() }
+            override fun abort() { stopped.set(true) }
+            override suspend fun closeAndJoin(): Outcome<Unit> {
+                abort()
+                return operation.withLock {
+                    if (!attempted) {
+                        attempted = true
+                        try { file.close(); afterReadClose?.invoke() }
+                        catch (_: Exception) { failure = Failure(FailureCode.IO, "Actual host disk reader close failed") }
+                    }
+                    failure?.let { Outcome.Failed(it) } ?: Outcome.Success(Unit)
+                }
+            }
+            override fun close() = kotlinx.coroutines.runBlocking {
+                when (val result = closeAndJoin()) {
+                    is Outcome.Failed -> throw ContentCloseException(result.failure)
+                    is Outcome.Success -> Unit
+                }
+            }
         }
     }
     override suspend fun openWrite(stage: StagedObject, resume: ResumePoint?): Outcome<ContentWriter> {

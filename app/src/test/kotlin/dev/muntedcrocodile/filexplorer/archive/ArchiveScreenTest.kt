@@ -73,13 +73,18 @@ class ArchiveScreenTest {
         f.done(h,f.model.preview(h,row,3,ArchivePreviewFormat.UTF8,true));val prefix=f.state(h).preview!!;assertEquals("a",prefix.text);assertEquals(3,prefix.observedBytes);assertFalse(prefix.complete)
         f.done(h,f.model.preview(h,row,6,ArchivePreviewFormat.HEX,true));assertTrue(f.state(h).preview!!.complete);assertEquals("61 e9 9b aa 62",f.state(h).preview!!.text)
     }}
-    @Test fun actualReaderCloseFailureRetainsSameConcreteOwnerUntilSuccessfulExplicitRetry()=runBlocking{fixture{f->
+    @Test fun actualReaderCloseFailureRetainsSameConcreteOwnerAndNeverUpgradesFromLaterNoOp()=runBlocking{fixture{f->
         val h=f.screen(zip(f.root,listOf("text" to "real content".toByteArray())));f.open(h);val row=f.state(h).sessions.single().rows.single().handle
         f.disk.afterReadClose={throw java.io.IOException("private backend detail")}
         val failed=f.done(h,f.model.preview(h,row,3,ArchivePreviewFormat.HEX,true));assertEquals(ArchiveActionPhase.NEEDS_ATTENTION,failed.phase)
         val attention=f.state(h).readerAttention.single();assertEquals(FailureCode.AMBIGUOUS_OUTCOME,(f.model.close(h) as Outcome.Failed).failure.code)
         val still=f.done(h,f.model.retryReaderCleanup(h,attention.id));assertEquals(ArchiveCode.ATTENTION,still.code);assertEquals(attention,f.state(h).readerAttention.single())
-        f.owner.shutdown().ok();f.disk.afterReadClose=null;f.done(h,f.model.retryReaderCleanup(h,attention.id));assertTrue(f.state(h).readerAttention.isEmpty());assertEquals(RuntimePhase.CLOSED,f.owner.state.value.phase)
+        assertTrue(f.owner.shutdown() is Outcome.Failed)
+        f.disk.afterReadClose=null
+        val noUpgrade=f.done(h,f.model.retryReaderCleanup(h,attention.id))
+        assertEquals(ArchiveActionPhase.NEEDS_ATTENTION,noUpgrade.phase)
+        assertEquals(listOf(attention),f.state(h).readerAttention)
+        assertEquals(RuntimePhase.FAILED,f.owner.state.value.phase)
     }}
     @Test fun generatedArchiveUsesFrozenSourcesPasswordAndActualBoundCopyFinalReceipt()=runBlocking{fixture(MutationGuarantee.CHECKED){f->
         val input=Files.writeString(f.root.resolve("source"),"authorized real source");val destination=Files.createDirectory(f.root.resolve("chosen"));val runtime=f.runtime()
@@ -224,10 +229,12 @@ class ArchiveScreenTest {
         val h=f.screen(zip(f.root,listOf("text" to "real bytes".toByteArray())));f.open(h);val row=f.state(h).sessions.single().rows.single().handle
         val entered=CompletableDeferred<Unit>();val release=CompletableDeferred<Unit>()
         f.disk.beforeRead={_,_->entered.complete(Unit);release.await()};f.disk.afterReadClose={throw java.io.IOException("controlled close failure")}
-        val pending=f.model.preview(h,row,2,ArchivePreviewFormat.HEX,true);entered.await();f.model.cancel(h,pending.ok()).ok()
+        val pending=f.model.preview(h,row,2,ArchivePreviewFormat.HEX,true);withTimeout(5000){entered.await()};f.model.cancel(h,pending.ok()).ok()
         val result=f.done(h,pending);assertEquals(ArchiveActionPhase.CANCELLED,result.phase);assertEquals(FailureCode.CANCELLED,result.failure?.code)
         val held=f.state(h).readerAttention.single();f.disk.afterReadClose=null;f.disk.beforeRead=null
-        assertEquals(ArchiveActionPhase.SUCCEEDED,f.done(h,f.model.retryReaderCleanup(h,held.id)).phase);assertTrue(f.state(h).readerAttention.isEmpty())
+        val retry=f.done(h,f.model.retryReaderCleanup(h,held.id))
+        assertEquals(ArchiveActionPhase.NEEDS_ATTENTION,retry.phase)
+        assertEquals(listOf(held),f.state(h).readerAttention) // Removing the fault hook cannot repair an attempted unknown close.
     }}
     private fun List<OwnedArchiveResource>.okCount(session:String)=any{it.id==session}
 }
