@@ -21,6 +21,9 @@ internal class ApplicationArchiveStore(private val owner:ApplicationInfrastructu
         override val poisoned:Boolean get()=observe(this){it.poisoned}
         override val records:List<ArchiveAdmission> get()=observe(this){it.records}
         override fun commit(next:List<ArchiveAdmission>)=operation(this){it.commit(next)}
+        override fun upsert(record:ArchiveAdmission)=operation(this){it.upsert(record)}
+        override fun removeExact(record:ArchiveAdmission)=operation(this){it.removeExact(record)}
+        override fun recognizesRemoval(actual:ArchiveAdmissionRemoval)=observe(this){it.recognizesRemoval(actual)}
         override fun close()=synchronized(construction){synchronized(monitor){
             if(!closed){check(actors.values.none{it===this}){"Original archive actor remains held"};check(views.remove(this)===this);closed=true}
         }}

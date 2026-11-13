@@ -248,7 +248,7 @@ class RuntimeArchives private constructor(
         val request = output.prepareCopy(destination, ownedBinding)
         val record = ArchiveAdmission(id, request, AdmissionPhase.SUBMITTING, attemptPolicy = policy.mutationGuarantee)
         protected += id; attempted[id] = record
-        withContext(NonCancellable) { admissions.commit(admissions.records + record) }
+        withContext(NonCancellable) { admissions.upsert(record) }
         try {
             when (val result = files.submit(request)) {
                 is Outcome.Success -> {
@@ -264,7 +264,7 @@ class RuntimeArchives private constructor(
         }
     } }
     }
-    private fun update(record: ArchiveAdmission) = admissions.commit(admissions.records.filter { it.id != record.id } + record)
+    private fun update(record: ArchiveAdmission) = admissions.upsert(record)
     /** Match actual durable queue facts. Zero/multiple matches stay UNKNOWN, without replay or cleanup. */
     suspend fun reconcile(id: String): Outcome<ArchiveAdmission> = withContext(Dispatchers.IO) { mutex.withLock { mutable(); reconcileLocked(id) } }
     private suspend fun reconcileLocked(id: String): Outcome<ArchiveAdmission> {
@@ -288,7 +288,7 @@ class RuntimeArchives private constructor(
             return@withLock Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Archive copy has not completed; output retained"))
         withContext(NonCancellable) {
             update(record.copy(phase = AdmissionPhase.RELEASING)); live.closeContent(); outputs.remove(id)
-            admissions.commit(admissions.records.filter { it.id != id }); protected.remove(id); attempted.remove(id); observedJobs.remove(id)
+            admissions.removeExact(admissions.records.single{it.id==id}); protected.remove(id); attempted.remove(id); observedJobs.remove(id)
         }
         Outcome.Success(Unit)
     } }

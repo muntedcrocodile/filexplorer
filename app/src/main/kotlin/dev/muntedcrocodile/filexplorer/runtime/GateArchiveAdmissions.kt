@@ -64,6 +64,14 @@ class GateArchiveAdmissionOpening internal constructor(private val modes:Archive
         check(synchronized(monitor){phase=="OPEN"&&failure==null})
         try{action()}catch(original:Throwable){failed(original);throw original}
     }
+    internal fun <T,R> preparedOperation(prepare:()->T,publish:(T)->R):R=synchronized(serial){
+        check(synchronized(monitor){phase=="OPEN"&&failure==null})
+        val candidate=prepare() // A definite pre-publication refusal is not an uncertain native effect.
+        try{publish(candidate)}catch(original:Throwable){failed(original);throw original}
+    }
+    internal fun <T> inspectCurrent(action:()->T):T=synchronized(serial){
+        check(synchronized(monitor){phase=="OPEN"&&failure==null});action()
+    }
     fun close():Outcome<Unit> = synchronized(serial) closing@{
         val plan=synchronized(monitor){if(phase=="CLOSED")return@closing Outcome.Success(Unit);phase="CLOSING";rows.keys.toList()}
         for(row in plan)if(!row.attempted)try{settle(row)}catch(_:Throwable){}
@@ -133,12 +141,28 @@ internal class GateArchiveAdmissions private constructor(private val member:Priv
         }
         opening.force(member)
     }
+    private var publication=0L
     override fun commit(next:List<ArchiveAdmission>){
         opening.operation{
             check(!closed&&!poisoned)
             val owned=own(next);ArchiveAdmissions.encode(owned) // serial bounded ownership before persistent effects
-            try{write(owned);records=owned}catch(primary:Throwable){blocked=true;poisoned=true;throw primary}
+            try{write(owned);records=owned;publication=Math.addExact(publication,1L)}catch(primary:Throwable){blocked=true;poisoned=true;throw primary}
         }
+    }
+    private fun publish(owned:List<ArchiveAdmission>){
+        try{write(owned);records=owned;publication=Math.addExact(publication,1L)}
+        catch(primary:Throwable){blocked=true;poisoned=true;throw primary}
+    }
+    override fun upsert(record:ArchiveAdmission):ArchiveAdmission=opening.preparedOperation({
+        check(!closed&&!poisoned)
+        own(records.filter{it.id!=record.id}+record).also{ArchiveAdmissions.encode(it)}
+    }){owned->publish(owned);records.single{it.id==record.id}}
+    override fun removeExact(record:ArchiveAdmission):ArchiveAdmissionRemoval=opening.preparedOperation({
+        check(!closed&&!poisoned&&records.any{it===record}){"Original current archive admission required"}
+        own(records.filter{it!==record}).also{ArchiveAdmissions.encode(it)}
+    }){owned->publish(owned);ArchiveAdmissionRemoval.issue(this,record.id,publication)}
+    override fun recognizesRemoval(actual:ArchiveAdmissionRemoval)=opening.inspectCurrent{
+        !closed&&!poisoned&&actual.matches(this,publication)&&records.none{it.id==actual.id}
     }
     override fun close(){if(closed)return;if(opening.close() is Outcome.Failed)throw IOException("Original archive admission store remains held");closed=true}
 }

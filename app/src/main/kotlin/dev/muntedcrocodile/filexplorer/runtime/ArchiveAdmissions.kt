@@ -26,6 +26,15 @@ internal sealed interface ArchiveAdmissionStore:AutoCloseable {
     val poisoned:Boolean
     val records:List<ArchiveAdmission>
     fun commit(next:List<ArchiveAdmission>)
+    /** Derive the next image under the actual store's serialization, never a stale actor snapshot. */
+    fun upsert(record:ArchiveAdmission):ArchiveAdmission
+    fun removeExact(record:ArchiveAdmission):ArchiveAdmissionRemoval
+    fun recognizesRemoval(actual:ArchiveAdmissionRemoval):Boolean
+}
+/** Actual acknowledged metadata publication only; no data or managed-input disposal permission. */
+internal class ArchiveAdmissionRemoval private constructor(private val issuer:Any,internal val id:String,private val generation:Long) {
+    internal fun matches(actual:Any,current:Long)=issuer===actual&&generation==current
+    internal companion object{fun issue(actual:Any,id:String,generation:Long)=ArchiveAdmissionRemoval(actual,id,generation)}
 }
 internal class ArchiveAdmissions(private val root: Path, private val fault: (String) -> Unit = {},
     private val modes:ArchiveAdmissionModes=ArchiveAdmissionModes.process) : ArchiveAdmissionStore {
@@ -60,7 +69,8 @@ internal class ArchiveAdmissions(private val root: Path, private val fault: (Str
             channel.write(ByteBuffer.wrap(byteArrayOf(1))); channel.force(true); force(root)
         } catch (_: Throwable) { blocked = true; poisoned = true }
     }
-    override fun commit(next: List<ArchiveAdmission>) {
+    private var publication=0L
+    @Synchronized override fun commit(next: List<ArchiveAdmission>) {
         check(!closed && !poisoned); require(next.size <= 32 && next.map { it.id }.distinct().size == next.size)
         try {
             val bytes = encode(next); val pending = root.resolve("admissions.pending-${UUID.randomUUID()}")
@@ -70,9 +80,18 @@ internal class ArchiveAdmissions(private val root: Path, private val fault: (Str
             fault("before-rename")
             Files.move(pending, root.resolve("admissions.bin"), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             fault("after-rename")
-            force(root); records = next.toList()
+            force(root); records = next.toList();publication=Math.addExact(publication,1L)
         } catch (failure: Throwable) { blocked = true; poisoned = true; throw failure }
     }
+    @Synchronized override fun upsert(record:ArchiveAdmission):ArchiveAdmission {
+        commit(records.filter{it.id!=record.id}+record);return records.single{it.id==record.id}
+    }
+    @Synchronized override fun removeExact(record:ArchiveAdmission):ArchiveAdmissionRemoval {
+        check(records.any{it===record}){"Original current archive admission required"}
+        commit(records.filter{it!==record});return ArchiveAdmissionRemoval.issue(this,record.id,publication)
+    }
+    @Synchronized override fun recognizesRemoval(actual:ArchiveAdmissionRemoval)=
+        !closed&&!poisoned&&actual.matches(this,publication)&&records.none{it.id==actual.id}
     override fun close() { if (!closed) { closed = true; try { lock.release() } finally { channel.close() };modes.releaseLegacy(this) } }
     companion object {
         private val LEGACY_PHASES=setOf(AdmissionPhase.PREPARED,AdmissionPhase.SUBMITTING,AdmissionPhase.TRACKING,AdmissionPhase.UNKNOWN,AdmissionPhase.RELEASING)
