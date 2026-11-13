@@ -134,6 +134,26 @@ class PrivateContentProducer internal constructor(internal val namespace: Privat
         require(admission.namespace === namespace && admission.producer === this && request.source == actualSeal!!.source && request.maxObservedBytes <= admission.cap && request.offsetBytes == 0L)
         namespace.validate(); resource.requireOpen()
     }
+    /** End only this exact issuer grant, never the whole producer or byte budget.
+     * Unused revocation wins atomically against attach; attached reads require the
+     * SAME actual holder's typed close/join and registry acknowledgement. */
+    suspend fun settleBorrowedAdmission(admission: PrivateReadAdmission): Outcome<Unit> {
+        val actual = synchronized(namespace.member.gate.monitor) {
+            val permit = admission as? ArchiveBorrowAdmission
+                ?: return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Foreign private admission"))
+            if (permit.namespace !== namespace || permit.producer !== this || !permits.containsKey(permit))
+                return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Original private admission is unavailable"))
+            val reader = permits[permit]
+            if (reader == null) {
+                check(!permit.used)
+                permit.used = true // Consumed/revoked BEFORE any future attach can win.
+                permits.remove(permit)
+                return Outcome.Success(Unit)
+            }
+            reader
+        }
+        return settleBorrowedRead(actual)
+    }
     /** Retire ONLY a reader actually issued by this producer, after its typed join and
      * registry publication acknowledge success. A snapshot or a later no-op cannot stand
      * in for the first close result. No byte allowance is refunded. */

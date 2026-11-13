@@ -98,4 +98,30 @@ class PrivateBorrowedReadTest {
         }
         assertTrue(producer.settleBorrowedRead(readers.first()) is Outcome.Failed)
     } }
+    @Test fun revokedUnusedAdmissionsCannotEscapeAndReclaimCapacityWithoutRefund() = runBlocking { fixture { producer, seal, files, _, gate ->
+        var escaped: PrivateReadAdmission? = null
+        repeat(100) {
+            val permit=producer.borrowReadAdmission(1);if(escaped==null)escaped=permit
+            producer.settleBorrowedAdmission(permit).ok()
+            assertTrue(producer.settleBorrowedAdmission(permit) is Outcome.Failed)
+        }
+        val before=gate.snapshot().ownedResources
+        assertTrue(files.openReadPrivateStrict(StrictReadRequest(seal.source,1),escaped!!){} is Outcome.Failed)
+        assertEquals(before,gate.snapshot().ownedResources)
+        assertEquals(PrivateContentProducerState.SEALED,producer.state())
+        try{producer.borrowReadAdmission(1);fail("Revocation refunded original allowance")}catch(_:IllegalArgumentException){}
+    } }
+    @Test fun admissionSettlementJoinsSameActualReaderWithoutFreezingOtherGrants() = runBlocking { fixture { producer, seal, files, registry, _ ->
+        assertTrue(producer.settleBorrowedAdmission(object:PrivateReadAdmission{}) is Outcome.Failed)
+        val permit=producer.borrowReadAdmission(1);lateinit var reader:OwnedStrictRead
+        files.openReadPrivateStrict(StrictReadRequest(seal.source,1),permit){reader=it}.ok()
+        assertEquals(1,reader.read(ByteArray(1)))
+        producer.settleBorrowedAdmission(permit).ok()
+        assertEquals(StrictReadState.CLOSED,reader.snapshot().state)
+        assertTrue(registry.inspectOwnedIo().ok().entries.isEmpty())
+        assertEquals(PrivateContentProducerState.SEALED,producer.state())
+        val next=producer.borrowReadAdmission(1)
+        files.openReadPrivateStrict(StrictReadRequest(seal.source,1),next){reader=it}.ok()
+        assertEquals(1,reader.read(ByteArray(1)));producer.settleBorrowedAdmission(next).ok()
+    } }
 }
