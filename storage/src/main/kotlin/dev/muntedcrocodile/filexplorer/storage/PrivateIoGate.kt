@@ -77,7 +77,7 @@ class PrivateIoGate private constructor(private val opening: PrivateIoGateOpenin
         val bytes = privatePathBytes(path.toString())
         val member = synchronized(monitor) {
             usable(); check(root == null) { "Private root already registered" }
-            PrivateIoMember(this, 0).also { root = it; reserve(it.resource) }
+            PrivateIoMember(this, 0, Location.Local(AbsolutePath(path.toString()))).also { root = it; reserve(it.resource) }
         }
         retain(member)
         return synchronized(monitor) {
@@ -143,13 +143,13 @@ class PrivateIoGate private constructor(private val opening: PrivateIoGateOpenin
 /** Purpose selects a bounded operation, not caller-supplied graph authority. */
 enum class PrivateIoFilePurpose { SNAPSHOT_READ, SNAPSHOT_UPDATE, TEMP_NEW, OWNER_LOCK }
 
-class PrivateIoMember internal constructor(internal val gate: PrivateIoGate, private val depth: Int) {
+class PrivateIoMember internal constructor(internal val gate: PrivateIoGate, private val depth: Int, internal val sourceLocation: Location.Local) {
     internal val resource = PrivateIoResource(gate, PrivateIoResourceKind.METADATA)
     fun child(rawName: String, createIfMissing: Boolean = false, retain: (PrivateIoMember) -> Unit): PrivateIoMember {
         val bytes = privateComponentBytes(rawName)
         val child = synchronized(gate.monitor) {
             gate.usable(); resource.requireOpen(); require(depth < 16)
-            PrivateIoMember(gate, depth + 1).also { gate.reserve(it.resource) }
+            PrivateIoMember(gate, depth + 1, Location.Local(AbsolutePath(sourceLocation.navigationPath.value.trimEnd('/') + "/" + rawName))).also { gate.reserve(it.resource) }
         }
         retain(child)
         return synchronized(gate.monitor) {
@@ -331,7 +331,7 @@ internal fun privatePathBytes(value: String): ByteArray {
     require(encoded.remaining() <= 4096)
     return ByteArray(encoded.remaining()).also { encoded.get(it) }
 }
-private fun privateComponentBytes(value: String): ByteArray {
+internal fun privateComponentBytes(value: String): ByteArray {
     rawComponent(value); require(value.length <= 255)
     val encoded = privatePathBytes("/$value")
     return encoded.copyOfRange(1, encoded.size).also { require(it.size <= 255) }
@@ -339,6 +339,8 @@ private fun privateComponentBytes(value: String): ByteArray {
 internal object NativePrivateIo {
     private var loaded = false
     @Synchronized fun load() { if (!loaded) { System.loadLibrary("filexplorer_storage_noreplace"); loaded = true } }
+    external fun contentCreate0(slot: Long, parent: Long, name: ByteArray): Int
+    external fun contentSeal0(slot: Long, expected: LongArray, digest: ByteArray): Int
     external fun probe0(slot: Long, parent: Long, name: ByteArray): Int
     external fun directory0(slot: Long, parent: Long): Int
     external fun replace0(parent: Long, source: Long, target: Long, from: ByteArray, to: ByteArray): Int
@@ -381,6 +383,7 @@ class PrivateIoStoreBinding private constructor(
         member.resource.requireOpen()
         owner.requireActualOwnerLock()
     }
+    internal fun requireMember(selected: PrivateIoMember) { require(member === selected) }
     internal companion object {
         fun issue(member: PrivateIoMember, owner: PrivateIoFile, store: Any) = PrivateIoStoreBinding(member, owner, store)
     }

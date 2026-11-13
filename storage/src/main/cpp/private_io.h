@@ -12,6 +12,7 @@
 #define FX_PRIVATE_INODES 4096
 #define FX_PRIVATE_PATH 4096
 #define FX_PRIVATE_DEPTH 256
+#define FX_PRIVATE_CONTENTS 128
 struct fx_private_inode { dev_t dev; ino_t ino; unsigned active_control; };
 struct fx_private_lease {
     int fd[3]; /* traversal current, traversal next, ordinary reader */
@@ -22,10 +23,21 @@ struct fx_private_lease {
     unsigned metadata_opens;
     int control_claim;
 };
+struct fx_private_content {
+    int64_t producer;
+    dev_t root_dev; ino_t root_ino;
+    char name[256];
+    dev_t dev; ino_t ino;
+    int created;
+    int sealed;
+    unsigned char sha256[32];
+};
 struct fx_private_gate {
     pthread_mutex_t mutex;
     struct fx_private_inode denied[FX_PRIVATE_INODES];
     size_t count;
+    struct fx_private_content content[FX_PRIVATE_CONTENTS];
+    size_t content_count;
     int poisoned;
     /* This low-level field is not a product graph seal. The JNI layer does not
      * expose a public set-sealed boolean; graph authority is a separate layer. */
@@ -36,6 +48,11 @@ int fx_private_protect(struct fx_private_gate *gate, struct fx_private_lease *le
 /* Relative exact-member primitives; caller must hold the bridge mutex and retain
  * both leases. Root membership is never supplied as an integer from app/UI code. */
 int fx_private_child(struct fx_private_gate *gate, struct fx_private_lease *lease, struct fx_private_lease *parent, const char *name, int create);
+int fx_private_register_content(struct fx_private_gate *gate, struct fx_private_lease *parent, const char *name, int64_t producer);
+int fx_private_create_content(struct fx_private_gate *gate, struct fx_private_lease *lease, struct fx_private_lease *parent, const char *name, int64_t producer);
+/* Caller holds gate mutex for these pure actual namespace/inode tests. */
+int fx_private_content_name(const struct fx_private_gate *gate, const struct stat *root, const char *name);
+int fx_private_content_inode(const struct fx_private_gate *gate, const struct stat *stat, int64_t allowed_producer);
 int fx_private_control(struct fx_private_gate *gate, struct fx_private_lease *lease, struct fx_private_lease *parent, const char *name, int mode);
 int fx_private_open_read(struct fx_private_gate *gate, struct fx_private_lease *lease, const char *path);
 /* Exact held metadata leaf, for internal bridge inspection only. */

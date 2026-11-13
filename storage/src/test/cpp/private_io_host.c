@@ -115,6 +115,28 @@ int main(void) {
     assert(fx_private_close(&gate, &races[winner].lease) == 0); assert(!blocked_in_child(child));
     assert(pthread_barrier_destroy(&barrier) == 0);
     puts("PASS concurrent owner contenders allocate exactly one ordinary FD; losing close preserves actual lock");
+    struct fx_private_lease output, wrong, alias_probe;
+    fx_private_lease_init(&output);
+    assert(fx_private_register_content(&gate, &member, "archive-output", 12001) == 0);
+    fx_private_lease_init(&wrong);
+    assert(fx_private_control(&gate, &wrong, &member, "archive-output", 2) == EACCES);
+    assert(wrong.ordinary_opens == 0); assert(fx_private_close(&gate, &wrong) == 0);
+    assert(fx_private_create_content(&gate, &output, &member, "archive-output", 12002) == EACCES);
+    assert(output.ordinary_opens == 0); assert(fx_private_close(&gate, &output) == 0);
+    fx_private_lease_init(&output);
+    assert(fx_private_create_content(&gate, &output, &member, "archive-output", 12001) == 0);
+    char output_path[FX_PRIVATE_PATH], output_alias[FX_PRIVATE_PATH];
+    path(output_path, hidden, "archive-output"); path(output_alias, hidden, "archive-alias");
+    assert(link(output_path, output_alias) == 0);
+    assert(fx_private_close(&gate, &output) == 0);
+    fx_private_lease_init(&alias_probe);
+    assert(fx_private_control(&gate, &alias_probe, &member, "archive-alias", 0) == EACCES);
+    assert(alias_probe.ordinary_opens == 0); assert(fx_private_close(&gate, &alias_probe) == 0);
+    fx_private_lease_init(&wrong);
+    assert(fx_private_control(&gate, &wrong, &member, "archive-output", 0) == EACCES);
+    assert(wrong.ordinary_opens == 0); assert(fx_private_close(&gate, &wrong) == 0);
+    assert(unlink(output_alias) == 0); assert(unlink(output_path) == 0);
+    puts("PASS producer registered before CREATE; wrong issuer/control/closed-output alias reads allocate zero ordinary FDs");
     assert(fx_private_close(&gate, &member) == 0);
     puts("PASS actual trusted control lock and duplicate refusal before ordinary FD preserves process lock");
     /* Controlled EBADF from exact test descriptor, not a kernel-after-effect fault. */

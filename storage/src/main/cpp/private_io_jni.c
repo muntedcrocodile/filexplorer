@@ -47,7 +47,7 @@ JNIEXPORT jlong JNICALL JNI(create0)(JNIEnv *env, jobject self) {
     else if (serial == INT64_MAX) error = EOVERFLOW;
     else {
         if (!initialized) { error = fx_private_init(&gate); if (!error) initialized = 1; }
-        if (!error) { gate.count = 0; gate.poisoned = 0; gate_id = ++serial; active = 1; }
+        if (!error) { gate.count = 0; gate.content_count = 0; gate.poisoned = 0; gate_id = ++serial; active = 1; }
     }
     int64_t result = error ? -(int64_t)error : gate_id;
     pthread_mutex_unlock(&bridge); return result;
@@ -136,6 +136,9 @@ JNIEXPORT jint JNICALL JNI(write0)(JNIEnv *env, jobject self, jlong slot, jbyteA
     int error = !lease ? EBADF : lease->error;
     ssize_t n = -1;
     if (!error && lease->fd[2] < 0) error = EBADF;
+    if (!error) for (size_t i = 0; i < gate.content_count; i++) {
+        if (gate.content[i].producer == slot && gate.content[i].sealed) { error = EACCES; break; }
+    }
     if (!error) { n = pwrite(lease->fd[2], bytes, (size_t)length, (off_t)offset); if (n < 0) error = errno; }
     if (error && lease && !lease->error) lease->error = error;
     pthread_mutex_unlock(&bridge);
@@ -241,15 +244,20 @@ JNIEXPORT jint JNICALL JNI(replace0)(JNIEnv *env, jobject self, jlong parent, jl
     struct stat held, named, prior;
     if (!root || !src || !target || root->error || src->error || gate.poisoned || target->opened) error = EBADF;
     else if (fstat(src->fd[2], &held) || fstatat(root->fd[0], old_name, &named, AT_SYMLINK_NOFOLLOW)) error = errno;
+    else if (fx_private_content_inode(&gate, &held, 0)) error = EACCES;
     else if (held.st_dev != named.st_dev || held.st_ino != named.st_ino || !S_ISREG(named.st_mode)) error = ESTALE;
     else {
+        struct stat parent_stat;
+        if (fstat(root->fd[0], &parent_stat)) error = errno;
+        else if (fx_private_content_name(&gate, &parent_stat, new_name) >= 0) error = EACCES;
         target->opened = 1;
-        target->fd[0] = (int)syscall(SYS_openat, root->fd[0], new_name, O_PATH | O_NOFOLLOW | O_CLOEXEC, 0);
-        if (target->fd[0] < 0 && errno != ENOENT) error = errno;
-        else if (target->fd[0] >= 0) {
+        if (!error) target->fd[0] = (int)syscall(SYS_openat, root->fd[0], new_name, O_PATH | O_NOFOLLOW | O_CLOEXEC, 0);
+        if (!error && target->fd[0] < 0 && errno != ENOENT) error = errno;
+        else if (!error && target->fd[0] >= 0) {
             target->metadata_opens++;
             if (fstat(target->fd[0], &prior)) error = errno;
             else if (!S_ISREG(prior.st_mode)) error = ENOTSUP;
+            else if (fx_private_content_inode(&gate, &prior, 0)) error = EACCES;
             else for (size_t i = 0; i < gate.count; i++) {
                 if (gate.denied[i].dev == prior.st_dev && gate.denied[i].ino == prior.st_ino && gate.denied[i].active_control) { error = EBUSY; break; }
             }
@@ -278,4 +286,38 @@ JNIEXPORT jint JNICALL JNI(probe0)(JNIEnv *env, jobject self, jlong slot, jlong 
     }
     if (error && error != ENOENT && lease && !lease->error) lease->error = error;
     pthread_mutex_unlock(&bridge); return error;
+}
+
+JNIEXPORT jint JNICALL JNI(contentCreate0)(JNIEnv *env, jobject self, jlong slot, jlong parent, jbyteArray input) {
+    (void)self; char name[FX_PRIVATE_PATH + 1]; int error = path_bytes(env, input, name);
+    if (error) return error;
+    pthread_mutex_lock(&bridge);
+    struct fx_private_lease *lease = find(slot), *root = find(parent);
+    if (!lease || !root) error = EBADF;
+    else {
+        error = fx_private_register_content(&gate, root, name, slot);
+        if (!error) error = fx_private_create_content(&gate, lease, root, name, slot);
+    }
+    pthread_mutex_unlock(&bridge); return error;
+}
+JNIEXPORT jint JNICALL JNI(contentSeal0)(JNIEnv *env, jobject self, jlong slot, jlongArray expected, jbyteArray digest) {
+    (void)self;
+    if (!expected || !digest || (*env)->GetArrayLength(env, expected) != 16 || (*env)->GetArrayLength(env, digest) != 32) return EINVAL;
+    jlong values[16]; unsigned char hash[32];
+    (*env)->GetLongArrayRegion(env, expected, 0, 16, values);
+    (*env)->GetByteArrayRegion(env, digest, 0, 32, (jbyte *)hash);
+    if ((*env)->ExceptionCheck(env)) return EINVAL;
+    pthread_mutex_lock(&bridge);
+    struct fx_private_lease *lease = find(slot); struct stat actual; int error = 0;
+    if (!lease || lease->error || gate.poisoned) error = EBADF;
+    else if (fstat(lease->fd[2], &actual)) error = errno;
+    else if ((jlong)actual.st_dev != values[0] || (jlong)actual.st_ino != values[1] || actual.st_size != values[6] ||
+        actual.st_mtim.tv_sec != values[10] || actual.st_mtim.tv_nsec != values[11] || actual.st_ctim.tv_sec != values[12] || actual.st_ctim.tv_nsec != values[13]) error = ESTALE;
+    else {
+        error = EACCES;
+        for (size_t i = 0; i < gate.content_count; i++) if (gate.content[i].producer == slot && gate.content[i].created == 1 && !gate.content[i].sealed) {
+            gate.content[i].sealed = 1; memcpy(gate.content[i].sha256, hash, 32); error = 0; break;
+        }
+    }
+    pthread_mutex_unlock(&bridge); memset(hash, 0, sizeof(hash)); return error;
 }
