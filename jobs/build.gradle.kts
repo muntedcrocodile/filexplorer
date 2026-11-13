@@ -20,6 +20,10 @@ dependencies {
     testImplementation(libs.junit)
 }
 tasks.withType<Test>().configureEach {
+    // Fault classes intentionally retain original native ownership until process exit.
+    // Never clear the native singleton or turn uncertain cleanup into a successful reset.
+    forkEvery = 1
     dependsOn(":storage:compileNoReplaceHost")
+    inputs.file(project(":storage").layout.buildDirectory.file("native-host/libfilexplorer_storage_noreplace.so"))
     jvmArgs("-Djava.library.path=${project(":storage").layout.buildDirectory.dir("native-host").get().asFile.absolutePath}")
 }

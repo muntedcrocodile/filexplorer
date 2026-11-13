@@ -122,14 +122,23 @@ class DurableJobEngine private constructor(
                     } ?: break
                     try {
                         var actualScope: Job? = null
-                        coroutineScope {
-                            actualScope = currentCoroutineContext()[Job]
-                            execute(job)
-                            if (job.state != JobState.PAUSED) managedController?.freezeJob(job)
-                            if (job.state != JobState.PAUSED) managedTreeController?.freezeJob(job)
+                        var primary:Throwable?=null
+                        try {
+                            coroutineScope {
+                                actualScope = currentCoroutineContext()[Job]
+                                managedTreeController?.captureExecutionScope(job,checkNotNull(actualScope))
+                                execute(job)
+                                if (job.state != JobState.PAUSED) managedController?.freezeJob(job)
+                                if (job.state != JobState.PAUSED) managedTreeController?.freezeJob(job)
+                            }
+                        }catch(stopped:Throwable){primary=stopped;throw stopped}
+                        finally {
+                            if(managedTreeController!=null)actualScope?.let { scope ->
+                                try{withContext(NonCancellable){managedTreeController?.finishExecutionScope(job,scope)}}
+                                catch(settlement:Throwable){if(primary!=null){if(settlement!==primary)primary.addSuppressed(settlement)}else throw settlement}
+                            }
                         }
                         actualScope?.let { managedController?.confirmJobScopeJoined(job, it) }
-                        actualScope?.let { managedTreeController?.confirmJobScopeJoined(job,it) }
                     } finally { active.value = null }
                 }
             }

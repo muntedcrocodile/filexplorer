@@ -32,6 +32,9 @@ internal class ManagedTreeController(private val input:ManagedInputController,
         val claimTicket=Any()
         var claimTask:Deferred<Unit>?=null
         var consumer:ManagedTreeConsumer?=null
+        var actualJob:WorkJob?=null
+        var executionScope:Job?=null
+        var consumerFrozen=false
         var nodeIndex:Map<Location,ManagedTreePlanNode> = emptyMap()
         val readers=ArrayList<TreeReader>()
         var dispositionTask:Deferred<ManagedTreeDiscardReceipt>?=null
@@ -181,7 +184,8 @@ internal class ManagedTreeController(private val input:ManagedInputController,
     }
     suspend fun admitCommitted(prepared:PreparedManagedTree,id:JobId) {
         val actual=synchronized(monitor){val p=preparations[prepared]?:reject(FailureCode.INVALID_INPUT,"Foreign tree admission")
-            check(rows[p.ref]?.job==id&&rows[p.ref]?.phase==ManagedTreePhase.CLAIMED&&p.claimTask==null);p}
+            check(rows[p.ref]?.job==id&&rows[p.ref]?.phase==ManagedTreePhase.CLAIMED&&p.claimTask==null)
+            p.actualJob=checkNotNull(job(id));p}
         val negative=currentCoroutineContext().negativeRetirementContext()
         try {
             val task=scope.async(negative+Operation(this),start=CoroutineStart.LAZY){
@@ -203,6 +207,7 @@ internal class ManagedTreeController(private val input:ManagedInputController,
         val row=rows.values.singleOrNull{it.job==work.id}?:return@synchronized null
         val actual=preparations.values.singleOrNull{it.ref==row.ref}
             ?:reject(FailureCode.AMBIGUOUS_OUTCOME,"Original native tree issuer unavailable; no reconstruction")
+        if(actual.actualJob!==work)reject(FailureCode.CHANGED,"Original tree job identity differs")
         val node=actual.nodeIndex[source.location]?:reject(FailureCode.CHANGED,"Source is outside original tree PLAN")
         if(source!=node.source)reject(FailureCode.CHANGED,"Original tree source evidence changed")
         actual to node
@@ -283,12 +288,49 @@ internal class ManagedTreeController(private val input:ManagedInputController,
         val row=rows.values.singleOrNull{it.job==work.id}?:return
         val actual=synchronized(monitor){preparations.values.single{it.ref==row.ref}}
         capture{val original=rows.getValue(row.ref);rows[row.ref]=original.copy(futureReadsFrozen=true)}
-        checkNotNull(actual.consumer).freezeAndJoin().value()
+        try {
+            checkNotNull(actual.consumer).freezeAndJoin().value()
+            synchronized(monitor){actual.consumerFrozen=true}
+        }catch(primary:Throwable){
+            synchronized(monitor){actual.failure=actual.failure?:Failure(FailureCode.IO,"Original tree consumer freeze remains unconfirmed");actual.phase=ManagedTreePhase.UNKNOWN}
+            capture{rows[row.ref]=rows.getValue(row.ref).copy(phase=ManagedTreePhase.UNKNOWN)}
+            throw primary
+        }
+    }
+    fun captureExecutionScope(work:WorkJob,scope:Job)=synchronized(monitor){
+        val row=rows.values.singleOrNull{it.job==work.id}?:return@synchronized
+        val actual=preparations.values.single{it.ref==row.ref};check(actual.actualJob===work)
+        val previous=actual.executionScope
+        check(previous==null||previous===scope||previous.isCompleted)
+        actual.executionScope=scope
+    }
+    /** Called only AFTER the original coroutineScope has completed, including an
+     * interrupted path. Joined work is separate from successful bytes/native close. */
+    suspend fun finishExecutionScope(work:WorkJob,scope:Job) {
+        check(scope.isCompleted)
+        val row=rows.values.singleOrNull{it.job==work.id}?:return
+        val actual=synchronized(monitor){preparations.values.single{it.ref==row.ref}.also{check(it.actualJob===work&&it.executionScope===scope)}}
+        if(work.state==JobState.PAUSED)return
+        if(!row.futureReadsFrozen) {
+            capture {
+                if(work.state in setOf(JobState.RUNNING,JobState.QUEUED,JobState.CANCELLING)) {
+                    work.state=JobState.NEEDS_ATTENTION
+                    work.items.filter{it.snapshot.state !in setOf(ItemState.COMPLETED,ItemState.SKIPPED,ItemState.CANCELLED,ItemState.FAILED)}.forEach{item->
+                        item.snapshot=item.snapshot.copy(state=ItemState.NEEDS_ATTENTION,failures=item.snapshot.failures+
+                            Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original tree execution stopped; no automatic replay"))
+                    }
+                }
+            }
+            freezeJob(work)
+        }
+        if(synchronized(monitor){actual.consumerFrozen})confirmJobScopeJoined(work,scope)
     }
     suspend fun confirmJobScopeJoined(work:WorkJob,scope:Job) {
         check(scope.isCompleted)
         val row=rows.values.singleOrNull{it.job==work.id}?:return
         if(!row.futureReadsFrozen)return
+        val actual=synchronized(monitor){preparations.values.single{it.ref==row.ref}}
+        check(actual.executionScope===scope&&actual.consumerFrozen)
         capture{val original=rows.getValue(row.ref);val closed=original.reads.all{it.actual.phase==ManagedReadPhase.CLOSE_CONFIRMED}
             rows[row.ref]=original.copy(phase=if(closed)ManagedTreePhase.SETTLED else ManagedTreePhase.UNKNOWN,jobScopeJoined=closed)
         }
@@ -364,6 +406,7 @@ internal class ManagedTreeController(private val input:ManagedInputController,
         retirementRefusal()?.let{return Outcome.Failed(it)}
         val actual=synchronized(monitor){stopped=true;preparations.values.toList()}
         for(p in actual)synchronized(monitor){p.task}?.join()
+        for(p in actual)synchronized(monitor){p.claimTask}?.join()
         for(p in actual)synchronized(monitor){p.dispositionTask}?.join()
         // No implicit disposal. A sealed source remains original Root/catalog custody
         // until an explicit reviewed native+durable disposition and handoff are added.

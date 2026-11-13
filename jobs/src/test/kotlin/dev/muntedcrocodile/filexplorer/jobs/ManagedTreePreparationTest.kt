@@ -254,5 +254,38 @@ class ManagedTreePreparationTest {
             Unit
         }finally{f.close()}
     }
+    /** Kept in a separate test JVM class: intentionally held source/stage bytes and
+     * original native owner must survive this failed execution. No forced reset. */
+    internal suspend fun interruptedScopeProof() {
+        val f=Fixture();f.open()
+        val(p,m,metadata)=f.source();val prepared=f.engine.prepareManagedTree(p,m,metadata){}.ok()
+        val destination=f.disk.location(f.user);val actual=f.disk.inspect(destination).ok()
+        val entered=CompletableDeferred<Unit>()
+        f.disk.beforeRead={_,_->entered.complete(Unit);awaitCancellation()}
+        val request=OperationRequest.Copy(listOf(checkNotNull(prepared.snapshot().root)),destination,
+            TransferOptions(CopyVerification.SHA256_READ_BACK,false,false),DirectoryBinding(DirectoryIdentity(destination,actual.evidence.objectToken!!)))
+        val id=f.engine.submitManagedTree(request,prepared).ok()
+        withTimeout(5000){entered.await()}
+        f.engine.quiesceWorkAndJoin().ok() // Joins actual worker; its finally freezes exact consumer AFTER scope completion.
+        val image=JournalCodec.decodeImage(f.journal.load()!!);val row=image.managedTrees.single()
+        assertEquals(id,row.job);assertEquals(ManagedTreePhase.SETTLED,row.phase)
+        assertTrue(row.futureReadsFrozen&&row.jobScopeJoined)
+        assertEquals(ManagedReadPhase.CLOSE_CONFIRMED,row.reads.single().actual.phase)
+        assertTrue(row.reads.single().actual.eofObserved)
+        assertEquals(JobState.NEEDS_ATTENTION,image.jobs.single().state)
+        assertTrue(f.engine.reviewManagedTreeDiscard(prepared) is Outcome.Failed) // Incomplete destination is not verified-completed disposal.
+        assertTrue(Files.exists(rootPath(row.root)))
+        assertTrue(Files.list(f.user.resolve("exact 界/sub")).use{it.anyMatch{path->path.fileName.toString().startsWith(".stage-")}})
+        try{f.engine.shutdown();fail("Original source recovery custody must remain held")}catch(_:java.io.IOException){}
+        assertTrue(Files.exists(rootPath(row.root)))
+        assertTrue(f.events.isEmpty())
+        // Exact native/root/journal references intentionally retained to JVM exit.
+    }
     private fun rootPath(source:SourceObject)=java.nio.file.Path.of((source.location as Location.Local).navigationPath.value)
+}
+
+class ManagedTreeInterruptedScopeTest {
+    @Test fun interruptedOriginalScopeIsJoinedBeforeNativeConsumerFreezeWithoutClaimingSuccessfulCopyOrDisposal()=runBlocking {
+        ManagedTreePreparationTest().interruptedScopeProof()
+    }
 }
