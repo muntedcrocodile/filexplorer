@@ -493,6 +493,8 @@ internal object NativePrivateIo {
     external fun userNext0(slot:Long,maxEntries:Int,output:ByteArray):Int
     external fun userSame0(held:Long,named:Long):Int
     external fun userFacts0(slot:Long,output:LongArray):Int
+    external fun userCreateFile0(slot:Long,parent:Long,name:ByteArray):Int
+    external fun userWrite0(slot:Long,input:ByteArray,offset:Long):Int
     external fun metadataRetire0(file:Long,directory:Long):Int
     external fun treeInspectCurrent0(session:Long,slot:Long,node:Int):Int
     external fun treeFutureFreeze0(session:Long,consumer:Long,neverClaimed:Boolean):Int

@@ -943,3 +943,17 @@ JNIEXPORT jint JNICALL JNI(userFacts0)(JNIEnv *env,jobject self,jlong slot,jlong
  if(!error){const jlong facts[3]={l->metadata_opens,l->ordinary_opens,l->error};(*env)->SetLongArrayRegion(env,output,0,3,facts);}
  pthread_mutex_unlock(&bridge);return error;
 }
+JNIEXPORT jint JNICALL JNI(userCreateFile0)(JNIEnv *env,jobject self,jlong slot,jlong parent,jbyteArray raw){
+ (void)self;char name[FX_PRIVATE_PATH+1];int error=path_bytes(env,raw,name);if(error)return error;
+ pthread_mutex_lock(&bridge);struct fx_private_lease *l=find(slot),*p=find(parent);error=l&&p?user_read_policy(p):EBADF;
+ if(!error){error=fx_private_user_create_file(&gate,l,p,name);}
+ pthread_mutex_unlock(&bridge);return error;
+}
+JNIEXPORT jint JNICALL JNI(userWrite0)(JNIEnv *env,jobject self,jlong slot,jbyteArray input,jlong offset){
+ (void)self;if(!input||offset<0)return -EINVAL;jsize length=(*env)->GetArrayLength(env,input);if(length<1||length>32768)return -EINVAL;
+ unsigned char bytes[32768];(*env)->GetByteArrayRegion(env,input,0,length,(jbyte*)bytes);
+ if((*env)->ExceptionCheck(env)){memset(bytes,0,sizeof(bytes));return -EIO;}
+ pthread_mutex_lock(&bridge);struct fx_private_lease *l=find(slot);ssize_t written=0;
+ int error=l?fx_private_user_write(&gate,l,bytes,(size_t)length,offset,&written):EBADF;
+ pthread_mutex_unlock(&bridge);memset(bytes,0,sizeof(bytes));return error?-error:(jint)written;
+}

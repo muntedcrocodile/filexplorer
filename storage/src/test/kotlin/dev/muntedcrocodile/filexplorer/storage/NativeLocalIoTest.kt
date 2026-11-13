@@ -202,4 +202,19 @@ class NativeLocalIoTest{
    assertTrue(f.gate.closeAndJoin() is Outcome.Failed)
   }
  }
+ @Test fun nativeUserExclusiveCreateAndWriteRetainActualFdAndRefuseProtectedParent()=runBlocking{fixture{f->
+  val parent=PrivateIoResource(f.gate);f.gate.reserve(parent);nativeResult(NativePrivateIo.userMetadata0(parent.token,privatePathBytes(f.public.toString())))
+  val created=PrivateIoResource(f.gate);f.gate.reserve(created)
+  nativeResult(NativePrivateIo.userCreateFile0(created.token,parent.token,privateComponentBytes("stage")))
+  assertEquals(3,NativePrivateIo.userWrite0(created.token,byteArrayOf(1,2,3),0));nativeResult(NativePrivateIo.force0(created.token))
+  val held=created.stat(false);assertEquals(3L,held.size);created.closeNow().ok();assertArrayEquals(byteArrayOf(1,2,3),Files.readAllBytes(f.public.resolve("stage")))
+  val duplicate=PrivateIoResource(f.gate);f.gate.reserve(duplicate)
+  assertEquals(17,NativePrivateIo.userCreateFile0(duplicate.token,parent.token,privateComponentBytes("stage")))
+  val count=LongArray(3);nativeResult(NativePrivateIo.userFacts0(duplicate.token,count));assertEquals(0L,count[1]);duplicate.closeNow().ok()
+  val forbidden=PrivateIoResource(f.gate);f.gate.reserve(forbidden)
+  assertEquals(13,NativePrivateIo.userCreateFile0(forbidden.token,f.member.resource.token,privateComponentBytes("never")))
+  nativeResult(NativePrivateIo.userFacts0(forbidden.token,count));assertEquals(0L,count[1]);forbidden.closeNow().ok();assertFalse(Files.exists(f.root.resolve("private/never")))
+  assertEquals(-13,NativePrivateIo.userWrite0(f.owner.resource.token,byteArrayOf(9),0));assertEquals(0L,Files.size(f.root.resolve("private/owner.lock")))
+  parent.closeNow().ok()
+ }}
 }

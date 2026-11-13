@@ -100,6 +100,8 @@ int fx_private_user_metadata(struct fx_private_gate *gate, struct fx_private_lea
 int fx_private_user_child(struct fx_private_gate *gate, struct fx_private_lease *lease, struct fx_private_lease *parent, const char *name);
 int fx_private_user_check(struct fx_private_gate *gate, struct fx_private_lease *lease);
 int fx_private_user_promote(struct fx_private_gate *gate, struct fx_private_lease *lease, int directory);
+int fx_private_user_create_file(struct fx_private_gate *gate,struct fx_private_lease *lease,struct fx_private_lease *parent,const char *name);
+int fx_private_user_write(struct fx_private_gate *gate,struct fx_private_lease *lease,const unsigned char *bytes,size_t length,int64_t offset,ssize_t *written);
 /* Exact held metadata leaf, for internal bridge inspection only. */
 int fx_private_metadata_stat(struct fx_private_lease *lease, struct stat *stat);
 int fx_private_stat(struct fx_private_lease *lease, struct stat *stat);

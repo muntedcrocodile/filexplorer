@@ -319,6 +319,34 @@ int fx_private_user_promote(struct fx_private_gate *gate,struct fx_private_lease
  if(error){remember_error(lease,error);}
  pthread_mutex_unlock(&gate->mutex);return error;
 }
+/* FD slot exists BEFORE O_EXCL effect. No existing inode is acquired then rejected.
+ * Caller still owes original bound-parent policy checks and retained effect owner. */
+int fx_private_user_create_file(struct fx_private_gate *gate,struct fx_private_lease *lease,struct fx_private_lease *parent,const char *name){
+ pthread_mutex_lock(&gate->mutex);int error=0;struct stat root,created;
+ if(gate->poisoned||parent->error||parent->fd[0]<0)error=EIO;
+ else if(lease->opened||!component(name))error=EINVAL;
+ else if(fstat(parent->fd[0],&root))error=errno;
+ else if(!S_ISDIR(root.st_mode))error=ENOTDIR;
+ else if(denied(gate,&root)||fx_private_content_name(gate,&root,name)>=0||fx_private_tree_name(gate,&root,name)||fx_private_metadata_name(gate,&root,name))error=EACCES;
+ else{
+  lease->opened=1;lease->parent_dev=root.st_dev;lease->parent_ino=root.st_ino;
+  lease->fd[2]=(int)syscall(SYS_openat,parent->fd[0],name,O_CREAT|O_EXCL|O_RDWR|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC,0600);
+  if(lease->fd[2]<0)error=errno;
+  else{lease->ordinary_opens++;if(fstat(lease->fd[2],&created))error=errno;else if(!S_ISREG(created.st_mode)||created.st_nlink!=1||denied(gate,&created))error=EACCES;}
+ }
+ if(error){remember_error(lease,error);}
+ pthread_mutex_unlock(&gate->mutex);return error;
+}
+int fx_private_user_write(struct fx_private_gate *gate,struct fx_private_lease *lease,const unsigned char *bytes,size_t length,int64_t offset,ssize_t *written){
+ pthread_mutex_lock(&gate->mutex);struct stat actual;int error=lease->error;*written=0;
+ if(!error&&(gate->poisoned||lease->fd[2]<0))error=EIO;
+ if(!error&&(!length||length>32768||offset<0))error=EINVAL;
+ if(!error&&fstat(lease->fd[2],&actual))error=errno;
+ if(!error&&(!S_ISREG(actual.st_mode)||denied(gate,&actual)))error=EACCES;
+ if(!error){*written=pwrite(lease->fd[2],bytes,length,(off_t)offset);if(*written<0)error=errno;else if(!*written)error=EIO;}
+ if(error){remember_error(lease,error);}
+ pthread_mutex_unlock(&gate->mutex);return error;
+}
 int fx_private_open_read(struct fx_private_gate *gate, struct fx_private_lease *lease, const char *path) {
     pthread_mutex_lock(&gate->mutex);
     int error = walk(gate, lease, path, 0, 0);
