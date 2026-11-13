@@ -8,7 +8,7 @@ import kotlinx.coroutines.*
 import java.util.IdentityHashMap
 
 data class ArchiveTreeRuntimeFacts(val id:String,val status:ManagedTreeStatus?,val job:JobId?,
-    val sourceReturned:Boolean,val nativeManifestCaptured:Boolean,val retired:Boolean,val uncertain:Boolean)
+    val sourceReturned:Boolean,val nativeManifestCaptured:Boolean,val retired:Boolean,val uncertain:Boolean,val attachedToFileGeneration:Boolean=true)
 class ArchiveTreeDiscardReview private constructor(private val issuer:Any,private val original:ManagedTreeDiscardReview){
     val facts:ManagedTreeStatus get()=original.facts
     internal fun resolve(actual:Any):ManagedTreeDiscardReview{check(issuer===actual);return original}
@@ -18,7 +18,10 @@ class ArchiveTreeDiscardReview private constructor(private val issuer:Any,privat
 /** ONE original namespace/stage. No Path, decoded ref, source facts or public
  * disposition actor may enter this registry as a live preparation/retirement. */
 internal class ApplicationArchiveTrees(private val infrastructure:ApplicationInfrastructure,private val resident:ApplicationResidentJobs){
-    private class Row(val actor:RuntimeArchives,val id:String,val lease:ApplicationResidentJobs.Lease,val store:ArchiveAdmissionStore){
+    private class Row(actor:RuntimeArchives,val id:String,lease:ApplicationResidentJobs.Lease,store:ArchiveAdmissionStore,val source:ArchiveSession){
+        val originalActor=actor;val originalLease=lease
+        var actor:RuntimeArchives?=actor;var lease=lease;var store=store
+        var sourceSettlement:ArchivePreparedTreeSourceSettlement?=null;var sourceDetachStarted=false;var sourceDetached=false
         var stage:ArchivePrivateTreeStage?=null;var producer:PrivateArchiveTreeProducer?=null
         var manifest:PrivateArchiveTreeManifest?=null;var targets:List<ManagedTreeTargetMetadata>?=null
         var prepared:PreparedManagedTree?=null;var returned=false;var attempted=false;var job:JobId?=null
@@ -37,7 +40,7 @@ internal class ApplicationArchiveTrees(private val infrastructure:ApplicationInf
     fun facts(actor:RuntimeArchives?=null):List<ArchiveTreeRuntimeFacts>{
         val held=synchronized(monitor){row?.takeIf{actor==null||it.actor===actor}}?:return emptyList()
         val status=held.prepared?.snapshot()
-        return synchronized(monitor){listOf(ArchiveTreeRuntimeFacts(held.id,status,held.job,held.returned,held.manifest!=null,held.disposed,held.uncertain))}
+        return synchronized(monitor){listOf(ArchiveTreeRuntimeFacts(held.id,status,held.job,held.returned,held.manifest!=null,held.disposed,held.uncertain,held.actor!=null))}
     }
     fun producerCaptured(stage:ArchivePrivateTreeStage,producer:PrivateArchiveTreeProducer)=synchronized(monitor){
         val actual=checkNotNull(row);check(actual.stage===stage&&actual.producer==null);actual.producer=producer
@@ -63,7 +66,7 @@ internal class ApplicationArchiveTrees(private val infrastructure:ApplicationInf
     suspend fun stage(actor:RuntimeArchives,id:String,lease:ApplicationResidentJobs.Lease,store:ArchiveAdmissionStore,session:ArchiveSession,
         selection:ArchiveSelection,name:String,options:ExtractionOptions):String{
         verify(actor,lease,store)
-        val actual=synchronized(monitor){check(row==null){"Original tree remains held; no namespace replacement"};Row(actor,id,lease,store).also{row=it}}
+        val actual=synchronized(monitor){check(row==null){"Original tree remains held; no namespace replacement"};Row(actor,id,lease,store,session).also{row=it}}
         try{
             val original=session.stageNativeTree(selection,name,options,resident.treePoolFor(lease)){stage->
                 synchronized(monitor){check(actual.stage==null);actual.stage=stage}
@@ -72,8 +75,66 @@ internal class ApplicationArchiveTrees(private val infrastructure:ApplicationInf
             // Normal stage return ALREADY joined original worker/loans/writers. Do
             // not call quiesce/freeze here: a future genuine Native claim needs OPEN.
             prepare(actual).value()
+            settleSource(actual).value()
             return id
         }catch(primary:Throwable){synchronized(monitor){actual.uncertain=true};throw primary}
+    }
+    private suspend fun settleSource(actual:Row):Outcome<Unit>{
+        val stage=checkNotNull(actual.stage)
+        val known=synchronized(monitor){actual.sourceSettlement}
+        if(known!=null)return when(val verified=actual.source.verifiesPreparedTreeSourceSettlement(stage,known)){
+            is Outcome.Failed->verified
+            is Outcome.Success->{synchronized(monitor){actual.sourceDetached=true};Outcome.Success(Unit)}
+        }
+        synchronized(monitor){
+            if(actual.sourceDetachStarted)return failed(FailureCode.AMBIGUOUS_OUTCOME,"Original source detach was started; never retry an unconfirmed call")
+            actual.sourceDetachStarted=true // Local first invocation BEFORE source method effects, not absent-reference inference.
+        }
+        val result=actual.source.detachPreparedTreeSource(stage){token->synchronized(monitor){check(actual.sourceSettlement==null);actual.sourceSettlement=token}}
+        if(result is Outcome.Failed)return result
+        val token=synchronized(monitor){checkNotNull(actual.sourceSettlement).also{check(it==((result as Outcome.Success).value))}}
+        return when(val verified=actual.source.verifiesPreparedTreeSourceSettlement(stage,token)){
+            is Outcome.Failed->verified
+            is Outcome.Success->{synchronized(monitor){actual.sourceDetached=true};Outcome.Success(Unit)}
+        }
+    }
+    private fun healthyForBorrow(actual:Row,store:ArchiveAdmissionStore=actual.store):Boolean {
+        val token=synchronized(monitor){
+            if(!actual.sourceDetached||!actual.returned||actual.uncertain||actual.prepared==null||actual.reviews.isNotEmpty()||actual.removal!=null)return false
+            actual.sourceSettlement
+        }?:return false
+        // These actual-owner states only add refusal; no phase is a source-index receipt.
+        if(actual.prepared!!.snapshot().phase !in setOf(ManagedTreePhase.SEALED,ManagedTreePhase.SETTLED))return false
+        return !store.poisoned&&actual.source.verifiesPreparedTreeSourceSettlement(checkNotNull(actual.stage),token) is Outcome.Success
+    }
+    fun canDetach(actor:RuntimeArchives):Boolean {
+        val actual=synchronized(monitor){row?.takeIf{it.actor===actor}}?:return true
+        return healthyForBorrow(actual)
+    }
+    fun detach(actor:RuntimeArchives){
+        check(actor.locallyReleased()&&canDetach(actor))
+        synchronized(monitor){row?.takeIf{it.actor===actor}?.actor=null}
+    }
+    fun attach(actor:RuntimeArchives,lease:ApplicationResidentJobs.Lease,store:ArchiveAdmissionStore){
+        verify(actor,lease,store)
+        val actual=synchronized(monitor){row?.takeIf{it.actor==null}}?:return
+        check(actual.originalLease.resident===resident&&healthyForBorrow(actual,store))
+        actual.record?.let{original->check(store.records.singleOrNull{it.id==actual.id}==original)} // Negative stale-metadata check only.
+        synchronized(monitor){check(row===actual&&actual.actor==null);actual.actor=actor;actual.lease=lease;actual.store=store}
+    }
+    fun sourceMayClose(actor:RuntimeArchives,source:ArchiveSession):Boolean {
+        val actual=synchronized(monitor){row?.takeIf{it.actor===actor&&it.source===source}}?:return true
+        return actual.sourceDetached&&actual.sourceSettlement?.let{source.verifiesPreparedTreeSourceSettlement(checkNotNull(actual.stage),it) is Outcome.Success}==true
+    }
+    suspend fun recover(actor:RuntimeArchives,id:String):Outcome<ManagedTreeStatus>{
+        val actual=actual(actor,id);verify(actor,actual.lease,actual.store)
+        if(actual.attempted)return failed(FailureCode.CONFLICT,"Original submit already attempted; never replay")
+        val cap=synchronized(monitor){actual.prepared}?:return failed(FailureCode.AMBIGUOUS_OUTCOME,"No actual original preparation captured")
+        val status=actual.lease.inspectArchiveTree(cap)
+        if(status is Outcome.Failed)return status
+        when(val settled=settleSource(actual)){is Outcome.Failed->return settled;is Outcome.Success->Unit}
+        synchronized(monitor){actual.uncertain=false}
+        return status // Recovery does not create, claim or submit another source.
     }
     private suspend fun prepare(actual:Row):Outcome<PreparedManagedTree>{
         synchronized(monitor){actual.prepared}?.let{known->

@@ -15,6 +15,8 @@ internal class NativeArchiveSourceBackend:StorageBackend by LocalStorageBackend(
     private val root=Files.createTempDirectory("archive-external-host-source-")
     private val paths=java.util.concurrent.ConcurrentHashMap<Location,Path>()
     private val io=OwnedIoRegistry(id)
+    private val acquired=java.util.concurrent.atomic.AtomicInteger()
+    val readAcquisitions:Int get()=acquired.get()
     fun source(bytes:ByteArray):SourceObject {
         val name=UUID.randomUUID().toString();val path=root.resolve(name);Files.write(path,bytes)
         val location=Location.Document("content://owned.fixture/$name","content://owned.fixture")
@@ -35,6 +37,7 @@ internal class NativeArchiveSourceBackend:StorageBackend by LocalStorageBackend(
         return object:OwnedStrictReadOwner(request,id,io,slot){
             private var channel:FileChannel?=null
             override suspend fun acquireStrict():DirectoryEntry {
+                acquired.incrementAndGet()
                 channel=ownResource({FileChannel.open(path,StandardOpenOption.READ,LinkOption.NOFOLLOW_LINKS)},{it.close()})
                 return entry(request.source.location)
             }

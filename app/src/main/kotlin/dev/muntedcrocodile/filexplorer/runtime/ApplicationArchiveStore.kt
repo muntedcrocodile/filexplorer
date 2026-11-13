@@ -53,6 +53,7 @@ internal class ApplicationArchiveStore(private val owner:ApplicationInfrastructu
         val actor=RuntimeArchives(jobs.files,pool,limits,view,policy,jobs,owner.residentJobs.archiveInputs,owner.residentJobs.archiveTreeInputs)
         synchronized(monitor){check(views[view]===view&&actors.size<16);actors[actor]=view}
         owner.residentJobs.archiveInputs.attach(actor,jobs,view) // Actual private rows only; never decoded metadata adoption.
+        owner.residentJobs.archiveTreeInputs.attach(actor,jobs,view)
         retain(actor)
         return actor
     }
@@ -64,6 +65,7 @@ internal class ApplicationArchiveStore(private val owner:ApplicationInfrastructu
         val view=synchronized(monitor){checkNotNull(actors[actual])}
         check(actual.locallyReleased()){"Actual archive actor has not completed typed retirement"}
         owner.residentJobs.archiveInputs.detach(actual)
+        owner.residentJobs.archiveTreeInputs.detach(actual)
         synchronized(monitor){check(actors.remove(actual)===view)}
         view.close()
     }

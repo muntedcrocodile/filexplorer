@@ -242,7 +242,7 @@ class RuntimeArchives private constructor(
         (output as? PrivateExtractionTree)?.report ?: throw ArchiveException(ArchiveCode.UNSUPPORTED)
     } }
     suspend fun closeSession(id:String)=withContext(Dispatchers.IO){mutex.withLock{
-        available();sessions[id]?.let{actual->check((sessionCalls[actual]?:0)==0){"Original archive view is still borrowed"};actual.closeContent();sessions.remove(id)};Unit
+        available();sessions[id]?.let{actual->check(nativeTrees?.sourceMayClose(this@RuntimeArchives,actual)!=false){"Original tree source index remains unsettled"};check((sessionCalls[actual]?:0)==0){"Original archive view is still borrowed"};actual.closeContent();sessions.remove(id)};Unit
     }}
     suspend fun create(inputs:List<CreationSource>,format:ArchiveFormat,outputName:String,consent:ArchiveConsent,password:CharArray?=null):String {
         val ownedPassword=copyPassword(password)
@@ -323,6 +323,9 @@ class RuntimeArchives private constructor(
         val output=outputs[id] as? PrivateArchiveOutput?:return@withLock Outcome.Failed(Failure(FailureCode.NOT_FOUND,"Original regular Native output unavailable"))
         checkNotNull(nativeInputs).submit(this@RuntimeArchives,id,output,checkNotNull(nativeJobs),admissions,destination,null,choice)
     }}
+    suspend fun recoverPreparedTree(id:String):Outcome<dev.muntedcrocodile.filexplorer.jobs.ManagedTreeStatus> = withContext(Dispatchers.IO){mutex.withLock{
+        mutable();nativeTrees?.recover(this@RuntimeArchives,id)?:Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original tree controller unavailable"))
+    }}
     suspend fun reviewTreeDisposition(id:String):Outcome<ArchiveTreeDiscardReview> = withContext(Dispatchers.IO){mutex.withLock{
         mutable();nativeTrees?.review(this@RuntimeArchives,id)?:Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original tree controller unavailable"))
     }}
@@ -400,6 +403,7 @@ class RuntimeArchives private constructor(
         withContext(NonCancellable+Dispatchers.IO){mutex.withLock{
             if(closed)return@withLock
             check(sessionCalls.isEmpty()){"Original archive view calls must settle before shutdown"}
+            check(nativeTrees?.canDetach(this@RuntimeArchives)!=false){"Original tree custody remains bound to this generation"}
             stopping=true
             var primary:Throwable?=null
             fun failed(actual:Throwable){if(primary==null)primary=actual else primary!!.addSuppressed(actual)}
@@ -417,7 +421,7 @@ class RuntimeArchives private constructor(
                 try{if(creator.quiesceNativeOutputs() is Outcome.Failed)failed(RuntimeUnavailable())}catch(error:Throwable){failed(error)}
                 try{if(service.closeNativeSessionsAndJoin() is Outcome.Failed)failed(RuntimeUnavailable())}catch(error:Throwable){failed(error)}
             }
-            if(outputs.isNotEmpty()||sessions.isNotEmpty()||sessionCalls.isNotEmpty()||nativeInputs?.canDetach(this@RuntimeArchives)==false||nativeTrees?.hasRows(this@RuntimeArchives)==true)failed(RuntimeUnavailable())
+            if(outputs.isNotEmpty()||sessions.isNotEmpty()||sessionCalls.isNotEmpty()||nativeInputs?.canDetach(this@RuntimeArchives)==false||nativeTrees?.canDetach(this@RuntimeArchives)==false)failed(RuntimeUnavailable())
             primary?.let{throw it}
             if(nativePool==null)admissions.close() // Native primary/view belongs to original Application registry.
             closed=true
