@@ -26,7 +26,11 @@ class BackendFileWorkspace(
     /** Structural dispatch only. Real eligibility/identity and resource custody belong to the
      * explicitly supporting issuer. No preliminary inspect or facade-owned cleanup fallback. */
     override suspend fun openReadStrict(request: StrictReadRequest,
-        retain: (OwnedStrictRead) -> Unit): Outcome<Unit> {
+        retain: (OwnedStrictRead) -> Unit): Outcome<Unit> = openStrict(request, retain, null)
+    override suspend fun openReadPrivateStrict(request: StrictReadRequest, admission: PrivateReadAdmission,
+        retain: (OwnedStrictRead) -> Unit): Outcome<Unit> = openStrict(request, retain, admission)
+    private suspend fun openStrict(request: StrictReadRequest,
+        retain: (OwnedStrictRead) -> Unit, admission: PrivateReadAdmission?): Outcome<Unit> {
         fun refused(message: String) = Outcome.Failed(Failure(FailureCode.UNSUPPORTED, message))
         val owned = try { request.owned() } catch (_: IllegalArgumentException) {
             return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Strict read input exceeds bounded contract"))
@@ -34,11 +38,13 @@ class BackendFileWorkspace(
         if (owned.maxObservedBytes == 0L) return refused("Strict read cap is zero; acquisition refused")
         if (owned.offsetBytes != 0L) return refused("Owned strict offset read is not implemented")
         if (owned.source.location is Location.Archive) return refused("Owned strict archive read is not implemented")
+        if (admission != null && owned.source.location !is Location.Local) return refused("Private native admission requires its exact Local context")
         val backend = when (val resolved = registry.resolve(owned.source.location)) {
             is Outcome.Failed -> return resolved
             is Outcome.Success -> resolved.value
         }
-        if (!backend.supportsOwnedStrictRead()) return refused("Exact owned strict read port unavailable")
+        if (admission == null && !backend.supportsOwnedStrictRead() || admission != null && !backend.supportsPrivateOwnedStrictRead())
+            return refused("Exact owned strict read port unavailable")
         return withContext(io) {
             class InvalidOpening : Exception()
             var seen = false; var accepted = false; var violated = false
@@ -47,7 +53,7 @@ class BackendFileWorkspace(
             var consumerFailure: Throwable? = null
             fun reject(): Nothing { violated = true; throw InvalidOpening() }
             try {
-                val result = try { backend.openReadOwnedStrict(owned) { actual -> synchronized(boundary) {
+                val capture: (OwnedStrictRead) -> Unit = { actual -> synchronized(boundary) {
                     if (callbackClosed || seen) reject()
                     seen = true
                     // The issuer ALREADY owns this holder; malformed snapshots/callback failure
@@ -58,7 +64,11 @@ class BackendFileWorkspace(
                     captured = actual; originalId = id
                     try { retain(actual) } catch (error: Throwable) { consumerFailure = error; throw error }
                     accepted = true
-                } } } finally { synchronized(boundary) { callbackClosed = true } }
+                } }
+                val result = try {
+                    if (admission == null) backend.openReadOwnedStrict(owned, capture)
+                    else backend.openReadPrivateOwnedStrict(owned, admission, capture)
+                } finally { synchronized(boundary) { callbackClosed = true } }
                 consumerFailure?.let { throw it } // Even a misbehaving issuer cannot swallow the consumer's primary failure.
                 if (result is Outcome.Failed && !violated) return@withContext result
                 val ready = captured?.snapshot()

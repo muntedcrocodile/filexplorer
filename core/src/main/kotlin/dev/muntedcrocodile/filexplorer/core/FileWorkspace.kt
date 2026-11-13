@@ -36,6 +36,11 @@ interface FileWorkspace {
      * before acquisition and retain the ACTUAL opening before metadata/network/OPEN. */
     suspend fun openReadStrict(request: StrictReadRequest, retain: (OwnedStrictRead) -> Unit): Outcome<Unit> =
         Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Owned strict read is not implemented"))
+    /** Private content requires its actual producer-owned reservation in addition to
+     * strict evidence. Never falls back to generic/control/observed or legacy reads. */
+    suspend fun openReadPrivateStrict(request: StrictReadRequest, admission: PrivateReadAdmission,
+        retain: (OwnedStrictRead) -> Unit): Outcome<Unit> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Private strict read is not implemented"))
     /** Explicit owned read only. Default refuses without IO/callback; never forwards legacy
      * openRead. The nonsuspending callback accepts the actual opening holder BEFORE backend
      * IO/cancellable delivery. Outcome carries no naked reader; discarded replies leave the

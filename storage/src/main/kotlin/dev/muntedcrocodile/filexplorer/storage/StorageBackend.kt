@@ -18,6 +18,11 @@ interface StorageBackend {
     /** Pure availability only, separate from every observed/legacy capability. No backend
      * gains strict lifecycle/identity guarantees merely by exposing those other ports. */
     fun supportsOwnedStrictRead(): Boolean = false
+    fun supportsPrivateOwnedStrictRead(): Boolean = false
+    /** Actual private reservation validation and capture belong inside the issuer. */
+    suspend fun openReadPrivateOwnedStrict(request: StrictReadRequest, admission: PrivateReadAdmission,
+        retain: (OwnedStrictRead) -> Unit): Outcome<Unit> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Private owned strict read unavailable"))
     /** Actual issuer must retain its opening BEFORE callback and before any metadata/network/
      * OPEN, even if the callback rejects/throws or delivery is cancelled. Default refuses;
      * never forward legacy or observed reads and claim genuine strict ownership/join proof. */

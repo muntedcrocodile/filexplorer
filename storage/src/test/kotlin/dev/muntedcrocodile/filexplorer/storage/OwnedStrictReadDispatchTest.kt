@@ -12,6 +12,32 @@ import kotlin.coroutines.CoroutineContext
 /** Scripted structural holders ONLY. No bytes, actual FD/transport/task-join or settlement
  * proof is simulated. Issuer retains every holder; facade must never silently close it. */
 class OwnedStrictReadDispatchTest {
+    @Test fun privateAdmissionNeverFallsBackToOtherwiseAvailableGenericStrictPort() = runBlocking {
+        val p = Probe()
+        val fake = object : PrivateReadAdmission {}
+        val result = files(p).openReadPrivateStrict(request(), fake) { error("No private issuer accepted this subject") }
+        assertEquals(FailureCode.UNSUPPORTED, (result as Outcome.Failed).failure.code)
+        assertEquals(0, p.opens); assertEquals(0, p.old); assertEquals(0, p.observations)
+        assertTrue(p.held.isEmpty())
+    }
+    @Test fun distinctPrivatePortReceivesSameOpaqueSubjectAndCommonUnusedOpeningValidation() = runBlocking {
+        val p = Probe(); val actual = object : PrivateReadAdmission {}; var calls = 0
+        val backend = object : StorageBackend by p {
+            override fun supportsPrivateOwnedStrictRead() = true
+            override suspend fun openReadPrivateOwnedStrict(input: StrictReadRequest, subject: PrivateReadAdmission,
+                retain: (OwnedStrictRead) -> Unit): Outcome<Unit> {
+                calls++
+                if (subject !== actual) return Outcome.Failed(Failure(FailureCode.DENIED, "Foreign test issuer subject"))
+                return p.action(input, retain)
+            }
+        }
+        val facade = BackendFileWorkspace(BackendRegistry(listOf(backend)))
+        assertEquals(FailureCode.DENIED, (facade.openReadPrivateStrict(request(), object : PrivateReadAdmission {}) {} as Outcome.Failed).failure.code)
+        var received = false
+        assertTrue(facade.openReadPrivateStrict(request(), actual) { received = true } is Outcome.Success)
+        assertTrue(received); assertEquals(2, calls); assertEquals(0, p.opens); assertEquals(0, p.old)
+        assertHeld(p)
+    }
     private val a = StrictReadId("00000000-0000-0000-0000-000000000001")
     private val b = StrictReadId("00000000-0000-0000-0000-000000000002")
     private fun request(cap: Long = 4, offset: Long = 0) = StrictReadRequest(SourceObject(
