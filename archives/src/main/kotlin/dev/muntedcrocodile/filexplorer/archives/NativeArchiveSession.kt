@@ -5,10 +5,8 @@ import dev.muntedcrocodile.filexplorer.storage.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import java.io.InputStream
 import java.util.Collections
 import java.util.IdentityHashMap
-import java.util.zip.CRC32
 
 enum class ArchiveNativePhase { OPENING, OPEN, CLOSING, CLOSED }
 class ArchiveNativeCustodyFact internal constructor(val id:String,val phase:ArchiveNativePhase,
@@ -147,6 +145,13 @@ internal class NativeArchiveSession private constructor(private val delegate:Fil
         if(frozen.isEmpty()||frozen.distinct().size!=frozen.size)reject(ArchiveCode.INVALID)
         return workspace().selection(frozen)
     }
+    internal suspend fun prepareNativeExtraction(selection:ArchiveSelection,outputName:String,options:ExtractionOptions):NativeExtractionPlan {
+        val owned=options.copy()
+        return withContext(Dispatchers.IO){mutex.withLock{
+            val operation=budget.forOperation(currentCoroutineContext()[Job]);check(operation);if(!ready)reject(ArchiveCode.ATTENTION)
+            NativeExtractionPlan.freeze(this@NativeArchiveSession,rows,selection,outputName,owned,operation)
+        }}
+    }
     override suspend fun extract(selection:ArchiveSelection,outputName:String,options:ExtractionOptions,consent:ArchiveConsent):PrivateExtractionTree=reject(ArchiveCode.UNSUPPORTED)
     override suspend fun extractAll(outputName:String,options:ExtractionOptions,consent:ArchiveConsent):PrivateExtractionTree=reject(ArchiveCode.UNSUPPORTED)
     override suspend fun extractionContext(selection:ArchiveSelection):ExtractionContext=reject(ArchiveCode.UNSUPPORTED) // Native tree owner is separate unfinished work, never legacy Path fallback.
@@ -155,48 +160,19 @@ internal class NativeArchiveSession private constructor(private val delegate:Fil
         if(!ready||rows.getOrNull(member.ordinal)!==member||member.directory||!member.supported)reject(ArchiveCode.UNSUPPORTED)
         if(expandedPoisoned||member.size>operation.limits.expandedBytes-expanded)reject(ArchiveCode.LIMIT)
         expanded+=member.size // no refund on failed/cancelled decode.
-        var output:NativePrivateArchiveOutput?=null
+        var output:NativePrivateArchiveOutput?=null;var decoded:NativeDecodedMember?=null
         try{
             pool.produce(rawOutputName,member.size,operation.limits.workBytes,operation,{artifact->
                 NativePrivateArchiveOutput(delegate,artifact,{sourceOrigins}).also{output=it;synchronized(lock){outputs[it]=Unit}}
             }){
                 val dependency=inputOpening()
-                fun copy(input:InputStream,crc:Long?=null){
-                    val buffer=ByteArray(32768);var bytes=0L;val hash=CRC32()
-                    while(true){
-                        check(operation);val requested=operation.reserveRead(minOf(buffer.size.toLong(),member.size-bytes+1).toInt())
-                        val n=input.read(buffer,0,requested)
-                        if(n != -1&&n !in 1..requested)reject(ArchiveCode.CORRUPT_OR_PASSWORD)
-                        if(n == -1)break
-                        if(n.toLong()>member.size-bytes){expandedPoisoned=true;reject(ArchiveCode.LIMIT)}
-                        operation.check(n.toLong());write(buffer,0,n);hash.update(buffer,0,n);bytes+=n
-                    }
-                    if(bytes!=member.size||crc!=null&&hash.value!=crc)reject(ArchiveCode.CORRUPT_OR_PASSWORD)
-                }
-                val input=actualCodecs()
-                when(format){
-                    ArchiveFormat.ZIP->input.zip(bounds(operation),operation,dependency::codec){zip,work->
-                        val entries=zip.entries;var selected:org.apache.commons.compress.archivers.zip.ZipArchiveEntry?=null
-                        repeat(member.ordinal+1){if(!entries.hasMoreElements())reject(ArchiveCode.SOURCE_FAILED);selected=entries.nextElement()}
-                        val entry=checkNotNull(selected)
-                        if(entry.name!=member.location.memberPath||entry.size!=member.size)reject(ArchiveCode.SOURCE_FAILED)
-                        if(entry.generalPurposeBit.usesEncryption())work.encryptedZip(entry,password,operation){stream,crc->copy(stream,crc)}
-                        else work.input({zip.getInputStream(entry)}){copy(it,entry.crc)}
-                    }
-                    ArchiveFormat.SEVEN_Z->input.seven(bounds(operation),operation,password,dependency::codec){seven,work->
-                        val entry=seven.entries.elementAt(member.ordinal)
-                        if(entry.name!=member.location.memberPath||entry.size!=member.size)reject(ArchiveCode.SOURCE_FAILED)
-                        work.input({seven.getInputStream(entry)}){copy(it)}
-                    }
-                    else->input.tar(bounds(operation),operation,format,dependency::codec){tar->
-                        var selected:org.apache.commons.compress.archivers.tar.TarArchiveEntry?=null
-                        repeat(member.ordinal+1){selected=tar.nextEntry?:reject(ArchiveCode.SOURCE_FAILED)}
-                        if(selected!!.name!=member.location.memberPath||selected!!.size!=member.size)reject(ArchiveCode.SOURCE_FAILED)
-                        copy(tar)
-                    }
-                }
+                decoded=decodeNativeMember(actualCodecs(),member,format,password,bounds(operation),operation,dependency::codec,
+                    {check(operation)},{expandedPoisoned=true}){b,o,n->write(b,o,n)}
                 dependency.settle().required()
             }
+            val actualOutput=checkNotNull(output)
+            val observed=actualOutput.sealedDecoded();val expected=checkNotNull(decoded)
+            if(observed.first!=expected.sizeBytes||observed.second!=expected.sha256)reject(ArchiveCode.SOURCE_FAILED)
             currentCoroutineContext().ensureActive();checkNotNull(output)
         }catch(primary:Throwable){
             // Original actual output remains held if any input/codec/native effect is
@@ -271,6 +247,7 @@ internal class NativePrivateArchiveOutput(private val workspace:FileWorkspace,pr
     internal fun disposed()=positiveDisposed
     override val sourceOrigins:List<ArchiveSourceOrigin> get()=Collections.unmodifiableList(ArrayList(origins()))
     internal fun fact()=actual.fact()
+    internal fun sealedDecoded()=actual.sealedActual().second.let{it.sizeBytes to it.sha256}
     internal suspend fun quiesce()=actual.quiesce()
     private fun requireOriginal(){synchronized(ownership){if(transferred)reject(ArchiveCode.ATTENTION)}}
     override suspend fun source():SourceObject{requireOriginal();return actual.source()}

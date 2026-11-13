@@ -36,7 +36,7 @@ class PrivateExtractionTree internal constructor(
     override fun toString()="PrivateExtractionTree([owned private source])"
 }
 
-private fun plannedLosses(node:ExtractionNode,options:ExtractionOptions):List<ExtractionMetadataLoss> {
+internal fun plannedExtractionMetadataLosses(node:ExtractionNode,options:ExtractionOptions):List<ExtractionMetadataLoss> {
     val member=node.member?:return emptyList()
     val losses=ArrayList<ExtractionMetadataLoss>()
     if(options.preservePosixMode) {
@@ -56,7 +56,7 @@ private fun plannedLosses(node:ExtractionNode,options:ExtractionOptions):List<Ex
 }
 private fun metadata(node:ExtractionNode,options:ExtractionOptions,handle:PrivateTreeHandle,mode:(Int)->Unit,time:(java.time.Instant)->Unit,sync:()->Unit):List<ExtractionMetadataLoss> {
     val member=node.member?:run{sync();return emptyList()}
-    val losses=plannedLosses(node,options).toMutableList()
+    val losses=plannedExtractionMetadataLosses(node,options).toMutableList()
     if(options.preservePosixMode)member.metadata.mode.valueOrNull()?.bits?.let { requested ->
         val ordinary=requested and 0x1ff
         if(if(node.directory)ordinary and 320==320 else ordinary and 256!=0) {
@@ -97,7 +97,7 @@ internal suspend fun stageExtraction(session:ArchiveSession,selection:ArchiveSel
         for(node in accepted) {
             budget.check(node.location.memberPath.length.toLong())
             safeName(node.location.memberPath,budget.limits)
-            if(options.metadata==ExtractionMetadataPolicy.REQUIRE_EXACT&&plannedLosses(node,options).isNotEmpty())reject(ArchiveCode.UNSUPPORTED)
+            if(options.metadata==ExtractionMetadataPolicy.REQUIRE_EXACT&&plannedExtractionMetadataLosses(node,options).isNotEmpty())reject(ArchiveCode.UNSUPPORTED)
         }
         val owner=PrivateTreeOwner.create(context.cache,budget.limits,context.trees)
         try {
