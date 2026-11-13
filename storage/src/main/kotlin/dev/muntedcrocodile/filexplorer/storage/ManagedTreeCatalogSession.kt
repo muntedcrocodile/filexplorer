@@ -25,6 +25,14 @@ class ManagedTreeCatalogSession private constructor(internal val managed:Managed
         managed.validate(actual);namespace.validate()
     }
     internal fun validateOriginal()=validate(catalog)
+    /** Facts only, before atomic PLAN admission; no consumer/grant is created. */
+    fun inspectManifest(actualCatalog:Any,producer:PrivateArchiveTreeProducer,manifest:PrivateArchiveTreeManifest,
+        maxAddressBytes:Long=8L*1024*1024):Outcome<List<ManagedTreePlanNode>> = try {
+        synchronized(namespace.member.gate.monitor){validate(actualCatalog);namespace.requireProducer(producer);producer.requireManifest(manifest)
+            Outcome.Success(producer.planNodes(maxAddressBytes))}
+    }catch(cancel:java.util.concurrent.CancellationException){throw cancel}
+     catch(f:StorageFailure){Outcome.Failed(f.failure)}
+     catch(_:Exception){Outcome.Failed(Failure(FailureCode.IO,"Original TREE manifest inspection unavailable"))}
     fun claim(actualCatalog:Any,claimTicket:Any,producer:PrivateArchiveTreeProducer,manifest:PrivateArchiveTreeManifest,
         aggregateMaxBytes:Long,retain:(ManagedTreeConsumer)->Unit):ManagedTreeConsumer {
         require(aggregateMaxBytes>0)
@@ -109,3 +117,7 @@ private class ManagedTreeStrictOwner(private val session:ManagedTreeCatalogSessi
     override suspend fun inspectStrictAfter():DirectoryEntry=synchronized(session.namespace.member.gate.monitor){heldEntry(request.source.location as Location.Local,resource!!.stat(false),session.namespace.context.bootId,"android-local-v1")}
     override fun signalStrictAbort(){}
 }
+
+/** Issuer-derived source facts ONLY, not a read/catalog/disposal capability. */
+class ManagedTreePlanNode internal constructor(val index:Int,val parentIndex:Int,val entry:DirectoryEntry,
+    val source:SourceObject,val file:PrivateArchiveTreeFile?,val directory:PrivateArchiveTreeDirectory?)

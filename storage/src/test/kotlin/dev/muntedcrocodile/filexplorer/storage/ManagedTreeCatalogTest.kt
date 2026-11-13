@@ -59,4 +59,24 @@ class ManagedTreeCatalogTest {
   assertEquals(grant.request,r.snapshot().request);assertEquals(0L,r.snapshot().readCalls)
   consumer.settleRead(r).ok();assertEquals(before,gate.snapshot().ownedResources);consumer.freezeAndJoin().ok()
  }}
+ @Test fun preclaimInspectionUsesActualTokensAndMetadataButGrantsNoReadAuthority()=runBlocking{fixture{s,c,p,m,f,files,gate->
+  val before=gate.snapshot().ownedResources
+  assertTrue(s.inspectManifest(Any(),p,m) is Outcome.Failed)
+  assertTrue(s.inspectManifest(c,p,m,1) is Outcome.Failed)
+  val nodes=s.inspectManifest(c,p,m).ok()
+  assertEquals(3,nodes.size);assertEquals(listOf("output","界",".data"),nodes.map{it.entry.rawName})
+  assertSame(p.root,nodes[0].directory);assertSame(f,nodes[2].file)
+  assertEquals(EntryType.DIRECTORY,nodes[0].entry.metadata.type.valueOrNull())
+  val rootPath=(nodes[0].source.location as Location.Local).navigationPath.value
+  assertEquals((Files.getAttribute(java.nio.file.Path.of(rootPath),"unix:size") as Number).toLong(),nodes[0].entry.metadata.sizeBytes.valueOrNull())
+  assertEquals(nodes[2].entry.evidence,nodes[2].source.expected)
+  assertTrue(files.openReadStrict(StrictReadRequest(nodes[2].source,4)){} is Outcome.Failed)
+  assertTrue(files.openReadPrivateStrict(StrictReadRequest(nodes[2].source,4),object:PrivateReadAdmission{}){} is Outcome.Failed)
+  assertEquals(before,gate.snapshot().ownedResources)
+  try{(nodes as MutableList).clear();fail()}catch(_:UnsupportedOperationException){}
+  val claim=Any();val consumer=s.claim(c,claim,p,m,4){}
+  val grant=consumer.readIntent(c,claim,f,Any(),4);assertEquals(nodes[2].source,grant.request.source)
+  lateinit var r:OwnedStrictRead;files.openReadPrivateStrict(grant.request,grant.admission){r=it}.ok()
+  assertEquals(3,r.read(ByteArray(4)));consumer.settleRead(r).ok();consumer.freezeAndJoin().ok()
+ }}
 }

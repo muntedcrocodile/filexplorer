@@ -47,6 +47,8 @@ class PrivateArchiveTreeFile internal constructor(internal val producer:PrivateA
 class PrivateArchiveTreeProducer internal constructor(internal val namespace:PrivateArchiveTreeNamespace,private val bounds:PrivateArchiveTreeBounds) {
     private val resources=ArrayList<PrivateIoResource>()
     private val nodeNames=java.util.TreeMap<Int,String>()
+    private var actualPlan:List<ManagedTreePlanNode>?=null
+    private var planAddressBytes=0L
     private var actualManifest:PrivateArchiveTreeManifest?=null
     internal var actualConsumer:ManagedTreeConsumer?=null
     private val writers=ArrayList<PrivateArchiveTreeWriter>()
@@ -112,15 +114,32 @@ class PrivateArchiveTreeProducer internal constructor(internal val namespace:Pri
     }
     internal fun sealed(file:PrivateArchiveTreeFile){files+=file;filesByNode[file.node]=file;sealedCount=files.size}
     internal fun requireManifest(m:PrivateArchiveTreeManifest){check(state==PrivateArchiveTreeState.SEALED && actualManifest===m && m.producer===this)}
+    internal fun planNodes(maxAddressBytes:Long):List<ManagedTreePlanNode> {
+        require(maxAddressBytes in 1..64L*1024*1024)
+        val m=checkNotNull(actualManifest);requireManifest(m)
+        actualPlan?.let{require(planAddressBytes<=maxAddressBytes);return it}
+        val prefix=namespace.member.sourceLocation.navigationPath.value.trimEnd('/')
+        val lengths=LongArray(m.entries.size);var total=0L
+        for(e in m.entries){
+            require(e.parentIndex in -1 until e.index)
+            lengths[e.index]=Math.addExact(if(e.parentIndex<0)prefix.toByteArray(Charsets.UTF_8).size.toLong() else lengths[e.parentIndex],1L+privateComponentBytes(e.rawName).size)
+            total=Math.addExact(total,lengths[e.index]);require(total<=maxAddressBytes) // BEFORE expanded address allocation.
+        }
+        val dirs=directories.keys.associateBy{it.node};val result=ArrayList<ManagedTreePlanNode>()
+        for(e in m.entries){
+            val parts=ArrayList<String>();var index=e.index
+            while(index>=0){parts+=m.entries[index].rawName;index=m.entries[index].parentIndex}
+            val location=Location.Local(AbsolutePath(prefix+"/"+parts.asReversed().joinToString("/")))
+            val stat=PrivateIoStat(e.nativeStat.toLongArray())
+            val entry=if(e.directory)heldTreeDirectoryEntry(location,stat,namespace.context.bootId) else heldEntry(location,stat,namespace.context.bootId,"android-local-v1")
+            result+=ManagedTreePlanNode(e.index,e.parentIndex,entry,SourceObject(location,entry.evidence),filesByNode[e.index],dirs[e.index])
+        }
+        return Collections.unmodifiableList(result).also{actualPlan=it;planAddressBytes=total}
+    }
     internal fun source(file:PrivateArchiveTreeFile):SourceObject {
         require(filesByNode[file.node]===file && file.producer===this)
         val m=checkNotNull(actualManifest);requireManifest(m)
-        val parts=ArrayList<String>();var index=file.node
-        while(index>=0){val entry=m.entries[index];parts+=entry.rawName;index=entry.parentIndex}
-        val path=namespace.member.sourceLocation.navigationPath.value.trimEnd('/')+"/"+parts.asReversed().joinToString("/")
-        val location=Location.Local(AbsolutePath(path))
-        val entry=heldEntry(location,PrivateIoStat(m.entries[file.node].nativeStat.toLongArray()),namespace.context.bootId,"android-local-v1")
-        return SourceObject(location,entry.evidence)
+        return (actualPlan?:planNodes(8L*1024*1024))[file.node].source
     }
     /** Actual producer retains the manifest before delivery. Facts are NOT catalog
      * admission or a read permit; original private namespace remains the issuer. */
@@ -234,3 +253,19 @@ class PrivateArchiveTreeManifest internal constructor(internal val producer:Priv
 }
 class PrivateArchiveTreeManifestEntry internal constructor(val index:Int,val parentIndex:Int,val rawName:String,
     val directory:Boolean,val nativeStat:List<Long>,val sha256:String?)
+
+/** Actual final directory stat projection, never aggregate or desired archive attrs. */
+private fun heldTreeDirectoryEntry(location:Location.Local,stat:PrivateIoStat,boot:String):DirectoryEntry {
+    stat.requireDirectory();val v=stat.values
+    fun time(i:Int)=java.time.Instant.ofEpochSecond(v[i],v[i+1])
+    val size:Metadata<Long> = if(v[6]>=0)Metadata.Reported(v[6])else Metadata.Unknown(UnknownReason.NOT_REPORTED)
+    val modified=Metadata.Reported(time(10))
+    return DirectoryEntry(location,location.navigationPath.value.substringAfterLast('/'),EntryMetadata(
+        type=Metadata.Reported(EntryType.DIRECTORY),mode=Metadata.Reported(PosixMode(v[2].toInt() and 0xFFF)),
+        linkCount=Metadata.Reported(v[3]),owner=Metadata.Reported(Principal(v[4],null)),group=Metadata.Reported(Principal(v[5],null)),
+        sizeBytes=size,modified=modified,accessed=Metadata.Reported(time(8)),changed=Metadata.Reported(time(12)),
+        device=Metadata.Reported(java.math.BigInteger(java.lang.Long.toUnsignedString(v[0]))),
+        inode=Metadata.Reported(java.math.BigInteger(java.lang.Long.toUnsignedString(v[1]))),
+        allocatedBlocks=if(v[7]>=0)Metadata.Reported(BlockCount(v[7],512))else Metadata.Unknown(UnknownReason.NOT_REPORTED)),
+        ObjectEvidence("android-local-v1:$boot:${v[0]}:${v[1]}","${v[12]}:${v[13]}:${v[10]}:${v[11]}:${v[6]}:${v[2]}:${v[4]}:${v[5]}:${v[3]}",size,modified))
+}
