@@ -17,7 +17,8 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
     private val checkpoint: suspend (String) -> Unit = {}, private val admissionFault: (String) -> Unit = {},
     private val beforeClose: suspend (String) -> Unit = {}, override val terminals: ApplicationTerminals? = null,
     private val draftFactory: suspend (Path, (DraftStoreOpening) -> Unit) -> FileDraftStore = { path, retain -> FileDraftStore.open(path, retain) },
-    private val connectionFactory: suspend (ConnectionsOwner, Path, CredentialKeys) -> ConnectionsOwnedOpen = { owner, path, keys -> owner.open(path, keys) }) : RuntimeAssembler {
+    private val connectionFactory: suspend (ConnectionsOwner, Path, CredentialKeys) -> ConnectionsOwnedOpen = { owner, path, keys -> owner.open(path, keys) },
+    override val infrastructure: ApplicationInfrastructure? = null) : RuntimeAssembler {
     override val jobCustody = ApplicationJobCustody()
     override val ioCustody = ApplicationIoCustody()
     private val draftOpeningLock = Any()
@@ -27,8 +28,8 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
     @Volatile override var retainedCleanupOwnership: Any? = null
         private set
     override val editorOpeningSnapshot: EditorOpeningSnapshot? get() = draftOpening?.snapshot()
-    override val rootOpeningSnapshot: RuntimeRootOpeningSnapshot? get() = rootOpening?.snapshot()
-    override val connectionsOpeningSnapshot: RuntimeConnectionsOpeningSnapshot? get() = connectionsOpening?.let { RuntimeConnectionsOpeningSnapshot(it.first, it.second.inspect()) }
+    override val rootOpeningSnapshot: RuntimeRootOpeningSnapshot? get() = infrastructure?.snapshot()?.root ?: rootOpening?.snapshot()
+    override val connectionsOpeningSnapshot: RuntimeConnectionsOpeningSnapshot? get() = infrastructure?.snapshot()?.connections ?: connectionsOpening?.let { RuntimeConnectionsOpeningSnapshot(it.first, it.second.inspect()) }
     private fun requireReleasedRootOpening() {
         if (rootOpening?.snapshot()?.state?.let { it != RuntimeRootOpeningState.CLOSED } == true) throw RuntimeUnavailable()
     }
@@ -51,7 +52,9 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                     val opened = SQLiteJobJournal(file.toFile())
                     try { if (ownerExisted || fileExisted) require(opened.load() != null); opened }
                     catch (failure: Throwable) { opened.close(); throw failure }
-                }, terminals = ApplicationTerminals.get(app))
+                }, terminals = ApplicationTerminals.get(app), infrastructure = ApplicationInfrastructure(
+                    { app.noBackupFilesDir.toPath().resolve("runtime-v1") }, AndroidKeyStoreKeys(),
+                    privateIoRoot = { app.noBackupFilesDir.toPath() }))
         }
     }
     override suspend fun assemble(configuration: RuntimeConfiguration): ApplicationRuntime {
@@ -61,48 +64,57 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                 val owned = ResourceStack(beforeClose)
                 try {
                     requireReleasedDraftOpening() // Before a new global root/factory can have effects.
-                    requireReleasedRootOpening()
+                    if (infrastructure == null) requireReleasedRootOpening()
                     if (retainedCleanupOwnership != null) throw RuntimeUnavailable()
-                    if (connectionsOpening?.second?.inspect()?.isNotEmpty() == true) throw RuntimeUnavailable()
+                    if (infrastructure == null && connectionsOpening?.second?.inspect()?.isNotEmpty() == true) throw RuntimeUnavailable()
                     val ioLease = ioCustody.reserve().value()
                     owned.add("backend-io") { ioCustody.releaseIfEmpty(ioLease).value() }
-                    val private = PrivateRuntimeRoot.open(root) { opening ->
-                        requireReleasedRootOpening()
-                        rootOpening = opening
-                        owned.add("root-opening") { opening.close() }
+                    val infrastructureBorrow = infrastructure?.borrow { actual ->
+                        owned.add("infrastructure") { infrastructure.release(actual) }
                     }
-                    owned.add("root") { private.close() }
-                    owned.remove("root-opening")
-                    checkpoint("root")
-                    val connectionOwner = ConnectionsOwner()
-                    connectionsOpening = java.util.UUID.randomUUID().toString() to connectionOwner
-                    var connectionLease: ConnectionServiceLease? = null
-                    val closeConnections:suspend()->Unit = {
-                        val actual = connectionLease
-                        if (actual == null) {
-                            // No scalar lease was delivered. The SAME pre-IO owner still knows
-                            // whether a partial/late service or native resource remains held.
-                            if (connectionOwner.inspect().isNotEmpty()) throw RuntimeUnavailable()
-                        } else when (connectionOwner.release(actual)) {
-                            ConnectionServiceRelease.ReleasedService -> connectionLease = null
-                            ConnectionServiceRelease.ReleasedReference -> {
-                                connectionLease = null
-                                throw RuntimeUnavailable() // Other actual service ownership remains.
-                            }
-                            is ConnectionServiceRelease.HeldReferences,
-                            is ConnectionServiceRelease.HeldUnconfirmed -> throw RuntimeUnavailable()
+                    val resources = if (infrastructureBorrow != null) {
+                        Triple(infrastructureBorrow.root, infrastructureBorrow.connections, infrastructureBorrow.remotes)
+                    } else {
+                        val private = PrivateRuntimeRoot.open(root) { opening ->
+                            requireReleasedRootOpening()
+                            rootOpening = opening
+                            owned.add("root-opening") { opening.close() }
                         }
+                        owned.add("root") { private.close() }
+                        owned.remove("root-opening")
+                        checkpoint("root")
+                        val connectionOwner = ConnectionsOwner()
+                        connectionsOpening = java.util.UUID.randomUUID().toString() to connectionOwner
+                        var connectionLease: ConnectionServiceLease? = null
+                        val closeConnections:suspend()->Unit = {
+                            val actual = connectionLease
+                            if (actual == null) {
+                                // No scalar lease was delivered. The SAME pre-IO owner still knows
+                                // whether a partial/late service or native resource remains held.
+                                if (connectionOwner.inspect().isNotEmpty()) throw RuntimeUnavailable()
+                            } else when (connectionOwner.release(actual)) {
+                                ConnectionServiceRelease.ReleasedService -> connectionLease = null
+                                ConnectionServiceRelease.ReleasedReference -> {
+                                    connectionLease = null
+                                    throw RuntimeUnavailable() // Other actual service ownership remains.
+                                }
+                                is ConnectionServiceRelease.HeldReferences,
+                                is ConnectionServiceRelease.HeldUnconfirmed -> throw RuntimeUnavailable()
+                            }
+                        }
+                        owned.add("connections-opening", closeConnections) // BEFORE child-directory/factory IO.
+                        val connectionStore = when (val result = connectionFactory(connectionOwner, private.directory("connections"), keys)) {
+                            is ConnectionsOwnedOpen.Ready -> { connectionLease = result.lease; result.service }
+                            is ConnectionsOwnedOpen.Held, is ConnectionsOwnedOpen.Refused -> throw RuntimeUnavailable()
+                        }
+                        owned.add("connections", closeConnections)
+                        owned.remove("connections-opening") // Completed closer registered BEFORE transfer.
+                        checkpoint("connections")
+                        val remotes = RuntimeRemotes(connectionStore)
+                        owned.add("remotes") { remotes.shutdown() }
+                        Triple(private, connectionStore, remotes)
                     }
-                    owned.add("connections-opening", closeConnections) // BEFORE child-directory/factory IO.
-                    val connectionStore = when (val result = connectionFactory(connectionOwner, private.directory("connections"), keys)) {
-                        is ConnectionsOwnedOpen.Ready -> { connectionLease = result.lease; result.service }
-                        is ConnectionsOwnedOpen.Held, is ConnectionsOwnedOpen.Refused -> throw RuntimeUnavailable()
-                    }
-                    owned.add("connections", closeConnections)
-                    owned.remove("connections-opening") // Completed closer registered BEFORE transfer.
-                    checkpoint("connections")
-                    val remotes = RuntimeRemotes(connectionStore)
-                    owned.add("remotes") { remotes.shutdown() }
+                    val (private, connectionStore, remotes) = resources
                     val actualBackends = backends() + remotes.backends
                     ioCustody.capture(ioLease, actualBackends)
                     val registry = BackendRegistry(actualBackends)
@@ -189,10 +201,10 @@ internal class ResourceStack(private val beforeClose: suspend (String) -> Unit =
     fun remove(name: String) { closers.remove(name) }
     suspend fun close() {
         var failed = false
-        val order = listOf("operations", "workspace", "workspace-store", "editor", "drafts", "drafts-opening", "jobs", "archives", "remotes", "backend-io", "connections", "connections-opening", "journal", "root", "root-opening")
+        val order = listOf("operations", "workspace", "workspace-store", "editor", "drafts", "drafts-opening", "jobs", "archives", "remotes", "backend-io", "connections", "connections-opening", "journal", "root", "root-opening", "infrastructure")
         for (name in order) {
             val close = closers[name] ?: continue
-            if (name in setOf("root", "root-opening") && failed) continue // retain global exclusion if some ownership is uncertain
+            if (name in setOf("root", "root-opening", "infrastructure") && failed) continue // retain global exclusion if some ownership is uncertain
             try { beforeClose(name); close(); closers.remove(name) } catch (_: Throwable) { failed = true }
         }
         if (failed) throw RuntimeUnavailable()

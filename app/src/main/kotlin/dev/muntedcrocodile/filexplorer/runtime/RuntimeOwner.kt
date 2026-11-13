@@ -52,6 +52,7 @@ class RuntimeConnectionsOpeningSnapshot(val generation:String,openings:List<Conn
 }
 internal fun interface RuntimeAssembler {
     val terminals: ApplicationTerminals? get() = null
+    val infrastructure: ApplicationInfrastructure? get() = null
     val jobCustody: ApplicationJobCustody? get() = null
     val ioCustody: ApplicationIoCustody? get() = null
     val editorOpeningSnapshot: EditorOpeningSnapshot? get() = null
@@ -81,6 +82,7 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
     fun inspectEditorOpening(): EditorOpeningSnapshot? = assembler.editorOpeningSnapshot
     fun inspectRootOpening(): RuntimeRootOpeningSnapshot? = assembler.rootOpeningSnapshot
     fun inspectConnectionsOpening(): RuntimeConnectionsOpeningSnapshot? = assembler.connectionsOpeningSnapshot
+    fun inspectInfrastructure(): InfrastructureSnapshot? = assembler.infrastructure?.snapshot()
     suspend fun acknowledgeJobAddressFacts(inspection: ApplicationJobInspection, disposition: AddressFactDisposition): Outcome<JobCustodyDispositionReceipt> =
         assembler.jobCustody?.acknowledgeFacts(inspection, disposition) ?: Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Job custody integration unavailable"))
     /** Metadata/read-only reconciliation from the ORIGINAL retained model, even after services close. */
@@ -106,9 +108,9 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
             if (assembler.ioCustody?.holdsOwner() == true) return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT, "Prior actual backend IO ownership is retained"))
             if (assembler.editorOpeningSnapshot?.state?.let { it != EditorOpeningState.CLOSED } == true)
                 return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT, "Original private draft opening remains retained"))
-            if (assembler.rootOpeningSnapshot?.state?.let { it != RuntimeRootOpeningState.CLOSED } == true)
+            if (assembler.rootOpeningSnapshot?.state?.let { it != RuntimeRootOpeningState.CLOSED } == true && assembler.infrastructure?.permitsBorrow() != true)
                 return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT, "Original private runtime root remains retained"))
-            if (assembler.connectionsOpeningSnapshot?.openings?.isNotEmpty() == true)
+            if (assembler.connectionsOpeningSnapshot?.openings?.isNotEmpty() == true && assembler.infrastructure?.permitsBorrow() != true)
                 return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT, "Original Connections opening remains retained"))
             mutable.value = RuntimeStatus(RuntimePhase.OPENING, configuration)
             try {

@@ -350,6 +350,18 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
    return if(failed||h.phase==RemoteRoutePhase.CLOSE_FAILED)Outcome.Failed(failure(FailureCode.IO))else Outcome.Success(Unit)
   }finally{h.closeLock.unlock()}
  }
+ /** Application infrastructure final release only. Atomically fence new admissions
+  * only when existing real helper/file/attempt references are absent. Refusal leaves
+  * original routes and raw input live; policy reopen never calls this operation. */
+ internal suspend fun shutdownIfUnreferenced()=withContext(NonCancellable+Dispatchers.IO){
+  synchronized(lock){
+   if(opening!=0||uses.isNotEmpty()||rootOpenings.isNotEmpty()||stages.isNotEmpty()||
+      holders.values.any{it.calls.isNotEmpty()||it.resources.isNotEmpty()||it.asyncResources.isNotEmpty()||it.attempts.isNotEmpty()})
+    throw RemoteRouteException(FailureCode.CONFLICT)
+   closed=true
+  }
+  shutdown()
+ }
  suspend fun shutdown()=withContext(NonCancellable+Dispatchers.IO){
   val all=synchronized(lock){closed=true;holders.values.toList()}
   var failed=false

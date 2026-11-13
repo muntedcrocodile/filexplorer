@@ -1,0 +1,131 @@
+package dev.muntedcrocodile.filexplorer.runtime
+
+import dev.muntedcrocodile.filexplorer.connections.*
+import dev.muntedcrocodile.filexplorer.storage.*
+import dev.muntedcrocodile.filexplorer.core.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.nio.file.Path
+import java.util.IdentityHashMap
+import java.util.UUID
+
+/** Facts only: no path, descriptor, credentials, reconstructed facade or release authority. */
+data class InfrastructureSnapshot(val phase:String,val generations:Int,val root:RuntimeRootOpeningSnapshot?,
+    val connections:RuntimeConnectionsOpeningSnapshot?,val privateIo:PrivateIoGateSnapshot?)
+
+/** SAME Application infrastructure across file policy generations. Construction is IO-free.
+ * A generation borrows actual service membership, never an equal-path/new-root substitute.
+ * Failed/unknown resources remain reachable here even if no generation was delivered. */
+internal class ApplicationInfrastructure(
+    private val rootSource:()->Path,
+    private val keys:CredentialKeys,
+    private val connectionFactory:suspend(ConnectionsOwner,Path,CredentialKeys)->ConnectionsOwnedOpen = {o,p,k->o.open(p,k)},
+    private val remoteFactory:(Connections)->RuntimeRemotes = {RuntimeRemotes(it)},
+    private val privateIoRoot:(()->Path)?=null) {
+    internal class Generation internal constructor(internal val owner:ApplicationInfrastructure) {
+        internal var serviceLease:ConnectionServiceLease?=null
+        internal var releasing=false
+    }
+    internal class Borrow internal constructor(val generation:Generation,val root:PrivateRuntimeRoot,
+        val connections:Connections,val remotes:RuntimeRemotes,val privateMember:PrivateIoMember?)
+    private val serial=Mutex();private val monitor=Any()
+    private val generations=IdentityHashMap<Generation,Generation>()
+    private val connectionOwner=ConnectionsOwner()
+    private val identity=UUID.randomUUID().toString()
+    @Volatile private var phase="NEW"
+    @Volatile private var rootOpening:RuntimeRootOpening?=null
+    @Volatile private var gateOpening:PrivateIoGateOpening?=null
+    private var root:PrivateRuntimeRoot?=null
+    private var service:Connections?=null
+    private var appLease:ConnectionServiceLease?=null
+    private var remotes:RuntimeRemotes?=null
+    private var gate:PrivateIoGate?=null
+    private var member:PrivateIoMember?=null
+    private enum class FinalStage { REMOTES, CONNECTIONS, GATE, ROOT, DONE }
+    private var finalStage=FinalStage.REMOTES
+    fun snapshot()=InfrastructureSnapshot(phase,synchronized(monitor){generations.size},rootOpening?.snapshot(),
+        RuntimeConnectionsOpeningSnapshot(identity,connectionOwner.inspect()),gateOpening?.snapshot())
+    /** Pure actual-member check used only by this assembler's owner; borrow rechecks atomically. */
+    internal fun permitsBorrow():Boolean=synchronized(monitor){phase=="OPEN"&&generations.isEmpty()}
+    suspend fun borrow(retain:(Generation)->Unit):Borrow {
+      var original:CancellationException?=null
+      try{return withContext(Dispatchers.IO){try{serial.withLock{
+        if(phase=="NEW")openActual()
+        check(phase=="OPEN") {"Original infrastructure is retained/unavailable"}
+        val token=synchronized(monitor){check(generations.isEmpty());Generation(this@ApplicationInfrastructure).also{generations[it]=it}}
+        // Capture actual generation BEFORE supplier/lease work or cancellable return delivery.
+        retain(token)
+        when(val acquired=connectionOwner.retain(checkNotNull(appLease))){
+            is ConnectionResult.Success->token.serviceLease=acquired.value
+            is ConnectionResult.Failed->throw RuntimeUnavailable()
+        }
+        Borrow(token,checkNotNull(root),checkNotNull(service),checkNotNull(remotes),member)
+      }}catch(cancel:CancellationException){original=cancel;throw cancel}}}
+      catch(cancel:CancellationException){throw original?:cancel}
+    }
+    private suspend fun openActual() {
+        phase="OPENING"
+        try{
+            // Native opening is retained before native/proc/FS; root metadata protection is
+            // enrolled before root/store ordinary IO. DENY_ALL remains until full graph seal.
+            privateIoRoot?.let{source->
+                gate=PrivateIoGate.open{actual->gateOpening=actual}
+                member=gate!!.enrollRoot(source()){actual->member=actual}
+            }
+            root=PrivateRuntimeRoot.open(rootSource){actual->rootOpening=actual}
+            when(val opened=connectionFactory(connectionOwner,root!!.directory("connections"),keys)){
+                is ConnectionsOwnedOpen.Ready->{service=opened.service;appLease=opened.lease}
+                is ConnectionsOwnedOpen.Held,is ConnectionsOwnedOpen.Refused->throw RuntimeUnavailable()
+            }
+            remotes=remoteFactory(checkNotNull(service))
+            phase="OPEN"
+        }catch(primary:Throwable){phase="HELD_OPENING";throw primary}
+    }
+    /** Called only after SAME generation's consumers/jobs/owned IO have joined. No helper,
+     * route, prepared supplier or root is closed by a file-policy generation release. */
+    suspend fun release(actual:Generation)=withContext(NonCancellable+Dispatchers.IO){serial.withLock{
+        synchronized(monitor){check(actual.owner===this@ApplicationInfrastructure&&generations[actual]===actual&&!actual.releasing);actual.releasing=true}
+        try{
+            val lease=actual.serviceLease
+            if(lease!=null)when(connectionOwner.release(lease)){
+                ConnectionServiceRelease.ReleasedReference->actual.serviceLease=null
+                else->throw RuntimeUnavailable() // Application's original reference must survive.
+            }
+            synchronized(monitor){check(generations.remove(actual)===actual)}
+        }catch(primary:Throwable){phase="HELD_GENERATION";throw primary}
+    }}
+    /** Explicit Application final disposition, NOT Activity/file-generation shutdown.
+     * Never kills held work, retries uncertain close, or infers process death from EOF. */
+    suspend fun closeAndJoin():Outcome<Unit> = withContext(NonCancellable+Dispatchers.IO){serial.withLock{
+        if(phase=="CLOSED")return@withLock Outcome.Success(Unit)
+        if(phase=="NEW"){phase="CLOSED";return@withLock Outcome.Success(Unit)}
+        if(phase !in setOf("OPEN","WAITING_CHILDREN")||synchronized(monitor){generations.isNotEmpty()})return@withLock held()
+        phase="CLOSING"
+        try{
+            if(finalStage==FinalStage.REMOTES){
+                try{checkNotNull(remotes).shutdownIfUnreferenced()}
+                catch(refusal:RemoteRouteException){
+                    if(refusal.code==FailureCode.CONFLICT){phase="OPEN";return@withLock held()}
+                    throw refusal
+                }
+                finalStage=FinalStage.CONNECTIONS
+            }
+            if(finalStage==FinalStage.CONNECTIONS){
+                when(connectionOwner.release(checkNotNull(appLease))){
+                    ConnectionServiceRelease.ReleasedService->{appLease=null;finalStage=FinalStage.GATE}
+                    is ConnectionServiceRelease.HeldReferences->{phase="WAITING_CHILDREN";return@withLock held()}
+                    else->throw RuntimeUnavailable()
+                }
+            }
+            // All children close positively before global owner exclusion is released.
+            if(finalStage==FinalStage.GATE){
+                if(gateOpening?.closeAndJoin() is Outcome.Failed)throw RuntimeUnavailable()
+                finalStage=FinalStage.ROOT
+            }
+            if(finalStage==FinalStage.ROOT){checkNotNull(root).close();finalStage=FinalStage.DONE}
+            phase="CLOSED";Outcome.Success(Unit)
+        }catch(_:Throwable){phase="HELD_CLOSE";held()}
+    }}
+    private fun held()=Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original infrastructure resources remain retained"))
+}
