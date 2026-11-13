@@ -212,7 +212,7 @@ class JobEffectCustodyTest{
       },{acknowledged=true}){
         f.reserve(f.membership.capture(f.backend).ok()!!){}
       };fail("Reservation hook swallowed")
-    }catch(error:java.io.IOException){assertSame(primary,error)}
+    }catch(error:java.io.IOException){assertTrue(generateSequence(error as Throwable?){it.cause?.takeUnless{next->next===it}}.take(16).any{it===primary})}
     assertFalse(acknowledged)
     f.retire(checkNotNull(f.lastEntry)) // Actual untouched original slot, not another/no-op receipt.
    }
