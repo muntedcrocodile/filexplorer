@@ -234,17 +234,28 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
         if (count > observedLimits.maxComponents) unsupported("Canonical SFTP path component allowance exceeded")
         return count + 2 // ancestor/final lstat plus possible readlink; not an exact RPC counter.
     }
-    private fun reserveCanonical(loc: Location.Remote, request: CanonicalIoRequest): CanonicalIoOwner = synchronized(lock) {
+    /** Root binds the actual private journal member before any selected client IO.
+     * Original constructors remain unbound; facts/public type alone grant no use. */
+    fun bindJobEffects(member:JobEffectBackendMember):Outcome<Unit>{
+        if(!canonical)return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Only canonical SFTP supports original job effect custody"))
+        synchronized(lock){if(closed)return Outcome.Failed(Failure(FailureCode.DISCONNECTED,"SFTP backend closed"))}
+        return canonicalIo.bindJobEffects(this,member)
+    }
+    private fun reserveCanonical(loc: Location.Remote, request: CanonicalIoRequest,originalUse:CanonicalJobUse?): CanonicalIoOwner = synchronized(lock) {
         if (closed) reject(FailureCode.DISCONNECTED, "SFTP backend closed")
         remote(loc); pathAllowance(loc)
-        when(val reserved = canonicalIo.reserve(request)) {
+        when(val reserved = canonicalIo.reserve(request,originalUse)) {
             is Outcome.Failed -> throw SftpIoException(reserved.failure)
             is Outcome.Success -> reserved.value.also { scalarCalls[it] = Unit }
         }
     }
     private suspend fun canonicalSession(loc: Location.Remote, request: CanonicalIoRequest,
-        retain: (CanonicalSession) -> Unit = {}): CanonicalSession {
-        val owner = reserveCanonical(loc, request)
+        retain: (CanonicalSession) -> Unit = {}): CanonicalSession =
+        try{canonicalSessionCaptured(loc,request,canonicalIo.captureJobUse(this),retain)}
+        catch(error:CanonicalIoException){throw SftpIoException(error.failure)}
+    private suspend fun canonicalSessionCaptured(loc:Location.Remote,request:CanonicalIoRequest,originalUse:CanonicalJobUse?,
+        retain:(CanonicalSession)->Unit={}):CanonicalSession{
+        val owner = reserveCanonical(loc, request,originalUse)
         try {
             return owner.call {
                 val actual = acquire({
@@ -852,6 +863,7 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
         if (frozen.maxObservedBytes == 0L || frozen.offsetBytes != 0L || frozen.source.interpretation != observedKind || !accepts(frozen.source.location))
             return Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Exact owned SFTP read context unavailable"))
         val loc = try { observedLocation(frozen.source.location) } catch (e: Exception) { return Outcome.Failed(safeFailure(e, false)) }
+        val originalUse=if(canonical)try{canonicalIo.captureJobUse(this)}catch(error:CanonicalIoException){return Outcome.Failed(error.failure)}else null
         fun newHolder(slot:OwnedIoRegistry.Slot):OwnedObservedReadOwner = object : OwnedObservedReadOwner(frozen, id, ownedIo, slot) {
             var c: SftpConnection? = null
             var session: CanonicalSession? = null
@@ -863,7 +875,7 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
             override suspend fun acquire(): DirectoryEntry {
                 allocating = true
                 if(canonical){
-                    val actual=canonicalSession(loc,CanonicalIoRequest(CanonicalIoKind.READ,loc,frozen.source.expected.evidence,0)) { kept ->
+                    val actual=canonicalSessionCaptured(loc,CanonicalIoRequest(CanonicalIoKind.READ,loc,frozen.source.expected.evidence,0),originalUse) { kept ->
                         session=kept;kept.onClientCaptured={c=it}
                     }
                     return actual.owner.call {

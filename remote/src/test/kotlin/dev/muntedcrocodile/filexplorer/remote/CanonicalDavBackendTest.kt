@@ -78,6 +78,34 @@ class CanonicalDavBackendTest {
         override fun close(){backend.close();bodies.forEach{it.fd.close()};raws.forEach{it.teardown()};clients.forEach{it.connectionPool.evictAll();it.dispatcher.executorService.shutdown()};Files.walk(root).use{it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists)}}
     }
     private fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error("Fixture ${failure.code}")}
+    @Test fun actualOwnedReadCapturesOriginalJobUseBeforeItsIndependentAcquisitionTask()=runBlocking{Fixture().use{f->
+        val root=Files.createTempDirectory("dav-original-job-binding-");val gate=PrivateIoGate.open{}
+        val member=gate.enrollRoot(root){};val fileLock=member.claimFile("owner.lock",PrivateIoFilePurpose.OWNER_LOCK){}
+        val store=Any();val actualOwner=Any();val session=JobEffectSession.open(member,member.bindStore(fileLock,store),store,actualOwner){}
+        var reader:OwnedObservedRead?=null
+        try{
+            val binding=session.registerBackend(f.backend);f.backend.bindJobEffects(binding).ok();session.start(actualOwner)
+            val original=f.workspace.inspect(f.location).ok()
+            lateinit var use:JobEffectUse;lateinit var scope:Job
+            coroutineScope{
+                scope=currentCoroutineContext()[Job]!!;use=session.begin(actualOwner,Any(),JobId("read-job"),ItemId("item"),scope)
+                withContext(use){
+                    val request=ObservedReadRequest(ObservedPathSource(f.location,PathObservation.from(original),ObservedPathInterpretation.DAV_NON_COLLECTION_REPRESENTATION),java.time.Instant.EPOCH,f.bytes.size.toLong()+1)
+                    f.workspace.openReadObserved(request){reader=it}.ok()
+                }
+            }
+            // Deliberately incomplete execution ordering in this fixture: actual read
+            // resource remains open after its scope. If capture happened too late and
+            // lost the original use, this would falsely acknowledge empty custody.
+            assertTrue(session.publish(actualOwner,use,scope){assertTrue(it.isEmpty())} is Outcome.Failed)
+            reader!!.closeAndJoin().ok();session.publish(actualOwner,use,scope){}.ok()
+            assertTrue(f.bodies.all{!it.fd.isOpen});assertTrue(f.backend.inspectOwnedIo().ok().entries.isEmpty())
+            f.backend.closeCanonicalAndJoin().ok();session.close(actualOwner).ok()
+        }finally{
+            reader?.closeAndJoin();fileLock.close();gate.closeAndJoin().ok()
+            Files.walk(root).use{it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists)}
+        }
+    }}
     @Test fun exactOriginalEtagAndActualBytesReachFacadeWithTypedAsyncClose()=runBlocking{Fixture().use{f->
         val entry=f.workspace.inspect(f.location).ok();assertTrue(entry.metadata.type is Metadata.Synthetic)
         val reader=f.workspace.openRead(f.location,entry.evidence).ok();assertTrue(reader is AsyncContentClose)

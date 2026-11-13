@@ -34,15 +34,19 @@ internal class CanonicalIoOwners(private val backendId: String, private val regi
     private val owners = IdentityHashMap<Owner, Unit>()
     private val effects = LinkedHashMap<OwnedIoOwnerId, CanonicalEffectFact>()
     private val issuer = Any()
+    private val jobEffects=CanonicalJobEffects(registry)
+    fun bindJobEffects(actualBackend:StorageBackend,member:JobEffectBackendMember)=jobEffects.bind(actualBackend,member)
+    suspend fun captureJobUse(actualBackend:StorageBackend)=jobEffects.capture(actualBackend)
     /** Negative precheck before any backend-global NonCancellable/join. Absence grants
      * no retirement authority: the backend must still settle SAME actual private owners. */
     suspend fun globalRetirementRefusal(): Failure? =
         if(currentCoroutineContext()[CanonicalProducer]?.deniesManager(issuer)==true || CanonicalProducer.onThread()?.deniesManager(issuer)==true)
             Failure(FailureCode.AMBIGUOUS_OUTCOME,"Canonical producer cannot retire its backend") else null
-    fun reserve(request: CanonicalIoRequest): Outcome<CanonicalIoOwner> {
+    fun reserve(request: CanonicalIoRequest,originalUse:CanonicalJobUse?=null): Outcome<CanonicalIoOwner> {
         val original = try { request.owned() } catch (_: Exception) {
             return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Invalid bounded canonical request"))
         }
+        when(val admission=jobEffects.admit(original,originalUse)){is Outcome.Failed->return admission;is Outcome.Success->Unit}
         return synchronized(lock) {
             if (original.effect && effects.size >= 64) return@synchronized Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Canonical effect custody capacity retained"))
             val slot = when(val answer = registry.reserve(original.operation)) {
@@ -51,8 +55,13 @@ internal class CanonicalIoOwners(private val backendId: String, private val regi
             }
             val actual = Owner(slot, original)
             owners[actual] = Unit
-            if (original.effect) effects[actual.id] = CanonicalEffectFact(actual.id, backendId, original, null)
             registry.attach(slot) { actual.registryFact() }
+            try{actual.bindJobUse(originalUse)}catch(_:Exception){
+                // No actual producer has been exposed/entered. Close ONLY this exact
+                // untouched reservation; never label a possibly started effect unused.
+                return@synchronized actual.refuseBeforeProducer()
+            }
+            if (original.effect) effects[actual.id] = CanonicalEffectFact(actual.id, backendId, original, null)
             Outcome.Success(actual)
         }
     }
@@ -91,6 +100,17 @@ internal class CanonicalIoOwners(private val backendId: String, private val regi
         private val resources = ArrayList<Resource>()
         private var acquisitionFailed = false
         private var closedReceipt: CanonicalIoRetirement? = null
+        private var jobEntry:JobEffectEntry?=null
+        fun bindJobUse(original:CanonicalJobUse?){jobEntry=jobEffects.reserve(original,slot,request){
+            synchronized(state){check(phase==ObservedReadState.CLOSED&&closedReceipt!=null)}
+            synchronized(lock){check(effects.remove(id)!=null)} // Actual original issuer callback; metadata ONLY.
+        }}
+        fun refuseBeforeProducer():Outcome.Failed{
+            check(task==null&&resources.isEmpty()&&jobEntry==null)
+            synchronized(state){phase=ObservedReadState.CLOSED}
+            try{registry.closed(slot);root.complete();owners.remove(this)}catch(_:Throwable){synchronized(state){failed()}}
+            return Outcome.Failed(Failure(FailureCode.CHANGED,"Original job execution no longer admits this untouched canonical producer"))
+        }
         private fun failed() { failure = Failure(FailureCode.AMBIGUOUS_OUTCOME, "Canonical local ownership remains unconfirmed"); phase = ObservedReadState.CLOSE_FAILED }
         fun fact(): CanonicalIoFact = synchronized(state) {
             CanonicalIoFact(id, backendId, request, phase, task?.isCompleted == false, resources.count { it.value != null && !it.closed }, resources.count { it.value == null }, failure)
@@ -158,6 +178,7 @@ internal class CanonicalIoOwners(private val backendId: String, private val regi
                         check(before.returnedAddress == null || before.returnedAddress == owned) { "One canonical effect per owner" }
                         effects[id] = before.copy(returnedAddress = owned)
                     }
+                    jobEntry?.returnedAddress(owned) // Exact same issued entry before caller query/delivery/rejection.
                 }
                 require(owned.endpoint == request.location.endpoint)
             }
@@ -260,11 +281,16 @@ internal class CanonicalIoOwners(private val backendId: String, private val regi
             }
             val receipt = CanonicalIoRetirement(id, true, 0, 0, 0, synchronized(lock) { if(effects.containsKey(id)) 1 else 0 })
             synchronized(state) { phase = ObservedReadState.CLOSED }
-            try { registry.closed(slot) } catch (_: Throwable) {
+            try {
+                val closed=registry.closedWithReceipt(slot)
+                synchronized(state){closedReceipt=receipt}
+                jobEntry?.localRetirementConfirmed(closed)
+            } catch (_: Throwable) {
+                synchronized(state){closedReceipt=null}
                 synchronized(state) { failed() }
                 return@withLock Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Actual canonical registry release unconfirmed"))
             }
-            synchronized(state) { closedReceipt = receipt; resources.clear(); task = null }
+            synchronized(state) { resources.clear(); task = null }
             synchronized(lock) { owners.remove(this@Owner) }
             Outcome.Success(receipt)
             } }

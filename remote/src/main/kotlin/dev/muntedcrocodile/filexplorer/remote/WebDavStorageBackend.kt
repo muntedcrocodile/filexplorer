@@ -321,11 +321,19 @@ class WebDavStorageBackend private constructor(profiles: List<WebDavProfile>, pr
 
     private val canonicalOwners = java.util.IdentityHashMap<CanonicalIoOwner, Unit>()
     override fun inspectCanonicalIo(limit: Int) = canonicalIo.inspectCanonicalIo(limit)
+    fun bindJobEffects(member:JobEffectBackendMember):Outcome<Unit>{
+        if(!canonical)return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Only canonical DAV supports original job effect custody"))
+        synchronized(canonicalLock){if(canonicalClosed)return Outcome.Failed(Failure(FailureCode.DISCONNECTED,"DAV backend closed"))}
+        return canonicalIo.bindJobEffects(this,member)
+    }
     private data class CanonicalDav(val owner: CanonicalIoOwner, val lease: DavBackendLease)
-    private suspend fun canonicalSession(request: CanonicalIoRequest,retain:(CanonicalDav)->Unit={}): CanonicalDav {
+    private suspend fun canonicalSession(request: CanonicalIoRequest,retain:(CanonicalDav)->Unit={}): CanonicalDav =
+        try{canonicalSessionCaptured(request,canonicalIo.captureJobUse(this),retain)}
+        catch(error:CanonicalIoException){throw WebDavIoException(error.failure)}
+    private suspend fun canonicalSessionCaptured(request:CanonicalIoRequest,originalUse:CanonicalJobUse?,retain:(CanonicalDav)->Unit={}):CanonicalDav{
         val owner = synchronized(canonicalLock) {
             if(canonicalClosed) davReject(FailureCode.DISCONNECTED, "Canonical DAV backend closed")
-            when(val reserved = canonicalIo.reserve(request)) {
+            when(val reserved = canonicalIo.reserve(request,originalUse)) {
                 is Outcome.Failed -> throw WebDavIoException(reserved.failure)
                 is Outcome.Success -> reserved.value.also { canonicalOwners[it] = Unit }
             }
@@ -565,6 +573,7 @@ class WebDavStorageBackend private constructor(profiles: List<WebDavProfile>, pr
         if (frozen.maxObservedBytes == 0L || frozen.offsetBytes != 0L || frozen.source.interpretation != observedKind || !accepts(frozen.source.location))
             return Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Exact owned DAV context unavailable"))
         val loc = try { remote(frozen.source.location) } catch (error: Exception) { return Outcome.Failed(davFailure(error, false)) }
+        val originalUse=if(canonical)try{canonicalIo.captureJobUse(this)}catch(error:CanonicalIoException){return Outcome.Failed(error.failure)}else null
         fun newHolder(slot:OwnedIoRegistry.Slot):OwnedObservedReadOwner=object : OwnedObservedReadOwner(frozen, id, ownedIo, slot) {
             var held: DavBackendLease? = null; var get: DavOwnedTransport? = null
             var session:CanonicalDav?=null
@@ -574,7 +583,7 @@ class WebDavStorageBackend private constructor(profiles: List<WebDavProfile>, pr
             val budget = ObservedRemoteBudget(observedLimits)
             override fun classifyFailure(error: Exception) = when(error) { is WebDavIoException -> error.failure; is SftpIoException -> error.failure; else -> super.classifyFailure(error) }
             override suspend fun acquire(): DirectoryEntry {
-                if(canonical)canonicalSession(CanonicalIoRequest(CanonicalIoKind.READ,loc,frozen.source.expected.evidence,0)){session=it;held=it.lease}
+                if(canonical)canonicalSessionCaptured(CanonicalIoRequest(CanonicalIoKind.READ,loc,frozen.source.expected.evidence,0),originalUse){session=it;held=it.lease}
                 else held=lease(OwnedIoOperation.OTHER,frozen.source)
                 return runActual{
                     val actualLease=checkNotNull(held)

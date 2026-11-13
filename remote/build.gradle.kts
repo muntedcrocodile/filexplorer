@@ -55,3 +55,9 @@ tasks.register("resolveRemoteDependencies") {
         }.forEach { it.incoming.resolutionResult.allComponents { } }
     }
 }
+// Actual native journal/member binding in host custody tests, never Android execution.
+tasks.withType<Test>().configureEach {
+    dependsOn(":storage:compileNoReplaceHost")
+    inputs.file(project(":storage").layout.buildDirectory.file("native-host/libfilexplorer_storage_noreplace.so"))
+    jvmArgs("-Djava.library.path=${project(":storage").layout.buildDirectory.dir("native-host").get().asFile.absolutePath}")
+}

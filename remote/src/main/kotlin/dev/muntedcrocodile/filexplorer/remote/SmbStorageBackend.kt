@@ -118,11 +118,19 @@ class SmbStorageBackend private constructor(profiles: List<SmbProfile>, private 
             owner.call{repeat(allowance){budget.metadata()};c.io(mutation,action)}
         }catch(error:Throwable){throw canonicalStreamFailure(error)}
     }
-    private suspend fun canonicalSession(loc:Location.Remote,request:CanonicalIoRequest,retain:(CanonicalSession)->Unit={}):CanonicalSession {
+    fun bindJobEffects(member:JobEffectBackendMember):Outcome<Unit>{
+        if(!canonical)return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Only canonical SMB supports original job effect custody"))
+        synchronized(lock){if(closed)return Outcome.Failed(Failure(FailureCode.DISCONNECTED,"SMB backend closed"))}
+        return canonicalIo.bindJobEffects(this,member)
+    }
+    private suspend fun canonicalSession(loc:Location.Remote,request:CanonicalIoRequest,retain:(CanonicalSession)->Unit={}):CanonicalSession =
+        try{canonicalSessionCaptured(loc,request,canonicalIo.captureJobUse(this),retain)}
+        catch(error:CanonicalIoException){throw SmbIoException(error.failure)}
+    private suspend fun canonicalSessionCaptured(loc:Location.Remote,request:CanonicalIoRequest,originalUse:CanonicalJobUse?,retain:(CanonicalSession)->Unit={}):CanonicalSession {
         val owner=synchronized(lock){
             if(closed)smbReject(FailureCode.DISCONNECTED,"SMB backend closed")
             if(SmbNames.parts(loc).size>observedLimits.maxComponents)smbUnsupported("Canonical SMB component allowance exceeded")
-            when(val reserved=canonicalIo.reserve(request)){
+            when(val reserved=canonicalIo.reserve(request,originalUse)){
                 is Outcome.Failed->throw SmbIoException(reserved.failure)
                 is Outcome.Success->reserved.value.also{canonicalOwners[it]=Unit}
             }
@@ -679,6 +687,7 @@ class SmbStorageBackend private constructor(profiles: List<SmbProfile>, private 
         if (frozen.maxObservedBytes == 0L || frozen.offsetBytes != 0L || frozen.source.interpretation != observedKind || !accepts(frozen.source.location))
             return Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Exact owned SMB context unavailable"))
         val loc = try { observedLocation(frozen.source.location) } catch (e: Exception) { return Outcome.Failed(smbFailure(e, false)) }
+        val originalUse=if(canonical)try{canonicalIo.captureJobUse(this)}catch(error:CanonicalIoException){return Outcome.Failed(error.failure)}else null
         fun newHolder(slot:OwnedIoRegistry.Slot):OwnedObservedReadOwner = object : OwnedObservedReadOwner(frozen, id, ownedIo, slot) {
             var actual: SmbConnection? = null; var allocating = false; var position = 0L
             var session:CanonicalSession?=null
@@ -689,7 +698,7 @@ class SmbStorageBackend private constructor(profiles: List<SmbProfile>, private 
             override suspend fun acquire(): DirectoryEntry {
                 allocating = true
                 if(canonical){
-                    val kept=canonicalSession(loc,CanonicalIoRequest(CanonicalIoKind.READ,loc,frozen.source.expected.evidence,0)){session=it;it.onClientCaptured={actual=it}}
+                    val kept=canonicalSessionCaptured(loc,CanonicalIoRequest(CanonicalIoKind.READ,loc,frozen.source.expected.evidence,0),originalUse){session=it;it.onClientCaptured={actual=it}}
                     return kept.owner.call{smbObservedIo(kept.c){
                         heldAncestors(kept.c,loc,b){handles.add(it)};b.metadata()
                         val f=open(kept.c,loc,true);handles.add(f)
