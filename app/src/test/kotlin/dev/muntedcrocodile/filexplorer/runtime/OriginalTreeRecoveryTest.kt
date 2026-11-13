@@ -21,7 +21,8 @@ class OriginalTreeRecoveryTest {
  private fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error("${failure.code}:${failure.message}")}
  @Test fun detachedNeverAdmittedTreeRetiresThroughOriginalIssuerAfterActualRootWorkJoin()=runBlocking<Unit>{exercise(false)}
  @Test fun completedTreeRecoveryRetiresOriginalMetadataAfterNativeAndDurableAckWithNoFileGeneration()=runBlocking<Unit>{exercise(true)}
- private suspend fun exercise(copy:Boolean){
+ @Test fun cancelledOuterDispositionDeliveryRetainsCorrelatedNativeAndMetadataKnowledgeWithoutReplay()=runBlocking<Unit>{exercise(false,true)}
+ private suspend fun exercise(copy:Boolean,lostDelivery:Boolean=false){
   val path=Files.createTempDirectory("original-tree-recovery-");val destinationPath=Files.createDirectory(path.resolve("target"))
   val source=NativeArchiveSourceBackend();val target=NativeTreeTargetBackend(destinationPath)
   val keys=object:CredentialKeys{override fun create(id:String):SecretKey=error("No crypto");override fun existing(id:String):SecretKey=error("No crypto")}
@@ -54,7 +55,20 @@ class OriginalTreeRecoveryTest {
    assertTrue(owner.discardRetainedArchiveTree(tree,first,ManagedTreeDiscardChoice(true,Instant.now())) is Outcome.Failed)
    val actual=owner.reviewRetainedArchiveTree(tree).ok()
    assertTrue(owner.discardRetainedArchiveTree(tree,actual,ManagedTreeDiscardChoice(false,Instant.now())) is Outcome.Failed)
-   owner.discardRetainedArchiveTree(tree,actual,ManagedTreeDiscardChoice(true,Instant.now())).ok()
+   assertNull(actual.dispositionKnowledge().nativeAndDurable);assertFalse(actual.dispositionKnowledge().metadataRetired)
+   if(!lostDelivery)owner.discardRetainedArchiveTree(tree,actual,ManagedTreeDiscardChoice(true,Instant.now())).ok()
+   else coroutineScope{
+    val complete=CompletableDeferred<Unit>();val delivery=CompletableDeferred<Unit>();var delivered=false
+    val caller=launch{withContext(Dispatchers.IO){
+     owner.discardRetainedArchiveTree(tree,actual,ManagedTreeDiscardChoice(true,Instant.now())).ok()
+     complete.complete(Unit);withContext(NonCancellable){delivery.await()}
+    };delivered=true}
+    withTimeout(10000){complete.await()};caller.cancel(CancellationException("Discard original outer ACK only"));delivery.complete(Unit);caller.join()
+    assertFalse(delivered)
+   }
+   val known=actual.dispositionKnowledge();assertEquals(70001L,known.nativeAndDurable!!.regularBytes);assertTrue(known.metadataRetired)
+   assertEquals(copy,known.nativeAndDurable!!.actualJob!=null)
+   assertTrue(owner.discardRetainedArchiveTree(tree,actual,ManagedTreeDiscardChoice(true,Instant.now())) is Outcome.Failed) // Never re-unlink/re-submit.
    assertTrue(owner.inspectRetainedArchiveTrees().isEmpty());assertNull(owner.inspectNativeArchiveTree()!!.entry)
    assertTrue(owner.reviewRetainedArchiveTree(tree) is Outcome.Failed)
    if(copy)assertArrayEquals(payload,Files.readAllBytes(destinationPath.resolve("recovery-家/original-🐊")))
