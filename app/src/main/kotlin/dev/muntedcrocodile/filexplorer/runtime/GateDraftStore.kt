@@ -127,6 +127,11 @@ internal class GateDraftStore private constructor(private val member:PrivateIoMe
         @Volatile var input:PrivateEditorInput?=null
         @Volatile var capability:PreparedManagedInput?=null
         @Volatile var failure:Failure?=null
+        @Volatile var deliveryFailure:Failure?=null
+        @Volatile var expectedDigest:Digest?=null
+        @Volatile var staging=true
+        var recovering=false
+        @Volatile var validationUncertain=false
         @Volatile var retirement:ManagedInputRetirement?=null
         override fun snapshot()=EditorInputSnapshot(id,when{failure!=null->EditorInputPhase.ATTENTION;input!=null->EditorInputPhase.SEALED;else->EditorInputPhase.PREPARING},expected,input,false,failure)
     }
@@ -227,7 +232,7 @@ internal class GateDraftStore private constructor(private val member:PrivateIoMe
         commitSerial.lock()
         try{
             val original=record.save?.input
-            val capability=synchronized(monitor){original?.let{input->inputs[input]?.takeIf{it.input===input&&it.failure==null}?.capability}}
+            val capability=synchronized(monitor){original?.let{input->inputs[input]?.takeIf{it.input===input&&it.failure==null&&!it.recovering&&!it.validationUncertain}?.capability}}
             val bytes=DraftPersistenceCodec.encode(record)
             val generation=synchronized(monitor){
                 check(nextCommitGeneration<Long.MAX_VALUE&& (record.id in committedGenerations||committedGenerations.size<256))
@@ -354,33 +359,97 @@ internal class GateDraftStore private constructor(private val member:PrivateIoMe
         opening.begin()
         var reserved=false
         var frozen:ByteArray?=null
+        var originalRow:Preparation?=null
         try{
             // Both count and in-flight byte admission precede copying/hashing. Unknown
             // outcome rows never evict; wiping a local encoding buffer is not outcome retirement.
             val row=synchronized(monitor){
                 check(preparations.size+recovered.size<64&&bytes.size.toLong()<=64L*1024*1024-encodingBytes)
                 Preparation(UUID.randomUUID().toString(),bytes.size.toLong()).also{
-                    preparations+=it;encodingBytes+=it.expected;reserved=true
+                    preparations+=it;originalRow=it;encodingBytes+=it.expected;reserved=true
                 }
             }
             try{
                 val owned=bytes.copyOf();frozen=owned
                 val digest=Digest(ChecksumAlgorithm.SHA256,MessageDigest.getInstance("SHA-256").digest(owned).joinToString(""){"%02x".format(it)})
+                row.expectedDigest=digest // Frozen original bytes/count/hash BEFORE foreign callback or engine effect.
                 retain(row) // outer actual wrapper BEFORE engine/producer effects
                 val result=files.prepareManagedInput(owned){actual->check(row.actual==null);row.actual=actual}
                 val cap=when(result){is Outcome.Success->result.value;is Outcome.Failed->throw IOException(result.failure.code.name)}
-                check(cap.seal.sha256==digest.hex&&cap.seal.sizeBytes==row.expected&&row.actual?.ref==cap.seal.ref)
+                row.capability=cap // Retain actual returned issuer before getters/validation/delivery.
+                if(cap.seal.sha256!=digest.hex||cap.seal.sizeBytes!=row.expected||row.actual?.ref!=cap.seal.ref){row.validationUncertain=true;error("Original prepared bytes did not match")}
                 val input=PrivateEditorInput(row.id,cap.seal.source.location,digest,row.expected,cap.seal.ref)
                 synchronized(monitor){row.capability=cap;row.input=input;inputs[input]=row}
                 return input
-            }catch(primary:Throwable){row.failure=Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original managed preparation retained; no replay");throw primary}
+            }catch(primary:Throwable){
+                val failure=Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original managed preparation retained; no replay")
+                row.deliveryFailure=failure;row.failure=failure;throw primary
+            }
         }finally{
             frozen?.fill(0)
-            if(reserved)synchronized(monitor){encodingBytes-=bytes.size}
+            if(reserved)synchronized(monitor){encodingBytes-=bytes.size;originalRow?.staging=false}
             opening.end()
         }
     }
-    internal fun actualManagedInput(input:PrivateEditorInput):PreparedManagedInput?=synchronized(monitor){if(!opening.allowsNewControl())null else inputs[input]?.takeIf{it.input===input&&it.failure==null}?.capability}
+    /** Original issuer recovery, not serialization/phase adoption or a new staging call. */
+    internal suspend fun recoverThrough(files:FileWorkspace,original:OwnedEditorInput,retain:(PrivateEditorInput)->Unit):Outcome<Unit> {
+        fun refused(code:FailureCode,message:String)=Outcome.Failed(Failure(code,message))
+        val row=synchronized(monitor){preparations.firstOrNull{it===original}}
+            ?:return refused(FailureCode.INVALID_INPUT,"Original owned preparation is not a member of this store")
+        try{opening.begin()}catch(primary:CancellationException){throw primary}catch(_:Throwable){return refused(FailureCode.AMBIGUOUS_OUTCOME,"Original draft metadata owner is held")}
+        var reserved=false
+        try{
+            val admitted=synchronized(monitor){
+                val ref=row.actual?.ref
+                if(row.staging||row.recovering||row.validationUncertain||row.actual==null||row.expectedDigest==null||row.retirement!=null||removals.containsKey(row)||
+                    (row.failure!=null&&row.failure!==row.deliveryFailure)||authorities.containsKey(row.id)||
+                    uninspectedDrafts.isNotEmpty()||committedReferences.values.any{ref!=null&&it==ref})false
+                else{row.recovering=true;reserved=true;true}
+            }
+            if(!admitted)return refused(FailureCode.CONFLICT,"Original preparation is busy, referenced, retired or unavailable")
+            val actual=checkNotNull(row.actual)
+            val returned=files.recoverPreparedManagedInput(actual){cap->
+                // Actual Core positive path only. Retain before ANY getter or possible delivery failure.
+                synchronized(monitor){
+                    val previous=row.capability
+                    if(previous==null)row.capability=cap else if(previous!==cap){row.validationUncertain=true;error("Original preparation issuer changed")}
+                }
+            }
+            if(returned is Outcome.Failed)return returned
+            val cap=checkNotNull(row.capability)
+            val seal=when(val inspected=files.inspectManagedInput(cap)){
+                is Outcome.Success->inspected.value
+                is Outcome.Failed->{row.validationUncertain=true;row.failure=inspected.failure;return inspected}
+            }
+            val digest=checkNotNull(row.expectedDigest)
+            if(seal!==cap.seal||seal.ref!=actual.ref||seal.sizeBytes!=row.expected||seal.sha256!=digest.hex){row.validationUncertain=true;error("Original native seal did not match frozen bytes")}
+            currentCoroutineContext().ensureActive()
+            val input=commitSerial.withLock{
+                synchronized(monitor){
+                    check(opening.allowsNewControl()&&row.recovering&&preparations.any{it===row}&&row.actual===actual&&row.capability===cap&&
+                        row.retirement==null&&!removals.containsKey(row)&&!authorities.containsKey(row.id)&&uninspectedDrafts.isEmpty()&&
+                        committedReferences.values.none{it==seal.ref}&&(row.failure==null||row.failure===row.deliveryFailure))
+                    val existing=row.input
+                    if(existing!=null){check(inputs[existing]===row&&existing.managedRef==seal.ref&&existing.location==seal.source.location&&existing.digest==digest&&existing.bytes==row.expected)}
+                    val originalInput=existing?:PrivateEditorInput(row.id,seal.source.location,digest,row.expected,seal.ref).also{row.input=it;inputs[it]=row}
+                    row.failure=null;row.deliveryFailure=null;originalInput
+                }
+            }
+            retain(input) // Same original reference, outside store/issuer monitors and serials.
+            currentCoroutineContext().ensureActive()
+            return Outcome.Success(Unit)
+        }catch(primary:CancellationException){
+            if(reserved)synchronized(monitor){val failure=Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original recovered input delivery remains uncertain");row.deliveryFailure=failure;row.failure=failure}
+            throw primary
+        }catch(_:Throwable){
+            if(reserved)synchronized(monitor){val failure=Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original preparation recovery remains held");row.deliveryFailure=failure;row.failure=failure}
+            return refused(FailureCode.AMBIGUOUS_OUTCOME,"Original preparation recovery remains held")
+        }finally{
+            if(reserved)synchronized(monitor){row.recovering=false}
+            opening.end()
+        }
+    }
+    internal fun actualManagedInput(input:PrivateEditorInput):PreparedManagedInput?=synchronized(monitor){if(!opening.allowsNewControl())null else inputs[input]?.takeIf{it.input===input&&it.failure==null&&!it.recovering&&!it.validationUncertain}?.capability}
     override fun managedInput(input:PrivateEditorInput):PreparedManagedInput?=actualManagedInput(input)
     internal suspend fun validateThrough(files:FileWorkspace,input:PrivateEditorInput){
         val cap=actualManagedInput(input)?:throw IOException("Original prepared input capability is unavailable; no lookup adoption")

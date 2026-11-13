@@ -39,6 +39,7 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
             actual.submitManagedInputWithPolicy(request,admission,policy).also{if(it is Outcome.Success)policies[it.value]=policy}
         }
         override suspend fun prepareManagedInput(bytes:ByteArray,retain:(ManagedInputPreparation)->Unit)=call{it.prepareManagedInput(bytes,retain)}
+        override suspend fun recoverPreparedManagedInput(original:ManagedInputPreparation,retain:(PreparedManagedInput)->Unit)=call{it.recoverPreparedManagedInput(original,retain)}
         override suspend fun prepareManagedInputFrom(request:StrictReadRequest,admission:PrivateReadAdmission,retain:(ManagedInputPreparation)->Unit)=
             call{it.prepareManagedInputFrom(request,admission,retain)}
         internal suspend fun prepareArchiveInput(request:StrictReadRequest,admission:PrivateReadAdmission,

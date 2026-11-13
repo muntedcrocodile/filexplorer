@@ -28,6 +28,7 @@ internal class ApplicationDraftStore(private val owner:ApplicationInfrastructure
         override suspend fun commit(record:DraftRecord)=call{it.commit(record)}
         override suspend fun stage(bytes:ByteArray)=stageOwned(bytes){}
         override suspend fun stageOwned(bytes:ByteArray,retain:(OwnedEditorInput)->Unit)=call{it.stageThrough(jobs.files,bytes,retain)}
+        override suspend fun recoverOwnedInput(original:OwnedEditorInput,retain:(PrivateEditorInput)->Unit)=call{it.recoverThrough(jobs.files,original,retain)}
         override suspend fun validate(input:PrivateEditorInput)=call{it.validateThrough(jobs.files,input)}
         override suspend fun release(input:PrivateEditorInput)=call{it.release(input)}
         override fun managedInput(input:PrivateEditorInput):PreparedManagedInput?=synchronized(monitor){
