@@ -2,7 +2,7 @@ package dev.muntedcrocodile.filexplorer.archives
 
 import dev.muntedcrocodile.filexplorer.core.*
 import dev.muntedcrocodile.filexplorer.storage.*
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.*
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
 import org.junit.Assert.*
@@ -11,6 +11,8 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.nio.file.Files
 import java.time.Instant
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -117,5 +119,31 @@ class NativeTreeManifestTest {
             catch(_:ArchiveException){}
             assertFalse(Files.exists(f.root.resolve("private/tree-slot/retry")));assertTrue(trees.closeAndJoin() is Outcome.Failed)
         }finally{trees.closeAndJoin();f.teardown(false)}
+    }
+    @Test fun cancelledManifestDeliveryRetainsActualResultAndJoinsSameBlockedWorkerBeforeResourceRetirement()=runBlocking {
+        val bytes=zip();val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true)
+        val entered=CompletableDeferred<Unit>();val release=CountDownLatch(1)
+        var manifest:PrivateArchiveTreeManifest?=null;var caught:Throwable?=null
+        val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{},onManifestCaptured={_,_,m,_->
+            manifest=m;entered.complete(Unit);check(release.await(3,TimeUnit.SECONDS))
+        })
+        val original=CancellationException("Original actual manifest delivery cancellation")
+        try{
+            val session:ArchiveSession=open(f,bytes,ArchiveFormat.ZIP)
+            val caller=launch{try{session.stageNativeTree(all(session),"tree",ExtractionOptions(),trees){}}
+                catch(e:CancellationException){caught=e;throw e}}
+            withTimeout(3000){entered.await()}
+            val fact=trees.inspect().entry!!;assertTrue(fact.manifestCaptured);assertEquals(manifest!!.sha256,fact.manifestSha256)
+            assertTrue(fact.workerRunning);assertFalse(fact.resourcesJoined)
+            caller.cancel(original);trees.abort()
+            val closing=async(Dispatchers.IO){trees.closeAndJoin()}
+            try{assertNull(withTimeoutOrNull(100){closing.await()})}finally{release.countDown()}
+            withTimeout(3000){caller.join();assertTrue(closing.await() is Outcome.Failed)}
+            assertTrue(generateSequence(caught){it.cause}.take(16).any{it===original})
+            val retained=trees.inspect().entry!!;assertEquals(ArchiveTreePhase.ATTENTION,retained.phase)
+            assertTrue(retained.manifestCaptured);assertEquals(manifest!!.sha256,retained.manifestSha256)
+            assertFalse(retained.workerRunning);assertTrue(retained.resourcesJoined)
+            assertArrayEquals(byteArrayOf(21),Files.readAllBytes(f.root.resolve("private/tree-slot/tree/implicit/file")))
+        }finally{release.countDown();trees.closeAndJoin();f.teardown(false)}
     }
 }
