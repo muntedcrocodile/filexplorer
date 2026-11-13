@@ -39,6 +39,7 @@ class PrivateIoGate private constructor(private val opening: PrivateIoGateOpenin
     private var phase = PrivateIoGatePhase.OPENING
     private var failure: Failure? = null
     private var root: PrivateIoMember? = null
+    private var selectedPrivateRouter: LocalPrivateReadRouter? = null
     private var evidenceContext: LocalStrictEvidenceContext? = null
     private val resources = ArrayList<PrivateIoResource>()
     companion object {
@@ -59,6 +60,10 @@ class PrivateIoGate private constructor(private val opening: PrivateIoGateOpenin
         usable(); check(resources.size < 64) { "Private IO resource capacity reached" }
         resources += resource // BEFORE native slot allocation; no descriptor yet.
         resource.token = nativeHandle(NativePrivateIo.reserve0(nativeId))
+    }
+    internal fun selectPrivateRouter(router: LocalPrivateReadRouter, context: LocalStrictEvidenceContext) = synchronized(monitor) {
+        usable(); require(evidenceContext === context); check(selectedPrivateRouter == null)
+        selectedPrivateRouter = router
     }
     internal fun requireEvidence(context: LocalStrictEvidenceContext) = synchronized(monitor) { usable(); check(evidenceContext === context) }
     /** Binding continuity ONLY, never a whole-graph seal or absence-of-plain-IO proof. */
@@ -188,6 +193,35 @@ class PrivateIoMember internal constructor(internal val gate: PrivateIoGate, pri
             nativeResult(NativePrivateIo.child0(child.resource.token, resource.token, bytes, createIfMissing))
             child.resource.stat(true).requireDirectory(); child
         }
+    }
+    fun listNames(maxEntries: Int, retain: (PrivateIoDirectoryOpening) -> Unit): List<String> {
+        require(maxEntries in 1..4096)
+        val opening = synchronized(gate.monitor) {
+            resource.requireOpen(); PrivateIoDirectoryOpening(gate).also { gate.reserve(it.resource) }
+        }
+        retain(opening)
+        val bytes = ByteArray(Math.multiplyExact(maxEntries, 257))
+        try {
+            val used = synchronized(gate.monitor) {
+                resource.requireOpen(); opening.resource.requireOpen()
+                nativeResult(NativePrivateIo.directory0(opening.resource.token, resource.token))
+                NativePrivateIo.listNames0(opening.resource.token, maxEntries, bytes).also { if (it < 0) nativeResult(-it) }
+            }
+            val names = LinkedHashSet<String>(); var offset = 0
+            while (offset < used) {
+                check(used - offset >= 2)
+                val n = (bytes[offset].toInt() and 255) * 256 + (bytes[offset + 1].toInt() and 255); offset += 2
+                check(n in 1..255 && n <= used - offset)
+                val text = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(java.nio.ByteBuffer.wrap(bytes, offset, n)).toString()
+                rawComponent(text); check(names.add(text) && names.size <= maxEntries); offset += n
+            }
+            if (opening.close() is Outcome.Failed) nativeError(5)
+            return java.util.Collections.unmodifiableList(names.toList())
+        } catch (primary: Throwable) {
+            if (opening.close() is Outcome.Failed) primary.addSuppressed(java.io.IOException("Actual private directory close remains unconfirmed"))
+            throw primary
+        } finally { bytes.fill(0) }
     }
     /** Metadata-only exact held namespace probe; Missing is explicit, never parsed text. */
     fun probe(rawName: String, retain: (PrivateIoProbeOpening) -> Unit): PrivateIoProbe {
@@ -373,6 +407,7 @@ internal object NativePrivateIo {
     @Synchronized fun load() { if (!loaded) { System.loadLibrary("filexplorer_storage_noreplace"); loaded = true } }
     external fun androidChild0(slot: Long, parent: Long, uid: Int): Int
     external fun androidRoot0(slot: Long, anchor: Long, packageName: ByteArray, uid: Int, dataDir: ByteArray): Int
+    external fun listNames0(slot: Long, maxEntries: Int, output: ByteArray): Int
     external fun managedSession0(root: Long, owner: Long): Long
     external fun managedCreate0(session: Long, slot: Long, parent: Long, name: ByteArray): Int
     external fun managedClaim0(session: Long, producer: Long, total: Long): Long
@@ -464,4 +499,11 @@ class PrivateIoAndroidRootOpening internal constructor(private val gate: Private
     /** Original gate/capsule owns the root: drain dependencies through the gate, not
      * independent metadata/primary closers that could erase uncertain child custody. */
     suspend fun closeAndJoin(): Outcome<Unit> = gate.closeAndJoin()
+}
+
+class PrivateIoDirectoryOpening internal constructor(private val gate: PrivateIoGate) {
+    internal val resource = PrivateIoResource(gate)
+    fun snapshot(): PrivateIoGateSnapshot = gate.snapshot()
+    fun close(): Outcome<Unit> = resource.closeNow()
+    suspend fun closeAndJoin(): Outcome<Unit> = withContext(NonCancellable + Dispatchers.IO) { resource.closeNow() }
 }

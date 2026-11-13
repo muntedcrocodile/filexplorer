@@ -457,3 +457,48 @@ JNIEXPORT jint JNICALL JNI(managedFreeze0)(JNIEnv *env, jobject self, jlong sess
     if (consumer > 0) for (size_t i = 0; i < gate.content_count; i++) if (gate.content[i].producer == producer && gate.content[i].catalog == session && gate.content[i].consumer == consumer) { gate.content[i].consumer_frozen = 1; error = 0; break; }
     pthread_mutex_unlock(&bridge); return error;
 }
+JNIEXPORT jint JNICALL JNI(listNames0)(JNIEnv *env, jobject self, jlong slot, jint max_entries, jbyteArray output) {
+    (void)self;
+    if (max_entries <= 0 || max_entries > 4096 || !output || (*env)->GetArrayLength(env, output) != max_entries * 257) return -EINVAL;
+    pthread_mutex_lock(&bridge);
+    struct fx_private_lease *lease = find(slot); struct stat before, after;
+    int error = !lease || lease->error || lease->fd[2] < 0 ? EBADF : 0;
+    if (!error && fstat(lease->fd[2], &before)) error = errno;
+    if (!error && !S_ISDIR(before.st_mode)) error = ENOTDIR;
+    unsigned char buffer[16384]; size_t used = 0; unsigned entries = 0, calls = 0;
+    while (!error) {
+        if (++calls > (unsigned)max_entries + 3) { error = EOVERFLOW; break; }
+        ssize_t n = syscall(SYS_getdents64, lease->fd[2], buffer, sizeof(buffer));
+        if (n < 0) { error = errno; break; }
+        if (!n) break;
+        if ((size_t)n > sizeof(buffer)) { error = EIO; break; }
+        size_t offset = 0;
+        while (offset < (size_t)n) {
+            /* linux_dirent64 fixed header: ino8/off8/reclen2/type1/name. Use memcpy,
+             * never cast an unaligned variable record or trust d_type for identity. */
+            if ((size_t)n - offset < 20) { error = EIO; break; }
+            uint16_t record; memcpy(&record, buffer + offset + 16, sizeof(record));
+            if (record < 20 || record > (size_t)n - offset) { error = EIO; break; }
+            unsigned char *name = buffer + offset + 19;
+            size_t len = strnlen((const char *)name, record - 19);
+            if (!len || len > 255 || len == (size_t)record - 19 || memchr(name, '/', len)) { error = EIO; break; }
+            if (!((len == 1 && name[0] == '.') || (len == 2 && name[0] == '.' && name[1] == '.'))) {
+                if (++entries > (unsigned)max_entries || used + len + 2 > (size_t)max_entries * 257) { error = EOVERFLOW; break; }
+                unsigned char size[2] = { (unsigned char)(len >> 8), (unsigned char)len };
+                (*env)->SetByteArrayRegion(env, output, (jsize)used, 2, (jbyte *)size);
+                (*env)->SetByteArrayRegion(env, output, (jsize)(used + 2), (jsize)len, (jbyte *)name);
+                if ((*env)->ExceptionCheck(env)) { error = EIO; break; }
+                used += len + 2;
+            }
+            offset += record;
+        }
+    }
+    if (!error && fstat(lease->fd[2], &after)) error = errno;
+    if (!error && (before.st_dev != after.st_dev || before.st_ino != after.st_ino || before.st_mode != after.st_mode ||
+        before.st_uid != after.st_uid || before.st_gid != after.st_gid || before.st_nlink != after.st_nlink || before.st_size != after.st_size ||
+        before.st_mtim.tv_sec != after.st_mtim.tv_sec || before.st_mtim.tv_nsec != after.st_mtim.tv_nsec ||
+        before.st_ctim.tv_sec != after.st_ctim.tv_sec || before.st_ctim.tv_nsec != after.st_ctim.tv_nsec)) error = ESTALE;
+    if (error && lease && !lease->error) lease->error = error;
+    memset(buffer, 0, sizeof(buffer)); pthread_mutex_unlock(&bridge);
+    return error ? -error : (jint)used;
+}

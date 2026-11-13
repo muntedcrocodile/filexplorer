@@ -245,7 +245,11 @@ static int control_internal(struct fx_private_gate *gate, struct fx_private_leas
         }
         if (!error && mode == 3) {
             struct flock lock = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 0 };
-            if (fcntl(lease->fd[2], F_SETLK, &lock)) error = errno;
+#ifdef F_OFD_SETLK
+            if (fcntl(lease->fd[2], F_OFD_SETLK, &lock)) error = errno == EINVAL ? ENOTSUP : errno;
+#else
+            error = ENOTSUP;
+#endif
         }
     }
     if (!error) lease->control_mode = mode;

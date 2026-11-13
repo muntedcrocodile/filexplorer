@@ -11,18 +11,19 @@
 
 /* Owned temporary files only. Child probes genuine POSIX process locks, not a
  * Java overlapping-lock registry. No device/kernel-close-error claim. */
-static int blocked_in_child(const char *path) {
+static int blocked_in_child_cmd(const char *path, int command) {
     pid_t child = fork(); assert(child >= 0);
     if (child == 0) {
         int fd = open(path, O_RDWR); if (fd < 0) _exit(10);
         struct flock lock = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_len = 0 };
-        int result = fcntl(fd, F_SETLK, &lock);
+        int result = fcntl(fd, command, &lock);
         int blocked = result == -1 && (errno == EACCES || errno == EAGAIN);
         close(fd); _exit(blocked ? 0 : 11);
     }
     int status; assert(waitpid(child, &status, 0) == child);
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
+static int blocked_in_child(const char *path) { return blocked_in_child_cmd(path, F_SETLK); }
 static void lock_file(int fd) {
     struct flock lock = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_len = 0 };
     assert(fcntl(fd, F_SETLK, &lock) == 0);
@@ -116,11 +117,24 @@ int main(void) {
     fx_private_lease_init(&member); assert(fx_private_protect(&gate, &member, hidden) == 0);
     fx_private_lease_init(&control); assert(fx_private_control(&gate, &control, &member, "record", 3) == 0);
     assert(blocked_in_child(child));
+    assert(blocked_in_child_cmd(child, F_OFD_SETLK));
+    int unrelated = open(child, O_RDWR); assert(unrelated >= 0);
+    struct flock posix = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_len = 0 };
+    assert(fcntl(unrelated, F_SETLK, &posix) == -1 && (errno == EACCES || errno == EAGAIN));
+    assert(close(unrelated) == 0); assert(blocked_in_child(child));
+    /* Models an ordinary factory whose wrapper allocation fails and closes before
+     * returning. No actual OOME injection or native-owned descriptor export. */
+    unrelated = open(child, O_RDONLY); assert(unrelated >= 0); assert(close(unrelated) == 0);
+    int metadata_copy = open(child, O_PATH | O_NOFOLLOW | O_CLOEXEC); assert(metadata_copy >= 0);
+    int metadata_dup = dup(metadata_copy); assert(metadata_dup >= 0);
+    assert(close(metadata_copy) == 0); assert(close(metadata_dup) == 0);
+    assert(blocked_in_child(child)); assert(blocked_in_child_cmd(child, F_OFD_SETLK));
+    puts("PASS native OFD survives ordinary/opaque-wrapper-modeled/metadata-dup closes; same-process POSIX and child POSIX/OFD conflict");
     fx_private_lease_init(&duplicate);
     assert(fx_private_control(&gate, &duplicate, &member, "record", 0) == EBUSY);
     assert(duplicate.ordinary_opens == 0); assert(fx_private_close(&gate, &duplicate) == 0);
     assert(blocked_in_child(child));
-    assert(fx_private_close(&gate, &control) == 0); assert(!blocked_in_child(child));
+    assert(fx_private_close(&gate, &control) == 0); assert(!blocked_in_child(child)); assert(!blocked_in_child_cmd(child, F_OFD_SETLK));
     pthread_barrier_t barrier; assert(pthread_barrier_init(&barrier, NULL, 2) == 0);
     struct claim_race races[2] = { { .gate = &gate, .parent = &member, .barrier = &barrier }, { .gate = &gate, .parent = &member, .barrier = &barrier } };
     pthread_t workers[2];

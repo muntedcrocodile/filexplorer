@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.storage
 import dev.muntedcrocodile.filexplorer.core.*
 import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import java.util.IdentityHashMap
 
@@ -106,6 +107,8 @@ class PrivateContentProducer internal constructor(private val namespace: Private
     }
     /** Freeze first, then join SAME actual readers. No output disposal on any failure. */
     suspend fun freezeAndJoin(): Outcome<Unit> {
+        if (currentCoroutineContext().fold(false) { denied, element -> denied || element is NegativeRetirementContext })
+            return Outcome.Failed(Failure(FailureCode.IO, "Cannot retire a private producer/consumer from an owned operation"))
         val readers = synchronized(namespace.member.gate.monitor) {
             frozen = true
             val error = NativePrivateIo.contentFreeze0(resource.token)

@@ -19,6 +19,16 @@ import java.util.UUID
  * Object evidence is scoped to this boot, avoiding accidental inode reuse across reboots.
  */
 class LocalStorageBackend(private val principalNames: PrincipalNames = AndroidPrincipalNames()) : StorageBackend, OwnedIoInspection {
+    companion object {
+        private val retainedRenamePins = java.util.concurrent.ConcurrentLinkedQueue<Any>()
+        /** IO-free selection of actual registered original namespace/session objects.
+         * Does not construct a legacy Local delegate or enable global graph access. */
+        fun configuredPrivateOnly(gate: PrivateIoGate, context: LocalStrictEvidenceContext,
+            routes: LocalPrivateReadRouter): StorageBackend {
+            routes.select(gate, context)
+            return PrivateOnlyLocalStorageBackend(routes)
+        }
+    }
     override val id = "android-local-v1"
     private val bootId by lazy { runCatching { File("/proc/sys/kernel/random/boot_id").readText().trim() }.getOrElse { "process-${UUID.randomUUID()}" } }
     override fun accepts(location: Location) = location is Location.Local
@@ -422,11 +432,6 @@ class LocalStorageBackend(private val principalNames: PrincipalNames = AndroidPr
     }
     private fun closeAcquired(parcel: android.os.ParcelFileDescriptor, primary: Throwable) {
         try { parcel.close() } catch (_: Exception) { retainedRenamePins += parcel; primary.addSuppressed(PinCloseFailure()) }
-    }
-    private companion object {
-        // Failed closes are never retried by integer FD (which may already be reused). Retain the
-        // owner until process exit rather than orphaning uncertain ownership or masking success.
-        val retainedRenamePins = java.util.concurrent.ConcurrentLinkedQueue<Any>()
     }
     /** No inspect-then-unbound fallback. All destination effects use the held final descriptor. */
     private suspend fun <T> boundMutation(parent: DirectoryBinding, strictCleanup: Boolean = false,

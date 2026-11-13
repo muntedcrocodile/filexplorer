@@ -33,7 +33,7 @@ abstract class OwnedStrictReadOwner(request: StrictReadRequest, private val back
     private var firstCloseFailure: Failure? = null
     /** Immutable negative self-join marker, NOT a read/admission permit. Survives a child's
      * NonCancellable Job replacement; never used to authorize resource acquisition. */
-    private class OperationOwner(val owner: OwnedStrictReadOwner) : AbstractCoroutineContextElement(Key) {
+    private class OperationOwner(val owner: OwnedStrictReadOwner) : AbstractCoroutineContextElement(Key), NegativeRetirementContext {
         companion object Key : CoroutineContext.Key<OperationOwner>
     }
     private class Resource(val close: (Any) -> Unit) {
@@ -123,13 +123,14 @@ abstract class OwnedStrictReadOwner(request: StrictReadRequest, private val back
         return false
     }
     private suspend fun <T> perform(action: suspend () -> T): T {
+        val negative = currentCoroutineContext().negativeRetirementContext()
         val actual = synchronized(lock) {
             check(!stopped)
             if (scope == null) {
                 val job = SupervisorJob(); scopeJob = job // capture before CoroutineScope builder
                 scope = CoroutineScope(job + Dispatchers.IO)
             }
-            scope!!.async(context = OperationOwner(this), start = CoroutineStart.LAZY) {
+            scope!!.async(context = negative + OperationOwner(this), start = CoroutineStart.LAZY) {
                 currentCoroutineContext().ensureActive(); synchronized(lock) { check(!stopped) }; action()
             }.also { task = it } // actual child retained before start/dispatch/await
         }
