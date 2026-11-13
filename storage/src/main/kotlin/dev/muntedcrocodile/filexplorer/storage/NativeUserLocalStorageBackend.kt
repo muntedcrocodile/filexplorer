@@ -7,6 +7,7 @@ import java.time.Instant
 /** Selected only by the explicit original-cohort factory, never a legacy delegate.
  * This first composition implements metadata/list/owned strong+private reads only. */
 internal class NativeUserLocalStorageBackend(private val io:NativeLocalIo,private val routes:LocalPrivateReadRouter):StorageBackend,OwnedIoInspection{
+    init{io.factoryBackend(this)}
     override val id="android-local-v1"
     override fun accepts(location:Location)=location is Location.Local
     override fun supportsOwnedStrictRead()=true
