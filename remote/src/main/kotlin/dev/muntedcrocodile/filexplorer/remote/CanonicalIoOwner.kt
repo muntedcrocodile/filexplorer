@@ -187,7 +187,7 @@ internal class CanonicalIoOwners(private val backendId: String, private val regi
                 }
             }
             catch(error: Throwable) {
-                signalClose()
+                requestStop(cancelActual = true)
                 withContext(NonCancellable) {
                     actual.join()
                     if(retire() is Outcome.Failed) error.addSuppressed(IllegalStateException("Actual canonical owner retained; retirement unconfirmed"))
@@ -201,7 +201,11 @@ internal class CanonicalIoOwners(private val backendId: String, private val regi
             }
             if(action != null) try { action() } catch (_: Throwable) { synchronized(state) { held.failed = true; failed() } }
         }
-        override fun signalClose() {
+        // Backend negative preflight uses this synchronous path for ALL its owners.
+        // A same-manager producer may only signal; cancelling its own dependency here
+        // would invalidate the explicit refusal before the caller can observe it.
+        override fun signalClose() = requestStop(cancelActual = CanonicalProducer.onThread()?.deniesManager(issuer) != true)
+        private fun requestStop(cancelActual: Boolean) {
             val pending = synchronized(state) {
                 if(phase == ObservedReadState.CLOSED) return
                 if(phase != ObservedReadState.CLOSE_FAILED) phase = ObservedReadState.CLOSING
@@ -209,11 +213,12 @@ internal class CanonicalIoOwners(private val backendId: String, private val regi
             }
             pending.second.forEach(::signal)
             pending.first?.start() // A retained LAZY task must settle its pre-effect gate too.
+            if(cancelActual)pending.first?.cancel() // Nonblocking request; actual join remains retirement authority.
         }
         @OptIn(ExperimentalCoroutinesApi::class)
         suspend fun retire(): Outcome<CanonicalIoRetirement> {
             if(currentCoroutineContext()[CanonicalProducer]?.deniesOwner(this)==true || CanonicalProducer.onThread()?.deniesOwner(this)==true) {
-                signalClose()
+                requestStop(cancelActual = false)
                 return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Canonical producer cannot join its actual dependency"))
             }
             // Check BEFORE NonCancellable changes the Job context. Joining from the
@@ -224,19 +229,19 @@ internal class CanonicalIoOwners(private val backendId: String, private val regi
                 var depth = 0
                 while (caller != null && depth++ < 64) {
                     if (caller === actual) {
-                        signalClose()
+                        requestStop(cancelActual = false)
                         return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Canonical producer cannot join itself"))
                     }
                     caller = caller.parent
                 }
                 if (caller != null) {
-                    signalClose()
+                    requestStop(cancelActual = false)
                     return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Canonical caller ancestry is unresolved"))
                 }
             }
             return withContext(NonCancellable) { closing.withLock {
             synchronized(state) { closedReceipt }?.let { return@withLock Outcome.Success(it) }
-            signalClose()
+            requestStop(cancelActual = true)
             synchronized(state) { task }?.join()
             // No producer/structured callback can acquire after this join. Do not hold state during IO.
             val held = synchronized(state) { resources.asReversed().toList() }

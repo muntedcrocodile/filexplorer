@@ -121,10 +121,18 @@ class CanonicalIoOwnerTest {
         try {
             val caller = launch {
                 owner.call {
-                    val actual = acquire({ opening.complete(Unit); allow.await(); DiskResource(FileChannel.open(path, StandardOpenOption.WRITE)) }, { it.close() })
-                    resource = actual
-                    actual.channel.write(ByteBuffer.wrap(byteArrayOf(5))); actual.channel.force(true)
-                    returnedAddress(returned); callback.complete(Unit)
+                    val pending=claim<DiskResource>({it.close()})
+                    opening.complete(Unit)
+                    // Model an actual provider/native result that can return after
+                    // cancellation. Capture INSIDE that protected producer, never
+                    // at a prompt-cancellable withContext return boundary.
+                    withContext(NonCancellable){
+                        allow.await()
+                        val actual=DiskResource(FileChannel.open(path,StandardOpenOption.WRITE))
+                        pending.capture(actual);resource=actual
+                        actual.channel.write(ByteBuffer.wrap(byteArrayOf(5)));actual.channel.force(true)
+                        returnedAddress(returned);callback.complete(Unit)
+                    }
                 }
             }
             withTimeout(3000) { opening.await() }
