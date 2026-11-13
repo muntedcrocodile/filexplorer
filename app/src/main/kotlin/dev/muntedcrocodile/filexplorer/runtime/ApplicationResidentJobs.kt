@@ -1,6 +1,7 @@
 package dev.muntedcrocodile.filexplorer.runtime
 
 import dev.muntedcrocodile.filexplorer.core.*
+import dev.muntedcrocodile.filexplorer.archives.ArchivePrivateContents
 import dev.muntedcrocodile.filexplorer.jobs.*
 import dev.muntedcrocodile.filexplorer.storage.*
 import kotlinx.coroutines.*
@@ -55,10 +56,13 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
         var opening:PrivateIoFileOpening?=null;private set
         var lock:PrivateIoFile?=null;private set
         var namespace:PrivateContentNamespace?=null;private set
+        private var directoryOpening:PrivateIoDirectoryOpening?=null
         fun initialize(parent:PrivateIoMember,index:Int,context:LocalStrictEvidenceContext){
             check(member==null)
             val selected=parent.child("owned-slot-$index",true){member=it}
             val owned=selected.claimFile("owner",PrivateIoFilePurpose.OWNER_LOCK){opening=it};lock=owned
+            val names=selected.listNames(4096){directoryOpening=it}
+            check(names.all{it=="owner"}){"Original archive slot content requires explicit recovery; no adoption"}
             val binding=selected.bindStore(owned,this)
             PrivateContentNamespace.openArchive(selected,binding,this,context){namespace=it}
         }
@@ -66,6 +70,12 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
     private val serial=Mutex();private val monitor=Any()
     private val leases=IdentityHashMap<Lease,Lease>()
     private val slots=ArrayList<ArchiveSlot>(4)
+    @Volatile private var archiveContents:ArchivePrivateContents?=null
+    internal fun archiveContents(actual:ApplicationInfrastructure.Borrow):ArchivePrivateContents {
+        owner.verifyBorrow(actual);check(phase=="READY")
+        return checkNotNull(archiveContents)
+    }
+    internal suspend fun closeArchiveContents():Outcome<Unit> = archiveContents?.closeAndJoin()?:Outcome.Success(Unit)
     @Volatile private var phase="NEW"
     private var custody:ApplicationJobCustody?=null
     private var primary:JobCustodyLease?=null
@@ -104,7 +114,9 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
                 // Store the actual slot BEFORE child/lock/namespace operations.
                 val archiveParent=actual.privateDirectories.getValue("archives")
                 repeat(4){index->ArchiveSlot().also{slots+=it}.initialize(archiveParent,index,context)}
-                port.archiveNamespaces(slots.map{checkNotNull(it.namespace)},proof)
+                val namespaces=slots.map{checkNotNull(it.namespace)}
+                ArchivePrivateContents.open(namespaces,{actual->check(archiveContents==null);archiveContents=actual})
+                port.archiveNamespaces(namespaces,proof)
                 val external=ArrayList<StorageBackend>()
                 val iterator=suppliedBackends().iterator()
                 while(iterator.hasNext()){

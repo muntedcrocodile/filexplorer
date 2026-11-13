@@ -1,0 +1,77 @@
+package dev.muntedcrocodile.filexplorer.runtime
+
+import dev.muntedcrocodile.filexplorer.archives.*
+import dev.muntedcrocodile.filexplorer.core.*
+import dev.muntedcrocodile.filexplorer.jobs.JobPolicy
+import java.util.IdentityHashMap
+
+/** Native metadata primary is Application-owned; a file generation gets only its
+ * actual registered view. Original actors stay reachable independently of UI delivery. */
+internal class ApplicationArchiveStore(private val owner:ApplicationInfrastructure) {
+    private val monitor=Any();private val construction=Any()
+    private var store:GateArchiveAdmissions?=null
+    private var opening:GateArchiveAdmissionOpening?=null
+    @Volatile private var phase="NEW"
+    private var primaryFailure:Throwable?=null
+    private val views=IdentityHashMap<View,View>()
+    private val actors=IdentityHashMap<RuntimeArchives,View>()
+    private inner class View(val generation:ApplicationInfrastructure.Generation):ArchiveAdmissionStore {
+        var closed=false
+        override val blocked:Boolean get()=observe(this){it.blocked}
+        override val poisoned:Boolean get()=observe(this){it.poisoned}
+        override val records:List<ArchiveAdmission> get()=observe(this){it.records}
+        override fun commit(next:List<ArchiveAdmission>)=operation(this){it.commit(next)}
+        override fun close()=synchronized(construction){synchronized(monitor){
+            if(!closed){check(actors.values.none{it===this}){"Original archive actor remains held"};check(views.remove(this)===this);closed=true}
+        }}
+    }
+    fun snapshot()=synchronized(monitor){opening}?.snapshot()
+    fun reopenReady()=synchronized(monitor){views.isEmpty()&&actors.isEmpty()&&(phase=="NEW"||(phase=="OPEN"&&opening?.snapshot()?.phase=="OPEN"))}
+    private fun borrow(actual:ApplicationInfrastructure.Borrow):View=synchronized(construction){
+        owner.verifyBorrow(actual);check(phase in setOf("NEW","OPEN"))
+        if(phase=="NEW"){
+            phase="OPENING"
+            try{
+                val original=GateArchiveAdmissions.open(actual.privateDirectories.getValue("archives")){partial->synchronized(monitor){check(opening==null);opening=partial}}
+                store=original;owner.verifyStore(actual.generation,original.binding,original);phase="OPEN"
+            }catch(primary:Throwable){primaryFailure=primary;phase="HELD";throw primary}
+        }
+        synchronized(monitor){check(views.size<16);View(actual.generation).also{views[it]=it}}
+    }
+    internal fun open(actual:ApplicationInfrastructure.Borrow,jobs:ApplicationResidentJobs.Lease,limits:ArchiveLimits,policy:JobPolicy,
+        retain:(RuntimeArchives)->Unit):RuntimeArchives {
+        owner.verifyBorrow(actual);owner.residentJobs.verifyLease(jobs,actual.generation)
+        val pool=owner.residentJobs.archiveContents(actual)
+        pool.setAdmissionBudget(limits.cacheBytes) // future admissions only; original held reservations remain counted
+        val view=borrow(actual)
+        // Constructors below are IO-free in native mode. Register the SAME returned
+        // actor before any foreign callback, operation or cancellable delivery.
+        val actor=RuntimeArchives(jobs.files,pool,limits,view,policy)
+        synchronized(monitor){check(views[view]===view&&actors.size<16);actors[actor]=view}
+        retain(actor)
+        return actor
+    }
+    internal fun retire(actual:RuntimeArchives){
+        val view=synchronized(monitor){checkNotNull(actors[actual])}
+        check(actual.locallyReleased()){"Actual archive actor has not completed typed retirement"}
+        synchronized(monitor){check(actors.remove(actual)===view)}
+        view.close()
+    }
+    private fun <T> observe(actual:View,action:(GateArchiveAdmissions)->T):T {
+        val original=synchronized(monitor){check(views[actual]===actual&&!actual.closed&&phase=="OPEN");checkNotNull(store)}
+        return action(original)
+    }
+    private fun <T> operation(actual:View,action:(GateArchiveAdmissions)->T):T=synchronized(construction){
+        owner.verifyGeneration(actual.generation);observe(actual,action)
+    }
+    internal fun inspectActors():List<RuntimeArchives> = synchronized(monitor){actors.keys.toList()}
+    fun requireGenerationReleased(actual:ApplicationInfrastructure.Generation)=synchronized(monitor){
+        check(views.keys.none{it.generation===actual}){"Original archive generation remains held"}
+    }
+    fun close():Outcome<Unit> = synchronized(construction){
+        if(phase=="NEW"||phase=="CLOSED"){phase="CLOSED";return@synchronized Outcome.Success(Unit)}
+        if(phase!="OPEN"||synchronized(monitor){views.isNotEmpty()||actors.isNotEmpty()})return@synchronized held()
+        try{checkNotNull(store).close();phase="CLOSED";Outcome.Success(Unit)}catch(primary:Throwable){primaryFailure=primary;phase="HELD";held()}
+    }
+    private fun held()=Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original Application archive resources remain held"))
+}

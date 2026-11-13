@@ -43,6 +43,7 @@ internal class ApplicationInfrastructure(
     internal val residentJobs=ApplicationResidentJobs(this)
     internal val residentWorkspace=ApplicationWorkspaceStore(this)
     internal val residentDrafts=ApplicationDraftStore(this)
+    internal val residentArchives=ApplicationArchiveStore(this)
     private val identity=UUID.randomUUID().toString()
     @Volatile private var phase="NEW"
     @Volatile private var rootOpening:RuntimeRootOpening?=null
@@ -61,8 +62,8 @@ internal class ApplicationInfrastructure(
     private var privateBootstrap:ApplicationPrivateLocal.Bootstrap?=null
     private var evidence:LocalStrictEvidenceContext?=null
     private var evidenceOpening:PrivateIoEvidenceOpening?=null
-    private enum class FinalStage { JOBS, STORES, HELPERS, REMOTES, CONNECTIONS, GATE, ROOT, DONE }
-    private var finalStage=FinalStage.JOBS
+    private enum class FinalStage { ARCHIVES, JOBS, STORES, HELPERS, REMOTES, CONNECTIONS, GATE, ROOT, DONE }
+    private var finalStage=FinalStage.ARCHIVES
     fun contextSnapshot():ApplicationPrivateContextSnapshot?=androidContext?.snapshot()
     fun snapshot()=InfrastructureSnapshot(phase,synchronized(monitor){generations.size},rootOpening?.snapshot(),
         RuntimeConnectionsOpeningSnapshot(identity,connectionOwner.inspect()),gateOpening?.snapshot())
@@ -141,6 +142,7 @@ internal class ApplicationInfrastructure(
         residentJobs.requireGenerationReleased(actual)
         residentWorkspace.requireGenerationReleased(actual)
         residentDrafts.requireGenerationReleased(actual)
+        residentArchives.requireGenerationReleased(actual)
         synchronized(monitor){check(actual.owner===this@ApplicationInfrastructure&&generations[actual]===actual&&!actual.releasing);actual.releasing=true}
         try{
             val lease=actual.serviceLease
@@ -191,11 +193,16 @@ internal class ApplicationInfrastructure(
         if(phase !in setOf("OPEN","WAITING_CHILDREN")||synchronized(monitor){generations.isNotEmpty()})return@withLock held()
         phase="CLOSING"
         try{
+            if(finalStage==FinalStage.ARCHIVES){
+                if(residentJobs.closeArchiveContents() is Outcome.Failed){phase="WAITING_CHILDREN";return@withLock held()}
+                finalStage=FinalStage.JOBS
+            }
             if(finalStage==FinalStage.JOBS){
                 if(residentJobs.closeAndJoin() is Outcome.Failed){phase="WAITING_CHILDREN";return@withLock held()}
                 finalStage=FinalStage.STORES
             }
             if(finalStage==FinalStage.STORES){
+                if(residentArchives.close() is Outcome.Failed){phase="HELD_CLOSE";return@withLock held()}
                 if(residentDrafts.close() is Outcome.Failed){phase="HELD_CLOSE";return@withLock held()}
                 if(residentWorkspace.close() is Outcome.Failed){phase="HELD_CLOSE";return@withLock held()}
                 finalStage=FinalStage.HELPERS

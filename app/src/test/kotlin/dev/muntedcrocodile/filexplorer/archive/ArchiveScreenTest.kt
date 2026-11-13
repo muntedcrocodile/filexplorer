@@ -21,6 +21,7 @@ class ArchiveScreenTest {
         val root=Files.createTempDirectory("native-archive-model-");val disk=DiskBackend()
         val keys=object:CredentialKeys{override fun create(id:String):SecretKey=error("No keys");override fun existing(id:String):SecretKey=error("No keys")}
         var admissionFault:(String)->Unit={}
+        var expectHeld=false
         val owner=ApplicationRuntimeOwner(RuntimeAssembly({root.resolve("private")},{listOf(disk)},{FileJobJournal(it.resolve("jobs"))},keys,admissionFault={admissionFault(it)}))
         val model=ArchiveScreenModel(owner)
         suspend fun source(path:Path)=disk.inspect(disk.location(path)).ok().let{SourceObject(it.location,it.evidence)}
@@ -29,7 +30,12 @@ class ArchiveScreenTest {
         suspend fun done(screen:ArchiveScreenHandle,action:Outcome<ArchiveActionHandle>):ArchiveActionSnapshot {val id=action.ok();return withTimeout(10000){model.states.first{it[screen]?.actions?.any{a->a.id==id&&!a.active}==true}.getValue(screen).actions.single{it.id==id}}}
         fun state(screen:ArchiveScreenHandle)=model.states.value.getValue(screen)
         suspend fun open(screen:ArchiveScreenHandle,format:ArchiveFormat=ArchiveFormat.ZIP,password:CharArray?=null)=done(screen,model.open(screen,ArchiveOpenOptions(format,ArchiveConsent.EXPLICIT_STAGING),password)).also{assertEquals(ArchiveActionPhase.SUCCEEDED,it.phase)}.session!!
-        suspend fun close(){model.states.value.keys.toList().forEach{model.close(it)};owner.shutdown();Files.walk(root).use{it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists)}}
+        suspend fun close(){
+            model.states.value.keys.toList().forEach{model.close(it)}
+            val retired=owner.shutdown()
+            if(retired is Outcome.Failed){retainedFixtures+=this;assertTrue("Unexpected actual archive owner retained",expectHeld)}
+            else{assertFalse("Held archive owner cannot claim retirement",expectHeld);Files.walk(root).use{it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists)}}
+        }
     }
     private suspend fun fixture(guarantee:MutationGuarantee=MutationGuarantee.CONDITIONAL,limits:ArchiveLimits=ArchiveLimits(),block:suspend CoroutineScope.(Fixture)->Unit)=coroutineScope{val f=Fixture(guarantee,limits);try{withTimeout(30000){block(f)}}finally{f.close()}}
     private fun zip(root:Path,names:List<Pair<String,ByteArray>> = listOf("dir/.café 雪" to "hello 雪".toByteArray(),"dir/%2F" to byteArrayOf(0,1,2),"root" to "root bytes".toByteArray())):Path= root.resolve("input.zip").also{p->ZipOutputStream(Files.newOutputStream(p)).use{zip->names.forEach{(name,data)->zip.putNextEntry(ZipEntry(name));zip.write(data);zip.closeEntry()}}}
@@ -74,6 +80,7 @@ class ArchiveScreenTest {
         f.done(h,f.model.preview(h,row,6,ArchivePreviewFormat.HEX,true));assertTrue(f.state(h).preview!!.complete);assertEquals("61 e9 9b aa 62",f.state(h).preview!!.text)
     }}
     @Test fun actualReaderCloseFailureRetainsSameConcreteOwnerAndNeverUpgradesFromLaterNoOp()=runBlocking{fixture{f->
+        f.expectHeld=true
         val h=f.screen(zip(f.root,listOf("text" to "real content".toByteArray())));f.open(h);val row=f.state(h).sessions.single().rows.single().handle
         f.disk.afterReadClose={throw java.io.IOException("private backend detail")}
         val failed=f.done(h,f.model.preview(h,row,3,ArchivePreviewFormat.HEX,true));assertEquals(ArchiveActionPhase.NEEDS_ATTENTION,failed.phase)
@@ -106,6 +113,7 @@ class ArchiveScreenTest {
         f.done(h,f.model.releaseOutput(h,output,true));assertTrue(f.state(h).resources.isEmpty())
     }}
     @Test fun defaultCopyRefusalRetainsExactOutputAndNeverSelectsCheckedOrAutoSubmits()=runBlocking{fixture{f->
+        f.expectHeld=true
         val input=Files.writeString(f.root.resolve("source"),"bytes");val runtime=f.runtime();val destination=Files.createDirectory(f.root.resolve("chosen"))
         val h=f.model.prepare().ok();val plan=ArchiveCreationPlan(listOf(CreationSource("entry",f.source(input))),ArchiveFormat.TAR,"new.tar",ArchiveConsent.EXPLICIT_STAGING,true)
         val output=f.done(h,f.model.create(h,plan)).output!!;assertTrue(runtime.withServices{files.jobs().ok()}.isEmpty())
@@ -167,6 +175,7 @@ class ArchiveScreenTest {
         f.done(h,f.model.releaseOutput(h,result.output!!));assertTrue(f.state(h).resources.isEmpty())
     }}
     @Test fun poisonedActualAdmissionRemainsUnknownWithConcreteOutputAndNoReplayOrCleanup()=runBlocking{fixture{f->
+        f.expectHeld=true
         val input=Files.writeString(f.root.resolve("source"),"actual bytes");val h=f.model.prepare().ok();val output=f.done(h,f.model.create(h,ArchiveCreationPlan(listOf(CreationSource("entry",f.source(input))),ArchiveFormat.TAR,"out.tar",ArchiveConsent.EXPLICIT_STAGING,true))).output!!
         val destination=Files.createDirectory(f.root.resolve("chosen"));val observed=f.disk.inspect(f.disk.location(destination)).ok();val binding=DirectoryBinding(DirectoryIdentity(observed.location,observed.evidence.objectToken!!))
         f.admissionFault={if(it=="before-rename")throw java.io.IOException("controlled admission write")}
@@ -226,6 +235,7 @@ class ArchiveScreenTest {
         assertEquals(2,f.state(h).selections.size)
     }}
     @Test fun callerCancellationSurvivesCloseFailureAndRetainsConcreteReaderForRetry()=runBlocking{fixture{f->
+        f.expectHeld=true
         val h=f.screen(zip(f.root,listOf("text" to "real bytes".toByteArray())));f.open(h);val row=f.state(h).sessions.single().rows.single().handle
         val entered=CompletableDeferred<Unit>();val release=CompletableDeferred<Unit>()
         f.disk.beforeRead={_,_->entered.complete(Unit);release.await()};f.disk.afterReadClose={throw java.io.IOException("controlled close failure")}
@@ -236,5 +246,6 @@ class ArchiveScreenTest {
         assertEquals(ArchiveActionPhase.NEEDS_ATTENTION,retry.phase)
         assertEquals(listOf(held),f.state(h).readerAttention) // Removing the fault hook cannot repair an attempted unknown close.
     }}
+    companion object{private val retainedFixtures=mutableListOf<Fixture>()}
     private fun List<OwnedArchiveResource>.okCount(session:String)=any{it.id==session}
 }

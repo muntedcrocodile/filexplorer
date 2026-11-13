@@ -8,23 +8,39 @@ import kotlinx.coroutines.sync.withLock
 import java.nio.file.Path
 import java.util.UUID
 
+data class NativeArchiveRuntimeFacts(val id:String,val sessions:Outcome<ArchiveNativeCustodySnapshot>,
+    val outputs:Outcome<ArchiveCreationCustodySnapshot>,val pool:Outcome<ArchivePrivateSnapshot>)
 enum class OwnedArchiveKind { SESSION, OUTPUT }
 data class OwnedArchiveResource(val id: String, val kind: OwnedArchiveKind, val submissionHeld: Boolean, val cleanupId: ArchiveCleanupId? = null)
 
 /** Explicit archive acquisitions only. Unknown retained cache is not adopted or deleted.
  * Live outputs are identified by opaque handles; user-content IO remains FileWorkspace. */
-class RuntimeArchives internal constructor(
-    private val files: FileWorkspace, root: Path, private val limits: ArchiveLimits,
-    admissionFault: (String) -> Unit = {},
-    private val policy: dev.muntedcrocodile.filexplorer.jobs.JobPolicy,
+class RuntimeArchives private constructor(
+    private val files:FileWorkspace,private val limits:ArchiveLimits,
+    private val policy:dev.muntedcrocodile.filexplorer.jobs.JobPolicy,
+    private val admissions:ArchiveAdmissionStore,private val service:ArchiveService,
+    private val creator:ArchiveCreator,private val nativePool:ArchivePrivateContents?,
 ) {
-    private val admissions = ArchiveAdmissions(root, admissionFault)
-    private val service = ArchiveService(files, root, limits)
-    private val creator = ArchiveCreator(files, root, limits)
+    internal constructor(files:FileWorkspace,root:Path,limits:ArchiveLimits,admissionFault:(String)->Unit={},
+        policy:dev.muntedcrocodile.filexplorer.jobs.JobPolicy):this(files,limits,policy,
+        ArchiveAdmissions(root,admissionFault),ArchiveService(files,root,limits),ArchiveCreator(files,root,limits),null)
+    internal constructor(files:FileWorkspace,pool:ArchivePrivateContents,limits:ArchiveLimits,
+        admissions:ArchiveAdmissionStore,policy:dev.muntedcrocodile.filexplorer.jobs.JobPolicy):this(files,limits,policy,
+        admissions,ArchiveService(files,pool,limits),ArchiveCreator(files,pool,limits),pool)
+    private val identity=UUID.randomUUID().toString()
+    internal fun nativeFacts(limit:Int)=NativeArchiveRuntimeFacts(identity,inspectNativeSessions(limit),inspectNativeOutputs(limit),inspectNativePool(limit))
+    /** Independent immutable issuer observations remain available while runtime IO is blocked. */
+    fun inspectNativeSessions(limit:Int=100)=service.inspectNativeSessions(limit)
+    fun inspectNativeOutputs(limit:Int=100)=creator.inspectNativeOutputs(limit)
+    fun inspectNativePool(limit:Int=100)=nativePool?.inspect(limit)
+        ?:Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original native archive pool unavailable"))
+    internal fun locallyReleased()=closed
     private val sessions = linkedMapOf<String, ArchiveSession>()
     private val outputs = linkedMapOf<String, PreparedArchiveOutput>()
     private val mutex = Mutex()
-    private var closed = false
+    @Volatile private var closed = false
+    @Volatile private var stopping = false
+    private val sessionCalls=java.util.IdentityHashMap<ArchiveSession,Int>()
     private val observedJobs = mutableMapOf<String, JobId>()
     private val attempted = linkedMapOf<String, ArchiveAdmission>()
     private val protected = mutableSetOf<String>()
@@ -32,6 +48,7 @@ class RuntimeArchives internal constructor(
     val retentionPoisoned: Boolean get() = admissions.poisoned
     private fun available(newWork: Boolean = false) {
         if (closed) throw RuntimeUnavailable()
+        if(newWork&&stopping)throw RuntimeUnavailable()
         if (newWork && admissions.blocked) throw ArchiveException(ArchiveCode.JOB_GUARANTEE_GAP)
     }
     private fun mutable() { available(); if (admissions.poisoned) throw RuntimeUnavailable() }
@@ -49,20 +66,21 @@ class RuntimeArchives internal constructor(
         mutable()
         releaseUnsubmittedLocked(id)
     } }
-    private fun releaseUnsubmittedLocked(id: String): Outcome<Unit> {
+    private suspend fun releaseUnsubmittedLocked(id: String): Outcome<Unit> {
         if (submissionHeld(id))
             return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Submitted output retained; reconcile its actual job"))
         val output = outputs[id] ?: return Outcome.Failed(Failure(FailureCode.NOT_FOUND, "Owned unsubmitted output not found"))
         // A failed close keeps the concrete owner discoverable for explicit retry.
-        output.close(); outputs.remove(id); return Outcome.Success(Unit)
+        output.closeContent(); outputs.remove(id); return Outcome.Success(Unit)
     }
     /** These records remain readable even when admission persistence is poisoned. They describe
      * actual process-owned cleanup, never adoption authority for a reconstructed cache path. */
     suspend fun cleanupAttention(): List<RetainedArchiveCleanup> = withContext(Dispatchers.IO) { mutex.withLock {
-        available(); java.util.Collections.unmodifiableList(service.retainedCleanupFailures().toList())
+        available(); if(nativePool==null)java.util.Collections.unmodifiableList(service.retainedCleanupFailures().toList()) else emptyList()
     } }
     suspend fun retryCleanup(id: ArchiveCleanupId): Outcome<Unit> = withContext(NonCancellable + Dispatchers.IO) { mutex.withLock {
         available()
+        if(nativePool!=null)return@withLock Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Native archive disposition uses its original output owner"))
         val live = outputs.entries.singleOrNull { (_, value) -> (value as? PrivateExtractionTree)?.cleanupId == id }
         // Do not expose a lower-level shortcut around the exact output's submission hold.
         if (admissions.poisoned || live?.let { submissionHeld(it.key) } == true ||
@@ -97,8 +115,12 @@ class RuntimeArchives internal constructor(
         val ownedPassword = copyPassword(password)
         try { return withContext(Dispatchers.IO) { mutex.withLock {
             available(true); check(sessions.size + outputs.size < 32)
-            val acquired = service.open(container, expected, format, consent, ownedPassword)
-            val id = UUID.randomUUID().toString(); sessions[id] = acquired; id
+            val id=UUID.randomUUID().toString()
+            if(nativePool!=null){
+                val evidence=expected?:throw ArchiveException(ArchiveCode.UNSUPPORTED)
+                service.openStrict(StrictReadRequest(SourceObject(container,evidence),limits.compressedBytes+1),format,consent,ownedPassword){actual->sessions[id]=actual}
+            }else sessions[id]=service.open(container,expected,format,consent,ownedPassword)
+            id
         } } } finally { ownedPassword?.fill('\u0000') }
     }
     /** Explicit separate child acquisition: materialization charges the unchanged parent ledger;
@@ -118,7 +140,7 @@ class RuntimeArchives internal constructor(
                     sessions[id] = child!!; registered = true; id
                 } catch (primary: Throwable) {
                     if (!registered) withContext(NonCancellable + Dispatchers.IO) {
-                        try { child?.close(); child = null } catch (_: Throwable) {
+                        try { child?.closeContent(); child = null } catch (_: Throwable) {
                             // Keep the concrete failed owner inspectable, never adopt a pathname.
                             sessions[UUID.randomUUID().toString()] = child!!; registered = true
                             primary.addSuppressed(ArchiveException(ArchiveCode.ATTENTION))
@@ -129,9 +151,16 @@ class RuntimeArchives internal constructor(
             } }
         } finally { ownedPassword?.fill('\u0000') }
     }
-    internal suspend fun <T> withSession(id: String, action: suspend ArchiveSession.() -> T): T = withContext(Dispatchers.IO) { mutex.withLock {
-        available(); val session = sessions[id] ?: throw RuntimeUnavailable(); action(session)
-    } }
+    internal suspend fun <T> withSession(id:String,action:suspend ArchiveSession.()->T):T=withContext(Dispatchers.IO){
+        val actual=mutex.withLock{
+            available();val original=sessions[id]?:throw RuntimeUnavailable()
+            val calls=sessionCalls[original]?:0;check(calls<64);sessionCalls[original]=calls+1;original
+        }
+        try{action(actual)}finally{withContext(NonCancellable){mutex.withLock{
+            val calls=checkNotNull(sessionCalls[actual]);check(calls>0)
+            if(calls==1)sessionCalls.remove(actual)else sessionCalls[actual]=calls-1
+        }}}
+    }
     suspend fun members(id: String): List<ArchiveMember> = withSession(id) {
         val result = ArrayList<ArchiveMember>(); list { result += it }; result
     }
@@ -166,15 +195,46 @@ class RuntimeArchives internal constructor(
         val output = outputs[id] ?: throw RuntimeUnavailable()
         (output as? PrivateExtractionTree)?.report ?: throw ArchiveException(ArchiveCode.UNSUPPORTED)
     } }
-    suspend fun closeSession(id: String) = withContext(Dispatchers.IO) { mutex.withLock { available(); sessions[id]?.let { it.close(); sessions.remove(id) }; Unit } }
-    suspend fun create(inputs: List<CreationSource>, format: ArchiveFormat, outputName: String, consent: ArchiveConsent, password: CharArray? = null): String {
-        val ownedInputs = inputs.take(limits.entries + 1)
-        val ownedPassword = copyPassword(password)
-        try { return withContext(Dispatchers.IO) { mutex.withLock {
-            available(true); check(sessions.size + outputs.size < 32)
-            val output = creator.create(ownedInputs, format, outputName, consent, ownedPassword)
-            val id = UUID.randomUUID().toString(); outputs[id] = output; id
-        } } } finally { ownedPassword?.fill('\u0000') }
+    suspend fun closeSession(id:String)=withContext(Dispatchers.IO){mutex.withLock{
+        available();sessions[id]?.let{actual->check((sessionCalls[actual]?:0)==0){"Original archive view is still borrowed"};actual.closeContent();sessions.remove(id)};Unit
+    }}
+    suspend fun create(inputs:List<CreationSource>,format:ArchiveFormat,outputName:String,consent:ArchiveConsent,password:CharArray?=null):String {
+        val ownedPassword=copyPassword(password)
+        try{
+            val ownedInputs=ownedApplicationList(inputs,limits.entries)
+            return withContext(Dispatchers.IO){mutex.withLock{
+                available(true);check(sessions.size+outputs.size<32)
+                val id=UUID.randomUUID().toString()
+                if(nativePool!=null){
+                    val strict=ownedInputs.map{CreationReadSource.Strict(it.rawName,StrictReadRequest(it.source,limits.memberBytes+1))}
+                    creator.createOwned(strict,format,outputName,consent,ownedPassword){actual->outputs[id]=actual}
+                }else outputs[id]=creator.create(ownedInputs,format,outputName,consent,ownedPassword)
+                id
+            }}
+        }finally{ownedPassword?.fill('\u0000')}
+    }
+    suspend fun createOwned(inputs:List<CreationReadSource>,format:ArchiveFormat,outputName:String,consent:ArchiveConsent,password:CharArray?=null):String {
+        val ownedPassword=copyPassword(password)
+        try{
+            val ownedInputs=ownedApplicationList(inputs,limits.entries)
+            return withContext(Dispatchers.IO){mutex.withLock{
+                available(true);check(nativePool!=null&&sessions.size+outputs.size<32)
+                val id=UUID.randomUUID().toString()
+                creator.createOwned(ownedInputs,format,outputName,consent,ownedPassword){actual->outputs[id]=actual}
+                id
+            }}
+        }finally{ownedPassword?.fill('\u0000')}
+    }
+    suspend fun openObserved(request:ObservedReadRequest,format:ArchiveFormat,consent:ArchiveConsent,password:CharArray?=null):String {
+        val ownedPassword=copyPassword(password)
+        try{
+            val owned=request.owned()
+            return withContext(Dispatchers.IO){mutex.withLock{
+                available(true);check(nativePool!=null&&sessions.size+outputs.size<32)
+                val id=UUID.randomUUID().toString()
+                service.openObserved(owned,format,consent,ownedPassword){actual->sessions[id]=actual};id
+            }}
+        }finally{ownedPassword?.fill('\u0000')}
     }
     /** Exact request is committed before external admission. Never promise an actual job ID before
      * submit returns it. This method never auto-selects CHECKED or weakens a save guarantee. */
@@ -182,6 +242,7 @@ class RuntimeArchives internal constructor(
         val ownedBinding = binding.copy(descendants = binding.descendants.toList())
         return withContext(Dispatchers.IO) { mutex.withLock {
         mutable()
+        if(nativePool!=null)return@withLock Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Native archive Copy requires the original managed catalog consumer bridge"))
         if (admissions.records.any { it.id == id }) return@withLock Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Output already has an admission; reconcile rather than resubmit"))
         val output = outputs[id] ?: return@withLock Outcome.Failed(Failure(FailureCode.NOT_FOUND, "Owned archive output not found"))
         val request = output.prepareCopy(destination, ownedBinding)
@@ -226,21 +287,39 @@ class RuntimeArchives internal constructor(
         if (job?.state != JobState.COMPLETED || job.items.any { it.state != ItemState.COMPLETED })
             return@withLock Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Archive copy has not completed; output retained"))
         withContext(NonCancellable) {
-            update(record.copy(phase = AdmissionPhase.RELEASING)); live.close(); outputs.remove(id)
+            update(record.copy(phase = AdmissionPhase.RELEASING)); live.closeContent(); outputs.remove(id)
             admissions.commit(admissions.records.filter { it.id != id }); protected.remove(id); attempted.remove(id); observedJobs.remove(id)
         }
         Outcome.Success(Unit)
     } }
     /** Engine must already be quiesced. Prepared/submitted/uncertain inputs remain on disk with
      * durable evidence, block new work after reopen, and are never silently adopted or removed. */
-    internal suspend fun shutdown() = withContext(NonCancellable + Dispatchers.IO) { mutex.withLock {
-        if (closed) return@withLock
-        closed = true
-        var failed = false
-        for (session in sessions.values) try { session.close() } catch (_: Throwable) { failed = true }
-        sessions.clear()
-        for ((id, output) in outputs) if (!admissions.poisoned && id !in protected && admissions.records.none { it.id == id }) try { output.close() } catch (_: Throwable) { failed = true }
-        outputs.clear(); admissions.close()
-        if (failed) throw RuntimeUnavailable()
-    } }
+    internal suspend fun shutdown(){
+        if(runtimeRetirementDependency())throw RuntimeUnavailable()
+        withContext(NonCancellable+Dispatchers.IO){mutex.withLock{
+            if(closed)return@withLock
+            check(sessionCalls.isEmpty()){"Original archive view calls must settle before shutdown"}
+            stopping=true
+            var primary:Throwable?=null
+            fun failed(actual:Throwable){if(primary==null)primary=actual else primary!!.addSuppressed(actual)}
+            // Independent output disposition precedes session closure; an actual
+            // session cannot positively retire while its returned output is live.
+            for((id,output) in outputs.toList()){
+                if(submissionHeld(id))continue
+                try{output.closeContent();outputs.remove(id)}catch(error:Throwable){failed(error)}
+            }
+            for((id,session) in sessions.toList()){
+                if((sessionCalls[session]?:0)!=0){failed(RuntimeUnavailable());continue}
+                try{session.closeContent();sessions.remove(id)}catch(error:Throwable){failed(error)}
+            }
+            if(nativePool!=null){
+                try{if(creator.quiesceNativeOutputs() is Outcome.Failed)failed(RuntimeUnavailable())}catch(error:Throwable){failed(error)}
+                try{if(service.closeNativeSessionsAndJoin() is Outcome.Failed)failed(RuntimeUnavailable())}catch(error:Throwable){failed(error)}
+            }
+            if(outputs.isNotEmpty()||sessions.isNotEmpty()||sessionCalls.isNotEmpty())failed(RuntimeUnavailable())
+            primary?.let{throw it}
+            if(nativePool==null)admissions.close() // Native primary/view belongs to original Application registry.
+            closed=true
+        }}
+    }
 }

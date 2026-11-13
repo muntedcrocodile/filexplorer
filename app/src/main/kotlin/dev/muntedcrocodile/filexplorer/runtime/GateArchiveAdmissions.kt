@@ -101,7 +101,7 @@ internal class GateArchiveAdmissions private constructor(private val member:Priv
                 while(offset<bytes.size){val n=file.read(offset.toLong(),bytes,offset,minOf(32768,bytes.size-offset));check(n>0);offset+=n}
                 require(file.read(size,ByteArray(1))==-1);image=bytes
             }
-            records=ArchiveAdmissions.decode(checkNotNull(image))
+            records=own(ArchiveAdmissions.decode(checkNotNull(image)))
         }
         blocked=unknown||records.isNotEmpty()
     }

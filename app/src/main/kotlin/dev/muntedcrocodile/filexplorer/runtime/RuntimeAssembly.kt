@@ -168,8 +168,13 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                     }?:FileWorkspaceStore(private.directory("workspace")).also{actual->owned.add("workspace-store"){actual.close()}}
                     val workspace = WorkspaceController.open(files, store, configuration.workspace, terminal = terminals?.driver).value()
                     owned.remove("workspace-store"); owned.add("workspace") { workspace.shutdown() }; checkpoint("workspace")
-                    val archives = RuntimeArchives(files, private.directory("archives"), configuration.archives, admissionFault, configuration.jobs)
-                    owned.add("archives") { archives.shutdown() }; checkpoint("archives")
+                    val archives = if(residentManagedJobs){
+                        val rootOwner=checkNotNull(infrastructure)
+                        rootOwner.residentArchives.open(checkNotNull(infrastructureBorrow),checkNotNull(generationJobs),configuration.archives,configuration.jobs){actual->
+                            owned.add("archives"){actual.shutdown();rootOwner.residentArchives.retire(actual)}
+                        }
+                    }else RuntimeArchives(files,private.directory("archives"),configuration.archives,admissionFault,configuration.jobs).also{actual->owned.add("archives"){actual.shutdown()}}
+                    checkpoint("archives")
                     val lease:JobCustodyLease
                     if(resident!=null){
                         lease=resident.primaryLease();checkpoint("jobs")
@@ -233,7 +238,7 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
     /** Concrete actual original custody is retained intentionally by the resident engine.
      * This never excuses held file-generation tasks, IO or failed partial initialization. */
     internal fun permitsResidentReopen()=residentManagedJobs&&infrastructure?.let{
-        it.permitsBorrow()&&it.residentJobs.reopenReady(jobCustody)&&it.residentWorkspace.reopenReady()&&it.residentDrafts.reopenReady()
+        it.permitsBorrow()&&it.residentJobs.reopenReady(jobCustody)&&it.residentWorkspace.reopenReady()&&it.residentDrafts.reopenReady()&&it.residentArchives.reopenReady()
     }==true
     private fun requireReleasedWorkspaceOpening(){
         if(workspaceOpening?.snapshot()?.phase?.let{it!="CLOSED"}==true)throw RuntimeUnavailable()

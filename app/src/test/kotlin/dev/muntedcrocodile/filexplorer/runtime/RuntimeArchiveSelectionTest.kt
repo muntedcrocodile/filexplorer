@@ -17,12 +17,17 @@ import javax.crypto.SecretKey
 
 class RuntimeArchiveSelectionTest {
     private fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error("Fixture failure: ${failure.code}")}
-    private suspend fun fixture(fault:(String)->Unit={},block:suspend(ApplicationRuntime,Path,DiskBackend)->Unit){
+    private suspend fun fixture(fault:(String)->Unit={},expectHeld:Boolean=false,block:suspend(ApplicationRuntime,Path,DiskBackend)->Unit){
         val root=Files.createTempDirectory("runtime-archive-selection-");val disk=DiskBackend()
         val keys=object:CredentialKeys{override fun create(id:String):SecretKey=error("No implicit crypto");override fun existing(id:String):SecretKey=error("No implicit crypto")}
         val owner=ApplicationRuntimeOwner(RuntimeAssembly({root.resolve("private")},{listOf(disk)},{FileJobJournal(it.resolve("actual-journal"))},keys,admissionFault=fault))
-        try{withTimeout(15_000){block(owner.open().ok(),root,disk)}}finally{owner.shutdown().ok();Files.walk(root).use{it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists)}}
+        try{withTimeout(15_000){block(owner.open().ok(),root,disk)}}finally{
+            val retired=owner.shutdown()
+            if(retired is Outcome.Failed){retainedOwners+=owner;assertTrue("Unexpected retained archive fixture owner",expectHeld)}
+            else{assertFalse("Held archive owner must not claim shutdown success",expectHeld);Files.walk(root).use{it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists)}}
+        }
     }
+    companion object{private val retainedOwners=mutableListOf<ApplicationRuntimeOwner>()}
     private fun zip(root:Path,symlink:Boolean=false):Path {
         val file=root.resolve("input.zip")
         ZipOutputStream(Files.newOutputStream(file)).use{out->for(name in if(symlink)listOf("link")else listOf("dir/.café 雪","dir/sub/%2F","other")){out.putNextEntry(ZipEntry(name));out.write("real member bytes".toByteArray());out.closeEntry()}}
@@ -60,7 +65,7 @@ class RuntimeArchiveSelectionTest {
         }
         assertFalse(Files.walk(root.resolve("private/archives")).use{paths->paths.anyMatch{it.fileName.toString().startsWith("archive-")}})
     }}
-    @Test fun heldOutputCannotBypassReconciliationThroughLowerCleanupRouteAndReportTypeIsExplicit()=runBlocking{fixture{runtime,root,disk->
+    @Test fun heldOutputCannotBypassReconciliationThroughLowerCleanupRouteAndReportTypeIsExplicit()=runBlocking{fixture(expectHeld=true){runtime,root,disk->
         val source=Files.writeString(root.resolve("source"),"real source bytes");val entry=disk.inspect(disk.location(source)).ok()
         val destination=Files.createDirectory(root.resolve("destination"));val parent=disk.inspect(disk.location(destination)).ok()
         runtime.withServices{
@@ -76,7 +81,7 @@ class RuntimeArchiveSelectionTest {
     }}
     @Test fun poisonedAdmissionKeepsStatusReadableAndBlocksEveryLowerCleanupRoute()=runBlocking{
         var armed=false
-        fixture(fault={if(armed&&it=="before-rename")throw java.io.IOException("Owned admission fault")}){runtime,root,disk->
+        fixture(fault={if(armed&&it=="before-rename")throw java.io.IOException("Owned admission fault")},expectHeld=true){runtime,root,disk->
             val input=Files.writeString(root.resolve("source"),"unchanged actual bytes");val source=disk.inspect(disk.location(input)).ok()
             val destination=Files.createDirectory(root.resolve("destination"));val parent=disk.inspect(disk.location(destination)).ok()
             runtime.withServices{

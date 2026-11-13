@@ -109,6 +109,12 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
     fun inspectRootOpening(): RuntimeRootOpeningSnapshot? = assembler.rootOpeningSnapshot
     fun inspectConnectionsOpening(): RuntimeConnectionsOpeningSnapshot? = assembler.connectionsOpeningSnapshot
     fun inspectInfrastructure(): InfrastructureSnapshot? = assembler.infrastructure?.snapshot()
+    fun inspectArchiveAdmissionOpening():GateArchiveAdmissionFacts?=assembler.infrastructure?.residentArchives?.snapshot()
+    fun inspectNativeArchives(limit:Int=100):Outcome<List<NativeArchiveRuntimeFacts>> {
+        if(limit !in 1..1000)return Outcome.Failed(Failure(FailureCode.INVALID_INPUT,"Invalid archive inspection limit"))
+        val owner=assembler.infrastructure?:return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Native archive ownership unavailable"))
+        return Outcome.Success(java.util.Collections.unmodifiableList(owner.residentArchives.inspectActors().map{it.nativeFacts(limit)}))
+    }
     fun inspectHelperJournalOpening():dev.muntedcrocodile.filexplorer.terminal.ssh.HelperMemberJournalFacts?=assembler.infrastructure?.helperOpeningSnapshot()
     fun inspectPrivateContext():ApplicationPrivateContextSnapshot? = assembler.infrastructure?.contextSnapshot()
     fun inspectJobJournalOpening(): OwnedFileJournalFacts? = assembler.jobJournalOpeningSnapshot
