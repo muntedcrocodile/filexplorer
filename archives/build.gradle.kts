@@ -25,6 +25,11 @@ tasks.register("resolveArchivesDependencies") {
  doLast { configurations.filter { it.isCanBeResolved && (it.name.endsWith("CompileClasspath") || it.name.endsWith("RuntimeClasspath")) }.forEach { it.incoming.resolutionResult.allComponents { } } }
 }
 android.testOptions.unitTests.all { test -> test.doFirst { test.systemProperty("archive.test.classpath", test.classpath.asPath) } }
+// Same actual Linux JNI used by storage tests; this does not execute Android code.
+tasks.withType<Test>().configureEach {
+ dependsOn(":storage:compileNoReplaceHost")
+ jvmArgs("-Djava.library.path=${project(":storage").layout.buildDirectory.dir("native-host").get().asFile.absolutePath}")
+}
 tasks.register("verifyArchiveCodecConvergence") {
  val graphs=listOf("debugRuntimeClasspath", "debugAndroidTestRuntimeClasspath", "debugUnitTestRuntimeClasspath").associateWith { name ->
   configurations.getByName(name).incoming.artifactView {

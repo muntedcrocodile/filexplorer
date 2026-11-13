@@ -73,28 +73,7 @@ class ArchiveSession internal constructor(private val workspace:FileWorkspace,pr
   rows.add(ArchiveMember(rows.size,Location.Archive(container,name),dir,size,supported,EntryMetadata(mode=mode,modified=modified)))
  }
  private fun zipPreflight() {
-  FileChannel.open(file).use { ch ->
-   val size=ch.size();val tail=ByteBuffer.allocate(minOf(size,65557).toInt()).order(ByteOrder.LITTLE_ENDIAN)
-   ch.position(size-tail.capacity());while(tail.hasRemaining())if(ch.read(tail)<0)reject(ArchiveCode.CORRUPT_OR_PASSWORD)
-   val a=tail.array();val i=(a.size-22 downTo 0).firstOrNull{tail.getInt(it)==0x06054b50 && it+22+(tail.getShort(it+20).toInt() and 65535)==a.size}?:reject(ArchiveCode.CORRUPT_OR_PASSWORD)
-   val count=tail.getShort(i+10).toInt() and 65535
-   if(tail.getInt(i+4)!=0||(tail.getShort(i+8).toInt() and 65535)!=count||count>budget.limits.entries||count==65535||(i>=20&&tail.getInt(i-20)==0x07064b50))reject(ArchiveCode.UNSUPPORTED)
-   val length=tail.getInt(i+12).toLong() and 0xffffffffL;val offset=tail.getInt(i+16).toLong() and 0xffffffffL
-   if(length>4194304||offset>size||length>size-offset)reject(ArchiveCode.LIMIT)
-   if(offset+length!=size-tail.capacity()+i)reject(ArchiveCode.UNSUPPORTED)
-   val cd=ByteBuffer.allocate(length.toInt()).order(ByteOrder.LITTLE_ENDIAN)
-   ch.position(offset);while(cd.hasRemaining())if(ch.read(cd)<0)reject(ArchiveCode.CORRUPT_OR_PASSWORD)
-   var at=0
-   repeat(count) {
-    if(at>cd.capacity()-46||cd.getInt(at)!=0x02014b50)reject(ArchiveCode.CORRUPT_OR_PASSWORD)
-    val name=cd.getShort(at+28).toInt() and 65535;val extra=cd.getShort(at+30).toInt() and 65535;val comment=cd.getShort(at+32).toInt() and 65535
-    if(name==0||cd.getShort(at+34).toInt()!=0||cd.getInt(at+20)==-1||cd.getInt(at+24)==-1||cd.getInt(at+42)==-1)reject(ArchiveCode.UNSUPPORTED)
-    val record=46L+name+extra+comment
-    if(record>cd.capacity()-at)reject(ArchiveCode.CORRUPT_OR_PASSWORD)
-    at+=record.toInt()
-   }
-   if(at!=cd.capacity())reject(ArchiveCode.UNSUPPORTED)
-  }
+  FileChannel.open(file).use {ZipGuard.header(it,budget.limits){budget.check()}}
  }
  private fun zip():ZipFile {zipPreflight();return ZipFile(file.toFile(),password).also{if(it.isSplitArchive)reject(ArchiveCode.UNSUPPORTED)}}
  private fun seven(operation:Budget):SevenZFile {

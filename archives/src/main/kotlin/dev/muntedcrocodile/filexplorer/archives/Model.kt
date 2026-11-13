@@ -31,7 +31,8 @@ internal class Budget private constructor(private val shared:Shared,private val 
  }
  val limits get()=shared.limits
  fun forOperation(job:Job?)=Budget(shared,job)
- fun codecOperation()=shared.codec.forOperation {job?.ensureActive();shared.deadline()}
+ fun codecOperation(ownedCheckpoint:()->Unit={})=shared.codec.forOperation {job?.ensureActive();shared.deadline();ownedCheckpoint()}
+ val deadlineNanos:Long get()=shared.end
  fun check(n:Long=0) {
   job?.ensureActive()
   try {shared.codec.recordExternalWork(n)}catch(_:org.apache.commons.compress.archivers.sevenz.SevenZReadBudget.LimitException){reject(ArchiveCode.LIMIT)}
