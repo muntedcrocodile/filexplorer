@@ -59,6 +59,7 @@ internal object JournalCodec {
     fun encode(jobs: List<WorkJob>, version: Int = 10): ByteArray = encodeImage(JobJournalImage(jobs, emptyList()), version)
     fun encodeImage(image: JobJournalImage, version: Int = 10): ByteArray {
         val jobs = image.jobs
+        require(version>=14||image.effects.all{it.request is JobRemoteIoRequest&&(it.returnedAddress==null||it.returnedAddress is Location.Remote)}) {"Cannot drop Local IO effects or cross-context returned facts into an older envelope"}
         require(version >= 13 || image.managedTrees.isEmpty()) { "Cannot drop the original tree catalog" }
         require(version >= 13 || jobs.none { it.plan?.nodes?.any { node -> node.targetMetadata != null || node.sourceSha256 != null } == true }) { "Cannot drop original tree destination metadata intent or source hash" }
         require(version >= 12 || jobs.none { (it.request as? OperationRequest.Copy)?.destinationRawName != null }) { "Cannot drop explicit Copy output name" }
@@ -68,7 +69,7 @@ internal object JournalCodec {
         require(version >= 9 || image.managedInputs.isEmpty()) { "Cannot drop managed catalog into an older schema" }
         require(version >= 5 || jobs.none { it.request.observedPathConsent() != null }) { "Cannot drop observed-path authority into an older schema" }
         require(version >= 6 || jobs.none(::hasV6Facts)) { "Cannot discard v6 interpretation/stream facts" }
-        require(version in 3..13) // v3/v4 writers retained for exact migration regression fixtures only.
+        require(version in 3..14) // v3/v4 writers retained for exact migration regression fixtures only.
         require(version >= 7 || jobs.none(::hasV7Facts)) { "Cannot discard v7 owned method/interpretation authority" }
         require(version >= 8 || jobs.none(::hasV8Facts)) { "Cannot discard v8 parent-risk consent" }
         validate(jobs)
@@ -116,7 +117,8 @@ internal object JournalCodec {
                 managedInput(v.original)
                 instant(v.receipt.acceptedAt);instant(v.receipt.completedAt)
             }
-            if(version>=11)list(image.effects,::remoteEffect)
+            if(version>=14)list(image.effects,::ioEffect)
+            else if(version>=11)list(image.effects){remoteEffect(it.remoteOnly())}
             if(version>=13)list(image.managedTrees,::managedTree)
         } }.toByteArray()
         require(payload.size <= 64 * 1024 * 1024 - 32) { "Job journal size limit reached" }
@@ -133,7 +135,7 @@ internal object JournalCodec {
         return In(DataInputStream(ByteArrayInputStream(payload))).run {
             val version = n()
             this.version = version
-            require(version in 1..13) { "Unsupported journal version" }
+            require(version in 1..14) { "Unsupported journal version" }
             val requiresEffects=if(version>=12)b()else version>=11
             val jobs = list {
                 val id = JobId(s()); val request = request(version); val guarantee = MutationGuarantee.valueOf(s()); val state = JobState.valueOf(s())
@@ -170,7 +172,8 @@ internal object JournalCodec {
                 val original=managedInput()
                 ManagedDisposedHistory(original,ManagedInputDiscardReceipt(original.ref,requireNotNull(original.sha256),requireNotNull(original.sizeBytes),instant(),instant(),original.jobId))
             } else emptyList()
-            val effects=if(version>=11)boundedList(100_000,::remoteEffect)else emptyList()
+            val effects=if(version>=14)boundedList(100_000,::ioEffect)
+                else if(version>=11)boundedList(100_000){remoteEffect().ioRecord()}else emptyList()
             val trees=if(version>=13)boundedList(4096,::managedTree)else emptyList()
             require(input.available() == 0); require(jobs.map { it.id }.distinct().size == jobs.size)
             validate(jobs)
@@ -344,6 +347,31 @@ internal object JournalCodec {
             opt(r.resume){evidence(it.expected);l(it.offset);digest(it.prefixSha256)}
             opt(v.returnedAddress,::location);b(v.localRetirementConfirmed);b(v.executionScopeJoined)
         }
+        fun ioEffect(v:JobIoEffectRecord){
+            when(val r=v.request){
+                is JobRemoteIoRequest->{
+                    n(0);s(v.unit);s(v.job.value);s(v.item.value);s(v.entry);s(v.backendId);s(v.transportOwner)
+                    s(r.kind);location(r.location);opt(r.expected,::evidence);opt(r.offsetBytes,::l)
+                    opt(r.rawName,::s);opt(r.creationKind){s(it.name)};opt(r.operationId,::s)
+                    opt(r.stage){s(it.backendId);s(it.operationId);location(it.location);evidence(it.initialEvidence)}
+                    opt(r.resume){evidence(it.expected);l(it.offset);digest(it.prefixSha256)}
+                    opt(v.returnedAddress,::location);b(v.localRetirementConfirmed);b(v.executionScopeJoined)
+                }
+                is JobLocalIoRequest->{
+                    n(1);s(v.unit);s(v.job.value);s(v.item.value);s(v.entry);s(v.backendId);s(v.transportOwner)
+                    s(r.kind);location(r.location);opt(r.expected,::evidence);opt(r.offsetBytes,::l);opt(r.rawName,::s)
+                    opt(r.creationKind){s(it.name)};opt(r.operationId,::s)
+                    opt(r.stage){s(it.backendId);s(it.operationId);location(it.location);evidence(it.initialEvidence)}
+                    opt(r.resume){evidence(it.expected);l(it.offset);digest(it.prefixSha256)}
+                    opt(r.parent,::binding)
+                    opt(r.destination){when(it){DestinationExpectation.Absent->n(0);is DestinationExpectation.Existing->{n(1);evidence(it.expected)}}}
+                    opt(r.guarantee){s(it.name)};opt(r.mode){n(it.bits)};opt(r.uid,::n);opt(r.gid,::n);opt(r.modified,::instant)
+                    opt(r.linkTarget){when(it){is LinkTarget.Symbolic->{n(0);s(it.rawTarget)};is LinkTarget.Hard->{n(1);source(it.source)}}}
+                    opt(r.published,::source)
+                    opt(v.returnedAddress,::location);b(v.localRetirementConfirmed);b(v.executionScopeJoined)
+                }
+            }
+        }
         fun managedTree(v:ManagedTreeRecord) {
             s(v.ref.value);s(v.phase.name);source(v.root);s(v.manifestSha256);n(v.nodeCount);l(v.regularBytes);opt(v.job){s(it.value)}
             list(v.reads){read->n(read.node);val r=read.actual;s(r.scopeId);s(r.phase.name);l(r.cap);opt(r.readId){s(it.value)};l(r.observedBytes);l(r.readCalls);b(r.eofObserved)}
@@ -441,6 +469,27 @@ internal object JournalCodec {
             val request=JobRemoteIoRequest(s(),location() as Location.Remote,opt(::evidence),opt(::l),opt(::s),opt{CreationKind.valueOf(s())},opt(::s),
                 opt{StagedObject(s(),s(),location(),evidence())},opt{ResumePoint(evidence(),l(),digest())}).owned()
             return JobRemoteEffectRecord(unit,job,item,entry,backend,owner,request,opt{location() as Location.Remote},flag(),flag()).owned()
+        }
+        fun ioEffect():JobIoEffectRecord=when(n()){
+            0->{
+                val unit=s();val job=JobId(s());val item=ItemId(s());val entry=s();val backend=s();val owner=s()
+                val request=JobRemoteIoRequest(s(),location() as Location.Remote,opt(::evidence),opt(::l),opt(::s),opt{CreationKind.valueOf(s())},opt(::s),
+                    opt{StagedObject(s(),s(),location(),evidence())},opt{ResumePoint(evidence(),l(),digest())}).owned()
+                JobIoEffectRecord(unit,job,item,entry,backend,owner,request,opt(::location),flag(),flag()).owned()
+            }
+            1->{
+                val unit=s();val job=JobId(s());val item=ItemId(s());val entry=s();val backend=s();val owner=s()
+                val kind=s();val at=location() as Location.Local;val expected=opt(::evidence);val offset=opt(::l);val name=opt(::s)
+                val creation=opt{CreationKind.valueOf(s())};val operation=opt(::s)
+                val stage=opt{StagedObject(s(),s(),location(),evidence())};val resume=opt{ResumePoint(evidence(),l(),digest())}
+                val parent=opt(::binding);val destination=opt{when(n()){0->DestinationExpectation.Absent;1->DestinationExpectation.Existing(evidence());else->error("Invalid destination expectation")}}
+                val guarantee=opt{MutationGuarantee.valueOf(s())};val mode=opt{PosixMode(n())};val uid=opt(::n);val gid=opt(::n);val modified=opt(::instant)
+                val link=opt{when(n()){0->LinkTarget.Symbolic(s());1->LinkTarget.Hard(source());else->error("Invalid Local link target")}}
+                val published=opt(::source)
+                val request=JobLocalIoRequest(kind,at,expected,offset,name,creation,operation,stage,resume,parent,destination,guarantee,mode,uid,gid,modified,link,published).owned()
+                JobIoEffectRecord(unit,job,item,entry,backend,owner,request,opt(::location),flag(),flag()).owned()
+            }
+            else->error("Invalid IO effect request family")
         }
         fun evidence() = ObjectEvidence(opt(::s), opt(::s), metadata(::l), metadata(::instant))
         fun location(): Location = locationAt(0)

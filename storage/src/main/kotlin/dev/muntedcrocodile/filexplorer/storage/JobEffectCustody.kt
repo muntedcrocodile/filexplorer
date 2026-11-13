@@ -9,11 +9,11 @@ import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 
 /** Complete original canonical call facts. These values grant no transport or cleanup authority. */
-data class JobRemoteIoRequest(val kind:String,val location:Location.Remote,val expected:ObjectEvidence?=null,
+data class JobRemoteIoRequest(override val kind:String,override val location:Location.Remote,val expected:ObjectEvidence?=null,
     val offsetBytes:Long?=null,val rawName:String?=null,val creationKind:CreationKind?=null,
-    val operationId:String?=null,val stage:StagedObject?=null,val resume:ResumePoint?=null){
-    val hasEffect:Boolean get()=kind in setOf("CREATE","STAGE","WRITE","REPLACE","RENAME","DELETE")
-    fun owned():JobRemoteIoRequest{
+    val operationId:String?=null,val stage:StagedObject?=null,val resume:ResumePoint?=null):JobIoRequest{
+    override val hasEffect:Boolean get()=kind in setOf("CREATE","STAGE","WRITE","REPLACE","RENAME","DELETE")
+    override fun owned():JobRemoteIoRequest{
         require(kind in setOf("INSPECT","PROPERTIES","PROTECTION","PARENT","CAPABILITIES","LIST","READ","CREATE","STAGE","WRITE","RELEASE_STAGE","REFUSAL_VALIDATION","REPLACE","RENAME","DELETE"))
         var units=0
         fun text(v:String){require(v.length<=16384);units=Math.addExact(units,v.length);require(units<=262144)}
@@ -108,7 +108,7 @@ class JobEffectSession private constructor(private val member:PrivateIoMember,pr
     internal fun member(actual:JobEffectBackendMember,backend:StorageBackend)=synchronized(monitor){
         check(!closed&&!failed&&members[backend]===actual&&actual.backend===backend)
     }
-    internal fun register(use:JobEffectUse,actual:JobEffectBackendMember,slot:OwnedIoRegistry.Slot,request:JobRemoteIoRequest,
+    internal fun register(use:JobEffectUse,actual:JobEffectBackendMember,slot:OwnedIoRegistry.Slot,request:JobIoRequest,
         acknowledgement:()->Unit):JobEffectEntry{
         val frozen=request.owned();require(checkNotNull(actual.registry).containsActual(slot))
         return synchronized(monitor){
@@ -117,8 +117,9 @@ class JobEffectSession private constructor(private val member:PrivateIoMember,pr
             JobEffectEntry(this,use,actual,slot,frozen,acknowledgement).also{use.entries[it]=it}
         }
     }
-    internal fun returned(entry:JobEffectEntry,address:Location.Remote){
-        val frozen=JobRemoteIoRequest("INSPECT",address).owned().location
+    internal fun returned(entry:JobEffectEntry,address:Location){
+        val frozen=if(entry.request is JobRemoteIoRequest&&address is Location.Remote)
+            JobRemoteIoRequest("INSPECT",address).owned().location else ownedIoReturnedAddress(address)
         synchronized(monitor){check(!closed&&entry.use.entries[entry]===entry);check(entry.returned==null||entry.returned==frozen);entry.returned=frozen}
     }
     internal fun locallyRetired(entry:JobEffectEntry,receipt:OwnedIoRegistry.ClosedSlotReceipt){synchronized(monitor){
@@ -130,7 +131,10 @@ class JobEffectSession private constructor(private val member:PrivateIoMember,pr
     /** Exact actual execution scope must have joined. persist must be the engine's original
      * full-image native journal save; no callback or snapshot can substitute for that source. */
     suspend fun publish(actualOwner:Any,use:JobEffectUse,actualScope:Job,
-        persist:suspend(List<JobRemoteEffectRecord>)->Unit):Outcome<Unit>{
+        persist:suspend(List<JobRemoteEffectRecord>)->Unit):Outcome<Unit> =
+        publishIo(actualOwner,use,actualScope){records->persist(Collections.unmodifiableList(records.map{it.remoteOnly()}))}
+    suspend fun publishIo(actualOwner:Any,use:JobEffectUse,actualScope:Job,
+        persist:suspend(List<JobIoEffectRecord>)->Unit):Outcome<Unit>{
         require(actualOwner===this.actualOwner)
         val records=synchronized(monitor){
             check(!closed&&!failed&&units[use.ticket]===use&&use.scope===actualScope&&actualScope.isCompleted&&!use.publishing)
@@ -235,9 +239,9 @@ class CapturedJobEffectUse internal constructor(private val session:JobEffectSes
             forwardedReservations+onEffectReserved)
         return withContext(ForwardedJobEffectUse(call)){action()}
     }
-    fun reserve(actualBackend:StorageBackend,actualSlot:OwnedIoRegistry.Slot,request:JobRemoteIoRequest,
+    fun reserve(actualBackend:StorageBackend,actualSlot:OwnedIoRegistry.Slot,request:JobIoRequest,
         onMetadataAcknowledged:()->Unit):JobEffectEntry = reserve(actualBackend,actualSlot,request,onMetadataAcknowledged,{})
-    fun reserve(actualBackend:StorageBackend,actualSlot:OwnedIoRegistry.Slot,request:JobRemoteIoRequest,
+    fun reserve(actualBackend:StorageBackend,actualSlot:OwnedIoRegistry.Slot,request:JobIoRequest,
         onMetadataAcknowledged:()->Unit,retainActualEntry:(JobEffectEntry)->Unit):JobEffectEntry{
         require(member.backend===actualBackend)
         val callbacks=listOf(onMetadataAcknowledged)+if(request.hasEffect)forwardedAcknowledgements else emptyList()
@@ -252,12 +256,12 @@ class CapturedJobEffectUse internal constructor(private val session:JobEffectSes
     }
 }
 class JobEffectEntry internal constructor(private val session:JobEffectSession,internal val use:JobEffectUse,
-    internal val member:JobEffectBackendMember,internal val slot:OwnedIoRegistry.Slot,internal val request:JobRemoteIoRequest,
+    internal val member:JobEffectBackendMember,internal val slot:OwnedIoRegistry.Slot,internal val request:JobIoRequest,
     internal val acknowledgement:()->Unit){
     internal val registry=checkNotNull(member.registry)
     private val id=UUID.randomUUID().toString()
-    internal var localRetired=false;internal var returned:Location.Remote?=null
-    fun returnedAddress(actual:Location.Remote)=session.returned(this,actual)
+    internal var localRetired=false;internal var returned:Location?=null
+    fun returnedAddress(actual:Location)=session.returned(this,actual)
     fun localRetirementConfirmed(receipt:OwnedIoRegistry.ClosedSlotReceipt)=session.locallyRetired(this,receipt)
-    internal fun record()=JobRemoteEffectRecord(use.unit,use.job,use.item,id,member.backend.id,slot.id.value,request,returned,localRetired,true).owned()
+    internal fun record()=JobIoEffectRecord(use.unit,use.job,use.item,id,member.backend.id,slot.id.value,request,returned,localRetired,true).owned()
 }

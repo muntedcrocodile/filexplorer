@@ -22,7 +22,7 @@ class DurableJobEngine private constructor(
     private val registry: BackendRegistry, private val journal: JobJournal, private val policy: JobPolicy,
     initial: List<WorkJob>, initialInputs: List<ManagedInputRecord> = emptyList(),
     managedFactory: ManagedInputFactory? = null, initialDisposed: List<ManagedDisposedHistory> = emptyList(),
-    private val effectFactory:JobEffectFactory?=null, initialEffects:List<JobRemoteEffectRecord> = emptyList(),
+    private val effectFactory:JobEffectFactory?=null, initialEffects:List<JobIoEffectRecord> = emptyList(),
     initialTrees:List<ManagedTreeRecord> = emptyList(),
 ) : JobControlPort {
     private val mutex = Mutex()
@@ -264,7 +264,7 @@ class DurableJobEngine private constructor(
                         job.items.filter { it.snapshot.state !in settledItems }.forEach { it.snapshot = it.snapshot.copy(state = ItemState.CANCELLED) }
                     }
                 }
-                journal.save(JournalCodec.encodeImage(JobJournalImage(records, managed, image.disposedInputs,image.effects,image.requiresEffectCustody,trees),if(trees.isNotEmpty()||records.any{it.plan?.nodes?.any{node->node.targetMetadata!=null}==true})13 else if(image.jobs.any{(it.request as? OperationRequest.Copy)?.destinationRawName!=null})12 else if(effects!=null||image.effects.isNotEmpty())11 else 10))
+                journal.save(JournalCodec.encodeImage(JobJournalImage(records, managed, image.disposedInputs,image.effects,image.requiresEffectCustody,trees),if(image.effects.any{it.request is JobLocalIoRequest||it.returnedAddress!=null&&it.returnedAddress !is Location.Remote})14 else if(trees.isNotEmpty()||records.any{it.plan?.nodes?.any{node->node.targetMetadata!=null}==true})13 else if(image.jobs.any{(it.request as? OperationRequest.Copy)?.destinationRawName!=null})12 else if(effects!=null||image.effects.isNotEmpty())11 else 10))
                 DurableJobEngine(registry, journal, policy, records, managed, factory, image.disposedInputs,effects,image.effects,trees).also {
                     opened = it
                     onOwnerOpened(it) // synchronous custody publication BEFORE native catalog/wake/return
@@ -291,7 +291,7 @@ class DurableJobEngine private constructor(
         if (!permitClosingCapture || unusable) requireUsable()
         val canonical = records.mapValues { canonicalOperationRequest(it.value.request) }
         val addresses = addressKeys()
-        try { journal.save(JournalCodec.encodeImage(JobJournalImage(records.values.toList(), managedInputs.values.toList(), disposedInputs.toList(),effectRecords.values.toList(),effectFactory!=null,managedTrees.values.toList()),if(managedTrees.isNotEmpty()||records.values.any{it.plan?.nodes?.any{node->node.targetMetadata!=null}==true})13 else if(records.values.any{(it.request as? OperationRequest.Copy)?.destinationRawName!=null})12 else if(effectFactory!=null||effectRecords.isNotEmpty())11 else 10)) }
+        try { journal.save(JournalCodec.encodeImage(JobJournalImage(records.values.toList(), managedInputs.values.toList(), disposedInputs.toList(),effectRecords.values.toList(),effectFactory!=null,managedTrees.values.toList()),if(effectRecords.values.any{it.request is JobLocalIoRequest||it.returnedAddress!=null&&it.returnedAddress !is Location.Remote})14 else if(managedTrees.isNotEmpty()||records.values.any{it.plan?.nodes?.any{node->node.targetMetadata!=null}==true})13 else if(records.values.any{(it.request as? OperationRequest.Copy)?.destinationRawName!=null})12 else if(effectFactory!=null||effectRecords.isNotEmpty())11 else 10)) }
         catch (e: Exception) { if (workerFailure == null) workerFailure = e; unusable = true; observedStreams.abortAll(); throw JournalFault(e) }
         committedRequests = canonical; confirmedAddresses = addresses
         confirmedDispositions = dispositionReceipts(managedInputs.values.toList(),disposedInputs)
@@ -870,7 +870,7 @@ class DurableJobEngine private constructor(
     }
     private suspend fun publishEffectUnit(use:JobEffectUse,execution:Job):Outcome<Unit> = effectPublication.withLock{
         val actual=checkNotNull(effectSession)
-        val answer=actual.publish(effectIssuer,use,execution){facts->mutex.withLock{
+        val answer=actual.publishIo(effectIssuer,use,execution){facts->mutex.withLock{
             for(value in facts){
                 val before=effectRecords[value.entry]
                 if(before!=null)require(before.copy(returnedAddress=value.returnedAddress,
@@ -901,7 +901,7 @@ class DurableJobEngine private constructor(
             held?.let{Outcome.Failed(it)}?:Outcome.Success(Unit)
         }
     }
-    suspend fun inspectJobEffects(id:JobId,limit:Int=100):Outcome<List<JobRemoteEffectRecord>> = mutex.withLock{
+    suspend fun inspectJobEffects(id:JobId,limit:Int=100):Outcome<List<JobIoEffectRecord>> = mutex.withLock{
         if(limit !in 1..1000)return@withLock Outcome.Failed(Failure(FailureCode.INVALID_INPUT,"Invalid effect history bound"))
         Outcome.Success(java.util.Collections.unmodifiableList(confirmedEffects.filter{it.job==id}.take(limit)))
     }
