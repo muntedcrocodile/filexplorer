@@ -1,0 +1,129 @@
+package dev.muntedcrocodile.filexplorer.editor
+
+import dev.muntedcrocodile.filexplorer.core.*
+import dev.muntedcrocodile.filexplorer.jobs.*
+import dev.muntedcrocodile.filexplorer.storage.*
+import kotlinx.coroutines.*
+import org.junit.Assert.*
+import org.junit.Test
+import java.nio.file.Files
+import java.time.Instant
+import java.util.UUID
+
+/** Actual native managed journal/readers plus controlled host target and draft records.
+ * The sidecar map below is a test fixture, not the production App persistence factory. */
+class ManagedObservedSaveTest {
+    private fun <T> Outcome<T>.ok(): T = when(this) { is Outcome.Success -> value; is Outcome.Failed -> error(failure.toString()) }
+    private inner class Fixture {
+        val root = Files.createTempDirectory("managed-editor-save-")
+        val target = Files.writeString(root.resolve("target"), "old text")
+        val privateRoot = Files.createDirectory(root.resolve("private"))
+        val gate = PrivateIoGate.open {}
+        val member = gate.enrollRoot(privateRoot) {}
+        val context = gate.initializeEvidence {}
+        val journal = OwnedFileJobJournal.open(member) {}
+        val disk = DiskBackend()
+        val targetPort = ObservedSaveDiskBackend(disk,target).apply { reportAccess=false }
+        var nativeLocal: StorageBackend? = null
+        var genericPrivateCalls=0
+        fun isPrivate(location:Location) = location is Location.Local && location.navigationPath.value.startsWith(privateRoot.toString()+"/")
+        val port = object:StorageBackend by targetPort {
+            override fun supportsPrivateOwnedStrictRead() = nativeLocal?.supportsPrivateOwnedStrictRead()==true
+            override suspend fun openReadPrivateOwnedStrict(request:StrictReadRequest,admission:PrivateReadAdmission,retain:(OwnedStrictRead)->Unit) =
+                checkNotNull(nativeLocal).openReadPrivateOwnedStrict(request,admission,retain)
+            override suspend fun inspect(location:Location):Outcome<DirectoryEntry> {
+                if(isPrivate(location)){genericPrivateCalls++;return Outcome.Failed(Failure(FailureCode.DENIED,"No generic private metadata"))}
+                return targetPort.inspect(location)
+            }
+            override suspend fun openRead(location:Location,expected:ObjectEvidence?,offset:Long):Outcome<ContentReader> {
+                if(isPrivate(location)){genericPrivateCalls++;return Outcome.Failed(Failure(FailureCode.DENIED,"No generic private reads"))}
+                return targetPort.openRead(location,expected,offset)
+            }
+        }
+        val registry=BackendRegistry(listOf(port))
+        lateinit var engine:DurableJobEngine
+        lateinit var files:OwnedReadDiskWorkspace
+        lateinit var editor:EditorService
+        val actualDrafts=FileDraftStore(root.resolve("drafts"))
+        val prepared=mutableMapOf<String,PreparedManagedInput>()
+        val inputs=mutableMapOf<String,PrivateEditorInput>()
+        val authorities=mutableMapOf<String,EditorInputAuthority>()
+        var forgetAdmission=false
+        var draft:DraftId by kotlin.properties.Delegates.notNull()
+        suspend fun open() {
+            var held:ManagedContentCatalogSession?=null
+            engine=DurableJobEngine.openManaged(registry,OwnedJobJournal(journal),journal.managedInputs(context,{held=it},{ready->
+                assertSame(held,ready)
+                val routes=LocalPrivateReadRouter.create(gate,context);routes.register(ready)
+                nativeLocal=LocalStorageBackend.configuredPrivateOnly(gate,context,routes)
+            }))
+            files=OwnedReadDiskWorkspace(disk,BackendFileWorkspace(registry,engine)).apply { reportAccess=false }
+            val store=object:DraftStore by actualDrafts {
+                override suspend fun stageOwned(bytes:ByteArray,retain:(OwnedEditorInput)->Unit):PrivateEditorInput {
+                    val id=UUID.randomUUID().toString()
+                    var state=EditorInputSnapshot(id,EditorInputPhase.PREPARING,bytes.size.toLong(),null,false,null)
+                    val owner=object:OwnedEditorInput { override fun snapshot()=state }
+                    retain(owner) // Actual composite before native preparation/task/CREATE.
+                    val actual=files.prepareManagedInput(bytes) {}.ok()
+                    val input=PrivateEditorInput(id,actual.seal.source.location,sha(bytes),bytes.size.toLong())
+                    prepared[id]=actual;inputs[id]=input
+                    state=state.copy(phase=EditorInputPhase.SEALED,input=input)
+                    return input
+                }
+                override fun managedInput(input:PrivateEditorInput)=if(forgetAdmission)null else prepared[input.id]?.also { require(inputs[input.id]==input) }
+                override suspend fun validate(input:PrivateEditorInput) {
+                    require(inputs[input.id]==input)
+                    val actual=files.inspectManagedInput(checkNotNull(prepared[input.id])).ok()
+                    require(actual.source.location==input.location&&actual.sizeBytes==input.bytes&&actual.sha256==input.digest.hex)
+                }
+                override suspend fun recordInputAuthority(authority:EditorInputAuthority) {
+                    DraftPersistenceCodec.validateAuthorityTransition(authorities[authority.input.id],authority,checkNotNull(inputs[authority.input.id]))
+                    authorities[authority.input.id]=authority
+                }
+                override suspend fun inputAuthority(inputId:String)=authorities[inputId]
+                override fun privateInputFacts()=authorities.values.map { DraftPersistenceCodec.inputAuthorityFacts(it,false) }
+                override suspend fun release(input:PrivateEditorInput) { error("No implicit managed input deletion") }
+            }
+            editor=EditorService(files,store)
+            val row=files.observation(disk.location(target))
+            draft=editor.openObservedDraft(ObservedReadRequest(ObservedPathSource(row.location,PathObservation.from(row)),Instant.EPOCH,1024)).ok()
+            editor.edit(draft,TextRange(0,3),"new").ok()
+        }
+        suspend fun choice():ObservedPathConsent {
+            val row=files.observation(disk.location(target));val parent=files.inspect(disk.location(root)).ok()
+            return ObservedPathConsent(listOf(ObservedPathSource(row.location,PathObservation.from(row))),ObservedPathDirectory(parent.location,PathObservation.from(parent)),Instant.EPOCH,ObservedPathLimits(maxBytes=4096))
+        }
+        suspend fun close() {
+            editor.close();engine.shutdown();gate.closeAndJoin().ok()
+            root.toFile().deleteRecursively()
+        }
+    }
+    @Test fun originalManagedInputUsesAtomicJobAdmissionWithoutGenericPrivateInspectOrRead()=runBlocking {
+        val f=Fixture();f.open()
+        try {
+            val prepared=f.editor.prepareObservedSave(f.draft,SavePolicy.EXPLICIT_NON_ATOMIC_RISK,f.choice()).ok()
+            assertTrue(prepared.submitOriginalInput(f.files,prepared.request) is Outcome.Failed)
+            assertTrue(f.files.submit(prepared.request) is Outcome.Failed)
+            assertTrue(f.files.jobs().ok().isEmpty())
+            f.editor.submitObservedSave(prepared) { request -> prepared.submitOriginalInput(f.files,request) }.ok()
+            withTimeout(10_000) { while(f.files.managedInputs().ok().single().phase!=ManagedPreparationPhase.FROZEN)delay(2) }
+            val completed=f.editor.reconcileSave(f.draft).ok()
+            assertEquals(SaveState.COMPLETED,completed.save!!.state)
+            assertEquals("new text",Files.readString(f.target));assertEquals(0,f.genericPrivateCalls)
+            assertEquals(1,f.files.jobs().ok().size)
+            assertTrue(prepared.submitOriginalInput(f.files,prepared.request) is Outcome.Failed)
+            assertEquals(1,f.files.jobs().ok().size)
+        } finally { f.close() }
+    }
+    @Test fun missingOriginalManagedAdmissionCannotFallbackToPrivatePathInspection()=runBlocking {
+        val f=Fixture();f.open()
+        try {
+            val prepared=f.editor.prepareObservedSave(f.draft,SavePolicy.EXPLICIT_NON_ATOMIC_RISK,f.choice()).ok()
+            f.forgetAdmission=true
+            var entered=false
+            assertTrue(f.editor.submitObservedSave(prepared){entered=true;f.files.submit(it)} is Outcome.Failed)
+            assertFalse(entered);assertEquals("old text",Files.readString(f.target))
+            assertEquals(0,f.genericPrivateCalls);assertTrue(f.files.jobs().ok().isEmpty())
+        } finally { f.close() }
+    }
+}

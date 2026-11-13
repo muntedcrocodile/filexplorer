@@ -38,6 +38,8 @@ interface DraftStore : Closeable {
     /** Separate retained preparation seam. Legacy stage is never assumed delivery-safe. */
     suspend fun stageOwned(bytes: ByteArray, retain: (OwnedEditorInput) -> Unit): PrivateEditorInput =
         fail(FailureCode.UNSUPPORTED, "Owned private editor staging unavailable")
+    /** Original live catalog-issued value only. Persisted IDs/paths cannot reconstruct it. */
+    fun managedInput(input: PrivateEditorInput): PreparedManagedInput? = null
     fun inputPreparations(): List<EditorInputSnapshot> = emptyList()
     fun supportsInputLedger():Boolean = false
     suspend fun recordInputAuthority(authority:EditorInputAuthority):Unit = fail(FailureCode.UNSUPPORTED,"Private input ledger unavailable")

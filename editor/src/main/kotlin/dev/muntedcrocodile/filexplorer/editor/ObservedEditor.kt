@@ -76,10 +76,13 @@ class ObservedSaveAuthorization private constructor(val readId: ObservedReadId,
  * is discarded. It never auto-submits, selects CHECKED or promises an actual queue record. */
 class PreparedObservedSave internal constructor(internal val issuer: Any, val token: String,
     val draft: DraftId, val request: OperationRequest.ReplaceContent, val inputSource: SourceObject,
-    internal val attempt: SaveAttempt) {
+    internal val attempt: SaveAttempt, internal val managedInput: PreparedManagedInput?,
+    private val originalFiles: FileWorkspace) {
     internal val used = java.util.concurrent.atomic.AtomicBoolean(false)
     internal val gatewayEntered = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile internal var committed = false
+    @Volatile internal var gatewayActive = false
+    private val originalSubmitEntered = java.util.concurrent.atomic.AtomicBoolean(false)
     val draftRevision:Long get()=attempt.draftRevision
     val inputId:String get()=attempt.input.id
     val inputBytes:Long get()=attempt.input.bytes
@@ -87,5 +90,14 @@ class PreparedObservedSave internal constructor(internal val issuer: Any, val to
     val policy:SavePolicy get()=attempt.policy
     /** Own service only; copied request/read consumers are NOT excluded by this fact. */
     val wasAttemptedByService:Boolean get()=used.get()
+    /** Executes only from this preparation's actual service admission callback. The App
+     * places its original invocation witness around this call, never a copied request. */
+    suspend fun submitOriginalInput(files: FileWorkspace, exactRequest: OperationRequest.ReplaceContent): Outcome<JobId> {
+        if (!committed || !used.get() || !gatewayEntered.get() || !gatewayActive || files !== originalFiles || exactRequest != request)
+            return Outcome.Failed(Failure(FailureCode.CHANGED, "Original editor service admission is not active"))
+        if (!originalSubmitEntered.compareAndSet(false,true))
+            return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Original editor input submission already attempted"))
+        return managedInput?.let { files.submitManagedInput(request, it) } ?: files.submit(request)
+    }
     override fun toString() = "PreparedObservedSave(token=$token, draft=$draft)"
 }

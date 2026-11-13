@@ -43,7 +43,7 @@ internal class EditorObservedAdmission(private val custody:ApplicationJobCustody
             if(hold is Outcome.Failed){update(EditorAdmissionPhase.UNKNOWN);return hold}
             held=true
             val returned=withContext(JobAdmissionCapture(attempted={custody.captureAttempt(lease,prepared.token,it)},
-                rejected={custody.captureRefusal(lease,prepared.token,it)})) { services.files.submit(request) }
+                rejected={custody.captureRefusal(lease,prepared.token,it)})) { prepared.submitOriginalInput(services.files,request) }
             if(returned is Outcome.Success){
                 custody.returned(lease,prepared.token,returned.value)
                 update(EditorAdmissionPhase.SUBMITTING,returned.value) // returned is not final saved acknowledgement

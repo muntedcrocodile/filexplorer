@@ -400,19 +400,31 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
             if (sealed.phase != EditorInputPhase.SEALED || sealed.input != input || sealed.expectedBytes != input.bytes || input.location !is Location.Local)
                 fail(FailureCode.UNSUPPORTED, "Private stage lacks a sealed actual Local input; no remote/path fallback")
             store.validate(input)
-            val actual = workspace.inspect(input.location).get()
-            if (actual.location != input.location || actual.metadata.type != Metadata.Reported(EntryType.REGULAR_FILE) ||
-                actual.evidence.objectToken.isNullOrBlank() || actual.evidence.revisionToken.isNullOrBlank() ||
-                actual.evidence.sizeBytes.valueOrNull() != input.bytes)
-                fail(FailureCode.UNSUPPORTED, "Private input lacks actual positive Local file evidence")
-            store.validate(input)
-            val after = workspace.inspect(input.location).get()
-            if (after.location != input.location || after.evidence != actual.evidence) fail(FailureCode.CHANGED, "Private immutable input changed during evidence capture")
-            val authorization = ObservedSaveAuthorization.owned(origin.read.id,frozen,SourceObject(actual.location,actual.evidence))
+            val managed = store.managedInput(input)
+            val inputSource = if (managed != null) {
+                val seal = managed.seal
+                if (seal.source.location != input.location || seal.sizeBytes != input.bytes ||
+                    input.digest.algorithm != ChecksumAlgorithm.SHA256 || seal.sha256 != input.digest.hex)
+                    fail(FailureCode.CHANGED, "Original managed input seal differs from the staged bytes")
+                store.validate(input) // Actual store validates SAME retained native producer, no generic reopen.
+                if (store.managedInput(input) !== managed) fail(FailureCode.CHANGED, "Original managed input issuer changed")
+                seal.source
+            } else {
+                val actual = workspace.inspect(input.location).get()
+                if (actual.location != input.location || actual.metadata.type != Metadata.Reported(EntryType.REGULAR_FILE) ||
+                    actual.evidence.objectToken.isNullOrBlank() || actual.evidence.revisionToken.isNullOrBlank() ||
+                    actual.evidence.sizeBytes.valueOrNull() != input.bytes)
+                    fail(FailureCode.UNSUPPORTED, "Private input lacks actual positive Local file evidence")
+                store.validate(input)
+                val after = workspace.inspect(input.location).get()
+                if (after.location != input.location || after.evidence != actual.evidence) fail(FailureCode.CHANGED, "Private immutable input changed during evidence capture")
+                SourceObject(actual.location,actual.evidence)
+            }
+            val authorization = ObservedSaveAuthorization.owned(origin.read.id,frozen,inputSource)
             val attempt = SaveAttempt(input,SourceObject(target.location,target.expected.evidence),record.revision,policy,SaveState.PREPARED,
                 observedAuthorization = authorization)
             val request = OperationRequest.ReplaceContent(attempt.source,input.location,false,authorization.consent)
-            val prepared = PreparedObservedSave(saveIssuer,token,id,request,authorization.inputSource,attempt)
+            val prepared = PreparedObservedSave(saveIssuer,token,id,request,authorization.inputSource,attempt,managed,workspace)
             preparedObserved[token] = prepared // actual retained before durable commit/return delivery
             withContext(NonCancellable) { retainInputAuthority(EditorInputAuthority.prepared(record,attempt));commit(record.copy(save = attempt)); prepared.committed = true }
             prepared
@@ -432,9 +444,16 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
         val record = load(prepared.draft)
         if (record.save != prepared.attempt || !prepared.used.compareAndSet(false,true)) fail(FailureCode.AMBIGUOUS_OUTCOME, "Prepared save already attempted or changed; never replay")
         store.validate(prepared.attempt.input)
-        val input = workspace.inspect(prepared.inputSource.location).get()
-        if (input.location != prepared.inputSource.location || input.evidence != prepared.inputSource.expected)
-            fail(FailureCode.CHANGED, "Original private input evidence changed before admission")
+        val managed = store.managedInput(prepared.attempt.input)
+        if (managed !== prepared.managedInput) fail(FailureCode.CHANGED, "Original managed input admission is unavailable; no path adoption")
+        if (managed != null) {
+            if (managed.seal.source != prepared.inputSource || managed.seal.sha256 != prepared.inputDigest.hex || managed.seal.sizeBytes != prepared.inputBytes)
+                fail(FailureCode.CHANGED, "Original managed input seal changed before admission")
+        } else {
+            val input = workspace.inspect(prepared.inputSource.location).get()
+            if (input.location != prepared.inputSource.location || input.evidence != prepared.inputSource.expected)
+                fail(FailureCode.CHANGED, "Original private input evidence changed before admission")
+        }
         val priorAuthority=store.inputAuthority(prepared.attempt.input.id) ?: fail(FailureCode.IO,"Exact private authority ledger is missing")
         if(priorAuthority.phase!=PrivateInputPhase.PREPARED||priorAuthority.authorization!=prepared.attempt.observedAuthorization)fail(FailureCode.CHANGED,"Private preparation ledger changed")
         val submittingAuthority=priorAuthority.update(PrivateInputPhase.SUBMITTING)
@@ -442,7 +461,9 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
         withContext(NonCancellable) { retainInputAuthority(submittingAuthority);commit(submitting) }
         try {
             prepared.gatewayEntered.set(true)
-            when (val result = submit(prepared.request)) {
+            val result = try { prepared.gatewayActive=true;submit(prepared.request) }
+                finally { prepared.gatewayActive=false }
+            when (result) {
                 is Outcome.Success -> {
                     val tracking = submitting.copy(save = submitting.save!!.copy(state=SaveState.TRACKING_JOB,jobId=result.value))
                     withContext(NonCancellable) { retainInputAuthority(submittingAuthority.update(PrivateInputPhase.TRACKING,result.value));commit(tracking) }; snapshot(tracking)
@@ -538,7 +559,9 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
         val attempt = SaveAttempt(input, SourceObject(record.source.location, record.source.evidence), record.revision, policy, SaveState.SUBMITTING)
         val submitting = record.copy(save = attempt); commit(submitting)
         // Cancellation/lost reply leaves SUBMITTING with unique input identity. Never submit twice.
-        when (val submitted = workspace.submit(OperationRequest.ReplaceContent(attempt.source, input.location, policy == SavePolicy.REQUIRE_ATOMIC))) {
+        val request = OperationRequest.ReplaceContent(attempt.source, input.location, policy == SavePolicy.REQUIRE_ATOMIC)
+        val managed = store.managedInput(input)
+        when (val submitted = managed?.let { workspace.submitManagedInput(request,it) } ?: workspace.submit(request)) {
             is Outcome.Success -> {
                 val tracking = submitting.copy(save = attempt.copy(state = SaveState.TRACKING_JOB, jobId = submitted.value)); commit(tracking); snapshot(tracking)
             }
