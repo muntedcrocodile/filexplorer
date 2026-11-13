@@ -46,6 +46,10 @@ class PrivateIoGate private constructor(private val opening: PrivateIoGateOpenin
     private var root: PrivateIoMember? = null
     private var selectedPrivateRouter: LocalPrivateReadRouter? = null
     private var evidenceContext: LocalStrictEvidenceContext? = null
+    private var nativeLocal:NativeLocalIo?=null
+    internal fun retainNativeLocal(actual:NativeLocalIo,context:LocalStrictEvidenceContext)=synchronized(monitor){
+        requireEvidence(context);check(nativeLocal==null);nativeLocal=actual
+    }
     private val resources = ArrayList<PrivateIoResource>()
     private val dispositions = java.util.IdentityHashMap<PrivateContentDisposition, Unit>()
     private val metadataDispositions = java.util.IdentityHashMap<PrivateMetadataDisposition,Unit>()
@@ -62,11 +66,12 @@ class PrivateIoGate private constructor(private val opening: PrivateIoGateOpenin
     internal fun retireManagedDisposition(owner: ManagedInputDisposition) = synchronized(monitor) { managedDispositions.remove(owner); Unit }
     internal fun retainSeek(owner: OwnedPrivateSeekable) = synchronized(monitor) { usable(); check(seekActors.size < 32); seekActors[owner] = Unit }
     internal fun retireSeek(owner: OwnedPrivateSeekable) = synchronized(monitor) { seekActors.remove(owner); Unit }
-    internal fun onSeekThread(): Boolean = synchronized(monitor) { seekActors.keys.any { it.onOperationThread() } || treeDispositions.keys.any{it.onOperationThread()} || metadataDispositions.keys.any{it.onOperationThread()} }
+    internal fun onSeekThread(): Boolean = synchronized(monitor) { nativeLocal?.onThread()==true || seekActors.keys.any { it.onOperationThread() } || treeDispositions.keys.any{it.onOperationThread()} || metadataDispositions.keys.any{it.onOperationThread()} }
     internal suspend fun closeSeekActors(): Outcome<Unit> {
         // Refuse new factories/actors/FD reservations BEFORE snapshotting actual
         // children. A child must not slip between that snapshot and root closure.
         synchronized(monitor) { if (phase == PrivateIoGatePhase.DENY_ALL) phase = PrivateIoGatePhase.CLOSING }
+        nativeLocal?.let{if(it.closeAndJoin() is Outcome.Failed){synchronized(monitor){failedClose()};return Outcome.Failed(Failure(FailureCode.IO,"Actual Local work remains unconfirmed"))}}
         for(owner in synchronized(monitor){metadataDispositions.keys.toList()})if(owner.closeAndJoin() is Outcome.Failed){synchronized(monitor){failedClose()};return Outcome.Failed(Failure(FailureCode.IO,"Actual metadata disposition remains unconfirmed"))}
         for(owner in synchronized(monitor){treeDispositions.keys.toList()})if(owner.closeAndJoin() is Outcome.Failed){synchronized(monitor){failedClose()};return Outcome.Failed(Failure(FailureCode.IO,"Actual TREE disposition remains unconfirmed"))}
         for (owner in synchronized(monitor) { managedDispositions.keys.toList() }) if (owner.closeAndJoin() is Outcome.Failed) {
@@ -477,6 +482,15 @@ internal object NativePrivateIo {
     external fun treeValidateHash0(slot:Long,digest:ByteArray):Int
     external fun treeWork0(node:Int):Int
     external fun metadataRemove0(file:Long,parent:Long,directory:Long,name:ByteArray):Int
+    external fun userMetadata0(slot:Long,path:ByteArray):Int
+    external fun userChild0(slot:Long,parent:Long,name:ByteArray):Int
+    external fun userPosix0(slot:Long):Int
+    external fun userPromote0(slot:Long,directory:Boolean):Int
+    external fun userRead0(slot:Long,buffer:ByteArray,length:Int,offset:Long):Int
+    external fun userLink0(slot:Long,output:ByteArray):Int
+    external fun userNext0(slot:Long,maxEntries:Int,output:ByteArray):Int
+    external fun userSame0(held:Long,named:Long):Int
+    external fun userFacts0(slot:Long,output:LongArray):Int
     external fun metadataRetire0(file:Long,directory:Long):Int
     external fun treeInspectCurrent0(session:Long,slot:Long,node:Int):Int
     external fun treeFutureFreeze0(session:Long,consumer:Long,neverClaimed:Boolean):Int

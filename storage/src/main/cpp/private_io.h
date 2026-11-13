@@ -94,6 +94,12 @@ int fx_private_content_name(const struct fx_private_gate *gate, const struct sta
 int fx_private_content_inode(const struct fx_private_gate *gate, const struct stat *stat, int64_t allowed_producer);
 int fx_private_control(struct fx_private_gate *gate, struct fx_private_lease *lease, struct fx_private_lease *parent, const char *name, int mode);
 int fx_private_open_read(struct fx_private_gate *gate, struct fx_private_lease *lease, const char *path);
+/* Generic user primitives. No trusted-control exemption. Leaf metadata may inspect
+ * a link itself; traversal NEVER follows it. Promotion rechecks all inode denials. */
+int fx_private_user_metadata(struct fx_private_gate *gate, struct fx_private_lease *lease, const char *path);
+int fx_private_user_child(struct fx_private_gate *gate, struct fx_private_lease *lease, struct fx_private_lease *parent, const char *name);
+int fx_private_user_check(struct fx_private_gate *gate, struct fx_private_lease *lease);
+int fx_private_user_promote(struct fx_private_gate *gate, struct fx_private_lease *lease, int directory);
 /* Exact held metadata leaf, for internal bridge inspection only. */
 int fx_private_metadata_stat(struct fx_private_lease *lease, struct stat *stat);
 int fx_private_stat(struct fx_private_lease *lease, struct stat *stat);

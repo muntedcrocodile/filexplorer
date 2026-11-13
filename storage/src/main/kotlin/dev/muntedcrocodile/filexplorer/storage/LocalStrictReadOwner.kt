@@ -21,7 +21,16 @@ internal class LocalStrictReadOwner(
         val bytes = privatePathBytes(source.navigationPath.value)
         val resource = ownResource({ NativeStrictResource(context.issuer) }) { it.close() }
         actual = resource
-        resource.open(bytes)
+        resource.metadata(bytes)
+        if(!resource.posix())unsupported("Strict native evidence unavailable on this filesystem")
+        if(resource.stat(true).values[2].toInt() and 0xF000 != 0x8000)unsupported("Strict native read requires an ordinary file")
+        val before=heldEntry(source,resource.stat(true),context.bootId,backend)
+        val expected=chosen.source.expected;val found=before.evidence
+        if(found.objectToken!=expected.objectToken || found.revisionToken!=expected.revisionToken ||
+            (expected.sizeBytes !is Metadata.Unknown && expected.sizeBytes!=found.sizeBytes) ||
+            (expected.modified !is Metadata.Unknown && expected.modified!=found.modified))
+            fail(FailureCode.CHANGED,"Original strict source changed before content acquisition")
+        resource.promote()
         return heldEntry(source, resource.stat(), context.bootId, backend)
     }
     override suspend fun readStrictActual(buffer: ByteArray, length: Int): Int {
@@ -29,20 +38,30 @@ internal class LocalStrictReadOwner(
         if (n > 0) offset = Math.addExact(offset, n.toLong())
         return n
     }
-    override suspend fun inspectStrictAfter(): DirectoryEntry = heldEntry(chosen.source.location as Location.Local, actual!!.stat(), context.bootId, backend)
+    override suspend fun inspectStrictAfter(): DirectoryEntry {
+        val location=chosen.source.location as Location.Local
+        val held=heldEntry(location,actual!!.stat(),context.bootId,backend)
+        val current=ownResource({NativeStrictResource(context.issuer)}){it.close()}
+        current.metadata(privatePathBytes(location.navigationPath.value))
+        val named=heldEntry(location,current.stat(true),context.bootId,backend)
+        if(named.evidence!=held.evidence)fail(FailureCode.CHANGED,"Original strict path association changed")
+        return held
+    }
     override fun signalStrictAbort() {} // Exact regular read task joined; never close concurrently/retry FD numbers.
 }
 
 private class NativeStrictResource(private val gate: PrivateIoGate) {
     private val resource = PrivateIoResource(gate)
-    init { gate.reserve(resource) } // Only FD-free native slot allocation; holder already registered by strict base.
-    fun open(path: ByteArray) = synchronized(gate.monitor) {
-        resource.requireOpen(); nativeResult(NativePrivateIo.open0(resource.token, path, false))
+    fun metadata(path: ByteArray) = synchronized(gate.monitor) {
+        gate.reserve(resource) // Actual wrapper already captured BEFORE Native slot or metadata.
+        resource.requireOpen(); nativeResult(NativePrivateIo.userMetadata0(resource.token, path))
     }
-    fun stat(): PrivateIoStat = synchronized(gate.monitor) { resource.stat(false) }
+    fun posix():Boolean = synchronized(gate.monitor){NativePrivateIo.userPosix0(resource.token).also{if(it<0)nativeResult(-it)}==1}
+    fun promote()=synchronized(gate.monitor){resource.requireOpen();nativeResult(NativePrivateIo.userPromote0(resource.token,false))}
+    fun stat(metadata:Boolean=false): PrivateIoStat = synchronized(gate.monitor) { resource.stat(metadata) }
     fun read(buffer: ByteArray, length: Int, position: Long): Int = synchronized(gate.monitor) {
         resource.requireOpen()
-        val n = NativePrivateIo.read0(resource.token, buffer, length, position)
+        val n = NativePrivateIo.userRead0(resource.token, buffer, length, position)
         if (n < 0) nativeResult(-n)
         if (n == 0) -1 else n
     }

@@ -73,7 +73,7 @@ static int safe_path(const char *path) {
 /* Caller holds gate mutex. Only metadata handles exist during traversal. Symlinks
  * (including procfs magic links in caller paths) are NEVER followed. Two metadata
  * descriptors maximum; no unbounded one-FD-per-component chain. */
-static int walk(struct fx_private_gate *gate, struct fx_private_lease *lease, const char *path, int protecting) {
+static int walk(struct fx_private_gate *gate, struct fx_private_lease *lease, const char *path, int protecting, int leaf_link) {
     if (!safe_path(path)) return remember_error(lease, EINVAL);
     if (gate->poisoned) return remember_error(lease, EIO);
     if (lease->opened || lease->error || lease->fd[0] >= 0 || lease->fd[1] >= 0 || lease->fd[2] >= 0)
@@ -96,7 +96,7 @@ static int walk(struct fx_private_gate *gate, struct fx_private_lease *lease, co
         if (lease->fd[1] < 0) return remember_error(lease, errno);
         lease->metadata_opens++;
         if (fstat(lease->fd[1], &stat)) return remember_error(lease, errno);
-        if (S_ISLNK(stat.st_mode)) return remember_error(lease, ELOOP);
+        if (S_ISLNK(stat.st_mode) && !(leaf_link && !end)) return remember_error(lease, ELOOP);
         if (close_field(lease, 0)) { gate->poisoned = 1; return lease->error; }
         lease->fd[0] = lease->fd[1]; lease->fd[1] = -1;
         part = end ? end + 1 : "";
@@ -104,7 +104,7 @@ static int walk(struct fx_private_gate *gate, struct fx_private_lease *lease, co
 }
 int fx_private_protect(struct fx_private_gate *gate, struct fx_private_lease *lease, const char *path) {
     pthread_mutex_lock(&gate->mutex);
-    int error = walk(gate, lease, path, 1);
+    int error = walk(gate, lease, path, 1, 0);
     if (!error) {
         struct stat stat;
         if (fstat(lease->fd[0], &stat)) error = remember_error(lease, errno);
@@ -280,9 +280,48 @@ int fx_private_create_content(struct fx_private_gate *gate, struct fx_private_le
     if (producer <= 0) return EINVAL;
     return control_internal(gate, lease, parent, name, 2, producer);
 }
+int fx_private_user_metadata(struct fx_private_gate *gate,struct fx_private_lease *lease,const char *path){
+ pthread_mutex_lock(&gate->mutex);int error=walk(gate,lease,path,0,1);pthread_mutex_unlock(&gate->mutex);return error;
+}
+int fx_private_user_child(struct fx_private_gate *gate,struct fx_private_lease *lease,struct fx_private_lease *parent,const char *name){
+ pthread_mutex_lock(&gate->mutex);int error=0;struct stat root,leaf;
+ if(gate->poisoned||parent->error||parent->fd[0]<0)error=EIO;
+ else if(lease->opened||!component(name))error=EINVAL;
+ else if(fstat(parent->fd[0],&root))error=errno;
+ else if(!S_ISDIR(root.st_mode))error=ENOTDIR;
+ else if(denied(gate,&root)||fx_private_content_name(gate,&root,name)>=0||fx_private_tree_name(gate,&root,name)||fx_private_metadata_name(gate,&root,name))error=EACCES;
+ else{lease->opened=1;lease->fd[0]=(int)syscall(SYS_openat,parent->fd[0],name,O_PATH|O_NOFOLLOW|O_CLOEXEC,0);
+  if(lease->fd[0]<0)error=errno;else{lease->metadata_opens++;if(fstat(lease->fd[0],&leaf))error=errno;else if(denied(gate,&leaf))error=EACCES;}}
+ if(error){remember_error(lease,error);}
+ pthread_mutex_unlock(&gate->mutex);return error;
+}
+int fx_private_user_check(struct fx_private_gate *gate,struct fx_private_lease *lease){
+ pthread_mutex_lock(&gate->mutex);struct stat st;int error=lease->error;
+ if(!error&&(gate->poisoned||lease->fd[0]<0))error=EIO;
+ if(!error&&fstat(lease->fd[0],&st))error=errno;
+ if(!error&&denied(gate,&st))error=EACCES;
+ if(error){remember_error(lease,error);}
+ pthread_mutex_unlock(&gate->mutex);return error;
+}
+int fx_private_user_promote(struct fx_private_gate *gate,struct fx_private_lease *lease,int directory){
+ pthread_mutex_lock(&gate->mutex);struct stat before,after;int error=lease->error;
+ if(!error&&(gate->poisoned||lease->fd[0]<0||lease->fd[2]>=0))error=EIO;
+ if(!error&&fstat(lease->fd[0],&before))error=errno;
+ if(!error&&denied(gate,&before))error=EACCES;
+ if(!error&&!(directory?S_ISDIR(before.st_mode):S_ISREG(before.st_mode)))error=ENOTSUP;
+ if(!error){char path[64];int n=snprintf(path,sizeof(path),"/proc/self/fd/%d",lease->fd[0]);
+  if(n<=0||(size_t)n>=sizeof(path))error=EOVERFLOW;
+  else{lease->fd[2]=(int)syscall(SYS_openat,AT_FDCWD,path,O_RDONLY|O_CLOEXEC|O_NONBLOCK|(directory?O_DIRECTORY:0),0);
+   if(lease->fd[2]<0)error=errno;else lease->ordinary_opens++;}
+  if(!error&&fstat(lease->fd[2],&after))error=errno;
+  if(!error&&(before.st_dev!=after.st_dev||before.st_ino!=after.st_ino||before.st_mode!=after.st_mode)) {gate->poisoned=1;error=ESTALE;}
+ }
+ if(error){remember_error(lease,error);}
+ pthread_mutex_unlock(&gate->mutex);return error;
+}
 int fx_private_open_read(struct fx_private_gate *gate, struct fx_private_lease *lease, const char *path) {
     pthread_mutex_lock(&gate->mutex);
-    int error = walk(gate, lease, path, 0);
+    int error = walk(gate, lease, path, 0, 0);
     if (!error) {
         struct stat before, after;
         if (fstat(lease->fd[0], &before)) error = remember_error(lease, errno);

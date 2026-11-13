@@ -11,6 +11,10 @@
 #include <unistd.h>
 #include <sys/vfs.h>
 #include <linux/magic.h>
+#include <dirent.h>
+
+_Static_assert(offsetof(struct dirent64,d_reclen)==16 && offsetof(struct dirent64,d_type)==18 &&
+    offsetof(struct dirent64,d_name)==19,"Selected Linux getdents64 record layout required");
 
 /* Process singleton: no unregistered parallel gate can authorize another Local
  * backend. Native slots exist BEFORE any descriptor allocation. Even Java OOME or
@@ -28,6 +32,9 @@ static int64_t gate_id;
 static struct { int64_t id, root, owner; } catalogs[8];
 static struct { int64_t id, producer, consumer; int used; } managed_permits[64];
 static struct { int64_t id; struct fx_private_lease lease; } slots[FX_SLOTS];
+/* Owned per-slot getdents remainder. Never skip records at a page boundary or use
+ * a caller-controlled directory offset. Fixed BSS, no large stack/allocation. */
+static struct { unsigned char bytes[16384];size_t offset,length;int eof; } user_pages[FX_SLOTS];
 static struct {int64_t id,catalog,anchor,owner,consumer,cap,reserved;int frozen,claim_attempted;} tree_catalog;
 static struct {int64_t id;int node,used;} tree_permits[64];
 
@@ -73,6 +80,7 @@ JNIEXPORT jlong JNICALL JNI(reserve0)(JNIEnv *env, jobject self, jlong owner) {
         for (unsigned i = 0; i < FX_SLOTS; i++) if (!slots[i].id) {
             if (serial == INT64_MAX) { result = -EOVERFLOW; break; }
             fx_private_lease_init(&slots[i].lease);
+            user_pages[i].offset=0;user_pages[i].length=0;user_pages[i].eof=0;
             result = slots[i].id = ++serial; break;
         }
     }
@@ -188,7 +196,10 @@ JNIEXPORT jint JNICALL JNI(closeSlot0)(JNIEnv *env, jobject self, jlong slot) {
                 if(m->phase==2&&m->file_closed&&m->directory_closed){m->phase=3;gate.denied[m->control_index].metadata_busy=0;gate.denied[m->control_index].retired=1;}}}
     }
     if (!error && lease) {
-        for (unsigned i = 0; i < FX_SLOTS; i++) if (slots[i].id == slot) { slots[i].id = 0; break; }
+        for (unsigned i = 0; i < FX_SLOTS; i++) if (slots[i].id == slot) {
+            if(user_pages[i].length)memset(&user_pages[i],0,sizeof(user_pages[i]));
+            slots[i].id = 0; break;
+        }
         compact_confirmed_snapshots();
     }
     pthread_mutex_unlock(&bridge); return error;
@@ -826,5 +837,90 @@ JNIEXPORT jint JNICALL JNI(metadataRemove0)(JNIEnv *env,jobject self,jlong file,
 JNIEXPORT jint JNICALL JNI(metadataRetire0)(JNIEnv *env,jobject self,jlong file,jlong directory){
  (void)env;(void)self;pthread_mutex_lock(&bridge);int error=EACCES;
  for(unsigned i=0;i<FX_METADATA_REMOVALS;i++){struct fx_metadata_removal *m=&metadata_removals[i];if(m->file==file&&m->directory==directory&&m->phase==3&&m->file_closed&&m->directory_closed){m->phase=4;error=0;break;}}
+ pthread_mutex_unlock(&bridge);return error;
+}
+
+JNIEXPORT jint JNICALL JNI(userMetadata0)(JNIEnv *env,jobject self,jlong slot,jbyteArray raw){
+ (void)self;char path[FX_PRIVATE_PATH+1];int error=path_bytes(env,raw,path);if(error)return error;
+ pthread_mutex_lock(&bridge);struct fx_private_lease *l=find(slot);error=l?fx_private_user_metadata(&gate,l,path):EBADF;
+ pthread_mutex_unlock(&bridge);return error;
+}
+JNIEXPORT jint JNICALL JNI(userChild0)(JNIEnv *env,jobject self,jlong slot,jlong parent,jbyteArray raw){
+ (void)self;char name[FX_PRIVATE_PATH+1];int error=path_bytes(env,raw,name);if(error)return error;
+ pthread_mutex_lock(&bridge);struct fx_private_lease *l=find(slot),*p=find(parent);error=l&&p?fx_private_user_child(&gate,l,p,name):EBADF;
+ pthread_mutex_unlock(&bridge);return error;
+}
+/* Report raw held-filesystem classification, not a path-derived POSIX claim. Only
+ * selected local Linux filesystems enter strict reads; FUSE/unknown stay weak. */
+static int user_posix(struct fx_private_lease *l){
+ struct statfs fs;if(fstatfs(l->fd[0],&fs))return -errno;
+ switch((unsigned long)fs.f_type){case EXT4_SUPER_MAGIC:case F2FS_SUPER_MAGIC:case TMPFS_MAGIC:case XFS_SUPER_MAGIC:case BTRFS_SUPER_MAGIC:case OVERLAYFS_SUPER_MAGIC:return 1;default:return 0;}
+}
+JNIEXPORT jint JNICALL JNI(userPosix0)(JNIEnv *env,jobject self,jlong slot){
+ (void)env;(void)self;pthread_mutex_lock(&bridge);struct fx_private_lease *l=find(slot);int r=l?fx_private_user_check(&gate,l):EBADF;
+ r=r?-r:user_posix(l);pthread_mutex_unlock(&bridge);return r;
+}
+JNIEXPORT jint JNICALL JNI(userPromote0)(JNIEnv *env,jobject self,jlong slot,jboolean directory){
+ (void)env;(void)self;pthread_mutex_lock(&bridge);struct fx_private_lease *l=find(slot);int error=l?fx_private_user_check(&gate,l):EBADF;
+ if(!error&&!directory){int p=user_posix(l);if(p!=1)error=p<0?-p:ENOTSUP;}
+ if(!error){error=fx_private_user_promote(&gate,l,directory);}
+ pthread_mutex_unlock(&bridge);return error;
+}
+JNIEXPORT jint JNICALL JNI(userRead0)(JNIEnv *env,jobject self,jlong slot,jbyteArray output,jint length,jlong offset){
+ (void)self;if(!output||length<=0||length>32768||(*env)->GetArrayLength(env,output)<length||offset<0)return -EINVAL;
+ unsigned char bytes[32768];ssize_t n=0;pthread_mutex_lock(&bridge);struct fx_private_lease *l=find(slot);int error=l?fx_private_user_check(&gate,l):EBADF;
+ if(!error){error=fx_private_read(l,bytes,(size_t)length,offset,&n);}
+ pthread_mutex_unlock(&bridge);
+ if(!error&&n>0){(*env)->SetByteArrayRegion(env,output,0,(jsize)n,(jbyte*)bytes);}
+ memset(bytes,0,sizeof(bytes));return error?-error:(jint)n;
+}
+JNIEXPORT jint JNICALL JNI(userLink0)(JNIEnv *env,jobject self,jlong slot,jbyteArray output){
+ (void)self;if(!output||(*env)->GetArrayLength(env,output)!=4097)return -EINVAL;char target[4097];
+ pthread_mutex_lock(&bridge);struct fx_private_lease *l=find(slot);struct stat st;int error=l?fx_private_user_check(&gate,l):EBADF;ssize_t n=0;
+ if(!error&&fstat(l->fd[0],&st)){error=errno;}
+ if(!error&&!S_ISLNK(st.st_mode)){error=EINVAL;}
+ if(!error){n=readlinkat(l->fd[0],"",target,sizeof(target));if(n<0)error=errno;else if((size_t)n==sizeof(target))error=EOVERFLOW;}
+ pthread_mutex_unlock(&bridge);if(!error&&n>0)(*env)->SetByteArrayRegion(env,output,0,(jsize)n,(jbyte*)target);
+ memset(target,0,sizeof(target));return error?-error:(jint)n;
+}
+JNIEXPORT jint JNICALL JNI(userNext0)(JNIEnv *env,jobject self,jlong slot,jint max_entries,jbyteArray output){
+ (void)self;if(max_entries<1||max_entries>128||!output||(*env)->GetArrayLength(env,output)!=1+max_entries*257)return -EINVAL;
+ pthread_mutex_lock(&bridge);struct fx_private_lease *l=find(slot);int error=l?fx_private_user_check(&gate,l):EBADF;unsigned i=0;
+ while(!error&&i<FX_SLOTS&&slots[i].id!=slot){i++;}
+ if(!error&&(i==FX_SLOTS||l->fd[2]<0)){error=EBADF;}
+ size_t used=1;unsigned entries=0,calls=0;
+ while(!error&&entries<(unsigned)max_entries&&!user_pages[i].eof){
+  if(user_pages[i].offset==user_pages[i].length){
+   if(++calls>(unsigned)max_entries+3){error=EOVERFLOW;break;}
+   ssize_t n=syscall(SYS_getdents64,l->fd[2],user_pages[i].bytes,sizeof(user_pages[i].bytes));
+   if(n<0){error=errno;break;}if(!n){user_pages[i].eof=1;break;}
+   if((size_t)n>sizeof(user_pages[i].bytes)){error=EIO;break;}user_pages[i].offset=0;user_pages[i].length=(size_t)n;
+  }
+  size_t pos=user_pages[i].offset,left=user_pages[i].length-pos;unsigned char *record=user_pages[i].bytes+pos;uint16_t size;
+  if(left<20){error=EIO;break;}memcpy(&size,record+16,2);if(size<20||size>left){error=EIO;break;}
+  unsigned char *name=record+19;size_t len=strnlen((char*)name,size-19);
+  if(!len||len>255||len==(size_t)size-19||memchr(name,'/',len)){error=EIO;break;}
+  user_pages[i].offset+=size;
+  if((len==1&&name[0]=='.')||(len==2&&name[0]=='.'&&name[1]=='.'))continue;
+  unsigned char prefix[2]={(unsigned char)(len>>8),(unsigned char)len};
+  (*env)->SetByteArrayRegion(env,output,(jsize)used,2,(jbyte*)prefix);(*env)->SetByteArrayRegion(env,output,(jsize)(used+2),(jsize)len,(jbyte*)name);
+  if((*env)->ExceptionCheck(env)){error=EIO;break;}used+=len+2;entries++;
+ }
+ if(!error){jbyte eof=(jbyte)user_pages[i].eof;(*env)->SetByteArrayRegion(env,output,0,1,&eof);}
+ if(error&&l&&!l->error){l->error=error;}
+ pthread_mutex_unlock(&bridge);return error?-error:(jint)used;
+}
+JNIEXPORT jint JNICALL JNI(userSame0)(JNIEnv *env,jobject self,jlong held,jlong named){
+ (void)env;(void)self;pthread_mutex_lock(&bridge);struct fx_private_lease *a=find(held),*b=find(named);struct stat x,y;
+ int error=a&&b?fx_private_user_check(&gate,a):EBADF;
+ if(!error){error=fx_private_user_check(&gate,b);}
+ if(!error&&(fstat(a->fd[0],&x)||fstat(b->fd[0],&y))){error=errno;}
+ if(!error&&(x.st_dev!=y.st_dev||x.st_ino!=y.st_ino||x.st_mode!=y.st_mode)){error=ESTALE;}
+ pthread_mutex_unlock(&bridge);return error;
+}
+JNIEXPORT jint JNICALL JNI(userFacts0)(JNIEnv *env,jobject self,jlong slot,jlongArray output){
+ (void)self;if(!output||(*env)->GetArrayLength(env,output)!=3)return EINVAL;
+ pthread_mutex_lock(&bridge);struct fx_private_lease *l=find(slot);int error=l?0:EBADF;
+ if(!error){const jlong facts[3]={l->metadata_opens,l->ordinary_opens,l->error};(*env)->SetLongArrayRegion(env,output,0,3,facts);}
  pthread_mutex_unlock(&bridge);return error;
 }
