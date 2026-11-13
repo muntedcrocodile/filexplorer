@@ -126,3 +126,12 @@ locks/resource convergence, shrinking/runtime and device distribution. Compiled
 instrumentation exercises actual strict hidden/encoded constructors/providers and
 Local FileWorkspace composition; it was not run. Bound archive-output job execution
 composition awaits app-owner coordination; no extraction transaction is claimed.
+
+## External owned-codec KDF reservations
+
+`reserveExternalKdfUpperBound(long)` is an additive pre-execution reservation on
+the SAME original shared work/KDF/deadline ledger. Conservative caller-audited
+upper bounds consume allowance without refund; they do not increment actual 7z
+executions or completed-round counters. Overflow, cap, cancellation and poisoned
+work fail before execution. Native ZIP composition uses this instead of a new
+per-open/nested allowance; existing 7z reservations remain unchanged.

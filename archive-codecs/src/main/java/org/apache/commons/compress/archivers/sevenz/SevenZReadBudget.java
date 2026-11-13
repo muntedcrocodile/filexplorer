@@ -85,6 +85,19 @@ public final class SevenZReadBudget {
     }
     private void poison()throws IOException {synchronized(shared){shared.work=limits.workBytes;shared.workPoisoned=true;}throw new LimitException();}
     public void recordExternalWork(long n) throws IOException { work(n); }
+    /** Reserve a caller-audited conservative KDF upper bound BEFORE a separately
+     * owned codec executes it. Shares the exact original KDF/work/deadline ledger;
+     * no refund on short/failed work and no invented execution/rounds-completed facts. */
+    public void reserveExternalKdfUpperBound(long upperBound) throws IOException {
+        if (upperBound <= 0) throw new IllegalArgumentException("Positive KDF upper bound required");
+        check();
+        synchronized (shared) {
+            long total = plus(shared.kdf, upperBound);
+            if (total > limits.kdfByteRounds) throw new LimitException();
+            chargeWork(upperBound);
+            shared.kdf = total;
+        }
+    }
     int count(long n) throws IOException { check(); if(n<0 || n>limits.entries)throw new LimitException(); return (int)n; }
     int coders(long n) throws IOException { check(); if(n<1 || n>8)throw new LimitException(); return (int)n; }
     int properties(long n) throws IOException { check(); if(n<0 || n>34)throw new LimitException(); return (int)n; }

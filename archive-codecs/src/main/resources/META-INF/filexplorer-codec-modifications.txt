@@ -12,3 +12,5 @@ Original license and NOTICE retained. This is not an official Apache release or 
 Exact original/compiled-source manifests and reviewed textual patch are in the project
 archive-codecs/UPSTREAM.sha256, FORK-SOURCES.sha256 and patches/strict-budget.patch.
 No native codec, crypto provider insertion or global CPU-isolation claim is added.
+
+Additive owned external-codec KDF upper-bound reservation shares the original strict ledger; no execution/rounds claim.
