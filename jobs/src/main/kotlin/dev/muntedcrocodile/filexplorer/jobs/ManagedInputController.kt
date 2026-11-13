@@ -40,6 +40,9 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
         check(session == null)
         factory.open(this) { actual -> session = actual }
     }
+    internal fun openTrees(retain:(ManagedTreeCatalogSession)->Unit):ManagedTreeCatalogSession =
+        factory.openTrees(checkNotNull(session),this,retain)
+    internal fun originalCatalogOwner():Any=this
     fun inspection(): List<ManagedInputStatus> = synchronized(monitor) { preparations.keys.map { it.snapshot() } }
     suspend fun retirementRefusal(): Failure? {
         val original = currentCoroutineContext()[ManagedPreparationContext] ?: ManagedPreparationContext.onThread()

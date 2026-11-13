@@ -18,7 +18,7 @@ data class ManagedTreeTargetMetadata(
     val policy: ManagedTreeMetadataPolicy = ManagedTreeMetadataPolicy.REPORT_LOSSES,
     val knownSourceLosses: List<ManagedTreeMetadataLoss> = emptyList(),
 ) {
-    internal fun owned(): ManagedTreeTargetMetadata {
+    internal fun owned(chargeText:(Long)->Unit={}): ManagedTreeTargetMetadata {
         require(nativeIndex in 0..10_000)
         var text = 0L
         fun charge(value: String) { require(value.length <= 16_384); text += value.length; require(text <= 131_072) }
@@ -53,6 +53,7 @@ data class ManagedTreeTargetMetadata(
         require(losses.distinct().size == losses.size)
         require(losses.none { (it.field == ManagedTreeMetadataField.POSIX_MODE && !preservePosixMode) ||
             (it.field == ManagedTreeMetadataField.MODIFIED_TIME && !preserveModificationTime) })
+        chargeText(text)
         return copy(knownSourceLosses = java.util.Collections.unmodifiableList(losses))
     }
 }

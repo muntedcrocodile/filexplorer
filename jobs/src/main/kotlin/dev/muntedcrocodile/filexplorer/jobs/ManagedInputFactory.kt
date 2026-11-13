@@ -8,7 +8,24 @@ class ManagedInputFactory internal constructor(private val journal: OwnedFileJob
     private val member: PrivateIoMember, private val context: LocalStrictEvidenceContext,
     private val retainSession: (ManagedContentCatalogSession) -> Unit = {},
     private val onSessionReady: (ManagedContentCatalogSession) -> Unit = {},
-    private val onInputRetired:(ManagedInputRetirement)->Unit={}) {
+    private val onInputRetired:(ManagedInputRetirement)->Unit={},
+    internal val treeNamespace:PrivateArchiveTreeNamespace?=null,
+    private val retainTreeSession:(ManagedTreeCatalogSession)->Unit={},
+    private val onTreeRetired:suspend (ManagedTreeRetirement)->Unit={}) {
+    /** Pure concrete namespace selection before original engine opening; no source or
+     * consumer authority is created by selecting a factory. Existing factory is unchanged. */
+    fun withTrees(namespace:PrivateArchiveTreeNamespace,retainSession:(ManagedTreeCatalogSession)->Unit={},
+        onTreeRetired:suspend (ManagedTreeRetirement)->Unit={}):ManagedInputFactory {
+        check(treeNamespace==null)
+        return ManagedInputFactory(journal,member,context,retainSession=this.retainSession,onSessionReady=onSessionReady,
+            onInputRetired=onInputRetired,treeNamespace=namespace,retainTreeSession=retainSession,onTreeRetired=onTreeRetired)
+    }
+    internal suspend fun treeRetired(actual:ManagedTreeRetirement)=onTreeRetired(actual)
+    internal fun openTrees(actualManaged:ManagedContentCatalogSession,actualCatalog:Any,
+        retain:(ManagedTreeCatalogSession)->Unit):ManagedTreeCatalogSession =
+        ManagedTreeCatalogSession.open(actualManaged,actualCatalog,checkNotNull(treeNamespace)){actual->
+            retain(actual);retainTreeSession(actual)
+        }
     internal fun inputRetired(actual:ManagedInputRetirement)=onInputRetired(actual)
     internal fun belongsTo(actual: OwnedFileJobJournal) = actual === journal
     internal fun requireJournal(actual: JobJournal) {

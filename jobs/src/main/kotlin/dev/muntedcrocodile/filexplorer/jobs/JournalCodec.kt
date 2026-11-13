@@ -59,7 +59,8 @@ internal object JournalCodec {
     fun encode(jobs: List<WorkJob>, version: Int = 10): ByteArray = encodeImage(JobJournalImage(jobs, emptyList()), version)
     fun encodeImage(image: JobJournalImage, version: Int = 10): ByteArray {
         val jobs = image.jobs
-        require(version >= 13 || jobs.none { it.plan?.nodes?.any { node -> node.targetMetadata != null } == true }) { "Cannot drop original tree destination metadata intent" }
+        require(version >= 13 || image.managedTrees.isEmpty()) { "Cannot drop the original tree catalog" }
+        require(version >= 13 || jobs.none { it.plan?.nodes?.any { node -> node.targetMetadata != null || node.sourceSha256 != null } == true }) { "Cannot drop original tree destination metadata intent or source hash" }
         require(version >= 12 || jobs.none { (it.request as? OperationRequest.Copy)?.destinationRawName != null }) { "Cannot drop explicit Copy output name" }
         image.validate()
         require(version>=11||(image.effects.isEmpty()&&!image.requiresEffectCustody)) { "Cannot discard original job effect custody into an older envelope" }
@@ -116,13 +117,14 @@ internal object JournalCodec {
                 instant(v.receipt.acceptedAt);instant(v.receipt.completedAt)
             }
             if(version>=11)list(image.effects,::remoteEffect)
+            if(version>=13)list(image.managedTrees,::managedTree)
         } }.toByteArray()
         require(payload.size <= 64 * 1024 * 1024 - 32) { "Job journal size limit reached" }
         return MessageDigest.getInstance("SHA-256").digest(payload) + payload
     }
     /** Legacy projection refuses to discard a nonempty authoritative managed catalog. */
     fun decode(bytes: ByteArray): List<WorkJob> = decodeImage(bytes).also {
-        require(it.managedInputs.isEmpty()&&it.disposedInputs.isEmpty()&&it.effects.isEmpty()&&!it.requiresEffectCustody) { "Managed journal requires its authoritative catalog" }
+        require(it.managedInputs.isEmpty()&&it.disposedInputs.isEmpty()&&it.effects.isEmpty()&&!it.requiresEffectCustody&&it.managedTrees.isEmpty()) { "Managed journal requires its authoritative catalog" }
     }.jobs
     fun decodeImage(bytes: ByteArray): JobJournalImage {
         require(bytes.size in 36..(64 * 1024 * 1024)) { "Invalid journal length" }
@@ -169,11 +171,12 @@ internal object JournalCodec {
                 ManagedDisposedHistory(original,ManagedInputDiscardReceipt(original.ref,requireNotNull(original.sha256),requireNotNull(original.sizeBytes),instant(),instant(),original.jobId))
             } else emptyList()
             val effects=if(version>=11)boundedList(100_000,::remoteEffect)else emptyList()
+            val trees=if(version>=13)boundedList(4096,::managedTree)else emptyList()
             require(input.available() == 0); require(jobs.map { it.id }.distinct().size == jobs.size)
             validate(jobs)
             require(version >= 7 || jobs.none(::hasV7Facts)) { "New authority in older journal" }
             require(version >= 8 || jobs.none(::hasV8Facts)) { "Parent-risk authority in older journal" }
-            JobJournalImage(jobs, managed, disposed, effects,requiresEffects).also { it.validate() }
+            JobJournalImage(jobs, managed, disposed, effects,requiresEffects,trees).also { it.validate() }
         }
     }
     private val parentRiskChecks = setOf(ObservedPathCheck.DAV_PARENT_SUBSTITUTION_RISK_ACCEPTED, ObservedPathCheck.DAV_PARENT_CREATION_TIME_CHANGED_AFTER_ACK)
@@ -285,12 +288,16 @@ internal object JournalCodec {
             val plan = job.plan ?: continue
             require(job.items.size == plan.nodes.size && plan.nodes.isNotEmpty())
             require(plan.nodes.map { it.source.location }.distinct().size == plan.nodes.size)
+            var targetTextUnits=0L
             for ((index, node) in plan.nodes.withIndex()) {
                 node.targetMetadata?.let { target ->
-                    require(job.request is OperationRequest.Copy && target.nativeIndex == index && target == target.owned())
+                    require(job.request is OperationRequest.Copy && target.nativeIndex == index && target == target.owned{units->
+                        targetTextUnits=Math.addExact(targetTextUnits,units);require(targetTextUnits<=8L*1024*1024)
+                    })
                     require(node.type in setOf(EntryType.DIRECTORY, EntryType.REGULAR_FILE))
                     require(!target.syntheticDirectory || node.type == EntryType.DIRECTORY)
                 }
+                node.sourceSha256?.let { hash -> require(node.targetMetadata!=null && node.type==EntryType.REGULAR_FILE && hash.length==64 && hash.all{it in 'a'..'f'||it in '0'..'9'}) }
                 require(node.index == index && job.items[index].snapshot.source == node.source.location)
                 require(node.rawName.isNotEmpty() && node.rawName !in setOf(".", "..") && '\u0000' !in node.rawName)
                 require(node.source.expected.objectToken != null && node.source.expected.revisionToken != null)
@@ -337,6 +344,12 @@ internal object JournalCodec {
             opt(r.resume){evidence(it.expected);l(it.offset);digest(it.prefixSha256)}
             opt(v.returnedAddress,::location);b(v.localRetirementConfirmed);b(v.executionScopeJoined)
         }
+        fun managedTree(v:ManagedTreeRecord) {
+            s(v.ref.value);s(v.phase.name);source(v.root);s(v.manifestSha256);n(v.nodeCount);l(v.regularBytes);opt(v.job){s(it.value)}
+            list(v.reads){read->n(read.node);val r=read.actual;s(r.scopeId);s(r.phase.name);l(r.cap);opt(r.readId){s(it.value)};l(r.observedBytes);l(r.readCalls);b(r.eofObserved)}
+            b(v.futureReadsFrozen);b(v.jobScopeJoined)
+            opt(v.discardAcceptedAt,::instant);opt(v.discardCompletedAt,::instant)
+        }
         fun evidence(v: ObjectEvidence) { opt(v.objectToken, ::s); opt(v.revisionToken, ::s); metadata(v.sizeBytes, ::l); metadata(v.modified, ::instant) }
         fun location(v: Location) { when (v) {
             is Location.Local -> { n(0); s(v.navigationPath.value) }
@@ -350,7 +363,7 @@ internal object JournalCodec {
             list(v.nodes) { node ->
                 n(node.index); opt(node.parent, ::n); n(node.root); source(node.source); s(node.rawName); s(node.type.name)
                 metadata(node.mode) { n(it.bits) }; metadata(node.modified, ::instant); opt(node.linkText, ::s); metadata(node.owner, ::principal); metadata(node.group, ::principal)
-                if(version>=13)opt(node.targetMetadata,::treeTargetMetadata)
+                if(version>=13){opt(node.targetMetadata,::treeTargetMetadata);opt(node.sourceSha256,::s)}
             }
         }
         fun treeTargetMetadata(v:ManagedTreeTargetMetadata) {
@@ -404,6 +417,8 @@ internal object JournalCodec {
         }
     }
     private class In(val input: DataInputStream) {
+        fun managedTree():ManagedTreeRecord = ManagedTreeRecord(ManagedTreeRef(s()),ManagedTreePhase.valueOf(s()),source(),s(),n(),l(),opt{JobId(s())},
+            boundedList(40_000){ManagedTreeReadRecord(n(),ManagedReadRecord(s(),ManagedReadPhase.valueOf(s()),l(),opt{StrictReadId(s())},l(),l(),b()))},b(),b(),opt(::instant),opt(::instant))
         var version: Int = 0
         fun n() = input.readInt()
         fun l() = input.readLong()
@@ -439,7 +454,7 @@ internal object JournalCodec {
         fun binding() = DirectoryBinding(DirectoryIdentity(location(), s()), list { DirectoryIdentity(location(), s()) })
         fun plan(): RecursivePlan {
             val limits = RecursiveJobLimits(n(), n(), l(), n(), n()); val bytes = l(); val unknown = n()
-            val nodes = list { PlannedNode(n(), opt(::n), n(), source(), s(), EntryType.valueOf(s()), metadata { PosixMode(n()) }, metadata(::instant), opt(::s), metadata(::principal), metadata(::principal),if(version>=13)opt(::treeTargetMetadata)else null) }
+            val nodes = list { PlannedNode(n(), opt(::n), n(), source(), s(), EntryType.valueOf(s()), metadata { PosixMode(n()) }, metadata(::instant), opt(::s), metadata(::principal), metadata(::principal),if(version>=13)opt(::treeTargetMetadata)else null,if(version>=13)opt(::s)else null) }
             require(nodes.size <= limits.maxItems && bytes in 0..limits.maxBytes && unknown in 0..nodes.size)
             nodes.forEachIndexed { index, node -> require(node.index == index && (node.parent == null || node.parent in 0 until index) && node.root in 0..index) }
             return RecursivePlan(nodes, limits, bytes, unknown)

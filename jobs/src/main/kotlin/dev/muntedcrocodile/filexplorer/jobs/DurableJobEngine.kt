@@ -23,11 +23,13 @@ class DurableJobEngine private constructor(
     initial: List<WorkJob>, initialInputs: List<ManagedInputRecord> = emptyList(),
     managedFactory: ManagedInputFactory? = null, initialDisposed: List<ManagedDisposedHistory> = emptyList(),
     private val effectFactory:JobEffectFactory?=null, initialEffects:List<JobRemoteEffectRecord> = emptyList(),
+    initialTrees:List<ManagedTreeRecord> = emptyList(),
 ) : JobControlPort {
     private val mutex = Mutex()
     private val records = initial.map { it.copy(request = canonicalOperationRequest(it.request)) }.associateByTo(linkedMapOf()) { it.id }
     private val managedInputs = initialInputs.associateByTo(java.util.concurrent.ConcurrentHashMap()) { it.ref }
     private val disposedInputs = initialDisposed.toMutableList() // Durable facts only, never reopened native ownership.
+    private val managedTrees=initialTrees.associateByTo(java.util.concurrent.ConcurrentHashMap()){it.ref}
     private val effectIssuer=Any()
     private var effectSession:JobEffectSession?=null // Captured before native binding/App callbacks.
     private val effectRecords=initialEffects.associateByTo(linkedMapOf()){it.entry}
@@ -51,6 +53,9 @@ class DurableJobEngine private constructor(
     private val managedRetirementIssuer=Any()
     private val managedController = managedFactory?.let {
         ManagedInputController(it, journal, managedInputs, disposedInputs, scope, managedRetirementIssuer, ::change, ::captureObserved) { id -> records[id] }
+    }
+    private val managedTreeController=managedFactory?.treeNamespace?.let{
+        ManagedTreeController(checkNotNull(managedController),managedTrees,scope,checkNotNull(managedFactory),managedRetirementIssuer,::captureObserved){id->records[id]}
     }
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private val active = MutableStateFlow<JobId?>(null)
@@ -111,8 +116,10 @@ class DurableJobEngine private constructor(
                             actualScope = currentCoroutineContext()[Job]
                             execute(job)
                             if (job.state != JobState.PAUSED) managedController?.freezeJob(job)
+                            if (job.state != JobState.PAUSED) managedTreeController?.freezeJob(job)
                         }
                         actualScope?.let { managedController?.confirmJobScopeJoined(job, it) }
+                        actualScope?.let { managedTreeController?.confirmJobScopeJoined(job,it) }
                     } finally { active.value = null }
                 }
             }
@@ -151,6 +158,7 @@ class DurableJobEngine private constructor(
                 if(image.requiresEffectCustody&&effects==null)throw IOException("Original journal requires concrete effect custody; no legacy execution downgrade")
                 val records = image.jobs
                 val managed = image.managedInputs.map { it.afterRestart() }
+                val trees=image.managedTrees.map{it.afterRestart()}
                 // A persisted lookup is not a live consumer/producer or read-admission permit.
                 // Retain every original fact and stop unfinished claimed work before any wake.
                 for (input in managed) input.jobId?.let { id ->
@@ -223,11 +231,12 @@ class DurableJobEngine private constructor(
                         job.items.filter { it.snapshot.state !in settledItems }.forEach { it.snapshot = it.snapshot.copy(state = ItemState.CANCELLED) }
                     }
                 }
-                journal.save(JournalCodec.encodeImage(JobJournalImage(records, managed, image.disposedInputs,image.effects,image.requiresEffectCustody),if(records.any{it.plan?.nodes?.any{node->node.targetMetadata!=null}==true})13 else if(image.jobs.any{(it.request as? OperationRequest.Copy)?.destinationRawName!=null})12 else if(effects!=null||image.effects.isNotEmpty())11 else 10))
-                DurableJobEngine(registry, journal, policy, records, managed, factory, image.disposedInputs,effects,image.effects).also {
+                journal.save(JournalCodec.encodeImage(JobJournalImage(records, managed, image.disposedInputs,image.effects,image.requiresEffectCustody,trees),if(trees.isNotEmpty()||records.any{it.plan?.nodes?.any{node->node.targetMetadata!=null}==true})13 else if(image.jobs.any{(it.request as? OperationRequest.Copy)?.destinationRawName!=null})12 else if(effects!=null||image.effects.isNotEmpty())11 else 10))
+                DurableJobEngine(registry, journal, policy, records, managed, factory, image.disposedInputs,effects,image.effects,trees).also {
                     opened = it
                     onOwnerOpened(it) // synchronous custody publication BEFORE native catalog/wake/return
                     it.managedController?.open()
+                    it.managedTreeController?.open()
                     effects?.open(it.effectIssuer){actual->check(it.effectSession==null);it.effectSession=actual}
                     check(!it.closing.get() && !it.journalCloseConfirmed && it.worker.isActive) { "Original job owner was retired during opening" }
                     currentCoroutineContext().ensureActive() // cancellation can still race the wake
@@ -249,7 +258,7 @@ class DurableJobEngine private constructor(
         if (!permitClosingCapture || unusable) requireUsable()
         val canonical = records.mapValues { canonicalOperationRequest(it.value.request) }
         val addresses = addressKeys()
-        try { journal.save(JournalCodec.encodeImage(JobJournalImage(records.values.toList(), managedInputs.values.toList(), disposedInputs.toList(),effectRecords.values.toList(),effectFactory!=null),if(records.values.any{it.plan?.nodes?.any{node->node.targetMetadata!=null}==true})13 else if(records.values.any{(it.request as? OperationRequest.Copy)?.destinationRawName!=null})12 else if(effectFactory!=null||effectRecords.isNotEmpty())11 else 10)) }
+        try { journal.save(JournalCodec.encodeImage(JobJournalImage(records.values.toList(), managedInputs.values.toList(), disposedInputs.toList(),effectRecords.values.toList(),effectFactory!=null,managedTrees.values.toList()),if(managedTrees.isNotEmpty()||records.values.any{it.plan?.nodes?.any{node->node.targetMetadata!=null}==true})13 else if(records.values.any{(it.request as? OperationRequest.Copy)?.destinationRawName!=null})12 else if(effectFactory!=null||effectRecords.isNotEmpty())11 else 10)) }
         catch (e: Exception) { if (workerFailure == null) workerFailure = e; unusable = true; observedStreams.abortAll(); throw JournalFault(e) }
         committedRequests = canonical; confirmedAddresses = addresses
         confirmedDispositions = dispositionReceipts(managedInputs.values.toList(),disposedInputs)
@@ -263,6 +272,7 @@ class DurableJobEngine private constructor(
     private class Rejected(val failure: Failure) : Exception()
     private class Stop : Exception()
     private class EffectReferencesHeld:IOException("Original effect references need typed settlement before journal close")
+    private class TreeReferencesHeld:IOException("Original tree references require explicit reviewed disposition before journal close")
     private fun reject(code: FailureCode, message: String, location: Location? = null): Nothing = throw Rejected(Failure(code, message, location))
     private fun <T> Outcome<T>.value(): T = when (this) { is Outcome.Success -> value; is Outcome.Failed -> throw Rejected(failure) }
     private fun backend(location: Location) = registry.resolve(location).value()
@@ -327,25 +337,65 @@ class DurableJobEngine private constructor(
     override suspend fun inspectManagedInput(admission: ManagedInputAdmission): Outcome<ManagedInputSeal> = port {
         (managedController ?: reject(FailureCode.UNSUPPORTED, "Original managed catalog unavailable")).inspectPrepared(admission)
     }
+    suspend fun prepareManagedTree(producer:PrivateArchiveTreeProducer,manifest:PrivateArchiveTreeManifest,
+        metadata:List<ManagedTreeTargetMetadata>,retain:(PreparedManagedTree)->Unit):Outcome<PreparedManagedTree> = port {
+        mutex.withLock{requireUsable();check(admissionEnabled)}
+        (managedTreeController?:reject(FailureCode.UNSUPPORTED,"Original native tree catalog is not configured"))
+            .prepare(producer,manifest,metadata,RecursiveJobLimits(maxItems=10_001,maxDepth=256,maxBytes=Long.MAX_VALUE),retain)
+    }
+    suspend fun inspectManagedTree(actual:PreparedManagedTree):Outcome<ManagedTreeStatus> = port {
+        (managedTreeController?:reject(FailureCode.UNSUPPORTED,"Original native tree catalog is not configured")).inspect(actual)
+    }
+    fun recognizesManagedTreeRetirement(event:ManagedTreeRetirement,actual:PreparedManagedTree)=event.belongsTo(managedRetirementIssuer,actual)
+    suspend fun reviewManagedTreeDiscard(actual:PreparedManagedTree):Outcome<ManagedTreeDiscardReview> = port {
+        mutex.withLock{(managedTreeController?:reject(FailureCode.UNSUPPORTED,"Original tree catalog unavailable")).reviewDiscard(actual)}
+    }
+    suspend fun closeManagedTreeDiscardReview(actual:ManagedTreeDiscardReview):Outcome<Unit> = port {
+        if(managedTreeController?.closeReview(actual)!=true)reject(FailureCode.CHANGED,"Original tree review is foreign or used")
+    }
+    suspend fun discardManagedTree(review:ManagedTreeDiscardReview,choice:ManagedTreeDiscardChoice):Outcome<ManagedTreeDiscardReceipt> = port {
+        (managedTreeController?:reject(FailureCode.UNSUPPORTED,"Original tree catalog unavailable")).discard(review,choice)
+    }
+    suspend fun submitManagedTree(request:OperationRequest.Copy,admission:PreparedManagedTree,
+        selectedPolicy:JobPolicy=policy):Outcome<JobId> = submitActual(request,null,selectedPolicy,admission)
+    /** The native root is an artificial wrapper, separate from the chosen member cap.
+     * Ordinary recursive jobs retain their existing total-node limit unchanged. */
+    private fun treeLimits(selected:RecursiveJobLimits)=selected.copy(maxItems=minOf(10_001,selected.maxItems+1))
     override suspend fun submit(request: OperationRequest): Outcome<JobId> = submitActual(request, null, policy)
     override suspend fun submitManagedInput(request: OperationRequest, admission: ManagedInputAdmission): Outcome<JobId> = submitActual(request, admission, policy)
     /** Actual App generation lease supplies its already chosen policy; existing jobs keep
      * their persisted guarantee/plan. No mutable engine-wide default or fallback. */
     suspend fun submitWithPolicy(request: OperationRequest, selectedPolicy: JobPolicy): Outcome<JobId> = submitActual(request, null, selectedPolicy)
     suspend fun submitManagedInputWithPolicy(request: OperationRequest, admission: ManagedInputAdmission, selectedPolicy: JobPolicy): Outcome<JobId> = submitActual(request, admission, selectedPolicy)
-    private suspend fun submitActual(request: OperationRequest, admission: ManagedInputAdmission?, selectedPolicy: JobPolicy): Outcome<JobId> {
+    private suspend fun submitActual(request: OperationRequest, admission: ManagedInputAdmission?, selectedPolicy: JobPolicy,
+        treeAdmission:PreparedManagedTree?=null): Outcome<JobId> {
         val capturedPolicy = JobPolicy(selectedPolicy.mutationGuarantee, selectedPolicy.recursiveLimits.copy())
         val capture = currentCoroutineContext()[JobAdmissionCapture]
         var frozen: OperationRequest? = null
         var recordAttempted = false
         var claimed = false
         var managedSelection: ManagedInputAdmission? = null
+        var treeSelection:PreparedManagedTree?=null
         val result = try { port {
             if (capture != null) { claimed = capture.claim(); if (!claimed) reject(FailureCode.INVALID_INPUT, "Admission capture already used") }
             val owned = canonicalOperationRequest(freezeRequest(canonicalOperationRequest(request), capturedPolicy))
             frozen = owned
             var managed: ObservedObject? = null
-            if (admission != null) {
+            var treePlan:RecursivePlan?=null
+            if(treeAdmission!=null) {
+                require(admission==null)
+                treePlan=(managedTreeController?:reject(FailureCode.UNSUPPORTED,"Original tree catalog unavailable")).select(treeAdmission,treeLimits(capturedPolicy.recursiveLimits))
+                treeSelection=treeAdmission
+                if(owned !is OperationRequest.Copy||owned.sources!=listOf(treePlan.nodes.first().source)||owned.observedPath!=null||
+                    owned.destinationRawName!=null||owned.options.copyVerification!=CopyVerification.SHA256_READ_BACK)
+                    reject(FailureCode.CHANGED,"Tree admission requires its exact original root, strong directory binding and SHA-256 Copy request")
+                if(treePlan.nodes.any{node->checkNotNull(node.targetMetadata).let{it.preservePosixMode!=owned.options.preservePosixMode||it.preserveModificationTime!=owned.options.preserveModificationTime}})
+                    reject(FailureCode.CHANGED,"Copy request differs from original frozen tree metadata choices")
+                if(!backend(treePlan.nodes.first().source.location).supportsPrivateOwnedStrictRead())
+                    reject(FailureCode.UNSUPPORTED,"Original native tree private reader unavailable; no queue effects")
+                if(treePlan.nodes.any{node->node.targetMetadata?.let{it.policy==ManagedTreeMetadataPolicy.REQUIRE_EXACT&&(it.preservePosixMode||it.preserveModificationTime)}==true})
+                    reject(FailureCode.UNSUPPORTED,"Destination has no exact metadata preflight/held-finalization contract; no destination effects")
+            }else if (admission != null) {
                 val controller = managedController ?: reject(FailureCode.UNSUPPORTED, "Original native managed catalog unavailable")
                 val selected = controller.selected(admission).second
                 managedSelection = admission
@@ -358,7 +408,7 @@ class DurableJobEngine private constructor(
                 if (!backend(selected.source.location).supportsPrivateOwnedStrictRead()) reject(FailureCode.UNSUPPORTED, "Genuine private owned reader unavailable; no queue effects")
                 managed = ObservedObject(selected.source.location, selected.source.expected)
             } else {
-                val protected = managedInputs.values.mapNotNull { it.source?.location }.toSet()
+                val protected = managedInputs.values.mapNotNull { it.source?.location }.toSet()+managedTrees.values.map{it.root.location}
                 val submitted = when (owned) {
                     is OperationRequest.ReplaceContent -> listOf(owned.stagedContent, owned.source.location)
                     is OperationRequest.Copy -> owned.sources.map { it.location }
@@ -370,9 +420,9 @@ class DurableJobEngine private constructor(
                     is OperationRequest.SetOwner -> listOf(owned.source.location)
                     else -> emptyList()
                 }
-                if (submitted.any { it in protected }) reject(FailureCode.DENIED, "Copied private input request requires its original catalog admission")
+                if (submitted.any { it in protected || managedTreeController?.protects(it)==true }) reject(FailureCode.DENIED, "Copied private input request requires its original catalog admission")
             }
-            submitFrozen(owned, managed, admission, capturedPolicy) { id ->
+            submitFrozen(owned, managed, admission, capturedPolicy,treeAdmission,treePlan) { id ->
                 recordAttempted = true
                 if (capture != null) {
                     val token = synchronized(admissionRefusals) {
@@ -382,7 +432,7 @@ class DurableJobEngine private constructor(
                     runCatching { capture.attempted(token) }
                 }
             }
-        } } finally { managedSelection?.let { managedController?.releaseUncommittedSelection(it) } }
+        } } finally { managedSelection?.let { managedController?.releaseUncommittedSelection(it) };treeSelection?.let{managedTreeController?.releaseSelection(it)} }
         if (capture != null && claimed && result is Outcome.Failed && !recordAttempted) frozen?.let { owned ->
             val token = synchronized(admissionRefusals) {
                 if (admissionRefusals.size + admissionAttempts.size >= 64) null else JobAdmissionRefusal().also {
@@ -421,7 +471,8 @@ class DurableJobEngine private constructor(
             withContext(NonCancellable) { mutex.withLock { managedAdmitting.remove(id) } }
         }
     }
-    private suspend fun submitFrozen(request: OperationRequest, managed: ObservedObject?, admission: ManagedInputAdmission?, capturedPolicy: JobPolicy, recordAttempt: (JobId) -> Unit): JobId {
+    private suspend fun submitFrozen(request: OperationRequest, managed: ObservedObject?, admission: ManagedInputAdmission?, capturedPolicy: JobPolicy,
+        treeAdmission:PreparedManagedTree?=null,treePlan:RecursivePlan?=null,recordAttempt: (JobId) -> Unit): JobId {
         if (request.observedPathConsent() != null) return submitObserved(request, managed, admission, capturedPolicy, recordAttempt)
         var editorInput: ObservedObject? = null
         val sources = when (request) {
@@ -462,7 +513,7 @@ class DurableJobEngine private constructor(
         }.toList()
         if (sources.size > 10_000) reject(FailureCode.INVALID_INPUT, "Too many items for bounded journal")
         if (sources.map { it.location }.distinct().size != sources.size) reject(FailureCode.INVALID_INPUT, "Duplicate source locations")
-        val plan = try { when (request) {
+        val plan = treePlan ?: try { when (request) {
             is OperationRequest.Copy, is OperationRequest.Move -> if(managed!=null){
                 val entry=checkNotNull(managedController).inspectSelected(checkNotNull(admission))
                 if(sources!=listOf(SourceObject(entry.location,entry.evidence))||entry.metadata.type!=Metadata.Reported(EntryType.REGULAR_FILE))
@@ -525,10 +576,19 @@ class DurableJobEngine private constructor(
             if (records.size >= 1000) reject(FailureCode.INVALID_INPUT, "Job history limit reached")
             recordAttempt(id)
             if (admission != null) { checkNotNull(managedController).recordClaim(admission, id); managedAdmitting += id }
+            if(treeAdmission!=null){checkNotNull(managedTreeController).recordClaim(treeAdmission,id);managedAdmitting+=id}
             records[id] = WorkJob(id, canonicalOperationRequest(ownedRequest), capturedPolicy.mutationGuarantee, JobState.QUEUED, items, binding = binding, plan = plan)
             commit()
         }
-        if (admission != null) withContext(NonCancellable) { admitManagedCommitted(admission,id);wake.trySend(Unit) }
+        if(treeAdmission!=null)withContext(NonCancellable){
+            try{checkNotNull(managedTreeController).admitCommitted(treeAdmission,id)}catch(primary:Throwable){
+                captureObserved{val job=records.getValue(id);job.state=JobState.NEEDS_ATTENTION
+                    job.items.forEach{it.snapshot=it.snapshot.copy(state=ItemState.NEEDS_ATTENTION,failures=it.snapshot.failures+
+                        Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original committed tree consumer held; no replay"))}}
+                throw primary
+            }finally{mutex.withLock{managedAdmitting.remove(id)}}
+            wake.trySend(Unit)
+        }else if (admission != null) withContext(NonCancellable) { admitManagedCommitted(admission,id);wake.trySend(Unit) }
         else wake.trySend(Unit)
         return id
     }
@@ -544,6 +604,8 @@ class DurableJobEngine private constructor(
             if (job.state in terminalJobs) reject(FailureCode.INVALID_INPUT, "Job is terminal")
             if (managedInputs.values.any { it.jobId == id && it.futureReadsFrozen } && control != JobControl.Cancel)
                 reject(FailureCode.UNSUPPORTED, "Original managed consumer is frozen; no future input reads admitted")
+            if(managedTrees.values.any{it.job==id&&it.futureReadsFrozen}&&control!=JobControl.Cancel)
+                reject(FailureCode.UNSUPPORTED,"Original tree consumer is frozen; no future source reads admitted")
             when (control) {
                 JobControl.Pause -> {
                     if (job.state !in setOf(JobState.QUEUED, JobState.RUNNING)) reject(FailureCode.INVALID_INPUT, "Job cannot pause")
@@ -658,6 +720,7 @@ class DurableJobEngine private constructor(
         if(currentCoroutineContext()[EngineExecution]?.owner===effectIssuer||EngineExecution.onThread()?.owner===effectIssuer)
             return Outcome.Failed(Failure(FailureCode.CONFLICT,"Job execution cannot join its own engine"))
         managedController?.retirementRefusal()?.let{return Outcome.Failed(it)}
+        managedTreeController?.retirementRefusal()?.let{return Outcome.Failed(it)}
         return withContext(NonCancellable+Dispatchers.IO){workStopping.withLock{
             closing.set(true);observedStreams.abortAll();worker.cancelAndJoin();active.value=null
             Outcome.Success(Unit)
@@ -668,6 +731,7 @@ class DurableJobEngine private constructor(
       if(currentCoroutineContext()[EngineExecution]?.owner===effectIssuer||EngineExecution.onThread()?.owner===effectIssuer)
           throw IllegalStateException("Job execution cannot retire its own engine")
       managedController?.retirementRefusal()?.let { throw ManagedInputFailure(it) }
+      managedTreeController?.retirementRefusal()?.let { throw ManagedInputFailure(it) }
       withContext(NonCancellable + Dispatchers.IO) { shutdownMutex.withLock {
         if (journalCloseConfirmed) return@withLock
         shutdownFailure?.let { throw it }
@@ -675,6 +739,10 @@ class DurableJobEngine private constructor(
         try {
             quiesceWorkAndJoin().value()
             observedStreams.closeOutstanding()
+            when(val tree=managedTreeController?.closeAndJoin()) {
+                is Outcome.Failed -> if(tree.failure.code==FailureCode.CONFLICT)throw TreeReferencesHeld()else throw Rejected(tree.failure)
+                else -> Unit
+            }
             managedController?.closeAndJoin()?.value()
             when(val effects=effectSession?.close(effectIssuer)){
                 is Outcome.Failed->if(effects.failure.code==FailureCode.CONFLICT)throw EffectReferencesHeld()else throw Rejected(effects.failure)
@@ -683,7 +751,7 @@ class DurableJobEngine private constructor(
             scope.cancel()
             unusable = true
             mutex.withLock { journal.close(); journalCloseConfirmed = true }
-        } catch (failure: Throwable) { if(failure !is EffectReferencesHeld)shutdownFailure = failure; throw failure }
+        } catch (failure: Throwable) { if(failure !is EffectReferencesHeld && failure !is TreeReferencesHeld)shutdownFailure = failure; throw failure }
     } } }
     private suspend fun running(job: WorkJob) {
         currentCoroutineContext().ensureActive()
@@ -697,9 +765,9 @@ class DurableJobEngine private constructor(
         action(); commit(permitClosingCapture = true)
     } }
     private suspend fun inspectJobInput(job: WorkJob, source: SourceObject): DirectoryEntry =
-        managedController?.inspectInput(job, source) ?: inspect(source)
+        managedTreeController?.inspectInput(job,source) ?: managedController?.inspectInput(job, source) ?: inspect(source)
     private suspend fun openJobInput(job: WorkJob, input: ObservedObject): ContentReader =
-        managedController?.openInput(job, input, registry) ?: backend(input.location).openRead(input.location, input.evidence, 0).value()
+        managedTreeController?.openInput(job,input,registry) ?: managedController?.openInput(job, input, registry) ?: backend(input.location).openRead(input.location, input.evidence, 0).value()
     private val observedExecutor by lazy { ObservedPathExecutor(registry, ::change, ::captureObserved, ::running, observedStreams,
         ::openJobInput, { job, input -> managedController?.checkInput(job, input) == true }) }
 
@@ -1095,6 +1163,8 @@ class DurableJobEngine private constructor(
             }
         }
         val sourceDigest = digest(hash)
+        itemNode(job,item)?.sourceSha256?.let{expected->if(sourceDigest!=Digest(ChecksumAlgorithm.SHA256,expected))
+            reject(FailureCode.CHANGED,"Original sealed tree payload hash differs; destination not published",source.location)}
         inspectJobInput(job, source)
         val total = entry.metadata.sizeBytes.valueOrNull()
         if (total != null && total != count) reject(FailureCode.CHANGED, "Source byte count changed", source.location)
@@ -1109,7 +1179,7 @@ class DurableJobEngine private constructor(
             val receipt = readBack(job, observed, sourceDigest, count)
             change { item.snapshot = item.snapshot.copy(checkpoint = item.snapshot.checkpoint!!.copy(verification = receipt)) }
         }
-        preserve(job, item, metadataSource ?: entry, options)
+        preserve(job, item, itemNode(job,item)?.targetMetadata?.archiveMetadata ?: (metadataSource ?: entry).metadata, options)
         destination(job, item, source, parent)
         inspectJobInput(job, source)
         phase(job, item, TransferPhase.PUBLISHING, "PUBLISH")
@@ -1201,14 +1271,20 @@ class DurableJobEngine private constructor(
         if (actual != expected || count != bytes) reject(FailureCode.CHANGED, "Destination read-back digest or count differs", observed.location)
         return VerificationReceipt(observed, actual, count)
     }
-    private suspend fun preserve(job: WorkJob, item: WorkItem, source: DirectoryEntry, options: TransferOptions) {
-        suspend fun apply(label: String, action: suspend (SourceObject) -> Outcome<DirectoryEntry>) {
+    private suspend fun preserve(job: WorkJob, item: WorkItem, desired: EntryMetadata, options: TransferOptions) {
+        suspend fun apply(label: String, confirms:(DirectoryEntry)->Boolean, action: suspend (SourceObject) -> Outcome<DirectoryEntry>) {
             running(job)
             change { item.intent = "METADATA" }
             val observed = item.snapshot.checkpoint!!.stagingObject!!
             when (val result = action(SourceObject(observed.location, observed.evidence))) {
-                is Outcome.Success -> change { item.intent = null; item.snapshot = item.snapshot.copy(checkpoint = item.snapshot.checkpoint!!.copy(
-                    stagingObject = ObservedObject(result.value.location, result.value.evidence))) }
+                is Outcome.Success -> {
+                    sameIdentity(result.value,SourceObject(observed.location,observed.evidence))
+                    if(result.value.location!=observed.location||result.value.metadata.type!=Metadata.Reported(EntryType.REGULAR_FILE)||result.value.evidence.revisionToken==null)
+                        reject(FailureCode.AMBIGUOUS_OUTCOME,"Metadata setter changed the original stage address/type or dropped version evidence",observed.location)
+                    if(!confirms(result.value))reject(FailureCode.AMBIGUOUS_OUTCOME,"Metadata setter did not confirm the exact requested value",observed.location)
+                    change { item.intent = null; item.snapshot = item.snapshot.copy(checkpoint = item.snapshot.checkpoint!!.copy(
+                        stagingObject = ObservedObject(result.value.location, result.value.evidence))) }
+                }
                 is Outcome.Failed -> {
                     if (result.failure.code !in setOf(FailureCode.UNSUPPORTED, FailureCode.DENIED)) throw Rejected(result.failure)
                     change { item.intent = null; item.snapshot = item.snapshot.copy(metadataLosses = item.snapshot.metadataLosses + label) }
@@ -1217,13 +1293,13 @@ class DurableJobEngine private constructor(
         }
         val backend = backend(item.stage!!.location)
         if (options.preservePosixMode) {
-            val mode = source.metadata.mode
-            if (mode is Metadata.Reported) apply("POSIX mode could not be preserved") { backend.setMode(it, mode.value) }
+            val mode = desired.mode
+            if (mode is Metadata.Reported) apply("POSIX mode could not be preserved",{it.metadata.mode==Metadata.Reported(mode.value)}) { backend.setMode(it, mode.value) }
             else change { item.snapshot = item.snapshot.copy(metadataLosses = item.snapshot.metadataLosses + "POSIX mode unavailable or synthetic") }
         }
         if (options.preserveModificationTime) {
-            val time = source.metadata.modified
-            if (time is Metadata.Reported) apply("Modification time could not be preserved") { backend.setModified(it, time.value) }
+            val time = desired.modified
+            if (time is Metadata.Reported) apply("Modification time could not be preserved",{it.metadata.modified==Metadata.Reported(time.value)}) { backend.setModified(it, time.value) }
             else change { item.snapshot = item.snapshot.copy(metadataLosses = item.snapshot.metadataLosses + "Modification time unavailable") }
         }
     }
@@ -1268,6 +1344,7 @@ class DurableJobEngine private constructor(
     /** Validate exact remaining membership. Only a just-acknowledged known child deletion permits
      * a new directory revision; a leaf's original expected evidence is NEVER refreshed. */
     private suspend fun sourceDirectory(job: WorkJob, node: PlannedNode, deleting: WorkItem? = null): ObjectEvidence {
+        managedTreeController?.checkDirectory(job,node)?.let{return it}
         val source = plannedSource(job, node)
         val before = backend(source.location).inspect(source.location).value()
         if (before.evidence.objectToken != node.source.expected.objectToken || before.metadata.type.valueOrNull() != EntryType.DIRECTORY || before.metadata.mode != node.mode || before.metadata.owner != node.owner || before.metadata.group != node.group)
@@ -1337,7 +1414,8 @@ class DurableJobEngine private constructor(
                 val options = when (val request = job.request) { is OperationRequest.Copy -> request.options; is OperationRequest.Move -> request.options; else -> error("Not a tree transfer") }
                 val move = job.request is OperationRequest.Move
                 when (node.type) {
-                    EntryType.REGULAR_FILE -> withEffectUnit(job,item){transfer(job, item, source, parent, options, move)}
+                    EntryType.REGULAR_FILE -> withEffectUnit(job,item){transfer(job, item, source, parent, options, move,
+                        verifyFinal=node.targetMetadata!=null)}
                     EntryType.SYMBOLIC_LINK -> withEffectUnit(job,item){transferLink(job, item, node, parent, options, move)}
                     EntryType.DIRECTORY -> {
                         withEffectUnit(job,item){
@@ -1408,6 +1486,9 @@ class DurableJobEngine private constructor(
         validateBinding(binding)
         checkDestinationDirectory(job, node, item)
         var current = backend(binding.parent.location).inspect(binding.parent.location).value()
+        val desiredMode=node.targetMetadata?.archiveMetadata?.mode?:node.mode
+        val desiredModified=node.targetMetadata?.archiveMetadata?.modified?:node.modified
+        val preserveStoredAttributes=node.targetMetadata?.syntheticDirectory!=true
         if (current.evidence.objectToken != item.result!!.evidence.objectToken) reject(FailureCode.CHANGED, "Created directory was replaced")
         suspend fun preserveDirectory(label: String, confirmed: (DirectoryEntry) -> Boolean, action: suspend (SourceObject) -> Outcome<DirectoryEntry>) {
             if (job.guarantee != MutationGuarantee.CHECKED) {
@@ -1424,12 +1505,12 @@ class DurableJobEngine private constructor(
                     else throw Rejected(result.failure)
             }
         }
-        if (options.preserveModificationTime) (node.modified as? Metadata.Reported)?.let { time -> preserveDirectory("Directory mtime could not be preserved", { it.metadata.modified == Metadata.Reported(time.value) }) { backend(it.location).setModified(it, time.value) } }
-        if (options.preservePosixMode) (node.mode as? Metadata.Reported)?.let { mode -> preserveDirectory("Directory mode could not be preserved", { it.metadata.mode == Metadata.Reported(mode.value) }) { backend(it.location).setMode(it, mode.value) } }
-        if (options.preservePosixMode && node.mode !is Metadata.Reported) change {
+        if (preserveStoredAttributes && options.preserveModificationTime) (desiredModified as? Metadata.Reported)?.let { time -> preserveDirectory("Directory mtime could not be preserved", { it.metadata.modified == Metadata.Reported(time.value) }) { backend(it.location).setModified(it, time.value) } }
+        if (preserveStoredAttributes && options.preservePosixMode) (desiredMode as? Metadata.Reported)?.let { mode -> preserveDirectory("Directory mode could not be preserved", { it.metadata.mode == Metadata.Reported(mode.value) }) { backend(it.location).setMode(it, mode.value) } }
+        if (preserveStoredAttributes && options.preservePosixMode && desiredMode !is Metadata.Reported) change {
             item.snapshot = item.snapshot.copy(metadataLosses = item.snapshot.metadataLosses + "Directory mode unavailable or synthetic")
         }
-        if (options.preserveModificationTime && node.modified !is Metadata.Reported) change {
+        if (preserveStoredAttributes && options.preserveModificationTime && desiredModified !is Metadata.Reported) change {
             item.snapshot = item.snapshot.copy(metadataLosses = item.snapshot.metadataLosses + "Directory modification time unavailable or synthetic")
         }
         // A new sync receipt is required AFTER children and final metadata; create's receipt is stale.

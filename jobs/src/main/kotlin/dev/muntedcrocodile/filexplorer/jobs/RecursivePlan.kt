@@ -16,7 +16,8 @@ internal data class PlannedNode(val index: Int, val parent: Int?, val root: Int,
     val source: SourceObject, val rawName: String, val type: EntryType,
     val mode: Metadata<PosixMode>, val modified: Metadata<Instant>, val linkText: String?,
     val owner: Metadata<Principal>, val group: Metadata<Principal>,
-    val targetMetadata: ManagedTreeTargetMetadata? = null)
+    val targetMetadata: ManagedTreeTargetMetadata? = null,
+    val sourceSha256: String? = null)
 internal data class RecursivePlan(val nodes: List<PlannedNode>, val limits: RecursiveJobLimits,
     val knownBytes: Long, val unknownSizes: Int) {
     /** Children-before-parent order for finalization/deletion; pre-order is creation order. */
