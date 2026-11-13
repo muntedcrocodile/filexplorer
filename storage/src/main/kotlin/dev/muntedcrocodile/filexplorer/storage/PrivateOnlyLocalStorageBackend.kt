@@ -30,7 +30,7 @@ class LocalPrivateReadRouter private constructor(internal val gate: PrivateIoGat
     }
     internal fun select(gate: PrivateIoGate, context: LocalStrictEvidenceContext) = synchronized(this.gate.monitor) {
         require(this.gate === gate && this.context === context)
-        check(managed.isNotEmpty() || archives.isNotEmpty())
+        check(managed.isNotEmpty() || archives.isNotEmpty() || trees.isNotEmpty())
         check(!selected)
         gate.selectPrivateRouter(this, context)
         selected = true
@@ -44,6 +44,7 @@ class LocalPrivateReadRouter private constructor(internal val gate: PrivateIoGat
             check(selected)
             when (admission) {
                 is ManagedReadPermit -> admission.consumer.session.takeIf { managed.containsKey(it) }
+                is ManagedTreeReadPermit -> admission.consumer.session.namespace.takeIf { trees.containsKey(it) }
                 is ArchiveBorrowAdmission -> admission.namespace.takeIf { archives.containsKey(it) }
                 else -> null
             }
@@ -51,6 +52,7 @@ class LocalPrivateReadRouter private constructor(internal val gate: PrivateIoGat
         val slot = when (val result = registry.reserve(OwnedIoOperation.READ)) { is Outcome.Success -> result.value; is Outcome.Failed -> return result }
         return when (route) {
             is ManagedContentCatalogSession -> route.openRead(frozen, admission, registry, slot, retain)
+            is PrivateArchiveTreeNamespace -> route.openRead(frozen, admission as ManagedTreeReadPermit, registry, slot, retain)
             is PrivateContentNamespace -> route.openBorrowedStrict(frozen, admission, registry, slot, retain)
             else -> error("Concrete private route unreachable")
         }

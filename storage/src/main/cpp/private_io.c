@@ -340,6 +340,7 @@ int fx_private_close(struct fx_private_gate *gate, struct fx_private_lease *leas
     }
     if (!lease->failed_close && lease->tree_node > 0) gate->tree[lease->tree_node-1].closed = 1;
     if (!lease->failed_close && !lease->error && lease->tree_validation_ready && lease->tree_validation_node > 0) gate->tree[lease->tree_validation_node-1].validated = 1;
+    if (!lease->failed_close && lease->tree_reader_node > 0) { gate->tree[lease->tree_reader_node-1].readers--; lease->tree_reader_node=0; }
     int error = lease->failed_close;
     pthread_mutex_unlock(&gate->mutex);
     return error;
@@ -524,9 +525,11 @@ int fx_private_tree_create(struct fx_private_gate *gate, struct fx_private_lease
 /* Final frozen-tree validation. No ordinary file reads, directory data only from
  * the SAME held leaf. All resources captured in caller lease before syscalls. */
 int fx_private_tree_inspect(struct fx_private_gate *gate, struct fx_private_lease *lease,
-    struct fx_private_lease *anchor, int node) {
+    struct fx_private_lease *anchor, int node, int for_read) {
     pthread_mutex_lock(&gate->mutex);int error=0;struct stat st,root;int chain[257];unsigned depth=0;
-    if(!gate->tree || gate->poisoned || gate->tree_frozen!=1 || node<0 || (size_t)node>=gate->tree_count || lease->opened || anchor->error)error=EACCES;
+    if(!gate->tree || gate->poisoned || gate->tree_frozen!=(for_read?2:1) || node<0 || (size_t)node>=gate->tree_count || lease->opened || anchor->error)error=EACCES;
+    if(!error && for_read){if(gate->tree[node].directory || !gate->tree[node].validated || gate->tree[node].readers>=32)error=EACCES;
+        else{lease->tree_reader_node=node+1;gate->tree[node].readers++;}}
     if(!error && (fstat(anchor->fd[0],&root) || root.st_dev!=gate->tree_parent_dev || root.st_ino!=gate->tree_parent_ino))error=ESTALE;
     for(int p=node;!error && p>=0;p=gate->tree[p].parent){if(depth>=257)error=EOVERFLOW;else chain[depth++]=p;}
     if(!error){lease->opened=1;lease->fd[0]=(int)syscall(SYS_openat,anchor->fd[0],".",O_PATH|O_NOFOLLOW|O_DIRECTORY|O_CLOEXEC,0);if(lease->fd[0]<0)error=errno;}
@@ -540,7 +543,7 @@ int fx_private_tree_inspect(struct fx_private_gate *gate, struct fx_private_leas
         if(!error){lease->fd[0]=lease->fd[1];lease->fd[1]=-1;}
     }
     struct fx_private_tree_node *n=error?NULL:&gate->tree[node];
-    if(!error && (!n->closed || n->validated || st.st_mode!=n->actual.st_mode || st.st_uid!=n->actual.st_uid || st.st_gid!=n->actual.st_gid))error=ESTALE;
+    if(!error && (!n->closed || (for_read?!n->validated:n->validated) || st.st_mode!=n->actual.st_mode || st.st_uid!=n->actual.st_uid || st.st_gid!=n->actual.st_gid))error=ESTALE;
     if(!error && !n->directory && (!n->sealed || !S_ISREG(st.st_mode) || st.st_nlink!=1 || st.st_size!=n->actual.st_size || st.st_mtim.tv_sec!=n->actual.st_mtim.tv_sec || st.st_mtim.tv_nsec!=n->actual.st_mtim.tv_nsec || st.st_ctim.tv_sec!=n->actual.st_ctim.tv_sec || st.st_ctim.tv_nsec!=n->actual.st_ctim.tv_nsec))error=ESTALE;
     if(!error && !n->directory){
         char path[64];int length=snprintf(path,sizeof(path),"/proc/self/fd/%d",lease->fd[0]);
@@ -581,7 +584,7 @@ int fx_private_tree_inspect(struct fx_private_gate *gate, struct fx_private_leas
         if(!error && (same.st_dev!=st.st_dev || same.st_ino!=st.st_ino || same.st_mode!=st.st_mode || same.st_uid!=st.st_uid || same.st_gid!=st.st_gid || same.st_mtim.tv_sec!=st.st_mtim.tv_sec || same.st_mtim.tv_nsec!=st.st_mtim.tv_nsec || same.st_ctim.tv_sec!=st.st_ctim.tv_sec || same.st_ctim.tv_nsec!=st.st_ctim.tv_nsec))error=ESTALE;
         if(!error)st=same;
     }
-    if(!error){n->actual=st;lease->tree_validation_node=node+1;lease->tree_validation_ready=n->directory;}
+    if(!error && !for_read){n->actual=st;lease->tree_validation_node=node+1;lease->tree_validation_ready=n->directory;}
     else remember_error(lease,error);
     pthread_mutex_unlock(&gate->mutex);return error;
 }

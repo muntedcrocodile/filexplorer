@@ -1,0 +1,111 @@
+package dev.muntedcrocodile.filexplorer.storage
+
+import dev.muntedcrocodile.filexplorer.core.*
+import java.util.IdentityHashMap
+import kotlinx.coroutines.currentCoroutineContext
+
+/** SAME concrete journal catalog + actual tree namespace. Private postcommit sink;
+ * objects/facts alone never prove schema13 PLAN/request/JobID or readINTENT ordering. */
+class ManagedTreeCatalogSession private constructor(internal val managed:ManagedContentCatalogSession,
+    private val catalog:Any,internal val namespace:PrivateArchiveTreeNamespace) {
+    internal var native=0L;private set
+    private var consumer:ManagedTreeConsumer?=null
+    companion object {
+        fun open(actualManagedSession:ManagedContentCatalogSession,actualCatalog:Any,namespace:PrivateArchiveTreeNamespace,
+            retain:(ManagedTreeCatalogSession)->Unit):ManagedTreeCatalogSession {
+            val s=ManagedTreeCatalogSession(actualManagedSession,actualCatalog,namespace);retain(s)
+            synchronized(namespace.member.gate.monitor){
+                s.validate(actualCatalog);namespace.attachCatalog(s)
+                s.native=treeHandle(NativePrivateIo.treeCatalog0(actualManagedSession.native,namespace.member.resource.token,namespace.catalogOwner().resource.token))
+            };return s
+        }
+    }
+    internal fun validate(actual:Any){
+        require(actual===catalog && managed.member.gate===namespace.member.gate && managed.context===namespace.context)
+        managed.validate(actual);namespace.validate()
+    }
+    internal fun validateOriginal()=validate(catalog)
+    fun claim(actualCatalog:Any,claimTicket:Any,producer:PrivateArchiveTreeProducer,manifest:PrivateArchiveTreeManifest,
+        aggregateMaxBytes:Long,retain:(ManagedTreeConsumer)->Unit):ManagedTreeConsumer {
+        require(aggregateMaxBytes>0)
+        val c=synchronized(namespace.member.gate.monitor){validate(actualCatalog);check(consumer==null)
+            namespace.requireProducer(producer);producer.requireManifest(manifest);check(producer.actualConsumer==null)
+            ManagedTreeConsumer(this,producer,manifest,claimTicket).also{consumer=it;producer.actualConsumer=it}}
+        retain(c)
+        synchronized(namespace.member.gate.monitor){validate(actualCatalog);c.native=treeHandle(NativePrivateIo.treeClaim0(native,aggregateMaxBytes))}
+        return c
+    }
+    internal suspend fun openRead(request:StrictReadRequest,permit:ManagedTreeReadPermit,registry:OwnedIoRegistry,
+        slot:OwnedIoRegistry.Slot,retain:(OwnedStrictRead)->Unit):Outcome<Unit> {
+        val r=ManagedTreeStrictOwner(this,request.owned(),permit,registry,slot)
+        permit.consumer.attach(permit,r);return r.open(retain)
+    }
+}
+class ManagedTreeReadGrant internal constructor(val request:StrictReadRequest,val admission:PrivateReadAdmission)
+class ManagedTreeConsumer internal constructor(internal val session:ManagedTreeCatalogSession,
+    private val producer:PrivateArchiveTreeProducer,private val manifest:PrivateArchiveTreeManifest,private val claimTicket:Any) {
+    internal var native=0L
+    private var frozen=false
+    private val intents=IdentityHashMap<Any,ManagedTreeReadPermit>()
+    private val readers=IdentityHashMap<ManagedTreeReadPermit,OwnedStrictRead?>()
+    /** Original catalog has durably recorded this exact per-file readINTENT first. */
+    fun readIntent(actualCatalog:Any,exactClaimTicket:Any,file:PrivateArchiveTreeFile,readIntentTicket:Any,cap:Long):ManagedTreeReadGrant {
+        require(cap>0)
+        return synchronized(session.namespace.member.gate.monitor){
+            session.validate(actualCatalog);require(exactClaimTicket===claimTicket && !frozen && !intents.containsKey(readIntentTicket))
+            require(readers.size<32 && intents.size<40000)
+            producer.requireManifest(manifest)
+            val source=producer.source(file)
+            val p=ManagedTreeReadPermit(this,file,source,cap)
+            intents[readIntentTicket]=p;readers[p]=null
+            p.native=treeHandle(NativePrivateIo.treePermit0(session.native,native,file.node,cap))
+            ManagedTreeReadGrant(StrictReadRequest(source,cap),p)
+        }
+    }
+    internal fun attach(p:ManagedTreeReadPermit,r:OwnedStrictRead)=synchronized(session.namespace.member.gate.monitor){
+        if(!frozen && readers.containsKey(p)&&readers[p]==null&&!p.used){p.used=true;readers[p]=r}
+    }
+    internal fun validateRead(p:ManagedTreeReadPermit,r:OwnedStrictRead,request:StrictReadRequest){
+        require(!frozen && p.consumer===this && readers[p]===r && p.used && request.source==p.source && request.maxObservedBytes<=p.cap && request.offsetBytes==0L)
+        session.namespace.requireCatalog(session);session.validateOriginal();producer.requireManifest(manifest)
+    }
+    suspend fun settleRead(r:OwnedStrictRead):Outcome<Unit>{
+        val selected=synchronized(session.namespace.member.gate.monitor){readers.entries.firstOrNull{it.value===r}?.key}
+            ?:return Outcome.Failed(Failure(FailureCode.INVALID_INPUT,"Foreign TREE reader"))
+        val before=r.snapshot();val closed=r.closeAndJoin();if(closed is Outcome.Failed)return closed
+        val after=r.snapshot()
+        if(after.state!=StrictReadState.CLOSED||after.id!=before.id||after.request!=before.request)return Outcome.Failed(Failure(FailureCode.IO,"TREE reader close publication unconfirmed"))
+        synchronized(session.namespace.member.gate.monitor){check(readers[selected]===r);readers.remove(selected)}
+        return Outcome.Success(Unit)
+    }
+    suspend fun freezeAndJoin():Outcome<Unit>{
+        if(currentCoroutineContext().fold(false){v,e->v||e is NegativeRetirementContext})return Outcome.Failed(Failure(FailureCode.IO,"Cannot retire TREE consumer from owned operation"))
+        val actual=synchronized(session.namespace.member.gate.monitor){frozen=true
+            if(NativePrivateIo.treeConsumerFreeze0(session.native,native)!=0)return Outcome.Failed(Failure(FailureCode.IO,"Actual TREE consumer freeze unconfirmed"))
+            readers.values.filterNotNull().toList()}
+        actual.forEach{it.abort()}
+        for(r in actual){val closed=settleRead(r);if(closed is Outcome.Failed)return closed}
+        return Outcome.Success(Unit) // Parent STILL joins actual original job scope before SETTLED.
+    }
+}
+internal class ManagedTreeReadPermit(val consumer:ManagedTreeConsumer,val file:PrivateArchiveTreeFile,val source:SourceObject,val cap:Long):PrivateReadAdmission {
+    var native=0L;var used=false
+    override fun toString()="ManagedTreeReadPermit(opaque)"
+}
+private fun treeHandle(n:Long):Long{if(n<=0)nativeResult((-n).toInt());check(n>0);return n}
+private class ManagedTreeStrictOwner(private val session:ManagedTreeCatalogSession,private val request:StrictReadRequest,
+    private val permit:ManagedTreeReadPermit,registry:OwnedIoRegistry,slot:OwnedIoRegistry.Slot):OwnedStrictReadOwner(request,"android-local-v1",registry,slot){
+    private var resource:PrivateIoResource?=null;private var position=0L
+    override suspend fun acquireStrict():DirectoryEntry{
+        synchronized(session.namespace.member.gate.monitor){require(permit.consumer.session===session);permit.consumer.validateRead(permit,this,request)}
+        val r=ownResource({PrivateIoResource(session.namespace.member.gate).also{session.namespace.member.gate.reserve(it)}}){if(it.closeNow() is Outcome.Failed)fail(FailureCode.IO,"TREE reader close unconfirmed")}
+        resource=r
+        return synchronized(session.namespace.member.gate.monitor){permit.consumer.validateRead(permit,this,request)
+            nativeResult(NativePrivateIo.treeBorrow0(session.native,permit.consumer.native,permit.native,r.token))
+            heldEntry(request.source.location as Location.Local,r.stat(false),session.namespace.context.bootId,"android-local-v1")}
+    }
+    override suspend fun readStrictActual(buffer:ByteArray,length:Int):Int=synchronized(session.namespace.member.gate.monitor){
+        val n=NativePrivateIo.read0(resource!!.token,buffer,length,position);if(n<0)nativeResult(-n);if(n>0)position=Math.addExact(position,n.toLong());if(n==0)-1 else n}
+    override suspend fun inspectStrictAfter():DirectoryEntry=synchronized(session.namespace.member.gate.monitor){heldEntry(request.source.location as Location.Local,resource!!.stat(false),session.namespace.context.bootId,"android-local-v1")}
+    override fun signalStrictAbort(){}
+}

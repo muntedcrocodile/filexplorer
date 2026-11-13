@@ -12,6 +12,14 @@ data class PrivateArchiveTreeBounds(val maxEntries:Int=10000,val maxDepth:Int=25
 }
 class PrivateArchiveTreeNamespace private constructor(internal val member:PrivateIoMember,
     private val binding:PrivateIoStoreBinding,private val owner:Any,internal val context:LocalStrictEvidenceContext) {
+    private var actualCatalog:ManagedTreeCatalogSession?=null
+    internal fun attachCatalog(s:ManagedTreeCatalogSession){check(actualCatalog==null);actualCatalog=s}
+    internal fun requireCatalog(s:ManagedTreeCatalogSession){check(actualCatalog===s)}
+    internal fun catalogOwner()=binding.catalogOwner(member,owner)
+    internal fun requireProducer(p:PrivateArchiveTreeProducer){check(production===p)}
+    internal suspend fun openRead(request:StrictReadRequest,p:ManagedTreeReadPermit,registry:OwnedIoRegistry,slot:OwnedIoRegistry.Slot,retain:(OwnedStrictRead)->Unit):Outcome<Unit>{
+        return p.consumer.session.openRead(request,p,registry,slot,retain)
+    }
     private var production:PrivateArchiveTreeProducer?=null
     companion object {
         fun open(member:PrivateIoMember,binding:PrivateIoStoreBinding,actualReturnedOwner:Any,
@@ -40,6 +48,7 @@ class PrivateArchiveTreeProducer internal constructor(internal val namespace:Pri
     private val resources=ArrayList<PrivateIoResource>()
     private val nodeNames=java.util.TreeMap<Int,String>()
     private var actualManifest:PrivateArchiveTreeManifest?=null
+    internal var actualConsumer:ManagedTreeConsumer?=null
     private val writers=ArrayList<PrivateArchiveTreeWriter>()
     private val files=ArrayList<PrivateArchiveTreeFile>()
     private val filesByNode=HashMap<Int,PrivateArchiveTreeFile>()
@@ -102,6 +111,17 @@ class PrivateArchiveTreeProducer internal constructor(internal val namespace:Pri
         val v=LongArray(16);nativeResult(NativePrivateIo.treeStat0(node,v));return PrivateArchiveTreeCreationFacts(v[6],v[2].toInt(),v[4],v[5],v[0],v[1])
     }
     internal fun sealed(file:PrivateArchiveTreeFile){files+=file;filesByNode[file.node]=file;sealedCount=files.size}
+    internal fun requireManifest(m:PrivateArchiveTreeManifest){check(state==PrivateArchiveTreeState.SEALED && actualManifest===m && m.producer===this)}
+    internal fun source(file:PrivateArchiveTreeFile):SourceObject {
+        require(filesByNode[file.node]===file && file.producer===this)
+        val m=checkNotNull(actualManifest);requireManifest(m)
+        val parts=ArrayList<String>();var index=file.node
+        while(index>=0){val entry=m.entries[index];parts+=entry.rawName;index=entry.parentIndex}
+        val path=namespace.member.sourceLocation.navigationPath.value.trimEnd('/')+"/"+parts.asReversed().joinToString("/")
+        val location=Location.Local(AbsolutePath(path))
+        val entry=heldEntry(location,PrivateIoStat(m.entries[file.node].nativeStat.toLongArray()),namespace.context.bootId,"android-local-v1")
+        return SourceObject(location,entry.evidence)
+    }
     /** Actual producer retains the manifest before delivery. Facts are NOT catalog
      * admission or a read permit; original private namespace remains the issuer. */
     fun sealManifest(chargeWork:(Int)->Unit):Outcome<PrivateArchiveTreeManifest> = operation {
@@ -157,6 +177,7 @@ class PrivateArchiveTreeProducer internal constructor(internal val namespace:Pri
         // The original source owner must first join that actual worker, then retry.
         if(operationInProgress())return Outcome.Failed(Failure(FailureCode.IO,"Tree operation remains active; no close attempted"))
         if(currentCoroutineContext().fold(false){v,e->v||e is NegativeRetirementContext})return Outcome.Failed(Failure(FailureCode.IO,"Cannot retire tree from owned operation"))
+        actualConsumer?.let{val closed=it.freezeAndJoin();if(closed is Outcome.Failed)return closed}
         return withContext(NonCancellable+Dispatchers.IO){synchronized(namespace.member.gate.monitor){
             unknown();var failed=false
             for(r in resources)if(r.closeNow() is Outcome.Failed)failed=true
