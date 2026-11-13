@@ -1,0 +1,19 @@
+package dev.muntedcrocodile.filexplorer.jobs
+
+import dev.muntedcrocodile.filexplorer.storage.*
+
+/** Concrete native journal/member continuity. Construction supplies no catalog claim or
+ * whole-App graph seal; only the original engine's private post-commit path opens it. */
+class ManagedInputFactory internal constructor(private val journal: OwnedFileJobJournal,
+    private val member: PrivateIoMember, private val context: LocalStrictEvidenceContext) {
+    internal fun belongsTo(actual: OwnedFileJobJournal) = actual === journal
+    internal fun requireJournal(actual: JobJournal) {
+        require(when (actual) {
+            is OwnedFileJobJournal -> actual === journal && actual.acceptsManagedInputFactory(this)
+            is OwnedJobJournal -> actual.matchesManaged(this)
+            else -> false
+        }) { "Managed inputs require the original concrete native journal" }
+    }
+    internal fun open(actualCatalog: Any, retain: (ManagedContentCatalogSession) -> Unit): ManagedContentCatalogSession =
+        ManagedContentCatalogSession.open(member, journal.binding, journal, actualCatalog, context, retain)
+}
