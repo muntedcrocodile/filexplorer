@@ -7,7 +7,9 @@ import dev.muntedcrocodile.filexplorer.storage.*
 class ManagedInputFactory internal constructor(private val journal: OwnedFileJobJournal,
     private val member: PrivateIoMember, private val context: LocalStrictEvidenceContext,
     private val retainSession: (ManagedContentCatalogSession) -> Unit = {},
-    private val onSessionReady: (ManagedContentCatalogSession) -> Unit = {}) {
+    private val onSessionReady: (ManagedContentCatalogSession) -> Unit = {},
+    private val onInputRetired:(ManagedInputRetirement)->Unit={}) {
+    internal fun inputRetired(actual:ManagedInputRetirement)=onInputRetired(actual)
     internal fun belongsTo(actual: OwnedFileJobJournal) = actual === journal
     internal fun requireJournal(actual: JobJournal) {
         require(when (actual) {

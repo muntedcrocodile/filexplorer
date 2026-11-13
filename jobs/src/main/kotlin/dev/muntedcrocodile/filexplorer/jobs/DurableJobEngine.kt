@@ -48,8 +48,9 @@ class DurableJobEngine private constructor(
     private val managedAdmitting = HashSet<JobId>() // Engine mutex; actual native consumer before worker admission.
     private val snapshots = MutableStateFlow(records.mapValues { it.value.snapshot() })
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val managedRetirementIssuer=Any()
     private val managedController = managedFactory?.let {
-        ManagedInputController(it, journal, managedInputs, disposedInputs, scope, ::change, ::captureObserved) { id -> records[id] }
+        ManagedInputController(it, journal, managedInputs, disposedInputs, scope, managedRetirementIssuer, ::change, ::captureObserved) { id -> records[id] }
     }
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private val active = MutableStateFlow<JobId?>(null)
@@ -272,6 +273,9 @@ class DurableJobEngine private constructor(
       catch (e: IOException) { Outcome.Failed(Failure(FailureCode.IO, "Job journal unavailable")) }
       catch (_: IllegalArgumentException) { Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Invalid job request or binding")) }
 
+    /** Exact original source token check, never a phase/ref/hash/receipt membership lookup. */
+    fun recognizesManagedInputRetirement(event:ManagedInputRetirement,admission:ManagedInputAdmission):Boolean=
+        event.belongsTo(managedRetirementIssuer,admission)
     override suspend fun prepareManagedInput(bytes: ByteArray, retain: (ManagedInputPreparation) -> Unit): Outcome<PreparedManagedInput> = port {
         val actual = managedController ?: reject(FailureCode.UNSUPPORTED, "Actual native managed catalog is not installed")
         actual.prepare(bytes, retain)

@@ -46,6 +46,13 @@ class OwnedFileJobJournal private constructor(private val member: PrivateIoMembe
         check(phase == OwnedFileJournalPhase.READY && !poisoned)
         ManagedInputFactory(this, member, context, retainSession, onSessionReady)
     }
+    /** Original Root factory hook only; existing managedInputs trailing-lambda ABI stays unchanged. */
+    fun managedInputsWithRetirement(context:LocalStrictEvidenceContext,
+        retainSession:(ManagedContentCatalogSession)->Unit={},onSessionReady:(ManagedContentCatalogSession)->Unit={},
+        onInputRetired:(ManagedInputRetirement)->Unit):ManagedInputFactory=synchronized(state){
+        check(phase==OwnedFileJournalPhase.READY&&!poisoned)
+        ManagedInputFactory(this,member,context,retainSession,onSessionReady,onInputRetired)
+    }
     internal fun acceptsManagedInputFactory(factory: ManagedInputFactory): Boolean = synchronized(state) {
         phase == OwnedFileJournalPhase.READY && !poisoned && factory.belongsTo(this)
     }

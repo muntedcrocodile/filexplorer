@@ -100,8 +100,8 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
                         fail(FailureCode.INVALID_INPUT,"Managed Copy input is separately catalog-bound; observed consent chooses only output")
                     if(creationPlan.method==ObservedCreationMethod.SPLIT_FRESH)fail(FailureCode.UNSUPPORTED,"Managed Copy requires an actual owned/streamed output")
                     input=managedInput
-                    if((input.evidence.sizeBytes.valueOrNull()?:Long.MAX_VALUE)>c.limits.maxBytes/3)
-                        fail(FailureCode.UNSUPPORTED,"Managed prehash/copy/readback exceeds chosen budget")
+                    if(c.limits.maxBytes==0L||(input.evidence.sizeBytes.valueOrNull()?:Long.MAX_VALUE)>(c.limits.maxBytes-1)/3)
+                        fail(FailureCode.UNSUPPORTED,"Managed prehash/copy/readback plus actual EOF exceeds chosen budget")
                 }else c.sources.forEach { need(it.location, ObservedPathVerb.READ) }
             }
             is OperationRequest.Create -> {

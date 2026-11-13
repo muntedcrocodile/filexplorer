@@ -27,7 +27,7 @@ private class ManagedPreparationContext(val owner: ManagedInputController) :
 internal class ManagedInputController(private val factory: ManagedInputFactory,
     private val journal: JobJournal, private val rows: MutableMap<ManagedInputRef, ManagedInputRecord>,
     private val disposedHistory: MutableList<ManagedDisposedHistory>,
-    private val scope: CoroutineScope, private val change: suspend (() -> Unit) -> Unit,
+    private val scope: CoroutineScope, private val retirementIssuer:Any, private val change: suspend (() -> Unit) -> Unit,
     private val capture: suspend (() -> Unit) -> Unit, private val job: (JobId) -> WorkJob?) {
     private val monitor = Any()
     private val preparations = IdentityHashMap<Preparation, Unit>()
@@ -52,6 +52,10 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
         companion object Key : CoroutineContext.Key<DispositionContext> {
             private val active = ThreadLocal<DispositionContext?>()
             fun onThread() = active.get()
+            fun <T> during(owner:ManagedInputController,action:()->T):T {
+                val previous=active.get();active.set(DispositionContext(owner))
+                try{return action()}finally{active.set(previous)}
+            }
         }
         override fun updateThreadContext(context: CoroutineContext) = active.get().also { active.set(this) }
         override fun restoreThreadContext(context: CoroutineContext, oldState: DispositionContext?) { active.set(oldState) }
@@ -172,9 +176,28 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
         }
         synchronized(monitor){check(input.dispositionTask==null);input.dispositionTask=task}
         task.start()
-        return withContext(NonCancellable){try{task.await()}catch(cancel:CancellationException){
-            synchronized(monitor){input.discardReceipt} ?: throw cancel
-        }} // Lost caller delivery leaves SAME task/receipt retained.
+        return withContext(NonCancellable){
+            val receipt=try{task.await()}catch(cancel:CancellationException){
+                synchronized(monitor){input.discardReceipt} ?: throw cancel
+            }
+            check(task.isCompleted)
+            val event=synchronized(monitor){
+                check(input.discardReceipt===receipt&&!input.retirementAttempted)
+                input.retirementAttempted=true
+                ManagedInputRetirement.issue(retirementIssuer,input,receipt).also{input.retirement=it}
+            }
+            try{
+                // Pure source handoff AFTER actual task join and both native/durable ACKs.
+                // No callback under controller/journal/native monitors. Hidden NC cannot
+                // let this callback join/retire its own still-active source publication.
+                DispositionContext.during(this@ManagedInputController){factory.inputRetired(event)}
+                synchronized(monitor){input.retirementConfirmed=true}
+            }catch(primary:Throwable){
+                synchronized(monitor){input.dispositionPublicationFailed=true;input.failure=input.failure?:failed("Original retirement handoff remains held")}
+                throw primary
+            }
+            receipt
+        } // Lost delivery cannot erase the actual issued handoff or durable receipt.
     }
 
     private inner class Preparation(val reservedBytes:Long) : ManagedInputPreparation, PreparedManagedInput {
@@ -188,6 +211,9 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
         var dispositionReserved = false
         var disposition: ManagedInputDisposition? = null
         var dispositionPublicationFailed = false
+        var retirementAttempted=false
+        var retirementConfirmed=false
+        var retirement:ManagedInputRetirement?=null
         var discardReceipt: ManagedInputDiscardReceipt? = null
         var producer: ManagedInputProducer? = null
         var consumer: ManagedInputConsumer? = null
@@ -213,7 +239,7 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
     }
     private suspend fun compactDisposed() {
         val settled=synchronized(monitor){preparations.keys.filter {
-            it.discardReceipt!=null && it.dispositionTask?.isCompleted==true && !it.dispositionPublicationFailed
+            it.discardReceipt!=null && it.dispositionTask?.isCompleted==true && it.retirementConfirmed && !it.dispositionPublicationFailed
         }}
         if(settled.isEmpty())return
         change {
