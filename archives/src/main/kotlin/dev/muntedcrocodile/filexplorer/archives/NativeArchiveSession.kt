@@ -174,20 +174,30 @@ internal class NativeArchiveSession private constructor(private val delegate:Fil
     override suspend fun extract(selection:ArchiveSelection,outputName:String,options:ExtractionOptions,consent:ArchiveConsent):PrivateExtractionTree=reject(ArchiveCode.UNSUPPORTED)
     override suspend fun extractAll(outputName:String,options:ExtractionOptions,consent:ArchiveConsent):PrivateExtractionTree=reject(ArchiveCode.UNSUPPORTED)
     override suspend fun extractionContext(selection:ArchiveSelection):ExtractionContext=reject(ArchiveCode.UNSUPPORTED) // Native tree owner is separate unfinished work, never legacy Path fallback.
-    override suspend fun materialize(member:ArchiveMember,rawOutputName:String):PrivateArchiveOutput=mutex.withLock{
+    override suspend fun materialize(member:ArchiveMember,rawOutputName:String):PrivateArchiveOutput=materializeOriginal(member,rawOutputName,{})
+    override suspend fun materializeOwned(member:ArchiveMember,rawOutputName:String,retainOutput:(PrivateArchiveOutput)->Unit):PrivateArchiveOutput=
+        materializeOriginal(member,rawOutputName,retainOutput)
+    private suspend fun materializeOriginal(member:ArchiveMember,rawOutputName:String,retainOutput:(PrivateArchiveOutput)->Unit):PrivateArchiveOutput=mutex.withLock{
         val operation=budget.forOperation(currentCoroutineContext()[Job]);check(operation)
         if(!ready||rows.getOrNull(member.ordinal)!==member||member.directory||!member.supported)reject(ArchiveCode.UNSUPPORTED)
         if(expandedPoisoned||member.size>operation.limits.expandedBytes-expanded)reject(ArchiveCode.LIMIT)
         expanded+=member.size // no refund on failed/cancelled decode.
-        var output:NativePrivateArchiveOutput?=null;var decoded:NativeDecodedMember?=null
+        var output:NativePrivateArchiveOutput?=null;var decoded:NativeDecodedMember?=null;var retentionFailure:Throwable?=null
         try{
-            pool.produce(rawOutputName,member.size,operation.limits.workBytes,operation,{artifact->
-                NativePrivateArchiveOutput(delegate,artifact,{sourceOrigins}).also{output=it;synchronized(lock){outputs[it]=Unit}}
-            }){
-                val dependency=inputOpening()
-                decoded=decodeNativeMember(actualCodecs(),member,format,password,bounds(operation),operation,dependency::codec,
-                    {check(operation)},{expandedPoisoned=true}){b,o,n->write(b,o,n)}
-                dependency.settle().required()
+            withContext(ArchiveProducerContext.issued()){
+                pool.produce(rawOutputName,member.size,operation.limits.workBytes,operation,{artifact->
+                    NativePrivateArchiveOutput(delegate,artifact,{sourceOrigins}).also{
+                        output=it;synchronized(lock){outputs[it]=Unit}
+                        try{retainOutput(it)}catch(primary:Throwable){retentionFailure=primary;throw primary}
+                        // SAME actual wrapper, map first, BEFORE Native producer/CREATE.
+                        operation.check() // Cancellation can still race later start; never a no-effect reservation.
+                    }
+                }){
+                    val dependency=inputOpening()
+                    decoded=decodeNativeMember(actualCodecs(),member,format,password,bounds(operation),operation,dependency::codec,
+                        {check(operation)},{expandedPoisoned=true}){b,o,n->write(b,o,n)}
+                    dependency.settle().required()
+                }
             }
             val actualOutput=checkNotNull(output)
             val observed=actualOutput.sealedDecoded();val expected=checkNotNull(decoded)
@@ -201,6 +211,7 @@ internal class NativeArchiveSession private constructor(private val delegate:Fil
                     else primary.addSuppressed(ArchiveException(ArchiveCode.ATTENTION))}
                 catch(_:Throwable){primary.addSuppressed(ArchiveException(ArchiveCode.ATTENTION))}
             }}
+            if(retentionFailure!=null)throw primary // Root custody failures are not corrupt archive data.
             archiveFailure(primary)
         }
     }

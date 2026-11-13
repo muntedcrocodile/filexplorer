@@ -26,7 +26,13 @@ abstract class ArchiveSession:AutoCloseable {
     internal abstract suspend fun readerWork(bytes:Long)
     abstract suspend fun list(emit:suspend(ArchiveMember)->Unit)
     abstract suspend fun materialize(member:ArchiveMember,rawOutputName:String=member.location.memberPath.removeSuffix("/").substringAfterLast('/')):PrivateArchiveOutput
+    /** Retain the actual native output before CREATE or opaque decoding. Legacy
+     * implementations cannot forward an after-return result as early custody. */
+    open suspend fun materializeOwned(member:ArchiveMember,rawOutputName:String=member.location.memberPath.removeSuffix("/").substringAfterLast('/'),
+        retainOutput:(PrivateArchiveOutput)->Unit):PrivateArchiveOutput=reject(ArchiveCode.UNSUPPORTED)
     abstract suspend fun openNested(member:ArchiveMember,nestedFormat:ArchiveFormat,consent:ArchiveConsent,password:CharArray?=null):ArchiveSession
+    open suspend fun openNestedOwned(member:ArchiveMember,nestedFormat:ArchiveFormat,consent:ArchiveConsent,password:CharArray?=null,
+        retainSession:(ArchiveSession)->Unit):ArchiveSession=reject(ArchiveCode.UNSUPPORTED)
 }
 
 /** Actual private output owner. A positive SourceObject never supplies private read or
