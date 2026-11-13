@@ -232,4 +232,21 @@ class ManagedAdmissionTest {
         } finally { f.close() }
     }
 
+    @Test fun cancelledUnusedReviewsReleaseOnlyReviewCapacityAndNeverInputBytes()=runBlocking{
+        val f=Fixture();f.open()
+        try{
+            val prepared=f.engine.prepareManagedInput("keep recovery bytes".toByteArray()){}.ok()
+            repeat(100){
+                val review=f.engine.reviewManagedInputDiscard(prepared).ok()
+                assertTrue(f.engine.closeManagedInputDiscardReview(review).ok())
+                assertFalse(f.engine.closeManagedInputDiscardReview(review).ok())
+                assertTrue(f.engine.discardManagedInput(review,ManagedInputDiscardChoice(Instant.EPOCH,true)) is Outcome.Failed)
+                assertEquals(prepared.seal.sha256,f.engine.inspectManagedInput(prepared).ok().sha256)
+            }
+            assertTrue(f.engine.jobs().ok().isEmpty())
+            assertEquals(ManagedPreparationPhase.SEALED,f.engine.managedInputs().ok().single().phase)
+            assertEquals(0,f.genericCalls)
+        }finally{f.close()}
+    }
+
 }

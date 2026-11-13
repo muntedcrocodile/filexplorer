@@ -95,6 +95,13 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
         if(discardReviews.size>=16)throw ManagedInputFailure(Failure(FailureCode.UNSUPPORTED,"Managed discard review capacity reached"))
         DiscardReview(input,row,ManagedInputDiscardFacts(row.ref,kind,seal.sha256,seal.sizeBytes,row.jobId,durability)).also { discardReviews[it]=Unit }
     }
+    /** Pure actual-reference retirement. An in-progress/unknown disposition review is
+     * retained with its original preparation/task; no successful no-op upgrades it. */
+    fun closeDiscardReview(review:ManagedInputDiscardReview):Boolean = synchronized(monitor){
+        val actual=review as? ManagedInputController.DiscardReview ?: return@synchronized false
+        if(!discardReviews.containsKey(actual)||actual.used)return@synchronized false
+        discardReviews.remove(actual);true
+    }
     suspend fun discard(review: ManagedInputDiscardReview, choice: ManagedInputDiscardChoice): ManagedInputDiscardReceipt {
         if(!choice.acceptLossOfRecoveryCopy)throw ManagedInputFailure(Failure(FailureCode.INVALID_INPUT,"Explicit private recovery-copy loss confirmation required"))
         val actual=synchronized(monitor) {

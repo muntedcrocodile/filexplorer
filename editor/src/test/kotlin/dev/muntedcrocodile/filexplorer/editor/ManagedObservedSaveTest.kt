@@ -207,4 +207,20 @@ class ManagedObservedSaveTest {
         }finally{f.close()}
     }
 
+    @Test fun closingOriginalUnusedReviewsNeverConsumesTheRecoveryCopyOrExhaustsReviewCapacity()=runBlocking{
+        val f=Fixture();f.open()
+        try{
+            val prepared=f.editor.prepareObservedSave(f.draft,SavePolicy.EXPLICIT_NON_ATOMIC_RISK,f.choice()).ok()
+            repeat(100){
+                val review=f.editor.reviewPrivateInputDisposition(prepared.attempt.input.id).ok()
+                assertNull(review.refusal)
+                assertTrue(f.editor.closePrivateInputReview(review).ok())
+                assertFalse(f.editor.closePrivateInputReview(review).ok())
+            }
+            assertEquals(PrivateInputPhase.PREPARED,f.authorities[prepared.attempt.input.id]!!.phase)
+            assertNotNull(f.files.inspectManagedInput(checkNotNull(f.prepared[prepared.attempt.input.id])).ok())
+            assertTrue(f.files.jobs().ok().isEmpty());assertEquals("old text",Files.readString(f.target))
+        }finally{f.close()}
+    }
+
 }

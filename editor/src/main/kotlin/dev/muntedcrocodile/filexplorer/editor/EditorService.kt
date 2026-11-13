@@ -371,7 +371,11 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
             }
         }
         val review=PrivateInputDispositionReview(saveIssuer,UUID.randomUUID().toString(),facts,authority,prepared?.token ?: "",never,managed,actual,refusal)
-        if(inputReviews.size>=16)inputReviews.remove(inputReviews.keys.first())
+        if(inputReviews.size>=16){
+            val old=inputReviews.values.first()
+            old.actualReview?.let{workspace.closeManagedInputDiscardReview(it).get()}
+            inputReviews.remove(old.token)
+        }
         inputReviews[review.token]=review;review
     }
     private fun requireManagedSeal(authority:EditorInputAuthority,managed:PreparedManagedInput){
@@ -424,7 +428,8 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
         withContext(NonCancellable){acknowledgePrivateDisposition(authority,receipt)}
     }
     suspend fun closePrivateInputReview(review:PrivateInputDispositionReview):Outcome<Boolean> = operation {
-        if(review.issuer!==saveIssuer)return@operation false
+        if(review.issuer!==saveIssuer||inputReviews[review.token]!==review)return@operation false
+        review.actualReview?.let{workspace.closeManagedInputDiscardReview(it).get()}
         inputReviews.remove(review.token)===review
     }
     fun preparedObservedSaves(): List<PreparedObservedSave> = preparedObserved.values.toList()
@@ -703,7 +708,11 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
                     else slot.failure = Failure(FailureCode.IO, "Owned reader remains unsettled; editor store ownership retained")
                 }
                 if (ownedReads.isNotEmpty()||viewerClosure is Outcome.Failed) fail(FailureCode.IO, "Editor close requires actual reader attention; owner retained")
-                if (!closed.get()) { store.close(); closed.set(true) }
+                if (!closed.get()) {
+                    for(review in inputReviews.values.toList())review.actualReview?.let{workspace.closeManagedInputDiscardReview(it).get()}
+                    inputReviews.clear() // Reference metadata only; used native dispositions retain their own actual task/input.
+                    store.close(); closed.set(true)
+                }
             }
         }
     }

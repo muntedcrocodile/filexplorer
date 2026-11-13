@@ -189,6 +189,9 @@ interface JobControlPort {
         Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Managed disposition receipt lookup unavailable"))
     suspend fun reviewManagedInputDiscard(admission: ManagedInputAdmission): Outcome<ManagedInputDiscardReview> =
         Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Original managed input disposition unavailable"))
+    /** Retire only an unused original review reference. No input freeze/read/unlink. */
+    suspend fun closeManagedInputDiscardReview(review: ManagedInputDiscardReview): Outcome<Boolean> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Managed review retirement unavailable"))
     suspend fun discardManagedInput(review: ManagedInputDiscardReview, choice: ManagedInputDiscardChoice): Outcome<ManagedInputDiscardReceipt> =
         Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Original managed input disposition unavailable"))
     suspend fun managedInputs(): Outcome<List<ManagedInputStatus>> =

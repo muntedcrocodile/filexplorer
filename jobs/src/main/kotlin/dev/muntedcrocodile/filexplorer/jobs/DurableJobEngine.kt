@@ -262,6 +262,9 @@ class DurableJobEngine private constructor(
     override suspend fun reviewManagedInputDiscard(admission: ManagedInputAdmission): Outcome<ManagedInputDiscardReview> = port {
         mutex.withLock { (managedController ?: reject(FailureCode.UNSUPPORTED,"Original managed catalog unavailable")).reviewDiscard(admission) }
     }
+    override suspend fun closeManagedInputDiscardReview(review:ManagedInputDiscardReview):Outcome<Boolean> = port {
+        mutex.withLock { (managedController ?: reject(FailureCode.UNSUPPORTED,"Original managed catalog unavailable")).closeDiscardReview(review) }
+    }
     override suspend fun discardManagedInput(review: ManagedInputDiscardReview, choice: ManagedInputDiscardChoice): Outcome<ManagedInputDiscardReceipt> = port {
         (managedController ?: reject(FailureCode.UNSUPPORTED,"Original managed catalog unavailable")).discard(review,choice)
     }

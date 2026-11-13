@@ -145,11 +145,14 @@ class EditorActivity:Activity(){
        "${review.eligibility}. Destination durability: ${review.destinationDurability?:"no submitted destination"}.\n"+
        "Discarding this private copy permanently removes these recovery bytes. The draft text and any later edits remain."
      val box=CheckBox(this@EditorActivity).apply{text="I accept losing this recovery copy, including when destination durability is NOT_CONFIRMED";setTextColor(color(R.color.wrap_fg));textSize=11f}
+     var submitted=false
      val builder=AlertDialog.Builder(this@EditorActivity).setTitle("Review recovery-copy discard").setMessage(message).setNegativeButton("Keep copy",null)
      if(review.refusal==null)builder.setView(box).setPositiveButton("Discard this recovery copy"){_,_->
+      submitted=true
       io.launch{val discarded=model.discardPrivateInputCopy(review,java.time.Instant.now(),box.isChecked);main.post{if(!isDestroyed)warning.text=when(discarded){is Outcome.Success->"Private recovery-copy disposition acknowledged; draft retained";is Outcome.Failed->"${discarded.failure.code}: ${discarded.failure.message}"}}}
      }
      val dialog=builder.show();track(dialog)
+     dialog.setOnDismissListener{dialogs.remove(dialog);if(!submitted)model.releasePrivateInputCopyReview(review)}
      if(review.refusal==null){dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled=false;box.setOnCheckedChangeListener{_,checked->dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled=checked}}
     }
    }

@@ -233,9 +233,26 @@ class EditorScreenModel(private val runtimeOwner:ApplicationRuntimeOwner) {
  suspend fun reviewPrivateInputCopy(handle:EditorDocumentHandle,inputId:String):Outcome<EditorPrivateCopyReview> = privateCopyAction(handle){e->
   val actual=editor.reviewPrivateInputDisposition(inputId).ok()
   if(actual.facts.draft!=e.draft)throw ScreenFailure(Failure(FailureCode.CHANGED,"Private copy belongs to another document"))
-  val review=EditorPrivateCopyReview(this@EditorScreenModel,handle,actual)
+  val review=EditorPrivateCopyReview(this@EditorScreenModel,handle,e.runtime,actual)
   synchronized(lock){if(privateCopyReviews.size>=16)privateCopyReviews.remove(privateCopyReviews.keys.first());privateCopyReviews[review.token]=review}
   review
+ }
+ /** Enqueue on the Application actor synchronously before Activity cancellation. Only
+  * unused review metadata can retire; original input/task custody is unchanged. */
+ fun releasePrivateInputCopyReview(review:EditorPrivateCopyReview):Boolean{
+  if(disposed)return false
+  return tasks.trySend(Task(work={
+   val actual=synchronized(lock){review.owner===this@EditorScreenModel&&privateCopyReviews[review.token]===review}
+   if(actual){
+    try{review.runtime.withServices{editor.closePrivateInputReview(review.actual).ok()};synchronized(lock){privateCopyReviews.remove(review.token)}}
+    catch(_:Throwable){/* Original review remains retained; no new facade/issuer is adopted. */}
+   }
+  })).isSuccess
+ }
+ suspend fun closePrivateInputCopyReview(review:EditorPrivateCopyReview):Outcome<Boolean> = privateCopyAction(review.handle){
+  synchronized(lock){if(review.owner!==this@EditorScreenModel||privateCopyReviews[review.token]!==review)return@privateCopyAction false}
+  val closed=editor.closePrivateInputReview(review.actual).ok()
+  synchronized(lock){privateCopyReviews.remove(review.token)};closed
  }
  suspend fun discardPrivateInputCopy(review:EditorPrivateCopyReview,acceptedAt:java.time.Instant,acceptLoss:Boolean):Outcome<PrivateInputDispositionReceipt> = privateCopyAction(review.handle){e->
   synchronized(lock){if(review.owner!==this@EditorScreenModel||privateCopyReviews[review.token]!==review)throw ScreenFailure(Failure(FailureCode.CHANGED,"Private-copy review is stale or foreign"))}
