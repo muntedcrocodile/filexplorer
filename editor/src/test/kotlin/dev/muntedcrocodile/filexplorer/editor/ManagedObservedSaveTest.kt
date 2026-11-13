@@ -163,6 +163,9 @@ class ManagedObservedSaveTest {
             val prepared=f.editor.prepareObservedSave(f.draft,SavePolicy.EXPLICIT_NON_ATOMIC_RISK,f.choice()).ok()
             f.editor.submitObservedSave(prepared){prepared.submitOriginalInput(f.files,it)}.ok()
             withTimeout(10_000){while(f.editor.reconcileSave(f.draft).ok().save!!.state==SaveState.TRACKING_JOB)delay(2)}
+            // COMPLETED is saved before the actual job scope finishes. Join the
+            // original worker before requesting a consumer-settlement review.
+            f.engine.quiesceWorkAndJoin()
             f.editor.edit(f.draft,TextRange(0,3),"later").ok()
             val review=f.editor.reviewPrivateInputDisposition(prepared.attempt.input.id).ok()
             assertNull(review.refusal);assertEquals(ManagedDiscardEligibility.VERIFIED_COMPLETED_JOB,review.eligibility)

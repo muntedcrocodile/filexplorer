@@ -114,8 +114,12 @@ internal object DraftCodec {
             s(value.inputId);s(value.draft.value);l(value.bytes);digest(value.digest);instant(value.acceptedAt);instant(value.completedAt);s(value.acknowledgement.name)
         }
         fun inputAuthority(value: EditorInputAuthority) {
-            n(2);s(value.input.id);location(value.input.location);digest(value.input.digest);l(value.input.bytes);opt(value.input.managedRef){s(it.value)};s(value.draft.value);l(value.revision)
-            receipt(value.opening);authorization(value.authorization);s(value.phase.name);opt(value.job){s(it.value)};opt(value.jobState){s(it.name)}
+            n(if(value.isStrong)3 else 2);s(value.input.id);location(value.input.location);digest(value.input.digest);l(value.input.bytes);opt(value.input.managedRef){s(it.value)};s(value.draft.value);l(value.revision)
+            if(value.isStrong){
+                val source=requireNotNull(value.strongSource);location(source.location);evidence(source.expected);s(requireNotNull(value.strongPolicy).name)
+                location(value.inputSource.location);evidence(value.inputSource.expected)
+            }else{receipt(value.opening);authorization(value.authorization)}
+            s(value.phase.name);opt(value.job){s(it.value)};opt(value.jobState){s(it.name)}
             opt(value.verification,::verification);opt(value.result,::pathResult);opt(value.discardAcceptedAt,::instant);opt(value.disposition,::disposition)
         }
         fun authorization(value: ObservedSaveAuthorization) {
@@ -179,8 +183,15 @@ internal object DraftCodec {
         }
         fun disposition()=PrivateInputDispositionReceipt(smallString(),DraftId(smallString()),l(),digest(),instant(),instant(),PrivateInputDispositionAck.valueOf(smallString()))
         fun inputAuthority():EditorInputAuthority {
-            val version=n();require(version in 1..2)
-            val input=PrivateEditorInput(smallString(),location(),digest(),l(),if(version>=2)opt{ManagedInputRef(smallString())}else null);val draft=DraftId(smallString());val revision=l();val opening=receipt();val authorization=authorization()
+            val version=n();require(version in 1..3)
+            val input=PrivateEditorInput(smallString(),location(),digest(),l(),if(version>=2)opt{ManagedInputRef(smallString())}else null);val draft=DraftId(smallString());val revision=l()
+            if(version==3){
+                val source=SourceObject(location(),evidence());val policy=SavePolicy.valueOf(smallString());val inputSource=SourceObject(location(),evidence())
+                val phase=PrivateInputPhase.valueOf(smallString());val job=opt{JobId(smallString())};val state=opt{JobState.valueOf(smallString())};val verified=opt(::verification)
+                require(opt(::pathResult)==null)
+                return EditorInputAuthority.storedStrong(input,draft,revision,source,policy,inputSource,phase,job,state,verified,opt(::instant),opt(::disposition))
+            }
+            val opening=receipt();val authorization=authorization()
             return EditorInputAuthority.stored(input,draft,revision,opening,authorization,PrivateInputPhase.valueOf(smallString()),opt{JobId(smallString())},opt{JobState.valueOf(smallString())},opt(::verification),opt(::pathResult),opt(::instant),opt(::disposition))
         }
         fun authorization(): ObservedSaveAuthorization {

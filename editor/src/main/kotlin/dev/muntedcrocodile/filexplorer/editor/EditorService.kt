@@ -41,6 +41,7 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
     private val saveIssuer = Any()
     private val preparedObserved = java.util.concurrent.ConcurrentHashMap<String, PreparedObservedSave>()
     private val ownedInputs = java.util.concurrent.ConcurrentHashMap<String, OwnedEditorInput>()
+    private val strongInputs = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val inputFailures = java.util.concurrent.ConcurrentHashMap<String, Failure>()
     private val inputReviews = linkedMapOf<String, PrivateInputDispositionReview>()
     @Volatile private var unusable = false
@@ -350,7 +351,7 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
     suspend fun reviewPrivateInputDisposition(inputId:String):Outcome<PrivateInputDispositionReview> = operation {
         val authority=store.inputAuthority(inputId) ?: fail(FailureCode.UNSUPPORTED,"Legacy sparse input has no recorded positive authority; no pathname adoption")
         val prepared=preparedObserved.values.singleOrNull{it.attempt.input.id==inputId}
-        val never=authority.phase==PrivateInputPhase.PREPARED&&prepared!=null&&prepared.committed&&!prepared.used.get()&&!prepared.gatewayEntered.get()&&
+        val never=!authority.isStrong&&authority.phase==PrivateInputPhase.PREPARED&&prepared!=null&&prepared.committed&&!prepared.used.get()&&!prepared.gatewayEntered.get()&&
             prepared.attempt.observedAuthorization==authority.authorization&&prepared.attempt.input==authority.input
         val facts=store.privateInputFacts().single{it.inputId==inputId}
         val managed=if(authority.capture!=InputAuthorityCapture.REOPENED)store.managedInput(authority.input) else null
@@ -380,7 +381,7 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
     }
     private fun requireManagedSeal(authority:EditorInputAuthority,managed:PreparedManagedInput){
         val seal=managed.seal
-        if(authority.input.managedRef!=seal.ref||seal.source!=authority.authorization.inputSource||seal.sha256!=authority.input.digest.hex||seal.sizeBytes!=authority.input.bytes)
+        if(authority.input.managedRef!=seal.ref||seal.source!=authority.inputSource||seal.sha256!=authority.input.digest.hex||seal.sizeBytes!=authority.input.bytes)
             fail(FailureCode.CHANGED,"Original managed input seal differs; no adoption or refresh")
     }
     private suspend fun acknowledgePrivateDisposition(authority:EditorInputAuthority,receipt:ManagedInputDiscardReceipt):PrivateInputDispositionReceipt{
@@ -399,6 +400,7 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
         preparedObserved.entries.filter{it.value.attempt.input.id==authority.input.id}.forEach{(token,prepared)->
             preparedObserved.remove(token,prepared);ownedInputs.remove(token);inputFailures.remove(token)
         }
+        strongInputs.remove(authority.input.id)?.let{token->ownedInputs.remove(token);inputFailures.remove(token)}
     }
     suspend fun discardPrivateInput(review:PrivateInputDispositionReview,choice:ExplicitPrivateInputDiscard):Outcome<PrivateInputDispositionReceipt> = operation {
         if(review.issuer!==saveIssuer||inputReviews[review.token]!==review)fail(FailureCode.CHANGED,"Private input review belongs to another or expired owner")
@@ -632,22 +634,53 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
         val cap = capability(record, policy)
         if (cap.availability != SaveAvailability.AVAILABLE_WITH_EXPLICIT_RISK) fail(FailureCode.UNSUPPORTED, cap.reason)
         checkEvidence(workspace.inspect(record.source.location).get().evidence, record.source.evidence)
+        if(ownedInputs.size>=64)fail(FailureCode.UNSUPPORTED,"Retained save preparation capacity is full")
         val bytes = encoded(record.text, record.format)
-        val input = store.stage(bytes); store.validate(input)
-        val attempt = SaveAttempt(input, SourceObject(record.source.location, record.source.evidence), record.revision, policy, SaveState.SUBMITTING)
-        val submitting = record.copy(save = attempt); commit(submitting)
-        // Cancellation/lost reply leaves SUBMITTING with unique input identity. Never submit twice.
-        val request = OperationRequest.ReplaceContent(attempt.source, input.location, policy == SavePolicy.REQUIRE_ATOMIC)
-        val managed = store.managedInput(input)
-        when (val submitted = managed?.let { workspace.submitManagedInput(request,it) } ?: workspace.submit(request)) {
-            is Outcome.Success -> {
-                val tracking = submitting.copy(save = attempt.copy(state = SaveState.TRACKING_JOB, jobId = submitted.value)); commit(tracking); snapshot(tracking)
+        val expectedDigest=sha(bytes);val expectedBytes=bytes.size.toLong();val token=UUID.randomUUID().toString()
+        try{
+            val input=try{store.stageOwned(bytes){owner->
+                if(ownedInputs.putIfAbsent(token,owner)!=null)fail(FailureCode.CHANGED,"Private stage retained more than one original owner")
+            }}finally{bytes.fill(0)}
+            if(strongInputs.putIfAbsent(input.id,token)!=null)fail(FailureCode.CHANGED,"Strong-save input identity was already retained")
+            val owner=ownedInputs[token]?:fail(FailureCode.IO,"Private stage returned without its original retained owner")
+            val actual=owner.snapshot()
+            if(actual.phase!=EditorInputPhase.SEALED||actual.input!=input||actual.expectedBytes!=expectedBytes||
+                input.bytes!=expectedBytes||input.digest!=expectedDigest||input.location !is Location.Local)
+                fail(FailureCode.CHANGED,"Actual retained strong-save input differs from the encoded draft")
+            store.validate(input)
+            val managed=store.managedInput(input)
+            if(input.managedRef!=null&&managed==null)fail(FailureCode.CHANGED,"Original managed input is unavailable; no path fallback")
+            val preparedAttempt=SaveAttempt(input,SourceObject(record.source.location,record.source.evidence),record.revision,policy,SaveState.PREPARED)
+            val authority=managed?.let{
+                if(!store.supportsInputLedger())fail(FailureCode.UNSUPPORTED,"Managed strong save requires its original durable private ledger")
+                EditorInputAuthority.preparedStrong(record,preparedAttempt,it.seal).also{candidate->requireManagedSeal(candidate,it)}
             }
-            is Outcome.Failed -> {
-                val uncertain = submitting.copy(save = attempt.copy(state = SaveState.NEEDS_ATTENTION,
-                    failure = Failure(submitted.failure.code, "Save submission failed or is uncertain; draft and editor input retained")))
-                commit(uncertain); snapshot(uncertain)
+            val attempt=preparedAttempt.copy(state=SaveState.SUBMITTING)
+            val submitting=record.copy(save=attempt)
+            var submittingAuthority:EditorInputAuthority?=null
+            withContext(NonCancellable){
+                authority?.let{retainInputAuthority(it);submittingAuthority=it.update(PrivateInputPhase.SUBMITTING);retainInputAuthority(submittingAuthority!!)}
+                commit(submitting)
             }
+            // Only the original actual catalog capability can enter the managed path.
+            // A canceled/lost reply retains SUBMITTING and never triggers a replay.
+            val request=OperationRequest.ReplaceContent(attempt.source,input.location,policy==SavePolicy.REQUIRE_ATOMIC)
+            when(val submitted=managed?.let{workspace.submitManagedInput(request,it)}?:workspace.submit(request)){
+                is Outcome.Success->{
+                    val tracking=submitting.copy(save=attempt.copy(state=SaveState.TRACKING_JOB,jobId=submitted.value))
+                    withContext(NonCancellable){submittingAuthority?.let{retainInputAuthority(it.update(PrivateInputPhase.TRACKING,submitted.value))};commit(tracking)}
+                    snapshot(tracking)
+                }
+                is Outcome.Failed->{
+                    val uncertain=submitting.copy(save=attempt.copy(state=SaveState.NEEDS_ATTENTION,
+                        failure=Failure(submitted.failure.code,"Save submission failed or is uncertain; draft and editor input retained")))
+                    withContext(NonCancellable){submittingAuthority?.let{retainInputAuthority(it.update(PrivateInputPhase.UNKNOWN))};commit(uncertain)}
+                    snapshot(uncertain)
+                }
+            }
+        }catch(error:Throwable){
+            if(ownedInputs.containsKey(token))inputFailures[token]=Failure(FailureCode.IO,"Strong-save staging/admission failed; original actual preparation retained")
+            throw error
         }
     }
     suspend fun reconcileSave(id: DraftId): Outcome<EditorSnapshot> = operation {
@@ -681,6 +714,21 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
         }
         val job=workspace.jobs().get().singleOrNull{it.id==actualJob&&it.request==expected}
             ?:return@operation attention("Actual acknowledged save job/request is absent or changed; input retained")
+        var authority:EditorInputAuthority?=null
+        if(managed!=null){
+            val original=store.inputAuthority(attempt.input.id)
+                ?:return@operation attention("Original strong-save input ledger is unavailable")
+            if(!original.isStrong||original.request!=expected||original.input!=attempt.input||original.draft!=record.id||
+                original.revision!=attempt.draftRevision||(original.job!=null&&original.job!=job.id))
+                return@operation attention("Original strong-save ledger context differs")
+            requireManagedSeal(original,managed)
+            authority=when(original.phase){
+                PrivateInputPhase.SUBMITTING,PrivateInputPhase.UNKNOWN->original.update(PrivateInputPhase.TRACKING,job.id,job.state)
+                PrivateInputPhase.TRACKING->original.update(PrivateInputPhase.TRACKING,job.id,job.state)
+                else->return@operation attention("Original strong-save ledger phase cannot acknowledge this job")
+            }
+            withContext(NonCancellable){retainInputAuthority(authority!!)}
+        }
         if (job.state == JobState.COMPLETED && job.items.size == 1 && job.items.single().state == ItemState.COMPLETED) {
             val checkpoint = job.items.single().checkpoint
             val verified = checkpoint?.verification
@@ -691,8 +739,14 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
             try { checkEvidence(current.evidence, verified.destination.evidence) } catch (e: EditorFailure) { return@operation attention("Saved source changed again; retain draft/input for reconciliation") }
             val completed = record.copy(source = verified.destination, baselineDigest = attempt.input.digest,
                 save = attempt.copy(state = SaveState.COMPLETED, jobId = job.id, failure = null))
-            commit(completed) // durable completion BEFORE freeing immutable input; draft/history are retained
-            if(managed==null)try { store.release(attempt.input) } catch (e: java.io.IOException) { /* Retained orphan is safer than discarding recovery facts. */ }
+            withContext(NonCancellable){
+                authority?.let{retainInputAuthority(it.update(PrivateInputPhase.COMPLETED,job.id,job.state,verified))}
+                commit(completed) // durable completion BEFORE a separate reviewed disposition.
+            }
+            if(managed==null)try {
+                store.release(attempt.input)
+                strongInputs.remove(attempt.input.id)?.let{token->ownedInputs.remove(token);inputFailures.remove(token)}
+            }catch(e:java.io.IOException){ /* Original owner and durable facts remain held. */ }
             // Genuine managed recovery bytes require their separate original reviewed
             // native/durable disposition; a completed save is not an unlink receipt.
             snapshot(completed)

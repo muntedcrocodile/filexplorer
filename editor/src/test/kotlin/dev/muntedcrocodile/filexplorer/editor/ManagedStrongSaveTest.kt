@@ -44,15 +44,34 @@ class ManagedStrongSaveTest {
         var draft:DraftId by kotlin.properties.Delegates.notNull()
         val records=HashMap<DraftId,DraftRecord>()
         val inputs=IdentityHashMap<PrivateEditorInput,PreparedManagedInput>()
+        val authorities=HashMap<String,EditorInputAuthority>()
         val store=object:DraftStore {
             override suspend fun ids()=records.keys.toList()
             override suspend fun load(id:DraftId)=records[id]
             override suspend fun commit(record:DraftRecord){records[record.id]=record}
-            override suspend fun stage(bytes:ByteArray):PrivateEditorInput {
-                val cap=files.prepareManagedInput(bytes){}.ok()
-                return PrivateEditorInput(UUID.randomUUID().toString(),cap.seal.source.location,sha(bytes),bytes.size.toLong(),cap.seal.ref)
-                    .also{inputs[it]=cap}
+            override suspend fun stage(bytes:ByteArray):PrivateEditorInput=error("Strong saves require original owned staging")
+            override suspend fun stageOwned(bytes:ByteArray,retain:(OwnedEditorInput)->Unit):PrivateEditorInput {
+                var original:ManagedInputPreparation?=null;var input:PrivateEditorInput?=null
+                val id=UUID.randomUUID().toString()
+                val owner=object:OwnedEditorInput {
+                    override fun snapshot():EditorInputSnapshot {
+                        val state=original?.snapshot()
+                        return EditorInputSnapshot(id,if(input!=null&&state?.phase==ManagedPreparationPhase.SEALED)EditorInputPhase.SEALED else EditorInputPhase.PREPARING,
+                            bytes.size.toLong(),input,false,state?.failure)
+                    }
+                }
+                val cap=files.prepareManagedInput(bytes){actual->original=actual;retain(owner)}.ok()
+                return PrivateEditorInput(id,cap.seal.source.location,sha(bytes),bytes.size.toLong(),cap.seal.ref)
+                    .also{input=it;inputs[it]=cap}
             }
+            override fun supportsInputLedger()=true
+            override suspend fun recordInputAuthority(authority:EditorInputAuthority){
+                val actual=inputs.keys.single{it===authority.input}
+                DraftPersistenceCodec.validateAuthorityTransition(authorities[actual.id],authority,actual)
+                authorities[actual.id]=authority
+            }
+            override suspend fun inputAuthority(inputId:String)=authorities[inputId]
+            override fun privateInputFacts()=authorities.values.map{it.facts(false)}
             override fun managedInput(input:PrivateEditorInput)=if(forget)null else inputs[input]
             override suspend fun validate(input:PrivateEditorInput){
                 validations++
@@ -101,6 +120,20 @@ class ManagedStrongSaveTest {
             assertEquals(SaveState.COMPLETED,done.save!!.state)
             assertEquals("changed 界",Files.readString(f.target))
             assertEquals(1,f.validations);assertEquals(0,f.releases);assertEquals(0,f.genericPrivate);assertEquals(1,f.submits)
+            val facts=f.editor.privateInputLedger().single()
+            assertEquals(PrivateInputPhase.COMPLETED,facts.phase);assertEquals(done.save.jobId,facts.actualJob)
+            val authority=f.authorities.values.single();assertTrue(authority.isStrong)
+            val restored=DraftPersistenceCodec.decodeInputAuthority(DraftPersistenceCodec.encodeInputAuthority(authority))
+            assertTrue(authority.sameContext(restored));assertEquals(InputAuthorityCapture.REOPENED,restored.capture)
+            val review=withTimeout(5000){
+                while(true){val value=f.editor.reviewPrivateInputDisposition(facts.inputId).ok();if(value.refusal==null)return@withTimeout value;f.editor.closePrivateInputReview(value).ok();delay(2)}
+                error("unreachable")
+            }
+            val receipt=f.editor.discardPrivateInput(review,ExplicitPrivateInputDiscard(Instant.EPOCH,true)).ok()
+            assertEquals(facts.inputId,receipt.inputId);assertEquals(PrivateInputPhase.DISPOSED,f.editor.privateInputLedger().single().phase)
+            assertNull(f.editor.snapshot(f.draft).ok().save);assertTrue(f.editor.inputPreparationAttention().isEmpty())
+            assertEquals("changed 界",Files.readString(f.target))
+            f.inputs.clear()
         }finally{f.close()}
     }
     @Test fun lostReplyResolvesOnlySameLiveCatalogClaimAndNeverAnEqualRequestOrCopiedRef()=runBlocking {
