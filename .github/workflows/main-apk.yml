@@ -45,6 +45,23 @@ jobs:
           gh release download build-sources-v1 --repo "$GITHUB_REPOSITORY" --pattern 'zsh-5.9.2.tar.xz' --pattern 'ncurses-6.6.tar.gz' --dir shell-runtime/build/generated-interop-shell/downloads
           cd shell-runtime/build/generated-interop-shell/downloads
           printf '%s\n' '36fa734374b44783582cec09bcd67822e2f992c779ec1624ab5596df078d2f81  zsh-5.9.2.tar.xz' '355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11  ncurses-6.6.tar.gz' | sha256sum -c -
+      - name: Build exact host shell and JNI fixtures for enabled terminal tests
+        shell: bash
+        run: |
+          mkdir -p shell-runtime/build/generated-shell/downloads
+          cp shell-runtime/build/generated-interop-shell/downloads/zsh-5.9.2.tar.xz shell-runtime/build/generated-shell/downloads/
+          cp shell-runtime/build/generated-interop-shell/downloads/ncurses-6.6.tar.gz shell-runtime/build/generated-shell/downloads/
+          python3 shell-runtime/tools/build_interop_host.py
+          python3 - <<'PY'
+          import json, pathlib, subprocess
+          candidates = list(pathlib.Path('shell-runtime/build/interop-host').glob('*/inventory.json'))
+          if len(candidates) != 1:
+              raise SystemExit('Expected one freshly built host recipe')
+          inventory = candidates[0]
+          if json.loads(inventory.read_text())['android_execution'] is not False:
+              raise SystemExit('Host fixture must not be an Android executable')
+          subprocess.run(['python3', 'terminal/tools/production_host.py', '--variant', 'interop', '--shell', str(inventory.parent / 'zsh/Src/zsh')], check=True)
+          PY
       - name: Prepare stable release signing and increasing version
         id: release
         shell: bash

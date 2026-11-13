@@ -74,7 +74,7 @@ class HelperOwnerTest {
         }
         val owner=SshHelperOwner(routes,deployments,journals,ui,scope,HelperOwnerBudget(),factory)
         fun open()=owner.admit(route,p,permit,TerminalSize(80,24,0,0)).ok()
-        suspend fun ready():Triple<HelperOpenToken,HelperAdmission,HelperSourceLease>{val open=open();val member=withTimeout(5000){owner.awaitAdmission(open)}.ok();eventually{check(owner.custody().all{it.framingUsable}){"Scripted native protocol lost"};journal!!.snapshot().records.filterIsInstance<HelperJournalRecord.Observation>().size==channels.size};return Triple(open,member,owner.retainSource(member).ok())}
+        suspend fun ready():Triple<HelperOpenToken,HelperAdmission,HelperSourceLease>{val open=open();val member=withTimeout(5000){owner.awaitAdmission(open)}.ok();withTimeout(5000){channels.forEach{it.initialCwdPublished.await()}};check(owner.custody().all{it.framingUsable}){"Scripted native protocol lost"};return Triple(open,member,owner.retainSource(member).ok())}
         fun record()=journal!!.snapshot().records.filterIsInstance<HelperJournalRecord.Open>().last()
         override fun close(){
             // ONLY exact scripted channels and this fixture's captured native descriptors.
@@ -87,6 +87,7 @@ class HelperOwnerTest {
     private fun <T> fail():Outcome<T> = Outcome.Failed(Failure(FailureCode.DENIED,"Foreign/stale scripted member"))
     private data class Cd(val id:Long,val fields:List<String>,val admittedEpoch:Long,val admittedSequence:Long,var final:String?=null)
     private inner class Script(val fixture:Fixture):HelperOwnerChannel {
+        val initialCwdPublished=CompletableDeferred<Unit>()
         val incoming=Channel<ByteArray>(64);val writes=CopyOnWriteArrayList<HelperFrame>();val sentOrigins=CopyOnWriteArrayList<InputOrigin>()
         val journalIdentity=fixture.record().identity
         val incarnation=ByteArray(32){7};var server=0L;var nativeSeq=0L;var epoch=1L
@@ -106,7 +107,15 @@ class HelperOwnerTest {
         override suspend fun namespace():Outcome<HelperIngressReceipt> = Outcome.Success(receipt)
         override fun resolve(receipt:HelperIngressReceipt):Outcome<HelperNamespaceObservation> = if(receipt===this.receipt&&!lost&&fixture.current)Outcome.Success(facts)else fail()
         override fun metadata(receipt:HelperIngressReceipt):Outcome<HelperPrefixMetadata> = if(receipt===this.receipt)Outcome.Success(HelperPrefixMetadata(hex(request),hex(report)))else fail()
-        override suspend fun read(emit:suspend(ByteArray)->Unit):Outcome<Unit>{for(bytes in incoming)emit(bytes);return Outcome.Failed(Failure(FailureCode.DISCONNECTED,"Owned stream end"))}
+        override suspend fun read(emit:suspend(ByteArray)->Unit):Outcome<Unit>{
+            for(bytes in incoming){
+                emit(bytes) // Actual owner parsing, journal and CWD publication finish first.
+                val type=ByteBuffer.wrap(bytes).getShort(6).toInt()
+                if(type==HelperWire.NATIVE&&bytes.copyOfRange(20,bytes.size).toString(Charsets.UTF_8).startsWith("CWD|0|"))
+                    initialCwdPublished.complete(Unit)
+            }
+            return Outcome.Failed(Failure(FailureCode.DISCONNECTED,"Owned stream end"))
+        }
         override suspend fun stderr():Outcome<Unit>{awaitCancellation()}
         override fun identityLost(){lost=true;incoming.close()}
         override fun local()=HelperLocalDisposition(if(lost)HelperRawRetirement.UNCONFIRMED else HelperRawRetirement.OPEN,0,0,false,true)
