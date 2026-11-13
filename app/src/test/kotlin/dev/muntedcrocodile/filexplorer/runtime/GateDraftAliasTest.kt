@@ -40,7 +40,7 @@ class GateDraftAliasTest {
    return DraftRecord(DraftId(UUID.randomUUID().toString()),ObservedObject(source.location,source.expected),"native original",TextFormat("UTF-8",ByteOrderMark.NONE),0,input.digest,input.digest,emptyList(),emptyList(),SaveAttempt(input,source,0,SavePolicy.REQUIRE_ATOMIC,SaveState.SUBMITTING))
   }
   suspend fun close(){
-   resident.release(lease);owner.release(borrow.generation);resident.closeAndJoin().ok()
+   resident.release(lease);owner.release(borrow.generation);resident.quiesceWorkAndJoin().ok();resident.reconcileEffects().ok();resident.closeAndJoin().ok()
    foreign.forEach{it.close()}
    if(opening.close() is Outcome.Failed){held+=opening} // actual logical uncertainty never upgraded
    // Exact owned native fixture teardown may settle physical FD resources. It does

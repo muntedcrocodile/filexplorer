@@ -108,7 +108,7 @@ class ApplicationInfrastructureTest {
             assertNotSame(first,second);owner.shutdown().ok();f.capsule.closeAndJoin().ok()
         }finally{owner.shutdown();f.capsule.closeAndJoin();f.remove()}
     }
-    @Test fun actualRouteUseKeepsOriginalPreparedSupplierLiveAcrossGenerationAndFinalRefusal()=runBlocking<Unit>{
+    @Test fun actualRouteUseKeepsOriginalPreparedSupplierUntilFinalChildDrain()=runBlocking<Unit>{
         val f=Fixture();var permit:dev.muntedcrocodile.filexplorer.remote.SshRoutePermit?=null
         var actualProfile:dev.muntedcrocodile.filexplorer.remote.SftpProfile?=null
         var closed=0
@@ -138,13 +138,12 @@ class ApplicationInfrastructureTest {
             val use=first.remotes.sshAuthority.reserveNewUse(checkNotNull(permit)).ok()
             capsule.release(first.generation)
             assertTrue(capsule.closeAndJoin() is Outcome.Failed)
-            assertEquals("OPEN",capsule.snapshot().phase);assertEquals(0,closed)
-            val next=capsule.borrow{}
-            assertSame(first.remotes,next.remotes)
-            assertEquals(RemoteRoutePhase.ACTIVE,next.remotes.states.value.getValue(handle).phase)
-            next.remotes.sshAuthority.verifyProfile(checkNotNull(permit),checkNotNull(actualProfile)).ok()
-            next.remotes.sshAuthority.completeUse(use,dev.muntedcrocodile.filexplorer.remote.SshUseDisposition.LOCAL_NO_SEND,null).ok()
-            capsule.release(next.generation);capsule.closeAndJoin().ok();assertEquals(1,closed)
+            assertEquals("WAITING_CHILDREN",capsule.snapshot().phase);assertEquals(0,closed)
+            assertTrue(runCatching{capsule.borrow{}}.isFailure) // Final close already quiesced work; no new generation.
+            assertEquals(RemoteRoutePhase.ACTIVE,first.remotes.states.value.getValue(handle).phase)
+            first.remotes.sshAuthority.verifyProfile(checkNotNull(permit),checkNotNull(actualProfile)).ok()
+            first.remotes.sshAuthority.completeUse(use,dev.muntedcrocodile.filexplorer.remote.SshUseDisposition.LOCAL_NO_SEND,null).ok()
+            capsule.closeAndJoin().ok();assertEquals(1,closed)
         }finally{if(capsule.closeAndJoin() is Outcome.Success)f.remove()else retained+=capsule}
     }
     @Test fun actualNativeCapsuleUsesOneBoundConnectionsMemberAcrossGenerations()=runBlocking<Unit>{

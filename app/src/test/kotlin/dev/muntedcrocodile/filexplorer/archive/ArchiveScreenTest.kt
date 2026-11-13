@@ -160,6 +160,10 @@ class ArchiveScreenTest {
             val exhausted=f.done(h,f.model.preview(h,row,1,ArchivePreviewFormat.UTF8,true));assertEquals(ArchiveActionPhase.FAILED,exhausted.phase)
             assertEquals(FailureCode.UNSUPPORTED,exhausted.failure?.code);f.done(h,f.model.refresh(h));assertEquals(session,f.state(h).resources.single().id)
             assertEquals(1,f.state(h).sessions.size)
+            val custody=f.runtime().withServices{archives.withSession(session){inspectContentOwners().ok()}}
+            assertTrue(custody.entries.any{it.outputOpeningStarted&&!it.outputCaptured&&it.phase==ArchiveContentPhase.ATTENTION})
+            f.expectHeld=true // Legacy materialize has no typed no-effect/partial-output handoff; never infer null => unused.
+
         }
     }
     @Test fun discardedOuterActionIdStillFindsActualRegisteredOutputAndNoAutomaticSubmit()=runBlocking{fixture{f->

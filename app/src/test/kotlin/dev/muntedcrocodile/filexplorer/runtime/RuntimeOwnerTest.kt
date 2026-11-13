@@ -27,9 +27,10 @@ class RuntimeOwnerTest {
             override fun existing(id: String): SecretKey { cryptoCalls.incrementAndGet(); error("No implicit crypto") }
         }
         var owner: ApplicationRuntimeOwner? = null
+        val originalOwners=ArrayList<ApplicationRuntimeOwner>()
         fun assembly(checkpoint: suspend (String) -> Unit = {}, fault: (String) -> Unit = {}, beforeClose: suspend (String) -> Unit = {}) = RuntimeAssembly({ root }, { listOf(disk) },
             { FileJobJournal(it.resolve("host-journal")) }, keys, checkpoint, fault, beforeClose)
-        fun newOwner(checkpoint: suspend (String) -> Unit = {}, fault: (String) -> Unit = {}) = ApplicationRuntimeOwner(assembly(checkpoint, fault)).also { owner = it }
+        fun newOwner(checkpoint: suspend (String) -> Unit = {}, fault: (String) -> Unit = {}) = ApplicationRuntimeOwner(assembly(checkpoint, fault)).also { owner = it;originalOwners+=it }
         fun location(path: Path) = disk.location(path)
         suspend fun source(path: Path) = disk.inspect(location(path)).ok().let { SourceObject(it.location, it.evidence) }
         suspend fun binding() = disk.inspect(location(destination)).ok().let { DirectoryBinding(DirectoryIdentity(it.location, it.evidence.objectToken!!)) }
@@ -39,7 +40,12 @@ class RuntimeOwnerTest {
             while (result.state in setOf(JobState.QUEUED, JobState.RUNNING, JobState.CANCELLING))
             result
         }
-        suspend fun cleanup() { owner?.shutdown(); Files.walk(parent).use { it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists) } }
+        suspend fun cleanup() {
+            var retained=false
+            for(actual in originalOwners)if(actual.shutdown() is Outcome.Failed)retained=true
+            if(retained)retainedFixtures+=this
+            else Files.walk(parent).use { it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists) }
+        }
     }
     private suspend fun fixture(block: suspend (Fixture) -> Unit) { val f = Fixture(); try { withTimeout(20_000) { block(f) } } finally { f.cleanup() } }
 
@@ -242,45 +248,50 @@ class RuntimeOwnerTest {
         runtime.withServices { archives.closeSession(opened) }
         assertEquals("actual archive input", Files.readString(input))
     } }
-    @Test fun conditionalArchiveCopyDoesNotDowngradeAndUncertainInputSurvivesReopen() = runBlocking { fixture { f ->
+    @Test fun conditionalArchiveCopyDoesNotDowngradeAndUncertainInputBlocksAnotherLiveOwner() = runBlocking { fixture { f ->
         val input = Files.writeString(f.user.resolve("file"), "retain input")
-        val owner = f.newOwner(); var runtime = owner.open().ok()
+        val owner = f.newOwner(); val runtime = owner.open().ok()
         val handle = runtime.withServices { archives.create(listOf(CreationSource("file", f.source(input))), ArchiveFormat.ZIP, "out.zip", ArchiveConsent.EXPLICIT_STAGING) }
         val job = runtime.withServices { archives.submitCopy(handle, f.location(f.destination), f.binding()).ok() }
         assertEquals(JobState.NEEDS_ATTENTION, f.done(runtime, job).state)
         assertTrue(runtime.withServices { archives.releaseCompleted(handle) } is Outcome.Failed)
         val retained = runtime.withServices { archives.retained().single() }; val source = retained.request.sources.single()
-        owner.shutdown().ok(); assertTrue(Files.exists(f.disk.path(source.location)))
-        runtime = owner.open(RuntimeConfiguration(jobs = JobPolicy(MutationGuarantee.CHECKED))).ok()
-        runtime.withServices { assertTrue(submittedPolicy(job) is Outcome.Failed); assertEquals(MutationGuarantee.CONDITIONAL, archives.retained().single().attemptPolicy); assertEquals(JobState.NEEDS_ATTENTION, files.jobs().ok().single().state); assertTrue(archives.reconciliationRequired); assertEquals(job, archives.reconcile(handle).ok().job) }
-        assertTrue(runCatching { runtime.withServices { archives.create(listOf(CreationSource("file", f.source(input))), ArchiveFormat.ZIP, "new.zip", ArchiveConsent.EXPLICIT_STAGING) } }.isFailure)
-        assertTrue(Files.exists(f.disk.path(source.location)))
+        assertEquals(MutationGuarantee.CONDITIONAL,retained.attemptPolicy)
+        val bytes=Files.readAllBytes(f.disk.path(source.location));val pubs=f.disk.publications
+        assertTrue(owner.shutdown() is Outcome.Failed)
+        assertEquals(RuntimePhase.FAILED,owner.state.value.phase)
+        assertTrue(owner.open(RuntimeConfiguration(jobs=JobPolicy(MutationGuarantee.CHECKED))) is Outcome.Failed)
+        assertTrue(f.newOwner().open(RuntimeConfiguration(jobs=JobPolicy(MutationGuarantee.CHECKED))) is Outcome.Failed)
+        assertArrayEquals(bytes,Files.readAllBytes(f.disk.path(source.location)))
+        assertEquals(pubs,f.disk.publications);assertEquals("retain input",Files.readString(input))
     } }
-    @Test fun retentionFailureBeforeAndAfterRenamePoisonsAllFollowingEffects() = runBlocking { fixture { f ->
-        for (point in listOf("before-rename", "after-rename")) {
-            var fail = false
-            val owner = f.newOwner(fault = { if (fail && it == point) error("injected private commit failure") })
-            val runtime = owner.open(RuntimeConfiguration(jobs = JobPolicy(MutationGuarantee.CHECKED))).ok()
-            val input = Files.writeString(f.user.resolve("file-$point"), "preserve")
-            val handle = runtime.withServices { archives.create(listOf(CreationSource("file", f.source(input))), ArchiveFormat.ZIP, "out.zip", ArchiveConsent.EXPLICIT_STAGING) }
-            fail = true
-            assertTrue(runCatching { runtime.withServices { archives.submitCopy(handle, f.location(f.destination), f.binding()) } }.isFailure)
-            val pubs = f.disk.publications
-            runtime.withServices {
-                assertTrue(archives.retentionPoisoned); assertEquals(handle, archives.retained().single().id); assertNull(archives.retained().single().job)
-                assertTrue(runCatching { archives.submitCopy(handle, f.location(f.destination), f.binding()) }.isFailure)
-                assertTrue(runCatching { archives.reconcile(handle) }.isFailure)
-                assertTrue(runCatching { archives.releaseCompleted(handle) }.isFailure)
+
+    @Test fun retentionFailureBeforeAndAfterRenamePoisonsAllFollowingEffects() = runBlocking {
+        for(point in listOf("before-rename","after-rename"))fixture { f ->
+            var fail=false
+            val owner=f.newOwner(fault={if(fail&&it==point)error("injected private commit failure")})
+            val runtime=owner.open(RuntimeConfiguration(jobs=JobPolicy(MutationGuarantee.CHECKED))).ok()
+            val input=Files.writeString(f.user.resolve("file"),"preserve")
+            val handle=runtime.withServices{archives.create(listOf(CreationSource("file",f.source(input))),ArchiveFormat.ZIP,"out.zip",ArchiveConsent.EXPLICIT_STAGING)}
+            fail=true
+            assertTrue(runCatching{runtime.withServices{archives.submitCopy(handle,f.location(f.destination),f.binding())}}.isFailure)
+            val pubs=f.disk.publications
+            runtime.withServices{
+                assertTrue(archives.retentionPoisoned);assertEquals(handle,archives.retained().single().id);assertNull(archives.retained().single().job)
+                assertTrue(runCatching{archives.submitCopy(handle,f.location(f.destination),f.binding())}.isFailure)
+                assertTrue(runCatching{archives.reconcile(handle)}.isFailure)
+                assertTrue(runCatching{archives.releaseCompleted(handle)}.isFailure)
                 assertTrue(files.jobs().ok().isEmpty())
             }
-            assertEquals(pubs, f.disk.publications); owner.shutdown().ok()
-            assertTrue(Files.walk(f.root.resolve("archives")).use { it.anyMatch { p -> p.fileName.toString() == "out.zip" } })
-            // Separate app-private runtime per fault case, preserving the first one's evidence.
-            if (point == "before-rename") {
-                Files.move(f.root, f.parent.resolve("retained-before"))
-            }
+            val privateInput=Files.walk(f.root.resolve("archives")).use{paths->paths.filter{it.fileName.toString()=="out.zip"}.findFirst().orElseThrow()}
+            val bytes=Files.readAllBytes(privateInput)
+            assertTrue(owner.shutdown() is Outcome.Failed)
+            assertTrue(f.newOwner().open() is Outcome.Failed) // No live-root rename/clear or second writer.
+            assertArrayEquals(bytes,Files.readAllBytes(privateInput))
+            assertEquals(pubs,f.disk.publications);assertEquals("preserve",Files.readString(input))
         }
-    } }
+    }
+
     @Test fun cancellationWithFailedCleanupPropagatesOriginalAndRetainsFailedOwnership() = runBlocking { fixture { f ->
         val cancellation = CancellationException("cancelled request")
         var failCleanup = true
@@ -300,69 +311,71 @@ class RuntimeOwnerTest {
         }
         assertEquals(RuntimePhase.FAILED, owner.state.value.phase)
     } }
-    @Test fun actualJobIdBindingFailureRetainsIdBytesAndReconcilesActualReopenedQueue() = runBlocking { fixture { f ->
-        for (point in listOf("before-rename", "after-rename")) {
-            var armed = false; var commits = 0
-            val owner = f.newOwner(fault = { if (armed && it == point && ++commits == 2) error("tracking commit failure") })
-            var runtime = owner.open(RuntimeConfiguration(jobs = JobPolicy(MutationGuarantee.CHECKED))).ok()
-            val input = Files.writeString(f.user.resolve("input-$point"), "real admitted bytes")
-            val handle = runtime.withServices { archives.create(listOf(CreationSource("file", f.source(input))), ArchiveFormat.ZIP, "admitted.zip", ArchiveConsent.EXPLICIT_STAGING) }
-            armed = true
-            assertTrue(runCatching { runtime.withServices { archives.submitCopy(handle, f.location(f.destination), f.binding()) } }.isFailure)
-            val record = runtime.withServices { archives.retained().single() }
-            assertNotNull(record.job); assertEquals(AdmissionPhase.UNKNOWN, record.phase)
-            assertEquals(JobState.COMPLETED, f.done(runtime, record.job!!).state)
-            val privateInput = f.disk.path(record.request.sources.single().location)
-            assertArrayEquals(Files.readAllBytes(privateInput), Files.readAllBytes(f.destination.resolve("admitted.zip")))
-            val pubs = f.disk.publications
-            runtime.withServices {
-                assertTrue(runCatching { archives.submitCopy(handle, f.location(f.destination), f.binding()) }.isFailure)
-                assertTrue(runCatching { archives.reconcile(handle) }.isFailure)
-                assertTrue(runCatching { archives.releaseCompleted(handle) }.isFailure)
+    @Test fun actualJobIdBindingFailureRetainsOriginalIdBytesAndBlocksAnotherLiveQueue() = runBlocking {
+        for(point in listOf("before-rename","after-rename"))fixture { f ->
+            var armed=false;var commits=0
+            val owner=f.newOwner(fault={if(armed&&it==point&&++commits==2)error("tracking commit failure")})
+            val runtime=owner.open(RuntimeConfiguration(jobs=JobPolicy(MutationGuarantee.CHECKED))).ok()
+            val input=Files.writeString(f.user.resolve("input"),"real admitted bytes")
+            val handle=runtime.withServices{archives.create(listOf(CreationSource("file",f.source(input))),ArchiveFormat.ZIP,"admitted.zip",ArchiveConsent.EXPLICIT_STAGING)}
+            armed=true
+            assertTrue(runCatching{runtime.withServices{archives.submitCopy(handle,f.location(f.destination),f.binding())}}.isFailure)
+            val record=runtime.withServices{archives.retained().single()}
+            assertNotNull(record.job);assertEquals(AdmissionPhase.UNKNOWN,record.phase)
+            assertEquals(JobState.COMPLETED,f.done(runtime,record.job!!).state)
+            val privateInput=f.disk.path(record.request.sources.single().location)
+            val bytes=Files.readAllBytes(privateInput)
+            assertArrayEquals(bytes,Files.readAllBytes(f.destination.resolve("admitted.zip")))
+            val pubs=f.disk.publications
+            runtime.withServices{
+                assertTrue(runCatching{archives.submitCopy(handle,f.location(f.destination),f.binding())}.isFailure)
+                assertTrue(runCatching{archives.reconcile(handle)}.isFailure)
+                assertTrue(runCatching{archives.releaseCompleted(handle)}.isFailure)
+                assertEquals(record.job,files.jobs().ok().single().id)
             }
-            assertEquals(pubs, f.disk.publications); owner.shutdown().ok(); assertTrue(Files.exists(privateInput))
-            runtime = f.newOwner().open().ok()
-            val reconciled = runtime.withServices { archives.reconcile(handle).ok() }
-            assertEquals(record.request, reconciled.request); assertEquals(record.job, reconciled.job)
-            assertTrue(runtime.withServices { archives.releaseCompleted(handle) } is Outcome.Failed) // no reconstructed pathname adoption
-            assertTrue(Files.exists(privateInput)); f.owner!!.shutdown().ok()
-            if (point == "before-rename") { Files.move(f.root, f.parent.resolve("retained-job")); Files.delete(f.destination.resolve("admitted.zip")) }
+            val persisted=ArchiveAdmissions.decode(Files.readAllBytes(f.root.resolve("archives/admissions.bin"))).single()
+            assertEquals(record.request,persisted.request) // Facts only; never infer an admission from equality.
+            assertTrue(owner.shutdown() is Outcome.Failed)
+            assertTrue(f.newOwner().open() is Outcome.Failed)
+            assertArrayEquals(bytes,Files.readAllBytes(privateInput));assertEquals(pubs,f.disk.publications)
         }
-    } }
-    @Test fun missingAndCorruptRetentionStateBlocksEffectsAndPreservesActualPriorBytes() = runBlocking { fixture { f ->
-        for (missing in listOf(true, false)) {
-            val owner = f.newOwner(); var runtime = owner.open().ok()
-            val input = Files.writeString(f.user.resolve("input-$missing"), "retain uncertain")
-            val handle = runtime.withServices { archives.create(listOf(CreationSource("file", f.source(input))), ArchiveFormat.ZIP, "keep.zip", ArchiveConsent.EXPLICIT_STAGING) }
-            val job = runtime.withServices { archives.submitCopy(handle, f.location(f.destination), f.binding()).ok() }
-            f.done(runtime, job); val source = runtime.withServices { archives.retained().single().request.sources.single() }
-            owner.shutdown().ok(); val state = f.root.resolve("archives/admissions.bin")
-            if (missing) Files.delete(state) else Files.write(state, byteArrayOf(4, 2))
-            runtime = f.newOwner().open().ok()
-            runtime.withServices {
-                assertTrue(archives.reconciliationRequired); assertTrue(archives.retentionPoisoned)
-                assertTrue(runCatching { archives.reconcile(handle) }.isFailure)
-                assertTrue(runCatching { archives.releaseCompleted(handle) }.isFailure)
-                assertTrue(runCatching { archives.create(listOf(CreationSource("file", f.source(input))), ArchiveFormat.ZIP, "new.zip", ArchiveConsent.EXPLICIT_STAGING) }.isFailure)
-                assertEquals(job, files.jobs().ok().single().id)
-            }
-            assertTrue(Files.exists(f.disk.path(source.location)))
-            if (missing) assertFalse(Files.exists(state)) else assertArrayEquals(byteArrayOf(4, 2), Files.readAllBytes(state))
-            f.owner!!.shutdown().ok()
-            if (missing) Files.move(f.root, f.parent.resolve("missing-retention"))
-        }
-    } }
-    @Test fun interruptedReleaseIntentCannotBeChangedIntoCleanupPermission() = runBlocking { fixture { f ->
-        val owner = f.newOwner(); val runtime = owner.open().ok()
-        val input = Files.writeString(f.user.resolve("file"), "exact retention evidence")
-        val handle = runtime.withServices { archives.create(listOf(CreationSource("file", f.source(input))), ArchiveFormat.ZIP, "keep.zip", ArchiveConsent.EXPLICIT_STAGING) }
-        val job = runtime.withServices { archives.submitCopy(handle, f.location(f.destination), f.binding()).ok() }
-        f.done(runtime, job); val record = runtime.withServices { archives.retained().single() }; owner.shutdown().ok()
-        ArchiveAdmissions(f.root.resolve("archives")).use { it.commit(listOf(record.copy(phase = AdmissionPhase.RELEASING))) }
-        val reopened = f.newOwner().open().ok()
-        assertTrue(reopened.withServices { archives.reconcile(handle) } is Outcome.Failed)
-        assertEquals(AdmissionPhase.RELEASING, reopened.withServices { archives.retained().single().phase })
-        assertTrue(Files.exists(f.disk.path(record.request.sources.single().location)))
-    } }
+    }
 
+    @Test fun missingAndCorruptRetentionStateCannotAcquireAnotherLiveOwnerOrChangeOriginalBytes()=runBlocking {
+        for(missing in listOf(true,false))fixture { f ->
+            val owner=f.newOwner();val runtime=owner.open().ok()
+            val input=Files.writeString(f.user.resolve("input"),"retain uncertain")
+            val handle=runtime.withServices{archives.create(listOf(CreationSource("file",f.source(input))),ArchiveFormat.ZIP,"keep.zip",ArchiveConsent.EXPLICIT_STAGING)}
+            val job=runtime.withServices{archives.submitCopy(handle,f.location(f.destination),f.binding()).ok()}
+            f.done(runtime,job)
+            val source=runtime.withServices{archives.retained().single().request.sources.single()}
+            val bytes=Files.readAllBytes(f.disk.path(source.location));val pubs=f.disk.publications
+            assertTrue(owner.shutdown() is Outcome.Failed)
+            val state=f.root.resolve("archives/admissions.bin")
+            if(missing)Files.delete(state)else Files.write(state,byteArrayOf(4,2)) // Controlled metadata damage only.
+            assertTrue(f.newOwner().open() is Outcome.Failed)
+            assertArrayEquals(bytes,Files.readAllBytes(f.disk.path(source.location)))
+            assertEquals(pubs,f.disk.publications)
+            if(missing)assertFalse(Files.exists(state))else{
+                assertArrayEquals(byteArrayOf(4,2),Files.readAllBytes(state))
+                assertTrue(runCatching{ArchiveAdmissions.decode(Files.readAllBytes(state))}.isFailure)
+            }
+        }
+    }
+
+    @Test fun interruptedReleaseIntentCannotBeChangedIntoCleanupPermission()=runBlocking {fixture { f ->
+        val owner=f.newOwner();val runtime=owner.open().ok()
+        val input=Files.writeString(f.user.resolve("file"),"exact retention evidence")
+        val handle=runtime.withServices{archives.create(listOf(CreationSource("file",f.source(input))),ArchiveFormat.ZIP,"keep.zip",ArchiveConsent.EXPLICIT_STAGING)}
+        val job=runtime.withServices{archives.submitCopy(handle,f.location(f.destination),f.binding()).ok()}
+        f.done(runtime,job);val record=runtime.withServices{archives.retained().single()}
+        val privateInput=f.disk.path(record.request.sources.single().location);val bytes=Files.readAllBytes(privateInput)
+        assertTrue(owner.shutdown() is Outcome.Failed)
+        val state=f.root.resolve("archives/admissions.bin")
+        Files.write(state,ArchiveAdmissions.encode(listOf(record.copy(phase=AdmissionPhase.RELEASING))))
+        assertEquals(AdmissionPhase.RELEASING,ArchiveAdmissions.decode(Files.readAllBytes(state)).single().phase)
+        assertTrue(f.newOwner().open() is Outcome.Failed)
+        assertArrayEquals(bytes,Files.readAllBytes(privateInput)) // No live-store re-open or cleanup replay.
+    }}
+    companion object{private val retainedFixtures=ArrayList<Any>()}
 }

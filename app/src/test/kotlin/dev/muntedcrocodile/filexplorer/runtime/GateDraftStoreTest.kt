@@ -57,11 +57,11 @@ class GateDraftStoreTest {
    try{store.validateThrough(files,input.copy());fail("Copied facts cannot validate") }catch(_:java.io.IOException){}
    assertEquals(listOf(cap.seal.ref),files.managedInputs().ok().map{it.ref})
    resident.release(lease);released=true;owner.release(borrow.generation)
-   resident.closeAndJoin().ok() // Actual managed AUX must settle BEFORE store primary
+   resident.quiesceWorkAndJoin().ok();resident.reconcileEffects().ok();resident.closeAndJoin().ok() // Actual managed AUX must settle BEFORE store primary
    store.close();owner.closeAndJoin().ok()
   }finally{
    if(!released){resident.release(lease);owner.release(borrow.generation)}
-   resident.closeAndJoin();store.close()
+   resident.quiesceWorkAndJoin();resident.reconcileEffects();resident.closeAndJoin();store.close()
    if(owner.closeAndJoin() is Outcome.Success)root.toFile().deleteRecursively()else held+=owner
   }
  }
