@@ -47,11 +47,22 @@ class PrivateIoGate private constructor(private val opening: PrivateIoGateOpenin
     private var selectedPrivateRouter: LocalPrivateReadRouter? = null
     private var evidenceContext: LocalStrictEvidenceContext? = null
     private val resources = ArrayList<PrivateIoResource>()
+    private val dispositions = java.util.IdentityHashMap<PrivateContentDisposition, Unit>()
     private val seekActors = java.util.IdentityHashMap<OwnedPrivateSeekable, Unit>()
+    internal fun retainDisposition(owner: PrivateContentDisposition) = synchronized(monitor) { usable(); check(dispositions.size < 32); dispositions[owner] = Unit }
+    internal fun retireDisposition(owner: PrivateContentDisposition) = synchronized(monitor) { dispositions.remove(owner); Unit }
     internal fun retainSeek(owner: OwnedPrivateSeekable) = synchronized(monitor) { usable(); check(seekActors.size < 32); seekActors[owner] = Unit }
     internal fun retireSeek(owner: OwnedPrivateSeekable) = synchronized(monitor) { seekActors.remove(owner); Unit }
     internal fun onSeekThread(): Boolean = synchronized(monitor) { seekActors.keys.any { it.onOperationThread() } }
     internal suspend fun closeSeekActors(): Outcome<Unit> {
+        // Refuse new factories/actors/FD reservations BEFORE snapshotting actual
+        // children. A child must not slip between that snapshot and root closure.
+        synchronized(monitor) { if (phase == PrivateIoGatePhase.DENY_ALL) phase = PrivateIoGatePhase.CLOSING }
+        val disposing = synchronized(monitor) { dispositions.keys.toList() }
+        for (owner in disposing) if (owner.closeAndJoin() is Outcome.Failed) {
+            synchronized(monitor) { failedClose() }
+            return Outcome.Failed(Failure(FailureCode.IO, "Actual private disposition remains unconfirmed"))
+        }
         val actual = synchronized(monitor) { seekActors.keys.toList() }
         actual.forEach { it.abort() }
         for (owner in actual) if (owner.closeAndJoin() is Outcome.Failed) {
@@ -432,6 +443,9 @@ internal object NativePrivateIo {
     external fun managedPermit0(session: Long, producer: Long, consumer: Long, cap: Long): Long
     external fun managedBorrow0(session: Long, slot: Long, producer: Long, consumer: Long, permit: Long): Int
     external fun managedFreeze0(session: Long, producer: Long, consumer: Long): Int
+    external fun contentDispose0(producer: Long, parent: Long, slot: Long): Int
+    external fun contentRetired0(producer: Long): Int
+    external fun contentDisposed0(producer: Long): Int
     external fun contentBorrow0(slot: Long, producer: Long): Int
     external fun contentFreeze0(producer: Long): Int
     external fun contentCreate0(slot: Long, parent: Long, name: ByteArray): Int

@@ -41,6 +41,11 @@ struct fx_private_content {
     int sealed;
     int frozen;
     unsigned readers;
+    int writer_closed;
+    int disposition; /*0live,1intent/unknown,2synced awaitingclose,3disposed,4retired*/
+    int64_t disposition_slot;
+    int disposition_dir_closed;
+    struct stat sealed_stat;
     unsigned char sha256[32];
 };
 struct fx_private_gate {

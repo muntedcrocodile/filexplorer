@@ -32,6 +32,10 @@ class PrivateContentNamespace private constructor(
         if (admission is ArchiveBorrowAdmission && admission.namespace === this) admission.producer.attach(admission, holder)
         return holder.open(retain)
     }
+    internal fun retireDisposed(actual: PrivateContentProducer) = synchronized(member.gate.monitor) {
+        check(actual.state() == PrivateContentProducerState.DISPOSED && producers.any { it === actual })
+        producers.remove(actual); Unit
+    }
     internal fun validate() {
         member.gate.requireEvidence(context)
         binding.requireMember(member)
@@ -53,7 +57,7 @@ class PrivateContentNamespace private constructor(
     }
 }
 
-enum class PrivateContentProducerState { OPENING, WRITING, SEALING, SEALED, FROZEN, UNKNOWN }
+enum class PrivateContentProducerState { OPENING, WRITING, SEALING, SEALED, FROZEN, DISPOSED, UNKNOWN }
 /** A hash is actual readback evidence, not immutable object identity or durability. */
 data class PrivateContentSeal(val source: SourceObject, val sizeBytes: Long, val sha256: String)
 class PrivateContentProducer internal constructor(internal val namespace: PrivateContentNamespace,
@@ -64,7 +68,24 @@ class PrivateContentProducer internal constructor(internal val namespace: Privat
     private var actualSeal: PrivateContentSeal? = null
     private val permits = IdentityHashMap<ArchiveBorrowAdmission, OwnedStrictRead?>()
     private var frozen = false
+    private var disposition: PrivateContentDisposition? = null
     private val seeks = IdentityHashMap<OwnedPrivateSeekable, PrivateSeekBounds>()
+    suspend fun dispose(retainActualDisposition: (PrivateContentDisposition) -> Unit): Outcome<Unit> {
+        if (currentCoroutineContext().fold(false) { denied, element -> denied || element is NegativeRetirementContext } || namespace.member.gate.onSeekThread())
+            return Outcome.Failed(Failure(FailureCode.IO, "Cannot dispose private output from owned codec operation"))
+        val actual = synchronized(namespace.member.gate.monitor) {
+            if (disposition != null || state !in setOf(PrivateContentProducerState.SEALED, PrivateContentProducerState.FROZEN))
+                return Outcome.Failed(Failure(FailureCode.IO, "Private output disposal already attempted or source unknown; no replay"))
+            PrivateContentDisposition(this, namespace).also { disposition = it }
+        }
+        return actual.start(retainActualDisposition)
+    }
+    internal fun dispositionConfirmed(actual: PrivateContentDisposition) = synchronized(namespace.member.gate.monitor) {
+        check(disposition === actual && frozen && permits.values.all { it == null } && seeks.isEmpty())
+        permits.clear()
+        state = PrivateContentProducerState.DISPOSED
+        namespace.retireDisposed(this)
+    }
     suspend fun openBorrowedSeekable(bounds: PrivateSeekBounds, retainActual: (OwnedPrivateSeekable) -> Unit): Outcome<Unit> {
         val owner = synchronized(namespace.member.gate.monitor) {
             namespace.validate(); check(!frozen && state == PrivateContentProducerState.SEALED)

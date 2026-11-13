@@ -153,12 +153,12 @@ int fx_private_child(struct fx_private_gate *gate, struct fx_private_lease *leas
 }
 int fx_private_content_name(const struct fx_private_gate *gate, const struct stat *root, const char *name) {
     for (size_t i = 0; i < gate->content_count; i++)
-        if (gate->content[i].root_dev == root->st_dev && gate->content[i].root_ino == root->st_ino && !strcmp(gate->content[i].name, name)) return (int)i;
+        if (gate->content[i].disposition != 4 && gate->content[i].root_dev == root->st_dev && gate->content[i].root_ino == root->st_ino && !strcmp(gate->content[i].name, name)) return (int)i;
     return -1;
 }
 int fx_private_content_inode(const struct fx_private_gate *gate, const struct stat *stat, int64_t allowed_producer) {
     for (size_t i = 0; i < gate->content_count; i++)
-        if (gate->content[i].created && gate->content[i].dev == stat->st_dev && gate->content[i].ino == stat->st_ino && gate->content[i].producer != allowed_producer) return 1;
+        if (gate->content[i].disposition != 4 && gate->content[i].created && gate->content[i].dev == stat->st_dev && gate->content[i].ino == stat->st_ino && gate->content[i].producer != allowed_producer) return 1;
     return 0;
 }
 static int register_content(struct fx_private_gate *gate, struct fx_private_lease *parent, const char *name, int64_t producer, int role, int64_t catalog) {
@@ -169,9 +169,12 @@ static int register_content(struct fx_private_gate *gate, struct fx_private_leas
     else if (fstat(parent->fd[0], &root)) error = errno;
     else if (!S_ISDIR(root.st_mode)) error = ENOTDIR;
     else if (fx_private_content_name(gate, &root, name) >= 0) error = EEXIST;
-    else if (gate->content_count == FX_PRIVATE_CONTENTS) error = ENOSPC;
     else {
-        struct fx_private_content *entry = &gate->content[gate->content_count++];
+        size_t index = gate->content_count;
+        for (size_t i = 0; i < gate->content_count; i++) if (gate->content[i].disposition == 4) { index = i; break; }
+        if (index == FX_PRIVATE_CONTENTS) { pthread_mutex_unlock(&gate->mutex); return ENOSPC; }
+        if (index == gate->content_count) gate->content_count++;
+        struct fx_private_content *entry = &gate->content[index];
         memset(entry, 0, sizeof(*entry)); entry->root_dev = root.st_dev; entry->root_ino = root.st_ino;
         entry->producer = producer; entry->role = role; entry->catalog = catalog; memcpy(entry->name, name, strlen(name) + 1);
         struct stat existing;

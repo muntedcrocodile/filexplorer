@@ -171,6 +171,12 @@ JNIEXPORT jint JNICALL JNI(closeSlot0)(JNIEnv *env, jobject self, jlong slot) {
      * positive raw close errno. It never upgrades an attempted uncertain close. */
     int error = busy ? -EBUSY : (lease ? fx_private_close(&gate, lease) : EBADF);
     if (!error && lease) {
+        for (size_t i = 0; i < gate.content_count; i++) {
+            if (gate.content[i].producer == slot) gate.content[i].writer_closed = 1;
+            if (gate.content[i].disposition_slot == slot && gate.content[i].disposition == 2) gate.content[i].disposition_dir_closed = 1;
+        }
+    }
+    if (!error && lease) {
         for (unsigned i = 0; i < FX_SLOTS; i++) if (slots[i].id == slot) { slots[i].id = 0; break; }
         compact_confirmed_snapshots();
     }
@@ -331,7 +337,7 @@ JNIEXPORT jint JNICALL JNI(contentSeal0)(JNIEnv *env, jobject self, jlong slot, 
     else {
         error = EACCES;
         for (size_t i = 0; i < gate.content_count; i++) if (gate.content[i].producer == slot && gate.content[i].created == 1 && !gate.content[i].sealed) {
-            gate.content[i].sealed = 1; memcpy(gate.content[i].sha256, hash, 32); error = 0; break;
+            gate.content[i].sealed = 1; gate.content[i].sealed_stat = actual; memcpy(gate.content[i].sha256, hash, 32); error = 0; break;
         }
     }
     pthread_mutex_unlock(&bridge); memset(hash, 0, sizeof(hash)); return error;
@@ -512,3 +518,80 @@ JNIEXPORT jint JNICALL JNI(listNames0)(JNIEnv *env, jobject self, jlong slot, ji
     return error ? -error : (jint)used;
 }
 
+JNIEXPORT jint JNICALL JNI(contentDispose0)(JNIEnv *env, jobject self, jlong producer, jlong parent, jlong slot) {
+    (void)env; (void)self; pthread_mutex_lock(&bridge);
+    struct fx_private_content *c = NULL;
+    for (size_t i = 0; i < gate.content_count; i++) if (gate.content[i].producer == producer) { c = &gate.content[i]; break; }
+    struct fx_private_lease *root = find(parent), *closing = find(slot); struct stat directory, target;
+    int error = 0;
+    if (!c || !root || !closing || gate.poisoned || root->error || closing->opened || c->role != 1 || c->created != 1 || !c->sealed || !c->frozen || !c->writer_closed || c->readers || c->disposition) error = EACCES;
+    else if (fstat(root->fd[0], &directory)) error = errno;
+    else if (directory.st_dev != c->root_dev || directory.st_ino != c->root_ino) error = ESTALE;
+    else {
+        c->disposition = 1; c->disposition_slot = slot; closing->opened = 1; // BEFORE effect. Never replay on unknown/missing.
+        if (fstatat(root->fd[0], c->name, &target, AT_SYMLINK_NOFOLLOW)) error = errno;
+        else if (!S_ISREG(target.st_mode) || target.st_dev != c->dev || target.st_ino != c->ino || target.st_nlink != 1 ||
+            target.st_size != c->sealed_stat.st_size || target.st_mode != c->sealed_stat.st_mode || target.st_uid != c->sealed_stat.st_uid || target.st_gid != c->sealed_stat.st_gid ||
+            target.st_mtim.tv_sec != c->sealed_stat.st_mtim.tv_sec || target.st_mtim.tv_nsec != c->sealed_stat.st_mtim.tv_nsec ||
+            target.st_ctim.tv_sec != c->sealed_stat.st_ctim.tv_sec || target.st_ctim.tv_nsec != c->sealed_stat.st_ctim.tv_nsec) error = ESTALE;
+        else {
+            char path[64]; int n = snprintf(path, sizeof(path), "/proc/self/fd/%d", root->fd[0]);
+            if (n <= 0 || (size_t)n >= sizeof(path)) error = EOVERFLOW;
+            else {
+                closing->fd[2] = (int)syscall(SYS_openat, AT_FDCWD, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK, 0);
+                if (closing->fd[2] < 0) error = errno;
+                else {
+                    closing->ordinary_opens++;
+                    /* Exclusive private-owner trust boundary: stat+unlink does NOT
+                     * atomically exclude malicious same-UID namespace replacement. */
+                    if (unlinkat(root->fd[0], c->name, 0)) error = errno;
+                    else if (fsync(closing->fd[2])) error = errno;
+                    else c->disposition = 2;
+                }
+            }
+        }
+    }
+    if (error && closing && !closing->error) closing->error = error;
+    pthread_mutex_unlock(&bridge); return error;
+}
+JNIEXPORT jint JNICALL JNI(contentDisposed0)(JNIEnv *env, jobject self, jlong producer) {
+    (void)env; (void)self; pthread_mutex_lock(&bridge); int error = EACCES;
+    for (size_t i = 0; i < gate.content_count; i++) {
+        struct fx_private_content *c = &gate.content[i];
+        if (c->producer == producer && c->role == 1 && c->disposition == 2 && c->disposition_dir_closed && c->writer_closed && !c->readers) {
+            c->disposition = 3; error = 0; break;
+        }
+    }
+    pthread_mutex_unlock(&bridge); return error;
+}
+
+JNIEXPORT jint JNICALL JNI(contentRetired0)(JNIEnv *env, jobject self, jlong producer) {
+    (void)env; (void)self; pthread_mutex_lock(&bridge); int error = EACCES;
+    for (size_t i = 0; i < gate.content_count; i++) {
+        struct fx_private_content *c = &gate.content[i];
+        if (c->producer == producer && c->role == 1 && c->disposition == 3 && c->writer_closed && !c->readers) {
+            /* A separate captured metadata opening is not a borrowed reader. Do
+             * not forget its inode denial while any actual native description
+             * remains, even when it is only O_PATH. Unknown fstat retains too. */
+            error = 0;
+            for (unsigned s = 0; s < FX_SLOTS && !error; s++) if (slots[s].id) {
+                for (unsigned f = 0; f < 3; f++) if (slots[s].lease.fd[f] >= 0) {
+                    struct stat held;
+                    if (fstat(slots[s].lease.fd[f], &held)) { error = errno; break; }
+                    if (held.st_dev == c->dev && held.st_ino == c->ino) { error = EBUSY; break; }
+                }
+            }
+            if (error) break;
+            error = EACCES;
+            for (size_t k = 0; k < gate.count; k++) {
+                if (!gate.denied[k].retired && gate.denied[k].dev == c->dev && gate.denied[k].ino == c->ino) {
+                    if (gate.denied[k].active_control || gate.denied[k].pinned || gate.denied[k].aliases) { error = EBUSY; break; }
+                    gate.denied[k].retired = 1; error = 0;
+                }
+            }
+            if (!error) c->disposition = 4;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&bridge); return error;
+}
