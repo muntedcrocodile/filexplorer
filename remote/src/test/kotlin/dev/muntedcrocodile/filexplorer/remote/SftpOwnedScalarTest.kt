@@ -156,16 +156,35 @@ class SftpOwnedScalarTest {
     }
     @Test fun closeStopsAdmissionWithoutClearingActualPendingTaskOrWaitingUnderMonitor() = runBlocking<Unit> {
         val kit = Kit(); val entered = CompletableDeferred<Unit>(); val proceed = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>(); var cancellationObserved = false; var actualProducer: Job? = null
         val backend = SftpStorageBackend.scalarForTests(listOf(profile), SftpStorageBackend.ScalarTestHooks(kit.custody,
-            beforeConnect = { entered.complete(Unit); proceed.await() }, scriptedAttributes = { attrs() }))
+            beforeConnect = {
+                actualProducer = currentCoroutineContext()[Job]
+                entered.complete(Unit)
+                try { awaitCancellation() }
+                catch(cancel: CancellationException) { cancellationObserved = true; throw cancel }
+                finally {
+                    // Stop must cancel the actual producer. Retain a real pending
+                    // finally block so task/resource custody is checked before join,
+                    // without racing an already completed cooperative await.
+                    withContext(NonCancellable) { cancelled.complete(Unit); proceed.await() }
+                }
+            }, scriptedAttributes = { attrs() }))
         try {
             val work = async { backend.inspect(location()) }; withTimeout(3000) { entered.await() }
             CompletableFuture.runAsync { backend.close() }.get(1, TimeUnit.SECONDS)
+            withTimeout(3000) { cancelled.await() }
+            assertTrue(cancellationObserved); assertTrue(actualProducer!!.isCancelled)
             assertTrue(backend.inspectOwnedIo(10).ok().entries.isNotEmpty()); assertFalse(work.isCompleted)
+            assertTrue(backend.inspectCanonicalIo(10).ok().entries.single().actualTaskUnsettled)
             assertEquals(FailureCode.DISCONNECTED, (backend.inspect(location()) as Outcome.Failed).failure.code)
             assertEquals(1, kit.sockets.size)
-            proceed.complete(Unit); assertTrue(withTimeout(3000) { work.await() } is Outcome.Failed)
+            proceed.complete(Unit)
+            try { withTimeout(3000) { work.await() }; fail("Actual producer cancellation must propagate") }
+            catch(cancel: CancellationException) { assertFalse(cancel is TimeoutCancellationException) }
+            assertTrue(work.isCancelled); assertTrue(actualProducer!!.isCompleted)
             assertTrue(backend.inspectOwnedIo(10).ok().entries.isEmpty()); assertEquals(0, kit.sockets.single().connects.get())
+            assertEquals(1, kit.sockets.single().closes.get()); assertEquals(0, kit.custody.reservedCount()); assertEquals(0, credentials.get())
         } finally { proceed.complete(Unit); backend.close(); kit.teardown() }
     }
     @Test fun constructorCaptureFailureOrCancellationKeepsSameActualOpeningInspectable() = runBlocking<Unit> {
