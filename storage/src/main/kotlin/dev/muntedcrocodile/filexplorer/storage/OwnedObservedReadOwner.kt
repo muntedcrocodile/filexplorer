@@ -50,6 +50,10 @@ abstract class OwnedObservedReadOwner(request: ObservedReadRequest,
     protected abstract suspend fun inspectAfter(): DirectoryEntry
     protected abstract fun abortActual()
     protected abstract suspend fun closeActualAndJoin()
+    /** Pure issuer bookkeeping after actual joined closure AND registry release.
+     * Overrides must retain the SAME holder in an inspectable recovery index if their
+     * publication throws, including after a tentative removal. No IO/authority here. */
+    protected open fun closedConfirmed() {}
     final override fun snapshot(): ObservedReadSnapshot = synchronized(lock) { current.copy(request = request.owned()) }
     private fun failed(message: String) = Failure(FailureCode.IO, message)
     private fun change(block: (ObservedReadSnapshot) -> ObservedReadSnapshot) = synchronized(lock) { current = block(current) }
@@ -148,6 +152,15 @@ abstract class OwnedObservedReadOwner(request: ObservedReadRequest,
                 synchronized(lock) { closeFailure }?.let { throw StorageFailure(it) }
                 scope.cancel(); scope.coroutineContext[Job]!!.join()
                 change { it.copy(state = ObservedReadState.CLOSED) }; registry.closed(slot)
+                try { closedConfirmed() }
+                catch(primary:Throwable) {
+                    // Even a non-Exception publication fault must not leave CLOSED as
+                    // a later successful no-op. The actual issuer keeps its recovery
+                    // record; registry release did not acknowledge that publication.
+                    val failure=failed("Owned read custody publication remains unconfirmed")
+                    change { it.copy(state=ObservedReadState.CLOSE_FAILED,failure=failure) }
+                    throw primary
+                }
                 Outcome.Success(Unit)
             } catch (_: Exception) {
                 val failure = failed("Owned read closure remains unconfirmed")
