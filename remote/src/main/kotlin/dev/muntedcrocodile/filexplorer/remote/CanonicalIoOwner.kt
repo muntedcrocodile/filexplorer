@@ -37,7 +37,7 @@ internal class CanonicalIoOwners(private val backendId: String, private val regi
     /** Negative precheck before any backend-global NonCancellable/join. Absence grants
      * no retirement authority: the backend must still settle SAME actual private owners. */
     suspend fun globalRetirementRefusal(): Failure? =
-        if(currentCoroutineContext()[CanonicalProducer]?.deniesManager(issuer)==true)
+        if(currentCoroutineContext()[CanonicalProducer]?.deniesManager(issuer)==true || CanonicalProducer.onThread()?.deniesManager(issuer)==true)
             Failure(FailureCode.AMBIGUOUS_OUTCOME,"Canonical producer cannot retire its backend") else null
     fun reserve(request: CanonicalIoRequest): Outcome<CanonicalIoOwner> {
         val original = try { request.owned() } catch (_: Exception) {
@@ -211,7 +211,7 @@ internal class CanonicalIoOwners(private val backendId: String, private val regi
         }
         @OptIn(ExperimentalCoroutinesApi::class)
         suspend fun retire(): Outcome<CanonicalIoRetirement> {
-            if(currentCoroutineContext()[CanonicalProducer]?.deniesOwner(this)==true) {
+            if(currentCoroutineContext()[CanonicalProducer]?.deniesOwner(this)==true || CanonicalProducer.onThread()?.deniesOwner(this)==true) {
                 signalClose()
                 return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Canonical producer cannot join its actual dependency"))
             }

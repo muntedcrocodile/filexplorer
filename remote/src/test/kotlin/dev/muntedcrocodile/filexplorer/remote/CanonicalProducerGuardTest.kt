@@ -54,4 +54,30 @@ class CanonicalProducerGuardTest {
             assertArrayEquals(byteArrayOf(1),Files.readAllBytes(root.resolve("one")));assertArrayEquals(byteArrayOf(2),Files.readAllBytes(root.resolve("two")))
         }finally{one?.close();two?.close();Files.walk(root).use{it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists)}}
     }
+    @Test fun actualDispatchedRunnableInstallsAndRestoresNegativeBeforeBlockingCallback()=runBlocking {
+        val path=Files.createTempFile("canonical-negative-runnable-", ".private");Files.write(path,byteArrayOf(17))
+        val manager=CanonicalIoOwners("negative",OwnedIoRegistry("negative"));val owner=manager.reserve(CanonicalIoRequest(CanonicalIoKind.INSPECT,loc)).ok()
+        var actual:FileChannel?=null
+        try{
+            withTimeout(3000){owner.call{
+                actual=acquire({FileChannel.open(path,StandardOpenOption.READ)},{it.close()})
+                val captured=currentCoroutineContext()[CanonicalProducer];assertNotNull(captured)
+                val finished=CompletableDeferred<Unit>()
+                // The producer retains/waits THIS actual Runnable before dispatch.
+                val action=Runnable{
+                    try{
+                        val previous=CanonicalProducer.onThread()
+                        withCanonicalProducerOnThread(captured){
+                            runBlocking(NonCancellable){assertNotNull(manager.globalRetirementRefusal())}
+                            val bytes=java.nio.ByteBuffer.allocate(1);assertEquals(1,actual!!.read(bytes));assertEquals(17,bytes.array()[0].toInt())
+                        }
+                        assertSame(previous,CanonicalProducer.onThread());finished.complete(Unit)
+                    }catch(error:Throwable){finished.completeExceptionally(error)}
+                }
+                Dispatchers.IO.dispatch(kotlin.coroutines.EmptyCoroutineContext,action)
+                finished.await()
+            }}
+            assertTrue(actual!!.isOpen);assertNull(manager.globalRetirementRefusal());manager.retire(owner).ok();assertFalse(actual!!.isOpen)
+        }finally{actual?.close();Files.delete(path)}
+    }
 }
