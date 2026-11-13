@@ -62,6 +62,9 @@ jobs:
               raise SystemExit('Host fixture must not be an Android executable')
           subprocess.run(['python3', 'terminal/tools/production_host.py', '--variant', 'interop', '--shell', str(inventory.parent / 'zsh/Src/zsh')], check=True)
           PY
+      - name: Test automatic release counter guard
+        shell: bash
+        run: python3 -m unittest discover -s tools/ci -p 'test_*.py'
       - name: Prepare stable release signing and increasing version
         id: release
         shell: bash
@@ -97,9 +100,13 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: signed-main-apk
@@ -117,4 +124,12 @@ jobs:
 
           Obtainium source: https://github.com/muntedcrocodile/filexplorer . This repository is private; configure a repository-read GitHub token inside Obtainium. Do not put credentials in the URL.
           NOTES
-          gh release create "$RELEASE_TAG" distribution/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "FileXplorer $RELEASE_TAG" --notes-file "$RUNNER_TEMP/release-notes.md" --latest
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/published-releases.json"
+          if python3 tools/ci/release_version_guard.py "$RELEASE_TAG" "$RUNNER_TEMP/published-releases.json"; then
+            gh release create "$RELEASE_TAG" distribution/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "FileXplorer $RELEASE_TAG" --notes-file "$RUNNER_TEMP/release-notes.md" --latest
+          else
+            release_guard_status=$?
+            if [[ "$release_guard_status" -ne 3 ]]; then
+              exit "$release_guard_status"
+            fi
+          fi
