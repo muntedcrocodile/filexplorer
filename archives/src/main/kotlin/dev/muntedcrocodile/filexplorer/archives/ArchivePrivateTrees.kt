@@ -30,6 +30,7 @@ class ArchivePrivateTrees private constructor(private val namespace:PrivateArchi
     private val producerCaptured:(ArchivePrivateTreeStage,PrivateArchiveTreeProducer)->Unit,
     private val manifestCaptured:(ArchivePrivateTreeStage,PrivateArchiveTreeProducer,PrivateArchiveTreeManifest,List<ArchiveTreeTargetMetadata>)->Unit) {
     private val lock=Any();private var original:ArchivePrivateTreeStage?=null;private var stopped=false
+    internal fun usesOriginalPool(actual:ArchivePrivateContents)=sharedCache===actual
     companion object {
         fun open(namespace:PrivateArchiveTreeNamespace,sharedCache:ArchivePrivateContents,
             retain:(ArchivePrivateTrees)->Unit,

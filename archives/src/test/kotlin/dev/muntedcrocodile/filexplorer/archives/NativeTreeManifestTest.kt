@@ -38,9 +38,9 @@ class NativeTreeManifestTest {
         val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{},onProducerCaptured={_,p->actualProducer=p},
             onManifestCaptured={_,p,m,target->assertSame(actualProducer,p);manifest=m;intent=target})
         try{
-            val session=open(f,bytes,ArchiveFormat.TAR)
+            val session:ArchiveSession=open(f,bytes,ArchiveFormat.TAR)
             val options=ExtractionOptions(metadata=ExtractionMetadataPolicy.REQUIRE_EXACT)
-            val plan=session.prepareNativeExtraction(all(session),"tree",options)
+            val plan=(session as NativeArchiveSession).prepareNativeExtraction(all(session),"tree",options)
             assertTrue(plan.knownMetadataLosses.isEmpty()) // Cache readability is not a target loss/refusal.
             session.stageNativeTree(all(session),"tree",options,trees){}
             val m=manifest!!;val target=intent!!.associateBy{it.nativeIndex};val paths=HashMap<Int,java.nio.file.Path>()
@@ -91,7 +91,7 @@ class NativeTreeManifestTest {
         val bytes=tar();val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true);var intent:List<ArchiveTreeTargetMetadata>?=null
         val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{},onManifestCaptured={_,_,_,target->intent=target})
         try{
-            val session=open(f,bytes,ArchiveFormat.TAR)
+            val session:ArchiveSession=open(f,bytes,ArchiveFormat.TAR)
             val options=ExtractionOptions(metadata=ExtractionMetadataPolicy.REQUIRE_EXACT,preservePosixMode=false,preserveModificationTime=false)
             session.stageNativeTree(all(session),"tree",options,trees){}
             val file=intent!!.single{it.archiveLocation?.memberPath=="locked/file"}

@@ -12,6 +12,11 @@ abstract class ArchiveSession:AutoCloseable {
     internal abstract fun reserveContentOwner():ArchiveContentOwners.Owner
     abstract fun inspectContentOwners(limit:Int=100):Outcome<ArchiveContentCustodySnapshot>
     abstract suspend fun selectForExtraction(locations:List<Location.Archive>):ArchiveSelection
+    /** Prepare in the original actual native tree pool. Private preparation only:
+     * no legacy fallback, submission or catalog admission. Original source
+     * interpretation/cost consent and budgets remain unchanged. */
+    open suspend fun stageNativeTree(selection:ArchiveSelection,outputName:String,options:ExtractionOptions,
+        actualTrees:ArchivePrivateTrees,retainStage:(ArchivePrivateTreeStage)->Unit):ArchivePrivateTreeStage=reject(ArchiveCode.UNSUPPORTED)
     abstract suspend fun extract(selection:ArchiveSelection,outputName:String,options:ExtractionOptions=ExtractionOptions(),consent:ArchiveConsent):PrivateExtractionTree
     abstract suspend fun extractAll(outputName:String,options:ExtractionOptions=ExtractionOptions(),consent:ArchiveConsent):PrivateExtractionTree
     internal abstract suspend fun extractionContext(selection:ArchiveSelection):ExtractionContext

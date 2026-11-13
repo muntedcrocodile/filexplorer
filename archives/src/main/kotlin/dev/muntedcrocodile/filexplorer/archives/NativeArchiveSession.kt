@@ -153,16 +153,17 @@ internal class NativeArchiveSession private constructor(private val delegate:Fil
             NativeExtractionPlan.freeze(this@NativeArchiveSession,rows,selection,outputName,owned,operation)
         }}
     }
-    /** Internal foundation execution. The result has no source/Copy/completed-tree
-     * API until actual final manifest, metadata and managed admission are wired. */
-    internal suspend fun stageNativeTree(selection:ArchiveSelection,outputName:String,options:ExtractionOptions,
-        trees:ArchivePrivateTrees,retain:(ArchivePrivateTreeStage)->Unit):ArchivePrivateTreeStage {
+    /** Native private preparation only. The result has no source/Copy authority;
+     * actual catalog admission and target metadata publication remain separate. */
+    override suspend fun stageNativeTree(selection:ArchiveSelection,outputName:String,options:ExtractionOptions,
+        actualTrees:ArchivePrivateTrees,retainStage:(ArchivePrivateTreeStage)->Unit):ArchivePrivateTreeStage {
+        if(!actualTrees.usesOriginalPool(pool))reject(ArchiveCode.INVALID)
         val plan=prepareNativeExtraction(selection,outputName,options)
         return mutex.withLock{
             val operation=budget.forOperation(currentCoroutineContext()[Job]);check(operation)
             if(expandedPoisoned||plan.regularBytes>operation.limits.expandedBytes-expanded)reject(ArchiveCode.LIMIT)
             expanded+=plan.regularBytes // Original aggregate expansion; no refund on error/cancellation.
-            trees.produce(plan,operation,sourceOrigins,{actual->synchronized(lock){treeStages[actual]=Unit};retain(actual)}){
+            actualTrees.produce(plan,operation,sourceOrigins,{actual->synchronized(lock){treeStages[actual]=Unit};retainStage(actual)}){
                 val size=checkNotNull(sourceSeal).sizeBytes
                 val bound=PrivateSeekBounds(minOf(this.operation.limits.workBytes,maxOf(65536L,size*8+65536)),1_000_000,1_000_000,this.operation.deadlineNanos)
                 decodeNativeTreeMembers(actualCodecs(),plan.files,format,password,bound,this.operation,::retainCodec,
