@@ -1,0 +1,248 @@
+package dev.muntedcrocodile.filexplorer.archives
+
+import dev.muntedcrocodile.filexplorer.core.*
+import dev.muntedcrocodile.filexplorer.storage.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.Collections
+import java.util.IdentityHashMap
+import java.util.UUID
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+
+enum class ArchivePrivatePhase { RESERVED, WRITING, SEALED, QUIESCING, DISPOSING, DISPOSED, ATTENTION }
+class ArchivePrivateFact internal constructor(val id:String,val slot:Int,val rawName:String,val phase:ArchivePrivatePhase,
+    val workerRunning:Boolean,val actualProducerCaptured:Boolean,val sealedSource:SourceObject?,val reservedBytes:Long){
+    override fun toString()="ArchivePrivateFact(slot=$slot, phase=$phase, workerRunning=$workerRunning)"
+}
+class ArchivePrivateSnapshot internal constructor(entries:List<ArchivePrivateFact>,val truncated:Boolean){
+    val entries:List<ArchivePrivateFact> = Collections.unmodifiableList(ArrayList(entries))
+}
+
+/** Original Application pool. Only actual namespace references are accepted; no Path,
+ * source facts, caller Boolean or public type grants App-cohort membership. The App
+ * must supply its four already-issued namespaces BEFORE its Local router freezes. */
+class ArchivePrivateContents private constructor(private val namespaces:List<PrivateContentNamespace>,
+    private val maximum:Long,private val producerCaptured:(ArchivePrivateArtifact,PrivateContentProducer)->Unit,
+    private val sealedCaptured:(ArchivePrivateArtifact,PrivateContentSeal)->Unit){
+    private val lock=Any();private val slots=arrayOfNulls<ArchivePrivateArtifact>(namespaces.size)
+    private var reserved=0L;private var stopped=false
+    companion object {
+        fun open(namespaces:List<PrivateContentNamespace>,retain:(ArchivePrivateContents)->Unit,
+            onProducerCaptured:(ArchivePrivateArtifact,PrivateContentProducer)->Unit={_,_->},
+            onSealed:(ArchivePrivateArtifact,PrivateContentSeal)->Unit={_,_->},
+            maxCacheBytes:Long=1024L*1024*1024):ArchivePrivateContents {
+            require(maxCacheBytes in 1..4L*1024*1024*1024)
+            val owned=ArrayList<PrivateContentNamespace>();val seen=IdentityHashMap<PrivateContentNamespace,Unit>()
+            val iterator=namespaces.iterator()
+            while(iterator.hasNext()){require(owned.size<4);val actual=iterator.next();require(seen.put(actual,Unit)==null);owned+=actual}
+            require(owned.isNotEmpty())
+            return ArchivePrivateContents(owned.toList(),maxCacheBytes,onProducerCaptured,onSealed).also(retain)
+        }
+    }
+    internal suspend fun produce(rawName:String,maxBytes:Long,maxBorrowBytes:Long,budget:Budget,
+        retain:(ArchivePrivateArtifact)->Unit,action:suspend ArchivePrivateArtifact.Writer.()->Unit):ArchivePrivateArtifact {
+        // Validate BEFORE capacity/CREATE. Native names are exact UTF8 components, not display paths.
+        if(safeName(rawName,budget.limits).size!=1||rawName.endsWith('/'))reject(ArchiveCode.UNSAFE)
+        val encoded=Charsets.UTF_8.newEncoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT).encode(java.nio.CharBuffer.wrap(rawName))
+        if(encoded.remaining()>255)reject(ArchiveCode.UNSUPPORTED)
+        require(maxBytes>=0&&maxBorrowBytes>=0)
+        val actual=synchronized(lock){
+            if(stopped)reject(ArchiveCode.CLOSED)
+            val index=slots.indexOfFirst{it==null}
+            if(index<0||maxBytes>maximum-reserved)reject(ArchiveCode.LIMIT)
+            ArchivePrivateArtifact(this,index,namespaces[index],rawName,maxBytes,maxBorrowBytes,budget,
+                producerCaptured,sealedCaptured).also{slots[index]=it;reserved+=maxBytes}
+        }
+        retain(actual) // Original actor BEFORE Native producer/task/create/delivery.
+        actual.produce(action);return actual
+    }
+    internal fun disposed(actual:ArchivePrivateArtifact)=synchronized(lock){
+        check(slots[actual.slot]===actual);slots[actual.slot]=null;reserved-=actual.reservation
+    }
+    fun inspect(limit:Int=100):Outcome<ArchivePrivateSnapshot>{
+        if(limit !in 1..1000)return Outcome.Failed(Failure(FailureCode.INVALID_INPUT,"Invalid private archive inspection limit"))
+        val actuals=synchronized(lock){slots.filterNotNull()}
+        return Outcome.Success(ArchivePrivateSnapshot(actuals.take(limit).map{it.fact()},actuals.size>limit))
+    }
+    private fun requestStop(cancelActual:Boolean){val actuals=synchronized(lock){stopped=true;slots.filterNotNull()};actuals.forEach{it.requestStop(cancelActual)}}
+    fun abort()=requestStop(true)
+    /** Quiescence is not permission to delete retained outputs or reuse their slots. */
+    suspend fun closeAndJoin():Outcome<Unit>{
+        if(currentCoroutineContext().fold(false){found,e->found||e is NegativeRetirementContext}){
+            requestStop(false);return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Owned operation cannot retire its archive pool"))
+        }
+        abort();var failure:Failure?=null
+        for(actual in synchronized(lock){slots.filterNotNull()})when(val result=actual.quiesce()){
+            is Outcome.Failed->if(failure==null)failure=result.failure
+            is Outcome.Success->Unit
+        }
+        failure?.let{return Outcome.Failed(it)}
+        return if(synchronized(lock){slots.any{it!=null}})Outcome.Failed(Failure(FailureCode.CONFLICT,"Actual private archive outputs require their original disposition owner"))else Outcome.Success(Unit)
+    }
+}
+
+/** A process-owned artifact, not a reconstructed source or managed-job claim. */
+class ArchivePrivateArtifact internal constructor(private val pool:ArchivePrivateContents,internal val slot:Int,
+    private val namespace:PrivateContentNamespace,private val rawName:String,internal val reservation:Long,
+    private val borrowBytes:Long,private val budget:Budget,
+    private val producerCaptured:(ArchivePrivateArtifact,PrivateContentProducer)->Unit,
+    private val sealedCaptured:(ArchivePrivateArtifact,PrivateContentSeal)->Unit):PreparedArchiveOutput,AsyncContentClose {
+    private val lock=Any();private val closing=Mutex();private val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
+    private val id=UUID.randomUUID().toString();private var phase=ArchivePrivatePhase.RESERVED
+    private var stopped=false;private var task:Deferred<Unit>?=null;private var producer:PrivateContentProducer?=null
+    private var seal:PrivateContentSeal?=null;private var disposition:PrivateContentDisposition?=null
+    private var failure:Failure?=null;private var callbackFailed=false;private var cleanupSeal:PrivateCleanupSealReceipt?=null;private var nativeUncertain=false
+    private val inputs=LinkedHashSet<Input>()
+    private class Operation:AbstractCoroutineContextElement(Key),NegativeRetirementContext {companion object Key:CoroutineContext.Key<Operation>}
+    internal class Input {var actual:Any?=null;var signal:(()->Unit)?=null;var close:(suspend()->Outcome<Unit>)?=null;var signalled=false;var attempted=false;var failed=false}
+    internal fun fact()=synchronized(lock){ArchivePrivateFact(id,slot,rawName,phase,task?.isCompleted==false,producer!=null,seal?.source,reservation)}
+    private fun attention(message:String):Outcome.Failed=synchronized(lock){
+        if(failure==null)failure=Failure(FailureCode.AMBIGUOUS_OUTCOME,message)
+        phase=ArchivePrivatePhase.ATTENTION;Outcome.Failed(failure!!)
+    }
+    internal inner class Writer {
+        fun write(bytes:ByteArray,offset:Int=0,length:Int=bytes.size-offset){
+            require(offset>=0&&length>=0&&offset<=bytes.size-length)
+            var done=0
+            while(done<length){
+                synchronized(lock){check(!stopped)};budget.check()
+                val n=checkNotNull(producer).write(bytes,offset+done,minOf(32768,length-done))
+                budget.check(n.toLong());done+=n
+            }
+        }
+        internal fun inputOpening():InputCapture=synchronized(lock){
+            check(!stopped);if(inputs.size>=32)reject(ArchiveCode.LIMIT)
+            val entry=Input();inputs+=entry;InputCapture(entry)
+        }
+    }
+    internal inner class InputCapture internal constructor(private val entry:Input){
+        fun strict(actual:OwnedStrictRead,settle:suspend()->Outcome<Unit> = {actual.closeAndJoin()}){
+            synchronized(lock){check(entry.actual==null);entry.actual=actual;entry.signal=actual::abort;entry.close=settle}
+            val original=try{actual.snapshot()}catch(primary:Throwable){synchronized(lock){entry.failed=true};throw primary}
+            synchronized(lock){entry.close={when(val result=settle()){
+                is Outcome.Failed->result
+                is Outcome.Success->{val after=actual.snapshot();if(after.id==original.id&&after.request==original.request&&after.state==StrictReadState.CLOSED)Outcome.Success(Unit)
+                    else Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original strict input settlement mismatch"))}
+            }}}
+            if(synchronized(lock){stopped})signal(entry)
+        }
+        fun observed(actual:OwnedObservedRead){
+            synchronized(lock){check(entry.actual==null);entry.actual=actual;entry.signal=actual::abort;entry.close={actual.closeAndJoin()}}
+            val original=try{actual.snapshot()}catch(primary:Throwable){synchronized(lock){entry.failed=true};throw primary}
+            synchronized(lock){entry.close={when(val result=actual.closeAndJoin()){
+                is Outcome.Failed->result
+                is Outcome.Success->{val after=actual.snapshot();if(after.id==original.id&&after.request==original.request&&after.state==ObservedReadState.CLOSED)Outcome.Success(Unit)
+                    else Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original observed input settlement mismatch"))}
+            }}}
+            if(synchronized(lock){stopped})signal(entry)
+        }
+        suspend fun settle():Outcome<Unit> = settleInput(entry)
+    }
+    private fun signal(entry:Input){
+        val action=synchronized(lock){if(entry.signalled)null else{entry.signalled=true;entry.signal}}
+        try{action?.invoke()}catch(_:Throwable){synchronized(lock){entry.failed=true};attention("Private archive input stop remains unconfirmed")}
+    }
+    private suspend fun settleInput(entry:Input):Outcome<Unit>{
+        val action=synchronized(lock){
+            if(entry.attempted)return if(entry in inputs)attention("Private archive input close lacks acknowledgement")else Outcome.Success(Unit)
+            entry.attempted=true;entry.close
+        }?:return attention("Private archive input opening remains unknown")
+        val result=try{action()}catch(_:Throwable){attention("Private archive input close remains unconfirmed")}
+        return if(result is Outcome.Success&&!synchronized(lock){entry.failed}){
+            synchronized(lock){inputs.remove(entry)};result
+        }else{synchronized(lock){entry.failed=true};attention("Private archive input close remains unconfirmed")}
+    }
+    internal suspend fun produce(action:suspend Writer.()->Unit){
+        val negative=currentCoroutineContext().negativeRetirementContext()+Operation()
+        val actual=synchronized(lock){check(task==null&&!stopped)
+            scope.async(context=negative,start=CoroutineStart.LAZY){
+                synchronized(lock){check(!stopped)}
+                val created=namespace.createArchiveOutput(rawName,reservation,borrowBytes){captured->
+                    synchronized(lock){producer=captured;phase=ArchivePrivatePhase.WRITING}
+                    try{producerCaptured(this@ArchivePrivateArtifact,captured)}catch(primary:Throwable){synchronized(lock){callbackFailed=true};throw primary}
+                }
+                var primary:Throwable?=null
+                try{Writer().action()}catch(error:Throwable){primary=error}
+                withContext(NonCancellable+Dispatchers.IO){for(input in synchronized(lock){inputs.toList()}){
+                    val closed=settleInput(input);if(closed is Outcome.Failed){if(primary==null)primary=ContentCloseException(closed.failure)else primary!!.addSuppressed(ContentCloseException(closed.failure))}
+                }}
+                primary?.let{throw it};currentCoroutineContext().ensureActive()
+                val actualSeal=created.seal{budget.check(it.toLong())}
+                synchronized(lock){seal=actualSeal;phase=ArchivePrivatePhase.SEALED}
+                try{sealedCaptured(this@ArchivePrivateArtifact,actualSeal)}catch(error:Throwable){synchronized(lock){callbackFailed=true};throw error}
+            }.also{task=it}
+        }
+        try{actual.start();actual.await()}
+        catch(primary:Throwable){if(primary is CancellationException)abort();attention("Original private archive creation requires attention");throw primary}
+        finally{withContext(NonCancellable){actual.join()}}
+    }
+    internal fun requestStop(cancelActual:Boolean){
+        val actual=synchronized(lock){stopped=true;task to inputs.toList()}
+        actual.second.forEach(::signal);if(cancelActual)actual.first?.cancel()
+    }
+    override fun abort()=requestStop(true)
+    internal suspend fun quiesce():Outcome<Unit>{
+        if(currentCoroutineContext().fold(false){found,e->found||e is NegativeRetirementContext}){
+            requestStop(false);return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Owned operation cannot join its artifact"))
+        }
+        if(synchronized(lock){phase==ArchivePrivatePhase.DISPOSED})return Outcome.Success(Unit)
+        abort()
+        return withContext(NonCancellable+Dispatchers.IO){closing.withLock{
+            if(synchronized(lock){phase==ArchivePrivatePhase.DISPOSED})return@withLock Outcome.Success(Unit)
+            synchronized(lock){task}?.join()
+            var problem:Failure?=null
+            for(input in synchronized(lock){inputs.toList()})when(val result=settleInput(input)){is Outcome.Failed->if(problem==null)problem=result.failure;is Outcome.Success->Unit}
+            val actual=synchronized(lock){producer}?:return@withLock attention("Native archive creation remains unknown")
+            val before=actual.state()
+            if(before==PrivateContentProducerState.WRITING&&problem==null&&!synchronized(lock){callbackFailed}){
+                // Actual worker and every captured input have joined above. This uses
+                // the SAME retained ledger/deadline, never a new read/job capability.
+                val cleanup=budget.forOperation(null)
+                when(val sealed=actual.sealForDisposal{cleanup.check(it.toLong())}){
+                    is Outcome.Success->synchronized(lock){cleanupSeal=sealed.value}
+                    is Outcome.Failed->{synchronized(lock){nativeUncertain=true};problem=sealed.failure}
+                }
+            }else if(before !in setOf(PrivateContentProducerState.SEALED,PrivateContentProducerState.CLEANUP_SEALED,PrivateContentProducerState.FROZEN)){
+                synchronized(lock){nativeUncertain=true}
+            }
+            val closed=actual.freezeAndJoin() // Independent actual FD settlement, even when logical metadata is held.
+            if(closed is Outcome.Failed)return@withLock attention("Native archive grants remain unconfirmed")
+            synchronized(lock){if(phase!=ArchivePrivatePhase.DISPOSED&&phase!=ArchivePrivatePhase.ATTENTION)phase=ArchivePrivatePhase.QUIESCING}
+            problem?.let{return@withLock Outcome.Failed(it)}
+            if(synchronized(lock){callbackFailed||nativeUncertain})return@withLock attention("Private archive creation/custody remains unconfirmed")
+            Outcome.Success(Unit)
+        }}
+    }
+    override suspend fun closeAndJoin():Outcome<Unit>{
+        if(synchronized(lock){phase==ArchivePrivatePhase.DISPOSED})return Outcome.Success(Unit)
+        val joined=quiesce();if(joined is Outcome.Failed)return joined
+        return withContext(NonCancellable+Dispatchers.IO){closing.withLock{
+            if(synchronized(lock){phase==ArchivePrivatePhase.DISPOSED})return@withLock Outcome.Success(Unit)
+            val actual=checkNotNull(synchronized(lock){producer})
+            // Full cleanup-seal integration follows actual worker/input prerequisites;
+            // unknown and unsealed producers never fall back to pathname disposal.
+            if(synchronized(lock){seal==null&&cleanupSeal==null})return@withLock attention("Private partial has no acknowledged cleanup seal")
+            synchronized(lock){if(disposition!=null)return@withLock attention("Original private disposition cannot replay");phase=ArchivePrivatePhase.DISPOSING}
+            val result=try{actual.dispose{synchronized(lock){disposition=it}}}catch(_:Throwable){attention("Original private disposition outcome remains unknown")}
+            if(result is Outcome.Failed)return@withLock attention("Original private disposition remains unconfirmed")
+            synchronized(lock){phase=ArchivePrivatePhase.DISPOSED};pool.disposed(this@ArchivePrivateArtifact)
+            scope.cancel();scope.coroutineContext[Job]!!.join();Outcome.Success(Unit)
+        }}
+    }
+    override suspend fun source():SourceObject=synchronized(lock){
+        if(phase!=ArchivePrivatePhase.SEALED||stopped)reject(ArchiveCode.ATTENTION)
+        checkNotNull(seal).source.copy(expected=checkNotNull(seal).source.expected.copy())
+    }
+    override suspend fun prepareCopy(destination:Location,binding:DirectoryBinding):OperationRequest.Copy{
+        val descendants=ArrayList<DirectoryIdentity>();val iterator=binding.descendants.iterator()
+        while(iterator.hasNext()){if(descendants.size>=256)reject(ArchiveCode.LIMIT);descendants+=iterator.next().copy()}
+        val owned=DirectoryBinding(binding.anchor.copy(),descendants.toList())
+        if(destination is Location.Archive||owned.parent.location!=destination)reject(ArchiveCode.JOB_GUARANTEE_GAP)
+        return OperationRequest.Copy(listOf(source()),destination,TransferOptions(CopyVerification.SHA256_READ_BACK,false,false),
+            expectedDestinationDirectory=owned) // Facts only; managed admission is separate.
+    }
+    override fun close(){if(synchronized(lock){phase==ArchivePrivatePhase.DISPOSED})return;abort();reject(ArchiveCode.ATTENTION)}
+    override fun toString()="ArchivePrivateArtifact([actual private owner])"
+}
