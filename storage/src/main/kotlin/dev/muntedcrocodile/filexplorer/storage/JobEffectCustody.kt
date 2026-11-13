@@ -56,6 +56,7 @@ class JobEffectSession private constructor(private val member:PrivateIoMember,pr
     private val monitor=Any()
     private val members=IdentityHashMap<StorageBackend,JobEffectBackendMember>()
     private val units=IdentityHashMap<Any,JobEffectUse>()
+    private val issuers=IdentityHashMap<JobEffectBackendIssuer,Any>()
     private var ready=false;private var closed=false;private var failed=false
     companion object{
         fun open(member:PrivateIoMember,binding:PrivateIoStoreBinding,actualJournalStore:Any,actualOwner:Any,
@@ -72,6 +73,27 @@ class JobEffectSession private constructor(private val member:PrivateIoMember,pr
             check(!ready&&!closed&&!failed);check(!members.containsKey(actualBackend)&&members.size<16)
             JobEffectBackendMember(this,actualBackend).also{members[actualBackend]=it}
         }
+    }
+    /** Root reserves the concrete issuer BEFORE start; future delegates require this
+     * SAME original Root/RuntimeRemotes reference. No forwarder/name substitution. */
+    fun reserveBackendIssuer(actualRootIssuer:Any):JobEffectBackendIssuer = synchronized(monitor){
+        check(!ready&&!closed&&!failed&&issuers.size<8)
+        check(issuers.values.none{it===actualRootIssuer})
+        JobEffectBackendIssuer(this,actualRootIssuer).also{issuers[it]=actualRootIssuer}
+    }
+    internal fun registerDelegate(issuer:JobEffectBackendIssuer,root:Any,backend:StorageBackend):JobEffectBackendMember{
+        synchronized(monitor){require(issuers[issuer]===root);check(!closed&&!failed)}
+        validateBinding() // Root calls outside Holder/backend/registry monitors, before client IO.
+        return synchronized(monitor){
+            require(issuers[issuer]===root);check(!closed&&!failed&&members.size<64&&!members.containsKey(backend))
+            JobEffectBackendMember(this,backend).also{members[backend]=it}
+        }
+    }
+    internal fun retireDelegate(issuer:JobEffectBackendIssuer,root:Any,backend:StorageBackend,member:JobEffectBackendMember):Outcome<Unit> = synchronized(monitor){
+        require(issuers[issuer]===root&&members[backend]===member)
+        if(units.values.any{use->use.entries.keys.any{it.member===member}})
+            return@synchronized Outcome.Failed(Failure(FailureCode.CONFLICT,"Original job IO/effect metadata still references this backend"))
+        members.remove(backend);Outcome.Success(Unit) // Metadata only; Root first requires actual concrete transport retirement.
     }
     /** Engine-private post-App-binding step, never a caller supplied coverage Boolean. */
     fun start(actualOwner:Any){require(actualOwner===this.actualOwner);validateBinding();synchronized(monitor){check(!closed&&!failed&&!ready);ready=true}}
@@ -151,6 +173,16 @@ class JobEffectUse internal constructor(internal val session:JobEffectSession,in
         return actual===scope&&!sealed
     }
 }
+/** A final Root-issued child factory; no public interface, endpoint equality or facts
+ * can mint a member for a lazy delegate. Retirement removes metadata membership only. */
+class JobEffectBackendIssuer internal constructor(private val session:JobEffectSession,private val root:Any){
+    fun register(actualRootIssuer:Any,actualBackend:StorageBackend):JobEffectBackendMember{
+        require(actualRootIssuer===root);return session.registerDelegate(this,root,actualBackend)
+    }
+    fun retireMetadata(actualRootIssuer:Any,actualBackend:StorageBackend,member:JobEffectBackendMember):Outcome<Unit>{
+        require(actualRootIssuer===root);return session.retireDelegate(this,root,actualBackend,member)
+    }
+}
 class JobEffectBackendMember internal constructor(private val session:JobEffectSession,internal val backend:StorageBackend){
     @Volatile internal var registry:OwnedIoRegistry?=null;private set
     fun bindRegistry(actualBackend:StorageBackend,actualRegistry:OwnedIoRegistry){
@@ -161,23 +193,39 @@ class JobEffectBackendMember internal constructor(private val session:JobEffectS
     suspend fun capture(actualBackend:StorageBackend):Outcome<CapturedJobEffectUse?>{
         if(backend!==actualBackend)return Outcome.Failed(Failure(FailureCode.CHANGED,"Foreign actual backend effect member"))
         session.member(this,actualBackend)
-        val context=currentCoroutineContext();val use=context[JobEffectUse]?:return Outcome.Success(null)
+        val context=currentCoroutineContext()
+        context[ForwardedJobEffectUse]?.let{forwarded->
+            if(forwarded.actual.member!==this||forwarded.actual.use.sealed)
+                return Outcome.Failed(Failure(FailureCode.CHANGED,"Foreign or sealed original forwarded job use"))
+            return Outcome.Success(forwarded.actual)
+        }
+        val use=context[JobEffectUse]?:return Outcome.Success(null)
         if(use.session!==session||!use.accepts(context[Job]))return Outcome.Failed(Failure(FailureCode.CHANGED,"Copied effect context is outside the original actual execution scope"))
         return Outcome.Success(CapturedJobEffectUse(session,use,this))
     }
 }
 /** Private source passes this explicitly into independent producer fields. It is never
  * automatically copied with positive coroutine context or exposed in inspection. */
-class CapturedJobEffectUse internal constructor(private val session:JobEffectSession,private val use:JobEffectUse,
-    private val member:JobEffectBackendMember){
+private class ForwardedJobEffectUse(val actual:CapturedJobEffectUse):AbstractCoroutineContextElement(Key){
+    companion object Key:CoroutineContext.Key<ForwardedJobEffectUse>
+}
+class CapturedJobEffectUse internal constructor(private val session:JobEffectSession,internal val use:JobEffectUse,
+    internal val member:JobEffectBackendMember){
     fun belongsTo(actualSession:JobEffectSession)=session===actualSession
+    /** Root captures before its independent task switch, then explicitly carries this exact
+     * per-backend reference around ONLY that delegated call. Producers still copy negatives. */
+    suspend fun <T> call(actualBackend:StorageBackend,action:suspend()->T):T{
+        require(member.backend===actualBackend&&!use.sealed)
+        session.member(member,actualBackend)
+        return withContext(ForwardedJobEffectUse(this)){action()}
+    }
     fun reserve(actualBackend:StorageBackend,actualSlot:OwnedIoRegistry.Slot,request:JobRemoteIoRequest,
         onMetadataAcknowledged:()->Unit):JobEffectEntry{
         require(member.backend===actualBackend);return session.register(use,member,actualSlot,request,onMetadataAcknowledged)
     }
 }
 class JobEffectEntry internal constructor(private val session:JobEffectSession,internal val use:JobEffectUse,
-    private val member:JobEffectBackendMember,internal val slot:OwnedIoRegistry.Slot,internal val request:JobRemoteIoRequest,
+    internal val member:JobEffectBackendMember,internal val slot:OwnedIoRegistry.Slot,internal val request:JobRemoteIoRequest,
     internal val acknowledgement:()->Unit){
     internal val registry=checkNotNull(member.registry)
     private val id=UUID.randomUUID().toString()

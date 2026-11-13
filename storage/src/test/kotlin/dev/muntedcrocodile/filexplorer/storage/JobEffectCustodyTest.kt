@@ -11,7 +11,7 @@ import java.nio.file.StandardOpenOption
 /** Actual native member/owner binding, host channel/tasks and controlled publication.
  * The publication lambda here is NOT a genuine job-journal durability proof. */
 class JobEffectCustodyTest{
- private inner class Fixture{
+ private inner class Fixture(start:Boolean=true){
   val root=Files.createTempDirectory("job-effect-binding-")
   val gate=PrivateIoGate.open{}
   val member=gate.enrollRoot(root){}
@@ -40,7 +40,7 @@ class JobEffectCustodyTest{
    return captured.reserve(backend,slot,request,ack).also{slots[it]=slot}
   }
   fun retire(entry:JobEffectEntry){val slot=checkNotNull(slots[entry]);phases[slot]=ObservedReadState.CLOSED;entry.localRetirementConfirmed(registry.closedWithReceipt(slot))}
-  init{assertSame(retained,session);membership.bindRegistry(backend,registry);session.start(issuer)}
+  init{assertSame(retained,session);membership.bindRegistry(backend,registry);if(start)session.start(issuer)}
   fun close(){lock.close();gate.closeAndJoinForTest();root.toFile().deleteRecursively()}
  }
  private fun PrivateIoGate.closeAndJoinForTest()=runBlocking{assertTrue(closeAndJoin() is Outcome.Success)}
@@ -147,6 +147,37 @@ class JobEffectCustodyTest{
     f.retire(entry)
    }
    assertTrue(f.session.publish(f.issuer,use,scope){assertTrue(it.single().localRetirementConfirmed)} is Outcome.Success)
+  }finally{f.close()}
+ }
+
+ @Test fun originalPreissuedRootFactoryEnrollsActualLateDelegateAndExplicitlyForwardsCapturedUse()=runBlocking{
+  val f=Fixture(false)
+  try{
+   val originalRoot=Any();val factory=f.session.reserveBackendIssuer(originalRoot)
+   f.session.start(f.issuer)
+   val delegate=object:StorageBackend by f.backend{override val id="actual-late-delegate"}
+   try{factory.register(Any(),delegate);fail("Foreign Root enrolled delegate")}catch(_:IllegalArgumentException){}
+   val member=factory.register(originalRoot,delegate);val registry=OwnedIoRegistry(delegate.id);member.bindRegistry(delegate,registry)
+   val(use,scope)=f.unit{
+    val captured=member.capture(delegate).ok()!!
+    val independent=CoroutineScope(SupervisorJob()+Dispatchers.IO)
+    try{
+     independent.async{
+      assertNull(member.capture(delegate).ok()) // No ambient positive caller Job/use copied.
+      captured.call(delegate){
+       assertSame(captured,member.capture(delegate).ok())
+       val slot=registry.reserve(OwnedIoOperation.WRITER_PREFLIGHT).ok()
+       registry.attach(slot){OwnedIoCustodyFact(slot.id,delegate.id,OwnedIoOperation.WRITER_PREFLIGHT,null,null,null,null,f.address,ObservedReadState.CLOSED,null)}
+       val entry=captured.reserve(delegate,slot,f.request){}
+       assertTrue(factory.retireMetadata(originalRoot,delegate,member) is Outcome.Failed)
+       entry.localRetirementConfirmed(registry.closedWithReceipt(slot))
+      }
+     }.await()
+    }finally{independent.cancel()}
+   }
+   assertTrue(f.session.publish(f.issuer,use,scope){} is Outcome.Success)
+   assertTrue(factory.retireMetadata(originalRoot,delegate,member) is Outcome.Success)
+   try{f.session.registerBackend(delegate);fail("Late direct enrollment bypassed original Root issuer")}catch(_:IllegalStateException){}
   }finally{f.close()}
  }
 
