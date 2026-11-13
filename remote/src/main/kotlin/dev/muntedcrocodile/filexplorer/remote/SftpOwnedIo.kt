@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package dev.muntedcrocodile.filexplorer.remote
 
+import dev.muntedcrocodile.filexplorer.core.negativeRetirementContext
 import kotlinx.coroutines.*
 import net.schmizz.sshj.sftp.SFTPException
 import net.schmizz.sshj.sftp.Response
@@ -89,7 +90,7 @@ internal class SftpOwnedState(val socket: OwnedSshSocket, internal val resources
     private var onHeld: (SftpLocalDisposition) -> Unit = {}
     private var onRetired: () -> Unit = {}
     private val running = ThreadLocal<Boolean>()
-    private val callProducer = ThreadLocal<CanonicalProducer?>()
+    private val callProducer = ThreadLocal<CoroutineContext?>()
     internal fun callbackContext():CoroutineContext {
         requireAdmittedCall()
         return callProducer.get()?:EmptyCoroutineContext
@@ -190,7 +191,9 @@ internal class SftpOwnedState(val socket: OwnedSshSocket, internal val resources
         }
     }
     suspend fun <T> call(action: () -> T): T {
-        val negative=currentCoroutineContext()[CanonicalProducer]?:CanonicalProducer.onThread()
+        val caller=currentCoroutineContext()
+        val canonical=caller[CanonicalProducer]?:CanonicalProducer.onThread()
+        val negative=caller.negativeRetirementContext().let{if(canonical==null)it else it+canonical}
         synchronized(lock) {
             if (requested || constructing || socket.outputRevoked()) throw IOException("Owned SFTP closed")
             if (active >= MAX_CALLS) throw IOException("Owned SFTP call capacity")
@@ -203,8 +206,8 @@ internal class SftpOwnedState(val socket: OwnedSshSocket, internal val resources
                 try {
                     running.set(true)
                     val previous=callProducer.get()
-                    if(negative==null)callProducer.remove()else callProducer.set(negative)
-                    val result = try { withCanonicalProducerOnThread(negative){Delivery(action())} }
+                    if(negative===EmptyCoroutineContext)callProducer.remove()else callProducer.set(negative)
+                    val result = try { withCanonicalProducerOnThread(canonical){Delivery(action())} }
                     finally { running.remove();if(previous==null)callProducer.remove()else callProducer.set(previous) }
                     continuation.resume(result) { _, discarded, _ -> discarded.discard() }
                 } catch (failure: Throwable) {
