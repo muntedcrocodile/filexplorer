@@ -233,6 +233,9 @@ class RuntimeArchives private constructor(
             val handle = UUID.randomUUID().toString(); outputs[handle] = output; handle
         } }
     }
+    suspend fun nativeTreeReport(id:String):Outcome<ArchiveNativeTreeReport> = withContext(Dispatchers.IO){mutex.withLock{
+        available();nativeTrees?.report(this@RuntimeArchives,id)?:Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original native tree report unavailable"))
+    }}
     suspend fun extractionReport(id: String): ExtractionReport = withContext(Dispatchers.IO) { mutex.withLock {
         available()
         val output = outputs[id] ?: throw RuntimeUnavailable()
