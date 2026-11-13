@@ -13,6 +13,7 @@ kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarg
 dependencies {
  api(project(":remote"))
  implementation(libs.kotlin.stdlib)
+ implementation(libs.coroutines.core)
  implementation("org.slf4j:slf4j-api:2.0.20")
  testImplementation(libs.junit)
  testRuntimeOnly("org.slf4j:slf4j-nop:2.0.20")

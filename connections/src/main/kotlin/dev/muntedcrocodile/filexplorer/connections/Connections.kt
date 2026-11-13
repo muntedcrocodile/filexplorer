@@ -199,7 +199,7 @@ object PrivateKeyImport {
   val out = object : ByteArrayOutputStream() { fun wipe() { buf.fill(0); reset() } }
   val buffer = ByteArray(16384)
   return try {
-   opened.value.use { reader ->
+   opened.value.useContent({ actual -> kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { actual.closeContent() } } }) { reader ->
     while(true) {
      val n=reader.read(buffer)
      if(n == -1) break

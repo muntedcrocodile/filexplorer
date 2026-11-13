@@ -38,7 +38,7 @@ class StreamedViewer internal constructor(private val workspace: FileWorkspace, 
     suspend fun bytes(chunkBytes: Int = 64 * 1024, maxSourceBytes: Long, onReadBytes: (Long) -> Unit = {}, emit: suspend (ByteArray) -> Unit): Outcome<Unit> = withContext(Dispatchers.IO) { result { limited {
         require(chunkBytes in 1..64 * 1024 && maxSourceBytes >= 0)
         if (maxSourceBytes == 0L) throw ViewerSourceLimit()
-        workspace.openRead(source.location, source.evidence, 0).get().use { actual ->
+        workspace.openRead(source.location, source.evidence, 0).get().useContent({ actual -> withContext(NonCancellable) { withContext(Dispatchers.IO) { actual.closeContent() } } }) { actual ->
             val reader = BoundedReader(actual, maxSourceBytes, onReadBytes)
             val buffer = ByteArray(chunkBytes)
             while (true) {
@@ -59,7 +59,7 @@ class StreamedViewer internal constructor(private val workspace: FileWorkspace, 
     suspend fun text(choice: EncodingChoice = EncodingChoice.AutoUnicode, maxSourceBytes: Long, onReadBytes: (Long) -> Unit = {}, emit: suspend (ViewerTextChunk) -> Unit): Outcome<Unit> = withContext(Dispatchers.IO) { result { limited {
         require(maxSourceBytes >= 0)
         if (maxSourceBytes == 0L) throw ViewerSourceLimit()
-        workspace.openRead(source.location, source.evidence, 0).get().use { actual ->
+        workspace.openRead(source.location, source.evidence, 0).get().useContent({ actual -> withContext(NonCancellable) { withContext(Dispatchers.IO) { actual.closeContent() } } }) { actual ->
             val reader = BoundedReader(actual, maxSourceBytes, onReadBytes)
             ViewerTextDecoder.decode(choice, reader::read, emit)
         }

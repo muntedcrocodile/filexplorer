@@ -100,7 +100,7 @@ internal object BoundConnectionImport {
      out.write(buffer,0,n)
     }
    }catch(t:Throwable){primary=t;throw t}
-   finally{try{reader.close()}catch(_:Exception){val safe=ConnectionException(ConnectionCode.IO);if(primary!=null)primary.addSuppressed(safe)else throw safe}}
+   finally{try{kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable){kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO){reader.closeContent()}}}catch(_:Exception){val safe=ConnectionException(ConnectionCode.IO);if(primary!=null)primary.addSuppressed(safe)else throw safe}}
    check(value(workspace.inspect(source.location)),source)
    owned=out.toByteArray();val fingerprints=validate(owned,kind)
    val result=ImportedConnectionBytes(owned,ConnectionImportReport(kind,source,choice,total,fingerprints));owned=null

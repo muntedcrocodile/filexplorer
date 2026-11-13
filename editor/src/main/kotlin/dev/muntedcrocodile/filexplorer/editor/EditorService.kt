@@ -73,7 +73,7 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
         if (entry.metadata.sizeBytes.valueOrNull()?.let { it > limits.editingBytes } == true) return@operation OpenedDocument.ReadOnly(ReadOnlyReason.TOO_LARGE, viewer)
         val bytes = ByteArrayOutputStream()
         var exceeded = false
-        workspace.openRead(location, observed.evidence, 0).get().use { reader ->
+        workspace.openRead(location, observed.evidence, 0).get().useContent({ actual -> withContext(NonCancellable) { withContext(Dispatchers.IO) { actual.closeContent() } } }) { reader ->
             val buffer = ByteArray(64 * 1024)
             while (true) {
                 currentCoroutineContext().ensureActive()

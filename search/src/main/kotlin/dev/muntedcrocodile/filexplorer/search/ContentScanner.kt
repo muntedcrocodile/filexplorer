@@ -27,7 +27,7 @@ internal class ContentScanner(private val workspace: FileWorkspace) {
         val needle = query.literal; val prefix = IntArray(needle.length)
         for (i in 1 until needle.length) { var j = prefix[i - 1]; while (j > 0 && needle[i] != needle[j]) j = prefix[j - 1]; if (needle[i] == needle[j]) j++; prefix[i] = j }
         var found: Long? = null; var chars = 0L; var matched = 0
-        workspace.openRead(entry.location, entry.evidence, 0).get().use { reader ->
+        workspace.openRead(entry.location, entry.evidence, 0).get().useContent({ actual -> withContext(NonCancellable) { withContext(Dispatchers.IO) { actual.closeContent() } } }) { reader ->
             suspend fun checked(buffer: ByteArray, offset: Int, length: Int): Int {
                 val count = read(reader, buffer, offset, length)
                 if (count < -1 || count > length || count == 0) throw InvalidContentReadCount()

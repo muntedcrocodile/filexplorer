@@ -115,7 +115,7 @@ internal suspend fun stageExtraction(session:ArchiveSession,selection:ArchiveSel
                     val original=decoded.source();val hash=MessageDigest.getInstance("SHA-256");var bytes=0L
                     val file=owner.createFile(parts);val staged:PrivateNodeStat
                     try {
-                        context.workspace.openRead(original.location,original.expected,0).value().use { reader ->
+                        context.workspace.openRead(original.location,original.expected,0).value().useContent({ actual -> withContext(NonCancellable) { withContext(Dispatchers.IO) { actual.closeContent() } } }) { reader ->
                             val buffer=ByteArray(65536)
                             while(true){budget.check();val n=reader.read(buffer,0,budget.reserveRead(buffer.size));if(n<0)break;if(n==0)reject(ArchiveCode.SOURCE_FAILED)
                                 bytes+=n;total+=n;if(bytes>member.size||total>budget.limits.expandedBytes)reject(ArchiveCode.LIMIT)
@@ -130,7 +130,7 @@ internal suspend fun stageExtraction(session:ArchiveSession,selection:ArchiveSel
                     owner.validatePath(parts){budget.check(1)};val observed=strong(context.workspace.inspect(location).value(),false)
                     if(observed.expected.sizeBytes.valueOrNull()!=bytes)reject(ArchiveCode.SOURCE_FAILED)
                     val readback=MessageDigest.getInstance("SHA-256");var checked=0L
-                    context.workspace.openRead(location,observed.expected,0).value().use { reader ->val b=ByteArray(65536);while(true){budget.check();val n=reader.read(b,0,budget.reserveRead(b.size));if(n<0)break;if(n==0)reject(ArchiveCode.SOURCE_FAILED);checked+=n;if(checked>bytes)reject(ArchiveCode.SOURCE_FAILED);budget.check(n.toLong());readback.update(b,0,n)}}
+                    context.workspace.openRead(location,observed.expected,0).value().useContent({ actual -> withContext(NonCancellable) { withContext(Dispatchers.IO) { actual.closeContent() } } }) { reader ->val b=ByteArray(65536);while(true){budget.check();val n=reader.read(b,0,budget.reserveRead(b.size));if(n<0)break;if(n==0)reject(ArchiveCode.SOURCE_FAILED);checked+=n;if(checked>bytes)reject(ArchiveCode.SOURCE_FAILED);budget.check(n.toLong());readback.update(b,0,n)}}
                     val digest=hash.digest();if(checked!=bytes||!MessageDigest.isEqual(digest,readback.digest())||context.workspace.inspect(location).value().evidence!=observed.expected)reject(ArchiveCode.SOURCE_FAILED)
                     observations[location]=observed.expected
                     entries.add(ExtractedArchiveEntry(node.location,false,false,bytes,digest.joinToString(""){"%02x".format(it)},member.metadata,PosixMode(staged.mode),staged.modified))

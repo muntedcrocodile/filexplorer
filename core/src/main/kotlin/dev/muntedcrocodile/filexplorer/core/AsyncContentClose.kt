@@ -20,7 +20,7 @@ interface AsyncContentClose {
 }
 
 /** Sanitized typed failure; the issuer, not this exception, retains the actual resource. */
-class ContentCloseException(val failure: Failure) : IllegalStateException("Actual content retirement unconfirmed")
+class ContentCloseException(val failure: Failure) : java.io.IOException("Actual content retirement unconfirmed")
 
 /** Consumer finalizer, not an owned-retirement receipt for legacy resources.
  * The caller supplies its IO dispatcher and cancellation-safe finally scope. Direct async
@@ -34,4 +34,24 @@ suspend fun AutoCloseable.closeContent() {
             is Outcome.Failed -> throw ContentCloseException(result.failure)
         }
     } else close()
+}
+
+/** Suspending equivalent of use with an explicit external-consumer finalizer. Core does
+ * not choose dispatch/cancellation policy. The consumer supplies its IO/noncancellable
+ * finally scope; a cleanup error never replaces the original failure/cancellation.
+ */
+suspend inline fun <T : AutoCloseable, R> T.useContent(
+    finalize: suspend (T) -> Unit,
+    block: (T) -> R,
+): R {
+    var primary: Throwable? = null
+    try { return block(this) }
+    catch (error: Throwable) { primary = error; throw error }
+    finally {
+        try { finalize(this) }
+        catch (cleanup: Throwable) {
+            if (primary == null) throw cleanup
+            if (cleanup !== primary) primary.addSuppressed(cleanup)
+        }
+    }
 }

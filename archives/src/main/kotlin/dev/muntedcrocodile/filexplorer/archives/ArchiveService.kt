@@ -28,7 +28,7 @@ class ArchiveService private constructor(private val workspace:FileWorkspace,pri
   val budget=Budget(limits,currentCoroutineContext()[Job]);val directory=privateDirectory(cacheParent,limits.cacheBytes)
   try {
    val file=privateFile(directory,"container")
-   workspace.openRead(container,expected,0).value().use { reader ->
+   workspace.openRead(container,expected,0).value().useContent({ actual -> withContext(NonCancellable) { withContext(Dispatchers.IO) { actual.closeContent() } } }) { reader ->
     Files.newOutputStream(file).use { out ->
      val b=ByteArray(65536);var count=0L
      while(true){budget.check();val n=reader.read(b,0,budget.reserveRead(b.size));if(n<0)break;if(n==0)reject(ArchiveCode.SOURCE_FAILED);count+=n;if(count>limits.compressedBytes)reject(ArchiveCode.LIMIT);budget.check(n.toLong());CacheQuota.reserve(directory,n.toLong());out.write(b,0,n)}

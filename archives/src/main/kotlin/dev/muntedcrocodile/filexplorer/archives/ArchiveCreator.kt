@@ -44,7 +44,7 @@ class ArchiveCreator(private val workspace:FileWorkspace,private val privateCach
     override fun write(b:ByteArray,o:Int,n:Int){budget.check(n.toLong());compressed+=n;if(compressed>limits.compressedBytes)reject(ArchiveCode.LIMIT);CacheQuota.reserve(directory,n.toLong());out.write(b,o,n)}
    }
    suspend fun copy(input:CreationSource,out:OutputStream,size:Long) {
-    workspace.openRead(input.source.location,input.source.expected,0).value().use { reader ->
+    workspace.openRead(input.source.location,input.source.expected,0).value().useContent({ actual -> withContext(NonCancellable) { withContext(Dispatchers.IO) { actual.closeContent() } } }) { reader ->
      val bytes=ByteArray(65536);var count=0L
      while(true){budget.check();val n=reader.read(bytes,0,budget.reserveRead(bytes.size));if(n<0)break;if(n==0)reject(ArchiveCode.SOURCE_FAILED);count+=n;expanded+=n
       if(count>size||count>limits.memberBytes||expanded>limits.expandedBytes)reject(ArchiveCode.LIMIT)
