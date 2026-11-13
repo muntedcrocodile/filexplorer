@@ -62,7 +62,19 @@ internal class NativeExtractionPlan private constructor(val rootName:String,val 
                     skipped+=SkippedArchiveMember(node.location,if(unsupported!=null)ExtractionSkipReason.UNSUPPORTED_ANCESTOR else ExtractionSkipReason.UNSUPPORTED_MEMBER,unsupported)
                     continue
                 }
-                val planned=plannedExtractionMetadataLosses(node,options)
+                // Native cache remains0600/0700. Desired archive values are target
+                // intent, not cache chmod/readability constraints. Special bits and
+                // restrictive modes must be evaluated by the actual target port.
+                val planned=ArrayList<ExtractionMetadataLoss>()
+                node.member?.let{member->
+                    if(options.preservePosixMode&&member.metadata.mode is Metadata.Unknown)
+                        planned+=ExtractionMetadataLoss(node.location,ExtractionMetadataField.POSIX_MODE,ExtractionLossReason.NOT_REPORTED)
+                    if(options.preserveModificationTime)when(member.metadata.modified){
+                        is Metadata.Unknown->planned+=ExtractionMetadataLoss(node.location,ExtractionMetadataField.MODIFIED_TIME,ExtractionLossReason.NOT_REPORTED)
+                        is Metadata.Synthetic->planned+=ExtractionMetadataLoss(node.location,ExtractionMetadataField.MODIFIED_TIME,ExtractionLossReason.SYNTHETIC_TIME)
+                        else->Unit
+                    }
+                }
                 if(options.metadata==ExtractionMetadataPolicy.REQUIRE_EXACT&&planned.isNotEmpty())reject(ArchiveCode.UNSUPPORTED)
                 losses+=planned
                 if(!node.directory){

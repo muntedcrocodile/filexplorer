@@ -37,7 +37,7 @@ class NativeTreeStageTest {
             val session=open(f,bytes);var retained:ArchivePrivateTreeStage?=null
             val actual=session.stageNativeTree(selected(session),"chosen tree",ExtractionOptions(),trees){retained=it}
             assertSame(retained,actual);assertFalse((actual as Any) is PreparedArchiveOutput)
-            val fact=trees.inspect().entry!!;assertEquals(ArchiveTreePhase.AWAITING_MANIFEST,fact.phase)
+            val fact=trees.inspect().entry!!;assertEquals(ArchiveTreePhase.AWAITING_ADMISSION,fact.phase)
             assertFalse(fact.workerRunning);assertEquals(2,fact.capturedWriters);assertEquals(2,fact.sealedFiles);assertEquals(70001L,fact.reservedBytes)
             val path=f.root.resolve("private/tree-slot/chosen tree")
             assertEquals(setOf("", "dir", "dir/雪.txt", ".hidden"),Files.walk(path).use{all->all.map{path.relativize(it).toString()}.toList().toSet()})
@@ -66,7 +66,7 @@ class NativeTreeStageTest {
             f.pool.setAdmissionBudget(sourceReservation+data.size)
             session.stageNativeTree(selected(session),"tree",ExtractionOptions(),trees){}
             f.pool.setAdmissionBudget(1) // Existing immutable reservations/files remain fully held.
-            assertEquals(1000L,trees.inspect().entry!!.reservedBytes);assertEquals(ArchiveTreePhase.AWAITING_MANIFEST,trees.inspect().entry!!.phase)
+            assertEquals(1000L,trees.inspect().entry!!.reservedBytes);assertEquals(ArchiveTreePhase.AWAITING_ADMISSION,trees.inspect().entry!!.phase)
             assertArrayEquals(data,Files.readAllBytes(f.root.resolve("private/tree-slot/tree/file")))
             assertTrue(trees.closeAndJoin() is Outcome.Failed);assertTrue(f.pool.closeAndJoin() is Outcome.Failed)
         }finally{trees.closeAndJoin();f.teardown(false)}

@@ -63,7 +63,7 @@ class NativeTreeBatchTest {
             assertEquals(members.map{it.first}.toSet(),Files.list(root).use{files->files.map{it.fileName.toString()}.toList().toSet()})
             for((name,bytes)in members){assertFalse(Files.isSymbolicLink(root.resolve(name)));assertArrayEquals(bytes,Files.readAllBytes(root.resolve(name)))}
             assertTrue(f.gate.snapshot().ownedResources<20);assertEquals(1,f.captures.size)
-            assertEquals(ArchiveTreePhase.AWAITING_MANIFEST,fact.phase);assertTrue(trees.closeAndJoin() is Outcome.Failed)
+            assertEquals(ArchiveTreePhase.AWAITING_ADMISSION,fact.phase);assertTrue(trees.closeAndJoin() is Outcome.Failed)
         }
     }
     @Test fun multipleEncryptedZipEntriesKeepParentAliasAndReclaimActualClosedChildren()=runBlocking {

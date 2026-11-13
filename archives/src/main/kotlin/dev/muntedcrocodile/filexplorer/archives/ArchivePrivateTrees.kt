@@ -7,33 +7,42 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 
-enum class ArchiveTreePhase { RESERVED, BUILDING, AWAITING_MANIFEST, QUIESCING, ATTENTION }
+enum class ArchiveTreePhase { RESERVED, BUILDING, AWAITING_MANIFEST, AWAITING_ADMISSION, QUIESCING, ATTENTION }
 class ArchiveTreeCustodyFact internal constructor(val id:String,val phase:ArchiveTreePhase,val workerRunning:Boolean,
     val producerCaptured:Boolean,val capturedWriters:Int,val sealedFiles:Int,val reservedBytes:Long,val resourcesJoined:Boolean,
-    val codecLoansCaptured:Int) {
+    val codecLoansCaptured:Int,val manifestCaptured:Boolean,val manifestSha256:String?) {
     override fun toString()="ArchiveTreeCustodyFact(phase=$phase, writers=$capturedWriters, sealedFiles=$sealedFiles)"
 }
 /** Metadata only: no paths, Native tokens, disposal, source or job capability. */
 class ArchiveTreeCustodySnapshot internal constructor(val entry:ArchiveTreeCustodyFact?)
 
+/** Original archive target intent, distinct from actual Native cache FSTAT. */
+class ArchiveTreeTargetMetadata internal constructor(val nativeIndex:Int,val archiveLocation:Location.Archive?,
+    val syntheticDirectory:Boolean,val archiveMetadata:EntryMetadata,val options:ExtractionOptions,
+    knownSourceLosses:List<ExtractionMetadataLoss>) {
+    val knownSourceLosses:List<ExtractionMetadataLoss> = java.util.Collections.unmodifiableList(ArrayList(knownSourceLosses))
+}
+
 /** ONE original Root namespace, separate from its four regular file namespaces.
  * No Path/factory substitution, existing tree adoption or foundation-stage reuse. */
 class ArchivePrivateTrees private constructor(private val namespace:PrivateArchiveTreeNamespace,
     private val sharedCache:ArchivePrivateContents,
-    private val producerCaptured:(ArchivePrivateTreeStage,PrivateArchiveTreeProducer)->Unit) {
+    private val producerCaptured:(ArchivePrivateTreeStage,PrivateArchiveTreeProducer)->Unit,
+    private val manifestCaptured:(ArchivePrivateTreeStage,PrivateArchiveTreeProducer,PrivateArchiveTreeManifest,List<ArchiveTreeTargetMetadata>)->Unit) {
     private val lock=Any();private var original:ArchivePrivateTreeStage?=null;private var stopped=false
     companion object {
         fun open(namespace:PrivateArchiveTreeNamespace,sharedCache:ArchivePrivateContents,
             retain:(ArchivePrivateTrees)->Unit,
-            onProducerCaptured:(ArchivePrivateTreeStage,PrivateArchiveTreeProducer)->Unit={_,_->}):ArchivePrivateTrees =
-            ArchivePrivateTrees(namespace,sharedCache,onProducerCaptured).also(retain)
+            onProducerCaptured:(ArchivePrivateTreeStage,PrivateArchiveTreeProducer)->Unit={_,_->},
+            onManifestCaptured:(ArchivePrivateTreeStage,PrivateArchiveTreeProducer,PrivateArchiveTreeManifest,List<ArchiveTreeTargetMetadata>)->Unit={_,_,_,_->}):ArchivePrivateTrees =
+            ArchivePrivateTrees(namespace,sharedCache,onProducerCaptured,onManifestCaptured).also(retain)
     }
     internal suspend fun produce(plan:NativeExtractionPlan,budget:Budget,origins:List<ArchiveSourceOrigin>,
         retain:(ArchivePrivateTreeStage)->Unit,decode:suspend ArchivePrivateTreeStage.Work.()->Unit):ArchivePrivateTreeStage {
         val actual=synchronized(lock){
             if(stopped)reject(ArchiveCode.CLOSED)
             if(original!=null)reject(ArchiveCode.LIMIT)
-            ArchivePrivateTreeStage(namespace,plan,budget,origins,producerCaptured).also{
+            ArchivePrivateTreeStage(namespace,plan,budget,origins,producerCaptured,manifestCaptured).also{
                 // Pure same-pool debit BEFORE actor exposure, task or Native begin.
                 sharedCache.reserveTree(it,plan.regularBytes);original=it
             }
@@ -52,7 +61,7 @@ class ArchivePrivateTrees private constructor(private val namespace:PrivateArchi
         val actual=synchronized(lock){original}?:return Outcome.Success(Unit)
         return when(val result=actual.quiesce()){
             is Outcome.Failed->result
-            is Outcome.Success->Outcome.Failed(Failure(FailureCode.CONFLICT,"Original private tree awaits final manifest and actual disposition"))
+            is Outcome.Success->Outcome.Failed(Failure(FailureCode.CONFLICT,"Original private tree awaits actual admission or disposition"))
         }
     }
     private fun failed(message:String)=Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,message))
@@ -62,11 +71,13 @@ class ArchivePrivateTrees private constructor(private val namespace:PrivateArchi
  * facts and closed descriptors cannot stand in for final manifest/managed admission. */
 class ArchivePrivateTreeStage internal constructor(private val namespace:PrivateArchiveTreeNamespace,
     internal val plan:NativeExtractionPlan,private val budget:Budget,origins:List<ArchiveSourceOrigin>,
-    private val producerCaptured:(ArchivePrivateTreeStage,PrivateArchiveTreeProducer)->Unit) {
+    private val producerCaptured:(ArchivePrivateTreeStage,PrivateArchiveTreeProducer)->Unit,
+    private val manifestCaptured:(ArchivePrivateTreeStage,PrivateArchiveTreeProducer,PrivateArchiveTreeManifest,List<ArchiveTreeTargetMetadata>)->Unit) {
     private val lock=Any();private val closure=Mutex();private val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
     private val id=UUID.randomUUID().toString();private var phase=ArchiveTreePhase.RESERVED
     private var task:Deferred<Unit>?=null;private var stopped=false;private var resourcesJoined=false
     private var producer:PrivateArchiveTreeProducer?=null;private var failure:Failure?=null
+    private var manifest:PrivateArchiveTreeManifest?=null
     private var codecLoansCaptured=0
     private val writers=ArrayList<Writer>();private val loans=ArrayList<Loan>()
     private val directories=HashMap<List<String>,PrivateArchiveTreeDirectory>()
@@ -75,7 +86,7 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
     val sourceOrigins:List<ArchiveSourceOrigin> = java.util.Collections.unmodifiableList(ArrayList(origins))
     private class Writer(val actual:PrivateArchiveTreeWriter){var attempted=false;var closed=false}
     private class Loan(val actual:OwnedArchiveCodecs.Loan){var attempted=false;var closed=false}
-    internal fun fact()=synchronized(lock){ArchiveTreeCustodyFact(id,phase,task?.isCompleted==false,producer!=null,writers.size,sealed.size,plan.regularBytes,resourcesJoined,codecLoansCaptured)}
+    internal fun fact()=synchronized(lock){ArchiveTreeCustodyFact(id,phase,task?.isCompleted==false,producer!=null,writers.size,sealed.size,plan.regularBytes,resourcesJoined,codecLoansCaptured,manifest!=null,manifest?.sha256)}
     private fun attention(message:String):Outcome.Failed=synchronized(lock){
         if(failure==null)failure=Failure(FailureCode.AMBIGUOUS_OUTCOME,message)
         phase=ArchiveTreePhase.ATTENTION;Outcome.Failed(failure!!)
@@ -135,6 +146,11 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
                 for(loan in synchronized(lock){loans.toList()}){closeLoan(loan).required();synchronized(lock){loans.remove(loan)}}
                 for(writer in synchronized(lock){writers.toList()})closeWriter(writer).required()
                 synchronized(lock){check(sealed.size==plan.files.size);phase=ArchiveTreePhase.AWAITING_MANIFEST}
+                val finalized=original.sealManifest{operation.check(it.toLong())}.required()
+                synchronized(lock){manifest=finalized} // Known actual result before later plan/callback rejection.
+                val target=targetMetadata(finalized,operation)
+                manifestCaptured(this@ArchivePrivateTreeStage,original,finalized,target)
+                work.check();synchronized(lock){phase=ArchiveTreePhase.AWAITING_ADMISSION}
             }.also{task=it}
         }
         try{actual.start();actual.await()}
@@ -146,6 +162,31 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
             }
             throw primary
         }finally{withContext(NonCancellable){actual.join()}}
+    }
+    private fun targetMetadata(actual:PrivateArchiveTreeManifest,operation:Budget):List<ArchiveTreeTargetMetadata>{
+        val expected=(plan.directories+plan.files).associateBy{it.parts}
+        val losses=plan.knownMetadataLosses.groupBy{it.location}
+        val observed=HashMap<Int,List<String>>();val found=HashSet<List<String>>();val target=ArrayList<ArchiveTreeTargetMetadata>()
+        var roots=0;var bytes=0L
+        for(entry in actual.entries){
+            operation.check();if(target.size>=plan.memberCount+1)reject(ArchiveCode.SOURCE_FAILED)
+            val parts=if(entry.parentIndex<0){
+                if(++roots!=1||!entry.directory||entry.rawName!=plan.rootName)reject(ArchiveCode.SOURCE_FAILED)
+                emptyList()
+            }else (observed[entry.parentIndex]?:reject(ArchiveCode.SOURCE_FAILED))+entry.rawName
+            if(observed.put(entry.index,parts)!=null||!found.add(parts))reject(ArchiveCode.SOURCE_FAILED)
+            val node=if(parts.isEmpty())null else expected[parts]?:reject(ArchiveCode.SOURCE_FAILED)
+            if(node!=null&&node.directory!=entry.directory)reject(ArchiveCode.SOURCE_FAILED)
+            if(!entry.directory){
+                val file=synchronized(lock){sealed[parts]}?:reject(ArchiveCode.SOURCE_FAILED)
+                if(entry.sha256!=file.sha256||entry.nativeStat[6]!=file.sizeBytes)reject(ArchiveCode.SOURCE_FAILED)
+                bytes=Math.addExact(bytes,file.sizeBytes)
+            }
+            target+=ArchiveTreeTargetMetadata(entry.index,node?.location,node?.member==null,node?.member?.metadata?:EntryMetadata(),plan.options.copy(),
+                losses[node?.location].orEmpty())
+        }
+        if(roots!=1||target.size!=plan.memberCount+1||bytes!=plan.regularBytes)reject(ArchiveCode.SOURCE_FAILED)
+        return java.util.Collections.unmodifiableList(target)
     }
     internal fun requestStop(cancelActual:Boolean){
         val held=synchronized(lock){stopped=true;task to loans.map{it.actual}}
