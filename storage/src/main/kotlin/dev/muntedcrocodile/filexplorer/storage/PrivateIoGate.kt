@@ -373,6 +373,12 @@ internal object NativePrivateIo {
     @Synchronized fun load() { if (!loaded) { System.loadLibrary("filexplorer_storage_noreplace"); loaded = true } }
     external fun androidChild0(slot: Long, parent: Long, uid: Int): Int
     external fun androidRoot0(slot: Long, anchor: Long, packageName: ByteArray, uid: Int, dataDir: ByteArray): Int
+    external fun managedSession0(root: Long, owner: Long): Long
+    external fun managedCreate0(session: Long, slot: Long, parent: Long, name: ByteArray): Int
+    external fun managedClaim0(session: Long, producer: Long, total: Long): Long
+    external fun managedPermit0(session: Long, producer: Long, consumer: Long, cap: Long): Long
+    external fun managedBorrow0(session: Long, slot: Long, producer: Long, consumer: Long, permit: Long): Int
+    external fun managedFreeze0(session: Long, producer: Long, consumer: Long): Int
     external fun contentBorrow0(slot: Long, producer: Long): Int
     external fun contentFreeze0(producer: Long): Int
     external fun contentCreate0(slot: Long, parent: Long, name: ByteArray): Int
@@ -418,6 +424,9 @@ class PrivateIoStoreBinding private constructor(
         require(member.gate === gate && actualStore === store)
         member.resource.requireOpen()
         owner.requireActualOwnerLock()
+    }
+    internal fun catalogOwner(member: PrivateIoMember, store: Any): PrivateIoFile {
+        requireMember(member); validate(member.gate, store); return owner
     }
     internal fun requireMember(selected: PrivateIoMember) { require(member === selected) }
     internal companion object {

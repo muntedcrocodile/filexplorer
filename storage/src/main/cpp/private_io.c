@@ -33,6 +33,7 @@ void fx_private_lease_init(struct fx_private_lease *lease) {
     memset(lease, 0, sizeof(*lease));
     for (unsigned i = 0; i < 3; i++) lease->fd[i] = -1;
     lease->control_claim = -1;
+    lease->control_mode = -1;
 }
 static int denied(const struct fx_private_gate *gate, const struct stat *stat) {
     if (fx_private_content_inode(gate, stat, 0)) return 1;
@@ -147,7 +148,7 @@ int fx_private_content_inode(const struct fx_private_gate *gate, const struct st
         if (gate->content[i].created && gate->content[i].dev == stat->st_dev && gate->content[i].ino == stat->st_ino && gate->content[i].producer != allowed_producer) return 1;
     return 0;
 }
-int fx_private_register_content(struct fx_private_gate *gate, struct fx_private_lease *parent, const char *name, int64_t producer) {
+static int register_content(struct fx_private_gate *gate, struct fx_private_lease *parent, const char *name, int64_t producer, int role, int64_t catalog) {
     pthread_mutex_lock(&gate->mutex);
     struct stat root; int error = 0;
     if (gate->poisoned || parent->error || parent->fd[0] < 0) error = EIO;
@@ -159,7 +160,7 @@ int fx_private_register_content(struct fx_private_gate *gate, struct fx_private_
     else {
         struct fx_private_content *entry = &gate->content[gate->content_count++];
         memset(entry, 0, sizeof(*entry)); entry->root_dev = root.st_dev; entry->root_ino = root.st_ino;
-        entry->producer = producer; memcpy(entry->name, name, strlen(name) + 1);
+        entry->producer = producer; entry->role = role; entry->catalog = catalog; memcpy(entry->name, name, strlen(name) + 1);
         struct stat existing;
         if (fstatat(parent->fd[0], name, &existing, AT_SYMLINK_NOFOLLOW) == 0) {
             /* Refuse adoption. Retain denial of this already-existing inode too,
@@ -168,6 +169,13 @@ int fx_private_register_content(struct fx_private_gate *gate, struct fx_private_
         } else if (errno != ENOENT) { gate->poisoned = 1; error = errno; }
     }
     pthread_mutex_unlock(&gate->mutex); return error;
+}
+int fx_private_register_content(struct fx_private_gate *gate, struct fx_private_lease *parent, const char *name, int64_t producer) {
+    return register_content(gate, parent, name, producer, 1, 0);
+}
+int fx_private_register_managed_content(struct fx_private_gate *gate, struct fx_private_lease *parent, const char *name, int64_t producer, int64_t catalog) {
+    if (catalog <= 0) return EINVAL;
+    return register_content(gate, parent, name, producer, 2, catalog);
 }
 static int claim_control(struct fx_private_gate *gate, struct fx_private_lease *lease, const struct stat *stat, int64_t allowed_producer) {
     if (fx_private_content_inode(gate, stat, allowed_producer)) return EACCES;
@@ -191,7 +199,7 @@ static int control_internal(struct fx_private_gate *gate, struct fx_private_leas
         gate->content[fx_private_content_name(gate, &stat, name)].created)) error = EACCES;
     else if (!producer && fx_private_content_name(gate, &stat, name) >= 0) error = EACCES;
     else {
-        lease->opened = 1;
+        lease->opened = 1; lease->parent_dev = stat.st_dev; lease->parent_ino = stat.st_ino;
         lease->fd[0] = (int)syscall(SYS_openat, parent->fd[0], name, O_PATH | O_NOFOLLOW | O_CLOEXEC, 0);
         if (lease->fd[0] < 0 && (mode == 2 || mode == 3) && errno == ENOENT) {
             /* O_EXCL cannot acquire an existing aliased inode. Actual newly-created
@@ -240,6 +248,7 @@ static int control_internal(struct fx_private_gate *gate, struct fx_private_leas
             if (fcntl(lease->fd[2], F_SETLK, &lock)) error = errno;
         }
     }
+    if (!error) lease->control_mode = mode;
     if (error) remember_error(lease, error);
     pthread_mutex_unlock(&gate->mutex); return error;
 }

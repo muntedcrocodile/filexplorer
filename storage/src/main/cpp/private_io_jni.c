@@ -22,6 +22,8 @@ static int initialized;
 static int active;
 static int64_t serial;
 static int64_t gate_id;
+static struct { int64_t id, root, owner; } catalogs[8];
+static struct { int64_t id, producer, consumer; int used; } managed_permits[64];
 static struct { int64_t id; struct fx_private_lease lease; } slots[FX_SLOTS];
 
 static struct fx_private_lease *find(int64_t id) {
@@ -47,7 +49,7 @@ JNIEXPORT jlong JNICALL JNI(create0)(JNIEnv *env, jobject self) {
     else if (serial == INT64_MAX) error = EOVERFLOW;
     else {
         if (!initialized) { error = fx_private_init(&gate); if (!error) initialized = 1; }
-        if (!error) { gate.count = 0; gate.content_count = 0; gate.poisoned = 0; gate_id = ++serial; active = 1; }
+        if (!error) { gate.count = 0; gate.content_count = 0; gate.poisoned = 0; memset(catalogs, 0, sizeof(catalogs)); memset(managed_permits, 0, sizeof(managed_permits)); gate_id = ++serial; active = 1; }
     }
     int64_t result = error ? -(int64_t)error : gate_id;
     pthread_mutex_unlock(&bridge); return result;
@@ -336,14 +338,13 @@ JNIEXPORT jint JNICALL JNI(androidRoot0)(JNIEnv *env, jobject self, jlong slot, 
     pthread_mutex_unlock(&bridge); return error;
 }
 
-JNIEXPORT jint JNICALL JNI(contentBorrow0)(JNIEnv *env, jobject self, jlong slot, jlong producer) {
-    (void)env; (void)self;
-    pthread_mutex_lock(&bridge);
+static int borrow_content(int64_t slot, int64_t producer, int role, int64_t catalog, int64_t consumer) {
     struct fx_private_lease *reader = find(slot), *output = find(producer);
     struct fx_private_content *content = NULL;
     for (size_t i = 0; i < gate.content_count; i++) if (gate.content[i].producer == producer) { content = &gate.content[i]; break; }
     int error = 0; struct stat actual;
     if (!reader || !output || !content || gate.poisoned || reader->opened || output->error) error = EBADF;
+    else if (content->role != role || (role == 2 && (content->catalog != catalog || content->consumer != consumer || content->consumer_frozen))) error = EACCES;
     else if (content->created != 1 || !content->sealed || content->frozen || content->readers >= 32) error = EACCES;
     else if (fstat(output->fd[2], &actual)) error = errno;
     else if (actual.st_dev != content->dev || actual.st_ino != content->ino) error = ESTALE;
@@ -358,6 +359,11 @@ JNIEXPORT jint JNICALL JNI(contentBorrow0)(JNIEnv *env, jobject self, jlong slot
         }
     }
     if (error && reader && !reader->error) reader->error = error;
+    return error;
+}
+JNIEXPORT jint JNICALL JNI(contentBorrow0)(JNIEnv *env, jobject self, jlong slot, jlong producer) {
+    (void)env; (void)self; pthread_mutex_lock(&bridge);
+    int error = borrow_content(slot, producer, 1, 0, 0);
     pthread_mutex_unlock(&bridge); return error;
 }
 JNIEXPORT jint JNICALL JNI(contentFreeze0)(JNIEnv *env, jobject self, jlong producer) {
@@ -373,5 +379,81 @@ JNIEXPORT jint JNICALL JNI(androidChild0)(JNIEnv *env, jobject self, jlong slot,
     if (!error) error = fx_private_metadata_stat(app, &p);
     if (!error) error = fx_private_metadata_stat(child, &c);
     if (!error) error = fx_private_android_child_permissions(&p, &c, (uid_t)uid);
+    pthread_mutex_unlock(&bridge); return error;
+}
+
+static int valid_catalog(int64_t id) {
+    for (unsigned i = 0; i < 8; i++) if (catalogs[i].id == id) {
+        struct fx_private_lease *root = find(catalogs[i].root), *owner = find(catalogs[i].owner);
+        return root && owner && !root->error && !owner->error && root->fd[0] >= 0 && owner->fd[2] >= 0 && owner->control_mode == 3 && owner->control_claim >= 0;
+    }
+    return 0;
+}
+JNIEXPORT jlong JNICALL JNI(managedSession0)(JNIEnv *env, jobject self, jlong root_id, jlong owner_id) {
+    (void)env; (void)self; pthread_mutex_lock(&bridge); int64_t result = -EACCES;
+    struct fx_private_lease *root = find(root_id), *owner = find(owner_id);
+    struct stat root_stat;
+    if (root && owner && !root->error && !owner->error && owner->control_mode == 3 && owner->control_claim >= 0 && root->fd[0] >= 0 && owner->fd[2] >= 0 &&
+        fstat(root->fd[0], &root_stat) == 0 && root_stat.st_dev == owner->parent_dev && root_stat.st_ino == owner->parent_ino) {
+        result = -ENOSPC;
+        for (unsigned i = 0; i < 8; i++) {
+            if (catalogs[i].id && catalogs[i].owner == owner_id) { result = -EEXIST; break; }
+            if (!catalogs[i].id) { if (serial == INT64_MAX) { result = -EOVERFLOW; break; }
+                catalogs[i].id = result = ++serial; catalogs[i].root = root_id; catalogs[i].owner = owner_id; break; }
+        }
+    }
+    pthread_mutex_unlock(&bridge); return result;
+}
+JNIEXPORT jint JNICALL JNI(managedCreate0)(JNIEnv *env, jobject self, jlong session, jlong slot, jlong parent, jbyteArray input) {
+    (void)self; char name[FX_PRIVATE_PATH + 1]; int error = path_bytes(env, input, name);
+    if (error) return error;
+    pthread_mutex_lock(&bridge);
+    struct fx_private_lease *lease = find(slot), *root = find(parent); int exact = 0;
+    for (unsigned i = 0; i < 8; i++) if (catalogs[i].id == session && catalogs[i].root == parent) exact = 1;
+    if (!lease || !root || !valid_catalog(session) || !exact) error = EACCES;
+    else { error = fx_private_register_managed_content(&gate, root, name, slot, session);
+        if (!error) error = fx_private_create_content(&gate, lease, root, name, slot); }
+    pthread_mutex_unlock(&bridge); return error;
+}
+JNIEXPORT jlong JNICALL JNI(managedClaim0)(JNIEnv *env, jobject self, jlong session, jlong producer, jlong total) {
+    (void)env; (void)self; pthread_mutex_lock(&bridge); int64_t result = -EACCES;
+    if (valid_catalog(session) && total > 0) for (size_t i = 0; i < gate.content_count; i++) {
+        struct fx_private_content *c = &gate.content[i];
+        if (c->producer == producer && c->role == 2 && c->catalog == session && c->sealed && !c->frozen && !c->consumer) {
+            if (serial == INT64_MAX) result = -EOVERFLOW;
+            else { c->consumer = result = ++serial; c->consumer_cap = total; c->consumer_reserved = 0; }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&bridge); return result;
+}
+JNIEXPORT jlong JNICALL JNI(managedPermit0)(JNIEnv *env, jobject self, jlong session, jlong producer, jlong consumer, jlong cap) {
+    (void)env; (void)self; pthread_mutex_lock(&bridge); int64_t result = -EACCES;
+    if (valid_catalog(session) && cap > 0) for (size_t i = 0; i < gate.content_count; i++) {
+        struct fx_private_content *c = &gate.content[i];
+        if (c->producer == producer && c->role == 2 && c->catalog == session && c->consumer == consumer && !c->consumer_frozen && !c->frozen && cap <= c->consumer_cap - c->consumer_reserved) {
+            result = -ENOSPC;
+            for (unsigned k = 0; k < 64; k++) if (!managed_permits[k].id || managed_permits[k].used) {
+                if (serial == INT64_MAX) { result = -EOVERFLOW; break; }
+                c->consumer_reserved += cap; managed_permits[k].id = result = ++serial;
+                managed_permits[k].producer = producer; managed_permits[k].consumer = consumer; managed_permits[k].used = 0; break;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&bridge); return result;
+}
+JNIEXPORT jint JNICALL JNI(managedBorrow0)(JNIEnv *env, jobject self, jlong session, jlong slot, jlong producer, jlong consumer, jlong permit) {
+    (void)env; (void)self; pthread_mutex_lock(&bridge); int error = EACCES;
+    if (valid_catalog(session)) for (unsigned i = 0; i < 64; i++) {
+        if (managed_permits[i].id == permit && managed_permits[i].producer == producer && managed_permits[i].consumer == consumer && !managed_permits[i].used) {
+            managed_permits[i].used = 1; error = borrow_content(slot, producer, 2, session, consumer); break;
+        }
+    }
+    pthread_mutex_unlock(&bridge); return error;
+}
+JNIEXPORT jint JNICALL JNI(managedFreeze0)(JNIEnv *env, jobject self, jlong session, jlong producer, jlong consumer) {
+    (void)env; (void)self; pthread_mutex_lock(&bridge); int error = EACCES;
+    if (consumer > 0) for (size_t i = 0; i < gate.content_count; i++) if (gate.content[i].producer == producer && gate.content[i].catalog == session && gate.content[i].consumer == consumer) { gate.content[i].consumer_frozen = 1; error = 0; break; }
     pthread_mutex_unlock(&bridge); return error;
 }

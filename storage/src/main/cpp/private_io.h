@@ -22,10 +22,18 @@ struct fx_private_lease {
     unsigned ordinary_opens;
     unsigned metadata_opens;
     int control_claim;
+    int control_mode;
+    dev_t parent_dev; ino_t parent_ino;
     int64_t borrowed_from;
 };
 struct fx_private_content {
     int64_t producer;
+    int role; /*1 archive,2 managed*/
+    int64_t catalog;
+    int64_t consumer;
+    int64_t consumer_cap;
+    int64_t consumer_reserved;
+    int consumer_frozen;
     dev_t root_dev; ino_t root_ino;
     char name[256];
     dev_t dev; ino_t ino;
@@ -54,6 +62,7 @@ int fx_private_protect(struct fx_private_gate *gate, struct fx_private_lease *le
 /* Relative exact-member primitives; caller must hold the bridge mutex and retain
  * both leases. Root membership is never supplied as an integer from app/UI code. */
 int fx_private_child(struct fx_private_gate *gate, struct fx_private_lease *lease, struct fx_private_lease *parent, const char *name, int create);
+int fx_private_register_managed_content(struct fx_private_gate *gate, struct fx_private_lease *parent, const char *name, int64_t producer, int64_t catalog);
 int fx_private_register_content(struct fx_private_gate *gate, struct fx_private_lease *parent, const char *name, int64_t producer);
 int fx_private_create_content(struct fx_private_gate *gate, struct fx_private_lease *lease, struct fx_private_lease *parent, const char *name, int64_t producer);
 /* Caller holds gate mutex for these pure actual namespace/inode tests. */
