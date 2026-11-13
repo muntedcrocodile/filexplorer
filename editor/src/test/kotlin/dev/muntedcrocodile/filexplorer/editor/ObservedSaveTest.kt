@@ -87,7 +87,12 @@ class ObservedSaveTest {
   assertEquals(FailureCode.IO,(f.editor.prepareObservedSave(f.id,SavePolicy.EXPLICIT_NON_ATOMIC_RISK,f.consent()) as Outcome.Failed).failure.code)
   val attention=f.editor.inputPreparationAttention().single();assertEquals(EditorInputPhase.ATTENTION,attention.phase);assertNotNull(attention.failure)
   val input=attention.input!!;assertTrue(Files.exists(Paths.get((input.location as Location.Local).navigationPath.value)));assertTrue(f.files.jobs().ok().isEmpty());assertEquals(0,f.port.writes)
-  f.editor.close();f.editor=EditorService(f.files,FileDraftStore(f.root.resolve("drafts")));assertTrue(f.editor.inputPreparationAttention().single().recovered);assertNull(f.editor.snapshot(f.id).ok().save)
+  val held=f.editor
+  try{held.close();fail("Unknown editor commit retired")}catch(error:EditorFailure){assertEquals(FailureCode.CONFLICT,error.failure.code)}
+  // The controlled fault was outside this concrete legacy store. Separately
+  // close its actual primary; the original logical Editor remains held.
+  actual.close()
+  f.editor=EditorService(f.files,FileDraftStore(f.root.resolve("drafts")));assertTrue(f.editor.inputPreparationAttention().single().recovered);assertNull(f.editor.snapshot(f.id).ok().save)
  }}
  @Test fun callerConsentListMutationAfterActualStageCannotChangePreparedAuthority()=runBlocking{fixture{f->
   f.editor.close();val actual=FileDraftStore(f.root.resolve("drafts"));val staged=CompletableDeferred<Unit>();val release=CompletableDeferred<Unit>()

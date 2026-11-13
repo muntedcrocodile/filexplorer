@@ -130,7 +130,12 @@ class EditorInputLedgerTest {
         assertEquals(FailureCode.IO,(result as Outcome.Failed).failure.code)
         assertEquals(completed.save,f.store.load(f.id)!!.save)
         assertEquals(1,f.files.jobs().ok().size); assertEquals(2,f.editor.inputPreparationAttention().size)
-        f.reopen(); assertEquals(completed.save,f.editor.snapshot(f.id).ok().save)
+        val held=f.editor
+        try{held.close();fail("Unacknowledged editor ledger retired")}catch(error:EditorFailure){assertEquals(FailureCode.CONFLICT,error.failure.code)}
+        // Controlled pre-store failure: the fixture separately closes the known
+        // concrete legacy primary, without claiming the old Editor has retired.
+        f.store.close();f.store=FileDraftStore(f.root.resolve("drafts"));f.editor=EditorService(f.files,f.store)
+        assertEquals(completed.save,f.editor.snapshot(f.id).ok().save)
         val old=f.editor.privateInputLedger().single{it.inputId==first.attempt.input.id}
         assertEquals(PrivateInputPhase.COMPLETED,old.phase); assertEquals(completed.save!!.jobId,old.actualJob)
         val sparse=f.editor.privateInputLedger().single{it.inputId!=first.attempt.input.id}

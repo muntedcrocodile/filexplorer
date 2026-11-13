@@ -51,9 +51,28 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
         var stageReturned=false
         var recoveredInput:PrivateEditorInput?=null
         var recoveredAuthority:EditorInputAuthority?=null
+        var qualificationPublished=false // Guarded by stagingLock; positive private ledger/commit ACK only.
     }
+    private val stagingLock=Any()
+    private var stagingStopped=false
     private val inputContexts=java.util.concurrent.ConcurrentHashMap<String,InputPreparationContext>()
     private val recoveredInputs=java.util.concurrent.ConcurrentHashMap<String,String>()
+    /** Negative admission fence ONLY. Decline leaves this actual service usable;
+     * success never asserts resource closure, consumer settlement or graph coverage. */
+    fun beginRetirement():Outcome<Unit> = synchronized(stagingLock) {
+        if(inputContexts.values.any{!it.qualificationPublished})
+            Outcome.Failed(Failure(FailureCode.CONFLICT,"Original unqualified editor preparation must settle before retirement"))
+        else { stagingStopped=true;Outcome.Success(Unit) }
+    }
+    private fun reserveInputContext(token:String,context:InputPreparationContext)=synchronized(stagingLock){
+        if(stagingStopped)fail(FailureCode.CONFLICT,"Original editor staging admission is stopped")
+        if(inputContexts.size>=64)fail(FailureCode.UNSUPPORTED,"Retained editor preparation capacity is full")
+        check(inputContexts.putIfAbsent(token,context)==null)
+    }
+    private fun acknowledgeInputContext(token:String,context:InputPreparationContext)=synchronized(stagingLock){
+        check(inputContexts[token]===context);context.qualificationPublished=true
+    }
+    private fun retireInputContext(token:String)=synchronized(stagingLock){inputContexts.remove(token)}
     private val inputFailures = java.util.concurrent.ConcurrentHashMap<String, Failure>()
     private val inputReviews = linkedMapOf<String, PrivateInputDispositionReview>()
     @Volatile private var unusable = false
@@ -416,10 +435,10 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
         val record=load(authority.draft)
         if(record.save?.input?.id==authority.input.id)commit(record.copy(save=null))
         preparedObserved.entries.filter{it.value.attempt.input.id==authority.input.id}.forEach{(token,prepared)->
-            preparedObserved.remove(token,prepared);ownedInputs.remove(token);inputFailures.remove(token);inputContexts.remove(token)
+            preparedObserved.remove(token,prepared);ownedInputs.remove(token);inputFailures.remove(token);retireInputContext(token)
         }
-        strongInputs.remove(authority.input.id)?.let{token->ownedInputs.remove(token);inputFailures.remove(token);inputContexts.remove(token)}
-        recoveredInputs.remove(authority.input.id)?.let{token->ownedInputs.remove(token);inputFailures.remove(token);inputContexts.remove(token)}
+        strongInputs.remove(authority.input.id)?.let{token->ownedInputs.remove(token);inputFailures.remove(token);retireInputContext(token)}
+        recoveredInputs.remove(authority.input.id)?.let{token->ownedInputs.remove(token);inputFailures.remove(token);retireInputContext(token)}
         // Positive Native/durable disposition + editor acknowledgement settle only
         // these SAME used review references; unknown/unused reviews are never evicted.
         inputReviews.entries.removeIf{it.value.used.get()&&it.value.authority.input===authority.input}
@@ -461,20 +480,22 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
         inputReviews.remove(review.token)===review
     }
     fun preparedObservedSaves(): List<PreparedObservedSave> = preparedObserved.values.toList()
+    private fun preparationSnapshot(token:String,context:InputPreparationContext):EditorInputSnapshot {
+        val current=ownedInputs[token]?.snapshot()?:EditorInputSnapshot(token,EditorInputPhase.PREPARING,context.expectedBytes,null,false,null)
+        return inputFailures[token]?.let{current.copy(phase=EditorInputPhase.ATTENTION,failure=it)}?:current
+    }
     fun inputPreparationAttention(): List<EditorInputSnapshot> =
-        (ownedInputs.entries.map { (token,owner) -> owner.snapshot().let { current ->
-            inputFailures[token]?.let { current.copy(phase=EditorInputPhase.ATTENTION,failure=it) } ?: current
-        } } + store.inputPreparations()).distinctBy { it.id }
+        (inputContexts.entries.map{(token,context)->preparationSnapshot(token,context)}+store.inputPreparations()).distinctBy{it.id}
     /** Original service membership selects retained resources; supplied IDs never
      * reconstruct an owner, input capability, prior consent or staging context. */
-    fun inputPreparationAttention(id:DraftId):List<EditorInputSnapshot> = ownedInputs.entries.mapNotNull{(token,owner)->
-        if(inputContexts[token]?.draft!=id)null else owner.snapshot().let{current->
-            inputFailures[token]?.let{current.copy(phase=EditorInputPhase.ATTENTION,failure=it)}?:current
-        }
+    fun inputPreparationAttention(id:DraftId):List<EditorInputSnapshot> = inputContexts.entries.mapNotNull{(token,context)->
+        if(context.draft!=id)null else preparationSnapshot(token,context)
     }
     /** Qualify a lost staging result for private custody/discard only. Never submit,
      * re-encode, reread the source, rewrite the edited draft or infer an invocation. */
     suspend fun recoverInputPreparation(ownerId:String):Outcome<PrivateInputFacts> = operation {
+        if(inputContexts.containsKey(ownerId)&&!ownedInputs.containsKey(ownerId))
+            fail(FailureCode.AMBIGUOUS_OUTCOME,"Original preparation has no confirmed owner capture; no absence-based recovery")
         val original=ownedInputs.entries.singleOrNull{it.value.snapshot().id==ownerId}
             ?:fail(FailureCode.NOT_FOUND,"Original retained preparation is unavailable")
         val token=original.key;val owner=original.value
@@ -515,6 +536,7 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
             // this original never-delivered preparation is recovery custody only.
             retainInputAuthority(authority)
             context.recoveredAuthority=authority;recoveredInputs[input.id]=token;inputFailures.remove(token)
+            acknowledgeInputContext(token,context)
         }
         authority.facts(false)
     }
@@ -539,10 +561,11 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
             if (frozen.limits.maxBytes < bytes.size.toLong() * 3) fail(FailureCode.UNSUPPORTED, "Save cap cannot cover known input hash/copy/final readback cost")
             val token = UUID.randomUUID().toString()
             val context=InputPreparationContext(record,policy,bytes.size.toLong(),sha(bytes),frozen)
+            try{reserveInputContext(token,context)}catch(primary:Throwable){bytes.fill(0);throw primary}
             try {
             val input = try { store.stageOwned(bytes) { owner ->
                 if(ownedInputs.putIfAbsent(token,owner)!=null)fail(FailureCode.CHANGED,"Private stage retained more than one original owner")
-                inputContexts[token]=context
+                check(inputContexts[token]===context)
             } } finally { bytes.fill(0) }
             context.stageReturned=true
             val owner = ownedInputs[token] ?: fail(FailureCode.IO, "Private stage returned without its actual retained owner")
@@ -579,10 +602,10 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
             val request = OperationRequest.ReplaceContent(attempt.source,input.location,false,authorization.consent)
             val prepared = PreparedObservedSave(saveIssuer,token,id,request,authorization.inputSource,attempt,managed,workspace)
             preparedObserved[token] = prepared // actual retained before durable commit/return delivery
-            withContext(NonCancellable) { retainInputAuthority(EditorInputAuthority.prepared(record,attempt));commit(record.copy(save = attempt)); prepared.committed = true }
+            withContext(NonCancellable) { retainInputAuthority(EditorInputAuthority.prepared(record,attempt));commit(record.copy(save = attempt)); prepared.committed = true;acknowledgeInputContext(token,context) }
             prepared
             } catch (error: Throwable) {
-                if (ownedInputs.containsKey(token)) inputFailures[token] = Failure(FailureCode.IO,
+                if (inputContexts.containsKey(token)) inputFailures[token] = Failure(FailureCode.IO,
                     "Private input qualification/draft commit failed; actual preparation retained")
                 throw error
             }
@@ -723,10 +746,11 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
         val bytes = encoded(record.text, record.format)
         val expectedDigest=sha(bytes);val expectedBytes=bytes.size.toLong();val token=UUID.randomUUID().toString()
         val context=InputPreparationContext(record,policy,expectedBytes,expectedDigest)
+        try{reserveInputContext(token,context)}catch(primary:Throwable){bytes.fill(0);throw primary}
         try{
             val input=try{store.stageOwned(bytes){owner->
                 if(ownedInputs.putIfAbsent(token,owner)!=null)fail(FailureCode.CHANGED,"Private stage retained more than one original owner")
-                inputContexts[token]=context
+                check(inputContexts[token]===context)
             }}finally{bytes.fill(0)}
             context.stageReturned=true
             if(strongInputs.putIfAbsent(input.id,token)!=null)fail(FailureCode.CHANGED,"Strong-save input identity was already retained")
@@ -749,6 +773,7 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
             withContext(NonCancellable){
                 authority?.let{retainInputAuthority(it);submittingAuthority=it.update(PrivateInputPhase.SUBMITTING);retainInputAuthority(submittingAuthority!!)}
                 commit(submitting)
+                acknowledgeInputContext(token,context)
             }
             // Only the original actual catalog capability can enter the managed path.
             // A canceled/lost reply retains SUBMITTING and never triggers a replay.
@@ -767,7 +792,7 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
                 }
             }
         }catch(error:Throwable){
-            if(ownedInputs.containsKey(token))inputFailures[token]=Failure(FailureCode.IO,"Strong-save staging/admission failed; original actual preparation retained")
+            if(inputContexts.containsKey(token))inputFailures[token]=Failure(FailureCode.IO,"Strong-save staging/admission failed; original actual preparation retained")
             throw error
         }
     }
@@ -846,6 +871,7 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
         }
     }
     suspend fun close() {
+        beginRetirement().get() // Direct callers also refuse before disabling this service.
         val caller = currentCoroutineContext()[Job]
         withContext(NonCancellable + Dispatchers.IO) {
             val active = synchronized(readLifecycleLock) {

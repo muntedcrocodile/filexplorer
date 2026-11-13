@@ -45,6 +45,7 @@ class ManagedStrongSaveTest {
         val records=HashMap<DraftId,DraftRecord>()
         val inputs=IdentityHashMap<PrivateEditorInput,PreparedManagedInput>()
         val authorities=HashMap<String,EditorInputAuthority>()
+        var beforeStage:(suspend ()->Unit)?=null
         private inner class StageOwner(val count:Long,val digest:Digest):OwnedEditorInput {
             val id=UUID.randomUUID().toString()
             var original:ManagedInputPreparation?=null
@@ -62,6 +63,7 @@ class ManagedStrongSaveTest {
             override suspend fun commit(record:DraftRecord){records[record.id]=record}
             override suspend fun stage(bytes:ByteArray):PrivateEditorInput=error("Strong saves require original owned staging")
             override suspend fun stageOwned(bytes:ByteArray,retain:(OwnedEditorInput)->Unit):PrivateEditorInput {
+                beforeStage?.invoke()
                 val owner=StageOwner(bytes.size.toLong(),sha(bytes));staging[owner]=owner
                 val cap=files.prepareManagedInput(bytes){actual->owner.original=actual;retain(owner)}.ok()
                 val input=PrivateEditorInput(owner.id,cap.seal.source.location,owner.digest,owner.count,cap.seal.ref)
@@ -219,6 +221,31 @@ class ManagedStrongSaveTest {
             assertEquals(0,f.submits);assertEquals(0,f.genericPrivate);assertTrue(f.engine.jobs().ok().isEmpty())
             assertTrue(f.editor.inputPreparationAttention(f.draft).isEmpty());f.inputs.clear()
         }finally{f.close()}
+    }
+    @Test fun retirementRefusesPreOwnerGapWithoutDisablingOriginalRecoveryThenFencesFutureStagingOnly()=runBlocking {
+        val f=Fixture(loseStageReply=true);f.open()
+        val entered=CompletableDeferred<Unit>();val release=CompletableDeferred<Unit>()
+        f.beforeStage={entered.complete(Unit);release.await()}
+        val saving=async{f.editor.save(f.draft,SavePolicy.EXPLICIT_NON_ATOMIC_RISK)}
+        try{
+            withTimeout(5000){entered.await()}
+            assertTrue(f.inputs.isEmpty());assertTrue(f.engine.managedInputs().ok().isEmpty())
+            assertEquals(1,f.editor.inputPreparationAttention(f.draft).size) // Actual producer placeholder, BEFORE owner callback.
+            assertEquals(FailureCode.CONFLICT,(f.editor.beginRetirement() as Outcome.Failed).failure.code)
+            try{f.editor.close();fail("Unqualified producer closed")}catch(error:EditorFailure){assertEquals(FailureCode.CONFLICT,error.failure.code)}
+            release.complete(Unit)
+            try{saving.await();fail()}catch(_:CancellationException){}
+            assertEquals("changed 界",f.editor.snapshot(f.draft).ok().text) // Decline left the original service usable.
+            val owner=f.editor.inputPreparationAttention(f.draft).single()
+            val recovered=f.editor.recoverInputPreparation(owner.id).ok()
+            assertTrue(f.editor.beginRetirement() is Outcome.Success)
+            assertTrue(Files.exists(java.nio.file.Path.of((f.inputs.keys.single().location as Location.Local).navigationPath.value)))
+            f.beforeStage=null
+            assertEquals(FailureCode.CONFLICT,(f.editor.save(f.draft,SavePolicy.EXPLICIT_NON_ATOMIC_RISK) as Outcome.Failed).failure.code)
+            assertEquals(1,f.inputs.size);assertEquals(1,f.engine.managedInputs().ok().size);assertEquals(0,f.submits)
+            val review=f.editor.reviewPrivateInputDisposition(recovered.inputId).ok()
+            f.editor.discardPrivateInput(review,ExplicitPrivateInputDiscard(Instant.EPOCH,true)).ok();f.inputs.clear()
+        }finally{release.complete(Unit);saving.cancelAndJoin();f.close()}
     }
     @Test fun lostRecoveryCallbackDeliveryRetainsSameOriginalNativeInputUntilExplicitQualification()=runBlocking {
         val f=Fixture(loseStageReply=true,loseRecoveryReply=true);f.open()

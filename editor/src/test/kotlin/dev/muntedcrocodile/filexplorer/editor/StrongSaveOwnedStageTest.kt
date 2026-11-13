@@ -34,9 +34,14 @@ class StrongSaveOwnedStageTest {
    assertEquals(EditorInputPhase.ATTENTION,retained.phase);assertEquals(input,retained.input)
    assertEquals("changed 界",Files.readString(java.nio.file.Path.of((input.location as Location.Local).navigationPath.value)))
    assertEquals("original",Files.readString(target))
-  }finally{editor.close();engine.shutdown();root.toFile().deleteRecursively()}
+  }finally{
+   try{editor.close();fail("Unqualified original editor retired")}catch(error:EditorFailure){assertEquals(FailureCode.CONFLICT,error.failure.code)}
+   // Fixture owns the concrete legacy primary too. Its actual close is separate
+   // from the logical Editor refusal; no production retirement/cleanup is inferred.
+   actual.close();engine.shutdown();root.toFile().deleteRecursively()
+  }
  }
- @Test fun untouchedOwnedPortRefusalNeverFallsBackToLegacyStageOrSubmits()=runBlocking<Unit>{
+ @Test fun preOwnerRefusalCannotProveAbsenceOrDropTheOriginalProducerPlaceholder()=runBlocking<Unit>{
   val root=Files.createTempDirectory("strong-owned-stage-refusal-")
   val target=Files.writeString(root.resolve("target"),"original");val disk=DiskBackend();val registry=BackendRegistry(listOf(disk))
   val engine=DurableJobEngine.open(registry,FileJobJournal(root.resolve("jobs")),JobPolicy(MutationGuarantee.CHECKED))
@@ -51,7 +56,12 @@ class StrongSaveOwnedStageTest {
    editor.edit(draft,TextRange(0,8),"changed").ok()
    assertTrue(editor.save(draft,SavePolicy.EXPLICIT_NON_ATOMIC_RISK) is Outcome.Failed)
    assertEquals(0,legacy);assertTrue(engine.jobs().ok().isEmpty());assertNull(editor.snapshot(draft).ok().save)
-   assertTrue(editor.inputPreparationAttention().isEmpty());assertEquals("original",Files.readString(target))
-  }finally{editor.close();engine.shutdown();root.toFile().deleteRecursively()}
+   val retained=editor.inputPreparationAttention().single()
+   assertEquals(EditorInputPhase.ATTENTION,retained.phase);assertNull(retained.input)
+   assertEquals("original",Files.readString(target))
+  }finally{
+   try{editor.close();fail("Missing callback became closure proof")}catch(error:EditorFailure){assertEquals(FailureCode.CONFLICT,error.failure.code)}
+   actual.close();engine.shutdown();root.toFile().deleteRecursively()
+  }
  }
 }
