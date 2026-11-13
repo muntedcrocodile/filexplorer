@@ -14,7 +14,9 @@ import java.time.Instant
  * This does not prove generic production Local or a remote protocol/Android. */
 class GateDraftObservedSaveTest {
  private fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error(failure.toString())}
- @Test fun actualEditorPersistsNativeAuthorityBeforeOriginalManagedSaveAndKeepsHistoricalFacts()=runBlocking<Unit>{
+ @Test fun actualEditorPersistsNativeAuthorityBeforeOriginalManagedSaveAndKeepsHistoricalFacts()=exercise(false)
+ @Test fun originalNativeDraftAuthorityAcknowledgesExplicitCompletedCopyDisposition()=exercise(true)
+ private fun exercise(discard:Boolean)=runBlocking<Unit>{
   val root=Files.createTempDirectory("gate-draft-editor-save-")
   val target=Files.writeString(root.resolve("target"),"old text")
   val privateRoot=Files.createDirectory(root.resolve("private"));val gate=PrivateIoGate.open{}
@@ -62,14 +64,22 @@ class GateDraftObservedSaveTest {
    val input=completed.save!!.input
    assertNull(actual.managedInput(input.copy()))
    assertEquals(PrivateInputPhase.COMPLETED,actual.privateInputFacts().single().phase)
+   if(discard){
+    val review=editor.reviewPrivateInputDisposition(input.id).ok()
+    assertNull(review.refusal);assertEquals(ManagedDiscardEligibility.VERIFIED_COMPLETED_JOB,review.eligibility)
+    val receipt=editor.discardPrivateInput(review,ExplicitPrivateInputDiscard(Instant.EPOCH,true)).ok()
+    assertEquals(input.id,receipt.inputId);assertEquals(PrivateInputPhase.DISPOSED,actual.privateInputFacts().single().phase)
+    assertEquals(receipt,editor.reconcilePrivateInputDisposition(input.id).ok())
+    assertNull(editor.snapshot(id).ok().save);assertEquals("new text",Files.readString(target));assertEquals(0,genericPrivate)
+   }
    editor.close();assertTrue(viewClosed);engine.shutdown();actual.close()
    val reopened=GateDraftStore.open(draftMember){}
    try{
     val restored=reopened.load(id)!!
-    assertEquals(SaveState.COMPLETED,restored.save!!.state)
+    if(discard)assertNull(restored.save)else assertEquals(SaveState.COMPLETED,restored.save!!.state)
     assertTrue(reopened.privateInputFacts().single().recovered)
-    assertEquals(PrivateInputPhase.COMPLETED,reopened.privateInputFacts().single().phase)
-    assertNull(reopened.managedInput(restored.save!!.input)) // no disk facts -> capability conversion
+    assertEquals(if(discard)PrivateInputPhase.DISPOSED else PrivateInputPhase.COMPLETED,reopened.privateInputFacts().single().phase)
+    assertNull(reopened.managedInput(input)) // no disk facts -> capability conversion
    }finally{reopened.close()}
   }finally{
    editor.close();engine.shutdown();actual.close();gate.closeAndJoin().ok();root.toFile().deleteRecursively()

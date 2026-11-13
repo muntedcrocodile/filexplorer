@@ -231,4 +231,20 @@ class ObservedEditorScreenTest {
         assertTrue(f.runtime.withServices{editor.privateInputLedger().isEmpty()})
         assertTrue(f.runtime.withServices{files.jobs().ok()}.isEmpty())
     } }
+    @Test fun privateCopyUiUsesOriginalDocumentReviewAndKeepsLegacyCopy()=runBlocking { fixture { f ->
+        val h=f.model.prepareObserved(f.request("original private review",100),ObservedEditorPurpose.EDITABLE_DRAFT).ok()
+        val id=f.model.documents.value.getValue(h).draft!!
+        val prepared=f.model.prepareObservedSave(h,SavePolicy.EXPLICIT_NON_ATOMIC_RISK,f.consent(id)).ok()
+        val copies=f.model.privateInputCopies(h).ok()
+        assertEquals(listOf(prepared.input.id),copies.map{it.inputId})
+        val review=f.model.reviewPrivateInputCopy(h,prepared.input.id).ok()
+        assertEquals(FailureCode.UNSUPPORTED,review.refusal!!.code)
+        assertEquals(FailureCode.UNSUPPORTED,(f.model.discardPrivateInputCopy(review,Instant.EPOCH,true) as Outcome.Failed).failure.code)
+        assertEquals(PrivateInputPhase.PREPARED,f.runtime.withServices{editor.privateInputLedger().single().phase})
+        assertEquals(SaveState.PREPARED,f.model.documents.value.getValue(h).save!!.state)
+        f.model.close(h)
+        assertTrue(f.model.discardPrivateInputCopy(review,Instant.EPOCH,true) is Outcome.Failed)
+        assertTrue(f.runtime.withServices{files.jobs().ok().isEmpty()})
+    } }
+
 }

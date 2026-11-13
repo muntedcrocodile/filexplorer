@@ -386,12 +386,15 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
         val own=PrivateInputDispositionReceipt(authority.input.id,authority.draft,authority.input.bytes,authority.input.digest,
             receipt.acceptedAt,receipt.completedAt,PrivateInputDispositionAck.PRIVATE_ALIAS_UNLINKED_AND_NAMESPACE_SYNCED)
         retainInputAuthority(authority.disposed(own))
+        finishPrivateDispositionRecord(authority)
+        return own
+    }
+    private suspend fun finishPrivateDispositionRecord(authority:EditorInputAuthority){
         val record=load(authority.draft)
         if(record.save?.input?.id==authority.input.id)commit(record.copy(save=null))
         preparedObserved.entries.filter{it.value.attempt.input.id==authority.input.id}.forEach{(token,prepared)->
             preparedObserved.remove(token,prepared);ownedInputs.remove(token);inputFailures.remove(token)
         }
-        return own
     }
     suspend fun discardPrivateInput(review:PrivateInputDispositionReview,choice:ExplicitPrivateInputDiscard):Outcome<PrivateInputDispositionReceipt> = operation {
         if(review.issuer!==saveIssuer||inputReviews[review.token]!==review)fail(FailureCode.CHANGED,"Private input review belongs to another or expired owner")
@@ -414,7 +417,7 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
      * or reconstructs a managed admission from persisted lookup metadata. */
     suspend fun reconcilePrivateInputDisposition(inputId:String):Outcome<PrivateInputDispositionReceipt> = operation {
         val authority=store.inputAuthority(inputId) ?: fail(FailureCode.NOT_FOUND,"Private input authority is unavailable")
-        authority.disposition?.let{return@operation it}
+        authority.disposition?.let{receipt->withContext(NonCancellable){finishPrivateDispositionRecord(authority)};return@operation receipt}
         if(authority.phase!=PrivateInputPhase.DISPOSING)fail(FailureCode.UNSUPPORTED,"No original durable private disposition intent")
         val ref=authority.input.managedRef ?: fail(FailureCode.UNSUPPORTED,"Legacy private input has no managed receipt lookup")
         val receipt=workspace.inspectManagedInputDiscard(ref).get()

@@ -24,6 +24,7 @@ class EditorScreenModel(private val runtimeOwner:ApplicationRuntimeOwner) {
  private val shutdownMutex=Mutex();private var shutdownFailed=false
  private val acquisition=Mutex()
  private val lock=Any();private val entries=linkedMapOf<EditorDocumentHandle,Entry>();private var opening=0
+ private val privateCopyReviews=linkedMapOf<String,EditorPrivateCopyReview>()
  private val mutable=MutableStateFlow<Map<EditorDocumentHandle,EditorDocumentState>>(emptyMap())
  val documents:StateFlow<Map<EditorDocumentHandle,EditorDocumentState>> = mutable.asStateFlow()
  private data class Task(val work:suspend()->Unit,val done:CompletableDeferred<Unit>?=null,val cancelOnShutdown:Boolean=false)
@@ -205,6 +206,51 @@ class EditorScreenModel(private val runtimeOwner:ApplicationRuntimeOwner) {
   },cancelOnShutdown=true)
   if(!tasks.trySend(task).isSuccess)return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Editor action queue is full"))
   return reply.await() // cancellation detaches caller only; actual prepared owner remains registered
+ }
+ /** Original document/runtime only. Caller cancellation detaches its reply while the
+  * Application task and actual engine disposition remain retained. */
+ private suspend fun <T> privateCopyAction(handle:EditorDocumentHandle,action:suspend RuntimeServices.(Entry)->T):Outcome<T>{
+  if(disposed)return Outcome.Failed(Failure(FailureCode.DISCONNECTED,"Editor screen owner closed"))
+  val reply=CompletableDeferred<Outcome<T>>()
+  val task=Task(work={
+   var current:Entry?=null
+   try{
+    val e=entry(handle);current=e
+    if(disposed||e.state.closed)throw ScreenFailure(Failure(FailureCode.DISCONNECTED,"Original document/runtime is closed"))
+    if(e.state.rejectedBuffer!=null)throw ScreenFailure(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Resolve retained native edits before private-copy disposition"))
+    update(e){it.copy(busy=true)}
+    val result=e.runtime.withServices{action(e)}
+    update(e){it.copy(busy=false)};reply.complete(Outcome.Success(result))
+   }catch(error:Throwable){current?.let{fail(it,error)};reply.complete(Outcome.Failed(if(error is ScreenFailure)error.failure else Failure(FailureCode.IO,"Private-copy operation needs attention; original custody retained")))}
+  })
+  if(!tasks.trySend(task).isSuccess)return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Editor action queue is full"))
+  return reply.await()
+ }
+ suspend fun privateInputCopies(handle:EditorDocumentHandle):Outcome<List<PrivateInputFacts>> = privateCopyAction(handle){e->
+  val draft=e.draft ?: throw ScreenFailure(Failure(FailureCode.UNSUPPORTED,"Viewer has no private save copies"))
+  java.util.Collections.unmodifiableList(editor.privateInputLedger().filter{it.draft==draft}.take(64))
+ }
+ suspend fun reviewPrivateInputCopy(handle:EditorDocumentHandle,inputId:String):Outcome<EditorPrivateCopyReview> = privateCopyAction(handle){e->
+  val actual=editor.reviewPrivateInputDisposition(inputId).ok()
+  if(actual.facts.draft!=e.draft)throw ScreenFailure(Failure(FailureCode.CHANGED,"Private copy belongs to another document"))
+  val review=EditorPrivateCopyReview(this@EditorScreenModel,handle,actual)
+  synchronized(lock){if(privateCopyReviews.size>=16)privateCopyReviews.remove(privateCopyReviews.keys.first());privateCopyReviews[review.token]=review}
+  review
+ }
+ suspend fun discardPrivateInputCopy(review:EditorPrivateCopyReview,acceptedAt:java.time.Instant,acceptLoss:Boolean):Outcome<PrivateInputDispositionReceipt> = privateCopyAction(review.handle){e->
+  synchronized(lock){if(review.owner!==this@EditorScreenModel||privateCopyReviews[review.token]!==review)throw ScreenFailure(Failure(FailureCode.CHANGED,"Private-copy review is stale or foreign"))}
+  val receipt=editor.discardPrivateInput(review.actual,ExplicitPrivateInputDiscard(acceptedAt,acceptLoss)).ok()
+  synchronized(lock){privateCopyReviews.remove(review.token)}
+  if(e.preparedSave?.inputId==receipt.inputId){e.preparedSave=null;e.admission=null;update(e){it.copy(preparedSave=null,admission=null)}}
+  val state=editor.snapshot(requireNotNull(e.draft)).ok();project(e,state,window(state,e.state.window.start.toInt()))
+  receipt
+ }
+ suspend fun reconcilePrivateInputCopy(handle:EditorDocumentHandle,inputId:String):Outcome<PrivateInputDispositionReceipt> = privateCopyAction(handle){e->
+  val facts=editor.privateInputLedger().singleOrNull{it.inputId==inputId&&it.draft==e.draft}
+   ?: throw ScreenFailure(Failure(FailureCode.CHANGED,"Private copy belongs to another document"))
+  val receipt=editor.reconcilePrivateInputDisposition(facts.inputId).ok()
+  if(e.preparedSave?.inputId==receipt.inputId){e.preparedSave=null;e.admission=null;update(e){it.copy(preparedSave=null,admission=null)}}
+  val state=editor.snapshot(requireNotNull(e.draft)).ok();project(e,state,window(state,e.state.window.start.toInt()));receipt
  }
  fun dispatch(action:EditorAction):Boolean{
   if(disposed)return false

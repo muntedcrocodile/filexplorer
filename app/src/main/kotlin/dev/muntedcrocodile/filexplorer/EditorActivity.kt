@@ -63,6 +63,7 @@ class EditorActivity:Activity(){
   newline.onItemSelectedListener=object:AdapterView.OnItemSelectedListener{override fun onNothingSelected(parent:AdapterView<*>?){};override fun onItemSelected(parent:AdapterView<*>?,view:View?,position:Int,id:Long){if(!rendering&&position>0)safe{val h=handle;val chosen=Newline.entries[position-1];if(h!=null)AlertDialog.Builder(this@EditorActivity).setTitle("Explicit newline conversion").setMessage("Convert every original terminator to ${chosen.name}? This changes draft bytes; no save is submitted.").setNegativeButton("Preserve original",null).setPositiveButton("Convert draft"){_,_->action(EditorAction.Newlines(h,chosen))}.show().also(::track)}}}
   foot.addView(encoding);foot.addView(newline);save=control("Save (atomic)"){safe{handle?.let{action(EditorAction.Save(it))}}}.apply{tag="editor_save"};foot.addView(save)
   weaker=control("Explicit non-atomic choice…"){safe{explicitSave()}};foot.addView(weaker)
+  foot.addView(control("Private recovery copies…"){safe{privateCopies()}}.apply{tag="editor_private_copies"})
   foot.addView(control("Reopen with explicit content budget…"){safe{reopen()}});sheet.full(foot)
   status=label(size=9.5f,tone=R.color.wrap_muted).apply{tag="editor_status"};sheet.full(status)
   sheet.setOnApplyWindowInsetsListener{view,insets->val bars=insets.getInsets(WindowInsets.Type.systemBars()or WindowInsets.Type.displayCutout()or WindowInsets.Type.ime());view.setPadding(dp(10)+bars.left,dp(7)+bars.top,dp(10)+bars.right,dp(7)+bars.bottom);insets};setContentView(sheet);sheet.requestApplyInsets()
@@ -112,6 +113,47 @@ class EditorActivity:Activity(){
    if(s.observed!=null&&s.save?.state==SaveState.COMPLETED)status.append(" · verified bytes only; publication durability NOT_CONFIRMED; recovery input retained")
    if(lastLease!=s.window.lease){lastLease=s.window.lease;buffer.invalidate()}
   }finally{rendering=false}
+ }
+ private fun privateCopies(){
+  val h=handle?:return
+  io.launch{val result=model.privateInputCopies(h);main.post{
+   if(isDestroyed||isFinishing)return@post
+   when(result){
+    is Outcome.Failed->warning.text="${result.failure.code}: ${result.failure.message}"
+    is Outcome.Success->{val copies=result.value
+     if(copies.isEmpty()){warning.text="No recorded private recovery copies for this draft";return@post}
+     AlertDialog.Builder(this@EditorActivity).setTitle("Private recovery copies")
+      .setItems(copies.map{"${it.inputId.take(8)} · ${it.expectedBytes} bytes · ${it.phase}"}.toTypedArray()){_,index->
+       val chosen=copies[index]
+       if(chosen.phase==PrivateInputPhase.DISPOSING){
+        io.launch{val acknowledged=model.reconcilePrivateInputCopy(h,chosen.inputId);main.post{if(!isDestroyed)warning.text=when(acknowledged){is Outcome.Success->"Acknowledged private-copy disposition; draft retained";is Outcome.Failed->"${acknowledged.failure.code}: ${acknowledged.failure.message}"}}}
+       }else if(chosen.phase==PrivateInputPhase.DISPOSED){warning.text="Private-copy disposition already acknowledged"}
+       else reviewPrivateCopy(h,chosen.inputId)
+      }.setNegativeButton("Keep copies",null).show().also(::track)
+    }
+   }
+  }}
+ }
+ private fun reviewPrivateCopy(h:EditorDocumentHandle,inputId:String){
+  io.launch{val result=model.reviewPrivateInputCopy(h,inputId);main.post{
+   if(isDestroyed||isFinishing)return@post
+   when(result){
+    is Outcome.Failed->warning.text="${result.failure.code}: ${result.failure.message}"
+    is Outcome.Success->{val review=result.value;val facts=review.facts
+     val message="Recovery copy ${facts.inputId.take(8)}: ${facts.expectedBytes} bytes\nSHA256 ${facts.expectedDigest.hex}\n"+
+      if(review.refusal!=null)"${review.refusal!!.code}: ${review.refusal!!.message}" else
+       "${review.eligibility}. Destination durability: ${review.destinationDurability?:"no submitted destination"}.\n"+
+       "Discarding this private copy permanently removes these recovery bytes. The draft text and any later edits remain."
+     val box=CheckBox(this@EditorActivity).apply{text="I accept losing this recovery copy, including when destination durability is NOT_CONFIRMED";setTextColor(color(R.color.wrap_fg));textSize=11f}
+     val builder=AlertDialog.Builder(this@EditorActivity).setTitle("Review recovery-copy discard").setMessage(message).setNegativeButton("Keep copy",null)
+     if(review.refusal==null)builder.setView(box).setPositiveButton("Discard this recovery copy"){_,_->
+      io.launch{val discarded=model.discardPrivateInputCopy(review,java.time.Instant.now(),box.isChecked);main.post{if(!isDestroyed)warning.text=when(discarded){is Outcome.Success->"Private recovery-copy disposition acknowledged; draft retained";is Outcome.Failed->"${discarded.failure.code}: ${discarded.failure.message}"}}}
+     }
+     val dialog=builder.show();track(dialog)
+     if(review.refusal==null){dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled=false;box.setOnCheckedChangeListener{_,checked->dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled=checked}}
+    }
+   }
+  }}
  }
  private fun explicitSave(){
   val selected=state?:return;val prepared=selected.preparedSave

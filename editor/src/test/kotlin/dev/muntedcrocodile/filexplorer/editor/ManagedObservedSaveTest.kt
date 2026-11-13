@@ -51,6 +51,7 @@ class ManagedObservedSaveTest {
         val authorities=mutableMapOf<String,EditorInputAuthority>()
         var forgetAdmission=false
         var loseDisposedLedgerAck=false
+        var loseDisposedDraftAck=false
         var draft:DraftId by kotlin.properties.Delegates.notNull()
         suspend fun open() {
             var held:ManagedContentCatalogSession?=null
@@ -61,6 +62,10 @@ class ManagedObservedSaveTest {
             }))
             files=OwnedReadDiskWorkspace(disk,BackendFileWorkspace(registry,engine)).apply { reportAccess=false }
             store=object:DraftStore by actualDrafts {
+                override suspend fun commit(record:DraftRecord){
+                    if(loseDisposedDraftAck&&record.save==null&&authorities.values.any{it.phase==PrivateInputPhase.DISPOSED})throw java.io.IOException("Controlled disposed draft-clear acknowledgement loss")
+                    actualDrafts.commit(record)
+                }
                 override suspend fun stageOwned(bytes:ByteArray,retain:(OwnedEditorInput)->Unit):PrivateEditorInput {
                     val id=UUID.randomUUID().toString()
                     var state=EditorInputSnapshot(id,EditorInputPhase.PREPARING,bytes.size.toLong(),null,false,null)
@@ -184,6 +189,22 @@ class ManagedObservedSaveTest {
             assertEquals(PrivateInputPhase.DISPOSED,f.authorities[id]!!.phase)
             assertEquals("old text",Files.readString(f.target));assertEquals(0,f.genericPrivateCalls)
         } finally { f.close() }
+    }
+
+    @Test fun acknowledgedDeletionWithLostDraftClearResumesMetadataOnly()=runBlocking {
+        val f=Fixture();f.open()
+        try{
+            val prepared=f.editor.prepareObservedSave(f.draft,SavePolicy.EXPLICIT_NON_ATOMIC_RISK,f.choice()).ok()
+            val id=prepared.attempt.input.id;val review=f.editor.reviewPrivateInputDisposition(id).ok()
+            f.loseDisposedDraftAck=true
+            assertTrue(f.editor.discardPrivateInput(review,ExplicitPrivateInputDiscard(Instant.EPOCH,true)) is Outcome.Failed)
+            assertEquals(PrivateInputPhase.DISPOSED,f.authorities[id]!!.phase)
+            assertNotNull(f.actualDrafts.load(f.draft)!!.save)
+            f.loseDisposedDraftAck=false;f.editor=EditorService(f.files,f.store)
+            f.editor.reconcilePrivateInputDisposition(id).ok()
+            assertNull(f.editor.snapshot(f.draft).ok().save)
+            assertEquals("old text",Files.readString(f.target));assertEquals(0,f.genericPrivateCalls)
+        }finally{f.close()}
     }
 
 }
