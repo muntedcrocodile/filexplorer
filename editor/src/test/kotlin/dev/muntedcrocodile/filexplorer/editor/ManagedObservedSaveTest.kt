@@ -52,6 +52,10 @@ class ManagedObservedSaveTest {
         var forgetAdmission=false
         var loseDisposedLedgerAck=false
         var loseDisposedDraftAck=false
+        var loseStageReply=false
+        val originalPreparations=java.util.IdentityHashMap<OwnedEditorInput,ManagedInputPreparation>()
+        val originalStageInputs=java.util.IdentityHashMap<OwnedEditorInput,PrivateEditorInput>()
+        val originalStageDigests=java.util.IdentityHashMap<OwnedEditorInput,Digest>()
         var draft:DraftId by kotlin.properties.Delegates.notNull()
         suspend fun open() {
             var held:ManagedContentCatalogSession?=null
@@ -70,12 +74,23 @@ class ManagedObservedSaveTest {
                     val id=UUID.randomUUID().toString()
                     var state=EditorInputSnapshot(id,EditorInputPhase.PREPARING,bytes.size.toLong(),null,false,null)
                     val owner=object:OwnedEditorInput { override fun snapshot()=state }
+                    originalStageDigests[owner]=sha(bytes)
                     retain(owner) // Actual composite before native preparation/task/CREATE.
-                    val actual=files.prepareManagedInput(bytes) {}.ok()
+                    val actual=files.prepareManagedInput(bytes) {originalPreparations[owner]=it}.ok()
                     val input=PrivateEditorInput(id,actual.seal.source.location,sha(bytes),bytes.size.toLong(),actual.seal.ref)
                     prepared[id]=actual;inputs[id]=input
+                    originalStageInputs[owner]=input
                     state=state.copy(phase=EditorInputPhase.SEALED,input=input)
+                    if(loseStageReply)throw CancellationException("Lost original observed staging result")
                     return input
+                }
+                override suspend fun recoverOwnedInput(original:OwnedEditorInput,retain:(PrivateEditorInput)->Unit):Outcome<Unit> {
+                    val preparation=originalPreparations[original]?:return Outcome.Failed(Failure(FailureCode.CHANGED,"Foreign stage owner"))
+                    return files.recoverPreparedManagedInput(preparation){cap->
+                        val input=checkNotNull(originalStageInputs[original]);check(prepared[input.id]===cap)
+                        check(cap.seal.sha256==originalStageDigests[original]!!.hex&&cap.seal.sizeBytes==input.bytes)
+                        retain(input)
+                    }
                 }
                 override fun managedInput(input:PrivateEditorInput)=if(forgetAdmission)null else prepared[input.id]?.also { require(inputs[input.id]==input) }
                 override suspend fun validate(input:PrivateEditorInput) {
@@ -105,6 +120,30 @@ class ManagedObservedSaveTest {
             editor.close();engine.shutdown();gate.closeAndJoin().ok()
             root.toFile().deleteRecursively()
         }
+    }
+    @Test fun cancelledObservedPreparationRetainsOriginalChoiceAndOnlyQualifiesExplicitNeverAdmittedDiscard()=runBlocking {
+        val f=Fixture();f.open()
+        try{
+            val original=f.editor.snapshot(f.draft).ok();val selected=f.choice()
+            val mutable=selected.sources.toMutableList();val choice=selected.copy(sources=mutable)
+            f.loseStageReply=true
+            try{f.editor.prepareObservedSave(f.draft,SavePolicy.EXPLICIT_NON_ATOMIC_RISK,choice);fail()}catch(_:CancellationException){}
+            mutable.clear()
+            val owner=f.editor.inputPreparationAttention(f.draft).single()
+            val recovered=f.editor.recoverInputPreparation(owner.id).ok()
+            val authority=f.authorities.getValue(recovered.inputId)
+            assertFalse(authority.isStrong);assertEquals(selected,authority.authorization.consent)
+            assertEquals(original.observedOrigin!!.read,authority.opening) // Persisted receipt facts, not the opaque live reader.
+            assertTrue(f.editor.preparedObservedSaves().isEmpty());assertNull(f.editor.snapshot(f.draft).ok().save)
+            assertTrue(f.engine.jobs().ok().isEmpty());assertEquals(1,f.files.opens);assertEquals("old text",Files.readString(f.target))
+            val review=f.editor.reviewPrivateInputDisposition(recovered.inputId).ok()
+            assertTrue(review.neverInvokedByThisService);assertNull(review.refusal)
+            assertEquals(ManagedDiscardEligibility.NEVER_ADMITTED,review.eligibility)
+            f.editor.discardPrivateInput(review,ExplicitPrivateInputDiscard(Instant.EPOCH,true)).ok()
+            assertEquals(PrivateInputPhase.DISPOSED,f.authorities.getValue(recovered.inputId).phase)
+            assertEquals(original,f.editor.snapshot(f.draft).ok());assertEquals(0,f.genericPrivateCalls)
+            assertTrue(f.editor.inputPreparationAttention(f.draft).isEmpty())
+        }finally{f.close()}
     }
     @Test fun originalManagedInputUsesAtomicJobAdmissionWithoutGenericPrivateInspectOrRead()=runBlocking {
         val f=Fixture();f.open()

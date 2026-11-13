@@ -15,7 +15,7 @@ import java.util.UUID
  * store retaining original input references, not proof of App draft persistence. */
 class ManagedStrongSaveTest {
     private fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error(failure.toString())}
-    private inner class Fixture(val loseReply:Boolean=false,val refuseBeforeAdmission:Boolean=false) {
+    private inner class Fixture(val loseReply:Boolean=false,val refuseBeforeAdmission:Boolean=false,val loseStageReply:Boolean=false,var loseRecoveryReply:Boolean=false) {
         val root=Files.createTempDirectory("managed-strong-editor-")
         val privateRoot=Files.createDirectory(root.resolve("private"))
         val user=Files.createDirectory(root.resolve("user"))
@@ -45,24 +45,38 @@ class ManagedStrongSaveTest {
         val records=HashMap<DraftId,DraftRecord>()
         val inputs=IdentityHashMap<PrivateEditorInput,PreparedManagedInput>()
         val authorities=HashMap<String,EditorInputAuthority>()
+        private inner class StageOwner(val count:Long,val digest:Digest):OwnedEditorInput {
+            val id=UUID.randomUUID().toString()
+            var original:ManagedInputPreparation?=null
+            var input:PrivateEditorInput?=null
+            override fun snapshot():EditorInputSnapshot {
+                val state=original?.snapshot()
+                return EditorInputSnapshot(id,if(input!=null&&state?.phase==ManagedPreparationPhase.SEALED)EditorInputPhase.SEALED else EditorInputPhase.PREPARING,
+                    count,input,false,state?.failure)
+            }
+        }
+        private val staging=IdentityHashMap<OwnedEditorInput,StageOwner>()
         val store=object:DraftStore {
             override suspend fun ids()=records.keys.toList()
             override suspend fun load(id:DraftId)=records[id]
             override suspend fun commit(record:DraftRecord){records[record.id]=record}
             override suspend fun stage(bytes:ByteArray):PrivateEditorInput=error("Strong saves require original owned staging")
             override suspend fun stageOwned(bytes:ByteArray,retain:(OwnedEditorInput)->Unit):PrivateEditorInput {
-                var original:ManagedInputPreparation?=null;var input:PrivateEditorInput?=null
-                val id=UUID.randomUUID().toString()
-                val owner=object:OwnedEditorInput {
-                    override fun snapshot():EditorInputSnapshot {
-                        val state=original?.snapshot()
-                        return EditorInputSnapshot(id,if(input!=null&&state?.phase==ManagedPreparationPhase.SEALED)EditorInputPhase.SEALED else EditorInputPhase.PREPARING,
-                            bytes.size.toLong(),input,false,state?.failure)
-                    }
+                val owner=StageOwner(bytes.size.toLong(),sha(bytes));staging[owner]=owner
+                val cap=files.prepareManagedInput(bytes){actual->owner.original=actual;retain(owner)}.ok()
+                val input=PrivateEditorInput(owner.id,cap.seal.source.location,owner.digest,owner.count,cap.seal.ref)
+                    .also{owner.input=it;inputs[it]=cap}
+                if(loseStageReply)throw CancellationException("lost original staged result")
+                return input
+            }
+            override suspend fun recoverOwnedInput(original:OwnedEditorInput,retain:(PrivateEditorInput)->Unit):Outcome<Unit> {
+                val owner=staging[original]?:return Outcome.Failed(Failure(FailureCode.CHANGED,"Foreign actual stage owner"))
+                val result=files.recoverPreparedManagedInput(checkNotNull(owner.original)){cap->
+                    check(cap.seal.sha256==owner.digest.hex&&cap.seal.sizeBytes==owner.count)
+                    val input=checkNotNull(owner.input);check(inputs[input]===cap);retain(input)
                 }
-                val cap=files.prepareManagedInput(bytes){actual->original=actual;retain(owner)}.ok()
-                return PrivateEditorInput(id,cap.seal.source.location,sha(bytes),bytes.size.toLong(),cap.seal.ref)
-                    .also{input=it;inputs[it]=cap}
+                if(loseRecoveryReply){loseRecoveryReply=false;throw CancellationException("lost original recovery delivery")}
+                return result
             }
             override fun supportsInputLedger()=true
             override suspend fun recordInputAuthority(authority:EditorInputAuthority){
@@ -178,6 +192,48 @@ class ManagedStrongSaveTest {
             assertEquals(PrivateInputPhase.DISPOSED,f.authorities[input.id]!!.phase)
             assertNull(f.editor.snapshot(f.draft).ok().save);assertEquals("original",Files.readString(f.target))
             assertEquals(0,f.genericPrivate);assertEquals(1,f.submits)
+            f.inputs.clear()
+        }finally{f.close()}
+    }
+    @Test fun cancelledNativeStageRecoversOriginalContextForExplicitDiscardWithoutResubmitOrDraftRewrite()=runBlocking {
+        val f=Fixture(loseStageReply=true);f.open()
+        try{
+            val original=f.editor.snapshot(f.draft).ok()
+            try{f.editor.save(f.draft,SavePolicy.EXPLICIT_NON_ATOMIC_RISK);fail("Lost staging delivery")}
+            catch(_:CancellationException){}
+            assertEquals(0,f.submits);assertTrue(f.engine.jobs().ok().isEmpty())
+            val owner=f.editor.inputPreparationAttention(f.draft).single()
+            val newer=f.editor.edit(f.draft,TextRange(0,original.text.length),"newer unsaved text").ok()
+            val recovered=f.editor.recoverInputPreparation(owner.id).ok()
+            assertEquals(original.revision,recovered.draftRevision)
+            assertEquals(sha(original.text.toByteArray()),recovered.expectedDigest)
+            assertEquals(PrivateInputPhase.PREPARED,recovered.phase)
+            assertEquals(newer,f.editor.snapshot(f.draft).ok())
+            assertEquals(recovered,f.editor.recoverInputPreparation(owner.id).ok())
+            assertEquals(FailureCode.NOT_FOUND,(f.editor.recoverInputPreparation("foreign owner") as Outcome.Failed).failure.code)
+            val review=f.editor.reviewPrivateInputDisposition(recovered.inputId).ok()
+            assertEquals(ManagedDiscardEligibility.NEVER_ADMITTED,review.eligibility);assertNull(review.refusal)
+            f.editor.discardPrivateInput(review,ExplicitPrivateInputDiscard(Instant.EPOCH,true)).ok()
+            assertEquals(PrivateInputPhase.DISPOSED,f.editor.privateInputLedger().single().phase)
+            assertEquals(newer,f.editor.snapshot(f.draft).ok());assertEquals("original",Files.readString(f.target))
+            assertEquals(0,f.submits);assertEquals(0,f.genericPrivate);assertTrue(f.engine.jobs().ok().isEmpty())
+            assertTrue(f.editor.inputPreparationAttention(f.draft).isEmpty());f.inputs.clear()
+        }finally{f.close()}
+    }
+    @Test fun lostRecoveryCallbackDeliveryRetainsSameOriginalNativeInputUntilExplicitQualification()=runBlocking {
+        val f=Fixture(loseStageReply=true,loseRecoveryReply=true);f.open()
+        try{
+            try{f.editor.save(f.draft,SavePolicy.EXPLICIT_NON_ATOMIC_RISK);fail()}catch(_:CancellationException){}
+            val owner=f.editor.inputPreparationAttention(f.draft).single()
+            val actual=f.inputs.keys.single()
+            try{f.editor.recoverInputPreparation(owner.id);fail()}catch(_:CancellationException){}
+            assertTrue(f.authorities.isEmpty());assertEquals(1,f.inputs.size);assertSame(actual,f.inputs.keys.single())
+            assertEquals(1,f.engine.managedInputs().ok().size);assertEquals(0,f.submits)
+            val recovered=f.editor.recoverInputPreparation(owner.id).ok()
+            assertEquals(actual.id,recovered.inputId);assertSame(actual,f.inputs.keys.single())
+            val review=f.editor.reviewPrivateInputDisposition(recovered.inputId).ok()
+            f.editor.discardPrivateInput(review,ExplicitPrivateInputDiscard(Instant.EPOCH,true)).ok()
+            assertEquals(0,f.genericPrivate);assertEquals(0,f.submits);assertEquals("original",Files.readString(f.target))
             f.inputs.clear()
         }finally{f.close()}
     }
