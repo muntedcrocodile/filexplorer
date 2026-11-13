@@ -34,6 +34,11 @@ internal class CanonicalIoOwners(private val backendId: String, private val regi
     private val owners = IdentityHashMap<Owner, Unit>()
     private val effects = LinkedHashMap<OwnedIoOwnerId, CanonicalEffectFact>()
     private val issuer = Any()
+    /** Negative precheck before any backend-global NonCancellable/join. Absence grants
+     * no retirement authority: the backend must still settle SAME actual private owners. */
+    suspend fun globalRetirementRefusal(): Failure? =
+        if(currentCoroutineContext()[CanonicalProducer]?.deniesManager(issuer)==true)
+            Failure(FailureCode.AMBIGUOUS_OUTCOME,"Canonical producer cannot retire its backend") else null
     fun reserve(request: CanonicalIoRequest): Outcome<CanonicalIoOwner> {
         val original = try { request.owned() } catch (_: Exception) {
             return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Invalid bounded canonical request"))
@@ -159,10 +164,11 @@ internal class CanonicalIoOwners(private val backendId: String, private val regi
         }
         override suspend fun <T> call(produce: suspend CanonicalIoProducer.() -> T): T = calls.withLock {
             currentCoroutineContext().ensureActive()
+            val negative = CanonicalProducer.issued(issuer, this, currentCoroutineContext()[CanonicalProducer])
             val producer = Producer()
             val actual = synchronized(state) {
                 check(phase in setOf(ObservedReadState.OPENING, ObservedReadState.OPEN)) { "Canonical owner stopped" }
-                scope.async(start = CoroutineStart.LAZY) {
+                scope.async(context = negative, start = CoroutineStart.LAZY) {
                     try {
                         synchronized(state) { check(phase !in setOf(ObservedReadState.CLOSING, ObservedReadState.CLOSE_FAILED, ObservedReadState.CLOSED)) }
                         coroutineScope { producer.produce() }
@@ -205,6 +211,10 @@ internal class CanonicalIoOwners(private val backendId: String, private val regi
         }
         @OptIn(ExperimentalCoroutinesApi::class)
         suspend fun retire(): Outcome<CanonicalIoRetirement> {
+            if(currentCoroutineContext()[CanonicalProducer]?.deniesOwner(this)==true) {
+                signalClose()
+                return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Canonical producer cannot join its actual dependency"))
+            }
             // Check BEFORE NonCancellable changes the Job context. Joining from the
             // actual producer (or one of its children) would wait on that same task.
             val actual = synchronized(state) { task }
