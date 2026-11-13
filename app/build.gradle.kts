@@ -84,6 +84,10 @@ dependencies {
 
 // Host-only JNI for actual private-gate/storage regressions, never Android execution.
 tasks.withType<Test>().configureEach {
+    // Fault-injection classes intentionally retain process-wide root claims after
+    // unknown cleanup. Only ending that test process clears its logical custody;
+    // a following class must not reset/force-release it to acquire a new root.
+    forkEvery = 1
     dependsOn(":storage:compileNoReplaceHost")
     jvmArgs("-Djava.library.path=${project(":storage").layout.buildDirectory.dir("native-host").get().asFile.absolutePath}")
 }
