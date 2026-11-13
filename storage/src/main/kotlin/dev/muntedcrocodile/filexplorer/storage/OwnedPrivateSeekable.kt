@@ -34,12 +34,16 @@ class OwnedPrivateSeekable internal constructor(private val producer: PrivateCon
     private var operation: Operation? = null
     private var aliasClosed = false
     private var before: DirectoryEntry? = null
+    private val codecs = ArrayList<PrivateCodecAcquisition>()
+    private var cleanupJob: CompletableJob? = null
+    private var cleanupTask: Deferred<*>? = null
+    private var cleanupOperation: Operation? = null
     private val operationKey = object : CoroutineContext.Key<Marker> {}
     private class Marker(key: CoroutineContext.Key<Marker>, val owner: OwnedPrivateSeekable) : AbstractCoroutineContextElement(key), NegativeRetirementContext
     private class Operation(val thread: Thread, val job: Job)
     init { namespace.member.gate.retainSeek(this) } // BEFORE any scope/task/native slot.
     fun snapshot(): PrivateSeekSnapshot = synchronized(lock) { PrivateSeekSnapshot(id, state, bytes, reads, seeks, unsupported) }
-    internal fun onOperationThread() = synchronized(lock) { operation?.thread === Thread.currentThread() }
+    internal fun onOperationThread() = synchronized(lock) { operation?.thread === Thread.currentThread() || cleanupOperation?.thread === Thread.currentThread() }
     private fun failed(message: String) = Failure(FailureCode.IO, message)
     private fun checkBounds() {
         if (stopped) throw CancellationException("Private codec operation aborted")
@@ -49,10 +53,62 @@ class OwnedPrivateSeekable internal constructor(private val producer: PrivateCon
         if (Thread.currentThread().isInterrupted) throw CancellationException("Private codec thread interrupted")
     }
     private fun aliasOperation(requireOpenAlias: Boolean = true) = synchronized(lock) {
+        if (cleanupOperation?.thread === Thread.currentThread())
+            throw IOException("Private codec cleanup has close-only authority")
         if (operation?.thread !== Thread.currentThread()) {
             unsupported = true; throw IOException("Private codec asynchronous/escaped channel use unsupported")
         }
         operation!!.job.ensureActive(); checkBounds(); if (requireOpenAlias) check(!aliasClosed)
+    }
+    fun beginCodecAcquisition(): PrivateCodecAcquisition {
+        aliasOperation(false)
+        return synchronized(lock) { require(codecs.size < 8); PrivateCodecAcquisition(this).also { codecs += it } }
+    }
+    internal fun captureCodec(ticket: PrivateCodecAcquisition, actual: Any, closeActual: () -> Unit) = synchronized(lock) {
+        // Capture immediately even if cancellation won since opaque constructor return.
+        require(operation?.thread === Thread.currentThread() && codecs.any { it === ticket })
+        check(ticket.actual == null && !ticket.attempted)
+        ticket.actual = actual; ticket.closer = closeActual
+    }
+    internal fun closeCodec(ticket: PrivateCodecAcquisition) {
+        aliasOperation(false)
+        synchronized(lock) { require(codecs.any { it === ticket }) }
+        closeCodecActual(ticket)
+    }
+    private fun closeCodecActual(ticket: PrivateCodecAcquisition) {
+        synchronized(lock) {
+            check(ticket.actual != null && ticket.closer != null)
+            if (ticket.confirmed) return
+            check(!ticket.attempted) { "Original codec close is unconfirmed; no retry" }
+            ticket.attempted = true
+        }
+        try { ticket.closer!!.invoke(); synchronized(lock) { ticket.confirmed = true } }
+        catch (primary: Throwable) { synchronized(lock) { ticket.failure = primary }; throw primary }
+    }
+    private suspend fun cleanupCodecs(): Boolean {
+        val negative = currentCoroutineContext().negativeRetirementContext()
+        var actual: Deferred<Boolean>? = null
+        try {
+            val job = SupervisorJob(); synchronized(lock) { cleanupJob = job }
+            val scope = CoroutineScope(job + Dispatchers.IO)
+            actual = scope.async(negative + Marker(operationKey, this), start = CoroutineStart.LAZY) {
+                val operation = Operation(Thread.currentThread(), currentCoroutineContext()[Job]!!)
+                synchronized(lock) { cleanupOperation = operation }
+                try {
+                    var known = true
+                    for (ticket in synchronized(lock) { codecs.toList() }) {
+                        if (synchronized(lock) { ticket.actual == null || ticket.closer == null || (ticket.attempted && !ticket.confirmed) }) { known = false; continue }
+                        try { closeCodecActual(ticket) } catch (_: Throwable) { known = false }
+                    }
+                    known
+                } finally { synchronized(lock) { cleanupOperation = null } }
+            }
+            synchronized(lock) { cleanupTask = actual }
+            actual.start(); return actual.await()
+        } catch (_: Throwable) { return false }
+        finally {
+            withContext(NonCancellable) { actual?.join(); synchronized(lock) { cleanupJob }?.let { it.cancel(); it.join() } }
+        }
     }
     /** Decoder/KDF work hooks call this INSIDE io, so actual owned-task abort and
      * original frozen deadline apply even between preads. Never a positive permit. */
@@ -167,15 +223,16 @@ class OwnedPrivateSeekable internal constructor(private val producer: PrivateCon
                 stopped = true; state = PrivateSeekState.CLOSING
             }
             abort()
+            var joined = true
             try { synchronized(lock) { scopeJob }?.let { it.cancel(); it.join() } }
-            catch (_: Throwable) { synchronized(lock) { unsupported = true } }
+            catch (_: Throwable) { joined = false }
             calls.withLock {
-                if (synchronized(lock) { unsupported }) {
-                    val reason = failed("Private codec foreign worker/join remains unconfirmed")
+                val codecsKnown = if (joined) cleanupCodecs() else false
+                val result = if (joined) resource.closeNow() else Outcome.Failed(failed("Actual codec operation join unconfirmed"))
+                if (result is Outcome.Failed || !codecsKnown || synchronized(lock) { unsupported }) {
+                    val reason = if (result is Outcome.Failed) result.failure else failed("Actual codec allocation/close remains unconfirmed")
                     synchronized(lock) { failed = reason; state = PrivateSeekState.CLOSE_FAILED }; return@withLock Outcome.Failed(reason)
                 }
-                val result = resource.closeNow()
-                if (result is Outcome.Failed) { synchronized(lock) { failed = result.failure; state = PrivateSeekState.CLOSE_FAILED }; return@withLock result }
                 try {
                     namespace.member.gate.retireSeek(this@OwnedPrivateSeekable)
                     synchronized(lock) { state = PrivateSeekState.CLOSED }; Outcome.Success(Unit)
@@ -186,4 +243,16 @@ class OwnedPrivateSeekable internal constructor(private val producer: PrivateCon
             }
         } }
     }
+}
+
+/** Actual once-only construction claim. Caller cannot construct one or treat absence
+ * of an object as no allocation. Throwable details remain private, never user logs. */
+class PrivateCodecAcquisition internal constructor(private val owner: OwnedPrivateSeekable) {
+    internal var actual: Any? = null
+    internal var closer: (() -> Unit)? = null
+    internal var attempted = false
+    internal var confirmed = false
+    internal var failure: Throwable? = null
+    fun capture(actual: Any, closeActual: () -> Unit) = owner.captureCodec(this, actual, closeActual)
+    fun closeCaptured() = owner.closeCodec(this)
 }
