@@ -76,6 +76,8 @@ class SftpNamespaceOwner internal constructor(private val routes:SshRouteAuthori
   fun constructionRetired()=owner.constructionRetired(this)
  }
  private val lock=Any();private val persistence=Any()
+ private class Factory(val actual:SftpWitnessFactory,val scope:Scope){var phase="OPENING"}
+ private val factories=IdentityHashMap<SftpWitnessFactory,Factory>()
  private val pendingUses=IdentityHashMap<PendingUse,PendingUse>()
  private val scopes=IdentityHashMap<SftpWitnessScope,Scope>();private val members=IdentityHashMap<Required,Required>();private val reports=IdentityHashMap<SftpNamespaceReport,Report>()
  // Bounded delivered local-publication history, never current namespace authority.
@@ -159,6 +161,29 @@ class SftpNamespaceOwner internal constructor(private val routes:SshRouteAuthori
    persist(s,null,NamespaceJournalPhase.SCOPE_HELD)
    synchronized(lock){s.phase="READY"};s
   }catch(e:Exception){synchronized(lock){s.phase="HELD_FAILURE"};throw e}
+ }}
+ /** Concrete factory issue is not App mapping authority. Actual App registry must
+  * resolve its own original helper/cohort; public issuer interfaces cannot mint that. */
+ suspend fun issueFactory(token:SftpWitnessScope):Outcome<SftpWitnessFactory> = withContext(Dispatchers.IO){result{
+  val s=scope(token)
+  val slot=synchronized(lock){
+   factories.values.firstOrNull{it.scope===s}?.also{check(it.phase=="READY")} ?: run{
+    check(scopes[s]===s&&s.phase=="READY"&&!poisoned&&factories.size<MAX_SCOPES)
+    Factory(SftpWitnessFactory.issued(this@SftpNamespaceOwner,s,s.profile),s).also{factories[it.actual]=it}
+   }
+  }
+  try{check(s);synchronized(lock){check(factories[slot.actual]===slot);slot.phase="READY"};slot.actual}
+  catch(primary:Throwable){synchronized(lock){slot.phase="HELD"};throw primary}
+ }}
+ internal fun requireFactory(factory:SftpWitnessFactory,token:SftpWitnessScope,profile:SftpProfile){
+  val s=synchronized(lock){val slot=factories[factory]?:throw IOException("Foreign namespace factory");check(slot.phase=="READY"&&slot.scope===token&&slot.scope.profile===profile);slot.scope}
+  factory.requireActive()
+  check(s)
+ }
+ internal suspend fun retireFactory(actual:SftpWitnessFactory):Outcome<Unit> = withContext(Dispatchers.IO){result{
+  val slot=synchronized(lock){factories[actual]?:throw IOException("Foreign namespace factory")}
+  actual.stopIfEmpty() // fences new reservations before removing the actual issuer member
+  synchronized(lock){check(factories[actual]===slot&&slot.phase=="READY");factories.remove(actual)};Unit
  }}
  /** Central backend allocator will call this only after its separately coordinated hook.
   * No IO/journal here. Actual admission is durably persisted inside beforeConnect. */
@@ -473,7 +498,7 @@ class SftpNamespaceOwner internal constructor(private val routes:SshRouteAuthori
   synchronized(lock){reports.remove(report);members.remove(r)};Unit}
  }}
  suspend fun releaseScope(token:SftpWitnessScope):Outcome<HelperReleaseDisposition> = withContext(Dispatchers.IO){result{
-  val s=scope(token);synchronized(lock){if(s.pending!=0||pendingUses.values.any{it.scope===s}||members.values.any{it.scopeToken===s})throw IOException("Namespace clients/outcomes hold scope");s.phase="RELEASING"}
+  val s=scope(token);synchronized(lock){if(s.pending!=0||pendingUses.values.any{it.scope===s}||members.values.any{it.scopeToken===s}||factories.values.any{it.scope===s})throw IOException("Namespace clients/outcomes hold scope");s.phase="RELEASING"}
   persist(s,null,NamespaceJournalPhase.SCOPE_RELEASED)
   val disposition=helpers.releaseHelper(checkNotNull(s.reference)).value()
   if(disposition==HelperReleaseDisposition.RELEASED_REFERENCE)synchronized(lock){scopes.remove(s)}

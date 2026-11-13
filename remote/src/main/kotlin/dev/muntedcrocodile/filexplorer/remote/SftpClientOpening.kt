@@ -18,6 +18,9 @@ internal class SftpClientOpenings(private val capacity: Int = 64) {
         if (members.size >= capacity) throw IOException("SFTP client opening capacity")
         SftpClientOpening().also { members[it] = it }
     }
+    internal fun requireMember(actual:SftpClientOpening) = synchronized(lock) {
+        check(members[actual]===actual) { "Foreign SFTP opening" }
+    }
     fun inspect(): List<SftpClientOpening.Facts> {
         val actual = synchronized(lock) { members.keys.toList() }
         return actual.map { it.snapshot() }
