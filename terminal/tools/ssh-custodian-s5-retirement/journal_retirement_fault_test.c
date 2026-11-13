@@ -3,7 +3,7 @@
  * Exact fixture native cleanup does not upgrade logical production custody. */
 #define _GNU_SOURCE
 #include "journal.h"
-#include "../ssh-custodian-s4-output/wire.h"
+#include "wire.h"
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>

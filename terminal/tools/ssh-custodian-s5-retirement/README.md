@@ -1,10 +1,10 @@
-# S5 consumed metadata retirement — journal checkpoint
+# S5 consumed metadata retirement
 
-Original authored Apache-2.0 additive source. This checkpoint implements the
-bounded ledger and actual private-filesystem journal operations. It is **not yet
-wired to the source actor's native-event, writer and queued-response reference
-fences**. It therefore does not enable service compaction, source continuity,
-`CUSTODIAN_V2`, namespace admission or an App feature. Prior S1/S2/S3/S4/H1/H2,
+Original authored Apache-2.0 additive source. The first checkpoint implemented the bounded ledger and actual private-filesystem
+journal operations. The additive actor integration now connects those operations
+to actual native-event, writer and queued-response reference fences. It enables
+metadata retirement in this standalone host selection, without source continuity
+after actor death, `CUSTODIAN_V2`, namespace admission or an App feature. Prior S1/S2/S3/S4/H1/H2,
 native7, TERM, binaries and evidence are unchanged.
 
 `retirement.c` maintains an issued ID, contiguous retired highwater and64-bit
@@ -28,8 +28,8 @@ allocate controls under copied prior identities.
 The trusted source actor must independently settle every original native-event,
 metadata-writer and queued-response reference before invoking retirement. This
 checkpoint does not infer that from phase, no references found in a caller DTO,
-no effect count, files, source PID or a client-supplied boolean. The actor integration
-is the next source change; these journal calls alone are not that proof.
+no effect count, files, source PID or a client-supplied boolean. The actor integration described in ACTOR.md supplies that separate proof; the
+journal calls alone are not it.
 
 For a valid retirement the original journal reads and validates the actual final
 record, publishes/forces/closes/atomically replaces the bounded retirement
@@ -44,8 +44,8 @@ uncertainty prevents intentional primary release. A directory-close failure also
 retains the exact attempted descriptor reference; final lock-close uncertainty is
 logical HELD and makes no claim that the kernel still holds a lock.
 
-The actual metadata writer will execute these operations outside the source actor,
-and acknowledge only the whole sequence. Pending/UNKNOWN/unconsumed entries never
+The actual metadata writer executes these operations outside the source actor,
+and acknowledges only the whole sequence. Pending/UNKNOWN/unconsumed entries never
 evict. A successful historical checkpoint cannot reconstruct a dead source or
 supply old native outcomes. No transcript or input bytes are recorded.
 
@@ -70,6 +70,7 @@ They do not prove actual source-actor reference settlement, native CD or client
 wire behavior. Faults are test-link wrappers only, never production switches.
 Owned fresh private roots and exact captured descriptors are deliberately cleaned
 up by the tests; such teardown does not issue a successful production retirement.
-No shell, AF_UNIX service, TCP, Docker, device, user server or target ABI execution
-occurs in this checkpoint. S4's separate34 real service cases are not claimed as
-coverage of this new journal selection.
+These five journal checks execute no shell/AF_UNIX service. The separate actor
+checks in ACTOR.md execute40 actual service cases against this new selection;
+S4 evidence is not substituted for them. No TCP, Docker, device, user server or
+target ABI execution occurs in either host selection.

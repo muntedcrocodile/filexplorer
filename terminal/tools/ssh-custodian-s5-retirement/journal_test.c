@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #define _GNU_SOURCE
 #include "journal.h"
-#include "../ssh-custodian-s4-output/wire.h"
+#include "wire.h"
 #include <assert.h>
 #include <fcntl.h>
 #include <stdio.h>

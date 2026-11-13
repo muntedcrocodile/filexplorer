@@ -4,7 +4,7 @@
 import argparse,hashlib,json,re,shutil,subprocess,sys
 from pathlib import Path
 sys.dont_write_bytecode=True
-HERE=Path(__file__).resolve().parent;ROOT=HERE.parents[2];BASE=HERE.parent/'ssh-custodian-s4-output'
+HERE=Path(__file__).resolve().parent;ROOT=HERE.parents[2];BASE=HERE
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def run(args):
  try:return subprocess.check_output([str(x) for x in args],text=True,stderr=subprocess.STDOUT,timeout=30)

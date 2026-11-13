@@ -1,0 +1,2183 @@
+{
+  "baseCommit": "d09165d654e6b244f9562a431aa3994a8d55d741",
+  "scope": "S5 actual original actor/native-event/packet/writer joint metadata retirement; unselected standalone host only",
+  "sourceInputs": {
+    "terminal/tools/ssh-custodian-s5-retirement/ACTOR.md": "23229e61acb3aa7467525444c5f83c4f60eaad2c3ed8bfb15dd1c0178c1ec407",
+    "terminal/tools/ssh-custodian-s5-retirement/PROVENANCE.json": "0e23dd9b92bcfe5fd4fdf043fd5b2bc3cfae6e2c45bbe57338dad03e07b6ef7c",
+    "terminal/tools/ssh-custodian-s5-retirement/README.md": "a488af8d347174712e9184646bed68fdf3a9cac0a3c87afcf090ab9bb5124506",
+    "terminal/tools/ssh-custodian-s5-retirement/attach.inc": "56c2503153a322d4b46ef0c351c8bf41e3527413870e81c131644319f9e282ca",
+    "terminal/tools/ssh-custodian-s5-retirement/attach_fault.c": "ad8acf5ecd67061373c462f021b85cdf7633d69fa5bccd919c11ee25646fb74e",
+    "terminal/tools/ssh-custodian-s5-retirement/bridge.c": "b4554c1d038302622bf6414b59cf30288830c31d5a0e210dfd28b42bad7c1810",
+    "terminal/tools/ssh-custodian-s5-retirement/build_actor_host.py": "9a19bf23eb54484b72badd8bec5e4d60b0e447fbf7a335e2ad90cee9f9fd3fe7",
+    "terminal/tools/ssh-custodian-s5-retirement/build_host.py": "60f52b5a3178220eada0ac7c7a3b6444591b37057b41e7b9f1b168b7d71f5a0a",
+    "terminal/tools/ssh-custodian-s5-retirement/control.inc": "b1b8ab4b1767b31c3f4ddadb9814a5b7ea2bc34edbe2dedc6a544e4fff1f2015",
+    "terminal/tools/ssh-custodian-s5-retirement/custodian.c": "00e895de65c2b9ea756db35c9a15b2e29388dee3a364ce2c714b595c8e06f9b3",
+    "terminal/tools/ssh-custodian-s5-retirement/journal.c": "c36042113d1ea5b1b1ff7cc23d8e977815d73e76b399a731b7886e1745a3b228",
+    "terminal/tools/ssh-custodian-s5-retirement/journal.h": "ec169402be8992823ff05d0a3bb307bd67cef9188ceaea285fed4453c4d41a78",
+    "terminal/tools/ssh-custodian-s5-retirement/journal_fault_test.c": "cab48e2d45a561dfd329b92fb67b9ae022d60a03ead459753b280d0c78b2dec9",
+    "terminal/tools/ssh-custodian-s5-retirement/journal_retirement_fault_test.c": "640c195c71ed2365f4286800667c0457fdba16c7b4233839f95eb3a45afdd0d6",
+    "terminal/tools/ssh-custodian-s5-retirement/journal_retirement_test.c": "3a10bc6c1d3a094f76c16b4360e8346832ac5133be6b9791b49d48b4cce5a70f",
+    "terminal/tools/ssh-custodian-s5-retirement/journal_test.c": "9a6f75828111f6bf8ada55d79229d4aa1344e4e54deeb13ad38a30f7cdbc8de3",
+    "terminal/tools/ssh-custodian-s5-retirement/output.c": "461699406ade6bc2358f44e11219ead6d235e65f12f591032f888328015c026e",
+    "terminal/tools/ssh-custodian-s5-retirement/output.h": "99b8ffdfa925503fd12e97864a676b1a34556bcbfd3cbeb7510005d06743e7b9",
+    "terminal/tools/ssh-custodian-s5-retirement/output.inc": "5d2b8ae23383d067081f159ba7fa9de6f54d8559c93e9ea362734f2805d1075b",
+    "terminal/tools/ssh-custodian-s5-retirement/output_test.c": "02da59ca88f302f139c65b44f443b78a87a31ae8cc20d61d8ba3c251f2265ecd",
+    "terminal/tools/ssh-custodian-s5-retirement/peer_fault.c": "f425678ebffa9b8d0eff30fe4cd0cf4bf452ac363baa12861d4a8ca5d73dc084",
+    "terminal/tools/ssh-custodian-s5-retirement/protocol_oracle.py": "1bb15d7b940baf944a240a5622761552d6d9274f760aac2f5a234ea4ca508d60",
+    "terminal/tools/ssh-custodian-s5-retirement/query.inc": "93187c7c038477a28f411d7feb519fdbeeebfd7b1855d318f5f628861a61c266",
+    "terminal/tools/ssh-custodian-s5-retirement/retire.inc": "72f19a3563acce6efb4dc687ebabe64e0b2520792353e2633ff2fdaf00bf01d7",
+    "terminal/tools/ssh-custodian-s5-retirement/retirement.c": "3029a8f5d99f5d406188ae6da1f3fe1b02f1ed05120d2d25a345f23b82d232db",
+    "terminal/tools/ssh-custodian-s5-retirement/retirement.h": "f256fbaf68de23012e1e7db8acb585b07584896925bd085774b8ce1a43d0f826",
+    "terminal/tools/ssh-custodian-s5-retirement/retirement_fault.c": "a830fbdc9d3ed4da8cd859d2ff20ac53832b11e857ff3ba6da58369997303bd9",
+    "terminal/tools/ssh-custodian-s5-retirement/retirement_test.c": "be86e945adbc5427439157b760c31c254dee6267f0ee793f4abfa741b440ef88",
+    "terminal/tools/ssh-custodian-s5-retirement/source.c": "2102fa3d19def655b9ecbffbe3a74db0b968079e372a6819af67f25fada33437",
+    "terminal/tools/ssh-custodian-s5-retirement/source.h": "49bb451493efae976c6aa7441d76dbb5c0a28f1085a5c5bf6c71688a18325167",
+    "terminal/tools/ssh-custodian-s5-retirement/wire.c": "6c8796ec66f08be92a4dd94607ff3ad2155e3408875086baa349154f49648279",
+    "terminal/tools/ssh-custodian-s5-retirement/wire.h": "b8582c19fff46be59230f68b30f670407092f6b8b0f9dbb29c21d6e539f3f9b1",
+    "terminal/tools/ssh-custodian-s5-retirement/wire_test.c": "c5429b47a76b68a019611fac9d737c26207b5da4089bfcce34402de3ccd8b8f9",
+    "terminal/tools/ssh-custodian-s5-retirement/writer.c": "c571138b91982a15a9d4c65199ae17445013f0e95b79f1cd56b31754e397e982",
+    "terminal/tools/ssh-custodian-s5-retirement/writer.h": "fb669309ebc87db48ebcf28e266df599dc9a1f7c49eab5e0eab1d83af184f0ad",
+    "terminal/tools/ssh-custodian-s5-retirement/writer_test.c": "14bc1f47f68e0cbf12f4f5f4968947522fda8daf047dc82749fab3e8ac54ca18"
+  },
+  "compiler": {
+    "path": "/usr/bin/x86_64-linux-gnu-gcc-14",
+    "sha256": "a23ecab8ff08f09ad8c80602c2c5df7f49e09c25905cb8975902e101bf72635f",
+    "version": "x86_64-linux-gnu-gcc-14 (Debian 14.2.0-19) 14.2.0\nCopyright (C) 2024 Free Software Foundation, Inc.\nThis is free software; see the source for copying conditions.  There is NO\nwarranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.\n\n"
+  },
+  "actorBinaries": {
+    "custodian": {
+      "sha256": "86a7e6f84b266797964c2128d7d48b6a90cc987216ce8e48fa48daee16ae5032",
+      "command": [
+        "/usr/bin/x86_64-linux-gnu-gcc-14",
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fPIE",
+        "-pie",
+        "-Wl,-z,relro,-z,now",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/wire.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/source.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/journal.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/writer.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/output.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/retirement.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/custodian.c",
+        "-o",
+        "/work/filexplorer-b/terminal/build/custodian-s5-retirement/custodian"
+      ],
+      "needed": [
+        "libc.so.6"
+      ],
+      "glibc_versions": [
+        "GLIBC_2.10",
+        "GLIBC_2.14",
+        "GLIBC_2.17",
+        "GLIBC_2.2",
+        "GLIBC_2.25",
+        "GLIBC_2.33",
+        "GLIBC_2.34",
+        "GLIBC_2.38",
+        "GLIBC_2.4",
+        "GLIBC_2.9"
+      ],
+      "host_only": true
+    },
+    "custodian-peer-fault": {
+      "sha256": "bcbd683acecc7f6e809e757f972a70bb3dfd059a9717d2984d0ac9472e65e068",
+      "command": [
+        "/usr/bin/x86_64-linux-gnu-gcc-14",
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fPIE",
+        "-pie",
+        "-Wl,-z,relro,-z,now",
+        "-Wl,--wrap=close",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/wire.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/source.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/journal.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/writer.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/output.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/retirement.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/custodian.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/peer_fault.c",
+        "-o",
+        "/work/filexplorer-b/terminal/build/custodian-s5-retirement/custodian-peer-fault"
+      ],
+      "needed": [
+        "libc.so.6"
+      ],
+      "glibc_versions": [
+        "GLIBC_2.10",
+        "GLIBC_2.14",
+        "GLIBC_2.17",
+        "GLIBC_2.2",
+        "GLIBC_2.25",
+        "GLIBC_2.33",
+        "GLIBC_2.34",
+        "GLIBC_2.38",
+        "GLIBC_2.4",
+        "GLIBC_2.9"
+      ],
+      "host_only": true
+    },
+    "custodian-attach-fault": {
+      "sha256": "662ee611549d05d3eb6dab25321f385821c25427ba31741bf91b08d8a344c53a",
+      "command": [
+        "/usr/bin/x86_64-linux-gnu-gcc-14",
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fPIE",
+        "-pie",
+        "-Wl,-z,relro,-z,now",
+        "-Wl,--wrap=send",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/wire.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/source.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/journal.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/writer.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/output.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/retirement.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/custodian.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/attach_fault.c",
+        "-o",
+        "/work/filexplorer-b/terminal/build/custodian-s5-retirement/custodian-attach-fault"
+      ],
+      "needed": [
+        "libc.so.6"
+      ],
+      "glibc_versions": [
+        "GLIBC_2.10",
+        "GLIBC_2.14",
+        "GLIBC_2.17",
+        "GLIBC_2.2",
+        "GLIBC_2.25",
+        "GLIBC_2.33",
+        "GLIBC_2.34",
+        "GLIBC_2.38",
+        "GLIBC_2.4",
+        "GLIBC_2.9"
+      ],
+      "host_only": true
+    },
+    "custodian-retire-queue-fault": {
+      "sha256": "d48a1b28a15bfeaa7222538c69f66aa4cef57a3ae26481cec1bcd855f7b862f7",
+      "command": [
+        "/usr/bin/x86_64-linux-gnu-gcc-14",
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fPIE",
+        "-pie",
+        "-Wl,-z,relro,-z,now",
+        "-Wl,--wrap=send",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/wire.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/source.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/journal.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/writer.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/output.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/retirement.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/custodian.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/retirement_fault.c",
+        "-o",
+        "/work/filexplorer-b/terminal/build/custodian-s5-retirement/custodian-retire-queue-fault"
+      ],
+      "needed": [
+        "libc.so.6"
+      ],
+      "glibc_versions": [
+        "GLIBC_2.10",
+        "GLIBC_2.14",
+        "GLIBC_2.17",
+        "GLIBC_2.2",
+        "GLIBC_2.25",
+        "GLIBC_2.33",
+        "GLIBC_2.34",
+        "GLIBC_2.38",
+        "GLIBC_2.4",
+        "GLIBC_2.9"
+      ],
+      "host_only": true
+    },
+    "bridge": {
+      "sha256": "ebd4280577f4c0044604675235ef1c55b7660d8e87cfac5163dd141f14744961",
+      "command": [
+        "/usr/bin/x86_64-linux-gnu-gcc-14",
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fPIE",
+        "-pie",
+        "-Wl,-z,relro,-z,now",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/wire.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/bridge.c",
+        "-o",
+        "/work/filexplorer-b/terminal/build/custodian-s5-retirement/bridge"
+      ],
+      "needed": [
+        "libc.so.6"
+      ],
+      "glibc_versions": [
+        "GLIBC_2.2",
+        "GLIBC_2.33",
+        "GLIBC_2.34"
+      ],
+      "host_only": true
+    },
+    "wire-test": {
+      "sha256": "a403d4074ee6511bd7c54a4b79d368035553bc8512adf9746bfc2e8f42329e2f",
+      "command": [
+        "/usr/bin/x86_64-linux-gnu-gcc-14",
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fPIE",
+        "-pie",
+        "-Wl,-z,relro,-z,now",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/wire.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/wire_test.c",
+        "-o",
+        "/work/filexplorer-b/terminal/build/custodian-s5-retirement/wire-test"
+      ],
+      "needed": [
+        "libc.so.6"
+      ],
+      "glibc_versions": [
+        "GLIBC_2.2",
+        "GLIBC_2.34"
+      ],
+      "host_only": true,
+      "rebuiltForNewHeaderVectors": true,
+      "validationLog": "/tmp/test.log"
+    },
+    "output-test": {
+      "sha256": "c6f711181381f270bd0ad04e454d1c9ad1ef87b90381f1bf6339e015a2ce8546",
+      "command": [
+        "/usr/bin/x86_64-linux-gnu-gcc-14",
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fPIE",
+        "-pie",
+        "-Wl,-z,relro,-z,now",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/wire.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/output.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/output_test.c",
+        "-o",
+        "/work/filexplorer-b/terminal/build/custodian-s5-retirement/output-test"
+      ],
+      "needed": [
+        "libc.so.6"
+      ],
+      "glibc_versions": [
+        "GLIBC_2.14",
+        "GLIBC_2.2",
+        "GLIBC_2.34"
+      ],
+      "host_only": true
+    },
+    "writer-test": {
+      "sha256": "579591bf7578d31f43acfa18a9adbb4be7c4a96cc616c6f229491555d13861d7",
+      "command": [
+        "/usr/bin/x86_64-linux-gnu-gcc-14",
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fPIE",
+        "-pie",
+        "-Wl,-z,relro,-z,now",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/wire.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/retirement.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/journal.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/writer.c",
+        "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/writer_test.c",
+        "-o",
+        "/work/filexplorer-b/terminal/build/custodian-s5-retirement/writer-test"
+      ],
+      "needed": [
+        "libc.so.6"
+      ],
+      "glibc_versions": [
+        "GLIBC_2.14",
+        "GLIBC_2.2",
+        "GLIBC_2.25",
+        "GLIBC_2.33",
+        "GLIBC_2.34",
+        "GLIBC_2.4"
+      ],
+      "host_only": true
+    }
+  },
+  "actualActorProtocol": {
+    "cases": [
+      {
+        "name": "retirement_cycles",
+        "result": "PASS",
+        "detail": "96actual native7 same-shell APPLIED/CONSUMED cycles beyond old64; source/PID/vars retained; actualdurablemetadata+packet/native/writer jointACK before indexedslot reuse; final-only/stalecorrelation refuses; no compacted final reconstructed",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2008656,
+            "startTicks": 12911966,
+            "parent": 2008654,
+            "session": 2008656
+          },
+          {
+            "pid": 2008658,
+            "startTicks": 12911967,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2008657,
+            "startTicks": 12911966,
+            "parent": 2008656,
+            "session": 2008656
+          },
+          {
+            "pid": 2008659,
+            "startTicks": 12911970,
+            "parent": 2008656,
+            "session": 2008659
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "retirement_holes",
+        "result": "PASS",
+        "detail": "actual unresolved first consumed row prevents false highwater through63 later exact retirements;64window refusal beforejournalallocation; retiring SAMEfirst folds holes,65 works without nativeIDreuse/reset",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2008820,
+            "startTicks": 12913377,
+            "parent": 2008654,
+            "session": 2008820
+          },
+          {
+            "pid": 2008822,
+            "startTicks": 12913378,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2008821,
+            "startTicks": 12913377,
+            "parent": 2008820,
+            "session": 2008820
+          },
+          {
+            "pid": 2008823,
+            "startTicks": 12913380,
+            "parent": 2008820,
+            "session": 2008823
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "retirement_generations",
+        "result": "PASS",
+        "detail": "32actual committed controller transfers/consumes/metadataretirements beyond original16 on SAMEbuiltinread/vars/PTY/PID; actualcurrentpeer remains sole inputcontroller and files/slots bounded",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2008950,
+            "startTicks": 12914458,
+            "parent": 2008654,
+            "session": 2008950
+          },
+          {
+            "pid": 2008952,
+            "startTicks": 12914459,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2008951,
+            "startTicks": 12914458,
+            "parent": 2008950,
+            "session": 2008950
+          },
+          {
+            "pid": 2008953,
+            "startTicks": 12914461,
+            "parent": 2008950,
+            "session": 2008953
+          },
+          {
+            "pid": 2008954,
+            "startTicks": 12914462,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2008955,
+            "startTicks": 12914475,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2008956,
+            "startTicks": 12914487,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2008957,
+            "startTicks": 12914500,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2008958,
+            "startTicks": 12914513,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2008959,
+            "startTicks": 12914525,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2008960,
+            "startTicks": 12914538,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2008961,
+            "startTicks": 12914551,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2008962,
+            "startTicks": 12914564,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2008963,
+            "startTicks": 12914576,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2008982,
+            "startTicks": 12914589,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009001,
+            "startTicks": 12914602,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009002,
+            "startTicks": 12914614,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009003,
+            "startTicks": 12914627,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009004,
+            "startTicks": 12914640,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009005,
+            "startTicks": 12914652,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009006,
+            "startTicks": 12914665,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009007,
+            "startTicks": 12914678,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009008,
+            "startTicks": 12914690,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009009,
+            "startTicks": 12914703,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009010,
+            "startTicks": 12914716,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009011,
+            "startTicks": 12914728,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009012,
+            "startTicks": 12914741,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009013,
+            "startTicks": 12914754,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009014,
+            "startTicks": 12914767,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009016,
+            "startTicks": 12914779,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009017,
+            "startTicks": 12914792,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009020,
+            "startTicks": 12914805,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009021,
+            "startTicks": 12914817,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009028,
+            "startTicks": 12914830,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009029,
+            "startTicks": 12914843,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009030,
+            "startTicks": 12914856,
+            "parent": 2008654,
+            "session": 2008653
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "retirement_queued_reference",
+        "result": "PASS",
+        "detail": "actualcaptured queued control-status reference holds metadata beforewriter/start; SAMEactor staysresponsive and rawinput executes; actualwholepacketsend thenwriter+allrefsACK permits retirement, no empty-map shortcut",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009032,
+            "startTicks": 12914870,
+            "parent": 2008654,
+            "session": 2009032
+          },
+          {
+            "pid": 2009034,
+            "startTicks": 12914871,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009033,
+            "startTicks": 12914870,
+            "parent": 2009032,
+            "session": 2009032
+          },
+          {
+            "pid": 2009035,
+            "startTicks": 12914874,
+            "parent": 2009032,
+            "session": 2009035
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "retirement_wire_loss",
+        "result": "PASS",
+        "detail": "actualcheckpoint/unlink/dirACK thenbridge killed BEFORErealwriterACK; copied files remainpending/originalfinalretained until actual childACK, then historicalretired facts only; explicitattach+sameactualsourceinput survives",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009056,
+            "startTicks": 12914889,
+            "parent": 2008654,
+            "session": 2009056
+          },
+          {
+            "pid": 2009058,
+            "startTicks": 12914890,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009057,
+            "startTicks": 12914889,
+            "parent": 2009056,
+            "session": 2009056
+          },
+          {
+            "pid": 2009059,
+            "startTicks": 12914892,
+            "parent": 2009056,
+            "session": 2009059
+          },
+          {
+            "pid": 2009060,
+            "startTicks": 12914908,
+            "parent": 2008654,
+            "session": 2008653
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "retirement_writer_unknown",
+        "result": "PASS",
+        "detail": "actualwriter killed afterphysicalmetadataretirement beforeACK; SAMErow/final/consumedknowledge retained UNKNOWN withzero highwater/no retry/no absent-file upgrade; rawinput remainsindependent",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009062,
+            "startTicks": 12914917,
+            "parent": 2008654,
+            "session": 2009062
+          },
+          {
+            "pid": 2009064,
+            "startTicks": 12914918,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009063,
+            "startTicks": 12914917,
+            "parent": 2009062,
+            "session": 2009062
+          },
+          {
+            "pid": 2009065,
+            "startTicks": 12914920,
+            "parent": 2009062,
+            "session": 2009065
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "output_exact",
+        "result": "PASS",
+        "detail": "actual raw PTY-read prefix equals retained bytes; wrong nonce no consume; known consume idempotent; exact outcomeACK before next row; gap explicit; builtin read/input remainslive",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009067,
+            "startTicks": 12914937,
+            "parent": 2008654,
+            "session": 2009067
+          },
+          {
+            "pid": 2009069,
+            "startTicks": 12914938,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009068,
+            "startTicks": 12914937,
+            "parent": 2009067,
+            "session": 2009067
+          },
+          {
+            "pid": 2009070,
+            "startTicks": 12914940,
+            "parent": 2009067,
+            "session": 2009070
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "output_lost_pending",
+        "result": "PASS",
+        "detail": "bridge loss retains SAME raw prefix and pending row; copied query facts/old nonce do not consume; explicit committed attach+new receipt delivers identical bytes without replaying input; sameparent vars/read survive",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009072,
+            "startTicks": 12914944,
+            "parent": 2008654,
+            "session": 2009072
+          },
+          {
+            "pid": 2009074,
+            "startTicks": 12914945,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009073,
+            "startTicks": 12914944,
+            "parent": 2009072,
+            "session": 2009072
+          },
+          {
+            "pid": 2009075,
+            "startTicks": 12914947,
+            "parent": 2009072,
+            "session": 2009075
+          },
+          {
+            "pid": 2009076,
+            "startTicks": 12914948,
+            "parent": 2008654,
+            "session": 2008653
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "output_lost_consume",
+        "result": "PASS",
+        "detail": "actual consume survives bridge loss as RAM-known historical outcome; genuine new controller ACK retires exact record with no second byte consume; retired range remains explicit gap",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009078,
+            "startTicks": 12914956,
+            "parent": 2008654,
+            "session": 2009078
+          },
+          {
+            "pid": 2009080,
+            "startTicks": 12914957,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009082,
+            "startTicks": 12914960,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009079,
+            "startTicks": 12914956,
+            "parent": 2009078,
+            "session": 2009078
+          },
+          {
+            "pid": 2009081,
+            "startTicks": 12914960,
+            "parent": 2009078,
+            "session": 2009081
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "output_full",
+        "result": "PASS",
+        "detail": "actual foreground output fills exactly1MiB raw retention; no overwrite/false EOF, kernel reads stop; explicit prefix receipts+ACKs free room and SAME foreground program completes",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009084,
+            "startTicks": 12914968,
+            "parent": 2008654,
+            "session": 2009084
+          },
+          {
+            "pid": 2009086,
+            "startTicks": 12914969,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009085,
+            "startTicks": 12914969,
+            "parent": 2009084,
+            "session": 2009084
+          },
+          {
+            "pid": 2009087,
+            "startTicks": 12914972,
+            "parent": 2009084,
+            "session": 2009087
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "output_eof",
+        "result": "PASS",
+        "detail": "quiet builtin-read tail is WAIT notEOF; actual final PTY-read0/EIO after explicit own exit gives EOF only at actual retained end, no decoded-character or unobserved-kernel-output claim",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009090,
+            "startTicks": 12914993,
+            "parent": 2008654,
+            "session": 2009090
+          },
+          {
+            "pid": 2009092,
+            "startTicks": 12914994,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009091,
+            "startTicks": 12914993,
+            "parent": 2009090,
+            "session": 2009090
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "continuity",
+        "result": "PASS",
+        "detail": "same-shell variables/builtin-read/Unicode cwd+home/resize, bridge death preserves exact source+native FD+foreground work",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009095,
+            "startTicks": 12914999,
+            "parent": 2008654,
+            "session": 2009095
+          },
+          {
+            "pid": 2009097,
+            "startTicks": 12915000,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009096,
+            "startTicks": 12914999,
+            "parent": 2009095,
+            "session": 2009095
+          },
+          {
+            "pid": 2009098,
+            "startTicks": 12915003,
+            "parent": 2009095,
+            "session": 2009098
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "duplicate",
+        "result": "PASS",
+        "detail": "exact duplicate historical INPUT_RESULT without replay, conflicting payload refused, all6 origins actual PTY",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009103,
+            "startTicks": 12915026,
+            "parent": 2008654,
+            "session": 2009103
+          },
+          {
+            "pid": 2009105,
+            "startTicks": 12915027,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009104,
+            "startTicks": 12915027,
+            "parent": 2009103,
+            "session": 2009103
+          },
+          {
+            "pid": 2009106,
+            "startTicks": 12915030,
+            "parent": 2009103,
+            "session": 2009106
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "malformed",
+        "result": "PASS",
+        "detail": "oversized header refuses before source allocation; child PTY forged READY remains DATA",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009108,
+            "startTicks": 12915033,
+            "parent": 2008654,
+            "session": 2009108
+          },
+          {
+            "pid": 2009109,
+            "startTicks": 12915033,
+            "parent": 2009108,
+            "session": 2009108
+          },
+          {
+            "pid": 2009110,
+            "startTicks": 12915034,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009111,
+            "startTicks": 12915037,
+            "parent": 2009108,
+            "session": 2009111
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "restart",
+        "result": "PASS",
+        "detail": "service restart retains historical epoch, refuses source resurrection/replay; no PID recovery oracle",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009114,
+            "startTicks": 12915039,
+            "parent": 2008654,
+            "session": 2009114
+          },
+          {
+            "pid": 2009116,
+            "startTicks": 12915040,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009115,
+            "startTicks": 12915039,
+            "parent": 2009114,
+            "session": 2009114
+          },
+          {
+            "pid": 2009117,
+            "startTicks": 12915042,
+            "parent": 2009114,
+            "session": 2009117
+          },
+          {
+            "pid": 2009118,
+            "startTicks": 12915044,
+            "parent": 2008654,
+            "session": 2009118
+          },
+          {
+            "pid": 2009120,
+            "startTicks": 12915045,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009119,
+            "startTicks": 12915044,
+            "parent": 2009118,
+            "session": 2009118
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "asynchronous_writer",
+        "result": "PASS",
+        "detail": "actual metadata child stopped during pending admission: builtin-read/input/6origins source live, ID only after actual durable ACK, later writer loss UNKNOWN without input freeze/replay",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009122,
+            "startTicks": 12915048,
+            "parent": 2008654,
+            "session": 2009122
+          },
+          {
+            "pid": 2009124,
+            "startTicks": 12915049,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009123,
+            "startTicks": 12915048,
+            "parent": 2009122,
+            "session": 2009122
+          },
+          {
+            "pid": 2009125,
+            "startTicks": 12915051,
+            "parent": 2009122,
+            "session": 2009125
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "native_cd",
+        "result": "PASS",
+        "detail": "actual native7 same-shell quietCD after builtin-read bytes underoldcwd; Unicode/metachar target, exacthistorical/consume, failedreturncode and3cycles/state/PIDpreserved",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009127,
+            "startTicks": 12915059,
+            "parent": 2008654,
+            "session": 2009127
+          },
+          {
+            "pid": 2009129,
+            "startTicks": 12915060,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009128,
+            "startTicks": 12915059,
+            "parent": 2009127,
+            "session": 2009127
+          },
+          {
+            "pid": 2009130,
+            "startTicks": 12915062,
+            "parent": 2009127,
+            "session": 2009130
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "local_cancel",
+        "result": "PASS",
+        "detail": "actual stopped-writer pre-native cancel persists LOCAL_NO_SEND, no nativeREQUEST/CANCEL before request, originalrawinput remainslive, exactlocalreceipt consume",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009132,
+            "startTicks": 12915094,
+            "parent": 2008654,
+            "session": 2009132
+          },
+          {
+            "pid": 2009134,
+            "startTicks": 12915096,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009133,
+            "startTicks": 12915095,
+            "parent": 2009132,
+            "session": 2009132
+          },
+          {
+            "pid": 2009135,
+            "startTicks": 12915098,
+            "parent": 2009132,
+            "session": 2009135
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "native_cancel",
+        "result": "PASS",
+        "detail": "actual queued nativeCD cancel final+durableconsume while builtinread remainsinteractive, no injectednewline/interrupt",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009155,
+            "startTicks": 12915115,
+            "parent": 2008654,
+            "session": 2009155
+          },
+          {
+            "pid": 2009157,
+            "startTicks": 12915116,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009156,
+            "startTicks": 12915115,
+            "parent": 2009155,
+            "session": 2009155
+          },
+          {
+            "pid": 2009160,
+            "startTicks": 12915118,
+            "parent": 2009155,
+            "session": 2009160
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "applied_lost_final",
+        "result": "PASS",
+        "detail": "actual nativeCD APPLIED/CWD observed then metadatawriterlost beforefinalreceipt: clientUNKNOWN, no rollback/replay, originalrawbytes/state live inactualnewcwd",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009175,
+            "startTicks": 12915130,
+            "parent": 2008654,
+            "session": 2009175
+          },
+          {
+            "pid": 2009177,
+            "startTicks": 12915132,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009176,
+            "startTicks": 12915131,
+            "parent": 2009175,
+            "session": 2009175
+          },
+          {
+            "pid": 2009178,
+            "startTicks": 12915134,
+            "parent": 2009175,
+            "session": 2009178
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "historical_after_loss",
+        "result": "PASS",
+        "detail": "delivered durable nativefinal remainsknown afterwriterloss; exactcachedhistorical query never replaces newer genuineuserCWD/currentnativecursor or claimsSAFE",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009180,
+            "startTicks": 12915144,
+            "parent": 2008654,
+            "session": 2009180
+          },
+          {
+            "pid": 2009182,
+            "startTicks": 12915145,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009181,
+            "startTicks": 12915144,
+            "parent": 2009180,
+            "session": 2009180
+          },
+          {
+            "pid": 2009183,
+            "startTicks": 12915147,
+            "parent": 2009180,
+            "session": 2009183
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "prior_unknown_input",
+        "result": "PASS",
+        "detail": "actual stoppedPTY short/error inputUNKNOWN blocks nativeCD despite clearedFULLtickets, no replay/discard/ack ofunknown; freshordinarynewline completes oldcwdread",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009185,
+            "startTicks": 12915158,
+            "parent": 2008654,
+            "session": 2009185
+          },
+          {
+            "pid": 2009187,
+            "startTicks": 12915159,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009186,
+            "startTicks": 12915158,
+            "parent": 2009185,
+            "session": 2009185
+          },
+          {
+            "pid": 2009188,
+            "startTicks": 12915161,
+            "parent": 2009185,
+            "session": 2009188
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "raw_foreground",
+        "result": "PASS",
+        "detail": "actual rawforeground NUL/escape/responsebytes exactonce through2inputorigins; trailingcommandlist underoldcwd before genuine safephaseCD, raw and source state retained",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009190,
+            "startTicks": 12915165,
+            "parent": 2008654,
+            "session": 2009190
+          },
+          {
+            "pid": 2009192,
+            "startTicks": 12915166,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009191,
+            "startTicks": 12915165,
+            "parent": 2009190,
+            "session": 2009190
+          },
+          {
+            "pid": 2009193,
+            "startTicks": 12915168,
+            "parent": 2009190,
+            "session": 2009193
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "empty_unsafe_states",
+        "result": "PASS",
+        "detail": "actual nativegate preserves all3 rejected-heuristic regressions through real custodian: consumedprefix, emptyvi deleteoperator, emptyemacs search remain oldcwd until genuine user completion",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009196,
+            "startTicks": 12915182,
+            "parent": 2008654,
+            "session": 2009196
+          },
+          {
+            "pid": 2009198,
+            "startTicks": 12915183,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009197,
+            "startTicks": 12915182,
+            "parent": 2009196,
+            "session": 2009196
+          },
+          {
+            "pid": 2009199,
+            "startTicks": 12915185,
+            "parent": 2009196,
+            "session": 2009199
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "native_loss_program_live",
+        "result": "PASS",
+        "detail": "actual parentexec loses nativecontrol without parentprocessdeath: queuedCDUNKNOWN, same originalPID/PTY foregroundinputlive, no shellreplacement/replay/SAFEclaim",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009218,
+            "startTicks": 12915220,
+            "parent": 2008654,
+            "session": 2009218
+          },
+          {
+            "pid": 2009220,
+            "startTicks": 12915221,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009219,
+            "startTicks": 12915220,
+            "parent": 2009218,
+            "session": 2009218
+          },
+          {
+            "pid": 2009221,
+            "startTicks": 12915223,
+            "parent": 2009218,
+            "session": 2009221
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "consume_lost_keeps_final",
+        "result": "PASS",
+        "detail": "actual consume-intent writerloss UNKNOWN appliesonlyconsume, previouslydeliveredAPPLIEDfinal remainsknown/cached, no nativeACK/retry/retirement invented, rawinputlive",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009223,
+            "startTicks": 12915231,
+            "parent": 2008654,
+            "session": 2009223
+          },
+          {
+            "pid": 2009225,
+            "startTicks": 12915232,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009224,
+            "startTicks": 12915231,
+            "parent": 2009223,
+            "session": 2009223
+          },
+          {
+            "pid": 2009226,
+            "startTicks": 12915234,
+            "parent": 2009223,
+            "session": 2009226
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "peer_close_before",
+        "result": "PASS",
+        "detail": "actual peer rawclose before fault remains logicalheld: singleattempt, newcontrollerrefused evenafteractualclose, originalsource/PTYretained",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009228,
+            "startTicks": 12915245,
+            "parent": 2008654,
+            "session": 2009228
+          },
+          {
+            "pid": 2009230,
+            "startTicks": 12915246,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009229,
+            "startTicks": 12915246,
+            "parent": 2009228,
+            "session": 2009228
+          },
+          {
+            "pid": 2009231,
+            "startTicks": 12915249,
+            "parent": 2009228,
+            "session": 2009231
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "peer_close_after",
+        "result": "PASS",
+        "detail": "actual peer rawclose after fault remains logicalheld: singleattempt, newcontrollerrefused evenafteractualclose, originalsource/PTYretained",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009233,
+            "startTicks": 12915271,
+            "parent": 2008654,
+            "session": 2009233
+          },
+          {
+            "pid": 2009235,
+            "startTicks": 12915272,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009234,
+            "startTicks": 12915272,
+            "parent": 2009233,
+            "session": 2009233
+          },
+          {
+            "pid": 2009236,
+            "startTicks": 12915275,
+            "parent": 2009233,
+            "session": 2009236
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "query_absent",
+        "result": "PASS",
+        "detail": "actual absent query has no source/READY/mapping, creates no shell/controlrecord; explicitOPEN remains separate",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009238,
+            "startTicks": 12915297,
+            "parent": 2008654,
+            "session": 2009238
+          },
+          {
+            "pid": 2009240,
+            "startTicks": 12915298,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009239,
+            "startTicks": 12915297,
+            "parent": 2009238,
+            "session": 2009238
+          },
+          {
+            "pid": 2009241,
+            "startTicks": 12915300,
+            "parent": 2009238,
+            "session": 2009241
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "query_busy",
+        "result": "PASS",
+        "detail": "actual query while builtinread busy leaves exact originalPTY/input/state live; READY report is not SAFE",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009243,
+            "startTicks": 12915303,
+            "parent": 2008654,
+            "session": 2009243
+          },
+          {
+            "pid": 2009245,
+            "startTicks": 12915304,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009244,
+            "startTicks": 12915303,
+            "parent": 2009243,
+            "session": 2009243
+          },
+          {
+            "pid": 2009246,
+            "startTicks": 12915306,
+            "parent": 2009243,
+            "session": 2009246
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "query_original_after_loss",
+        "result": "PASS",
+        "detail": "new actual authenticated bridge queries SAMEdaemon/source/nativeSession/attachment after outerloss; no restart/attach/replay/inputauthority",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009248,
+            "startTicks": 12915309,
+            "parent": 2008654,
+            "session": 2009248
+          },
+          {
+            "pid": 2009250,
+            "startTicks": 12915310,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009249,
+            "startTicks": 12915309,
+            "parent": 2009248,
+            "session": 2009248
+          },
+          {
+            "pid": 2009251,
+            "startTicks": 12915312,
+            "parent": 2009248,
+            "session": 2009251
+          },
+          {
+            "pid": 2009252,
+            "startTicks": 12915312,
+            "parent": 2008654,
+            "session": 2008653
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "query_historical_final",
+        "result": "PASS",
+        "detail": "retained exact original-kind/generation/nativeID final is historical, cannot overwrite neweractualcwd; repeatedquery no CD/ACK, explicitconsume stillseparate",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009254,
+            "startTicks": 12915314,
+            "parent": 2008654,
+            "session": 2009254
+          },
+          {
+            "pid": 2009256,
+            "startTicks": 12915315,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009255,
+            "startTicks": 12915314,
+            "parent": 2009254,
+            "session": 2009254
+          },
+          {
+            "pid": 2009257,
+            "startTicks": 12915317,
+            "parent": 2009254,
+            "session": 2009257
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "query_unknown",
+        "result": "PASS",
+        "detail": "actual writerloss keeps pending outcomeUNKNOWN/no final or no-effectguess; bounded read-only query remainsavailable and genuinePTYinputlive",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009259,
+            "startTicks": 12915329,
+            "parent": 2008654,
+            "session": 2009259
+          },
+          {
+            "pid": 2009261,
+            "startTicks": 12915331,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009260,
+            "startTicks": 12915330,
+            "parent": 2009259,
+            "session": 2009259
+          },
+          {
+            "pid": 2009262,
+            "startTicks": 12915333,
+            "parent": 2009259,
+            "session": 2009262
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "query_reject_facts",
+        "result": "PASS",
+        "detail": "copied actual query source/attachment/generation rejected as INPUTauthority; oldsourcePID/cwd untouched, no implicitcontrollerreattach",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009264,
+            "startTicks": 12915340,
+            "parent": 2008654,
+            "session": 2009264
+          },
+          {
+            "pid": 2009266,
+            "startTicks": 12915341,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009265,
+            "startTicks": 12915340,
+            "parent": 2009264,
+            "session": 2009264
+          },
+          {
+            "pid": 2009267,
+            "startTicks": 12915343,
+            "parent": 2009264,
+            "session": 2009267
+          },
+          {
+            "pid": 2009268,
+            "startTicks": 12915344,
+            "parent": 2008654,
+            "session": 2008653
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "attach_busy_original",
+        "result": "PASS",
+        "detail": "durable intent->SAMEactualsource controller generation2->durable receipt; originalbusyread/variables/NativeSession/PID remain, oldFULL ticket taggedoldowner, newinputgenuine and separateconsume",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009270,
+            "startTicks": 12915345,
+            "parent": 2008654,
+            "session": 2009270
+          },
+          {
+            "pid": 2009272,
+            "startTicks": 12915346,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009271,
+            "startTicks": 12915346,
+            "parent": 2009270,
+            "session": 2009270
+          },
+          {
+            "pid": 2009273,
+            "startTicks": 12915349,
+            "parent": 2009270,
+            "session": 2009273
+          },
+          {
+            "pid": 2009274,
+            "startTicks": 12915349,
+            "parent": 2008654,
+            "session": 2008653
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "attach_lost_receipt",
+        "result": "PASS",
+        "detail": "committed receipt loss keepsactualsource/newcontroller identity+non-evicting historical outcome; duplicate/ACK nevergrantslater socketinputauthority or repeatsgenerationchange",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009276,
+            "startTicks": 12915359,
+            "parent": 2008654,
+            "session": 2009276
+          },
+          {
+            "pid": 2009278,
+            "startTicks": 12915360,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009277,
+            "startTicks": 12915360,
+            "parent": 2009276,
+            "session": 2009276
+          },
+          {
+            "pid": 2009279,
+            "startTicks": 12915363,
+            "parent": 2009276,
+            "session": 2009279
+          },
+          {
+            "pid": 2009280,
+            "startTicks": 12915363,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009281,
+            "startTicks": 12915369,
+            "parent": 2008654,
+            "session": 2008653
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "attach_two_generations",
+        "result": "PASS",
+        "detail": "twoexplicitcontroller transfers gen1->2->3 retainSAMEoriginalPTY/source, distinctnonreusedattachmentidentities and forcedmetadata records, normalinput/outputlive",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009283,
+            "startTicks": 12915374,
+            "parent": 2008654,
+            "session": 2009283
+          },
+          {
+            "pid": 2009285,
+            "startTicks": 12915375,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009284,
+            "startTicks": 12915374,
+            "parent": 2009283,
+            "session": 2009283
+          },
+          {
+            "pid": 2009286,
+            "startTicks": 12915377,
+            "parent": 2009283,
+            "session": 2009286
+          },
+          {
+            "pid": 2009287,
+            "startTicks": 12915377,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009288,
+            "startTicks": 12915386,
+            "parent": 2008654,
+            "session": 2008653
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "attach_writer_loss",
+        "result": "PASS",
+        "detail": "actual stopped/killedmetadatawriter makesattachUNKNOWN, nevernativeCANCELLED/no-effectclaim or eviction; originalsource held, no controller admission withoutforcedreceipt",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009290,
+            "startTicks": 12915396,
+            "parent": 2008654,
+            "session": 2009290
+          },
+          {
+            "pid": 2009292,
+            "startTicks": 12915397,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009291,
+            "startTicks": 12915397,
+            "parent": 2009290,
+            "session": 2009290
+          },
+          {
+            "pid": 2009293,
+            "startTicks": 12915400,
+            "parent": 2009290,
+            "session": 2009293
+          },
+          {
+            "pid": 2009294,
+            "startTicks": 12915400,
+            "parent": 2008654,
+            "session": 2008653
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "attach_wire_final_lost",
+        "result": "PASS",
+        "detail": "real forcedeffectreceipt existsbeforewriterACK; originalbridgekilledBEFOREfinalwire sends, pendingnotknownuntilactualACK, newpeerquery+explicitconsume+newgen3 recoverSAMEsource/input withoutreplayingattach",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009296,
+            "startTicks": 12915415,
+            "parent": 2008654,
+            "session": 2009296
+          },
+          {
+            "pid": 2009298,
+            "startTicks": 12915416,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009297,
+            "startTicks": 12915415,
+            "parent": 2009296,
+            "session": 2009296
+          },
+          {
+            "pid": 2009299,
+            "startTicks": 12915418,
+            "parent": 2009296,
+            "session": 2009299
+          },
+          {
+            "pid": 2009300,
+            "startTicks": 12915419,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009301,
+            "startTicks": 12915423,
+            "parent": 2008654,
+            "session": 2008653
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      },
+      {
+        "name": "attach_wire_consume_lost",
+        "result": "PASS",
+        "detail": "real consumedrecord forcedbeforeACK thenactualbridgekilled; daemonwaitsactualwriterACK andqueriesknownCONSUMED withoutresend/no-opupgrade; sameoriginalsourceheld",
+        "exactOwnedProcesses": [
+          {
+            "pid": 2009303,
+            "startTicks": 12915434,
+            "parent": 2008654,
+            "session": 2009303
+          },
+          {
+            "pid": 2009305,
+            "startTicks": 12915435,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009304,
+            "startTicks": 12915434,
+            "parent": 2009303,
+            "session": 2009303
+          },
+          {
+            "pid": 2009306,
+            "startTicks": 12915437,
+            "parent": 2009303,
+            "session": 2009306
+          },
+          {
+            "pid": 2009307,
+            "startTicks": 12915437,
+            "parent": 2008654,
+            "session": 2008653
+          },
+          {
+            "pid": 2009308,
+            "startTicks": 12915445,
+            "parent": 2008654,
+            "session": 2008653
+          }
+        ],
+        "cleanup": "all captured PID/start identities absent after explicit owned teardown/reap"
+      }
+    ],
+    "shell_sha256": "7d434d8b84082edbb06945551445cb322d879ba1e159945051e4793e2d5540c6",
+    "source_inputs": {
+      "terminal/tools/ssh-custodian-s5-retirement/query.inc": "93187c7c038477a28f411d7feb519fdbeeebfd7b1855d318f5f628861a61c266",
+      "terminal/tools/ssh-custodian-s5-retirement/source.h": "49bb451493efae976c6aa7441d76dbb5c0a28f1085a5c5bf6c71688a18325167",
+      "terminal/tools/ssh-custodian-s5-retirement/README.md": "a8eb92806b4a5bc30f1f35dbed347ad890f7e7fa8b9ed5692b3b05bf705acc71",
+      "terminal/tools/ssh-custodian-s5-retirement/protocol_oracle.py": "1bb15d7b940baf944a240a5622761552d6d9274f760aac2f5a234ea4ca508d60",
+      "terminal/tools/ssh-custodian-s5-retirement/control.inc": "b1b8ab4b1767b31c3f4ddadb9814a5b7ea2bc34edbe2dedc6a544e4fff1f2015",
+      "terminal/tools/ssh-custodian-s5-retirement/output.c": "461699406ade6bc2358f44e11219ead6d235e65f12f591032f888328015c026e",
+      "terminal/tools/ssh-custodian-s5-retirement/build_host.py": "e26b40aed1daf658b1125ae2f842ce55f006610a22f227bd486500289d392887",
+      "terminal/tools/ssh-custodian-s5-retirement/attach.inc": "56c2503153a322d4b46ef0c351c8bf41e3527413870e81c131644319f9e282ca",
+      "terminal/tools/ssh-custodian-s5-retirement/output.h": "99b8ffdfa925503fd12e97864a676b1a34556bcbfd3cbeb7510005d06743e7b9",
+      "terminal/tools/ssh-custodian-s5-retirement/retirement_fault.c": "a830fbdc9d3ed4da8cd859d2ff20ac53832b11e857ff3ba6da58369997303bd9",
+      "terminal/tools/ssh-custodian-s5-retirement/journal.h": "ec169402be8992823ff05d0a3bb307bd67cef9188ceaea285fed4453c4d41a78",
+      "terminal/tools/ssh-custodian-s5-retirement/journal_retirement_fault_test.c": "640c195c71ed2365f4286800667c0457fdba16c7b4233839f95eb3a45afdd0d6",
+      "terminal/tools/ssh-custodian-s5-retirement/attach_fault.c": "ad8acf5ecd67061373c462f021b85cdf7633d69fa5bccd919c11ee25646fb74e",
+      "terminal/tools/ssh-custodian-s5-retirement/journal_fault_test.c": "cab48e2d45a561dfd329b92fb67b9ae022d60a03ead459753b280d0c78b2dec9",
+      "terminal/tools/ssh-custodian-s5-retirement/output.inc": "5d2b8ae23383d067081f159ba7fa9de6f54d8559c93e9ea362734f2805d1075b",
+      "terminal/tools/ssh-custodian-s5-retirement/wire.c": "6c8796ec66f08be92a4dd94607ff3ad2155e3408875086baa349154f49648279",
+      "terminal/tools/ssh-custodian-s5-retirement/output_test.c": "02da59ca88f302f139c65b44f443b78a87a31ae8cc20d61d8ba3c251f2265ecd",
+      "terminal/tools/ssh-custodian-s5-retirement/custodian.c": "00e895de65c2b9ea756db35c9a15b2e29388dee3a364ce2c714b595c8e06f9b3",
+      "terminal/tools/ssh-custodian-s5-retirement/retirement_test.c": "be86e945adbc5427439157b760c31c254dee6267f0ee793f4abfa741b440ef88",
+      "terminal/tools/ssh-custodian-s5-retirement/source.c": "2102fa3d19def655b9ecbffbe3a74db0b968079e372a6819af67f25fada33437",
+      "terminal/tools/ssh-custodian-s5-retirement/PROVENANCE.json": "95111a82ee1c9206275975c581138d57640393de296b7d0cb70e53091ad1650a",
+      "terminal/tools/ssh-custodian-s5-retirement/wire_test.c": "f78481f9f2f79ede4925590df78d11b9ab4936cd46d8382f3250fe3e5f5171d1",
+      "terminal/tools/ssh-custodian-s5-retirement/writer.c": "c571138b91982a15a9d4c65199ae17445013f0e95b79f1cd56b31754e397e982",
+      "terminal/tools/ssh-custodian-s5-retirement/writer_test.c": "14bc1f47f68e0cbf12f4f5f4968947522fda8daf047dc82749fab3e8ac54ca18",
+      "terminal/tools/ssh-custodian-s5-retirement/bridge.c": "b4554c1d038302622bf6414b59cf30288830c31d5a0e210dfd28b42bad7c1810",
+      "terminal/tools/ssh-custodian-s5-retirement/journal_test.c": "9a6f75828111f6bf8ada55d79229d4aa1344e4e54deeb13ad38a30f7cdbc8de3",
+      "terminal/tools/ssh-custodian-s5-retirement/retirement.c": "3029a8f5d99f5d406188ae6da1f3fe1b02f1ed05120d2d25a345f23b82d232db",
+      "terminal/tools/ssh-custodian-s5-retirement/peer_fault.c": "f425678ebffa9b8d0eff30fe4cd0cf4bf452ac363baa12861d4a8ca5d73dc084",
+      "terminal/tools/ssh-custodian-s5-retirement/wire.h": "b8582c19fff46be59230f68b30f670407092f6b8b0f9dbb29c21d6e539f3f9b1",
+      "terminal/tools/ssh-custodian-s5-retirement/journal.c": "c36042113d1ea5b1b1ff7cc23d8e977815d73e76b399a731b7886e1745a3b228",
+      "terminal/tools/ssh-custodian-s5-retirement/retire.inc": "72f19a3563acce6efb4dc687ebabe64e0b2520792353e2633ff2fdaf00bf01d7",
+      "terminal/tools/ssh-custodian-s5-retirement/writer.h": "fb669309ebc87db48ebcf28e266df599dc9a1f7c49eab5e0eab1d83af184f0ad",
+      "terminal/tools/ssh-custodian-s5-retirement/retirement.h": "f256fbaf68de23012e1e7db8acb585b07584896925bd085774b8ce1a43d0f826",
+      "terminal/tools/ssh-custodian-s5-retirement/build_actor_host.py": "9a19bf23eb54484b72badd8bec5e4d60b0e447fbf7a335e2ad90cee9f9fd3fe7",
+      "terminal/tools/ssh-custodian-s5-retirement/journal_retirement_test.c": "3a10bc6c1d3a094f76c16b4360e8346832ac5133be6b9791b49d48b4cce5a70f"
+    },
+    "host_only": true,
+    "ssh_tcp_docker_device": false,
+    "custodian_v2_admission": false,
+    "cleanup": "exact owned children reaped/absent, fresh private trees removed"
+  },
+  "primitiveChecks": [
+    "PASS bounded direction/type/header/serial/envelope malformed vectors; no body allocation",
+    "PASS1 actual independent metadata child/epoch/control/32cap/stop-resume/known-final-after-loss; exact child reaped/private root removed",
+    "PASS raw-byte ring exact/wrap/full-no-overwrite, actual sent receipt before consume, original/current generation, consumed-no-evict/retire,1000cycles and signedLong overflow"
+  ],
+  "journalChecks": {
+    "compiler": {
+      "path": "/usr/bin/x86_64-linux-gnu-gcc-14",
+      "sha256": "a23ecab8ff08f09ad8c80602c2c5df7f49e09c25905cb8975902e101bf72635f",
+      "version": "x86_64-linux-gnu-gcc-14 (Debian 14.2.0-19) 14.2.0\nCopyright (C) 2024 Free Software Foundation, Inc.\nThis is free software; see the source for copying conditions.  There is NO\nwarranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.\n\n"
+    },
+    "sources": {
+      "terminal/tools/ssh-custodian-s5-retirement/PROVENANCE.json": "95111a82ee1c9206275975c581138d57640393de296b7d0cb70e53091ad1650a",
+      "terminal/tools/ssh-custodian-s5-retirement/README.md": "a8eb92806b4a5bc30f1f35dbed347ad890f7e7fa8b9ed5692b3b05bf705acc71",
+      "terminal/tools/ssh-custodian-s5-retirement/attach.inc": "56c2503153a322d4b46ef0c351c8bf41e3527413870e81c131644319f9e282ca",
+      "terminal/tools/ssh-custodian-s5-retirement/attach_fault.c": "ad8acf5ecd67061373c462f021b85cdf7633d69fa5bccd919c11ee25646fb74e",
+      "terminal/tools/ssh-custodian-s5-retirement/bridge.c": "b4554c1d038302622bf6414b59cf30288830c31d5a0e210dfd28b42bad7c1810",
+      "terminal/tools/ssh-custodian-s5-retirement/build_actor_host.py": "9a19bf23eb54484b72badd8bec5e4d60b0e447fbf7a335e2ad90cee9f9fd3fe7",
+      "terminal/tools/ssh-custodian-s5-retirement/build_host.py": "60f52b5a3178220eada0ac7c7a3b6444591b37057b41e7b9f1b168b7d71f5a0a",
+      "terminal/tools/ssh-custodian-s5-retirement/control.inc": "b1b8ab4b1767b31c3f4ddadb9814a5b7ea2bc34edbe2dedc6a544e4fff1f2015",
+      "terminal/tools/ssh-custodian-s5-retirement/custodian.c": "00e895de65c2b9ea756db35c9a15b2e29388dee3a364ce2c714b595c8e06f9b3",
+      "terminal/tools/ssh-custodian-s5-retirement/journal.c": "c36042113d1ea5b1b1ff7cc23d8e977815d73e76b399a731b7886e1745a3b228",
+      "terminal/tools/ssh-custodian-s5-retirement/journal.h": "ec169402be8992823ff05d0a3bb307bd67cef9188ceaea285fed4453c4d41a78",
+      "terminal/tools/ssh-custodian-s5-retirement/journal_fault_test.c": "cab48e2d45a561dfd329b92fb67b9ae022d60a03ead459753b280d0c78b2dec9",
+      "terminal/tools/ssh-custodian-s5-retirement/journal_retirement_fault_test.c": "640c195c71ed2365f4286800667c0457fdba16c7b4233839f95eb3a45afdd0d6",
+      "terminal/tools/ssh-custodian-s5-retirement/journal_retirement_test.c": "3a10bc6c1d3a094f76c16b4360e8346832ac5133be6b9791b49d48b4cce5a70f",
+      "terminal/tools/ssh-custodian-s5-retirement/journal_test.c": "9a6f75828111f6bf8ada55d79229d4aa1344e4e54deeb13ad38a30f7cdbc8de3",
+      "terminal/tools/ssh-custodian-s5-retirement/output.c": "461699406ade6bc2358f44e11219ead6d235e65f12f591032f888328015c026e",
+      "terminal/tools/ssh-custodian-s5-retirement/output.h": "99b8ffdfa925503fd12e97864a676b1a34556bcbfd3cbeb7510005d06743e7b9",
+      "terminal/tools/ssh-custodian-s5-retirement/output.inc": "5d2b8ae23383d067081f159ba7fa9de6f54d8559c93e9ea362734f2805d1075b",
+      "terminal/tools/ssh-custodian-s5-retirement/output_test.c": "02da59ca88f302f139c65b44f443b78a87a31ae8cc20d61d8ba3c251f2265ecd",
+      "terminal/tools/ssh-custodian-s5-retirement/peer_fault.c": "f425678ebffa9b8d0eff30fe4cd0cf4bf452ac363baa12861d4a8ca5d73dc084",
+      "terminal/tools/ssh-custodian-s5-retirement/protocol_oracle.py": "1bb15d7b940baf944a240a5622761552d6d9274f760aac2f5a234ea4ca508d60",
+      "terminal/tools/ssh-custodian-s5-retirement/query.inc": "93187c7c038477a28f411d7feb519fdbeeebfd7b1855d318f5f628861a61c266",
+      "terminal/tools/ssh-custodian-s5-retirement/retire.inc": "72f19a3563acce6efb4dc687ebabe64e0b2520792353e2633ff2fdaf00bf01d7",
+      "terminal/tools/ssh-custodian-s5-retirement/retirement.c": "3029a8f5d99f5d406188ae6da1f3fe1b02f1ed05120d2d25a345f23b82d232db",
+      "terminal/tools/ssh-custodian-s5-retirement/retirement.h": "f256fbaf68de23012e1e7db8acb585b07584896925bd085774b8ce1a43d0f826",
+      "terminal/tools/ssh-custodian-s5-retirement/retirement_fault.c": "a830fbdc9d3ed4da8cd859d2ff20ac53832b11e857ff3ba6da58369997303bd9",
+      "terminal/tools/ssh-custodian-s5-retirement/retirement_test.c": "be86e945adbc5427439157b760c31c254dee6267f0ee793f4abfa741b440ef88",
+      "terminal/tools/ssh-custodian-s5-retirement/source.c": "2102fa3d19def655b9ecbffbe3a74db0b968079e372a6819af67f25fada33437",
+      "terminal/tools/ssh-custodian-s5-retirement/source.h": "49bb451493efae976c6aa7441d76dbb5c0a28f1085a5c5bf6c71688a18325167",
+      "terminal/tools/ssh-custodian-s5-retirement/wire.c": "6c8796ec66f08be92a4dd94607ff3ad2155e3408875086baa349154f49648279",
+      "terminal/tools/ssh-custodian-s5-retirement/wire.h": "b8582c19fff46be59230f68b30f670407092f6b8b0f9dbb29c21d6e539f3f9b1",
+      "terminal/tools/ssh-custodian-s5-retirement/wire_test.c": "c5429b47a76b68a019611fac9d737c26207b5da4089bfcce34402de3ccd8b8f9",
+      "terminal/tools/ssh-custodian-s5-retirement/writer.c": "c571138b91982a15a9d4c65199ae17445013f0e95b79f1cd56b31754e397e982",
+      "terminal/tools/ssh-custodian-s5-retirement/writer.h": "fb669309ebc87db48ebcf28e266df599dc9a1f7c49eab5e0eab1d83af184f0ad",
+      "terminal/tools/ssh-custodian-s5-retirement/writer_test.c": "14bc1f47f68e0cbf12f4f5f4968947522fda8daf047dc82749fab3e8ac54ca18"
+    },
+    "binaries": {
+      "retirement-test": {
+        "sha256": "5bbaa8ad67886f48327deddc6ce4c91b913c02a0d52d3e5ebc4d6904f4493c94",
+        "command": [
+          "/usr/bin/x86_64-linux-gnu-gcc-14",
+          "-std=c11",
+          "-O2",
+          "-Wall",
+          "-Wextra",
+          "-Werror",
+          "-fPIE",
+          "-pie",
+          "-Wl,-z,relro,-z,now",
+          "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/wire.c",
+          "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/retirement.c",
+          "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/retirement_test.c",
+          "-o",
+          "/work/filexplorer-b/terminal/build/custodian-s5-retirement/retirement-test"
+        ],
+        "needed": [
+          "libc.so.6"
+        ],
+        "glibc_versions": [
+          "GLIBC_2.2",
+          "GLIBC_2.34"
+        ],
+        "host_only": true
+      },
+      "journal-test": {
+        "sha256": "ded56478916ff71afc1f32fd775dd304766effc14e8325f3df9dc317cc0c2d0d",
+        "command": [
+          "/usr/bin/x86_64-linux-gnu-gcc-14",
+          "-std=c11",
+          "-O2",
+          "-Wall",
+          "-Wextra",
+          "-Werror",
+          "-fPIE",
+          "-pie",
+          "-Wl,-z,relro,-z,now",
+          "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/wire.c",
+          "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/retirement.c",
+          "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/journal.c",
+          "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/journal_test.c",
+          "-o",
+          "/work/filexplorer-b/terminal/build/custodian-s5-retirement/journal-test"
+        ],
+        "needed": [
+          "libc.so.6"
+        ],
+        "glibc_versions": [
+          "GLIBC_2.14",
+          "GLIBC_2.2",
+          "GLIBC_2.25",
+          "GLIBC_2.33",
+          "GLIBC_2.34",
+          "GLIBC_2.4"
+        ],
+        "host_only": true
+      },
+      "journal-fault-test": {
+        "sha256": "e61863d7e2fff1bccd6f74f06b8a60ef3777208a8964c062bfe810d7611acf55",
+        "command": [
+          "/usr/bin/x86_64-linux-gnu-gcc-14",
+          "-std=c11",
+          "-O2",
+          "-Wall",
+          "-Wextra",
+          "-Werror",
+          "-fPIE",
+          "-pie",
+          "-Wl,-z,relro,-z,now",
+          "-Wl,--wrap=close",
+          "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/wire.c",
+          "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/retirement.c",
+          "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/journal.c",
+          "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/journal_fault_test.c",
+          "-o",
+          "/work/filexplorer-b/terminal/build/custodian-s5-retirement/journal-fault-test"
+        ],
+        "needed": [
+          "libc.so.6"
+        ],
+        "glibc_versions": [
+          "GLIBC_2.14",
+          "GLIBC_2.2",
+          "GLIBC_2.25",
+          "GLIBC_2.33",
+          "GLIBC_2.34",
+          "GLIBC_2.4"
+        ],
+        "host_only": true
+      },
+      "journal-retirement-test": {
+        "sha256": "62c0db31975ff2086905e5b0c4cbee7d886236ce3de71454cc3a69457b3f99a1",
+        "command": [
+          "/usr/bin/x86_64-linux-gnu-gcc-14",
+          "-std=c11",
+          "-O2",
+          "-Wall",
+          "-Wextra",
+          "-Werror",
+          "-fPIE",
+          "-pie",
+          "-Wl,-z,relro,-z,now",
+          "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/wire.c",
+          "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/retirement.c",
+          "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/journal.c",
+          "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/journal_retirement_test.c",
+          "-o",
+          "/work/filexplorer-b/terminal/build/custodian-s5-retirement/journal-retirement-test"
+        ],
+        "needed": [
+          "libc.so.6"
+        ],
+        "glibc_versions": [
+          "GLIBC_2.14",
+          "GLIBC_2.2",
+          "GLIBC_2.25",
+          "GLIBC_2.33",
+          "GLIBC_2.34",
+          "GLIBC_2.4"
+        ],
+        "host_only": true
+      },
+      "journal-retirement-fault-test": {
+        "sha256": "d9f4da72032038208a764dcc7cd6bf1c57efd82a3854735ac87b4099c079287e",
+        "command": [
+          "/usr/bin/x86_64-linux-gnu-gcc-14",
+          "-std=c11",
+          "-O2",
+          "-Wall",
+          "-Wextra",
+          "-Werror",
+          "-fPIE",
+          "-pie",
+          "-Wl,-z,relro,-z,now",
+          "-Wl,--wrap=close,--wrap=unlinkat,--wrap=fsync",
+          "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/wire.c",
+          "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/retirement.c",
+          "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/journal.c",
+          "/work/filexplorer-b/terminal/tools/ssh-custodian-s5-retirement/journal_retirement_fault_test.c",
+          "-o",
+          "/work/filexplorer-b/terminal/build/custodian-s5-retirement/journal-retirement-fault-test"
+        ],
+        "needed": [
+          "libc.so.6"
+        ],
+        "glibc_versions": [
+          "GLIBC_2.14",
+          "GLIBC_2.2",
+          "GLIBC_2.25",
+          "GLIBC_2.33",
+          "GLIBC_2.34",
+          "GLIBC_2.4"
+        ],
+        "host_only": true
+      }
+    },
+    "checks": [
+      "PASS fixed64 hole-aware durable-metadata candidate/codec, unresolvedfirst holds capacity,10000cycles,corruption/correlation/exhaustion; facts never issuer authority",
+      "PASS actual privateFS initialization/epoch/reopen, duplicate beforeFD preserves child-tested lock; no START replay",
+      "PASS6 controlled actual aux/directory/primary close faults before/after native close; sticky once-only owner custody",
+      "PASS actual privateFS consumed-before-retire/exactbytes/close+force/deletionACK, unresolvedhole bounds beforeallocation,2000control+1000attachment cycles fixedfilecount, historicalreopen refuses source replay",
+      "PASS10 actual auxclose/unlink/dirforce faults before+aftereffect, same row+owner held/no retry/no-op upgrade; exact fixture children reaped"
+    ],
+    "actorReferenceFenceImplemented": false,
+    "productionSelection": false,
+    "networkDeviceOrShellExecution": false
+  },
+  "exactOwnedIdentitiesAbsentAtCheckpoint": 209,
+  "logs": [
+    "/tmp/test.log",
+    "/tmp/test.log",
+    "/tmp/test.log",
+    "/tmp/test.log",
+    "/tmp/test.log"
+  ],
+  "firstFixtureFailure": "/tmp/test.log (test expected new consume correlation; actual original operation identity retained)",
+  "immutableS1toS4Native7H1H2TermUnchanged": true,
+  "productionCustodianMappedWitnessAppAuthority": false,
+  "networkDeviceDockerOrServerDeployment": false,
+  "remaining": [
+    "independent source keeper/supervisor and original escaped-work custody",
+    "pinned server ABI/manual-deployment proof",
+    "production channel/private journal/TerminalEngine owner composition",
+    "every-client namespace witness/anchor/actual Application issuer integration"
+  ]
+}

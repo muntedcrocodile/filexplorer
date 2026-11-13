@@ -3,7 +3,7 @@
  * evidence that the not-yet-wired source actor has fenced its external references. */
 #define _GNU_SOURCE
 #include "journal.h"
-#include "../ssh-custodian-s4-output/wire.h"
+#include "wire.h"
 #include <assert.h>
 #include <dirent.h>
 #include <fcntl.h>

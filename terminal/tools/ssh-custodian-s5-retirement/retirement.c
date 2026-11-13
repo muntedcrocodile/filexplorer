@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
  * Original authored fixed-window retirement metadata. No effect/IO/authority. */
 #include "retirement.h"
-#include "../ssh-custodian-s4-output/wire.h"
+#include "wire.h"
 #include <string.h>
 static uint32_t checksum(const unsigned char *p,unsigned n){uint32_t v=~0U;for(unsigned i=0;i<n;i++){v^=p[i];for(unsigned k=0;k<8;k++)v=(v>>1)^((0U-(v&1U))&0xedb88320U);}return ~v;}
 static int valid(const struct fxr_ledger *a){
