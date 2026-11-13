@@ -5,6 +5,8 @@ import android.content.Context
 import dev.muntedcrocodile.filexplorer.core.*
 import dev.muntedcrocodile.filexplorer.terminal.*
 import dev.muntedcrocodile.filexplorer.workspace.*
+import dev.muntedcrocodile.filexplorer.storage.*
+import java.nio.file.Path
 
 sealed interface TerminalSelection {
     data class Active(val tab: TabId) : TerminalSelection
@@ -16,18 +18,25 @@ data class TerminalRoute(val selection: TerminalSelection, val originalTab: TabI
 
 /** Application-lifetime custody. Construction does no filesystem IO or shell launch.
  * No View, Activity, caller-provided lease, shutdown, replacement or generic kill API. */
-class ApplicationTerminals internal constructor(val driver: SameShellWorkspaceDriver,
-    private val engines: (SessionId) -> TerminalEngine?) {
+class ApplicationTerminals private constructor(val driver: SameShellWorkspaceDriver,
+    private val engines: (SessionId) -> TerminalEngine?, private val localOwner:LocalTerminalSessions?) {
+    internal constructor(driver:SameShellWorkspaceDriver,engines:(SessionId)->TerminalEngine?):this(driver,engines,null)
     companion object {
         @Volatile private var instance: ApplicationTerminals? = null
         fun get(context: Context): ApplicationTerminals = instance ?: synchronized(this) {
             instance ?: run {
                 val t = LocalTerminalSessions.get(context.applicationContext)
                 ApplicationTerminals(SameShellWorkspaceDriver(t, t::latest, t::nextNativeId,
-                    t::directoryCommit, t::resumeAttachment), t::engine).also { instance = it }
+                    t::directoryCommit, t::resumeAttachment), t::engine,t).also { instance = it }
             }
         }
     }
+    internal suspend fun bindPrivateStores(application:android.app.Application,gate:PrivateIoGate,parent:PrivateIoMember,
+        binding:PrivateIoStoreBinding,root:Any,hint:Path,retain:(TerminalPrivateStoreOpening)->Unit){
+        val actual=checkNotNull(localOwner);check(actual===LocalTerminalSessions.get(application))
+        actual.bindPrivateStores(application,gate,parent,binding,root,hint,retain)
+    }
+    internal suspend fun shutdownPrivateStores():ReleaseDisposition=localOwner?.shutdownDisposition()?:ReleaseDisposition.ClosedReaped
     private fun <T> refused(reason: String): Outcome<T> = Outcome.Failed(Failure(FailureCode.UNSUPPORTED, reason))
     /** Private model supplies its actual controller snapshot; public facts are not new ownership. */
     internal fun route(workspace: WorkspaceSnapshot?, selection: TerminalSelection): Outcome<TerminalRoute> {

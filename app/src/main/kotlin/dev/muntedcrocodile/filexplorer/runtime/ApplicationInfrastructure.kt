@@ -40,6 +40,9 @@ internal class ApplicationInfrastructure(
     private val connectionOwner=ConnectionsOwner()
     private val helperScope=CoroutineScope(SupervisorJob()+Dispatchers.IO+ApplicationHelperOperation())
     private var helpers:ApplicationHelperOwners?=null
+    private var terminals:ApplicationTerminals?=null
+    @Volatile private var terminalOpening:dev.muntedcrocodile.filexplorer.terminal.TerminalPrivateStoreOpening?=null
+    fun terminalOpeningSnapshot()=terminalOpening?.snapshot()
     @Volatile private var helperOpening:HelperMemberJournalOpening?=null
     internal val residentJobs=ApplicationResidentJobs(this)
     internal val residentWorkspace=ApplicationWorkspaceStore(this)
@@ -63,8 +66,8 @@ internal class ApplicationInfrastructure(
     private var privateBootstrap:ApplicationPrivateLocal.Bootstrap?=null
     private var evidence:LocalStrictEvidenceContext?=null
     private var evidenceOpening:PrivateIoEvidenceOpening?=null
-    private enum class FinalStage { ARCHIVES, WORK, REMOTE_IO, EFFECTS, REMOTES, JOBS, STORES, HELPERS, CONNECTIONS, GATE, ROOT, DONE }
-    private var finalStage=FinalStage.ARCHIVES
+    private enum class FinalStage { TERMINALS, ARCHIVES, WORK, REMOTE_IO, EFFECTS, REMOTES, JOBS, STORES, HELPERS, CONNECTIONS, GATE, ROOT, DONE }
+    private var finalStage=FinalStage.TERMINALS
     fun contextSnapshot():ApplicationPrivateContextSnapshot?=androidContext?.snapshot()
     fun snapshot()=InfrastructureSnapshot(phase,synchronized(monitor){generations.size},rootOpening?.snapshot(),
         RuntimeConnectionsOpeningSnapshot(identity,connectionOwner.inspect()),gateOpening?.snapshot())
@@ -120,6 +123,11 @@ internal class ApplicationInfrastructure(
                 root=PrivateRuntimeRoot.openPrivate({hint},selected,parentMember,prior==PrivateIoProbe.Missing){actual->rootOpening=actual}
                 checkNotNull(gate).validateStoreBinding(checkNotNull(root!!.binding),checkNotNull(root))
                 privateDirectories.putAll(root!!.privateDirectories)
+            }
+            if(actualAndroid!=null){
+                terminals=actualAndroid.bindTerminals(checkNotNull(gate),checkNotNull(member),checkNotNull(root!!.binding),checkNotNull(root)){actual->
+                    check(terminalOpening==null);terminalOpening=actual
+                }
             }
             val connectionMember=privateDirectories["connections"]
             val opened=if(connectionMember==null)connectionFactory(connectionOwner,root!!.directory("connections"),keys)
@@ -200,6 +208,10 @@ internal class ApplicationInfrastructure(
         if(phase !in setOf("OPEN","WAITING_CHILDREN")||synchronized(monitor){generations.isNotEmpty()})return@withLock held()
         phase="CLOSING"
         try{
+            if(finalStage==FinalStage.TERMINALS){
+                if(terminals?.shutdownPrivateStores() is dev.muntedcrocodile.filexplorer.core.ReleaseDisposition.Held){phase="WAITING_CHILDREN";return@withLock held()}
+                finalStage=FinalStage.ARCHIVES
+            }
             if(finalStage==FinalStage.ARCHIVES){
                 if(residentJobs.closeArchiveContents() is Outcome.Failed){phase="WAITING_CHILDREN";return@withLock held()}
                 finalStage=FinalStage.WORK

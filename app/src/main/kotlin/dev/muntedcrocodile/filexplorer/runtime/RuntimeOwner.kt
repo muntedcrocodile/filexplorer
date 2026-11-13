@@ -14,6 +14,7 @@ import dev.muntedcrocodile.filexplorer.connections.Connections
 import dev.muntedcrocodile.filexplorer.connections.ConnectionsOpeningFacts
 import dev.muntedcrocodile.filexplorer.archives.ArchiveLimits
 import dev.muntedcrocodile.filexplorer.archives.hasArchiveRetirementDependencyOnCurrentThread
+import dev.muntedcrocodile.filexplorer.terminal.hasTerminalRetirementDependencyOnCurrentThread
 import dev.muntedcrocodile.filexplorer.workspace.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -34,7 +35,7 @@ private class RuntimeServiceOperation:ThreadContextElement<RuntimeServiceOperati
 }
 internal suspend fun runtimeRetirementDependency():Boolean =
     currentCoroutineContext().negativeRetirementContext()!=EmptyCoroutineContext||currentCoroutineContext()[RuntimeServiceOperation]!=null||
-        RuntimeServiceOperation.onThread()!=null||ApplicationHelperOperation.onThread()!=null||hasRemoteRetirementDependencyOnCurrentThread()||hasArchiveRetirementDependencyOnCurrentThread()
+        RuntimeServiceOperation.onThread()!=null||ApplicationHelperOperation.onThread()!=null||hasRemoteRetirementDependencyOnCurrentThread()||hasArchiveRetirementDependencyOnCurrentThread()||hasTerminalRetirementDependencyOnCurrentThread()
 
 /** Configuration applies to NEW submissions. Existing journaled job guarantees never change. */
 data class RuntimeConfiguration(val jobs: JobPolicy = JobPolicy(), val editor: EditorLimits = EditorLimits(),
@@ -117,6 +118,7 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
         val owner=assembler.infrastructure?:return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Native archive ownership unavailable"))
         return Outcome.Success(java.util.Collections.unmodifiableList(owner.residentArchives.inspectActors().map{it.nativeFacts(limit)}))
     }
+    fun inspectTerminalPrivateStores():dev.muntedcrocodile.filexplorer.terminal.TerminalPrivateStoreFacts?=assembler.infrastructure?.terminalOpeningSnapshot()
     fun inspectHelperJournalOpening():dev.muntedcrocodile.filexplorer.terminal.ssh.HelperMemberJournalFacts?=assembler.infrastructure?.helperOpeningSnapshot()
     fun inspectPrivateContext():ApplicationPrivateContextSnapshot? = assembler.infrastructure?.contextSnapshot()
     fun inspectJobJournalOpening(): OwnedFileJournalFacts? = assembler.jobJournalOpeningSnapshot

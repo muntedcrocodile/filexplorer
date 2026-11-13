@@ -3,6 +3,8 @@ package dev.muntedcrocodile.filexplorer.terminal
 
 import android.test.InstrumentationTestCase
 import dev.muntedcrocodile.filexplorer.core.*
+import dev.muntedcrocodile.filexplorer.storage.*
+import java.nio.file.Path
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import java.io.ByteArrayOutputStream
@@ -125,9 +127,36 @@ class RealPtyInstrumentedTest : InstrumentationTestCase() {
             transport.send("exit 0\n"); assertEquals(0, withTimeout(5000) { transport.awaitExit() })
         } finally { transport.close() }
     }
+    /** Standalone test APK only: actual Application/kernel source, not a fabricated
+     * Runtime root or a full-app graph seal. Retain before Native/FS; unknown/live
+     * fixture custody is never reset/force-closed for another test. */
+    private class StandaloneOwnerRoot {
+        var opening:PrivateIoGateOpening?=null
+        var gate:PrivateIoGate?=null
+        var androidRoot:PrivateIoAndroidRootOpening?=null
+        var member:PrivateIoMember?=null
+        var lockOpening:PrivateIoFileOpening?=null
+        var lock:PrivateIoFile?=null
+        var terminalOpening:TerminalPrivateStoreOpening?=null
+    }
+    private suspend fun bindStandaloneOwnerIfNeeded(owner:LocalTerminalSessions){
+        if(owner.inspectPrivateStores()!=null)return // actual App composition already owns it
+        val application=instrumentation.targetContext.applicationContext as android.app.Application
+        val info=application.applicationInfo
+        val packageName=application.packageName;val uid=info.uid
+        check(info.packageName==packageName&&uid==android.os.Process.myUid())
+        val data=if(application.isDeviceProtectedStorage)checkNotNull(info.deviceProtectedDataDir)else checkNotNull(info.dataDir)
+        val actual=StandaloneOwnerRoot().also{standaloneRoots+=it} // BEFORE Native/library/FS
+        val gate=PrivateIoGate.open{actual.opening=it};actual.gate=gate
+        val member=gate.enrollAndroidApplicationRoot(packageName,uid,data){actual.androidRoot=it};actual.member=member
+        val lock=member.claimFile("terminal-instrumentation.owner",PrivateIoFilePurpose.OWNER_LOCK){actual.lockOpening=it};actual.lock=lock
+        val binding=member.bindStore(lock,actual)
+        owner.bindPrivateStores(application,gate,member,binding,actual,Path.of(data).resolve("no_backup")){actual.terminalOpening=it}
+    }
     fun testSessionOwnerReattachesAndRejectsNonlocalContexts() = runBlocking {
         val context = instrumentation.targetContext
         val owner = LocalTerminalSessions.get(context)
+        bindStandaloneOwnerIfNeeded(owner)
         val directory = Location.Local(AbsolutePath(context.filesDir.absolutePath))
         assertTrue(owner.availability(directory) is TerminalAvailability.Unavailable) // no structural probe masquerading as actual admission
         assertTrue(owner.availability(Location.Document("content://fixture/doc", "content://fixture/root")) is TerminalAvailability.Unavailable)
@@ -154,6 +183,8 @@ class RealPtyInstrumentedTest : InstrumentationTestCase() {
         } finally { /* No implicit fixture kill on failed/unknown ownership. */ }
         assertTrue(owner.reattach(id) is Outcome.Failed)
     }
+    companion object { private val standaloneRoots=mutableListOf<StandaloneOwnerRoot>() }
+
 }
 
 /** Only this bounded test fixture invokes raw IO disposal; never a general session close. */

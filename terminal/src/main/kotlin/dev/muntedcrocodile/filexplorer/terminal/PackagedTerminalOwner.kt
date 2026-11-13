@@ -3,6 +3,8 @@ package dev.muntedcrocodile.filexplorer.terminal
 
 import android.content.Context
 import dev.muntedcrocodile.filexplorer.core.*
+import dev.muntedcrocodile.filexplorer.storage.*
+import java.nio.file.Path
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -18,18 +20,32 @@ import dev.muntedcrocodile.filexplorer.terminal.NativeProtocol.Companion.checkWi
 import dev.muntedcrocodile.filexplorer.terminal.NativeProtocol.Companion.number
 import dev.muntedcrocodile.filexplorer.terminal.NativeProtocol.Companion.hex
 
+/** Denial only, installed before opening callbacks. No session/admission/close grant. */
+private class TerminalOpeningOperation(val owner:Any):ThreadContextElement<TerminalOpeningOperation?>,
+    kotlin.coroutines.AbstractCoroutineContextElement(Key),NegativeRetirementContext {
+    companion object Key:kotlin.coroutines.CoroutineContext.Key<TerminalOpeningOperation>{
+        private val active=ThreadLocal<TerminalOpeningOperation?>();fun onThread()=active.get()
+    }
+    override fun updateThreadContext(context:kotlin.coroutines.CoroutineContext)=active.get().also{active.set(this)}
+    override fun restoreThreadContext(context:kotlin.coroutines.CoroutineContext,oldState:TerminalOpeningOperation?){if(oldState==null)active.remove()else active.set(oldState)}
+}
+fun hasTerminalRetirementDependencyOnCurrentThread():Boolean=TerminalOpeningOperation.onThread()!=null
+
 /** Application-owned real native7 sessions. No implicit termination or PID-based recovery. */
 internal class PackagedTerminalOwner(private val app: Context,
     private val ui: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + ui),
     private val hostFixtureExecutable: (() -> File)? = null,
-    private val hostBeforeInputWrite: (suspend () -> Unit)? = null) : TerminalOwner {
+    private val hostBeforeInputWrite: (suspend () -> Unit)? = null,
+    private val hostMemberStoreOpenings:Pair<TerminalMemberStoreOpening,TerminalMemberStoreOpening>?=null) : TerminalOwner {
     private val gate = Any() // identity membership and input intent only; never disk/native waits
     private val opening = Mutex()
-    private var journal: OwnerJournal? = null
+    @Volatile private var journal: LocalOwnerJournalStore? = null
+    @Volatile private var memberStores:PackagedTerminalMemberStores?=null
+    @Volatile private var memberStoreOpening:TerminalPrivateStoreOpening?=null
     @Volatile private var journalFailure: String? = null
     private var inheritedRecords: Set<String> = emptySet()
-    private val terminfo by lazy { AuthoredTerminfo(app, if (hostFixtureExecutable == null) null else { { hostFixtureExecutable.invoke().parentFile.parentFile.toPath().resolve("assets") } }) }
+    private val legacyTerminfo = lazy { AuthoredTerminfo(app, if (hostFixtureExecutable == null) null else { { hostFixtureExecutable.invoke().parentFile.parentFile.toPath().resolve("assets") } }) }
     private val contexts = mutableListOf<Owned>()
     private val leases = IdentityHashMap<SessionLease, Owned>()
     private val writers = IdentityHashMap<InputWriter, Writer>()
@@ -131,7 +147,7 @@ internal class PackagedTerminalOwner(private val app: Context,
         val dir = File(app.applicationInfo.nativeLibraryDir).canonicalFile
         val binary = (fixture?.invoke() ?: File(dir, "libfilexplorer_zsh.so")).canonicalFile
         checkWire(binary.parentFile == dir && binary.isFile && binary.canExecute() && !binary.canWrite() &&
-            !binary.path.startsWith(app.filesDir.canonicalPath + File.separator), "Installer-managed shell executable required")
+            !(memberStores?.let{binary.toPath().startsWith(it.privateDataHint())}?:binary.path.startsWith(app.filesDir.canonicalPath + File.separator)), "Installer-managed shell executable required")
         strictUtf8(binary.path, 4095)
         if (fixture == null) {
             checkWire(app.applicationInfo.uid == android.os.Process.myUid() && app.packageName == app.applicationInfo.packageName, "Actual application package identity required")
@@ -147,27 +163,50 @@ internal class PackagedTerminalOwner(private val app: Context,
         }
         return binary
     }
+    private suspend fun <T> openingOperation(action:suspend()->T):T {
+        check(currentCoroutineContext()[TerminalOpeningOperation]==null&&!hasTerminalRetirementDependencyOnCurrentThread()){
+            "Actual terminal opening cannot recursively join another opening"
+        }
+        return withContext(Dispatchers.IO+TerminalOpeningOperation(this)){action()}
+    }
+    internal suspend fun bindMemberStores(actualGate:PrivateIoGate,parent:PrivateIoMember,binding:PrivateIoStoreBinding,
+        originalRoot:Any,hint:Path,retain:(TerminalPrivateStoreOpening)->Unit)=openingOperation{opening.withLock{
+        check(journal==null&&memberStores==null&&memberStoreOpening==null&&!legacyTerminfo.isInitialized()&&contexts.isEmpty())
+        val assets:(String)->java.io.InputStream={name->AuthoredTerminfo(app,if(hostFixtureExecutable==null)null else {{hostFixtureExecutable.invoke().parentFile.parentFile.toPath().resolve("assets")}}).sourceAsset(name)}
+        val capture:(TerminalPrivateStoreOpening)->Unit={actual->memberStoreOpening=actual;retain(actual)}
+        val fixture=hostMemberStoreOpenings
+        check(fixture==null||hostFixtureExecutable!=null)
+        try{
+        val stores=if(fixture==null)PackagedTerminalMemberStores.open(actualGate,parent,binding,originalRoot,hint,assets,capture)
+            else PackagedTerminalMemberStores.openOwned(actualGate,parent,binding,originalRoot,hint,assets,fixture.first,fixture.second,capture)
+        memberStores=stores;journal=stores.journal();inheritedRecords=checkNotNull(journal).snapshot().map{it.key}.toSet()
+        }catch(primary:Throwable){journalFailure="Original Native terminal opening remains held";throw primary}
+    }}
+    internal fun privateStores()=memberStoreOpening?.snapshot()
+    internal fun belongsToApplication(actual:android.app.Application)=app===actual
     override suspend fun inspectRecovery(): TerminalRecoveryState = withContext(Dispatchers.IO) { opening.withLock {
-        if (journalFailure != null) return@withLock TerminalRecoveryState.Blocked("Private owner journal uncertain; state retained")
+        if(hostFixtureExecutable==null&&memberStores==null)return@withLock TerminalRecoveryState.Blocked("Original Application native terminal stores are not bound")
+        if (journalFailure != null || memberStoreOpening?.snapshot()?.phase?.let{it !in setOf("OPEN","CLOSED")}==true) return@withLock TerminalRecoveryState.Blocked("Private owner journal uncertain; state retained")
         try {
-            val directory = File(app.noBackupFilesDir, "terminal-owner")
-            if (journal == null && directory.exists()) { journal = OwnerJournal(directory); inheritedRecords = journal!!.snapshot().map { it.key }.toSet() }
+            val directory = if(memberStores==null)File(app.noBackupFilesDir,"terminal-owner")else null
+            if (journal == null && (memberStores!=null||checkNotNull(directory).exists())) { journal = memberStores?.journal()?:OwnerJournal(checkNotNull(directory)); inheritedRecords = journal!!.snapshot().map { it.key }.toSet() }
             TerminalRecoveryState.Ready(recoveryMetadata().map { record ->
                 val native = record.receipt.substringBefore(',').takeIf { it in setOf("APPLIED", "FAILED", "COMMITTED", "CANCELLED", "REJECTED") }
                 TerminalRecoveryRecord(record.key, record.kind, record.session, record.stage, native, record.consumed)
             })
         } catch (_: Exception) { journalFailure = "Private state unavailable"; TerminalRecoveryState.Blocked("Missing/corrupt private owner state retained; explicit recovery required") }
     } }
-    override suspend fun openLease(binding: ShellBinding, size: TerminalSize): Outcome<SessionLease> = withContext(Dispatchers.IO) {
-        if (binding !is ShellBinding.Local) return@withContext denied("Genuine SSH engine/helper/mapping admission is separate")
+    override suspend fun openLease(binding: ShellBinding, size: TerminalSize): Outcome<SessionLease> = openingOperation {
+        if (binding !is ShellBinding.Local) return@openingOperation denied("Genuine SSH engine/helper/mapping admission is separate")
+        if(hostFixtureExecutable==null&&memberStores==null)return@openingOperation denied("Original Application Native terminal stores required; no legacy fallback")
         opening.withLock {
             try {
                 if (!accepting || journalFailure != null) return@withLock failed("Owner journal uncertain; no new admission")
-                if (journal == null) { journal = OwnerJournal(File(app.noBackupFilesDir, "terminal-owner")); inheritedRecords = journal!!.snapshot().map { it.key }.toSet() }
+                if (journal == null) { journal = memberStores?.journal()?:OwnerJournal(File(app.noBackupFilesDir, "terminal-owner")); inheritedRecords = journal!!.snapshot().map { it.key }.toSet() }
                 synchronized(gate) { checkWire(contexts.count { it.handle > 0L } < 8 && contexts.size < 64 && leases.size < 64, "Retained session/reference capacity") }
-                size.validated(); val binary = executable(); val home = strictUtf8(app.filesDir.canonicalPath, 4095)
+                size.validated(); val binary = executable(); val home = strictUtf8(memberStores?.home()?:app.filesDir.canonicalPath, 4095)
                 val cwd = strictUtf8(binding.directory.navigationPath.value, 4095)
-                val terminfoPath = strictUtf8(terminfo.prepare().toString(), 4095)
+                val terminfoPath = strictUtf8((memberStores?.prepareTerminfo()?:legacyTerminfo.value.prepare()).toString(), 4095)
                 val lease = Lease(); val c = Owned(binding, lease, "opening-${UUID.randomUUID()}")
                 store(OwnerJournal.Record(c.startup, "SESSION", c.startup, binding.directory.navigationPath.value, "ADMITTED"))
                 synchronized(gate) { contexts.add(c); leases[lease] = c }
@@ -370,11 +409,22 @@ internal class PackagedTerminalOwner(private val app: Context,
     }
     /** Explicit application shutdown request; never called by file-runtime configuration shutdown. */
     suspend fun shutdownDisposition(): ReleaseDisposition {
-        accepting = false
-        val held = synchronized(gate) { contexts.any { it.handle != 0L } || leases.isNotEmpty() || writers.isNotEmpty() || intents.isNotEmpty() || tickets.isNotEmpty() }
-        if (held || recoveryMetadata().isNotEmpty()) return ReleaseDisposition.Held("Owner remains live for referenced/uncertain/escaped work; replacement refused")
-        withContext(Dispatchers.IO) { journal?.close(); journal = null }; scope.cancel()
-        return ReleaseDisposition.ClosedReaped
+        if(currentCoroutineContext()[TerminalOpeningOperation]!=null||hasTerminalRetirementDependencyOnCurrentThread())
+            return ReleaseDisposition.Held("Actual terminal opening cannot join its own retirement")
+        return withContext(Dispatchers.IO){opening.withLock{
+            accepting=false
+            val storesOpening=memberStoreOpening
+            if(storesOpening!=null&&memberStores==null&&storesOpening.closeAndJoin() is Outcome.Failed)
+                return@withLock ReleaseDisposition.Held("Original partial Native terminal stores remain held")
+            if(storesOpening!=null&&storesOpening.snapshot().phase !in setOf("OPEN","CLOSED"))
+                return@withLock ReleaseDisposition.Held("Original uncertain Native terminal stores remain held")
+            val held=synchronized(gate){contexts.any{it.handle!=0L}||leases.isNotEmpty()||writers.isNotEmpty()||intents.isNotEmpty()||tickets.isNotEmpty()}
+            if(held||recoveryMetadata().isNotEmpty())return@withLock ReleaseDisposition.Held("Owner remains live for referenced/uncertain/escaped work; replacement refused")
+            val native=memberStores
+            if(native!=null){if(native.close() is Outcome.Failed)return@withLock ReleaseDisposition.Held("Original terminal private stores remain held")}
+            else journal?.close()
+            journal=null;scope.cancel();ReleaseDisposition.ClosedReaped
+        }}
     }
     private suspend fun submit(c: Owned, op: Operation): Outcome<Any> = withContext(Dispatchers.IO) { c.actor.withLock {
         try {

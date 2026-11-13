@@ -58,6 +58,15 @@ internal class ApplicationPrivateContext private constructor(private val applica
             return member
         }catch(primary:Throwable){phase="HELD_NATIVE";throw primary}
     }
+    /** Original source binding, not caller triples. Capture callback/terminal owner
+     * stays under this actual Application cohort before store validation or FS. */
+    suspend fun bindTerminals(gate:PrivateIoGate,parent:PrivateIoMember,binding:PrivateIoStoreBinding,root:Any,
+        retain:(dev.muntedcrocodile.filexplorer.terminal.TerminalPrivateStoreOpening)->Unit):ApplicationTerminals {
+        synchronized(monitor){check(phase=="BOUND"&&actualGate===gate&&actualMember===parent&&frozen!=null&&nativeOpening!=null)}
+        val terminals=ApplicationTerminals.get(application)
+        terminals.bindPrivateStores(application,gate,parent,binding,root,originalNoBackupPath(),retain)
+        return terminals
+    }
     /** Hint solely for still-legacy PRIVATE factories, AFTER native accepted this source.
      * Not a user Location, canonical substitute, current inode/graph or read authority. */
     fun originalNoBackupPath():Path = synchronized(monitor){

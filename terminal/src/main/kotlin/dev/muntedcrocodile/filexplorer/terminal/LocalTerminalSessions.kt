@@ -2,12 +2,22 @@
 package dev.muntedcrocodile.filexplorer.terminal
 
 import android.content.Context
+import dev.muntedcrocodile.filexplorer.storage.*
+import java.nio.file.Path
 import dev.muntedcrocodile.filexplorer.core.*
 
 internal fun failure(code: FailureCode, message: String) = Outcome.Failed(Failure(code, message))
 
 /** Application identity owner. Activity/View detach never releases a live session. */
 class LocalTerminalSessions private constructor(private val owner: PackagedTerminalOwner) : TerminalOwner by owner {
+    /** Only the original actual Application/root factory supplies these actual Native
+     * capabilities. No raw UI directory, DTO, interface assertion or equal root binds. */
+    suspend fun bindPrivateStores(actualApplication:android.app.Application,gate:PrivateIoGate,parent:PrivateIoMember,
+        binding:PrivateIoStoreBinding,actualRoot:Any,hint:Path,retain:(TerminalPrivateStoreOpening)->Unit){
+        require(actualApplication.applicationContext===actualApplication&&owner.belongsToApplication(actualApplication))
+        owner.bindMemberStores(gate,parent,binding,actualRoot,hint,retain)
+    }
+    fun inspectPrivateStores()=owner.privateStores()
     fun engine(id: SessionId): TerminalEngine? = owner.engine(id)
     suspend fun resumeAttachment(tab: TabId, lease: SessionLease, expected: Location): Outcome<InitialAttachmentToken> = owner.resumeAttachment(tab, lease, expected)
     fun retainedSessions(): List<Pair<SessionId, ShellSessionState>> = owner.retainedSessions()
