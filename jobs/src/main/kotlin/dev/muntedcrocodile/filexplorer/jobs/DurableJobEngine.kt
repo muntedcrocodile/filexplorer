@@ -245,6 +245,9 @@ class DurableJobEngine private constructor(
         } + live.values.filter { !managedInputs.containsKey(it.ref) }
         Outcome.Success(java.util.Collections.unmodifiableList(facts))
     }
+    override suspend fun inspectManagedInput(admission: ManagedInputAdmission): Outcome<ManagedInputSeal> = port {
+        (managedController ?: reject(FailureCode.UNSUPPORTED, "Original managed catalog unavailable")).inspectPrepared(admission)
+    }
     override suspend fun submit(request: OperationRequest): Outcome<JobId> = submitActual(request, null, policy)
     override suspend fun submitManagedInput(request: OperationRequest, admission: ManagedInputAdmission): Outcome<JobId> = submitActual(request, admission, policy)
     /** Actual App generation lease supplies its already chosen policy; existing jobs keep

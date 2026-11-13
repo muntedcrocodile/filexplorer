@@ -146,6 +146,31 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
             throw primary
         }
     }
+    fun inspectPrepared(admission: ManagedInputAdmission): ManagedInputSeal {
+        val actual = synchronized(monitor) {
+            val original = admission as? ManagedInputController.Preparation
+                ?: throw ManagedInputFailure(Failure(FailureCode.INVALID_INPUT, "Foreign managed preparation"))
+            if (stopped || !preparations.containsKey(original) || original.phase !in setOf(ManagedPreparationPhase.SEALED,ManagedPreparationPhase.CLAIMED,ManagedPreparationPhase.FROZEN) ||
+                original.abortRequested || rows[original.ref]?.phase !in setOf(ManagedInputPhase.SEALED,ManagedInputPhase.CLAIMED,ManagedInputPhase.SETTLED))
+                throw ManagedInputFailure(Failure(FailureCode.CHANGED, "Original sealed preparation is unavailable"))
+            original
+        }
+        val sealed = actual.seal
+        val recorded = rows.getValue(actual.ref)
+        if (recorded.source != sealed.source || recorded.sha256 != sealed.sha256 || recorded.sizeBytes != sealed.sizeBytes)
+            throw ManagedInputFailure(Failure(FailureCode.CHANGED, "Original managed catalog facts changed"))
+        if (recorded.phase == ManagedInputPhase.SETTLED) {
+            check(recorded.futureReadsFrozen && recorded.jobScopeJoined && recorded.reads.all { it.phase == ManagedReadPhase.CLOSE_CONFIRMED })
+            return sealed // Original facts from actual settled consumer, NOT a fresh path/FD observation.
+        }
+        val checked = when (val result = checkNotNull(actual.producer).inspectSealed()) {
+            is Outcome.Failed -> throw ManagedInputFailure(result.failure)
+            is Outcome.Success -> result.value
+        }
+        if (checked.source != sealed.source || checked.sha256 != sealed.sha256 || checked.sizeBytes != sealed.sizeBytes)
+            throw ManagedInputFailure(Failure(FailureCode.CHANGED, "Original managed seal changed; never refreshed"))
+        return sealed
+    }
     /** Validate process-local SAME object before any metadata, plan or credential IO. */
     fun selected(admission: ManagedInputAdmission): Pair<ManagedInputRef, ManagedInputSeal> = synchronized(monitor) {
         val actual = admission as? ManagedInputController.Preparation

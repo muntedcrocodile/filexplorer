@@ -28,6 +28,7 @@ class BackendFileWorkspace(
         catch (_: java.util.ConcurrentModificationException) { return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Managed choice changed while being copied")) }
         return withContext(io) { jobPort.submitManagedInput(owned, admission) }
     }
+    override suspend fun inspectManagedInput(admission: ManagedInputAdmission) = withContext(io) { jobPort.inspectManagedInput(admission) }
     override suspend fun managedInputs() = withContext(io) { jobPort.managedInputs() }
     override suspend fun inspect(location: Location) = dispatch(location) { it.inspect(location) }
     override suspend fun capabilities(location: Location) = dispatch(location) { it.capabilities(location) }
