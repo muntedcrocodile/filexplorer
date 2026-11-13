@@ -86,24 +86,7 @@ internal class PrivateInputCustody(private val root: Path, private val io: Corou
         synchronized(owner){
             if(closed||ledgerPoisoned||uncertainChannelClose||owner.unconfirmedClose||owner.file!=null)fail(FailureCode.IO,"Private input IO owner is unsettled")
             require(owner.planned==candidate.input&&owner.state.input==candidate.input)
-            val old=owner.authority
-            if(old==null){
-                require((!owner.state.recovered&&candidate.capture==InputAuthorityCapture.FRESH_OWNED&&candidate.phase==PrivateInputPhase.PREPARED)||
-                    (candidate.capture==InputAuthorityCapture.RECORDED_DRAFT&&candidate.phase==PrivateInputPhase.COMPLETED)) {
-                    "Sparse recovered metadata cannot manufacture positive input authority"
-                }
-            }else{
-                require(old.sameContext(candidate)&&(old.job==null||old.job==candidate.job))
-                val allowed=when(old.phase){
-                    PrivateInputPhase.PREPARED->setOf(PrivateInputPhase.PREPARED,PrivateInputPhase.SUBMITTING)
-                    PrivateInputPhase.SUBMITTING->setOf(PrivateInputPhase.TRACKING,PrivateInputPhase.UNKNOWN)
-                    PrivateInputPhase.TRACKING->setOf(PrivateInputPhase.TRACKING,PrivateInputPhase.UNKNOWN,PrivateInputPhase.COMPLETED)
-                    PrivateInputPhase.UNKNOWN->setOf(PrivateInputPhase.UNKNOWN,PrivateInputPhase.TRACKING)
-                    PrivateInputPhase.COMPLETED->setOf(PrivateInputPhase.COMPLETED)
-                    PrivateInputPhase.DISPOSING,PrivateInputPhase.DISPOSED->emptySet()
-                }
-                require(candidate.phase in allowed)
-            }
+            DraftPersistenceCodec.validateAuthorityTransition(owner.authority,candidate,owner.planned,owner.state.recovered)
             // Publish memory only AFTER durable sidecar acknowledgement. Failed persistence keeps
             // prior exact authority and the actual artifact, never an unacknowledged new baseline.
             try{persist(owner,candidate);owner.authority=candidate}catch(error:Throwable){ledgerPoisoned=true;throw error}

@@ -14,6 +14,29 @@ object DraftPersistenceCodec {
     fun decode(bytes:ByteArray):DraftRecord {
         require(bytes.size in 36..MAX_BYTES.toInt());return DraftCodec.decode(bytes.copyOf())
     }
+    /** Pure projection/transition validation only, never a live managed/native grant. */
+    fun inputAuthorityFacts(authority:EditorInputAuthority,recovered:Boolean):PrivateInputFacts = authority.facts(recovered)
+    fun validateAuthorityTransition(previous:EditorInputAuthority?,next:EditorInputAuthority,
+        actualInput:PrivateEditorInput,recovered:Boolean=false) {
+        require(next.input==actualInput)
+        if(previous==null){
+            require((!recovered&&next.capture==InputAuthorityCapture.FRESH_OWNED&&next.phase==PrivateInputPhase.PREPARED)||
+                (next.capture==InputAuthorityCapture.RECORDED_DRAFT&&next.phase==PrivateInputPhase.COMPLETED)) {
+                "Sparse recovered metadata cannot manufacture positive input authority"
+            }
+        }else{
+            require(previous.sameContext(next)&&(previous.job==null||previous.job==next.job))
+            val allowed=when(previous.phase){
+                PrivateInputPhase.PREPARED->setOf(PrivateInputPhase.PREPARED,PrivateInputPhase.SUBMITTING)
+                PrivateInputPhase.SUBMITTING->setOf(PrivateInputPhase.TRACKING,PrivateInputPhase.UNKNOWN)
+                PrivateInputPhase.TRACKING->setOf(PrivateInputPhase.TRACKING,PrivateInputPhase.UNKNOWN,PrivateInputPhase.COMPLETED)
+                PrivateInputPhase.UNKNOWN->setOf(PrivateInputPhase.UNKNOWN,PrivateInputPhase.TRACKING)
+                PrivateInputPhase.COMPLETED->setOf(PrivateInputPhase.COMPLETED)
+                PrivateInputPhase.DISPOSING,PrivateInputPhase.DISPOSED->emptySet()
+            }
+            require(next.phase in allowed)
+        }
+    }
     fun encodeInputAuthority(record:EditorInputAuthority):ByteArray=DraftCodec.encodeInputAuthority(record)
     fun decodeInputAuthority(bytes:ByteArray):EditorInputAuthority {
         require(bytes.size in 36..MAX_INPUT_AUTHORITY_BYTES);return DraftCodec.decodeInputAuthority(bytes.copyOf())
