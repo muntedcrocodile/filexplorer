@@ -11,6 +11,19 @@ import java.time.Instant
 /** Actual original native journal/namespace; no caller-created catalog ticket fixture. */
 class ManagedTreePreparationTest {
     private fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error(failure.toString())}
+    /** Denial-only context is copied into the actual independent preparation task.
+     * Hold that task before its first metadata operation so caller await MUST suspend. */
+    private class PreparationGate(val caller:java.util.concurrent.atomic.AtomicReference<Thread>,
+        val entered:java.util.concurrent.CountDownLatch,val release:java.util.concurrent.CountDownLatch):
+        ThreadContextElement<Unit>,kotlin.coroutines.AbstractCoroutineContextElement(Key),NegativeRetirementContext {
+        companion object Key:kotlin.coroutines.CoroutineContext.Key<PreparationGate>
+        override fun updateThreadContext(context:kotlin.coroutines.CoroutineContext){
+            if(Thread.currentThread()!==caller.get()){
+                entered.countDown();check(release.await(5,java.util.concurrent.TimeUnit.SECONDS))
+            }
+        }
+        override fun restoreThreadContext(context:kotlin.coroutines.CoroutineContext,oldState:Unit){}
+    }
     private inner class Fixture {
         val root=Files.createTempDirectory("job-tree-prepare-")
         val privateRoot=Files.createDirectory(root.resolve("private"))
@@ -199,17 +212,25 @@ class ManagedTreePreparationTest {
     }
     @Test fun lostReturnRetainsSameActuallySealedCapabilityWithoutReconstructingItFromFacts()=runBlocking {
         val f=Fixture();f.open()
-        val executor=java.util.concurrent.Executors.newSingleThreadExecutor()
+        val callerThread=java.util.concurrent.atomic.AtomicReference<Thread>()
+        val executor=java.util.concurrent.Executors.newSingleThreadExecutor{work->Thread(work,"tree-preparation-caller").also(callerThread::set)}
         val dispatcher=executor.asCoroutineDispatcher()
         val blocked=java.util.concurrent.CountDownLatch(1);val release=java.util.concurrent.CountDownLatch(1)
+        val taskEntered=java.util.concurrent.CountDownLatch(1);val taskRelease=java.util.concurrent.CountDownLatch(1)
         try {
             val(p,m,targets)=f.source();val retained=CompletableDeferred<PreparedManagedTree>()
-            val caller=async(dispatcher){f.engine.prepareManagedTree(p,m,targets){prepared->
+            val caller=async(dispatcher+PreparationGate(callerThread,taskEntered,taskRelease)){f.engine.prepareManagedTree(p,m,targets){prepared->
                 retained.complete(prepared)
                 executor.execute{blocked.countDown();release.await()}
             }}
             val actual=retained.await()
-            withContext(Dispatchers.IO){check(blocked.await(5,java.util.concurrent.TimeUnit.SECONDS))}
+            withContext(Dispatchers.IO){
+                check(taskEntered.await(5,java.util.concurrent.TimeUnit.SECONDS))
+                check(blocked.await(5,java.util.concurrent.TimeUnit.SECONDS))
+            }
+            // Caller is now suspended on the actual task and its dispatcher is
+            // blocked. Only the original preparation may finish before cancellation.
+            taskRelease.countDown()
             withTimeout(5000){while(actual.snapshot().phase!=ManagedTreePhase.SEALED)delay(1)}
             val cancel=CancellationException("Lost original prepared-tree delivery")
             caller.cancel(cancel);release.countDown()
@@ -222,7 +243,12 @@ class ManagedTreePreparationTest {
             assertTrue(f.engine.jobs().ok().isEmpty())
             f.dispose(actual)
             Unit
-        }finally{release.countDown();dispatcher.close();executor.shutdown();f.close()}
+        }catch(primary:Throwable){
+            taskRelease.countDown();release.countDown()
+            try{f.close()}catch(cleanup:Throwable){primary.addSuppressed(cleanup)}
+            throw primary
+        }finally{taskRelease.countDown();release.countDown();dispatcher.close();executor.shutdown()}
+        f.close()
     }
     @Test fun selectedGenerationLimitRefusesBeforeDestinationEffectsAndLeavesOriginalPreparationReviewable()=runBlocking {
         val f=Fixture();f.open()
