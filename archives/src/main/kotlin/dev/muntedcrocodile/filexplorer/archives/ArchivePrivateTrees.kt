@@ -50,7 +50,7 @@ class ArchivePrivateTrees private constructor(private val namespace:PrivateArchi
                 sharedCache.reserveTree(it,plan.regularBytes);original=it
             }
         }
-        retain(actual)
+        try{retain(actual)}catch(primary:Throwable){actual.retentionFailed(primary);throw primary}
         actual.produce(decode);return actual
     }
     fun inspect()=ArchiveTreeCustodySnapshot(synchronized(lock){original}?.fact())
@@ -102,6 +102,13 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
     // must never be used for this source-only transfer.
     private class NormalSourceJoins(val actualWorker:Deferred<Unit>)
     private var normalSourceJoins:NormalSourceJoins?=null
+    private var originalPrimary:Throwable?=null // Retain exact failure separately from successful resource closure.
+    private var captureUncertain=false
+    private var failedResourcesUncertain=false
+    private class SourceResourceJoins(val actualWorker:Deferred<Unit>)
+    private var failedSourceJoins:SourceResourceJoins?=null
+    private var failedSourceToken:ArchiveFailedTreeSourceSettlement?=null
+    private var failedTokenDeliveryUncertain=false
     private var sourceDetachAttempt:ArchivePreparedTreeSourceSettlement?=null
     private var sourceDetached:ArchivePreparedTreeSourceSettlement?=null
     private var sourceDetachFailure:Failure?=null
@@ -120,6 +127,45 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
      * Callback failure/disposal does not erase the validated original target intent. */
     fun extractionReport():Outcome<ArchiveNativeTreeReport> = synchronized(lock){
         report?.let{Outcome.Success(it)}?:Outcome.Failed(Failure(FailureCode.CONFLICT,"Original native tree report is not validated"))
+    }
+    internal fun retentionFailed(primary:Throwable){synchronized(lock){if(originalPrimary==null)originalPrimary=primary;captureUncertain=true}}
+    fun inspectFailedSource():ArchiveFailedTreeSourceFact = synchronized(lock){
+        val primary=originalPrimary
+        ArchiveFailedTreeSourceFact(when(primary){null->null;is CancellationException->ArchiveTreePrimaryFailureKind.CANCELLED
+            is ArchiveException->ArchiveTreePrimaryFailureKind.ARCHIVE;else->ArchiveTreePrimaryFailureKind.OTHER},
+            (primary as? ArchiveException)?.code,
+            when{failedResourcesUncertain->ArchiveFailedSourceResources.UNCERTAIN;failedSourceJoins!=null->ArchiveFailedSourceResources.CONFIRMED
+                else->ArchiveFailedSourceResources.UNSETTLED},task?.isCompleted==false,captureUncertain||failedTokenDeliveryUncertain,failedSourceToken!=null)
+    }
+    fun failedSourceSettlement():Outcome<ArchiveFailedTreeSourceSettlement> = synchronized(lock){
+        if(!captureUncertain&&!failedResourcesUncertain&&!failedTokenDeliveryUncertain)failedSourceToken?.let{return@synchronized Outcome.Success(it)}
+        Outcome.Failed(Failure(FailureCode.CONFLICT,"Original failed-source settlement is unavailable"))
+    }
+    fun verifiesFailedSourceSettlement(actual:ArchiveFailedTreeSourceSettlement):Outcome<Unit> = synchronized(lock){
+        if(failedSourceToken===actual&&actual.belongsTo(this)&&!captureUncertain&&!failedResourcesUncertain&&!failedTokenDeliveryUncertain)Outcome.Success(Unit)
+        else Outcome.Failed(Failure(FailureCode.CONFLICT,"Foreign or uncertain failed-source settlement"))
+    }
+    suspend fun settleFailedSource(retainActualSettlement:(ArchiveFailedTreeSourceSettlement)->Unit):Outcome<ArchiveFailedTreeSourceSettlement>{
+        retirementRefusal()?.let{return it} // BEFORE NC/own join/cancellation.
+        synchronized(lock){
+            if(originalPrimary==null||normalSourceJoins!=null||captureUncertain||failedTokenDeliveryUncertain)
+                return Outcome.Failed(Failure(FailureCode.CONFLICT,"Original failed-source acquisition is not eligible for resource settlement"))
+        }
+        currentCoroutineContext().ensureActive()
+        val joined=quiesce();if(joined is Outcome.Failed)return joined
+        return closure.withLock{
+            val token=synchronized(lock){
+                if(failedSourceJoins?.actualWorker!==task||failedResourcesUncertain||captureUncertain||failedTokenDeliveryUncertain)
+                    return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT,"Original failed-source joins remain unconfirmed"))
+                failedSourceToken?:ArchiveFailedTreeSourceSettlement.issued(this)
+            }
+            try{
+                withContext(ArchiveProducerContext.issued()){retainActualSettlement(token)}
+                currentCoroutineContext().ensureActive()
+                synchronized(lock){failedSourceToken=token}
+                Outcome.Success(token)
+            }catch(primary:Throwable){synchronized(lock){failedTokenDeliveryUncertain=true};throw primary}
+        }
     }
     internal fun reserveSourceDetach(parent:ArchiveSession):Outcome<ArchivePreparedTreeSourceSettlement> = synchronized(lock){
         sourceDetachFailure?.let{return@synchronized Outcome.Failed(it)}
@@ -191,7 +237,7 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
                     plan.componentNameBytes,plan.regularBytes,operation.deadlineNanos)
                 val original=namespace.begin(plan.rootName,bounds){captured->
                     synchronized(lock){producer=captured;phase=ArchiveTreePhase.BUILDING}
-                    producerCaptured(this@ArchivePrivateTreeStage,captured)
+                    try{producerCaptured(this@ArchivePrivateTreeStage,captured)}catch(primary:Throwable){synchronized(lock){captureUncertain=true};throw primary}
                     operation.check() // Cancellation does not discard the captured opening.
                     synchronized(lock){check(!stopped)}
                 }
@@ -211,7 +257,7 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
                 val validated=ArchiveNativeTreeReport(plan.rootName,plan.options,plan.regularBytes,target,
                     plan.skipped,plan.knownMetadataLosses,sourceOrigins)
                 synchronized(lock){check(report==null);report=validated} // BEFORE foreign consumer callback/delivery.
-                manifestCaptured(this@ArchivePrivateTreeStage,original,finalized,target)
+                try{manifestCaptured(this@ArchivePrivateTreeStage,original,finalized,target)}catch(primary:Throwable){synchronized(lock){captureUncertain=true};throw primary}
                 work.check();synchronized(lock){phase=ArchiveTreePhase.AWAITING_ADMISSION}
             }.also{task=it}
         }
@@ -226,6 +272,7 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
             }
         }
         catch(primary:Throwable){
+            synchronized(lock){if(originalPrimary==null)originalPrimary=primary}
             requestStop(true);attention("Original tree creation requires attention")
             withContext(NonCancellable+Dispatchers.IO){
                 try{if(quiesce() is Outcome.Failed)primary.addSuppressed(ArchiveException(ArchiveCode.ATTENTION))}
@@ -261,10 +308,10 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
     }
     internal fun requestStop(cancelActual:Boolean){
         val held=synchronized(lock){stopped=true;task to loans.map{it.actual}}
-        for(loan in held.second)try{loan.abort()}catch(_:Throwable){attention("Actual tree codec stop remains unconfirmed")}
+        for(loan in held.second)try{loan.abort()}catch(_:Throwable){synchronized(lock){failedResourcesUncertain=true};attention("Actual tree codec stop remains unconfirmed")}
         // Every independent signal still runs after another failed; never close a
         // Native FD under active work or replace the original cancellation cause.
-        if(cancelActual)try{held.first?.cancel()}catch(_:Throwable){attention("Actual tree worker stop remains unconfirmed")}
+        if(cancelActual)try{held.first?.cancel()}catch(_:Throwable){synchronized(lock){failedResourcesUncertain=true};attention("Actual tree worker stop remains unconfirmed")}
     }
     fun abort()=requestStop(true)
     private suspend fun closeWriter(held:Writer):Outcome<Unit>{
@@ -302,18 +349,24 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
         requestStop(true)
         val actual=synchronized(lock){task}
         return withContext(NonCancellable+Dispatchers.IO){closure.withLock{
-            if(synchronized(lock){resourcesJoined})return@withLock Outcome.Success(Unit)
+            if(synchronized(lock){resourcesJoined})return@withLock if(synchronized(lock){failedResourcesUncertain})
+                attention("Actual tree source resources remain uncertain")else Outcome.Success(Unit)
             actual?.join() // Original outer worker, including its joined codec work, before any FD retirement.
             var problem:Failure?=null
             for(loan in synchronized(lock){loans.toList()})when(val result=closeLoan(loan)){is Outcome.Failed->if(problem==null)problem=result.failure;is Outcome.Success->Unit}
             for(writer in synchronized(lock){writers.toList()})when(val result=closeWriter(writer)){is Outcome.Failed->if(problem==null)problem=result.failure;is Outcome.Success->Unit}
-            val original=synchronized(lock){producer}?:return@withLock attention("Original tree opening remains unconfirmed")
+            val original=synchronized(lock){producer}?:run{synchronized(lock){failedResourcesUncertain=true};return@withLock attention("Original tree opening remains unconfirmed")}
             val retired=try{original.freezeAndJoin()}catch(_:Throwable){attention("Actual tree producer close remains unconfirmed")}
             when(retired){is Outcome.Failed->if(problem==null)problem=retired.failure;is Outcome.Success->Unit}
-            if(problem!=null)return@withLock attention("Actual tree resources remain unconfirmed")
+            if(problem!=null){synchronized(lock){failedResourcesUncertain=true};return@withLock attention("Actual tree resources remain unconfirmed")}
             try{scope.cancel();scope.coroutineContext[Job]!!.join()}
-            catch(_:Throwable){return@withLock attention("Actual tree owner task closure remains unconfirmed")}
-            synchronized(lock){resourcesJoined=true;if(phase!=ArchiveTreePhase.ATTENTION)phase=ArchiveTreePhase.QUIESCING}
+            catch(_:Throwable){synchronized(lock){failedResourcesUncertain=true};return@withLock attention("Actual tree owner task closure remains unconfirmed")}
+            synchronized(lock){
+                resourcesJoined=true
+                if(!failedResourcesUncertain&&actual!=null&&failedSourceJoins==null)
+                    failedSourceJoins=SourceResourceJoins(actual) // Actual source closes+original task AND scope joined above.
+                if(phase!=ArchiveTreePhase.ATTENTION)phase=ArchiveTreePhase.QUIESCING
+            }
             Outcome.Success(Unit) // Resource retirement only; no manifest/disposal/output success.
         }}
     }
