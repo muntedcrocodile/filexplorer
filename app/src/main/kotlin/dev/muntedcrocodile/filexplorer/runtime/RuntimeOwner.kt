@@ -13,6 +13,7 @@ import dev.muntedcrocodile.filexplorer.search.SearchService
 import dev.muntedcrocodile.filexplorer.connections.Connections
 import dev.muntedcrocodile.filexplorer.connections.ConnectionsOpeningFacts
 import dev.muntedcrocodile.filexplorer.archives.ArchiveLimits
+import dev.muntedcrocodile.filexplorer.archives.hasArchiveRetirementDependencyOnCurrentThread
 import dev.muntedcrocodile.filexplorer.workspace.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -33,7 +34,7 @@ private class RuntimeServiceOperation:ThreadContextElement<RuntimeServiceOperati
 }
 internal suspend fun runtimeRetirementDependency():Boolean =
     currentCoroutineContext().negativeRetirementContext()!=EmptyCoroutineContext||currentCoroutineContext()[RuntimeServiceOperation]!=null||
-        RuntimeServiceOperation.onThread()!=null||ApplicationHelperOperation.onThread()!=null||hasRemoteRetirementDependencyOnCurrentThread()
+        RuntimeServiceOperation.onThread()!=null||ApplicationHelperOperation.onThread()!=null||hasRemoteRetirementDependencyOnCurrentThread()||hasArchiveRetirementDependencyOnCurrentThread()
 
 /** Configuration applies to NEW submissions. Existing journaled job guarantees never change. */
 data class RuntimeConfiguration(val jobs: JobPolicy = JobPolicy(), val editor: EditorLimits = EditorLimits(),
@@ -109,6 +110,7 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
     fun inspectRootOpening(): RuntimeRootOpeningSnapshot? = assembler.rootOpeningSnapshot
     fun inspectConnectionsOpening(): RuntimeConnectionsOpeningSnapshot? = assembler.connectionsOpeningSnapshot
     fun inspectInfrastructure(): InfrastructureSnapshot? = assembler.infrastructure?.snapshot()
+    fun inspectNativeArchiveTree():dev.muntedcrocodile.filexplorer.archives.ArchiveTreeCustodySnapshot?=assembler.infrastructure?.residentJobs?.treeSnapshot()
     fun inspectArchiveAdmissionOpening():GateArchiveAdmissionFacts?=assembler.infrastructure?.residentArchives?.snapshot()
     fun inspectNativeArchives(limit:Int=100):Outcome<List<NativeArchiveRuntimeFacts>> {
         if(limit !in 1..1000)return Outcome.Failed(Failure(FailureCode.INVALID_INPUT,"Invalid archive inspection limit"))

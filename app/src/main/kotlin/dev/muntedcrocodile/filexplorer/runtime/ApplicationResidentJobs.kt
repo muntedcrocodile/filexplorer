@@ -2,6 +2,7 @@ package dev.muntedcrocodile.filexplorer.runtime
 
 import dev.muntedcrocodile.filexplorer.core.*
 import dev.muntedcrocodile.filexplorer.archives.ArchivePrivateContents
+import dev.muntedcrocodile.filexplorer.archives.ArchivePrivateTrees
 import dev.muntedcrocodile.filexplorer.jobs.*
 import dev.muntedcrocodile.filexplorer.storage.*
 import kotlinx.coroutines.*
@@ -94,12 +95,21 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
         owner.verifyBorrow(actual);check(phase=="READY")
         return checkNotNull(tree?.namespace)
     }
+    @Volatile private var archiveTrees:ArchivePrivateTrees?=null
+    internal fun archiveTrees(actual:ApplicationInfrastructure.Borrow):ArchivePrivateTrees {
+        owner.verifyBorrow(actual);check(phase=="READY");return checkNotNull(archiveTrees)
+    }
+    internal fun treeSnapshot()=archiveTrees?.inspect()
     @Volatile private var archiveContents:ArchivePrivateContents?=null
     internal fun archiveContents(actual:ApplicationInfrastructure.Borrow):ArchivePrivateContents {
         owner.verifyBorrow(actual);check(phase=="READY")
         return checkNotNull(archiveContents)
     }
-    internal suspend fun closeArchiveContents():Outcome<Unit> = archiveContents?.closeAndJoin()?:Outcome.Success(Unit)
+    internal suspend fun closeArchiveContents():Outcome<Unit> {
+        val tree=archiveTrees?.closeAndJoin()
+        if(tree is Outcome.Failed)return tree
+        return archiveContents?.closeAndJoin()?:Outcome.Success(Unit)
+    }
     @Volatile private var phase="NEW"
     private var custody:ApplicationJobCustody?=null
     private var primary:JobCustodyLease?=null
@@ -144,6 +154,9 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
                 port.archiveNamespaces(namespaces,proof)
                 val treeSlot=TreeSlot().also{tree=it};treeSlot.initialize(archiveParent,context)
                 port.archiveTreeNamespace(checkNotNull(treeSlot.namespace),proof)
+                ArchivePrivateTrees.open(checkNotNull(treeSlot.namespace),checkNotNull(archiveContents),{actual->
+                    check(archiveTrees==null);archiveTrees=actual
+                }) // SAME original namespace/cache, captured before any producer/Native begin.
                 val external=ArrayList<StorageBackend>()
                 val iterator=suppliedBackends().iterator()
                 while(iterator.hasNext()){

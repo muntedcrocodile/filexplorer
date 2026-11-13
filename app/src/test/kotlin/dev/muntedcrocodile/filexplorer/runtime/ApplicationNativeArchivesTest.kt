@@ -34,6 +34,8 @@ class ApplicationNativeArchivesTest {
    jobs=f.owner.residentJobs.borrow(borrow,JobPolicy(),f.custody,{listOf(f.source)}){}
    val originalPool=f.owner.residentJobs.archiveContents(borrow)
    val originalTree=f.owner.residentJobs.archiveTreeNamespace(borrow)
+   val originalTrees=f.owner.residentJobs.archiveTrees(borrow)
+   assertNull(originalTrees.inspect().entry)
    actor=f.owner.residentArchives.open(borrow,jobs,f.limits,JobPolicy()){}
    val admission=f.owner.residentArchives.snapshot()!!
    val input=f.source.source(zip())
@@ -59,6 +61,7 @@ class ApplicationNativeArchivesTest {
    actor=f.owner.residentArchives.open(borrow,jobs,f.limits.copy(cacheBytes=1024*1024),JobPolicy()){}
    assertSame(originalPool,f.owner.residentJobs.archiveContents(borrow))
    assertSame(originalTree,f.owner.residentJobs.archiveTreeNamespace(borrow))
+   assertSame(originalTrees,f.owner.residentJobs.archiveTrees(borrow))
    assertEquals(admission.id,f.owner.residentArchives.snapshot()!!.id)
    assertTrue(actor.ownedResources().isEmpty());assertFalse(actor.reconciliationRequired)
    actor.shutdown();f.owner.residentArchives.retire(actor);actor=null
