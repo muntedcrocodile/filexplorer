@@ -3,6 +3,8 @@ package dev.muntedcrocodile.filexplorer.remote
 import dev.muntedcrocodile.filexplorer.core.*
 import dev.muntedcrocodile.filexplorer.storage.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.trySendBlocking
 import okhttp3.Response
@@ -16,11 +18,12 @@ import java.util.Base64
 data class WebDavProperties(val entry: DirectoryEntry, val strongETag: String?, val weakETag: String?, val resourceId: String?)
 
 class WebDavStorageBackend private constructor(profiles: List<WebDavProfile>, private val observedLimits: ObservedRemoteLimits,
-    private val canonical: Boolean, private val canonicalTests: CanonicalRequestFactory? = null) : StorageBackend, AutoCloseable, OwnedIoInspection, CanonicalRemoteIoInspection {
+    private val canonical: Boolean, private val canonicalTests: CanonicalRequestFactory? = null,
+    private val readPublication:CanonicalReadIndex.Hooks=CanonicalReadIndex.Hooks()) : StorageBackend, AutoCloseable, OwnedIoInspection, CanonicalRemoteIoInspection {
     constructor(profiles: List<WebDavProfile>, observedLimits: ObservedRemoteLimits = ObservedRemoteLimits()):this(profiles,observedLimits,false)
     companion object {
         fun configuredCanonical(profiles: List<WebDavProfile>, observedLimits: ObservedRemoteLimits = ObservedRemoteLimits()) = WebDavStorageBackend(profiles,observedLimits,true)
-        internal fun canonicalForTests(profiles:List<WebDavProfile>,requests:CanonicalRequestFactory)=WebDavStorageBackend(profiles,ObservedRemoteLimits(),true,requests)
+        internal fun canonicalForTests(profiles:List<WebDavProfile>,requests:CanonicalRequestFactory,readPublication:CanonicalReadIndex.Hooks=CanonicalReadIndex.Hooks())=WebDavStorageBackend(profiles,ObservedRemoteLimits(),true,requests,readPublication)
     }
     /** Null in production. Scripted responses prove no authentication/protocol success. */
     internal fun interface CanonicalRequestFactory {
@@ -309,10 +312,17 @@ class WebDavStorageBackend private constructor(profiles: List<WebDavProfile>, pr
     private val canonicalIo = CanonicalIoOwners(id, ownedIo)
     private val canonicalLock = Any()
     private var canonicalClosed = false
+    private val canonicalReads=CanonicalReadIndex(id,readPublication)
+    private val canonicalWriters=java.util.IdentityHashMap<ObservedPathStreamWriter,Unit>()
+    private val canonicalClosing=Mutex()
+    private var canonicalCloseFailure:Failure?=null
+    private fun retainCanonicalCloseFailure(failure:Failure){synchronized(canonicalLock){if(canonicalCloseFailure==null)canonicalCloseFailure=failure}}
+    private fun signalCanonical(action:()->Unit){try{action()}catch(_:Throwable){retainCanonicalCloseFailure(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Actual DAV stop signal remains unconfirmed"))}}
+
     private val canonicalOwners = java.util.IdentityHashMap<CanonicalIoOwner, Unit>()
     override fun inspectCanonicalIo(limit: Int) = canonicalIo.inspectCanonicalIo(limit)
     private data class CanonicalDav(val owner: CanonicalIoOwner, val lease: DavBackendLease)
-    private suspend fun canonicalSession(request: CanonicalIoRequest): CanonicalDav {
+    private suspend fun canonicalSession(request: CanonicalIoRequest,retain:(CanonicalDav)->Unit={}): CanonicalDav {
         val owner = synchronized(canonicalLock) {
             if(canonicalClosed) davReject(FailureCode.DISCONNECTED, "Canonical DAV backend closed")
             when(val reserved = canonicalIo.reserve(request)) {
@@ -324,7 +334,7 @@ class WebDavStorageBackend private constructor(profiles: List<WebDavProfile>, pr
             return owner.call {
                 val held = acquire({ lease(request.operation, attribution=request.location, operationId=request.operationId) },
                     { closeLease(it) }, { it.abort() })
-                CanonicalDav(owner, held)
+                CanonicalDav(owner, held).also(retain)
             }
         } catch(primary: Throwable) { retireCanonical(owner, primary); throw primary }
     }
@@ -423,10 +433,10 @@ class WebDavStorageBackend private constructor(profiles: List<WebDavProfile>, pr
         }
     }
 
-    private val leaseLock = Any()
+    private val leaseLock = canonicalLock // SAME stopped-admission gate; construction/IO stays outside.
     private val leases = java.util.IdentityHashMap<DavBackendLease, Unit>()
     private var ownedClosed = false
-    override fun inspectOwnedIo(limit: Int) = ownedIo.inspectOwnedIo(limit)
+    override fun inspectOwnedIo(limit: Int) = if(canonical)canonicalReads.inspect(ownedIo,limit)else ownedIo.inspectOwnedIo(limit)
     private fun lease(kind: OwnedIoOperation, source: ObservedPathSource? = null, parent: ObservedPathDirectory? = null,
         attribution: Location? = source?.location, operationId: String? = null): DavBackendLease = synchronized(leaseLock) {
         if (ownedClosed) davReject(FailureCode.DISCONNECTED, "DAV backend closed")
@@ -517,7 +527,9 @@ class WebDavStorageBackend private constructor(profiles: List<WebDavProfile>, pr
     }
     override suspend fun openReadObserved(source: ObservedPathSource, offset: Long) = observedDavOutcome(source.location) {
         observedKind(source, observedKind); if (offset != 0L) davReject(FailureCode.UNSUPPORTED, "Observed DAV offset unsupported")
-        val loc = remote(source.location); val held = lease(OwnedIoOperation.READ, source); val budget = ObservedRemoteBudget(observedLimits)
+        val loc = remote(source.location)
+        if(canonical)return@observedDavOutcome canonicalObservedRead(source,loc)
+        val held = lease(OwnedIoOperation.READ, source); val budget = ObservedRemoteBudget(observedLimits)
         try {
             checkObservedDav(propertiesOwned(loc, held, budget), source)
             val actual = getOwned(held, loc, source); val response = actual.execute(); val declared = checkGet(response, loc, source)
@@ -532,33 +544,66 @@ class WebDavStorageBackend private constructor(profiles: List<WebDavProfile>, pr
             }
         } catch (error: Throwable) { try { closeLease(held) } catch (_: Throwable) { error.addSuppressed(IllegalStateException("Owned DAV read retirement unconfirmed")) }; throw error }
     }
+    private suspend fun canonicalObservedRead(source:ObservedPathSource,loc:Location.Remote):ContentReader {
+        val session=canonicalSession(CanonicalIoRequest(CanonicalIoKind.READ,loc,source.expected.evidence,0))
+        val budget=ObservedRemoteBudget(observedLimits)
+        try{
+            val opened=session.owner.call{
+                checkObservedDav(propertiesOwned(loc,session.lease,budget),source)
+                val actual=getOwned(session.lease,loc,source);val response=actual.execute()
+                Triple(actual,response.body.byteStream(),checkGet(response,loc,source))
+            }
+            var count=0L
+            return CanonicalReader(canonicalIo,session.owner,observedLimits,
+                {synchronized(canonicalLock){canonicalOwners.remove(session.owner)}},classify=::canonicalStreamFailure){bytes,length->
+                opened.first.io{readGet(opened.second,bytes,0,length,budget,count,opened.third,source).also{if(it>0)count+=it}}
+            }
+        }catch(primary:Throwable){retireCanonical(session.owner,primary);throw primary}
+    }
     override suspend fun openReadOwnedObserved(request: ObservedReadRequest, retain: (OwnedObservedRead) -> Unit): Outcome<Unit> {
         val frozen = try { request.owned() } catch (_: Exception) { return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Invalid owned DAV request")) }
         if (frozen.maxObservedBytes == 0L || frozen.offsetBytes != 0L || frozen.source.interpretation != observedKind || !accepts(frozen.source.location))
             return Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Exact owned DAV context unavailable"))
         val loc = try { remote(frozen.source.location) } catch (error: Exception) { return Outcome.Failed(davFailure(error, false)) }
-        val slot = when (val r = ownedIo.reserve(OwnedIoOperation.READ)) { is Outcome.Success -> r.value; is Outcome.Failed -> return r }
-        val holder = object : OwnedObservedReadOwner(frozen, id, ownedIo, slot) {
+        fun newHolder(slot:OwnedIoRegistry.Slot):OwnedObservedReadOwner=object : OwnedObservedReadOwner(frozen, id, ownedIo, slot) {
             var held: DavBackendLease? = null; var get: DavOwnedTransport? = null
+            var session:CanonicalDav?=null
+            override fun closedConfirmed(){if(canonical)canonicalReads.closedConfirmed(this)}
+            private suspend fun <T> runActual(action:suspend()->T):T {val actual=session;return if(actual!=null)actual.owner.call{action()}else action()}
             var count = 0L; var declared = -1L; lateinit var input: java.io.InputStream
             val budget = ObservedRemoteBudget(observedLimits)
             override fun classifyFailure(error: Exception) = when(error) { is WebDavIoException -> error.failure; is SftpIoException -> error.failure; else -> super.classifyFailure(error) }
             override suspend fun acquire(): DirectoryEntry {
-                val lease = lease(OwnedIoOperation.OTHER, frozen.source); held = lease
-                val original = propertiesOwned(loc, lease, budget); checkObservedDav(original, frozen.source)
-                val actual = getOwned(lease, loc, frozen.source); get = actual
-                val response = actual.execute(); declared = checkGet(response, loc, frozen.source); input = response.body.byteStream()
-                return original.entry
+                if(canonical)canonicalSession(CanonicalIoRequest(CanonicalIoKind.READ,loc,frozen.source.expected.evidence,0)){session=it;held=it.lease}
+                else held=lease(OwnedIoOperation.OTHER,frozen.source)
+                return runActual{
+                    val actualLease=checkNotNull(held)
+                    val original = propertiesOwned(loc, actualLease, budget); checkObservedDav(original, frozen.source)
+                    val actual = getOwned(actualLease, loc, frozen.source); get = actual
+                    val response = actual.execute(); declared = checkGet(response, loc, frozen.source); input = response.body.byteStream()
+                    original.entry
+                }
             }
-            override suspend fun readActual(buffer: ByteArray, length: Int): Int = get!!.io {
+            override suspend fun readActual(buffer: ByteArray, length: Int): Int = runActual{get!!.io {
                 readGet(input, buffer, 0, length, budget, count, declared, frozen.source).also { if (it > 0) count += it }
-            }
-            override suspend fun inspectAfter(): DirectoryEntry {
+            }}
+            override suspend fun inspectAfter(): DirectoryEntry = runActual{
                 get?.let { held!!.retire(it); get = null }
-                return propertiesOwned(loc, held!!, budget).also { checkObservedDav(it, frozen.source, snapshot().readCalls > 0) }.entry
+                propertiesOwned(loc, held!!, budget).also { checkObservedDav(it, frozen.source, snapshot().readCalls > 0) }.entry
             }
-            override fun abortActual() { held?.abort() }
-            override suspend fun closeActualAndJoin() { held?.let { closeLease(it) } }
+            override fun abortActual() { session?.owner?.signalClose()?:held?.abort() }
+            override suspend fun closeActualAndJoin() {
+                val actual=session
+                if(actual!=null)retireCanonical(actual.owner)else held?.let { closeLease(it) }
+            }
+        }
+        val holder=if(canonical)synchronized(canonicalLock){
+            if(canonicalClosed)return Outcome.Failed(Failure(FailureCode.DISCONNECTED,"DAV backend closed"))
+            try{canonicalReads.requireCapacity()}catch(_:IllegalStateException){return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Actual DAV read custody capacity retained"))}
+            val slot=when(val r=ownedIo.reserve(OwnedIoOperation.READ)){is Outcome.Success->r.value;is Outcome.Failed->return r}
+            newHolder(slot).also{canonicalReads.register(slot,it)}
+        }else{
+            val slot=when(val r=ownedIo.reserve(OwnedIoOperation.READ)){is Outcome.Success->r.value;is Outcome.Failed->return r};newHolder(slot)
         }
         return holder.open(retain)
     }
@@ -567,8 +612,12 @@ class WebDavStorageBackend private constructor(profiles: List<WebDavProfile>, pr
         val p = remote(request.parent.location)
         if (!p.path.value.endsWith('/')) davReject(FailureCode.INVALID_INPUT, "Exact collection address required")
         val target = remote(p.copy(path = AbsolutePath(p.path.value + DavPaths.encode(request.rawName))))
-        val held = lease(OwnedIoOperation.WRITER_PREFLIGHT, parent = request.parent, attribution = target, operationId = request.operationId)
+        val session=if(canonical)canonicalSession(CanonicalIoRequest(CanonicalIoKind.CREATE,p,rawName=request.rawName,
+            creationKind=CreationKind.EMPTY_FILE,operationId=request.operationId))else null
+        val held = session?.lease?:lease(OwnedIoOperation.WRITER_PREFLIGHT, parent = request.parent, attribution = target, operationId = request.operationId)
+        val effectProducer=java.util.concurrent.atomic.AtomicReference<CanonicalIoProducer?>()
         try {
+            suspend fun prepare():DavObservedWriter {
             val budget = ObservedRemoteBudget(observedLimits)
             suspend fun current(location: Location.Remote): WebDavProperties = propertiesOwned(location, held, budget)
             val original = current(p).entry
@@ -578,11 +627,11 @@ class WebDavStorageBackend private constructor(profiles: List<WebDavProfile>, pr
             if (request.rawName in names) davReject(FailureCode.CONFLICT, "DAV destination exists")
             observedPathMismatch(current(p).entry, ObservedPathSource(p, request.parent.expected), true)?.let { throw WebDavIoException(it) }
             var actualAddress = target
-            DavObservedWriter(minOf(request.maxPayloadBytes, observedLimits.maxPayloadBytes),
+            return DavObservedWriter(minOf(request.maxPayloadBytes, observedLimits.maxPayloadBytes),
                 beforeRequest = {
                     observedPathMismatch(current(p).entry, ObservedPathSource(p, request.parent.expected), true)?.let { throw WebDavIoException(it) }
                 }, open = { body -> ownedRequest(held, target, "PUT", mapOf("If-None-Match" to "*"), body = body) },
-                abortOwner = held::abort, closeOwner = { closeLease(held) }, retire = held::retire,
+                abortOwner = held::abort, closeOwner = { if(session!=null)retireCanonical(session.owner)else closeLease(held) }, retire = held::retire,
                 capture = { response ->
                     if (response.code == 201) {
                         // Capture a safely representable returned address BEFORE scope/metadata validation.
@@ -602,6 +651,7 @@ class WebDavStorageBackend private constructor(profiles: List<WebDavProfile>, pr
                             }.getOrNull()
                         }
                         actualAddress = returned ?: target
+                        effectProducer.get()?.returnedAddress(actualAddress) // Same live actual producer BEFORE delivery/query.
                         withContext(NonCancellable) { retain(ObservedPathOutput(id, request.operationId, actualAddress, interpretation = observedKind)) }
                         if (response.header("Location") != null && returned == null)
                             davReject(FailureCode.AMBIGUOUS_OUTCOME, "DAV returned address cannot be safely represented; requested address retained")
@@ -621,16 +671,55 @@ class WebDavStorageBackend private constructor(profiles: List<WebDavProfile>, pr
                         listOf(ObservedPathCheck.ORIGINAL_AVAILABLE_FACTS_BEFORE_EFFECT, ObservedPathCheck.EXACT_PARENT_OBSERVATION, ObservedPathCheck.COMPLETE_BOUNDED_NAME_SCAN,
                             ObservedPathCheck.READ_ACCESS_TIME_MAY_CHANGE, ObservedPathCheck.DAV_NON_COLLECTION_REPRESENTATION_CHECKED, ObservedPathCheck.SINGLE_REQUEST_CONDITIONAL_CREATE,
                             ObservedPathCheck.DIRECT_NON_ATOMIC_WRITE), streamedBodyBytesWritten = bodyCount))
-                })
+                }, performOwned={action->
+                    if(session==null)action()else session.owner.call{
+                        effectProducer.set(this)
+                        try{action()}finally{effectProducer.set(null)}
+                    }
+                },closedConfirmed={actual->if(canonical)synchronized(canonicalLock){canonicalWriters.remove(actual)}})
+            }
+            val writer=if(session!=null)session.owner.call{prepare()}else prepare()
+            if(canonical){val stop=synchronized(canonicalLock){canonicalWriters[writer]=Unit;canonicalClosed};if(stop)writer.abort()}
+            writer
         } catch (error: Throwable) {
-            try { closeLease(held) } catch (_: Throwable) { error.addSuppressed(IllegalStateException("Owned DAV preflight retirement unconfirmed")) }
+            try { if(session!=null)retireCanonical(session.owner)else closeLease(held) } catch (_: Throwable) { error.addSuppressed(IllegalStateException("Owned DAV preflight retirement unconfirmed")) }
             throw error
         }
     }
+    suspend fun closeCanonicalAndJoin():Outcome<Unit>{
+        if(!canonical)return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Legacy DAV has no canonical global retirement contract"))
+        val forbidden=canonicalIo.globalRetirementRefusal() // BEFORE mutex, NC or any all-owner join
+        close();if(forbidden!=null)return Outcome.Failed(forbidden)
+        return withContext(NonCancellable){canonicalClosing.withLock{
+            for(actual in synchronized(canonicalLock){canonicalOwners.keys.toList()})when(val result=canonicalIo.retire(actual)){
+                is Outcome.Failed->retainCanonicalCloseFailure(result.failure)
+                is Outcome.Success->synchronized(canonicalLock){canonicalOwners.remove(actual)}
+            }
+            for(actual in canonicalReads.originals())try{when(val result=actual.closeAndJoin()){
+                is Outcome.Failed->retainCanonicalCloseFailure(result.failure)
+                is Outcome.Success->Unit
+            }}catch(_:Throwable){retainCanonicalCloseFailure(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Actual DAV read custody publication remains held"))}
+            for(actual in synchronized(canonicalLock){canonicalWriters.keys.toList()})try{
+                actual.closeAndJoin();synchronized(canonicalLock){canonicalWriters.remove(actual)}
+            }catch(_:Throwable){retainCanonicalCloseFailure(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Actual DAV writer closure remains held"))}
+            for(actual in synchronized(leaseLock){leases.keys.toList()})try{closeLease(actual)}
+                catch(_:Throwable){retainCanonicalCloseFailure(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Actual DAV preflight closure remains held"))}
+            synchronized(canonicalLock){canonicalCloseFailure}?.let{return@withLock Outcome.Failed(it)}
+            val snapshot=when(val r=canonicalIo.inspectCanonicalIo(1000)){is Outcome.Success->r.value;is Outcome.Failed->return@withLock r}
+            if(snapshot.truncated||snapshot.entries.isNotEmpty())return@withLock Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Actual DAV canonical owners remain held"))
+            if(snapshot.effects.isNotEmpty())return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT,"Canonical DAV effects await actual original job-issuer acknowledgement; local resources settled"))
+            Outcome.Success(Unit)
+        }}
+    }
     override fun close() {
         if(canonical){
-            val actuals=synchronized(canonicalLock){canonicalClosed=true;canonicalOwners.keys.toList()}
-            actuals.forEach{it.signalClose()}
+            val actuals=synchronized(canonicalLock){canonicalClosed=true;ownedClosed=true
+                Triple(canonicalOwners.keys.toList(),canonicalReads.originals(),canonicalWriters.keys.toList())}
+            actuals.first.forEach{actual->signalCanonical{actual.signalClose()}}
+            actuals.second.forEach{actual->signalCanonical{actual.abort()}};actuals.third.forEach{actual->signalCanonical{actual.abort()}}
+            synchronized(leaseLock){leases.keys.toList()}.forEach{actual->signalCanonical{actual.abort()}}
+            transports.values.forEach{actual->signalCanonical{actual.close()}}
+            return
         }
         val current = synchronized(leaseLock) { ownedClosed = true; leases.keys.toList() }
         current.forEach { it.abort() }

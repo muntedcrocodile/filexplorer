@@ -19,7 +19,9 @@ internal class DavObservedWriter(private val cap: Long,
     private val retire: suspend (DavOwnedTransport) -> Unit,
     private val abortOwner: () -> Unit,
     private val closeOwner: suspend () -> Unit,
-    private val complete: suspend (okhttp3.Response, Long?) -> ObservedPathMutationReceipt) : ObservedPathStreamWriter {
+    private val complete: suspend (okhttp3.Response, Long?) -> ObservedPathMutationReceipt,
+    private val performOwned:suspend(suspend()->ObservedPathMutationReceipt)->ObservedPathMutationReceipt={it()},
+    private val closedConfirmed:(DavObservedWriter)->Unit={}) : ObservedPathStreamWriter {
     private data class Chunk(val bytes: ByteArray, val done: CompletableDeferred<Unit>)
     private val chunks = Channel<Chunk>(1)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -34,12 +36,14 @@ internal class DavObservedWriter(private val cap: Long,
         check(!stopped.get()) { "DAV writer aborted" }
         val caller=currentCoroutineContext()
         val negative=caller.negativeRetirementContext() + (caller[CanonicalProducer] ?: CanonicalProducer.onThread() ?: kotlin.coroutines.EmptyCoroutineContext)
-        return task ?: scope.async(context=negative,start = CoroutineStart.LAZY) {
+        return task ?: scope.async(context=negative,start = CoroutineStart.LAZY) { performOwned {
+            val actualContext=currentCoroutineContext()
+            val bodyNegative=actualContext.negativeRetirementContext() + (actualContext[CanonicalProducer] ?: CanonicalProducer.onThread() ?: kotlin.coroutines.EmptyCoroutineContext)
             var actualCount = 0L; var bodyFinished = false
             val body = object : RequestBody() {
                 override fun contentType(): okhttp3.MediaType? = null
                 override fun isOneShot() = true
-                override fun writeTo(sink: BufferedSink) = runBlocking(negative) {
+                override fun writeTo(sink: BufferedSink) = runBlocking(bodyNegative) {
                     for (chunk in chunks) {
                         try { sink.write(chunk.bytes); actualCount += chunk.bytes.size; chunk.done.complete(Unit) }
                         catch (e: Throwable) { chunk.done.completeExceptionally(e); throw e }
@@ -59,7 +63,7 @@ internal class DavObservedWriter(private val cap: Long,
                 abortOwner() // Revoke/signal actual raw FIRST; body cancellation may flush HTTP cleanup.
                 chunks.cancel()
             }
-        }.also { task = it; it.start() }
+        }}.also { task = it; it.start() }
     }
     override suspend fun write(buffer: ByteArray, offset: Int, length: Int) = mutex.withLock {
         checkBounds(buffer, offset, length); check(!stopped.get())
@@ -96,6 +100,7 @@ internal class DavObservedWriter(private val cap: Long,
             task?.join(); scope.cancel()
             closeOwner()
             closeFailure?.let { throw IllegalStateException("DAV writer closure unconfirmed") }
+            closedConfirmed(this@DavObservedWriter)
             joined = true
         } catch (failure: Throwable) { closeFailure = failure; throw failure }
     } }
