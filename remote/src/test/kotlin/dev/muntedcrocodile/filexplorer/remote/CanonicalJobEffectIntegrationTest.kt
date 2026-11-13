@@ -109,4 +109,22 @@ class CanonicalJobEffectIntegrationTest {
             assertTrue(f.registry.inspectOwnedIo().ok().entries.isEmpty());f.session.publish(f.owner,use,scope){}.ok();f.session.close(f.owner).ok()
         }finally{f.close()}
     }
+    @Test fun alreadyPublishedOriginalUseCannotStartAnEffectOrConsumeUntouchedCapacity()=runBlocking {
+        val f=Fixture();var captured:CanonicalJobUse?=null
+        try{
+            val (use,scope)=f.unit{captured=f.manager.captureJobUse(f.backend)}
+            f.session.publish(f.owner,use,scope){assertTrue(it.isEmpty())}.ok()
+            // The exact use was genuinely captured while live, then its original
+            // execution unit finished and published. Holding that private reference
+            // cannot mint another unit or leave an untouched reservation occupied.
+            repeat(128){
+                val answer=f.manager.reserve(f.request,captured)
+                assertEquals(FailureCode.CHANGED,(answer as Outcome.Failed).failure.code)
+                assertTrue(f.registry.inspectOwnedIo().ok().entries.isEmpty())
+                val custody=f.manager.inspectCanonicalIo().ok()
+                assertTrue(custody.entries.isEmpty());assertTrue(custody.effects.isEmpty())
+            }
+            f.session.close(f.owner).ok()
+        }finally{f.close()}
+    }
 }
