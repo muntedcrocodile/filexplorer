@@ -7,6 +7,8 @@ import kotlinx.coroutines.withContext
 import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
 import java.nio.file.Path
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 enum class PrivateIoGatePhase { OPENING, DENY_ALL, CLOSING, CLOSED, CLOSE_FAILED }
 data class PrivateIoGateSnapshot(val phase: PrivateIoGatePhase, val ownedResources: Int,
@@ -32,7 +34,8 @@ class PrivateIoGateOpening internal constructor() {
  * graph membership/sealing is separately coordinated; positive support remains false. */
 class PrivateIoGate private constructor(private val opening: PrivateIoGateOpening) {
     internal val monitor = Any()
-    private var nativeId = 0L
+    private val closure = ReentrantLock()
+    internal var nativeId = 0L; private set
     private var phase = PrivateIoGatePhase.OPENING
     private var failure: Failure? = null
     private var root: PrivateIoMember? = null
@@ -90,8 +93,8 @@ class PrivateIoGate private constructor(private val opening: PrivateIoGateOpenin
             PrivateIoEvidenceOpening(this).also { reserve(it.resource) }
         }
         retain(owner)
-        return synchronized(monitor) {
-            owner.resource.requireOpen()
+        synchronized(monitor) { owner.resource.requireOpen() }
+        return run {
             val bytes = ByteArray(38)
             try {
                 val count = NativePrivateIo.boot0(owner.resource.token, bytes)
@@ -100,26 +103,39 @@ class PrivateIoGate private constructor(private val opening: PrivateIoGateOpenin
                 val text = String(bytes, 0, 36, Charsets.US_ASCII)
                 require(java.util.UUID.fromString(text).toString() == text)
                 if (owner.resource.closeNow() is Outcome.Failed) nativeError(5)
-                LocalStrictEvidenceContext(this, text).also { evidenceContext = it }
+                LocalStrictEvidenceContext(this, text).also { synchronized(monitor) { usable(); evidenceContext = it } }
             } finally { bytes.fill(0) }
         }
     }
-    internal fun closeNow(): Outcome<Unit> = synchronized(monitor) {
-        if (phase == PrivateIoGatePhase.CLOSED) return@synchronized Outcome.Success(Unit)
-        phase = PrivateIoGatePhase.CLOSING
-        for (resource in resources.toList().asReversed()) resource.closeNow()
-        if (failure != null || resources.isNotEmpty()) {
-            failedClose(); phase = PrivateIoGatePhase.CLOSE_FAILED
-            return@synchronized Outcome.Failed(failure!!)
+    internal fun ownerMayClose(resource: PrivateIoResource): Boolean = synchronized(monitor) {
+        failure == null && resources.none { it !== resource && it.kind == PrivateIoResourceKind.AUXILIARY }
+    }
+    internal fun closeNow(): Outcome<Unit> = closure.withLock {
+        val plan = synchronized(monitor) {
+            if (phase == PrivateIoGatePhase.CLOSED) return Outcome.Success(Unit)
+            phase = PrivateIoGatePhase.CLOSING
+            resources.toList().asReversed()
         }
-        if (nativeId > 0) {
-            if ((try { NativePrivateIo.closeGate0(nativeId) } catch (_: Throwable) { -1 }) != 0) {
-                failedClose(); phase = PrivateIoGatePhase.CLOSE_FAILED
-                return@synchronized Outcome.Failed(failure!!)
-            }
-            nativeId = 0
+        // No registry/inspection lock across raw close. All aux must settle BEFORE
+        // intentionally attempting ANY primary lock. Unknown closure retains exclusion.
+        for (resource in plan.filter { it.kind == PrivateIoResourceKind.AUXILIARY }) resource.closeNow()
+        if (synchronized(monitor) { failure != null || resources.any { it.kind == PrivateIoResourceKind.AUXILIARY } })
+            return closeRefused()
+        for (resource in plan.filter { it.kind == PrivateIoResourceKind.METADATA }) resource.closeNow()
+        if (synchronized(monitor) { failure != null || resources.any { it.kind != PrivateIoResourceKind.OWNER_LOCK } })
+            return closeRefused()
+        for (resource in plan.filter { it.kind == PrivateIoResourceKind.OWNER_LOCK }) {
+            if (resource.closeNow() is Outcome.Failed) return closeRefused()
         }
-        phase = PrivateIoGatePhase.CLOSED; Outcome.Success(Unit)
+        val id = synchronized(monitor) {
+            if (failure != null || resources.isNotEmpty()) return closeRefused()
+            nativeId
+        }
+        if (id > 0 && (try { NativePrivateIo.closeGate0(id) } catch (_: Throwable) { -1 }) != 0) return closeRefused()
+        return synchronized(monitor) { nativeId = 0; phase = PrivateIoGatePhase.CLOSED; Outcome.Success(Unit) }
+    }
+    private fun closeRefused(): Outcome<Unit> = synchronized(monitor) {
+        failedClose(); phase = PrivateIoGatePhase.CLOSE_FAILED; Outcome.Failed(failure!!)
     }
     suspend fun closeAndJoin(): Outcome<Unit> = opening.closeAndJoin()
 }
@@ -128,7 +144,7 @@ class PrivateIoGate private constructor(private val opening: PrivateIoGateOpenin
 enum class PrivateIoFilePurpose { SNAPSHOT_READ, SNAPSHOT_UPDATE, TEMP_NEW, OWNER_LOCK }
 
 class PrivateIoMember internal constructor(internal val gate: PrivateIoGate, private val depth: Int) {
-    internal val resource = PrivateIoResource(gate)
+    internal val resource = PrivateIoResource(gate, PrivateIoResourceKind.METADATA)
     fun child(rawName: String, createIfMissing: Boolean = false, retain: (PrivateIoMember) -> Unit): PrivateIoMember {
         val bytes = privateComponentBytes(rawName)
         val child = synchronized(gate.monitor) {
@@ -141,6 +157,29 @@ class PrivateIoMember internal constructor(internal val gate: PrivateIoGate, pri
             nativeResult(NativePrivateIo.child0(child.resource.token, resource.token, bytes, createIfMissing))
             child.resource.stat(true).requireDirectory(); child
         }
+    }
+    /** Metadata-only exact held namespace probe; Missing is explicit, never parsed text. */
+    fun probe(rawName: String, retain: (PrivateIoProbeOpening) -> Unit): PrivateIoProbe {
+        val bytes = privateComponentBytes(rawName)
+        val owner = synchronized(gate.monitor) {
+            resource.requireOpen()
+            PrivateIoProbeOpening(gate).also { gate.reserve(it.resource) }
+        }
+        retain(owner)
+        val result = synchronized(gate.monitor) {
+            resource.requireOpen(); owner.resource.requireOpen()
+            when (val error = NativePrivateIo.probe0(owner.resource.token, resource.token, bytes)) {
+                2 -> PrivateIoProbe.Missing
+                0 -> {
+                    val values = owner.resource.stat(true).values
+                    val type = when (values[2].toInt() and 0xF000) { 0x8000 -> PrivateIoNodeType.REGULAR; 0x4000 -> PrivateIoNodeType.DIRECTORY; 0xA000 -> PrivateIoNodeType.SYMLINK; else -> PrivateIoNodeType.OTHER }
+                    PrivateIoProbe.Present(type, values[6].takeIf { it >= 0 }, values[2].toInt(), values[4], values[5])
+                }
+                else -> nativeError(error)
+            }
+        }
+        if (owner.close() is Outcome.Failed) nativeError(5)
+        return result
     }
     /** Factory must bind its SAME concrete returned store before exposure. A caller
      * object or this token alone cannot establish audited whole-graph coverage. */
@@ -196,6 +235,8 @@ class PrivateIoMember internal constructor(internal val gate: PrivateIoGate, pri
 }
 
 class PrivateIoFileOpening internal constructor(private val file: PrivateIoFile) {
+    /** IO-thread-only synchronous result, same concrete once-only closure. */
+    fun close(): Outcome<Unit> = file.resource.closeNow()
     fun snapshot(): PrivateIoGateSnapshot = file.member.gate.snapshot()
     suspend fun closeAndJoin(): Outcome<Unit> = file.closeAndJoin()
 }
@@ -203,7 +244,7 @@ class PrivateIoFileOpening internal constructor(private val file: PrivateIoFile)
 /** Exact native channel. No FD/PFD/FileChannel escapes. Each synchronous operation is
  * serialized with closure; async consumers must retain/join their actual task. */
 class PrivateIoFile internal constructor(internal val member: PrivateIoMember, private val purpose: PrivateIoFilePurpose, internal val rawName: String) : AutoCloseable {
-    internal val resource = PrivateIoResource(member.gate)
+    internal val resource = PrivateIoResource(member.gate, if (purpose == PrivateIoFilePurpose.OWNER_LOCK) PrivateIoResourceKind.OWNER_LOCK else PrivateIoResourceKind.AUXILIARY)
     internal val opening = PrivateIoFileOpening(this)
     internal fun requireActualOwnerLock() {
         check(purpose == PrivateIoFilePurpose.OWNER_LOCK)
@@ -238,15 +279,14 @@ class PrivateIoFile internal constructor(internal val member: PrivateIoMember, p
     fun force() = synchronized(member.gate.monitor) {
         resource.requireOpen(); nativeResult(NativePrivateIo.force0(resource.token))
     }
-    override fun close() = synchronized(member.gate.monitor) {
-        if (resource.closeNow() is Outcome.Failed) nativeError(5)
-    }
+    override fun close() { if (resource.closeNow() is Outcome.Failed) nativeError(5) }
     suspend fun closeAndJoin(): Outcome<Unit> = withContext(NonCancellable + Dispatchers.IO) {
-        synchronized(member.gate.monitor) { resource.closeNow() }
+        resource.closeNow()
     }
 }
 
-internal class PrivateIoResource(private val gate: PrivateIoGate) {
+internal enum class PrivateIoResourceKind { METADATA, AUXILIARY, OWNER_LOCK }
+internal class PrivateIoResource(private val gate: PrivateIoGate, val kind: PrivateIoResourceKind = PrivateIoResourceKind.AUXILIARY, private val closeActual: (Long) -> Int = NativePrivateIo::closeSlot0) {
     var token = 0L
     var failedClose = false; private set
     private var closed = false
@@ -258,15 +298,21 @@ internal class PrivateIoResource(private val gate: PrivateIoGate) {
         return PrivateIoStat(values)
     }
     fun closeNow(): Outcome<Unit> {
-        if (closed) return Outcome.Success(Unit)
-        if (!closeAttempted) {
+        val actual = synchronized(gate.monitor) {
+            if (closed) return Outcome.Success(Unit)
+            if (kind == PrivateIoResourceKind.OWNER_LOCK && !gate.ownerMayClose(this))
+                return Outcome.Failed(Failure(FailureCode.IO, "Private primary lock retained for unsettled dependencies"))
+            if (closeAttempted) return Outcome.Failed(Failure(FailureCode.IO, "Private resource closure remains unconfirmed"))
             closeAttempted = true
-            val result = try { if (token > 0) NativePrivateIo.closeSlot0(token) else 0 } catch (_: Throwable) { -1 }
-            if (result == 0) { closed = true; gate.forget(this); return Outcome.Success(Unit) }
-            failedClose = true; gate.failedClose()
+            token
         }
-        return Outcome.Failed(Failure(FailureCode.IO, "Private resource closure remains unconfirmed"))
+        val result = try { if (actual > 0) closeActual(actual) else 0 } catch (_: Throwable) { -1 }
+        return synchronized(gate.monitor) {
+            if (result == 0) { closed = true; gate.forget(this); Outcome.Success(Unit) }
+            else { failedClose = true; gate.failedClose(); Outcome.Failed(Failure(FailureCode.IO, "Private resource closure remains unconfirmed")) }
+        }
     }
+
 }
 internal class PrivateIoStat(val values: LongArray) {
     val size get() = values[6]
@@ -293,6 +339,7 @@ private fun privateComponentBytes(value: String): ByteArray {
 internal object NativePrivateIo {
     private var loaded = false
     @Synchronized fun load() { if (!loaded) { System.loadLibrary("filexplorer_storage_noreplace"); loaded = true } }
+    external fun probe0(slot: Long, parent: Long, name: ByteArray): Int
     external fun directory0(slot: Long, parent: Long): Int
     external fun replace0(parent: Long, source: Long, target: Long, from: ByteArray, to: ByteArray): Int
     external fun boot0(slot: Long, output: ByteArray): Int
@@ -318,7 +365,7 @@ class PrivateIoEvidenceOpening internal constructor(private val gate: PrivateIoG
     internal val resource = PrivateIoResource(gate)
     fun snapshot(): PrivateIoGateSnapshot = gate.snapshot()
     suspend fun closeAndJoin(): Outcome<Unit> = withContext(NonCancellable + Dispatchers.IO) {
-        synchronized(gate.monitor) { resource.closeNow() }
+        resource.closeNow()
     }
 }
 
@@ -338,4 +385,17 @@ class PrivateIoStoreBinding private constructor(
         fun issue(member: PrivateIoMember, owner: PrivateIoFile, store: Any) = PrivateIoStoreBinding(member, owner, store)
     }
     override fun toString() = "PrivateIoStoreBinding(opaque)"
+}
+
+enum class PrivateIoNodeType { REGULAR, DIRECTORY, SYMLINK, OTHER }
+sealed interface PrivateIoProbe {
+    data object Missing : PrivateIoProbe
+    data class Present(val type: PrivateIoNodeType, val size: Long?, val mode: Int, val uid: Long, val gid: Long) : PrivateIoProbe
+}
+class PrivateIoProbeOpening internal constructor(private val gate: PrivateIoGate) {
+    internal val resource = PrivateIoResource(gate, PrivateIoResourceKind.METADATA)
+    fun snapshot(): PrivateIoGateSnapshot = gate.snapshot()
+    /** IO-thread-only synchronous once-close, not an admission/settlement proof. */
+    fun close(): Outcome<Unit> = resource.closeNow()
+    suspend fun closeAndJoin(): Outcome<Unit> = withContext(NonCancellable + Dispatchers.IO) { resource.closeNow() }
 }

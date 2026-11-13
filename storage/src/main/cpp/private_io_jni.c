@@ -261,3 +261,21 @@ JNIEXPORT jint JNICALL JNI(replace0)(JNIEnv *env, jobject self, jlong parent, jl
     if (error && target && !target->error) target->error = error;
     pthread_mutex_unlock(&bridge); return error;
 }
+JNIEXPORT jint JNICALL JNI(probe0)(JNIEnv *env, jobject self, jlong slot, jlong parent, jbyteArray input) {
+    (void)self;
+    char name[FX_PRIVATE_PATH + 1]; int error = path_bytes(env, input, name);
+    if (error) return error;
+    if (strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, "..") || strlen(name) > 255) return EINVAL;
+    pthread_mutex_lock(&bridge);
+    struct fx_private_lease *lease = find(slot), *root = find(parent);
+    if (!lease || !root || root->error || root->fd[0] < 0 || gate.poisoned) error = EBADF;
+    else if (lease->opened) error = EALREADY;
+    else {
+        lease->opened = 1;
+        lease->fd[0] = (int)syscall(SYS_openat, root->fd[0], name, O_PATH | O_NOFOLLOW | O_CLOEXEC, 0);
+        if (lease->fd[0] < 0) error = errno;
+        else lease->metadata_opens++;
+    }
+    if (error && error != ENOENT && lease && !lease->error) lease->error = error;
+    pthread_mutex_unlock(&bridge); return error;
+}

@@ -70,6 +70,57 @@ class PrivateIoGateTest {
             assertFalse(Files.exists(root.resolve("pending")))
         } finally { opening?.closeAndJoin(); Files.deleteIfExists(root.resolve("snapshot")); Files.deleteIfExists(root.resolve("pending")); Files.deleteIfExists(root.resolve("owner.lock")); Files.delete(root) }
     }
+    @Test fun blockedAuxCloseKeepsSnapshotsResponsiveAndFailureRetainsPrimary() = runBlocking {
+        val root = Files.createTempDirectory("private-close-order-")
+        val data = Files.createTempFile("private-close-aux-", ".bin")
+        var opening: PrivateIoGateOpening? = null
+        val entered = java.util.concurrent.CountDownLatch(1); val release = java.util.concurrent.CountDownLatch(1)
+        var attempts = 0
+        try {
+            val gate = PrivateIoGate.open { opening = it }; val member = gate.enrollRoot(root) {}
+            val owner = member.claimFile("owner.lock", PrivateIoFilePurpose.OWNER_LOCK) {}
+            val aux = PrivateIoResource(gate, closeActual = { token ->
+                attempts++; entered.countDown(); check(release.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                nativeResult(NativePrivateIo.closeSlot0(token)); 5 // Controlled AFTER raw close fault, no kernel fault claim.
+            })
+            gate.reserve(aux); nativeResult(NativePrivateIo.open0(aux.token, privatePathBytes(data.toString()), false))
+            val closing = async(Dispatchers.IO) { gate.closeAndJoin() }
+            assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            val snapshot = async(Dispatchers.Default) { gate.snapshot() }
+            assertEquals(PrivateIoGatePhase.CLOSING, withTimeout(2000) { snapshot.await() }.phase)
+            release.countDown(); assertTrue(closing.await() is Outcome.Failed)
+            assertEquals(1, attempts)
+            val stat = LongArray(16)
+            assertEquals("Original owner descriptor must not have been closed", 0, NativePrivateIo.stat0(owner.resource.token, false, stat))
+            assertTrue(gate.closeAndJoin() is Outcome.Failed); assertEquals(1, attempts)
+            assertEquals(0, NativePrivateIo.stat0(owner.resource.token, false, stat))
+            // Exact fixture teardown only: does NOT upgrade production uncertainty.
+            nativeResult(NativePrivateIo.closeSlot0(owner.resource.token))
+            nativeResult(NativePrivateIo.closeSlot0(member.resource.token))
+            nativeResult(NativePrivateIo.closeGate0(gate.nativeId))
+            assertEquals(PrivateIoGatePhase.CLOSE_FAILED, gate.snapshot().phase)
+            // Exact fixture native teardown does not upgrade the original logical owner.
+        } finally { release.countDown(); Files.deleteIfExists(root.resolve("owner.lock")); Files.delete(root); Files.delete(data) }
+    }
+    @Test fun repeatedMissingProbeClosesActualSlotAndMetadataStaysExact() = runBlocking {
+        val root = Files.createTempDirectory("private-probe-")
+        var opening: PrivateIoGateOpening? = null
+        try {
+            val gate = PrivateIoGate.open { opening = it }; val member = gate.enrollRoot(root) {}
+            repeat(200) { index ->
+                var captured: PrivateIoProbeOpening? = null
+                assertEquals(PrivateIoProbe.Missing, member.probe("absent-$index") { captured = it })
+                assertNotNull(captured); captured!!.close().ok()
+                assertEquals(1, gate.snapshot().ownedResources)
+            }
+            val file = member.claimFile("record", PrivateIoFilePurpose.TEMP_NEW) {}
+            assertEquals(3, file.write(0, byteArrayOf(1, 2, 3))); file.close()
+            val found = member.probe("record") {} as PrivateIoProbe.Present
+            assertEquals(PrivateIoNodeType.REGULAR, found.type); assertEquals(3L, found.size)
+            member.child("child", true) {}
+            assertEquals(PrivateIoNodeType.DIRECTORY, (member.probe("child") {} as PrivateIoProbe.Present).type)
+        } finally { opening?.closeAndJoin(); Files.deleteIfExists(root.resolve("record")); Files.deleteIfExists(root.resolve("child")); Files.delete(root) }
+    }
     @Test fun throwingConsumerLeavesActualOpeningDiscoverableWithoutFileEffects() = runBlocking {
         val root = Files.createTempDirectory("private-gate-callback-")
         var opening: PrivateIoGateOpening? = null

@@ -46,9 +46,7 @@ private class NativeStrictResource(private val gate: PrivateIoGate) {
         if (n < 0) nativeResult(-n)
         if (n == 0) -1 else n
     }
-    fun close() = synchronized(gate.monitor) {
-        if (resource.closeNow() is Outcome.Failed) fail(FailureCode.IO, "Strict native descriptor close unconfirmed")
-    }
+    fun close() { if (resource.closeNow() is Outcome.Failed) fail(FailureCode.IO, "Strict native descriptor close unconfirmed") }
 }
 
 /** Pure numeric held-stat projection: no principal lookup, realpath, lazy boot IO,
