@@ -2,6 +2,8 @@ package dev.muntedcrocodile.filexplorer.runtime
 
 import dev.muntedcrocodile.filexplorer.core.*
 import dev.muntedcrocodile.filexplorer.jobs.JobPolicy
+import dev.muntedcrocodile.filexplorer.jobs.OwnedFileJournalFacts
+import dev.muntedcrocodile.filexplorer.jobs.OwnedFileJournalPhase
 import dev.muntedcrocodile.filexplorer.editor.*
 import dev.muntedcrocodile.filexplorer.search.SearchService
 import dev.muntedcrocodile.filexplorer.connections.Connections
@@ -56,6 +58,7 @@ internal fun interface RuntimeAssembler {
     val jobCustody: ApplicationJobCustody? get() = null
     val ioCustody: ApplicationIoCustody? get() = null
     val editorOpeningSnapshot: EditorOpeningSnapshot? get() = null
+    val jobJournalOpeningSnapshot: OwnedFileJournalFacts? get() = null
     val rootOpeningSnapshot: RuntimeRootOpeningSnapshot? get() = null
     val connectionsOpeningSnapshot: RuntimeConnectionsOpeningSnapshot? get() = null
     val retainedCleanupOwnership: Any? get() = null
@@ -83,6 +86,7 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
     fun inspectRootOpening(): RuntimeRootOpeningSnapshot? = assembler.rootOpeningSnapshot
     fun inspectConnectionsOpening(): RuntimeConnectionsOpeningSnapshot? = assembler.connectionsOpeningSnapshot
     fun inspectInfrastructure(): InfrastructureSnapshot? = assembler.infrastructure?.snapshot()
+    fun inspectJobJournalOpening(): OwnedFileJournalFacts? = assembler.jobJournalOpeningSnapshot
     suspend fun acknowledgeJobAddressFacts(inspection: ApplicationJobInspection, disposition: AddressFactDisposition): Outcome<JobCustodyDispositionReceipt> =
         assembler.jobCustody?.acknowledgeFacts(inspection, disposition) ?: Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Job custody integration unavailable"))
     /** Metadata/read-only reconciliation from the ORIGINAL retained model, even after services close. */
@@ -106,6 +110,8 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
             }
             if (assembler.jobCustody?.holdsOwner() == true) return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT, "Prior job owner/address custody is retained"))
             if (assembler.ioCustody?.holdsOwner() == true) return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT, "Prior actual backend IO ownership is retained"))
+            if (assembler.jobJournalOpeningSnapshot?.phase?.let { it != OwnedFileJournalPhase.CLOSED } == true)
+                return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT, "Original private job journal opening remains retained"))
             if (assembler.editorOpeningSnapshot?.state?.let { it != EditorOpeningState.CLOSED } == true)
                 return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT, "Original private draft opening remains retained"))
             if (assembler.rootOpeningSnapshot?.state?.let { it != RuntimeRootOpeningState.CLOSED } == true && assembler.infrastructure?.permitsBorrow() != true)

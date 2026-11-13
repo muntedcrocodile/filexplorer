@@ -165,5 +165,42 @@ class ApplicationInfrastructureTest {
             assertEquals(dev.muntedcrocodile.filexplorer.storage.PrivateIoGatePhase.CLOSED,capsule.snapshot().privateIo!!.phase)
         }finally{if(capsule.closeAndJoin() is Outcome.Success)f.remove()else retained+=capsule}
     }
+    @Test fun actualFileRuntimeUsesTypedGateJournalOpeningAndReopensWithoutSQLite()=runBlocking<Unit>{
+        val f=Fixture();val capsule=ApplicationInfrastructure({f.path},f.keys,privateIoRoot={f.parent})
+        var capturedBeforeIo=false
+        val assembler=RuntimeAssembly({f.path},{listOf(DiskBackend())},{error("No plain-FD fallback")},keys=f.keys,
+            infrastructure=capsule,privateJournal={member,retain->
+                dev.muntedcrocodile.filexplorer.jobs.OwnedFileJobJournal.open(member){actual->
+                    assertEquals(dev.muntedcrocodile.filexplorer.jobs.OwnedFileJournalPhase.OPENING,actual.snapshot().phase)
+                    assertEquals(0,actual.snapshot().retainedResources);retain(actual);capturedBeforeIo=true
+                }
+            })
+        val owner=ApplicationRuntimeOwner(assembler)
+        try{
+            owner.open().ok();assertTrue(capturedBeforeIo)
+            assertEquals(dev.muntedcrocodile.filexplorer.jobs.OwnedFileJournalPhase.READY,owner.inspectJobJournalOpening()!!.phase)
+            assertFalse(Files.exists(f.path.resolve("jobs/jobs.sqlite")));assertTrue(Files.size(f.path.resolve("jobs/jobs.bin"))>0)
+            owner.shutdown().ok()
+            assertEquals(dev.muntedcrocodile.filexplorer.jobs.OwnedFileJournalPhase.CLOSED,owner.inspectJobJournalOpening()!!.phase)
+            val id=owner.inspectJobJournalOpening()!!.id
+            owner.open().ok();assertNotEquals(id,owner.inspectJobJournalOpening()!!.id)
+            owner.shutdown().ok();capsule.closeAndJoin().ok()
+        }finally{owner.shutdown();if(capsule.closeAndJoin() is Outcome.Success)f.remove()else retained+=capsule}
+    }
+    @Test fun unimportedLegacyDatabaseRefusesBeforeNewJournalAndPreservesOriginalBytes()=runBlocking<Unit>{
+        val f=Fixture();PrivateRuntimeRoot(f.path).close()
+        val old=f.path.resolve("jobs/jobs.sqlite");val original="unchanged legacy fixture bytes".toByteArray();Files.write(old,original)
+        val capsule=ApplicationInfrastructure({f.path},f.keys,privateIoRoot={f.parent})
+        var constructors=0
+        val assembly=RuntimeAssembly({f.path},{listOf(DiskBackend())},{error("No legacy constructor")},keys=f.keys,
+            infrastructure=capsule,privateJournal={member,retain->constructors++;dev.muntedcrocodile.filexplorer.jobs.OwnedFileJobJournal.open(member,retain)})
+        val owner=ApplicationRuntimeOwner(assembly)
+        try{
+            assertTrue(owner.open() is Outcome.Failed);assertEquals(0,constructors);assertNull(owner.inspectJobJournalOpening())
+            assertArrayEquals(original,Files.readAllBytes(old));assertFalse(Files.exists(f.path.resolve("jobs/jobs.bin")))
+            assertFalse(Files.exists(f.path.resolve("jobs/owner.lock")));assertEquals(0,capsule.snapshot().generations)
+            capsule.closeAndJoin().ok()
+        }finally{owner.shutdown();if(capsule.closeAndJoin() is Outcome.Success)f.remove()else retained+=capsule}
+    }
     companion object {private val retained=java.util.concurrent.CopyOnWriteArrayList<Any>()}
 }

@@ -115,6 +115,10 @@ internal class ApplicationInfrastructure(
             synchronized(monitor){check(generations.remove(actual)===actual)}
         }catch(primary:Throwable){phase="HELD_GENERATION";throw primary}
     }}
+    internal fun verifyStore(actual:Generation,binding:PrivateIoStoreBinding,store:Any){
+        synchronized(monitor){check(actual.owner===this&&generations[actual]===actual&&!actual.releasing&&phase=="OPEN")}
+        checkNotNull(gate).validateStoreBinding(binding,store)
+    }
     /** Explicit Application final disposition, NOT Activity/file-generation shutdown.
      * Never kills held work, retries uncertain close, or infers process death from EOF. */
     suspend fun closeAndJoin():Outcome<Unit> = withContext(NonCancellable+Dispatchers.IO){serial.withLock{

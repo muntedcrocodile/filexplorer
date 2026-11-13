@@ -18,12 +18,16 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
     private val beforeClose: suspend (String) -> Unit = {}, override val terminals: ApplicationTerminals? = null,
     private val draftFactory: suspend (Path, (DraftStoreOpening) -> Unit) -> FileDraftStore = { path, retain -> FileDraftStore.open(path, retain) },
     private val connectionFactory: suspend (ConnectionsOwner, Path, CredentialKeys) -> ConnectionsOwnedOpen = { owner, path, keys -> owner.open(path, keys) },
-    override val infrastructure: ApplicationInfrastructure? = null) : RuntimeAssembler {
+    override val infrastructure: ApplicationInfrastructure? = null,
+    private val privateJournal: ((PrivateIoMember, (OwnedFileJobJournalOpening) -> Unit) -> OwnedFileJobJournal)? = null) : RuntimeAssembler {
     override val jobCustody = ApplicationJobCustody()
     override val ioCustody = ApplicationIoCustody()
     private val draftOpeningLock = Any()
     @Volatile private var draftOpening: DraftStoreOpening? = null
     @Volatile private var rootOpening: RuntimeRootOpening? = null
+    @Volatile private var jobJournalOpening: OwnedFileJobJournalOpening? = null
+    @Volatile private var migrationProbe: PrivateIoProbeOpening? = null
+    override val jobJournalOpeningSnapshot: OwnedFileJournalFacts? get() = jobJournalOpening?.snapshot()
     @Volatile private var connectionsOpening: Pair<String, ConnectionsOwner>? = null
     @Volatile override var retainedCleanupOwnership: Any? = null
         private set
@@ -44,17 +48,11 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
         fun android(context: Context): RuntimeAssembly {
             val app = context.applicationContext
             return RuntimeAssembly({ app.noBackupFilesDir.toPath().resolve("runtime-v1") },
-                { listOf(LocalStorageBackend(), DocumentStorageBackend(app.contentResolver)) }, { directory ->
-                    val file = directory.resolve("jobs.sqlite")
-                    val ownerExisted = Files.exists(directory.resolve("jobs.sqlite.owner"), LinkOption.NOFOLLOW_LINKS)
-                    val fileExisted = Files.exists(file, LinkOption.NOFOLLOW_LINKS)
-                    require(!ownerExisted || fileExisted) { "Existing SQLite journal missing" }
-                    val opened = SQLiteJobJournal(file.toFile())
-                    try { if (ownerExisted || fileExisted) require(opened.load() != null); opened }
-                    catch (failure: Throwable) { opened.close(); throw failure }
+                { listOf(LocalStorageBackend(), DocumentStorageBackend(app.contentResolver)) }, {
+                    throw RuntimeUnavailable() // Android never falls back to a plain-FD/SQLite factory.
                 }, terminals = ApplicationTerminals.get(app), infrastructure = ApplicationInfrastructure(
                     { app.noBackupFilesDir.toPath().resolve("runtime-v1") }, AndroidKeyStoreKeys(),
-                    privateIoRoot = { app.noBackupFilesDir.toPath() }))
+                    privateIoRoot = { app.noBackupFilesDir.toPath() }), privateJournal = OwnedFileJobJournal::open)
         }
     }
     override suspend fun assemble(configuration: RuntimeConfiguration): ApplicationRuntime {
@@ -64,6 +62,7 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                 val owned = ResourceStack(beforeClose)
                 try {
                     requireReleasedDraftOpening() // Before a new global root/factory can have effects.
+                    requireReleasedJobJournalOpening()
                     if (infrastructure == null) requireReleasedRootOpening()
                     if (retainedCleanupOwnership != null) throw RuntimeUnavailable()
                     if (infrastructure == null && connectionsOpening?.second?.inspect()?.isNotEmpty() == true) throw RuntimeUnavailable()
@@ -145,7 +144,23 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                             else jobCustody.finishUnopened(lease) { durable?.close() }
                         if (result is Outcome.Failed && !jobCustody.knownClosed(lease)) throw RuntimeUnavailable()
                     }
-                    durable = OwnedJobJournal(journal(private.directory("jobs")))
+                    val privateFactory = privateJournal
+                    if (privateFactory == null) durable = OwnedJobJournal(journal(private.directory("jobs")))
+                    else {
+                        val activeBorrow = checkNotNull(infrastructureBorrow)
+                        val member = checkNotNull(activeBorrow.privateDirectories["jobs"])
+                        refuseUnimportedSQLite(member, owned)
+                        val actual = privateFactory(member) { opening ->
+                            requireReleasedJobJournalOpening()
+                            jobJournalOpening = opening // SAME partial store BEFORE any journal IO.
+                            owned.add("job-journal-opening") {
+                                if (opening.closeAndJoin() !is Outcome.Success) throw RuntimeUnavailable()
+                            }
+                        }
+                        checkNotNull(infrastructure).verifyStore(activeBorrow.generation, actual.binding, actual)
+                        durable = OwnedJobJournal(actual) // completed closer is already registered in jobs.
+                        owned.remove("job-journal-opening")
+                    }
                     val engine = DurableJobEngine.open(registry, durable, configuration.jobs) { jobCustody.capture(lease, it) }
                     jobs.attach(engine); checkpoint("jobs")
                     jobCustody.activate(lease)
@@ -176,6 +191,26 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
             throw failure
         }
     }
+    private fun requireReleasedJobJournalOpening() {
+        if(jobJournalOpening?.snapshot()?.phase?.let{it!=OwnedFileJournalPhase.CLOSED}==true)throw RuntimeUnavailable()
+    }
+    /** Explicit legacy import is a separate same-capsule maintenance operation. Never
+     * initialize an empty new journal alongside unreconciled SQLite/history. */
+    private fun refuseUnimportedSQLite(member:PrivateIoMember,owned:ResourceStack) {
+        check(migrationProbe==null)
+        for(name in listOf("jobs.sqlite","jobs.sqlite.owner","jobs.sqlite-wal","jobs.sqlite-shm","jobs.sqlite-journal")){
+            val present=member.probe(name){actual->
+                check(migrationProbe==null);migrationProbe=actual
+                owned.add("jobs-migration-probe"){
+                    if(actual.closeAndJoin() !is Outcome.Success)throw RuntimeUnavailable()
+                    if(migrationProbe===actual)migrationProbe=null
+                }
+            }
+            // Native probe returns only after actual close success, never isClosed.
+            owned.remove("jobs-migration-probe");migrationProbe=null
+            if(present !is PrivateIoProbe.Missing)throw RuntimeUnavailable()
+        }
+    }
     private fun <T> Outcome<T>.value(): T = when (this) { is Outcome.Success -> value; is Outcome.Failed -> error("Private runtime store unavailable") }
 }
 
@@ -201,7 +236,7 @@ internal class ResourceStack(private val beforeClose: suspend (String) -> Unit =
     fun remove(name: String) { closers.remove(name) }
     suspend fun close() {
         var failed = false
-        val order = listOf("operations", "workspace", "workspace-store", "editor", "drafts", "drafts-opening", "jobs", "archives", "remotes", "backend-io", "connections", "connections-opening", "journal", "root", "root-opening", "infrastructure")
+        val order = listOf("operations", "workspace", "workspace-store", "editor", "drafts", "drafts-opening", "jobs", "job-journal-opening", "jobs-migration-probe", "archives", "remotes", "backend-io", "connections", "connections-opening", "journal", "root", "root-opening", "infrastructure")
         for (name in order) {
             val close = closers[name] ?: continue
             if (name in setOf("root", "root-opening", "infrastructure") && failed) continue // retain global exclusion if some ownership is uncertain
