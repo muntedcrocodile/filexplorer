@@ -27,6 +27,9 @@ class PrivateArchiveTreeNamespace private constructor(internal val member:Privat
     }
 }
 enum class PrivateArchiveTreeState { OPENING, BUILDING, UNKNOWN }
+data class PrivateArchiveTreeSnapshot(val state:PrivateArchiveTreeState,val attemptedMembers:Int,val sealedFiles:Int)
+data class PrivateArchiveTreeWriterSnapshot(val acquisitionDelivered:Boolean,val sealedAndClosed:Boolean,
+    val retirementRequested:Boolean,val closeConfirmed:Boolean)
 /** Tokens carry actual issuer linkage; neither paths nor manifest facts can construct one. */
 data class PrivateArchiveTreeCreationFacts(val sizeBytes:Long,val mode:Int,val uid:Long,val gid:Long,val device:Long,val inode:Long)
 class PrivateArchiveTreeDirectory internal constructor(internal val producer:PrivateArchiveTreeProducer,internal val node:Int,
@@ -42,6 +45,7 @@ class PrivateArchiveTreeProducer internal constructor(internal val namespace:Pri
     private var state=PrivateArchiveTreeState.OPENING
     @Volatile private var actualThread:Thread?=null
     internal fun onOperationThread()=actualThread===Thread.currentThread()
+    internal fun operationInProgress()=actualThread!=null
     internal fun <T> operation(action:()->T):T {
         check(!onOperationThread()){ "Cannot reenter actual tree operation" }
         return synchronized(namespace.member.gate.monitor){actualThread=Thread.currentThread();try{action()}finally{actualThread=null}}
@@ -49,6 +53,7 @@ class PrivateArchiveTreeProducer internal constructor(internal val namespace:Pri
     private var rootToken:PrivateArchiveTreeDirectory?=null
     val root:PrivateArchiveTreeDirectory get()=synchronized(namespace.member.gate.monitor){checkNotNull(rootToken)}
     fun state()=synchronized(namespace.member.gate.monitor){state}
+    fun snapshot()=synchronized(namespace.member.gate.monitor){PrivateArchiveTreeSnapshot(state,entries,files.size)}
     fun files():List<PrivateArchiveTreeFile> = synchronized(namespace.member.gate.monitor){Collections.unmodifiableList(files.toList())}
     internal fun checkpoint() { check(state!=PrivateArchiveTreeState.UNKNOWN);check(System.nanoTime()-bounds.deadlineNanos<0);if(Thread.currentThread().isInterrupted)throw java.util.concurrent.CancellationException("Private tree interrupted") }
     internal fun unknown(){state=PrivateArchiveTreeState.UNKNOWN}
@@ -97,7 +102,10 @@ class PrivateArchiveTreeProducer internal constructor(internal val namespace:Pri
      * original gate lock, then attempts every actual resource once. Incomplete tree
      * remains UNKNOWN; no manifest/source/publication/disposal success inferred. */
     suspend fun freezeAndJoin():Outcome<Unit> {
-        if(onOperationThread())return Outcome.Failed(Failure(FailureCode.IO,"Cannot join tree on actual operation thread"))
+        // A synchronous owner cannot prove/join a caller's outer worker Job. Refuse
+        // busy retirement BEFORE dispatcher/monitor acquisition (also child callbacks).
+        // The original source owner must first join that actual worker, then retry.
+        if(operationInProgress())return Outcome.Failed(Failure(FailureCode.IO,"Tree operation remains active; no close attempted"))
         if(currentCoroutineContext().fold(false){v,e->v||e is NegativeRetirementContext})return Outcome.Failed(Failure(FailureCode.IO,"Cannot retire tree from owned operation"))
         return withContext(NonCancellable+Dispatchers.IO){synchronized(namespace.member.gate.monitor){
             unknown();var failed=false
@@ -109,6 +117,8 @@ class PrivateArchiveTreeProducer internal constructor(internal val namespace:Pri
 class PrivateArchiveTreeWriter internal constructor(private val producer:PrivateArchiveTreeProducer,
     private val parent:PrivateArchiveTreeDirectory,private val rawName:String,private val maxBytes:Long) {
     private var resource:PrivateIoResource?=null;private var node=-1;private var written=0L;private var sealed=false;private var stopped=false
+    private var closeConfirmed=false
+    fun snapshot()=synchronized(producer.namespace.member.gate.monitor){PrivateArchiveTreeWriterSnapshot(resource!=null,sealed,stopped,closeConfirmed)}
     internal fun attach(r:PrivateIoResource,n:Int){resource=r;node=n}
     fun write(bytes:ByteArray,offset:Int=0,length:Int=bytes.size-offset):Int {
         bounds(bytes,offset,length);require(length in 1..32768);val owned=bytes.copyOfRange(offset,offset+length)
@@ -127,6 +137,7 @@ class PrivateArchiveTreeWriter internal constructor(private val producer:Private
             chargeReadback(1);check(NativePrivateIo.read0(r.token,buffer,1,read)==0);chargeReadback(0)
             val after=r.stat(false);for(i in listOf(0,1,2,3,4,5,6,10,11,12,13))check(before.values[i]==after.values[i])
             val hash=digest.digest();nativeResult(NativePrivateIo.treeSeal0(r.token,after.values,hash));if(r.closeNow() is Outcome.Failed)error("Actual tree writer close unconfirmed")
+            closeConfirmed=true
             // Real file metadata; location used only for numeric projection, NEVER exported as tree authority.
             val metadata=heldEntry(producer.namespace.member.sourceLocation,after,producer.namespace.context.bootId,"android-local-v1").metadata
             PrivateArchiveTreeFile(producer,node,rawName,written,hash.joinToString(""){"%02x".format(it)},metadata).also{sealed=true;stopped=true;producer.sealed(it)}
@@ -134,10 +145,12 @@ class PrivateArchiveTreeWriter internal constructor(private val producer:Private
     }
     fun abort(){synchronized(producer.namespace.member.gate.monitor){stopped=true;producer.unknown()}}
     suspend fun closeAndJoin():Outcome<Unit> {
-        if(producer.onOperationThread())return Outcome.Failed(Failure(FailureCode.IO,"Cannot join actual tree writer from itself"))
+        if(producer.operationInProgress())return Outcome.Failed(Failure(FailureCode.IO,"Tree operation remains active; no close attempted"))
         return withContext(NonCancellable+Dispatchers.IO){synchronized(producer.namespace.member.gate.monitor){
         stopped=true;if(!sealed)producer.unknown()
-        resource?.closeNow()?:Outcome.Failed(Failure(FailureCode.IO,"Actual tree writer acquisition unconfirmed"))
+        val result=resource?.closeNow()?:Outcome.Failed(Failure(FailureCode.IO,"Actual tree writer acquisition unconfirmed"))
+        if(result is Outcome.Success)closeConfirmed=true
+        result
     }}
     }
 }

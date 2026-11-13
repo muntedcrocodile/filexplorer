@@ -1,6 +1,8 @@
 package dev.muntedcrocodile.filexplorer.storage
 import dev.muntedcrocodile.filexplorer.core.*
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.*
 import org.junit.Test
 import java.nio.file.Files
@@ -51,5 +53,17 @@ class PrivateArchiveTreeTest {
   assertEquals(PrivateArchiveTreeState.UNKNOWN,p.state());assertArrayEquals(byteArrayOf(1,2),Files.readAllBytes(path.resolve("tree/partial")))
   try{p.file(p.root,"late",1){};fail()}catch(_:IllegalStateException){}
   p.freezeAndJoin().ok()
+ }}
+ @Test fun actualSealCallbackAndForeignDirectoryTokenCannotRetireOrCreate()=runBlocking{fixture{ns,_,_,_->
+  val p=ns.begin("tree",limits()){}
+  val foreign=PrivateArchiveTreeDirectory(p,0,"tree",0,p.root.creationFacts)
+  try{p.file(foreign,"foreign",1){};fail()}catch(_:IllegalArgumentException){}
+  val w=p.file(p.root,"actual",1){};w.write(byteArrayOf(7))
+  w.sealAndClose{runBlocking{
+   assertTrue(p.freezeAndJoin() is Outcome.Failed)
+   assertTrue(withContext(Dispatchers.IO){w.closeAndJoin()} is Outcome.Failed)
+  }}
+  assertTrue(w.snapshot().sealedAndClosed);assertTrue(w.snapshot().closeConfirmed)
+  assertEquals(1,p.snapshot().sealedFiles);p.freezeAndJoin().ok()
  }}
 }
