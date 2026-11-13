@@ -247,7 +247,8 @@ internal class NativeArchiveSession private constructor(private val delegate:Fil
                 if(actual.disposed())synchronized(lock){outputs.remove(actual)}
             }
             if(synchronized(lock){outputs.isNotEmpty()})return@withLock failed("Original archive outputs remain independently owned")
-            if(synchronized(lock){treeStages.isNotEmpty()})return@withLock failed("Original native archive trees require final manifest and actual disposition")
+            synchronized(lock){treeStages.keys.removeAll{it.positivelyDisposed()}}
+            if(synchronized(lock){treeStages.isNotEmpty()})return@withLock failed("Original native archive trees require actual disposition acknowledgement")
             for(actual in synchronized(lock){children.keys.toList()})if(actual.positivelyClosed())synchronized(lock){children.remove(actual)}
             if(synchronized(lock){children.isNotEmpty()})return@withLock failed("Actual explicitly opened nested sessions remain owned")
             val result=staged.closeAndJoin();if(result is Outcome.Success){password?.fill('\u0000');synchronized(lock){disposed=true}}

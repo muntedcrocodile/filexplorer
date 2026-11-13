@@ -88,6 +88,17 @@ class ArchivePrivateContents private constructor(private val namespaces:List<Pri
         if(upperBound>maximum-reserved)reject(ArchiveCode.LIMIT)
         retainedTrees[actual]=upperBound;reserved+=upperBound
     }
+    /** Negative cache accounting only; the original stage invokes this after its
+     * actual Native disposition verifier and all original source work have joined. */
+    internal fun treeDisposed(actual:ArchivePrivateTreeStage)=synchronized(lock){
+        val bytes=checkNotNull(retainedTrees[actual]);check(reserved>=bytes)
+        retainedTrees.remove(actual);reserved-=bytes
+    }
+    internal fun retainFailedTreePublication(actual:ArchivePrivateTreeStage,bytes:Long)=synchronized(lock){
+        require(bytes>=0)
+        val prior=retainedTrees[actual]
+        if(prior==null){retainedTrees[actual]=bytes;reserved=Math.addExact(reserved,bytes)}else check(prior==bytes)
+    }
     internal suspend fun produce(rawName:String,maxBytes:Long,maxBorrowBytes:Long,budget:Budget,
         retain:(ArchivePrivateArtifact)->Unit,action:suspend ArchivePrivateArtifact.Writer.()->Unit):ArchivePrivateArtifact {
         // Validate BEFORE capacity/CREATE. Native names are exact UTF8 components, not display paths.

@@ -17,7 +17,7 @@ import java.time.Instant
 class ArchiveSourcesTest {
     private fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error("Fixture ${failure.code}")}
     internal inner class Fixture(bytes:ByteArray,val badRead:Boolean=false,val failClose:Boolean=false,
-        includeTree:Boolean=false,producerCaptured:(ArchivePrivateArtifact,PrivateContentProducer)->Unit={_,_->}){
+        includeTree:Boolean=false,includeTreeCatalog:Boolean=false,producerCaptured:(ArchivePrivateArtifact,PrivateContentProducer)->Unit={_,_->}){
         val root=Files.createTempDirectory("archive-source-native-");val input=root.resolve("external")
         lateinit var opening:PrivateIoGateOpening
         val gate=PrivateIoGate.open{opening=it};val member=gate.enrollRoot(root.resolve("private").also(Files::createDirectory)){}
@@ -31,6 +31,15 @@ class ArchiveSourcesTest {
         }
         val treeNamespace=if(includeTree)run{val child=member.child("tree-slot",true){};val owner=child.claimFile(".filexplorer:owner",PrivateIoFilePurpose.OWNER_LOCK){};val actual=Any()
             PrivateArchiveTreeNamespace.open(child,child.bindStore(owner,actual),actual,context){}
+        }else null
+        // Models the private catalog postcommit sink ONLY. It is not an Engine,
+        // durable journal image, schema13 admission or job retirement event.
+        val treeCatalogIdentity=Any()
+        val treeCatalog=if(includeTreeCatalog)run{
+            val ns=checkNotNull(treeNamespace);val child=member.child("tree-journal",true){}
+            val owner=child.claimFile(".filexplorer:owner",PrivateIoFilePurpose.OWNER_LOCK){};val store=Any()
+            val managed=ManagedContentCatalogSession.open(child,child.bindStore(owner,store),store,treeCatalogIdentity,context){}
+            ManagedTreeCatalogSession.open(managed,treeCatalogIdentity,ns){}
         }else null
         val router=LocalPrivateReadRouter.create(gate,context).also{r->namespaces.forEach(r::register);r.register(sourceNamespace);treeNamespace?.let(r::register)}
         val captures=ArrayList<Pair<ArchivePrivateArtifact,PrivateContentProducer>>()

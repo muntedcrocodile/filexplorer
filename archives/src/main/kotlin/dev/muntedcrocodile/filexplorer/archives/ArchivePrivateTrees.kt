@@ -7,7 +7,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 
-enum class ArchiveTreePhase { RESERVED, BUILDING, AWAITING_MANIFEST, AWAITING_ADMISSION, QUIESCING, ATTENTION }
+enum class ArchiveTreePhase { RESERVED, BUILDING, AWAITING_MANIFEST, AWAITING_ADMISSION, QUIESCING, ATTENTION, DISPOSED }
 class ArchiveTreeCustodyFact internal constructor(val id:String,val phase:ArchiveTreePhase,val workerRunning:Boolean,
     val producerCaptured:Boolean,val capturedWriters:Int,val sealedFiles:Int,val reservedBytes:Long,val resourcesJoined:Boolean,
     val codecLoansCaptured:Int,val manifestCaptured:Boolean,val manifestSha256:String?) {
@@ -30,6 +30,8 @@ class ArchivePrivateTrees private constructor(private val namespace:PrivateArchi
     private val producerCaptured:(ArchivePrivateTreeStage,PrivateArchiveTreeProducer)->Unit,
     private val manifestCaptured:(ArchivePrivateTreeStage,PrivateArchiveTreeProducer,PrivateArchiveTreeManifest,List<ArchiveTreeTargetMetadata>)->Unit) {
     private val lock=Any();private var original:ArchivePrivateTreeStage?=null;private var stopped=false
+    private var failPublicationForTests=false
+    internal fun publicationFaultForTests()=synchronized(lock){check(original==null&&!stopped);failPublicationForTests=true}
     internal fun usesOriginalPool(actual:ArchivePrivateContents)=sharedCache===actual
     companion object {
         fun open(namespace:PrivateArchiveTreeNamespace,sharedCache:ArchivePrivateContents,
@@ -43,7 +45,7 @@ class ArchivePrivateTrees private constructor(private val namespace:PrivateArchi
         val actual=synchronized(lock){
             if(stopped)reject(ArchiveCode.CLOSED)
             if(original!=null)reject(ArchiveCode.LIMIT)
-            ArchivePrivateTreeStage(namespace,plan,budget,origins,producerCaptured,manifestCaptured).also{
+            ArchivePrivateTreeStage(namespace,plan,budget,origins,producerCaptured,manifestCaptured,::disposed).also{
                 // Pure same-pool debit BEFORE actor exposure, task or Native begin.
                 sharedCache.reserveTree(it,plan.regularBytes);original=it
             }
@@ -52,6 +54,20 @@ class ArchivePrivateTrees private constructor(private val namespace:PrivateArchi
         actual.produce(decode);return actual
     }
     fun inspect()=ArchiveTreeCustodySnapshot(synchronized(lock){original}?.fact())
+    private fun disposed(actual:ArchivePrivateTreeStage)=synchronized(lock){
+        check(original===actual)
+        try{
+            sharedCache.treeDisposed(actual)
+            if(failPublicationForTests)throw java.io.IOException("Controlled tree quota publication failure")
+            actual.metadataRetired()
+            original=null
+        }catch(primary:Throwable){
+            stopped=true;original=actual
+            sharedCache.retainFailedTreePublication(actual,actual.plan.regularBytes)
+            actual.metadataPublicationFailed()
+            throw primary
+        }
+    }
     private fun stop(cancelActual:Boolean){val actual=synchronized(lock){stopped=true;original};actual?.requestStop(cancelActual)}
     fun abort()=stop(true)
     suspend fun closeAndJoin():Outcome<Unit>{
@@ -73,12 +89,15 @@ class ArchivePrivateTrees private constructor(private val namespace:PrivateArchi
 class ArchivePrivateTreeStage internal constructor(private val namespace:PrivateArchiveTreeNamespace,
     internal val plan:NativeExtractionPlan,private val budget:Budget,origins:List<ArchiveSourceOrigin>,
     private val producerCaptured:(ArchivePrivateTreeStage,PrivateArchiveTreeProducer)->Unit,
-    private val manifestCaptured:(ArchivePrivateTreeStage,PrivateArchiveTreeProducer,PrivateArchiveTreeManifest,List<ArchiveTreeTargetMetadata>)->Unit) {
+    private val manifestCaptured:(ArchivePrivateTreeStage,PrivateArchiveTreeProducer,PrivateArchiveTreeManifest,List<ArchiveTreeTargetMetadata>)->Unit,
+    private val disposed:(ArchivePrivateTreeStage)->Unit) {
     private val lock=Any();private val closure=Mutex();private val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
     private val id=UUID.randomUUID().toString();private var phase=ArchiveTreePhase.RESERVED
     private var task:Deferred<Unit>?=null;private var stopped=false;private var resourcesJoined=false
     private var producer:PrivateArchiveTreeProducer?=null;private var failure:Failure?=null
     private var manifest:PrivateArchiveTreeManifest?=null
+    private var dispositionFailure:Failure?=null
+    private var verifiedDisposition:ManagedTreeDisposition?=null
     private var codecLoansCaptured=0
     private val writers=ArrayList<Writer>();private val loans=ArrayList<Loan>()
     private val directories=HashMap<List<String>,PrivateArchiveTreeDirectory>()
@@ -88,6 +107,12 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
     private class Writer(val actual:PrivateArchiveTreeWriter){var attempted=false;var closed=false}
     private class Loan(val actual:OwnedArchiveCodecs.Loan){var attempted=false;var closed=false}
     internal fun fact()=synchronized(lock){ArchiveTreeCustodyFact(id,phase,task?.isCompleted==false,producer!=null,writers.size,sealed.size,plan.regularBytes,resourcesJoined,codecLoansCaptured,manifest!=null,manifest?.sha256)}
+    internal fun positivelyDisposed()=synchronized(lock){phase==ArchiveTreePhase.DISPOSED}
+    internal fun metadataRetired()=synchronized(lock){check(verifiedDisposition!=null&&resourcesJoined);phase=ArchiveTreePhase.DISPOSED}
+    internal fun metadataPublicationFailed()=synchronized(lock){
+        dispositionFailure=Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original tree disposition publication remains held")
+        phase=ArchiveTreePhase.ATTENTION
+    }
     private fun attention(message:String):Outcome.Failed=synchronized(lock){
         if(failure==null)failure=Failure(FailureCode.AMBIGUOUS_OUTCOME,message)
         phase=ArchiveTreePhase.ATTENTION;Outcome.Failed(failure!!)
@@ -210,17 +235,27 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
         return result
     }
     @OptIn(ExperimentalCoroutinesApi::class)
-    internal suspend fun quiesce():Outcome<Unit>{
+    private suspend fun retirementRefusal():Outcome.Failed?{
         val actual=synchronized(lock){task}
         var caller=currentCoroutineContext()[Job];var depth=0
         while(caller!=null&&depth++<64){
-            if(caller===actual){requestStop(false);return attention("Tree worker cannot join its own dependency")}
+            if(caller===actual)return denyRetirement("Tree worker cannot join its own dependency")
             caller=caller.parent
         }
         if(caller!=null||currentCoroutineContext().deniesArchiveRetirement()){
-            requestStop(false);return attention("Owned operation cannot retire its tree dependency")
+            return denyRetirement("Owned operation cannot retire its tree dependency")
         }
+        return null
+    }
+    private fun denyRetirement(message:String):Outcome.Failed{
+        requestStop(false)
+        return if(positivelyDisposed())Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,message))else attention(message)
+    }
+    internal suspend fun quiesce():Outcome<Unit>{
+        retirementRefusal()?.let{return it}
+        if(positivelyDisposed())return Outcome.Success(Unit)
         requestStop(true)
+        val actual=synchronized(lock){task}
         return withContext(NonCancellable+Dispatchers.IO){closure.withLock{
             if(synchronized(lock){resourcesJoined})return@withLock Outcome.Success(Unit)
             actual?.join() // Original outer worker, including its joined codec work, before any FD retirement.
@@ -236,6 +271,37 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
             synchronized(lock){resourcesJoined=true;if(phase!=ArchiveTreePhase.ATTENTION)phase=ArchiveTreePhase.QUIESCING}
             Outcome.Success(Unit) // Resource retirement only; no manifest/disposal/output success.
         }}
+    }
+    /** Physical owner/index/quota retirement ONLY. Root must invoke from the
+     * original engine-issued ManagedTreeRetirement callback AFTER durable
+     * DISPOSED. This method verifies actual Native ACK; it cannot verify a journal
+     * commit and grants no job, retry, cleanup or catalog authority. */
+    suspend fun acknowledgeDisposition(actual:ManagedTreeDisposition):Outcome<Unit>{
+        retirementRefusal()?.let{return it}
+        val original=synchronized(lock){producer}
+            ?:return Outcome.Failed(Failure(FailureCode.CONFLICT,"Original tree producer is not captured"))
+        if(synchronized(lock){manifest==null})return Outcome.Failed(Failure(FailureCode.CONFLICT,"Original tree manifest is not captured"))
+        val initial=original.verifyDisposition(actual)
+        if(initial is Outcome.Failed)return initial // Foreign/pending actor must not poison a healthy original tree.
+        return withContext(NonCancellable){withContext(Dispatchers.IO){closure.withLock{
+            synchronized(lock){dispositionFailure}?.let{return@withLock Outcome.Failed(it)}
+            if(positivelyDisposed())return@withLock Outcome.Success(Unit)
+            try{
+                requestStop(true)
+                val worker=checkNotNull(synchronized(lock){task});worker.join()
+                for(loan in synchronized(lock){loans.toList()})closeLoan(loan).required()
+                for(writer in synchronized(lock){writers.toList()})closeWriter(writer).required()
+                original.verifyDisposition(actual).required() // SAME actual producer/manifest, full Native ACK.
+                scope.cancel();scope.coroutineContext[Job]!!.join()
+                synchronized(lock){resourcesJoined=true;verifiedDisposition=actual}
+                disposed(this@ArchivePrivateTreeStage) // Only actual index and shared negative cache quota.
+                Outcome.Success(Unit)
+            }catch(_:Throwable){
+                val failed=Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original tree disposition publication remains held")
+                synchronized(lock){dispositionFailure=failed}
+                attention("Original tree disposition publication remains held")
+            }
+        }}}
     }
     private fun <T> Outcome<T>.required():T=when(this){is Outcome.Success->value;is Outcome.Failed->throw ContentCloseException(failure)}
     override fun toString()="ArchivePrivateTreeStage([original actual owners])"
