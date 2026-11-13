@@ -21,6 +21,12 @@ internal class AuthoredTerminfo(private val app: Context, private val hostAssets
     private fun bounded(path: Path, max: Int): ByteArray = Files.newInputStream(path, READ, LinkOption.NOFOLLOW_LINKS).use {
         val bytes = it.readNBytes(max + 1); if (bytes.size > max) refuse("Terminfo data byte bound"); bytes
     }
+    internal fun sourceAsset(name:String):java.io.InputStream {
+        require(name in setOf("manifest.txt","x/xterm-256color"))
+        val fixture=hostAssets
+        return if(fixture==null)app.assets.open("filexplorer-shell/terminfo/$name")
+        else Files.newInputStream(fixture().resolve("filexplorer-shell/terminfo/$name"),READ,LinkOption.NOFOLLOW_LINKS)
+    }
     private fun asset(name: String): ByteArray {
         val fixture = hostAssets
         return if (fixture == null) app.assets.open("filexplorer-shell/terminfo/$name").use {
@@ -68,7 +74,9 @@ internal class AuthoredTerminfo(private val app: Context, private val hostAssets
         if (records.size > 16) refuse("Terminfo generation bound")
         return records
     }
-    fun prepare(): Path {
+    private var legacyMode=false
+    @Synchronized fun prepare(): Path {
+        if(!legacyMode){TerminalStoreModes.terminfo.legacy(this);legacyMode=true} // negative mode BEFORE assets/private FS
         if (poisoned) refuse("Terminfo data owner uncertain; explicit recovery required")
         // Verify trusted APK/host fixture bytes before creating private state. No unknown data
         // substituted from a system database, HOME, public path or caller-provided Location.

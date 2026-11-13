@@ -46,6 +46,17 @@ class TerminalMemberStoreOpening internal constructor(private val modes:Terminal
         try{return action(row)}catch(primary:Throwable){original=primary;failed(primary);throw primary}
         finally{try{settle(row)}catch(close:Throwable){if(original==null){failed(close);throw close}else original.addSuppressed(close)}}
     }
+    internal fun asset(open:()->java.io.InputStream):ByteArray = auxiliary{row->
+        val stream=open()
+        synchronized(monitor){row.close={stream.close();Outcome.Success(Unit)}}
+        val out=java.io.ByteArrayOutputStream(8193);val buffer=ByteArray(8193)
+        while(true){
+            val n=stream.read(buffer,0,buffer.size)
+            if(n == -1)break
+            check(n in 1..buffer.size&&out.size()+n<=8192){"Selected asset bounded progress required"}
+            out.write(buffer,0,n)
+        };out.toByteArray()
+    }
     internal fun probe(member:PrivateIoMember,name:String)=auxiliary{row->member.probe(name){actual->synchronized(monitor){row.close=actual::close}}}
     internal fun names(member:PrivateIoMember,max:Int=4096)=auxiliary{row->member.listNames(max){actual->synchronized(monitor){row.close=actual::close}}}
     internal fun child(parent:PrivateIoMember,name:String,create:Boolean):PrivateIoMember=parent.child(name,create){} // original gate retains actual metadata member before FS
