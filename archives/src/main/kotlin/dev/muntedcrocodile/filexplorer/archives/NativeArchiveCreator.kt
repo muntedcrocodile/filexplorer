@@ -94,7 +94,8 @@ internal class NativeArchiveCreator(private val workspace:FileWorkspace,private 
     suspend fun create(inputs:List<CreationReadSource>,format:ArchiveFormat,outputName:String,consent:ArchiveConsent,password:CharArray?,
         retain:(PrivateArchiveOutput)->Unit):PrivateArchiveOutput{
         if(format==ArchiveFormat.SEVEN_Z||password!=null&&format!=ArchiveFormat.ZIP||password?.isEmpty()==true)reject(ArchiveCode.UNSUPPORTED)
-        val frozen=freeze(inputs,format,consent);val pass=ownedPassword(password)
+        val pass=ownedPassword(password)
+        val frozen=try{freeze(inputs,format,consent)}catch(primary:Throwable){pass?.fill('\u0000');throw primary}
         val originLock=Any();val origins=frozen.map{when(it){is CreationReadSource.Strict->ArchiveSourceOrigin.Strict(it.request,null);is CreationReadSource.Observed->ArchiveSourceOrigin.Observed(it.request,null)}}.toMutableList()
         val budget=Budget(limits,currentCoroutineContext()[Job]);var original:NativePrivateArchiveOutput?=null
         try{

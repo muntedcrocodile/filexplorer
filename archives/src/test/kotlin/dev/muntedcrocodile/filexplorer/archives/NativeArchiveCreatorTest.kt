@@ -117,4 +117,32 @@ class NativeArchiveCreatorTest {
             assertEquals(1,f.closeCalls);assertArrayEquals(byteArrayOf(3,5,8),Files.readAllBytes(f.input))
         }finally{f.teardown(false)}
     }
+    @Test fun emptyRegularInputHasActualEofCallAndCreatesAnExactZeroByteMember()=runBlocking {
+        val f=ArchiveSourcesTest().Fixture(byteArrayOf());f.reportedSize=Metadata.Reported(0L)
+        try{
+            val creator=ArchiveCreator(f.files,f.pool,ArchiveLimits(compressedBytes=1024*1024,cacheBytes=1024*1024))
+            val request=f.request(1)
+            val output=creator.createOwned(listOf(CreationReadSource.Observed("dir/雪.txt",request)),ArchiveFormat.ZIP,"empty.zip",ArchiveConsent.EXPLICIT_UNVERSIONED_STAGING){}
+            val receipt=(output.sourceOrigins.single() as ArchiveSourceOrigin.Observed).receipt!!
+            assertEquals(0L,receipt.observedBytes);assertEquals(1L,receipt.readCalls);assertTrue(receipt.eofObserved)
+            assertArrayEquals(byteArrayOf(),decode(f.bytes(f.captures.single().first),ArchiveFormat.ZIP,null))
+            (output as AsyncContentClose).closeAndJoin().ok();creator.quiesceNativeOutputs().ok();f.teardown()
+        }catch(error:Throwable){f.teardown(false);throw error}
+    }
+    @Test fun passwordChoiceIsOwnedBeforeCallerIteratorCanMutateItsOriginalArray()=runBlocking {
+        val f=ArchiveSourcesTest().Fixture(byteArrayOf(8,13));val pass="FixtureOnly".toCharArray()
+        try{
+            val input=CreationReadSource.Observed("dir/雪.txt",f.request(3))
+            val foreign=object:AbstractList<CreationReadSource>(){
+                override val size=1
+                override fun get(index:Int):CreationReadSource{require(index==0);pass.fill('x');return input}
+            }
+            val creator=ArchiveCreator(f.files,f.pool,ArchiveLimits(compressedBytes=1024*1024,cacheBytes=1024*1024))
+            val output=creator.createOwned(foreign,ArchiveFormat.ZIP,"choice.zip",ArchiveConsent.EXPLICIT_UNVERSIONED_STAGING,pass){}
+            assertTrue(pass.all{it=='x'})
+            val chosen="FixtureOnly".toCharArray()
+            try{assertArrayEquals(byteArrayOf(8,13),decode(f.bytes(f.captures.single().first),ArchiveFormat.ZIP,chosen))}finally{chosen.fill('\u0000')}
+            (output as AsyncContentClose).closeAndJoin().ok();creator.quiesceNativeOutputs().ok();f.teardown()
+        }catch(error:Throwable){f.teardown(false);throw error}finally{pass.fill('\u0000')}
+    }
 }
