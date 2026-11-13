@@ -21,7 +21,7 @@ class DraftSchemaMigrationTest {
    assertTrue(record.historyLimited);assertEquals(listOf(EditDelta(2,"x","c")),record.undo);assertEquals(listOf(EditDelta(0,"a","A")),record.redo)
    assertEquals(SaveState.SUBMITTING,record.save!!.state);assertNull(record.save.jobId);assertEquals("original-id",record.save.source.expected.objectToken)
    assertArrayEquals(bytes,Files.readAllBytes(path)) // load alone does not upgrade, submit, replay or clean input
-   first.commit(record);first.close();assertEquals(2,ByteBuffer.wrap(Files.readAllBytes(path),32,4).int)
+   first.commit(record);first.close();assertEquals(3,ByteBuffer.wrap(Files.readAllBytes(path),32,4).int)
    val second=FileDraftStore(state);try{assertEquals(record,second.load(id));assertEquals(listOf(id),second.ids())}finally{second.close()}
   }finally{root.toFile().deleteRecursively()}
  }
@@ -68,4 +68,20 @@ class DraftSchemaMigrationTest {
   val lost=next.copy(expected=next.expected.copy(evidence=next.expected.evidence.copy(revisionToken=null)))
   try{origin.copy(operative=lost);fail("Acknowledged write erased the original revision expectation")}catch(_:IllegalArgumentException){}
  }
+ @Test fun genuineSchema2ReadAndPreparedSaveKeepAllOriginalFactsWithoutManagedAuthority(){
+  val bytes=javaClass.getResourceAsStream("/drafts/genuine-schema2.bin")!!.use{it.readBytes()}
+  assertEquals(2,java.nio.ByteBuffer.wrap(bytes,32,4).int)
+  val record=DraftCodec.decode(bytes)
+  assertNotNull(record.observedOrigin);assertEquals(SaveState.PREPARED,record.save!!.state)
+  assertNotNull(record.save.observedAuthorization);assertTrue(record.undo.isNotEmpty())
+  assertNull(record.save.input.managedRef)
+  val current=DraftCodec.encode(record)
+  assertEquals(3,java.nio.ByteBuffer.wrap(current,32,4).int)
+  assertEquals(record,DraftCodec.decode(current))
+  val withLookup=record.copy(save=record.save.copy(input=record.save.input.copy(managedRef=ManagedInputRef("lookup-only"))))
+  val restored=DraftCodec.decode(DraftCodec.encode(withLookup))
+  assertEquals(ManagedInputRef("lookup-only"),restored.save!!.input.managedRef)
+  assertEquals(record.observedOrigin,restored.observedOrigin)
+ }
+
 }

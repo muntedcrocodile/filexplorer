@@ -404,12 +404,14 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
             val inputSource = if (managed != null) {
                 val seal = managed.seal
                 if (seal.source.location != input.location || seal.sizeBytes != input.bytes ||
-                    input.digest.algorithm != ChecksumAlgorithm.SHA256 || seal.sha256 != input.digest.hex)
+                    input.digest.algorithm != ChecksumAlgorithm.SHA256 || seal.sha256 != input.digest.hex ||
+                    (input.managedRef!=null&&input.managedRef!=seal.ref))
                     fail(FailureCode.CHANGED, "Original managed input seal differs from the staged bytes")
                 store.validate(input) // Actual store validates SAME retained native producer, no generic reopen.
                 if (store.managedInput(input) !== managed) fail(FailureCode.CHANGED, "Original managed input issuer changed")
                 seal.source
             } else {
+                if(input.managedRef!=null)fail(FailureCode.CHANGED,"Original managed input issuer is unavailable; no path fallback")
                 val actual = workspace.inspect(input.location).get()
                 if (actual.location != input.location || actual.metadata.type != Metadata.Reported(EntryType.REGULAR_FILE) ||
                     actual.evidence.objectToken.isNullOrBlank() || actual.evidence.revisionToken.isNullOrBlank() ||
@@ -450,6 +452,7 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
             if (managed.seal.source != prepared.inputSource || managed.seal.sha256 != prepared.inputDigest.hex || managed.seal.sizeBytes != prepared.inputBytes)
                 fail(FailureCode.CHANGED, "Original managed input seal changed before admission")
         } else {
+            if(prepared.attempt.input.managedRef!=null)fail(FailureCode.CHANGED,"Original managed input is unavailable; no path fallback")
             val input = workspace.inspect(prepared.inputSource.location).get()
             if (input.location != prepared.inputSource.location || input.evidence != prepared.inputSource.expected)
                 fail(FailureCode.CHANGED, "Original private input evidence changed before admission")
@@ -504,7 +507,18 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
             withContext(NonCancellable){commit(updated)};return snapshot(updated)
         }
         val id=attempt.jobId ?: return attention("No actual admission ID; request equality cannot prove this invocation, input retained")
-        store.validate(attempt.input)
+        val managed=store.managedInput(attempt.input)
+        if(managed!=null){
+            // The actual admitted job independently validates/reads this immutable source.
+            // Final-byte reconciliation uses its original seal and job receipts, never a
+            // new fstat on a producer whose native writer may already be positively closed.
+            if(managed.seal.source!=authorization.inputSource||managed.seal.sha256!=attempt.input.digest.hex||
+                managed.seal.sizeBytes!=attempt.input.bytes||(attempt.input.managedRef!=null&&attempt.input.managedRef!=managed.seal.ref))
+                return attention("Original managed input seal differs; no path adoption")
+        }else{
+            if(attempt.input.managedRef!=null)return attention("Original managed input issuer is unavailable; recovery facts retained")
+            store.validate(attempt.input)
+        }
         val request=OperationRequest.ReplaceContent(attempt.source,attempt.input.location,false,authorization.consent)
         val job=workspace.jobs().get().singleOrNull{it.id==id&&it.request==request}
             ?: return attention("Actual job ID/request is absent or changed; input retained")

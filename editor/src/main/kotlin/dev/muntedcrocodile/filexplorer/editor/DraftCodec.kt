@@ -34,12 +34,13 @@ internal object DraftCodec {
             }
         }
         Writer(DataOutputStream(output)).apply {
-            n(2); s(record.id.value); observed(record.source); s(record.text); s(record.format.charsetName); s(record.format.bom.name)
+            n(3); s(record.id.value); observed(record.source); s(record.text); s(record.format.charsetName); s(record.format.bom.name)
             l(record.revision); digest(record.baselineDigest); digest(record.contentDigest)
             this.output.writeBoolean(record.historyLimited)
             list(record.undo); list(record.redo)
             opt(record.save) { attempt ->
                 s(attempt.input.id); location(attempt.input.location); digest(attempt.input.digest); l(attempt.input.bytes)
+                opt(attempt.input.managedRef){s(it.value)}
                 location(attempt.source.location); evidence(attempt.source.expected); l(attempt.draftRevision); s(attempt.policy.name); s(attempt.state.name)
                 opt(attempt.jobId) { s(it.value) }; opt(attempt.failure) { s(it.code.name); s(it.message); opt(it.location, ::location) }
                 opt(attempt.observedAuthorization, ::authorization)
@@ -54,11 +55,11 @@ internal object DraftCodec {
         val payload = bytes.copyOfRange(32, bytes.size)
         require(MessageDigest.isEqual(bytes.copyOfRange(0, 32), MessageDigest.getInstance("SHA-256").digest(payload)))
         return Reader(DataInputStream(ByteArrayInputStream(payload))).run {
-            val version = n(); require(version in 1..2); strictBooleans = version >= 2
+            val version = n(); require(version in 1..3); strictBooleans = version >= 2
             val id = DraftId(s()); val source = observed(); val text = s(); val format = TextFormat(s(), ByteOrderMark.valueOf(s()))
             val revision = l(); val baseline = digest(); val content = digest(); val limited = boolean(); val undo = list(); val redo = list()
             val save = opt {
-                val input = PrivateEditorInput(s(), location(), digest(), l()); val sourceObject = SourceObject(location(), evidence())
+                val input = PrivateEditorInput(s(), location(), digest(), l(),if(version>=3)opt{ManagedInputRef(smallString())}else null); val sourceObject = SourceObject(location(), evidence())
                 SaveAttempt(input, sourceObject, l(), SavePolicy.valueOf(s()), SaveState.valueOf(s()), opt { JobId(s()) },
                     opt { Failure(FailureCode.valueOf(s()), s(), opt { location() }) },
                     if (version >= 2) opt(::authorization) else null)
@@ -113,7 +114,7 @@ internal object DraftCodec {
             s(value.inputId);s(value.draft.value);l(value.bytes);digest(value.digest);instant(value.acceptedAt);instant(value.completedAt);s(value.acknowledgement.name)
         }
         fun inputAuthority(value: EditorInputAuthority) {
-            n(1);s(value.input.id);location(value.input.location);digest(value.input.digest);l(value.input.bytes);s(value.draft.value);l(value.revision)
+            n(2);s(value.input.id);location(value.input.location);digest(value.input.digest);l(value.input.bytes);opt(value.input.managedRef){s(it.value)};s(value.draft.value);l(value.revision)
             receipt(value.opening);authorization(value.authorization);s(value.phase.name);opt(value.job){s(it.value)};opt(value.jobState){s(it.name)}
             opt(value.verification,::verification);opt(value.result,::pathResult);opt(value.discardAcceptedAt,::instant);opt(value.disposition,::disposition)
         }
@@ -178,8 +179,8 @@ internal object DraftCodec {
         }
         fun disposition()=PrivateInputDispositionReceipt(smallString(),DraftId(smallString()),l(),digest(),instant(),instant(),PrivateInputDispositionAck.valueOf(smallString()))
         fun inputAuthority():EditorInputAuthority {
-            require(n()==1)
-            val input=PrivateEditorInput(smallString(),location(),digest(),l());val draft=DraftId(smallString());val revision=l();val opening=receipt();val authorization=authorization()
+            val version=n();require(version in 1..2)
+            val input=PrivateEditorInput(smallString(),location(),digest(),l(),if(version>=2)opt{ManagedInputRef(smallString())}else null);val draft=DraftId(smallString());val revision=l();val opening=receipt();val authorization=authorization()
             return EditorInputAuthority.stored(input,draft,revision,opening,authorization,PrivateInputPhase.valueOf(smallString()),opt{JobId(smallString())},opt{JobState.valueOf(smallString())},opt(::verification),opt(::pathResult),opt(::instant),opt(::disposition))
         }
         fun authorization(): ObservedSaveAuthorization {

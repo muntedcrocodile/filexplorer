@@ -65,7 +65,7 @@ class ManagedObservedSaveTest {
                     val owner=object:OwnedEditorInput { override fun snapshot()=state }
                     retain(owner) // Actual composite before native preparation/task/CREATE.
                     val actual=files.prepareManagedInput(bytes) {}.ok()
-                    val input=PrivateEditorInput(id,actual.seal.source.location,sha(bytes),bytes.size.toLong())
+                    val input=PrivateEditorInput(id,actual.seal.source.location,sha(bytes),bytes.size.toLong(),actual.seal.ref)
                     prepared[id]=actual;inputs[id]=input
                     state=state.copy(phase=EditorInputPhase.SEALED,input=input)
                     return input
@@ -106,8 +106,11 @@ class ManagedObservedSaveTest {
             assertTrue(f.files.submit(prepared.request) is Outcome.Failed)
             assertTrue(f.files.jobs().ok().isEmpty())
             f.editor.submitObservedSave(prepared) { request -> prepared.submitOriginalInput(f.files,request) }.ok()
-            withTimeout(10_000) { while(f.files.managedInputs().ok().single().phase!=ManagedPreparationPhase.FROZEN)delay(2) }
-            val completed=f.editor.reconcileSave(f.draft).ok()
+            val completed=withTimeout(10_000) {
+                var current=f.editor.reconcileSave(f.draft).ok()
+                while(current.save?.state==SaveState.TRACKING_JOB){delay(2);current=f.editor.reconcileSave(f.draft).ok()}
+                current
+            }
             assertEquals(SaveState.COMPLETED,completed.save!!.state)
             assertEquals("new text",Files.readString(f.target));assertEquals(0,f.genericPrivateCalls)
             assertEquals(1,f.files.jobs().ok().size)

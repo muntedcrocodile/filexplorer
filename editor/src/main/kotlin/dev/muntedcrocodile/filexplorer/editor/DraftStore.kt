@@ -17,7 +17,8 @@ data class EditDelta(val offset: Int, val removed: String, val inserted: String,
 }
 enum class SavePolicy { REQUIRE_ATOMIC, EXPLICIT_NON_ATOMIC_RISK }
 enum class SaveState { SUBMITTING, TRACKING_JOB, NEEDS_ATTENTION, COMPLETED, PREPARED }
-data class PrivateEditorInput(val id: String, val location: Location, val digest: Digest, val bytes: Long)
+data class PrivateEditorInput(val id: String, val location: Location, val digest: Digest, val bytes: Long,
+    val managedRef: ManagedInputRef? = null)
 data class SaveAttempt(val input: PrivateEditorInput, val source: SourceObject, val draftRevision: Long,
     val policy: SavePolicy, val state: SaveState, val jobId: JobId? = null, val failure: Failure? = null,
     val observedAuthorization: ObservedSaveAuthorization? = null)

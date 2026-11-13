@@ -318,6 +318,8 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
             check(recorded.futureReadsFrozen && recorded.jobScopeJoined && recorded.reads.all { it.phase == ManagedReadPhase.CLOSE_CONFIRMED })
             return sealed // Original facts from actual settled consumer, NOT a fresh path/FD observation.
         }
+        if(recorded.futureReadsFrozen || actual.phase==ManagedPreparationPhase.FROZEN)
+            throw ManagedInputFailure(Failure(FailureCode.CONFLICT,"Original input read closure is waiting for actual job-scope settlement"))
         val checked = when (val result = checkNotNull(actual.producer).inspectSealed()) {
             is Outcome.Failed -> throw ManagedInputFailure(result.failure)
             is Outcome.Success -> result.value

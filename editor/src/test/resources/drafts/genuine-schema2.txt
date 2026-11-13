@@ -1,0 +1,5 @@
+Genuine prior schema-2 encoder fixture.
+Encoder Git blob: 164a09080193b568bef245489c0c18aa4361e42c
+SHA256: e98a0ba88e527fc212fff92f16df2716e92be870d19da1b7fad0acb8c27692f3
+Generated before codec changes by real controlled-file observed open/edit/prepare, using unchanged DraftCodec.encode. No job was submitted. Original read/provenance, PREPARED exact save consent and undo history are retained; managed reference is absent.
+Generation validation: /tmp/test.log (one passing host method).
