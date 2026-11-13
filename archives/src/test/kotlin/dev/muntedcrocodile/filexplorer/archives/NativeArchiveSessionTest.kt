@@ -25,12 +25,21 @@ class NativeArchiveSessionTest {
         TarArchiveOutputStream(compressed).use{it.putArchiveEntry(TarArchiveEntry("dir/雪.txt").apply{size=bytes.size.toLong()});it.write(bytes);it.closeArchiveEntry()}
         return output.toByteArray()
     }
+    private fun encryptedZip(bytes:ByteArray):ByteArray=ByteArrayOutputStream().also{out->
+        net.lingala.zip4j.io.outputstream.ZipOutputStream(out,"FixtureOnly".toCharArray()).use{zip->
+            zip.putNextEntry(net.lingala.zip4j.model.ZipParameters().apply{
+                fileNameInZip="dir/雪.txt";entrySize=bytes.size.toLong();isEncryptFiles=true
+                encryptionMethod=net.lingala.zip4j.model.enums.EncryptionMethod.AES
+                aesKeyStrength=net.lingala.zip4j.model.enums.AesKeyStrength.KEY_STRENGTH_256
+            });zip.write(bytes);zip.closeEntry()
+        }
+    }.toByteArray()
     private suspend fun read(session:ArchiveSession):ByteArray{
         val view=session.workspace();val rows=ArrayList<DirectoryEntry>()
         view.list(Location.Archive(session.container,"dir/")){if(it is ListingEvent.Entries)rows+=it.entries}.ok()
         assertEquals(listOf("雪.txt"),rows.map{it.rawName})
         val input=view.openRead(rows.single().location,rows.single().evidence).ok()
-        val out=ByteArrayOutputStream();val buffer=ByteArray(9)
+        val out=ByteArrayOutputStream();val buffer=ByteArray(32768)
         try{while(true){val n=input.read(buffer);if(n == -1)break;out.write(buffer,0,n)}}
         finally{withContext(NonCancellable+Dispatchers.IO){input.closeContent()}}
         assertTrue(session.inspectContentOwners().ok().entries.isEmpty())
@@ -129,5 +138,48 @@ class NativeArchiveSessionTest {
             (child as AsyncContentClose).closeAndJoin().ok();(parent as AsyncContentClose).closeAndJoin().ok()
             service.closeNativeSessionsAndJoin().ok();f.teardown()
         }catch(error:Throwable){f.teardown(false);throw error}
+    }
+    @Test fun actualEncryptedZipUsesValidatedLocalHeaderSameNativeAliasAndAuthentication()=runBlocking {
+        val data=ByteArray(70001){(it%239).toByte()};val compressed=encryptedZip(data)
+        val f=ArchiveSourcesTest().Fixture(compressed);val password="FixtureOnly".toCharArray()
+        try{
+            val service=ArchiveService(f.files,f.pool)
+            val session=service.openObserved(f.request(compressed.size.toLong()+1),ArchiveFormat.ZIP,ArchiveConsent.EXPLICIT_UNVERSIONED_STAGING,password,retain={})
+            assertArrayEquals(data,read(session));(session as AsyncContentClose).closeAndJoin().ok();service.closeNativeSessionsAndJoin().ok();f.teardown()
+        }catch(error:Throwable){f.teardown(false);throw error}finally{password.fill('\u0000')}
+    }
+    @Test fun encryptedZipWrongPasswordAndInsufficientKdfBudgetCannotDeliverOutput()=runBlocking {
+        val encoded=encryptedZip("genuine encrypted payload".toByteArray())
+        for(lowBudget in listOf(false,true)){
+            val f=ArchiveSourcesTest().Fixture(encoded);val pass=(if(lowBudget)"FixtureOnly"else"wrong").toCharArray()
+            try{
+                val service=ArchiveService(f.files,f.pool,if(lowBudget)ArchiveLimits(kdfByteRounds=1)else ArchiveLimits())
+                val session=service.openObserved(f.request(encoded.size.toLong()+1),ArchiveFormat.ZIP,ArchiveConsent.EXPLICIT_UNVERSIONED_STAGING,pass,retain={})
+                val members=ArrayList<ArchiveMember>();session.list{members+=it}
+                try{session.materialize(members.single());fail("No unauthenticated/unbudgeted output")}
+                catch(error:ArchiveException){assertEquals(if(lowBudget)ArchiveCode.LIMIT else ArchiveCode.CORRUPT_OR_PASSWORD,error.code)}
+                assertEquals(1,f.pool.inspect().ok().entries.size)
+                (session as AsyncContentClose).closeAndJoin().ok();service.closeNativeSessionsAndJoin().ok();f.teardown()
+            }catch(error:Throwable){f.teardown(false);throw error}finally{pass.fill('\u0000')}
+        }
+    }
+    @Test fun encryptedZipTamperedPayloadAndMismatchedLocalNameFailBeforeAnyCompletedOutput()=runBlocking {
+        val original=encryptedZip(ByteArray(70001){(it%197).toByte()})
+        for(nameMismatch in listOf(false,true)){
+            val bytes=original.copyOf();val header=java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            val name=header.getShort(26).toInt() and 65535;val extra=header.getShort(28).toInt() and 65535
+            val changed=if(nameMismatch)30 else 30+name+extra+16+2+4 // actual AES salt16/verifier2, then ciphertext.
+            bytes[changed]=(bytes[changed].toInt() xor 1).toByte()
+            val f=ArchiveSourcesTest().Fixture(bytes);val pass="FixtureOnly".toCharArray()
+            try{
+                val service=ArchiveService(f.files,f.pool,if(nameMismatch)ArchiveLimits(kdfByteRounds=1)else ArchiveLimits())
+                val session=service.openObserved(f.request(bytes.size.toLong()+1),ArchiveFormat.ZIP,ArchiveConsent.EXPLICIT_UNVERSIONED_STAGING,pass,retain={})
+                val members=ArrayList<ArchiveMember>();session.list{members+=it}
+                try{session.materialize(members.single());fail("No completed tampered bytes")}
+                catch(error:ArchiveException){assertEquals(if(nameMismatch)ArchiveCode.UNSAFE else ArchiveCode.CORRUPT_OR_PASSWORD,error.code)}
+                assertEquals(1,f.pool.inspect().ok().entries.size)
+                (session as AsyncContentClose).closeAndJoin().ok();service.closeNativeSessionsAndJoin().ok();f.teardown()
+            }catch(error:Throwable){f.teardown(false);throw error}finally{pass.fill('\u0000')}
+        }
     }
 }

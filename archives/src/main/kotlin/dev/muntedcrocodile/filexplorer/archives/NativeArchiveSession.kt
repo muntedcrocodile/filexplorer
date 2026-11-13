@@ -180,8 +180,8 @@ internal class NativeArchiveSession private constructor(private val delegate:Fil
                         repeat(member.ordinal+1){if(!entries.hasMoreElements())reject(ArchiveCode.SOURCE_FAILED);selected=entries.nextElement()}
                         val entry=checkNotNull(selected)
                         if(entry.name!=member.location.memberPath||entry.size!=member.size)reject(ArchiveCode.SOURCE_FAILED)
-                        if(entry.generalPurposeBit.usesEncryption())reject(ArchiveCode.UNSUPPORTED) // separately bounded owned Zip4j input next; no private-path fallback.
-                        work.input({zip.getInputStream(entry)}){copy(it,entry.crc)}
+                        if(entry.generalPurposeBit.usesEncryption())work.encryptedZip(entry,password,operation){stream,crc->copy(stream,crc)}
+                        else work.input({zip.getInputStream(entry)}){copy(it,entry.crc)}
                     }
                     ArchiveFormat.SEVEN_Z->input.seven(bounds(operation),operation,password,dependency::codec){seven,work->
                         val entry=seven.entries.elementAt(member.ordinal)

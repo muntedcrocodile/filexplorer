@@ -74,13 +74,34 @@ internal class OwnedArchiveCodecs(private val producer:PrivateContentProducer,
         try{return action()}catch(failure:Throwable){primary=failure;throw failure}
         finally{try{close()}catch(failure:Throwable){if(primary==null)throw failure;primary.addSuppressed(ArchiveException(ArchiveCode.ATTENTION))}}
     }
-    internal inner class Work internal constructor(private val actual:OwnedPrivateSeekable){
+    internal inner class Work internal constructor(private val actual:OwnedPrivateSeekable,private val channel:SeekableByteChannel){
         /** Entry-stream construction is opaque too; capture before await/getter work,
          * and never let a parent codec's later no-op repair this child's failed close. */
         fun <T> input(factory:()->java.io.InputStream,action:(java.io.InputStream)->T):T{
             val ticket=actual.beginCodecAcquisition()
             val input=factory();ticket.capture(input){input.close()}
             return closing({ticket.closeCaptured()}){action(input)}
+        }
+        fun <T> encryptedZip(entry:org.apache.commons.compress.archivers.zip.ZipArchiveEntry,password:CharArray?,operation:Budget,
+            action:(java.io.InputStream,Long?)->T):T{
+            if(!entry.generalPurposeBit.usesEncryption()||password==null||password.isEmpty())reject(ArchiveCode.CORRUPT_OR_PASSWORD)
+            val version=ZipGuard.local(channel,entry){operation.check();actual.checkpoint()}
+            operation.reserveZipKdf();actual.checkpoint() // BEFORE any decryptor initialization.
+            channel.position(entry.localHeaderOffset)
+            val ticket=actual.beginCodecAcquisition()
+            val charset=if(entry.generalPurposeBit.usesUTF8ForNames())Charsets.UTF_8 else java.nio.charset.Charset.forName("CP437")
+            val codec=net.lingala.zip4j.io.inputstream.ZipInputStream(Channels.newInputStream(channel),password,charset)
+            ticket.capture(codec){codec.close()}
+            return closing({ticket.closeCaptured()}){
+                val expected=net.lingala.zip4j.model.FileHeader().apply{
+                    crc=entry.crc;compressedSize=entry.compressedSize;uncompressedSize=entry.size;isDirectory=entry.isDirectory
+                }
+                val header=codec.getNextEntry(expected,false)?:reject(ArchiveCode.CORRUPT_OR_PASSWORD)
+                actual.checkpoint();operation.check()
+                if(header.fileName!=entry.name||!header.isEncrypted)reject(ArchiveCode.UNSAFE)
+                if(version==2&&entry.crc!=0L)reject(ArchiveCode.CORRUPT_OR_PASSWORD)
+                action(codec,if(version==2)null else entry.crc) // AE-2 validates its MAC, CRC is defined as0.
+            }
         }
     }
     suspend fun <T> zip(bounds:PrivateSeekBounds,operation:Budget,retain:(Loan)->Unit={},action:(ZipFile,Work)->T):T=borrowed(bounds,operation,retain){actual,channel->
@@ -89,7 +110,7 @@ internal class OwnedArchiveCodecs(private val producer:PrivateContentProducer,
         val codec=ZipFile.builder().setSeekableByteChannel(channel).setCharset(java.nio.charset.Charset.forName("CP437"))
             .setUseUnicodeExtraFields(false).get()
         ticket.capture(codec){codec.close()} // No getters/suspension between constructor and capture.
-        closing({ticket.closeCaptured()}){action(codec,Work(actual))}
+        closing({ticket.closeCaptured()}){action(codec,Work(actual,channel))}
     }
     suspend fun <T> seven(bounds:PrivateSeekBounds,operation:Budget,password:CharArray?,retain:(Loan)->Unit={},action:(SevenZFile,Work)->T):T=borrowed(bounds,operation,retain){actual,channel->
         SevenZGuard.header(channel,allowEncoded=true)
@@ -98,7 +119,7 @@ internal class OwnedArchiveCodecs(private val producer:PrivateContentProducer,
             .setSeekableByteChannel(channel).setPassword(password).setMaxMemoryLimitKiB(limits.decoderMemoryKiB)
             .setTryToRecoverBrokenArchives(false).get()
         ticket.capture(codec){codec.close()}
-        closing({ticket.closeCaptured()}){action(codec,Work(actual))}
+        closing({ticket.closeCaptured()}){action(codec,Work(actual,channel))}
     }
     suspend fun <T> tar(bounds:PrivateSeekBounds,operation:Budget,format:ArchiveFormat,retain:(Loan)->Unit={},action:(GuardedTar)->T):T=borrowed(bounds,operation,retain){actual,channel->
         if(format !in setOf(ArchiveFormat.TAR,ArchiveFormat.TAR_GZ,ArchiveFormat.TAR_XZ))reject(ArchiveCode.INVALID)

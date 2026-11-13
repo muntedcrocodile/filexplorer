@@ -41,6 +41,12 @@ internal class Budget private constructor(private val shared:Shared,private val 
   job?.ensureActive()
   try{return shared.codec.reserveRead(wanted)}catch(_:org.apache.commons.compress.archivers.sevenz.SevenZReadBudget.LimitException){reject(ArchiveCode.LIMIT)}
  }
+ /** Conservative fixed upper bound for pinned Zip4j AES PBKDF2, not observed
+  * executions/rounds. SAME original ledger as native 7z/nested operations. */
+ fun reserveZipKdf(){
+  job?.ensureActive()
+  try{shared.codec.reserveExternalKdfUpperBound(1024L*1024)}catch(_:org.apache.commons.compress.archivers.sevenz.SevenZReadBudget.LimitException){reject(ArchiveCode.LIMIT)}
+ }
  fun input(input:InputStream,bound:Long):CountedInput=CountedInput(input,bound,this)
 }
 internal class CountedInput(input:InputStream,private val bound:Long,private val budget:Budget):FilterInputStream(input) {
