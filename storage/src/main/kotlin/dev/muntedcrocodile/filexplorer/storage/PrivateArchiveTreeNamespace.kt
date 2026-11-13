@@ -26,7 +26,7 @@ class PrivateArchiveTreeNamespace private constructor(internal val member:Privat
         retain(p);p.createRoot(rawRootName);return p
     }
 }
-enum class PrivateArchiveTreeState { OPENING, BUILDING, UNKNOWN }
+enum class PrivateArchiveTreeState { OPENING, BUILDING, SEALING, SEALED, UNKNOWN }
 data class PrivateArchiveTreeSnapshot(val state:PrivateArchiveTreeState,val attemptedMembers:Int,val sealedFiles:Int)
 data class PrivateArchiveTreeWriterSnapshot(val acquisitionDelivered:Boolean,val sealedAndClosed:Boolean,
     val retirementRequested:Boolean,val closeConfirmed:Boolean)
@@ -38,8 +38,11 @@ class PrivateArchiveTreeFile internal constructor(internal val producer:PrivateA
     val rawName:String,val sizeBytes:Long,val sha256:String,val actualMetadata:EntryMetadata)
 class PrivateArchiveTreeProducer internal constructor(internal val namespace:PrivateArchiveTreeNamespace,private val bounds:PrivateArchiveTreeBounds) {
     private val resources=ArrayList<PrivateIoResource>()
+    private val nodeNames=java.util.TreeMap<Int,String>()
+    private var actualManifest:PrivateArchiveTreeManifest?=null
     private val writers=ArrayList<PrivateArchiveTreeWriter>()
     private val files=ArrayList<PrivateArchiveTreeFile>()
+    private val filesByNode=HashMap<Int,PrivateArchiveTreeFile>()
     @Volatile private var sealedCount=0
     private val directories=java.util.IdentityHashMap<PrivateArchiveTreeDirectory,Unit>()
     @Volatile private var entries=0;private var names=0L;private var reservedBytes=0L
@@ -69,7 +72,7 @@ class PrivateArchiveTreeProducer internal constructor(internal val namespace:Pri
         val r=PrivateIoResource(namespace.member.gate);resources+=r;capture(r);namespace.member.gate.reserve(r)
         try {
             nativeResult(NativePrivateIo.treeCreate0(r.token,namespace.member.resource.token,parent?.node?:-1,raw,directory))
-            val node=NativePrivateIo.treeNode0(r.token);check(node>=0)
+            val node=NativePrivateIo.treeNode0(r.token);check(node>=0);nodeNames[node]=name
             return r to node
         } catch(t:Throwable){unknown();throw t}
     }
@@ -98,7 +101,53 @@ class PrivateArchiveTreeProducer internal constructor(internal val namespace:Pri
     private fun creationFacts(node:Int):PrivateArchiveTreeCreationFacts {
         val v=LongArray(16);nativeResult(NativePrivateIo.treeStat0(node,v));return PrivateArchiveTreeCreationFacts(v[6],v[2].toInt(),v[4],v[5],v[0],v[1])
     }
-    internal fun sealed(file:PrivateArchiveTreeFile){files+=file;sealedCount=files.size}
+    internal fun sealed(file:PrivateArchiveTreeFile){files+=file;filesByNode[file.node]=file;sealedCount=files.size}
+    /** Actual producer retains the manifest before delivery. Facts are NOT catalog
+     * admission or a read permit; original private namespace remains the issuer. */
+    fun sealManifest(chargeWork:(Int)->Unit):Outcome<PrivateArchiveTreeManifest> = operation {
+        if(state!=PrivateArchiveTreeState.BUILDING)return@operation Outcome.Failed(Failure(FailureCode.IO,"Tree is not healthy building state"))
+        try {
+            chargeWork(0);checkpoint();namespace.validate()
+            check(nodeNames.size==entries+1 && writers.all{it.snapshot().sealedAndClosed && it.snapshot().closeConfirmed})
+            state=PrivateArchiveTreeState.SEALING
+            chargeWork(Math.multiplyExact(names+nodeNames.size,14L).toInt());checkpoint();nativeResult(NativePrivateIo.treeFreeze0(namespace.member.resource.token))
+            // Children first: each actual directory is enumerated/synced only after
+            // its descendants' metadata was checked; close ack precedes publication.
+            for(node in nodeNames.keys.reversed()) {
+                val work=NativePrivateIo.treeWork0(node);check(work>0);chargeWork(work);checkpoint()
+                val r=PrivateIoResource(namespace.member.gate);resources+=r;namespace.member.gate.reserve(r)
+                try {
+                    nativeResult(NativePrivateIo.treeInspect0(r.token,namespace.member.resource.token,node))
+                    filesByNode[node]?.let { file ->
+                        val hash=MessageDigest.getInstance("SHA-256");val buffer=ByteArray(32768);var offset=0L
+                        try {
+                            while(offset<file.sizeBytes){val count=minOf(32768L,file.sizeBytes-offset).toInt();chargeWork(count);checkpoint()
+                                val n=NativePrivateIo.read0(r.token,buffer,count,offset);if(n<0)nativeResult(-n);check(n in 1..count);hash.update(buffer,0,n);offset+=n}
+                            chargeWork(1);checkpoint();check(NativePrivateIo.read0(r.token,buffer,1,offset)==0)
+                            nativeResult(NativePrivateIo.treeValidateHash0(r.token,hash.digest()))
+                        }finally{buffer.fill(0)}
+                    }
+                }
+                catch(primary:Throwable){if(r.closeNow() is Outcome.Failed)primary.addSuppressed(java.io.IOException("Tree validation resource retained"));throw primary}
+                if(r.closeNow() is Outcome.Failed)error("Tree validation close unconfirmed")
+            }
+            chargeWork(0);checkpoint();nativeResult(NativePrivateIo.treeFinish0())
+            val digest=MessageDigest.getInstance("SHA-256");val output=ArrayList<PrivateArchiveTreeManifestEntry>()
+            for((node,name) in nodeNames){
+                chargeWork(172+privateComponentBytes(name).size);checkpoint()
+                val v=LongArray(16);val facts=IntArray(2);val hash=ByteArray(32)
+                nativeResult(NativePrivateIo.treeStat0(node,v));nativeResult(NativePrivateIo.treeEntry0(node,facts,hash))
+                val raw=privateComponentBytes(name)
+                val encoded=java.nio.ByteBuffer.allocate(4+4+4+raw.size+16*8+32).putInt(facts[0]).putInt(facts[1]).putInt(raw.size).put(raw)
+                v.forEach{encoded.putLong(it)};encoded.put(hash);digest.update(encoded.array())
+                output+=PrivateArchiveTreeManifestEntry(node,facts[0],name,facts[1]!=0,
+                    java.util.Collections.unmodifiableList(v.toList()),if(facts[1]==0)hash.joinToString(""){"%02x".format(it)}else null)
+            }
+            val manifest=PrivateArchiveTreeManifest(this,output,digest.digest().joinToString(""){"%02x".format(it)})
+            actualManifest=manifest;state=PrivateArchiveTreeState.SEALED;Outcome.Success(manifest)
+        }catch(primary:Throwable){unknown();if(primary is java.util.concurrent.CancellationException || primary !is Exception)throw primary
+            Outcome.Failed(if(primary is StorageFailure)primary.failure else Failure(FailureCode.IO,"Native tree manifest unconfirmed; original tree retained"))}
+    }
     /** Stops future writes/creation, joins actual captured synchronous work under the
      * original gate lock, then attempts every actual resource once. Incomplete tree
      * remains UNKNOWN; no manifest/source/publication/disposal success inferred. */
@@ -155,3 +204,12 @@ class PrivateArchiveTreeWriter internal constructor(private val producer:Private
     }}
     }
 }
+
+/** Immutable original Native snapshot only; parent indexes avoid expanded-path memory.
+ * Constructor/issuer reference cannot be reconstructed from public facts. */
+class PrivateArchiveTreeManifest internal constructor(internal val producer:PrivateArchiveTreeProducer,
+    entries:List<PrivateArchiveTreeManifestEntry>,val sha256:String) {
+    val entries:List<PrivateArchiveTreeManifestEntry> = Collections.unmodifiableList(entries.toList())
+}
+class PrivateArchiveTreeManifestEntry internal constructor(val index:Int,val parentIndex:Int,val rawName:String,
+    val directory:Boolean,val nativeStat:List<Long>,val sha256:String?)

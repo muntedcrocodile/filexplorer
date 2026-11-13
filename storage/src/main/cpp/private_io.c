@@ -339,6 +339,7 @@ int fx_private_close(struct fx_private_gate *gate, struct fx_private_lease *leas
         gate->denied[lease->control_claim].active_control = 0; lease->control_claim = -1;
     }
     if (!lease->failed_close && lease->tree_node > 0) gate->tree[lease->tree_node-1].closed = 1;
+    if (!lease->failed_close && !lease->error && lease->tree_validation_ready && lease->tree_validation_node > 0) gate->tree[lease->tree_validation_node-1].validated = 1;
     int error = lease->failed_close;
     pthread_mutex_unlock(&gate->mutex);
     return error;
@@ -493,6 +494,7 @@ int fx_private_tree_create(struct fx_private_gate *gate, struct fx_private_lease
     if(!error) {
         size_t index=gate->tree_count++; struct fx_private_tree_node *node=&gate->tree[index];
         memset(node,0,sizeof(*node)); node->parent=parent; node->directory=directory; node->writer=writer;
+        if(parent>=0){gate->tree[parent].child_count++;gate->tree[parent].child_name_bytes+=(unsigned)strlen(name);}
         node->depth=parent<0?0:gate->tree[parent].depth+1; memcpy(node->name,name,strlen(name)+1);
         if(parent<0) { gate->tree_parent_dev=st.st_dev; gate->tree_parent_ino=st.st_ino; }
         lease->tree_node=(int)index+1; /* Reservation BEFORE mkdir/open. Unknown never evicted. */
@@ -517,4 +519,69 @@ int fx_private_tree_create(struct fx_private_gate *gate, struct fx_private_lease
     }
     if(error) remember_error(lease,error);
     pthread_mutex_unlock(&gate->mutex); return error;
+}
+
+/* Final frozen-tree validation. No ordinary file reads, directory data only from
+ * the SAME held leaf. All resources captured in caller lease before syscalls. */
+int fx_private_tree_inspect(struct fx_private_gate *gate, struct fx_private_lease *lease,
+    struct fx_private_lease *anchor, int node) {
+    pthread_mutex_lock(&gate->mutex);int error=0;struct stat st,root;int chain[257];unsigned depth=0;
+    if(!gate->tree || gate->poisoned || gate->tree_frozen!=1 || node<0 || (size_t)node>=gate->tree_count || lease->opened || anchor->error)error=EACCES;
+    if(!error && (fstat(anchor->fd[0],&root) || root.st_dev!=gate->tree_parent_dev || root.st_ino!=gate->tree_parent_ino))error=ESTALE;
+    for(int p=node;!error && p>=0;p=gate->tree[p].parent){if(depth>=257)error=EOVERFLOW;else chain[depth++]=p;}
+    if(!error){lease->opened=1;lease->fd[0]=(int)syscall(SYS_openat,anchor->fd[0],".",O_PATH|O_NOFOLLOW|O_DIRECTORY|O_CLOEXEC,0);if(lease->fd[0]<0)error=errno;}
+    while(!error && depth){
+        struct fx_private_tree_node *n=&gate->tree[chain[--depth]];
+        lease->fd[1]=(int)syscall(SYS_openat,lease->fd[0],n->name,O_PATH|O_NOFOLLOW|O_CLOEXEC,0);
+        if(lease->fd[1]<0)error=errno;
+        else if(fstat(lease->fd[1],&st))error=errno;
+        else if(n->created!=1 || st.st_dev!=n->actual.st_dev || st.st_ino!=n->actual.st_ino || (st.st_mode&S_IFMT)!=(n->actual.st_mode&S_IFMT))error=ESTALE;
+        if(!error && close_field(lease,0)){gate->poisoned=1;error=EIO;}
+        if(!error){lease->fd[0]=lease->fd[1];lease->fd[1]=-1;}
+    }
+    struct fx_private_tree_node *n=error?NULL:&gate->tree[node];
+    if(!error && (!n->closed || n->validated || st.st_mode!=n->actual.st_mode || st.st_uid!=n->actual.st_uid || st.st_gid!=n->actual.st_gid))error=ESTALE;
+    if(!error && !n->directory && (!n->sealed || !S_ISREG(st.st_mode) || st.st_nlink!=1 || st.st_size!=n->actual.st_size || st.st_mtim.tv_sec!=n->actual.st_mtim.tv_sec || st.st_mtim.tv_nsec!=n->actual.st_mtim.tv_nsec || st.st_ctim.tv_sec!=n->actual.st_ctim.tv_sec || st.st_ctim.tv_nsec!=n->actual.st_ctim.tv_nsec))error=ESTALE;
+    if(!error && !n->directory){
+        char path[64];int length=snprintf(path,sizeof(path),"/proc/self/fd/%d",lease->fd[0]);
+        if(length<=0 || (size_t)length>=sizeof(path))error=EOVERFLOW;
+        else {lease->fd[2]=(int)syscall(SYS_openat,AT_FDCWD,path,O_RDONLY|O_CLOEXEC|O_NONBLOCK,0);if(lease->fd[2]<0)error=errno;else lease->ordinary_opens++;}
+        struct stat same;if(!error && (fstat(lease->fd[2],&same)||same.st_dev!=st.st_dev||same.st_ino!=st.st_ino))error=ESTALE;
+    }
+    if(!error && n->directory){
+        char path[64];int length=snprintf(path,sizeof(path),"/proc/self/fd/%d",lease->fd[0]);
+        if(length<=0 || (size_t)length>=sizeof(path))error=EOVERFLOW;
+        else {lease->fd[2]=(int)syscall(SYS_openat,AT_FDCWD,path,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NONBLOCK,0);if(lease->fd[2]<0)error=errno;else lease->ordinary_opens++;}
+        struct stat same;
+        if(!error && (fstat(lease->fd[2],&same) || same.st_dev!=st.st_dev || same.st_ino!=st.st_ino))error=ESTALE;
+        unsigned expected=n->child_count,found=0,calls=0;unsigned char seen[FX_PRIVATE_TREE_NODES]={0},buffer[16384];
+        while(!error){
+            if(++calls>expected+3){error=EOVERFLOW;break;}
+            ssize_t count=syscall(SYS_getdents64,lease->fd[2],buffer,sizeof(buffer));
+            if(count<0){error=errno;break;}if(!count)break;
+            if((size_t)count>sizeof(buffer)){error=EIO;break;}
+            size_t offset=0;
+            while(!error && offset<(size_t)count){
+                if((size_t)count-offset<20){error=EIO;break;}uint16_t size;memcpy(&size,buffer+offset+16,2);
+                if(size<20 || size>(size_t)count-offset){error=EIO;break;}
+                char *name=(char*)buffer+offset+19;size_t len=strnlen(name,size-19);
+                if(!len || len>255 || len==(size_t)size-19){error=EIO;break;}
+                if(strcmp(name,".") && strcmp(name,"..")){
+                    int selected=-1;size_t low=0,high=gate->tree_count;
+                    while(low<high){size_t middle=low+(high-low)/2;int index=gate->tree_order[middle];struct fx_private_tree_node *candidate=&gate->tree[index];
+                        int cmp=candidate->parent==node?strcmp(candidate->name,name):(candidate->parent<node?-1:1);
+                        if(cmp<0)low=middle+1;else if(cmp>0)high=middle;else{selected=index;break;}}
+                    if(selected<0 || seen[selected] || ++found>expected)error=ESTALE;else seen[selected]=1;
+                }offset+=size;
+            }
+        }
+        if(!error && found!=expected)error=ESTALE;
+        if(!error && fsync(lease->fd[2]))error=errno;
+        if(!error && fstat(lease->fd[2],&same))error=errno;
+        if(!error && (same.st_dev!=st.st_dev || same.st_ino!=st.st_ino || same.st_mode!=st.st_mode || same.st_uid!=st.st_uid || same.st_gid!=st.st_gid || same.st_mtim.tv_sec!=st.st_mtim.tv_sec || same.st_mtim.tv_nsec!=st.st_mtim.tv_nsec || same.st_ctim.tv_sec!=st.st_ctim.tv_sec || same.st_ctim.tv_nsec!=st.st_ctim.tv_nsec))error=ESTALE;
+        if(!error)st=same;
+    }
+    if(!error){n->actual=st;lease->tree_validation_node=node+1;lease->tree_validation_ready=n->directory;}
+    else remember_error(lease,error);
+    pthread_mutex_unlock(&gate->mutex);return error;
 }

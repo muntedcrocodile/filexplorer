@@ -15,8 +15,8 @@
 #define FX_PRIVATE_CONTENTS 128
 #define FX_PRIVATE_TREE_NODES 10001 /* Separate ARCHIVE_TREE role, NOT control quota. */
 struct fx_private_tree_node {
-    int parent; int directory; int created; int closed; int sealed;
-    unsigned depth; int64_t writer;
+    int parent; int directory; int created; int closed; int sealed; int validated;
+    unsigned depth; unsigned child_count; unsigned child_name_bytes; int64_t writer;
     char name[256]; struct stat actual; unsigned char sha256[32];
 };
 struct fx_private_inode { dev_t dev; ino_t ino; unsigned active_control; int retired; int pinned; int unlinked_snapshot; int aliases; };
@@ -32,6 +32,7 @@ struct fx_private_lease {
     dev_t parent_dev; ino_t parent_ino;
     int64_t borrowed_from;
     int tree_node; /* index+1, zero means not a tree resource */
+    int tree_validation_node; int tree_validation_ready;
 };
 struct fx_private_content {
     int64_t producer;
@@ -63,7 +64,7 @@ struct fx_private_gate {
     size_t content_count;
     int poisoned;
     struct fx_private_tree_node *tree; /* bridge-owned fixed table; no large per-thread stack allocation */
-    size_t tree_count; int tree_frozen;
+    size_t tree_count; int tree_frozen; int *tree_order;
     dev_t tree_parent_dev; ino_t tree_parent_ino;
     /* This low-level field is not a product graph seal. The JNI layer does not
      * expose a public set-sealed boolean; graph authority is a separate layer. */
@@ -96,4 +97,6 @@ int fx_private_tree_inode(const struct fx_private_gate *gate, const struct stat 
 int fx_private_tree_name(const struct fx_private_gate *gate, const struct stat *parent, const char *name);
 int fx_private_tree_create(struct fx_private_gate *gate, struct fx_private_lease *lease,
     struct fx_private_lease *anchor, int parent, const char *name, int directory, int64_t writer);
+int fx_private_tree_inspect(struct fx_private_gate *gate, struct fx_private_lease *lease,
+    struct fx_private_lease *anchor, int node);
 #endif

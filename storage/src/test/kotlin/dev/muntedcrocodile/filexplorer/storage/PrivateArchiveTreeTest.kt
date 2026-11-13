@@ -32,6 +32,8 @@ class PrivateArchiveTreeTest {
    assertTrue(gate.snapshot().ownedResources<10)
   }
   assertEquals(10000,p.files().size);assertArrayEquals(byteArrayOf((9999%127).toByte()),Files.readAllBytes(path.resolve("tree/f9999")))
+  val manifest=p.sealManifest{}.ok();assertEquals(10001,manifest.entries.size)
+  assertEquals(64,manifest.sha256.length)
   Files.createLink(path.resolve("alias"),path.resolve("tree/f9999"))
   var failed:PrivateIoFileOpening?=null
   try{member.claimFile("alias",PrivateIoFilePurpose.SNAPSHOT_READ){failed=it};fail()}catch(e:StorageFailure){assertEquals(FailureCode.DENIED,e.failure.code)}
@@ -81,5 +83,39 @@ class PrivateArchiveTreeTest {
    release.countDown();assertTrue(sealing.await());w.closeAndJoin().ok();assertTrue(w.snapshot().closeConfirmed)
    assertFalse(w.snapshot().sealedAndClosed);p.freezeAndJoin().ok()
   }finally{release.countDown()}
+ }}
+ @Test fun finalManifestHasExactNamesRealDirectorySizeAndRejectsFurtherCreation()=runBlocking{fixture{ns,_,path,gate->
+  val p=ns.begin("tree",limits()){};val d=p.directory(p.root,"界"){}
+  val w=p.file(d,".hidden",3){};w.write(byteArrayOf(1,2,3));val f=w.sealAndClose{}
+  var charged=0L;val manifest=p.sealManifest{charged+=it}.ok()
+  assertTrue(charged>0);assertEquals(PrivateArchiveTreeState.SEALED,p.state())
+  assertEquals(listOf("tree","界",".hidden"),manifest.entries.map{it.rawName})
+  assertEquals(listOf(-1,0,1),manifest.entries.map{it.parentIndex});assertEquals(f.sha256,manifest.entries.last().sha256)
+  assertEquals((Files.getAttribute(path.resolve("tree"),"unix:size") as Number).toLong(),manifest.entries.first().nativeStat[6])
+  assertNotEquals(3L,manifest.entries.first().nativeStat[6])
+  try{p.file(p.root,"late",1){};fail()}catch(_:IllegalStateException){}
+  try{(manifest.entries as MutableList).clear();fail()}catch(_:UnsupportedOperationException){}
+  gate.closeAndJoin().ok()
+ }}
+ @Test fun finalManifestRejectsUnexpectedNodesAndChangedOrAliasedFilesWithoutAdoption()=runBlocking{
+  for(kind in listOf("extra","changed","alias","link"))fixture{ns,_,path,_->
+   val p=ns.begin("tree",limits()){};val w=p.file(p.root,"file",1){};w.write(byteArrayOf(7));w.sealAndClose{}
+   when(kind){
+    "extra"->Files.write(path.resolve("tree/extra"),byteArrayOf(9))
+    "changed"->Files.write(path.resolve("tree/file"),byteArrayOf(8))
+    "alias"->Files.createLink(path.resolve("alias"),path.resolve("tree/file"))
+    "link"->{Files.delete(path.resolve("tree/file"));Files.createSymbolicLink(path.resolve("tree/file"),Path.of("../owner.lock"))}
+   }
+   assertTrue(kind,p.sealManifest{} is Outcome.Failed);assertEquals(PrivateArchiveTreeState.UNKNOWN,p.state())
+   assertTrue(p.sealManifest{fail("Uncertain manifest retried")} is Outcome.Failed)
+   p.freezeAndJoin().ok()
+  }
+ }
+ @Test fun cancelledManifestLedgerPreservesOriginalAndNeverRetriesFrozenWork()=runBlocking{fixture{ns,_,_,_->
+  val p=ns.begin("tree",limits()){};val cancel=java.util.concurrent.CancellationException("Original manifest ledger")
+  var calls=0
+  try{p.sealManifest{if(++calls==3)throw cancel};fail()}catch(actual:java.util.concurrent.CancellationException){assertSame(cancel,actual)}
+  assertEquals(PrivateArchiveTreeState.UNKNOWN,p.state())
+  assertTrue(p.sealManifest{fail("Manifest work reset")} is Outcome.Failed);p.freezeAndJoin().ok()
  }}
 }
