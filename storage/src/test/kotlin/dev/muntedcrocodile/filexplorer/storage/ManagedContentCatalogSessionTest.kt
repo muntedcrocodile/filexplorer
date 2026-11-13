@@ -25,7 +25,12 @@ class ManagedContentCatalogSessionTest {
         val productionTicket = Any()
         val producer = session.beginProducing(catalog, productionTicket, "input", 100) {}
         val content = "actual-managed-界".toByteArray(); assertEquals(content.size, producer.write(content))
-        val sealed = producer.seal(); val claim = Any(); val cap = sealed.sizeBytes + 1
+        val sealed = producer.seal()
+        val entry = producer.inspectSealedEntry().ok()
+        assertEquals(sealed.source.location, entry.location); assertEquals("input", entry.rawName)
+        assertEquals(sealed.source.expected, entry.evidence); assertEquals(EntryType.REGULAR_FILE, entry.metadata.type.valueOrNull())
+        assertSame(sealed, producer.inspectSealed().ok())
+        val claim = Any(); val cap = sealed.sizeBytes + 1
         val consumer = session.claimSingleConsumer(catalog, claim, producer, cap * 2) {}
         val registry = OwnedIoRegistry("android-local-v1")
         for (phase in listOf("prehash", "copy")) {

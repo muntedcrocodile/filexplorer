@@ -120,20 +120,23 @@ class ManagedInputProducer internal constructor(internal val session: ManagedCon
         } catch (primary: Throwable) { poisoned = true; throw primary }
         finally { bytes.fill(0) }
     }
-    /** Actual held fstat matches ORIGINAL seal; no content read, path lookup or refresh. */
-    fun inspectSealed(): Outcome<PrivateContentSeal> = try {
-        synchronized(session.member.gate.monitor) {
-            session.validateOriginal(); val original = requireSealed()
-            val location = original.source.location as Location.Local
-            val current = heldEntry(location, resource.stat(false), session.context.bootId, "android-local-v1")
-            validateEvidence(current.evidence, original.source.expected)
-            if (current.evidence.sizeBytes != original.source.expected.sizeBytes || current.evidence.modified != original.source.expected.modified)
-                fail(FailureCode.CHANGED, "Original managed seal facts changed")
-            Outcome.Success(original)
-        }
+    private fun validatedSealedEntry(): DirectoryEntry {
+        session.validateOriginal(); val original = requireSealed()
+        val current = heldEntry(original.source.location as Location.Local, resource.stat(false), session.context.bootId, "android-local-v1")
+        validateEvidence(current.evidence, original.source.expected)
+        if (current.evidence.sizeBytes != original.source.expected.sizeBytes || current.evidence.modified != original.source.expected.modified)
+            fail(FailureCode.CHANGED, "Original managed seal facts changed")
+        return current
+    }
+    private fun <T> inspectHeld(action: () -> T): Outcome<T> = try {
+        synchronized(session.member.gate.monitor) { Outcome.Success(action()) }
     } catch (cancel: java.util.concurrent.CancellationException) { throw cancel }
       catch (failure: StorageFailure) { Outcome.Failed(failure.failure) }
       catch (_: Exception) { Outcome.Failed(Failure(FailureCode.IO, "Original managed seal inspection unavailable")) }
+    /** Genuine CURRENT held metadata, validated against immutable original source. */
+    fun inspectSealedEntry(): Outcome<DirectoryEntry> = inspectHeld { validatedSealedEntry() }
+    /** Original seal preserved; no content read/path lookup/refresh. */
+    fun inspectSealed(): Outcome<PrivateContentSeal> = inspectHeld { validatedSealedEntry(); requireSealed() }
     suspend fun freezeAndJoin(): Outcome<Unit> {
         if (currentCoroutineContext().fold(false) { denied, element -> denied || element is NegativeRetirementContext })
             return Outcome.Failed(Failure(FailureCode.IO, "Cannot retire a private producer/consumer from an owned operation"))
