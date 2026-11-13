@@ -307,7 +307,7 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
     private suspend fun readback(job: WorkJob, item: WorkItem, source: ObservedPathSource, expected: Digest, bytes: Long): VerificationReceipt {
         need(source.location, ObservedPathVerb.READ); file(source, afterRead = true)
         var count = 0L; val hash = MessageDigest.getInstance("SHA-256")
-        backend(source.location).openReadObserved(source).get().use { input ->
+        backend(source.location).openReadObserved(source).get().useJobInput { input ->
             val buffer = ByteArray(65536)
             while (true) { val n = read(job, item, input, buffer); if (n < 0) break
                 if (n.toLong() > bytes - count) fail(FailureCode.CHANGED, "Observed output has extra bytes")
@@ -412,7 +412,7 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
         phase(item, TransferPhase.COPYING)
         var count = 0L; val hash = MessageDigest.getInstance("SHA-256")
         val result = writer.use { out ->
-            if (source != null) backend(source.location).openReadObserved(source).get().use { input ->
+            if (source != null) backend(source.location).openReadObserved(source).get().useJobInput { input ->
                 val buffer = ByteArray(65536)
                 while (true) { val n = read(job, item, input, buffer); if (n < 0) break
                     running(job); out.write(buffer, 0, n); hash.update(buffer, 0, n); count = Math.addExact(count, n.toLong())
@@ -483,7 +483,7 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
                 if (owned) "Owned remote progress counts acknowledged application payload, not wire transfer, snapshot or persistence" else "Stream progress counts request-body sink accepted bytes, not wire transfer or persistence") }
             need(chosen.location, ObservedPathVerb.READ, verb)
             source?.let { need(it.location, ObservedPathVerb.READ); file(it) }
-            if (source != null) backend(source.location).openReadObserved(source).get().use { input ->
+            if (source != null) backend(source.location).openReadObserved(source).get().useJobInput { input ->
                 val buffer = ByteArray(65536)
                 while (true) {
                     val n = read(job, item, input, buffer); if (n < 0) break
@@ -542,7 +542,7 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
             }
             var count = 0L
             strongInput(input); file(target); need(target.location, ObservedPathVerb.READ, ObservedPathVerb.REPLACE_FILE_OWNED)
-            backend(input.location).openRead(input.location, input.evidence, 0).get().use { reader ->
+            backend(input.location).openRead(input.location, input.evidence, 0).get().useJobInput { reader ->
                 val buffer = ByteArray(65536)
                 while (true) {
                     val n = read(job, item, reader, buffer); if (n < 0) break
@@ -578,7 +578,7 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
         val target = consent(request).sources.single(); val input = item.editorInput ?: fail(FailureCode.AMBIGUOUS_OUTCOME, "Captured immutable editor input missing")
         need(target.location, replacementVerb(item), ObservedPathVerb.READ); checkedParent(job); file(target); strongInput(input)
         val original = MessageDigest.getInstance("SHA-256"); var size = 0L
-        backend(input.location).openRead(input.location, input.evidence, 0).get().use { reader ->
+        backend(input.location).openRead(input.location, input.evidence, 0).get().useJobInput { reader ->
             val buffer = ByteArray(65536); while (true) { val n = read(job, item, reader, buffer); if (n < 0) break; original.update(buffer, 0, n); size += n }
         }
         strongInput(input); file(target); checkedParent(job)
@@ -593,7 +593,7 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
                 save { item.snapshot = item.snapshot.copy(completedBytes = count, checkpoint = item.snapshot.checkpoint?.copy(retainedBytes = count)) }
             }
         } else backend(target.location).openReplaceObserved(target).get().use { writer ->
-            backend(input.location).openRead(input.location, input.evidence, 0).get().use { reader ->
+            backend(input.location).openRead(input.location, input.evidence, 0).get().useJobInput { reader ->
                 val buffer = ByteArray(65536); while (true) { val n = read(job, item, reader, buffer); if (n < 0) break
                     running(job); writer.write(buffer, 0, n); copied.update(buffer, 0, n); count += n
                     save { item.snapshot = item.snapshot.copy(completedBytes = count, checkpoint = item.snapshot.checkpoint?.copy(retainedBytes = count)) }

@@ -667,7 +667,7 @@ class DurableJobEngine private constructor(
         val entry = inspect(source)
         if (entry.metadata.type.valueOrNull() != EntryType.REGULAR_FILE) reject(FailureCode.UNSUPPORTED, "Checksum requires a regular file", source.location)
         val hash = hash(algorithm); var count = 0L
-        backend(source.location).openRead(source.location, source.expected, 0).value().use { reader ->
+        backend(source.location).openRead(source.location, source.expected, 0).value().useJobInput { reader ->
             val buffer = ByteArray(64 * 1024)
             while (true) {
                 running(job); val n = reader.read(buffer); if (n < 0) break
@@ -761,7 +761,7 @@ class DurableJobEngine private constructor(
         }
         val hash = hash(); var count = 0L
         writer.value().use { output ->
-            backend(source.location).openRead(source.location, source.expected, 0).value().use { input ->
+            backend(source.location).openRead(source.location, source.expected, 0).value().useJobInput { input ->
                 val buffer = ByteArray(64 * 1024)
                 // Rebuild digest from original source prefix; stage.openWrite separately validated retained bytes.
                 while (count < cp.retainedBytes) {
@@ -883,7 +883,7 @@ class DurableJobEngine private constructor(
     private suspend fun readBack(job: WorkJob, observed: ObservedObject, expected: Digest, bytes: Long): VerificationReceipt {
         val backend = backend(observed.location); val hash = hash(); var count = 0L
         strong(backend.inspect(observed.location).value().evidence, observed.evidence, observed.location)
-        backend.openRead(observed.location, observed.evidence, 0).value().use { input ->
+        backend.openRead(observed.location, observed.evidence, 0).value().useJobInput { input ->
             val buffer = ByteArray(64 * 1024)
             while (true) {
                 running(job); val n = input.read(buffer); if (n < 0) break

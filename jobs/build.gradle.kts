@@ -19,3 +19,7 @@ dependencies {
     implementation(libs.coroutines.core)
     testImplementation(libs.junit)
 }
+tasks.withType<Test>().configureEach {
+    dependsOn(":storage:compileNoReplaceHost")
+    jvmArgs("-Djava.library.path=${project(":storage").layout.buildDirectory.dir("native-host").get().asFile.absolutePath}")
+}
