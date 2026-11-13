@@ -59,25 +59,13 @@ internal class OwnerJournal(private val directory: File) : AutoCloseable {
     }
     private fun persist(next: Map<String, Record>) {
         if (broken || next.size > 128) throw IOException("Owner journal unavailable/full")
-        // Bound before aggregate allocation. UTF8 validation also rejects malformed path metadata.
-        val fields = next.values.map { r -> listOf(r.key, r.kind, r.session, r.payload, r.stage, r.receipt).map { strictUtf8(it, 16384) } }
-        val size = 12L + fields.sumOf { row -> row.sumOf { 4L + it.size } + 1 }
-        if (size > MAX_BYTES - 32) throw IOException("Journal byte capacity; no eviction")
-        val bytes = ByteArrayOutputStream(size.toInt())
-        DataOutputStream(bytes).use { out ->
-            out.writeInt(MAGIC); out.writeInt(1); out.writeInt(next.size)
-            for ((index, record) in next.values.withIndex()) {
-                for (value in fields[index]) { out.writeInt(value.size); out.write(value) }
-                out.writeBoolean(record.consumed)
-            }
-        }
-        val data = bytes.toByteArray(); val checksum = MessageDigest.getInstance("SHA-256").digest(data)
+        val encoded = OwnerJournalImageCodec.encode(next)
         val temp = File(directory, "owner-v1.next")
         try {
             FileChannel.open(temp.toPath(), setOf(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS),
                 PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))).use { channel ->
                 val out = DataOutputStream(java.nio.channels.Channels.newOutputStream(channel))
-                out.write(data); out.write(checksum); out.flush(); channel.force(true)
+                out.write(encoded); out.flush(); channel.force(true)
             }
             Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             FileChannel.open(directory.toPath(), StandardOpenOption.READ).use { it.force(true) }
@@ -92,29 +80,12 @@ internal class OwnerJournal(private val directory: File) : AutoCloseable {
         val data = FileChannel.open(file.toPath(), setOf(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)).use { channel ->
             if (channel.size() !in 44..MAX_BYTES.toLong()) throw IOException("Journal byte bound")
             val buffer = java.nio.ByteBuffer.allocate(channel.size().toInt())
-            while (buffer.hasRemaining()) if (channel.read(buffer) < 0) throw IOException("Truncated journal")
+            while (buffer.hasRemaining()) if (channel.read(buffer) <= 0) throw IOException("Truncated journal")
             buffer.array()
-        }; val payload = data.copyOfRange(0, data.size - 32)
-        val expected = data.copyOfRange(data.size - 32, data.size)
-        if (!MessageDigest.isEqual(MessageDigest.getInstance("SHA-256").digest(payload), expected)) throw IOException("Owner journal checksum mismatch; state retained")
-        val result = linkedMapOf<String, Record>()
-        DataInputStream(ByteArrayInputStream(payload)).use { input ->
-            if (input.readInt() != MAGIC || input.readInt() != 1) throw IOException("Unsupported owner journal")
-            val count = input.readInt(); if (count !in 0..128) throw IOException("Owner journal record bound")
-            repeat(count) {
-                val values = List(6) {
-                    val n = input.readInt(); if (n !in 0..16384 || n > input.available()) throw IOException("Owner journal field bound")
-                    val raw = ByteArray(n).also { input.readFully(it) }
-                    val text = Charsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT).decode(java.nio.ByteBuffer.wrap(raw)).toString()
-                    strictUtf8(text, 16384); text
-                }
-                val record = Record(values[0], values[1], values[2], values[3], values[4], values[5], input.readBoolean())
-                if (result.put(record.key, record) != null) throw IOException("Duplicate journal identity")
-            }
-            if (input.available() != 0) throw IOException("Trailing owner journal data")
         }
-        return result
+        return OwnerJournalImageCodec.decode(data)
     }
+
     override fun close() { fileLock.release(); lockFile.close() }
     companion object { private const val MAGIC = 0x46584f57; private const val MAX_BYTES = 4 * 1024 * 1024 }
 }
