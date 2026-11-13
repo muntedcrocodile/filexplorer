@@ -7,7 +7,6 @@ import java.nio.file.*
 import java.security.Security
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
-import kotlin.coroutines.startCoroutine
 
 class ConnectionsTest {
  private lateinit var parent: Path
@@ -214,12 +213,9 @@ class ConnectionsTest {
     override fun close() { closed=true }
    })
   }
-  var answer:ConnectionResult<ByteArray>?=null
-  val operation:suspend () -> Unit = { answer=PrivateKeyImport.read(workspace,Location.Local(AbsolutePath("/user-intent")),PrivateKeyImport.Intent.EXPLICIT_USER_IMPORT) }
-  operation.startCoroutine(object:kotlin.coroutines.Continuation<Unit> {
-   override val context=kotlin.coroutines.EmptyCoroutineContext
-   override fun resumeWith(result:Result<Unit>) { result.getOrThrow() }
-  })
-  answer!!.bad(ConnectionCode.INVALID); assertTrue(closed)
+  val answer = kotlinx.coroutines.runBlocking {
+   PrivateKeyImport.read(workspace,Location.Local(AbsolutePath("/user-intent")),PrivateKeyImport.Intent.EXPLICIT_USER_IMPORT)
+  }
+  answer.bad(ConnectionCode.INVALID); assertTrue(closed)
  }
 }

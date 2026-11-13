@@ -4,7 +4,6 @@ import dev.muntedcrocodile.filexplorer.core.*
 import dev.muntedcrocodile.filexplorer.storage.*
 import org.junit.Assert.*
 import org.junit.Test
-import kotlin.coroutines.*
 import java.time.Instant
 import java.util.concurrent.CancellationException
 
@@ -27,7 +26,7 @@ class BoundConnectionImportTest {
    })
   }
  }
- private fun <T> run(block:suspend()->T):T {var value:Result<T>?=null;block.startCoroutine(object:Continuation<T>{override val context=EmptyCoroutineContext;override fun resumeWith(result:Result<T>){value=result}});return checkNotNull(value).getOrThrow()}
+ private fun <T> run(block:suspend()->T):T = kotlinx.coroutines.runBlocking { block() }
  private fun <T> ConnectionResult<T>.ok():T=when(this){is ConnectionResult.Success->value;is ConnectionResult.Failed->error("Unexpected $code")}
  private fun ConnectionResult<*>.failed(code:ConnectionCode){assertTrue(this is ConnectionResult.Failed);assertEquals(code,(this as ConnectionResult.Failed).code)}
  private fun key(p:Port,cap:Long=1048577,choice:ImportEvidenceChoice=ImportEvidenceChoice.STRONG_SOURCE)=run{PrivateKeyImport.read(p,p.source,PrivateKeyImport.Intent.EXPLICIT_USER_IMPORT,ConnectionImportConsent(cap),choice)}
