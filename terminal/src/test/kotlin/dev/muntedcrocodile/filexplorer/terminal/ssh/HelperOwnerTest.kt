@@ -88,6 +88,7 @@ class HelperOwnerTest {
     private data class Cd(val id:Long,val fields:List<String>,val admittedEpoch:Long,val admittedSequence:Long,var final:String?=null)
     private inner class Script(val fixture:Fixture):HelperOwnerChannel {
         val initialCwdPublished=CompletableDeferred<Unit>()
+        val consumedPublished=java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
         val incoming=Channel<ByteArray>(64);val writes=CopyOnWriteArrayList<HelperFrame>();val sentOrigins=CopyOnWriteArrayList<InputOrigin>()
         val journalIdentity=fixture.record().identity
         val incarnation=ByteArray(32){7};var server=0L;var nativeSeq=0L;var epoch=1L
@@ -111,8 +112,11 @@ class HelperOwnerTest {
             for(bytes in incoming){
                 emit(bytes) // Actual owner parsing, journal and CWD publication finish first.
                 val type=ByteBuffer.wrap(bytes).getShort(6).toInt()
-                if(type==HelperWire.NATIVE&&bytes.copyOfRange(20,bytes.size).toString(Charsets.UTF_8).startsWith("CWD|0|"))
-                    initialCwdPublished.complete(Unit)
+                if(type==HelperWire.NATIVE){
+                    val native=bytes.copyOfRange(20,bytes.size).toString(Charsets.UTF_8)
+                    if(native.startsWith("CWD|0|"))initialCwdPublished.complete(Unit)
+                    if(native.startsWith("CD_CONSUMED|"))native.split('|').getOrNull(1)?.toLongOrNull()?.let{consumedPublished.add(it)}
+                }
             }
             return Outcome.Failed(Failure(FailureCode.DISCONNECTED,"Owned stream end"))
         }
@@ -327,7 +331,7 @@ class HelperOwnerTest {
             assertTrue(s.control().last().startsWith("CD_ACK|1|APPLIED,"))
             assertEquals(original,f.owner.nativeDirectoryStatus(cd).ok())
             s.consumed(1)
-            eventually{f.journal!!.snapshot().records.filterIsInstance<HelperJournalRecord.Directory>().single().consumed}
+            eventually{1L in s.consumedPublished&&f.journal!!.snapshot().records.filterIsInstance<HelperJournalRecord.Directory>().single().consumed}
             f.owner.retireNativeDirectory(cd).ok()
             assertTrue(f.owner.nativeDirectoryStatus(cd) is Outcome.Failed)
             val next=f.owner.enqueueNativeDirectory(source,NavigationRequestId("next"),AbsolutePath("/next")).ok()
