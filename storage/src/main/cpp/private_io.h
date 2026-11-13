@@ -13,7 +13,7 @@
 #define FX_PRIVATE_PATH 4096
 #define FX_PRIVATE_DEPTH 256
 #define FX_PRIVATE_CONTENTS 128
-struct fx_private_inode { dev_t dev; ino_t ino; unsigned active_control; };
+struct fx_private_inode { dev_t dev; ino_t ino; unsigned active_control; int retired; int pinned; int unlinked_snapshot; int aliases; };
 struct fx_private_lease {
     int fd[3]; /* traversal current, traversal next, ordinary reader */
     int failed_close;
@@ -54,6 +54,8 @@ struct fx_private_gate {
      * expose a public set-sealed boolean; graph authority is a separate layer. */
 };
 int fx_private_android_child_permissions(const struct stat *parent, const struct stat *child, uid_t uid);
+void fx_private_snapshot_replaced(struct fx_private_gate *gate, struct fx_private_lease *target);
+void fx_private_compact_controls(struct fx_private_gate *gate, struct fx_private_lease *const *leases, size_t count);
 int fx_private_android_ancestor(const struct stat *stat);
 int fx_private_android_root(struct fx_private_gate *gate, struct fx_private_lease *lease, struct fx_private_lease *anchor, const char *package, int uid, const char *data_dir);
 int fx_private_init(struct fx_private_gate *gate);

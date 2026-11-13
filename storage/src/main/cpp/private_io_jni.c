@@ -40,6 +40,11 @@ static int path_bytes(JNIEnv *env, jbyteArray input, char *path) {
     if (memchr(path, 0, (size_t)n)) return EINVAL;
     path[n] = 0; return 0;
 }
+static void compact_confirmed_snapshots(void) {
+    struct fx_private_lease *actual[FX_SLOTS]; size_t count = 0;
+    for (unsigned i = 0; i < FX_SLOTS; i++) if (slots[i].id) actual[count++] = &slots[i].lease;
+    fx_private_compact_controls(&gate, actual, count);
+}
 #define JNI(name) Java_dev_muntedcrocodile_filexplorer_storage_NativePrivateIo_##name
 JNIEXPORT jlong JNICALL JNI(create0)(JNIEnv *env, jobject self) {
     (void)env; (void)self;
@@ -165,7 +170,10 @@ JNIEXPORT jint JNICALL JNI(closeSlot0)(JNIEnv *env, jobject self, jlong slot) {
     /* Negative EBUSY is an explicit NO-CLOSE dependency refusal, distinct from a
      * positive raw close errno. It never upgrades an attempted uncertain close. */
     int error = busy ? -EBUSY : (lease ? fx_private_close(&gate, lease) : EBADF);
-    if (!error && lease) for (unsigned i = 0; i < FX_SLOTS; i++) if (slots[i].id == slot) { slots[i].id = 0; break; }
+    if (!error && lease) {
+        for (unsigned i = 0; i < FX_SLOTS; i++) if (slots[i].id == slot) { slots[i].id = 0; break; }
+        compact_confirmed_snapshots();
+    }
     pthread_mutex_unlock(&bridge); return error;
 }
 JNIEXPORT jint JNICALL JNI(closeGate0)(JNIEnv *env, jobject self, jlong owner) {
@@ -271,6 +279,7 @@ JNIEXPORT jint JNICALL JNI(replace0)(JNIEnv *env, jobject self, jlong parent, jl
         /* Private exclusive-owner boundary: fstatat is NOT an atomic conditional
          * rename. No user target or same-UID adversary safety claim. */
         if (!error && renameat(root->fd[0], old_name, root->fd[0], new_name)) error = errno;
+        if (!error && target->fd[0] >= 0) fx_private_snapshot_replaced(&gate, target);
     }
     if (error && target && !target->error) target->error = error;
     pthread_mutex_unlock(&bridge); return error;
@@ -502,3 +511,4 @@ JNIEXPORT jint JNICALL JNI(listNames0)(JNIEnv *env, jobject self, jlong slot, ji
     memset(buffer, 0, sizeof(buffer)); pthread_mutex_unlock(&bridge);
     return error ? -error : (jint)used;
 }
+

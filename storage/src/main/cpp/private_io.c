@@ -38,8 +38,21 @@ void fx_private_lease_init(struct fx_private_lease *lease) {
 static int denied(const struct fx_private_gate *gate, const struct stat *stat) {
     if (fx_private_content_inode(gate, stat, 0)) return 1;
     for (size_t i = 0; i < gate->count; i++)
-        if (gate->denied[i].dev == stat->st_dev && gate->denied[i].ino == stat->st_ino) return 1;
+        if (!gate->denied[i].retired && gate->denied[i].dev == stat->st_dev && gate->denied[i].ino == stat->st_ino) return 1;
     return 0;
+}
+static int available_protected(struct fx_private_gate *gate) {
+    for (size_t i = 0; i < gate->count; i++) if (gate->denied[i].retired) return (int)i;
+    return gate->count < FX_PRIVATE_INODES ? (int)gate->count : -1;
+}
+static int add_protected(struct fx_private_gate *gate, const struct stat *stat) {
+    for (size_t i = 0; i < gate->count; i++) if (!gate->denied[i].retired && gate->denied[i].dev == stat->st_dev && gate->denied[i].ino == stat->st_ino) { if (stat->st_nlink > 1 && S_ISREG(stat->st_mode)) gate->denied[i].aliases = 1; return (int)i; }
+    size_t index = gate->count;
+    for (size_t i = 0; i < gate->count; i++) if (gate->denied[i].retired) { index = i; break; }
+    if (index == FX_PRIVATE_INODES) return -1;
+    if (index == gate->count) gate->count++;
+    gate->denied[index] = (struct fx_private_inode){ stat->st_dev, stat->st_ino, 0, 0, 0, 0, S_ISREG(stat->st_mode) && stat->st_nlink > 1 };
+    return (int)index;
 }
 static int safe_path(const char *path) {
     if (!path || path[0] != '/' || strnlen(path, FX_PRIVATE_PATH + 1) > FX_PRIVATE_PATH) return 0;
@@ -95,9 +108,10 @@ int fx_private_protect(struct fx_private_gate *gate, struct fx_private_lease *le
     if (!error) {
         struct stat stat;
         if (fstat(lease->fd[0], &stat)) error = remember_error(lease, errno);
-        else if (!denied(gate, &stat)) {
-            if (gate->count == FX_PRIVATE_INODES) error = remember_error(lease, ENOSPC);
-            else gate->denied[gate->count++] = (struct fx_private_inode){ stat.st_dev, stat.st_ino, 0 };
+        else {
+            int index = add_protected(gate, &stat);
+            if (index < 0) error = remember_error(lease, ENOSPC);
+            else gate->denied[index].pinned = 1;
         }
     }
     pthread_mutex_unlock(&gate->mutex);
@@ -112,8 +126,7 @@ static int protect_leaf(struct fx_private_gate *gate, struct fx_private_lease *l
     struct stat stat;
     if (fstat(lease->fd[0], &stat)) return remember_error(lease, errno);
     if (!denied(gate, &stat)) {
-        if (gate->count == FX_PRIVATE_INODES) return remember_error(lease, ENOSPC);
-        gate->denied[gate->count++] = (struct fx_private_inode){ stat.st_dev, stat.st_ino, 0 };
+        if (add_protected(gate, &stat) < 0) return remember_error(lease, ENOSPC);
     }
     return 0;
 }
@@ -180,7 +193,7 @@ int fx_private_register_managed_content(struct fx_private_gate *gate, struct fx_
 static int claim_control(struct fx_private_gate *gate, struct fx_private_lease *lease, const struct stat *stat, int64_t allowed_producer) {
     if (fx_private_content_inode(gate, stat, allowed_producer)) return EACCES;
     for (size_t i = 0; i < gate->count; i++) {
-        if (gate->denied[i].dev == stat->st_dev && gate->denied[i].ino == stat->st_ino) {
+        if (!gate->denied[i].retired && gate->denied[i].dev == stat->st_dev && gate->denied[i].ino == stat->st_ino) {
             if (gate->denied[i].active_control) return EBUSY;
             gate->denied[i].active_control = 1; lease->control_claim = (int)i; return 0;
         }
@@ -204,16 +217,14 @@ static int control_internal(struct fx_private_gate *gate, struct fx_private_leas
         if (lease->fd[0] < 0 && (mode == 2 || mode == 3) && errno == ENOENT) {
             /* O_EXCL cannot acquire an existing aliased inode. Actual newly-created
              * file is retained in lease BEFORE stat/registration/lock can fail. */
-            lease->fd[2] = (int)syscall(SYS_openat, parent->fd[0], name, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
-            if (lease->fd[2] < 0) error = errno;
-            else {
+            if (available_protected(gate) < 0) error = ENOSPC; // BEFORE ordinary FD or create effect.
+            else lease->fd[2] = (int)syscall(SYS_openat, parent->fd[0], name, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+            if (!error && lease->fd[2] < 0) error = errno;
+            else if (!error) {
                 lease->ordinary_opens++;
                 if (fstat(lease->fd[2], &stat)) error = errno;
-                else if (gate->count == FX_PRIVATE_INODES) error = ENOSPC;
-                else {
-                    gate->denied[gate->count++] = (struct fx_private_inode){ stat.st_dev, stat.st_ino, 0 };
-                    error = claim_control(gate, lease, &stat, producer);
-                }
+                else if (add_protected(gate, &stat) < 0) error = ENOSPC;
+                else error = claim_control(gate, lease, &stat, producer);
             }
         } else if (lease->fd[0] < 0) error = errno;
         else {
@@ -397,4 +408,37 @@ int fx_private_android_child_permissions(const struct stat *parent, const struct
     if (!S_ISDIR(parent->st_mode) || !S_ISDIR(child->st_mode) || parent->st_uid != uid || child->st_uid != uid || (parent->st_mode & 0777) != 0700) return EACCES;
     mode_t mode = child->st_mode & 0777;
     return mode == 0700 || mode == 0771 ? 0 : EACCES;
+}
+
+void fx_private_snapshot_replaced(struct fx_private_gate *gate, struct fx_private_lease *target) {
+    pthread_mutex_lock(&gate->mutex); struct stat actual;
+    if (target->fd[0] >= 0 && !fstat(target->fd[0], &actual) && S_ISREG(actual.st_mode) && !fx_private_content_inode(gate, &actual, 0)) {
+        for (size_t i = 0; i < gate->count; i++) {
+            struct fx_private_inode *entry = &gate->denied[i];
+            if (entry->retired || entry->dev != actual.st_dev || entry->ino != actual.st_ino) continue;
+            if (actual.st_nlink > 0) entry->aliases = 1;
+            else if (!entry->pinned && !entry->aliases && !entry->active_control) entry->unlinked_snapshot = 1;
+        }
+    }
+    pthread_mutex_unlock(&gate->mutex);
+}
+void fx_private_compact_controls(struct fx_private_gate *gate, struct fx_private_lease *const *leases, size_t count) {
+    if (count > 64 || (count && !leases)) return;
+    pthread_mutex_lock(&gate->mutex);
+    if (!gate->poisoned) for (size_t i = 0; i < gate->count; i++) {
+        struct fx_private_inode *entry = &gate->denied[i];
+        if (entry->retired || entry->pinned || entry->aliases || entry->active_control || !entry->unlinked_snapshot) continue;
+        struct stat candidate = { .st_dev = entry->dev, .st_ino = entry->ino };
+        if (fx_private_content_inode(gate, &candidate, 0)) continue;
+        int held = 0;
+        for (size_t j = 0; j < count && !held; j++) {
+            if (leases[j]->failed_close) { held = 1; break; }
+            for (unsigned k = 0; k < 3; k++) if (leases[j]->fd[k] >= 0) {
+                struct stat actual;
+                if (fstat(leases[j]->fd[k], &actual) || (actual.st_dev == entry->dev && actual.st_ino == entry->ino)) { held = 1; break; }
+            }
+        }
+        if (!held) entry->retired = 1;
+    }
+    pthread_mutex_unlock(&gate->mutex);
 }

@@ -31,6 +31,32 @@ static void lock_file(int fd) {
 static void path(char *out, const char *root, const char *name) {
     assert(snprintf(out, FX_PRIVATE_PATH, "%s/%s", root, name) < FX_PRIVATE_PATH);
 }
+static void controlled_compaction_close_faults(const char *root) {
+    for (int after = 0; after < 2; after++) {
+        struct fx_private_gate local; assert(fx_private_init(&local) == 0);
+        struct fx_private_lease parent, first, next, old;
+        fx_private_lease_init(&parent); assert(fx_private_protect(&local, &parent, root) == 0);
+        fx_private_lease_init(&first); assert(fx_private_control(&local, &first, &parent, "fault-old", 2) == 0);
+        struct stat identity; assert(fx_private_stat(&first, &identity) == 0); assert(fx_private_close(&local, &first) == 0);
+        fx_private_lease_init(&next); assert(fx_private_control(&local, &next, &parent, "fault-new", 2) == 0);
+        fx_private_lease_init(&old); old.opened = 1;
+        old.fd[0] = openat(parent.fd[0], "fault-old", O_PATH | O_NOFOLLOW | O_CLOEXEC); assert(old.fd[0] >= 0);
+        assert(renameat(parent.fd[0], "fault-new", parent.fd[0], "fault-old") == 0);
+        fx_private_snapshot_replaced(&local, &old);
+        size_t index = 0; while (index < local.count && !(local.denied[index].dev == identity.st_dev && local.denied[index].ino == identity.st_ino)) index++;
+        assert(index < local.count && local.denied[index].unlinked_snapshot);
+        struct fx_private_lease *actual[] = { &parent, &next, &old };
+        fx_private_compact_controls(&local, actual, 3); assert(!local.denied[index].retired); // Actual O_PATH still held.
+        if (after) { assert(fx_private_close(&local, &old) == 0); old.failed_close = EIO; local.poisoned = 1; }
+        else { old.failed_close = EIO; assert(fx_private_close(&local, &old) == EIO); }
+        /* Controlled before/after close decorators, NOT kernel error injection. */
+        fx_private_compact_controls(&local, actual, 3); assert(!local.denied[index].retired);
+        assert(fx_private_close(&local, &next) == 0); assert(fx_private_close(&local, &parent) == 0);
+        char filename[FX_PRIVATE_PATH]; path(filename, root, "fault-old"); assert(unlink(filename) == 0);
+        assert(pthread_mutex_destroy(&local.mutex) == 0);
+    }
+    puts("PASS actual unlinked snapshot held metadata blocks retirement; controlled before/after close uncertainty never evicts");
+}
 struct claim_race { struct fx_private_gate *gate; struct fx_private_lease *parent; struct fx_private_lease lease; pthread_barrier_t *barrier; int result; };
 static void *race_claim(void *input) {
     struct claim_race *race = input;
@@ -59,6 +85,7 @@ int main(void) {
     assert(fx_private_android_child_permissions(&app, &backup, 12345) == EACCES);
     puts("PASS modeled own-UID0771 child requires SAME0700 app parent (NOT device proof)");
     char root[] = "/tmp/fx-private-native-XXXXXX"; assert(mkdtemp(root));
+    controlled_compaction_close_faults(root);
     char owner[FX_PRIVATE_PATH], alias[FX_PRIVATE_PATH], data[FX_PRIVATE_PATH];
     char hidden[FX_PRIVATE_PATH], child[FX_PRIVATE_PATH], symlink_path[FX_PRIVATE_PATH], fifo[FX_PRIVATE_PATH];
     path(owner, root, "owner.lock"); path(alias, root, "alias"); path(data, root, "data");
