@@ -1,3 +1,5 @@
+import java.io.File
+
 plugins { alias(libs.plugins.android.library) }
 
 android {
@@ -28,7 +30,10 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
     environment("FILEXPLORER_FIXTURE_STATE", System.getenv("FILEXPLORER_FIXTURE_STATE") ?: "")
     systemProperty("filexplorer.host.owner", providers.gradleProperty("terminalHostOwner").orNull ?: "false")
     val hostRoot = if (providers.gradleProperty("terminalHostVariant").orNull == "interop") "interop-host" else "production-host"
-    jvmArgs("-Djava.library.path=${project.layout.buildDirectory.dir(hostRoot).get().asFile.absolutePath}")
+    val storageHost = project(":storage").layout.buildDirectory.dir("native-host")
+    dependsOn(":storage:compileNoReplaceHost")
+    inputs.file(storageHost.map { it.file("libfilexplorer_storage_noreplace.so") })
+    jvmArgs("-Djava.library.path=${storageHost.get().asFile.absolutePath}${File.pathSeparator}${project.layout.buildDirectory.dir(hostRoot).get().asFile.absolutePath}")
     systemProperty("filexplorer.host.fixture", project.layout.buildDirectory.dir(hostRoot).get().asFile.absolutePath)
 }
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
