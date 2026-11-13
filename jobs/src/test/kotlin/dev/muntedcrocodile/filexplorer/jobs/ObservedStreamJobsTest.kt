@@ -10,6 +10,52 @@ import java.nio.file.*
 import java.time.Instant
 
 class ObservedStreamJobsTest {
+    @Test fun davParentRiskNeverErasesChangedIdentityOrLostCreationFact() = runBlocking {
+        for (changeIdentity in listOf(false, true)) fixture { f ->
+            f.remote.reportedDirectoryCreated = Instant.EPOCH
+            f.remote.directoryObjectToken = "original-parent"
+            val input = Files.writeString(f.input.resolve("file"), "retain input")
+            val base = f.request(f.source(input))
+            val choice = base.observedPath!!.copy(limits = base.observedPath!!.limits.copy(maxFiles = 1),
+                parentPolicy = ObservedParentPolicy.DAV_SINGLE_CHILD_CREATION_TIME_RISK)
+            f.remote.beforeCapture = {
+                if (changeIdentity) f.remote.directoryObjectToken = "replacement-parent" else f.remote.reportedDirectoryCreated = null
+            }
+            val id = f.engine.submit(base.copy(observedPath = choice)).ok()
+            val result = f.done(id)
+            assertEquals(JobState.NEEDS_ATTENTION, result.state)
+            assertEquals(choice, result.request.observedPathConsent())
+            val after = result.items.single().observedPathResult!!.parentAfter!!
+            if (changeIdentity) assertEquals("replacement-parent", after.expected.evidence.objectToken)
+            else assertTrue(after.expected.metadata.created is Metadata.Unknown)
+            assertEquals("retain input", Files.readString(input))
+            assertEquals(1, f.remote.creates)
+        }
+    }
+    @Test fun davParentCreationTimeChangeRequiresSeparatePersistedSingleOperationChoice() = runBlocking {
+        for (accepted in listOf(false, true)) fixture { f ->
+            val old = Instant.parse("2026-01-01T00:00:00Z"); val changed = old.plusSeconds(1)
+            f.remote.reportedDirectoryCreated = old
+            val input = Files.writeString(f.input.resolve("file"), "original source retained")
+            val base = f.request(f.source(input))
+            val consent = base.observedPath!!.copy(limits = base.observedPath!!.limits.copy(maxFiles = 1),
+                parentPolicy = if (accepted) ObservedParentPolicy.DAV_SINGLE_CHILD_CREATION_TIME_RISK else ObservedParentPolicy.ORIGINAL_FACTS)
+            val request = base.copy(observedPath = consent)
+            f.remote.beforeCapture = { f.remote.reportedDirectoryCreated = changed }
+            val id = f.engine.submit(request).ok(); val final = f.done(id)
+            assertEquals(if (accepted) JobState.COMPLETED else JobState.NEEDS_ATTENTION, final.state)
+            assertEquals("original source retained", Files.readString(input))
+            assertEquals(consent, final.request.observedPathConsent())
+            if (accepted) {
+                val result = final.items.single().observedPathResult!!
+                assertEquals(Metadata.Reported(old), consent.parent!!.expected.metadata.created)
+                assertEquals(Metadata.Reported(changed), result.parentAfter!!.expected.metadata.created)
+                assertTrue(ObservedPathCheck.DAV_PARENT_CREATION_TIME_CHANGED_AFTER_ACK in result.checks)
+                assertNotNull(result.verification)
+                f.reopen(); assertEquals(final, f.done(id))
+            }
+        }
+    }
     private fun <T> Outcome<T>.ok(): T = (this as Outcome.Success).value
     private inner class Fixture(protocol: RemoteProtocol = RemoteProtocol.HTTPS_WEBDAV) {
         val root = Files.createTempDirectory("observed-stream-")

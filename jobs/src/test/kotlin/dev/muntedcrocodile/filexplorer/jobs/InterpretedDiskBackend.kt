@@ -10,6 +10,7 @@ import java.nio.channels.FileChannel
 import java.nio.file.*
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.ConcurrentHashMap
+import java.time.Instant
 
 /** Real-disk interpretation/stream SPI fixture ONLY. No network/encrypted SMB/DAV proof.
  * Synthetic facts stay synthetic. All content IO below operates actual private test files. */
@@ -32,6 +33,8 @@ internal class InterpretedDiskBackend(val root: Path, val protocol: RemoteProtoc
         else setOf(ObservedPathVerb.READ, ObservedPathVerb.CREATE_FILE_STREAM)
     override fun observedPathCapabilities() = verbs
     var exposeIdentity = false
+    var reportedDirectoryCreated: Instant? = null
+    var directoryObjectToken: String? = null
     var beforeWrite: (suspend () -> Unit)? = null
     var beforeCapture: (suspend () -> Unit)? = null
     var beforeOpenStream: (suspend () -> Unit)? = null
@@ -51,8 +54,9 @@ internal class InterpretedDiskBackend(val root: Path, val protocol: RemoteProtoc
             else -> Metadata.Reported(EntryType.OTHER)
         }
         val size = Metadata.Reported(stat.size()); val modified = Metadata.Reported(stat.lastModifiedTime().toInstant())
-        return DirectoryEntry(location, p.fileName.toString(), EntryMetadata(type = type, sizeBytes = size, modified = modified),
-            ObjectEvidence(if (exposeIdentity && stat.isRegularFile) stat.fileKey().toString() else null, null, size, modified))
+        return DirectoryEntry(location, p.fileName.toString(), EntryMetadata(type = type, sizeBytes = size, modified = modified,
+            created = if (stat.isDirectory && reportedDirectoryCreated != null) Metadata.Reported(reportedDirectoryCreated!!) else Metadata.Unknown(UnknownReason.NOT_REPORTED)),
+            ObjectEvidence(if (stat.isDirectory) directoryObjectToken else if (exposeIdentity && stat.isRegularFile) stat.fileKey().toString() else null, null, size, modified))
     }
     private suspend fun <T> outcome(action: suspend () -> T): Outcome<T> = try { Outcome.Success(action()) }
         catch (cancel: CancellationException) { throw cancel }

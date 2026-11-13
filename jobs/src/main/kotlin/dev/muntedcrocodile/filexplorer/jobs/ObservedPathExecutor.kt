@@ -69,6 +69,7 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
     private fun consent(request: OperationRequest) = request.observedPathConsent() ?: error("Missing explicit observed consent")
     suspend fun prepare(request: OperationRequest): MutableList<WorkItem> {
         val c = consent(request)
+        request.validateObservedParentPolicy()
         if (c.sources.any { !it.interpretation.accepts(it.location) } || c.parent?.let { !c.outputInterpretation.accepts(it.location) } == true)
             fail(FailureCode.INVALID_INPUT, "Interpretation belongs to another protocol/context")
         if ((request is OperationRequest.Rename || request is OperationRequest.ReplaceContent) &&
@@ -146,20 +147,23 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
     }
     private fun parent(job: WorkJob): ObservedPathDirectory = job.observedParentProgress ?: consent(job.request).parent
         ?: fail(FailureCode.INVALID_INPUT, "Missing saved observed parent")
-    private fun checkParentIdentity(original: ObservedPathDirectory, actual: ObservedPathDirectory) {
+    private fun checkParentIdentity(original: ObservedPathDirectory, actual: ObservedPathDirectory, acceptedDavCreationTimeRisk: Boolean = false) {
         if (actual.location != original.location || actual.expected.rawName != original.expected.rawName || actual.expected.metadata.type != Metadata.Reported(EntryType.DIRECTORY))
             fail(FailureCode.AMBIGUOUS_OUTCOME, "Known parent effect changed original address/type/context")
         val token = original.expected.evidence.objectToken
         if (token != null && actual.expected.evidence.objectToken != token) fail(FailureCode.AMBIGUOUS_OUTCOME, "Original available parent identity changed; never adopted")
         val a = original.expected.metadata; val b = actual.expected.metadata
         for ((before, after) in listOf(a.mode to b.mode, a.linkCount to b.linkCount, a.owner to b.owner, a.group to b.group,
-            a.created to b.created, a.symlinkTarget to b.symlinkTarget, a.resolvedLocalPath to b.resolvedLocalPath, a.inode to b.inode, a.device to b.device))
+            a.symlinkTarget to b.symlinkTarget, a.resolvedLocalPath to b.resolvedLocalPath, a.inode to b.inode, a.device to b.device) +
+            if (acceptedDavCreationTimeRisk && a.created is Metadata.Reported && b.created is Metadata.Reported) emptyList() else listOf(a.created to b.created))
             if (before !is Metadata.Unknown && before != after) fail(FailureCode.AMBIGUOUS_OUTCOME, "Own child effect does not explain changed parent metadata; never adopted")
     }
     private suspend fun checkedParent(job: WorkJob, afterScan: Boolean = false): ObservedPathDirectory {
         val chosen = parent(job); val actual = checked(ObservedPathSource(chosen.location, chosen.expected), afterScan || job.observedParentRead)
         if (actual.metadata.type != Metadata.Reported(EntryType.DIRECTORY)) fail(FailureCode.CHANGED, "Chosen parent is not a directory")
-        checkParentIdentity(consent(job.request).parent!!, ObservedPathDirectory(actual.location, PathObservation.from(actual)))
+        checkParentIdentity(consent(job.request).parent!!, ObservedPathDirectory(actual.location, PathObservation.from(actual)),
+            consent(job.request).parentPolicy == ObservedParentPolicy.DAV_SINGLE_CHILD_CREATION_TIME_RISK && job.observedParentProgress != null &&
+                job.items.singleOrNull()?.snapshot?.observedPathResult?.checks?.contains(ObservedPathCheck.DAV_PARENT_SUBSTITUTION_RISK_ACCEPTED) == true)
         return chosen
     }
     private suspend fun intent(job: WorkJob, item: WorkItem, label: String) { running(job); save { if (job.state != JobState.RUNNING) throw ObservedPathYield(); item.intent = label } }
@@ -206,13 +210,30 @@ internal class ObservedPathExecutor(private val registry: BackendRegistry,
     private suspend fun receipt(job: WorkJob, item: WorkItem, value: ObservedPathResult) {
         if (item.observedCreation?.method != ObservedCreationMethod.STREAMED_CREATE_IF_ABSENT && value.streamedBodyBytesWritten != null)
             fail(FailureCode.AMBIGUOUS_OUTCOME, "Non-stream result cannot claim a streamed body counter")
-        value.parentAfter?.let { actual -> consent(job.request).parent?.let { checkParentIdentity(it, actual) } }
+        val acknowledged = value.actual
+        val davRisk = consent(job.request).parentPolicy == ObservedParentPolicy.DAV_SINGLE_CHILD_CREATION_TIME_RISK &&
+            item.observedCreation?.method == ObservedCreationMethod.STREAMED_CREATE_IF_ABSENT &&
+            acknowledged != null && acknowledged.location == item.observedOutput?.location &&
+            acknowledged.interpretation == ObservedPathInterpretation.DAV_NON_COLLECTION_REPRESENTATION &&
+            ObservedPathCheck.SINGLE_REQUEST_CONDITIONAL_CREATE in value.checks
+        val parentChanged = davRisk && value.parentAfter?.expected?.metadata?.created != consent(job.request).parent?.expected?.metadata?.created
+        val riskChecks = if (davRisk) listOf(ObservedPathCheck.DAV_PARENT_SUBSTITUTION_RISK_ACCEPTED) +
+            (if (parentChanged) listOf(ObservedPathCheck.DAV_PARENT_CREATION_TIME_CHANGED_AFTER_ACK) else emptyList()) else emptyList()
+        // Retain actual acknowledged facts before a later invariant may reject them.
+        // Do not advance the parent used for further checks until validation succeeds.
+        if (davRisk) save {
+            val prior = item.snapshot.observedPathResult
+            item.snapshot = item.snapshot.copy(observedPathResult = value.copy(checks = ((prior?.checks ?: emptyList()) + value.checks + riskChecks).distinct(),
+                observedReadBytes = prior?.observedReadBytes ?: 0))
+        }
+        value.parentAfter?.let { actual -> consent(job.request).parent?.let { checkParentIdentity(it, actual, davRisk) } }
         save {
             val old = item.snapshot.observedPathResult
             if (consent(job.request).parent != null) value.parentAfter?.let { job.observedParentProgress = it }
             item.snapshot = item.snapshot.copy(destination = value.actual?.location ?: item.snapshot.destination,
                 observedPathResult = value.copy(parentAfter = value.parentAfter ?: old?.parentAfter, checks = ((old?.checks ?: emptyList()) + value.checks +
-                    if (job.observedParentRead) listOf(ObservedPathCheck.READ_ACCESS_TIME_MAY_CHANGE) else emptyList()).distinct(), observedReadBytes = old?.observedReadBytes ?: 0), checkpoint = item.snapshot.checkpoint?.copy(
+                    (if (job.observedParentRead) listOf(ObservedPathCheck.READ_ACCESS_TIME_MAY_CHANGE) else emptyList()) +
+                    riskChecks).distinct(), observedReadBytes = old?.observedReadBytes ?: 0), checkpoint = item.snapshot.checkpoint?.copy(
                     publishedObject = value.actual?.let { ObservedObject(it.location, it.expected.evidence) } ?: item.snapshot.checkpoint!!.publishedObject))
         }
     }

@@ -13,7 +13,8 @@ sealed interface OperationAssurance {
     /** Caller must present ADR0008 risks and obtain this explicit per-operation choice. */
     data class ObservedPath(val acceptedAt: Instant, val limits: ObservedPathLimits = ObservedPathLimits(),
         val sourceInterpretations: Map<Location, ObservedPathInterpretation> = emptyMap(),
-        val outputInterpretation: ObservedPathInterpretation = ObservedPathInterpretation.REPORTED_REGULAR_FILE) : OperationAssurance
+        val outputInterpretation: ObservedPathInterpretation = ObservedPathInterpretation.REPORTED_REGULAR_FILE,
+        val parentPolicy: ObservedParentPolicy = ObservedParentPolicy.ORIGINAL_FACTS) : OperationAssurance
 }
 /** Immutable source observations are copied at prepare(), before any dispatcher boundary. */
 sealed interface OperationOffer {
@@ -106,7 +107,7 @@ class ApplicationOperations internal constructor(private val custody: Applicatio
                 if (parent == null) require(it.outputInterpretation == ObservedPathInterpretation.REPORTED_REGULAR_FILE)
                 else require(it.outputInterpretation.accepts(parent.location))
                 ObservedPathConsent(ownedApplicationList(rows.map { r -> ObservedPathSource(r.location, PathObservation.from(r), interpretation(r)) }, it.limits.maxFiles),
-                    parent?.let { p -> ObservedPathDirectory(p.location, PathObservation.from(p)) }, it.acceptedAt, it.limits, it.outputInterpretation)
+                    parent?.let { p -> ObservedPathDirectory(p.location, PathObservation.from(p)) }, it.acceptedAt, it.limits, it.outputInterpretation, it.parentPolicy)
             }
             fun name(raw: String) { require(raw.isNotEmpty() && raw !in setOf(".", "..") && '/' !in raw && '\u0000' !in raw && raw.length <= 4096) }
             request = ownedApplicationRequest(when (offer) {
@@ -126,6 +127,7 @@ class ApplicationOperations internal constructor(private val custody: Applicatio
                     require(rows.none { it.metadata.type == Metadata.Reported(EntryType.DIRECTORY) })
                     OperationRequest.Delete(PermanentDeletionConsent(rows.map(::source), offer.confirmedAt), consent(rows, null)) }
             })
+            request.validateObservedParentPolicy()
         } catch (_: Exception) { return failure(FailureCode.INVALID_INPUT, "Review requires bounded exact sources, chosen parent evidence and supported explicit scope") }
         val observed = request.observedPathConsent() != null
         val disclosures = if (observed) listOf("Explicit observed-path checks can affect a replacement at the same address despite rechecks.",
@@ -135,8 +137,10 @@ class ApplicationOperations internal constructor(private val custody: Applicatio
                 listOf("SFTP path components may become symlinks before OPEN. Even nontruncating OPEN can touch or block on a raced nonregular object before FSTAT; payload IO/truncation requires a positively regular handle and every original available fact. Abort does not prove remote termination.")
             else emptyList()
             else listOf("Identity-bound operation; actual backend primitive and persisted job policy can still refuse.")
+        val parentDisclosure = if (request.observedPathConsent()?.parentPolicy == ObservedParentPolicy.DAV_SINGLE_CHILD_CREATION_TIME_RISK)
+            listOf("For this one DAV child only, parent substitution remains possible when its reported creation time changes after acknowledged creation. Original and post-effect facts remain recorded; final bytes require readback. This grants no recursive or source-delete authority.") else emptyList()
         val review = OperationReview(issuer, UUID.randomUUID().toString(), request,
-            if (observed) OperationSemantics.OBSERVED_PATH else OperationSemantics.STRONG, policy, ownedApplicationList(disclosures, 4), ownedApplicationList(originals, 1000), parent)
+            if (observed) OperationSemantics.OBSERVED_PATH else OperationSemantics.STRONG, policy, ownedApplicationList(disclosures + parentDisclosure, 5), ownedApplicationList(originals, 1000), parent)
         return synchronized(lock) {
             if (closed || reviews.size + admissions.size >= 64) failure(FailureCode.CONFLICT, "Review/admission owner unavailable or bounded capacity reached")
             else { reviews[review.token] = Prepared(review); Outcome.Success(review) }

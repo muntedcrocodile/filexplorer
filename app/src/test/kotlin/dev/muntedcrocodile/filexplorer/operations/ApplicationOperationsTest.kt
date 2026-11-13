@@ -210,6 +210,19 @@ class ApplicationOperationsTest {
         assertTrue(f.engine.jobs().ok().isEmpty()); assertEquals(0, f.backend.createCalls)
     } }
 
+    @Test fun davParentRiskChoiceIsSeparateFrozenAndDisclosedWithoutBackendAcquisition() = runBlocking { fixture { f ->
+        val parent = f.parent().copy(location = remote(RemoteProtocol.HTTPS_WEBDAV, "/chosen"))
+        val choice = f.choice().copy(limits = f.choice().limits.copy(maxFiles = 1),
+            outputInterpretation = ObservedPathInterpretation.DAV_NON_COLLECTION_REPRESENTATION,
+            parentPolicy = ObservedParentPolicy.DAV_SINGLE_CHILD_CREATION_TIME_RISK)
+        val review = f.model.prepare(OperationOffer.Copy(listOf(f.row()), parent), choice).ok()
+        assertEquals(choice.parentPolicy, review.request.observedPathConsent()!!.parentPolicy)
+        assertEquals(PathObservation.from(parent), review.request.observedPathConsent()!!.parent!!.expected)
+        assertTrue(review.disclosures.any { "parent substitution" in it })
+        assertTrue(f.engine.jobs().ok().isEmpty()); assertEquals(0, f.backend.createCalls)
+        assertTrue(f.model.prepare(OperationOffer.Copy(listOf(f.row()), parent), choice.copy(limits = choice.limits.copy(maxFiles = 2))) is Outcome.Failed)
+    } }
+
     @Test fun perSourceAndOutputInterpretationsFreezeExactFactsWithoutProtocolAcquisition() = runBlocking { fixture { f ->
         val smb = f.row().copy(location = remote(RemoteProtocol.SMB3, "/raw β\n"),
             metadata = f.row().metadata.copy(type = Metadata.Synthetic(EntryType.REGULAR_FILE, "SMB ordinary disk file; POSIX unknown")))

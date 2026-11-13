@@ -31,7 +31,8 @@ data class ObservedPathLimits(val maxFiles: Int = 128, val maxBytes: Long = 256L
  * direct-new partial visibility and non-atomic writes. It grants no move-source deletion. */
 data class ObservedPathConsent(val sources: List<ObservedPathSource>, val parent: ObservedPathDirectory?,
     val acceptedAt: Instant, val limits: ObservedPathLimits = ObservedPathLimits(),
-    val outputInterpretation: ObservedPathInterpretation = ObservedPathInterpretation.REPORTED_REGULAR_FILE)
+    val outputInterpretation: ObservedPathInterpretation = ObservedPathInterpretation.REPORTED_REGULAR_FILE,
+    val parentPolicy: ObservedParentPolicy = ObservedParentPolicy.ORIGINAL_FACTS)
 enum class ObservedPathCheck {
     ORIGINAL_AVAILABLE_FACTS_BEFORE_EFFECT, ORIGINAL_AVAILABLE_FACTS_BEFORE_READ,
     ORIGINAL_AVAILABLE_FACTS_AFTER_READ, READ_ACCESS_TIME_MAY_CHANGE,
@@ -41,6 +42,8 @@ enum class ObservedPathCheck {
     RENAME_ACKNOWLEDGED, SMB_NON_REPARSE_DISK_FILE_CHECKED, DAV_NON_COLLECTION_REPRESENTATION_CHECKED,
     SINGLE_REQUEST_CONDITIONAL_CREATE, SFTP_PATH_RESOLUTION_ACCEPTED, SFTP_REQUEST_PATH_ATTRIBUTION,
     SFTP_OPEN_HANDLE_REGULAR_FILE_CHECKED, OWNED_EXCLUSIVE_FILE_CREATE,
+    DAV_PARENT_SUBSTITUTION_RISK_ACCEPTED,
+    DAV_PARENT_CREATION_TIME_CHANGED_AFTER_ACK,
 }
 /** This initial observed-path executor never claims confirmed publication durability. */
 enum class ObservedPathDurability { NOT_CONFIRMED }
@@ -71,7 +74,7 @@ fun OperationRequest.freezeObservedPath(): OperationRequest {
         return java.util.Collections.unmodifiableList(copy)
     }
     val consent = original.copy(sources = owned(original.sources))
-    return when (this) {
+    val frozen = when (this) {
         is OperationRequest.Copy -> copy(sources = owned(sources), observedPath = consent)
         is OperationRequest.Create -> copy(observedPath = consent)
         is OperationRequest.Rename -> copy(observedPath = consent)
@@ -80,6 +83,8 @@ fun OperationRequest.freezeObservedPath(): OperationRequest {
         is OperationRequest.ReplaceContent -> copy(observedPath = consent)
         else -> error("Observed-path request is not supported")
     }
+    frozen.validateObservedParentPolicy()
+    return frozen
 }
 
 /** All original available checks are retained. Unknown facts never become IDs. Access time

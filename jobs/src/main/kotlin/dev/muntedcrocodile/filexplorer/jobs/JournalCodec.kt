@@ -36,11 +36,12 @@ internal data class WorkJob(val id: JobId, val request: OperationRequest, val gu
 
 /** Versioned bounded binary records with a checksum. No Java object deserialization or display-address parsing. */
 internal object JournalCodec {
-    fun encode(jobs: List<WorkJob>, version: Int = 7): ByteArray {
+    fun encode(jobs: List<WorkJob>, version: Int = 8): ByteArray {
         require(version >= 5 || jobs.none { it.request.observedPathConsent() != null }) { "Cannot drop observed-path authority into an older schema" }
         require(version >= 6 || jobs.none(::hasV6Facts)) { "Cannot discard v6 interpretation/stream facts" }
-        require(version in 3..7) // v3/v4 writers retained for exact migration regression fixtures only.
+        require(version in 3..8) // v3/v4 writers retained for exact migration regression fixtures only.
         require(version >= 7 || jobs.none(::hasV7Facts)) { "Cannot discard v7 owned method/interpretation authority" }
+        require(version >= 8 || jobs.none(::hasV8Facts)) { "Cannot discard v8 parent-risk consent" }
         validate(jobs)
         val payload = object : ByteArrayOutputStream() {
             override fun write(b: Int) { require(count.toLong() + 33 <= 64L * 1024 * 1024); super.write(b) }
@@ -92,7 +93,7 @@ internal object JournalCodec {
         return In(DataInputStream(ByteArrayInputStream(payload))).run {
             val version = n()
             this.version = version
-            require(version in 1..7) { "Unsupported journal version" }
+            require(version in 1..8) { "Unsupported journal version" }
             val jobs = list {
                 val id = JobId(s()); val request = request(version); val guarantee = MutationGuarantee.valueOf(s()); val state = JobState.valueOf(s())
                 val items = list {
@@ -126,9 +127,13 @@ internal object JournalCodec {
             require(input.available() == 0); require(jobs.map { it.id }.distinct().size == jobs.size)
             validate(jobs)
             require(version >= 7 || jobs.none(::hasV7Facts)) { "New authority in older journal" }
+            require(version >= 8 || jobs.none(::hasV8Facts)) { "Parent-risk authority in older journal" }
             jobs
         }
     }
+    private val parentRiskChecks = setOf(ObservedPathCheck.DAV_PARENT_SUBSTITUTION_RISK_ACCEPTED, ObservedPathCheck.DAV_PARENT_CREATION_TIME_CHANGED_AFTER_ACK)
+    private fun hasV8Facts(job: WorkJob) = job.request.observedPathConsent()?.parentPolicy?.let { it != ObservedParentPolicy.ORIGINAL_FACTS } == true ||
+        job.items.any { item -> item.snapshot.observedPathResult?.checks?.any { it in parentRiskChecks } == true }
     private fun hasV7Facts(job: WorkJob): Boolean {
         fun source(s: ObservedPathSource?) = s?.interpretation == ObservedPathInterpretation.SFTP_PATH_RESOLUTION
         return job.request.observedPathConsent()?.let { c -> c.outputInterpretation == ObservedPathInterpretation.SFTP_PATH_RESOLUTION || c.sources.any(::source) } == true ||
@@ -155,6 +160,11 @@ internal object JournalCodec {
     private fun validate(jobs: List<WorkJob>) {
         require(jobs.size <= 1000 && jobs.map { it.id }.distinct().size == jobs.size)
         for (job in jobs) {
+            job.request.validateObservedParentPolicy()
+            for (item in job.items) if (item.snapshot.observedPathResult?.checks?.any { it in parentRiskChecks } == true) {
+                require(job.request.observedPathConsent()?.parentPolicy == ObservedParentPolicy.DAV_SINGLE_CHILD_CREATION_TIME_RISK)
+                require(item.observedCreation?.method == ObservedCreationMethod.STREAMED_CREATE_IF_ABSENT)
+            }
             require(job.items.size <= 100_000 && job.items.map { it.snapshot.id }.distinct().size == job.items.size)
             require(job.items.all { it.snapshot.completedBytes >= 0 && (it.snapshot.totalBytes == null || it.snapshot.totalBytes!! >= 0) })
             val observedConsent = job.request.observedPathConsent()
@@ -282,7 +292,7 @@ internal object JournalCodec {
         fun pathSource(v: ObservedPathSource) { location(v.location); pathObservation(v.expected); if (version >= 6) s(v.interpretation.name) }
         fun pathDirectory(v: ObservedPathDirectory) { location(v.location); pathObservation(v.expected) }
         fun pathConsent(v: ObservedPathConsent) { list(v.sources, ::pathSource); opt(v.parent, ::pathDirectory); instant(v.acceptedAt)
-            n(v.limits.maxFiles); l(v.limits.maxBytes); n(v.limits.maxDirectoryEntries); if (version >= 6) s(v.outputInterpretation.name) }
+            n(v.limits.maxFiles); l(v.limits.maxBytes); n(v.limits.maxDirectoryEntries); if (version >= 6) s(v.outputInterpretation.name); if (version >= 8) s(v.parentPolicy.name) }
         fun pathResult(v: ObservedPathResult) { opt(v.actual, ::pathSource); opt(v.parentAfter, ::pathDirectory); list(v.checks) { s(it.name) }
             opt(v.verification) { observed(it.destination); digest(it.digest); l(it.readBackBytes) }; s(v.durability.name); l(v.observedReadBytes); if (version >= 6) opt(v.streamedBodyBytesWritten, ::l) }
         fun source(v: SourceObject) { location(v.location); evidence(v.expected) }
@@ -351,7 +361,7 @@ internal object JournalCodec {
         fun pathObservation() = PathObservation(s(), evidence(), entryMetadata())
         fun pathSource() = ObservedPathSource(location(), pathObservation(), if (version >= 6) ObservedPathInterpretation.valueOf(s()) else ObservedPathInterpretation.REPORTED_REGULAR_FILE)
         fun pathDirectory() = ObservedPathDirectory(location(), pathObservation())
-        fun pathConsent() = ObservedPathConsent(list(::pathSource), opt(::pathDirectory), instant(), ObservedPathLimits(n(), l(), n()), if (version >= 6) ObservedPathInterpretation.valueOf(s()) else ObservedPathInterpretation.REPORTED_REGULAR_FILE)
+        fun pathConsent() = ObservedPathConsent(list(::pathSource), opt(::pathDirectory), instant(), ObservedPathLimits(n(), l(), n()), if (version >= 6) ObservedPathInterpretation.valueOf(s()) else ObservedPathInterpretation.REPORTED_REGULAR_FILE, if (version >= 8) ObservedParentPolicy.valueOf(s()) else ObservedParentPolicy.ORIGINAL_FACTS)
         fun pathResult() = ObservedPathResult(opt(::pathSource), opt(::pathDirectory), list { ObservedPathCheck.valueOf(s()) },
             opt { VerificationReceipt(observed(), digest(), l()) }, ObservedPathDurability.valueOf(s()), l(), if (version >= 6) opt(::l) else null)
         fun source() = SourceObject(location(), evidence())

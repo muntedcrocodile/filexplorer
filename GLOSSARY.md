@@ -24,6 +24,11 @@ _Avoid_: Directory identity, guaranteed same object
 An explicitly accepted use of a path whose components may resolve through a replacement symbolic link when opened, despite earlier checks.
 _Avoid_: No-follow access, identity-bound access
 
+**Operation-scoped observed parent risk**:
+An explicitly accepted possibility of parent substitution during one file operation,
+despite checking and retaining the available parent facts before and after its effect.
+_Avoid_: Directory identity, reusable parent binding, recursive consent
+
 **Identity-bound operation**:
 An operation constrained to the identities of the selected objects and chosen directories, rather than solely their addresses.
 _Avoid_: Observed-path operation

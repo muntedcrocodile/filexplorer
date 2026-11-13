@@ -646,6 +646,12 @@ class MainActivity : Activity() {
         val entries = EditText(this).apply { hint = "Directory scan entries, 1–100000"; setSingleLine(); inputType = android.text.InputType.TYPE_CLASS_NUMBER; filters = arrayOf(android.text.InputFilter.LengthFilter(6)); setText("10000") }
         content.full(label("Explicit application byte and name-scan bounds; not wire/RPC/provider cost limits")); content.full(bytes); content.full(entries)
         val accepted = CheckBox(this).apply { text = if (offer is OperationOffer.Delete) "I accept these risks and permanently deleting these exact chosen file observations" else "I accept these explicit observed-path risks and bounds" }; content.full(accepted)
+        val parentRisk = if ((parent?.location as? Location.Remote)?.endpoint?.protocol == RemoteProtocol.HTTPS_WEBDAV &&
+            (offer is OperationOffer.Create && offer.kind == CreationKind.EMPTY_FILE || offer is OperationOffer.Copy && rows.size == 1))
+            CheckBox(this).apply {
+                text = "For this single DAV file only, I separately accept parent substitution risk if the acknowledged create changes its reported creation time. Keep original/post facts and verify final bytes; no recursion or source deletion."
+                content.full(this)
+            } else null
         val dialog = AlertDialog.Builder(this).setTitle("Choose observed semantics").setView(ScrollView(this).apply { addView(content) }).setNegativeButton("Cancel", null)
             .setPositiveButton("Prepare one-use review") { _, _ ->
                 val cap = bytes.text.toString().toLongOrNull(); val scan = entries.text.toString().toIntOrNull()
@@ -653,7 +659,8 @@ class MainActivity : Activity() {
                 val at = Instant.now(); val chosen = if (offer is OperationOffer.Delete) offer.copy(confirmedAt = at) else offer
                 val assurance = OperationAssurance.ObservedPath(at, ObservedPathLimits(maxOf(1, rows.size), cap, scan),
                     kinds.associate { (location, options, field) -> location to options[field.selectedItemPosition] },
-                    outputChoices?.get(output!!.selectedItemPosition) ?: ObservedPathInterpretation.REPORTED_REGULAR_FILE)
+                    outputChoices?.get(output!!.selectedItemPosition) ?: ObservedPathInterpretation.REPORTED_REGULAR_FILE,
+                    if (parentRisk?.isChecked == true) ObservedParentPolicy.DAV_SINGLE_CHILD_CREATION_TIME_RISK else ObservedParentPolicy.ORIGINAL_FACTS)
                 io.launch {
                     try {
                         val result = runtime.withServices {
