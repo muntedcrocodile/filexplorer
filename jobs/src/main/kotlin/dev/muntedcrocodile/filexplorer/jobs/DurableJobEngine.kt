@@ -126,19 +126,33 @@ class DurableJobEngine private constructor(
                         try {
                             coroutineScope {
                                 actualScope = currentCoroutineContext()[Job]
+                                managedController?.captureExecutionScope(job,checkNotNull(actualScope))
                                 managedTreeController?.captureExecutionScope(job,checkNotNull(actualScope))
                                 execute(job)
-                                if (job.state != JobState.PAUSED) managedController?.freezeJob(job)
                                 if (job.state != JobState.PAUSED) managedTreeController?.freezeJob(job)
                             }
                         }catch(stopped:Throwable){primary=stopped;throw stopped}
                         finally {
-                            if(managedTreeController!=null)actualScope?.let { scope ->
-                                try{withContext(NonCancellable){managedTreeController?.finishExecutionScope(job,scope)}}
-                                catch(settlement:Throwable){if(primary!=null){if(settlement!==primary)primary.addSuppressed(settlement)}else throw settlement}
+                            actualScope?.let { scope ->
+                                var settlementFailure:Throwable?=null
+                                withContext(NonCancellable){
+                                    // coroutineScope has actually joined on success AND cancellation.
+                                    // Closing admission must not suppress original resource settlement.
+                                    try{
+                                        check(scope.isCompleted)
+                                        managedController?.finishExecutionScope(job,scope)
+                                    }catch(settlement:Throwable){settlementFailure=settlement}
+                                    try{managedTreeController?.finishExecutionScope(job,scope)}
+                                    catch(settlement:Throwable){
+                                        if(settlementFailure==null)settlementFailure=settlement
+                                        else if(settlementFailure!==settlement)settlementFailure!!.addSuppressed(settlement)
+                                    }
+                                }
+                                settlementFailure?.let{settlement->
+                                    if(primary!=null){if(settlement!==primary)primary.addSuppressed(settlement)}else throw settlement
+                                }
                             }
                         }
-                        actualScope?.let { managedController?.confirmJobScopeJoined(job, it) }
                     } finally { active.value = null }
                 }
             }
@@ -487,8 +501,9 @@ class DurableJobEngine private constructor(
         mutex.withLock {
             requireUsable(); if (records.size >= 1000) reject(FailureCode.INVALID_INPUT, "Job history limit reached")
             recordAttempt(id)
-            if (admission != null) { checkNotNull(managedController).recordClaim(admission, id); managedAdmitting += id }
-            records[id] = WorkJob(id, request, capturedPolicy.mutationGuarantee, JobState.QUEUED, items)
+            val work=WorkJob(id,request,capturedPolicy.mutationGuarantee,JobState.QUEUED,items)
+            if (admission != null) { checkNotNull(managedController).recordClaim(admission,work); managedAdmitting += id }
+            records[id]=work
             commit()
         }
         if (admission != null) withContext(NonCancellable) { admitManagedCommitted(admission,id);wake.trySend(Unit) }
@@ -613,9 +628,10 @@ class DurableJobEngine private constructor(
         mutex.withLock {
             if (records.size >= 1000) reject(FailureCode.INVALID_INPUT, "Job history limit reached")
             recordAttempt(id)
-            if (admission != null) { checkNotNull(managedController).recordClaim(admission, id); managedAdmitting += id }
+            val work=WorkJob(id,canonicalOperationRequest(ownedRequest),capturedPolicy.mutationGuarantee,JobState.QUEUED,items,binding=binding,plan=plan)
+            if (admission != null) { checkNotNull(managedController).recordClaim(admission,work); managedAdmitting += id }
             if(treeAdmission!=null){checkNotNull(managedTreeController).recordClaim(treeAdmission,id);managedAdmitting+=id}
-            records[id] = WorkJob(id, canonicalOperationRequest(ownedRequest), capturedPolicy.mutationGuarantee, JobState.QUEUED, items, binding = binding, plan = plan)
+            records[id]=work
             commit()
         }
         if(treeAdmission!=null)withContext(NonCancellable){

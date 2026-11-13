@@ -104,6 +104,26 @@ class ManagedCopyTest {
         }catch(primary:Throwable){try{f.close()}catch(cleanup:Throwable){primary.addSuppressed(cleanup)};throw primary}
         f.close()
     }
+    @Test fun interruptedActualWorkerStillFreezesAndRecordsOnlyJoinedNativeConsumers()=runBlocking {
+        val f=Fixture();f.open()
+        try{
+            val actual=f.engine.prepareManagedInput(ByteArray(70_001){(it%251).toByte()}){}.ok()
+            val entered=CompletableDeferred<Unit>()
+            f.remote.beforeEffect={entered.complete(Unit);awaitCancellation()}
+            f.engine.submitManagedInput(f.request(actual,"interrupted.zip"),actual).ok()
+            withTimeout(5000){entered.await()}
+            f.engine.quiesceWorkAndJoin().ok() // Actual resource signals + same worker/structured scope join.
+            val row=JournalCodec.decodeImage(f.journal.load()!!).managedInputs.single()
+            assertTrue("No actual reader remains open",row.reads.all{it.phase==ManagedReadPhase.CLOSE_CONFIRMED})
+            assertTrue("Durable future read admission is frozen",row.futureReadsFrozen)
+            assertTrue("Same original structured execution scope actually joined: ${f.engine.managedInputs().ok()} / $row",row.jobScopeJoined)
+            assertEquals(ManagedInputPhase.SETTLED,row.phase)
+            assertTrue(f.engine.reviewManagedInputDiscard(actual) is Outcome.Failed) // Interrupted target has no completed-byte proof.
+            assertTrue(Files.exists(java.nio.file.Path.of((actual.seal.source.location as Location.Local).navigationPath.value)))
+            assertEquals(0,f.genericCalls)
+        }catch(primary:Throwable){try{f.close()}catch(cleanup:Throwable){primary.addSuppressed(cleanup)};throw primary}
+        f.close()
+    }
     @Test fun emptyOriginalArchiveRequiresRealEofAndRejectedPreparationCallbackCreatesNoCatalogRow()=runBlocking {
         val f=Fixture();f.open()
         try{

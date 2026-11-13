@@ -220,6 +220,9 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
         var discardReceipt: ManagedInputDiscardReceipt? = null
         var producer: ManagedInputProducer? = null
         var consumer: ManagedInputConsumer? = null
+        var actualJob:WorkJob?=null
+        var executionScope:Job?=null
+        var consumerFrozen=false
         var sourceReader: OwnedStrictRead? = null
         var committedSeal: ManagedInputSeal? = null
         var phase = ManagedPreparationPhase.RESERVED
@@ -466,12 +469,14 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
             actual.selecting = false // Process admission reservation only; never a consumer/disposal proof.
     }
     /** Runs INSIDE the engine's atomic jobs+catalog mutation, before the single save. */
-    fun recordClaim(admission: ManagedInputAdmission, id: JobId) {
+    fun recordClaim(admission: ManagedInputAdmission, work:WorkJob) {
+        val id=work.id
         val actual = admission as? ManagedInputController.Preparation ?: error("Foreign managed claim")
         synchronized(monitor) { check(preparations.containsKey(actual) && actual.selecting && actual.phase == ManagedPreparationPhase.SEALED && !stopped) }
         val original = rows.getValue(actual.ref)
         check(original.phase == ManagedInputPhase.SEALED && original.jobId == null)
         rows[actual.ref] = original.copy(phase = ManagedInputPhase.CLAIMED, jobId = id)
+        synchronized(monitor){check(actual.actualJob==null);actual.actualJob=work}
     }
     /** Actual native consumer admission occurs ONLY after that commit succeeded. */
     suspend fun admitCommitted(admission: ManagedInputAdmission, id: JobId) {
@@ -526,10 +531,42 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
             is Outcome.Success -> result.value
         }
     }
+    fun captureExecutionScope(work:WorkJob,scope:Job)=synchronized(monitor){
+        val row=rows.values.singleOrNull{it.jobId==work.id}?:return@synchronized
+        val actual=preparations.keys.single{it.ref==row.ref}
+        check(actual.actualJob===work&&actual.consumer!=null)
+        val previous=actual.executionScope
+        check(previous==null||previous===scope||previous.isCompleted)
+        actual.executionScope=scope
+    }
+    suspend fun finishExecutionScope(work:WorkJob,scope:Job){
+        check(scope.isCompleted)
+        val row=rows.values.singleOrNull{it.jobId==work.id}?:return
+        val actual=synchronized(monitor){preparations.keys.single{it.ref==row.ref}.also{check(it.actualJob===work&&it.executionScope===scope)}}
+        if(work.state==JobState.PAUSED)return
+        capture {
+            if(work.state in setOf(JobState.RUNNING,JobState.QUEUED,JobState.CANCELLING)){
+                work.state=JobState.NEEDS_ATTENTION
+                work.items.filter{it.snapshot.state !in setOf(ItemState.COMPLETED,ItemState.SKIPPED,ItemState.CANCELLED,ItemState.FAILED)}.forEach{item->
+                    item.snapshot=item.snapshot.copy(state=ItemState.NEEDS_ATTENTION,failures=item.snapshot.failures+
+                        Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original managed execution stopped; no automatic replay"))
+                }
+            }
+        }
+        freezeJob(work)
+        if(synchronized(monitor){actual.consumerFrozen})confirmJobScopeJoined(work,scope)
+    }
     suspend fun freezeJob(job: WorkJob) {
         val row = rows.values.singleOrNull { it.jobId == job.id } ?: return
         val source = row.source ?: throw ManagedInputFailure(failed("Managed original source missing"))
         val input = original(job, ObservedObject(source.location, source.expected)) ?: return
+        // Actual original execution has stopped issuing reads. Persist that barrier
+        // before revoking/joining Native grants; this capture remains valid while
+        // the original Engine is closing, never after journal close/failure.
+        capture {
+            val original=rows.getValue(input.ref)
+            rows[input.ref]=original.copy(futureReadsFrozen=true)
+        }
         val consumer = checkNotNull(input.consumer)
         val result = consumer.freezeAndJoin()
         if (result is Outcome.Failed) {
@@ -541,17 +578,17 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
             synchronized(monitor) { input.phase = ManagedPreparationPhase.UNKNOWN; input.failure = input.failure ?: producerClose.failure }
             throw ManagedInputFailure(producerClose.failure)
         }
-        change {
-            val original = rows.getValue(input.ref)
-            rows[input.ref] = original.copy(futureReadsFrozen = true)
-        }
-        synchronized(monitor) { input.phase = if (input.failure == null) ManagedPreparationPhase.FROZEN else ManagedPreparationPhase.UNKNOWN }
+        synchronized(monitor) { input.consumerFrozen=true;input.phase = if (input.failure == null) ManagedPreparationPhase.FROZEN else ManagedPreparationPhase.UNKNOWN }
     }
     suspend fun confirmJobScopeJoined(job: WorkJob, actualScope: Job) {
         check(actualScope.isCompleted) { "Original managed job scope has not actually joined" }
         val row = rows.values.singleOrNull { it.jobId == job.id } ?: return
         if (!row.futureReadsFrozen) return // Safe paused work retains its original, bounded consumer.
-        change {
+        synchronized(monitor){
+            val actual=preparations.keys.single{it.ref==row.ref}
+            check(actual.actualJob===job&&actual.executionScope===actualScope&&actual.consumerFrozen)
+        }
+        capture {
             val original = rows.getValue(row.ref)
             val allClosed = original.reads.all { it.phase == ManagedReadPhase.CLOSE_CONFIRMED }
             rows[row.ref] = original.copy(phase = if (allClosed) ManagedInputPhase.SETTLED else ManagedInputPhase.UNKNOWN,
@@ -607,13 +644,18 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
             check(state.id == opening?.id && state.request == expected && state.state == StrictReadState.OPEN && state.observedBytes == 0L && state.readCalls == 0L)
             changeRead(ManagedReadPhase.OPEN, state)
         }
-        private suspend fun changeRead(phase: ManagedReadPhase, snapshot: StrictReadSnapshot) = change {
-            val record = rows.getValue(input.ref)
-            val original = record.reads.single { it.scopeId == scopeId }
-            rows[input.ref] = record.copy(reads = record.reads.map {
-                if (it.scopeId != scopeId) it else original.copy(phase = phase, readId = snapshot.id,
-                    observedBytes = snapshot.observedBytes, readCalls = snapshot.readCalls, eofObserved = snapshot.eofObserved)
-            })
+        private suspend fun changeRead(phase: ManagedReadPhase, snapshot: StrictReadSnapshot) {
+            val publication:()->Unit={
+                val record=rows.getValue(input.ref)
+                val original=record.reads.single{it.scopeId==scopeId}
+                rows[input.ref]=record.copy(reads=record.reads.map{
+                    if(it.scopeId!=scopeId)it else original.copy(phase=phase,readId=snapshot.id,
+                        observedBytes=snapshot.observedBytes,readCalls=snapshot.readCalls,eofObserved=snapshot.eofObserved)
+                })
+            }
+            // A known actual close result must still be saved during work shutdown.
+            // New acquisition/OPEN admission keeps the ordinary closing guard.
+            if(phase==ManagedReadPhase.CLOSE_CONFIRMED||phase==ManagedReadPhase.UNKNOWN)capture(publication)else change(publication)
         }
         override suspend fun read(buffer: ByteArray, offset: Int, length: Int) = checkNotNull(actual).read(buffer, offset, length)
         override fun abort() { actual?.abort() }
