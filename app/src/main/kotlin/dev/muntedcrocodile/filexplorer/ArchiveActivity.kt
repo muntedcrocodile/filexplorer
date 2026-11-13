@@ -82,13 +82,13 @@ class ArchiveActivity:Activity() {
         field(extract,"tree","NEW output directory basename",form.extractionName,255)
         unsupported=spinner(extract,"Unsupported entries",UnsupportedExtractionPolicy.entries.map{it.name},form.unsupported.ordinal)
         metadata=spinner(extract,"Metadata losses",ExtractionMetadataPolicy.entries.map{it.name},form.metadata.ordinal)
-        preserveMode=check(extract,"Preserve ordinary readable/traversable mode",form.preserveMode)
+        preserveMode=check(extract,"Preserve original target mode",form.preserveMode)
         preserveTime=check(extract,"Preserve reported/explicitly-lossy mtime",form.preserveTime)
         extract.addView(control("Stage chosen selection…"){extractSelection()}.apply{tag="archive_extract"})
         val custody=group(controls,"Output / publication / custody")
         custody.addView(control("Refresh actual owners / admissions / jobs"){handle?.let{queued(model.refresh(it))}})
-        custody.addView(control("Previous report page"){val h=handle?:return@control;state?.report?.let{queued(model.report(h,it.output,(it.offset-ArchiveScreenModel.REPORT_PAGE).coerceAtLeast(0)))}})
-        custody.addView(control("Next report page"){val h=handle?:return@control;state?.report?.let{p->if(p.offset+ArchiveScreenModel.REPORT_PAGE<maxOf(p.totalEntries,p.totalSkipped,p.totalLosses))queued(model.report(h,p.output,p.offset+ArchiveScreenModel.REPORT_PAGE))else notice.text="Last actual report page"}})
+        custody.addView(control("Previous report page"){moveReportPage(false)})
+        custody.addView(control("Next report page"){moveReportPage(true)})
         custody.addView(label("Tap an actual output to explicitly Copy to the earlier chosen bound destination. No automatic submit/CHECKED, merge, atomic extraction or crash cache adoption.",9.5f,R.color.wrap_muted))
         controls.full(label("ZIP/7z/TAR/TAR.GZ/TAR.XZ read; ZIP/TAR variants create. Password only for encrypted ZIP/7z reading and ZIP creation. Audited7z COPY/LZMA/LZMA2/AES subset; other methods explicitly refuse. No RAR/multipart/in-place edits/encrypted7z creation.",9.5f,R.color.wrap_muted))
         sheet.full(ScrollView(this).apply{addView(controls)},dp(250))
@@ -163,14 +163,23 @@ class ArchiveActivity:Activity() {
             else->{val binding=state?.destination;if(binding==null)notice.text="An earlier explicitly chosen DirectoryBinding is required; no path text or automatic identity capture."else confirm("Submit ONE actual bound Copy?","${displayIdentity(binding.parent.location)}\nChosen anchor ${displayIdentity(binding.anchor.location)} · ${binding.descendants.size} direct descendants. Actual runtime policy ${state!!.policy}; no automatic CHECKED/OBSERVED. Default CONDITIONAL can refuse. This is a separate publication into a NEW name, not atomic tree extraction or directory merge. Inputs stay held through unknown admission/job outcomes.","Submit Copy"){queued(model.submitCopy(h,output,binding))}}
         }}}.show().also(::track)
     }
+    private fun moveReportPage(next:Boolean){
+        val h=handle?:return;val s=state?:return
+        val page=s.nativeReport?.let{Triple(it.output,it.offset,maxOf(it.totalEntries,it.totalSkipped,it.totalLosses))}
+            ?:s.report?.let{Triple(it.output,it.offset,maxOf(it.totalEntries,it.totalSkipped,it.totalLosses))}?:return
+        val offset=if(next)page.second+ArchiveScreenModel.REPORT_PAGE else (page.second-ArchiveScreenModel.REPORT_PAGE).coerceAtLeast(0)
+        if(next&&offset>=page.third)notice.text="Last actual report page"else queued(model.report(h,page.first,offset))
+    }
     private fun render(next:ArchiveScreenSnapshot){
         val previous=state;state=next
         status.text="${if(next.runtimeAvailable)"Original runtime"else"Unavailable"} · ${next.actions.count{it.active}} actions · ${next.resources.size} actual owners · policy ${next.policy}\n${if(next.poisoned)"ADMISSION POISONED: retained, no reset"else if(next.blocked)"Retained admission/cache blocks new work"else"Staging is separate from publication"}"
         next.failure?.let{notice.text="${it.code}: ${it.message}"}
         if(previous?.preview!==next.preview&&next.preview!=null)details("Read-only ${if(next.preview.complete)"EOF observed"else"PARTIAL / cap"} · ${next.preview.observedBytes} source bytes",displayIdentity(next.preview.location)+"\n"+visible(next.preview.text))
         val selected=next.form.session?.let{id->next.sessions.singleOrNull{it.session==id}}?:next.sessions.lastOrNull()
-        rows.update(next.sessions.map{NativeArchiveRow.Session(it)}+selected?.rows.orEmpty().map{NativeArchiveRow.Member(it,it.handle in next.form.selectedRows)}+next.creation.map{NativeArchiveRow.Input(it)}+next.selections.map{NativeArchiveRow.Selection(it)}+next.resources.map{NativeArchiveRow.Resource(it)}+next.admissions.map{NativeArchiveRow.Admission(it)}+next.cleanup.map{NativeArchiveRow.Cleanup(it)}+next.readerAttention.map{NativeArchiveRow.Reader(it)}+next.jobs.map{NativeArchiveRow.Job(it)}+next.report?.let{p->p.entries.map{NativeArchiveRow.Entry(it)}+p.skipped.map{NativeArchiveRow.Skip(it)}+p.losses.map{NativeArchiveRow.Loss(it)}}.orEmpty()+next.actions.asReversed().map{NativeArchiveRow.Action(it)})
+        val nativeReportRows=next.nativeReport?.let{p->p.entries.map{NativeArchiveRow.NativeTarget(it)}+p.skipped.map{NativeArchiveRow.Skip(it)}+p.losses.map{NativeArchiveRow.Loss(it)}+p.sourceOrigins.map{NativeArchiveRow.Origin(it)}}.orEmpty()
+        rows.update(next.sessions.map{NativeArchiveRow.Session(it)}+selected?.rows.orEmpty().map{NativeArchiveRow.Member(it,it.handle in next.form.selectedRows)}+next.creation.map{NativeArchiveRow.Input(it)}+next.selections.map{NativeArchiveRow.Selection(it)}+next.resources.map{NativeArchiveRow.Resource(it)}+next.admissions.map{NativeArchiveRow.Admission(it)}+next.cleanup.map{NativeArchiveRow.Cleanup(it)}+next.readerAttention.map{NativeArchiveRow.Reader(it)}+next.jobs.map{NativeArchiveRow.Job(it)}+next.report?.let{p->p.entries.map{NativeArchiveRow.Entry(it)}+p.skipped.map{NativeArchiveRow.Skip(it)}+p.losses.map{NativeArchiveRow.Loss(it)}}.orEmpty()+nativeReportRows+next.actions.asReversed().map{NativeArchiveRow.Action(it)})
         next.report?.let{p->notice.text="Actual report page ${p.offset}: entries ${p.entries.size}/${p.totalEntries}; skips ${p.skipped.size}/${p.totalSkipped}; metadata losses ${p.losses.size}/${p.totalLosses}; ${p.regularBytes} regular bytes. Tap output for report; no publication inferred."}
+        next.nativeReport?.let{p->notice.text="Prepared tree ${visible(p.rootName)} · page ${p.offset}: target intents ${p.entries.size}/${p.totalEntries}; skips ${p.skipped.size}/${p.totalSkipped}; known source losses ${p.losses.size}/${p.totalLosses}; ${p.regularBytes} regular bytes. Original provenance retained; target metadata and publication are separate results."}
     }
     override fun onStart(){super.onStart();attached=true;val h=handle?:return;delivery=LatestDelivery({task->main.post{task()}},{next->if(attached&&!isDestroyed&&!isFinishing)render(next)});val target=delivery!!;collector=io.launch{model.states.collect{it[h]?.let(target::offer)}}}
     override fun onStop(){attached=false;delivery?.close();delivery=null;collector?.cancel();collector=null;dialogs.toList().forEach{it.dismiss()};if(::password.isInitialized)password.clearOwnedView();super.onStop()}
