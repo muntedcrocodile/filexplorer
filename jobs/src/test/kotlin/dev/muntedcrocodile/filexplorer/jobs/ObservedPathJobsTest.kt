@@ -110,7 +110,11 @@ class ObservedPathJobsTest {
         val entered = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>()
         f.weak.beforeRetain = { entered.complete(Unit); release.await() }
         val id = f.copy(listOf(source)).ok(); entered.await()
-        val close = async { f.engine!!.shutdown() }; yield(); release.complete(Unit); close.await()
+        val close = async { f.engine!!.shutdown() }
+        // Synchronize on actual admission stop, not scheduling yield: IO dispatch may
+        // otherwise let the provider finish the entire job before shutdown begins.
+        withTimeout(5000){while(f.engine!!.inspectOwnerCustody().ok().admissionOpen)yield()}
+        release.complete(Unit); close.await()
         assertEquals(f.weak.location(f.output.resolve("file")), f.record(id).items.single().observedOutput!!.location)
         f.open(true); assertEquals(JobState.NEEDS_ATTENTION, f.done(id).state); assertEquals(0, f.weak.writerOpens)
         assertEquals("retain source", Files.readString(f.sources.resolve("file")))

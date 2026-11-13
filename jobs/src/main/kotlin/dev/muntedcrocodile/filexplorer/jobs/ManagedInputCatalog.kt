@@ -1,6 +1,7 @@
 package dev.muntedcrocodile.filexplorer.jobs
 
 import dev.muntedcrocodile.filexplorer.core.*
+import dev.muntedcrocodile.filexplorer.storage.JobRemoteEffectRecord
 
 internal enum class ManagedInputPhase { PRODUCING, SEALED, CLAIMED, SETTLED, FROZEN, DISPOSING, DISPOSED, UNKNOWN }
 internal enum class ManagedReadPhase { INTENT, OPEN, CLOSE_CONFIRMED, UNKNOWN }
@@ -78,8 +79,16 @@ internal data class ManagedDisposedHistory(val original: ManagedInputRecord, val
     }
 }
 internal data class JobJournalImage(val jobs: List<WorkJob>, val managedInputs: List<ManagedInputRecord>,
-    val disposedInputs: List<ManagedDisposedHistory> = emptyList()) {
+    val disposedInputs: List<ManagedDisposedHistory> = emptyList(),
+    val effects:List<JobRemoteEffectRecord> = emptyList(),val requiresEffectCustody:Boolean=false) {
     fun validate() {
+        require(effects.size<=100_000&&effects.map{it.entry}.distinct().size==effects.size)
+        val byId=jobs.associateBy{it.id}
+        effects.forEach{effect->
+            require(effect==effect.owned())
+            val job=requireNotNull(byId[effect.job])
+            require(job.items.any{it.snapshot.id==effect.item})
+        }
         require(managedInputs.size <= 64 && managedInputs.map { it.ref }.distinct().size == managedInputs.size)
         require(managedInputs.map { it.rawName }.distinct().size == managedInputs.size)
         require(managedInputs.mapNotNull { it.source?.location }.distinct().size == managedInputs.count { it.source != null })

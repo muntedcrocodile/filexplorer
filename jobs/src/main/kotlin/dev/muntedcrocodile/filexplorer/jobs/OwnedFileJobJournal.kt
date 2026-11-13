@@ -50,6 +50,14 @@ class OwnedFileJobJournal private constructor(private val member: PrivateIoMembe
         phase == OwnedFileJournalPhase.READY && !poisoned && factory.belongsTo(this)
     }
 
+    fun jobEffects(retainSession:(JobEffectSession)->Unit={},onSessionReady:(JobEffectSession)->Unit={}):JobEffectFactory = synchronized(state){
+        check(phase==OwnedFileJournalPhase.READY&&!poisoned)
+        JobEffectFactory(this,member,retainSession,onSessionReady)
+    }
+    internal fun acceptsJobEffectFactory(factory:JobEffectFactory):Boolean = synchronized(state){
+        phase==OwnedFileJournalPhase.READY&&!poisoned&&factory.belongsTo(this)
+    }
+
     companion object {
         private const val MAX_BYTES = 64 * 1024 * 1024
         fun open(member: PrivateIoMember, retainOpening: (OwnedFileJobJournalOpening) -> Unit): OwnedFileJobJournal {

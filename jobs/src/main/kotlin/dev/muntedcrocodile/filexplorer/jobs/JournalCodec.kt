@@ -40,11 +40,12 @@ internal object JournalCodec {
     fun encodeImage(image: JobJournalImage, version: Int = 10): ByteArray {
         val jobs = image.jobs
         image.validate()
+        require(version>=11||(image.effects.isEmpty()&&!image.requiresEffectCustody)) { "Cannot discard original job effect custody into an older envelope" }
         require(version >= 10 || (image.disposedInputs.isEmpty()&&image.managedInputs.all { it.discardAcceptedAt==null&&it.discardCompletedAt==null })) { "Cannot drop actual disposition acknowledgements into an older schema" }
         require(version >= 9 || image.managedInputs.isEmpty()) { "Cannot drop managed catalog into an older schema" }
         require(version >= 5 || jobs.none { it.request.observedPathConsent() != null }) { "Cannot drop observed-path authority into an older schema" }
         require(version >= 6 || jobs.none(::hasV6Facts)) { "Cannot discard v6 interpretation/stream facts" }
-        require(version in 3..10) // v3/v4 writers retained for exact migration regression fixtures only.
+        require(version in 3..11) // v3/v4 writers retained for exact migration regression fixtures only.
         require(version >= 7 || jobs.none(::hasV7Facts)) { "Cannot discard v7 owned method/interpretation authority" }
         require(version >= 8 || jobs.none(::hasV8Facts)) { "Cannot discard v8 parent-risk consent" }
         validate(jobs)
@@ -92,13 +93,14 @@ internal object JournalCodec {
                 managedInput(v.original)
                 instant(v.receipt.acceptedAt);instant(v.receipt.completedAt)
             }
+            if(version>=11)list(image.effects,::remoteEffect)
         } }.toByteArray()
         require(payload.size <= 64 * 1024 * 1024 - 32) { "Job journal size limit reached" }
         return MessageDigest.getInstance("SHA-256").digest(payload) + payload
     }
     /** Legacy projection refuses to discard a nonempty authoritative managed catalog. */
     fun decode(bytes: ByteArray): List<WorkJob> = decodeImage(bytes).also {
-        require(it.managedInputs.isEmpty()&&it.disposedInputs.isEmpty()) { "Managed journal requires its authoritative catalog" }
+        require(it.managedInputs.isEmpty()&&it.disposedInputs.isEmpty()&&it.effects.isEmpty()&&!it.requiresEffectCustody) { "Managed journal requires its authoritative catalog" }
     }.jobs
     fun decodeImage(bytes: ByteArray): JobJournalImage {
         require(bytes.size in 36..(64 * 1024 * 1024)) { "Invalid journal length" }
@@ -107,7 +109,7 @@ internal object JournalCodec {
         return In(DataInputStream(ByteArrayInputStream(payload))).run {
             val version = n()
             this.version = version
-            require(version in 1..10) { "Unsupported journal version" }
+            require(version in 1..11) { "Unsupported journal version" }
             val jobs = list {
                 val id = JobId(s()); val request = request(version); val guarantee = MutationGuarantee.valueOf(s()); val state = JobState.valueOf(s())
                 val items = list {
@@ -143,11 +145,12 @@ internal object JournalCodec {
                 val original=managedInput()
                 ManagedDisposedHistory(original,ManagedInputDiscardReceipt(original.ref,requireNotNull(original.sha256),requireNotNull(original.sizeBytes),instant(),instant(),original.jobId))
             } else emptyList()
+            val effects=if(version>=11)boundedList(100_000,::remoteEffect)else emptyList()
             require(input.available() == 0); require(jobs.map { it.id }.distinct().size == jobs.size)
             validate(jobs)
             require(version >= 7 || jobs.none(::hasV7Facts)) { "New authority in older journal" }
             require(version >= 8 || jobs.none(::hasV8Facts)) { "Parent-risk authority in older journal" }
-            JobJournalImage(jobs, managed, disposed).also { it.validate() }
+            JobJournalImage(jobs, managed, disposed, effects,version>=11).also { it.validate() }
         }
     }
     private val parentRiskChecks = setOf(ObservedPathCheck.DAV_PARENT_SUBSTITUTION_RISK_ACCEPTED, ObservedPathCheck.DAV_PARENT_CREATION_TIME_CHANGED_AFTER_ACK)
@@ -294,6 +297,14 @@ internal object JournalCodec {
             b(v.futureReadsFrozen); b(v.jobScopeJoined)
             if(version>=10){opt(v.discardAcceptedAt,::instant);opt(v.discardCompletedAt,::instant)}
         }
+        fun remoteEffect(v:JobRemoteEffectRecord){
+            s(v.unit);s(v.job.value);s(v.item.value);s(v.entry);s(v.backendId);s(v.transportOwner)
+            val r=v.request;s(r.kind);location(r.location);opt(r.expected,::evidence);opt(r.offsetBytes,::l)
+            opt(r.rawName,::s);opt(r.creationKind){s(it.name)};opt(r.operationId,::s)
+            opt(r.stage){s(it.backendId);s(it.operationId);location(it.location);evidence(it.initialEvidence)}
+            opt(r.resume){evidence(it.expected);l(it.offset);digest(it.prefixSha256)}
+            opt(v.returnedAddress,::location);b(v.localRetirementConfirmed);b(v.executionScopeJoined)
+        }
         fun evidence(v: ObjectEvidence) { opt(v.objectToken, ::s); opt(v.revisionToken, ::s); metadata(v.sizeBytes, ::l); metadata(v.modified, ::instant) }
         fun location(v: Location) { when (v) {
             is Location.Local -> { n(0); s(v.navigationPath.value) }
@@ -371,6 +382,12 @@ internal object JournalCodec {
         fun instant() = Instant.ofEpochSecond(l(), n().toLong())
         fun <T> metadata(read: () -> T): Metadata<T> = when (n()) {
             0 -> Metadata.Reported(read()); 1 -> Metadata.Synthetic(read(), s()); 2 -> Metadata.Unknown(UnknownReason.valueOf(s())); else -> error("Invalid metadata")
+        }
+        fun remoteEffect():JobRemoteEffectRecord{
+            val unit=s();val job=JobId(s());val item=ItemId(s());val entry=s();val backend=s();val owner=s()
+            val request=JobRemoteIoRequest(s(),location() as Location.Remote,opt(::evidence),opt(::l),opt(::s),opt{CreationKind.valueOf(s())},opt(::s),
+                opt{StagedObject(s(),s(),location(),evidence())},opt{ResumePoint(evidence(),l(),digest())}).owned()
+            return JobRemoteEffectRecord(unit,job,item,entry,backend,owner,request,opt{location() as Location.Remote},flag(),flag()).owned()
         }
         fun evidence() = ObjectEvidence(opt(::s), opt(::s), metadata(::l), metadata(::instant))
         fun location(): Location = locationAt(0)

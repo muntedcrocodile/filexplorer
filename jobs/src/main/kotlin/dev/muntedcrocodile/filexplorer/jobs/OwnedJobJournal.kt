@@ -17,6 +17,15 @@ class OwnedJobJournal(private val delegate: JobJournal) : JobJournal {
             else -> false
         }
     }
+    internal fun matchesEffects(factory:JobEffectFactory):Boolean=matchesEffects(factory,0)
+    private fun matchesEffects(factory:JobEffectFactory,depth:Int):Boolean=synchronized(this){
+        if(closed||closeFailure!=null||depth>=16)return@synchronized false
+        when(val actual=delegate){
+            is OwnedFileJobJournal->actual.acceptsJobEffectFactory(factory)
+            is OwnedJobJournal->actual.matchesEffects(factory,depth+1)
+            else->false
+        }
+    }
     override fun close() = synchronized(this) {
         if (closed) return@synchronized
         closeFailure?.let { throw it }

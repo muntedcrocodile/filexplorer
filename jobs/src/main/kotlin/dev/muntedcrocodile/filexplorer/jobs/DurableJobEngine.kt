@@ -22,11 +22,29 @@ class DurableJobEngine private constructor(
     private val registry: BackendRegistry, private val journal: JobJournal, private val policy: JobPolicy,
     initial: List<WorkJob>, initialInputs: List<ManagedInputRecord> = emptyList(),
     managedFactory: ManagedInputFactory? = null, initialDisposed: List<ManagedDisposedHistory> = emptyList(),
+    private val effectFactory:JobEffectFactory?=null, initialEffects:List<JobRemoteEffectRecord> = emptyList(),
 ) : JobControlPort {
     private val mutex = Mutex()
     private val records = initial.map { it.copy(request = canonicalOperationRequest(it.request)) }.associateByTo(linkedMapOf()) { it.id }
     private val managedInputs = initialInputs.associateByTo(java.util.concurrent.ConcurrentHashMap()) { it.ref }
     private val disposedInputs = initialDisposed.toMutableList() // Durable facts only, never reopened native ownership.
+    private val effectIssuer=Any()
+    private var effectSession:JobEffectSession?=null // Captured before native binding/App callbacks.
+    private val effectRecords=initialEffects.associateByTo(linkedMapOf()){it.entry}
+    private var confirmedEffects=effectRecords.values.toList()
+    private val pendingEffectUnits=java.util.IdentityHashMap<JobEffectUse,Job>()
+    private val effectState=Any()
+    private val effectPublication=Mutex()
+    private val workStopping=Mutex()
+    private class EngineExecution(val owner:Any):ThreadContextElement<EngineExecution?>,
+        kotlin.coroutines.AbstractCoroutineContextElement(Key),NegativeRetirementContext{
+        companion object Key:kotlin.coroutines.CoroutineContext.Key<EngineExecution>{
+            private val thread=ThreadLocal<EngineExecution?>()
+            fun onThread()=thread.get()
+        }
+        override fun updateThreadContext(context:kotlin.coroutines.CoroutineContext)=thread.get().also{thread.set(this)}
+        override fun restoreThreadContext(context:kotlin.coroutines.CoroutineContext,oldState:EngineExecution?){thread.set(oldState)}
+    }
     private val managedAdmitting = HashSet<JobId>() // Engine mutex; actual native consumer before worker admission.
     private val snapshots = MutableStateFlow(records.mapValues { it.value.snapshot() })
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -103,12 +121,19 @@ class DurableJobEngine private constructor(
     companion object {
         suspend fun open(registry: BackendRegistry, journal: JobJournal, policy: JobPolicy = JobPolicy(),
             onOwnerOpened: (DurableJobEngine) -> Unit = {}): DurableJobEngine =
-            openActual(registry, journal, policy, null, onOwnerOpened)
+            openActual(registry, journal, policy, null, null, onOwnerOpened)
         suspend fun openManaged(registry: BackendRegistry, journal: JobJournal, factory: ManagedInputFactory,
             policy: JobPolicy = JobPolicy(), onOwnerOpened: (DurableJobEngine) -> Unit = {}): DurableJobEngine =
-            openActual(registry, journal, policy, factory, onOwnerOpened)
+            openActual(registry, journal, policy, factory, null, onOwnerOpened)
+        suspend fun openWithEffects(registry:BackendRegistry,journal:JobJournal,effects:JobEffectFactory,
+            policy:JobPolicy=JobPolicy(),onOwnerOpened:(DurableJobEngine)->Unit={}):DurableJobEngine =
+            openActual(registry,journal,policy,null,effects,onOwnerOpened)
+        suspend fun openManagedWithEffects(registry:BackendRegistry,journal:JobJournal,factory:ManagedInputFactory,effects:JobEffectFactory,
+            policy:JobPolicy=JobPolicy(),onOwnerOpened:(DurableJobEngine)->Unit={}):DurableJobEngine =
+            openActual(registry,journal,policy,factory,effects,onOwnerOpened)
         private suspend fun openActual(registry: BackendRegistry, journal: JobJournal, policy: JobPolicy,
-            factory: ManagedInputFactory?, onOwnerOpened: (DurableJobEngine) -> Unit): DurableJobEngine {
+            factory: ManagedInputFactory?, effects:JobEffectFactory?, onOwnerOpened: (DurableJobEngine) -> Unit): DurableJobEngine {
+            effects?.requireJournal(journal)
             factory?.requireJournal(journal) // No caller-implemented forwarding/membership assertion.
             var opened: DurableJobEngine? = null
             var cleanupAttempted = false
@@ -122,6 +147,7 @@ class DurableJobEngine private constructor(
             }
             try { return withContext(Dispatchers.IO) { try {
                 val image = journal.load()?.let(JournalCodec::decodeImage) ?: JobJournalImage(emptyList(), emptyList())
+                if(image.requiresEffectCustody&&effects==null)throw IOException("Original journal requires concrete effect custody; no legacy execution downgrade")
                 val records = image.jobs
                 val managed = image.managedInputs.map { it.afterRestart() }
                 // A persisted lookup is not a live consumer/producer or read-admission permit.
@@ -136,6 +162,12 @@ class DurableJobEngine private constructor(
                                     "Managed input consumer requires its original live issuer; no replay authority reconstructed"))
                         }
                     }
+                }
+                for(record in image.effects)if(!record.localRetirementConfirmed||!record.executionScopeJoined){
+                    val job=records.single{it.id==record.job};job.state=JobState.NEEDS_ATTENTION
+                    val item=job.items.single{it.snapshot.id==record.item}
+                    item.snapshot=item.snapshot.copy(state=ItemState.NEEDS_ATTENTION,failures=item.snapshot.failures+
+                        Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original remote effect retirement was unconfirmed; no live ownership reconstructed"))
                 }
                 for (job in records) {
                     var uncertain = false
@@ -179,11 +211,12 @@ class DurableJobEngine private constructor(
                         job.items.filter { it.snapshot.state !in settledItems }.forEach { it.snapshot = it.snapshot.copy(state = ItemState.CANCELLED) }
                     }
                 }
-                journal.save(JournalCodec.encodeImage(JobJournalImage(records, managed, image.disposedInputs)))
-                DurableJobEngine(registry, journal, policy, records, managed, factory, image.disposedInputs).also {
+                journal.save(JournalCodec.encodeImage(JobJournalImage(records, managed, image.disposedInputs,image.effects),if(effects!=null||image.effects.isNotEmpty())11 else 10))
+                DurableJobEngine(registry, journal, policy, records, managed, factory, image.disposedInputs,effects,image.effects).also {
                     opened = it
                     onOwnerOpened(it) // synchronous custody publication BEFORE native catalog/wake/return
                     it.managedController?.open()
+                    effects?.open(it.effectIssuer){actual->check(it.effectSession==null);it.effectSession=actual}
                     check(!it.closing.get() && !it.journalCloseConfirmed && it.worker.isActive) { "Original job owner was retired during opening" }
                     currentCoroutineContext().ensureActive() // cancellation can still race the wake
                     it.admissionEnabled = true; it.wake.trySend(Unit)
@@ -204,10 +237,11 @@ class DurableJobEngine private constructor(
         if (!permitClosingCapture || unusable) requireUsable()
         val canonical = records.mapValues { canonicalOperationRequest(it.value.request) }
         val addresses = addressKeys()
-        try { journal.save(JournalCodec.encodeImage(JobJournalImage(records.values.toList(), managedInputs.values.toList(), disposedInputs.toList()))) }
+        try { journal.save(JournalCodec.encodeImage(JobJournalImage(records.values.toList(), managedInputs.values.toList(), disposedInputs.toList(),effectRecords.values.toList()),if(effectFactory!=null||effectRecords.isNotEmpty())11 else 10)) }
         catch (e: Exception) { if (workerFailure == null) workerFailure = e; unusable = true; observedStreams.abortAll(); throw JournalFault(e) }
         committedRequests = canonical; confirmedAddresses = addresses
         confirmedDispositions = dispositionReceipts(managedInputs.values.toList(),disposedInputs)
+        confirmedEffects=effectRecords.values.toList()
         snapshots.value = records.mapValues { it.value.snapshot() }
     }
     private class JournalFault(cause: Throwable) : IOException("Job persistence failed", cause)
@@ -216,6 +250,7 @@ class DurableJobEngine private constructor(
     }
     private class Rejected(val failure: Failure) : Exception()
     private class Stop : Exception()
+    private class EffectReferencesHeld:IOException("Original effect references need typed settlement before journal close")
     private fun reject(code: FailureCode, message: String, location: Location? = null): Nothing = throw Rejected(Failure(code, message, location))
     private fun <T> Outcome<T>.value(): T = when (this) { is Outcome.Success -> value; is Outcome.Failed -> throw Rejected(failure) }
     private fun backend(location: Location) = registry.resolve(location).value()
@@ -581,21 +616,38 @@ class DurableJobEngine private constructor(
             Outcome.Success(CommittedAdmissionMatches(java.util.Collections.unmodifiableList(matches), false))
         }
     }
+    /** Stops admission and joins actual file work. The SAME journal/controller remains
+     * retained for typed transport settlement and durable effect metadata publication. */
+    suspend fun quiesceWorkAndJoin():Outcome<Unit>{
+        if(currentCoroutineContext()[EngineExecution]?.owner===effectIssuer||EngineExecution.onThread()?.owner===effectIssuer)
+            return Outcome.Failed(Failure(FailureCode.CONFLICT,"Job execution cannot join its own engine"))
+        managedController?.retirementRefusal()?.let{return Outcome.Failed(it)}
+        return withContext(NonCancellable+Dispatchers.IO){workStopping.withLock{
+            closing.set(true);observedStreams.abortAll();worker.cancelAndJoin();active.value=null
+            Outcome.Success(Unit)
+        }}
+    }
     /** Joins structured result capture before close; failed close is sticky, never retried as success. */
     suspend fun shutdown() {
+      if(currentCoroutineContext()[EngineExecution]?.owner===effectIssuer||EngineExecution.onThread()?.owner===effectIssuer)
+          throw IllegalStateException("Job execution cannot retire its own engine")
       managedController?.retirementRefusal()?.let { throw ManagedInputFailure(it) }
       withContext(NonCancellable + Dispatchers.IO) { shutdownMutex.withLock {
         if (journalCloseConfirmed) return@withLock
         shutdownFailure?.let { throw it }
         closing.set(true)
         try {
-            observedStreams.abortAll()
-            worker.cancelAndJoin(); active.value = null; scope.cancel()
+            quiesceWorkAndJoin().value()
             observedStreams.closeOutstanding()
             managedController?.closeAndJoin()?.value()
+            when(val effects=effectSession?.close(effectIssuer)){
+                is Outcome.Failed->if(effects.failure.code==FailureCode.CONFLICT)throw EffectReferencesHeld()else throw Rejected(effects.failure)
+                else->Unit
+            }
+            scope.cancel()
             unusable = true
             mutex.withLock { journal.close(); journalCloseConfirmed = true }
-        } catch (failure: Throwable) { shutdownFailure = failure; throw failure }
+        } catch (failure: Throwable) { if(failure !is EffectReferencesHeld)shutdownFailure = failure; throw failure }
     } } }
     private suspend fun running(job: WorkJob) {
         currentCoroutineContext().ensureActive()
@@ -626,6 +678,67 @@ class DurableJobEngine private constructor(
             item.intent = intent
         }
     }
+    /** Joined item execution, not a queue/fact inference. No producer receives the
+     * original positive JobUse automatically across an independent scope. */
+    private suspend fun <T> withEffectUnit(job:WorkJob,item:WorkItem,action:suspend()->T):T{
+        val actual=effectSession
+        if(actual==null)return withContext(EngineExecution(effectIssuer)){action()}
+        var use:JobEffectUse?=null;var execution:Job?=null;var primary:Throwable?=null
+        try{return coroutineScope{
+            execution=currentCoroutineContext()[Job]!!
+            val issued=actual.begin(effectIssuer,Any(),job.id,item.snapshot.id,execution!!)
+            use=issued;synchronized(effectState){pendingEffectUnits[issued]=execution!!} // BEFORE backend action/admission.
+            withContext(issued+EngineExecution(effectIssuer)){action()}
+        }}catch(error:Throwable){primary=error;throw error}
+        finally{
+            val issued=use
+            if(issued!=null)withContext(NonCancellable+EngineExecution(effectIssuer)){
+                try{
+                    publishEffectUnit(issued,checkNotNull(execution)) // Persisted but live local owners remain explicit Root custody, not byte-result failure.
+                    val older=synchronized(effectState){pendingEffectUnits.entries.filter{it.key!==issued&&it.value.isCompleted}.map{it.key to it.value}}
+                    for((previous,scope) in older)publishEffectUnit(previous,scope) // Unconfirmed results remain held; no transport retry.
+                }
+                catch(error:Throwable){if(primary==null)throw error else if(error!==primary)primary.addSuppressed(error)}
+            }
+        }
+    }
+    private suspend fun publishEffectUnit(use:JobEffectUse,execution:Job):Outcome<Unit> = effectPublication.withLock{
+        val actual=checkNotNull(effectSession)
+        val answer=actual.publish(effectIssuer,use,execution){facts->mutex.withLock{
+            for(value in facts){
+                val before=effectRecords[value.entry]
+                if(before!=null)require(before.copy(returnedAddress=value.returnedAddress,
+                    localRetirementConfirmed=value.localRetirementConfirmed,executionScopeJoined=value.executionScopeJoined)==value&&
+                    (before.returnedAddress==null||before.returnedAddress==value.returnedAddress)&&
+                    (!before.localRetirementConfirmed||value.localRetirementConfirmed)&&(!before.executionScopeJoined||value.executionScopeJoined))
+                else require(effectRecords.size<100_000)
+                effectRecords[value.entry]=value
+            }
+            commit(permitClosingCapture=true) // Actual native full-image acknowledgement BEFORE metadata callback.
+        }}
+        if(answer is Outcome.Success)synchronized(effectState){pendingEffectUnits.remove(use)}
+        answer
+    }
+    /** Metadata-only reconciliation of ORIGINAL retained units after actual transport
+     * settlement. It never repeats transport/effects or creates a fresh issuer. */
+    suspend fun reconcileJobEffects():Outcome<Unit>{
+        if(currentCoroutineContext()[EngineExecution]?.owner===effectIssuer||EngineExecution.onThread()?.owner===effectIssuer)
+            return Outcome.Failed(Failure(FailureCode.CONFLICT,"Job execution cannot publish its own outer custody"))
+        if(journalCloseConfirmed||unusable)return Outcome.Failed(Failure(FailureCode.IO,"Original effect journal is unavailable"))
+        return withContext(NonCancellable+Dispatchers.IO){
+            var held:Failure?=null
+            val original=synchronized(effectState){pendingEffectUnits.entries.map{it.key to it.value}}
+            for((use,actualScope) in original){
+                if(!actualScope.isCompleted){held=Failure(FailureCode.CONFLICT,"Original execution scope is still active");continue}
+                when(val result=publishEffectUnit(use,actualScope)){is Outcome.Failed->held=result.failure;is Outcome.Success->Unit}
+            }
+            held?.let{Outcome.Failed(it)}?:Outcome.Success(Unit)
+        }
+    }
+    suspend fun inspectJobEffects(id:JobId,limit:Int=100):Outcome<List<JobRemoteEffectRecord>> = mutex.withLock{
+        if(limit !in 1..1000)return@withLock Outcome.Failed(Failure(FailureCode.INVALID_INPUT,"Invalid effect history bound"))
+        Outcome.Success(java.util.Collections.unmodifiableList(confirmedEffects.filter{it.job==id}.take(limit)))
+    }
     private suspend fun execute(job: WorkJob) {
         if (job.plan != null) executeTree(job) else for ((index, item) in job.items.withIndex()) {
             try {
@@ -633,6 +746,7 @@ class DurableJobEngine private constructor(
                 if (item.snapshot.state in settledItems) continue
                 if (item.intent != null) reject(FailureCode.AMBIGUOUS_OUTCOME, "Unresolved mutation intent cannot be replayed", item.snapshot.source)
                 change { item.snapshot = item.snapshot.copy(state = ItemState.RUNNING) }
+                withEffectUnit(job,item){
                 when (val request = job.request) {
                     is OperationRequest.Create -> if (request.observedPath != null) observedExecutor.execute(job, item, index) else create(job, item, request)
                     is OperationRequest.Checksum -> checksum(job, item, request.sources[index], request.algorithm)
@@ -644,6 +758,7 @@ class DurableJobEngine private constructor(
                     is OperationRequest.SetOwner -> setOwner(job, item, request)
                     is OperationRequest.CreateLink -> createLink(job, item, request)
                     is OperationRequest.ReplaceContent -> if (request.observedPath != null) observedExecutor.execute(job, item, index) else replaceContent(job, item, request)
+                }
                 }
             } catch (e: Stop) { break }
               catch (e: ObservedPathYield) { break }
@@ -1166,13 +1281,16 @@ class DurableJobEngine private constructor(
             try {
                 if (item.intent != null) reject(FailureCode.AMBIGUOUS_OUTCOME, "Unresolved tree mutation intent cannot be replayed", node.source.location)
                 change { item.snapshot = item.snapshot.copy(state = ItemState.RUNNING) }
-                val source = plannedSource(job, node)
-                if (node.type == EntryType.DIRECTORY) sourceDirectory(job, node) else inspect(source)
+                val source = withEffectUnit(job,item){
+                    plannedSource(job,node).also{if(node.type==EntryType.DIRECTORY)sourceDirectory(job,node)else inspect(it)}
+                }
                 if (job.request is OperationRequest.Delete) {
                     for (child in plan.nodes.filter { it.parent == node.index }) executeNode(child)
-                    if (plan.nodes.any { it.parent == node.index && !job.items[it.index].sourceDeleted })
-                        reject(FailureCode.CHANGED, "Unfinished or retained descendant; directory deletion refused", source.location)
-                    delete(job, item, plannedSource(job, node))
+                    withEffectUnit(job,item){
+                        if (plan.nodes.any { it.parent == node.index && !job.items[it.index].sourceDeleted })
+                            reject(FailureCode.CHANGED, "Unfinished or retained descendant; directory deletion refused", source.location)
+                        delete(job, item, plannedSource(job, node))
+                    }
                     return
                 }
                 if (item.parentBinding == null) {
@@ -1183,25 +1301,29 @@ class DurableJobEngine private constructor(
                 val options = when (val request = job.request) { is OperationRequest.Copy -> request.options; is OperationRequest.Move -> request.options; else -> error("Not a tree transfer") }
                 val move = job.request is OperationRequest.Move
                 when (node.type) {
-                    EntryType.REGULAR_FILE -> transfer(job, item, source, parent, options, move)
-                    EntryType.SYMBOLIC_LINK -> transferLink(job, item, node, parent, options, move)
+                    EntryType.REGULAR_FILE -> withEffectUnit(job,item){transfer(job, item, source, parent, options, move)}
+                    EntryType.SYMBOLIC_LINK -> withEffectUnit(job,item){transferLink(job, item, node, parent, options, move)}
                     EntryType.DIRECTORY -> {
-                        if (item.name == null) change { item.name = node.rawName }
-                        if (item.result == null) {
-                            destination(job, item, source, parent)
-                            if (item.replacement != null) reject(FailureCode.UNSUPPORTED, "Directory replacement/merge is not implemented; choose Skip or KeepBoth", parent)
-                            beginDirect(job, item, "CREATE_DIRECTORY")
-                            val receipt = backend(parent).create(outputBinding(job, item, parent), item.name!!, CreationKind.DIRECTORY, job.guarantee).value()
-                            val created = receipt.observed ?: reject(FailureCode.AMBIGUOUS_OUTCOME, "Created directory has no identity")
-                            if (receipt.guarantee != job.guarantee || created.metadata.type.valueOrNull() != EntryType.DIRECTORY || created.evidence.objectToken == null)
-                                reject(FailureCode.AMBIGUOUS_OUTCOME, "Created directory result is unconfirmed")
-                            change { item.intent = null; item.result = ObservedObject(created.location, created.evidence); item.durability = receipt.durability; item.snapshot = item.snapshot.copy(destination = created.location) }
+                        withEffectUnit(job,item){
+                            if (item.name == null) change { item.name = node.rawName }
+                            if (item.result == null) {
+                                destination(job, item, source, parent)
+                                if (item.replacement != null) reject(FailureCode.UNSUPPORTED, "Directory replacement/merge is not implemented; choose Skip or KeepBoth", parent)
+                                beginDirect(job, item, "CREATE_DIRECTORY")
+                                val receipt = backend(parent).create(outputBinding(job, item, parent), item.name!!, CreationKind.DIRECTORY, job.guarantee).value()
+                                val created = receipt.observed ?: reject(FailureCode.AMBIGUOUS_OUTCOME, "Created directory has no identity")
+                                if (receipt.guarantee != job.guarantee || created.metadata.type.valueOrNull() != EntryType.DIRECTORY || created.evidence.objectToken == null)
+                                    reject(FailureCode.AMBIGUOUS_OUTCOME, "Created directory result is unconfirmed")
+                                change { item.intent = null; item.result = ObservedObject(created.location, created.evidence); item.durability = receipt.durability; item.snapshot = item.snapshot.copy(destination = created.location) }
+                            }
+                            validateBinding(createdBinding(item))
                         }
-                        validateBinding(createdBinding(item))
                         for (child in plan.nodes.filter { it.parent == node.index }) executeNode(child)
-                        if (plan.nodes.any { it.parent == node.index && job.items[it.index].snapshot.state !in settledItems })
-                            reject(FailureCode.CHANGED, "Descendant needs attention; source directory retained", source.location)
-                        finalizeDirectory(job, item, node, options, move)
+                        withEffectUnit(job,item){
+                            if (plan.nodes.any { it.parent == node.index && job.items[it.index].snapshot.state !in settledItems })
+                                reject(FailureCode.CHANGED, "Descendant needs attention; source directory retained", source.location)
+                            finalizeDirectory(job, item, node, options, move)
+                        }
                     }
                     else -> reject(FailureCode.UNSUPPORTED, "Unsupported planned node")
                 }
