@@ -21,12 +21,16 @@ data class JobPolicy(val mutationGuarantee: MutationGuarantee = MutationGuarante
 class DurableJobEngine private constructor(
     private val registry: BackendRegistry, private val journal: JobJournal, private val policy: JobPolicy,
     initial: List<WorkJob>, initialInputs: List<ManagedInputRecord> = emptyList(),
+    managedFactory: ManagedInputFactory? = null,
 ) : JobControlPort {
     private val mutex = Mutex()
     private val records = initial.map { it.copy(request = canonicalOperationRequest(it.request)) }.associateByTo(linkedMapOf()) { it.id }
     private val managedInputs = initialInputs.associateByTo(linkedMapOf()) { it.ref }
     private val snapshots = MutableStateFlow(records.mapValues { it.value.snapshot() })
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val managedController = managedFactory?.let {
+        ManagedInputController(it, journal, managedInputs, scope, ::change)
+    }
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private val active = MutableStateFlow<JobId?>(null)
     private val closing = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -84,7 +88,14 @@ class DurableJobEngine private constructor(
     }
     companion object {
         suspend fun open(registry: BackendRegistry, journal: JobJournal, policy: JobPolicy = JobPolicy(),
-            onOwnerOpened: (DurableJobEngine) -> Unit = {}): DurableJobEngine {
+            onOwnerOpened: (DurableJobEngine) -> Unit = {}): DurableJobEngine =
+            openActual(registry, journal, policy, null, onOwnerOpened)
+        suspend fun openManaged(registry: BackendRegistry, journal: JobJournal, factory: ManagedInputFactory,
+            policy: JobPolicy = JobPolicy(), onOwnerOpened: (DurableJobEngine) -> Unit = {}): DurableJobEngine =
+            openActual(registry, journal, policy, factory, onOwnerOpened)
+        private suspend fun openActual(registry: BackendRegistry, journal: JobJournal, policy: JobPolicy,
+            factory: ManagedInputFactory?, onOwnerOpened: (DurableJobEngine) -> Unit): DurableJobEngine {
+            factory?.requireJournal(journal) // No caller-implemented forwarding/membership assertion.
             var opened: DurableJobEngine? = null
             var cleanupAttempted = false
             suspend fun cleanup(primary: Throwable) {
@@ -155,9 +166,10 @@ class DurableJobEngine private constructor(
                     }
                 }
                 journal.save(JournalCodec.encodeImage(JobJournalImage(records, managed)))
-                DurableJobEngine(registry, journal, policy, records, managed).also {
+                DurableJobEngine(registry, journal, policy, records, managed, factory).also {
                     opened = it
-                    onOwnerOpened(it) // synchronous custody publication BEFORE wake/return
+                    onOwnerOpened(it) // synchronous custody publication BEFORE native catalog/wake/return
+                    it.managedController?.open()
                     currentCoroutineContext().ensureActive() // cancellation can still race the wake
                     it.admissionEnabled = true; it.wake.trySend(Unit)
                 }
@@ -197,11 +209,29 @@ class DurableJobEngine private constructor(
     private suspend fun <T> port(action: suspend () -> T): Outcome<T> = try {
         if (unusable || closing.get() || !admissionEnabled || !worker.isActive) reject(FailureCode.IO, "Job engine is closed or persistence failed; reopen journal")
         Outcome.Success(action())
-    } catch (e: Rejected) { Outcome.Failed(e.failure) }
+    } catch (e: ManagedInputFailure) { Outcome.Failed(e.failure) }
+      catch (e: Rejected) { Outcome.Failed(e.failure) }
       catch (e: ObservedPathFailure) { Outcome.Failed(e.failure) }
       catch (e: IOException) { Outcome.Failed(Failure(FailureCode.IO, "Job journal unavailable")) }
       catch (_: IllegalArgumentException) { Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Invalid job request or binding")) }
 
+    override suspend fun prepareManagedInput(bytes: ByteArray, retain: (ManagedInputPreparation) -> Unit): Outcome<PreparedManagedInput> = port {
+        val actual = managedController ?: reject(FailureCode.UNSUPPORTED, "Actual native managed catalog is not installed")
+        actual.prepare(bytes, retain)
+    }
+    override suspend fun managedInputs(): Outcome<List<ManagedInputStatus>> = mutex.withLock {
+        val live = managedController?.inspection().orEmpty().associateBy { it.ref }
+        val facts = managedInputs.values.map { original -> live[original.ref] ?: ManagedInputStatus(original.ref,
+            when (original.phase) {
+                ManagedInputPhase.PRODUCING -> ManagedPreparationPhase.PRODUCING
+                ManagedInputPhase.SEALED -> ManagedPreparationPhase.SEALED
+                ManagedInputPhase.CLAIMED, ManagedInputPhase.SETTLED -> ManagedPreparationPhase.CLAIMED
+                ManagedInputPhase.FROZEN, ManagedInputPhase.DISPOSING, ManagedInputPhase.DISPOSED -> ManagedPreparationPhase.FROZEN
+                ManagedInputPhase.UNKNOWN -> ManagedPreparationPhase.UNKNOWN
+            }, original.sha256, original.sizeBytes)
+        } + live.values.filter { it.ref !in managedInputs }
+        Outcome.Success(java.util.Collections.unmodifiableList(facts))
+    }
     override suspend fun submit(request: OperationRequest): Outcome<JobId> {
         val capture = currentCoroutineContext()[JobAdmissionCapture]
         var frozen: OperationRequest? = null
@@ -454,7 +484,9 @@ class DurableJobEngine private constructor(
         }
     }
     /** Joins structured result capture before close; failed close is sticky, never retried as success. */
-    suspend fun shutdown() = withContext(NonCancellable + Dispatchers.IO) { shutdownMutex.withLock {
+    suspend fun shutdown() {
+      managedController?.retirementRefusal()?.let { throw ManagedInputFailure(it) }
+      withContext(NonCancellable + Dispatchers.IO) { shutdownMutex.withLock {
         if (journalCloseConfirmed) return@withLock
         shutdownFailure?.let { throw it }
         closing.set(true)
@@ -462,9 +494,10 @@ class DurableJobEngine private constructor(
             observedStreams.abortAll()
             worker.cancelAndJoin(); active.value = null; scope.cancel(); unusable = true
             observedStreams.closeOutstanding()
+            managedController?.closeAndJoin()?.value()
             mutex.withLock { journal.close(); journalCloseConfirmed = true }
         } catch (failure: Throwable) { shutdownFailure = failure; throw failure }
-    } }
+    } } }
     private suspend fun running(job: WorkJob) {
         currentCoroutineContext().ensureActive()
         mutex.withLock { requireUsable(); if (job.state != JobState.RUNNING) throw Stop() }

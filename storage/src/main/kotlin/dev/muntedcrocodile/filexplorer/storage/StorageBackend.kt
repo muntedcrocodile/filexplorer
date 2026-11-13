@@ -172,6 +172,12 @@ class BackendRegistry(backends: List<StorageBackend>) {
 /** Injectable durable engine port. No fake queue/IDs or successful no-op controls. */
 interface JobControlPort {
     suspend fun submit(request: OperationRequest): Outcome<JobId>
+    suspend fun prepareManagedInput(bytes: ByteArray, retain: (ManagedInputPreparation) -> Unit): Outcome<PreparedManagedInput> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Managed input preparation unavailable"))
+    suspend fun submitManagedInput(request: OperationRequest, admission: ManagedInputAdmission): Outcome<JobId> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Managed input admission unavailable"))
+    suspend fun managedInputs(): Outcome<List<ManagedInputStatus>> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Managed input inspection unavailable"))
     suspend fun observe(id: JobId, emit: suspend (JobSnapshot) -> Unit): Outcome<Unit>
     suspend fun jobs(): Outcome<List<JobSnapshot>>
     suspend fun control(id: JobId, control: JobControl): Outcome<Unit>

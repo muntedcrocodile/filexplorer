@@ -48,6 +48,14 @@ interface FileWorkspace {
     suspend fun openReadObserved(request: ObservedReadRequest, retain: (OwnedObservedRead) -> Unit): Outcome<Unit> =
         Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Owned observed read is not implemented"))
     suspend fun submit(request: OperationRequest): Outcome<JobId>
+    /** Capture the actual preparation before private journal/native IO. The issuer owns a
+     * bounded copy before dispatch; discarded delivery remains discoverable by ref. */
+    suspend fun prepareManagedInput(bytes: ByteArray, retain: (ManagedInputPreparation) -> Unit): Outcome<PreparedManagedInput> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Managed input preparation unavailable"))
+    suspend fun submitManagedInput(request: OperationRequest, admission: ManagedInputAdmission): Outcome<JobId> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Managed input admission unavailable"))
+    suspend fun managedInputs(): Outcome<List<ManagedInputStatus>> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Managed input inspection unavailable"))
     /** Emits the current durable snapshot first, then changes until terminal state/cancellation. */
     suspend fun observeJob(id: JobId, emit: suspend (JobSnapshot) -> Unit): Outcome<Unit>
     suspend fun jobs(): Outcome<List<JobSnapshot>>

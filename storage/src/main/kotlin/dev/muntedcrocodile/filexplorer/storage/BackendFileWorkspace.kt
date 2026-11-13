@@ -17,6 +17,18 @@ class BackendFileWorkspace(
                 is Outcome.Success -> block(backend.value)
             }
         }
+    override suspend fun prepareManagedInput(bytes: ByteArray, retain: (ManagedInputPreparation) -> Unit): Outcome<PreparedManagedInput> {
+        if (bytes.size > 32 * 1024 * 1024) return Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Private input exceeds preparation bound"))
+        val owned = bytes.copyOf() // BEFORE first dispatch; never retain the caller's array.
+        return try { withContext(io) { jobPort.prepareManagedInput(owned, retain) } } finally { owned.fill(0) }
+    }
+    override suspend fun submitManagedInput(request: OperationRequest, admission: ManagedInputAdmission): Outcome<JobId> {
+        val owned = try { request.freezeObservedPath() }
+        catch (_: IllegalArgumentException) { return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Invalid bounded managed request")) }
+        catch (_: java.util.ConcurrentModificationException) { return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Managed choice changed while being copied")) }
+        return withContext(io) { jobPort.submitManagedInput(owned, admission) }
+    }
+    override suspend fun managedInputs() = withContext(io) { jobPort.managedInputs() }
     override suspend fun inspect(location: Location) = dispatch(location) { it.inspect(location) }
     override suspend fun capabilities(location: Location) = dispatch(location) { it.capabilities(location) }
     override suspend fun parent(location: Location) = dispatch(location) { it.parent(location) }

@@ -40,9 +40,10 @@ class OwnedFileJobJournal private constructor(private val member: PrivateIoMembe
     private var actualBinding: PrivateIoStoreBinding? = null
     val opening = OwnedFileJobJournalOpening(this)
     val binding: PrivateIoStoreBinding get() = synchronized(state) { checkNotNull(actualBinding) }
-    fun managedInputs(context: LocalStrictEvidenceContext): ManagedInputFactory = synchronized(state) {
+    fun managedInputs(context: LocalStrictEvidenceContext,
+        retainSession: (ManagedContentCatalogSession) -> Unit = {}): ManagedInputFactory = synchronized(state) {
         check(phase == OwnedFileJournalPhase.READY && !poisoned)
-        ManagedInputFactory(this, member, context)
+        ManagedInputFactory(this, member, context, retainSession)
     }
     internal fun acceptsManagedInputFactory(factory: ManagedInputFactory): Boolean = synchronized(state) {
         phase == OwnedFileJournalPhase.READY && !poisoned && factory.belongsTo(this)
