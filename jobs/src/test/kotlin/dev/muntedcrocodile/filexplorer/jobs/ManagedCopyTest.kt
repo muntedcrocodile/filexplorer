@@ -29,9 +29,13 @@ class ManagedCopyTest {
         val remote=OwnedInterpretedDiskBackend(disk)
         var selected:StorageBackend?=null
         var genericCalls=0
+        var beforePrivateRead:(suspend ()->Unit)?=null
         val local=object:StorageBackend by LocalStorageBackend(){
             override fun supportsPrivateOwnedStrictRead()=selected?.supportsPrivateOwnedStrictRead()==true
-            override suspend fun openReadPrivateOwnedStrict(request:StrictReadRequest,admission:PrivateReadAdmission,retain:(OwnedStrictRead)->Unit)=checkNotNull(selected).openReadPrivateOwnedStrict(request,admission,retain)
+            override suspend fun openReadPrivateOwnedStrict(request:StrictReadRequest,admission:PrivateReadAdmission,retain:(OwnedStrictRead)->Unit):Outcome<Unit>{
+                beforePrivateRead?.invoke()
+                return checkNotNull(selected).openReadPrivateOwnedStrict(request,admission,retain)
+            }
             override suspend fun inspect(location:Location):Outcome<DirectoryEntry>{genericCalls++;return checkNotNull(selected).inspect(location)}
             override suspend fun openRead(location:Location,expected:ObjectEvidence?,offset:Long):Outcome<ContentReader>{genericCalls++;return checkNotNull(selected).openRead(location,expected,offset)}
         }
@@ -101,6 +105,40 @@ class ManagedCopyTest {
             assertFalse(result.items.single().checkpoint!!.sourceDeletionConfirmed)
             assertTrue(f.engine.submitManagedInput(request,prepared) is Outcome.Failed)
             assertEquals(1,f.engine.jobs().ok().size)
+        }catch(primary:Throwable){try{f.close()}catch(cleanup:Throwable){primary.addSuppressed(cleanup)};throw primary}
+        f.close()
+    }
+    @Test fun recoveryJoinsOriginalSourceTaskAndRefusesNakedNonCancellableSelfJoinBeforeCustodyMutex()=runBlocking {
+        val f=Fixture();f.open()
+        try{
+            val bytes="original Native source 界".toByteArray()
+            val source=f.archive.createArchiveOutput("recovery source",bytes.size.toLong(),maxBorrowBytes=bytes.size+1L){f.source=it}
+            source.write(bytes);val seal=source.seal()
+            val entered=CompletableDeferred<Unit>();val release=CompletableDeferred<Unit>()
+            var actual:ManagedInputPreparation?=null;var recovered:PreparedManagedInput?=null
+            f.beforePrivateRead={
+                // Original producer is already executing; even a fresh runBlocking(NC)
+                // must see its thread-bound negative dependency before taking the mutex.
+                runBlocking(NonCancellable){
+                    val self=f.engine.recoverPreparedManagedInput(checkNotNull(actual)){fail("Own producer recovered itself")}
+                    assertEquals(FailureCode.CONFLICT,(self as Outcome.Failed).failure.code)
+                }
+                entered.complete(Unit);release.await()
+            }
+            val preparing=async{f.engine.prepareManagedInputFrom(StrictReadRequest(seal.source,bytes.size+1L),source.borrowReadAdmission(bytes.size+1L)){actual=it}.ok()}
+            try{
+                withTimeout(5000){entered.await()}
+                val recoveryEntered=CompletableDeferred<Unit>()
+                val recovering=async{recoveryEntered.complete(Unit);f.engine.recoverPreparedManagedInput(checkNotNull(actual)){recovered=it}}
+                recoveryEntered.await();yield();assertFalse(recovering.isCompleted)
+                release.complete(Unit)
+                val prepared=withTimeout(5000){preparing.await()}
+                assertTrue(withTimeout(5000){recovering.await()} is Outcome.Success)
+                assertSame(actual,prepared);assertSame(prepared,recovered)
+                assertEquals(seal.sha256,recovered!!.seal.sha256)
+                assertEquals(1,JournalCodec.decodeImage(f.journal.load()!!).managedInputs.size)
+                assertTrue(f.engine.jobs().ok().isEmpty());assertEquals(0,f.genericCalls)
+            }finally{release.complete(Unit);preparing.cancelAndJoin()}
         }catch(primary:Throwable){try{f.close()}catch(cleanup:Throwable){primary.addSuppressed(cleanup)};throw primary}
         f.close()
     }

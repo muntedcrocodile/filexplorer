@@ -400,6 +400,41 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
             throw primary
         }
     }
+    suspend fun recoverPrepared(original:ManagedInputPreparation,retain:(PreparedManagedInput)->Unit) {
+        retirementRefusal()?.let{throw ManagedInputFailure(Failure(FailureCode.CONFLICT,it.message))}
+        currentCoroutineContext().ensureActive()
+        val (input,task)=synchronized(monitor) {
+            val input=original as? ManagedInputController.Preparation
+                ?:throw ManagedInputFailure(Failure(FailureCode.INVALID_INPUT,"Foreign original preparation"))
+            if(stopped||!preparations.containsKey(input))
+                throw ManagedInputFailure(Failure(FailureCode.CHANGED,"Original preparation is unavailable"))
+            if(input.selecting||input.dispositionReserved||input.dispositionTask!=null||input.claimTask!=null||input.consumer!=null||
+                input.taskAllocationUnknown||input.abortRequested||input.failure!=null)
+                throw ManagedInputFailure(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original preparation is busy, admitted or uncertain"))
+            val task=input.task?:throw ManagedInputFailure(Failure(FailureCode.CONFLICT,"Original preparation task is not yet captured"))
+            input.selecting=true // Same admission/disposition reservation; no new Native work.
+            input to task
+        }
+        try {
+            withContext(NonCancellable) {
+                task.join() // Cancellation of result delivery is not a producer/resource ACK.
+                check(task.isCompleted)
+                synchronized(monitor) {
+                    if(!preparations.containsKey(input)||input.phase!=ManagedPreparationPhase.SEALED||input.failure!=null||
+                        input.abortRequested||input.task!==task||input.committedSeal==null||rows[input.ref]?.phase!=ManagedInputPhase.SEALED)
+                        throw ManagedInputFailure(Failure(FailureCode.CHANGED,"Original successful sealed preparation is unavailable"))
+                }
+                // committedSeal was captured only after actual Native seal AND the
+                // original durable SEALED save. No public phase or cancelled-task
+                // status substitutes for that positive private acknowledgement.
+                val seal=inspectPrepared(input) // Actual retained producer/held evidence, never a refreshed seal.
+                check(seal===input.committedSeal)
+                retain(input) // Original capability captured outside all owner/journal monitors BEFORE return.
+            }
+        } finally {
+            synchronized(monitor){input.selecting=false}
+        }
+    }
     fun inspectPrepared(admission: ManagedInputAdmission): ManagedInputSeal {
         val actual = synchronized(monitor) {
             val original = admission as? ManagedInputController.Preparation

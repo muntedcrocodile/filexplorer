@@ -39,6 +39,11 @@ interface DraftStore : Closeable {
     /** Separate retained preparation seam. Legacy stage is never assumed delivery-safe. */
     suspend fun stageOwned(bytes: ByteArray, retain: (OwnedEditorInput) -> Unit): PrivateEditorInput =
         fail(FailureCode.UNSUPPORTED, "Owned private editor staging unavailable")
+    /** SAME original store owner only. The issuer must join its original preparation
+     * and validate original pre-stage bytes/hash before publishing the existing input.
+     * No facts-only lookup, authority ledger, submit, retry or disposal is implied. */
+    suspend fun recoverOwnedInput(original:OwnedEditorInput,retain:(PrivateEditorInput)->Unit):Outcome<Unit> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original owned editor preparation recovery unavailable"))
     /** Original live catalog-issued value only. Persisted IDs/paths cannot reconstruct it. */
     fun managedInput(input: PrivateEditorInput): PreparedManagedInput? = null
     fun inputPreparations(): List<EditorInputSnapshot> = emptyList()

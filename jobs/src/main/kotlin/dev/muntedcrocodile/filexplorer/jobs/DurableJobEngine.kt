@@ -355,6 +355,14 @@ class DurableJobEngine private constructor(
         val actual=managedController?:reject(FailureCode.UNSUPPORTED,"Original native managed catalog unavailable")
         actual.prepareFrom(request,admission,registry,retain)
     }
+    override suspend fun recoverPreparedManagedInput(original:ManagedInputPreparation,
+        retain:(PreparedManagedInput)->Unit):Outcome<Unit> {
+        val actual=managedController?:return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original native managed catalog unavailable"))
+        // Refuse own task BEFORE the custody mutex or NC: an external recovery may
+        // already hold that mutex while waiting for this very producer to complete.
+        actual.retirementRefusal()?.let{return Outcome.Failed(Failure(FailureCode.CONFLICT,it.message))}
+        return custodyPort { actual.recoverPrepared(original,retain) }
+    }
     override suspend fun managedInputs(): Outcome<List<ManagedInputStatus>> = mutex.withLock {
         val live = managedController?.inspection().orEmpty().associateBy { it.ref }
         val facts = managedInputs.values.map { original -> live[original.ref] ?: ManagedInputStatus(original.ref,
