@@ -155,4 +155,51 @@ class NativeLocalIoTest{
    assertTrue(f.gate.closeAndJoin() is Outcome.Failed)
   }finally{release.countDown()}
  }}
+ @Test fun genericReaderUsesActualBytesOffsetCapAndNoSemanticReceipt()=runBlocking{fixture{f->
+  val path=f.public.resolve("live");Files.write(path,byteArrayOf(1,2,3,4));var reader:NativeLocalReader?=null
+  f.io.openRead(path.loc(),null,1,NativeLocalReadBounds(4)){reader=it}.ok()
+  val facts=f.io.inspectOwnedIo().ok().entries.single();assertEquals(OwnedIoOperation.READ,facts.operation);assertNull(facts.strictRead);assertNull(facts.read);assertNull(facts.source)
+  val buffer=ByteArray(20);assertEquals(3,reader!!.read(buffer));assertArrayEquals(byteArrayOf(2,3,4),buffer.copyOf(3));assertEquals(-1,reader!!.read(buffer));assertEquals(2L,reader!!.progress().readCalls)
+  reader!!.closeAndJoin().ok();assertTrue(f.io.inspectOwnedIo().ok().entries.isEmpty())
+  f.io.openRead(path.loc(),null,0,NativeLocalReadBounds(4)){reader=it}.ok();assertEquals(4,reader!!.read(buffer));assertFalse(reader!!.progress().eofObserved)
+  try{reader!!.read(buffer);fail()}catch(_:java.io.IOException){};assertTrue(reader!!.snapshot().closed)
+  assertTrue(f.io.openRead(path.loc(),null,0,NativeLocalReadBounds(0)){fail()} is Outcome.Failed)
+  Files.write(path,byteArrayOf());f.io.openRead(path.loc(),null,0,NativeLocalReadBounds(1)){reader=it}.ok()
+  assertEquals(-1,reader!!.read(buffer));assertEquals(1L,reader!!.progress().readCalls);reader!!.close()
+ }}
+ @Test fun genericReadNeverDropsExpectedFactsPrivateBarrierOrUnknownFilesystemDenial()=runBlocking{fixture{f->
+  val path=f.public.resolve("live");Files.write(path,byteArrayOf(1));val original=f.io.inspect(path.loc()){}.ok();Files.write(path,byteArrayOf(2,3))
+  var opens=-1L
+  assertTrue(f.io.openReadOwned(path.loc(),original.evidence,0,NativeLocalReadBounds(10),{}){slot->val v=LongArray(3);nativeResult(NativePrivateIo.userFacts0(slot,v));opens=v[1];NativePrivateIo.closeSlot0(slot)} is Outcome.Failed)
+  assertEquals(0L,opens)
+  Files.createLink(f.public.resolve("alias"),f.root.resolve("private/owner.lock"))
+  assertTrue(f.io.openRead(f.public.resolve("alias").loc(),null,0,NativeLocalReadBounds(10)){} is Outcome.Failed)
+  var reader:NativeLocalReader?=null
+  assertTrue(f.io.openRead(Path.of("/proc/version").loc(),null,0,NativeLocalReadBounds(4096)){reader=it} is Outcome.Failed)
+  f.io.openRead(path.loc(),null,0,NativeLocalReadBounds(10)){reader=it}.ok();Files.write(path,byteArrayOf(9,8))
+  val bytes=ByteArray(2);assertEquals(2,reader!!.read(bytes));assertArrayEquals(byteArrayOf(9,8),bytes);reader!!.closeAndJoin().ok()
+ }}
+ @Test fun genericReadersShareRead32AndOriginalRootJoinsAllWithoutNewQuota()=runBlocking{fixture{f->
+  val path=f.public.resolve("live");Files.write(path,byteArrayOf(1));val e=f.io.inspect(path.loc()){}.ok();val readers=ArrayList<NativeLocalReader>()
+  repeat(32){f.io.openRead(path.loc(),null,0,NativeLocalReadBounds(2)){readers+=it}.ok()}
+  assertTrue(f.io.openStrict(StrictReadRequest(SourceObject(e.location,e.evidence),2)){fail()} is Outcome.Failed)
+  assertTrue(f.io.openRead(path.loc(),null,0,NativeLocalReadBounds(2)){fail()} is Outcome.Failed)
+  f.io.closeAndJoin().ok();assertTrue(f.io.inspectOwnedIo().ok().entries.isEmpty());for(reader in readers){assertTrue(reader.snapshot().closed);reader.closeAndJoin().ok()}
+ }}
+ @Test fun genericAcquisitionCancelledDeliveryAndRawCloseFaultKeepActualCustody()=runBlocking{
+  fixture{f->val path=f.public.resolve("file");Files.write(path,byteArrayOf(1));var reader:NativeLocalReader?=null
+   val entered=CountDownLatch(1);val release=CountDownLatch(1);val caller=Caller()
+   val task=async(caller){f.io.openReadOwned(path.loc(),null,0,NativeLocalReadBounds(2),{reader=it},beforeAcquire={entered.countDown();check(release.await(5,TimeUnit.SECONDS))})}
+   try{caller.next().run();assertTrue(entered.await(5,TimeUnit.SECONDS));release.countDown();val delivery=caller.next();task.cancel();delivery.run()
+    while(!task.isCompleted)caller.next().run();try{task.await();fail()}catch(_:CancellationException){}
+    reader!!.closeAndJoin().ok();assertTrue(f.io.inspectOwnedIo().ok().entries.isEmpty())
+   }finally{release.countDown()}
+  }
+  for(after in listOf(false,true))fixture{f->val path=f.public.resolve("file");Files.write(path,byteArrayOf(1));var reader:NativeLocalReader?=null;var attempts=0
+   f.io.openReadOwned(path.loc(),null,0,NativeLocalReadBounds(2),{reader=it}){slot->attempts++;f.cleanup+=slot;if(after)nativeResult(NativePrivateIo.closeSlot0(slot));5}.ok()
+   assertTrue(reader!!.closeAndJoin() is Outcome.Failed);assertTrue(reader!!.closeAndJoin() is Outcome.Failed);assertEquals(1,attempts)
+   assertEquals(ObservedReadState.CLOSE_FAILED,f.io.inspectOwnedIo().ok().entries.single().phase)
+   assertTrue(f.gate.closeAndJoin() is Outcome.Failed)
+  }
+ }
 }

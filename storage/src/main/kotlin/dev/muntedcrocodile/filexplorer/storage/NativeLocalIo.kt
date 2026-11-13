@@ -30,10 +30,10 @@ class NativeLocalIo private constructor(internal val gate:PrivateIoGate,internal
             synchronized(gate.monitor){check(!actual.stopped);gate.retainNativeLocal(actual,context);actual.active=true};return actual
         }
     }
-    private fun reserveOpening():Outcome<OwnedIoRegistry.Slot> = synchronized(gate.monitor){
+    private fun reserveOpening(operation:OwnedIoOperation=OwnedIoOperation.OTHER):Outcome<OwnedIoRegistry.Slot> = synchronized(gate.monitor){
         if(!active||stopped)return unavailable()
         try{gate.requireEvidence(context)}catch(_:IllegalStateException){return unavailable()}
-        reads.reserve(OwnedIoOperation.OTHER)
+        reads.reserve(operation)
     }
     internal fun attach(actual:NativeLocalOpening,slot:OwnedIoRegistry.Slot,location:Location.Local)=synchronized(gate.monitor){
         gate.requireEvidence(context);check(active&&!stopped&&operations.size<64);operations[actual]=Unit
@@ -41,7 +41,25 @@ class NativeLocalIo private constructor(internal val gate:PrivateIoGate,internal
     }
     internal fun retireSlot(slot:OwnedIoRegistry.Slot)=reads.closed(slot)
     internal fun retire(actual:NativeLocalOpening)=synchronized(gate.monitor){check(operations.remove(actual)!=null)}
+    suspend fun openRead(location:Location.Local,expected:ObjectEvidence?,offsetBytes:Long,bounds:NativeLocalReadBounds,
+        retain:(NativeLocalReader)->Unit):Outcome<Unit> = openReadOwned(location,expected,offsetBytes,bounds,retain)
+    internal suspend fun openReadOwned(location:Location.Local,expected:ObjectEvidence?,offsetBytes:Long,bounds:NativeLocalReadBounds,
+        retain:(NativeLocalReader)->Unit,beforeAcquire:()->Unit={},closeActual:(Long)->Int=NativePrivateIo::closeSlot0):Outcome<Unit>{
+        require(offsetBytes>=0);val bytes=userPathBytes(location.navigationPath.value);val frozen=expected?.copy();val limits=bounds.copy()
+        if(limits.maxObservedBytes==0L)return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Native read cap zero; no acquisition"))
+        val slot=when(val r=reserveOpening(OwnedIoOperation.READ)){is Outcome.Success->r.value;is Outcome.Failed->return r}
+        val owner=NativeLocalReader(this,slot,location,frozen,offsetBytes,limits,closeActual)
+        try{retain(owner);owner.acquire(bytes,beforeAcquire);return Outcome.Success(Unit)}catch(primary:Throwable){return owner.failed(primary)}
+    }
     suspend fun inspect(location:Location.Local,retain:(NativeLocalOpening)->Unit):Outcome<DirectoryEntry> = inspectOwned(location,retain)
+    internal suspend fun readSupported(location:Location.Local):Outcome<Boolean>{
+        val bytes=userPathBytes(location.navigationPath.value)
+        val slot=when(val r=reserveOpening()){is Outcome.Success->r.value;is Outcome.Failed->return r}
+        val owner=NativeLocalOpening(this,slot,location)
+        try{val supported=owner.perform{val r=owner.resource();nativeResult(NativePrivateIo.userMetadata0(r.token,bytes));NativePrivateIo.userReadPolicy0(r.token)==0}
+            return when(val closed=owner.closeAndJoin()){is Outcome.Success->Outcome.Success(supported);is Outcome.Failed->closed}
+        }catch(primary:Throwable){return owner.failed(primary)}
+    }
     internal suspend fun inspectOwned(location:Location.Local,retain:(NativeLocalOpening)->Unit,beforeMetadata:()->Unit={},closeActual:(Long)->Int=NativePrivateIo::closeSlot0):Outcome<DirectoryEntry>{
         val bytes=userPathBytes(location.navigationPath.value) // before dispatch/holder; no FS
         val slot=when(val r=reserveOpening()){is Outcome.Success->r.value;is Outcome.Failed->return r}
@@ -168,7 +186,7 @@ open class NativeLocalOpening internal constructor(internal val issuer:NativeLoc
     private class Marker(val owner:NativeLocalOpening):AbstractCoroutineContextElement(Key),NegativeRetirementContext{companion object Key:CoroutineContext.Key<Marker>}
     init{issuer.attach(this,slot,location)}
     fun snapshot()=NativeLocalOpeningSnapshot(closed,failure!=null,observed)
-    internal fun custody(slot:OwnedIoRegistry.Slot,location:Location.Local)=OwnedIoCustodyFact(slot.id,"android-local-v1",OwnedIoOperation.OTHER,
+    internal fun custody(slot:OwnedIoRegistry.Slot,location:Location.Local)=OwnedIoCustodyFact(slot.id,"android-local-v1",slot.operation,
         null,null,null,null,location,when{
             cleanupFailure!=null->ObservedReadState.CLOSE_FAILED
             closed->ObservedReadState.CLOSED

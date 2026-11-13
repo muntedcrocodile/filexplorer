@@ -44,7 +44,7 @@ class NativeUserLocalBackendTest{
   f.files.openReadStrict(StrictReadRequest(SourceObject(entry.location,entry.evidence),100)){reader=it}.ok()
   val bytes=ByteArray(100);val n=reader!!.read(bytes);assertArrayEquals("actual:界-😀".toByteArray(),bytes.copyOf(n));assertEquals(-1,reader!!.read(bytes))
   assertTrue(reader!!.finish().ok().eofObserved);reader!!.closeAndJoin().ok()
-  assertTrue(f.files.openRead(entry.location,entry.evidence) is Outcome.Failed)
+  val generic=f.files.openRead(entry.location,entry.evidence).ok();assertTrue(generic is AsyncContentClose);(generic as AsyncContentClose).closeAndJoin().ok()
   assertTrue(f.backend.create(f.public.loc(),"never",CreationKind.EMPTY_FILE) is Outcome.Failed);assertFalse(Files.exists(f.public.resolve("never")))
   assertTrue(f.io.inspectOwnedIo().ok().entries.isEmpty());assertEquals(PrivateIoGatePhase.DENY_ALL,f.gate.snapshot().phase)
  }}

@@ -874,6 +874,25 @@ JNIEXPORT jint JNICALL JNI(userRead0)(JNIEnv *env,jobject self,jlong slot,jbyteA
  if(!error&&n>0){(*env)->SetByteArrayRegion(env,output,0,(jsize)n,(jbyte*)bytes);}
  memset(bytes,0,sizeof(bytes));return error?-error:(jint)n;
 }
+/* Unversioned read: regular type + actual private barrier, NO strict fs/evidence
+ * claim. Never used as fallback after strict failure. */
+static int user_read_policy(struct fx_private_lease *l){
+ int error=fx_private_user_check(&gate,l);
+ if(!error){int p=user_posix(l);struct statfs fs;
+  if(p<0)error=-p;
+  else if(!p){if(fstatfs(l->fd[0],&fs))error=errno;else if(fs.f_type!=FUSE_SUPER_MAGIC)error=ENOTSUP;}
+ }
+ return error;
+}
+JNIEXPORT jint JNICALL JNI(userReadPolicy0)(JNIEnv *env,jobject self,jlong slot){
+ (void)env;(void)self;pthread_mutex_lock(&bridge);struct fx_private_lease *l=find(slot);int error=l?user_read_policy(l):EBADF;
+ pthread_mutex_unlock(&bridge);return error;
+}
+JNIEXPORT jint JNICALL JNI(userPromoteRead0)(JNIEnv *env,jobject self,jlong slot){
+ (void)env;(void)self;pthread_mutex_lock(&bridge);struct fx_private_lease *l=find(slot);int error=l?user_read_policy(l):EBADF;
+ if(!error){error=fx_private_user_promote(&gate,l,0);}
+ pthread_mutex_unlock(&bridge);return error;
+}
 JNIEXPORT jint JNICALL JNI(userLink0)(JNIEnv *env,jobject self,jlong slot,jbyteArray output){
  (void)self;if(!output||(*env)->GetArrayLength(env,output)!=4097)return -EINVAL;char target[4097];
  pthread_mutex_lock(&bridge);struct fx_private_lease *l=find(slot);struct stat st;int error=l?fx_private_user_check(&gate,l):EBADF;ssize_t n=0;

@@ -486,6 +486,8 @@ internal object NativePrivateIo {
     external fun userChild0(slot:Long,parent:Long,name:ByteArray):Int
     external fun userPosix0(slot:Long):Int
     external fun userPromote0(slot:Long,directory:Boolean):Int
+    external fun userPromoteRead0(slot:Long):Int
+    external fun userReadPolicy0(slot:Long):Int
     external fun userRead0(slot:Long,buffer:ByteArray,length:Int,offset:Long):Int
     external fun userLink0(slot:Long,output:ByteArray):Int
     external fun userNext0(slot:Long,maxEntries:Int,output:ByteArray):Int

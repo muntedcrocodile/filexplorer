@@ -22,8 +22,10 @@ internal class NativeUserLocalStorageBackend(private val io:NativeLocalIo,privat
             val entry=observed.value
             val values=when(entry.metadata.type.valueOrNull()){
                 EntryType.DIRECTORY->mapOf(Capability.LIST to CapabilitySupport.Supported)
-                EntryType.REGULAR_FILE->mapOf(Capability.READ to if(entry.evidence.objectToken!=null&&entry.evidence.revisionToken!=null)
-                    CapabilitySupport.Supported else CapabilitySupport.Unavailable("Genuine strong read unavailable; explicit unversioned lifecycle is not implemented"))
+                EntryType.REGULAR_FILE->mapOf(Capability.READ to when(val supported=io.readSupported(entry.location as Location.Local)){
+                    is Outcome.Failed->return supported
+                    is Outcome.Success->if(supported.value)CapabilitySupport.Supported else CapabilitySupport.Unavailable("Filesystem data-read policy unavailable")
+                })
                 else->emptyMap()
             }
             Outcome.Success(LocationCapabilities(values))
@@ -65,7 +67,14 @@ internal class NativeUserLocalStorageBackend(private val io:NativeLocalIo,privat
         return result
     }
     private fun <T> refused():Outcome<T> = Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Exact Native Local port is not implemented for this operation"))
-    override suspend fun openRead(location:Location,expected:ObjectEvidence?,offset:Long):Outcome<ContentReader> = refused()
+    override suspend fun openRead(location:Location,expected:ObjectEvidence?,offset:Long):Outcome<ContentReader>{
+        if(location !is Location.Local)return refused()
+        var actual:NativeLocalReader?=null
+        return when(val result=io.openRead(location,expected,offset,NativeLocalReadBounds()){actual=it}){
+            is Outcome.Failed->result
+            is Outcome.Success->Outcome.Success(checkNotNull(actual))
+        }
+    }
     override suspend fun create(parent:Location,rawName:String,kind:CreationKind):Outcome<DirectoryEntry> = refused()
     override suspend fun stage(parent:Location,operationId:String):Outcome<StagedObject> = refused()
     override suspend fun openWrite(stage:StagedObject,resume:ResumePoint?):Outcome<ContentWriter> = refused()
