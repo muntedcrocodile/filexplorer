@@ -163,12 +163,11 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
         scalarOpenings.retire(actual)
     }
     private suspend fun scalarEntry(loc: Location.Remote, kind: CanonicalIoKind): DirectoryEntry {
-        val owner = synchronized(lock) {
-            if(closed) reject(FailureCode.DISCONNECTED, "SFTP backend closed")
-            when(val reserved = canonicalIo.reserve(CanonicalIoRequest(kind, loc))) {
-                is Outcome.Failed -> throw SftpIoException(reserved.failure)
-                is Outcome.Success -> reserved.value.also { scalarCalls[it] = Unit }
-            }
+        synchronized(lock){if(closed)reject(FailureCode.DISCONNECTED,"SFTP backend closed")}
+        val owner=when(val reserved=canonicalIo.reserve(CanonicalIoRequest(kind,loc),
+            retainActualOwner=::retainCanonicalOwner,releaseUntouchedOwner=::releaseUntouchedCanonicalOwner)){
+            is Outcome.Failed->throw SftpIoException(reserved.failure)
+            is Outcome.Success->reserved.value
         }
         try {
             var primary: Throwable? = null
@@ -241,12 +240,19 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
         synchronized(lock){if(closed)return Outcome.Failed(Failure(FailureCode.DISCONNECTED,"SFTP backend closed"))}
         return canonicalIo.bindJobEffects(this,member)
     }
-    private fun reserveCanonical(loc: Location.Remote, request: CanonicalIoRequest,originalUse:CanonicalJobUse?): CanonicalIoOwner = synchronized(lock) {
-        if (closed) reject(FailureCode.DISCONNECTED, "SFTP backend closed")
-        remote(loc); pathAllowance(loc)
-        when(val reserved = canonicalIo.reserve(request,originalUse)) {
+    private fun retainCanonicalOwner(actual:CanonicalIoOwner){
+        val stop=synchronized(lock){scalarCalls[actual]=Unit;closed}
+        if(stop)actual.signalClose() // Late admission remains indexed; signal outside backend monitor.
+    }
+    private fun releaseUntouchedCanonicalOwner(actual:CanonicalIoOwner){synchronized(lock){scalarCalls.remove(actual)}}
+    private fun reserveCanonical(loc: Location.Remote, request: CanonicalIoRequest,originalUse:CanonicalJobUse?): CanonicalIoOwner {
+        synchronized(lock){
+            if (closed) reject(FailureCode.DISCONNECTED, "SFTP backend closed")
+            remote(loc); pathAllowance(loc)
+        }
+        return when(val reserved = canonicalIo.reserve(request,originalUse,::retainCanonicalOwner,::releaseUntouchedCanonicalOwner)) {
             is Outcome.Failed -> throw SftpIoException(reserved.failure)
-            is Outcome.Success -> reserved.value.also { scalarCalls[it] = Unit }
+            is Outcome.Success -> reserved.value
         }
     }
     private suspend fun canonicalSession(loc: Location.Remote, request: CanonicalIoRequest,

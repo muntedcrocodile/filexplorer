@@ -9,6 +9,10 @@ import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.StandardOpenOption
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /** Actual native binding + canonical channel/task/registry integration. Controlled
  * publication callbacks here are NOT genuine durable engine envelope saves. */
@@ -125,6 +129,75 @@ class CanonicalJobEffectIntegrationTest {
                 assertTrue(custody.entries.isEmpty());assertTrue(custody.effects.isEmpty())
             }
             f.session.close(f.owner).ok()
+        }finally{f.close()}
+    }
+    @Test fun reservedHookFailureRetainsActualEntryAndSlotUntilExternalTypedRetirement()=runBlocking {
+        val f=Fixture();var actual:CanonicalIoOwner?=null;var reserved=0;var acknowledged=0;var producerCalls=0
+        try{
+            val (use,scope)=f.unit{
+                val forwarded=f.membership.capture(f.backend).ok()!!
+                forwarded.call(f.backend,{
+                    reserved++;assertNotNull(CanonicalProducer.onThread())
+                    // The hook runs before an actual task exists, so the denial-only
+                    // thread marker must refuse joining its own construction gate.
+                    assertTrue(runBlocking(NonCancellable){f.manager.retire(actual!!)} is Outcome.Failed)
+                    throw java.io.IOException("Controlled original reservation callback failure")
+                },{acknowledged++}){
+                    val result=f.manager.reserve(f.request,f.manager.captureJobUse(f.backend),retainActualOwner={actual=it})
+                    assertEquals(FailureCode.AMBIGUOUS_OUTCOME,(result as Outcome.Failed).failure.code)
+                }
+            }
+            assertEquals(1,reserved);assertEquals(0,acknowledged)
+            assertEquals(1,f.registry.inspectOwnedIo().ok().entries.size)
+            val held=f.manager.inspectCanonicalIo().ok();assertEquals(1,held.entries.size);assertEquals(1,held.effects.size)
+            try{actual!!.call{producerCalls++};fail("Partial binding cannot expose a producer")}catch(_:IllegalStateException){}
+            assertEquals(0,producerCalls)
+            f.manager.retire(actual!!).ok();assertTrue(f.registry.inspectOwnedIo().ok().entries.isEmpty())
+            assertEquals(1,f.manager.inspectCanonicalIo().ok().effects.size)
+            f.session.publish(f.owner,use,scope){records->
+                assertEquals(1,records.size);assertTrue(records.single().localRetirementConfirmed)
+                assertNull(records.single().returnedAddress)
+            }.ok()
+            assertEquals(1,acknowledged);assertTrue(f.manager.inspectCanonicalIo().ok().effects.isEmpty());f.session.close(f.owner).ok()
+        }finally{f.close()}
+    }
+    @Test fun externalRetirementWaitsForActualReservedHookAndCallbacksHoldNoCanonicalMonitor()=runBlocking {
+        val f=Fixture();val entered=CompletableDeferred<Unit>();val release=CountDownLatch(1)
+        val actual=AtomicReference<CanonicalIoOwner>();val inspector=Executors.newSingleThreadExecutor()
+        try{
+            val (use,scope)=f.unit{
+                val forwarded=f.membership.capture(f.backend).ok()!!
+                val reservation=async(Dispatchers.IO){forwarded.call(f.backend,{
+                    // Another actual thread can inspect the indexed original while
+                    // this hook is still running: no canonical monitor is held.
+                    inspector.submit<Boolean>{val fact=f.manager.inspectCanonicalIo().ok();fact.entries.size==1&&fact.effects.size==1}.get(2,TimeUnit.SECONDS).also{assertTrue(it)}
+                    entered.complete(Unit);check(release.await(3,TimeUnit.SECONDS))
+                },{}){f.manager.reserve(f.request,f.manager.captureJobUse(f.backend),retainActualOwner={actual.set(it)})}}
+                withTimeout(3000){entered.await()};actual.get().signalClose()
+                val closing=async(Dispatchers.IO){f.manager.retire(actual.get())}
+                try{
+                    assertNull(withTimeoutOrNull(100){closing.await()})
+                    assertEquals(1,f.registry.inspectOwnedIo().ok().entries.size)
+                }finally{release.countDown()}
+                reservation.await().ok();closing.await().ok()
+            }
+            assertTrue(f.registry.inspectOwnedIo().ok().entries.isEmpty())
+            f.session.publish(f.owner,use,scope){assertTrue(it.single().localRetirementConfirmed)}.ok();f.session.close(f.owner).ok()
+        }finally{release.countDown();inspector.shutdownNow();f.close()}
+    }
+    @Test fun cancellationFromRegisteredReservationKeepsOriginalCauseAndSameEntry()=runBlocking {
+        val f=Fixture();var actual:CanonicalIoOwner?=null;val original=CancellationException("Original reserved callback cancellation")
+        try{
+            val (use,scope)=f.unit{
+                val forwarded=f.membership.capture(f.backend).ok()!!
+                try{forwarded.call(f.backend,{throw original},{}){
+                    f.manager.reserve(f.request,f.manager.captureJobUse(f.backend),retainActualOwner={actual=it})
+                };fail("Original cancellation must propagate")}
+                catch(caught:CancellationException){assertTrue(generateSequence<Throwable>(caught){it.cause}.take(16).any{it===original})}
+            }
+            assertEquals(1,f.manager.inspectCanonicalIo().ok().effects.size);assertEquals(1,f.registry.inspectOwnedIo().ok().entries.size)
+            f.manager.retire(actual!!).ok()
+            f.session.publish(f.owner,use,scope){assertTrue(it.single().localRetirementConfirmed)}.ok();f.session.close(f.owner).ok()
         }finally{f.close()}
     }
 }

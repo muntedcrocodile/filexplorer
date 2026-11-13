@@ -43,11 +43,12 @@ internal class CanonicalJobEffects(private val registry:OwnedIoRegistry){
         if(member!=null&&request.effect&&captured==null)return@synchronized failed(FailureCode.UNSUPPORTED,"A bound effect requires the original actual job execution scope")
         started=true;Outcome.Success(Unit)
     }
-    fun reserve(captured:CanonicalJobUse?,slot:OwnedIoRegistry.Slot,request:CanonicalIoRequest,onAcknowledged:()->Unit):JobEffectEntry?{
+    fun reserve(captured:CanonicalJobUse?,slot:OwnedIoRegistry.Slot,request:CanonicalIoRequest,
+        onAcknowledged:()->Unit,retainActualEntry:(JobEffectEntry)->Unit):JobEffectEntry?{
         if(captured==null)return null
         val actual=synchronized(lock){check(!bindingFailed);checkNotNull(backend)}
         return captured.reserve(issuer,actual,slot,JobRemoteIoRequest(request.kind.name,request.location,request.expected,
-            request.offsetBytes,request.rawName,request.creationKind,request.operationId,request.stage,request.resume),onAcknowledged)
+            request.offsetBytes,request.rawName,request.creationKind,request.operationId,request.stage,request.resume),onAcknowledged,retainActualEntry)
     }
     private fun failed(code:FailureCode,message:String)=Outcome.Failed(Failure(code,message))
 }
@@ -60,7 +61,8 @@ internal class CanonicalJobUse private constructor(private val issuer:Any,privat
         internal fun issued(issuer:Any,backend:StorageBackend,original:CapturedJobEffectUse)=CanonicalJobUse(issuer,backend,original)
     }
     fun belongsTo(actualIssuer:Any,actualBackend:StorageBackend?)=issuer===actualIssuer&&backend===actualBackend
-    fun reserve(actualIssuer:Any,actualBackend:StorageBackend,slot:OwnedIoRegistry.Slot,request:JobRemoteIoRequest,acknowledged:()->Unit):JobEffectEntry{
-        require(belongsTo(actualIssuer,actualBackend));return original.reserve(actualBackend,slot,request,acknowledged)
+    fun reserve(actualIssuer:Any,actualBackend:StorageBackend,slot:OwnedIoRegistry.Slot,request:JobRemoteIoRequest,
+        acknowledged:()->Unit,retainActualEntry:(JobEffectEntry)->Unit):JobEffectEntry{
+        require(belongsTo(actualIssuer,actualBackend));return original.reserve(actualBackend,slot,request,acknowledged,retainActualEntry)
     }
 }

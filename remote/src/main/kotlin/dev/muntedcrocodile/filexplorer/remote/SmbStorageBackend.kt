@@ -126,14 +126,19 @@ class SmbStorageBackend private constructor(profiles: List<SmbProfile>, private 
     private suspend fun canonicalSession(loc:Location.Remote,request:CanonicalIoRequest,retain:(CanonicalSession)->Unit={}):CanonicalSession =
         try{canonicalSessionCaptured(loc,request,canonicalIo.captureJobUse(this),retain)}
         catch(error:CanonicalIoException){throw SmbIoException(error.failure)}
+    private fun retainCanonicalOwner(actual:CanonicalIoOwner){
+        val stop=synchronized(lock){canonicalOwners[actual]=Unit;closed}
+        if(stop)actual.signalClose()
+    }
+    private fun releaseUntouchedCanonicalOwner(actual:CanonicalIoOwner){synchronized(lock){canonicalOwners.remove(actual)}}
     private suspend fun canonicalSessionCaptured(loc:Location.Remote,request:CanonicalIoRequest,originalUse:CanonicalJobUse?,retain:(CanonicalSession)->Unit={}):CanonicalSession {
-        val owner=synchronized(lock){
+        synchronized(lock){
             if(closed)smbReject(FailureCode.DISCONNECTED,"SMB backend closed")
             if(SmbNames.parts(loc).size>observedLimits.maxComponents)smbUnsupported("Canonical SMB component allowance exceeded")
-            when(val reserved=canonicalIo.reserve(request,originalUse)){
-                is Outcome.Failed->throw SmbIoException(reserved.failure)
-                is Outcome.Success->reserved.value.also{canonicalOwners[it]=Unit}
-            }
+        }
+        val owner=when(val reserved=canonicalIo.reserve(request,originalUse,::retainCanonicalOwner,::releaseUntouchedCanonicalOwner)){
+            is Outcome.Failed->throw SmbIoException(reserved.failure)
+            is Outcome.Success->reserved.value
         }
         try{return owner.call{
             val session=acquire({CanonicalSession(owner,SmbClientOpening())},{it.retire()},{it.opening.requestClose()})

@@ -330,13 +330,18 @@ class WebDavStorageBackend private constructor(profiles: List<WebDavProfile>, pr
     private suspend fun canonicalSession(request: CanonicalIoRequest,retain:(CanonicalDav)->Unit={}): CanonicalDav =
         try{canonicalSessionCaptured(request,canonicalIo.captureJobUse(this),retain)}
         catch(error:CanonicalIoException){throw WebDavIoException(error.failure)}
+    private fun retainCanonicalOwner(actual:CanonicalIoOwner){
+        val stop=synchronized(canonicalLock){canonicalOwners[actual]=Unit;canonicalClosed}
+        if(stop)actual.signalClose()
+    }
+    private fun releaseUntouchedCanonicalOwner(actual:CanonicalIoOwner){synchronized(canonicalLock){canonicalOwners.remove(actual)}}
     private suspend fun canonicalSessionCaptured(request:CanonicalIoRequest,originalUse:CanonicalJobUse?,retain:(CanonicalDav)->Unit={}):CanonicalDav{
-        val owner = synchronized(canonicalLock) {
+        synchronized(canonicalLock) {
             if(canonicalClosed) davReject(FailureCode.DISCONNECTED, "Canonical DAV backend closed")
-            when(val reserved = canonicalIo.reserve(request,originalUse)) {
-                is Outcome.Failed -> throw WebDavIoException(reserved.failure)
-                is Outcome.Success -> reserved.value.also { canonicalOwners[it] = Unit }
-            }
+        }
+        val owner=when(val reserved=canonicalIo.reserve(request,originalUse,::retainCanonicalOwner,::releaseUntouchedCanonicalOwner)){
+            is Outcome.Failed->throw WebDavIoException(reserved.failure)
+            is Outcome.Success->reserved.value
         }
         try {
             return owner.call {
