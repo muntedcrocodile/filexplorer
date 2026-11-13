@@ -26,6 +26,7 @@ internal class NativeArchiveSourceBackend:StorageBackend by LocalStorageBackend(
         return DirectoryEntry(location,path.fileName.toString(),EntryMetadata(type=Metadata.Reported(EntryType.REGULAR_FILE),sizeBytes=evidence.sizeBytes,modified=evidence.modified),evidence)
     }
     override fun accepts(location:Location)=paths.containsKey(location)
+    override suspend fun inspect(location:Location):Outcome<DirectoryEntry> = if(paths.containsKey(location))Outcome.Success(entry(location))else Outcome.Failed(Failure(FailureCode.NOT_FOUND,"Fixture source not registered"))
     override fun supportsOwnedStrictRead()=true
     override fun inspectOwnedIo(limit:Int)=io.inspectOwnedIo(limit)
     override suspend fun openReadOwnedStrict(request:StrictReadRequest,retain:(OwnedStrictRead)->Unit):Outcome<Unit> {

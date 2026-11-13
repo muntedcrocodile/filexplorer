@@ -30,7 +30,8 @@ internal class ApplicationArchiveTrees(private val infrastructure:ApplicationInf
     private fun actual(actor:RuntimeArchives,id:String):Row=synchronized(monitor){checkNotNull(row).also{check(it.actor===actor&&it.id==id)}}
     private fun verify(actor:RuntimeArchives,lease:ApplicationResidentJobs.Lease,store:ArchiveAdmissionStore)=infrastructure.residentArchives.verifyActor(actor,lease,store)
     fun report(actor:RuntimeArchives,id:String):Outcome<ArchiveNativeTreeReport> {
-        val held=actual(actor,id);return held.stage?.extractionReport()?:failed(FailureCode.CONFLICT,"Original tree report not yet captured")
+        val held=synchronized(monitor){row?.takeIf{it.actor===actor&&it.id==id}}?:return failed(FailureCode.NOT_FOUND,"Original retained tree report unavailable")
+        return held.stage?.extractionReport()?:failed(FailureCode.CONFLICT,"Original tree report not yet captured")
     }
     fun hasRows(actor:RuntimeArchives)=synchronized(monitor){row?.actor===actor}
     fun facts(actor:RuntimeArchives?=null):List<ArchiveTreeRuntimeFacts>{
