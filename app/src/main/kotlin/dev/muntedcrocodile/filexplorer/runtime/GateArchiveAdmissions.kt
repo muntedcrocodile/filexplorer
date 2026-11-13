@@ -142,15 +142,17 @@ internal class GateArchiveAdmissions private constructor(private val member:Priv
         opening.force(member)
     }
     private var publication=0L
+    private val removals=IdentityHashMap<ArchiveAdmissionRemoval,Boolean>()
+    private fun invalidateReintroduced(){for(ack in removals.keys)if(records.any{it.id==ack.id})removals[ack]=false}
     override fun commit(next:List<ArchiveAdmission>){
         opening.operation{
             check(!closed&&!poisoned)
             val owned=own(next);ArchiveAdmissions.encode(owned) // serial bounded ownership before persistent effects
-            try{write(owned);records=owned;publication=Math.addExact(publication,1L)}catch(primary:Throwable){blocked=true;poisoned=true;throw primary}
+            try{write(owned);records=owned;publication=Math.addExact(publication,1L);invalidateReintroduced()}catch(primary:Throwable){blocked=true;poisoned=true;throw primary}
         }
     }
     private fun publish(owned:List<ArchiveAdmission>){
-        try{write(owned);records=owned;publication=Math.addExact(publication,1L)}
+        try{write(owned);records=owned;publication=Math.addExact(publication,1L);invalidateReintroduced()}
         catch(primary:Throwable){blocked=true;poisoned=true;throw primary}
     }
     override fun upsert(record:ArchiveAdmission):ArchiveAdmission=opening.preparedOperation({
@@ -159,10 +161,18 @@ internal class GateArchiveAdmissions private constructor(private val member:Priv
     }){owned->publish(owned);records.single{it.id==record.id}}
     override fun removeExact(record:ArchiveAdmission):ArchiveAdmissionRemoval=opening.preparedOperation({
         check(!closed&&!poisoned&&records.any{it===record}){"Original current archive admission required"}
-        own(records.filter{it!==record}).also{ArchiveAdmissions.encode(it)}
-    }){owned->publish(owned);ArchiveAdmissionRemoval.issue(this,record.id,publication)}
+        check(removals.size<64){"Archive removal receipt custody is full"}
+        val owned=own(records.filter{it!==record}).also{ArchiveAdmissions.encode(it)}
+        val ack=ArchiveAdmissionRemoval.issue(this,record.id,Math.addExact(publication,1L))
+        removals[ack]=false // Actual bounded receipt retained BEFORE persistent publication.
+        owned to ack
+    }){(owned,ack)->publish(owned);removals[ack]=true;ack}
     override fun recognizesRemoval(actual:ArchiveAdmissionRemoval)=opening.inspectCurrent{
-        !closed&&!poisoned&&actual.matches(this,publication)&&records.none{it.id==actual.id}
+        !closed&&!poisoned&&actual.issuedBy(this)&&removals[actual]==true&&records.none{it.id==actual.id}
+    }
+    override fun retireRemoval(actual:ArchiveAdmissionRemoval):Outcome<Unit> = opening.inspectCurrent{
+        if(!recognizesRemoval(actual))Outcome.Failed(Failure(FailureCode.CHANGED,"Original applicable removal receipt required"))
+        else{check(removals.remove(actual)==true);Outcome.Success(Unit)}
     }
     override fun close(){if(closed)return;if(opening.close() is Outcome.Failed)throw IOException("Original archive admission store remains held");closed=true}
 }

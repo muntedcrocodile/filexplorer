@@ -26,7 +26,9 @@ class ArchiveAtomicMetadataTest {
    assertFalse(store.poisoned);assertEquals(24,store.records.size)
    val receipt=store.removeExact(updated);assertTrue(store.recognizesRemoval(receipt))
    assertEquals(23,store.records.size)
-   store.upsert(record());assertFalse(store.recognizesRemoval(receipt))
+   store.upsert(record());assertTrue(store.recognizesRemoval(receipt))
+   assertTrue(store.retireRemoval(receipt) is Outcome.Success);assertFalse(store.recognizesRemoval(receipt))
+   assertTrue(store.retireRemoval(receipt) is Outcome.Failed)
    assertEquals(24,ArchiveAdmissions.decode(Files.readAllBytes(path.resolve("admissions.bin"))).size)
    store.commit(emptyList());store.close()
   }finally{store.close();check(gate.closeAndJoin() is Outcome.Success);path.toFile().deleteRecursively()}
@@ -39,4 +41,24 @@ class ArchiveAtomicMetadataTest {
    assertTrue(stores[0].recognizesRemoval(ack));assertFalse(stores[1].recognizesRemoval(ack))
   }finally{stores.forEach{it.close()};check(gate.closeAndJoin() is Outcome.Success);path.toFile().deleteRecursively()}
  }
+ @Test fun nonEvictingRemovalSlotsRefuseBeforeNativeEffectAndReuseOnlyAfterExactRetirement()=runBlocking<Unit>{
+  val path=Files.createTempDirectory("archive-removal-cap-");val gate=PrivateIoGate.open{};val member=gate.enrollRoot(path){}
+  val store=GateArchiveAdmissions.openOwned(member,GateArchiveAdmissionOpening(ArchiveAdmissionModes())){}
+  try{
+   val receipts=List(64){store.removeExact(store.upsert(record()))}
+   val next=store.upsert(record());val before=Files.readAllBytes(path.resolve("admissions.bin"))
+   try{store.removeExact(next);fail()}catch(_:IllegalStateException){}
+   assertFalse(store.poisoned);assertArrayEquals(before,Files.readAllBytes(path.resolve("admissions.bin")))
+   assertTrue(receipts.all{store.recognizesRemoval(it)})
+   store.retireRemoval(receipts.first()).let{assertTrue(it is Outcome.Success)}
+   val replaced=store.removeExact(next);assertTrue(store.recognizesRemoval(replaced))
+   // Reintroducing the SAME ID invalidates only its old historical acknowledgement.
+   val same=store.upsert(next.copy(phase=AdmissionPhase.UNKNOWN))
+   assertFalse(store.recognizesRemoval(replaced));assertTrue(store.retireRemoval(replaced) is Outcome.Failed)
+   receipts.drop(1).forEach{assertTrue(store.retireRemoval(it) is Outcome.Success)}
+   val newer=store.removeExact(same);assertTrue(store.recognizesRemoval(newer));assertFalse(store.recognizesRemoval(replaced))
+   assertTrue(store.retireRemoval(newer) is Outcome.Success)
+  }finally{store.close();check(gate.closeAndJoin() is Outcome.Success);path.toFile().deleteRecursively()}
+ }
+
 }

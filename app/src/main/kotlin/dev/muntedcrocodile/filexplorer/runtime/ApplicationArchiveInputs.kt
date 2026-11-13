@@ -26,6 +26,7 @@ internal class ApplicationArchiveInputs(private val infrastructure:ApplicationIn
         var retired:ManagedInputRetirement?=null
         var debitReleased=false
         var sourceDisposed=false
+        var removal:ArchiveAdmissionRemoval?=null
         var uncertain=false
         var attempted=false
         val reviews=IdentityHashMap<ManagedInputDiscardReview,Boolean>()
@@ -183,7 +184,9 @@ internal class ApplicationArchiveInputs(private val infrastructure:ApplicationIn
         synchronized(monitor){if(actual.retired==null||!actual.debitReleased||!actual.sourceDisposed)return false}
         val record=checkNotNull(actual.store.records.singleOrNull{it.id==id})
         val ack=actual.store.removeExact(record)
-        check(actual.store.recognizesRemoval(ack))
+        synchronized(monitor){check(actual.removal==null);actual.removal=ack}
+        val retired=actual.store.retireRemoval(ack)
+        if(retired is Outcome.Failed){synchronized(monitor){actual.uncertain=true};throw ContentCloseException(retired.failure)}
         synchronized(monitor){check(rows.remove(actual))}
         return true
     }

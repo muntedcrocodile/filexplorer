@@ -24,6 +24,7 @@ internal class ApplicationArchiveStore(private val owner:ApplicationInfrastructu
         override fun upsert(record:ArchiveAdmission)=operation(this){it.upsert(record)}
         override fun removeExact(record:ArchiveAdmission)=operation(this){it.removeExact(record)}
         override fun recognizesRemoval(actual:ArchiveAdmissionRemoval)=observe(this){it.recognizesRemoval(actual)}
+        override fun retireRemoval(actual:ArchiveAdmissionRemoval)=operation(this){it.retireRemoval(actual)}
         override fun close()=synchronized(construction){synchronized(monitor){
             if(!closed){check(actors.values.none{it===this}){"Original archive actor remains held"};check(views.remove(this)===this);closed=true}
         }}
