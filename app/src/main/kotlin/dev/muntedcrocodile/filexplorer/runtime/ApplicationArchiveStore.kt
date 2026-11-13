@@ -63,7 +63,7 @@ internal class ApplicationArchiveStore(private val owner:ApplicationInfrastructu
     }
     fun snapshot()=synchronized(monitor){opening}?.snapshot()
     fun reopenReady()=synchronized(monitor){views.isEmpty()&&actors.isEmpty()&&recoveries.isEmpty()&&(phase=="NEW"||(phase=="OPEN"&&opening?.snapshot()?.phase=="OPEN"))}
-    private fun borrow(actual:ApplicationInfrastructure.Borrow,jobs:ApplicationResidentJobs.Lease):View=synchronized(construction){
+    internal fun preparePrimary(actual:ApplicationInfrastructure.Borrow)=synchronized(construction){
         owner.verifyBorrow(actual);check(phase in setOf("NEW","OPEN"));synchronized(monitor){check(recoveries.isEmpty())}
         if(phase=="NEW"){
             phase="OPENING"
@@ -72,6 +72,10 @@ internal class ApplicationArchiveStore(private val owner:ApplicationInfrastructu
                 store=original;owner.verifyStore(actual.generation,original.binding,original);phase="OPEN"
             }catch(primary:Throwable){primaryFailure=primary;phase="HELD";throw primary}
         }
+        val original=checkNotNull(store);owner.verifyStore(actual.generation,original.binding,original)
+    }
+    private fun borrow(actual:ApplicationInfrastructure.Borrow,jobs:ApplicationResidentJobs.Lease):View=synchronized(construction){
+        preparePrimary(actual)
         synchronized(monitor){check(views.size<16);View(actual.generation,jobs).also{views[it]=it}}
     }
     internal fun open(actual:ApplicationInfrastructure.Borrow,jobs:ApplicationResidentJobs.Lease,limits:ArchiveLimits,policy:JobPolicy,

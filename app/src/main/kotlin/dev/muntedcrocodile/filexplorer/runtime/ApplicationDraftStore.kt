@@ -47,17 +47,25 @@ internal class ApplicationDraftStore(private val owner:ApplicationInfrastructure
     }
     fun snapshot()=synchronized(monitor){opening}?.snapshot()
     fun reopenReady()=synchronized(monitor){views.isEmpty()&&(phase=="NEW"||(phase=="OPEN"&&opening?.snapshot()?.phase=="OPEN"))}
-    fun borrow(actual:ApplicationInfrastructure.Borrow,jobs:ApplicationResidentJobs.Lease,retain:(DraftStore)->Unit):DraftStore=synchronized(construction){
-        owner.verifyBorrow(actual);owner.residentJobs.verifyLease(jobs,actual.generation)
-        check(phase in setOf("NEW","OPEN"))
+    /** Original metadata primary before any resident worker/NativeSession can wake.
+     * This opens no editor input and grants no data/source/graph admission. */
+    internal fun preparePrimary(actual:ApplicationInfrastructure.Borrow)=synchronized(construction){
+        owner.verifyBorrow(actual);check(phase in setOf("NEW","OPEN"))
         if(phase=="NEW"){
             phase="OPENING"
             try{
                 val original=GateDraftStore.open(actual.privateDirectories.getValue("drafts")){partial->synchronized(monitor){check(opening==null);opening=partial}}
-                store=original;owner.verifyStore(actual.generation,original.binding,original)
-                owner.residentJobs.bindDraftRetirementIssuer(jobs,original);phase="OPEN"
+                store=original // Actual partial owner retained before validation/return.
+                owner.verifyStore(actual.generation,original.binding,original);phase="OPEN"
             }catch(primary:Throwable){failure=primary;phase="HELD";throw primary}
         }
+        val original=checkNotNull(store);owner.verifyStore(actual.generation,original.binding,original)
+    }
+    fun borrow(actual:ApplicationInfrastructure.Borrow,jobs:ApplicationResidentJobs.Lease,retain:(DraftStore)->Unit):DraftStore=synchronized(construction){
+        owner.verifyBorrow(actual);owner.residentJobs.verifyLease(jobs,actual.generation)
+        preparePrimary(actual)
+        try{owner.residentJobs.bindDraftRetirementIssuer(jobs,checkNotNull(store))}
+        catch(primary:Throwable){failure=primary;phase="HELD";throw primary}
         val view=synchronized(monitor){check(views.size<16);View(actual.generation,jobs).also{views[it]=it}}
         retain(view) // original closer BEFORE exposing store or cancellable return
         view

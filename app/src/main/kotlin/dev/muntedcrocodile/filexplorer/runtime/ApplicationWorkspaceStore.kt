@@ -24,21 +24,23 @@ internal class ApplicationWorkspaceStore(private val owner:ApplicationInfrastruc
     }
     fun reopenReady()=synchronized(monitor){views.isEmpty()&&(phase=="NEW"||(phase=="OPEN"&&opening?.snapshot()?.phase=="OPEN"))}
     fun snapshot()=synchronized(monitor){opening}?.snapshot()
-    fun borrow(actual:ApplicationInfrastructure.Borrow,
-        factory:(PrivateIoMember,(GateWorkspaceOpening)->Unit)->GateWorkspaceStore,
-        retain:(WorkspaceStore)->Unit):WorkspaceStore=synchronized(serial){
-        owner.verifyBorrow(actual)
-        check(phase in setOf("NEW","OPEN"))
+    internal fun preparePrimary(actual:ApplicationInfrastructure.Borrow,
+        factory:(PrivateIoMember,(GateWorkspaceOpening)->Unit)->GateWorkspaceStore)=synchronized(serial){
+        owner.verifyBorrow(actual);check(phase in setOf("NEW","OPEN"))
         if(phase=="NEW"){
             phase="OPENING"
             try{
-                val original=factory(actual.privateDirectories.getValue("workspace")){partial->
-                    synchronized(monitor){check(opening==null);opening=partial}
-                }
-                store=original // before validation/exposure
+                val original=factory(actual.privateDirectories.getValue("workspace")){partial->synchronized(monitor){check(opening==null);opening=partial}}
+                store=original // Actual returned owner retained BEFORE live binding validation.
                 owner.verifyStore(actual.generation,original.binding,original);phase="OPEN"
             }catch(primary:Throwable){primaryFailure=primary;phase="HELD";throw primary}
         }
+        val original=checkNotNull(store);owner.verifyStore(actual.generation,original.binding,original)
+    }
+    fun borrow(actual:ApplicationInfrastructure.Borrow,
+        factory:(PrivateIoMember,(GateWorkspaceOpening)->Unit)->GateWorkspaceStore,
+        retain:(WorkspaceStore)->Unit):WorkspaceStore=synchronized(serial){
+        preparePrimary(actual,factory)
         val view=synchronized(monitor){check(views.size<16);View(actual.generation).also{views[it]=it}}
         retain(view) // before any controller/cancellable return can lose the reference
         view

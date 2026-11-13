@@ -122,6 +122,19 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                     }
                     val (private, connectionStore, remotes) = resources
                     val resident=if(residentManagedJobs)checkNotNull(infrastructure).residentJobs else null
+                    if(resident!=null){
+                        val original=checkNotNull(infrastructure);val actual=checkNotNull(infrastructureBorrow)
+                        val workspaceFactory=checkNotNull(privateWorkspace)
+                        original.residentDrafts.preparePrimary(actual)
+                        original.residentWorkspace.preparePrimary(actual,workspaceFactory)
+                        original.residentArchives.preparePrimary(actual)
+                        checkpoint("native-control-primaries") // Outside owner monitors, BEFORE any resident Engine/NativeSession factory.
+                        // Revalidate actual live OFDs after the foreign checkpoint; no
+                        // phase/list/callback success is a store continuity authority.
+                        original.residentDrafts.preparePrimary(actual)
+                        original.residentWorkspace.preparePrimary(actual,workspaceFactory)
+                        original.residentArchives.preparePrimary(actual)
+                    }
                     val generationJobs=resident?.borrow(checkNotNull(infrastructureBorrow),configuration.jobs,jobCustody,
                         {backends().filterNot{it is LocalStorageBackend}}){actual->
                         owned.add("job-generation"){resident.release(actual)}
