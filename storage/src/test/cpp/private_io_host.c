@@ -30,6 +30,14 @@ static void lock_file(int fd) {
 static void path(char *out, const char *root, const char *name) {
     assert(snprintf(out, FX_PRIVATE_PATH, "%s/%s", root, name) < FX_PRIVATE_PATH);
 }
+struct claim_race { struct fx_private_gate *gate; struct fx_private_lease *parent; struct fx_private_lease lease; pthread_barrier_t *barrier; int result; };
+static void *race_claim(void *input) {
+    struct claim_race *race = input;
+    fx_private_lease_init(&race->lease);
+    (void)pthread_barrier_wait(race->barrier);
+    race->result = fx_private_control(race->gate, &race->lease, race->parent, "record", 3);
+    return NULL;
+}
 int main(void) {
     char root[] = "/tmp/fx-private-native-XXXXXX"; assert(mkdtemp(root));
     char owner[FX_PRIVATE_PATH], alias[FX_PRIVATE_PATH], data[FX_PRIVATE_PATH];
@@ -95,6 +103,18 @@ int main(void) {
     assert(duplicate.ordinary_opens == 0); assert(fx_private_close(&gate, &duplicate) == 0);
     assert(blocked_in_child(child));
     assert(fx_private_close(&gate, &control) == 0); assert(!blocked_in_child(child));
+    pthread_barrier_t barrier; assert(pthread_barrier_init(&barrier, NULL, 2) == 0);
+    struct claim_race races[2] = { { .gate = &gate, .parent = &member, .barrier = &barrier }, { .gate = &gate, .parent = &member, .barrier = &barrier } };
+    pthread_t workers[2];
+    for (unsigned i = 0; i < 2; i++) assert(pthread_create(&workers[i], NULL, race_claim, &races[i]) == 0);
+    for (unsigned i = 0; i < 2; i++) assert(pthread_join(workers[i], NULL) == 0);
+    assert((races[0].result == 0 && races[1].result == EBUSY) || (races[1].result == 0 && races[0].result == EBUSY));
+    assert(races[0].lease.ordinary_opens + races[1].lease.ordinary_opens == 1);
+    unsigned winner = races[0].result == 0 ? 0 : 1;
+    assert(fx_private_close(&gate, &races[1 - winner].lease) == 0); assert(blocked_in_child(child));
+    assert(fx_private_close(&gate, &races[winner].lease) == 0); assert(!blocked_in_child(child));
+    assert(pthread_barrier_destroy(&barrier) == 0);
+    puts("PASS concurrent owner contenders allocate exactly one ordinary FD; losing close preserves actual lock");
     assert(fx_private_close(&gate, &member) == 0);
     puts("PASS actual trusted control lock and duplicate refusal before ordinary FD preserves process lock");
     /* Controlled EBADF from exact test descriptor, not a kernel-after-effect fault. */
