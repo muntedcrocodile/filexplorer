@@ -2,6 +2,7 @@ package dev.muntedcrocodile.filexplorer.runtime
 
 import dev.muntedcrocodile.filexplorer.core.*
 import dev.muntedcrocodile.filexplorer.jobs.*
+import dev.muntedcrocodile.filexplorer.jobs.OwnedJobJournal
 import kotlinx.coroutines.*
 import java.util.UUID
 
@@ -226,19 +227,5 @@ internal fun ownedApplicationRequest(value: OperationRequest): OperationRequest 
         is OperationRequest.Rename -> v.copy(expectedParent = bind(v.expectedParent))
         is OperationRequest.CreateLink -> v.copy(expectedParent = bind(v.expectedParent))
         else -> v
-    }
-}
-
-/** Successful close is idempotent; uncertain close is sticky and never retried as success.
- * This wraps PRIVATE journal IO only; it supplies no user-file durability acknowledgement. */
-internal class OwnedJobJournal(private val delegate: JobJournal) : JobJournal {
-    private var closed = false
-    private var closeFailure: Throwable? = null
-    override fun load(): ByteArray? = synchronized(this) { check(!closed && closeFailure == null); delegate.load() }
-    override fun save(bytes: ByteArray) = synchronized(this) { check(!closed && closeFailure == null); delegate.save(bytes) }
-    override fun close() = synchronized(this) {
-        if (closed) return@synchronized
-        closeFailure?.let { throw it }
-        try { delegate.close(); closed = true } catch (failure: Throwable) { closeFailure = failure; throw failure }
     }
 }
