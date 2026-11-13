@@ -10,7 +10,7 @@ import java.util.UUID
 
 data class NativeArchiveRuntimeFacts(val id:String,val sessions:Outcome<ArchiveNativeCustodySnapshot>,
     val outputs:Outcome<ArchiveCreationCustodySnapshot>,val pool:Outcome<ArchivePrivateSnapshot>)
-enum class OwnedArchiveKind { SESSION, OUTPUT }
+enum class OwnedArchiveKind { SESSION, OUTPUT, MANAGED_INPUT }
 data class OwnedArchiveResource(val id: String, val kind: OwnedArchiveKind, val submissionHeld: Boolean, val cleanupId: ArchiveCleanupId? = null)
 
 /** Explicit archive acquisitions only. Unknown retained cache is not adopted or deleted.
@@ -20,13 +20,15 @@ class RuntimeArchives private constructor(
     private val policy:dev.muntedcrocodile.filexplorer.jobs.JobPolicy,
     private val admissions:ArchiveAdmissionStore,private val service:ArchiveService,
     private val creator:ArchiveCreator,private val nativePool:ArchivePrivateContents?,
+    private val nativeJobs:ApplicationResidentJobs.Lease?=null,private val nativeInputs:ApplicationArchiveInputs?=null,
 ) {
     internal constructor(files:FileWorkspace,root:Path,limits:ArchiveLimits,admissionFault:(String)->Unit={},
         policy:dev.muntedcrocodile.filexplorer.jobs.JobPolicy):this(files,limits,policy,
         ArchiveAdmissions(root,admissionFault),ArchiveService(files,root,limits),ArchiveCreator(files,root,limits),null)
     internal constructor(files:FileWorkspace,pool:ArchivePrivateContents,limits:ArchiveLimits,
-        admissions:ArchiveAdmissionStore,policy:dev.muntedcrocodile.filexplorer.jobs.JobPolicy):this(files,limits,policy,
-        admissions,ArchiveService(files,pool,limits),ArchiveCreator(files,pool,limits),pool)
+        admissions:ArchiveAdmissionStore,policy:dev.muntedcrocodile.filexplorer.jobs.JobPolicy,
+        jobs:ApplicationResidentJobs.Lease?=null,inputs:ApplicationArchiveInputs?=null):this(files,limits,policy,
+        admissions,ArchiveService(files,pool,limits),ArchiveCreator(files,pool,limits),pool,jobs,inputs)
     private val identity=UUID.randomUUID().toString()
     internal fun nativeFacts(limit:Int)=NativeArchiveRuntimeFacts(identity,inspectNativeSessions(limit),inspectNativeOutputs(limit),inspectNativePool(limit))
     /** Independent immutable issuer observations remain available while runtime IO is blocked. */
@@ -35,6 +37,8 @@ class RuntimeArchives private constructor(
     fun inspectNativePool(limit:Int=100)=nativePool?.inspect(limit)
         ?:Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original native archive pool unavailable"))
     internal fun locallyReleased()=closed
+    internal fun ownsNativeOutput(id:String,actual:PrivateArchiveOutput)=nativePool!=null&&outputs[id]===actual
+    fun inspectRecoveryInputs():List<ArchiveRecoveryInputFacts> = nativeInputs?.facts(this)?:emptyList()
     private val sessions = linkedMapOf<String, ArchiveSession>()
     private val outputs = linkedMapOf<String, PreparedArchiveOutput>()
     private val mutex = Mutex()
@@ -60,7 +64,8 @@ class RuntimeArchives private constructor(
         available()
         sessions.keys.map { OwnedArchiveResource(it, OwnedArchiveKind.SESSION, false) } +
             outputs.map { (id, output) -> OwnedArchiveResource(id, OwnedArchiveKind.OUTPUT,
-                submissionHeld(id), (output as? PrivateExtractionTree)?.cleanupId) }
+                submissionHeld(id), (output as? PrivateExtractionTree)?.cleanupId) } +
+            (nativeInputs?.facts(this@RuntimeArchives)?.filter{it.id !in outputs}?.map{OwnedArchiveResource(it.id,OwnedArchiveKind.MANAGED_INPUT,true)}?:emptyList())
     } }
     suspend fun releaseUnsubmitted(id: String): Outcome<Unit> = withContext(NonCancellable + Dispatchers.IO) { mutex.withLock {
         mutable()
@@ -242,7 +247,11 @@ class RuntimeArchives private constructor(
         val ownedBinding = binding.copy(descendants = binding.descendants.toList())
         return withContext(Dispatchers.IO) { mutex.withLock {
         mutable()
-        if(nativePool!=null)return@withLock Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Native archive Copy requires the original managed catalog consumer bridge"))
+        if(nativePool!=null){
+            if(submissionHeld(id))return@withLock Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original Native Copy already reserved; never replay"))
+            val output=outputs[id] as? PrivateArchiveOutput?:return@withLock Outcome.Failed(Failure(FailureCode.NOT_FOUND,"Original regular Native output unavailable"))
+            return@withLock checkNotNull(nativeInputs).submit(this@RuntimeArchives,id,output,checkNotNull(nativeJobs),admissions,destination,ownedBinding,null)
+        }
         if (admissions.records.any { it.id == id }) return@withLock Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Output already has an admission; reconcile rather than resubmit"))
         val output = outputs[id] ?: return@withLock Outcome.Failed(Failure(FailureCode.NOT_FOUND, "Owned archive output not found"))
         val request = output.prepareCopy(destination, ownedBinding)
@@ -264,10 +273,32 @@ class RuntimeArchives private constructor(
         }
     } }
     }
+    /** Explicit observed target choice; never derived from a null strong binding. */
+    suspend fun submitObservedCopy(id:String,destination:Location,choice:ObservedPathConsent):Outcome<JobId> = withContext(Dispatchers.IO){mutex.withLock{
+        mutable();if(nativePool==null)return@withLock Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Legacy archive output has no managed input issuer"))
+        if(submissionHeld(id))return@withLock Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original Native Copy already reserved; never replay"))
+        val output=outputs[id] as? PrivateArchiveOutput?:return@withLock Outcome.Failed(Failure(FailureCode.NOT_FOUND,"Original regular Native output unavailable"))
+        checkNotNull(nativeInputs).submit(this@RuntimeArchives,id,output,checkNotNull(nativeJobs),admissions,destination,null,choice)
+    }}
+    suspend fun reviewRecoveryInput(id:String):Outcome<ManagedInputDiscardReview> = withContext(Dispatchers.IO){mutex.withLock{
+        mutable();nativeInputs?.review(this@RuntimeArchives,id,checkNotNull(nativeJobs),admissions)
+            ?:Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original Native recovery input unavailable"))
+    }}
+    suspend fun closeRecoveryInputReview(id:String,review:ManagedInputDiscardReview):Outcome<Boolean> = withContext(Dispatchers.IO){mutex.withLock{
+        mutable();nativeInputs?.closeReview(this@RuntimeArchives,id,review,checkNotNull(nativeJobs),admissions)
+            ?:Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original Native recovery input unavailable"))
+    }}
+    suspend fun discardRecoveryInput(id:String,review:ManagedInputDiscardReview,choice:ManagedInputDiscardChoice):Outcome<ManagedInputDiscardReceipt> = withContext(Dispatchers.IO){mutex.withLock{
+        mutable();val inputs=nativeInputs?:return@withLock Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original Native recovery input unavailable"))
+        val result=inputs.discard(this@RuntimeArchives,id,review,choice,checkNotNull(nativeJobs),admissions)
+        if(result is Outcome.Success)inputs.finishMetadata(this@RuntimeArchives,id)
+        result
+    }}
     private fun update(record: ArchiveAdmission) = admissions.upsert(record)
     /** Match actual durable queue facts. Zero/multiple matches stay UNKNOWN, without replay or cleanup. */
     suspend fun reconcile(id: String): Outcome<ArchiveAdmission> = withContext(Dispatchers.IO) { mutex.withLock { mutable(); reconcileLocked(id) } }
     private suspend fun reconcileLocked(id: String): Outcome<ArchiveAdmission> {
+        if(nativePool!=null)return checkNotNull(nativeInputs).reconcile(this,id,checkNotNull(nativeJobs),admissions)
         val record = admissions.records.find { it.id == id } ?: return Outcome.Failed(Failure(FailureCode.NOT_FOUND, "Admission not found"))
         if (record.phase == AdmissionPhase.RELEASING) return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Interrupted cache release requires separate reconciliation; cleanup not replayed"))
         val jobs = when (val result = files.jobs()) { is Outcome.Success -> result.value; is Outcome.Failed -> return result }
@@ -288,7 +319,11 @@ class RuntimeArchives private constructor(
             return@withLock Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Archive copy has not completed; output retained"))
         withContext(NonCancellable) {
             update(record.copy(phase = AdmissionPhase.RELEASING)); live.closeContent(); outputs.remove(id)
-            admissions.removeExact(admissions.records.single{it.id==id}); protected.remove(id); attempted.remove(id); observedJobs.remove(id)
+            if(nativePool!=null){
+                checkNotNull(nativeInputs).sourceDisposed(this@RuntimeArchives,id,live as PrivateArchiveOutput)
+                nativeInputs.finishMetadata(this@RuntimeArchives,id)
+            }else admissions.removeExact(admissions.records.single{it.id==id})
+            protected.remove(id); attempted.remove(id); observedJobs.remove(id)
         }
         Outcome.Success(Unit)
     } }
@@ -316,7 +351,7 @@ class RuntimeArchives private constructor(
                 try{if(creator.quiesceNativeOutputs() is Outcome.Failed)failed(RuntimeUnavailable())}catch(error:Throwable){failed(error)}
                 try{if(service.closeNativeSessionsAndJoin() is Outcome.Failed)failed(RuntimeUnavailable())}catch(error:Throwable){failed(error)}
             }
-            if(outputs.isNotEmpty()||sessions.isNotEmpty()||sessionCalls.isNotEmpty())failed(RuntimeUnavailable())
+            if(outputs.isNotEmpty()||sessions.isNotEmpty()||sessionCalls.isNotEmpty()||nativeInputs?.hasRows(this@RuntimeArchives)==true)failed(RuntimeUnavailable())
             primary?.let{throw it}
             if(nativePool==null)admissions.close() // Native primary/view belongs to original Application registry.
             closed=true

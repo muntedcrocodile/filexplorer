@@ -15,7 +15,7 @@ internal class ApplicationArchiveStore(private val owner:ApplicationInfrastructu
     private var primaryFailure:Throwable?=null
     private val views=IdentityHashMap<View,View>()
     private val actors=IdentityHashMap<RuntimeArchives,View>()
-    private inner class View(val generation:ApplicationInfrastructure.Generation):ArchiveAdmissionStore {
+    private inner class View(val generation:ApplicationInfrastructure.Generation,val jobs:ApplicationResidentJobs.Lease):ArchiveAdmissionStore {
         var closed=false
         override val blocked:Boolean get()=observe(this){it.blocked}
         override val poisoned:Boolean get()=observe(this){it.poisoned}
@@ -30,7 +30,7 @@ internal class ApplicationArchiveStore(private val owner:ApplicationInfrastructu
     }
     fun snapshot()=synchronized(monitor){opening}?.snapshot()
     fun reopenReady()=synchronized(monitor){views.isEmpty()&&actors.isEmpty()&&(phase=="NEW"||(phase=="OPEN"&&opening?.snapshot()?.phase=="OPEN"))}
-    private fun borrow(actual:ApplicationInfrastructure.Borrow):View=synchronized(construction){
+    private fun borrow(actual:ApplicationInfrastructure.Borrow,jobs:ApplicationResidentJobs.Lease):View=synchronized(construction){
         owner.verifyBorrow(actual);check(phase in setOf("NEW","OPEN"))
         if(phase=="NEW"){
             phase="OPENING"
@@ -39,20 +39,24 @@ internal class ApplicationArchiveStore(private val owner:ApplicationInfrastructu
                 store=original;owner.verifyStore(actual.generation,original.binding,original);phase="OPEN"
             }catch(primary:Throwable){primaryFailure=primary;phase="HELD";throw primary}
         }
-        synchronized(monitor){check(views.size<16);View(actual.generation).also{views[it]=it}}
+        synchronized(monitor){check(views.size<16);View(actual.generation,jobs).also{views[it]=it}}
     }
     internal fun open(actual:ApplicationInfrastructure.Borrow,jobs:ApplicationResidentJobs.Lease,limits:ArchiveLimits,policy:JobPolicy,
         retain:(RuntimeArchives)->Unit):RuntimeArchives {
         owner.verifyBorrow(actual);owner.residentJobs.verifyLease(jobs,actual.generation)
         val pool=owner.residentJobs.archiveContents(actual)
         pool.setAdmissionBudget(limits.cacheBytes) // future admissions only; original held reservations remain counted
-        val view=borrow(actual)
+        val view=borrow(actual,jobs)
         // Constructors below are IO-free in native mode. Register the SAME returned
         // actor before any foreign callback, operation or cancellable delivery.
-        val actor=RuntimeArchives(jobs.files,pool,limits,view,policy)
+        val actor=RuntimeArchives(jobs.files,pool,limits,view,policy,jobs,owner.residentJobs.archiveInputs)
         synchronized(monitor){check(views[view]===view&&actors.size<16);actors[actor]=view}
         retain(actor)
         return actor
+    }
+    internal fun verifyActor(actual:RuntimeArchives,jobs:ApplicationResidentJobs.Lease,actualStore:ArchiveAdmissionStore){
+        val view=synchronized(monitor){checkNotNull(actors[actual]).also{check(it===actualStore&&views[it]===it&&!it.closed&&phase=="OPEN"&&it.jobs===jobs)}}
+        owner.residentJobs.verifyLease(jobs,view.generation)
     }
     internal fun retire(actual:RuntimeArchives){
         val view=synchronized(monitor){checkNotNull(actors[actual])}

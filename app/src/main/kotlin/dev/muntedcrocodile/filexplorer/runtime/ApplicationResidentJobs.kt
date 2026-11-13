@@ -41,6 +41,33 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
         override suspend fun prepareManagedInput(bytes:ByteArray,retain:(ManagedInputPreparation)->Unit)=call{it.prepareManagedInput(bytes,retain)}
         override suspend fun prepareManagedInputFrom(request:StrictReadRequest,admission:PrivateReadAdmission,retain:(ManagedInputPreparation)->Unit)=
             call{it.prepareManagedInputFrom(request,admission,retain)}
+        internal suspend fun prepareArchiveInput(request:StrictReadRequest,admission:PrivateReadAdmission,
+            retain:(ManagedInputPreparation)->Unit,captured:(PreparedManagedInput)->Unit):Outcome<PreparedManagedInput> = call{engine->
+            engine.prepareManagedInputFrom(request,admission,retain).also{if(it is Outcome.Success)captured(it.value)}
+        }
+        internal suspend fun reviewArchiveInput(admission:ManagedInputAdmission,captured:(ManagedInputDiscardReview)->Unit)=call{engine->
+            engine.reviewManagedInputDiscard(admission).also{if(it is Outcome.Success)captured(it.value)}
+        }
+        internal suspend fun submitArchiveInput(request:OperationRequest.Copy,admission:ManagedInputAdmission,attempt:String,
+            captured:(JobId)->Unit):Outcome<JobId> = call{engine->
+            val custody=checkNotNull(resident.custody);val primary=resident.primaryLease()
+            val held=custody.hold(primary,attempt,request,emptySet(),exactInvocation=true,resolved=captured)
+            if(held is Outcome.Failed)return@call held
+            try{
+                val returned=withContext(JobAdmissionCapture(attempted={custody.captureAttempt(primary,attempt,it)},
+                    rejected={custody.captureRefusal(primary,attempt,it)})){
+                    engine.submitManagedInputWithPolicy(request,admission,policy)
+                }
+                if(returned is Outcome.Success){policies[returned.value]=policy;custody.returned(primary,attempt,returned.value)}
+                custody.reconcile(primary,attempt)
+            }catch(primaryFailure:Throwable){
+                withContext(NonCancellable){try{custody.reconcile(primary,attempt)}catch(secondary:Throwable){primaryFailure.addSuppressed(secondary)}}
+                throw primaryFailure
+            }
+        }
+        internal suspend fun reconcileArchiveInput(attempt:String)=call{
+            checkNotNull(resident.custody).reconcile(resident.primaryLease(),attempt)
+        }
         override suspend fun managedInputs()=call{it.managedInputs()}
         override suspend fun inspectManagedInput(admission:ManagedInputAdmission)=call{it.inspectManagedInput(admission)}
         override suspend fun inspectManagedInputDiscard(ref:ManagedInputRef)=call{it.inspectManagedInputDiscard(ref)}
@@ -90,6 +117,17 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
         }
     }
     private val serial=Mutex();private val monitor=Any()
+    internal val archiveInputs=ApplicationArchiveInputs(owner,this)
+    private val inputRetirements=IdentityHashMap<ManagedInputAdmission,ManagedInputRetirement>()
+    private fun inputRetired(event:ManagedInputRetirement){
+        val engine=checkNotNull(actualEngine)
+        check(engine.recognizesManagedInputRetirement(event,event.admission))
+        synchronized(monitor){check(inputRetirements.size<4096&&inputRetirements[event.admission]==null);inputRetirements[event.admission]=event}
+        archiveInputs.inputRetired(engine,event) // pure capture/quota only; no metadata IO.
+    }
+    internal fun archivePoolFor(actual:Lease):ArchivePrivateContents {
+        verifyLease(actual,actual.generation);return checkNotNull(archiveContents)
+    }
     private val leases=IdentityHashMap<Lease,Lease>()
     private val slots=ArrayList<ArchiveSlot>(4)
     private var tree:TreeSlot?=null
@@ -176,9 +214,9 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
                 val original=checkNotNull(journal)
                 owner.verifyStore(actual.generation,original.binding,original)
                 wrapped=OwnedJobJournal(original)
-                val factory=original.managedInputs(context,retainSession={session->
+                val factory=original.managedInputsWithRetirement(context,retainSession={session->
                     check(nativeSession==null);nativeSession=session;port.retainSession(session,proof)
-                },onSessionReady={session->check(nativeSession===session);port.sessionReady(session,proof)})
+                },onSessionReady={session->check(nativeSession===session);port.sessionReady(session,proof)},onInputRetired=::inputRetired)
                 val effects=original.jobEffects(retainSession={session->
                     check(effectSession==null);effectSession=session
                 },onSessionReady={session->
