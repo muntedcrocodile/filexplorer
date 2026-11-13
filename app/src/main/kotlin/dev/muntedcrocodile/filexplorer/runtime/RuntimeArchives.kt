@@ -149,6 +149,17 @@ class RuntimeArchives private constructor(
             return withContext(Dispatchers.IO) { mutex.withLock {
                 available(true); check(sessions.size + outputs.size < 32)
                 val parent = sessions[parentId] ?: throw RuntimeUnavailable()
+                val id=UUID.randomUUID().toString()
+                if(nativePool!=null){
+                    // Capture the actual opening wrapper BEFORE its LAZY producer,
+                    // intermediate CREATE or opaque child construction can start.
+                    // Failure retains it under this same original ID; no null means
+                    // no-effect inference, automatic release or replacement session.
+                    val returned=parent.openNestedOwned(member,format,consent,ownedPassword){actual->
+                        check(sessions[id]==null);sessions[id]=actual;child=actual;registered=true
+                    }
+                    check(sessions[id]===returned);return@withLock id
+                }
                 try {
                     child = parent.openNested(member, format, consent, ownedPassword)
                     val id = UUID.randomUUID().toString()
@@ -182,8 +193,13 @@ class RuntimeArchives private constructor(
     suspend fun <T> withView(id: String, action: suspend (FileWorkspace) -> T): T = withSession(id) { action(workspace()) }
     suspend fun materialize(id: String, member: ArchiveMember): String = withContext(Dispatchers.IO) { mutex.withLock {
         available(true); check(sessions.size + outputs.size < 32)
-        val output = (sessions[id] ?: throw RuntimeUnavailable()).materialize(member)
-        val handle = UUID.randomUUID().toString(); outputs[handle] = output; handle
+        val session=sessions[id]?:throw RuntimeUnavailable()
+        val handle=UUID.randomUUID().toString()
+        if(nativePool!=null){
+            val returned=session.materializeOwned(member){actual->check(outputs[handle]==null);outputs[handle]=actual}
+            check(outputs[handle]===returned)
+        }else outputs[handle]=session.materialize(member)
+        handle
     } }
     suspend fun selectForExtraction(id: String, locations: List<Location.Archive>): ArchiveSelection {
         val ownedLocations = locations.take(limits.entries + 1)

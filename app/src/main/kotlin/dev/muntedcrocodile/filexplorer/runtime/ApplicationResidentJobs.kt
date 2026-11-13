@@ -98,6 +98,7 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
         }
         override suspend fun managedInputs()=call{it.managedInputs()}
         override suspend fun inspectManagedInput(admission:ManagedInputAdmission)=call{it.inspectManagedInput(admission)}
+        override suspend fun inspectManagedInputClaim(admission:ManagedInputAdmission)=call{it.inspectManagedInputClaim(admission)}
         override suspend fun inspectManagedInputDiscard(ref:ManagedInputRef)=call{it.inspectManagedInputDiscard(ref)}
         override suspend fun reviewManagedInputDiscard(admission:ManagedInputAdmission)=call{it.reviewManagedInputDiscard(admission)}
         override suspend fun closeManagedInputDiscardReview(review:ManagedInputDiscardReview)=call{it.closeManagedInputDiscardReview(review)}
