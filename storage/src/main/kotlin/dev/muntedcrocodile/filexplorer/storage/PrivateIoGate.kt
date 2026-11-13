@@ -24,9 +24,14 @@ class PrivateIoGateOpening internal constructor() {
     }
     fun snapshot(): PrivateIoGateSnapshot = actual?.snapshot()
         ?: synchronized(this) { PrivateIoGateSnapshot(if (closedBeforeAttach) PrivateIoGatePhase.CLOSED else PrivateIoGatePhase.OPENING, 0, 0, null) }
-    suspend fun closeAndJoin(): Outcome<Unit> = withContext(NonCancellable + Dispatchers.IO) {
-        val owner = synchronized(this@PrivateIoGateOpening) { actual.also { if (it == null) closedBeforeAttach = true } }
-        owner?.closeNow() ?: Outcome.Success(Unit)
+    suspend fun closeAndJoin(): Outcome<Unit> {
+        val owner = synchronized(this) { actual.also { if (it == null) closedBeforeAttach = true } }
+        val negative = kotlinx.coroutines.currentCoroutineContext().fold(false) { deny, element -> deny || element is NegativeRetirementContext }
+        if (negative || owner?.onSeekThread() == true) return Outcome.Failed(Failure(FailureCode.IO, "Cannot retire private root from owned operation"))
+        return withContext(NonCancellable + Dispatchers.IO) {
+            if (owner != null) { val joined = owner.closeSeekActors(); if (joined is Outcome.Failed) return@withContext joined }
+            owner?.closeNow() ?: Outcome.Success(Unit)
+        }
     }
 }
 
@@ -42,6 +47,19 @@ class PrivateIoGate private constructor(private val opening: PrivateIoGateOpenin
     private var selectedPrivateRouter: LocalPrivateReadRouter? = null
     private var evidenceContext: LocalStrictEvidenceContext? = null
     private val resources = ArrayList<PrivateIoResource>()
+    private val seekActors = java.util.IdentityHashMap<OwnedPrivateSeekable, Unit>()
+    internal fun retainSeek(owner: OwnedPrivateSeekable) = synchronized(monitor) { usable(); check(seekActors.size < 32); seekActors[owner] = Unit }
+    internal fun retireSeek(owner: OwnedPrivateSeekable) = synchronized(monitor) { seekActors.remove(owner); Unit }
+    internal fun onSeekThread(): Boolean = synchronized(monitor) { seekActors.keys.any { it.onOperationThread() } }
+    internal suspend fun closeSeekActors(): Outcome<Unit> {
+        val actual = synchronized(monitor) { seekActors.keys.toList() }
+        actual.forEach { it.abort() }
+        for (owner in actual) if (owner.closeAndJoin() is Outcome.Failed) {
+            synchronized(monitor) { failedClose() }
+            return Outcome.Failed(Failure(FailureCode.IO, "Actual private codec work remains unconfirmed"))
+        }
+        return Outcome.Success(Unit)
+    }
     companion object {
         fun open(retain: (PrivateIoGateOpening) -> Unit): PrivateIoGate {
             val opening = PrivateIoGateOpening()

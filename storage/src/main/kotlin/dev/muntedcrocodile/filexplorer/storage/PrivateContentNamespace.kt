@@ -56,7 +56,7 @@ class PrivateContentNamespace private constructor(
 enum class PrivateContentProducerState { OPENING, WRITING, SEALING, SEALED, FROZEN, UNKNOWN }
 /** A hash is actual readback evidence, not immutable object identity or durability. */
 data class PrivateContentSeal(val source: SourceObject, val sizeBytes: Long, val sha256: String)
-class PrivateContentProducer internal constructor(private val namespace: PrivateContentNamespace,
+class PrivateContentProducer internal constructor(internal val namespace: PrivateContentNamespace,
     private val rawName: String, private val maxBytes: Long, private var borrowBudget: Long) {
     internal val resource = PrivateIoResource(namespace.member.gate)
     private var state = PrivateContentProducerState.OPENING
@@ -64,6 +64,31 @@ class PrivateContentProducer internal constructor(private val namespace: Private
     private var actualSeal: PrivateContentSeal? = null
     private val permits = IdentityHashMap<ArchiveBorrowAdmission, OwnedStrictRead?>()
     private var frozen = false
+    private val seeks = IdentityHashMap<OwnedPrivateSeekable, PrivateSeekBounds>()
+    suspend fun openBorrowedSeekable(bounds: PrivateSeekBounds, retainActual: (OwnedPrivateSeekable) -> Unit): Outcome<Unit> {
+        val owner = synchronized(namespace.member.gate.monitor) {
+            namespace.validate(); check(!frozen && state == PrivateContentProducerState.SEALED)
+            require(permits.size + seeks.size < 32 && bounds.maxReadBytes <= borrowBudget)
+            borrowBudget -= bounds.maxReadBytes
+            OwnedPrivateSeekable(this, namespace, actualSeal!!, bounds).also { seeks[it] = bounds }
+        }
+        return owner.open(retainActual)
+    }
+    internal fun validateSeek(actual: OwnedPrivateSeekable) {
+        require(seeks.containsKey(actual) && !frozen && state == PrivateContentProducerState.SEALED)
+        namespace.validate(); resource.requireOpen()
+    }
+    suspend fun settleBorrowedSeekable(actual: OwnedPrivateSeekable): Outcome<Unit> {
+        if (!synchronized(namespace.member.gate.monitor) { seeks.containsKey(actual) })
+            return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Private seek owner is foreign"))
+        val original = actual.snapshot()
+        val closed = actual.closeAndJoin(); if (closed is Outcome.Failed) return closed
+        val after = actual.snapshot()
+        if (after.state != PrivateSeekState.CLOSED || after.id != original.id)
+            return Outcome.Failed(Failure(FailureCode.IO, "Private seek settlement publication unconfirmed"))
+        synchronized(namespace.member.gate.monitor) { seeks.remove(actual) }
+        return Outcome.Success(Unit)
+    }
     /** Explicit one-operation upper bound, nonrefundable across unused/cancelled permits. */
     fun borrowReadAdmission(maxObservedBytes: Long): PrivateReadAdmission {
         require(maxObservedBytes > 0)
@@ -72,7 +97,7 @@ class PrivateContentProducer internal constructor(private val namespace: Private
             // Snapshot publication can precede registry/issuer acknowledgement. Keep the
             // actual holder until freezeAndJoin checks its typed outcome; CLOSED facts
             // alone cannot evict a reader or refund this producer's custody allowance.
-            require(permits.size < 32 && maxObservedBytes <= borrowBudget)
+            require(permits.size + seeks.size < 32 && maxObservedBytes <= borrowBudget)
             borrowBudget -= maxObservedBytes // Reserve before granting, never refund/reopen/reset.
             ArchiveBorrowAdmission(namespace, this, actualSeal!!.source, maxObservedBytes).also { permits[it] = null }
         }
@@ -109,14 +134,19 @@ class PrivateContentProducer internal constructor(private val namespace: Private
     suspend fun freezeAndJoin(): Outcome<Unit> {
         if (currentCoroutineContext().fold(false) { denied, element -> denied || element is NegativeRetirementContext })
             return Outcome.Failed(Failure(FailureCode.IO, "Cannot retire a private producer/consumer from an owned operation"))
-        val readers = synchronized(namespace.member.gate.monitor) {
+        if (synchronized(namespace.member.gate.monitor) { seeks.keys.any { it.onOperationThread() } })
+            return Outcome.Failed(Failure(FailureCode.IO, "Cannot retire producer on its actual codec thread"))
+        val captured = synchronized(namespace.member.gate.monitor) {
             frozen = true
             val error = NativePrivateIo.contentFreeze0(resource.token)
             if (error != 0) return Outcome.Failed(Failure(FailureCode.IO, "Private producer freeze remains unconfirmed"))
             state = PrivateContentProducerState.FROZEN
-            permits.values.filterNotNull().toList()
+            permits.values.filterNotNull().toList() to seeks.keys.toList()
         }
+        val readers = captured.first; val seekOwners = captured.second
+        seekOwners.forEach { it.abort() }
         readers.forEach { it.abort() }
+        for (actual in seekOwners) { val closed = settleBorrowedSeekable(actual); if (closed is Outcome.Failed) return closed }
         for (reader in readers) if (settleBorrowedRead(reader) is Outcome.Failed)
             return Outcome.Failed(Failure(FailureCode.IO, "Actual private reader closure remains unconfirmed"))
         return withContext(Dispatchers.IO) { resource.closeNow() }

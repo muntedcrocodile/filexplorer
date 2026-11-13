@@ -1,0 +1,185 @@
+package dev.muntedcrocodile.filexplorer.storage
+
+import dev.muntedcrocodile.filexplorer.core.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.channels.SeekableByteChannel
+import java.util.UUID
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+
+/** Frozen original monotonic deadline. Counts are observed private bytes/work, not wire cost. */
+data class PrivateSeekBounds(val maxReadBytes: Long, val maxReadCalls: Long, val maxSeeks: Long, val deadlineNanos: Long) {
+    init { require(maxReadBytes > 0 && maxReadCalls in 1..1000000 && maxSeeks in 0..1000000) }
+}
+enum class PrivateSeekState { OPENING, OPEN, FINISHED, CLOSING, CLOSED, CLOSE_FAILED }
+data class PrivateSeekSnapshot(val id: String, val state: PrivateSeekState, val observedBytes: Long, val readCalls: Long, val seeks: Long, val unsupportedWorker: Boolean)
+data class PrivateSeekReceipt(val id: String, val source: SourceObject, val before: DirectoryEntry, val after: DirectoryEntry, val observedBytes: Long, val readCalls: Long, val seeks: Long)
+
+/** Actual task/FD owner. Codec channel is an operation-thread-only alias, never the
+ * owning close authority. Foreign/hidden workers poison retirement and retain owner. */
+class OwnedPrivateSeekable internal constructor(private val producer: PrivateContentProducer,
+    internal val namespace: PrivateContentNamespace, private val seal: PrivateContentSeal, private val bounds: PrivateSeekBounds) {
+    val id: String = UUID.randomUUID().toString()
+    internal val resource = PrivateIoResource(namespace.member.gate)
+    private val lock = Any(); private val calls = Mutex(); private val closure = Mutex()
+    private var state = PrivateSeekState.OPENING
+    private var failed: Failure? = null
+    private var stopped = false; private var unsupported = false; private var opened = false
+    private var bytes = 0L; private var reads = 0L; private var seeks = 0L; private var position = 0L
+    private var scopeJob: CompletableJob? = null; private var scope: CoroutineScope? = null; private var task: Deferred<*>? = null
+    private var operation: Operation? = null
+    private var aliasClosed = false
+    private var before: DirectoryEntry? = null
+    private val operationKey = object : CoroutineContext.Key<Marker> {}
+    private class Marker(key: CoroutineContext.Key<Marker>, val owner: OwnedPrivateSeekable) : AbstractCoroutineContextElement(key), NegativeRetirementContext
+    private class Operation(val thread: Thread, val job: Job)
+    init { namespace.member.gate.retainSeek(this) } // BEFORE any scope/task/native slot.
+    fun snapshot(): PrivateSeekSnapshot = synchronized(lock) { PrivateSeekSnapshot(id, state, bytes, reads, seeks, unsupported) }
+    internal fun onOperationThread() = synchronized(lock) { operation?.thread === Thread.currentThread() }
+    private fun failed(message: String) = Failure(FailureCode.IO, message)
+    private fun checkpoint() {
+        check(!stopped && failed == null)
+        if (unsupported) throw IOException("Private codec foreign worker use remains unconfirmed")
+        if (System.nanoTime() - bounds.deadlineNanos >= 0) throw IOException("Original private seek deadline exhausted")
+        if (Thread.currentThread().isInterrupted) throw CancellationException("Private codec thread interrupted")
+    }
+    private fun aliasOperation() = synchronized(lock) {
+        if (operation?.thread !== Thread.currentThread()) {
+            unsupported = true; throw IOException("Private codec asynchronous/escaped channel use unsupported")
+        }
+        operation!!.job.ensureActive(); checkpoint(); check(!aliasClosed)
+    }
+    private val alias = object : SeekableByteChannel {
+        override fun isOpen() = synchronized(lock) { !aliasClosed && state != PrivateSeekState.CLOSED }
+        override fun close() { synchronized(lock) { aliasClosed = true } } // Reference only, NO raw close.
+        override fun size(): Long { aliasOperation(); return seal.sizeBytes }
+        override fun position(): Long { aliasOperation(); return synchronized(lock) { position } }
+        override fun position(newPosition: Long): SeekableByteChannel {
+            aliasOperation(); synchronized(lock) {
+                require(newPosition in 0..seal.sizeBytes)
+                if (seeks >= bounds.maxSeeks) throw IOException("Private seek count exhausted")
+                seeks = Math.addExact(seeks, 1); position = newPosition
+            }; return this
+        }
+        override fun truncate(size: Long): SeekableByteChannel = throw UnsupportedOperationException("Private codec input is read-only")
+        override fun write(src: ByteBuffer): Int = throw UnsupportedOperationException("Private codec input is read-only")
+        override fun read(dst: ByteBuffer): Int {
+            aliasOperation(); if (dst.isReadOnly) throw java.nio.ReadOnlyBufferException(); if (!dst.hasRemaining()) return 0
+            val request = synchronized(lock) {
+                if (reads >= bounds.maxReadCalls || bytes >= bounds.maxReadBytes) throw IOException("Private seek read allowance exhausted; EOF unknown")
+                reads = Math.addExact(reads, 1)
+                minOf(dst.remaining().toLong(), 32768L, bounds.maxReadBytes - bytes).toInt()
+            }
+            val owned = ByteArray(request)
+            try {
+                val n = synchronized(namespace.member.gate.monitor) { resource.requireOpen(); NativePrivateIo.read0(resource.token, owned, request, position) }
+                if (n < 0) nativeResult(-n); check(n in 0..request)
+                synchronized(lock) { bytes = Math.addExact(bytes, n.toLong()); position = Math.addExact(position, n.toLong()) }
+                aliasOperation(); if (n > 0) dst.put(owned, 0, n)
+                return if (n == 0) -1 else n
+            } catch (primary: Throwable) {
+                synchronized(lock) { if (failed == null) failed = failed("Private seek read work remains unconfirmed") }
+                throw primary
+            } finally { owned.fill(0) }
+        }
+    }
+    private suspend fun <T> perform(action: suspend () -> T): T {
+        val negative = currentCoroutineContext().negativeRetirementContext()
+        val actual = synchronized(lock) {
+            checkpoint()
+            if (scope == null) { val job = SupervisorJob(); scopeJob = job; scope = CoroutineScope(job + Dispatchers.IO) }
+            scope!!.async(negative + Marker(operationKey, this), start = CoroutineStart.LAZY) { action() }.also { task = it }
+        }
+        try { actual.start(); return actual.await() }
+        catch (cancel: CancellationException) { abort(); throw cancel }
+        finally { withContext(NonCancellable) { actual.join() }; synchronized(lock) { if (task === actual) task = null } }
+    }
+    internal suspend fun open(retain: (OwnedPrivateSeekable) -> Unit): Outcome<Unit> {
+        var callbackFailure = false
+        try {
+            try { retain(this) } catch (primary: Throwable) { callbackFailure = true; throw primary }
+            calls.withLock { perform {
+                synchronized(namespace.member.gate.monitor) {
+                    producer.validateSeek(this); checkpoint(); namespace.member.gate.reserve(resource)
+                    nativeResult(NativePrivateIo.contentBorrow0(resource.token, producer.resource.token))
+                    val observed = validateHeld(); synchronized(lock) { before = observed; opened = true; state = PrivateSeekState.OPEN }
+                }
+            } }
+            return Outcome.Success(Unit)
+        } catch (primary: Throwable) {
+            withContext(NonCancellable) { val closed = closeAndJoin(); if (closed is Outcome.Failed) primary.addSuppressed(IOException("Actual private seek cleanup retained")) }
+            if (callbackFailure || primary is CancellationException || primary !is Exception) throw primary
+            return Outcome.Failed(if (primary is StorageFailure) primary.failure else failed("Private seek opening unavailable"))
+        }
+    }
+    private fun validateHeld(): DirectoryEntry {
+        val actual = heldEntry(seal.source.location as Location.Local, resource.stat(false), namespace.context.bootId, "android-local-v1")
+        validateEvidence(actual.evidence, seal.source.expected)
+        if (actual.evidence.sizeBytes != seal.source.expected.sizeBytes || actual.evidence.modified != seal.source.expected.modified)
+            fail(FailureCode.CHANGED, "Original private seek source changed")
+        return actual
+    }
+    suspend fun <T> io(action: (SeekableByteChannel) -> T): T {
+        if (onOperationThread() || currentCoroutineContext()[operationKey]?.owner === this) throw IOException("Cannot reenter owned private codec operation")
+        return calls.withLock {
+            synchronized(lock) { check(opened && state == PrivateSeekState.OPEN); checkpoint() }
+            perform {
+                val actual = Operation(Thread.currentThread(), currentCoroutineContext()[Job]!!)
+                synchronized(lock) { checkpoint(); operation = actual }
+                try { action(alias) } finally { synchronized(lock) { operation = null } }
+            }
+        }
+    }
+    suspend fun finish(): Outcome<PrivateSeekReceipt> {
+        if (onOperationThread() || currentCoroutineContext()[operationKey]?.owner === this)
+            return Outcome.Failed(failed("Cannot finish private codec from its own operation"))
+        return calls.withLock {
+        try {
+            val after = perform { synchronized(namespace.member.gate.monitor) { validateHeld() } }
+            synchronized(lock) { checkpoint(); check(state == PrivateSeekState.OPEN); state = PrivateSeekState.FINISHED; Outcome.Success(PrivateSeekReceipt(id, seal.source, before!!, after, bytes, reads, seeks)) }
+        } catch (cancel: CancellationException) { throw cancel }
+          catch (_: Exception) {
+              val reason = failed("Private seek original-source finish failed")
+              synchronized(lock) { if (failed == null) failed = reason }
+              Outcome.Failed(reason)
+          }
+    }
+    }
+    fun abort() {
+        val job = synchronized(lock) { stopped = true; task }
+        job?.cancel()
+    }
+    suspend fun closeAndJoin(): Outcome<Unit> {
+        if (onOperationThread() || currentCoroutineContext()[operationKey]?.owner === this)
+            return Outcome.Failed(failed("Cannot join private codec operation from itself/child"))
+        return withContext(NonCancellable + Dispatchers.IO) { closure.withLock {
+            synchronized(lock) {
+                if (state == PrivateSeekState.CLOSED) return@withLock Outcome.Success(Unit)
+                if (state == PrivateSeekState.CLOSE_FAILED) return@withLock Outcome.Failed(failed!!)
+                stopped = true; state = PrivateSeekState.CLOSING
+            }
+            abort()
+            try { synchronized(lock) { scopeJob }?.let { it.cancel(); it.join() } }
+            catch (_: Throwable) { synchronized(lock) { unsupported = true } }
+            calls.withLock {
+                if (synchronized(lock) { unsupported }) {
+                    val reason = failed("Private codec foreign worker/join remains unconfirmed")
+                    synchronized(lock) { failed = reason; state = PrivateSeekState.CLOSE_FAILED }; return@withLock Outcome.Failed(reason)
+                }
+                val result = resource.closeNow()
+                if (result is Outcome.Failed) { synchronized(lock) { failed = result.failure; state = PrivateSeekState.CLOSE_FAILED }; return@withLock result }
+                try {
+                    namespace.member.gate.retireSeek(this@OwnedPrivateSeekable)
+                    synchronized(lock) { state = PrivateSeekState.CLOSED }; Outcome.Success(Unit)
+                } catch (_: Throwable) {
+                    val reason = failed("Private codec registry publication remains unconfirmed")
+                    synchronized(lock) { failed = reason; state = PrivateSeekState.CLOSE_FAILED }; Outcome.Failed(reason)
+                }
+            }
+        } }
+    }
+}
