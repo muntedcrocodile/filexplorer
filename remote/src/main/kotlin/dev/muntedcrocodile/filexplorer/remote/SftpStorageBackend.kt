@@ -13,14 +13,21 @@ import java.util.concurrent.TimeUnit
 
 /** SFTP-only storage adapter. No shell/PTY, trust discovery or durable identity inference. */
 class SftpStorageBackend private constructor(profiles: List<SftpProfile>, private val observedLimits: ObservedRemoteLimits,
-    private val mode: Mode, private val scalarTests: ScalarTestHooks?) : StorageBackend, AutoCloseable, OwnedIoInspection, CanonicalRemoteIoInspection {
+    private val mode: Mode, private val scalarTests: ScalarTestHooks?, private val witnessFactory: SftpWitnessFactory? = null) : StorageBackend, AutoCloseable, OwnedIoInspection, CanonicalRemoteIoInspection {
     constructor(profiles: List<SftpProfile>, observedLimits: ObservedRemoteLimits = ObservedRemoteLimits()) :
         this(profiles, observedLimits, Mode.LEGACY, null)
-    private enum class Mode { LEGACY, OWNED_SCALAR_ONLY }
+    private enum class Mode { LEGACY, OWNED_SCALAR_ONLY, OWNED_CANONICAL }
     companion object {
+        /** Explicit owned graph; original constructors keep their exact legacy behavior. */
+        fun configuredCanonical(profiles: List<SftpProfile>, witnessFactory: SftpWitnessFactory? = null,
+            observedLimits: ObservedRemoteLimits = ObservedRemoteLimits()): SftpStorageBackend =
+            SftpStorageBackend(profiles, observedLimits, Mode.OWNED_CANONICAL, null, witnessFactory)
+
         /** Internal opt-in only. No app factory selects it; content/effect ports refuse. */
         internal fun ownedScalarOnly(profiles: List<SftpProfile>, observedLimits: ObservedRemoteLimits = ObservedRemoteLimits()) =
             SftpStorageBackend(profiles, observedLimits, Mode.OWNED_SCALAR_ONLY, null)
+        internal fun canonicalForTests(profiles: List<SftpProfile>, hooks: ScalarTestHooks) =
+            SftpStorageBackend(profiles, ObservedRemoteLimits(), Mode.OWNED_CANONICAL, hooks)
         internal fun scalarForTests(profiles: List<SftpProfile>, hooks: ScalarTestHooks) =
             SftpStorageBackend(profiles, ObservedRemoteLimits(), Mode.OWNED_SCALAR_ONLY, hooks)
     }
@@ -29,6 +36,10 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
         val captured: (SftpConnection, SftpClientOpening) -> Unit = { _, _ -> },
         val beforeConnect: suspend (SftpConnection) -> Unit = {},
         val scriptedAttributes: ((Location.Remote) -> FileAttributes)? = null)
+    private fun refusePendingCanonicalObserved() {
+        if (canonical) unsupported("Canonical SFTP observed preflight producer integration pending; no legacy allocation fallback")
+    }
+    private val canonical get() = mode == Mode.OWNED_CANONICAL
     private val scalarOnly get() = mode == Mode.OWNED_SCALAR_ONLY
     private fun refuseScalarData() { if(scalarOnly) unsupported("Owned scalar-only SFTP does not implement content, listings or effects") }
 
@@ -41,7 +52,7 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
     private val stages = ConcurrentHashMap<Location, Stage>()
     /** Resource-lifetime diagnostic, contains no paths/credentials or fabricated identities. */
     internal val pendingStageHandleCount: Int get() = synchronized(lock) { stages.size }
-    init { require(this.profiles.size == profiles.size) { "Duplicate endpoint ID" } }
+    init { require(this.profiles.size == profiles.size) { "Duplicate endpoint ID" }; witnessFactory?.bindBackend(this) }
     override fun accepts(location: Location) = location is Location.Remote &&
         location.endpoint.protocol == RemoteProtocol.SFTP && profiles[location.endpoint.id]?.endpoint == location.endpoint
 
@@ -76,7 +87,7 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
         component(name)
         return parent.copy(path = AbsolutePath(parent.path.value.trimEnd('/') + "/" + name))
     }
-    private enum class ConnectionPurpose { LEGACY, OWNED_IO, CANONICAL_SCALAR_OWNED }
+    private enum class ConnectionPurpose { LEGACY, OWNED_IO, CANONICAL_SCALAR_OWNED, CANONICAL_OWNED }
     private val ownedTransport = scalarTests?.transport ?: SftpOwnedCustody()
     private val ownedIo = OwnedIoRegistry(id, maxWriters = observedLimits.maxLiveWriters)
     private val canonicalIo = CanonicalIoOwners(id, ownedIo)
@@ -86,21 +97,26 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
     override fun inspectCanonicalIo(limit: Int) = canonicalIo.inspectCanonicalIo(limit)
     private fun connection(loc: Location.Remote, purpose: ConnectionPurpose = ConnectionPurpose.LEGACY,
         opening: SftpClientOpening? = null, capture: ((SftpConnection) -> Unit)? = null): SftpConnection {
-        if(purpose == ConnectionPurpose.CANONICAL_SCALAR_OWNED) {
+        if(purpose == ConnectionPurpose.CANONICAL_SCALAR_OWNED || purpose == ConnectionPurpose.CANONICAL_OWNED) {
             // Check admission under the monitor, construct OUTSIDE it. The canonical
             // operation was already retained and close will signal its original opening.
             val profile = synchronized(lock) {
                 if(closed) reject(FailureCode.DISCONNECTED, "SFTP backend closed")
-                check(scalarOnly && opening != null && capture != null)
+                check((scalarOnly || canonical) && opening != null && capture != null)
                 profiles.getValue(loc.endpoint.id)
             }
             val actualOpening = checkNotNull(opening); val actualCapture = checkNotNull(capture)
             val released: (SftpConnection) -> Unit = { actual -> synchronized(lock) { connections.remove(actual) }; Unit }
-            return SftpConnection.owned(profile, released, ownedTransport, actualOpening, { actual ->
+            val captureSame: (SftpConnection) -> Unit = { actual ->
                 synchronized(lock) { connections.add(actual) }
                 actualCapture(actual) // SAME c, inside first init, before getter/consumer/library work.
-            }, SftpOpeningHook.NONE)
+            }
+            // Never fall back after an actual selected issuer refuses or fails.
+            return if (witnessFactory != null)
+                witnessFactory.open(profile, released, ownedTransport, actualOpening, captureSame)
+            else SftpConnection.owned(profile, released, ownedTransport, actualOpening, captureSame, SftpOpeningHook.NONE)
         }
+        if(canonical) unsupported("Canonical SFTP requires a pre-reserved actual opening; legacy allocation refused")
         return synchronized(lock) {
         if (closed) reject(FailureCode.DISCONNECTED, "SFTP backend closed")
         val released: (SftpConnection) -> Unit = { actual -> synchronized(lock) {
@@ -166,6 +182,238 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
             }
         } catch(error: CanonicalIoException) { throw SftpIoException(error.failure) }
     }
+    /** One actual canonical operation owns the producer and the complete SSHJ graph.
+     * Remote handle references are subordinate to that SAME client's typed retirement;
+     * local retirement never claims a server CLOSE acknowledgement or file durability. */
+    private inner class CanonicalSession(val owner: CanonicalIoOwner, val opening: SftpClientOpening) {
+        lateinit var c: SftpConnection
+        val budget = ObservedRemoteBudget(observedLimits)
+        private val handles = ArrayList<Any>()
+        fun hold(actual: Any) { synchronized(handles) { check(handles.size < 128); handles += actual } }
+        fun signal() = opening.requestClose()
+        suspend fun retire() {
+            if (witnessFactory != null) when(val result = witnessFactory.retireOpening(this@SftpStorageBackend, opening)) {
+                is Outcome.Failed -> throw SftpIoException(result.failure)
+                is Outcome.Success -> Unit
+            } else retireScalarOpening(opening)
+            synchronized(handles) { handles.clear() } // ONLY after actual joint local retirement.
+        }
+        suspend fun <T> call(allowance: Int = 1, mutation: Boolean = false, block: () -> T): T = owner.call {
+            repeat(allowance) { budget.metadata() } // reserve conservative RPC allowance BEFORE IO
+            c.io(mutation, block)
+        }
+        suspend fun entry(loc: Location.Remote): DirectoryEntry = call(pathAllowance(loc)) {
+            scalarTests?.scriptedAttributes?.let { entry(loc, it(loc)) } ?: inspectEntry(c, loc)
+        }
+        suspend fun directory(loc: Location.Remote) = call(pathAllowance(loc)) { directory(c, loc) }
+    }
+    private fun pathAllowance(loc: Location.Remote): Int {
+        val count = loc.path.value.split('/').count { it.isNotEmpty() }
+        if (count > observedLimits.maxComponents) unsupported("Canonical SFTP path component allowance exceeded")
+        return count + 2 // ancestor/final lstat plus possible readlink; not an exact RPC counter.
+    }
+    private fun reserveCanonical(loc: Location.Remote, request: CanonicalIoRequest): CanonicalIoOwner = synchronized(lock) {
+        if (closed) reject(FailureCode.DISCONNECTED, "SFTP backend closed")
+        remote(loc); pathAllowance(loc)
+        when(val reserved = canonicalIo.reserve(request)) {
+            is Outcome.Failed -> throw SftpIoException(reserved.failure)
+            is Outcome.Success -> reserved.value.also { scalarCalls[it] = Unit }
+        }
+    }
+    private suspend fun canonicalSession(loc: Location.Remote, request: CanonicalIoRequest): CanonicalSession {
+        val owner = reserveCanonical(loc, request)
+        try {
+            return owner.call {
+                val actual = acquire({
+                    CanonicalSession(owner, witnessFactory?.reserveOpening(this@SftpStorageBackend) ?: scalarOpenings.reserve())
+                }, { it.retire() }, { it.signal() })
+                val c = connection(loc, ConnectionPurpose.CANONICAL_OWNED, actual.opening) {
+                    actual.c = it; scalarTests?.captured?.invoke(it, actual.opening)
+                }
+                check(actual.c === c)
+                scalarTests?.beforeConnect?.invoke(c)
+                if(scalarTests?.scriptedAttributes == null) c.io { c.connect() }
+                actual
+            }
+        } catch (primary: Throwable) {
+            finishCanonical(owner, primary)
+            throw primary
+        }
+    }
+    private suspend fun finishCanonical(owner: CanonicalIoOwner, primary: Throwable? = null) {
+        when(val result = canonicalIo.retire(owner)) {
+            is Outcome.Success -> synchronized(lock) { scalarCalls.remove(owner) }
+            is Outcome.Failed -> if(primary == null) throw SftpIoException(result.failure)
+                else primary.addSuppressed(ContentCloseException(result.failure))
+        }
+    }
+    private suspend fun <T> canonicalUse(loc: Location.Remote, request: CanonicalIoRequest,
+        block: suspend (CanonicalSession) -> T): T {
+        val actual = canonicalSession(loc, request); var primary: Throwable? = null
+        try { return block(actual) } catch (error: Throwable) { primary = error; throw error }
+        finally { finishCanonical(actual.owner, primary) }
+    }
+    private suspend fun canonicalCapabilities(loc: Location.Remote): LocationCapabilities =
+        canonicalUse(loc, CanonicalIoRequest(CanonicalIoKind.CAPABILITIES, loc)) { session ->
+            val observed = session.entry(loc)
+            val caps = Capability.entries.associateWith<Capability, CapabilitySupport> {
+                CapabilitySupport.Unavailable("SFTP v3 has no stable file identity/revision for this operation")
+            }.toMutableMap()
+            if (observed.metadata.type.valueOrNull() == EntryType.DIRECTORY) {
+                caps[Capability.LIST] = CapabilitySupport.Supported
+                for (cap in listOf(Capability.CREATE_FILE, Capability.CREATE_DIRECTORY))
+                    caps[cap] = CapabilitySupport.RequiresAuthorization("Server authorizes child creation; no bound conditional mutation inferred")
+            }
+            if (observed.metadata.type.valueOrNull() == EntryType.REGULAR_FILE) {
+                caps[Capability.READ] = CapabilitySupport.RequiresAuthorization("Server authorizes actual file open; expected strong evidence still refuses")
+                caps[Capability.SEEK_READ] = CapabilitySupport.RequiresAuthorization("Unversioned offset reads only; no resume identity inferred")
+            }
+            caps[Capability.WRITE] = CapabilitySupport.Unavailable("Only original live exclusive staging handle; no durable checkpoint")
+            LocationCapabilities(caps)
+        }
+    private suspend fun canonicalList(loc: Location.Remote, emit: suspend (ListingEvent) -> Unit) =
+        canonicalUse(loc, CanonicalIoRequest(CanonicalIoKind.LIST, loc)) { session ->
+            session.directory(loc)
+            val engine = session.c.sftp.sftpEngine
+            fun request(req: Request): Response = engine.request(req).retrieve(engine.timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+            val handle = session.call {
+                request(engine.newRequest(PacketType.OPENDIR).putString(loc.path.value))
+                    .ensurePacketTypeIs(PacketType.HANDLE).readBytes().also { session.hold(it) }
+            }
+            while (true) {
+                val entries = session.call {
+                    val response = request(engine.newRequest(PacketType.READDIR).putString(handle))
+                    if (response.type == PacketType.STATUS) { response.ensureStatusIs(Response.StatusCode.EOF); null }
+                    else {
+                        response.ensurePacketTypeIs(PacketType.NAME)
+                        val count = response.readUInt32AsInt()
+                        if (count !in 1..4096) reject(FailureCode.IO, "Invalid or oversized SFTP directory page")
+                        val batch = ArrayList<DirectoryEntry>(count)
+                        repeat(count) {
+                            val name = decodeUtf8(response.readBytes()); response.readBytes()
+                            val attrs = response.readFileAttributes()
+                            if (name != "." && name != "..") {
+                                component(name); val child = child(loc, name)
+                                val target = if (type(attrs) == EntryType.SYMBOLIC_LINK) {
+                                    session.budget.metadata(); linkTarget(session.c, child)
+                                } else null
+                                batch += entry(child, attrs, target)
+                            }
+                        }
+                        batch
+                    }
+                } ?: break
+                for (batch in entries.chunked(128)) { currentCoroutineContext().ensureActive(); emit(ListingEvent.Entries(batch)) }
+            }
+            session.call { request(engine.newRequest(PacketType.CLOSE).putString(handle)).ensureStatusPacketIsOK() }
+            emit(ListingEvent.Totals(Metadata.Unknown(UnknownReason.UNSUPPORTED)))
+        }
+    private suspend fun canonicalRead(loc: Location.Remote, expected: ObjectEvidence?, offset: Long): ContentReader {
+        if (offset < 0) reject(FailureCode.INVALID_INPUT, "Negative SFTP read offset")
+        val session = canonicalSession(loc, CanonicalIoRequest(CanonicalIoKind.READ, loc, expected, offset))
+        try {
+            val observed = session.entry(loc)
+            if (observed.metadata.type.valueOrNull() != EntryType.REGULAR_FILE) unsupported("SFTP byte reads require an observed ordinary file")
+            expected?.let { validate(observed.evidence, it) } // Matching weak facts never become strong identity.
+            val file = session.call(2) {
+                val actual = session.c.sftp.open(loc.path.value, setOf(OpenMode.READ)).also { session.hold(it) }
+                if (type(actual.fetchAttributes()) != EntryType.REGULAR_FILE) unsupported("SFTP opened object is not ordinary")
+                actual
+            }
+            var position = offset
+            return CanonicalReader(canonicalIo, session.owner, observedLimits,
+                { synchronized(lock) { scalarCalls.remove(session.owner) } }) { buffer, length ->
+                session.c.io {
+                    val count = file.read(position, buffer, 0, length)
+                    if (count > 0) position = Math.addExact(position, count.toLong())
+                    count
+                }
+            }
+        } catch (primary: Throwable) { finishCanonical(session.owner, primary); throw primary }
+    }
+    private suspend fun canonicalCreate(loc: Location.Remote, name: String, kind: CreationKind): DirectoryEntry {
+        val target = child(loc, name)
+        return canonicalUse(loc, CanonicalIoRequest(CanonicalIoKind.CREATE, loc, rawName=name, creationKind=kind)) { session ->
+            session.directory(loc)
+            session.owner.call {
+                session.budget.metadata()
+                session.c.io(true) {
+                    if (kind == CreationKind.EMPTY_FILE) {
+                        val file = exclusive(session.c, target).also { session.hold(it) }
+                        returnedAddress(target) // actual EXCL acknowledgement before FSTAT/await
+                        entry(target, file.fetchAttributes())
+                    } else {
+                        session.c.sftp.sftpEngine.makeDir(target.path.value, FileAttributes.Builder().withPermissions(0x1c0).build())
+                        returnedAddress(target)
+                        inspectEntry(session.c, target)
+                    }
+                }
+            }
+        }
+    }
+    private data class CanonicalStage(val value: StagedObject, val session: CanonicalSession, val file: RemoteFile, var consumed: Boolean = false)
+    private val canonicalStages = java.util.IdentityHashMap<StagedObject, CanonicalStage>()
+    private suspend fun canonicalStage(loc: Location.Remote, operationId: String): StagedObject {
+        if (operationId.isBlank()) reject(FailureCode.INVALID_INPUT, "Operation ID required")
+        val session = canonicalSession(loc, CanonicalIoRequest(CanonicalIoKind.STAGE, loc, operationId=operationId))
+        try {
+            session.directory(loc); val target = child(loc, ".filexplorer-${UUID.randomUUID()}.partial")
+            return session.owner.call {
+                session.budget.metadata()
+                session.c.io(true) {
+                    val file = exclusive(session.c, target).also { session.hold(it) }
+                    returnedAddress(target) // actual output custody BEFORE metadata/query/suspension
+                    val stage = StagedObject(id, operationId, target, entry(target, file.fetchAttributes()).evidence)
+                    synchronized(lock) {
+                        if (closed) reject(FailureCode.AMBIGUOUS_OUTCOME, "SFTP stage retained during shutdown")
+                        canonicalStages[stage] = CanonicalStage(stage, session, file)
+                    }
+                    stage
+                }
+            }
+        } catch(primary: Throwable) { finishCanonical(session.owner, primary); throw primary }
+    }
+    private fun canonicalWrite(stage: StagedObject, resume: ResumePoint?): ContentWriter {
+        if (resume != null) unsupported("SFTP has no durable stage identity/revision resume")
+        val held = synchronized(lock) {
+            if (closed) reject(FailureCode.DISCONNECTED, "SFTP backend closed")
+            val original = canonicalStages[stage]
+            if (original == null || original.value !== stage || original.consumed) unsupported("Only SAME original live stage may be written once")
+            original.consumed = true; original
+        }
+        var position = 0L
+        return CanonicalWriter(canonicalIo, held.session.owner, observedLimits.maxPayloadBytes,
+            { synchronized(lock) { canonicalStages.remove(stage); scalarCalls.remove(held.session.owner) } }, { bytes ->
+                held.session.budget.request()
+                held.session.c.io(true) { held.file.write(position, bytes, 0, bytes.size) }
+                position = Math.addExact(position, bytes.size.toLong())
+            }, { unsupported("SFTP has no durable identity/revision checkpoint; retain partial") })
+    }
+    private val canonicalAnchors = java.util.IdentityHashMap<SftpCanonicalAnchor, CanonicalSession>()
+    /** Retained startup anchor, never a metadata root probe or a public-facts witness. */
+    suspend fun openCanonicalAnchor(location: Location.Remote): Outcome<SftpCanonicalAnchor> = outcome(location) {
+        if(!canonical || witnessFactory == null) unsupported("Canonical anchor requires selected actual namespace factory")
+        val loc = remote(location)
+        val session = canonicalSession(loc, CanonicalIoRequest(CanonicalIoKind.INSPECT, loc))
+        try {
+            val token = SftpCanonicalAnchor.issue()
+            synchronized(lock) {
+                if(closed) reject(FailureCode.DISCONNECTED, "SFTP backend closed before anchor delivery")
+                canonicalAnchors[token] = session
+            }
+            token
+        } catch(primary: Throwable) { finishCanonical(session.owner, primary); throw primary }
+    }
+    internal fun anchorClient(actual: SftpCanonicalAnchor): SftpConnection = synchronized(lock) {
+        canonicalAnchors[actual]?.c ?: reject(FailureCode.INVALID_INPUT, "Foreign or retired actual SFTP anchor")
+    }
+    suspend fun retireCanonicalAnchor(actual: SftpCanonicalAnchor): Outcome<Unit> = outcome(null) {
+        val session = synchronized(lock) { canonicalAnchors[actual] }
+            ?: reject(FailureCode.INVALID_INPUT, "Foreign or retired actual SFTP anchor")
+        finishCanonical(session.owner)
+        synchronized(lock) { canonicalAnchors.remove(actual) }
+        Unit
+    }
     private suspend fun <T> connected(loc: Location.Remote, block: suspend (SftpConnection) -> T): T {
         val c = connection(loc)
         try { c.io { c.connect() }; return block(c) } finally { c.close() }
@@ -220,12 +468,14 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
     override suspend fun inspect(location: Location) = outcome(location) {
         val loc = remote(location)
         if(scalarOnly) return@outcome scalarEntry(loc, CanonicalIoKind.INSPECT)
+        if(canonical) return@outcome canonicalUse(loc, CanonicalIoRequest(CanonicalIoKind.INSPECT, loc)) { session -> session.entry(loc) }
         connected(loc) { c -> c.io { inspectEntry(c, loc) } }
     }
     override suspend fun parent(location: Location) = outcome(location) {
         val loc = remote(location)
-        if(scalarOnly) {
-            scalarEntry(loc, CanonicalIoKind.PARENT)
+        if(scalarOnly || canonical) {
+            if(scalarOnly) scalarEntry(loc, CanonicalIoKind.PARENT)
+            else canonicalUse(loc, CanonicalIoRequest(CanonicalIoKind.PARENT, loc)) { session -> session.entry(loc) }
             val path = loc.path.value.trimEnd('/')
             return@outcome if(path.isEmpty()) ParentNavigation.Boundary(BoundaryKind.ENDPOINT_ROOT, "SFTP endpoint root")
                 else ParentNavigation.Available(loc.copy(path = AbsolutePath(path.substringBeforeLast('/').ifEmpty { "/" })))
@@ -245,6 +495,7 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
                 CapabilitySupport.Unavailable("Owned scalar-only SFTP; no listing/content/effect capability")
             })
         }
+        if(canonical) return@outcome canonicalCapabilities(loc)
         connected(loc) { c ->
             val attrs = c.io { inspectPath(c, loc) }
             val caps = Capability.entries.associateWith<Capability, CapabilitySupport> {
@@ -272,6 +523,7 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
         val result = outcome(location) {
             refuseScalarData()
             val loc = remote(location)
+            if(canonical) return@outcome canonicalList(loc, emit)
             connected(loc) { c ->
                 c.io { directory(c, loc) }
                 val engine = c.sftp.sftpEngine
@@ -331,6 +583,7 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
     override suspend fun openRead(location: Location, expected: ObjectEvidence?, offset: Long): Outcome<ContentReader> = outcome(location) {
         refuseScalarData()
         val loc = remote(location)
+        if(canonical) return@outcome canonicalRead(loc, expected, offset)
         if (offset < 0) reject(FailureCode.INVALID_INPUT, "Negative SFTP read offset")
         val c = connection(loc)
         try {
@@ -374,6 +627,7 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
     override suspend fun create(parent: Location, rawName: String, kind: CreationKind) = outcome(parent, true) {
         refuseScalarData()
         val loc = remote(parent); val target = child(loc, rawName)
+        if(canonical) return@outcome canonicalCreate(loc, rawName, kind)
         connected(loc) { c -> c.io(true) {
             directory(c, loc)
             when (kind) {
@@ -394,6 +648,7 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
         refuseScalarData()
         if (operationId.isBlank()) reject(FailureCode.INVALID_INPUT, "Operation ID required")
         val loc = remote(parent)
+        if(canonical) return@outcome canonicalStage(loc, operationId)
         val c = connection(loc)
         try {
             c.io { c.connect() }
@@ -419,6 +674,7 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
     override suspend fun openWrite(stage: StagedObject, resume: ResumePoint?): Outcome<ContentWriter> = outcome(stage.location) {
         refuseScalarData()
         remote(stage.location)
+        if(canonical) return@outcome canonicalWrite(stage, resume)
         if (stage.backendId != id) reject(FailureCode.INVALID_INPUT, "Staging backend mismatch")
         if (resume != null) unsupported("SFTP staging cannot validate a durable resume; restart unfinished item into a new stage")
         val held = stages[stage.location]
@@ -452,6 +708,14 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
      * A caller must reconcile it manually; this is NOT a successful cleanup operation. */
     suspend fun releaseStage(stage: StagedObject): Outcome<Unit> = outcome(stage.location) {
         refuseScalarData()
+        if(canonical) {
+            val held = synchronized(lock) { canonicalStages[stage] }
+                ?: unsupported("Original live stage unavailable")
+            if(held.consumed) unsupported("Stage writer owns actual retirement")
+            finishCanonical(held.session.owner)
+            synchronized(lock) { canonicalStages.remove(stage) }
+            return@outcome Unit // only local handle retirement, never pathname cleanup
+        }
         val held = stages[stage.location]
         if (held == null || held.value !== stage || !stages.remove(stage.location, held))
             unsupported("Stage handle is unavailable or already consumed")
@@ -460,7 +724,8 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
     private suspend fun refuse(source: SourceObject): Outcome<MutationReceipt> = outcome(source.location) {
         refuseScalarData()
         val loc = remote(source.location)
-        connected(loc) { c -> c.io { validate(inspectEntry(c, loc).evidence, source.expected) } }
+        if(canonical) canonicalUse(loc, CanonicalIoRequest(CanonicalIoKind.REFUSAL_VALIDATION, loc, expected=source.expected)) { session -> validate(session.entry(loc).evidence, source.expected) }
+        else connected(loc) { c -> c.io { validate(inspectEntry(c, loc).evidence, source.expected) } }
         unsupported("SFTP mutation requires unavailable object/version evidence")
     }
     override suspend fun rename(source: SourceObject, parent: Location, rawName: String, destination: DestinationExpectation, guarantee: MutationGuarantee) = refuse(source)
@@ -473,8 +738,8 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
     override suspend fun createLink(parent: Location, rawName: String, target: LinkTarget, guarantee: MutationGuarantee): Outcome<DirectoryEntry> =
         Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "SFTP link creation needs an explicit server ordering policy and source evidence; existing links are read without traversal", parent))
     /** Only transport/handle release. Does not claim to remove remote staging pathnames. */
-    override fun observedPathInterpretations() = if(scalarOnly) emptySet() else setOf(ObservedPathInterpretation.SFTP_PATH_RESOLUTION)
-    override fun observedPathCapabilities() = if(scalarOnly) emptySet() else setOf(ObservedPathVerb.READ, ObservedPathVerb.READ_OWNED, ObservedPathVerb.CREATE_FILE_OWNED, ObservedPathVerb.REPLACE_FILE_OWNED)
+    override fun observedPathInterpretations() = if(scalarOnly || canonical) emptySet() else setOf(ObservedPathInterpretation.SFTP_PATH_RESOLUTION)
+    override fun observedPathCapabilities() = if(scalarOnly || canonical) emptySet() else setOf(ObservedPathVerb.READ, ObservedPathVerb.READ_OWNED, ObservedPathVerb.CREATE_FILE_OWNED, ObservedPathVerb.REPLACE_FILE_OWNED)
     private val observedKind = ObservedPathInterpretation.SFTP_PATH_RESOLUTION
     private fun observedLocation(location: Location, directory: Boolean = false) = remote(location).also { observedPath(it, observedLimits, directory) }
     private suspend fun pathEntry(raw: SftpObservedHandle, loc: Location.Remote): DirectoryEntry {
@@ -493,7 +758,7 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
         return e
     }
     override suspend fun inspectObservedFile(source: ObservedPathSource, afterOwnRead: Boolean) = outcome(source.location) {
-        refuseScalarData()
+        refuseScalarData(); refusePendingCanonicalObserved()
         observedKind(source, observedKind); val loc = observedLocation(source.location)
         val lease = SftpBackendLease(ownedIo, id, OwnedIoOperation.OTHER, source)
         var primary: Throwable? = null
@@ -509,7 +774,7 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
         } }
     }
     override suspend fun openReadObserved(source: ObservedPathSource, offset: Long) = outcome(source.location) {
-        refuseScalarData()
+        refuseScalarData(); refusePendingCanonicalObserved()
         observedKind(source, observedKind); require(offset >= 0)
         val loc = observedLocation(source.location)
         val lease = SftpBackendLease(ownedIo, id, OwnedIoOperation.READ, source)
@@ -533,7 +798,7 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
         }
     }
     override suspend fun openReadOwnedObserved(request: ObservedReadRequest, retain: (OwnedObservedRead) -> Unit): Outcome<Unit> {
-        if(scalarOnly) return Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Owned scalar-only SFTP content unavailable"))
+        if(scalarOnly || canonical) return Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "This SFTP mode has not enabled observed owned content"))
         val frozen = try { request.owned() } catch (_: Exception) { return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Invalid owned SFTP read request")) }
         if (frozen.maxObservedBytes == 0L || frozen.offsetBytes != 0L || frozen.source.interpretation != observedKind || !accepts(frozen.source.location))
             return Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Exact owned SFTP read context unavailable"))
@@ -582,7 +847,7 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
         sftpObservedWriter(ObservedPathCreateRequest(request.parent, request.source.expected.rawName, request.operationId,
             request.source.interpretation, request.maxDirectoryEntries, request.maxPayloadBytes, request.afterOwnDirectoryRead), request.source, retain)
     private suspend fun sftpObservedWriter(request: ObservedPathCreateRequest, replacing: ObservedPathSource?, retain: suspend (ObservedPathOutput) -> Unit): Outcome<ObservedPathStreamWriter> = outcome(request.parent.location) {
-        refuseScalarData()
+        refuseScalarData(); refusePendingCanonicalObserved()
         if (request.interpretation != observedKind) unsupported("Explicit SFTP path resolution choice required")
         val p = observedLocation(request.parent.location, true); val loc = child(p, request.rawName); observedLocation(loc)
         replacing?.let { observedKind(it, observedKind); if (it.location != loc) reject(FailureCode.INVALID_INPUT, "Replacement address mismatch"); observedParent(loc, p) }
@@ -653,7 +918,7 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
         }
     }
     override fun close() {
-        if(scalarOnly) {
+        if(scalarOnly || canonical) {
             val originals = synchronized(lock) { closed = true; scalarCalls.keys.toList() }
             originals.forEach { it.signalClose() } // no IO/consumer callback under backend monitor
             return // Signal only; existing owned inspection retains pending/failed actual owners.
