@@ -97,6 +97,14 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
     private var producer:PrivateArchiveTreeProducer?=null;private var failure:Failure?=null
     private var manifest:PrivateArchiveTreeManifest?=null
     private var report:ArchiveNativeTreeReport?=null
+    // Issued only on the original normal producer return AFTER actual source
+    // resources and SAME worker join. Global resourcesJoined would freeze p and
+    // must never be used for this source-only transfer.
+    private class NormalSourceJoins(val actualWorker:Deferred<Unit>)
+    private var normalSourceJoins:NormalSourceJoins?=null
+    private var sourceDetachAttempt:ArchivePreparedTreeSourceSettlement?=null
+    private var sourceDetached:ArchivePreparedTreeSourceSettlement?=null
+    private var sourceDetachFailure:Failure?=null
     private var dispositionFailure:Failure?=null
     private var verifiedDisposition:ManagedTreeDisposition?=null
     private var codecLoansCaptured=0
@@ -112,6 +120,25 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
      * Callback failure/disposal does not erase the validated original target intent. */
     fun extractionReport():Outcome<ArchiveNativeTreeReport> = synchronized(lock){
         report?.let{Outcome.Success(it)}?:Outcome.Failed(Failure(FailureCode.CONFLICT,"Original native tree report is not validated"))
+    }
+    internal fun reserveSourceDetach(parent:ArchiveSession):Outcome<ArchivePreparedTreeSourceSettlement> = synchronized(lock){
+        sourceDetachFailure?.let{return@synchronized Outcome.Failed(it)}
+        val proof=normalSourceJoins
+        if(proof==null||proof.actualWorker!==task||stopped||failure!=null||dispositionFailure!=null||sourceDetachAttempt!=null)
+            return@synchronized Outcome.Failed(Failure(FailureCode.CONFLICT,"Original normal tree source joins are unavailable"))
+        ArchivePreparedTreeSourceSettlement.issued(parent,this).let{sourceDetachAttempt=it;Outcome.Success(it)}
+    }
+    internal fun commitSourceDetach(parent:ArchiveSession,actual:ArchivePreparedTreeSourceSettlement):Outcome<Unit> = synchronized(lock){
+        if(sourceDetachFailure!=null||sourceDetachAttempt!==actual||!actual.belongsTo(parent,this)||normalSourceJoins==null||stopped||failure!=null)
+            Outcome.Failed(Failure(FailureCode.CONFLICT,"Original tree source settlement cannot be confirmed"))
+        else{sourceDetached=actual;Outcome.Success(Unit)}
+    }
+    internal fun sourceDetachFailed(){synchronized(lock){
+        sourceDetachFailure=Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original tree source index delivery remains held")
+    }}
+    internal fun verifySourceDetached(parent:ArchiveSession,actual:ArchivePreparedTreeSourceSettlement):Outcome<Unit> = synchronized(lock){
+        if(sourceDetachFailure==null&&sourceDetached===actual&&actual.belongsTo(parent,this))Outcome.Success(Unit)
+        else Outcome.Failed(Failure(FailureCode.CONFLICT,"Foreign or unconfirmed tree source settlement"))
     }
     internal fun positivelyDisposed()=synchronized(lock){phase==ArchiveTreePhase.DISPOSED}
     internal fun metadataRetired()=synchronized(lock){check(verifiedDisposition!=null&&resourcesJoined);phase=ArchiveTreePhase.DISPOSED}
@@ -188,7 +215,16 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
                 work.check();synchronized(lock){phase=ArchiveTreePhase.AWAITING_ADMISSION}
             }.also{task=it}
         }
-        try{actual.start();actual.await()}
+        try{
+            actual.start();actual.await()
+            actual.join() // SAME successful source worker/structured children, not a phase or detached task count.
+            currentCoroutineContext().ensureActive()
+            synchronized(lock){
+                check(!stopped&&failure==null&&report!=null&&manifest!=null)
+                check(loans.isEmpty()&&writers.all{it.attempted&&it.closed}) // Actual typed closes performed above.
+                check(normalSourceJoins==null);normalSourceJoins=NormalSourceJoins(actual)
+            }
+        }
         catch(primary:Throwable){
             requestStop(true);attention("Original tree creation requires attention")
             withContext(NonCancellable+Dispatchers.IO){

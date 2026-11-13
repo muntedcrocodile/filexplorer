@@ -154,6 +154,48 @@ internal class NativeArchiveSession private constructor(private val delegate:Fil
             NativeExtractionPlan.freeze(this@NativeArchiveSession,rows,selection,outputName,owned,operation)
         }}
     }
+    override fun verifiesPreparedTreeSourceSettlement(stage:ArchivePrivateTreeStage,
+        actual:ArchivePreparedTreeSourceSettlement):Outcome<Unit> = synchronized(lock){
+        if(treeStages.containsKey(stage))Outcome.Failed(Failure(FailureCode.CONFLICT,"Original source still owns this tree index"))
+        else stage.verifySourceDetached(this,actual)
+    }
+    override suspend fun detachPreparedTreeSource(stage:ArchivePrivateTreeStage,
+        retainOpaqueSettlement:(ArchivePreparedTreeSourceSettlement)->Unit):Outcome<ArchivePreparedTreeSourceSettlement>{
+        if(currentCoroutineContext().deniesArchiveRetirement())
+            return failed("Owned operation cannot detach its original tree source") // Refuse BEFORE own dependency/mutex/cancellation.
+        currentCoroutineContext().ensureActive()
+        return mutex.withLock{
+            synchronized(lock){
+                if(stopped||disposed||!treeStages.containsKey(stage))
+                    return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT,"Original source tree membership is unavailable"))
+            }
+            val actual=when(val reserved=stage.reserveSourceDetach(this)){
+                is Outcome.Failed->return@withLock reserved
+                is Outcome.Success->reserved.value
+            }
+            try{
+                withContext(ArchiveProducerContext.issued()){
+                    retainOpaqueSettlement(actual) // Original actual token retained BEFORE index publication/delivery.
+                }
+                currentCoroutineContext().ensureActive()
+                synchronized(lock){
+                    if(stopped||disposed||treeStages.remove(stage)==null){
+                        stage.sourceDetachFailed()
+                        return@withLock failed("Original tree source index remains held")
+                    }
+                    when(val committed=stage.commitSourceDetach(this,actual)){
+                        is Outcome.Failed->{treeStages[stage]=Unit;stage.sourceDetachFailed();return@withLock committed}
+                        is Outcome.Success->Unit
+                    }
+                }
+                Outcome.Success(actual)
+            }catch(primary:Throwable){
+                // Callback or cancelled delivery cannot turn the captured pending
+                // token into proof. Keep the original actual source index held.
+                stage.sourceDetachFailed();throw primary
+            }
+        }
+    }
     /** Native private preparation only. The result has no source/Copy authority;
      * actual catalog admission and target metadata publication remain separate. */
     override suspend fun stageNativeTree(selection:ArchiveSelection,outputName:String,options:ExtractionOptions,

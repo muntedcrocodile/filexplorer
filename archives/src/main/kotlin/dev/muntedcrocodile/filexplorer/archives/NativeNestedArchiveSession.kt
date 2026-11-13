@@ -99,6 +99,11 @@ internal class NativeNestedArchiveSession(override val container:Location.Archiv
     override fun reserveContentOwner()=actual().reserveContentOwner()
     override fun inspectContentOwners(limit:Int):Outcome<ArchiveContentCustodySnapshot> =
         synchronized(lock){child}?.inspectContentOwners(limit)?:Outcome.Failed(Failure(FailureCode.CONFLICT,"Actual nested source acquisition is pending"))
+    override suspend fun detachPreparedTreeSource(stage:ArchivePrivateTreeStage,retainOpaqueSettlement:(ArchivePreparedTreeSourceSettlement)->Unit)=
+        actual().detachPreparedTreeSource(stage,retainOpaqueSettlement)
+    override fun verifiesPreparedTreeSourceSettlement(stage:ArchivePrivateTreeStage,actual:ArchivePreparedTreeSourceSettlement):Outcome<Unit> =
+        synchronized(lock){child}?.verifiesPreparedTreeSourceSettlement(stage,actual)
+            ?:Outcome.Failed(Failure(FailureCode.CONFLICT,"Original nested source is not captured"))
     override suspend fun selectForExtraction(locations:List<Location.Archive>)=actual().selectForExtraction(locations)
     override suspend fun stageNativeTree(selection:ArchiveSelection,outputName:String,options:ExtractionOptions,
         actualTrees:ArchivePrivateTrees,retainStage:(ArchivePrivateTreeStage)->Unit)=actual().stageNativeTree(selection,outputName,options,actualTrees,retainStage)

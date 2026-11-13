@@ -17,6 +17,14 @@ abstract class ArchiveSession:AutoCloseable {
      * interpretation/cost consent and budgets remain unchanged. */
     open suspend fun stageNativeTree(selection:ArchiveSelection,outputName:String,options:ExtractionOptions,
         actualTrees:ArchivePrivateTrees,retainStage:(ArchivePrivateTreeStage)->Unit):ArchivePrivateTreeStage=reject(ArchiveCode.UNSUPPORTED)
+    /** Detach ONLY the original parent source index after genuine normal source
+     * work joins. Root/catalog must independently retain the SAME tree owners. */
+    open suspend fun detachPreparedTreeSource(stage:ArchivePrivateTreeStage,
+        retainOpaqueSettlement:(ArchivePreparedTreeSourceSettlement)->Unit):Outcome<ArchivePreparedTreeSourceSettlement> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Archive source detach is unavailable"))
+    open fun verifiesPreparedTreeSourceSettlement(stage:ArchivePrivateTreeStage,
+        actual:ArchivePreparedTreeSourceSettlement):Outcome<Unit> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Archive source settlement is unavailable"))
     abstract suspend fun extract(selection:ArchiveSelection,outputName:String,options:ExtractionOptions=ExtractionOptions(),consent:ArchiveConsent):PrivateExtractionTree
     abstract suspend fun extractAll(outputName:String,options:ExtractionOptions=ExtractionOptions(),consent:ArchiveConsent):PrivateExtractionTree
     internal abstract suspend fun extractionContext(selection:ArchiveSelection):ExtractionContext
