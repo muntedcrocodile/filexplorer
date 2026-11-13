@@ -19,8 +19,9 @@ internal suspend fun retireSmb(c: SmbConnection) = withContext(NonCancellable) {
 internal class SmbBackendLease(private val registry: OwnedIoRegistry, private val backendId: String,
     kind: OwnedIoOperation, private val source: ObservedPathSource? = null,
     private val parent: ObservedPathDirectory? = null, private val attribution: Location? = source?.location,
-    private val operationId: String? = null) {
+    private val operationId: String? = null, private val canonicalAdmission: Boolean = false) {
     private val closing = Mutex()
+    private val admission = Any()
     private val slot = when (val result = registry.reserve(kind)) {
         is Outcome.Success -> result.value
         is Outcome.Failed -> throw SmbIoException(result.failure)
@@ -34,20 +35,27 @@ internal class SmbBackendLease(private val registry: OwnedIoRegistry, private va
     @Volatile private var canonicalRetirement: (suspend () -> Unit)? = null
     init { registry.attach(slot) { OwnedIoCustodyFact(slot.id, backendId, kind, operationId, null,
         source, parent, attribution, phase, failure) } }
-    fun attach(c: SmbConnection) { check(actual == null); actual = c; phase = ObservedReadState.OPEN }
-    fun bindCanonicalRetirement(retire: suspend () -> Unit) {
-        check(actual == null && canonicalRetirement == null); canonicalRetirement = retire
+    fun attach(c: SmbConnection) = synchronized(admission) { check(actual == null && phase == ObservedReadState.OPENING); actual = c; phase = ObservedReadState.OPEN }
+    fun bindCanonicalRetirement(retire: suspend () -> Unit) = synchronized(admission) {
+        check(actual == null && canonicalRetirement == null && phase == ObservedReadState.OPENING); canonicalRetirement = retire
     }
+    fun abort() { val c=synchronized(admission){if(phase !in setOf(ObservedReadState.CLOSED,ObservedReadState.CLOSE_FAILED))phase=ObservedReadState.CLOSING;actual};c?.close() }
     fun failed() { failure = Failure(FailureCode.AMBIGUOUS_OUTCOME, "SMB preflight/local retirement remains unconfirmed"); phase = ObservedReadState.CLOSE_FAILED }
     suspend fun close() = withContext(NonCancellable) { closing.withLock {
         if (phase == ObservedReadState.CLOSED) return@withLock
         if (phase == ObservedReadState.CLOSE_FAILED) throw SmbIoException(failure!!)
         phase = ObservedReadState.CLOSING
         try {
-            val canonical = canonicalRetirement
-            if(canonical != null) canonical()
+            val captured=synchronized(admission){
+                val pure=canonicalAdmission&&canonicalRetirement==null&&actual==null
+                if(pure)phase=ObservedReadState.CLOSED // seals future bind BEFORE allocator entry
+                Triple(canonicalRetirement,actual,pure)
+            }
+            val canonical=captured.first
+            if(canonical!=null)canonical()
+            else if(captured.third){registry.closed(slot);return@withLock}
             else {
-                val c = actual ?: run { failed(); throw SmbIoException(failure!!) }
+                val c = captured.second ?: run { failed(); throw SmbIoException(failure!!) }
                 retireSmb(c)
             }
             resources.clear(); phase = ObservedReadState.CLOSED; registry.closed(slot)

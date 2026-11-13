@@ -3,6 +3,8 @@ package dev.muntedcrocodile.filexplorer.remote
 import dev.muntedcrocodile.filexplorer.core.*
 import dev.muntedcrocodile.filexplorer.storage.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import net.schmizz.sshj.sftp.*
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
@@ -35,7 +37,8 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
     internal class ScalarTestHooks(val transport: SftpOwnedCustody? = null,
         val captured: (SftpConnection, SftpClientOpening) -> Unit = { _, _ -> },
         val beforeConnect: suspend (SftpConnection) -> Unit = {},
-        val scriptedAttributes: ((Location.Remote) -> FileAttributes)? = null)
+        val scriptedAttributes: ((Location.Remote) -> FileAttributes)? = null,
+        val readPublication:CanonicalReadIndex.Hooks=CanonicalReadIndex.Hooks())
     private fun canonicalStreamFailure(error:Throwable):Throwable=if(error is CanonicalIoException)SftpIoException(error.failure)else error
     private val canonical get() = mode == Mode.OWNED_CANONICAL
     private val scalarOnly get() = mode == Mode.OWNED_SCALAR_ONLY
@@ -89,9 +92,29 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
     private val ownedTransport = scalarTests?.transport ?: SftpOwnedCustody()
     private val ownedIo = OwnedIoRegistry(id, maxWriters = observedLimits.maxLiveWriters)
     private val canonicalIo = CanonicalIoOwners(id, ownedIo)
+    private val canonicalReads=CanonicalReadIndex(id,scalarTests?.readPublication?:CanonicalReadIndex.Hooks())
+    private val canonicalWriters=java.util.IdentityHashMap<ObservedPathStreamWriter,Unit>()
+    private val canonicalClosing=Mutex()
+    private var canonicalCloseFailure:Failure?=null
+    private fun retainCanonicalCloseFailure(failure:Failure){synchronized(lock){if(canonicalCloseFailure==null)canonicalCloseFailure=failure}}
+    private fun signalCanonical(action:()->Unit){try{action()}catch(_:Throwable){retainCanonicalCloseFailure(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Actual canonical stop signal remains unconfirmed"))}}
+
+    private val canonicalLeases=java.util.IdentityHashMap<SftpBackendLease,Unit>()
+    private fun newObservedLease(kind:OwnedIoOperation,source:ObservedPathSource?=null,parent:ObservedPathDirectory?=null,
+        attribution:Location?=source?.location,operationId:String?=null):SftpBackendLease {
+        if(!canonical)return SftpBackendLease(ownedIo,id,kind,source,parent,attribution,operationId)
+        return synchronized(lock){
+            if(closed)reject(FailureCode.DISCONNECTED,"SFTP backend closed")
+            SftpBackendLease(ownedIo,id,kind,source,parent,attribution,operationId,true).also{canonicalLeases[it]=Unit}
+        }
+    }
+    private suspend fun closeLease(actual:SftpBackendLease){
+        actual.close();if(canonical)synchronized(lock){canonicalLeases.remove(actual)}
+    }
+
     private val scalarOpenings = SftpClientOpenings()
     private val scalarCalls = java.util.IdentityHashMap<CanonicalIoOwner, Unit>()
-    override fun inspectOwnedIo(limit: Int) = ownedIo.inspectOwnedIo(limit)
+    override fun inspectOwnedIo(limit: Int) = if(canonical)canonicalReads.inspect(ownedIo,limit)else ownedIo.inspectOwnedIo(limit)
     override fun inspectCanonicalIo(limit: Int) = canonicalIo.inspectCanonicalIo(limit)
     private fun connection(loc: Location.Remote, purpose: ConnectionPurpose = ConnectionPurpose.LEGACY,
         opening: SftpClientOpening? = null, capture: ((SftpConnection) -> Unit)? = null): SftpConnection {
@@ -767,7 +790,7 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
             if(current.metadata.type!=Metadata.Reported(EntryType.REGULAR_FILE))unsupported("Known SFTP link/nonregular source refused")
             current
         }}
-        val lease = SftpBackendLease(ownedIo, id, OwnedIoOperation.OTHER, source)
+        val lease = newObservedLease(OwnedIoOperation.OTHER, source)
         var primary: Throwable? = null
         try {
             val c = connection(loc, ConnectionPurpose.OWNED_IO); lease.attach(c)
@@ -776,7 +799,7 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
             if (e.metadata.type != Metadata.Reported(EntryType.REGULAR_FILE)) unsupported("Known SFTP link/nonregular source refused")
             e
         } catch (failure: Throwable) { primary = failure; throw failure }
-        finally { try { lease.close() } catch (close: Throwable) {
+        finally { try { closeLease(lease) } catch (close: Throwable) {
             if (primary == null) throw close else primary.addSuppressed(IllegalStateException("Owned SFTP metadata retirement unconfirmed"))
         } }
     }
@@ -785,7 +808,7 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
         observedKind(source, observedKind); require(offset >= 0)
         val loc = observedLocation(source.location)
         if(canonical)return@outcome canonicalObservedRead(source,loc,offset)
-        val lease = SftpBackendLease(ownedIo, id, OwnedIoOperation.READ, source)
+        val lease = newObservedLease(OwnedIoOperation.READ, source)
         try {
             val c = connection(loc, ConnectionPurpose.OWNED_IO); lease.attach(c)
             c.io { c.connect() }; val raw = SftpObservedHandle(c, ObservedRemoteBudget(observedLimits))
@@ -798,10 +821,10 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
                     checkBounds(buffer, offset, length); if (length == 0) return 0
                     return raw.read(at, buffer, offset, length).also { if (it > 0) at = Math.addExact(at, it.toLong()) }
                 }
-                override fun close() { runBlocking(Dispatchers.IO) { lease.close() } }
+                override fun close() { runBlocking(Dispatchers.IO) { closeLease(lease) } }
             }
         } catch (e: Throwable) {
-            try { lease.close() } catch (_: Throwable) { e.addSuppressed(IllegalStateException("Owned SFTP read retirement unconfirmed")) }
+            try { closeLease(lease) } catch (_: Throwable) { e.addSuppressed(IllegalStateException("Owned SFTP read retirement unconfirmed")) }
             throw e
         }
     }
@@ -826,13 +849,13 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
         if (frozen.maxObservedBytes == 0L || frozen.offsetBytes != 0L || frozen.source.interpretation != observedKind || !accepts(frozen.source.location))
             return Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Exact owned SFTP read context unavailable"))
         val loc = try { observedLocation(frozen.source.location) } catch (e: Exception) { return Outcome.Failed(safeFailure(e, false)) }
-        val slot = when (val r = ownedIo.reserve(OwnedIoOperation.READ)) { is Outcome.Success -> r.value; is Outcome.Failed -> return r }
-        val holder = object : OwnedObservedReadOwner(frozen, id, ownedIo, slot) {
+        fun newHolder(slot:OwnedIoRegistry.Slot):OwnedObservedReadOwner = object : OwnedObservedReadOwner(frozen, id, ownedIo, slot) {
             var c: SftpConnection? = null
             var session: CanonicalSession? = null
             var allocating = false
             var raw: SftpObservedHandle? = null
             var position = 0L
+            override fun closedConfirmed(){if(canonical)canonicalReads.closedConfirmed(this)}
             override fun classifyFailure(error: Exception): Failure = if (error is SftpIoException) error.failure else super.classifyFailure(error)
             override suspend fun acquire(): DirectoryEntry {
                 allocating = true
@@ -875,6 +898,15 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
                 else if (allocating) reject(FailureCode.AMBIGUOUS_OUTCOME, "Owned SFTP construction remains retained in transport custody")
             }
         }
+        val holder=if(canonical)synchronized(lock){
+            if(closed)return Outcome.Failed(Failure(FailureCode.DISCONNECTED,"SFTP backend closed"))
+            try{canonicalReads.requireCapacity()}catch(_:IllegalStateException){return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Actual SFTP read custody capacity retained"))}
+            val slot=when(val r=ownedIo.reserve(OwnedIoOperation.READ)){is Outcome.Success->r.value;is Outcome.Failed->return r}
+            newHolder(slot).also{canonicalReads.register(slot,it)}
+        }else{
+            val slot=when(val r=ownedIo.reserve(OwnedIoOperation.READ)){is Outcome.Success->r.value;is Outcome.Failed->return r}
+            newHolder(slot)
+        }
         return holder.open(retain)
     }
     private fun observedChecks(ownRead: Boolean) = listOf(ObservedPathCheck.ORIGINAL_AVAILABLE_FACTS_BEFORE_EFFECT,
@@ -892,7 +924,7 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
         if (request.interpretation != observedKind) unsupported("Explicit SFTP path resolution choice required")
         val p = observedLocation(request.parent.location, true); val loc = child(p, request.rawName); observedLocation(loc)
         replacing?.let { observedKind(it, observedKind); if (it.location != loc) reject(FailureCode.INVALID_INPUT, "Replacement address mismatch"); observedParent(loc, p) }
-        val lease = SftpBackendLease(ownedIo, id, OwnedIoOperation.WRITER_PREFLIGHT, replacing, request.parent, loc, request.operationId)
+        val lease = newObservedLease(OwnedIoOperation.WRITER_PREFLIGHT, replacing, request.parent, loc, request.operationId)
         var session: CanonicalSession?=null
         suspend fun <T> ownedAction(block:suspend(CanonicalIoProducer?)->T):T = session?.let{it.owner.call{block(this)}}?:block(null)
         try {
@@ -921,7 +953,7 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
                 raw.open(loc.path.value, 3) // READ|WRITE; deliberately no TRUNC/CREAT.
                 regular(raw, loc, replacing)
             }
-            object : RemoteObservedWriter() {
+            val writer=object : RemoteObservedWriter() {
                 var started = false; var count = 0L
                 val cap = minOf(request.maxPayloadBytes, observedLimits.maxPayloadBytes)
                 override fun abortTransport() { actual.close() }
@@ -960,21 +992,58 @@ class SftpStorageBackend private constructor(profiles: List<SftpProfile>, privat
                     ObservedPathMutationReceipt(ObservedPathResult(ObservedPathSource(loc, PathObservation.from(current), observedKind),
                         ObservedPathDirectory(p, PathObservation.from(parent)), observedChecks(true) + if (replacing == null) listOf(ObservedPathCheck.OWNED_EXCLUSIVE_FILE_CREATE) else emptyList()))
                 }
+                override fun closedConfirmed(){if(canonical)synchronized(lock){canonicalWriters.remove(this)}}
                 override suspend fun closeOwned() {
-                    lease.close()
+                    closeLease(lease)
                 }
             }
+            if(canonical){
+                val stop=synchronized(lock){canonicalWriters[writer]=Unit;closed}
+                if(stop)writer.abort()
+            }
+            writer
             }
         } catch (e: Throwable) {
             // Keep primary cancellation/failure; actual preflight remains inspectable if close fails.
-            try { lease.close() } catch (_: Throwable) { e.addSuppressed(IllegalStateException("Owned SFTP preflight retirement unconfirmed")) }
+            try { closeLease(lease) } catch (_: Throwable) { e.addSuppressed(IllegalStateException("Owned SFTP preflight retirement unconfirmed")) }
             throw e
         }
     }
+    /** Stops this concrete issuer and joins SAME retained objects. Inspection/facts are
+     * never retirement authority; unacknowledged effect records stay separately held. */
+    suspend fun closeCanonicalAndJoin():Outcome<Unit>{
+        if(!canonical)return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Legacy SFTP has no canonical global retirement contract"))
+        val forbidden=canonicalIo.globalRetirementRefusal() // BEFORE mutex, NC or any all-owner join
+        close();if(forbidden!=null)return Outcome.Failed(forbidden)
+        return withContext(NonCancellable){canonicalClosing.withLock{
+            for(actual in synchronized(lock){scalarCalls.keys.toList()})when(val result=canonicalIo.retire(actual)){
+                is Outcome.Failed->retainCanonicalCloseFailure(result.failure)
+                is Outcome.Success->synchronized(lock){scalarCalls.remove(actual);canonicalStages.entries.removeIf{it.value.session.owner===actual};canonicalAnchors.entries.removeIf{it.value.owner===actual}}
+            }
+            // Keep settling independent originals even when another actual owner failed.
+            for(actual in canonicalReads.originals())try{when(val result=actual.closeAndJoin()){
+                is Outcome.Failed->retainCanonicalCloseFailure(result.failure)
+                is Outcome.Success->Unit // SAME actual post-registry hook removed its index entry.
+            }}catch(_:Throwable){retainCanonicalCloseFailure(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Actual SFTP read custody publication remains held"))}
+            for(actual in synchronized(lock){canonicalWriters.keys.toList()})try{
+                actual.closeAndJoin();synchronized(lock){canonicalWriters.remove(actual)}
+            }catch(_:Throwable){retainCanonicalCloseFailure(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Actual SFTP writer closure remains held"))}
+            for(actual in synchronized(lock){canonicalLeases.keys.toList()})try{closeLease(actual)}
+                catch(_:Throwable){retainCanonicalCloseFailure(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Actual SFTP preflight closure remains held"))}
+            synchronized(lock){canonicalCloseFailure}?.let{return@withLock Outcome.Failed(it)}
+            val snapshot=when(val r=canonicalIo.inspectCanonicalIo(1000)){is Outcome.Success->r.value;is Outcome.Failed->return@withLock r}
+            if(snapshot.truncated||snapshot.entries.isNotEmpty())return@withLock Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Actual SFTP canonical owners remain held"))
+            if(snapshot.effects.isNotEmpty())return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT,"Canonical SFTP effects await actual original job-issuer acknowledgement; local resources settled"))
+            Outcome.Success(Unit)
+        }}
+    }
     override fun close() {
         if(scalarOnly || canonical) {
-            val originals = synchronized(lock) { closed = true; scalarCalls.keys.toList() }
-            originals.forEach { it.signalClose() } // no IO/consumer callback under backend monitor
+            val originals = synchronized(lock) { closed = true
+                Triple(scalarCalls.keys.toList(),canonicalReads.originals(),canonicalWriters.keys.toList()) }
+            originals.first.forEach { actual->signalCanonical { actual.signalClose() } }
+            originals.second.forEach { actual->signalCanonical { actual.abort() } };originals.third.forEach { actual->signalCanonical { actual.abort() } }
+            val leases=synchronized(lock){canonicalLeases.keys.toList()};leases.forEach{actual->signalCanonical { actual.abort() }} // no IO/consumer callback under backend monitor
             return // Signal only; existing owned inspection retains pending/failed actual owners.
         }
         val current = synchronized(lock) { closed = true; stages.clear(); connections.toList() }

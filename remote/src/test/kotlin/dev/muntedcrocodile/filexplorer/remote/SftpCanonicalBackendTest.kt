@@ -38,10 +38,10 @@ class SftpCanonicalBackendTest {
                 SftpCredentials{credentials.incrementAndGet();error("No credentials")},1000)
         }
         val location get()=Location.Remote(profile.endpoint,AbsolutePath("/chosen"))
-        fun backend(before:suspend(SftpConnection)->Unit={},kind:FileMode.Type=FileMode.Type.DIRECTORY)=
+        fun backend(before:suspend(SftpConnection)->Unit={},kind:FileMode.Type=FileMode.Type.DIRECTORY,publication:CanonicalReadIndex.Hooks=CanonicalReadIndex.Hooks())=
             SftpStorageBackend.canonicalForTests(listOf(profile),SftpStorageBackend.ScalarTestHooks(held,{c,opening->
                 assertTrue(opening.snapshot().clientCaptured);assertFalse(opening.snapshot().constructorReturned);actuals+=c
-            },before,{FileAttributes.Builder().withType(kind).withPermissions(0x1c0).withSize(12).withAtimeMtime(7,9).build()}))
+            },before,{FileAttributes.Builder().withType(kind).withPermissions(0x1c0).withSize(12).withAtimeMtime(7,9).build()},publication))
         fun teardown(){sockets.forEach{it.teardown()}}
     }
     private fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error("Fixture ${failure.code}")}
@@ -69,6 +69,7 @@ class SftpCanonicalBackendTest {
             val answer=b.inspect(k.location);assertTrue(answer is Outcome.Failed)
             assertSame(k.actuals.single(),k.held.connections().single());assertEquals(1,k.sockets.single().closes)
             assertEquals(ObservedReadState.CLOSE_FAILED,b.inspectOwnedIo(10).ok().entries.single().phase)
+            repeat(2){assertTrue(b.closeCanonicalAndJoin() is Outcome.Failed)}
             b.close();assertEquals(1,k.sockets.single().closes);assertEquals(1,b.inspectOwnedIo(10).ok().entries.size)
         }finally{k.teardown()}}
     }
@@ -112,7 +113,50 @@ class SftpCanonicalBackendTest {
             assertTrue(generateSequence(caught){it.cause}.any{it===original});assertEquals(0,retainedOutputs)
             assertTrue(b.inspectOwnedIo(10).ok().entries.isEmpty());assertEquals(1,k.sockets.single().closes)
             val fact=b.inspectCanonicalIo(10).ok().effects.single();assertEquals("original-operation",fact.request.operationId);assertNull(fact.returnedAddress)
+            assertEquals(FailureCode.CONFLICT,(b.closeCanonicalAndJoin() as Outcome.Failed).failure.code)
             assertEquals(0,k.credentials.get())
         }finally{release.complete(Unit);b.close();k.teardown()}
     }
+    @Test fun globalCloseFromActualProducerRefusesBeforeJoinThenExternalCloseSettles()=runBlocking {
+        val k=Kit();lateinit var b:SftpStorageBackend;var refused:Failure?=null
+        b=k.backend(before={withContext(NonCancellable+Dispatchers.IO){
+            refused=(b.closeCanonicalAndJoin() as Outcome.Failed).failure
+            assertEquals(FailureCode.AMBIGUOUS_OUTCOME,refused!!.code)
+        }})
+        try{
+            assertTrue(b.inspect(k.location) is Outcome.Failed);assertNotNull(refused)
+            b.closeCanonicalAndJoin().ok();b.closeCanonicalAndJoin().ok()
+            assertEquals(1,k.sockets.single().closes);assertEquals(0,k.held.reservedCount())
+            assertTrue(b.inspectOwnedIo(100).ok().entries.isEmpty());assertEquals(0,k.credentials.get())
+        }finally{b.close();k.teardown()}
+    }
+    @Test fun globalCloseRetainsBeforeAndAfterReadPublicationFailuresWithSameActualId()=runBlocking {
+        for(after in listOf(false,true)){
+            val k=Kit();var publications=0
+            val fail:(dev.muntedcrocodile.filexplorer.storage.OwnedObservedReadOwner)->Unit={publications++;throw IOException("Controlled custody publication fault")}
+            val hooks=if(after)CanonicalReadIndex.Hooks(after=fail)else CanonicalReadIndex.Hooks(before=fail)
+            val b=k.backend(publication=hooks)
+            val source=ObservedPathSource(k.location,PathObservation("chosen",ObjectEvidence(null,null),EntryMetadata()),ObservedPathInterpretation.SFTP_PATH_RESOLUTION)
+            var actual:OwnedObservedRead?=null
+            try{
+                assertTrue(b.openReadOwnedObserved(ObservedReadRequest(source,java.time.Instant.EPOCH,16)){actual=it;it.abort()} is Outcome.Failed)
+                val fact=b.inspectOwnedIo(100).ok().entries.single()
+                assertEquals(actual!!.id,fact.read!!.id);assertEquals(ObservedReadState.CLOSE_FAILED,fact.phase)
+                repeat(2){assertTrue(b.closeCanonicalAndJoin() is Outcome.Failed)}
+                assertEquals(1,publications);assertEquals(actual!!.id,b.inspectOwnedIo(100).ok().entries.single().read!!.id)
+                assertTrue(actual!!.closeAndJoin() is Outcome.Failed);assertTrue(k.sockets.isEmpty())
+                assertEquals(FailureCode.DISCONNECTED,(b.openReadOwnedObserved(ObservedReadRequest(source,java.time.Instant.EPOCH,16)){fail("Stopped admission")} as Outcome.Failed).failure.code)
+            }finally{b.close();k.teardown()}
+        }
+    }
+    @Test fun healthyActualReadPublicationReclaimsBackendIndexWithoutSnapshotPruning()=runBlocking {
+        val k=Kit();var publications=0;val b=k.backend(publication=CanonicalReadIndex.Hooks(after={publications++}))
+        val source=ObservedPathSource(k.location,PathObservation("chosen",ObjectEvidence(null,null),EntryMetadata()),ObservedPathInterpretation.SFTP_PATH_RESOLUTION)
+        try{
+            repeat(80){assertTrue(b.openReadOwnedObserved(ObservedReadRequest(source,java.time.Instant.EPOCH,16)){it.abort()} is Outcome.Failed)}
+            assertEquals(80,publications);assertTrue(k.sockets.isEmpty());assertTrue(b.inspectOwnedIo(100).ok().entries.isEmpty())
+            b.closeCanonicalAndJoin().ok()
+        }finally{b.close();k.teardown()}
+    }
+
 }

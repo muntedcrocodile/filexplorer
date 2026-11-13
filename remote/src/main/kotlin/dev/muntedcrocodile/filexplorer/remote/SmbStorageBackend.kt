@@ -14,6 +14,8 @@ import com.hierynomus.smbj.share.File
 import dev.muntedcrocodile.filexplorer.core.*
 import dev.muntedcrocodile.filexplorer.storage.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.CodingErrorAction
@@ -37,7 +39,8 @@ class SmbStorageBackend private constructor(profiles: List<SmbProfile>, private 
     }
     /** Null in production. Constructor gates only; never scripted server/auth success. */
     internal class CanonicalTestHooks(val transport:SmbOwnedCustody?=null,
-        val captured:(SmbConnection,SmbClientOpening)->Unit={_,_->},val beforeConnect:suspend(SmbConnection)->Unit={})
+        val captured:(SmbConnection,SmbClientOpening)->Unit={_,_->},val beforeConnect:suspend(SmbConnection)->Unit={},
+        val readPublication:CanonicalReadIndex.Hooks=CanonicalReadIndex.Hooks())
     override val id = "smb3-v1"
     private val profiles = profiles.associateBy { it.endpoint.id }
     private val lock = Any()
@@ -58,7 +61,7 @@ class SmbStorageBackend private constructor(profiles: List<SmbProfile>, private 
     private enum class ConnectionPurpose { LEGACY, OWNED_IO, CANONICAL_OWNED }
     private val ownedTransport = canonicalTests?.transport?:SmbOwnedCustody()
     private val ownedIo = OwnedIoRegistry(id, maxWriters = observedLimits.maxLiveWriters)
-    override fun inspectOwnedIo(limit: Int) = ownedIo.inspectOwnedIo(limit)
+    override fun inspectOwnedIo(limit: Int) = if(canonical)canonicalReads.inspect(ownedIo,limit)else ownedIo.inspectOwnedIo(limit)
     private fun connection(loc: Location.Remote, purpose: ConnectionPurpose = ConnectionPurpose.LEGACY,
         opening:SmbClientOpening?=null,capture:((SmbConnection)->Unit)?=null): SmbConnection {
         if(purpose==ConnectionPurpose.CANONICAL_OWNED){
@@ -84,6 +87,24 @@ class SmbStorageBackend private constructor(profiles: List<SmbProfile>, private 
     }
     private fun pathAllowance(loc:Location.Remote)=maxOf(1,SmbNames.parts(loc).size)*3+4
     private val canonicalIo=CanonicalIoOwners(id,ownedIo)
+    private val canonicalReads=CanonicalReadIndex(id,canonicalTests?.readPublication?:CanonicalReadIndex.Hooks())
+    private val canonicalWriters=java.util.IdentityHashMap<ObservedPathStreamWriter,Unit>()
+    private val canonicalClosing=Mutex()
+    private var canonicalCloseFailure:Failure?=null
+    private fun retainCanonicalCloseFailure(failure:Failure){synchronized(lock){if(canonicalCloseFailure==null)canonicalCloseFailure=failure}}
+    private fun signalCanonical(action:()->Unit){try{action()}catch(_:Throwable){retainCanonicalCloseFailure(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Actual canonical stop signal remains unconfirmed"))}}
+
+    private val canonicalLeases=java.util.IdentityHashMap<SmbBackendLease,Unit>()
+    private fun newObservedLease(kind:OwnedIoOperation,source:ObservedPathSource?=null,parent:ObservedPathDirectory?=null,
+        attribution:Location?=source?.location,operationId:String?=null):SmbBackendLease {
+        if(!canonical)return SmbBackendLease(ownedIo,id,kind,source,parent,attribution,operationId)
+        return synchronized(lock){
+            if(closed)smbReject(FailureCode.DISCONNECTED,"SMB backend closed")
+            SmbBackendLease(ownedIo,id,kind,source,parent,attribution,operationId,true).also{canonicalLeases[it]=Unit}
+        }
+    }
+    private suspend fun closeLease(actual:SmbBackendLease){actual.close();if(canonical)synchronized(lock){canonicalLeases.remove(actual)}}
+
     private val canonicalOwners=java.util.IdentityHashMap<CanonicalIoOwner,Unit>()
     override fun inspectCanonicalIo(limit:Int)=canonicalIo.inspectCanonicalIo(limit)
     private inner class CanonicalSession(val owner:CanonicalIoOwner,val opening:SmbClientOpening){
@@ -589,7 +610,7 @@ class SmbStorageBackend private constructor(profiles: List<SmbProfile>, private 
     }
     override suspend fun inspectObservedFile(source: ObservedPathSource, afterOwnRead: Boolean) = observedSmbOutcome {
         observedKind(source, observedKind); val loc = observedLocation(source.location)
-        val lease = SmbBackendLease(ownedIo, id, OwnedIoOperation.OTHER, source)
+        val lease = newObservedLease(OwnedIoOperation.OTHER, source)
         var primary: Throwable? = null
         try {
             val client=observedClient(loc,CanonicalIoRequest(CanonicalIoKind.REFUSAL_VALIDATION,loc,expected=source.expected.evidence),lease);val c=client.c
@@ -598,12 +619,12 @@ class SmbStorageBackend private constructor(profiles: List<SmbProfile>, private 
                 b.metadata(); ordinary(lease.track(open(c, loc)), loc, b, source, afterOwnRead)
             }
         } catch (failure: Throwable) { primary = failure; throw failure }
-        finally { try { lease.close() } catch (close: Throwable) { if (primary == null) throw close else primary.addSuppressed(IllegalStateException("Owned SMB retirement unconfirmed")) } }
+        finally { try { closeLease(lease) } catch (close: Throwable) { if (primary == null) throw close else primary.addSuppressed(IllegalStateException("Owned SMB retirement unconfirmed")) } }
     }
     override suspend fun openReadObserved(source: ObservedPathSource, offset: Long) = observedSmbOutcome {
         observedKind(source, observedKind); require(offset >= 0); val loc = observedLocation(source.location)
         if(canonical)return@observedSmbOutcome canonicalObservedRead(source,loc,offset)
-        val lease = SmbBackendLease(ownedIo, id, OwnedIoOperation.READ, source)
+        val lease = newObservedLease(OwnedIoOperation.READ, source)
         try {
             val c = connection(loc, ConnectionPurpose.OWNED_IO); lease.attach(c)
             val b = ObservedRemoteBudget(observedLimits)
@@ -621,12 +642,12 @@ class SmbStorageBackend private constructor(profiles: List<SmbProfile>, private 
                         if (n > 0) { b.data(n); position += n }; n
                     }
                 }
-                override fun close() { runBlocking(Dispatchers.IO) { lease.close() } }
+                override fun close() { runBlocking(Dispatchers.IO) { closeLease(lease) } }
             }
-        } catch (error: Throwable) { try { lease.close() } catch (_: Throwable) { error.addSuppressed(IllegalStateException("Owned SMB read retirement unconfirmed")) }; throw error }
+        } catch (error: Throwable) { try { closeLease(lease) } catch (_: Throwable) { error.addSuppressed(IllegalStateException("Owned SMB read retirement unconfirmed")) }; throw error }
     }
     private suspend fun canonicalObservedRead(source:ObservedPathSource,loc:Location.Remote,offset:Long):ContentReader {
-        val lease=SmbBackendLease(ownedIo,id,OwnedIoOperation.READ,source)
+        val lease=newObservedLease(OwnedIoOperation.READ,source)
         try{
             val client=observedClient(loc,CanonicalIoRequest(CanonicalIoKind.READ,loc,source.expected.evidence,offset),lease)
             val c=client.c;val budget=ObservedRemoteBudget(observedLimits)
@@ -648,22 +669,22 @@ class SmbStorageBackend private constructor(profiles: List<SmbProfile>, private 
                 override fun close()=actual.close()
                 override suspend fun closeAndJoin():Outcome<Unit>{
                     val closed=actual.closeAndJoin();if(closed is Outcome.Failed)return closed
-                    return try{lease.close();Outcome.Success(Unit)}catch(error:Exception){Outcome.Failed(smbFailure(error,false))}
+                    return try{closeLease(lease);Outcome.Success(Unit)}catch(error:Exception){Outcome.Failed(smbFailure(error,false))}
                 }
             }
-        }catch(primary:Throwable){try{lease.close()}catch(_:Throwable){primary.addSuppressed(IllegalStateException("Actual observed SMB reader retained"))};throw primary}
+        }catch(primary:Throwable){try{closeLease(lease)}catch(_:Throwable){primary.addSuppressed(IllegalStateException("Actual observed SMB reader retained"))};throw primary}
     }
     override suspend fun openReadOwnedObserved(request: ObservedReadRequest, retain: (OwnedObservedRead) -> Unit): Outcome<Unit> {
         val frozen = try { request.owned() } catch (_: Exception) { return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Invalid owned SMB request")) }
         if (frozen.maxObservedBytes == 0L || frozen.offsetBytes != 0L || frozen.source.interpretation != observedKind || !accepts(frozen.source.location))
             return Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Exact owned SMB context unavailable"))
         val loc = try { observedLocation(frozen.source.location) } catch (e: Exception) { return Outcome.Failed(smbFailure(e, false)) }
-        val slot = when (val r = ownedIo.reserve(OwnedIoOperation.READ)) { is Outcome.Success -> r.value; is Outcome.Failed -> return r }
-        val holder = object : OwnedObservedReadOwner(frozen, id, ownedIo, slot) {
+        fun newHolder(slot:OwnedIoRegistry.Slot):OwnedObservedReadOwner = object : OwnedObservedReadOwner(frozen, id, ownedIo, slot) {
             var actual: SmbConnection? = null; var allocating = false; var position = 0L
             var session:CanonicalSession?=null
             val handles = ArrayList<DiskEntry>(); val b = ObservedRemoteBudget(observedLimits)
             lateinit var file: File
+            override fun closedConfirmed(){if(canonical)canonicalReads.closedConfirmed(this)}
             override fun classifyFailure(error: Exception) = when(error) { is SmbIoException -> error.failure; is SftpIoException -> error.failure; else -> super.classifyFailure(error) }
             override suspend fun acquire(): DirectoryEntry {
                 allocating = true
@@ -701,6 +722,14 @@ class SmbStorageBackend private constructor(profiles: List<SmbProfile>, private 
                     ?: if (allocating) smbReject(FailureCode.AMBIGUOUS_OUTCOME, "Owned SMB construction remains retained") else Unit
             }
         }
+        val holder=if(canonical)synchronized(lock){
+            if(closed)return Outcome.Failed(Failure(FailureCode.DISCONNECTED,"SMB backend closed"))
+            try{canonicalReads.requireCapacity()}catch(_:IllegalStateException){return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Actual SMB read custody capacity retained"))}
+            val slot=when(val r=ownedIo.reserve(OwnedIoOperation.READ)){is Outcome.Success->r.value;is Outcome.Failed->return r}
+            newHolder(slot).also{canonicalReads.register(slot,it)}
+        }else{
+            val slot=when(val r=ownedIo.reserve(OwnedIoOperation.READ)){is Outcome.Success->r.value;is Outcome.Failed->return r};newHolder(slot)
+        }
         return holder.open(retain)
     }
     override suspend fun openCreateObserved(request: ObservedPathCreateRequest, retain: suspend (ObservedPathOutput) -> Unit) = smbObservedWriter(request, null, retain)
@@ -711,30 +740,31 @@ class SmbStorageBackend private constructor(profiles: List<SmbProfile>, private 
         if (request.interpretation != observedKind) smbUnsupported("Explicit SMB non-reparse interpretation required")
         val p = observedLocation(request.parent.location); val loc = SmbNames.child(p, request.rawName); observedLocation(loc)
         replacing?.let { observedKind(it, observedKind); if (it.location != loc) smbReject(FailureCode.INVALID_INPUT, "Replacement differs from chosen parent/name") }
-        val lease = SmbBackendLease(ownedIo, id, OwnedIoOperation.WRITER_PREFLIGHT, replacing, request.parent, loc, request.operationId)
+        val lease = newObservedLease(OwnedIoOperation.WRITER_PREFLIGHT, replacing, request.parent, loc, request.operationId)
         try {
             val original=if(replacing==null)CanonicalIoRequest(CanonicalIoKind.CREATE,p,rawName=request.rawName,creationKind=CreationKind.EMPTY_FILE,operationId=request.operationId)
                 else CanonicalIoRequest(CanonicalIoKind.REPLACE,loc,expected=replacing.expected.evidence,operationId=request.operationId)
             val client=observedClient(loc,original,lease);val c=client.c
-            client.io { if(!client.connected)c.connect() }
+            client.run { preflightProducer ->
+            client.io(preflightProducer) { if(!client.connected)c.connect() }
             val budget = ObservedRemoteBudget(observedLimits)
-            val held = client.io() { heldAncestors(c, loc, budget) { lease.track(it) } }
+            val held = client.io(preflightProducer) { heldAncestors(c, loc, budget) { lease.track(it) } }
             val parentHandle = held.last()
-            suspend fun checkParent(afterRead: Boolean, producer:CanonicalIoProducer?=null): DirectoryEntry = client.io(producer) {
+            suspend fun checkParent(afterRead: Boolean, producer:CanonicalIoProducer?=preflightProducer): DirectoryEntry = client.io(producer) {
                 budget.metadata(); entry(p, attrs(parentHandle)).also { smbObservedCheck(it, ObservedPathSource(p, request.parent.expected), afterRead) }
             }
-            suspend fun checkFile(f: DiskEntry, source: ObservedPathSource? = null, producer:CanonicalIoProducer?=null) = client.io(producer) { ordinary(f, loc, budget, source) }
+            suspend fun checkFile(f: DiskEntry, source: ObservedPathSource? = null, producer:CanonicalIoProducer?=preflightProducer) = client.io(producer) { ordinary(f, loc, budget, source) }
             checkParent(request.afterOwnDirectoryRead)
-            val names = client.io() { observedNames(c, p, request.maxDirectoryEntries, budget) { lease.track(it) } }; checkParent(true)
+            val names = client.io(preflightProducer) { observedNames(c, p, request.maxDirectoryEntries, budget) { lease.track(it) } }; checkParent(true)
             if (replacing == null && request.rawName in names) smbReject(FailureCode.CONFLICT, "SMB destination exists")
-            suspend fun openFile(create: Boolean,producer:CanonicalIoProducer?=null): File = client.io(producer) {
+            suspend fun openFile(create: Boolean,producer:CanonicalIoProducer?=preflightProducer): File = client.io(producer) {
                 budget.metadata()
                 lease.track(c.share.openFile(SmbNames.parts(loc).joinToString("\\"), readAttrs + AccessMask.FILE_WRITE_DATA + AccessMask.FILE_READ_DATA,
                     setOf(FileAttributes.FILE_ATTRIBUTE_NORMAL), sharedRead, if (create) SMB2CreateDisposition.FILE_CREATE else SMB2CreateDisposition.FILE_OPEN,
                     noFollow + SMB2CreateOptions.FILE_NON_DIRECTORY_FILE))
             }
             var file: File? = if (replacing != null) openFile(false).also { checkFile(it, replacing) } else null
-            object : RemoteObservedWriter() {
+            val writer=object : RemoteObservedWriter() {
                 override fun classify(error: Exception) = if (error is SftpIoException) error.failure else smbFailure(error, true)
                 var started = false; var count = 0L
                 val cap = minOf(request.maxPayloadBytes, observedLimits.maxPayloadBytes)
@@ -776,12 +806,16 @@ class SmbStorageBackend private constructor(profiles: List<SmbProfile>, private 
                             ObservedPathCheck.READ_ACCESS_TIME_MAY_CHANGE, ObservedPathCheck.SMB_NON_REPARSE_DISK_FILE_CHECKED, ObservedPathCheck.DIRECT_NON_ATOMIC_WRITE) +
                             if (replacing == null) listOf(ObservedPathCheck.OWNED_EXCLUSIVE_FILE_CREATE) else emptyList()))
                 }
+                override fun closedConfirmed(){if(canonical)synchronized(lock){canonicalWriters.remove(this)}}
                 override suspend fun closeOwned() {
-                    lease.close(); file = null
+                    closeLease(lease); file = null
                 }
             }
+            if(canonical){val stop=synchronized(lock){canonicalWriters[writer]=Unit;closed};if(stop)writer.abort()}
+            writer
+            }
         } catch (failure: Throwable) {
-            try { lease.close() } catch (_: Throwable) { failure.addSuppressed(IllegalStateException("Owned SMB preflight retirement unconfirmed")) }
+            try { closeLease(lease) } catch (_: Throwable) { failure.addSuppressed(IllegalStateException("Owned SMB preflight retirement unconfirmed")) }
             throw failure
         }
     }
@@ -791,7 +825,7 @@ class SmbStorageBackend private constructor(profiles: List<SmbProfile>, private 
         if (destination !is ObservedPathDestinationExpectation.Absent) smbUnsupported("SMB observed rename currently requires absent destination")
         val loc = observedLocation(source.location); val p = observedLocation(parent.location); observedParent(loc, p)
         val target = SmbNames.child(p, rawName)
-        val lease = SmbBackendLease(ownedIo, id, OwnedIoOperation.OTHER, source, parent, target)
+        val lease = newObservedLease(OwnedIoOperation.OTHER, source, parent, target)
         var primary: Throwable? = null
         try {
             val client=observedClient(loc,CanonicalIoRequest(CanonicalIoKind.RENAME,loc,expected=source.expected.evidence,rawName=rawName),lease);val c=client.c
@@ -812,12 +846,12 @@ class SmbStorageBackend private constructor(profiles: List<SmbProfile>, private 
                         ObservedPathCheck.READ_ACCESS_TIME_MAY_CHANGE, ObservedPathCheck.SMB_NON_REPARSE_DISK_FILE_CHECKED, ObservedPathCheck.RENAME_ACKNOWLEDGED)))
             } }
         } catch (error: Throwable) { primary = error; throw error }
-        finally { try { lease.close() } catch (close: Throwable) { if (primary == null) throw close else primary.addSuppressed(IllegalStateException("Owned SMB rename retirement unconfirmed")) } }
+        finally { try { closeLease(lease) } catch (close: Throwable) { if (primary == null) throw close else primary.addSuppressed(IllegalStateException("Owned SMB rename retirement unconfirmed")) } }
     }
     override suspend fun deleteObserved(source: ObservedPathSource, maxDirectoryEntries: Int) = observedSmbOutcome(true) {
         observedKind(source, observedKind); require(maxDirectoryEntries in 1..100_000)
         val loc = observedLocation(source.location)
-        val lease = SmbBackendLease(ownedIo, id, OwnedIoOperation.OTHER, source)
+        val lease = newObservedLease(OwnedIoOperation.OTHER, source)
         var primary: Throwable? = null
         try {
             val client=observedClient(loc,CanonicalIoRequest(CanonicalIoKind.DELETE,loc,expected=source.expected.evidence),lease);val c=client.c
@@ -832,12 +866,41 @@ class SmbStorageBackend private constructor(profiles: List<SmbProfile>, private 
                     ObservedPathCheck.SMB_NON_REPARSE_DISK_FILE_CHECKED, ObservedPathCheck.DELETE_ACKNOWLEDGED, ObservedPathCheck.POST_DELETE_ADDRESS_ABSENT)))
             } }
         } catch (error: Throwable) { primary = error; throw error }
-        finally { try { lease.close() } catch (close: Throwable) { if (primary == null) throw close else primary.addSuppressed(IllegalStateException("Owned SMB delete retirement unconfirmed")) } }
+        finally { try { closeLease(lease) } catch (close: Throwable) { if (primary == null) throw close else primary.addSuppressed(IllegalStateException("Owned SMB delete retirement unconfirmed")) } }
+    }
+    /** Stops this concrete issuer and joins SAME retained objects. Inspection/facts are
+     * never retirement authority; unacknowledged effect records stay separately held. */
+    suspend fun closeCanonicalAndJoin():Outcome<Unit>{
+        if(!canonical)return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Legacy SMB has no canonical global retirement contract"))
+        val forbidden=canonicalIo.globalRetirementRefusal() // BEFORE mutex, NC or any all-owner join
+        close();if(forbidden!=null)return Outcome.Failed(forbidden)
+        return withContext(NonCancellable){canonicalClosing.withLock{
+            for(actual in synchronized(lock){canonicalOwners.keys.toList()})when(val result=canonicalIo.retire(actual)){
+                is Outcome.Failed->retainCanonicalCloseFailure(result.failure)
+                is Outcome.Success->synchronized(lock){canonicalOwners.remove(actual);canonicalStages.entries.removeIf{it.value.session.owner===actual}}
+            }
+            // Keep settling independent originals even when another actual owner failed.
+            for(actual in canonicalReads.originals())try{when(val result=actual.closeAndJoin()){
+                is Outcome.Failed->retainCanonicalCloseFailure(result.failure)
+                is Outcome.Success->Unit // SAME actual post-registry hook removed its index entry.
+            }}catch(_:Throwable){retainCanonicalCloseFailure(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Actual SMB read custody publication remains held"))}
+            for(actual in synchronized(lock){canonicalWriters.keys.toList()})try{
+                actual.closeAndJoin();synchronized(lock){canonicalWriters.remove(actual)}
+            }catch(_:Throwable){retainCanonicalCloseFailure(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Actual SMB writer closure remains held"))}
+            for(actual in synchronized(lock){canonicalLeases.keys.toList()})try{closeLease(actual)}
+                catch(_:Throwable){retainCanonicalCloseFailure(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Actual SMB preflight closure remains held"))}
+            synchronized(lock){canonicalCloseFailure}?.let{return@withLock Outcome.Failed(it)}
+            val snapshot=when(val r=canonicalIo.inspectCanonicalIo(1000)){is Outcome.Success->r.value;is Outcome.Failed->return@withLock r}
+            if(snapshot.truncated||snapshot.entries.isNotEmpty())return@withLock Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Actual SMB canonical owners remain held"))
+            if(snapshot.effects.isNotEmpty())return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT,"Canonical SMB effects await actual original job-issuer acknowledgement; local resources settled"))
+            Outcome.Success(Unit)
+        }}
     }
     override fun close() {
         if(canonical){
-            val originals=synchronized(lock){closed=true;canonicalOwners.keys.toList()}
-            originals.forEach{it.signalClose()};return
+            val originals=synchronized(lock){closed=true;Triple(canonicalOwners.keys.toList(),canonicalReads.originals(),canonicalWriters.keys.toList())}
+            originals.first.forEach{actual->signalCanonical{actual.signalClose()}};originals.second.forEach{actual->signalCanonical{actual.abort()}};originals.third.forEach{actual->signalCanonical{actual.abort()}}
+            synchronized(lock){canonicalLeases.keys.toList()}.forEach{actual->signalCanonical{actual.abort()}};return
         }
         val all = synchronized(lock) { closed = true; stages.clear(); connections.toList() }
         all.forEach { it.close() }

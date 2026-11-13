@@ -104,7 +104,54 @@ class SmbClientOpeningTest {
             assertTrue(generateSequence(caught){it.cause}.any{it===original});assertEquals(0,outputs);assertEquals(1,raw.closes.get())
             assertTrue((backend.inspectOwnedIo(10) as Outcome.Success).value.entries.isEmpty())
             val fact=(backend.inspectCanonicalIo(10) as Outcome.Success).value.effects.single();assertEquals("original-operation",fact.request.operationId);assertNull(fact.returnedAddress)
+            assertEquals(FailureCode.CONFLICT,(backend.closeCanonicalAndJoin() as Outcome.Failed).failure.code)
         }finally{release.complete(Unit);backend.close();raw.teardown()}
+    }
+
+    @Test fun backendGlobalJoinRefusesInsideActualConstructorProducerAndSettlesOutside()=runBlocking {
+        val raw=Probe();val transport=SmbOwnedCustody(64){raw};lateinit var backend:SmbStorageBackend
+        var refused:Failure?=null
+        val hooks=SmbStorageBackend.CanonicalTestHooks(transport,beforeConnect={withContext(NonCancellable+Dispatchers.IO){
+            refused=(backend.closeCanonicalAndJoin() as Outcome.Failed).failure
+        }})
+        backend=SmbStorageBackend.canonicalForTests(listOf(profile),hooks)
+        try{
+            val loc=Location.Remote(profile.endpoint,AbsolutePath("/chosen"))
+            assertTrue(backend.inspect(loc) is Outcome.Failed);assertEquals(FailureCode.AMBIGUOUS_OUTCOME,refused!!.code)
+            assertTrue(backend.closeCanonicalAndJoin() is Outcome.Success)
+            assertTrue(backend.closeCanonicalAndJoin() is Outcome.Success);assertEquals(1,raw.closes.get())
+            assertEquals(0,transport.size());assertTrue((backend.inspectOwnedIo(100) as Outcome.Success).value.entries.isEmpty())
+        }finally{backend.close();raw.teardown()}
+    }
+    @Test fun backendReadPublicationFailureCannotTurnRepeatedGlobalJoinIntoSuccess()=runBlocking {
+        var publications=0;val transport=SmbOwnedCustody(64){error("No socket allocation")}
+        val backend=SmbStorageBackend.canonicalForTests(listOf(profile),SmbStorageBackend.CanonicalTestHooks(transport,
+            readPublication=CanonicalReadIndex.Hooks(after={publications++;throw IOException("Controlled after-removal failure")})))
+        val loc=Location.Remote(profile.endpoint,AbsolutePath("/input"))
+        val source=ObservedPathSource(loc,PathObservation("input",ObjectEvidence(null,null),EntryMetadata()),ObservedPathInterpretation.SMB_NON_REPARSE_DISK_FILE)
+        var actual:OwnedObservedRead?=null
+        try{
+            assertTrue(backend.openReadOwnedObserved(ObservedReadRequest(source,java.time.Instant.EPOCH,16)){actual=it;it.abort()} is Outcome.Failed)
+            repeat(2){assertTrue(backend.closeCanonicalAndJoin() is Outcome.Failed)}
+            val fact=(backend.inspectOwnedIo(100) as Outcome.Success).value.entries.single()
+            assertEquals(actual!!.id,fact.read!!.id);assertEquals(ObservedReadState.CLOSE_FAILED,fact.phase);assertEquals(1,publications)
+            assertEquals(0,transport.size())
+        }finally{backend.close()}
+    }
+
+    @Test fun backendGlobalJoinRetainsBothActualNativeCloseFaultsAndNeverRetries()=runBlocking {
+        for(fault in 1..2){
+            val raw=Probe(fault);val transport=SmbOwnedCustody(64){raw}
+            val captured=java.util.concurrent.CopyOnWriteArrayList<SmbConnection>()
+            val backend=SmbStorageBackend.canonicalForTests(listOf(profile),SmbStorageBackend.CanonicalTestHooks(transport,
+                captured={c,_->captured+=c},beforeConnect={throw IOException("Controlled stop before network")}))
+            try{
+                assertTrue(backend.inspect(Location.Remote(profile.endpoint,AbsolutePath("/chosen"))) is Outcome.Failed)
+                repeat(2){assertTrue(backend.closeCanonicalAndJoin() is Outcome.Failed)}
+                assertSame(captured.single(),transport.connections().single());assertEquals(1,raw.closes.get())
+                assertEquals(ObservedReadState.CLOSE_FAILED,(backend.inspectOwnedIo(100) as Outcome.Success).value.entries.single().phase)
+            }finally{backend.close();raw.teardown()}
+        }
     }
 
 }
