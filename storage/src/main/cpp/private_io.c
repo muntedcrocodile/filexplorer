@@ -309,3 +309,70 @@ int fx_private_close(struct fx_private_gate *gate, struct fx_private_lease *leas
     pthread_mutex_unlock(&gate->mutex);
     return error;
 }
+
+/* Platform ancestor policy is intentionally distinct from generic user traversal. */
+int fx_private_android_ancestor(const struct stat *stat) {
+    if (!S_ISDIR(stat->st_mode) || (stat->st_uid != 0 && stat->st_uid != 1000) || (stat->st_mode & 0002)) return EACCES;
+    if ((stat->st_mode & 0020) && stat->st_gid != 0 && stat->st_gid != 1000) return EACCES;
+    return 0;
+}
+int fx_private_android_root(struct fx_private_gate *gate, struct fx_private_lease *lease,
+    struct fx_private_lease *anchor, const char *package, int uid, const char *data_dir) {
+    if (!package || !data_dir || uid < 0 || (uid_t)uid != getuid() || uid % 100000 < 10000 || uid % 100000 > 19999) return EPERM;
+    size_t length = strnlen(package, 256);
+    if (!length || length > 255) return EINVAL;
+    for (size_t i = 0; i < length; i++) if (!((package[i] >= 'a' && package[i] <= 'z') || (package[i] >= 'A' && package[i] <= 'Z') ||
+        (package[i] >= '0' && package[i] <= '9') || package[i] == '_' || package[i] == '.')) return EINVAL;
+    if (package[0] == '.' || package[length - 1] == '.' || strstr(package, "..")) return EINVAL;
+    char ce[FX_PRIVATE_PATH + 1], de[FX_PRIVATE_PATH + 1], legacy[FX_PRIVATE_PATH + 1];
+    snprintf(ce, sizeof(ce), "/data/user/%d/%s", uid / 100000, package);
+    snprintf(de, sizeof(de), "/data/user_de/%d/%s", uid / 100000, package);
+    snprintf(legacy, sizeof(legacy), "/data/data/%s", package);
+    int ce_path = !strcmp(data_dir, ce);
+    if (!ce_path && strcmp(data_dir, de) && (uid / 100000 != 0 || strcmp(data_dir, legacy))) return ENOTSUP;
+    pthread_mutex_lock(&gate->mutex);
+    int error = 0;
+    if (gate->poisoned || lease->opened || anchor->opened) error = EIO;
+    else {
+        lease->opened = 1; anchor->opened = 1;
+        lease->fd[0] = (int)syscall(SYS_openat, AT_FDCWD, "/", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+        if (lease->fd[0] < 0) error = errno; else lease->metadata_opens++;
+        const char *part = data_dir + 1; unsigned component_index = 0;
+        while (!error && *part) {
+            struct stat current;
+            if (fstat(lease->fd[0], &current)) { error = errno; break; }
+            if ((error = fx_private_android_ancestor(&current))) break;
+            const char *end = strchr(part, '/'); size_t n = end ? (size_t)(end - part) : strlen(part);
+            char name[256]; if (!n || n > 255) { error = EINVAL; break; } memcpy(name, part, n); name[n] = 0;
+            lease->fd[1] = (int)syscall(SYS_openat, lease->fd[0], name, O_PATH | O_NOFOLLOW | O_CLOEXEC, 0);
+            if (lease->fd[1] < 0) { error = errno; break; } lease->metadata_opens++;
+            struct stat next;
+            if (fstat(lease->fd[1], &next)) { error = errno; break; }
+            if (S_ISLNK(next.st_mode)) {
+                if (!ce_path || uid / 100000 != 0 || component_index != 2 || strcmp(name, "0") || anchor->fd[0] < 0 || (next.st_uid != 0 && next.st_uid != 1000)) { error = ELOOP; break; }
+                char target[32]; ssize_t got = readlinkat(lease->fd[1], "", target, sizeof(target));
+                if (got != 10 || memcmp(target, "/data/data", 10)) { error = ELOOP; break; }
+                /* Target is relative to the actual held /data directory captured before
+                 * entering user, never a string-replaced caller path or ordinary FD. */
+                lease->fd[2] = (int)syscall(SYS_openat, anchor->fd[0], "data", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+                if (lease->fd[2] < 0) { error = errno; break; } lease->metadata_opens++;
+                if (close_field(lease, 1)) { error = lease->error; break; }
+                lease->fd[1] = lease->fd[2]; lease->fd[2] = -1;
+            }
+            if (component_index == 1 && ce_path) {
+                anchor->fd[0] = lease->fd[0]; lease->fd[0] = -1; /* SAME held /data, no dup/reopen. */
+            } else if (close_field(lease, 0)) { error = lease->error; break; }
+            lease->fd[0] = lease->fd[1]; lease->fd[1] = -1;
+            part = end ? end + 1 : ""; component_index++;
+        }
+        if (!error) {
+            struct stat actual;
+            if (fstat(lease->fd[0], &actual)) error = errno;
+            else if (!S_ISDIR(actual.st_mode) || actual.st_uid != (uid_t)uid || (actual.st_mode & 0077)) error = EACCES;
+            else error = protect_leaf(gate, lease);
+        }
+    }
+    if (error) remember_error(lease, error);
+    if (lease->failed_close) gate->poisoned = 1;
+    pthread_mutex_unlock(&gate->mutex); return error;
+}

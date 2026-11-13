@@ -321,3 +321,13 @@ JNIEXPORT jint JNICALL JNI(contentSeal0)(JNIEnv *env, jobject self, jlong slot, 
     }
     pthread_mutex_unlock(&bridge); memset(hash, 0, sizeof(hash)); return error;
 }
+JNIEXPORT jint JNICALL JNI(androidRoot0)(JNIEnv *env, jobject self, jlong slot, jlong anchor_slot, jbyteArray package_bytes, jint uid, jbyteArray path_bytes_input) {
+    (void)self; char package[FX_PRIVATE_PATH + 1], path[FX_PRIVATE_PATH + 1];
+    int error = path_bytes(env, package_bytes, package);
+    if (!error) error = path_bytes(env, path_bytes_input, path);
+    if (error) return error;
+    pthread_mutex_lock(&bridge);
+    struct fx_private_lease *lease = find(slot), *anchor = find(anchor_slot);
+    error = lease && anchor ? fx_private_android_root(&gate, lease, anchor, package, uid, path) : EBADF;
+    pthread_mutex_unlock(&bridge); return error;
+}

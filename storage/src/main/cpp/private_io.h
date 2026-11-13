@@ -42,6 +42,8 @@ struct fx_private_gate {
     /* This low-level field is not a product graph seal. The JNI layer does not
      * expose a public set-sealed boolean; graph authority is a separate layer. */
 };
+int fx_private_android_ancestor(const struct stat *stat);
+int fx_private_android_root(struct fx_private_gate *gate, struct fx_private_lease *lease, struct fx_private_lease *anchor, const char *package, int uid, const char *data_dir);
 int fx_private_init(struct fx_private_gate *gate);
 void fx_private_lease_init(struct fx_private_lease *lease);
 int fx_private_protect(struct fx_private_gate *gate, struct fx_private_lease *lease, const char *path);

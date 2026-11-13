@@ -72,6 +72,32 @@ class PrivateIoGate private constructor(private val opening: PrivateIoGateOpenin
     fun snapshot(): PrivateIoGateSnapshot = synchronized(monitor) {
         PrivateIoGateSnapshot(phase, resources.size, resources.count { it.failedClose }, failure)
     }
+    /** Android bootstrap ONLY. Inputs are facts frozen by App's actual private
+     * Application owner, never caller authority or a generic user-path exception. */
+    fun enrollAndroidApplicationRoot(packageName: String, expectedUid: Int, dataDir: String,
+        retainOpening: (PrivateIoAndroidRootOpening) -> Unit): PrivateIoMember {
+        require(packageName.length in 1..255 && expectedUid >= 0)
+        val packageBytes = privatePathBytes("/$packageName").let { it.copyOfRange(1, it.size) }
+        val path = privatePathBytes(dataDir)
+        val owner = synchronized(monitor) {
+            usable(); check(root == null)
+            val member = PrivateIoMember(this, 0, Location.Local(AbsolutePath(dataDir.trimEnd('/') + "/no_backup")))
+            root = member
+            PrivateIoAndroidRootOpening(this, member).also {
+                reserve(it.appDirectory); reserve(it.platformAnchor); reserve(member.resource)
+            }
+        }
+        retainOpening(owner)
+        synchronized(monitor) {
+            owner.appDirectory.requireOpen(); owner.platformAnchor.requireOpen(); owner.member.resource.requireOpen()
+            nativeResult(NativePrivateIo.androidRoot0(owner.appDirectory.token, owner.platformAnchor.token, packageBytes, expectedUid, path))
+            nativeResult(NativePrivateIo.child0(owner.member.resource.token, owner.appDirectory.token, "no_backup".toByteArray(Charsets.US_ASCII), true))
+            val actual = owner.member.resource.stat(true)
+            actual.requireDirectory()
+            check(actual.values[4] == expectedUid.toLong() && actual.values[2].toInt() and 0x3F == 0) { "Private no_backup owner/access invalid" }
+        }
+        return owner.member
+    }
     /** Once-only exact root. No realpath/canonical lookup and no ordinary FD here. */
     fun enrollRoot(path: Path, retain: (PrivateIoMember) -> Unit): PrivateIoMember {
         val bytes = privatePathBytes(path.toString())
@@ -339,6 +365,7 @@ internal fun privateComponentBytes(value: String): ByteArray {
 internal object NativePrivateIo {
     private var loaded = false
     @Synchronized fun load() { if (!loaded) { System.loadLibrary("filexplorer_storage_noreplace"); loaded = true } }
+    external fun androidRoot0(slot: Long, anchor: Long, packageName: ByteArray, uid: Int, dataDir: ByteArray): Int
     external fun contentCreate0(slot: Long, parent: Long, name: ByteArray): Int
     external fun contentSeal0(slot: Long, expected: LongArray, digest: ByteArray): Int
     external fun probe0(slot: Long, parent: Long, name: ByteArray): Int
@@ -401,4 +428,13 @@ class PrivateIoProbeOpening internal constructor(private val gate: PrivateIoGate
     /** IO-thread-only synchronous once-close, not an admission/settlement proof. */
     fun close(): Outcome<Unit> = resource.closeNow()
     suspend fun closeAndJoin(): Outcome<Unit> = withContext(NonCancellable + Dispatchers.IO) { resource.closeNow() }
+}
+
+class PrivateIoAndroidRootOpening internal constructor(private val gate: PrivateIoGate, internal val member: PrivateIoMember) {
+    internal val appDirectory = PrivateIoResource(gate, PrivateIoResourceKind.METADATA)
+    internal val platformAnchor = PrivateIoResource(gate, PrivateIoResourceKind.METADATA)
+    fun snapshot(): PrivateIoGateSnapshot = gate.snapshot()
+    /** Original gate/capsule owns the root: drain dependencies through the gate, not
+     * independent metadata/primary closers that could erase uncertain child custody. */
+    suspend fun closeAndJoin(): Outcome<Unit> = gate.closeAndJoin()
 }

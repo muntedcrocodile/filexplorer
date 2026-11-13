@@ -39,6 +39,14 @@ static void *race_claim(void *input) {
     return NULL;
 }
 int main(void) {
+    struct stat modeled = { .st_mode = S_IFDIR | 0755, .st_uid = 0, .st_gid = 0 };
+    assert(fx_private_android_ancestor(&modeled) == 0);
+    modeled.st_mode = S_IFDIR | 0771; modeled.st_uid = 1000; modeled.st_gid = 1000;
+    assert(fx_private_android_ancestor(&modeled) == 0);
+    modeled.st_mode = S_IFDIR | 0777; assert(fx_private_android_ancestor(&modeled) == EACCES);
+    modeled.st_mode = S_IFDIR | 0771; modeled.st_gid = 9999; assert(fx_private_android_ancestor(&modeled) == EACCES);
+    modeled.st_mode = S_IFDIR | 0755; modeled.st_uid = 9999; assert(fx_private_android_ancestor(&modeled) == EACCES);
+    puts("PASS modeled Android ancestor permission policy (NOT device/UID/mount proof)");
     char root[] = "/tmp/fx-private-native-XXXXXX"; assert(mkdtemp(root));
     char owner[FX_PRIVATE_PATH], alias[FX_PRIVATE_PATH], data[FX_PRIVATE_PATH];
     char hidden[FX_PRIVATE_PATH], child[FX_PRIVATE_PATH], symlink_path[FX_PRIVATE_PATH], fifo[FX_PRIVATE_PATH];
