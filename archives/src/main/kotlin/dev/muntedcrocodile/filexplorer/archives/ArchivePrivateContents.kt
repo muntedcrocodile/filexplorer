@@ -18,6 +18,14 @@ class ArchivePrivateSnapshot internal constructor(entries:List<ArchivePrivateFac
     val entries:List<ArchivePrivateFact> = Collections.unmodifiableList(ArrayList(entries))
 }
 
+/** Actual original-pool quota token ONLY. IDs, bytes, source/hash/phase facts or a
+ * copied receipt cannot construct it. It grants no Native/read/write/job authority. */
+class ArchiveExternalCacheDebit private constructor(private val issuer:Any,val reservedBytes:Long){
+    internal companion object{fun issued(issuer:Any,bytes:Long)=ArchiveExternalCacheDebit(issuer,bytes)}
+    internal fun belongsTo(actual:Any)=issuer===actual
+    override fun toString()="ArchiveExternalCacheDebit([quota only])"
+}
+
 /** Original Application pool. Only actual namespace references are accepted; no Path,
  * source facts, caller Boolean or public type grants App-cohort membership. The App
  * must supply its four already-issued namespaces BEFORE its Local router freezes. */
@@ -26,6 +34,7 @@ class ArchivePrivateContents private constructor(private val namespaces:List<Pri
     private val sealedCaptured:(ArchivePrivateArtifact,PrivateContentSeal)->Unit){
     private val lock=Any();private val slots=arrayOfNulls<ArchivePrivateArtifact>(namespaces.size)
     private val retainedTrees=IdentityHashMap<ArchivePrivateTreeStage,Long>()
+    private val debitIssuer=Any();private val managedCopyDebits=IdentityHashMap<ArchiveExternalCacheDebit,Long>()
     private var reserved=0L;private var stopped=false
     companion object {
         fun open(namespaces:List<PrivateContentNamespace>,retain:(ArchivePrivateContents)->Unit,
@@ -46,6 +55,29 @@ class ArchivePrivateContents private constructor(private val namespaces:List<Pri
     fun setAdmissionBudget(maxCacheBytes:Long){
         require(maxCacheBytes in 1..4L*1024*1024*1024)
         synchronized(lock){check(!stopped);maximum=maxCacheBytes}
+    }
+    /** Pure negative cache admission BEFORE managed preparation. Retain is called
+     * outside the budget monitor AFTER indexing/debit; callback failure holds it.
+     * Root keeps this exact token with its actual preparation/admission across
+     * generations, including ambiguous delivery, save and discard outcomes. */
+    fun reserveManagedCopyBytes(bytes:Long,retainActualDebit:(ArchiveExternalCacheDebit)->Unit):ArchiveExternalCacheDebit {
+        require(bytes>=0)
+        val actual=synchronized(lock){
+            if(stopped)reject(ArchiveCode.CLOSED)
+            if(managedCopyDebits.size>=1000||bytes>maximum-reserved)reject(ArchiveCode.LIMIT)
+            ArchiveExternalCacheDebit.issued(debitIssuer,bytes).also{managedCopyDebits[it]=bytes;reserved+=bytes}
+        }
+        retainActualDebit(actual);return actual
+    }
+    /** Quota ONLY. Root calls inside the SAME actual engine discard Success path
+     * after its original review/Native/durable acknowledgement chain. This method
+     * neither verifies nor substitutes for that chain. No phase/id/hash/receipt
+     * overload exists. A stopped pool still accepts its exact original release. */
+    fun releaseManagedCopyBytes(actual:ArchiveExternalCacheDebit):Outcome<Unit> = synchronized(lock){
+        if(!actual.belongsTo(debitIssuer))return@synchronized Outcome.Failed(Failure(FailureCode.INVALID_INPUT,"Foreign actual cache debit"))
+        val bytes=managedCopyDebits.remove(actual)
+            ?:return@synchronized Outcome.Failed(Failure(FailureCode.CONFLICT,"Actual cache debit already released or unavailable"))
+        reserved-=bytes;Outcome.Success(Unit)
     }
     /** Same Root cache allowance, not a second budget or any Native IO authority.
      * Foundation tree reservations remain held until actual tree disposal exists. */
@@ -93,7 +125,7 @@ class ArchivePrivateContents private constructor(private val namespaces:List<Pri
             is Outcome.Success->Unit
         }
         failure?.let{return Outcome.Failed(it)}
-        return if(synchronized(lock){slots.any{it!=null}||retainedTrees.isNotEmpty()})Outcome.Failed(Failure(FailureCode.CONFLICT,"Actual private archive outputs require their original disposition owner"))else Outcome.Success(Unit)
+        return if(synchronized(lock){slots.any{it!=null}||retainedTrees.isNotEmpty()||managedCopyDebits.isNotEmpty()})Outcome.Failed(Failure(FailureCode.CONFLICT,"Actual private archive outputs require their original disposition owner"))else Outcome.Success(Unit)
     }
 }
 
