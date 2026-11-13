@@ -43,6 +43,8 @@ data class RuntimeConfiguration(val jobs: JobPolicy = JobPolicy(), val editor: E
 enum class RuntimePhase { CLOSED, OPENING, OPEN, STOPPING, FAILED }
 data class RuntimeStatus(val phase: RuntimePhase, val configuration: RuntimeConfiguration? = null, val failure: Failure? = null)
 class RuntimeUnavailable : IllegalStateException("Application runtime is unavailable")
+/** Exact private early refusal; no shutdown effect has begun. Never generic close recovery. */
+private class RuntimeGenerationHeld(val original:ApplicationRuntime,val refusal:Failure):IllegalStateException("Original editor preparation requires attention")
 
 /** Borrow services only inside ApplicationRuntime.withServices. Do not retain raw services/readers
  * beyond that operation; readers still require use/close. The optional terminal facade has
@@ -200,9 +202,8 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
         val runtime = current ?: return@withLock if (custodyOnlyFailure && assembler.jobCustody?.holdsOwner() != true) {
             custodyOnlyFailure = false; mutable.value = RuntimeStatus(RuntimePhase.CLOSED); Outcome.Success(Unit)
         } else if (mutable.value.phase == RuntimePhase.FAILED) Outcome.Failed(mutable.value.failure!!) else Outcome.Success(Unit)
-        mutable.value = mutable.value.copy(phase = RuntimePhase.STOPPING)
         try {
-            runtime.shutdown()
+            runtime.shutdown{mutable.value = mutable.value.copy(phase = RuntimePhase.STOPPING)}
             if (assembler.jobCustody?.holdsOwner() == true && (assembler as? RuntimeAssembly)?.permitsResidentReopen()!=true) {
                 custodyOnlyFailure = true
                 val failure = Failure(FailureCode.AMBIGUOUS_OUTCOME, "Closed runtime retains unaccounted process-only job custody; replacement refused")
@@ -210,9 +211,15 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
             } else {
                 custodyOnlyFailure = false; current = null; mutable.value = RuntimeStatus(RuntimePhase.CLOSED); Outcome.Success(Unit)
             }
-        } catch (_: Throwable) {
-            val failure = Failure(FailureCode.IO, "Runtime shutdown needs attention; replacement refused")
-            mutable.value = RuntimeStatus(RuntimePhase.FAILED, failure = failure); Outcome.Failed(failure)
+        } catch (primary:Throwable) {
+            if(primary is RuntimeGenerationHeld&&primary.original===runtime){
+                // This SAME runtime's exact refusal precedes STOPPING/closed/cancel/resource effects.
+                // Keep the original current runtime/service usable for explicit recovery.
+                Outcome.Failed(primary.refusal)
+            }else{
+                val failure = Failure(FailureCode.IO, "Runtime shutdown needs attention; replacement refused")
+                mutable.value = RuntimeStatus(RuntimePhase.FAILED, failure = failure); Outcome.Failed(failure)
+            }
         }
     } }
     }
@@ -242,12 +249,17 @@ class ApplicationRuntime internal constructor(private val services: RuntimeServi
         services.operations?.let { Outcome.Success(it.snapshots()) } ?: Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Operation model unavailable"))
     internal suspend fun reconcileOperationAdmission(attempt: String): Outcome<JobId> =
         services.operations?.reconcile(attempt) ?: Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Operation model unavailable"))
-    internal suspend fun shutdown() {
+    internal suspend fun shutdown(onStopping:()->Unit={}) {
       if(runtimeRetirementDependency())throw RuntimeUnavailable()
       withContext(NonCancellable + Dispatchers.IO) {
         shutdownMutex.withLock {
             if (shutdownFailed) throw RuntimeUnavailable()
             if (fullyClosed) return@withLock
+            when(val fence=services.editor.beginRetirement()){
+                is Outcome.Failed->throw RuntimeGenerationHeld(this@ApplicationRuntime,fence.failure)
+                is Outcome.Success->Unit // Negative future-ingress fence, not a resource-close proof.
+            }
+            onStopping()
             mutex.withLock { closed = true; operations.cancel() }
             try {
                 operations.coroutineContext[Job]!!.join()
