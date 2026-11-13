@@ -1,0 +1,256 @@
+#define _GNU_SOURCE
+#include "private_io.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+/* Linux/Android only. No numeric fallback for unavailable platform definitions. */
+#if !defined(O_PATH) || !defined(SYS_openat) || !defined(SYS_close)
+#error "Private IO requires actual Linux O_PATH/openat/close definitions"
+#endif
+
+static int remember_error(struct fx_private_lease *lease, int error) {
+    if (!lease->error) lease->error = error;
+    return error;
+}
+static int close_field(struct fx_private_lease *lease, unsigned field) {
+    int fd = lease->fd[field];
+    if (fd < 0) return 0;
+    lease->fd[field] = -1; /* NEVER retry an integer, even after EINTR. */
+    if (syscall(SYS_close, fd) == 0) return 0;
+    int error = errno;
+    if (!lease->failed_close) lease->failed_close = error;
+    return remember_error(lease, error);
+}
+int fx_private_init(struct fx_private_gate *gate) {
+    memset(gate, 0, sizeof(*gate));
+    return pthread_mutex_init(&gate->mutex, NULL);
+}
+void fx_private_lease_init(struct fx_private_lease *lease) {
+    memset(lease, 0, sizeof(*lease));
+    for (unsigned i = 0; i < 3; i++) lease->fd[i] = -1;
+    lease->control_claim = -1;
+}
+static int denied(const struct fx_private_gate *gate, const struct stat *stat) {
+    for (size_t i = 0; i < gate->count; i++)
+        if (gate->denied[i].dev == stat->st_dev && gate->denied[i].ino == stat->st_ino) return 1;
+    return 0;
+}
+static int safe_path(const char *path) {
+    if (!path || path[0] != '/' || strnlen(path, FX_PRIVATE_PATH + 1) > FX_PRIVATE_PATH) return 0;
+    if (path[1] == 0) return 1;
+    unsigned depth = 0;
+    const char *part = path + 1;
+    while (*part) {
+        const char *end = strchr(part, '/');
+        size_t count = end ? (size_t)(end - part) : strlen(part);
+        if (!count || count > 255 || (count == 1 && part[0] == '.') ||
+            (count == 2 && part[0] == '.' && part[1] == '.') || ++depth > FX_PRIVATE_DEPTH) return 0;
+        if (!end) return 1;
+        part = end + 1;
+        if (!*part) return 0;
+    }
+    return 0;
+}
+/* Caller holds gate mutex. Only metadata handles exist during traversal. Symlinks
+ * (including procfs magic links in caller paths) are NEVER followed. Two metadata
+ * descriptors maximum; no unbounded one-FD-per-component chain. */
+static int walk(struct fx_private_gate *gate, struct fx_private_lease *lease, const char *path, int protecting) {
+    if (!safe_path(path)) return remember_error(lease, EINVAL);
+    if (gate->poisoned) return remember_error(lease, EIO);
+    if (lease->opened || lease->error || lease->fd[0] >= 0 || lease->fd[1] >= 0 || lease->fd[2] >= 0)
+        return remember_error(lease, EALREADY);
+    lease->opened = 1;
+    lease->fd[0] = (int)syscall(SYS_openat, AT_FDCWD, "/", O_PATH | O_NOFOLLOW | O_CLOEXEC | O_DIRECTORY, 0);
+    if (lease->fd[0] < 0) return remember_error(lease, errno);
+    lease->metadata_opens++;
+    const char *part = path + 1;
+    for (;;) {
+        struct stat stat;
+        if (fstat(lease->fd[0], &stat)) return remember_error(lease, errno);
+        if (!protecting && denied(gate, &stat)) return remember_error(lease, EACCES);
+        if (!*part) return 0;
+        if (!S_ISDIR(stat.st_mode)) return remember_error(lease, ENOTDIR);
+        const char *end = strchr(part, '/');
+        size_t count = end ? (size_t)(end - part) : strlen(part);
+        char component[256]; memcpy(component, part, count); component[count] = 0;
+        lease->fd[1] = (int)syscall(SYS_openat, lease->fd[0], component, O_PATH | O_NOFOLLOW | O_CLOEXEC, 0);
+        if (lease->fd[1] < 0) return remember_error(lease, errno);
+        lease->metadata_opens++;
+        if (fstat(lease->fd[1], &stat)) return remember_error(lease, errno);
+        if (S_ISLNK(stat.st_mode)) return remember_error(lease, ELOOP);
+        if (close_field(lease, 0)) { gate->poisoned = 1; return lease->error; }
+        lease->fd[0] = lease->fd[1]; lease->fd[1] = -1;
+        part = end ? end + 1 : "";
+    }
+}
+int fx_private_protect(struct fx_private_gate *gate, struct fx_private_lease *lease, const char *path) {
+    pthread_mutex_lock(&gate->mutex);
+    int error = walk(gate, lease, path, 1);
+    if (!error) {
+        struct stat stat;
+        if (fstat(lease->fd[0], &stat)) error = remember_error(lease, errno);
+        else if (!denied(gate, &stat)) {
+            if (gate->count == FX_PRIVATE_INODES) error = remember_error(lease, ENOSPC);
+            else gate->denied[gate->count++] = (struct fx_private_inode){ stat.st_dev, stat.st_ino, 0 };
+        }
+    }
+    pthread_mutex_unlock(&gate->mutex);
+    return error;
+}
+static int component(const char *name) {
+    if (!name) return 0;
+    size_t n = strnlen(name, 256);
+    return n > 0 && n <= 255 && !strchr(name, '/') && strcmp(name, ".") && strcmp(name, "..");
+}
+static int protect_leaf(struct fx_private_gate *gate, struct fx_private_lease *lease) {
+    struct stat stat;
+    if (fstat(lease->fd[0], &stat)) return remember_error(lease, errno);
+    if (!denied(gate, &stat)) {
+        if (gate->count == FX_PRIVATE_INODES) return remember_error(lease, ENOSPC);
+        gate->denied[gate->count++] = (struct fx_private_inode){ stat.st_dev, stat.st_ino, 0 };
+    }
+    return 0;
+}
+int fx_private_child(struct fx_private_gate *gate, struct fx_private_lease *lease, struct fx_private_lease *parent, const char *name, int create) {
+    pthread_mutex_lock(&gate->mutex);
+    int error = 0; struct stat stat;
+    if (gate->poisoned || parent->error || parent->fd[0] < 0) error = EIO;
+    else if (lease->opened || !component(name)) error = EINVAL;
+    else if (fstat(parent->fd[0], &stat)) error = errno;
+    else if (!S_ISDIR(stat.st_mode)) error = ENOTDIR;
+    else {
+        lease->opened = 1;
+        /* Creation is explicit trusted bootstrap work, never generic read admission.
+         * EEXIST is followed only by NOFOLLOW O_PATH validation, no ordinary FD. */
+        if (create && mkdirat(parent->fd[0], name, 0700) && errno != EEXIST) error = errno;
+        if (!error) {
+            lease->fd[0] = (int)syscall(SYS_openat, parent->fd[0], name, O_PATH | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC, 0);
+            if (lease->fd[0] < 0) error = errno;
+            else { lease->metadata_opens++; error = protect_leaf(gate, lease); }
+        }
+    }
+    if (error) remember_error(lease, error);
+    pthread_mutex_unlock(&gate->mutex); return error;
+}
+static int claim_control(struct fx_private_gate *gate, struct fx_private_lease *lease, const struct stat *stat) {
+    for (size_t i = 0; i < gate->count; i++) {
+        if (gate->denied[i].dev == stat->st_dev && gate->denied[i].ino == stat->st_ino) {
+            if (gate->denied[i].active_control) return EBUSY;
+            gate->denied[i].active_control = 1; lease->control_claim = (int)i; return 0;
+        }
+    }
+    return EIO;
+}
+int fx_private_control(struct fx_private_gate *gate, struct fx_private_lease *lease, struct fx_private_lease *parent, const char *name, int mode) {
+    pthread_mutex_lock(&gate->mutex);
+    int error = 0; struct stat stat;
+    if (gate->poisoned || parent->error || parent->fd[0] < 0) error = EIO;
+    else if (lease->opened || !component(name) || mode < 0 || mode > 3) error = EINVAL;
+    else if (fstat(parent->fd[0], &stat)) error = errno;
+    else if (!S_ISDIR(stat.st_mode)) error = ENOTDIR;
+    else {
+        lease->opened = 1;
+        lease->fd[0] = (int)syscall(SYS_openat, parent->fd[0], name, O_PATH | O_NOFOLLOW | O_CLOEXEC, 0);
+        if (lease->fd[0] < 0 && (mode == 2 || mode == 3) && errno == ENOENT) {
+            /* O_EXCL cannot acquire an existing aliased inode. Actual newly-created
+             * file is retained in lease BEFORE stat/registration/lock can fail. */
+            lease->fd[2] = (int)syscall(SYS_openat, parent->fd[0], name, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+            if (lease->fd[2] < 0) error = errno;
+            else {
+                lease->ordinary_opens++;
+                if (fstat(lease->fd[2], &stat)) error = errno;
+                else if (gate->count == FX_PRIVATE_INODES) error = ENOSPC;
+                else {
+                    gate->denied[gate->count++] = (struct fx_private_inode){ stat.st_dev, stat.st_ino, 0 };
+                    error = claim_control(gate, lease, &stat);
+                }
+            }
+        } else if (lease->fd[0] < 0) error = errno;
+        else {
+            lease->metadata_opens++;
+            if (mode == 2) error = EEXIST;
+            else if (fstat(lease->fd[0], &stat)) error = errno;
+            else if (!S_ISREG(stat.st_mode)) error = ENOTSUP;
+            else if ((error = protect_leaf(gate, lease)) == 0) {
+                /* ALL typed control purposes share inode exclusion, including aliases.
+                 * No second owner-lock descriptor exists even briefly. */
+                error = claim_control(gate, lease, &stat);
+                char path[64]; int n = snprintf(path, sizeof(path), "/proc/self/fd/%d", lease->fd[0]);
+                if (!error && (n <= 0 || (size_t)n >= sizeof(path))) error = EOVERFLOW;
+                else if (!error) {
+                    lease->fd[2] = (int)syscall(SYS_openat, AT_FDCWD, path, (mode == 0 ? O_RDONLY : O_RDWR) | O_CLOEXEC | O_NONBLOCK, 0);
+                    if (lease->fd[2] < 0) error = errno; else lease->ordinary_opens++;
+                }
+            }
+        }
+        if (!error && mode == 3) {
+            struct flock lock = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 0 };
+            if (fcntl(lease->fd[2], F_SETLK, &lock)) error = errno;
+        }
+    }
+    if (error) remember_error(lease, error);
+    pthread_mutex_unlock(&gate->mutex); return error;
+}
+int fx_private_open_read(struct fx_private_gate *gate, struct fx_private_lease *lease, const char *path) {
+    pthread_mutex_lock(&gate->mutex);
+    int error = walk(gate, lease, path, 0);
+    if (!error) {
+        struct stat before, after;
+        if (fstat(lease->fd[0], &before)) error = remember_error(lease, errno);
+        else if (!S_ISREG(before.st_mode)) error = remember_error(lease, ENOTSUP);
+        else {
+            char target[64];
+            int n = snprintf(target, sizeof(target), "/proc/self/fd/%d", lease->fd[0]);
+            if (n < 0 || (size_t)n >= sizeof(target)) error = remember_error(lease, EOVERFLOW);
+            else {
+                /* The only followed link is generated internally from our STILL-HELD
+                 * O_PATH slot. No caller pathname is re-resolved, and no Java allocation,
+                 * duplication or close wrapper occurs between check and acquisition. */
+                lease->fd[2] = (int)syscall(SYS_openat, AT_FDCWD, target, O_RDONLY | O_CLOEXEC | O_NONBLOCK, 0);
+                if (lease->fd[2] < 0) error = remember_error(lease, errno);
+                else {
+                    lease->ordinary_opens++;
+                    if (fstat(lease->fd[2], &after)) error = remember_error(lease, errno);
+                    else if (before.st_dev != after.st_dev || before.st_ino != after.st_ino || !S_ISREG(after.st_mode)) {
+                        /* Impossible under the audited procfd path absent platform or
+                         * same-process fd-table interference: never enable after this. */
+                        gate->poisoned = 1; error = remember_error(lease, EIO);
+                    }
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&gate->mutex);
+    return error;
+}
+int fx_private_stat(struct fx_private_lease *lease, struct stat *stat) {
+    if (lease->error || lease->fd[2] < 0) return lease->error ? lease->error : EBADF;
+    return fstat(lease->fd[2], stat) ? remember_error(lease, errno) : 0;
+}
+int fx_private_metadata_stat(struct fx_private_lease *lease, struct stat *stat) {
+    if (lease->error || lease->fd[0] < 0) return lease->error ? lease->error : EBADF;
+    return fstat(lease->fd[0], stat) ? remember_error(lease, errno) : 0;
+}
+int fx_private_read(struct fx_private_lease *lease, unsigned char *bytes, size_t count, int64_t offset, ssize_t *result) {
+    if (lease->error || lease->fd[2] < 0) return lease->error ? lease->error : EBADF;
+    if (!bytes || count == 0 || count > 32768 || offset < 0) return remember_error(lease, EINVAL);
+    *result = pread(lease->fd[2], bytes, count, (off_t)offset);
+    if (*result < 0) return remember_error(lease, errno);
+    return 0;
+}
+int fx_private_close(struct fx_private_gate *gate, struct fx_private_lease *lease) {
+    pthread_mutex_lock(&gate->mutex);
+    /* Settle ALL remaining actual resources even after the first failed raw close. */
+    for (int i = 2; i >= 0; i--) (void)close_field(lease, (unsigned)i);
+    if (lease->failed_close) gate->poisoned = 1;
+    else if (lease->control_claim >= 0) {
+        gate->denied[lease->control_claim].active_control = 0; lease->control_claim = -1;
+    }
+    int error = lease->failed_close;
+    pthread_mutex_unlock(&gate->mutex);
+    return error;
+}

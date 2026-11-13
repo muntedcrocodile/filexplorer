@@ -1,0 +1,116 @@
+#define _GNU_SOURCE
+#include "private_io.h"
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+/* Owned temporary files only. Child probes genuine POSIX process locks, not a
+ * Java overlapping-lock registry. No device/kernel-close-error claim. */
+static int blocked_in_child(const char *path) {
+    pid_t child = fork(); assert(child >= 0);
+    if (child == 0) {
+        int fd = open(path, O_RDWR); if (fd < 0) _exit(10);
+        struct flock lock = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_len = 0 };
+        int result = fcntl(fd, F_SETLK, &lock);
+        int blocked = result == -1 && (errno == EACCES || errno == EAGAIN);
+        close(fd); _exit(blocked ? 0 : 11);
+    }
+    int status; assert(waitpid(child, &status, 0) == child);
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+static void lock_file(int fd) {
+    struct flock lock = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_len = 0 };
+    assert(fcntl(fd, F_SETLK, &lock) == 0);
+}
+static void path(char *out, const char *root, const char *name) {
+    assert(snprintf(out, FX_PRIVATE_PATH, "%s/%s", root, name) < FX_PRIVATE_PATH);
+}
+int main(void) {
+    char root[] = "/tmp/fx-private-native-XXXXXX"; assert(mkdtemp(root));
+    char owner[FX_PRIVATE_PATH], alias[FX_PRIVATE_PATH], data[FX_PRIVATE_PATH];
+    char hidden[FX_PRIVATE_PATH], child[FX_PRIVATE_PATH], symlink_path[FX_PRIVATE_PATH], fifo[FX_PRIVATE_PATH];
+    path(owner, root, "owner.lock"); path(alias, root, "alias"); path(data, root, "data");
+    path(hidden, root, "private"); path(child, hidden, "record");
+    path(symlink_path, root, "link"); path(fifo, root, "fifo");
+    int owner_fd = open(owner, O_CREAT | O_EXCL | O_RDWR, 0600); assert(owner_fd >= 0);
+    lock_file(owner_fd); assert(blocked_in_child(owner)); assert(link(owner, alias) == 0);
+    struct fx_private_gate gate; assert(fx_private_init(&gate) == 0);
+    struct fx_private_lease protected, refused, normal;
+    fx_private_lease_init(&protected);
+    assert(fx_private_protect(&gate, &protected, owner) == 0);
+    assert(protected.ordinary_opens == 0 && protected.metadata_opens > 0);
+    assert(fx_private_close(&gate, &protected) == 0);
+    assert(blocked_in_child(owner)); /* Real O_PATH close preserved the original lock. */
+    fx_private_lease_init(&refused);
+    assert(fx_private_open_read(&gate, &refused, alias) == EACCES);
+    assert(refused.ordinary_opens == 0);
+    assert(fx_private_close(&gate, &refused) == 0); assert(blocked_in_child(owner));
+    puts("PASS same-inode outside-name alias rejected before ordinary open; O_PATH close retains real process lock");
+
+    assert(mkdir(hidden, 0700) == 0);
+    int fd = open(child, O_CREAT | O_EXCL | O_WRONLY, 0600); assert(fd >= 0); assert(close(fd) == 0);
+    fx_private_lease_init(&protected); assert(fx_private_protect(&gate, &protected, hidden) == 0);
+    assert(fx_private_close(&gate, &protected) == 0);
+    fx_private_lease_init(&refused); assert(fx_private_open_read(&gate, &refused, child) == EACCES);
+    assert(refused.ordinary_opens == 0); assert(fx_private_close(&gate, &refused) == 0);
+    assert(symlink(owner, symlink_path) == 0); assert(mkfifo(fifo, 0600) == 0);
+    const char *invalid[] = { symlink_path, fifo, "/proc/self/fd/0", "/tmp/../tmp", "/tmp//test", "/tmp/", "relative" };
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        fx_private_lease_init(&refused); assert(fx_private_open_read(&gate, &refused, invalid[i]) != 0);
+        assert(refused.ordinary_opens == 0); assert(fx_private_close(&gate, &refused) == 0);
+    }
+    puts("PASS protected ancestry, symlink/magic-link, special file and noncanonical requests refuse without ordinary opens");
+
+    fd = open(data, O_CREAT | O_EXCL | O_RDWR, 0600); assert(fd >= 0);
+    assert(write(fd, "abc\360\237\230\200xyz", 10) == 10); assert(close(fd) == 0);
+    fx_private_lease_init(&normal); assert(fx_private_open_read(&gate, &normal, data) == 0);
+    assert(normal.ordinary_opens == 1); struct stat before; assert(fx_private_stat(&normal, &before) == 0);
+    unsigned char bytes[32]; ssize_t n;
+    assert(fx_private_read(&normal, bytes, 3, 7, &n) == 0 && n == 3 && memcmp(bytes, "xyz", 3) == 0);
+    assert(fx_private_read(&normal, bytes, sizeof(bytes), 10, &n) == 0 && n == 0);
+    assert(unlink(data) == 0); /* Actual held object survives pathname replacement. */
+    fd = open(data, O_CREAT | O_EXCL | O_WRONLY, 0600); assert(fd >= 0);
+    assert(write(fd, "replacement", 11) == 11); assert(close(fd) == 0);
+    struct stat after; assert(fx_private_stat(&normal, &after) == 0);
+    assert(before.st_dev == after.st_dev && before.st_ino == after.st_ino);
+    assert(fx_private_read(&normal, bytes, 3, 0, &n) == 0 && n == 3 && memcmp(bytes, "abc", 3) == 0);
+    assert(fx_private_close(&gate, &normal) == 0); assert(fx_private_close(&gate, &normal) == 0);
+    puts("PASS held same-object reopen, actual offset bytes/EOF and replacement separation");
+
+    fx_private_lease_init(&normal); assert(fx_private_open_read(&gate, &normal, data) == 0);
+    assert(fx_private_read(&normal, bytes, 32769, 0, &n) == EINVAL);
+    assert(fx_private_read(&normal, bytes, 1, 0, &n) == EINVAL); /* No work after poison. */
+    assert(fx_private_close(&gate, &normal) == 0);
+    struct fx_private_lease member, control, duplicate;
+    fx_private_lease_init(&member); assert(fx_private_protect(&gate, &member, hidden) == 0);
+    fx_private_lease_init(&control); assert(fx_private_control(&gate, &control, &member, "record", 3) == 0);
+    assert(blocked_in_child(child));
+    fx_private_lease_init(&duplicate);
+    assert(fx_private_control(&gate, &duplicate, &member, "record", 0) == EBUSY);
+    assert(duplicate.ordinary_opens == 0); assert(fx_private_close(&gate, &duplicate) == 0);
+    assert(blocked_in_child(child));
+    assert(fx_private_close(&gate, &control) == 0); assert(!blocked_in_child(child));
+    assert(fx_private_close(&gate, &member) == 0);
+    puts("PASS actual trusted control lock and duplicate refusal before ordinary FD preserves process lock");
+    /* Controlled EBADF from exact test descriptor, not a kernel-after-effect fault. */
+    fx_private_lease_init(&normal); assert(fx_private_open_read(&gate, &normal, data) == 0);
+    int metadata = normal.fd[0]; assert(close(normal.fd[2]) == 0);
+    assert(fx_private_close(&gate, &normal) == EBADF);
+    assert(fcntl(metadata, F_GETFD) == -1 && errno == EBADF); /* Other resource settled. */
+    fd = open(data, O_RDONLY); assert(fd >= 0);
+    assert(fx_private_close(&gate, &normal) == EBADF); assert(fcntl(fd, F_GETFD) >= 0);
+    assert(close(fd) == 0); fx_private_lease_init(&refused);
+    assert(fx_private_open_read(&gate, &refused, data) == EIO && refused.ordinary_opens == 0);
+    puts("PASS bounds/poison and sticky once-only close failure without reused-FD retry");
+
+    assert(blocked_in_child(owner)); assert(close(owner_fd) == 0); assert(!blocked_in_child(owner));
+    assert(unlink(alias) == 0); assert(unlink(owner) == 0); assert(unlink(data) == 0);
+    assert(unlink(child) == 0); assert(rmdir(hidden) == 0); assert(unlink(symlink_path) == 0);
+    assert(unlink(fifo) == 0); assert(rmdir(root) == 0); assert(pthread_mutex_destroy(&gate.mutex) == 0);
+    return 0;
+}

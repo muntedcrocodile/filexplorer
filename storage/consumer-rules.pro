@@ -2,3 +2,6 @@
 -keep class dev.muntedcrocodile.filexplorer.storage.NativeNoReplace {
     native <methods>;
 }
+-keep class dev.muntedcrocodile.filexplorer.storage.NativePrivateIo {
+    native <methods>;
+}

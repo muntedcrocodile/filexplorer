@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22.1)
 project(filexplorer_storage_noreplace LANGUAGES C)
-add_library(filexplorer_storage_noreplace SHARED noreplace.c noreplace_jni.c)
+add_library(filexplorer_storage_noreplace SHARED noreplace.c noreplace_jni.c private_io.c private_io_jni.c)
 target_compile_features(filexplorer_storage_noreplace PRIVATE c_std_11)
 target_compile_options(filexplorer_storage_noreplace PRIVATE -Wall -Wextra -Werror -fvisibility=hidden)
 target_link_options(filexplorer_storage_noreplace PRIVATE -Wl,-z,max-page-size=16384 -Wl,-z,relro,-z,now)

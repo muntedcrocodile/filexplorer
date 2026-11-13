@@ -1,0 +1,46 @@
+#ifndef FILEXPLORER_PRIVATE_IO_H
+#define FILEXPLORER_PRIVATE_IO_H
+#include <pthread.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+#include <sys/stat.h>
+
+/* No Java FileDescriptor/PFD is ever constructed. These structures must already be
+ * owned before calling any acquiring function. Every descriptor goes directly into
+ * a reserved field; close attempts invalidate the number BEFORE the syscall. */
+#define FX_PRIVATE_INODES 4096
+#define FX_PRIVATE_PATH 4096
+#define FX_PRIVATE_DEPTH 256
+struct fx_private_inode { dev_t dev; ino_t ino; unsigned active_control; };
+struct fx_private_lease {
+    int fd[3]; /* traversal current, traversal next, ordinary reader */
+    int failed_close;
+    int error;
+    int opened;
+    unsigned ordinary_opens;
+    unsigned metadata_opens;
+    int control_claim;
+};
+struct fx_private_gate {
+    pthread_mutex_t mutex;
+    struct fx_private_inode denied[FX_PRIVATE_INODES];
+    size_t count;
+    int poisoned;
+    /* This low-level field is not a product graph seal. The JNI layer does not
+     * expose a public set-sealed boolean; graph authority is a separate layer. */
+};
+int fx_private_init(struct fx_private_gate *gate);
+void fx_private_lease_init(struct fx_private_lease *lease);
+int fx_private_protect(struct fx_private_gate *gate, struct fx_private_lease *lease, const char *path);
+/* Relative exact-member primitives; caller must hold the bridge mutex and retain
+ * both leases. Root membership is never supplied as an integer from app/UI code. */
+int fx_private_child(struct fx_private_gate *gate, struct fx_private_lease *lease, struct fx_private_lease *parent, const char *name, int create);
+int fx_private_control(struct fx_private_gate *gate, struct fx_private_lease *lease, struct fx_private_lease *parent, const char *name, int mode);
+int fx_private_open_read(struct fx_private_gate *gate, struct fx_private_lease *lease, const char *path);
+/* Exact held metadata leaf, for internal bridge inspection only. */
+int fx_private_metadata_stat(struct fx_private_lease *lease, struct stat *stat);
+int fx_private_stat(struct fx_private_lease *lease, struct stat *stat);
+int fx_private_read(struct fx_private_lease *lease, unsigned char *bytes, size_t count, int64_t offset, ssize_t *result);
+int fx_private_close(struct fx_private_gate *gate, struct fx_private_lease *lease);
+#endif
