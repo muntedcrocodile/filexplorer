@@ -59,6 +59,7 @@ internal object JournalCodec {
     fun encode(jobs: List<WorkJob>, version: Int = 10): ByteArray = encodeImage(JobJournalImage(jobs, emptyList()), version)
     fun encodeImage(image: JobJournalImage, version: Int = 10): ByteArray {
         val jobs = image.jobs
+        require(version >= 13 || jobs.none { it.plan?.nodes?.any { node -> node.targetMetadata != null } == true }) { "Cannot drop original tree destination metadata intent" }
         require(version >= 12 || jobs.none { (it.request as? OperationRequest.Copy)?.destinationRawName != null }) { "Cannot drop explicit Copy output name" }
         image.validate()
         require(version>=11||(image.effects.isEmpty()&&!image.requiresEffectCustody)) { "Cannot discard original job effect custody into an older envelope" }
@@ -66,7 +67,7 @@ internal object JournalCodec {
         require(version >= 9 || image.managedInputs.isEmpty()) { "Cannot drop managed catalog into an older schema" }
         require(version >= 5 || jobs.none { it.request.observedPathConsent() != null }) { "Cannot drop observed-path authority into an older schema" }
         require(version >= 6 || jobs.none(::hasV6Facts)) { "Cannot discard v6 interpretation/stream facts" }
-        require(version in 3..12) // v3/v4 writers retained for exact migration regression fixtures only.
+        require(version in 3..13) // v3/v4 writers retained for exact migration regression fixtures only.
         require(version >= 7 || jobs.none(::hasV7Facts)) { "Cannot discard v7 owned method/interpretation authority" }
         require(version >= 8 || jobs.none(::hasV8Facts)) { "Cannot discard v8 parent-risk consent" }
         validate(jobs)
@@ -130,7 +131,7 @@ internal object JournalCodec {
         return In(DataInputStream(ByteArrayInputStream(payload))).run {
             val version = n()
             this.version = version
-            require(version in 1..12) { "Unsupported journal version" }
+            require(version in 1..13) { "Unsupported journal version" }
             val requiresEffects=if(version>=12)b()else version>=11
             val jobs = list {
                 val id = JobId(s()); val request = request(version); val guarantee = MutationGuarantee.valueOf(s()); val state = JobState.valueOf(s())
@@ -285,6 +286,11 @@ internal object JournalCodec {
             require(job.items.size == plan.nodes.size && plan.nodes.isNotEmpty())
             require(plan.nodes.map { it.source.location }.distinct().size == plan.nodes.size)
             for ((index, node) in plan.nodes.withIndex()) {
+                node.targetMetadata?.let { target ->
+                    require(job.request is OperationRequest.Copy && target.nativeIndex == index && target == target.owned())
+                    require(node.type in setOf(EntryType.DIRECTORY, EntryType.REGULAR_FILE))
+                    require(!target.syntheticDirectory || node.type == EntryType.DIRECTORY)
+                }
                 require(node.index == index && job.items[index].snapshot.source == node.source.location)
                 require(node.rawName.isNotEmpty() && node.rawName !in setOf(".", "..") && '\u0000' !in node.rawName)
                 require(node.source.expected.objectToken != null && node.source.expected.revisionToken != null)
@@ -344,7 +350,13 @@ internal object JournalCodec {
             list(v.nodes) { node ->
                 n(node.index); opt(node.parent, ::n); n(node.root); source(node.source); s(node.rawName); s(node.type.name)
                 metadata(node.mode) { n(it.bits) }; metadata(node.modified, ::instant); opt(node.linkText, ::s); metadata(node.owner, ::principal); metadata(node.group, ::principal)
+                if(version>=13)opt(node.targetMetadata,::treeTargetMetadata)
             }
+        }
+        fun treeTargetMetadata(v:ManagedTreeTargetMetadata) {
+            n(v.nativeIndex);opt(v.archiveLocation,::location);b(v.syntheticDirectory);entryMetadata(v.archiveMetadata)
+            b(v.preservePosixMode);b(v.preserveModificationTime);s(v.policy.name)
+            list(v.knownSourceLosses){s(it.field.name);s(it.reason.name)}
         }
         fun entryMetadata(v: EntryMetadata) {
             metadata(v.type) { s(it.name) }; metadata(v.mode) { n(it.bits) }; metadata(v.linkCount, ::l)
@@ -427,10 +439,15 @@ internal object JournalCodec {
         fun binding() = DirectoryBinding(DirectoryIdentity(location(), s()), list { DirectoryIdentity(location(), s()) })
         fun plan(): RecursivePlan {
             val limits = RecursiveJobLimits(n(), n(), l(), n(), n()); val bytes = l(); val unknown = n()
-            val nodes = list { PlannedNode(n(), opt(::n), n(), source(), s(), EntryType.valueOf(s()), metadata { PosixMode(n()) }, metadata(::instant), opt(::s), metadata(::principal), metadata(::principal)) }
+            val nodes = list { PlannedNode(n(), opt(::n), n(), source(), s(), EntryType.valueOf(s()), metadata { PosixMode(n()) }, metadata(::instant), opt(::s), metadata(::principal), metadata(::principal),if(version>=13)opt(::treeTargetMetadata)else null) }
             require(nodes.size <= limits.maxItems && bytes in 0..limits.maxBytes && unknown in 0..nodes.size)
             nodes.forEachIndexed { index, node -> require(node.index == index && (node.parent == null || node.parent in 0 until index) && node.root in 0..index) }
             return RecursivePlan(nodes, limits, bytes, unknown)
+        }
+        fun treeTargetMetadata():ManagedTreeTargetMetadata {
+            val index=n();val origin=opt(::location);require(origin==null||origin is Location.Archive)
+            return ManagedTreeTargetMetadata(index,origin as Location.Archive?,b(),entryMetadata(),b(),b(),
+                ManagedTreeMetadataPolicy.valueOf(s()),boundedList(2){ManagedTreeMetadataLoss(ManagedTreeMetadataField.valueOf(s()),ManagedTreeSourceLoss.valueOf(s()))}).owned()
         }
         fun entryMetadata() = EntryMetadata(metadata { EntryType.valueOf(s()) }, metadata { PosixMode(n()) }, metadata(::l),
             metadata(::principal), metadata(::principal), metadata(::l), metadata(::instant), metadata(::instant), metadata(::instant), metadata(::instant),

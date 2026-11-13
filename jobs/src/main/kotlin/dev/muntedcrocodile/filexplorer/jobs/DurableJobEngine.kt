@@ -172,6 +172,17 @@ class DurableJobEngine private constructor(
                 }
                 for (job in records) {
                     var uncertain = false
+                    if (job.plan?.nodes?.any { it.targetMetadata != null } == true && job.state !in terminalJobs) {
+                        // Destination intent and original source facts cannot reconstruct
+                        // the original native tree, catalog consumer or read admissions.
+                        uncertain = true
+                        job.state = JobState.NEEDS_ATTENTION
+                        job.items.filter { it.snapshot.state !in settledItems }.forEach { item ->
+                            item.snapshot = item.snapshot.copy(state = ItemState.NEEDS_ATTENTION,
+                                failures = item.snapshot.failures + Failure(FailureCode.AMBIGUOUS_OUTCOME,
+                                    "Original private tree issuer is unavailable after restart; no consumer reconstructed"))
+                        }
+                    }
                     val outputNeedsBinding = job.request is OperationRequest.Copy || job.request is OperationRequest.Move ||
                         job.request is OperationRequest.Create || job.request is OperationRequest.CreateLink ||
                         job.request is OperationRequest.Rename || job.request is OperationRequest.ReplaceContent
@@ -212,7 +223,7 @@ class DurableJobEngine private constructor(
                         job.items.filter { it.snapshot.state !in settledItems }.forEach { it.snapshot = it.snapshot.copy(state = ItemState.CANCELLED) }
                     }
                 }
-                journal.save(JournalCodec.encodeImage(JobJournalImage(records, managed, image.disposedInputs,image.effects,image.requiresEffectCustody),if(image.jobs.any{(it.request as? OperationRequest.Copy)?.destinationRawName!=null})12 else if(effects!=null||image.effects.isNotEmpty())11 else 10))
+                journal.save(JournalCodec.encodeImage(JobJournalImage(records, managed, image.disposedInputs,image.effects,image.requiresEffectCustody),if(records.any{it.plan?.nodes?.any{node->node.targetMetadata!=null}==true})13 else if(image.jobs.any{(it.request as? OperationRequest.Copy)?.destinationRawName!=null})12 else if(effects!=null||image.effects.isNotEmpty())11 else 10))
                 DurableJobEngine(registry, journal, policy, records, managed, factory, image.disposedInputs,effects,image.effects).also {
                     opened = it
                     onOwnerOpened(it) // synchronous custody publication BEFORE native catalog/wake/return
@@ -238,7 +249,7 @@ class DurableJobEngine private constructor(
         if (!permitClosingCapture || unusable) requireUsable()
         val canonical = records.mapValues { canonicalOperationRequest(it.value.request) }
         val addresses = addressKeys()
-        try { journal.save(JournalCodec.encodeImage(JobJournalImage(records.values.toList(), managedInputs.values.toList(), disposedInputs.toList(),effectRecords.values.toList(),effectFactory!=null),if(records.values.any{(it.request as? OperationRequest.Copy)?.destinationRawName!=null})12 else if(effectFactory!=null||effectRecords.isNotEmpty())11 else 10)) }
+        try { journal.save(JournalCodec.encodeImage(JobJournalImage(records.values.toList(), managedInputs.values.toList(), disposedInputs.toList(),effectRecords.values.toList(),effectFactory!=null),if(records.values.any{it.plan?.nodes?.any{node->node.targetMetadata!=null}==true})13 else if(records.values.any{(it.request as? OperationRequest.Copy)?.destinationRawName!=null})12 else if(effectFactory!=null||effectRecords.isNotEmpty())11 else 10)) }
         catch (e: Exception) { if (workerFailure == null) workerFailure = e; unusable = true; observedStreams.abortAll(); throw JournalFault(e) }
         committedRequests = canonical; confirmedAddresses = addresses
         confirmedDispositions = dispositionReceipts(managedInputs.values.toList(),disposedInputs)
