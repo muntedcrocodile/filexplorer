@@ -15,8 +15,40 @@ internal class ApplicationArchiveStore(private val owner:ApplicationInfrastructu
     private var primaryFailure:Throwable?=null
     private val views=IdentityHashMap<View,View>()
     private val actors=IdentityHashMap<RuntimeArchives,View>()
+    private val recoveries=IdentityHashMap<RecoveryView,RecoveryView>()
+    /** Exact original Native metadata owner, not a reopened generation or arbitrary
+     * ArchiveAdmissionStore implementation. No view operation grants data authority. */
+    internal inner class RecoveryView internal constructor(private val original:GateArchiveAdmissions):ArchiveAdmissionStore {
+        private var closed=false
+        internal fun issuedBy(actual:ApplicationArchiveStore)=this@ApplicationArchiveStore===actual&&original===store
+        private fun <T> read(action:(GateArchiveAdmissions)->T):T {
+            synchronized(monitor){check(issuedBy(this@ApplicationArchiveStore)&&recoveries[this]===this&&!closed&&phase=="OPEN")}
+            return action(original)
+        }
+        private fun <T> write(action:(GateArchiveAdmissions)->T)=synchronized(construction){read(action)}
+        override val blocked:Boolean get()=read{it.blocked}
+        override val poisoned:Boolean get()=read{it.poisoned}
+        override val records:List<ArchiveAdmission> get()=read{it.records}
+        override fun commit(next:List<ArchiveAdmission>)=write{it.commit(next)}
+        override fun upsert(record:ArchiveAdmission)=write{it.upsert(record)}
+        override fun removeExact(record:ArchiveAdmission)=write{it.removeExact(record)}
+        override fun recognizesRemoval(actual:ArchiveAdmissionRemoval)=read{it.recognizesRemoval(actual)}
+        override fun retireRemoval(actual:ArchiveAdmissionRemoval)=write{it.retireRemoval(actual)}
+        override fun close()=synchronized(construction){synchronized(monitor){if(!closed){check(recoveries.remove(this)===this);closed=true}}}
+    }
+    internal fun reserveRecovery(actual:ApplicationArchiveTrees,expected:ArchiveAdmissionStore,retain:(RecoveryView)->Unit):RecoveryView {
+        check(actual===owner.residentJobs.archiveTreeInputs&&actual.ownsRecoveryStore(expected))
+        val view=synchronized(construction){
+            check(phase=="OPEN"&&store!=null)
+            check((expected is View&&expected.issuedBy(this))||(expected is RecoveryView&&expected.issuedBy(this)))
+            synchronized(monitor){check(recoveries.isEmpty());RecoveryView(checkNotNull(store)).also{recoveries[it]=it}}
+        }
+        retain(view) // Actual registry membership BEFORE callback/Engine/metadata work; outside monitors.
+        return view
+    }
     private inner class View(val generation:ApplicationInfrastructure.Generation,val jobs:ApplicationResidentJobs.Lease):ArchiveAdmissionStore {
         var closed=false
+        fun issuedBy(actual:ApplicationArchiveStore)=this@ApplicationArchiveStore===actual
         override val blocked:Boolean get()=observe(this){it.blocked}
         override val poisoned:Boolean get()=observe(this){it.poisoned}
         override val records:List<ArchiveAdmission> get()=observe(this){it.records}
@@ -30,9 +62,9 @@ internal class ApplicationArchiveStore(private val owner:ApplicationInfrastructu
         }}
     }
     fun snapshot()=synchronized(monitor){opening}?.snapshot()
-    fun reopenReady()=synchronized(monitor){views.isEmpty()&&actors.isEmpty()&&(phase=="NEW"||(phase=="OPEN"&&opening?.snapshot()?.phase=="OPEN"))}
+    fun reopenReady()=synchronized(monitor){views.isEmpty()&&actors.isEmpty()&&recoveries.isEmpty()&&(phase=="NEW"||(phase=="OPEN"&&opening?.snapshot()?.phase=="OPEN"))}
     private fun borrow(actual:ApplicationInfrastructure.Borrow,jobs:ApplicationResidentJobs.Lease):View=synchronized(construction){
-        owner.verifyBorrow(actual);check(phase in setOf("NEW","OPEN"))
+        owner.verifyBorrow(actual);check(phase in setOf("NEW","OPEN"));synchronized(monitor){check(recoveries.isEmpty())}
         if(phase=="NEW"){
             phase="OPENING"
             try{
@@ -82,7 +114,7 @@ internal class ApplicationArchiveStore(private val owner:ApplicationInfrastructu
     }
     fun close():Outcome<Unit> = synchronized(construction){
         if(phase=="NEW"||phase=="CLOSED"){phase="CLOSED";return@synchronized Outcome.Success(Unit)}
-        if(phase!="OPEN"||synchronized(monitor){views.isNotEmpty()||actors.isNotEmpty()})return@synchronized held()
+        if(phase!="OPEN"||owner.residentJobs.archiveTreeInputs.hasAnyRows()||synchronized(monitor){views.isNotEmpty()||actors.isNotEmpty()||recoveries.isNotEmpty()})return@synchronized held()
         try{checkNotNull(store).close();phase="CLOSED";Outcome.Success(Unit)}catch(primary:Throwable){primaryFailure=primary;phase="HELD";held()}
     }
     private fun held()=Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original Application archive resources remain held"))

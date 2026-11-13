@@ -286,6 +286,25 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
         retain(lease) // Before cancellable return; cleanup can release SAME actual lease.
         lease
     }
+    internal fun retiredGeneration(actual:Lease):Boolean=synchronized(monitor){
+        actual.resident===this&&actual.calls==0&&(leases[actual]!==actual||actual.closing)
+    }
+    /** Original custody only; serialized against actual final Engine/journal close.
+     * No preparation, submission, connection or generation resurrection is exposed. */
+    private suspend fun <T> recovery(action:suspend(DurableJobEngine)->Outcome<T>):Outcome<T> {
+        if(runtimeRetirementDependency())return Outcome.Failed(Failure(FailureCode.CONFLICT,"Owned operation cannot enter outer resident recovery"))
+        return withContext(ResidentRecoveryOperation()){serial.withLock{
+            if(phase !in setOf("READY","QUIESCED"))return@withLock held()
+            action(checkNotNull(actualEngine))
+        }}
+    }
+    internal suspend fun reviewOriginalTree(actual:PreparedManagedTree,captured:(ManagedTreeDiscardReview)->Unit)=recovery{engine->
+        withContext(NonCancellable){engine.reviewManagedTreeDiscard(actual).also{if(it is Outcome.Success)captured(it.value)}}
+    }
+    internal suspend fun closeOriginalTreeReview(actual:ManagedTreeDiscardReview,captured:()->Unit)=recovery{engine->
+        withContext(NonCancellable){engine.closeManagedTreeDiscardReview(actual).also{if(it is Outcome.Success)captured()}}
+    }
+    internal suspend fun discardOriginalTree(actual:ManagedTreeDiscardReview,choice:ManagedTreeDiscardChoice)=recovery{it.discardManagedTree(actual,choice)}
     private fun admit(actual:Lease):DurableJobEngine? {
         try{owner.verifyGeneration(actual.generation)}catch(_:IllegalStateException){return null}
         return synchronized(monitor){

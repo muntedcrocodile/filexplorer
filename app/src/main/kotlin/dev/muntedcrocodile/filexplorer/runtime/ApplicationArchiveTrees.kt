@@ -5,6 +5,7 @@ import dev.muntedcrocodile.filexplorer.core.*
 import dev.muntedcrocodile.filexplorer.jobs.*
 import dev.muntedcrocodile.filexplorer.storage.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.withLock
 import java.util.IdentityHashMap
 
 data class ArchiveTreeRuntimeFacts(val id:String,val status:ManagedTreeStatus?,val job:JobId?,
@@ -22,6 +23,8 @@ internal class ApplicationArchiveTrees(private val infrastructure:ApplicationInf
         val originalActor=actor;val originalLease=lease
         var actor:RuntimeArchives?=actor;var lease=lease;var store=store
         var sourceSettlement:ArchivePreparedTreeSourceSettlement?=null;var sourceDetachStarted=false;var sourceDetached=false
+        var recovery:ApplicationArchiveStore.RecoveryView?=null;var storeBeforeRecovery:ArchiveAdmissionStore?=null
+        var recoveryHadEffect=false
         var stage:ArchivePrivateTreeStage?=null;var producer:PrivateArchiveTreeProducer?=null
         var manifest:PrivateArchiveTreeManifest?=null;var targets:List<ManagedTreeTargetMetadata>?=null
         var prepared:PreparedManagedTree?=null;var returned=false;var attempted=false;var job:JobId?=null
@@ -29,6 +32,7 @@ internal class ApplicationArchiveTrees(private val infrastructure:ApplicationInf
         val reviews=IdentityHashMap<ArchiveTreeDiscardReview,Boolean>()
     }
     private val monitor=Any();private val reviewIssuer=Any()
+    private val recoverySerial=kotlinx.coroutines.sync.Mutex()
     private var row:Row?=null
     private fun actual(actor:RuntimeArchives,id:String):Row=synchronized(monitor){checkNotNull(row).also{check(it.actor===actor&&it.id==id)}}
     private fun verify(actor:RuntimeArchives,lease:ApplicationResidentJobs.Lease,store:ArchiveAdmissionStore)=infrastructure.residentArchives.verifyActor(actor,lease,store)
@@ -36,6 +40,8 @@ internal class ApplicationArchiveTrees(private val infrastructure:ApplicationInf
         val held=synchronized(monitor){row?.takeIf{it.actor===actor&&it.id==id}}?:return failed(FailureCode.NOT_FOUND,"Original retained tree report unavailable")
         return held.stage?.extractionReport()?:failed(FailureCode.CONFLICT,"Original tree report not yet captured")
     }
+    fun hasAnyRows()=synchronized(monitor){row!=null}
+    fun ownsRecoveryStore(actual:ArchiveAdmissionStore)=synchronized(monitor){row?.store===actual}
     fun hasRows(actor:RuntimeArchives)=synchronized(monitor){row?.actor===actor}
     fun facts(actor:RuntimeArchives?=null):List<ArchiveTreeRuntimeFacts>{
         val held=synchronized(monitor){row?.takeIf{actor==null||it.actor===actor}}?:return emptyList()
@@ -100,7 +106,7 @@ internal class ApplicationArchiveTrees(private val infrastructure:ApplicationInf
     }
     private fun healthyForBorrow(actual:Row,store:ArchiveAdmissionStore=actual.store):Boolean {
         val token=synchronized(monitor){
-            if(!actual.sourceDetached||!actual.returned||actual.uncertain||actual.prepared==null||actual.reviews.isNotEmpty()||actual.removal!=null)return false
+            if(!actual.sourceDetached||!actual.returned||actual.uncertain||actual.prepared==null||actual.reviews.isNotEmpty()||actual.removal!=null||actual.recovery!=null)return false
             actual.sourceSettlement
         }?:return false
         // These actual-owner states only add refusal; no phase is a source-index receipt.
@@ -180,32 +186,75 @@ internal class ApplicationArchiveTrees(private val infrastructure:ApplicationInf
         return Outcome.Success(publish(actual,record.copy(phase=if(actual.disposed)AdmissionPhase.INPUT_DISPOSED else if(actual.job!=null)AdmissionPhase.TRACKING else AdmissionPhase.UNKNOWN,job=actual.job)))
     }
     suspend fun review(actor:RuntimeArchives,id:String):Outcome<ArchiveTreeDiscardReview>{
-        val actual=actual(actor,id);verify(actor,actual.lease,actual.store)
+        val actual=actual(actor,id);verify(actor,actual.lease,actual.store);return reviewActual(actual,false)
+    }
+    private suspend fun reviewActual(actual:Row,recovery:Boolean):Outcome<ArchiveTreeDiscardReview>{
         synchronized(monitor){actual.reviews.entries.firstOrNull{!it.value}?.let{return Outcome.Success(it.key)};if(actual.reviews.size>=16)return failed(FailureCode.CONFLICT,"Original tree review custody full")}
-        val cap=when(val prepared=prepare(actual)){is Outcome.Failed->return prepared;is Outcome.Success->prepared.value}
+        val cap=if(recovery)synchronized(monitor){actual.prepared}?:return failed(FailureCode.AMBIGUOUS_OUTCOME,"No original retained preparation")
+            else when(val prepared=prepare(actual)){is Outcome.Failed->return prepared;is Outcome.Success->prepared.value}
         var retained:ArchiveTreeDiscardReview?=null
-        val result=actual.lease.reviewArchiveTree(cap){review->
+        val capture:(ManagedTreeDiscardReview)->Unit={review->
             val wrapper=ArchiveTreeDiscardReview.issue(reviewIssuer,review)
             synchronized(monitor){check(actual.reviews.size<16);actual.reviews[wrapper]=false;retained=wrapper}
         }
+        val result=if(recovery)resident.reviewOriginalTree(cap,capture)else actual.lease.reviewArchiveTree(cap,capture)
         return when(result){is Outcome.Failed->result;is Outcome.Success->Outcome.Success(checkNotNull(retained))}
     }
     suspend fun closeReview(actor:RuntimeArchives,id:String,review:ArchiveTreeDiscardReview):Outcome<Unit>{
-        val actual=actual(actor,id);verify(actor,actual.lease,actual.store)
+        val actual=actual(actor,id);verify(actor,actual.lease,actual.store);return closeReviewActual(actual,review,false)
+    }
+    private suspend fun closeReviewActual(actual:Row,review:ArchiveTreeDiscardReview,recovery:Boolean):Outcome<Unit>{
         synchronized(monitor){if(actual.reviews[review]!=false)return failed(FailureCode.CHANGED,"Original unused tree review required")}
-        return actual.lease.closeArchiveTreeReview(review.resolve(reviewIssuer)){synchronized(monitor){check(actual.reviews.remove(review)==false)}}
+        val captured:()->Unit={synchronized(monitor){check(actual.reviews.remove(review)==false)};Unit}
+        return if(recovery)resident.closeOriginalTreeReview(review.resolve(reviewIssuer),captured)else actual.lease.closeArchiveTreeReview(review.resolve(reviewIssuer),captured)
     }
     suspend fun discard(actor:RuntimeArchives,id:String,review:ArchiveTreeDiscardReview,choice:ManagedTreeDiscardChoice):Outcome<ManagedTreeDiscardReceipt>{
-        val actual=actual(actor,id);verify(actor,actual.lease,actual.store)
+        val actual=actual(actor,id);verify(actor,actual.lease,actual.store);return discardActual(actual,review,choice,false)
+    }
+    private suspend fun discardActual(actual:Row,review:ArchiveTreeDiscardReview,choice:ManagedTreeDiscardChoice,recovery:Boolean):Outcome<ManagedTreeDiscardReceipt>{
         if(!choice.acceptLossOfRecoveryTree)return failed(FailureCode.INVALID_INPUT,"Explicit recovery-tree loss choice required")
-        synchronized(monitor){if(actual.reviews[review]!=false)return failed(FailureCode.CHANGED,"Original unused tree review required");actual.reviews[review]=true}
+        synchronized(monitor){if(actual.reviews[review]!=false)return failed(FailureCode.CHANGED,"Original unused tree review required");actual.reviews[review]=true;if(recovery)actual.recoveryHadEffect=true}
         actual.record?.let{publish(actual,it.copy(phase=AdmissionPhase.INPUT_DISPOSING))}
         var primary:Throwable?=null
-        try{return actual.lease.discardArchiveTree(review.resolve(reviewIssuer),choice)}catch(error:Throwable){primary=error;throw error}
+        try{return if(recovery)resident.discardOriginalTree(review.resolve(reviewIssuer),choice)else actual.lease.discardArchiveTree(review.resolve(reviewIssuer),choice)}
+        catch(error:Throwable){primary=error;throw error}
         finally{withContext(NonCancellable){withContext(Dispatchers.IO){
             if(actual.disposed)try{finish(actual)}catch(error:Throwable){if(primary==null)throw error else primary!!.addSuppressed(error)}
         }}}
     }
+    /** Only a genuinely detached original actor has completed its actual source/task
+     * handoff. An attached/unknown old generation is never silently resurrected. */
+    private suspend fun <T> originalRecovery(id:String,action:suspend(Row)->Outcome<T>):Outcome<T> {
+        if(runtimeRetirementDependency())return failed(FailureCode.CONFLICT,"Owned operation cannot enter original outer recovery")
+        return recoverySerial.withLock{
+            val actual=synchronized(monitor){row?.takeIf{it.id==id}}?:return@withLock failed(FailureCode.NOT_FOUND,"Original retained tree unavailable")
+            if(actual.actor!=null)return@withLock failed(FailureCode.CONFLICT,"Original source/generation handoff must complete before outer recovery")
+            if(actual.originalLease.resident!==resident||!resident.retiredGeneration(actual.lease)||actual.prepared==null)
+                return@withLock failed(FailureCode.CHANGED,"Original resident preparation and retired generation required")
+            val stage=actual.stage?:return@withLock failed(FailureCode.AMBIGUOUS_OUTCOME,"Original stage unavailable")
+            val token=actual.sourceSettlement?:return@withLock failed(FailureCode.AMBIGUOUS_OUTCOME,"Original source settlement unavailable")
+            if(!actual.sourceDetached)return@withLock failed(FailureCode.AMBIGUOUS_OUTCOME,"Original source handoff unconfirmed")
+            when(val verified=actual.source.verifiesPreparedTreeSourceSettlement(stage,token)){is Outcome.Failed->return@withLock verified;is Outcome.Success->Unit}
+            if(actual.recovery==null){
+                val original=actual.store
+                infrastructure.residentArchives.reserveRecovery(this,original){view->synchronized(monitor){
+                    check(row===actual&&actual.recovery==null);actual.storeBeforeRecovery=original;actual.recovery=view;actual.store=view
+                }}
+            }
+            action(actual)
+        }
+    }
+    suspend fun reviewOriginal(id:String):Outcome<ArchiveTreeDiscardReview> = originalRecovery(id){reviewActual(it,true)}
+    suspend fun closeOriginalReview(id:String,review:ArchiveTreeDiscardReview):Outcome<Unit> = originalRecovery(id){actual->
+        val result=closeReviewActual(actual,review,true)
+        if(result is Outcome.Success&&synchronized(monitor){actual.reviews.isEmpty()&&!actual.recoveryHadEffect}){
+            val view=checkNotNull(actual.recovery);view.close()
+            synchronized(monitor){actual.store=checkNotNull(actual.storeBeforeRecovery);actual.storeBeforeRecovery=null;actual.recovery=null}
+        }
+        result
+    }
+    suspend fun discardOriginal(id:String,review:ArchiveTreeDiscardReview,choice:ManagedTreeDiscardChoice):Outcome<ManagedTreeDiscardReceipt> =
+        originalRecovery(id){discardActual(it,review,choice,true)}
     suspend fun retired(engine:DurableJobEngine,event:ManagedTreeRetirement){
         check(engine.recognizesManagedTreeRetirement(event,event.admission))
         val actual=synchronized(monitor){checkNotNull(row).also{check(it.prepared===event.admission&&it.retirement==null);it.retirement=event}}
@@ -222,6 +271,7 @@ internal class ApplicationArchiveTrees(private val infrastructure:ApplicationInf
             val ack=actual.store.removeExact(confirmed).also{issued->synchronized(monitor){check(actual.removal==null);actual.removal=issued}}
             when(val retired=actual.store.retireRemoval(ack)){is Outcome.Failed->throw ContentCloseException(retired.failure);is Outcome.Success->Unit}
         }
+        actual.recovery?.close() // Only after same event, Native stage ACK and exact metadata retirement.
         synchronized(monitor){check(row===actual);row=null}
     }
     private fun <T> Outcome<T>.value():T=when(this){is Outcome.Success->value;is Outcome.Failed->throw ContentCloseException(failure)}

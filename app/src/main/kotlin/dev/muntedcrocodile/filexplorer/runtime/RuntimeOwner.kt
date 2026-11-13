@@ -35,7 +35,7 @@ private class RuntimeServiceOperation:ThreadContextElement<RuntimeServiceOperati
 }
 internal suspend fun runtimeRetirementDependency():Boolean =
     currentCoroutineContext().negativeRetirementContext()!=EmptyCoroutineContext||currentCoroutineContext()[RuntimeServiceOperation]!=null||
-        RuntimeServiceOperation.onThread()!=null||ApplicationHelperOperation.onThread()!=null||hasRemoteRetirementDependencyOnCurrentThread()||hasArchiveRetirementDependencyOnCurrentThread()||hasTerminalRetirementDependencyOnCurrentThread()
+        RuntimeServiceOperation.onThread()!=null||ResidentRecoveryOperation.onThread()!=null||ApplicationHelperOperation.onThread()!=null||hasRemoteRetirementDependencyOnCurrentThread()||hasArchiveRetirementDependencyOnCurrentThread()||hasTerminalRetirementDependencyOnCurrentThread()
 
 /** Configuration applies to NEW submissions. Existing journaled job guarantees never change. */
 data class RuntimeConfiguration(val jobs: JobPolicy = JobPolicy(), val editor: EditorLimits = EditorLimits(),
@@ -115,6 +115,13 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
     fun inspectArchiveRecoveryInputs(limit:Int=64):Outcome<List<ArchiveRecoveryInputFacts>> =
         assembler.infrastructure?.residentJobs?.archiveInputs?.inspect(limit)
             ?:Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original archive recovery ownership unavailable"))
+    fun inspectRetainedArchiveTrees():List<ArchiveTreeRuntimeFacts> = assembler.infrastructure?.residentJobs?.archiveTreeInputs?.facts()?:emptyList()
+    suspend fun reviewRetainedArchiveTree(id:String):Outcome<ArchiveTreeDiscardReview> =
+        assembler.infrastructure?.residentJobs?.archiveTreeInputs?.reviewOriginal(id)?:Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original retained tree owner unavailable"))
+    suspend fun closeRetainedArchiveTreeReview(id:String,review:ArchiveTreeDiscardReview):Outcome<Unit> =
+        assembler.infrastructure?.residentJobs?.archiveTreeInputs?.closeOriginalReview(id,review)?:Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original retained tree owner unavailable"))
+    suspend fun discardRetainedArchiveTree(id:String,review:ArchiveTreeDiscardReview,choice:dev.muntedcrocodile.filexplorer.jobs.ManagedTreeDiscardChoice):Outcome<dev.muntedcrocodile.filexplorer.jobs.ManagedTreeDiscardReceipt> =
+        assembler.infrastructure?.residentJobs?.archiveTreeInputs?.discardOriginal(id,review,choice)?:Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original retained tree owner unavailable"))
     fun inspectArchiveAdmissionOpening():GateArchiveAdmissionFacts?=assembler.infrastructure?.residentArchives?.snapshot()
     fun inspectNativeArchives(limit:Int=100):Outcome<List<NativeArchiveRuntimeFacts>> {
         if(limit !in 1..1000)return Outcome.Failed(Failure(FailureCode.INVALID_INPUT,"Invalid archive inspection limit"))
