@@ -147,5 +147,23 @@ class ApplicationInfrastructureTest {
             capsule.release(next.generation);capsule.closeAndJoin().ok();assertEquals(1,closed)
         }finally{if(capsule.closeAndJoin() is Outcome.Success)f.remove()else retained+=capsule}
     }
+    @Test fun actualNativeCapsuleUsesOneBoundConnectionsMemberAcrossGenerations()=runBlocking<Unit>{
+        val f=Fixture();val capsule=ApplicationInfrastructure({f.path},f.keys,privateIoRoot={f.parent})
+        try{
+            val first=capsule.borrow{}
+            assertEquals(dev.muntedcrocodile.filexplorer.storage.PrivateIoGatePhase.DENY_ALL,capsule.snapshot().privateIo!!.phase)
+            assertEquals(setOf("jobs","workspace","drafts","connections","archives"),first.privateDirectories.keys)
+            first.connections.privateIoBinding().ok()
+            val record=first.connections.create(ConnectionSpec(RemoteProtocol.HTTPS_WEBDAV,"example.invalid",443),TrustApproval.EXPLICIT_CALLER_APPROVAL).ok()
+            capsule.release(first.generation)
+            val next=capsule.borrow{}
+            assertSame(first.connections,next.connections)
+            assertSame(first.privateDirectories.getValue("connections"),next.privateDirectories.getValue("connections"))
+            assertEquals(record.id,next.connections.list().ok().single().id)
+            capsule.release(next.generation);capsule.closeAndJoin().ok()
+            assertEquals("CLOSED",capsule.snapshot().phase)
+            assertEquals(dev.muntedcrocodile.filexplorer.storage.PrivateIoGatePhase.CLOSED,capsule.snapshot().privateIo!!.phase)
+        }finally{if(capsule.closeAndJoin() is Outcome.Success)f.remove()else retained+=capsule}
+    }
     companion object {private val retained=java.util.concurrent.CopyOnWriteArrayList<Any>()}
 }

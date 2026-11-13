@@ -28,7 +28,7 @@ internal class ApplicationInfrastructure(
         internal var releasing=false
     }
     internal class Borrow internal constructor(val generation:Generation,val root:PrivateRuntimeRoot,
-        val connections:Connections,val remotes:RuntimeRemotes,val privateMember:PrivateIoMember?)
+        val connections:Connections,val remotes:RuntimeRemotes,val privateDirectories:Map<String,PrivateIoMember>)
     private val serial=Mutex();private val monitor=Any()
     private val generations=IdentityHashMap<Generation,Generation>()
     private val connectionOwner=ConnectionsOwner()
@@ -42,6 +42,9 @@ internal class ApplicationInfrastructure(
     private var remotes:RuntimeRemotes?=null
     private var gate:PrivateIoGate?=null
     private var member:PrivateIoMember?=null
+    private var runtimeMember:PrivateIoMember?=null
+    private val privateDirectories=linkedMapOf<String,PrivateIoMember>()
+    private var connectionBinding:PrivateIoStoreBinding?=null
     private enum class FinalStage { REMOTES, CONNECTIONS, GATE, ROOT, DONE }
     private var finalStage=FinalStage.REMOTES
     fun snapshot()=InfrastructureSnapshot(phase,synchronized(monitor){generations.size},rootOpening?.snapshot(),
@@ -60,7 +63,7 @@ internal class ApplicationInfrastructure(
             is ConnectionResult.Success->token.serviceLease=acquired.value
             is ConnectionResult.Failed->throw RuntimeUnavailable()
         }
-        Borrow(token,checkNotNull(root),checkNotNull(service),checkNotNull(remotes),member)
+        Borrow(token,checkNotNull(root),checkNotNull(service),checkNotNull(remotes),java.util.Collections.unmodifiableMap(LinkedHashMap(privateDirectories)))
       }}catch(cancel:CancellationException){original=cancel;throw cancel}}}
       catch(cancel:CancellationException){throw original?:cancel}
     }
@@ -74,9 +77,26 @@ internal class ApplicationInfrastructure(
                 member=gate!!.enrollRoot(source()){actual->member=actual}
             }
             root=PrivateRuntimeRoot.open(rootSource){actual->rootOpening=actual}
-            when(val opened=connectionFactory(connectionOwner,root!!.directory("connections"),keys)){
+            val parentMember=member
+            if(parentMember!=null){
+                runtimeMember=parentMember.child(root!!.path.fileName.toString()){actual->runtimeMember=actual}
+                for(name in listOf("jobs","workspace","drafts","connections","archives")){
+                    checkNotNull(runtimeMember).child(name){actual->privateDirectories[name]=actual}
+                }
+            }
+            val connectionMember=privateDirectories["connections"]
+            val opened=if(connectionMember==null)connectionFactory(connectionOwner,root!!.directory("connections"),keys)
+                else connectionOwner.open(connectionMember,root!!.directory("connections"),keys)
+            when(opened){
                 is ConnectionsOwnedOpen.Ready->{service=opened.service;appLease=opened.lease}
                 is ConnectionsOwnedOpen.Held,is ConnectionsOwnedOpen.Refused->throw RuntimeUnavailable()
+            }
+            if(connectionMember!=null){
+                connectionBinding=when(val binding=checkNotNull(service).privateIoBinding()){
+                    is ConnectionResult.Success->binding.value
+                    is ConnectionResult.Failed->throw RuntimeUnavailable()
+                }
+                checkNotNull(gate).validateStoreBinding(checkNotNull(connectionBinding),checkNotNull(service))
             }
             remotes=remoteFactory(checkNotNull(service))
             phase="OPEN"
