@@ -467,6 +467,15 @@ class SftpNamespaceOwner internal constructor(private val routes:SshRouteAuthori
   synchronized(lock){s.phase="NO_NEW_USES"}
   return withContext(kotlinx.coroutines.NonCancellable+Dispatchers.IO){result{persist(s,null,NamespaceJournalPhase.NO_NEW_USES)}}
  }
+ /** Exact actual client/Required association, never a last-report/root-probe guess. */
+ internal fun reportForClient(required:Required,actual:SftpConnection):SftpNamespaceReport {
+  val report=synchronized(lock){
+   check(members[required]===required&&required.actual===actual)
+   reports.entries.singleOrNull{it.value.member===required}?.key?:throw IOException("Actual client has no namespace report")
+  }
+  resolve(report).value() // full current issuer/helper/native witness checks, no identity upgrade
+  return report
+ }
  fun reports(token:SftpWitnessScope):Outcome<List<SftpNamespaceReport>> = result{val s=scope(token);synchronized(lock){reports.entries.filter{it.value.member.scopeToken===s}.map{it.key}}}
  fun resolve(report:SftpNamespaceReport):Outcome<NamespaceObservation> = result{
   val r=synchronized(lock){reports[report]?.member?:throw IOException("Namespace foreign report")};check(scope(r.scopeToken))

@@ -95,6 +95,7 @@ class SftpWitnessFactoryTest {
    java.util.concurrent.CompletableFuture.supplyAsync{factory.inspectOpenings(backend)}.get(1,TimeUnit.SECONDS)
   }
   assertSame(c,captured);factory.verifyClient(backend,c).ok()
+  assertTrue(factory.resolveClientReport(backend,c) is Outcome.Failed) // constructor is not witness startup
   assertTrue(factory.verifyClient(SftpStorageBackend(listOf(f.profile)),c) is Outcome.Failed)
   val alien=SftpConnection(f.profile,{})
   try{assertTrue(factory.verifyClient(backend,alien) is Outcome.Failed)}finally{alien.close()}

@@ -68,6 +68,19 @@ class SftpWitnessFactory private constructor(private val issuer:SftpNamespaceOwn
         check(slot.actual===actual)
         actual.requireWitnessedOwned(required,checkNotNull(dual.state),slot.opening,dual.custody)
     }
+    /** Current witness for the exact central allocator client. Startup/identity failure
+     * is refusal; no nullable legacy path, cached last report or copied facts substitute. */
+    internal fun resolveClientReport(actualBackend:SftpStorageBackend,actual:SftpConnection):Outcome<SftpNamespaceReport> = try {
+        when(val checked=verifyClient(actualBackend,actual)){
+            is Outcome.Failed->checked
+            is Outcome.Success->{
+                val slot=synchronized(gate){checkNotNull(clients[actual])}
+                actual.requireCanonicalOwnedWitness()
+                Outcome.Success(issuer.reportForClient(checkNotNull(slot.required),actual))
+            }
+        }
+    }catch(cancel:CancellationException){throw cancel}
+     catch(_:Exception){Outcome.Failed(Failure(FailureCode.CHANGED,"Actual client namespace witness unavailable"))}
     internal suspend fun retireClient(actualBackend:SftpStorageBackend,actual:SftpConnection):Outcome<Unit> {
         val slot=try{synchronized(gate){check(backend===actualBackend);checkNotNull(clients[actual])}}
             catch(_:Exception){return refused()}
