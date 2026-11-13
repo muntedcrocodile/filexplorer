@@ -11,9 +11,14 @@ import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 
 /** Private metadata only. No API accepts input bytes/transcripts. Corruption never resets state. */
-internal class OwnerJournal(private val directory: File) : AutoCloseable {
+internal class OwnerJournal(private val directory: File,private val modes:TerminalStoreModes=TerminalStoreModes.owner) : LocalOwnerJournalStore {
     data class Record(val key: String, val kind: String, val session: String, val payload: String,
         val stage: String, val receipt: String = "", val consumed: Boolean = false)
+    private val mode=modes.also{
+        try{it.legacy(this,directory.toPath().toAbsolutePath().normalize().toString())}
+        catch(original:IllegalStateException){throw IOException("Original terminal metadata descriptor family held",original)}
+    }
+    private var releasedMode=false
     private val file = File(directory, "owner-v1.bin")
     private val lockFile: FileChannel
     private val fileLock: java.nio.channels.FileLock
@@ -43,15 +48,15 @@ internal class OwnerJournal(private val directory: File) : AutoCloseable {
             }
         } catch (failure: Exception) { fileLock.release(); lockFile.close(); throw failure }
     }
-    @Synchronized fun snapshot(): List<Record> = records.values.toList()
-    @Synchronized fun put(record: Record) {
+    @Synchronized override fun snapshot(): List<Record> = records.values.toList()
+    @Synchronized override fun put(record: Record) {
         if (broken) throw IOException("Owner journal uncertain; no mutation admitted")
         if (record.key !in records && records.size >= 128) throw IOException("Owner journal capacity; no eviction")
         val next = LinkedHashMap(records); next[record.key] = record
         persist(next); records = next
     }
     /** Caller must persist transferred final/tombstone before retiring its source record. */
-    @Synchronized fun retire(key: String, tombstone: Record) {
+    @Synchronized override fun retire(key: String, tombstone: Record) {
         val old = records[key] ?: throw IOException("Unknown journal record")
         if (!old.consumed) throw IOException("Unconsumed/UNKNOWN record held")
         val next = LinkedHashMap(records); next.remove(key); next[tombstone.key] = tombstone
@@ -86,6 +91,13 @@ internal class OwnerJournal(private val directory: File) : AutoCloseable {
         return OwnerJournalImageCodec.decode(data)
     }
 
-    override fun close() { fileLock.release(); lockFile.close() }
+    @Synchronized override fun close() {
+        if(releasedMode)return
+        // A first close failure keeps the actual journal reachable through the mode
+        // registry. Never retry/no-op-upgrade into Native descriptor admission.
+        if(brokenClose)throw IOException("Original legacy terminal close is uncertain")
+        try{fileLock.release();lockFile.close();releasedMode=true;mode.releaseLegacy(this)}catch(original:Throwable){brokenClose=true;throw original}
+    }
+    private var brokenClose=false
     companion object { private const val MAGIC = 0x46584f57; private const val MAX_BYTES = 4 * 1024 * 1024 }
 }
