@@ -68,8 +68,9 @@ class PrivateContentProducer internal constructor(private val namespace: Private
         require(maxObservedBytes > 0)
         return synchronized(namespace.member.gate.monitor) {
             namespace.validate(); check(!frozen && state == PrivateContentProducerState.SEALED)
-            val iterator = permits.entries.iterator()
-            while (iterator.hasNext()) if (iterator.next().value?.snapshot()?.state == StrictReadState.CLOSED) iterator.remove()
+            // Snapshot publication can precede registry/issuer acknowledgement. Keep the
+            // actual holder until freezeAndJoin checks its typed outcome; CLOSED facts
+            // alone cannot evict a reader or refund this producer's custody allowance.
             require(permits.size < 32 && maxObservedBytes <= borrowBudget)
             borrowBudget -= maxObservedBytes // Reserve before granting, never refund/reopen/reset.
             ArchiveBorrowAdmission(namespace, this, actualSeal!!.source, maxObservedBytes).also { permits[it] = null }
@@ -84,6 +85,25 @@ class PrivateContentProducer internal constructor(private val namespace: Private
         require(admission.namespace === namespace && admission.producer === this && request.source == actualSeal!!.source && request.maxObservedBytes <= admission.cap && request.offsetBytes == 0L)
         namespace.validate(); resource.requireOpen()
     }
+    /** Retire ONLY a reader actually issued by this producer, after its typed join and
+     * registry publication acknowledge success. A snapshot or a later no-op cannot stand
+     * in for the first close result. No byte allowance is refunded. */
+    suspend fun settleBorrowedRead(actual: OwnedStrictRead): Outcome<Unit> {
+        val selected = synchronized(namespace.member.gate.monitor) {
+            permits.entries.firstOrNull { it.value === actual }?.let { it.key to actual.snapshot() }
+        } ?: return Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Private reader is foreign or already retired"))
+        val closed = actual.closeAndJoin()
+        if (closed is Outcome.Failed) return closed
+        val after = actual.snapshot()
+        if (after.state != StrictReadState.CLOSED || after.id != selected.second.id || after.request != selected.second.request)
+            return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Private reader close acknowledgement does not match"))
+        synchronized(namespace.member.gate.monitor) {
+            if (permits[selected.first] !== actual)
+                return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME, "Private reader custody changed during settlement"))
+            permits.remove(selected.first)
+        }
+        return Outcome.Success(Unit)
+    }
     /** Freeze first, then join SAME actual readers. No output disposal on any failure. */
     suspend fun freezeAndJoin(): Outcome<Unit> {
         val readers = synchronized(namespace.member.gate.monitor) {
@@ -94,7 +114,7 @@ class PrivateContentProducer internal constructor(private val namespace: Private
             permits.values.filterNotNull().toList()
         }
         readers.forEach { it.abort() }
-        for (reader in readers) if (reader.closeAndJoin() is Outcome.Failed)
+        for (reader in readers) if (settleBorrowedRead(reader) is Outcome.Failed)
             return Outcome.Failed(Failure(FailureCode.IO, "Actual private reader closure remains unconfirmed"))
         return withContext(Dispatchers.IO) { resource.closeNow() }
     }

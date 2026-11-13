@@ -81,4 +81,21 @@ class PrivateBorrowedReadTest {
         assertTrue(Files.exists(java.nio.file.Path.of((seal.source.location as Location.Local).navigationPath.value)))
         try { producer.borrowReadAdmission(1); fail() } catch (_: IllegalStateException) {}
     } }
+    @Test fun closedSnapshotDoesNotPruneButTypedSameIssuerSettlementReclaimsHealthyCapacity() = runBlocking { fixture { producer, seal, files, _, _ ->
+        val readers = ArrayList<OwnedStrictRead>()
+        repeat(32) {
+            var actual: OwnedStrictRead? = null
+            files.openReadPrivateStrict(StrictReadRequest(seal.source, 1), producer.borrowReadAdmission(1)) { actual = it }.ok()
+            actual!!.closeAndJoin().ok()
+            readers += actual!!
+        }
+        try { producer.borrowReadAdmission(1); fail("CLOSED facts cannot prune actual custody") } catch (_: IllegalArgumentException) { }
+        readers.forEach { producer.settleBorrowedRead(it).ok() }
+        repeat(32) {
+            var actual: OwnedStrictRead? = null
+            files.openReadPrivateStrict(StrictReadRequest(seal.source, 1), producer.borrowReadAdmission(1)) { actual = it }.ok()
+            producer.settleBorrowedRead(actual!!).ok()
+        }
+        assertTrue(producer.settleBorrowedRead(readers.first()) is Outcome.Failed)
+    } }
 }
