@@ -4,7 +4,11 @@ import dev.muntedcrocodile.filexplorer.core.*
 
 /** Address metadata acknowledgement only; never publication/file-data durability. */
 data class JobOwnerCustodySnapshot(val admissionOpen: Boolean, val quiescent: Boolean,
-    val journalCloseConfirmed: Boolean, val unconfirmed: ObservedPathCustodySnapshot)
+    val journalCloseConfirmed: Boolean, val unconfirmed: ObservedPathCustodySnapshot,
+    val workerFailure:List<JobFailureDiagnostic> = emptyList())
+/** Bounded original exception classes/code frames only. No messages, user addresses,
+ * resources, retry, acknowledgement or cleanup authority are exported. */
+data class JobFailureDiagnostic(val exceptionType:String,val frames:List<String>)
 data class CommittedAdmissionMatches(val ids: List<JobId>, val truncated: Boolean)
 /** Strong ownership retained when factory cleanup fails, without replacing primary cancellation. */
 class RetainedJobOwnerFailure internal constructor(val ownership: Any) : IllegalStateException("Job owner cleanup retained uncertain ownership")

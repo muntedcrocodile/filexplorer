@@ -149,7 +149,19 @@ class ArchiveManagedCopyIntegrationTest {
     assertTrue(actor.ownedResources().any{it.kind==OwnedArchiveKind.MANAGED_INPUT&&it.id==output})
    }
    assertTrue(pool.closeAndJoin() is Outcome.Failed) // Actual distinct recovery bytes still charged.
-   val review=actor.reviewRecoveryInput(output).ok()
+   // Saved COMPLETED byte outcome precedes actual consumer/task settlement. The
+   // original read-only review must positively qualify; never infer it from state.
+   val review=withTimeout(5000){
+    while(true){
+     val reviewing=actor.reviewRecoveryInput(output)
+     if(reviewing is Outcome.Success)return@withTimeout reviewing.value
+     val refused=(reviewing as Outcome.Failed).failure
+     if(refused.code !in setOf(FailureCode.UNSUPPORTED,FailureCode.CONFLICT))
+      error("Original review refused ${refused.code}: ${refused.message}; actual owner=${custody.inspect().ok().owner}")
+     delay(2)
+    }
+    error("unreachable")
+   }
    assertEquals(ManagedDiscardEligibility.VERIFIED_COMPLETED_JOB,review.facts.eligibility)
    if(!lostDelivery)actor.discardRecoveryInput(output,review,ManagedInputDiscardChoice(Instant.now(),true)).ok()
    else coroutineScope{

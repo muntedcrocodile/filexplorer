@@ -157,7 +157,7 @@ class DurableJobEngine private constructor(
                 }
             }
         } catch (e: CancellationException) { throw e }
-        catch (e: Exception) { if (workerFailure == null) workerFailure = e; unusable = true; active.value = null } // retain original, no further effects
+        catch (e: Throwable) { if (workerFailure == null) workerFailure = e; unusable = true; active.value = null } // retain original, no further effects
     }
     companion object {
         suspend fun open(registry: BackendRegistry, journal: JobJournal, policy: JobPolicy = JobPolicy(),
@@ -292,7 +292,7 @@ class DurableJobEngine private constructor(
         val canonical = records.mapValues { canonicalOperationRequest(it.value.request) }
         val addresses = addressKeys()
         try { journal.save(JournalCodec.encodeImage(JobJournalImage(records.values.toList(), managedInputs.values.toList(), disposedInputs.toList(),effectRecords.values.toList(),effectFactory!=null,managedTrees.values.toList()),if(effectRecords.values.any{it.request is JobLocalIoRequest||it.returnedAddress!=null&&it.returnedAddress !is Location.Remote})14 else if(managedTrees.isNotEmpty()||records.values.any{it.plan?.nodes?.any{node->node.targetMetadata!=null}==true})13 else if(records.values.any{(it.request as? OperationRequest.Copy)?.destinationRawName!=null})12 else if(effectFactory!=null||effectRecords.isNotEmpty())11 else 10)) }
-        catch (e: Exception) { if (workerFailure == null) workerFailure = e; unusable = true; observedStreams.abortAll(); throw JournalFault(e) }
+        catch (e: Throwable) { if (workerFailure == null) workerFailure = e; unusable = true; observedStreams.abortAll(); throw JournalFault(e) }
         committedRequests = canonical; confirmedAddresses = addresses
         confirmedDispositions = dispositionReceipts(managedInputs.values.toList(),disposedInputs)
         confirmedEffects=effectRecords.values.toList()
@@ -751,8 +751,22 @@ class DurableJobEngine private constructor(
                 found += ObservedPathCustody(job.id, item.snapshot.id, operation, output.backendId, output.operationId, output.location, output.observed, interpretation = output.interpretation)
             }
             Outcome.Success(JobOwnerCustodySnapshot(admissionEnabled && !unusable && !closing.get() && worker.isActive, worker.isCompleted && observedStreams.quiescent,
-                journalCloseConfirmed, ObservedPathCustodySnapshot(java.util.Collections.unmodifiableList(found), truncated)))
+                journalCloseConfirmed, ObservedPathCustodySnapshot(java.util.Collections.unmodifiableList(found), truncated),failureDiagnostics()))
         }
+    }
+    private fun failureDiagnostics():List<JobFailureDiagnostic> {
+        val first=workerFailure?:return emptyList()
+        val pending=java.util.ArrayDeque<Throwable>();pending.add(first)
+        val seen=java.util.IdentityHashMap<Throwable,Unit>();val facts=ArrayList<JobFailureDiagnostic>()
+        while(pending.isNotEmpty()&&facts.size<8){
+            val actual=pending.removeFirst();if(seen.put(actual,Unit)!=null)continue
+            val frames=actual.stackTrace.asSequence().filter{it.className.startsWith("dev.muntedcrocodile.filexplorer.")}.take(8)
+                .map{"${it.className.take(256)}.${it.methodName.take(128)}:${it.lineNumber}"}.toList()
+            facts+=JobFailureDiagnostic(actual.javaClass.name.take(256),java.util.Collections.unmodifiableList(frames))
+            actual.cause?.let{if(!seen.containsKey(it))pending.addLast(it)}
+            actual.suppressed.take(4).forEach{if(!seen.containsKey(it))pending.addLast(it)}
+        }
+        return java.util.Collections.unmodifiableList(facts)
     }
     /** Actual confirmed admission IDs only. Works after poison/quiescence without permitting IO.
      * Query/exclusion ownership is bounded and frozen BEFORE the first possible suspension. */
