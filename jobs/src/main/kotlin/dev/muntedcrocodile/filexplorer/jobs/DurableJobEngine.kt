@@ -20,10 +20,11 @@ data class JobPolicy(val mutationGuarantee: MutationGuarantee = MutationGuarante
  * port calls. User-content IO ONLY uses StorageBackend. No Android background-service promises. */
 class DurableJobEngine private constructor(
     private val registry: BackendRegistry, private val journal: JobJournal, private val policy: JobPolicy,
-    initial: List<WorkJob>,
+    initial: List<WorkJob>, initialInputs: List<ManagedInputRecord> = emptyList(),
 ) : JobControlPort {
     private val mutex = Mutex()
     private val records = initial.map { it.copy(request = canonicalOperationRequest(it.request)) }.associateByTo(linkedMapOf()) { it.id }
+    private val managedInputs = initialInputs.associateByTo(linkedMapOf()) { it.ref }
     private val snapshots = MutableStateFlow(records.mapValues { it.value.snapshot() })
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val wake = Channel<Unit>(Channel.CONFLATED)
@@ -95,7 +96,22 @@ class DurableJobEngine private constructor(
                 }
             }
             try { return withContext(Dispatchers.IO) { try {
-                val records = journal.load()?.let(JournalCodec::decode) ?: emptyList()
+                val image = journal.load()?.let(JournalCodec::decodeImage) ?: JobJournalImage(emptyList(), emptyList())
+                val records = image.jobs
+                val managed = image.managedInputs.map { it.afterRestart() }
+                // A persisted lookup is not a live consumer/producer or read-admission permit.
+                // Retain every original fact and stop unfinished claimed work before any wake.
+                for (input in managed) input.jobId?.let { id ->
+                    val job = records.single { it.id == id }
+                    if (input.phase != ManagedInputPhase.DISPOSED && job.state !in terminalJobs) {
+                        job.state = JobState.NEEDS_ATTENTION
+                        job.items.filter { it.snapshot.state !in settledItems }.forEach { item ->
+                            item.snapshot = item.snapshot.copy(state = ItemState.NEEDS_ATTENTION,
+                                failures = item.snapshot.failures + Failure(FailureCode.AMBIGUOUS_OUTCOME,
+                                    "Managed input consumer requires its original live issuer; no replay authority reconstructed"))
+                        }
+                    }
+                }
                 for (job in records) {
                     var uncertain = false
                     val outputNeedsBinding = job.request is OperationRequest.Copy || job.request is OperationRequest.Move ||
@@ -138,8 +154,8 @@ class DurableJobEngine private constructor(
                         job.items.filter { it.snapshot.state !in settledItems }.forEach { it.snapshot = it.snapshot.copy(state = ItemState.CANCELLED) }
                     }
                 }
-                journal.save(JournalCodec.encode(records))
-                DurableJobEngine(registry, journal, policy, records).also {
+                journal.save(JournalCodec.encodeImage(JobJournalImage(records, managed)))
+                DurableJobEngine(registry, journal, policy, records, managed).also {
                     opened = it
                     onOwnerOpened(it) // synchronous custody publication BEFORE wake/return
                     currentCoroutineContext().ensureActive() // cancellation can still race the wake
@@ -155,7 +171,7 @@ class DurableJobEngine private constructor(
         if (!permitClosingCapture || unusable) requireUsable()
         val canonical = records.mapValues { canonicalOperationRequest(it.value.request) }
         val addresses = addressKeys()
-        try { journal.save(JournalCodec.encode(records.values.toList())) }
+        try { journal.save(JournalCodec.encodeImage(JobJournalImage(records.values.toList(), managedInputs.values.toList()))) }
         catch (e: Exception) { unusable = true; observedStreams.abortAll(); throw JournalFault(e) }
         committedRequests = canonical; confirmedAddresses = addresses
         snapshots.value = records.mapValues { it.value.snapshot() }
