@@ -163,10 +163,10 @@ internal class NativeArchiveSession private constructor(private val delegate:Fil
             if(expandedPoisoned||plan.regularBytes>operation.limits.expandedBytes-expanded)reject(ArchiveCode.LIMIT)
             expanded+=plan.regularBytes // Original aggregate expansion; no refund on error/cancellation.
             trees.produce(plan,operation,sourceOrigins,{actual->synchronized(lock){treeStages[actual]=Unit};retain(actual)}){
-                for(node in plan.files)file(node){sink->
-                    decodeNativeMember(actualCodecs(),checkNotNull(node.member),format,password,bounds(this.operation),this.operation,
-                        ::retainCodec,{check();this@NativeArchiveSession.check(this.operation)},{expandedPoisoned=true},sink)
-                }
+                val size=checkNotNull(sourceSeal).sizeBytes
+                val bound=PrivateSeekBounds(minOf(this.operation.limits.workBytes,maxOf(65536L,size*8+65536)),1_000_000,1_000_000,this.operation.deadlineNanos)
+                decodeNativeTreeMembers(actualCodecs(),plan.files,format,password,bound,this.operation,::retainCodec,
+                    {check();this@NativeArchiveSession.check(this.operation)},{expandedPoisoned=true},::sink)
             }
         }
     }

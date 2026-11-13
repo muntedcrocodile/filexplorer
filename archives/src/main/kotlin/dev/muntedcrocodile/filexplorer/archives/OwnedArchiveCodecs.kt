@@ -75,6 +75,7 @@ internal class OwnedArchiveCodecs(private val producer:PrivateContentProducer,
         finally{try{close()}catch(failure:Throwable){if(primary==null)throw failure;primary.addSuppressed(ArchiveException(ArchiveCode.ATTENTION))}}
     }
     internal inner class Work internal constructor(private val actual:OwnedPrivateSeekable,private val channel:SeekableByteChannel){
+        fun checkpoint()=actual.checkpoint()
         /** Entry-stream construction is opaque too; capture before await/getter work,
          * and never let a parent codec's later no-op repair this child's failed close. */
         fun <T> input(factory:()->java.io.InputStream,action:(java.io.InputStream)->T):T{
@@ -90,7 +91,13 @@ internal class OwnedArchiveCodecs(private val producer:PrivateContentProducer,
             channel.position(entry.localHeaderOffset)
             val ticket=actual.beginCodecAcquisition()
             val charset=if(entry.generalPurposeBit.usesUTF8ForNames())Charsets.UTF_8 else java.nio.charset.Charset.forName("CP437")
-            val codec=net.lingala.zip4j.io.inputstream.ZipInputStream(Channels.newInputStream(channel),password,charset)
+            val reference=object:java.io.InputStream(){
+                private val parent=Channels.newInputStream(channel);private var closed=false
+                override fun read():Int{check(!closed);return parent.read()}
+                override fun read(b:ByteArray,o:Int,n:Int):Int{check(!closed);return parent.read(b,o,n)}
+                override fun close(){closed=true} // THIS child's reference only; parent index keeps its original alias.
+            }
+            val codec=net.lingala.zip4j.io.inputstream.ZipInputStream(reference,password,charset)
             ticket.capture(codec){codec.close()}
             return closing({ticket.closeCaptured()}){
                 val expected=net.lingala.zip4j.model.FileHeader().apply{
@@ -121,7 +128,9 @@ internal class OwnedArchiveCodecs(private val producer:PrivateContentProducer,
         ticket.capture(codec){codec.close()}
         closing({ticket.closeCaptured()}){action(codec,Work(actual,channel))}
     }
-    suspend fun <T> tar(bounds:PrivateSeekBounds,operation:Budget,format:ArchiveFormat,retain:(Loan)->Unit={},action:(GuardedTar)->T):T=borrowed(bounds,operation,retain){actual,channel->
+    suspend fun <T> tar(bounds:PrivateSeekBounds,operation:Budget,format:ArchiveFormat,retain:(Loan)->Unit={},action:(GuardedTar)->T):T =
+        tarWork(bounds,operation,format,retain){tar,_->action(tar)}
+    suspend fun <T> tarWork(bounds:PrivateSeekBounds,operation:Budget,format:ArchiveFormat,retain:(Loan)->Unit={},action:(GuardedTar,Work)->T):T=borrowed(bounds,operation,retain){actual,channel->
         if(format !in setOf(ArchiveFormat.TAR,ArchiveFormat.TAR_GZ,ArchiveFormat.TAR_XZ))reject(ArchiveCode.INVALID)
         val ticket=actual.beginCodecAcquisition()
         val raw=operation.input(Channels.newInputStream(channel),limits.compressedBytes)
@@ -139,6 +148,6 @@ internal class OwnedArchiveCodecs(private val producer:PrivateContentProducer,
         }
         val tarTicket=actual.beginCodecAcquisition()
         val codec=GuardedTar(ratio,operation);tarTicket.capture(codec){codec.close()}
-        closing({ticket.closeCaptured()}){closing({tarTicket.closeCaptured()}){action(codec)}}
+        closing({ticket.closeCaptured()}){closing({tarTicket.closeCaptured()}){action(codec,Work(actual,channel))}}
     }
 }

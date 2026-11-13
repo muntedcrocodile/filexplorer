@@ -9,7 +9,8 @@ import java.util.UUID
 
 enum class ArchiveTreePhase { RESERVED, BUILDING, AWAITING_MANIFEST, QUIESCING, ATTENTION }
 class ArchiveTreeCustodyFact internal constructor(val id:String,val phase:ArchiveTreePhase,val workerRunning:Boolean,
-    val producerCaptured:Boolean,val capturedWriters:Int,val sealedFiles:Int,val reservedBytes:Long,val resourcesJoined:Boolean) {
+    val producerCaptured:Boolean,val capturedWriters:Int,val sealedFiles:Int,val reservedBytes:Long,val resourcesJoined:Boolean,
+    val codecLoansCaptured:Int) {
     override fun toString()="ArchiveTreeCustodyFact(phase=$phase, writers=$capturedWriters, sealedFiles=$sealedFiles)"
 }
 /** Metadata only: no paths, Native tokens, disposal, source or job capability. */
@@ -66,13 +67,15 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
     private val id=UUID.randomUUID().toString();private var phase=ArchiveTreePhase.RESERVED
     private var task:Deferred<Unit>?=null;private var stopped=false;private var resourcesJoined=false
     private var producer:PrivateArchiveTreeProducer?=null;private var failure:Failure?=null
+    private var codecLoansCaptured=0
     private val writers=ArrayList<Writer>();private val loans=ArrayList<Loan>()
     private val directories=HashMap<List<String>,PrivateArchiveTreeDirectory>()
     private val sealed=HashMap<List<String>,PrivateArchiveTreeFile>()
+    private val remainingFiles=java.util.IdentityHashMap<ExtractionNode,Unit>().apply{plan.files.forEach{put(it,Unit)}}
     val sourceOrigins:List<ArchiveSourceOrigin> = java.util.Collections.unmodifiableList(ArrayList(origins))
     private class Writer(val actual:PrivateArchiveTreeWriter){var attempted=false;var closed=false}
     private class Loan(val actual:OwnedArchiveCodecs.Loan){var attempted=false;var closed=false}
-    internal fun fact()=synchronized(lock){ArchiveTreeCustodyFact(id,phase,task?.isCompleted==false,producer!=null,writers.size,sealed.size,plan.regularBytes,resourcesJoined)}
+    internal fun fact()=synchronized(lock){ArchiveTreeCustodyFact(id,phase,task?.isCompleted==false,producer!=null,writers.size,sealed.size,plan.regularBytes,resourcesJoined,codecLoansCaptured)}
     private fun attention(message:String):Outcome.Failed=synchronized(lock){
         if(failure==null)failure=Failure(FailureCode.AMBIGUOUS_OUTCOME,message)
         phase=ArchiveTreePhase.ATTENTION;Outcome.Failed(failure!!)
@@ -80,35 +83,33 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
     internal inner class Work internal constructor(internal val operation:Budget) {
         fun check(){operation.check();synchronized(lock){check(!stopped)}}
         fun retainCodec(actual:OwnedArchiveCodecs.Loan){
-            val stop=synchronized(lock){check(loans.size<plan.files.size+1);loans+=Loan(actual);stopped}
+            val stop=synchronized(lock){check(loans.size<plan.files.size+1);loans+=Loan(actual);codecLoansCaptured++;stopped}
             if(stop)actual.abort()
         }
-        suspend fun file(node:ExtractionNode,decode:suspend((ByteArray,Int,Int)->Unit)->NativeDecodedMember){
-            check();check(plan.files.any{it===node})
+        fun sink(node:ExtractionNode):NativeDecodedSink {
+            check();synchronized(lock){check(remainingFiles.remove(node)!=null)}
             val original=checkNotNull(synchronized(lock){producer})
             val parent=synchronized(lock){checkNotNull(directories[node.parts.dropLast(1)])}
-            var held:Writer?=null
             val writer=original.file(parent,node.parts.last(),checkNotNull(node.member).size){actual->
-                held=Writer(actual);synchronized(lock){writers+=held!!} // BEFORE Native FD acquisition.
+                synchronized(lock){writers+=Writer(actual)} // BEFORE Native FD acquisition.
             }
-            val decoded=decode{bytes,offset,length->
-                var done=0
-                while(done<length){
-                    check();val wanted=minOf(32768,length-done);operation.check(wanted.toLong())
-                    val n=writer.write(bytes,offset+done,wanted);check(n in 1..wanted);done+=n
+            return object:NativeDecodedSink {
+                private var verified=false
+                override fun write(bytes:ByteArray,offset:Int,length:Int){
+                    check(!verified);var done=0
+                    while(done<length){
+                        check();val wanted=minOf(32768,length-done);operation.check(wanted.toLong())
+                        val n=writer.write(bytes,offset+done,wanted);check(n in 1..wanted);done+=n
+                    }
+                }
+                override fun verified(decoded:NativeDecodedMember,sourceCheckpoint:()->Unit){
+                    check();check(!verified)
+                    if(decoded.sizeBytes!=node.member.size)reject(ArchiveCode.SOURCE_FAILED)
+                    val observed=writer.sealAndClose{sourceCheckpoint();operation.check(it.toLong())}
+                    if(observed.sizeBytes!=decoded.sizeBytes||observed.sha256!=decoded.sha256)reject(ArchiveCode.SOURCE_FAILED)
+                    synchronized(lock){sealed[node.parts]=observed};verified=true
                 }
             }
-            // Normal decoder return has already joined its actual codec loan. Keep
-            // failed/unknown originals; release healthy references before the next
-            // file so closed full-archive indexes do not accumulate per member.
-            for(loan in synchronized(lock){loans.toList()}){
-                closeLoan(loan).required();synchronized(lock){loans.remove(loan)}
-            }
-            check()
-            val observed=writer.sealAndClose{operation.check(it.toLong())}
-            if(observed.sizeBytes!=decoded.sizeBytes||observed.sha256!=decoded.sha256)reject(ArchiveCode.SOURCE_FAILED)
-            closeWriter(checkNotNull(held)).required()
-            synchronized(lock){sealed[node.parts]=observed}
         }
     }
     internal suspend fun produce(decode:suspend Work.()->Unit){
@@ -131,7 +132,8 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
                     original.directory(parent,node.parts.last()){actual->synchronized(lock){directories[node.parts]=actual}}
                 }
                 work.check();work.decode();work.check()
-                for(loan in synchronized(lock){loans.toList()})closeLoan(loan).required()
+                for(loan in synchronized(lock){loans.toList()}){closeLoan(loan).required();synchronized(lock){loans.remove(loan)}}
+                for(writer in synchronized(lock){writers.toList()})closeWriter(writer).required()
                 synchronized(lock){check(sealed.size==plan.files.size);phase=ArchiveTreePhase.AWAITING_MANIFEST}
             }.also{task=it}
         }
