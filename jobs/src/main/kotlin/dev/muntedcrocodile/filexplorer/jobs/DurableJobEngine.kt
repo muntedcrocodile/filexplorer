@@ -53,6 +53,7 @@ class DurableJobEngine private constructor(
     }
     private var confirmedAddresses = addressKeys()
     private var committedRequests = records.mapValues { canonicalOperationRequest(it.value.request) }
+    private var confirmedDispositions = dispositionReceipts(initialInputs,initialDisposed)
     private val admissionRefusals = java.util.IdentityHashMap<JobAdmissionRefusal, JobAdmissionRefusalFacts>()
     private data class CapturedAdmission(val request: OperationRequest, val id: JobId)
     private val admissionAttempts = java.util.IdentityHashMap<JobAdmissionAttempt, CapturedAdmission>()
@@ -190,6 +191,12 @@ class DurableJobEngine private constructor(
             } catch (failure: Throwable) { cleanup(failure); throw failure } } }
             catch (failure: Throwable) { cleanup(failure); throw failure }
         }
+        private fun dispositionReceipts(inputs:List<ManagedInputRecord>,history:List<ManagedDisposedHistory>):Map<ManagedInputRef,ManagedInputDiscardReceipt> {
+            val result=history.associate { it.original.ref to it.receipt }.toMutableMap()
+            for(row in inputs)if(row.phase==ManagedInputPhase.DISPOSED&&row.discardAcceptedAt!=null&&row.discardCompletedAt!=null)
+                result[row.ref]=ManagedInputDiscardReceipt(row.ref,checkNotNull(row.sha256),checkNotNull(row.sizeBytes),row.discardAcceptedAt,row.discardCompletedAt,row.jobId)
+            return result.toMap()
+        }
         private val settledItems = setOf(ItemState.COMPLETED, ItemState.SKIPPED, ItemState.CANCELLED, ItemState.FAILED)
         private val terminalJobs = setOf(JobState.COMPLETED, JobState.PARTIALLY_COMPLETED, JobState.FAILED, JobState.CANCELLED)
     }
@@ -200,6 +207,7 @@ class DurableJobEngine private constructor(
         try { journal.save(JournalCodec.encodeImage(JobJournalImage(records.values.toList(), managedInputs.values.toList(), disposedInputs.toList()))) }
         catch (e: Exception) { if (workerFailure == null) workerFailure = e; unusable = true; observedStreams.abortAll(); throw JournalFault(e) }
         committedRequests = canonical; confirmedAddresses = addresses
+        confirmedDispositions = dispositionReceipts(managedInputs.values.toList(),disposedInputs)
         snapshots.value = records.mapValues { it.value.snapshot() }
     }
     private class JournalFault(cause: Throwable) : IOException("Job persistence failed", cause)
@@ -245,6 +253,11 @@ class DurableJobEngine private constructor(
             }, original.sha256, original.sizeBytes)
         } + live.values.filter { !managedInputs.containsKey(it.ref) }
         Outcome.Success(java.util.Collections.unmodifiableList(facts))
+    }
+    override suspend fun inspectManagedInputDiscard(ref:ManagedInputRef):Outcome<ManagedInputDiscardReceipt> = mutex.withLock {
+        // Same successful save/load acknowledgement boundary, not mutable pending rows.
+        confirmedDispositions[ref]?.let { Outcome.Success(it) }
+            ?: Outcome.Failed(Failure(FailureCode.NOT_FOUND,"No acknowledged actual disposition receipt"))
     }
     override suspend fun reviewManagedInputDiscard(admission: ManagedInputAdmission): Outcome<ManagedInputDiscardReview> = port {
         mutex.withLock { (managedController ?: reject(FailureCode.UNSUPPORTED,"Original managed catalog unavailable")).reviewDiscard(admission) }

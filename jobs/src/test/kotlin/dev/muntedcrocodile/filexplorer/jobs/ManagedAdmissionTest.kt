@@ -130,6 +130,7 @@ class ManagedAdmissionTest {
             val prepared=f.engine.prepareManagedInput("private recovery only".toByteArray()){}.ok()
             val input=java.nio.file.Path.of((prepared.seal.source.location as Location.Local).navigationPath.value)
             val before=f.journal.load()!!
+            assertTrue(f.engine.inspectManagedInputDiscard(prepared.seal.ref) is Outcome.Failed)
             val review=f.engine.reviewManagedInputDiscard(prepared).ok()
             assertEquals(ManagedDiscardEligibility.NEVER_ADMITTED,review.facts.eligibility)
             assertArrayEquals(before,f.journal.load());assertTrue(Files.exists(input))
@@ -137,6 +138,7 @@ class ManagedAdmissionTest {
             assertArrayEquals(before,f.journal.load());assertTrue(Files.exists(input))
             val receipt=f.engine.discardManagedInput(review,ManagedInputDiscardChoice(Instant.EPOCH,true)).ok()
             assertEquals(prepared.seal.ref,receipt.ref);assertFalse(Files.exists(input))
+            assertEquals(receipt,f.engine.inspectManagedInputDiscard(receipt.ref).ok())
             val row=JournalCodec.decodeImage(f.journal.load()!!).managedInputs.single()
             assertEquals(ManagedInputPhase.DISPOSED,row.phase);assertTrue(row.futureReadsFrozen)
             assertEquals(Instant.EPOCH,row.discardAcceptedAt);assertEquals(receipt.completedAt,row.discardCompletedAt)
@@ -219,6 +221,7 @@ class ManagedAdmissionTest {
                 try {
                     val image=JournalCodec.decodeImage(journal.load()!!)
                     assertEquals(receipt,image.disposedInputs.single().receipt)
+                    assertEquals(receipt,reopened.inspectManagedInputDiscard(receipt.ref).ok())
                     assertEquals(ManagedInputPhase.UNKNOWN,image.managedInputs.single().phase)
                     assertTrue(reopened.reviewManagedInputDiscard(prepared) is Outcome.Failed)
                     assertTrue(reopened.submitManagedInput(f.request(prepared),prepared) is Outcome.Failed)

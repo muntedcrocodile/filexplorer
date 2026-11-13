@@ -61,6 +61,10 @@ interface FileWorkspace {
     suspend fun inspectManagedInput(admission: ManagedInputAdmission): Outcome<ManagedInputSeal> =
         Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Original managed input inspection unavailable"))
     /** Facts-only review; no freeze, native acquisition or cleanup on this call. */
+    /** Read-only acknowledged historical receipt. A lookup never reconstructs a live
+     * producer/review, claims future consumers or authorizes another deletion. */
+    suspend fun inspectManagedInputDiscard(ref: ManagedInputRef): Outcome<ManagedInputDiscardReceipt> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Managed disposition receipt lookup unavailable"))
     suspend fun reviewManagedInputDiscard(admission: ManagedInputAdmission): Outcome<ManagedInputDiscardReview> =
         Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Original managed input disposition unavailable"))
     suspend fun discardManagedInput(review: ManagedInputDiscardReview, choice: ManagedInputDiscardChoice): Outcome<ManagedInputDiscardReceipt> =
