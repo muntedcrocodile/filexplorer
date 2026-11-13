@@ -247,7 +247,7 @@ internal class GateDraftStore private constructor(private val member:PrivateIoMe
                 val result=files.prepareManagedInput(owned){actual->check(row.actual==null);row.actual=actual}
                 val cap=when(result){is Outcome.Success->result.value;is Outcome.Failed->throw IOException(result.failure.code.name)}
                 check(cap.seal.sha256==digest.hex&&cap.seal.sizeBytes==row.expected&&row.actual?.ref==cap.seal.ref)
-                val input=PrivateEditorInput(row.id,cap.seal.source.location,digest,row.expected)
+                val input=PrivateEditorInput(row.id,cap.seal.source.location,digest,row.expected,cap.seal.ref)
                 synchronized(monitor){row.capability=cap;row.input=input;inputs[input]=row}
                 return input
             }catch(primary:Throwable){row.failure=Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original managed preparation retained; no replay");throw primary}
@@ -262,7 +262,7 @@ internal class GateDraftStore private constructor(private val member:PrivateIoMe
     internal suspend fun validateThrough(files:FileWorkspace,input:PrivateEditorInput){
         val cap=actualManagedInput(input)?:throw IOException("Original prepared input capability is unavailable; no lookup adoption")
         val actual=when(val result=files.inspectManagedInput(cap)){is Outcome.Success->result.value;is Outcome.Failed->throw IOException(result.failure.code.name)}
-        check(actual.ref==cap.seal.ref&&actual.source==cap.seal.source&&actual.sha256==input.digest.hex&&actual.sizeBytes==input.bytes&&actual.source.location==input.location)
+        check(input.managedRef==actual.ref&&actual.ref==cap.seal.ref&&actual.source==cap.seal.source&&actual.sha256==input.digest.hex&&actual.sizeBytes==input.bytes&&actual.source.location==input.location)
     }
     override fun inputPreparations():List<EditorInputSnapshot> = synchronized(monitor){preparations.map{it.snapshot()}}
     override suspend fun stage(bytes:ByteArray):PrivateEditorInput=throw IOException("Actual generation routing is required")

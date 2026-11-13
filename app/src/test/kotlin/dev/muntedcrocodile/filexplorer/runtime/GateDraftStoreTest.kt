@@ -49,6 +49,7 @@ class GateDraftStoreTest {
    }
    val cap=checkNotNull(store.actualManagedInput(input))
    assertEquals(input,captured!!.snapshot().input);assertEquals(EditorInputPhase.SEALED,captured!!.snapshot().phase)
+   assertEquals(cap.seal.ref,input.managedRef)
    assertEquals(expected.size.toLong(),cap.seal.sizeBytes);assertEquals(input.digest.hex,cap.seal.sha256)
    store.validateThrough(files,input)
    assertSame(cap,store.managedInput(input))
