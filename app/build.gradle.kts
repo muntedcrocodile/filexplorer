@@ -1,5 +1,14 @@
 plugins { alias(libs.plugins.android.application) }
 
+val distributionCode = providers.environmentVariable("FILEXPLORER_VERSION_CODE").orNull?.toInt() ?: 1
+val distributionName = providers.environmentVariable("FILEXPLORER_VERSION_NAME").orNull ?: "0.1.0-foundation"
+require(distributionCode in 1..2_100_000_000) { "Invalid distribution version code" }
+val releaseStore = providers.environmentVariable("FILEXPLORER_SIGNING_STORE").orNull
+val releaseStorePassword = providers.environmentVariable("FILEXPLORER_SIGNING_STORE_PASSWORD").orNull
+val releaseAlias = providers.environmentVariable("FILEXPLORER_SIGNING_ALIAS").orNull
+val releaseKeyPassword = providers.environmentVariable("FILEXPLORER_SIGNING_KEY_PASSWORD").orNull
+val releaseSigningReady = listOf(releaseStore, releaseStorePassword, releaseAlias, releaseKeyPassword).all { !it.isNullOrBlank() }
+
 android {
     namespace = "dev.muntedcrocodile.filexplorer"
     compileSdk = 37
@@ -8,10 +17,22 @@ android {
         applicationId = "dev.muntedcrocodile.filexplorer"
         minSdk = 35
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1.0-foundation"
+        versionCode = distributionCode
+        versionName = distributionName
         testInstrumentationRunner = "android.test.InstrumentationTestRunner"
         ndk { abiFilters += "arm64-v8a" }
+    }
+    if (releaseSigningReady) {
+        signingConfigs.create("privateRelease") {
+            storeFile = file(checkNotNull(releaseStore))
+            storePassword = releaseStorePassword
+            keyAlias = releaseAlias
+            keyPassword = releaseKeyPassword
+            enableV1Signing = false
+            enableV2Signing = true
+            enableV3Signing = true
+        }
+        buildTypes.getByName("release").signingConfig = signingConfigs.getByName("privateRelease")
     }
     useLibrary("android.test.runner")
     useLibrary("android.test.base")
@@ -36,6 +57,14 @@ android {
     packaging.jniLibs.useLegacyPackaging = true
     packaging.jniLibs.keepDebugSymbols += "**/libfilexplorer_zsh.so"
 }
+val requirePrivateReleaseSigning by tasks.registering {
+    doLast {
+        check(releaseSigningReady && file(checkNotNull(releaseStore)).isFile) {
+            "Release requires all FILEXPLORER_SIGNING_* variables and the actual private keystore"
+        }
+    }
+}
+tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn(requirePrivateReleaseSigning) }
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 dependencies {
     implementation(project(":core"))
