@@ -50,7 +50,7 @@ class ManagedAdmissionTest {
             return OperationRequest.ReplaceContent(SourceObject(source.location, source.expected.evidence), input.seal.source.location, false,
                 ObservedPathConsent(listOf(source), parent, Instant.EPOCH, ObservedPathLimits(maxBytes = 1_000_000), protocol.kind))
         }
-        suspend fun done(id: JobId): JobSnapshot = withTimeout(5000) {
+        suspend fun done(id: JobId): JobSnapshot = withTimeout(30_000) {
             while (true) {
                 val queried = engine.jobs()
                 if (queried is Outcome.Failed) throw AssertionError("Actual worker failed: ${queried.failure}", engine.actualWorkerFailure())
@@ -67,6 +67,7 @@ class ManagedAdmissionTest {
     }
     @Test fun actualAtomicClaimTwoPrivateReadsAndFinalBytesSettleBeforeFutureInputSeal() = runBlocking {
         val f = Fixture(); f.open()
+        f.protocol.maxReadChunk = 7 // Original short-frame regression: >4096 real durable journal replacements.
         try {
             val bytes = ByteArray(70_001) { (it % 251).toByte() }
             val prepared = f.engine.prepareManagedInput(bytes) {}.ok()

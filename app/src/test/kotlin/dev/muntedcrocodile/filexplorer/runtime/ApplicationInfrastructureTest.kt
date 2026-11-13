@@ -174,8 +174,9 @@ class ApplicationInfrastructureTest {
     @Test fun actualFileRuntimeUsesTypedGateJournalOpeningAndReopensWithoutSQLite()=runBlocking<Unit>{
         val f=Fixture();val capsule=ApplicationInfrastructure({f.path},f.keys,privateIoRoot={f.parent})
         var capturedBeforeIo=false
+        var lastStage="before assembly"
         val assembler=RuntimeAssembly({f.path},{listOf(DiskBackend())},{error("No plain-FD fallback")},keys=f.keys,
-            infrastructure=capsule,privateJournal={member,retain->
+            infrastructure=capsule,checkpoint={lastStage=it},privateJournal={member,retain->
                 dev.muntedcrocodile.filexplorer.jobs.OwnedFileJobJournal.open(member){actual->
                     assertEquals(dev.muntedcrocodile.filexplorer.jobs.OwnedFileJournalPhase.OPENING,actual.snapshot().phase)
                     assertEquals(0,actual.snapshot().retainedResources);retain(actual);capturedBeforeIo=true
@@ -183,7 +184,9 @@ class ApplicationInfrastructureTest {
             },privateWorkspace=GateWorkspaceStore::open)
         val owner=ApplicationRuntimeOwner(assembler)
         try{
-            owner.open().ok();assertTrue(capturedBeforeIo)
+            val result=owner.open()
+            check(result is Outcome.Success){"Actual open failed after $lastStage: $result; infrastructure=${capsule.snapshot()}; drafts=${owner.inspectEditorOpening()}; journal=${owner.inspectJobJournalOpening()}; workspace=${owner.inspectWorkspaceOpening()}"}
+            assertTrue(capturedBeforeIo)
             assertEquals("OPEN",owner.inspectWorkspaceOpening()!!.phase)
             assertEquals(dev.muntedcrocodile.filexplorer.jobs.OwnedFileJournalPhase.READY,owner.inspectJobJournalOpening()!!.phase)
             assertFalse(Files.exists(f.path.resolve("jobs/jobs.sqlite")));assertTrue(Files.size(f.path.resolve("jobs/jobs.bin"))>0)
