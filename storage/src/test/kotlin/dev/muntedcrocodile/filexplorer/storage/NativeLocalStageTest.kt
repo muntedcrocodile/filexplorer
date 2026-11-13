@@ -8,8 +8,13 @@ import java.nio.file.Files
 /** Actual Native file/task/FD + real effect session. Controlled persist is NOT
  * Parent Engine full-image durability or App cohort acceptance. Adapter unexposed. */
 class NativeLocalStageTest{
+ private class ReservationFailure(val marker:Any):RuntimeException()
+ private class ReservationCancellation(val marker:Any):CancellationException()
  private fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error(failure.message)}
- @Test fun actualStageBytesOriginalObjectAndTypedClosePrecedeMetadataAcknowledgement()=runBlocking{
+ @Test fun actualStageBytesOriginalObjectAndTypedClosePrecedeMetadataAcknowledgement()=stageScenario(false)
+ @Test fun failedReservationCallbackCannotBecomeReadyOrCreateNamespace()=stageScenario(true)
+ @Test fun cancelledReservationRetainsPrimaryAndCannotCreateNamespace()=stageScenario(true,true)
+ private fun stageScenario(failReservation:Boolean,cancelReservation:Boolean=false)=runBlocking{
   val root=Files.createTempDirectory("native-stage-owner-");val private=Files.createDirectory(root.resolve("private"));val user=Files.createDirectory(root.resolve("user"))
   val gate=PrivateIoGate.open{};val member=gate.enrollRoot(private){};val lock=member.claimFile("owner.lock",PrivateIoFilePurpose.OWNER_LOCK){}
   val store=Any();val catalog=Any();val owner=Any();val binding=member.bindStore(lock,store);val context=gate.initializeEvidence{}
@@ -28,21 +33,33 @@ class NativeLocalStageTest{
      val slot=io!!.reads.reserve(OwnedIoOperation.WRITER_PREFLIGHT).ok()
      stage=NativeLocalStage(io!!,slot,backend,request){acknowledged++}
      assertTrue(stage!!.closeAndJoin() is Outcome.Failed) // Unstarted bind never implies no owner or blocks forever.
-     captured.call(backend,{constructingRefused=runBlocking{stage!!.closeAndJoin() is Outcome.Failed}},{}){
-      stage!!.bind(membership.capture(backend).ok()!!)
-     }
+     // Own fields prevent coroutine debug stack-recovery cloning.
+     val injected=if(cancelReservation)ReservationCancellation(Any())else ReservationFailure(Any())
+     val bindingFailure=runCatching{captured.call(backend,{
+      constructingRefused=runBlocking{stage!!.closeAndJoin() is Outcome.Failed}
+      if(failReservation)throw injected
+     },{}){stage!!.bind(membership.capture(backend).ok()!!)}}.exceptionOrNull()
      assertTrue(constructingRefused)
-     val objectRef=stage!!.acquire();assertTrue(stage!!.owns(objectRef));assertFalse(stage!!.owns(objectRef.copy()))
-     val bytes="actual 家 😀".toByteArray();stage!!.write(bytes);assertEquals(bytes.size.toLong(),stage!!.checkpoint().sizeBytes.valueOrNull())
-     assertArrayEquals(bytes,Files.readAllBytes(user.resolve("stage")));stage!!.closeAndJoin().ok()
+     if(failReservation){
+      assertSame(injected,bindingFailure)
+      val acquisitionFailure=runCatching{stage!!.acquire()}.exceptionOrNull()
+      assertTrue(acquisitionFailure is StorageFailure);assertEquals(FailureCode.IO,(acquisitionFailure as StorageFailure).failure.code)
+      assertFalse(stage!!.namespaceAttempted);assertNull(stage!!.actualStage);assertFalse(Files.exists(user.resolve("stage")))
+     }else{
+      assertNull(bindingFailure)
+      val objectRef=stage!!.acquire();assertTrue(stage!!.owns(objectRef));assertFalse(stage!!.owns(objectRef.copy()))
+      val bytes="actual 家 😀".toByteArray();stage!!.write(bytes);assertEquals(bytes.size.toLong(),stage!!.checkpoint().sizeBytes.valueOrNull())
+      assertArrayEquals(bytes,Files.readAllBytes(user.resolve("stage")))
+     }
+     stage!!.closeAndJoin().ok()
      assertEquals(0,acknowledged);assertTrue(io!!.inspectOwnedIo().ok().entries.isEmpty())
     }
    }
    effects.publishIo(owner,use,scope){records->
-    val record=records.single();assertEquals(request,record.request);assertEquals(stage!!.actualStage!!.location,record.returnedAddress)
+    val record=records.single();assertEquals(request,record.request);assertEquals(stage!!.actualStage?.location,record.returnedAddress)
     assertTrue(record.localRetirementConfirmed);assertEquals(0,acknowledged)
    }.ok()
-   assertEquals(1,acknowledged);assertTrue(Files.exists(user.resolve("stage"))) // metadata ACK does NOT delete namespace.
+   assertEquals(1,acknowledged);assertEquals(!failReservation,Files.exists(user.resolve("stage"))) // metadata ACK does NOT delete namespace.
    effects.close(owner).ok()
   }finally{stage?.closeAndJoin();io!!.closeAndJoin().ok();gate.closeAndJoin().ok();Files.walk(root).use{it.sorted(Comparator.reverseOrder()).forEach(Files::delete)}}
  }

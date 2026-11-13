@@ -26,12 +26,13 @@ internal class NativeLocalStage(
     suspend fun bind(use:CapturedJobEffectUse){
         constructionState.start(currentCoroutineContext()[Job])
         var original:JobEffectEntry?=null
+        var succeeded=false
         try{use.reserve(backend,slot,request,{
             // Original entry callback only after parent full-image ACK. No effect
             // resource or namespace retirement follows from these metadata facts.
             synchronized(metadata){check(metadata.remove(checkNotNull(original))!=null)};onMetadataRetired(this)
-        },{entry->original=entry;synchronized(metadata){metadata[entry]=Unit}})}
-        finally{constructionState.finished()}
+        },{entry->original=entry;synchronized(metadata){metadata[entry]=Unit}});succeeded=true}
+        finally{constructionState.finished(succeeded)}
     }
     private fun name()=checkNotNull(request.rawName)
     private fun address()=Location.Local(AbsolutePath(request.location.navigationPath.value.trimEnd('/')+"/"+name()))
@@ -48,7 +49,7 @@ internal class NativeLocalStage(
     }
     suspend fun acquire():StagedObject{
         if(request.guarantee!=MutationGuarantee.CHECKED)unsupported("Native stage requires explicitly selected CHECKED parent policy")
-        constructionState.settled.await()
+        constructionState.awaitReady()
         return perform{
             val binding=checkNotNull(request.parent);validateParent(binding)
             val parent=resource();nativeResult(NativePrivateIo.userMetadata0(parent.token,userPathBytes(request.location.navigationPath.value)))
@@ -90,9 +91,14 @@ internal class NativeLocalStage(
  * uninitialized subclass fields. Negative construction barrier, no authority. */
 internal class NativeStageConstruction{
     val settled=CompletableDeferred<Unit>()
-    private var started=false;private var job:Job?=null;private var thread:Thread?=null
+    private var started=false;private var ready=false;private var job:Job?=null;private var thread:Thread?=null
     fun start(actual:Job?)=synchronized(this){check(!started);started=true;job=actual;thread=Thread.currentThread()}
-    fun finished(){synchronized(this){thread=null};settled.complete(Unit)}
+    fun finished(succeeded:Boolean){synchronized(this){ready=succeeded;thread=null};settled.complete(Unit)}
+    suspend fun awaitReady(){
+        synchronized(this){if(!started)fail(FailureCode.IO,"Original Native stage binding has not started")}
+        settled.await()
+        synchronized(this){if(!ready)fail(FailureCode.IO,"Original Native stage binding failed; no acquisition permitted")}
+    }
     suspend fun beforeClose():Outcome<Unit>{
         if(!settled.isCompleted){
             val caller=currentCoroutineContext()[Job]
