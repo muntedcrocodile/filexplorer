@@ -86,6 +86,7 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
     fun inspectRootOpening(): RuntimeRootOpeningSnapshot? = assembler.rootOpeningSnapshot
     fun inspectConnectionsOpening(): RuntimeConnectionsOpeningSnapshot? = assembler.connectionsOpeningSnapshot
     fun inspectInfrastructure(): InfrastructureSnapshot? = assembler.infrastructure?.snapshot()
+    fun inspectPrivateContext():ApplicationPrivateContextSnapshot? = assembler.infrastructure?.contextSnapshot()
     fun inspectJobJournalOpening(): OwnedFileJournalFacts? = assembler.jobJournalOpeningSnapshot
     suspend fun acknowledgeJobAddressFacts(inspection: ApplicationJobInspection, disposition: AddressFactDisposition): Outcome<JobCustodyDispositionReceipt> =
         assembler.jobCustody?.acknowledgeFacts(inspection, disposition) ?: Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Job custody integration unavailable"))

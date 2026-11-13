@@ -46,13 +46,14 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
     }
     companion object {
         fun android(context: Context): RuntimeAssembly {
-            val app = context.applicationContext
-            return RuntimeAssembly({ app.noBackupFilesDir.toPath().resolve("runtime-v1") },
+            val app = context as? android.app.Application ?: throw RuntimeUnavailable()
+            val privateContext = ApplicationPrivateContext.capture(app) // pure actual Application capture
+            return RuntimeAssembly({ privateContext.originalNoBackupPath().resolve("runtime-v1") },
                 { listOf(LocalStorageBackend(), DocumentStorageBackend(app.contentResolver)) }, {
                     throw RuntimeUnavailable() // Android never falls back to a plain-FD/SQLite factory.
                 }, terminals = ApplicationTerminals.get(app), infrastructure = ApplicationInfrastructure(
-                    { app.noBackupFilesDir.toPath().resolve("runtime-v1") }, AndroidKeyStoreKeys(),
-                    privateIoRoot = { app.noBackupFilesDir.toPath() }), privateJournal = OwnedFileJobJournal::open)
+                    { privateContext.originalNoBackupPath().resolve("runtime-v1") }, AndroidKeyStoreKeys(),
+                    androidContext = privateContext), privateJournal = OwnedFileJobJournal::open)
         }
     }
     override suspend fun assemble(configuration: RuntimeConfiguration): ApplicationRuntime {

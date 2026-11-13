@@ -22,7 +22,8 @@ internal class ApplicationInfrastructure(
     private val keys:CredentialKeys,
     private val connectionFactory:suspend(ConnectionsOwner,Path,CredentialKeys)->ConnectionsOwnedOpen = {o,p,k->o.open(p,k)},
     private val remoteFactory:(Connections)->RuntimeRemotes = {RuntimeRemotes(it)},
-    private val privateIoRoot:(()->Path)?=null) {
+    private val privateIoRoot:(()->Path)?=null,
+    private val androidContext:ApplicationPrivateContext?=null) {
     internal class Generation internal constructor(internal val owner:ApplicationInfrastructure) {
         internal var serviceLease:ConnectionServiceLease?=null
         internal var releasing=false
@@ -47,6 +48,7 @@ internal class ApplicationInfrastructure(
     private var connectionBinding:PrivateIoStoreBinding?=null
     private enum class FinalStage { REMOTES, CONNECTIONS, GATE, ROOT, DONE }
     private var finalStage=FinalStage.REMOTES
+    fun contextSnapshot():ApplicationPrivateContextSnapshot?=androidContext?.snapshot()
     fun snapshot()=InfrastructureSnapshot(phase,synchronized(monitor){generations.size},rootOpening?.snapshot(),
         RuntimeConnectionsOpeningSnapshot(identity,connectionOwner.inspect()),gateOpening?.snapshot())
     /** Pure actual-member check used only by this assembler's owner; borrow rechecks atomically. */
@@ -72,7 +74,12 @@ internal class ApplicationInfrastructure(
         try{
             // Native opening is retained before native/proc/FS; root metadata protection is
             // enrolled before root/store ordinary IO. DENY_ALL remains until full graph seal.
-            privateIoRoot?.let{source->
+            val actualAndroid=androidContext
+            if(actualAndroid!=null){
+                check(privateIoRoot==null)
+                gate=PrivateIoGate.open{actual->gateOpening=actual}
+                member=actualAndroid.enroll(checkNotNull(gate))
+            }else privateIoRoot?.let{source->
                 gate=PrivateIoGate.open{actual->gateOpening=actual}
                 member=gate!!.enrollRoot(source()){actual->member=actual}
             }
