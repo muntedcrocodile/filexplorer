@@ -26,4 +26,6 @@ abstract class ArchiveSession:AutoCloseable {
 
 /** Actual private output owner. A positive SourceObject never supplies private read or
  * managed-job authority; those are granted separately by its concrete original issuer. */
-abstract class PrivateArchiveOutput:PreparedArchiveOutput
+abstract class PrivateArchiveOutput:PreparedArchiveOutput {
+    open val sourceOrigins:List<ArchiveSourceOrigin> get()=emptyList()
+}

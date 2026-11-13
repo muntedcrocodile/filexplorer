@@ -158,7 +158,7 @@ internal class NativeArchiveSession private constructor(private val delegate:Fil
         var output:NativePrivateArchiveOutput?=null
         try{
             pool.produce(rawOutputName,member.size,operation.limits.workBytes,operation,{artifact->
-                NativePrivateArchiveOutput(delegate,artifact).also{output=it;synchronized(lock){outputs[it]=Unit}}
+                NativePrivateArchiveOutput(delegate,artifact,{sourceOrigins}).also{output=it;synchronized(lock){outputs[it]=Unit}}
             }){
                 val dependency=inputOpening()
                 fun copy(input:InputStream,crc:Long?=null){
@@ -264,10 +264,14 @@ internal class NativeArchiveSession private constructor(private val delegate:Fil
     override fun toString()="NativeArchiveSession([actual original owners])"
 }
 
-internal class NativePrivateArchiveOutput(private val workspace:FileWorkspace,private val actual:ArchivePrivateArtifact):PrivateArchiveOutput(),AsyncContentClose {
+internal class NativePrivateArchiveOutput(private val workspace:FileWorkspace,private val actual:ArchivePrivateArtifact,
+    private val origins:()->List<ArchiveSourceOrigin> = {emptyList()}):PrivateArchiveOutput(),AsyncContentClose {
     private val ownership=Any();private var transferred=false
     @Volatile private var positiveDisposed=false
     internal fun disposed()=positiveDisposed
+    override val sourceOrigins:List<ArchiveSourceOrigin> get()=Collections.unmodifiableList(ArrayList(origins()))
+    internal fun fact()=actual.fact()
+    internal suspend fun quiesce()=actual.quiesce()
     private fun requireOriginal(){synchronized(ownership){if(transferred)reject(ArchiveCode.ATTENTION)}}
     override suspend fun source():SourceObject{requireOriginal();return actual.source()}
     override suspend fun prepareCopy(destination:Location,binding:DirectoryBinding):OperationRequest.Copy{requireOriginal();return actual.prepareCopy(destination,binding)}

@@ -107,7 +107,7 @@ class ArchivePrivateArtifact internal constructor(private val pool:ArchivePrivat
             require(offset>=0&&length>=0&&offset<=bytes.size-length)
             var done=0
             while(done<length){
-                synchronized(lock){check(!stopped)};budget.check()
+                synchronized(lock){check(!stopped&&!nativeUncertain&&!callbackFailed)};budget.check()
                 val n=checkNotNull(producer).write(bytes,offset+done,minOf(32768,length-done))
                 budget.check(n.toLong());done+=n
             }
@@ -116,6 +116,25 @@ class ArchivePrivateArtifact internal constructor(private val pool:ArchivePrivat
             check(!stopped);if(inputs.size>=32)reject(ArchiveCode.LIMIT)
             val entry=Input();inputs+=entry;InputCapture(entry)
         }
+        internal fun codecOpening():CodecCapture=synchronized(lock){
+            check(!stopped);if(inputs.size>=32)reject(ArchiveCode.LIMIT)
+            val entry=Input();inputs+=entry;CodecCapture(entry)
+        }
+        internal fun codecViolation():Nothing{
+            synchronized(lock){nativeUncertain=true};attention("Untracked archive codec IO remains unconfirmed")
+            reject(ArchiveCode.ATTENTION)
+        }
+    }
+    internal inner class CodecCapture internal constructor(private val entry:Input){
+        private var normalClose:(suspend()->Outcome<Unit>)?=null
+        /** Actual constructor is preceded by this ticket. Capture immediately on
+         * return; an unfulfilled ticket stays UNKNOWN. Parent codecs must receive
+         * non-owning close aliases so each real closer runs exactly once here. */
+        fun capture(actual:AutoCloseable,closeNormal:()->Unit,closeCleanup:()->Unit){
+            synchronized(lock){check(entry.actual==null);entry.actual=actual
+                normalClose={closeNormal();Outcome.Success(Unit)};entry.close={closeCleanup();Outcome.Success(Unit)}}
+        }
+        suspend fun closeCaptured():Outcome<Unit> = settleInput(entry,normalClose)
     }
     internal inner class InputCapture internal constructor(private val entry:Input){
         fun codec(actual:OwnedArchiveCodecs.Loan){
@@ -148,10 +167,10 @@ class ArchivePrivateArtifact internal constructor(private val pool:ArchivePrivat
         val action=synchronized(lock){if(entry.signalled)null else{entry.signalled=true;entry.signal}}
         try{action?.invoke()}catch(_:Throwable){synchronized(lock){entry.failed=true};attention("Private archive input stop remains unconfirmed")}
     }
-    private suspend fun settleInput(entry:Input):Outcome<Unit>{
+    private suspend fun settleInput(entry:Input,normalClose:(suspend()->Outcome<Unit>)?=null):Outcome<Unit>{
         val action=synchronized(lock){
             if(entry.attempted)return if(entry in inputs)attention("Private archive input close lacks acknowledgement")else Outcome.Success(Unit)
-            entry.attempted=true;entry.close
+            entry.attempted=true;normalClose?:entry.close
         }?:return attention("Private archive input opening remains unknown")
         val result=try{action()}catch(_:Throwable){attention("Private archive input close remains unconfirmed")}
         return if(result is Outcome.Success&&!synchronized(lock){entry.failed}){
@@ -169,10 +188,11 @@ class ArchivePrivateArtifact internal constructor(private val pool:ArchivePrivat
                 }
                 var primary:Throwable?=null
                 try{Writer().action()}catch(error:Throwable){primary=error}
-                withContext(NonCancellable+Dispatchers.IO){for(input in synchronized(lock){inputs.toList()}){
+                withContext(NonCancellable+Dispatchers.IO){for(input in synchronized(lock){inputs.toList().asReversed()}){
                     val closed=settleInput(input);if(closed is Outcome.Failed){if(primary==null)primary=ContentCloseException(closed.failure)else primary!!.addSuppressed(ContentCloseException(closed.failure))}
                 }}
                 primary?.let{throw it};currentCoroutineContext().ensureActive()
+                if(synchronized(lock){nativeUncertain||callbackFailed})reject(ArchiveCode.ATTENTION)
                 val actualSeal=created.seal{budget.check(it.toLong())}
                 synchronized(lock){seal=actualSeal;phase=ArchivePrivatePhase.SEALED}
                 try{sealedCaptured(this@ArchivePrivateArtifact,actualSeal)}catch(error:Throwable){synchronized(lock){callbackFailed=true};throw error}
@@ -197,10 +217,10 @@ class ArchivePrivateArtifact internal constructor(private val pool:ArchivePrivat
             if(synchronized(lock){phase==ArchivePrivatePhase.DISPOSED})return@withLock Outcome.Success(Unit)
             synchronized(lock){task}?.join()
             var problem:Failure?=null
-            for(input in synchronized(lock){inputs.toList()})when(val result=settleInput(input)){is Outcome.Failed->if(problem==null)problem=result.failure;is Outcome.Success->Unit}
+            for(input in synchronized(lock){inputs.toList().asReversed()})when(val result=settleInput(input)){is Outcome.Failed->if(problem==null)problem=result.failure;is Outcome.Success->Unit}
             val actual=synchronized(lock){producer}?:return@withLock attention("Native archive creation remains unknown")
             val before=actual.state()
-            if(before==PrivateContentProducerState.WRITING&&problem==null&&!synchronized(lock){callbackFailed}){
+            if(before==PrivateContentProducerState.WRITING&&problem==null&&!synchronized(lock){callbackFailed||nativeUncertain}){
                 // Actual worker and every captured input have joined above. This uses
                 // the SAME retained ledger/deadline, never a new read/job capability.
                 val cleanup=budget.forOperation(null)

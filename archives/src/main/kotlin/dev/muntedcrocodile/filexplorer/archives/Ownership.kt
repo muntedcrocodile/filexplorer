@@ -35,6 +35,11 @@ internal fun ownedPassword(password: CharArray?): CharArray? {
 
 internal fun archiveFailure(failure:Throwable):Nothing = when(failure) {
  is kotlinx.coroutines.CancellationException,is ArchiveException,is java.io.InterruptedIOException -> throw failure
+ is dev.muntedcrocodile.filexplorer.core.ContentCloseException -> reject(when(failure.failure.code){
+  dev.muntedcrocodile.filexplorer.core.FailureCode.AMBIGUOUS_OUTCOME->ArchiveCode.ATTENTION
+  dev.muntedcrocodile.filexplorer.core.FailureCode.UNSUPPORTED->ArchiveCode.UNSUPPORTED
+  else->ArchiveCode.SOURCE_FAILED
+ })
  is org.apache.commons.compress.archivers.sevenz.SevenZReadBudget.LimitException -> reject(ArchiveCode.LIMIT)
  is org.apache.commons.compress.archivers.sevenz.SevenZReadBudget.UnsupportedException -> reject(ArchiveCode.UNSUPPORTED)
  else -> reject(ArchiveCode.CORRUPT_OR_PASSWORD)

@@ -14,8 +14,27 @@ import org.tukaani.xz.*
 data class CreationSource(val rawName:String,val source:SourceObject)
 /** Generates a new immutable-by-ownership private regular output, no in-place archive edit.
  * User inputs are exclusively opened through FileWorkspace with original expected evidence. */
-class ArchiveCreator(private val workspace:FileWorkspace,private val privateCache:Path,private val limits:ArchiveLimits=ArchiveLimits()) {
+class ArchiveCreator private constructor(private val workspace:FileWorkspace,private val privateCache:Path?,private val limits:ArchiveLimits,
+ private val native:NativeArchiveCreator?) {
+ constructor(workspace:FileWorkspace,privateCache:Path,limits:ArchiveLimits=ArchiveLimits()):this(workspace,privateCache,limits,null)
+ constructor(workspace:FileWorkspace,contents:ArchivePrivateContents,limits:ArchiveLimits=ArchiveLimits()):this(workspace,null,limits,NativeArchiveCreator(workspace,contents,limits))
+ fun inspectNativeOutputs(limit:Int=100):Outcome<ArchiveCreationCustodySnapshot> = native?.inspect(limit)
+  ?:Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"This creator has no native archive pool"))
+ suspend fun quiesceNativeOutputs():Outcome<Unit> = native?.quiesce()
+  ?:Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"This creator has no native archive pool"))
+ suspend fun createOwned(inputs:List<CreationReadSource>,format:ArchiveFormat,outputName:String,consent:ArchiveConsent,password:CharArray?=null,
+  retain:(PrivateArchiveOutput)->Unit):PrivateArchiveOutput = (native?:reject(ArchiveCode.UNSUPPORTED)).create(inputs,format,outputName,consent,password,retain)
  suspend fun create(inputs:List<CreationSource>,format:ArchiveFormat,outputName:String,consent:ArchiveConsent,password:CharArray?=null):PrivateArchiveOutput {
+  if(native!=null){
+   val frozen=ArrayList<CreationReadSource>();val iterator=inputs.iterator()
+   while(iterator.hasNext()){
+    if(frozen.size>=limits.entries)reject(ArchiveCode.LIMIT)
+    val input=iterator.next()
+    val request=try{StrictReadRequest(input.source,limits.memberBytes+1).owned()}catch(_:IllegalArgumentException){reject(ArchiveCode.UNSUPPORTED)}
+    frozen+=CreationReadSource.Strict(input.rawName,request)
+   }
+   return native.create(frozen,format,outputName,consent,password){}
+  }
   // Snapshot bounded caller data before the first suspension/dispatch. Validation and all
   // later source IO use these same immutable elements, never the caller's mutable list.
   val ownedInputs=inputs.take(limits.entries+1)
@@ -34,7 +53,7 @@ class ArchiveCreator(private val workspace:FileWorkspace,private val privateCach
    while(slash>=0){if(name.substring(0,slash) in names)reject(ArchiveCode.UNSAFE);slash=name.indexOf('/',slash+1)}
    names.add(name)
   }
-  val directory=privateDirectory(privateCache,limits.cacheBytes)
+  val directory=privateDirectory(checkNotNull(privateCache),limits.cacheBytes)
   try {
    val path=privateFile(directory,outputName)
    var compressed=0L;var expanded=0L
