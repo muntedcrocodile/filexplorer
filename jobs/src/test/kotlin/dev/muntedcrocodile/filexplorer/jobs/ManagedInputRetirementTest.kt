@@ -66,4 +66,20 @@ class ManagedInputRetirementTest {
             assertSame(actual,event)
         }
     }
+    @Test fun joinedWorkStopsAllAdmissionButOriginalRecoveryReviewAndNativeDispositionRemainAvailable()=runBlocking {
+        fixture {engine,journal,install->
+            val actual=engine.prepareManagedInput(byteArrayOf(1,2,3)){}.ok()
+            var event:ManagedInputRetirement?=null;install{event=it}
+            engine.quiesceWorkAndJoin().ok()
+            assertTrue(engine.prepareManagedInput(byteArrayOf(4)){} is Outcome.Failed)
+            assertEquals(actual.seal,engine.inspectManagedInput(actual).ok())
+            val unused=engine.reviewManagedInputDiscard(actual).ok()
+            assertTrue(engine.closeManagedInputDiscardReview(unused).ok())
+            val review=engine.reviewManagedInputDiscard(actual).ok()
+            val receipt=engine.discardManagedInput(review,ManagedInputDiscardChoice(Instant.EPOCH,true)).ok()
+            assertSame(receipt,checkNotNull(event).receipt)
+            assertEquals(ManagedInputPhase.DISPOSED,JournalCodec.decodeImage(journal.load()!!).managedInputs.single().phase)
+            assertTrue(engine.inspectManagedInput(actual) is Outcome.Failed)
+        }
+    }
 }

@@ -240,5 +240,19 @@ class ManagedTreePreparationTest {
             Unit
         }finally{f.close()}
     }
+    @Test fun workQuiescencePreservesOnlyActualTreeRecoveryReviewAndDispositionNotNewAdmissions()=runBlocking {
+        val f=Fixture();f.open()
+        try {
+            val(p,m,metadata)=f.source();val prepared=f.engine.prepareManagedTree(p,m,metadata){}.ok()
+            f.engine.quiesceWorkAndJoin().ok()
+            assertEquals(ManagedTreePhase.SEALED,f.engine.inspectManagedTree(prepared).ok().phase)
+            assertTrue(f.engine.prepareManagedTree(p,m,metadata){} is Outcome.Failed)
+            val unused=f.engine.reviewManagedTreeDiscard(prepared).ok()
+            f.engine.closeManagedTreeDiscardReview(unused).ok()
+            f.dispose(prepared)
+            assertEquals(1,f.events.size)
+            Unit
+        }finally{f.close()}
+    }
     private fun rootPath(source:SourceObject)=java.nio.file.Path.of((source.location as Location.Local).navigationPath.value)
 }

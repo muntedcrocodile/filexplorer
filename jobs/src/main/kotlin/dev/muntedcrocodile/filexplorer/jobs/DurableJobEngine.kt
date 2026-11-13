@@ -38,6 +38,15 @@ class DurableJobEngine private constructor(
     private val effectState=Any()
     private val effectPublication=Mutex()
     private val workStopping=Mutex()
+    private val custodyCalls=Mutex()
+    private class CustodyExecution(val owner:Any):ThreadContextElement<CustodyExecution?>,
+        kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+        companion object Key:kotlin.coroutines.CoroutineContext.Key<CustodyExecution>{
+            private val thread=ThreadLocal<CustodyExecution?>();fun onThread()=thread.get()
+        }
+        override fun updateThreadContext(context:kotlin.coroutines.CoroutineContext)=thread.get().also{thread.set(this)}
+        override fun restoreThreadContext(context:kotlin.coroutines.CoroutineContext,oldState:CustodyExecution?){thread.set(oldState)}
+    }
     private class EngineExecution(val owner:Any):ThreadContextElement<EngineExecution?>,
         kotlin.coroutines.AbstractCoroutineContextElement(Key),NegativeRetirementContext{
         companion object Key:kotlin.coroutines.CoroutineContext.Key<EngineExecution>{
@@ -67,6 +76,7 @@ class DurableJobEngine private constructor(
     private val observedStreams = ObservedStreamOwnership { unusable = true }
     @Volatile private var admissionEnabled = false
     @Volatile private var journalCloseConfirmed = false
+    @Volatile private var workQuiesced = false
     private val shutdownMutex = Mutex()
     private var shutdownFailure: Throwable? = null
     private data class AddressKey(val job: JobId, val item: ItemId, val backend: String, val operation: String, val location: Location, val interpretation: ObservedPathInterpretation)
@@ -293,6 +303,21 @@ class DurableJobEngine private constructor(
       catch (e: ObservedPathFailure) { Outcome.Failed(e.failure) }
       catch (e: IOException) { Outcome.Failed(Failure(FailureCode.IO, "Job journal unavailable")) }
       catch (_: IllegalArgumentException) { Outcome.Failed(Failure(FailureCode.INVALID_INPUT, "Invalid job request or binding")) }
+    /** Recovery-only operations on SAME live issuer after actual work join. No new
+     * source/consumer/job admission; final journal close serializes with these calls. */
+    private suspend fun <T> custodyPort(action:suspend()->T):Outcome<T> = try {
+        if((currentCoroutineContext()[CustodyExecution]?:CustodyExecution.onThread())?.owner===effectIssuer)
+            reject(FailureCode.CONFLICT,"Cannot nest original custody operations from their own publication")
+        custodyCalls.withLock {
+            if(unusable||journalCloseConfirmed||shutdownFailure!=null||!admissionEnabled||
+                (closing.get()&&!workQuiesced)||(!worker.isActive&&!workQuiesced))
+                reject(FailureCode.IO,"Original live custody journal is unavailable")
+            withContext(CustodyExecution(effectIssuer)){Outcome.Success(action())}
+        }
+    }catch(e:ManagedInputFailure){Outcome.Failed(e.failure)}
+     catch(e:Rejected){Outcome.Failed(e.failure)}
+     catch(e:IOException){Outcome.Failed(Failure(FailureCode.IO,"Original custody journal unavailable"))}
+     catch(_:IllegalArgumentException){Outcome.Failed(Failure(FailureCode.INVALID_INPUT,"Invalid original custody request"))}
 
     /** Exact original source token check, never a phase/ref/hash/receipt membership lookup. */
     fun recognizesManagedInputRetirement(event:ManagedInputRetirement,admission:ManagedInputAdmission):Boolean=
@@ -325,16 +350,16 @@ class DurableJobEngine private constructor(
         confirmedDispositions[ref]?.let { Outcome.Success(it) }
             ?: Outcome.Failed(Failure(FailureCode.NOT_FOUND,"No acknowledged actual disposition receipt"))
     }
-    override suspend fun reviewManagedInputDiscard(admission: ManagedInputAdmission): Outcome<ManagedInputDiscardReview> = port {
+    override suspend fun reviewManagedInputDiscard(admission: ManagedInputAdmission): Outcome<ManagedInputDiscardReview> = custodyPort {
         mutex.withLock { (managedController ?: reject(FailureCode.UNSUPPORTED,"Original managed catalog unavailable")).reviewDiscard(admission) }
     }
-    override suspend fun closeManagedInputDiscardReview(review:ManagedInputDiscardReview):Outcome<Boolean> = port {
+    override suspend fun closeManagedInputDiscardReview(review:ManagedInputDiscardReview):Outcome<Boolean> = custodyPort {
         mutex.withLock { (managedController ?: reject(FailureCode.UNSUPPORTED,"Original managed catalog unavailable")).closeDiscardReview(review) }
     }
-    override suspend fun discardManagedInput(review: ManagedInputDiscardReview, choice: ManagedInputDiscardChoice): Outcome<ManagedInputDiscardReceipt> = port {
+    override suspend fun discardManagedInput(review: ManagedInputDiscardReview, choice: ManagedInputDiscardChoice): Outcome<ManagedInputDiscardReceipt> = custodyPort {
         (managedController ?: reject(FailureCode.UNSUPPORTED,"Original managed catalog unavailable")).discard(review,choice)
     }
-    override suspend fun inspectManagedInput(admission: ManagedInputAdmission): Outcome<ManagedInputSeal> = port {
+    override suspend fun inspectManagedInput(admission: ManagedInputAdmission): Outcome<ManagedInputSeal> = custodyPort {
         (managedController ?: reject(FailureCode.UNSUPPORTED, "Original managed catalog unavailable")).inspectPrepared(admission)
     }
     suspend fun prepareManagedTree(producer:PrivateArchiveTreeProducer,manifest:PrivateArchiveTreeManifest,
@@ -343,17 +368,17 @@ class DurableJobEngine private constructor(
         (managedTreeController?:reject(FailureCode.UNSUPPORTED,"Original native tree catalog is not configured"))
             .prepare(producer,manifest,metadata,RecursiveJobLimits(maxItems=10_001,maxDepth=256,maxBytes=Long.MAX_VALUE),retain)
     }
-    suspend fun inspectManagedTree(actual:PreparedManagedTree):Outcome<ManagedTreeStatus> = port {
+    suspend fun inspectManagedTree(actual:PreparedManagedTree):Outcome<ManagedTreeStatus> = custodyPort {
         (managedTreeController?:reject(FailureCode.UNSUPPORTED,"Original native tree catalog is not configured")).inspect(actual)
     }
     fun recognizesManagedTreeRetirement(event:ManagedTreeRetirement,actual:PreparedManagedTree)=event.belongsTo(managedRetirementIssuer,actual)
-    suspend fun reviewManagedTreeDiscard(actual:PreparedManagedTree):Outcome<ManagedTreeDiscardReview> = port {
+    suspend fun reviewManagedTreeDiscard(actual:PreparedManagedTree):Outcome<ManagedTreeDiscardReview> = custodyPort {
         mutex.withLock{(managedTreeController?:reject(FailureCode.UNSUPPORTED,"Original tree catalog unavailable")).reviewDiscard(actual)}
     }
-    suspend fun closeManagedTreeDiscardReview(actual:ManagedTreeDiscardReview):Outcome<Unit> = port {
+    suspend fun closeManagedTreeDiscardReview(actual:ManagedTreeDiscardReview):Outcome<Unit> = custodyPort {
         if(managedTreeController?.closeReview(actual)!=true)reject(FailureCode.CHANGED,"Original tree review is foreign or used")
     }
-    suspend fun discardManagedTree(review:ManagedTreeDiscardReview,choice:ManagedTreeDiscardChoice):Outcome<ManagedTreeDiscardReceipt> = port {
+    suspend fun discardManagedTree(review:ManagedTreeDiscardReview,choice:ManagedTreeDiscardChoice):Outcome<ManagedTreeDiscardReceipt> = custodyPort {
         (managedTreeController?:reject(FailureCode.UNSUPPORTED,"Original tree catalog unavailable")).discard(review,choice)
     }
     suspend fun submitManagedTree(request:OperationRequest.Copy,admission:PreparedManagedTree,
@@ -717,17 +742,21 @@ class DurableJobEngine private constructor(
     /** Stops admission and joins actual file work. The SAME journal/controller remains
      * retained for typed transport settlement and durable effect metadata publication. */
     suspend fun quiesceWorkAndJoin():Outcome<Unit>{
+        if((currentCoroutineContext()[CustodyExecution]?:CustodyExecution.onThread())?.owner===effectIssuer)
+            return Outcome.Failed(Failure(FailureCode.CONFLICT,"Original custody publication cannot quiesce its own engine"))
         if(currentCoroutineContext()[EngineExecution]?.owner===effectIssuer||EngineExecution.onThread()?.owner===effectIssuer)
             return Outcome.Failed(Failure(FailureCode.CONFLICT,"Job execution cannot join its own engine"))
         managedController?.retirementRefusal()?.let{return Outcome.Failed(it)}
         managedTreeController?.retirementRefusal()?.let{return Outcome.Failed(it)}
         return withContext(NonCancellable+Dispatchers.IO){workStopping.withLock{
-            closing.set(true);observedStreams.abortAll();worker.cancelAndJoin();active.value=null
+            closing.set(true);observedStreams.abortAll();worker.cancelAndJoin();active.value=null;workQuiesced=true
             Outcome.Success(Unit)
         }}
     }
     /** Joins structured result capture before close; failed close is sticky, never retried as success. */
     suspend fun shutdown() {
+      if((currentCoroutineContext()[CustodyExecution]?:CustodyExecution.onThread())?.owner===effectIssuer)
+          throw IOException("Original custody publication cannot close its own engine")
       if(currentCoroutineContext()[EngineExecution]?.owner===effectIssuer||EngineExecution.onThread()?.owner===effectIssuer)
           throw IllegalStateException("Job execution cannot retire its own engine")
       managedController?.retirementRefusal()?.let { throw ManagedInputFailure(it) }
@@ -738,6 +767,8 @@ class DurableJobEngine private constructor(
         closing.set(true)
         try {
             quiesceWorkAndJoin().value()
+            custodyCalls.withLock {
+            try {
             observedStreams.closeOutstanding()
             when(val tree=managedTreeController?.closeAndJoin()) {
                 is Outcome.Failed -> if(tree.failure.code==FailureCode.CONFLICT)throw TreeReferencesHeld()else throw Rejected(tree.failure)
@@ -751,6 +782,8 @@ class DurableJobEngine private constructor(
             scope.cancel()
             unusable = true
             mutex.withLock { journal.close(); journalCloseConfirmed = true }
+            }catch(failure:Throwable){if(failure !is EffectReferencesHeld && failure !is TreeReferencesHeld)shutdownFailure=failure;throw failure}
+            }
         } catch (failure: Throwable) { if(failure !is EffectReferencesHeld && failure !is TreeReferencesHeld)shutdownFailure = failure; throw failure }
     } } }
     private suspend fun running(job: WorkJob) {
