@@ -35,7 +35,9 @@ object DraftPersistenceCodec {
                 PrivateInputPhase.DISPOSING->setOf(PrivateInputPhase.DISPOSED)
                 PrivateInputPhase.DISPOSED->emptySet()
             }
-            require(next.phase in allowed)
+            val reviewedStrongNeverAdmitted=previous.isStrong&&next.isStrong&&previous.job==null&&next.job==null&&
+                previous.phase in setOf(PrivateInputPhase.SUBMITTING,PrivateInputPhase.UNKNOWN)&&next.phase==PrivateInputPhase.DISPOSING
+            require(next.phase in allowed||reviewedStrongNeverAdmitted)
         }
     }
     fun encodeInputAuthority(record:EditorInputAuthority):ByteArray=DraftCodec.encodeInputAuthority(record)

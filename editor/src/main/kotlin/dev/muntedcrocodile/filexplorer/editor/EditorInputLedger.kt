@@ -88,7 +88,7 @@ class EditorInputAuthority private constructor(internal val input:PrivateEditorI
         return changed(phase,job,jobState,verification,result,null,null)
     }
     internal fun disposing(acceptedAt:Instant):EditorInputAuthority {
-        require(phase==PrivateInputPhase.PREPARED||phase==PrivateInputPhase.COMPLETED)
+        require(phase==PrivateInputPhase.PREPARED||phase==PrivateInputPhase.COMPLETED||(isStrong&&job==null&&phase in setOf(PrivateInputPhase.SUBMITTING,PrivateInputPhase.UNKNOWN)))
         return changed(PrivateInputPhase.DISPOSING,job,jobState,verification,result,acceptedAt,null)
     }
     internal fun disposed(receipt:PrivateInputDispositionReceipt):EditorInputAuthority {
@@ -146,8 +146,16 @@ class EditorInputAuthority private constructor(internal val input:PrivateEditorI
 class PrivateInputDispositionReview internal constructor(internal val issuer:Any,val token:String,val facts:PrivateInputFacts,
     internal val authority:EditorInputAuthority,internal val preparationToken:String,
     val neverInvokedByThisService:Boolean,
-    internal val managed:PreparedManagedInput?=null,internal val actualReview:ManagedInputDiscardReview?=null,
-    val refusal:Failure?=Failure(FailureCode.UNSUPPORTED,"Original managed input admission/read reservation is unavailable; private copy retained")) {
+    internal val managed:PreparedManagedInput?=null,actualReview:ManagedInputDiscardReview?=null,
+    refusal:Failure?=Failure(FailureCode.UNSUPPORTED,"Original managed input admission/read reservation is unavailable; private copy retained")) {
+    internal var actualReview:ManagedInputDiscardReview?=actualReview
+        private set
+    var refusal:Failure?=refusal
+        private set
+    internal var querySettled=false
+        private set
+    internal fun captureActual(actual:ManagedInputDiscardReview){check(actualReview==null&&!querySettled);actualReview=actual}
+    internal fun qualify(failure:Failure?){refusal=failure;querySettled=true}
     val eligibility:ManagedDiscardEligibility? get()=actualReview?.facts?.eligibility
     val destinationDurability:ManagedDiscardDestinationDurability? get()=actualReview?.facts?.destinationDurability
     internal val used=java.util.concurrent.atomic.AtomicBoolean(false)

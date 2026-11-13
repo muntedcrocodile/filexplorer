@@ -355,30 +355,32 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
             prepared.attempt.observedAuthorization==authority.authorization&&prepared.attempt.input==authority.input
         val facts=store.privateInputFacts().single{it.inputId==inputId}
         val managed=if(authority.capture!=InputAuthorityCapture.REOPENED)store.managedInput(authority.input) else null
-        var actual:ManagedInputDiscardReview?=null
-        var refusal:Failure?=Failure(FailureCode.UNSUPPORTED,"Original managed input authority is unavailable; private copy retained")
-        if(managed!=null&&authority.phase in setOf(PrivateInputPhase.PREPARED,PrivateInputPhase.COMPLETED)){
-            requireManagedSeal(authority,managed)
-            when(val result=workspace.reviewManagedInputDiscard(managed)){
-                is Outcome.Failed->refusal=result.failure
-                is Outcome.Success->{
-                    val candidate=result.value;val proof=candidate.facts
-                    if(proof.ref!=managed.seal.ref||proof.sha256!=authority.input.digest.hex||proof.sizeBytes!=authority.input.bytes||
-                        (authority.phase==PrivateInputPhase.PREPARED&&(proof.eligibility!=ManagedDiscardEligibility.NEVER_ADMITTED||proof.actualJob!=null))||
-                        (authority.phase==PrivateInputPhase.COMPLETED&&(proof.eligibility!=ManagedDiscardEligibility.VERIFIED_COMPLETED_JOB||proof.actualJob!=authority.job)))
-                        fail(FailureCode.CHANGED,"Managed disposition review does not match original editor authority")
-                    actual=candidate;refusal=null
+        inputReviews.values.firstOrNull{it.authority===authority&&!it.used.get()}?.let{return@operation it}
+        if(inputReviews.size>=16)fail(FailureCode.UNSUPPORTED,"Original input review custody is full; close an actual unused review first")
+        val review=PrivateInputDispositionReview(saveIssuer,UUID.randomUUID().toString(),facts,authority,prepared?.token?:"",never,managed)
+        inputReviews[review.token]=review // Actual holder BEFORE allocation/wait/cancellable delivery.
+        val neverEligible=authority.phase==PrivateInputPhase.PREPARED||
+            (authority.isStrong&&authority.job==null&&authority.phase in setOf(PrivateInputPhase.SUBMITTING,PrivateInputPhase.UNKNOWN))
+        withContext(NonCancellable){
+            if(managed!=null&&(neverEligible||authority.phase==PrivateInputPhase.COMPLETED)){
+                requireManagedSeal(authority,managed)
+                when(val result=workspace.reviewManagedInputDiscard(managed)){
+                    is Outcome.Failed->review.qualify(result.failure)
+                    is Outcome.Success->{
+                        val candidate=result.value
+                        review.captureActual(candidate) // Capture SAME actual review BEFORE any getters.
+                        val proof=candidate.facts
+                        val matches=proof.ref==managed.seal.ref&&proof.sha256==authority.input.digest.hex&&proof.sizeBytes==authority.input.bytes&&
+                            (if(neverEligible)proof.eligibility==ManagedDiscardEligibility.NEVER_ADMITTED&&proof.actualJob==null
+                             else proof.eligibility==ManagedDiscardEligibility.VERIFIED_COMPLETED_JOB&&proof.actualJob==authority.job)
+                        review.qualify(if(matches)null else Failure(FailureCode.CHANGED,"Managed disposition review differs from original editor authority"))
+                    }
                 }
-            }
+            }else review.qualify(Failure(FailureCode.UNSUPPORTED,"Original managed input authority is unavailable; private copy retained"))
         }
-        val review=PrivateInputDispositionReview(saveIssuer,UUID.randomUUID().toString(),facts,authority,prepared?.token ?: "",never,managed,actual,refusal)
-        if(inputReviews.size>=16){
-            val old=inputReviews.values.first()
-            old.actualReview?.let{workspace.closeManagedInputDiscardReview(it).get()}
-            inputReviews.remove(old.token)
-        }
-        inputReviews[review.token]=review;review
+        review
     }
+
     private fun requireManagedSeal(authority:EditorInputAuthority,managed:PreparedManagedInput){
         val seal=managed.seal
         if(authority.input.managedRef!=seal.ref||seal.source!=authority.inputSource||seal.sha256!=authority.input.digest.hex||seal.sizeBytes!=authority.input.bytes)
@@ -401,6 +403,9 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
             preparedObserved.remove(token,prepared);ownedInputs.remove(token);inputFailures.remove(token)
         }
         strongInputs.remove(authority.input.id)?.let{token->ownedInputs.remove(token);inputFailures.remove(token)}
+        // Positive Native/durable disposition + editor acknowledgement settle only
+        // these SAME used review references; unknown/unused reviews are never evicted.
+        inputReviews.entries.removeIf{it.value.used.get()&&it.value.authority.input===authority.input}
     }
     suspend fun discardPrivateInput(review:PrivateInputDispositionReview,choice:ExplicitPrivateInputDiscard):Outcome<PrivateInputDispositionReceipt> = operation {
         if(review.issuer!==saveIssuer||inputReviews[review.token]!==review)fail(FailureCode.CHANGED,"Private input review belongs to another or expired owner")
@@ -431,7 +436,11 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
     }
     suspend fun closePrivateInputReview(review:PrivateInputDispositionReview):Outcome<Boolean> = operation {
         if(review.issuer!==saveIssuer||inputReviews[review.token]!==review)return@operation false
-        review.actualReview?.let{workspace.closeManagedInputDiscardReview(it).get()}
+        if(review.used.get())fail(FailureCode.AMBIGUOUS_OUTCOME,"Original disposition was attempted; reconcile its actual receipt")
+        val actual=review.actualReview
+        if(actual!=null){
+            if(!workspace.closeManagedInputDiscardReview(actual).get())fail(FailureCode.CHANGED,"Actual unused review closure was not acknowledged")
+        }else if(!review.querySettled)fail(FailureCode.AMBIGUOUS_OUTCOME,"Original review allocation/return remains unsettled")
         inputReviews.remove(review.token)===review
     }
     fun preparedObservedSaves(): List<PreparedObservedSave> = preparedObserved.values.toList()

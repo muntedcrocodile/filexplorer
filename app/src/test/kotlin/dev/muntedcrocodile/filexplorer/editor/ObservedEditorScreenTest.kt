@@ -239,6 +239,7 @@ class ObservedEditorScreenTest {
         assertEquals(listOf(prepared.input.id),copies.map{it.inputId})
         val review=f.model.reviewPrivateInputCopy(h,prepared.input.id).ok()
         assertEquals(FailureCode.UNSUPPORTED,review.refusal!!.code)
+        repeat(40){assertSame(review,f.model.reviewPrivateInputCopy(h,prepared.input.id).ok())}
         assertEquals(FailureCode.UNSUPPORTED,(f.model.discardPrivateInputCopy(review,Instant.EPOCH,true) as Outcome.Failed).failure.code)
         assertEquals(PrivateInputPhase.PREPARED,f.runtime.withServices{editor.privateInputLedger().single().phase})
         assertEquals(SaveState.PREPARED,f.model.documents.value.getValue(h).save!!.state)

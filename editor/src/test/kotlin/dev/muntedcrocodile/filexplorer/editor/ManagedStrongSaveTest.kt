@@ -15,7 +15,7 @@ import java.util.UUID
  * store retaining original input references, not proof of App draft persistence. */
 class ManagedStrongSaveTest {
     private fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error(failure.toString())}
-    private inner class Fixture(val loseReply:Boolean=false) {
+    private inner class Fixture(val loseReply:Boolean=false,val refuseBeforeAdmission:Boolean=false) {
         val root=Files.createTempDirectory("managed-strong-editor-")
         val privateRoot=Files.createDirectory(root.resolve("private"))
         val user=Files.createDirectory(root.resolve("user"))
@@ -89,7 +89,9 @@ class ManagedStrongSaveTest {
             val base=BackendFileWorkspace(registry,engine)
             files=object:FileWorkspace by base {
                 override suspend fun submitManagedInput(request:OperationRequest,admission:ManagedInputAdmission):Outcome<JobId>{
-                    submits++;val result=base.submitManagedInput(request,admission)
+                    submits++
+                    if(refuseBeforeAdmission)return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Controlled pre-admission refusal"))
+                    val result=base.submitManagedInput(request,admission)
                     if(loseReply&&result is Outcome.Success)throw CancellationException("Lost original strong managed submit acknowledgement")
                     return result
                 }
@@ -158,4 +160,26 @@ class ManagedStrongSaveTest {
             assertEquals(1,f.submits);assertEquals(0,f.genericPrivate)
         }finally{f.close()}
     }
+    @Test fun refusedStrongAdmissionCanDiscardOnlyThroughOriginalEngineNeverAdmittedReview()=runBlocking {
+        val f=Fixture(refuseBeforeAdmission=true);f.open()
+        try{
+            val attention=f.editor.save(f.draft,SavePolicy.EXPLICIT_NON_ATOMIC_RISK).ok()
+            assertEquals(SaveState.NEEDS_ATTENTION,attention.save!!.state)
+            val input=attention.save.input
+            assertEquals(PrivateInputPhase.UNKNOWN,f.authorities[input.id]!!.phase)
+            assertTrue(f.engine.jobs().ok().isEmpty());assertEquals("original",Files.readString(f.target))
+            val review=f.editor.reviewPrivateInputDisposition(input.id).ok()
+            assertNull(review.refusal);assertFalse(review.neverInvokedByThisService)
+            assertEquals(ManagedDiscardEligibility.NEVER_ADMITTED,review.eligibility)
+            assertSame(review,f.editor.reviewPrivateInputDisposition(input.id).ok()) // actual unused reference, no reallocation.
+            assertTrue(f.editor.discardPrivateInput(review,ExplicitPrivateInputDiscard(Instant.EPOCH,false)) is Outcome.Failed)
+            assertEquals(PrivateInputPhase.UNKNOWN,f.authorities[input.id]!!.phase)
+            f.editor.discardPrivateInput(review,ExplicitPrivateInputDiscard(Instant.EPOCH,true)).ok()
+            assertEquals(PrivateInputPhase.DISPOSED,f.authorities[input.id]!!.phase)
+            assertNull(f.editor.snapshot(f.draft).ok().save);assertEquals("original",Files.readString(f.target))
+            assertEquals(0,f.genericPrivate);assertEquals(1,f.submits)
+            f.inputs.clear()
+        }finally{f.close()}
+    }
+
 }
