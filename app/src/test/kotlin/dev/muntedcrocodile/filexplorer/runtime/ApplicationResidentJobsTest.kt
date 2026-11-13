@@ -84,6 +84,7 @@ class ApplicationResidentJobsTest {
    val receipt=lease.files.discardManagedInput(review,ManagedInputDiscardChoice(java.time.Instant.EPOCH,true)).ok()
    assertEquals(cap.seal.ref,receipt.ref);assertEquals(cap.seal.sha256,receipt.sha256)
    assertEquals(ManagedDiscardPhase.DISPOSED,review.snapshot().phase)
+   assertEquals(receipt,lease.files.inspectManagedInputDiscard(cap.seal.ref).ok())
    assertTrue(lease.files.inspectManagedInput(cap) is Outcome.Failed)
    resident.release(lease);lease=null;f.owner.release(borrow.generation);f.owner.closeAndJoin().ok()
   }finally{

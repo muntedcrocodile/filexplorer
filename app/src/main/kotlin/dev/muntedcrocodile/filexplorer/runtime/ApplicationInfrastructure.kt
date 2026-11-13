@@ -3,6 +3,10 @@ package dev.muntedcrocodile.filexplorer.runtime
 import dev.muntedcrocodile.filexplorer.connections.*
 import dev.muntedcrocodile.filexplorer.storage.*
 import dev.muntedcrocodile.filexplorer.core.*
+import dev.muntedcrocodile.filexplorer.terminal.ssh.ApplicationHelperOwners
+import dev.muntedcrocodile.filexplorer.terminal.ssh.HelperMemberJournalOpening
+import dev.muntedcrocodile.filexplorer.terminal.ssh.HelperMemberJournalFacts
+import dev.muntedcrocodile.filexplorer.terminal.ssh.HelperShutdownDisposition
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -33,6 +37,9 @@ internal class ApplicationInfrastructure(
     private val serial=Mutex();private val monitor=Any()
     private val generations=IdentityHashMap<Generation,Generation>()
     private val connectionOwner=ConnectionsOwner()
+    private val helperScope=CoroutineScope(SupervisorJob()+Dispatchers.IO+ApplicationHelperOperation())
+    private var helpers:ApplicationHelperOwners?=null
+    @Volatile private var helperOpening:HelperMemberJournalOpening?=null
     internal val residentJobs=ApplicationResidentJobs(this)
     internal val residentWorkspace=ApplicationWorkspaceStore(this)
     internal val residentDrafts=ApplicationDraftStore(this)
@@ -54,7 +61,7 @@ internal class ApplicationInfrastructure(
     private var privateBootstrap:ApplicationPrivateLocal.Bootstrap?=null
     private var evidence:LocalStrictEvidenceContext?=null
     private var evidenceOpening:PrivateIoEvidenceOpening?=null
-    private enum class FinalStage { JOBS, STORES, REMOTES, CONNECTIONS, GATE, ROOT, DONE }
+    private enum class FinalStage { JOBS, STORES, HELPERS, REMOTES, CONNECTIONS, GATE, ROOT, DONE }
     private var finalStage=FinalStage.JOBS
     fun contextSnapshot():ApplicationPrivateContextSnapshot?=androidContext?.snapshot()
     fun snapshot()=InfrastructureSnapshot(phase,synchronized(monitor){generations.size},rootOpening?.snapshot(),
@@ -94,6 +101,9 @@ internal class ApplicationInfrastructure(
             if(gate!=null){
                 evidence=checkNotNull(gate).initializeEvidence{actual->check(evidenceOpening==null);evidenceOpening=actual}
                 privateLocal=ApplicationPrivateLocal(this,checkNotNull(gate),checkNotNull(evidence))
+                helpers=ApplicationHelperOwners.usingMember(checkNotNull(member),Dispatchers.Main.immediate,helperScope){actual->
+                    check(helperOpening==null);helperOpening=actual // BEFORE helper FS/lock acquisition
+                }
             }
             val parentMember=member
             if(parentMember==null)root=PrivateRuntimeRoot.open(rootSource){actual->rootOpening=actual}
@@ -141,6 +151,11 @@ internal class ApplicationInfrastructure(
             synchronized(monitor){check(generations.remove(actual)===actual)}
         }catch(primary:Throwable){phase="HELD_GENERATION";throw primary}
     }}
+    fun helperOpeningSnapshot():HelperMemberJournalFacts?=helperOpening?.snapshot()
+    internal fun helpers(actual:Generation):ApplicationHelperOwners {
+        verifyGeneration(actual)
+        return checkNotNull(helpers){"Original native helper infrastructure is unavailable"}
+    }
     internal fun verifyGeneration(actual:Generation)=synchronized(monitor){
         check(actual.owner===this&&generations[actual]===actual&&!actual.releasing&&phase=="OPEN")
     }
@@ -183,6 +198,12 @@ internal class ApplicationInfrastructure(
             if(finalStage==FinalStage.STORES){
                 if(residentDrafts.close() is Outcome.Failed){phase="HELD_CLOSE";return@withLock held()}
                 if(residentWorkspace.close() is Outcome.Failed){phase="HELD_CLOSE";return@withLock held()}
+                finalStage=FinalStage.HELPERS
+            }
+            if(finalStage==FinalStage.HELPERS){
+                val disposition=helpers?.shutdownDisposition()?:HelperShutdownDisposition.ReleasedLocalReferences
+                if(disposition!=HelperShutdownDisposition.ReleasedLocalReferences){phase="WAITING_CHILDREN";return@withLock held()}
+                helperScope.cancel();helperScope.coroutineContext[Job]!!.join()
                 finalStage=FinalStage.REMOTES
             }
             if(finalStage==FinalStage.REMOTES){

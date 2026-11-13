@@ -33,7 +33,7 @@ private class RuntimeServiceOperation:ThreadContextElement<RuntimeServiceOperati
 }
 internal suspend fun runtimeRetirementDependency():Boolean =
     currentCoroutineContext().negativeRetirementContext()!=EmptyCoroutineContext||currentCoroutineContext()[RuntimeServiceOperation]!=null||
-        RuntimeServiceOperation.onThread()!=null||hasRemoteRetirementDependencyOnCurrentThread()
+        RuntimeServiceOperation.onThread()!=null||ApplicationHelperOperation.onThread()!=null||hasRemoteRetirementDependencyOnCurrentThread()
 
 /** Configuration applies to NEW submissions. Existing journaled job guarantees never change. */
 data class RuntimeConfiguration(val jobs: JobPolicy = JobPolicy(), val editor: EditorLimits = EditorLimits(),
@@ -109,6 +109,7 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
     fun inspectRootOpening(): RuntimeRootOpeningSnapshot? = assembler.rootOpeningSnapshot
     fun inspectConnectionsOpening(): RuntimeConnectionsOpeningSnapshot? = assembler.connectionsOpeningSnapshot
     fun inspectInfrastructure(): InfrastructureSnapshot? = assembler.infrastructure?.snapshot()
+    fun inspectHelperJournalOpening():dev.muntedcrocodile.filexplorer.terminal.ssh.HelperMemberJournalFacts?=assembler.infrastructure?.helperOpeningSnapshot()
     fun inspectPrivateContext():ApplicationPrivateContextSnapshot? = assembler.infrastructure?.contextSnapshot()
     fun inspectJobJournalOpening(): OwnedFileJournalFacts? = assembler.jobJournalOpeningSnapshot
     fun inspectWorkspaceOpening():GateWorkspaceOpeningSnapshot?=assembler.workspaceOpeningSnapshot
