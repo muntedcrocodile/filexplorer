@@ -347,6 +347,37 @@ int fx_private_user_write(struct fx_private_gate *gate,struct fx_private_lease *
  if(error){remember_error(lease,error);}
  pthread_mutex_unlock(&gate->mutex);return error;
 }
+/* CHECKED only: held identity and current name checks precede unlink, but Linux
+ * unlinkat does not atomically compare the leaf inode. The original effect actor
+ * must retain post-send ambiguity and own the exact stage; this is not authority
+ * derived from a caller path/stat. No protected inode/name is an exception. */
+int fx_private_user_unlink_file(struct fx_private_gate *gate,struct fx_private_lease *parent,struct fx_private_lease *file,const char *name){
+ pthread_mutex_lock(&gate->mutex);int error=parent->error?parent->error:file->error;struct stat root,held,named,actual;
+ if(!error&&(gate->poisoned||parent->fd[0]<0||file->fd[0]<0||parent->fd[2]>=0))error=EIO;
+ if(!error&&!component(name))error=EINVAL;
+ if(!error&&(fstat(parent->fd[0],&root)||fstat(file->fd[0],&held)))error=errno;
+ if(!error&&(!S_ISDIR(root.st_mode)||!S_ISREG(held.st_mode)||held.st_nlink!=1))error=ENOTSUP;
+ if(!error&&(denied(gate,&root)||denied(gate,&held)||fx_private_content_name(gate,&root,name)>=0||fx_private_tree_name(gate,&root,name)||fx_private_metadata_name(gate,&root,name)))error=EACCES;
+ if(!error&&fstatat(parent->fd[0],name,&named,AT_SYMLINK_NOFOLLOW))error=errno;
+ if(!error&&(named.st_dev!=held.st_dev||named.st_ino!=held.st_ino||named.st_mode!=held.st_mode||named.st_nlink!=1))error=ESTALE;
+ /* SAME held parent, no caller-path reopen, and no ordinary acquisition until
+  * every source/name/private guard above has passed. */
+ if(!error){char path[64];int n=snprintf(path,sizeof(path),"/proc/self/fd/%d",parent->fd[0]);
+  if(n<=0||(size_t)n>=sizeof(path))error=EOVERFLOW;
+  else{parent->fd[2]=(int)syscall(SYS_openat,AT_FDCWD,path,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NONBLOCK,0);
+   if(parent->fd[2]<0)error=errno;else parent->ordinary_opens++;}
+  if(!error&&fstat(parent->fd[2],&actual))error=errno;
+  if(!error&&(actual.st_dev!=root.st_dev||actual.st_ino!=root.st_ino||!S_ISDIR(actual.st_mode))){gate->poisoned=1;error=ESTALE;}
+ }
+ if(!error&&unlinkat(parent->fd[0],name,0))error=errno;
+ if(!error&&fsync(parent->fd[2]))error=errno;
+ if(!error&&fstat(file->fd[0],&actual))error=errno;
+ if(!error&&(actual.st_dev!=held.st_dev||actual.st_ino!=held.st_ino||actual.st_nlink!=0))error=ESTALE;
+ /* Even an after-effect failure stays poisoned on these actual leases. Never
+  * retry the pathname or infer successful cleanup from ENOENT on a second call. */
+ if(error){remember_error(parent,error);remember_error(file,error);}
+ pthread_mutex_unlock(&gate->mutex);return error;
+}
 int fx_private_open_read(struct fx_private_gate *gate, struct fx_private_lease *lease, const char *path) {
     pthread_mutex_lock(&gate->mutex);
     int error = walk(gate, lease, path, 0, 0);

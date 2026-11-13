@@ -957,3 +957,10 @@ JNIEXPORT jint JNICALL JNI(userWrite0)(JNIEnv *env,jobject self,jlong slot,jbyte
  int error=l?fx_private_user_write(&gate,l,bytes,(size_t)length,offset,&written):EBADF;
  pthread_mutex_unlock(&bridge);memset(bytes,0,sizeof(bytes));return error?-error:(jint)written;
 }
+JNIEXPORT jint JNICALL JNI(userUnlinkFile0)(JNIEnv *env,jobject self,jlong parent,jlong file,jbyteArray raw){
+ (void)self;char name[FX_PRIVATE_PATH+1];int error=path_bytes(env,raw,name);if(error)return error;
+ pthread_mutex_lock(&bridge);struct fx_private_lease *p=find(parent),*f=find(file);error=p&&f?user_read_policy(p):EBADF;
+ if(!error){error=user_read_policy(f);}
+ if(!error){error=fx_private_user_unlink_file(&gate,p,f,name);}
+ pthread_mutex_unlock(&bridge);return error;
+}
