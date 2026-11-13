@@ -33,6 +33,7 @@ class ApplicationNativeArchivesTest {
   try{
    jobs=f.owner.residentJobs.borrow(borrow,JobPolicy(),f.custody,{listOf(f.source)}){}
    val originalPool=f.owner.residentJobs.archiveContents(borrow)
+   val originalTree=f.owner.residentJobs.archiveTreeNamespace(borrow)
    actor=f.owner.residentArchives.open(borrow,jobs,f.limits,JobPolicy()){}
    val admission=f.owner.residentArchives.snapshot()!!
    val input=f.source.source(zip())
@@ -45,8 +46,10 @@ class ApplicationNativeArchivesTest {
    assertTrue(actor.retained().isEmpty()) // unsupported bridge must not mint UNKNOWN submission
    actor.releaseUnsubmitted(output).ok();actor.closeSession(session)
    val content=f.source.source("create bytes".toByteArray())
-   val created=actor.createOwned(listOf(CreationReadSource.Strict("exact-🐊.txt",StrictReadRequest(content,100))),ArchiveFormat.ZIP,"new.zip",ArchiveConsent.EXPLICIT_STAGING)
+   val created=actor.createOwned(listOf(CreationReadSource.Strict("exact-🐊.txt",StrictReadRequest(content,100))),ArchiveFormat.ZIP,"owner",ArchiveConsent.EXPLICIT_STAGING)
    assertEquals(1,actor.inspectNativeOutputs().ok().entries.size)
+   assertTrue(Files.exists(f.path.resolve("runtime/archives/owned-slot-0/owner")))
+   assertTrue(Files.exists(f.path.resolve("runtime/archives/owned-slot-0/.filexplorer:owner")))
    actor.releaseUnsubmitted(created).ok()
    actor.shutdown();f.owner.residentArchives.retire(actor);actor=null
    f.owner.residentJobs.release(jobs);jobs=null;f.owner.release(borrow.generation)
@@ -55,6 +58,7 @@ class ApplicationNativeArchivesTest {
    jobs=f.owner.residentJobs.borrow(borrow,JobPolicy(),f.custody,{error("No replacement backend")}){}
    actor=f.owner.residentArchives.open(borrow,jobs,f.limits.copy(cacheBytes=1024*1024),JobPolicy()){}
    assertSame(originalPool,f.owner.residentJobs.archiveContents(borrow))
+   assertSame(originalTree,f.owner.residentJobs.archiveTreeNamespace(borrow))
    assertEquals(admission.id,f.owner.residentArchives.snapshot()!!.id)
    assertTrue(actor.ownedResources().isEmpty());assertFalse(actor.reconciliationRequired)
    actor.shutdown();f.owner.residentArchives.retire(actor);actor=null

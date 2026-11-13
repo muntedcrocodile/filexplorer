@@ -61,16 +61,39 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
         fun initialize(parent:PrivateIoMember,index:Int,context:LocalStrictEvidenceContext){
             check(member==null)
             val selected=parent.child("owned-slot-$index",true){member=it}
-            val owned=selected.claimFile("owner",PrivateIoFilePurpose.OWNER_LOCK){opening=it};lock=owned
             val names=selected.listNames(4096){directoryOpening=it}
-            check(names.all{it=="owner"}){"Original archive slot content requires explicit recovery; no adoption"}
+            check(names.all{it==".filexplorer:owner"}){"Original archive slot content/layout requires explicit recovery; no adoption"}
+            val owned=selected.claimFile(".filexplorer:owner",PrivateIoFilePurpose.OWNER_LOCK){opening=it};lock=owned
             val binding=selected.bindStore(owned,this)
             PrivateContentNamespace.openArchive(selected,binding,this,context){namespace=it}
+        }
+    }
+    /** ONE native tree table per original gate. Namespace is a distinct role from
+     * the regular four-file pool, captured before Local cohort registration freezes. */
+    internal class TreeSlot {
+        var member:PrivateIoMember?=null;private set
+        var opening:PrivateIoFileOpening?=null;private set
+        var lock:PrivateIoFile?=null;private set
+        var namespace:PrivateArchiveTreeNamespace?=null;private set
+        private var enumeration:PrivateIoDirectoryOpening?=null
+        fun initialize(parent:PrivateIoMember,context:LocalStrictEvidenceContext){
+            check(member==null)
+            val selected=parent.child("owned-tree",true){member=it}
+            val names=selected.listNames(4096){enumeration=it}
+            check(names.all{it==".filexplorer:owner"}){"Original tree content requires explicit recovery; no adoption"}
+            val primary=selected.claimFile(".filexplorer:owner",PrivateIoFilePurpose.OWNER_LOCK){opening=it};lock=primary
+            val binding=selected.bindStore(primary,this)
+            PrivateArchiveTreeNamespace.open(selected,binding,this,context){namespace=it}
         }
     }
     private val serial=Mutex();private val monitor=Any()
     private val leases=IdentityHashMap<Lease,Lease>()
     private val slots=ArrayList<ArchiveSlot>(4)
+    private var tree:TreeSlot?=null
+    internal fun archiveTreeNamespace(actual:ApplicationInfrastructure.Borrow):PrivateArchiveTreeNamespace {
+        owner.verifyBorrow(actual);check(phase=="READY")
+        return checkNotNull(tree?.namespace)
+    }
     @Volatile private var archiveContents:ArchivePrivateContents?=null
     internal fun archiveContents(actual:ApplicationInfrastructure.Borrow):ArchivePrivateContents {
         owner.verifyBorrow(actual);check(phase=="READY")
@@ -118,6 +141,8 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
                 val namespaces=slots.map{checkNotNull(it.namespace)}
                 ArchivePrivateContents.open(namespaces,{actual->check(archiveContents==null);archiveContents=actual})
                 port.archiveNamespaces(namespaces,proof)
+                val treeSlot=TreeSlot().also{tree=it};treeSlot.initialize(archiveParent,context)
+                port.archiveTreeNamespace(checkNotNull(treeSlot.namespace),proof)
                 val external=ArrayList<StorageBackend>()
                 val iterator=suppliedBackends().iterator()
                 while(iterator.hasNext()){
