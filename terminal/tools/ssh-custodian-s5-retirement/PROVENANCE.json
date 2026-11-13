@@ -1,0 +1,15 @@
+{
+  "license": "Apache-2.0",
+  "authorship": "Original FileXplorer authored additive S5 journal/retirement code, no new third-party source",
+  "baselineCommit": "0cd1ca4ec993f09c720c54d223082eb09f21c5b6",
+  "baselineFiles": {
+    "terminal/tools/ssh-custodian-s4-output/journal.c": "bed12980cdd55b73532208a2e9d03d6434ee4628cd050f8b1346180f7c55a857",
+    "terminal/tools/ssh-custodian-s4-output/journal.h": "6c7c62ef4d8e0383793fcdf79a8c7dd1c81eb9fc464d064589cfdb9d76ca2634",
+    "terminal/tools/ssh-custodian-s4-output/journal_test.c": "9a6f75828111f6bf8ada55d79229d4aa1344e4e54deeb13ad38a30f7cdbc8de3",
+    "terminal/tools/ssh-custodian-s4-output/journal_fault_test.c": "93cfa4bfab841eae513b831011dfe6a008faf57442089844210110cc730dab55",
+    "terminal/tools/ssh-custodian-s4-output/wire.c": "62f180119ee62f4608ff6ad2bfc68334c2152bfac446c2c17401f47ef14d712f",
+    "terminal/tools/ssh-custodian-s4-output/wire.h": "48289050a6f4c87beecf61d6edf8d49c17158b71971506d4e11d3e2c5fa1926e"
+  },
+  "boundary": "Original baseline/proofs immutable; source actor reference fencing remains unwired; no mapped/live/session authority",
+  "externalRuntime": "Host libc only; no target ABI or shipment clearance"
+}
