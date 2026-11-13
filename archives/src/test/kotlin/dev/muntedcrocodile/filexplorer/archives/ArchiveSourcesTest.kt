@@ -17,8 +17,10 @@ import java.time.Instant
 class ArchiveSourcesTest {
     private fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error("Fixture ${failure.code}")}
     internal inner class Fixture(bytes:ByteArray,val badRead:Boolean=false,val failClose:Boolean=false,
-        includeTree:Boolean=false,includeTreeCatalog:Boolean=false,producerCaptured:(ArchivePrivateArtifact,PrivateContentProducer)->Unit={_,_->}){
-        val root=Files.createTempDirectory("archive-source-native-");val input=root.resolve("external")
+        includeTree:Boolean=false,includeTreeCatalog:Boolean=false,fixtureParent:java.nio.file.Path?=null,producerCaptured:(ArchivePrivateArtifact,PrivateContentProducer)->Unit={_,_->}){
+        val root=fixtureParent?.let{Files.createTempDirectory(it,"archive-source-native-")}
+            ?:Files.createTempDirectory("archive-source-native-")
+        val input=root.resolve("external")
         lateinit var opening:PrivateIoGateOpening
         val gate=PrivateIoGate.open{opening=it};val member=gate.enrollRoot(root.resolve("private").also(Files::createDirectory)){}
         val context=gate.initializeEvidence{}
