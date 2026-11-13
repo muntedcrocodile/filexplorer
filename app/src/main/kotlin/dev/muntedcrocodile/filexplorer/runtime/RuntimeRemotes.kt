@@ -24,7 +24,16 @@ data class RemoteRouteSnapshot(val handle:RemoteRouteHandle,val context:Connecti
 }
 /** Safe errors contain no library exception/cause, credentials or user/server response text. */
 class RemoteRouteException(val code:FailureCode):IOException("Remote route: ${code.name}")
-internal class OwnedRemoteBackend(val backend:StorageBackend,val close:()->Unit)
+internal class OwnedRemoteBackend private constructor(val backend:StorageBackend,val close:()->Unit,
+ private val joined:(suspend()->Outcome<Unit>)?) {
+ constructor(backend:StorageBackend,close:()->Unit):this(backend,close,null)
+ suspend fun closeAndJoin():Outcome<Unit> = joined?.invoke()?:run{close();Outcome.Success(Unit)}
+ companion object {
+  fun canonical(actual:SftpStorageBackend)=OwnedRemoteBackend(actual,{throw IllegalStateException("Canonical backend requires joined close")},actual::closeCanonicalAndJoin)
+  fun canonical(actual:SmbStorageBackend)=OwnedRemoteBackend(actual,{throw IllegalStateException("Canonical backend requires joined close")},actual::closeCanonicalAndJoin)
+  fun canonical(actual:WebDavStorageBackend)=OwnedRemoteBackend(actual,{throw IllegalStateException("Canonical backend requires joined close")},actual::closeCanonicalAndJoin)
+ }
+}
 internal fun interface RemoteBackendFactory { fun create(prepared:PreparedConnection):OwnedRemoteBackend }
 internal fun interface WitnessedSftpBackendFactory { fun create(prepared:PreparedConnection, route:SshRoutePermit, authority:SshRouteAuthority):OwnedRemoteBackend }
 
@@ -43,7 +52,18 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
   }
   OwnedRemoteBackend(backend){(backend as AutoCloseable).close()}
  }, ownedMutationRouting:Boolean=false) : this(connections,factory,null,ownedMutationRouting)
- companion object { const val MAX_ROUTES=16;const val MAX_CALLS=64;const val MAX_STREAMS=64;const val MAX_ATTEMPTS=64;const val MAX_ATTEMPT_UNITS=1048576L }
+ companion object {
+  /** Actual concrete configured constructors, no unscoped legacy allocator fallback.
+   * File transport only: no namespace/witness or mapped terminal authority. */
+  internal fun canonical(connections:Connections):RuntimeRemotes = RuntimeRemotes(connections,RemoteBackendFactory{p->
+   when{
+    p.sftp!=null->OwnedRemoteBackend.canonical(SftpStorageBackend.configuredCanonical(listOf(p.sftp!!)))
+    p.smb!=null->OwnedRemoteBackend.canonical(SmbStorageBackend.configuredCanonical(listOf(p.smb!!)))
+    p.webDav!=null->OwnedRemoteBackend.canonical(WebDavStorageBackend.configuredCanonical(listOf(p.webDav!!)))
+    else->throw IllegalArgumentException("Unsupported profile")
+   }
+  })
+  const val MAX_ROUTES=16;const val MAX_CALLS=64;const val MAX_STREAMS=64;const val MAX_ATTEMPTS=64;const val MAX_ATTEMPT_UNITS=1048576L }
  private class Reject(val code:FailureCode):Exception()
  private class RouteDisconnect:CancellationException("Explicit remote route disconnect")
  private class Holder(val handle:RemoteRouteHandle,val prepared:PreparedConnection,val claim:PreparedClaim,val rootLocation:Location.Remote) {
@@ -300,9 +320,14 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
    withContext(NonCancellable){action(actual.copy(metadata=actual.metadata.copy(),evidence=actual.evidence.copy()))}
   } finally {synchronized(lock){val count=checkNotNull(rootOpenings[h]);if(count==1)rootOpenings.remove(h)else rootOpenings[h]=count-1}}
  }
- suspend fun disconnect(handle:RemoteRouteHandle):Outcome<Unit> = withContext(NonCancellable+Dispatchers.IO){
+ private suspend fun retirementDependency():Boolean =
+  currentCoroutineContext().negativeRetirementContext()!=kotlin.coroutines.EmptyCoroutineContext||hasRemoteRetirementDependencyOnCurrentThread()
+ suspend fun disconnect(handle:RemoteRouteHandle):Outcome<Unit> {
+  if(retirementDependency())return Outcome.Failed(failure(FailureCode.CONFLICT))
+  return withContext(NonCancellable+Dispatchers.IO){
   val h=synchronized(lock){holders[handle]}?:return@withContext Outcome.Failed(failure(FailureCode.NOT_FOUND))
   closeHolder(h)
+  }
  }
  private suspend fun closeHolder(h:Holder):Outcome<Unit> {
   h.closeLock.lock()
@@ -311,7 +336,7 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
     if(h.phase==RemoteRoutePhase.CLOSE_FAILED)return Outcome.Failed(failure(FailureCode.IO))
     h.phase=RemoteRoutePhase.CLOSING;active.remove(h.endpoint,h);publish();h.calls.values.distinct()
    }
-   var failed=false
+   var failed=false;var backendHeld=false
    // Abort actual asynchronous resources before waiting on calls that can be backpressured
    // by those same resources. Abort is a signal; settlement is verified below.
    synchronized(lock){h.asyncResources.toList()}.forEach{try{it.abort()}catch(_:Exception){failed=true}}
@@ -319,7 +344,9 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
    // A late backend attaches ONLY to this original closing Holder. No retry on failure.
    h.factoryWork.await()
    val owned=h.ownedOrNull
-   if(owned!=null&&!h.backendClosed)try{owned.close();h.backendClosed=true}catch(_:Exception){failed=true}
+   if(owned!=null&&!h.backendClosed)try{
+    when(val retired=owned.closeAndJoin()){is Outcome.Success->h.backendClosed=true;is Outcome.Failed->if(retired.failure.code==FailureCode.CONFLICT)backendHeld=true else failed=true}
+   }catch(_:Exception){failed=true}
    calls.forEach{it.join()}
    val resources=synchronized(lock){h.resources.toList()}
    for(resource in resources)try{resource.close()}catch(_:Exception){failed=true}
@@ -340,11 +367,12 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
    synchronized(lock){
     h.ioRetirementPending=ioHeld
     if(failed||h.failure?.code==FailureCode.IO){h.phase=RemoteRoutePhase.CLOSE_FAILED;h.failure=failure(FailureCode.IO)}
-    else if(ioHeld||h.factoryFailed||h.attempts.isNotEmpty()||stages.values.any{it.holder===h}||uses.values.any{it.holder===h})h.phase=RemoteRoutePhase.CLOSED_HELD
+    else if(backendHeld||ioHeld||h.factoryFailed||h.attempts.isNotEmpty()||stages.values.any{it.holder===h}||uses.values.any{it.holder===h})h.phase=RemoteRoutePhase.CLOSED_HELD
     else holders.remove(h.handle)
     publish()
    }
    if(synchronized(lock){holders[h.handle]!==h})connections.releasePreparedClaim(h.claim)
+   if(backendHeld&&!failed)return Outcome.Failed(failure(FailureCode.CONFLICT))
    if(h.factoryFailed)return Outcome.Failed(failure(FailureCode.AMBIGUOUS_OUTCOME))
    if(ioHeld&&!failed)return Outcome.Failed(failure(FailureCode.AMBIGUOUS_OUTCOME))
    return if(failed||h.phase==RemoteRoutePhase.CLOSE_FAILED)Outcome.Failed(failure(FailureCode.IO))else Outcome.Success(Unit)
@@ -353,7 +381,9 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
  /** Application infrastructure final release only. Atomically fence new admissions
   * only when existing real helper/file/attempt references are absent. Refusal leaves
   * original routes and raw input live; policy reopen never calls this operation. */
- internal suspend fun shutdownIfUnreferenced()=withContext(NonCancellable+Dispatchers.IO){
+ internal suspend fun shutdownIfUnreferenced(){
+  if(retirementDependency())throw RemoteRouteException(FailureCode.CONFLICT)
+  withContext(NonCancellable+Dispatchers.IO){
   synchronized(lock){
    if(opening!=0||uses.isNotEmpty()||rootOpenings.isNotEmpty()||stages.isNotEmpty()||
       holders.values.any{it.calls.isNotEmpty()||it.resources.isNotEmpty()||it.asyncResources.isNotEmpty()||it.attempts.isNotEmpty()})
@@ -361,8 +391,11 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
    closed=true
   }
   shutdown()
+  }
  }
- suspend fun shutdown()=withContext(NonCancellable+Dispatchers.IO){
+ suspend fun shutdown(){
+  if(retirementDependency())throw RemoteRouteException(FailureCode.CONFLICT)
+  withContext(NonCancellable+Dispatchers.IO){
   val all=synchronized(lock){closed=true;holders.values.toList()}
   var failed=false
   for(h in all)if(closeHolder(h) is Outcome.Failed)failed=true
@@ -371,6 +404,7 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
   if(failed||synchronized(lock){opening>0||holders.isNotEmpty()||rootOpenings.isNotEmpty()})throw RemoteRouteException(FailureCode.AMBIGUOUS_OUTCOME)
   val watch=synchronized(claimGate){claimWatch.also{claimWatch=null}}
   watch?.let{connections.releasePreparedWatch(it.watch)}
+  }
  }
  private fun protocolId(protocol:RemoteProtocol)=when(protocol){RemoteProtocol.SFTP->"sftp-v3-v1";RemoteProtocol.SMB3->"smb3-v1";RemoteProtocol.HTTPS_WEBDAV->"https-webdav-v1"}
  private fun same(h:Holder,vararg locations:Location){if(locations.any{it !is Location.Remote||it.endpoint!=h.endpoint||it.path.value.length>16384})denied(FailureCode.INVALID_INPUT)}

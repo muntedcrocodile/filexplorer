@@ -21,7 +21,7 @@ internal class ApplicationInfrastructure(
     private val rootSource:()->Path,
     private val keys:CredentialKeys,
     private val connectionFactory:suspend(ConnectionsOwner,Path,CredentialKeys)->ConnectionsOwnedOpen = {o,p,k->o.open(p,k)},
-    private val remoteFactory:(Connections)->RuntimeRemotes = {RuntimeRemotes(it)},
+    private val remoteFactory:(Connections)->RuntimeRemotes = {RuntimeRemotes.canonical(it)},
     private val privateIoRoot:(()->Path)?=null,
     private val androidContext:ApplicationPrivateContext?=null) {
     internal class Generation internal constructor(internal val owner:ApplicationInfrastructure) {
@@ -140,7 +140,9 @@ internal class ApplicationInfrastructure(
     }
     /** Explicit Application final disposition, NOT Activity/file-generation shutdown.
      * Never kills held work, retries uncertain close, or infers process death from EOF. */
-    suspend fun closeAndJoin():Outcome<Unit> = withContext(NonCancellable+Dispatchers.IO){serial.withLock{
+    suspend fun closeAndJoin():Outcome<Unit> {
+      if(runtimeRetirementDependency())return Outcome.Failed(Failure(FailureCode.CONFLICT,"Active operation cannot close original infrastructure"))
+      return withContext(NonCancellable+Dispatchers.IO){serial.withLock{
         if(phase=="CLOSED")return@withLock Outcome.Success(Unit)
         if(phase=="NEW"){phase="CLOSED";return@withLock Outcome.Success(Unit)}
         if(phase !in setOf("OPEN","WAITING_CHILDREN")||synchronized(monitor){generations.isNotEmpty()})return@withLock held()
@@ -170,5 +172,6 @@ internal class ApplicationInfrastructure(
             phase="CLOSED";Outcome.Success(Unit)
         }catch(_:Throwable){phase="HELD_CLOSE";held()}
     }}
+    }
     private fun held()=Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original infrastructure resources remain retained"))
 }

@@ -1,6 +1,10 @@
 package dev.muntedcrocodile.filexplorer.runtime
 
 import dev.muntedcrocodile.filexplorer.core.*
+import dev.muntedcrocodile.filexplorer.remote.hasRemoteRetirementDependencyOnCurrentThread
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 import dev.muntedcrocodile.filexplorer.jobs.JobPolicy
 import dev.muntedcrocodile.filexplorer.jobs.OwnedFileJournalFacts
 import dev.muntedcrocodile.filexplorer.jobs.OwnedFileJournalPhase
@@ -14,6 +18,22 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+
+/** Original runtime task's outer-owner denial marker. Normal in-service resource
+ * disposal remains permitted; this private marker concerns Application/root shutdown.
+ * Independent tasks receive no caller Job or positive service capability. */
+private class RuntimeServiceOperation:ThreadContextElement<RuntimeServiceOperation?>,
+    AbstractCoroutineContextElement(Key) {
+    companion object Key:CoroutineContext.Key<RuntimeServiceOperation>{
+        private val current=ThreadLocal<RuntimeServiceOperation?>()
+        fun onThread()=current.get()
+    }
+    override fun updateThreadContext(context:CoroutineContext)=current.get().also{current.set(this)}
+    override fun restoreThreadContext(context:CoroutineContext,oldState:RuntimeServiceOperation?){current.set(oldState)}
+}
+internal suspend fun runtimeRetirementDependency():Boolean =
+    currentCoroutineContext().negativeRetirementContext()!=EmptyCoroutineContext||currentCoroutineContext()[RuntimeServiceOperation]!=null||
+        RuntimeServiceOperation.onThread()!=null||hasRemoteRetirementDependencyOnCurrentThread()
 
 /** Configuration applies to NEW submissions. Existing journaled job guarantees never change. */
 data class RuntimeConfiguration(val jobs: JobPolicy = JobPolicy(), val editor: EditorLimits = EditorLimits(),
@@ -149,7 +169,9 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
             }
         } }
     } catch (e: CancellationException) { throw e }
-    suspend fun shutdown(): Outcome<Unit> = withContext(NonCancellable + Dispatchers.IO) { mutex.withLock {
+    suspend fun shutdown(): Outcome<Unit> {
+      if(runtimeRetirementDependency())return Outcome.Failed(Failure(FailureCode.CONFLICT,"An active operation cannot shut down its own resource owner"))
+      return withContext(NonCancellable + Dispatchers.IO) { mutex.withLock {
         val runtime = current ?: return@withLock if (custodyOnlyFailure && assembler.jobCustody?.holdsOwner() != true) {
             custodyOnlyFailure = false; mutable.value = RuntimeStatus(RuntimePhase.CLOSED); Outcome.Success(Unit)
         } else if (mutable.value.phase == RuntimePhase.FAILED) Outcome.Failed(mutable.value.failure!!) else Outcome.Success(Unit)
@@ -168,6 +190,7 @@ class ApplicationRuntimeOwner internal constructor(private val assembler: Runtim
             mutable.value = RuntimeStatus(RuntimePhase.FAILED, failure = failure); Outcome.Failed(failure)
         }
     } }
+    }
 }
 
 class ApplicationRuntime internal constructor(private val services: RuntimeServices,
@@ -182,9 +205,10 @@ class ApplicationRuntime internal constructor(private val services: RuntimeServi
      * operations. UI recreation alone does not close the owner or workspace-owned scans/jobs. */
     suspend fun <T> withServices(action: suspend RuntimeServices.() -> T): T {
         currentCoroutineContext().ensureActive()
+        val negative=currentCoroutineContext().negativeRetirementContext()
         val task = mutex.withLock {
             if (closed) throw RuntimeUnavailable()
-            operations.async { action(services) }
+            operations.async(context=negative+RuntimeServiceOperation()) { action(services) }
         }
         try { return task.await() }
         catch (failure: Throwable) { withContext(NonCancellable) { task.cancelAndJoin() }; throw failure }
@@ -193,7 +217,9 @@ class ApplicationRuntime internal constructor(private val services: RuntimeServi
         services.operations?.let { Outcome.Success(it.snapshots()) } ?: Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Operation model unavailable"))
     internal suspend fun reconcileOperationAdmission(attempt: String): Outcome<JobId> =
         services.operations?.reconcile(attempt) ?: Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Operation model unavailable"))
-    internal suspend fun shutdown() = withContext(NonCancellable + Dispatchers.IO) {
+    internal suspend fun shutdown() {
+      if(runtimeRetirementDependency())throw RuntimeUnavailable()
+      withContext(NonCancellable + Dispatchers.IO) {
         shutdownMutex.withLock {
             if (shutdownFailed) throw RuntimeUnavailable()
             if (fullyClosed) return@withLock
@@ -203,5 +229,6 @@ class ApplicationRuntime internal constructor(private val services: RuntimeServi
                 closeResources(); fullyClosed = true
             } catch (failure: Throwable) { shutdownFailed = true; throw failure }
         }
+    }
     }
 }

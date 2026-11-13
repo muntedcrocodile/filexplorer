@@ -186,6 +186,44 @@ class RuntimeRemotesTest {
  private suspend fun chosenParent(f:Fixture,p:SavedConnection):ObservedPathDirectory {
   val row=f.files.inspect(f.root(p)).ok();return ObservedPathDirectory(row.location,PathObservation.from(row))
  }
+ private class RefuseRetirement: kotlin.coroutines.AbstractCoroutineContextElement(Key),NegativeRetirementContext {
+  companion object Key:kotlin.coroutines.CoroutineContext.Key<RefuseRetirement>
+ }
+ @Test fun outerNegativeRefusesBeforeRemoteHolderCancellationOrClose()=runBlocking {fixture {f->
+  val profile=f.profile();val handle=f.remotes.connect(profile.context).ok();val client=f.clients.single()
+  withContext(RefuseRetirement()){
+   assertEquals(FailureCode.CONFLICT,(f.remotes.disconnect(handle) as Outcome.Failed).failure.code)
+   try{f.remotes.shutdown();fail("Outer owner denial") }catch(error:RemoteRouteException){assertEquals(FailureCode.CONFLICT,error.code)}
+  }
+  assertFalse(client.closed);assertEquals(0,client.closes)
+  assertEquals(RemoteRoutePhase.ACTIVE,f.remotes.states.value.getValue(handle).phase)
+  f.remotes.disconnect(handle).ok();assertEquals(1,client.closes)
+ }}
+ @Test fun ordinaryServiceActionCanDisconnectResourceWithoutClosingItsApplicationOwner()=runBlocking {fixture {f->
+  val profile=f.profile();val handle=f.remotes.connect(profile.context).ok();val client=f.clients.single()
+  val assembly=RuntimeAssembly({f.parent.resolve("outer-runtime")},{listOf(DiskBackend())},{FileJobJournal(it.resolve("host"))},keys=Keys())
+  val owner=ApplicationRuntimeOwner(assembly)
+  try{
+   val runtime=owner.open().ok()
+   runtime.withServices{f.remotes.disconnect(handle).ok()}
+   assertEquals(1,client.closes);assertEquals(RuntimePhase.OPEN,owner.state.value.phase)
+  }finally{owner.shutdown().ok()}
+ }}
+ @Test fun concreteCanonicalFactoriesUseJoinedEmptyOwnerRetirementWithoutNetwork()=runBlocking {fixture {f->
+  for(protocol in RemoteProtocol.entries){
+   val profile=f.profile(protocol);val actual=f.store.prepare(profile.id).ok()
+   try{
+    val owned=when(protocol){
+     RemoteProtocol.SFTP->OwnedRemoteBackend.canonical(SftpStorageBackend.configuredCanonical(listOf(actual.sftp!!)))
+     RemoteProtocol.SMB3->OwnedRemoteBackend.canonical(SmbStorageBackend.configuredCanonical(listOf(actual.smb!!)))
+     RemoteProtocol.HTTPS_WEBDAV->OwnedRemoteBackend.canonical(WebDavStorageBackend.configuredCanonical(listOf(actual.webDav!!)))
+    }
+    try{owned.close();fail("Canonical signal/legacy close cannot stand in for join") }catch(_:IllegalStateException){}
+    owned.closeAndJoin().ok();owned.closeAndJoin().ok()
+    assertTrue((owned.backend as OwnedIoInspection).inspectOwnedIo(1).ok().entries.isEmpty())
+   }finally{actual.close()}
+  }
+ }}
  @Test fun productionMutationGateRefusesBeforeWriterOpeningOrAttemptRegistration()=runBlocking{fixture{f->
   f.setup={it.enableOwnedWriters=true};val p=f.profile();val route=f.remotes.connect(p.context).ok()
   val port=f.remotes.backends.single{it.accepts(f.root(p))}

@@ -43,6 +43,19 @@ class RuntimeOwnerTest {
     }
     private suspend fun fixture(block: suspend (Fixture) -> Unit) { val f = Fixture(); try { withTimeout(20_000) { block(f) } } finally { f.cleanup() } }
 
+    @Test fun actualServiceTaskCannotCancelJoinItsOwnRuntimeThroughNCOrBlockingContext()=runBlocking { fixture { f->
+        val owner=f.newOwner();val runtime=owner.open().ok()
+        withTimeout(2000){runtime.withServices {
+            val denial=owner.shutdown() as Outcome.Failed;assertEquals(FailureCode.CONFLICT,denial.failure.code)
+            withContext(NonCancellable){assertEquals(FailureCode.CONFLICT,(owner.shutdown() as Outcome.Failed).failure.code)}
+            runBlocking(NonCancellable){assertEquals(FailureCode.CONFLICT,(owner.shutdown() as Outcome.Failed).failure.code)}
+            assertEquals(RuntimePhase.OPEN,owner.state.value.phase)
+            assertSame(runtime,owner.currentRuntime().ok())
+        }}
+        assertEquals(RuntimePhase.OPEN,owner.state.value.phase)
+        owner.shutdown().ok();assertEquals(RuntimePhase.CLOSED,owner.state.value.phase)
+    } }
+
     @Test fun currentRuntimeNeverAcquiresAndCannotRebindAnOldReviewAfterReopen() = runBlocking { fixture { f ->
         val owner = f.newOwner()
         assertTrue(owner.currentRuntime() is Outcome.Failed); assertFalse(Files.exists(f.root))
