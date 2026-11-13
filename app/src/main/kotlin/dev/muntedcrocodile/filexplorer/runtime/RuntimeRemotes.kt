@@ -152,11 +152,14 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
   }
  }
  private fun release(call:Call){synchronized(lock){call.h.calls.remove(call.id);publish()}}
- private suspend fun <T> held(h:Holder,probing:Boolean=false,continuation:Boolean=false,action:suspend()->T):T {
+ private suspend fun <T> held(h:Holder,probing:Boolean=false,continuation:Boolean=false,requireEffect:Boolean=false,
+  onEffectReserved:(()->Unit)?=null,onEffectAcknowledged:(()->Unit)?=null,action:suspend()->T):T {
   val caller=currentCoroutineContext()
-  val captured=when(val actual=effects.capture(h.owned)){is Outcome.Success->actual.value;is Outcome.Failed->denied(actual.failure.code)}
+  val captured=when(val actual=effects.capture(h.owned,requireEffect)){is Outcome.Success->actual.value;is Outcome.Failed->denied(actual.failure.code)}
   try{return coroutineScope{val call=acquire(h,probing,continuation);try{
-   if(captured==null)action()else captured.call(h.owned.backend){action()}
+   if(captured==null)action()
+   else if(onEffectReserved!=null)captured.call(h.owned.backend,onEffectReserved,checkNotNull(onEffectAcknowledged)){action()}
+   else captured.call(h.owned.backend){action()}
   }finally{release(call)}}}
   catch(e:CancellationException){
    // Disconnect cancels this ONE scoped call, not a long-lived durable-job worker or its
@@ -437,10 +440,12 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
  // Reserve the maximum returned raw path BEFORE an effect; never refund on failure/EOF.
  private fun attemptCost(a:RemoteMutationAttempt)=512L+16384+(a.requested as Location.Remote).path.value.length+((a.requestedParent as? Location.Remote)?.path?.value?.length?:0)+(a.rawName?.length?:0)+(a.operationId?.length?:0)
 
- private fun begin(h:Holder,verb:String,location:Location,operationId:String?=null,parent:Location?=null,rawName:String?=null):String=synchronized(lock){
-  // Until the actual per-entry reservation/ACK overload is connected, bound calls
-  // must refuse BEFORE creating an attempt, never infer no-effect from absent rows.
-  if(effects.selected())denied(FailureCode.UNSUPPORTED)
+ private fun begin(h:Holder,verb:String,location:Location,operationId:String?=null,parent:Location?=null,rawName:String?=null):String {
+  if(effects.selected())denied(FailureCode.UNSUPPORTED) // Unmigrated bound paths remain refused.
+  return recordAttempt(h,verb,location,operationId,parent,rawName)
+ }
+ private fun recordAttempt(h:Holder,verb:String,location:Location,operationId:String?,parent:Location?,rawName:String?):String=synchronized(lock){
+  check(holders[h.handle]===h)
   if(h.attempts.size>=MAX_ATTEMPTS)denied(FailureCode.UNSUPPORTED)
   if((operationId?.length?:0)>256)denied(FailureCode.INVALID_INPUT)
   if((rawName?.length?:0)>16384)denied(FailureCode.INVALID_INPUT)
@@ -451,11 +456,36 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
  private fun returned(h:Holder,id:String,location:Location?,partial:Boolean=false){synchronized(lock){
   val old=h.attempts.getValue(id);h.attempts[id]=old.copy(phase=if(partial)RemoteAttemptPhase.RETAINED_PARTIAL else RemoteAttemptPhase.RETURNED_RESULT,actual=location);publish()
  }}
+ /** These closures are private actual call references, not caller facts. The
+  * native-bound Session invokes reserved only AFTER its exact effect Entry exists. */
+ private inner class DeferredEffectAttempt(val holder:Holder,val verb:String,val location:Location,
+  val operationId:String?=null,val parent:Location?=null,val rawName:String?=null){
+  private var actual:String?=null;private var acknowledged=false
+  fun reserved()=synchronized(lock){
+   check(!acknowledged)
+   if(actual==null)actual=recordAttempt(holder,verb,location,operationId,parent,rawName)
+  }
+  fun original():String=synchronized(lock){actual?:denied(FailureCode.AMBIGUOUS_OUTCOME)}
+  fun acknowledge()=synchronized(lock){
+   if(acknowledged)return@synchronized
+   check(holders[holder.handle]===holder)
+   actual?.let{id->
+    check(holder.asyncResources.none{it is OwnedWriter&&it.belongsToAttempt(id)}){"Actual original writer still held"}
+    check(holder.attempts.remove(id)!=null)
+   }
+   acknowledged=true;publish() // actual Session full-image+typed closure ACK only; no data/stage disposal
+  }
+ }
  private suspend fun <T> mutation(location:Location,verb:String,other:List<Location> = emptyList(),operationId:String?=null,rawName:String?=null,actual:(T)->Location?,action:suspend(Holder)->Outcome<T>):Outcome<T> = result{
-  val h=choose(location);same(h,*other.toTypedArray());held(h){val attempt=begin(h,verb,location,operationId,other.firstOrNull(),rawName);when(val value=action(h)){
-   is Outcome.Failed->value // Conservatively retain unknown effect; never infer a missing address.
-   is Outcome.Success->{val address=actual(value.value);returned(h,attempt,address);address?.let{same(h,it)};value}
-  }}
+  val h=choose(location);same(h,*other.toTypedArray());val bound=effects.selected()
+  val attempt=DeferredEffectAttempt(h,verb,location,operationId,other.firstOrNull(),rawName)
+  held(h,requireEffect=bound,onEffectReserved=attempt::reserved,onEffectAcknowledged=attempt::acknowledge){
+   if(!bound)attempt.reserved()
+   when(val value=action(h)){
+    is Outcome.Failed->value // Pre-entry refusal never created an attempt; indexed effects stay held.
+    is Outcome.Success->{val address=actual(value.value);returned(h,attempt.original(),address,true);address?.let{same(h,it)};returned(h,attempt.original(),address);value}
+   }
+  }
  }
  private fun closeFailure(h:Holder){synchronized(lock){h.failure=failure(FailureCode.IO);h.phase=RemoteRoutePhase.CLOSE_FAILED;active.remove(h.endpoint,h);publish()}}
  private inner class Reader(override val holder:Holder,private val delegate:ContentReader,private val observed:Boolean=false):ContentReader,Resource {
@@ -535,6 +565,7 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
  private inner class OwnedWriter(override val holder:Holder,private val actual:ObservedPathStreamWriter,
   private val attempt:String):ObservedPathStreamWriter,AsyncResource {
   private val closeLock=Mutex();private var done=false;private var failed=false;private var joinAttempted=false
+  fun belongsToAttempt(original:String)=attempt==original
   override suspend fun write(buffer:ByteArray,offset:Int,length:Int){
    require(offset>=0&&length>=0&&offset<=buffer.size-length&&length<=65536)
    val owned=buffer.copyOfRange(offset,offset+length)
@@ -587,19 +618,20 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
    val answer:Outcome<ObservedPathStreamWriter> = result{
     val h=choose(location);same(h,*others.toTypedArray());val backend=observedBackend(h,verb,kind)
     reserveStream();reserved=true
-    held(h){
-     val attempt=begin(h,verb.name,location,operationId,others.firstOrNull(),rawName)
+    val bound=effects.selected();val deferred=DeferredEffectAttempt(h,verb.name,location,operationId,others.firstOrNull(),rawName)
+    held(h,requireEffect=bound,onEffectReserved=deferred::reserved,onEffectAcknowledged=deferred::acknowledge){
+     if(!bound)deferred.reserved()
      when(val opened=open(backend){output->
       // Actual known address is custody BEFORE callback/context validation, not permission
       // to follow it. The engine callback must see the original port's returned facts.
-      returned(h,attempt,output.location,true)
+      returned(h,deferred.original(),output.location,true)
       retain(output)
       if(output.backendId!=backend.id||output.operationId!=operationId||output.interpretation!=kind)denied(FailureCode.AMBIGUOUS_OUTCOME)
       same(h,output.location)
      }){
       is Outcome.Failed->opened
       is Outcome.Success->{
-       val writer=OwnedWriter(h,opened.value,attempt);captured=writer
+       val writer=OwnedWriter(h,opened.value,deferred.original());captured=writer
        synchronized(lock){check(holders[h.handle]===h);h.asyncResources+=writer;publish()}
        if(synchronized(lock){h.phase !in setOf(RemoteRoutePhase.ACTIVE,RemoteRoutePhase.NO_NEW_CALLS)})denied(FailureCode.DISCONNECTED)
        Outcome.Success(writer)
