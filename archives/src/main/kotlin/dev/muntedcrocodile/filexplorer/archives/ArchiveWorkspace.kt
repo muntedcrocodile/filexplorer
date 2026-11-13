@@ -2,9 +2,6 @@ package dev.muntedcrocodile.filexplorer.archives
 
 import dev.muntedcrocodile.filexplorer.core.*
 import kotlinx.coroutines.*
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import java.util.concurrent.atomic.AtomicBoolean
 
 /** Read-only FileWorkspace view of ONE explicitly opened private snapshot. Borrowed from
  * the session, not a registry that opens arbitrary Location.Archive values or nested files.
@@ -160,60 +157,56 @@ class ArchiveWorkspace private constructor(
             if (expected != null && (expected.objectToken != null || expected.revisionToken != null))
                 return@result failure(FailureCode.UNSUPPORTED, "Archive snapshot has no durable object or revision token")
             if (expected != null && expected != node.entry().evidence) return@result failure(FailureCode.CHANGED, "Archive member observations differ")
-            Outcome.Success(ownedArchiveIo {
-                val output = session.materialize(member)
-                var input: ContentReader? = null
-                try {
-                    val source = output.source()
-                    input = delegate.openRead(source.location, source.expected, 0).value()
-                    var skipped = 0L
-                    val buffer = ByteArray(65536)
-                    while (skipped < offsetBytes) {
+            val owner=session.reserveContentOwner() // Actual retained composite BEFORE dispatcher/output/opening.
+            try{
+                Outcome.Success(withContext(Dispatchers.IO){owner.call{
+                    owner.outputOpeningStarted()
+                    val output=session.materialize(member)
+                    owner.captureOutput(output){output.close();Outcome.Success(Unit)}
+                    val source=output.source()
+                    owner.inputOpeningStarted()
+                    val input=delegate.openRead(source.location,source.expected,0).value()
+                    owner.captureInput(input) // SAME actual return, before the next suspension/delivery.
+                    var skipped=0L;val buffer=ByteArray(32768)
+                    while(skipped<offsetBytes){
                         session.readerWork(0)
-                        val n = input.read(buffer, 0, session.readerAllowance(minOf(buffer.size.toLong(), offsetBytes - skipped).toInt()))
-                        if (n <= 0) reject(ArchiveCode.SOURCE_FAILED)
-                        session.readerWork(n.toLong()); skipped += n
+                        val requested=session.readerAllowance(minOf(buffer.size.toLong(),offsetBytes-skipped).toInt())
+                        val n=input.read(buffer,0,requested)
+                        if(n !in 1..requested)reject(ArchiveCode.SOURCE_FAILED)
+                        session.readerWork(n.toLong());skipped+=n
                     }
-                    MemberReader(session, input, output, member.size - offsetBytes)
-                } catch (failure: Throwable) {
-                    cleanupAfterFailure(failure) { input?.close() }
-                    cleanupAfterFailure(failure) { output.close() }
-                    throw failure
+                    owner.opened()
+                    MemberReader(session,input,owner,member.size-offsetBytes)
+                }})
+            }catch(primary:Throwable){
+                withContext(NonCancellable+Dispatchers.IO){
+                    try{if(owner.closeAndJoin() is Outcome.Failed)primary.addSuppressed(ArchiveException(ArchiveCode.UNSUPPORTED))}
+                    catch(_:Throwable){primary.addSuppressed(ArchiveException(ArchiveCode.UNSUPPORTED))}
                 }
-            })
+                throw primary
+            }
         }
     }
     private class MemberReader(
-        private val session: ArchiveSession,
-        private val input: ContentReader,
-        private val output: PrivateArchiveOutput,
-        private var remaining: Long,
-    ) : ContentReader {
-        private val closed = AtomicBoolean()
-        private val mutex = Mutex()
-        override suspend fun read(buffer: ByteArray, offset: Int, length: Int): Int = withContext(Dispatchers.IO) {
-            mutex.withLock {
-                if (closed.get()) reject(ArchiveCode.CLOSED)
-                require(offset >= 0 && length >= 0 && offset <= buffer.size - length)
-                if (length == 0) return@withLock 0
-                session.readerWork(0)
-                if (remaining == 0L) return@withLock -1
-                val n = try { input.read(buffer, offset, session.readerAllowance(minOf(length.toLong(), remaining, 65536).toInt())) }
-                    catch (e: CancellationException) { throw e }
-                    catch (_: Exception) { reject(ArchiveCode.SOURCE_FAILED) }
-                if (n <= 0) reject(ArchiveCode.SOURCE_FAILED)
-                remaining -= n; session.readerWork(n.toLong()); n
-            }
+        private val session:ArchiveSession,private val input:ContentReader,
+        private val owner:ArchiveContentOwners.Owner,private var remaining:Long,
+    ):ContentReader,AsyncContentClose {
+        override suspend fun read(buffer:ByteArray,offset:Int,length:Int):Int=owner.call{
+            require(offset>=0&&length>=0&&offset<=buffer.size-length)
+            if(length==0)return@call 0
+            session.readerWork(0)
+            if(remaining==0L)return@call -1 // Bounded member segment, not a fresh underlying EOF observation.
+            val requested=session.readerAllowance(minOf(length.toLong(),remaining,32768).toInt())
+            val n=try{input.read(buffer,offset,requested)}catch(cancel:CancellationException){throw cancel}
+                catch(_:Exception){reject(ArchiveCode.SOURCE_FAILED)}
+            if(n !in 1..requested)reject(ArchiveCode.SOURCE_FAILED)
+            remaining-=n;session.readerWork(n.toLong());n
         }
-        private var inputReleased = false
-        private var outputReleased = false
-        @Synchronized override fun close() {
-            closed.set(true)
-            var failed = false
-            if (!inputReleased) try { input.close(); inputReleased = true } catch (_: Exception) { failed = true }
-            if (!outputReleased) try { output.close(); outputReleased = true } catch (_: Exception) { failed = true }
-            // A failed close remains retryable; never turn retained cleanup into a successful no-op.
-            if (failed) reject(ArchiveCode.UNSUPPORTED)
+        override fun abort()=owner.abort()
+        override suspend fun closeAndJoin():Outcome<Unit> = owner.closeAndJoin() // Issuer guard sees ORIGINAL context.
+        override fun close(){
+            if(owner.isClosed())return
+            owner.abort();reject(ArchiveCode.UNSUPPORTED) // Signal only; never block Main or fake joined closure.
         }
     }
     override suspend fun submit(request: OperationRequest): Outcome<JobId> {

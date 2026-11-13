@@ -49,11 +49,14 @@ class ArchiveSession internal constructor(private val workspace:FileWorkspace,pr
  val acquisitionChain:List<ArchiveAcquisition> get()=acquisitions.toList()
  private var displayContainer=container
  val container:Location get()=displayContainer
- private val mutex=Mutex();@Volatile private var closed=false
+ private val mutex=Mutex();@Volatile private var closed=false;@Volatile private var closing=false
+ private val contentOwners=ArchiveContentOwners();private val cleanupLock=Any();private var cleanupFailed=false
+ internal fun reserveContentOwner()=contentOwners.reserve()
+ fun inspectContentOwners(limit:Int=100)=contentOwners.inspect(limit)
  private var indexed=listOf<ArchiveMember>();private var expanded=0L;private var expandedPoisoned=false
  private val indexKeys=java.util.TreeMap<String,Boolean>();private var declaredTotal=0L
  private val compressed=Files.size(file)
- private fun check(operation:Budget=budget){if(closed)reject(ArchiveCode.CLOSED);operation.check()}
+ private fun check(operation:Budget=budget){if(closed||closing)reject(ArchiveCode.CLOSED);operation.check()}
  private fun add(rows:MutableList<ArchiveMember>,name:String,dir:Boolean,size:Long,supported:Boolean,mode:Metadata<PosixMode> = unknown(),modified:Metadata<java.time.Instant> = unknown()) {
   check();safeName(name,budget.limits)
   if((!dir&&name.endsWith('/'))||(dir&&size!=0L))reject(ArchiveCode.UNSAFE)
@@ -190,8 +193,8 @@ class ArchiveSession internal constructor(private val workspace:FileWorkspace,pr
   ArchiveWorkspace.build(this@ArchiveSession,workspace,indexed,operation)
  } }
  internal suspend fun validateOpen()=mutex.withLock {currentCoroutineContext().ensureActive();check()}
- // Delivered readers own their separate output even after session close, but still charge
- // this snapshot's deadline/work budget. No additional archive decode occurs while reading.
+ // Delivered readers own their output, and pending/failed composites block snapshot
+ // disposal. Budget reads remain accounted until their actual task has settled.
  internal suspend fun readerAllowance(wanted:Int)=mutex.withLock {currentCoroutineContext().ensureActive();budget.reserveRead(wanted)}
  internal suspend fun readerWork(bytes:Long)=mutex.withLock {currentCoroutineContext().ensureActive();budget.check(bytes)}
  suspend fun list(emit:suspend(ArchiveMember)->Unit)=mutex.withLock {val operation=budget.forOperation(currentCoroutineContext()[Job]);check(operation);for(member in indexed){check(operation);emit(member)}}
@@ -244,7 +247,18 @@ class ArchiveSession internal constructor(private val workspace:FileWorkspace,pr
   }finally{pass?.fill('\u0000')}
  }
 
- override fun close(){closed=true;password?.fill('\u0000');CacheQuota.remove(directory)}
+ override fun close(){
+  if(closed)return
+  closing=true;contentOwners.stop() // Foreign input abort signals run outside the session mutex.
+  contentOwners.requireQuiescent()
+  if(!mutex.tryLock())reject(ArchiveCode.UNSUPPORTED) // A synchronous caller must not join active codec work.
+  try{synchronized(cleanupLock){
+   if(closed)return
+   if(cleanupFailed)reject(ArchiveCode.UNSUPPORTED)
+   try{CacheQuota.remove(directory);password?.fill('\u0000');closed=true}
+   catch(failure:Throwable){cleanupFailed=true;throw failure} // Never replay ambiguous private disposal.
+  }}finally{mutex.unlock()}
+ }
  override fun toString()="ArchiveSession([private snapshot])"
 }
 

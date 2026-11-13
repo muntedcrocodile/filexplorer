@@ -3,6 +3,8 @@ package dev.muntedcrocodile.filexplorer.archives
 import dev.muntedcrocodile.filexplorer.core.*
 import dev.muntedcrocodile.filexplorer.storage.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.junit.*
 import org.junit.Assert.*
 import java.nio.file.*
@@ -27,10 +29,22 @@ internal class DiskWorkspace:FileWorkspace by BackendFileWorkspace(BackendRegist
  override suspend fun openRead(location:Location,expected:ObjectEvidence?,offsetBytes:Long):Outcome<ContentReader> {
   lastExpected=expected;reads++
   if(expected!=null&&(inspect(location) as Outcome.Success).value.evidence!=expected)return Outcome.Failed(Failure(FailureCode.CHANGED,"Fixture changed"))
-  val input=Files.newInputStream(path(location));input.skip(offsetBytes)
-  return Outcome.Success(object:ContentReader {
-   override suspend fun read(buffer:ByteArray,offset:Int,length:Int)=input.read(buffer,offset,length)
-   override fun close()=input.close()
+  val input=java.nio.channels.FileChannel.open(path(location));input.position(offsetBytes)
+  return Outcome.Success(object:ContentReader,AsyncContentClose {
+   private val calls=Mutex();private val stopped=java.util.concurrent.atomic.AtomicBoolean()
+   private var attempted=false;private var failure:Failure?=null
+   override suspend fun read(buffer:ByteArray,offset:Int,length:Int)=calls.withLock{
+    check(!stopped.get());input.read(java.nio.ByteBuffer.wrap(buffer,offset,length))
+   }
+   override fun abort(){stopped.set(true)}
+   override suspend fun closeAndJoin():Outcome<Unit> = withContext(NonCancellable+Dispatchers.IO){calls.withLock{
+    stopped.set(true);failure?.let{return@withLock Outcome.Failed(it)}
+    if(!attempted){attempted=true;try{input.close()}catch(_:Exception){
+     val reason=Failure(FailureCode.IO,"Actual fixture channel close failed");failure=reason;return@withLock Outcome.Failed(reason)
+    }}
+    Outcome.Success(Unit) // Actual synchronous channel close after every real mutex-serialized read; no detached tasks.
+   }}
+   override fun close(){runBlocking{when(val result=closeAndJoin()){is Outcome.Success->Unit;is Outcome.Failed->throw ContentCloseException(result.failure)}}}
   })
  }
  suspend fun source(path:Path):SourceObject {val l=Location.Local(AbsolutePath(path.toString()));return SourceObject(l,(inspect(l) as Outcome.Success).value.evidence)}

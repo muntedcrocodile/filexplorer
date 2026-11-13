@@ -32,7 +32,7 @@ class ArchiveWorkspaceTest {
     }
     private fun <T> success(result: Outcome<T>): T = (result as Outcome.Success).value
     private fun failed(result: Outcome<*>) = (result as Outcome.Failed).failure.code
-    private suspend fun bytes(reader: ContentReader): ByteArray = reader.use {
+    private suspend fun bytes(reader: ContentReader): ByteArray = reader.useContent({actual->withContext(NonCancellable+Dispatchers.IO){actual.closeContent()}}) {
         val out = java.io.ByteArrayOutputStream(); val buffer = ByteArray(100000)
         while (true) { val n = it.read(buffer); if (n < 0) break; assertTrue(n in 1..65536); out.write(buffer, 0, n) }
         out.toByteArray()
@@ -118,11 +118,11 @@ class ArchiveWorkspaceTest {
         assertEquals(FailureCode.CHANGED, failed(w.openRead(entry.location, entry.evidence.copy(sizeBytes = Metadata.Reported(999)))))
         for (offset in listOf(-1L, Long.MAX_VALUE)) assertEquals(FailureCode.INVALID_INPUT, failed(w.openRead(entry.location, null, offset)))
         assertEquals(baseline, paths())
-        success(w.openRead(entry.location, entry.evidence, entry.metadata.sizeBytes.valueOrNull()!!)).use { assertEquals(-1, it.read(ByteArray(1))) }
+        success(w.openRead(entry.location, entry.evidence, entry.metadata.sizeBytes.valueOrNull()!!)).useContent({it.closeContent()}) { assertEquals(-1, it.read(ByteArray(1))) }
         val reader = success(w.openRead(entry.location, entry.evidence, 7))
-        session.close()
-        assertEquals("member bytes", String(bytes(reader)))
-        reader.close(); assertTrue(paths().isEmpty())
+        val offsetBytes=ByteArray(12);assertEquals(12,reader.read(offsetBytes));assertEquals("member bytes",String(offsetBytes))
+        try{session.close();fail("Active actual reader must block snapshot disposal")}catch(e:ArchiveException){assertEquals(ArchiveCode.UNSUPPORTED,e.code)}
+        reader.closeContent();session.close();assertTrue(paths().isEmpty())
         assertEquals(FailureCode.DISCONNECTED, failed(w.inspect(entry.location)))
         assertEquals(FailureCode.DISCONNECTED, failed(w.openRead(entry.location, null)))
     }
@@ -148,21 +148,27 @@ class ArchiveWorkspaceTest {
             override suspend fun openRead(location: Location, expected: ObjectEvidence?, offsetBytes: Long): Outcome<ContentReader> {
                 val actual = success(delegate.openRead(location, expected, offsetBytes))
                 if (location !is Location.Local || !location.navigationPath.value.endsWith("/file")) return Outcome.Success(actual)
-                return Outcome.Success(object : ContentReader {
+                return Outcome.Success(object : ContentReader,AsyncContentClose {
+                    private var closed=false
                     override suspend fun read(buffer: ByteArray, offset: Int, length: Int): Int { entered.complete(Unit); release.await(); return actual.read(buffer, offset, length) }
-                    override fun close() { closes++; actual.close() }
+                    override fun abort(){(actual as AsyncContentClose).abort()}
+                    override suspend fun closeAndJoin():Outcome<Unit>{
+                        if(!closed){closes++;val result=(actual as AsyncContentClose).closeAndJoin();if(result is Outcome.Failed)return result;closed=true}
+                        return Outcome.Success(Unit)
+                    }
+                    override fun close(){actual.close()}
                 })
             }
         }
         ArchiveService(blocked, cache).open(source.location, source.expected, ArchiveFormat.ZIP, ArchiveConsent.EXPLICIT_STAGING).use { session ->
             val w = session.workspace(); val entry = listing(w, w.root).single(); val baseline = paths()
             val dispatcher = DeliveryDispatcher(); var delivered = false
-            val job = launch(dispatcher) { success(w.openRead(entry.location, entry.evidence, 1)).use { delivered = true } }
+            val job = launch(dispatcher) { success(w.openRead(entry.location, entry.evidence, 1)).useContent({it.closeContent()}) { delivered = true } }
             dispatcher.untilEntered(entered); release.complete(Unit)
             val delivery = dispatcher.next(); assertEquals(baseline.size + 1, paths().size)
             job.cancel(); delivery.run(); dispatcher.finish(job)
             assertFalse(delivered); assertEquals(1, closes); assertEquals(baseline, paths())
-            success(w.openRead(entry.location, entry.evidence)).close(); assertEquals(2, closes)
+            success(w.openRead(entry.location, entry.evidence)).closeContent(); assertEquals(2, closes)
         }
     }
     @Test fun explicitNestedFacadeRetainsContainerChainAndArchiveRootBoundary() = runBlocking<Unit> {
