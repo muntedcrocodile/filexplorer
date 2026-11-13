@@ -150,6 +150,17 @@ class PrivateArchiveTreeProducer internal constructor(internal val namespace:Pri
         }
         return Collections.unmodifiableList(result).also{actualPlan=it;planAddressBytes=total}
     }
+    internal fun planNode(token:Any):ManagedTreePlanNode {
+        val index=when(token){
+            is PrivateArchiveTreeFile->{require(filesByNode[token.node]===token && token.producer===this);token.node}
+            is PrivateArchiveTreeDirectory->{require(directories.containsKey(token)&&token.producer===this);token.node}
+            else->error("Foreign TREE token")}
+        val m=checkNotNull(actualManifest);requireManifestForFreeze(m)
+        return (actualPlan?:planNodes(8L*1024*1024))[index]
+    }
+    internal fun currentEntry(node:ManagedTreePlanNode,stat:PrivateIoStat):DirectoryEntry =
+        if(node.directory!=null)heldTreeDirectoryEntry(node.source.location as Location.Local,stat,namespace.context.bootId)
+        else heldEntry(node.source.location as Location.Local,stat,namespace.context.bootId,"android-local-v1")
     internal fun source(file:PrivateArchiveTreeFile):SourceObject {
         require(filesByNode[file.node]===file && file.producer===this)
         val m=checkNotNull(actualManifest);requireManifest(m)

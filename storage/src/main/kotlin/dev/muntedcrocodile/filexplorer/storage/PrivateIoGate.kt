@@ -456,6 +456,7 @@ internal object NativePrivateIo {
     external fun managedFreeze0(session: Long, producer: Long, consumer: Long): Int
     external fun treeValidateHash0(slot:Long,digest:ByteArray):Int
     external fun treeWork0(node:Int):Int
+    external fun treeInspectCurrent0(session:Long,slot:Long,node:Int):Int
     external fun treeFutureFreeze0(session:Long,consumer:Long,neverClaimed:Boolean):Int
     external fun treeRemove0(session:Long,consumer:Long,slot:Long,node:Int):Int
     external fun treeRetire0(session:Long,consumer:Long):Int

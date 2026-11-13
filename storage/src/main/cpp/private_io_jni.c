@@ -777,3 +777,9 @@ JNIEXPORT jint JNICALL JNI(treeRetire0)(JNIEnv *env,jobject self,jlong session,j
   if(!error){gate.tree_count=0;gate.tree_frozen=0;memset(tree_permits,0,sizeof(tree_permits));tree_catalog.consumer=0;tree_catalog.claim_attempted=0;tree_catalog.cap=0;tree_catalog.reserved=0;tree_catalog.frozen=0;}}
  pthread_mutex_unlock(&bridge);return error;
 }
+
+JNIEXPORT jint JNICALL JNI(treeInspectCurrent0)(JNIEnv *env,jobject self,jlong session,jlong slot,jint node){
+ (void)env;(void)self;pthread_mutex_lock(&bridge);struct fx_private_lease *l=find(slot),*a=find(tree_catalog.anchor);int error=EACCES;
+ if(tree_catalog_valid(session)&&l&&a){error=fx_private_tree_inspect(&gate,l,a,node,2);}
+ pthread_mutex_unlock(&bridge);return error;
+}

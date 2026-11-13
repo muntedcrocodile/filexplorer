@@ -11,6 +11,7 @@ class ManagedTreeCatalogSession private constructor(internal val managed:Managed
     private val catalog:Any,internal val namespace:PrivateArchiveTreeNamespace) {
     internal var native=0L;private set
     private var consumer:ManagedTreeConsumer?=null
+    private val inspections=IdentityHashMap<ManagedTreeNodeInspection,Unit>()
     private enum class ClaimState { NEW, OPENING, CLAIMED, UNKNOWN }
     private var claimState=ClaimState.NEW
     private var frozenForDisposition=false
@@ -42,6 +43,21 @@ class ManagedTreeCatalogSession private constructor(internal val managed:Managed
     }catch(cancel:java.util.concurrent.CancellationException){throw cancel}
      catch(f:StorageFailure){Outcome.Failed(f.failure)}
      catch(_:Exception){Outcome.Failed(Failure(FailureCode.IO,"Original TREE manifest inspection unavailable"))}
+    fun inspectNode(actualCatalog:Any,producer:PrivateArchiveTreeProducer,manifest:PrivateArchiveTreeManifest,file:PrivateArchiveTreeFile):Outcome<DirectoryEntry> =
+        inspectNodeOwned(actualCatalog,producer,manifest,file)
+    fun inspectNode(actualCatalog:Any,producer:PrivateArchiveTreeProducer,manifest:PrivateArchiveTreeManifest,directory:PrivateArchiveTreeDirectory):Outcome<DirectoryEntry> =
+        inspectNodeOwned(actualCatalog,producer,manifest,directory)
+    internal fun inspectNodeOwned(actualCatalog:Any,p:PrivateArchiveTreeProducer,m:PrivateArchiveTreeManifest,token:Any,closeActual:(Long)->Int=NativePrivateIo::closeSlot0):Outcome<DirectoryEntry> {
+        val owner=try{synchronized(namespace.member.gate.monitor){
+            require(actualCatalog===catalog);namespace.requireProducer(p);p.requireManifestForFreeze(m)
+            namespace.member.gate.usable();require(inspections.size<64)
+            ManagedTreeNodeInspection(this,p,p.planNode(token),closeActual).also{inspections[it]=Unit} // BEFORE ANY metadata/FD.
+        }}catch(cancel:CancellationException){throw cancel}catch(_:Exception){return Outcome.Failed(Failure(FailureCode.IO,"Original TREE inspection unavailable"))}
+        return owner.inspect()
+    }
+    internal fun retireInspection(actual:ManagedTreeNodeInspection)=synchronized(namespace.member.gate.monitor){check(inspections.remove(actual)!=null);Unit}
+    fun inspectNodeOpenings(limit:Int=32):List<ManagedTreeNodeInspectionSnapshot> = synchronized(namespace.member.gate.monitor){
+        require(limit in 1..64);java.util.Collections.unmodifiableList(inspections.keys.take(limit).map{it.snapshot()})}
     fun claim(actualCatalog:Any,claimTicket:Any,producer:PrivateArchiveTreeProducer,manifest:PrivateArchiveTreeManifest,
         aggregateMaxBytes:Long,retain:(ManagedTreeConsumer)->Unit):ManagedTreeConsumer {
         require(aggregateMaxBytes>0)

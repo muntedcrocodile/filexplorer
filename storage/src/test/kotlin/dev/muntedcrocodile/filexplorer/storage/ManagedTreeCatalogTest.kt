@@ -8,7 +8,7 @@ import java.nio.file.Files
  * postcommit call site ONLY, never production schema13 or job-scope join proof. */
 class ManagedTreeCatalogTest {
  private fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error(failure.message)}
- private suspend fun fixture(action:suspend(ManagedTreeCatalogSession,Any,PrivateArchiveTreeProducer,PrivateArchiveTreeManifest,PrivateArchiveTreeFile,FileWorkspace,PrivateIoGate)->Unit){
+ private suspend fun fixture(empty:Boolean=false,action:suspend(ManagedTreeCatalogSession,Any,PrivateArchiveTreeProducer,PrivateArchiveTreeManifest,PrivateArchiveTreeFile,FileWorkspace,PrivateIoGate)->Unit){
   val root=Files.createTempDirectory("managed-tree-");val gate=PrivateIoGate.open{};val base=gate.enrollRoot(root){}
   val journal=base.child("journal",true){};val tree=base.child("tree-slot",true){}
   val jl=journal.claimFile("owner.lock",PrivateIoFilePurpose.OWNER_LOCK){};val tl=tree.claimFile("owner.lock",PrivateIoFilePurpose.OWNER_LOCK){}
@@ -19,7 +19,7 @@ class ManagedTreeCatalogTest {
   val routes=LocalPrivateReadRouter.create(gate,context);routes.register(managed);routes.register(ns)
   val files=BackendFileWorkspace(BackendRegistry(listOf(LocalStorageBackend.configuredPrivateOnly(gate,context,routes))))
   val p=ns.begin("output",PrivateArchiveTreeBounds(maxNameBytes=10000,maxTotalBytes=100,deadlineNanos=System.nanoTime()+60000000000)){}
-  val d=p.directory(p.root,"界"){};val w=p.file(d,".data",3){};w.write(byteArrayOf(1,2,3));val f=w.sealAndClose{};val m=p.sealManifest{}.ok()
+  val d=p.directory(p.root,"界"){};if(empty)p.directory(p.root,"empty"){};val w=p.file(d,".data",3){};w.write(byteArrayOf(1,2,3));val f=w.sealAndClose{};val m=p.sealManifest{}.ok()
   try{action(session,catalog,p,m,f,files,gate)}finally{
    p.freezeAndJoin().ok();gate.closeAndJoin().ok()
    Files.walk(root).use{it.sorted(Comparator.reverseOrder()).forEach(Files::delete)}
@@ -78,5 +78,17 @@ class ManagedTreeCatalogTest {
   val grant=consumer.readIntent(c,claim,f,Any(),4);assertEquals(nodes[2].source,grant.request.source)
   lateinit var r:OwnedStrictRead;files.openReadPrivateStrict(grant.request,grant.admission){r=it}.ok()
   assertEquals(3,r.read(ByteArray(4)));consumer.settleRead(r).ok();consumer.freezeAndJoin().ok()
+ }}
+ @Test fun currentNodeMetadataMatchesOriginalAndEmptyDirectoryAdditionIsChangedNotRefreshed()=runBlocking{fixture(empty=true){s,c,p,m,f,_,gate->
+  val plan=s.inspectManifest(c,p,m).ok();val empty=plan.single{it.entry.rawName=="empty"}
+  val before=gate.snapshot().ownedResources
+  assertEquals(empty.source.expected,s.inspectNode(c,p,m,empty.directory!!).ok().evidence)
+  val file=plan.single{it.file===f};assertEquals(file.source.expected,s.inspectNode(c,p,m,f).ok().evidence)
+  assertTrue(s.inspectNodeOpenings().isEmpty());assertEquals(before,gate.snapshot().ownedResources)
+  Files.write(java.nio.file.Path.of((empty.source.location as Location.Local).navigationPath.value).resolve("extra"),byteArrayOf(9))
+  val changed=s.inspectNode(c,p,m,empty.directory!!);assertTrue(changed is Outcome.Failed)
+  assertEquals(FailureCode.CHANGED,(changed as Outcome.Failed).failure.code)
+  assertEquals(empty.source.expected,s.inspectManifest(c,p,m).ok().single{it.index==empty.index}.source.expected)
+  assertTrue(s.inspectNodeOpenings().isEmpty());assertEquals(before,gate.snapshot().ownedResources)
  }}
 }
