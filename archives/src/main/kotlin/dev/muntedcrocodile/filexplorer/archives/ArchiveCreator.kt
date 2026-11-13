@@ -26,6 +26,10 @@ class ArchiveCreator private constructor(private val workspace:FileWorkspace,pri
   retain:(PrivateArchiveOutput)->Unit):PrivateArchiveOutput = (native?:reject(ArchiveCode.UNSUPPORTED)).create(inputs,format,outputName,consent,password,retain)
  suspend fun create(inputs:List<CreationSource>,format:ArchiveFormat,outputName:String,consent:ArchiveConsent,password:CharArray?=null):PrivateArchiveOutput {
   if(native!=null){
+   // Caller collections can execute arbitrary iteration code. Own the chosen
+   // password first, exactly as createOwned does, and erase it on freeze failure.
+   val pass=ownedPassword(password)
+   try{
    val frozen=ArrayList<CreationReadSource>();val iterator=inputs.iterator()
    while(iterator.hasNext()){
     if(frozen.size>=limits.entries)reject(ArchiveCode.LIMIT)
@@ -33,7 +37,8 @@ class ArchiveCreator private constructor(private val workspace:FileWorkspace,pri
     val request=try{StrictReadRequest(input.source,limits.memberBytes+1).owned()}catch(_:IllegalArgumentException){reject(ArchiveCode.UNSUPPORTED)}
     frozen+=CreationReadSource.Strict(input.rawName,request)
    }
-   return native.create(frozen,format,outputName,consent,password){}
+   return native.create(frozen,format,outputName,consent,pass){}
+   }finally{pass?.fill('\u0000')}
   }
   // Snapshot bounded caller data before the first suspension/dispatch. Validation and all
   // later source IO use these same immutable elements, never the caller's mutable list.

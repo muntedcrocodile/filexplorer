@@ -145,4 +145,28 @@ class NativeArchiveCreatorTest {
             (output as AsyncContentClose).closeAndJoin().ok();creator.quiesceNativeOutputs().ok();f.teardown()
         }catch(error:Throwable){f.teardown(false);throw error}finally{pass.fill('\u0000')}
     }
+    @Test fun strongCompatibilityEntryOwnsPasswordBeforeFreezingCallerInputs()=runBlocking {
+        val f=ArchiveSourcesTest().Fixture(byteArrayOf());val data=byteArrayOf(21,34)
+        val pass="FixtureOnly".toCharArray()
+        try{
+            val producer=f.sourceNamespace.createArchiveOutput("input",data.size.toLong(),1024){}
+            producer.write(data);val source=producer.seal().source
+            val files=object:FileWorkspace by f.files{
+                override suspend fun openReadStrict(request:StrictReadRequest,retain:(OwnedStrictRead)->Unit):Outcome<Unit>{
+                    require(request.source==source)
+                    return f.files.openReadPrivateStrict(request,producer.borrowReadAdmission(request.maxObservedBytes),retain)
+                }
+            }
+            val foreign=object:AbstractList<CreationSource>(){
+                override val size=1
+                override fun get(index:Int):CreationSource{require(index==0);pass.fill('x');return CreationSource("dir/雪.txt",source)}
+            }
+            val creator=ArchiveCreator(files,f.pool,ArchiveLimits(memberBytes=256,expandedBytes=1024,compressedBytes=1024*1024,cacheBytes=1024*1024))
+            val output=creator.create(foreign,ArchiveFormat.ZIP,"strong-choice.zip",ArchiveConsent.EXPLICIT_STAGING,pass)
+            assertTrue(pass.all{it=='x'})
+            val chosen="FixtureOnly".toCharArray()
+            try{assertArrayEquals(data,decode(f.bytes(f.captures.single().first),ArchiveFormat.ZIP,chosen))}finally{chosen.fill('\u0000')}
+            (output as AsyncContentClose).closeAndJoin().ok();creator.quiesceNativeOutputs().ok();producer.dispose{}.ok();f.teardown()
+        }catch(error:Throwable){f.teardown(false);throw error}finally{pass.fill('\u0000')}
+    }
 }
