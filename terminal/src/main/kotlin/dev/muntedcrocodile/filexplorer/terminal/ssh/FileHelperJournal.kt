@@ -195,14 +195,19 @@ internal sealed interface HelperJournalOpenResult {
  * Host fixtures use this SAME resource owner, never an ephemeral throwing factory. */
 internal class HelperJournalOpeningOwner private constructor(private val fixture:Boolean,
     private val channels:(Path,Set<OpenOption>,java.nio.file.attribute.FileAttribute<*>?)->FileChannel,
-    private val fault:(FileHelperJournal.CommitPoint)->Unit) {
+    private val fault:(FileHelperJournal.CommitPoint)->Unit,
+    private val modeClaims:HelperJournalModeClaims) {
     private val lock=Any();private val openings=linkedMapOf<Path,HelperJournalOpening>();private var serial=0L
     fun open(parent:Path):HelperJournalOpenResult {
         val key=parent.toAbsolutePath().normalize()
         val opening=synchronized(lock){
             openings[key]?.let{return HelperJournalOpenResult.Held(it.snapshot())}
             if(openings.size>=8)return HelperJournalOpenResult.RefusedNoAllocation("Helper opening custody capacity")
-            HelperJournalOpening(++serial,channels).also{openings[key]=it}
+            HelperJournalOpening(++serial,channels,modeClaims).also{openings[key]=it}
+        }
+        if(!opening.reserveLegacyMode()){
+            synchronized(lock){check(openings.remove(key)===opening)}
+            return HelperJournalOpenResult.RefusedNoAllocation("Original helper journal mode remains held")
         }
         return try {
             val journal=FileHelperJournal(key,opening,fixture,fault)
@@ -212,9 +217,9 @@ internal class HelperJournalOpeningOwner private constructor(private val fixture
     fun inspection():List<HelperJournalOpeningSnapshot>{val list=synchronized(lock){openings.values.toList()};return list.map{it.snapshot()}}
     internal fun fixturePrimaryFailures():List<Throwable>{check(fixture);val list=synchronized(lock){openings.values.toList()};return list.mapNotNull{it.primaryFailure()}}
     companion object {
-        fun application()=HelperJournalOpeningOwner(false,::nativeChannel,{})
+        fun application()=HelperJournalOpeningOwner(false,::nativeChannel,{},HelperJournalModeClaims.process)
         fun fixture(channels:(Path,Set<OpenOption>,java.nio.file.attribute.FileAttribute<*>?)->FileChannel=::nativeChannel,
-            fault:(FileHelperJournal.CommitPoint)->Unit={}):HelperJournalOpeningOwner=HelperJournalOpeningOwner(true,channels,fault)
+            fault:(FileHelperJournal.CommitPoint)->Unit={},modeClaims:HelperJournalModeClaims=HelperJournalModeClaims()):HelperJournalOpeningOwner=HelperJournalOpeningOwner(true,channels,fault,modeClaims)
         private fun nativeChannel(path:Path,options:Set<OpenOption>,attribute:java.nio.file.attribute.FileAttribute<*>?):FileChannel=
             if(attribute==null)FileChannel.open(path,options) else FileChannel.open(path,options,attribute)
     }
@@ -223,7 +228,8 @@ internal class HelperJournalOpeningOwner private constructor(private val fixture
  * No isOpen/isValid/no-op retry upgrades confirmation. A post-effect failure may already
  * have released kernel exclusion: logical ownership remains HELD, not a kernel-lock claim. */
 internal class HelperJournalOpening(private val id:Long,
-    private val channels:(Path,Set<OpenOption>,java.nio.file.attribute.FileAttribute<*>?)->FileChannel) {
+    private val channels:(Path,Set<OpenOption>,java.nio.file.attribute.FileAttribute<*>?)->FileChannel,
+    private val modeClaims:HelperJournalModeClaims) {
     internal class Resource(val main:Boolean,val isLock:Boolean=false) {
         var actual:Any?=null;var close:(()->Unit)?=null;var state=0 //0 reserved/open,1 closing,2 confirmed,3 unconfirmed
         var failure:Throwable?=null
@@ -231,6 +237,12 @@ internal class HelperJournalOpening(private val id:Long,
     private val gate=Any();private val resources=mutableListOf<Resource>()
     private var primary:Throwable?=null;private var published=false;private var released=false
     private var actualJournal:FileHelperJournal?=null
+    private var modeHeld=false
+    fun reserveLegacyMode():Boolean {
+        if(!modeClaims.reserveLegacy(this))return false
+        synchronized(gate){check(!modeHeld&&!released&&resources.isEmpty());modeHeld=true}
+        return true
+    }
     fun attach(actual:FileHelperJournal){synchronized(gate){check(actualJournal==null);actualJournal=actual}}
     private fun reserve(main:Boolean,isLock:Boolean=false):Resource=synchronized(gate){
         if(released||resources.size>=16)throw IOException("Helper resource custody capacity")
@@ -279,6 +291,8 @@ internal class HelperJournalOpening(private val id:Long,
         for(r in locks)if(!closeOnce(r))return false
         val channels=synchronized(gate){resources.filter{it.main&&!it.isLock}}
         for(r in channels)if(!closeOnce(r))return false
-        synchronized(gate){released=true};return true
+        val releaseMode=synchronized(gate){released=true;modeHeld.also{modeHeld=false}}
+        if(releaseMode)modeClaims.releaseLegacy(this)
+        return true
     }
 }
