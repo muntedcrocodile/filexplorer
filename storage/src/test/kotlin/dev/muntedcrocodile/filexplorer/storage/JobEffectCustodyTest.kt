@@ -1,0 +1,153 @@
+package dev.muntedcrocodile.filexplorer.storage
+
+import dev.muntedcrocodile.filexplorer.core.*
+import kotlinx.coroutines.*
+import org.junit.Assert.*
+import org.junit.Test
+import java.nio.channels.FileChannel
+import java.nio.file.Files
+import java.nio.file.StandardOpenOption
+
+/** Actual native member/owner binding, host channel/tasks and controlled publication.
+ * The publication lambda here is NOT a genuine job-journal durability proof. */
+class JobEffectCustodyTest{
+ private inner class Fixture{
+  val root=Files.createTempDirectory("job-effect-binding-")
+  val gate=PrivateIoGate.open{}
+  val member=gate.enrollRoot(root){}
+  val lock=member.claimFile("owner.lock",PrivateIoFilePurpose.OWNER_LOCK){}
+  val store=Any();val binding=member.bindStore(lock,store);val issuer=Any()
+  lateinit var retained:JobEffectSession
+  val session=JobEffectSession.open(member,binding,store,issuer){retained=it}
+  val backend=object:StorageBackend by LocalStorageBackend(){override val id="effect-test"
+   override fun accepts(location:Location)=true
+   override suspend fun inspect(location:Location):Outcome<DirectoryEntry> = Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"No protocol"))
+   override suspend fun capabilities(location:Location):Outcome<LocationCapabilities> = Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"No protocol"))
+   override suspend fun parent(location:Location):Outcome<ParentNavigation> = Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"No protocol"))
+   override suspend fun list(location:Location,emit:suspend(ListingEvent)->Unit):Outcome<Unit> = Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"No protocol"))
+  }
+  val membership=session.registerBackend(backend)
+  val endpoint=RemoteEndpoint(EndpointId("effect-endpoint"),RemoteProtocol.SFTP,"host",22)
+  val address=Location.Remote(endpoint,AbsolutePath("/chosen"))
+  val request=JobRemoteIoRequest("CREATE",address,rawName="Unicode café",creationKind=CreationKind.EMPTY_FILE)
+  val registry=OwnedIoRegistry(backend.id)
+  private val slots=java.util.IdentityHashMap<JobEffectEntry,OwnedIoRegistry.Slot>()
+  private val phases=java.util.IdentityHashMap<OwnedIoRegistry.Slot,ObservedReadState>()
+  fun reserve(captured:CapturedJobEffectUse,ack:()->Unit):JobEffectEntry{
+   val slot=registry.reserve(OwnedIoOperation.WRITER_PREFLIGHT).ok()
+   phases[slot]=ObservedReadState.OPEN
+   registry.attach(slot){OwnedIoCustodyFact(slot.id,backend.id,OwnedIoOperation.WRITER_PREFLIGHT,null,null,null,null,address,phases[slot]!!,null)}
+   return captured.reserve(backend,slot,request,ack).also{slots[it]=slot}
+  }
+  fun retire(entry:JobEffectEntry){val slot=checkNotNull(slots[entry]);phases[slot]=ObservedReadState.CLOSED;entry.localRetirementConfirmed(registry.closedWithReceipt(slot))}
+  init{assertSame(retained,session);membership.bindRegistry(backend,registry);session.start(issuer)}
+  fun close(){lock.close();gate.closeAndJoinForTest();root.toFile().deleteRecursively()}
+ }
+ private fun PrivateIoGate.closeAndJoinForTest()=runBlocking{assertTrue(closeAndJoin() is Outcome.Success)}
+ private suspend fun Fixture.unit(action:suspend(JobEffectUse)->Unit):Pair<JobEffectUse,Job>{
+  lateinit var use:JobEffectUse;lateinit var scope:Job
+  coroutineScope{scope=currentCoroutineContext()[Job]!!;use=session.begin(issuer,Any(),JobId("job"),ItemId("item"),scope);withContext(use){action(use)}}
+  return use to scope
+ }
+ private fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error(failure.toString())}
+ @Test fun actualJoinedChannelAndPublicationAcknowledgementPrecedeMetadataTransfer()=runBlocking{
+  val f=Fixture();val data=Files.createTempFile("actual-effect-data-","")
+  try{
+   var acknowledged=0;lateinit var entry:JobEffectEntry
+   val(use,scope)=f.unit{
+    val captured=f.membership.capture(f.backend).ok()!!
+    entry=f.reserve(captured){acknowledged++}
+    val channel=FileChannel.open(data,StandardOpenOption.WRITE)
+    try{channel.write(java.nio.ByteBuffer.wrap(byteArrayOf(1,2,3)));channel.force(true)}finally{channel.close()}
+    entry.returnedAddress(f.address.copy(path=AbsolutePath("/chosen/Unicode café")))
+    f.retire(entry)
+   }
+   val entered=CompletableDeferred<Unit>();val release=CompletableDeferred<Unit>()
+   val publish=async{f.session.publish(f.issuer,use,scope){records->
+    assertEquals(1,records.size);assertTrue(records.single().localRetirementConfirmed);assertTrue(records.single().executionScopeJoined)
+    assertEquals("/chosen/Unicode café",records.single().returnedAddress!!.path.value)
+    entered.complete(Unit);release.await();assertEquals(0,acknowledged)
+   }}
+   entered.await();assertEquals(0,acknowledged);release.complete(Unit);assertTrue(publish.await() is Outcome.Success)
+   assertEquals(1,acknowledged);assertTrue(f.session.close(f.issuer) is Outcome.Success)
+  }finally{Files.deleteIfExists(data);f.close()}
+ }
+ @Test fun copiedPositiveContextCannotCaptureButActualExplicitReferenceSurvivesIndependentTask()=runBlocking{
+  val f=Fixture()
+  try{
+   val(use,scope)=f.unit{actual->
+    val captured=f.membership.capture(f.backend).ok()!!
+    val independent=CoroutineScope(SupervisorJob()+Dispatchers.IO)
+    try{
+     independent.async(actual){assertTrue(f.membership.capture(f.backend) is Outcome.Failed)}.await()
+     independent.async{f.retire(f.reserve(captured){})}.await()
+    }finally{independent.cancel()}
+   }
+   assertTrue(f.session.publish(f.issuer,use,scope){} is Outcome.Success)
+   assertTrue(f.session.close(f.issuer) is Outcome.Success)
+  }finally{f.close()}
+ }
+ @Test fun activeOriginalScopeRefusesPublicationAndForeignMemberBeforeAnyAcknowledgement()=runBlocking{
+  val f=Fixture()
+  try{
+   val(use,scope)=f.unit{actual->
+    assertTrue(f.membership.capture(object:StorageBackend by f.backend{}) is Outcome.Failed)
+    try{f.session.publish(f.issuer,actual,currentCoroutineContext()[Job]!!){};fail("Active scope accepted")}catch(_:IllegalStateException){}
+   }
+   assertTrue(f.session.publish(f.issuer,use,scope){} is Outcome.Success)
+  }finally{f.close()}
+ }
+ @Test fun missingTypedRetirementPersistsOriginalFactsButCannotReleaseEffectCustody()=runBlocking{
+  val f=Fixture()
+  try{
+   var acknowledged=false
+   val(use,scope)=f.unit{
+    f.reserve(f.membership.capture(f.backend).ok()!!){acknowledged=true}
+   }
+   var persisted=false
+   val result=f.session.publish(f.issuer,use,scope){records->persisted=true;assertFalse(records.single().localRetirementConfirmed)}
+   assertTrue(persisted);assertTrue(result is Outcome.Failed);assertFalse(acknowledged)
+   assertTrue(f.session.close(f.issuer) is Outcome.Failed)
+  }finally{f.close()} // Test-only native binding teardown; logical session stays held.
+ }
+ @Test fun publicationFailureNeverInvokesBackendAcknowledgementOrBecomesNoopSuccess()=runBlocking{
+  val f=Fixture()
+  try{
+   var acknowledged=false
+   val(use,scope)=f.unit{f.retire(f.reserve(f.membership.capture(f.backend).ok()!!){acknowledged=true})}
+   val primary=java.io.IOException("Controlled post-save unknown acknowledgement")
+   try{f.session.publish(f.issuer,use,scope){throw primary};fail("Failure swallowed")}catch(error:java.io.IOException){assertSame(primary,error)}
+   assertFalse(acknowledged);assertTrue(f.session.close(f.issuer) is Outcome.Failed)
+   try{f.session.publish(f.issuer,use,scope){};fail("Unknown publication retried")}catch(_:IllegalStateException){}
+  }finally{f.close()}
+ }
+ @Test fun failedMetadataCallbackKeepsOriginalUseButIndependentAcknowledgementsStillRun()=runBlocking{
+  val f=Fixture()
+  try{
+   val first=java.io.IOException("Controlled metadata publication failure");var second=false
+   val(use,scope)=f.unit{
+    val captured=f.membership.capture(f.backend).ok()!!
+    f.retire(f.reserve(captured){throw first})
+    f.retire(f.reserve(captured){second=true})
+   }
+   try{f.session.publish(f.issuer,use,scope){};fail("Callback failure swallowed")}catch(error:java.io.IOException){assertSame(first,error)}
+   assertTrue(second);assertTrue(f.session.close(f.issuer) is Outcome.Failed)
+  }finally{f.close()}
+ }
+
+ @Test fun anotherActualClosedSlotReceiptCannotUpgradeThisOriginalEntry()=runBlocking{
+  val f=Fixture()
+  try{
+   val(use,scope)=f.unit{
+    val entry=f.reserve(f.membership.capture(f.backend).ok()!!){}
+    val other=OwnedIoRegistry(f.backend.id)
+    val slot=other.reserve(OwnedIoOperation.WRITER_PREFLIGHT).ok()
+    val foreign=other.closedWithReceipt(slot) // Genuine unused close, different actual issuer/slot.
+    try{entry.localRetirementConfirmed(foreign);fail("Foreign closure upgraded original entry")}catch(_:IllegalArgumentException){}
+    f.retire(entry)
+   }
+   assertTrue(f.session.publish(f.issuer,use,scope){assertTrue(it.single().localRetirementConfirmed)} is Outcome.Success)
+  }finally{f.close()}
+ }
+
+}

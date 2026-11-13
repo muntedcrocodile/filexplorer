@@ -53,6 +53,17 @@ class OwnedIoRegistry(private val backendId: String, private val maxReads: Int =
         check(facts == null || facts.phase == ObservedReadState.CLOSED) { "Unconfirmed owner cannot release capacity" }
         synchronized(lock) { check(slots.containsKey(slot)); slots.remove(slot) }
     }
+    /** Opaque same-slot acknowledgement. Only an actual trusted issuer's confirmed
+     * close path may call this; IDs and CLOSED snapshots cannot construct the receipt. */
+    class ClosedSlotReceipt private constructor(internal val registry:OwnedIoRegistry,internal val slot:Slot){
+        internal companion object{fun issue(registry:OwnedIoRegistry,slot:Slot)=ClosedSlotReceipt(registry,slot)}
+    }
+    fun closedWithReceipt(slot:Slot):ClosedSlotReceipt{
+        val receipt=ClosedSlotReceipt.issue(this,slot) // Allocate before actual publication.
+        closed(slot)
+        return receipt
+    }
+    internal fun containsActual(slot:Slot)=synchronized(lock){slots.containsKey(slot)}
     private fun checked(slot: Slot, value: OwnedIoCustodyFact): OwnedIoCustodyFact {
         require(value.owner == slot.id && value.backendId == backendId && value.operation == slot.operation)
         require(value.operationId == null || value.operationId.length <= 16384)
