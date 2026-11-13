@@ -16,7 +16,8 @@ import java.time.Instant
  * not certify Android Local/provider or remote transport behavior. */
 class ArchiveSourcesTest {
     private fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error("Fixture ${failure.code}")}
-    internal inner class Fixture(bytes:ByteArray,val badRead:Boolean=false,val failClose:Boolean=false){
+    internal inner class Fixture(bytes:ByteArray,val badRead:Boolean=false,val failClose:Boolean=false,
+        includeTree:Boolean=false,producerCaptured:(ArchivePrivateArtifact,PrivateContentProducer)->Unit={_,_->}){
         val root=Files.createTempDirectory("archive-source-native-");val input=root.resolve("external")
         lateinit var opening:PrivateIoGateOpening
         val gate=PrivateIoGate.open{opening=it};val member=gate.enrollRoot(root.resolve("private").also(Files::createDirectory)){}
@@ -28,9 +29,12 @@ class ArchiveSourcesTest {
         val sourceNamespace=run{val child=member.child("strong-input",true){};val owner=child.claimFile("owner.lock",PrivateIoFilePurpose.OWNER_LOCK){};val actual=Any()
             PrivateContentNamespace.openArchive(child,child.bindStore(owner,actual),actual,context){}
         }
-        val router=LocalPrivateReadRouter.create(gate,context).also{r->namespaces.forEach(r::register);r.register(sourceNamespace)}
+        val treeNamespace=if(includeTree)run{val child=member.child("tree-slot",true){};val owner=child.claimFile(".filexplorer:owner",PrivateIoFilePurpose.OWNER_LOCK){};val actual=Any()
+            PrivateArchiveTreeNamespace.open(child,child.bindStore(owner,actual),actual,context){}
+        }else null
+        val router=LocalPrivateReadRouter.create(gate,context).also{r->namespaces.forEach(r::register);r.register(sourceNamespace);treeNamespace?.let(r::register)}
         val captures=ArrayList<Pair<ArchivePrivateArtifact,PrivateContentProducer>>()
-        val pool=ArchivePrivateContents.open(namespaces,{},onProducerCaptured={a,p->captures+=a to p},maxCacheBytes=1024*1024)
+        val pool=ArchivePrivateContents.open(namespaces,{},onProducerCaptured={a,p->captures+=a to p;producerCaptured(a,p)},maxCacheBytes=1024*1024)
         val location=Location.Local(AbsolutePath(input.toString()))
         val registry=OwnedIoRegistry("actual-host-archive-source")
         var fd:FileChannel?=null;var actual:OwnedObservedRead?=null;var closeCalls=0;var opens=0

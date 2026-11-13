@@ -28,6 +28,7 @@ internal class NativeArchiveSession private constructor(private val delegate:Fil
     private val id=java.util.UUID.randomUUID().toString()
     private val outputs=IdentityHashMap<NativePrivateArchiveOutput,Unit>()
     private val children=IdentityHashMap<NativeArchiveSession,Unit>()
+    private val treeStages=IdentityHashMap<ArchivePrivateTreeStage,Unit>()
     private var codecs:OwnedArchiveCodecs?=null;private var sourceSeal:PrivateContentSeal?=null
     private var rows:List<ArchiveMember> = emptyList();private var ready=false;private var stopped=false;private var disposed=false
     private var expanded=0L;private var expandedPoisoned=false
@@ -35,7 +36,7 @@ internal class NativeArchiveSession private constructor(private val delegate:Fil
     internal fun positivelyClosed()=synchronized(lock){disposed}
     internal fun fact():ArchiveNativeCustodyFact=synchronized(lock){ArchiveNativeCustodyFact(id,
         if(disposed)ArchiveNativePhase.CLOSED else if(stopped)ArchiveNativePhase.CLOSING else if(ready)ArchiveNativePhase.OPEN else ArchiveNativePhase.OPENING,
-        sourceOrigins,codecs?.pendingCount()?:0,outputs.size,children.size)}
+        sourceOrigins,codecs?.pendingCount()?:0,outputs.size+treeStages.size,children.size)}
     override val sourceOrigins:List<ArchiveSourceOrigin> get()=Collections.unmodifiableList(ancestors+staged.origin)
     override val acquisitionChain:List<ArchiveAcquisition> get()=sourceOrigins.map{when(it){
         is ArchiveSourceOrigin.Strict->ArchiveAcquisition(it.request.source.location,it.request.source.expected)
@@ -152,6 +153,23 @@ internal class NativeArchiveSession private constructor(private val delegate:Fil
             NativeExtractionPlan.freeze(this@NativeArchiveSession,rows,selection,outputName,owned,operation)
         }}
     }
+    /** Internal foundation execution. The result has no source/Copy/completed-tree
+     * API until actual final manifest, metadata and managed admission are wired. */
+    internal suspend fun stageNativeTree(selection:ArchiveSelection,outputName:String,options:ExtractionOptions,
+        trees:ArchivePrivateTrees,retain:(ArchivePrivateTreeStage)->Unit):ArchivePrivateTreeStage {
+        val plan=prepareNativeExtraction(selection,outputName,options)
+        return mutex.withLock{
+            val operation=budget.forOperation(currentCoroutineContext()[Job]);check(operation)
+            if(expandedPoisoned||plan.regularBytes>operation.limits.expandedBytes-expanded)reject(ArchiveCode.LIMIT)
+            expanded+=plan.regularBytes // Original aggregate expansion; no refund on error/cancellation.
+            trees.produce(plan,operation,sourceOrigins,{actual->synchronized(lock){treeStages[actual]=Unit};retain(actual)}){
+                for(node in plan.files)file(node){sink->
+                    decodeNativeMember(actualCodecs(),checkNotNull(node.member),format,password,bounds(this.operation),this.operation,
+                        ::retainCodec,{check();this@NativeArchiveSession.check(this.operation)},{expandedPoisoned=true},sink)
+                }
+            }
+        }
+    }
     override suspend fun extract(selection:ArchiveSelection,outputName:String,options:ExtractionOptions,consent:ArchiveConsent):PrivateExtractionTree=reject(ArchiveCode.UNSUPPORTED)
     override suspend fun extractAll(outputName:String,options:ExtractionOptions,consent:ArchiveConsent):PrivateExtractionTree=reject(ArchiveCode.UNSUPPORTED)
     override suspend fun extractionContext(selection:ArchiveSelection):ExtractionContext=reject(ArchiveCode.UNSUPPORTED) // Native tree owner is separate unfinished work, never legacy Path fallback.
@@ -213,10 +231,10 @@ internal class NativeArchiveSession private constructor(private val delegate:Fil
             archiveFailure(primary)
         }
     }
-    override fun abort(){synchronized(lock){stopped=true};content.stop();codecs?.abort();staged.abort();synchronized(lock){outputs.keys.toList()}.forEach{it.abort()};synchronized(lock){children.keys.toList()}.forEach{it.abort()}}
+    override fun abort(){synchronized(lock){stopped=true};content.stop();codecs?.abort();staged.abort();synchronized(lock){outputs.keys.toList()}.forEach{it.abort()};synchronized(lock){children.keys.toList()}.forEach{it.abort()};synchronized(lock){treeStages.keys.toList()}.forEach{it.abort()}}
     override suspend fun closeAndJoin():Outcome<Unit>{
         if(synchronized(lock){disposed})return Outcome.Success(Unit)
-        if(currentCoroutineContext().fold(false){found,e->found||e is NegativeRetirementContext})
+        if(currentCoroutineContext().deniesArchiveRetirement())
             return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Owned archive operation cannot retire its session"))
         abort()
         return withContext(NonCancellable+Dispatchers.IO){mutex.withLock{
@@ -228,6 +246,7 @@ internal class NativeArchiveSession private constructor(private val delegate:Fil
                 if(actual.disposed())synchronized(lock){outputs.remove(actual)}
             }
             if(synchronized(lock){outputs.isNotEmpty()})return@withLock failed("Original archive outputs remain independently owned")
+            if(synchronized(lock){treeStages.isNotEmpty()})return@withLock failed("Original native archive trees require final manifest and actual disposition")
             for(actual in synchronized(lock){children.keys.toList()})if(actual.positivelyClosed())synchronized(lock){children.remove(actual)}
             if(synchronized(lock){children.isNotEmpty()})return@withLock failed("Actual explicitly opened nested sessions remain owned")
             val result=staged.closeAndJoin();if(result is Outcome.Success){password?.fill('\u0000');synchronized(lock){disposed=true}}

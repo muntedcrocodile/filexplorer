@@ -8,8 +8,6 @@ import kotlinx.coroutines.sync.withLock
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.UUID
-import kotlin.coroutines.AbstractCoroutineContextElement
-import kotlin.coroutines.CoroutineContext
 
 enum class ArchivePrivatePhase { RESERVED, WRITING, SEALED, QUIESCING, DISPOSING, DISPOSED, ATTENTION }
 class ArchivePrivateFact internal constructor(val id:String,val slot:Int,val rawName:String,val phase:ArchivePrivatePhase,
@@ -27,6 +25,7 @@ class ArchivePrivateContents private constructor(private val namespaces:List<Pri
     private var maximum:Long,private val producerCaptured:(ArchivePrivateArtifact,PrivateContentProducer)->Unit,
     private val sealedCaptured:(ArchivePrivateArtifact,PrivateContentSeal)->Unit){
     private val lock=Any();private val slots=arrayOfNulls<ArchivePrivateArtifact>(namespaces.size)
+    private val retainedTrees=IdentityHashMap<ArchivePrivateTreeStage,Long>()
     private var reserved=0L;private var stopped=false
     companion object {
         fun open(namespaces:List<PrivateContentNamespace>,retain:(ArchivePrivateContents)->Unit,
@@ -47,6 +46,14 @@ class ArchivePrivateContents private constructor(private val namespaces:List<Pri
     fun setAdmissionBudget(maxCacheBytes:Long){
         require(maxCacheBytes in 1..4L*1024*1024*1024)
         synchronized(lock){check(!stopped);maximum=maxCacheBytes}
+    }
+    /** Same Root cache allowance, not a second budget or any Native IO authority.
+     * Foundation tree reservations remain held until actual tree disposal exists. */
+    internal fun reserveTree(actual:ArchivePrivateTreeStage,upperBound:Long)=synchronized(lock){
+        if(stopped)reject(ArchiveCode.CLOSED)
+        check(!retainedTrees.containsKey(actual));require(upperBound>=0)
+        if(upperBound>maximum-reserved)reject(ArchiveCode.LIMIT)
+        retainedTrees[actual]=upperBound;reserved+=upperBound
     }
     internal suspend fun produce(rawName:String,maxBytes:Long,maxBorrowBytes:Long,budget:Budget,
         retain:(ArchivePrivateArtifact)->Unit,action:suspend ArchivePrivateArtifact.Writer.()->Unit):ArchivePrivateArtifact {
@@ -77,7 +84,7 @@ class ArchivePrivateContents private constructor(private val namespaces:List<Pri
     fun abort()=requestStop(true)
     /** Quiescence is not permission to delete retained outputs or reuse their slots. */
     suspend fun closeAndJoin():Outcome<Unit>{
-        if(currentCoroutineContext().fold(false){found,e->found||e is NegativeRetirementContext}){
+        if(currentCoroutineContext().deniesArchiveRetirement()){
             requestStop(false);return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Owned operation cannot retire its archive pool"))
         }
         abort();var failure:Failure?=null
@@ -86,7 +93,7 @@ class ArchivePrivateContents private constructor(private val namespaces:List<Pri
             is Outcome.Success->Unit
         }
         failure?.let{return Outcome.Failed(it)}
-        return if(synchronized(lock){slots.any{it!=null}})Outcome.Failed(Failure(FailureCode.CONFLICT,"Actual private archive outputs require their original disposition owner"))else Outcome.Success(Unit)
+        return if(synchronized(lock){slots.any{it!=null}||retainedTrees.isNotEmpty()})Outcome.Failed(Failure(FailureCode.CONFLICT,"Actual private archive outputs require their original disposition owner"))else Outcome.Success(Unit)
     }
 }
 
@@ -102,7 +109,6 @@ class ArchivePrivateArtifact internal constructor(private val pool:ArchivePrivat
     private var seal:PrivateContentSeal?=null;private var disposition:PrivateContentDisposition?=null
     private var failure:Failure?=null;private var callbackFailed=false;private var cleanupSeal:PrivateCleanupSealReceipt?=null;private var nativeUncertain=false
     private val inputs=LinkedHashSet<Input>()
-    private class Operation:AbstractCoroutineContextElement(Key),NegativeRetirementContext {companion object Key:CoroutineContext.Key<Operation>}
     internal class Input {var actual:Any?=null;var signal:(()->Unit)?=null;var close:(suspend()->Outcome<Unit>)?=null;var signalled=false;var attempted=false;var failed=false}
     internal fun fact()=synchronized(lock){ArchivePrivateFact(id,slot,rawName,phase,task?.isCompleted==false,producer!=null,seal?.source,reservation)}
     private fun attention(message:String):Outcome.Failed=synchronized(lock){
@@ -185,7 +191,7 @@ class ArchivePrivateArtifact internal constructor(private val pool:ArchivePrivat
         }else{synchronized(lock){entry.failed=true};attention("Private archive input close remains unconfirmed")}
     }
     internal suspend fun produce(action:suspend Writer.()->Unit){
-        val negative=currentCoroutineContext().negativeRetirementContext()+Operation()
+        val negative=currentCoroutineContext().negativeRetirementContext()+ArchiveProducerContext.issued()
         val actual=synchronized(lock){check(task==null&&!stopped)
             scope.async(context=negative,start=CoroutineStart.LAZY){
                 synchronized(lock){check(!stopped)}
@@ -215,7 +221,7 @@ class ArchivePrivateArtifact internal constructor(private val pool:ArchivePrivat
     }
     override fun abort()=requestStop(true)
     internal suspend fun quiesce():Outcome<Unit>{
-        if(currentCoroutineContext().fold(false){found,e->found||e is NegativeRetirementContext}){
+        if(currentCoroutineContext().deniesArchiveRetirement()){
             requestStop(false);return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Owned operation cannot join its artifact"))
         }
         if(synchronized(lock){phase==ArchivePrivatePhase.DISPOSED})return Outcome.Success(Unit)

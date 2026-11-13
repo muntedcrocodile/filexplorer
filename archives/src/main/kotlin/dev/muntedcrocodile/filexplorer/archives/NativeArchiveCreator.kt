@@ -38,7 +38,7 @@ internal class NativeArchiveCreator(private val workspace:FileWorkspace,private 
     }
     /** No submitted-job settlement/disposition authority is inferred at shutdown. */
     suspend fun quiesce():Outcome<Unit>{
-        if(currentCoroutineContext().fold(false){found,e->found||e is NegativeRetirementContext})
+        if(currentCoroutineContext().deniesArchiveRetirement())
             return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Owned operation cannot retire archive creation"))
         val actuals=synchronized(lock){stopped=true;outputs.keys.toList()};actuals.forEach{it.abort()}
         var failure:Failure?=null

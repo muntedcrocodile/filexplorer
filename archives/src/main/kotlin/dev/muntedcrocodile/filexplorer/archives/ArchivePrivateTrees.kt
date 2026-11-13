@@ -1,0 +1,198 @@
+package dev.muntedcrocodile.filexplorer.archives
+
+import dev.muntedcrocodile.filexplorer.core.*
+import dev.muntedcrocodile.filexplorer.storage.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.UUID
+
+enum class ArchiveTreePhase { RESERVED, BUILDING, AWAITING_MANIFEST, QUIESCING, ATTENTION }
+class ArchiveTreeCustodyFact internal constructor(val id:String,val phase:ArchiveTreePhase,val workerRunning:Boolean,
+    val producerCaptured:Boolean,val capturedWriters:Int,val sealedFiles:Int,val reservedBytes:Long,val resourcesJoined:Boolean) {
+    override fun toString()="ArchiveTreeCustodyFact(phase=$phase, writers=$capturedWriters, sealedFiles=$sealedFiles)"
+}
+/** Metadata only: no paths, Native tokens, disposal, source or job capability. */
+class ArchiveTreeCustodySnapshot internal constructor(val entry:ArchiveTreeCustodyFact?)
+
+/** ONE original Root namespace, separate from its four regular file namespaces.
+ * No Path/factory substitution, existing tree adoption or foundation-stage reuse. */
+class ArchivePrivateTrees private constructor(private val namespace:PrivateArchiveTreeNamespace,
+    private val sharedCache:ArchivePrivateContents,
+    private val producerCaptured:(ArchivePrivateTreeStage,PrivateArchiveTreeProducer)->Unit) {
+    private val lock=Any();private var original:ArchivePrivateTreeStage?=null;private var stopped=false
+    companion object {
+        fun open(namespace:PrivateArchiveTreeNamespace,sharedCache:ArchivePrivateContents,
+            retain:(ArchivePrivateTrees)->Unit,
+            onProducerCaptured:(ArchivePrivateTreeStage,PrivateArchiveTreeProducer)->Unit={_,_->}):ArchivePrivateTrees =
+            ArchivePrivateTrees(namespace,sharedCache,onProducerCaptured).also(retain)
+    }
+    internal suspend fun produce(plan:NativeExtractionPlan,budget:Budget,origins:List<ArchiveSourceOrigin>,
+        retain:(ArchivePrivateTreeStage)->Unit,decode:suspend ArchivePrivateTreeStage.Work.()->Unit):ArchivePrivateTreeStage {
+        val actual=synchronized(lock){
+            if(stopped)reject(ArchiveCode.CLOSED)
+            if(original!=null)reject(ArchiveCode.LIMIT)
+            ArchivePrivateTreeStage(namespace,plan,budget,origins,producerCaptured).also{
+                // Pure same-pool debit BEFORE actor exposure, task or Native begin.
+                sharedCache.reserveTree(it,plan.regularBytes);original=it
+            }
+        }
+        retain(actual)
+        actual.produce(decode);return actual
+    }
+    fun inspect()=ArchiveTreeCustodySnapshot(synchronized(lock){original}?.fact())
+    private fun stop(cancelActual:Boolean){val actual=synchronized(lock){stopped=true;original};actual?.requestStop(cancelActual)}
+    fun abort()=stop(true)
+    suspend fun closeAndJoin():Outcome<Unit>{
+        if(currentCoroutineContext().deniesArchiveRetirement()){
+            stop(false);return failed("Owned operation cannot retire its original tree pool")
+        }
+        stop(true)
+        val actual=synchronized(lock){original}?:return Outcome.Success(Unit)
+        return when(val result=actual.quiesce()){
+            is Outcome.Failed->result
+            is Outcome.Success->Outcome.Failed(Failure(FailureCode.CONFLICT,"Original private tree awaits final manifest and actual disposition"))
+        }
+    }
+    private fun failed(message:String)=Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,message))
+}
+
+/** Actual process-owned stage, deliberately not PreparedArchiveOutput. Creation
+ * facts and closed descriptors cannot stand in for final manifest/managed admission. */
+class ArchivePrivateTreeStage internal constructor(private val namespace:PrivateArchiveTreeNamespace,
+    internal val plan:NativeExtractionPlan,private val budget:Budget,origins:List<ArchiveSourceOrigin>,
+    private val producerCaptured:(ArchivePrivateTreeStage,PrivateArchiveTreeProducer)->Unit) {
+    private val lock=Any();private val closure=Mutex();private val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
+    private val id=UUID.randomUUID().toString();private var phase=ArchiveTreePhase.RESERVED
+    private var task:Deferred<Unit>?=null;private var stopped=false;private var resourcesJoined=false
+    private var producer:PrivateArchiveTreeProducer?=null;private var failure:Failure?=null
+    private val writers=ArrayList<Writer>();private val loans=ArrayList<Loan>()
+    private val directories=HashMap<List<String>,PrivateArchiveTreeDirectory>()
+    private val sealed=HashMap<List<String>,PrivateArchiveTreeFile>()
+    val sourceOrigins:List<ArchiveSourceOrigin> = java.util.Collections.unmodifiableList(ArrayList(origins))
+    private class Writer(val actual:PrivateArchiveTreeWriter){var attempted=false;var closed=false}
+    private class Loan(val actual:OwnedArchiveCodecs.Loan){var attempted=false;var closed=false}
+    internal fun fact()=synchronized(lock){ArchiveTreeCustodyFact(id,phase,task?.isCompleted==false,producer!=null,writers.size,sealed.size,plan.regularBytes,resourcesJoined)}
+    private fun attention(message:String):Outcome.Failed=synchronized(lock){
+        if(failure==null)failure=Failure(FailureCode.AMBIGUOUS_OUTCOME,message)
+        phase=ArchiveTreePhase.ATTENTION;Outcome.Failed(failure!!)
+    }
+    internal inner class Work internal constructor(internal val operation:Budget) {
+        fun check(){operation.check();synchronized(lock){check(!stopped)}}
+        fun retainCodec(actual:OwnedArchiveCodecs.Loan){
+            val stop=synchronized(lock){check(loans.size<plan.files.size+1);loans+=Loan(actual);stopped}
+            if(stop)actual.abort()
+        }
+        suspend fun file(node:ExtractionNode,decode:suspend((ByteArray,Int,Int)->Unit)->NativeDecodedMember){
+            check();check(plan.files.any{it===node})
+            val original=checkNotNull(synchronized(lock){producer})
+            val parent=synchronized(lock){checkNotNull(directories[node.parts.dropLast(1)])}
+            var held:Writer?=null
+            val writer=original.file(parent,node.parts.last(),checkNotNull(node.member).size){actual->
+                held=Writer(actual);synchronized(lock){writers+=held!!} // BEFORE Native FD acquisition.
+            }
+            val decoded=decode{bytes,offset,length->
+                var done=0
+                while(done<length){
+                    check();val wanted=minOf(32768,length-done);operation.check(wanted.toLong())
+                    val n=writer.write(bytes,offset+done,wanted);check(n in 1..wanted);done+=n
+                }
+            }
+            // Normal decoder return has already joined its actual codec loan. Keep
+            // failed/unknown originals; release healthy references before the next
+            // file so closed full-archive indexes do not accumulate per member.
+            for(loan in synchronized(lock){loans.toList()}){
+                closeLoan(loan).required();synchronized(lock){loans.remove(loan)}
+            }
+            check()
+            val observed=writer.sealAndClose{operation.check(it.toLong())}
+            if(observed.sizeBytes!=decoded.sizeBytes||observed.sha256!=decoded.sha256)reject(ArchiveCode.SOURCE_FAILED)
+            closeWriter(checkNotNull(held)).required()
+            synchronized(lock){sealed[node.parts]=observed}
+        }
+    }
+    internal suspend fun produce(decode:suspend Work.()->Unit){
+        val negative=currentCoroutineContext().negativeRetirementContext()+ArchiveProducerContext.issued()
+        val actual=synchronized(lock){check(task==null&&!stopped)
+            scope.async(negative,start=CoroutineStart.LAZY){
+                val operation=budget.forOperation(currentCoroutineContext()[Job]);operation.check()
+                val bounds=PrivateArchiveTreeBounds(maxOf(1,plan.memberCount),maxOf(1,plan.depthIncludingRoot-1),
+                    plan.componentNameBytes,plan.regularBytes,operation.deadlineNanos)
+                val original=namespace.begin(plan.rootName,bounds){captured->
+                    synchronized(lock){producer=captured;phase=ArchiveTreePhase.BUILDING}
+                    producerCaptured(this@ArchivePrivateTreeStage,captured)
+                    operation.check() // Cancellation does not discard the captured opening.
+                    synchronized(lock){check(!stopped)}
+                }
+                synchronized(lock){directories[emptyList()]=original.root}
+                val work=Work(operation)
+                for(node in plan.directories){
+                    work.check();val parent=synchronized(lock){checkNotNull(directories[node.parts.dropLast(1)])}
+                    original.directory(parent,node.parts.last()){actual->synchronized(lock){directories[node.parts]=actual}}
+                }
+                work.check();work.decode();work.check()
+                for(loan in synchronized(lock){loans.toList()})closeLoan(loan).required()
+                synchronized(lock){check(sealed.size==plan.files.size);phase=ArchiveTreePhase.AWAITING_MANIFEST}
+            }.also{task=it}
+        }
+        try{actual.start();actual.await()}
+        catch(primary:Throwable){
+            requestStop(true);attention("Original tree creation requires attention")
+            withContext(NonCancellable+Dispatchers.IO){
+                try{if(quiesce() is Outcome.Failed)primary.addSuppressed(ArchiveException(ArchiveCode.ATTENTION))}
+                catch(_:Throwable){attention("Original tree cleanup remains unconfirmed");primary.addSuppressed(ArchiveException(ArchiveCode.ATTENTION))}
+            }
+            throw primary
+        }finally{withContext(NonCancellable){actual.join()}}
+    }
+    internal fun requestStop(cancelActual:Boolean){
+        val held=synchronized(lock){stopped=true;task to loans.map{it.actual}}
+        for(loan in held.second)try{loan.abort()}catch(_:Throwable){attention("Actual tree codec stop remains unconfirmed")}
+        // Every independent signal still runs after another failed; never close a
+        // Native FD under active work or replace the original cancellation cause.
+        if(cancelActual)try{held.first?.cancel()}catch(_:Throwable){attention("Actual tree worker stop remains unconfirmed")}
+    }
+    fun abort()=requestStop(true)
+    private suspend fun closeWriter(held:Writer):Outcome<Unit>{
+        synchronized(lock){if(held.attempted)return if(held.closed)Outcome.Success(Unit)else attention("Actual tree writer close remains uncertain");held.attempted=true}
+        val result=try{held.actual.closeAndJoin()}catch(_:Throwable){attention("Actual tree writer close failed")}
+        if(result is Outcome.Success)synchronized(lock){held.closed=true}
+        return result
+    }
+    private suspend fun closeLoan(held:Loan):Outcome<Unit>{
+        synchronized(lock){if(held.attempted)return if(held.closed)Outcome.Success(Unit)else attention("Actual tree codec close remains uncertain");held.attempted=true}
+        val result=try{held.actual.closeAndJoin()}catch(_:Throwable){attention("Actual tree codec close failed")}
+        if(result is Outcome.Success)synchronized(lock){held.closed=true}
+        return result
+    }
+    @OptIn(ExperimentalCoroutinesApi::class)
+    internal suspend fun quiesce():Outcome<Unit>{
+        val actual=synchronized(lock){task}
+        var caller=currentCoroutineContext()[Job];var depth=0
+        while(caller!=null&&depth++<64){
+            if(caller===actual){requestStop(false);return attention("Tree worker cannot join its own dependency")}
+            caller=caller.parent
+        }
+        if(caller!=null||currentCoroutineContext().deniesArchiveRetirement()){
+            requestStop(false);return attention("Owned operation cannot retire its tree dependency")
+        }
+        requestStop(true)
+        return withContext(NonCancellable+Dispatchers.IO){closure.withLock{
+            if(synchronized(lock){resourcesJoined})return@withLock Outcome.Success(Unit)
+            actual?.join() // Original outer worker, including its joined codec work, before any FD retirement.
+            var problem:Failure?=null
+            for(loan in synchronized(lock){loans.toList()})when(val result=closeLoan(loan)){is Outcome.Failed->if(problem==null)problem=result.failure;is Outcome.Success->Unit}
+            for(writer in synchronized(lock){writers.toList()})when(val result=closeWriter(writer)){is Outcome.Failed->if(problem==null)problem=result.failure;is Outcome.Success->Unit}
+            val original=synchronized(lock){producer}?:return@withLock attention("Original tree opening remains unconfirmed")
+            val retired=try{original.freezeAndJoin()}catch(_:Throwable){attention("Actual tree producer close remains unconfirmed")}
+            when(retired){is Outcome.Failed->if(problem==null)problem=retired.failure;is Outcome.Success->Unit}
+            if(problem!=null)return@withLock attention("Actual tree resources remain unconfirmed")
+            try{scope.cancel();scope.coroutineContext[Job]!!.join()}
+            catch(_:Throwable){return@withLock attention("Actual tree owner task closure remains unconfirmed")}
+            synchronized(lock){resourcesJoined=true;if(phase!=ArchiveTreePhase.ATTENTION)phase=ArchiveTreePhase.QUIESCING}
+            Outcome.Success(Unit) // Resource retirement only; no manifest/disposal/output success.
+        }}
+    }
+    private fun <T> Outcome<T>.required():T=when(this){is Outcome.Success->value;is Outcome.Failed->throw ContentCloseException(failure)}
+    override fun toString()="ArchivePrivateTreeStage([original actual owners])"
+}

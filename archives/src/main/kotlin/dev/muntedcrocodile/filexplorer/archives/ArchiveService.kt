@@ -49,7 +49,7 @@ class ArchiveService private constructor(private val workspace:FileWorkspace,pri
  }
  suspend fun closeNativeSessionsAndJoin():Outcome<Unit>{
   if(contents==null)return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"This archive service has no native owner pool"))
-  if(currentCoroutineContext().fold(false){found,e->found||e is NegativeRetirementContext})
+  if(currentCoroutineContext().deniesArchiveRetirement())
    return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Owned operation cannot retire archive sessions"))
   val actuals=synchronized(nativeLock){nativeStopped=true;nativeSessions.keys.toList()}
   actuals.forEach{it.abort()};var failed:Failure?=null
