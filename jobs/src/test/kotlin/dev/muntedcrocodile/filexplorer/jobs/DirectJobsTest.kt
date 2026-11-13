@@ -382,7 +382,7 @@ class DirectJobsTest {
         val snapshot = value(f.workspace.jobs()).single()
         assertEquals(JobId("legacy-completed-create"), snapshot.id); assertEquals(JobState.COMPLETED, snapshot.state)
         assertEquals(ItemState.COMPLETED, snapshot.items.single().state)
-        assertEquals(9, java.nio.ByteBuffer.wrap(Files.readAllBytes(f.journal.resolve("jobs.bin")), 32, 4).int)
+        assertEquals(10, java.nio.ByteBuffer.wrap(Files.readAllBytes(f.journal.resolve("jobs.bin")), 32, 4).int)
         assertEquals(0, f.disk.deletions); assertEquals(0, f.disk.renames)
     } }
 }

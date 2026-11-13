@@ -26,11 +26,14 @@ private class ManagedPreparationContext(val owner: ManagedInputController) :
  * these preparations, producer tickets, claim tickets or native session memberships. */
 internal class ManagedInputController(private val factory: ManagedInputFactory,
     private val journal: JobJournal, private val rows: MutableMap<ManagedInputRef, ManagedInputRecord>,
-    private val scope: CoroutineScope, private val change: suspend (() -> Unit) -> Unit) {
+    private val disposedHistory: MutableList<ManagedDisposedHistory>,
+    private val scope: CoroutineScope, private val change: suspend (() -> Unit) -> Unit,
+    private val capture: suspend (() -> Unit) -> Unit, private val job: (JobId) -> WorkJob?) {
     private val monitor = Any()
     private val preparations = IdentityHashMap<Preparation, Unit>()
     private var session: ManagedContentCatalogSession? = null
     private var stopped = false
+    private val discardReviews = IdentityHashMap<DiscardReview, Unit>()
 
     fun open() {
         factory.requireJournal(journal)
@@ -40,9 +43,133 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
     fun inspection(): List<ManagedInputStatus> = synchronized(monitor) { preparations.keys.map { it.snapshot() } }
     suspend fun retirementRefusal(): Failure? {
         val original = currentCoroutineContext()[ManagedPreparationContext] ?: ManagedPreparationContext.onThread()
-        return if (original?.owner === this) failed("Managed preparation cannot retire its own catalog/task") else null
+        val disposition = currentCoroutineContext()[DispositionContext] ?: DispositionContext.onThread()
+        return if (original?.owner === this || disposition?.owner === this) failed("Managed preparation cannot retire its own catalog/task") else null
     }
     private fun failed(message: String) = Failure(FailureCode.IO, message)
+    private class DispositionContext(val owner: ManagedInputController) :
+        ThreadContextElement<DispositionContext?>, AbstractCoroutineContextElement(Key) {
+        companion object Key : CoroutineContext.Key<DispositionContext> {
+            private val active = ThreadLocal<DispositionContext?>()
+            fun onThread() = active.get()
+        }
+        override fun updateThreadContext(context: CoroutineContext) = active.get().also { active.set(this) }
+        override fun restoreThreadContext(context: CoroutineContext, oldState: DispositionContext?) { active.set(oldState) }
+    }
+    private inner class DiscardReview(val input: Preparation, val original: ManagedInputRecord,
+        override val facts: ManagedInputDiscardFacts) : ManagedInputDiscardReview {
+        var used = false
+        var state = ManagedInputDiscardSnapshot(ManagedDiscardPhase.REVIEWED,null,null)
+        override fun snapshot() = synchronized(monitor) { state }
+    }
+    /** Caller holds the original engine mutex; no IO, freeze or resource allocation. */
+    fun reviewDiscard(admission: ManagedInputAdmission): ManagedInputDiscardReview = synchronized(monitor) {
+        val input = admission as? ManagedInputController.Preparation
+            ?: throw ManagedInputFailure(Failure(FailureCode.INVALID_INPUT,"Foreign managed discard admission"))
+        if (stopped || !preparations.containsKey(input) || input.selecting || input.taskAllocationUnknown ||
+            input.dispositionReserved || input.dispositionTask != null || input.failure != null)
+            throw ManagedInputFailure(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original managed input is busy or uncertain"))
+        val row = rows[input.ref] ?: throw ManagedInputFailure(failed("Original managed catalog row is unavailable"))
+        val seal = input.seal
+        require(row.source==seal.source&&row.sha256==seal.sha256&&row.sizeBytes==seal.sizeBytes)
+        val kind: ManagedDiscardEligibility
+        val durability: ManagedDiscardDestinationDurability?
+        if (row.phase==ManagedInputPhase.SEALED && row.jobId==null && row.reads.isEmpty() && !row.futureReadsFrozen &&
+            input.phase==ManagedPreparationPhase.SEALED && input.consumer==null && input.claimTask==null) {
+            kind=ManagedDiscardEligibility.NEVER_ADMITTED;durability=null
+        } else {
+            val originalJob=row.jobId?.let(job)
+                ?: throw ManagedInputFailure(Failure(FailureCode.UNSUPPORTED,"No verified settled original job"))
+            val item=originalJob.items.singleOrNull()
+            val verification=item?.snapshot?.checkpoint?.verification
+            if (row.phase!=ManagedInputPhase.SETTLED || !row.futureReadsFrozen || !row.jobScopeJoined || row.reads.isEmpty() ||
+                row.reads.any { it.phase!=ManagedReadPhase.CLOSE_CONFIRMED || it.observedBytes!=seal.sizeBytes || !it.eofObserved } ||
+                originalJob.state!=JobState.COMPLETED || item?.snapshot?.state!=ItemState.COMPLETED ||
+                item.snapshot.checkpoint?.phase!=TransferPhase.FINISHED || verification?.digest!=Digest(ChecksumAlgorithm.SHA256,seal.sha256) ||
+                verification.readBackBytes!=seal.sizeBytes)
+                throw ManagedInputFailure(Failure(FailureCode.UNSUPPORTED,"Original input lacks verified completed and actually joined consumers"))
+            kind=ManagedDiscardEligibility.VERIFIED_COMPLETED_JOB
+            durability=if(item.snapshot.observedPathResult!=null)ManagedDiscardDestinationDurability.NOT_CONFIRMED else ManagedDiscardDestinationDurability.valueOf(item.durability.name)
+        }
+        if(disposedHistory.size>=4096)throw ManagedInputFailure(Failure(FailureCode.UNSUPPORTED,"Managed disposition history capacity reached; no native effects"))
+        if(discardReviews.size>=16)throw ManagedInputFailure(Failure(FailureCode.UNSUPPORTED,"Managed discard review capacity reached"))
+        DiscardReview(input,row,ManagedInputDiscardFacts(row.ref,kind,seal.sha256,seal.sizeBytes,row.jobId,durability)).also { discardReviews[it]=Unit }
+    }
+    suspend fun discard(review: ManagedInputDiscardReview, choice: ManagedInputDiscardChoice): ManagedInputDiscardReceipt {
+        if(!choice.acceptLossOfRecoveryCopy)throw ManagedInputFailure(Failure(FailureCode.INVALID_INPUT,"Explicit private recovery-copy loss confirmation required"))
+        val actual=synchronized(monitor) {
+            val original=review as? ManagedInputController.DiscardReview
+                ?: throw ManagedInputFailure(Failure(FailureCode.INVALID_INPUT,"Foreign managed discard review"))
+            if(stopped||!discardReviews.containsKey(original)||original.used||!preparations.containsKey(original.input)||
+                original.input.selecting||original.input.dispositionReserved||original.input.dispositionTask!=null||rows[original.input.ref]!=original.original)
+                throw ManagedInputFailure(Failure(FailureCode.CHANGED,"Original managed discard review changed or was attempted"))
+            original.used=true
+            original.input.dispositionReserved=true // Same actual reservation before lazy task allocation.
+            original.input.phase=ManagedPreparationPhase.FROZEN // Deny actual admission BEFORE any dispatch/IO.
+            original.state=ManagedInputDiscardSnapshot(ManagedDiscardPhase.FREEZING,null,null)
+            original
+        }
+        val input=actual.input
+        val negative=currentCoroutineContext().negativeRetirementContext()
+        val task=try { scope.async(negative+DispositionContext(this),start=CoroutineStart.LAZY) {
+            try {
+                currentCoroutineContext().ensureActive()
+                withContext(NonCancellable) {
+                capture {
+                    check(rows[input.ref]==actual.original)
+                    rows[input.ref]=actual.original.copy(phase=ManagedInputPhase.FROZEN,futureReadsFrozen=true,discardAcceptedAt=choice.acceptedAt)
+                } // DURABLE future-admission freeze BEFORE native producer/consumer close.
+                when(val closed=checkNotNull(input.producer).freezeAndJoin()) {
+                    is Outcome.Failed->throw ManagedInputFailure(closed.failure)
+                    is Outcome.Success->Unit
+                }
+                capture {
+                    val row=rows.getValue(input.ref)
+                    check(row.phase==ManagedInputPhase.FROZEN&&row.futureReadsFrozen)
+                    rows[input.ref]=row.copy(phase=ManagedInputPhase.DISPOSING)
+                } // DURABLE DISPOSING BEFORE any unlink. No automatic replay.
+                synchronized(monitor){actual.state=actual.state.copy(phase=ManagedDiscardPhase.DISPOSING)}
+                withContext(NonCancellable) {
+                    when(val disposed=checkNotNull(session).disposeInput(this@ManagedInputController,checkNotNull(input.producer),Any()){held->
+                        synchronized(monitor){check(input.disposition==null);input.disposition=held}
+                    }) {
+                        is Outcome.Failed->throw ManagedInputFailure(disposed.failure)
+                        is Outcome.Success->Unit
+                    }
+                    val held=checkNotNull(input.disposition)
+                    val settled=held.closeAndJoin()
+                    if(settled !is Outcome.Success || held.snapshot().state!=PrivateDispositionState.DISPOSED)
+                        throw ManagedInputFailure(failed("Same actual managed disposition did not acknowledge closure"))
+                    val completedAt=java.time.Instant.now()
+                    capture {
+                        val row=rows.getValue(input.ref);check(row.phase==ManagedInputPhase.DISPOSING)
+                        rows[input.ref]=row.copy(phase=ManagedInputPhase.DISPOSED,discardCompletedAt=completedAt)
+                    } // Actual native ACK -> DURABLE DISPOSED, never missing/no-op inference.
+                    ManagedInputDiscardReceipt(input.ref,actual.facts.sha256,actual.facts.sizeBytes,choice.acceptedAt,
+                        completedAt,actual.facts.actualJob).also { receipt -> synchronized(monitor){
+                        input.discardReceipt=receipt;actual.state=ManagedInputDiscardSnapshot(ManagedDiscardPhase.DISPOSED,receipt,null)
+                    } }
+                }
+                }
+            } catch(primary:Throwable) {
+                if(synchronized(monitor){input.discardReceipt!=null})throw primary // Lost return cannot erase a durable actual ACK.
+                synchronized(monitor){input.phase=ManagedPreparationPhase.UNKNOWN;input.failure=failed("Original managed disposition retained; no retry")
+                    input.dispositionPublicationFailed=true
+                    actual.state=ManagedInputDiscardSnapshot(ManagedDiscardPhase.UNKNOWN,null,input.failure)}
+                withContext(NonCancellable){try{capture{rows[input.ref]?.let{rows[input.ref]=it.copy(phase=ManagedInputPhase.UNKNOWN)}}}catch(_:Throwable){}}
+                throw primary
+            }
+        } } catch(primary:Throwable) {
+            synchronized(monitor){input.taskAllocationUnknown=true;input.phase=ManagedPreparationPhase.UNKNOWN;input.failure=failed("Managed disposition task allocation unconfirmed")}
+            throw primary
+        }
+        synchronized(monitor){check(input.dispositionTask==null);input.dispositionTask=task}
+        task.start()
+        return withContext(NonCancellable){try{task.await()}catch(cancel:CancellationException){
+            synchronized(monitor){input.discardReceipt} ?: throw cancel
+        }} // Lost caller delivery leaves SAME task/receipt retained.
+    }
+
     private inner class Preparation : ManagedInputPreparation, PreparedManagedInput {
         override val ref = ManagedInputRef(UUID.randomUUID().toString())
         val rawName = "managed-${ref.value}"
@@ -50,6 +177,11 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
         val claimTicket = Any()
         var task: Deferred<PreparedManagedInput>? = null
         var claimTask: Deferred<Unit>? = null
+        var dispositionTask: Deferred<ManagedInputDiscardReceipt>? = null
+        var dispositionReserved = false
+        var disposition: ManagedInputDisposition? = null
+        var dispositionPublicationFailed = false
+        var discardReceipt: ManagedInputDiscardReceipt? = null
         var producer: ManagedInputProducer? = null
         var consumer: ManagedInputConsumer? = null
         var committedSeal: ManagedInputSeal? = null
@@ -71,9 +203,32 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
             actual?.cancel()
         }
     }
+    private suspend fun compactDisposed() {
+        val settled=synchronized(monitor){preparations.keys.filter {
+            it.discardReceipt!=null && it.dispositionTask?.isCompleted==true && !it.dispositionPublicationFailed
+        }}
+        if(settled.isEmpty())return
+        change {
+            for(input in settled){
+                val row=rows[input.ref]?:continue
+                val receipt=checkNotNull(input.discardReceipt)
+                check(row.phase==ManagedInputPhase.DISPOSED&&row.discardAcceptedAt==receipt.acceptedAt&&row.discardCompletedAt==receipt.completedAt)
+                check(disposedHistory.size<4096)
+                disposedHistory+=ManagedDisposedHistory(row,receipt)
+                rows.remove(input.ref)
+            }
+        } // Move acknowledged history and active-catalog release in ONE durable image.
+        synchronized(monitor){
+            for(input in settled)if(!rows.containsKey(input.ref)){
+                preparations.remove(input)
+                discardReviews.keys.removeAll{it.input===input}
+            }
+        } // Only SAME actual completed disposition + durable history move retires live membership.
+    }
     suspend fun prepare(bytes: ByteArray, retain: (ManagedInputPreparation) -> Unit): PreparedManagedInput {
         if (bytes.size > 32 * 1024 * 1024) throw ManagedInputFailure(Failure(FailureCode.UNSUPPORTED, "Private input exceeds preparation bound"))
         val owned = bytes.copyOf() // BEFORE any callback/dispatch; caller mutation cannot retarget input.
+        try { compactDisposed() } catch(primary:Throwable){owned.fill(0);throw primary}
         val input = try { synchronized(monitor) {
             check(!stopped && session != null)
             if (preparations.size >= 64) throw ManagedInputFailure(Failure(FailureCode.UNSUPPORTED, "Managed input custody capacity reached"))
@@ -218,7 +373,8 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
         task.start()
         // Admission is already committed. Caller-await cancellation does not cancel it;
         // shutdown still cancels/joins this exact registered engine task before raw close.
-        withContext(NonCancellable) { task.await() }
+        try { withContext(NonCancellable) { task.await() } }
+        finally { if(task.isCompleted)synchronized(monitor){actual.selecting=false} }
     }
     private fun original(job: WorkJob, input: ObservedObject): Preparation? {
         val record = rows.values.singleOrNull { it.jobId == job.id } ?: return null
@@ -374,12 +530,20 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
         for (input in actual) {
             synchronized(monitor) { input.task }?.join()
             synchronized(monitor) { input.claimTask }?.join()
+            synchronized(monitor) { input.dispositionTask }?.join()
         }
         var failure: Failure? = null
         for (input in actual) {
             var inputFailure = synchronized(monitor) { if (input.taskAllocationUnknown) input.failure else null }
+            val disposition = synchronized(monitor) { input.disposition }
+            if(disposition!=null) {
+                val closed=disposition.closeAndJoin()
+                if(closed is Outcome.Failed)inputFailure=inputFailure?:closed.failure
+                if(input.dispositionPublicationFailed || input.discardReceipt==null || disposition.snapshot().state!=PrivateDispositionState.DISPOSED)
+                    inputFailure=inputFailure?:failed("Original managed disposition publication is unconfirmed")
+            }
             val producer = synchronized(monitor) { input.producer }
-            if (producer != null) {
+            if (producer != null && disposition==null) {
                 val result = producer.freezeAndJoin()
                 if (result is Outcome.Failed) inputFailure = inputFailure ?: result.failure
             }

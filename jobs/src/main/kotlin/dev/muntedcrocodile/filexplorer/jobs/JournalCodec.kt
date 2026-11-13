@@ -36,14 +36,15 @@ internal data class WorkJob(val id: JobId, val request: OperationRequest, val gu
 
 /** Versioned bounded binary records with a checksum. No Java object deserialization or display-address parsing. */
 internal object JournalCodec {
-    fun encode(jobs: List<WorkJob>, version: Int = 9): ByteArray = encodeImage(JobJournalImage(jobs, emptyList()), version)
-    fun encodeImage(image: JobJournalImage, version: Int = 9): ByteArray {
+    fun encode(jobs: List<WorkJob>, version: Int = 10): ByteArray = encodeImage(JobJournalImage(jobs, emptyList()), version)
+    fun encodeImage(image: JobJournalImage, version: Int = 10): ByteArray {
         val jobs = image.jobs
         image.validate()
+        require(version >= 10 || (image.disposedInputs.isEmpty()&&image.managedInputs.all { it.discardAcceptedAt==null&&it.discardCompletedAt==null })) { "Cannot drop actual disposition acknowledgements into an older schema" }
         require(version >= 9 || image.managedInputs.isEmpty()) { "Cannot drop managed catalog into an older schema" }
         require(version >= 5 || jobs.none { it.request.observedPathConsent() != null }) { "Cannot drop observed-path authority into an older schema" }
         require(version >= 6 || jobs.none(::hasV6Facts)) { "Cannot discard v6 interpretation/stream facts" }
-        require(version in 3..9) // v3/v4 writers retained for exact migration regression fixtures only.
+        require(version in 3..10) // v3/v4 writers retained for exact migration regression fixtures only.
         require(version >= 7 || jobs.none(::hasV7Facts)) { "Cannot discard v7 owned method/interpretation authority" }
         require(version >= 8 || jobs.none(::hasV8Facts)) { "Cannot discard v8 parent-risk consent" }
         validate(jobs)
@@ -87,13 +88,17 @@ internal object JournalCodec {
                 opt(job.binding, ::binding); opt(job.plan, ::plan); if (version >= 5) { opt(job.observedParentProgress, ::pathDirectory); b(job.observedParentRead) }
             }
             if (version >= 9) list(image.managedInputs, ::managedInput)
+            if (version >= 10) list(image.disposedInputs) { v ->
+                managedInput(v.original)
+                instant(v.receipt.acceptedAt);instant(v.receipt.completedAt)
+            }
         } }.toByteArray()
         require(payload.size <= 64 * 1024 * 1024 - 32) { "Job journal size limit reached" }
         return MessageDigest.getInstance("SHA-256").digest(payload) + payload
     }
     /** Legacy projection refuses to discard a nonempty authoritative managed catalog. */
     fun decode(bytes: ByteArray): List<WorkJob> = decodeImage(bytes).also {
-        require(it.managedInputs.isEmpty()) { "Managed journal requires its authoritative catalog" }
+        require(it.managedInputs.isEmpty()&&it.disposedInputs.isEmpty()) { "Managed journal requires its authoritative catalog" }
     }.jobs
     fun decodeImage(bytes: ByteArray): JobJournalImage {
         require(bytes.size in 36..(64 * 1024 * 1024)) { "Invalid journal length" }
@@ -102,7 +107,7 @@ internal object JournalCodec {
         return In(DataInputStream(ByteArrayInputStream(payload))).run {
             val version = n()
             this.version = version
-            require(version in 1..9) { "Unsupported journal version" }
+            require(version in 1..10) { "Unsupported journal version" }
             val jobs = list {
                 val id = JobId(s()); val request = request(version); val guarantee = MutationGuarantee.valueOf(s()); val state = JobState.valueOf(s())
                 val items = list {
@@ -134,11 +139,15 @@ internal object JournalCodec {
                     if (version >= 5) opt(::pathDirectory) else null, if (version >= 5) b() else false)
             }
             val managed = if (version >= 9) boundedList(64, ::managedInput) else emptyList()
+            val disposed = if(version>=10) boundedList(4096) {
+                val original=managedInput()
+                ManagedDisposedHistory(original,ManagedInputDiscardReceipt(original.ref,requireNotNull(original.sha256),requireNotNull(original.sizeBytes),instant(),instant(),original.jobId))
+            } else emptyList()
             require(input.available() == 0); require(jobs.map { it.id }.distinct().size == jobs.size)
             validate(jobs)
             require(version >= 7 || jobs.none(::hasV7Facts)) { "New authority in older journal" }
             require(version >= 8 || jobs.none(::hasV8Facts)) { "Parent-risk authority in older journal" }
-            JobJournalImage(jobs, managed).also { it.validate() }
+            JobJournalImage(jobs, managed, disposed).also { it.validate() }
         }
     }
     private val parentRiskChecks = setOf(ObservedPathCheck.DAV_PARENT_SUBSTITUTION_RISK_ACCEPTED, ObservedPathCheck.DAV_PARENT_CREATION_TIME_CHANGED_AFTER_ACK)
@@ -283,6 +292,7 @@ internal object JournalCodec {
                 l(read.observedBytes); l(read.readCalls); b(read.eofObserved)
             }
             b(v.futureReadsFrozen); b(v.jobScopeJoined)
+            if(version>=10){opt(v.discardAcceptedAt,::instant);opt(v.discardCompletedAt,::instant)}
         }
         fun evidence(v: ObjectEvidence) { opt(v.objectToken, ::s); opt(v.revisionToken, ::s); metadata(v.sizeBytes, ::l); metadata(v.modified, ::instant) }
         fun location(v: Location) { when (v) {
@@ -348,7 +358,7 @@ internal object JournalCodec {
         var version: Int = 0
         fun n() = input.readInt()
         fun l() = input.readLong()
-        fun b() = input.readBoolean()
+        fun b() = if(version>=10)flag()else input.readBoolean()
         fun s(): String { val size = n(); require(size in 0..(1024 * 1024) && size <= input.available() / 2); return CharArray(size) { input.readChar() }.concatToString() }
         fun <T> opt(read: () -> T): T? = if (b()) read() else null
         fun <T> list(read: () -> T): List<T> { val count = n(); require(count in 0..100_000); return List(count) { read() } }
@@ -357,7 +367,7 @@ internal object JournalCodec {
         fun managedInput() = ManagedInputRecord(ManagedInputRef(s()), s(), l(), ManagedInputPhase.valueOf(s()),
             opt(::source), opt(::s), opt(::l), opt { JobId(s()) }, boundedList(64) {
                 ManagedReadRecord(s(), ManagedReadPhase.valueOf(s()), l(), opt { StrictReadId(s()) }, l(), l(), flag())
-            }, flag(), flag())
+            }, flag(), flag(), if(version>=10)opt(::instant)else null, if(version>=10)opt(::instant)else null)
         fun instant() = Instant.ofEpochSecond(l(), n().toLong())
         fun <T> metadata(read: () -> T): Metadata<T> = when (n()) {
             0 -> Metadata.Reported(read()); 1 -> Metadata.Synthetic(read(), s()); 2 -> Metadata.Unknown(UnknownReason.valueOf(s())); else -> error("Invalid metadata")

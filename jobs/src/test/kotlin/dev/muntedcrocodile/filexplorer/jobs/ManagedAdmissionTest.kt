@@ -124,4 +124,109 @@ class ManagedAdmissionTest {
             assertEquals("two", Files.readString(f.target)); assertEquals(0, f.genericCalls)
         } finally { f.close() }
     }
+    @Test fun explicitNeverAdmittedDiscardFreezesBeforeUnlinkAndRetainsDurableReceipt() = runBlocking {
+        val f=Fixture();f.open()
+        try {
+            val prepared=f.engine.prepareManagedInput("private recovery only".toByteArray()){}.ok()
+            val input=java.nio.file.Path.of((prepared.seal.source.location as Location.Local).navigationPath.value)
+            val before=f.journal.load()!!
+            val review=f.engine.reviewManagedInputDiscard(prepared).ok()
+            assertEquals(ManagedDiscardEligibility.NEVER_ADMITTED,review.facts.eligibility)
+            assertArrayEquals(before,f.journal.load());assertTrue(Files.exists(input))
+            assertTrue(f.engine.discardManagedInput(review,ManagedInputDiscardChoice(Instant.EPOCH,false)) is Outcome.Failed)
+            assertArrayEquals(before,f.journal.load());assertTrue(Files.exists(input))
+            val receipt=f.engine.discardManagedInput(review,ManagedInputDiscardChoice(Instant.EPOCH,true)).ok()
+            assertEquals(prepared.seal.ref,receipt.ref);assertFalse(Files.exists(input))
+            val row=JournalCodec.decodeImage(f.journal.load()!!).managedInputs.single()
+            assertEquals(ManagedInputPhase.DISPOSED,row.phase);assertTrue(row.futureReadsFrozen)
+            assertEquals(Instant.EPOCH,row.discardAcceptedAt);assertEquals(receipt.completedAt,row.discardCompletedAt)
+            assertEquals(ManagedDiscardPhase.DISPOSED,review.snapshot().phase);assertEquals(receipt,review.snapshot().receipt)
+            assertTrue(f.engine.submitManagedInput(f.request(prepared),prepared) is Outcome.Failed)
+            assertTrue(f.engine.discardManagedInput(review,ManagedInputDiscardChoice(Instant.EPOCH,true)) is Outcome.Failed)
+            assertEquals("original target",Files.readString(f.target));assertTrue(f.engine.jobs().ok().isEmpty())
+        } finally { f.close() }
+    }
+    @Test fun verifiedCompletedDiscardRequiresActualFrozenReadersAndJoinedJobScope() = runBlocking {
+        val f=Fixture();f.open()
+        try {
+            val bytes="verified target bytes".toByteArray()
+            val prepared=f.engine.prepareManagedInput(bytes){}.ok()
+            val id=f.engine.submitManagedInput(f.request(prepared),prepared).ok()
+            assertEquals(JobState.COMPLETED,f.done(id).state)
+            withTimeout(5000){while(JournalCodec.decodeImage(f.journal.load()!!).managedInputs.single().phase!=ManagedInputPhase.SETTLED)delay(2)}
+            val review=f.engine.reviewManagedInputDiscard(prepared).ok()
+            assertEquals(ManagedDiscardEligibility.VERIFIED_COMPLETED_JOB,review.facts.eligibility)
+            assertEquals(id,review.facts.actualJob);assertEquals(ManagedDiscardDestinationDurability.NOT_CONFIRMED,review.facts.destinationDurability)
+            f.engine.discardManagedInput(review,ManagedInputDiscardChoice(Instant.EPOCH,true)).ok()
+            assertArrayEquals(bytes,Files.readAllBytes(f.target));assertEquals(1,f.remote.truncates)
+            val original=JournalCodec.decodeImage(f.journal.load()!!)
+            assertEquals(ManagedInputPhase.DISPOSED,original.managedInputs.single().phase)
+            assertTrue(original.managedInputs.single().jobScopeJoined)
+            assertTrue(original.managedInputs.single().reads.all { it.phase==ManagedReadPhase.CLOSE_CONFIRMED })
+        } finally { f.close() }
+    }
+    @Test fun seventyExplicitDiscardsReclaimOnlyJoinedLiveSlotsAndPreserveOriginalHistory() = runBlocking {
+        val f=Fixture();f.open()
+        try {
+            val receipts=ArrayList<ManagedInputDiscardReceipt>()
+            repeat(70){n->
+                val prepared=f.engine.prepareManagedInput("owned-$n".toByteArray()){}.ok()
+                val review=f.engine.reviewManagedInputDiscard(prepared).ok()
+                receipts+=f.engine.discardManagedInput(review,ManagedInputDiscardChoice(Instant.EPOCH.plusSeconds(n.toLong()),true)).ok()
+            }
+            val image=JournalCodec.decodeImage(f.journal.load()!!)
+            assertEquals(1,image.managedInputs.size);assertEquals(69,image.disposedInputs.size)
+            assertEquals(receipts.dropLast(1),image.disposedInputs.map { it.receipt })
+            assertTrue(image.disposedInputs.all { it.original.phase==ManagedInputPhase.DISPOSED && it.original.futureReadsFrozen })
+            assertTrue(f.engine.jobs().ok().isEmpty());assertEquals("original target",Files.readString(f.target))
+            try{JournalCodec.encodeImage(image,9);fail("No disposition history downgrade")}catch(_:IllegalArgumentException){}
+        } finally { f.close() }
+    }
+
+    @Test fun unverifiedAttentionAndForgedReviewCannotAuthorizePrivateDiscard() = runBlocking {
+        val f=Fixture();f.open()
+        try {
+            val prepared=f.engine.prepareManagedInput("keep recovery".toByteArray()){}.ok()
+            val path=java.nio.file.Path.of((prepared.seal.source.location as Location.Local).navigationPath.value)
+            val review=f.engine.reviewManagedInputDiscard(prepared).ok()
+            val fake=object:ManagedInputDiscardReview {
+                override val facts=review.facts
+                override fun snapshot()=review.snapshot()
+            }
+            assertTrue(f.engine.discardManagedInput(fake,ManagedInputDiscardChoice(Instant.EPOCH,true)) is Outcome.Failed)
+            f.remote.beforeEffect={throw java.io.IOException("Controlled failure before target effect")}
+            val id=f.engine.submitManagedInput(f.request(prepared),prepared).ok()
+            assertEquals(JobState.NEEDS_ATTENTION,f.done(id).state)
+            withTimeout(5000){while(JournalCodec.decodeImage(f.journal.load()!!).managedInputs.single().phase!=ManagedInputPhase.SETTLED)delay(2)}
+            assertTrue(f.engine.reviewManagedInputDiscard(prepared) is Outcome.Failed)
+            assertTrue(f.engine.discardManagedInput(review,ManagedInputDiscardChoice(Instant.EPOCH,true)) is Outcome.Failed)
+            assertTrue(Files.exists(path));assertEquals("original target",Files.readString(f.target))
+        } finally { f.close() }
+    }
+    @Test fun disposedHistoryReopensWithoutReconstructingOriginalAdmissionOrAnyBackendEffect() = runBlocking {
+        val f=Fixture();f.open()
+        try {
+            val prepared=f.engine.prepareManagedInput("first".toByteArray()){}.ok()
+            val review=f.engine.reviewManagedInputDiscard(prepared).ok()
+            val receipt=f.engine.discardManagedInput(review,ManagedInputDiscardChoice(Instant.EPOCH,true)).ok()
+            // Next preparation moves actual joined disposition into durable history.
+            f.engine.prepareManagedInput("retained second".toByteArray()){}.ok()
+            f.engine.shutdown();f.gate.closeAndJoin().ok()
+            val gate=PrivateIoGate.open{}
+            try {
+                val journal=OwnedFileJobJournal.open(gate.enrollRoot(f.privateRoot){}){}
+                val reopened=DurableJobEngine.open(BackendRegistry(emptyList()),journal)
+                try {
+                    val image=JournalCodec.decodeImage(journal.load()!!)
+                    assertEquals(receipt,image.disposedInputs.single().receipt)
+                    assertEquals(ManagedInputPhase.UNKNOWN,image.managedInputs.single().phase)
+                    assertTrue(reopened.reviewManagedInputDiscard(prepared) is Outcome.Failed)
+                    assertTrue(reopened.submitManagedInput(f.request(prepared),prepared) is Outcome.Failed)
+                    assertTrue(reopened.jobs().ok().isEmpty());assertEquals(0,f.remote.opens)
+                } finally { reopened.shutdown() }
+                gate.closeAndJoin().ok()
+            } finally { gate.closeAndJoin() }
+        } finally { f.close() }
+    }
+
 }

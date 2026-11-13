@@ -21,16 +21,17 @@ data class JobPolicy(val mutationGuarantee: MutationGuarantee = MutationGuarante
 class DurableJobEngine private constructor(
     private val registry: BackendRegistry, private val journal: JobJournal, private val policy: JobPolicy,
     initial: List<WorkJob>, initialInputs: List<ManagedInputRecord> = emptyList(),
-    managedFactory: ManagedInputFactory? = null,
+    managedFactory: ManagedInputFactory? = null, initialDisposed: List<ManagedDisposedHistory> = emptyList(),
 ) : JobControlPort {
     private val mutex = Mutex()
     private val records = initial.map { it.copy(request = canonicalOperationRequest(it.request)) }.associateByTo(linkedMapOf()) { it.id }
     private val managedInputs = initialInputs.associateByTo(java.util.concurrent.ConcurrentHashMap()) { it.ref }
+    private val disposedInputs = initialDisposed.toMutableList() // Durable facts only, never reopened native ownership.
     private val managedAdmitting = HashSet<JobId>() // Engine mutex; actual native consumer before worker admission.
     private val snapshots = MutableStateFlow(records.mapValues { it.value.snapshot() })
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val managedController = managedFactory?.let {
-        ManagedInputController(it, journal, managedInputs, scope, ::change)
+        ManagedInputController(it, journal, managedInputs, disposedInputs, scope, ::change, ::captureObserved) { id -> records[id] }
     }
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private val active = MutableStateFlow<JobId?>(null)
@@ -177,8 +178,8 @@ class DurableJobEngine private constructor(
                         job.items.filter { it.snapshot.state !in settledItems }.forEach { it.snapshot = it.snapshot.copy(state = ItemState.CANCELLED) }
                     }
                 }
-                journal.save(JournalCodec.encodeImage(JobJournalImage(records, managed)))
-                DurableJobEngine(registry, journal, policy, records, managed, factory).also {
+                journal.save(JournalCodec.encodeImage(JobJournalImage(records, managed, image.disposedInputs)))
+                DurableJobEngine(registry, journal, policy, records, managed, factory, image.disposedInputs).also {
                     opened = it
                     onOwnerOpened(it) // synchronous custody publication BEFORE native catalog/wake/return
                     it.managedController?.open()
@@ -196,7 +197,7 @@ class DurableJobEngine private constructor(
         if (!permitClosingCapture || unusable) requireUsable()
         val canonical = records.mapValues { canonicalOperationRequest(it.value.request) }
         val addresses = addressKeys()
-        try { journal.save(JournalCodec.encodeImage(JobJournalImage(records.values.toList(), managedInputs.values.toList()))) }
+        try { journal.save(JournalCodec.encodeImage(JobJournalImage(records.values.toList(), managedInputs.values.toList(), disposedInputs.toList()))) }
         catch (e: Exception) { if (workerFailure == null) workerFailure = e; unusable = true; observedStreams.abortAll(); throw JournalFault(e) }
         committedRequests = canonical; confirmedAddresses = addresses
         snapshots.value = records.mapValues { it.value.snapshot() }
@@ -244,6 +245,12 @@ class DurableJobEngine private constructor(
             }, original.sha256, original.sizeBytes)
         } + live.values.filter { !managedInputs.containsKey(it.ref) }
         Outcome.Success(java.util.Collections.unmodifiableList(facts))
+    }
+    override suspend fun reviewManagedInputDiscard(admission: ManagedInputAdmission): Outcome<ManagedInputDiscardReview> = port {
+        mutex.withLock { (managedController ?: reject(FailureCode.UNSUPPORTED,"Original managed catalog unavailable")).reviewDiscard(admission) }
+    }
+    override suspend fun discardManagedInput(review: ManagedInputDiscardReview, choice: ManagedInputDiscardChoice): Outcome<ManagedInputDiscardReceipt> = port {
+        (managedController ?: reject(FailureCode.UNSUPPORTED,"Original managed catalog unavailable")).discard(review,choice)
     }
     override suspend fun inspectManagedInput(admission: ManagedInputAdmission): Outcome<ManagedInputSeal> = port {
         (managedController ?: reject(FailureCode.UNSUPPORTED, "Original managed catalog unavailable")).inspectPrepared(admission)
@@ -320,8 +327,9 @@ class DurableJobEngine private constructor(
             records[id] = WorkJob(id, request, capturedPolicy.mutationGuarantee, JobState.QUEUED, items)
             commit()
         }
-        if (admission != null) admitManagedCommitted(admission, id)
-        wake.trySend(Unit); return id
+        if (admission != null) withContext(NonCancellable) { admitManagedCommitted(admission,id);wake.trySend(Unit) }
+        else wake.trySend(Unit)
+        return id
     }
     private suspend fun admitManagedCommitted(admission: ManagedInputAdmission, id: JobId) {
         try { checkNotNull(managedController).admitCommitted(admission, id) }
@@ -433,8 +441,9 @@ class DurableJobEngine private constructor(
             records[id] = WorkJob(id, canonicalOperationRequest(ownedRequest), capturedPolicy.mutationGuarantee, JobState.QUEUED, items, binding = binding, plan = plan)
             commit()
         }
-        if (admission != null) admitManagedCommitted(admission, id)
-        wake.trySend(Unit); return id
+        if (admission != null) withContext(NonCancellable) { admitManagedCommitted(admission,id);wake.trySend(Unit) }
+        else wake.trySend(Unit)
+        return id
     }
     override suspend fun jobs(): Outcome<List<JobSnapshot>> = port { mutex.withLock { records.values.map { it.snapshot() } } }
     override suspend fun observe(id: JobId, emit: suspend (JobSnapshot) -> Unit): Outcome<Unit> = port {
@@ -565,9 +574,10 @@ class DurableJobEngine private constructor(
         closing.set(true)
         try {
             observedStreams.abortAll()
-            worker.cancelAndJoin(); active.value = null; scope.cancel(); unusable = true
+            worker.cancelAndJoin(); active.value = null; scope.cancel()
             observedStreams.closeOutstanding()
             managedController?.closeAndJoin()?.value()
+            unusable = true
             mutex.withLock { journal.close(); journalCloseConfirmed = true }
         } catch (failure: Throwable) { shutdownFailure = failure; throw failure }
     } } }

@@ -27,9 +27,12 @@ internal data class ManagedInputRecord(val ref: ManagedInputRef, val rawName: St
     val maxBytes: Long, val phase: ManagedInputPhase, val source: SourceObject? = null,
     val sha256: String? = null, val sizeBytes: Long? = null, val jobId: JobId? = null,
     val reads: List<ManagedReadRecord> = emptyList(), val futureReadsFrozen: Boolean = false,
-    val jobScopeJoined: Boolean = false) {
+    val jobScopeJoined: Boolean = false,
+    val discardAcceptedAt: java.time.Instant? = null, val discardCompletedAt: java.time.Instant? = null) {
     fun validate(jobs: List<WorkJob>) {
         require(rawName.length in 1..255 && rawName !in setOf(".", "..") && rawName.none { it == '/' || it == '\u0000' })
+        require(discardCompletedAt==null || (discardAcceptedAt!=null&&phase==ManagedInputPhase.DISPOSED))
+        require(discardAcceptedAt==null || phase in setOf(ManagedInputPhase.FROZEN,ManagedInputPhase.DISPOSING,ManagedInputPhase.DISPOSED,ManagedInputPhase.UNKNOWN))
         require(maxBytes >= 0 && reads.size <= 64 && reads.map { it.scopeId }.distinct().size == reads.size)
         reads.forEach { it.validate() }
         require((source == null) == (sha256 == null) && (source == null) == (sizeBytes == null))
@@ -66,12 +69,27 @@ internal data class ManagedInputRecord(val ref: ManagedInputRef, val rawName: St
         reads = reads.map { if (it.phase == ManagedReadPhase.CLOSE_CONFIRMED) it else it.copy(phase = ManagedReadPhase.UNKNOWN) })
 }
 
-internal data class JobJournalImage(val jobs: List<WorkJob>, val managedInputs: List<ManagedInputRecord>) {
+internal data class ManagedDisposedHistory(val original: ManagedInputRecord, val receipt: ManagedInputDiscardReceipt) {
+    fun validate(jobs: List<WorkJob>) {
+        original.validate(jobs)
+        require(original.phase==ManagedInputPhase.DISPOSED&&original.futureReadsFrozen)
+        require(original.ref==receipt.ref&&original.sha256==receipt.sha256&&original.sizeBytes==receipt.sizeBytes&&original.jobId==receipt.actualJob)
+        require(original.discardAcceptedAt==receipt.acceptedAt&&original.discardCompletedAt==receipt.completedAt)
+    }
+}
+internal data class JobJournalImage(val jobs: List<WorkJob>, val managedInputs: List<ManagedInputRecord>,
+    val disposedInputs: List<ManagedDisposedHistory> = emptyList()) {
     fun validate() {
         require(managedInputs.size <= 64 && managedInputs.map { it.ref }.distinct().size == managedInputs.size)
         require(managedInputs.map { it.rawName }.distinct().size == managedInputs.size)
         require(managedInputs.mapNotNull { it.source?.location }.distinct().size == managedInputs.count { it.source != null })
         require(managedInputs.mapNotNull { it.jobId }.distinct().size == managedInputs.count { it.jobId != null })
+        require(disposedInputs.size<=4096 && disposedInputs.map { it.original.ref }.distinct().size==disposedInputs.size)
+        require(disposedInputs.map { it.original.rawName }.distinct().size==disposedInputs.size)
+        require(disposedInputs.map { it.original.source }.distinct().size==disposedInputs.size)
+        require(disposedInputs.mapNotNull { it.original.jobId }.distinct().size==disposedInputs.count { it.original.jobId!=null })
+        require(disposedInputs.none { history -> managedInputs.any { it.ref==history.original.ref || it.rawName==history.original.rawName || it.source==history.original.source } })
+        disposedInputs.forEach { it.validate(jobs) }
         managedInputs.forEach { it.validate(jobs) }
     }
 }

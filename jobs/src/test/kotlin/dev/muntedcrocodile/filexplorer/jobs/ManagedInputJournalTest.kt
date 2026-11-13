@@ -79,8 +79,8 @@ class ManagedInputJournalTest {
         assertEquals(old.single().request, reopened.jobs.single().request)
     }
     @Test fun checksumValidNoncanonicalNewBooleanAndTrailingDataRefuse() {
-        val bytes = JournalCodec.encodeImage(image())
-        // Last byte is the new jobScopeJoined flag; canonical 0/1 is mandatory.
+        val bytes = JournalCodec.encodeImage(image(),9)
+        // In retained schema9, last byte is the new jobScopeJoined flag; canonical 0/1 is mandatory.
         val malformed = bytes.copyOf().also { it[it.lastIndex] = 2 }
         MessageDigest.getInstance("SHA-256").digest(malformed.copyOfRange(32, malformed.size)).copyInto(malformed)
         try { JournalCodec.decodeImage(malformed); fail("Noncanonical flag") } catch (_: IllegalStateException) { }

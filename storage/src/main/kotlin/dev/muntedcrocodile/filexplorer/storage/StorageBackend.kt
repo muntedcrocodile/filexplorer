@@ -182,6 +182,11 @@ interface JobControlPort {
      * never a fresh post-close path observation or future-consumer permission. */
     suspend fun inspectManagedInput(admission: ManagedInputAdmission): Outcome<ManagedInputSeal> =
         Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Original managed input inspection unavailable"))
+    /** Facts-only review; no freeze, native acquisition or cleanup on this call. */
+    suspend fun reviewManagedInputDiscard(admission: ManagedInputAdmission): Outcome<ManagedInputDiscardReview> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Original managed input disposition unavailable"))
+    suspend fun discardManagedInput(review: ManagedInputDiscardReview, choice: ManagedInputDiscardChoice): Outcome<ManagedInputDiscardReceipt> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Original managed input disposition unavailable"))
     suspend fun managedInputs(): Outcome<List<ManagedInputStatus>> =
         Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Managed input inspection unavailable"))
     suspend fun observe(id: JobId, emit: suspend (JobSnapshot) -> Unit): Outcome<Unit>

@@ -29,6 +29,8 @@ class BackendFileWorkspace(
         return withContext(io) { jobPort.submitManagedInput(owned, admission) }
     }
     override suspend fun inspectManagedInput(admission: ManagedInputAdmission) = withContext(io) { jobPort.inspectManagedInput(admission) }
+    override suspend fun reviewManagedInputDiscard(admission: ManagedInputAdmission) = withContext(io) { jobPort.reviewManagedInputDiscard(admission) }
+    override suspend fun discardManagedInput(review: ManagedInputDiscardReview, choice: ManagedInputDiscardChoice) = withContext(io) { jobPort.discardManagedInput(review, choice) }
     override suspend fun managedInputs() = withContext(io) { jobPort.managedInputs() }
     override suspend fun inspect(location: Location) = dispatch(location) { it.inspect(location) }
     override suspend fun capabilities(location: Location) = dispatch(location) { it.capabilities(location) }

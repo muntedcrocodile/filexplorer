@@ -34,3 +34,20 @@ class ManagedInputSeal(val ref: ManagedInputRef, source: SourceObject, val sha25
     override fun toString() = "ManagedInputSeal(ref=$ref, bytes=$sizeBytes)"
 }
 interface PreparedManagedInput : ManagedInputAdmission { val seal: ManagedInputSeal }
+
+/** A review is issuer-resolved by identity; public facts and marker implementations
+ * cannot freeze another producer, submit a job or authorize private unlink. */
+enum class ManagedDiscardEligibility { NEVER_ADMITTED, VERIFIED_COMPLETED_JOB }
+enum class ManagedDiscardDestinationDurability { NOT_CONFIRMED, DATA_AND_NAMESPACE_SYNCED }
+enum class ManagedDiscardPhase { REVIEWED, FREEZING, DISPOSING, DISPOSED, UNKNOWN }
+data class ManagedInputDiscardFacts(val ref: ManagedInputRef, val eligibility: ManagedDiscardEligibility,
+    val sha256: String, val sizeBytes: Long, val actualJob: JobId?,
+    val destinationDurability: ManagedDiscardDestinationDurability?)
+data class ManagedInputDiscardChoice(val acceptedAt: java.time.Instant, val acceptLossOfRecoveryCopy: Boolean)
+data class ManagedInputDiscardReceipt(val ref: ManagedInputRef, val sha256: String, val sizeBytes: Long,
+    val acceptedAt: java.time.Instant, val completedAt: java.time.Instant, val actualJob: JobId?)
+data class ManagedInputDiscardSnapshot(val phase: ManagedDiscardPhase, val receipt: ManagedInputDiscardReceipt?, val failure: Failure?)
+interface ManagedInputDiscardReview {
+    val facts: ManagedInputDiscardFacts
+    fun snapshot(): ManagedInputDiscardSnapshot
+}
