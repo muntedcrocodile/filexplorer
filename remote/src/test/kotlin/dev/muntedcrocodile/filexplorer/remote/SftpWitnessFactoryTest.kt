@@ -74,6 +74,8 @@ class SftpWitnessFactoryTest {
   val f=Fixture();val scope=f.scope();val factory=f.owner.issueFactory(scope).ok()
   val backend=SftpStorageBackend(listOf(f.profile));val foreign=SftpStorageBackend(listOf(f.profile))
   factory.bindBackend(backend);factory.bindBackend(backend)
+  assertTrue(factory.anchorReport(backend,SftpCanonicalAnchor.issue()) is Outcome.Failed)
+  assertTrue(factory.anchorReport(foreign,SftpCanonicalAnchor.issue()) is Outcome.Failed)
   fails{factory.bindBackend(foreign)}
   fails{SftpWitnessFactory.issued(f.owner,scope,f.profile).bindBackend(backend)}
   assertSame(factory,f.owner.issueFactory(scope).ok())

@@ -81,6 +81,12 @@ class SftpWitnessFactory private constructor(private val issuer:SftpNamespaceOwn
         }
     }catch(cancel:CancellationException){throw cancel}
      catch(_:Exception){Outcome.Failed(Failure(FailureCode.CHANGED,"Actual client namespace witness unavailable"))}
+    /** Actual backend anchor -> SAME client -> SAME issuer report. Still requires the
+     * Application's original cohort/route registry; this is not mapped-tab authority. */
+    fun anchorReport(actualBackend:SftpStorageBackend,actualAnchor:SftpCanonicalAnchor):Outcome<SftpNamespaceReport> = try {
+        resolveClientReport(actualBackend,actualBackend.anchorClient(actualAnchor))
+    }catch(cancel:CancellationException){throw cancel}
+     catch(_:Exception){Outcome.Failed(Failure(FailureCode.DENIED,"Foreign or retired canonical anchor"))}
     internal suspend fun retireClient(actualBackend:SftpStorageBackend,actual:SftpConnection):Outcome<Unit> {
         val slot=try{synchronized(gate){check(backend===actualBackend);checkNotNull(clients[actual])}}
             catch(_:Exception){return refused()}
