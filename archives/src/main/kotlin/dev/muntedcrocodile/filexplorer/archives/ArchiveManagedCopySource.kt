@@ -7,6 +7,14 @@ import kotlinx.coroutines.*
 enum class ArchiveManagedSourceState { OPENING, READY, CLOSED, CLOSE_FAILED }
 class ArchiveManagedSourceSnapshot internal constructor(val state:ArchiveManagedSourceState,val openingTaskRunning:Boolean)
 
+/** Current-process acknowledgement from the exact original private source scope.
+ * It grants no read, job, retry, adoption, discard or durable catalog authority. */
+class ArchiveManagedSourceSettlement private constructor(private val source:ArchiveManagedCopySource) {
+    companion object { internal fun issued(source:ArchiveManagedCopySource)=ArchiveManagedSourceSettlement(source) }
+    internal fun belongsTo(actual:ArchiveManagedCopySource)=source===actual
+    override fun toString()="ArchiveManagedSourceSettlement([actual original scope])"
+}
+
 /** Scoped actual original-producer borrow. Metadata alone grants nothing. Root
  * compares original size/SHA with its actual managed preparation; this holder does
  * not attest a managed result, job, discard or durable acknowledgement. */
@@ -18,10 +26,21 @@ class ArchiveManagedCopySource internal constructor(private val owner:ArchivePri
     private val lock=Any();private val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
     private var state=ArchiveManagedSourceState.OPENING;private var enteredIssuer=false
     private var opening:Deferred<Unit>?=null;private var grant:PrivateReadAdmission?=null
+    private var confirmedSettlement:ArchiveManagedSourceSettlement?=null
     /** Available only during the original held scope. A saved reference is still
      * revoked/settled by the actual Native issuer when that scope ends. */
     val admission:PrivateReadAdmission get()=synchronized(lock){check(state==ArchiveManagedSourceState.READY);checkNotNull(grant)}
     fun snapshot()=synchronized(lock){ArchiveManagedSourceSnapshot(state,opening?.isCompleted==false)}
+    /** Pure exact-issuer lookup, available after lost/cancelled delivery too.
+     * CLOSED facts or an untouched pre-opening reservation cannot issue it. */
+    fun settlement():Outcome<ArchiveManagedSourceSettlement> = synchronized(lock){
+        confirmedSettlement?.let{Outcome.Success(it)}
+            ?:Outcome.Failed(Failure(FailureCode.CONFLICT,"Original issued source scope has no confirmed settlement"))
+    }
+    fun verifiesSettlement(actual:ArchiveManagedSourceSettlement):Outcome<Unit> = synchronized(lock){
+        if(state==ArchiveManagedSourceState.CLOSED&&confirmedSettlement===actual&&actual.belongsTo(this))Outcome.Success(Unit)
+        else Outcome.Failed(Failure(FailureCode.CONFLICT,"Foreign or unconfirmed original source settlement"))
+    }
     private suspend fun open(){
         val negative=currentCoroutineContext().negativeRetirementContext()+ArchiveProducerContext.issued()
         val actual=synchronized(lock){check(opening==null)
@@ -71,11 +90,14 @@ class ArchiveManagedCopySource internal constructor(private val owner:ArchivePri
             scope.cancel();scope.coroutineContext[Job]!!.join()
             synchronized(lock){state=ArchiveManagedSourceState.CLOSED}
             owner.managedSourceSettled(this) // Only after actual opening/reader/registry settlement.
+            // Last: owner index publication must succeed before any acknowledgement
+            // can escape, and only a genuinely issued grant can have this receipt.
+            if(original!=null)synchronized(lock){confirmedSettlement=ArchiveManagedSourceSettlement.issued(this)}
             return Outcome.Success(Unit)
         }catch(_:Throwable){return failed()}
     }
     private fun failed():Outcome.Failed{
-        synchronized(lock){state=ArchiveManagedSourceState.CLOSE_FAILED}
+        synchronized(lock){state=ArchiveManagedSourceState.CLOSE_FAILED;confirmedSettlement=null}
         owner.managedSourceFailed(this)
         return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original archive private source borrow remains held"))
     }

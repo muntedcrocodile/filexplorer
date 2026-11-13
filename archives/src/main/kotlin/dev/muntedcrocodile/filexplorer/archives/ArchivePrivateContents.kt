@@ -334,7 +334,12 @@ class ArchivePrivateArtifact internal constructor(private val pool:ArchivePrivat
         if(managedSources.size>=32)reject(ArchiveCode.LIMIT)
         ArchiveManagedCopySource(this,original,seal,rawName).also{managedSources[it]=Unit}
     }
-    internal fun managedSourceSettled(actual:ArchiveManagedCopySource)=synchronized(lock){check(managedSources.remove(actual)!=null)}
+    private var failManagedSourcePublicationForTests=false
+    internal fun managedSourcePublicationFaultForTests()=synchronized(lock){check(managedSources.isEmpty());failManagedSourcePublicationForTests=true}
+    internal fun managedSourceSettled(actual:ArchiveManagedCopySource)=synchronized(lock){
+        check(managedSources.remove(actual)!=null)
+        if(failManagedSourcePublicationForTests)throw java.io.IOException("Controlled managed source index publication failure")
+    }
     internal fun managedSourceFailed(actual:ArchiveManagedCopySource)=synchronized(lock){
         check(actual.belongsTo(this))
         managedSources[actual]=Unit // Restore SAME actual holder if index publication failed after removal.
