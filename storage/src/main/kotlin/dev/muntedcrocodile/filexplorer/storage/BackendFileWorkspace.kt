@@ -81,15 +81,42 @@ class BackendFileWorkspace(
         try { return dispatch(location) { backend ->
             when (val result = backend.openRead(location, expected, offsetBytes)) {
                 is Outcome.Failed -> result
-                is Outcome.Success -> Outcome.Success(object : ContentReader {
-                    override suspend fun read(buffer: ByteArray, offset: Int, length: Int) =
-                        withContext(io) { result.value.read(buffer, offset, length) }
-                    override fun close() = result.value.close()
-                }.also { opened = it })
+                is Outcome.Success -> {
+                    val actual = result.value
+                    val wrapper = if(actual is AsyncContentClose) object : ContentReader, AsyncContentClose {
+                        override suspend fun read(buffer: ByteArray, offset: Int, length: Int) =
+                            withContext(io) { actual.read(buffer, offset, length) }
+                        override fun close() = actual.close()
+                        override fun abort() = actual.abort()
+                        override suspend fun closeAndJoin(): Outcome<Unit> =
+                            // Keep the caller Job in the ancestry until the actual issuer
+                            // checks for producer/self retirement. The issuer owns its
+                            // subsequent noncancellable resource settlement.
+                            withContext(io) { actual.closeAndJoin() }
+                    } else object : ContentReader {
+                        override suspend fun read(buffer: ByteArray, offset: Int, length: Int) =
+                            withContext(io) { actual.read(buffer, offset, length) }
+                        override fun close() = actual.close()
+                    }
+                    opened = wrapper // Outside the prompt-cancellable return dispatch.
+                    Outcome.Success(wrapper)
+                }
             }
-        } } catch (e: kotlinx.coroutines.CancellationException) {
-            opened?.let { runCatching { it.close() } }
-            throw e
+        } } catch (primary: kotlinx.coroutines.CancellationException) {
+            val actual = opened
+            if(actual != null) withContext(kotlinx.coroutines.NonCancellable) {
+                // Returning from an IO dispatcher into an already-cancelled caller
+                // must not replace the caught primary and lose its cleanup marker.
+                withContext(io) { try {
+                    if(actual is AsyncContentClose) {
+                        if(actual.closeAndJoin() is Outcome.Failed)
+                            primary.addSuppressed(IllegalStateException("Actual content close unconfirmed; original issuer retains ownership"))
+                    } else actual.close() // Legacy closure only, not an owned-retirement acknowledgement.
+                } catch (_: Throwable) {
+                    primary.addSuppressed(IllegalStateException("Actual content close unconfirmed; original issuer retains ownership"))
+                } }
+            }
+            throw primary
         }
     }
     /** Pure refusal gates precede the dispatcher and every backend acquisition. No preliminary
