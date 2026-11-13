@@ -47,7 +47,6 @@ class ManagedTreeDisposition internal constructor(private val session:ManagedTre
                     }
                     synchronized(session.namespace.member.gate.monitor){
                         nativeResult(NativePrivateIo.treeRetire0(session.native,consumer))
-                        session.confirmDisposition(this@ManagedTreeDisposition,producer)
                         synchronized(lock){state=PrivateDispositionState.DISPOSED;result=Outcome.Success(Unit)}
                     }
                 }catch(t:Throwable){for(r in resources)r.closeNow();unknown(t);if(t is CancellationException)throw t}
@@ -69,7 +68,7 @@ class ManagedTreeDisposition internal constructor(private val session:ManagedTre
             val known=synchronized(lock){result?:Outcome.Failed(Failure(FailureCode.IO,"TREE disposition acquisition unconfirmed"))}
             if(known is Outcome.Success && !retirementAttempted){
                 retirementAttempted=true
-                try{session.namespace.member.gate.retireTreeDisposition(this@ManagedTreeDisposition)}catch(t:Throwable){
+                try{synchronized(session.namespace.member.gate.monitor){try{session.confirmDisposition(this@ManagedTreeDisposition,producer);session.namespace.member.gate.retireTreeDisposition(this@ManagedTreeDisposition)}catch(t:Throwable){session.namespace.member.gate.failedClose();throw t}}}catch(t:Throwable){
                     unknown(t);synchronized(session.namespace.member.gate.monitor){session.namespace.member.gate.failedClose()}
                     return@withLock synchronized(lock){result!!}
                 }
