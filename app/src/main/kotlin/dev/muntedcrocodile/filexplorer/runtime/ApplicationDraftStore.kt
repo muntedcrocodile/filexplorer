@@ -2,6 +2,8 @@ package dev.muntedcrocodile.filexplorer.runtime
 
 import dev.muntedcrocodile.filexplorer.core.*
 import dev.muntedcrocodile.filexplorer.editor.*
+import dev.muntedcrocodile.filexplorer.jobs.DurableJobEngine
+import dev.muntedcrocodile.filexplorer.jobs.ManagedInputRetirement
 import java.util.IdentityHashMap
 
 /** Same native draft primary across file generations. A view is an actual registered
@@ -40,6 +42,9 @@ internal class ApplicationDraftStore(private val owner:ApplicationInfrastructure
             if(!closed){check(calls==0){"Actual draft calls remain held"};check(views.remove(this)===this);closed=true}
         }
     }
+    internal fun inputRetired(engine:DurableJobEngine,event:ManagedInputRetirement){
+        val actual=synchronized(monitor){store};actual?.captureInputRetirement(engine,event)
+    }
     fun snapshot()=synchronized(monitor){opening}?.snapshot()
     fun reopenReady()=synchronized(monitor){views.isEmpty()&&(phase=="NEW"||(phase=="OPEN"&&opening?.snapshot()?.phase=="OPEN"))}
     fun borrow(actual:ApplicationInfrastructure.Borrow,jobs:ApplicationResidentJobs.Lease,retain:(DraftStore)->Unit):DraftStore=synchronized(construction){
@@ -49,7 +54,8 @@ internal class ApplicationDraftStore(private val owner:ApplicationInfrastructure
             phase="OPENING"
             try{
                 val original=GateDraftStore.open(actual.privateDirectories.getValue("drafts")){partial->synchronized(monitor){check(opening==null);opening=partial}}
-                store=original;owner.verifyStore(actual.generation,original.binding,original);phase="OPEN"
+                store=original;owner.verifyStore(actual.generation,original.binding,original)
+                owner.residentJobs.bindDraftRetirementIssuer(jobs,original);phase="OPEN"
             }catch(primary:Throwable){failure=primary;phase="HELD";throw primary}
         }
         val view=synchronized(monitor){check(views.size<16);View(actual.generation,jobs).also{views[it]=it}}

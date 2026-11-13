@@ -3,6 +3,9 @@ package dev.muntedcrocodile.filexplorer.runtime
 import dev.muntedcrocodile.filexplorer.core.*
 import dev.muntedcrocodile.filexplorer.editor.*
 import dev.muntedcrocodile.filexplorer.storage.*
+import dev.muntedcrocodile.filexplorer.jobs.DurableJobEngine
+import dev.muntedcrocodile.filexplorer.jobs.ManagedInputRetirement
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.*
 import java.io.IOException
 import java.util.IdentityHashMap
@@ -45,6 +48,28 @@ class GateDraftOpening internal constructor(private val closeFile:(PrivateIoFile
     internal fun names(member:PrivateIoMember):List<String> = auxiliary{row->member.listNames(4096){actual->synchronized(monitor){row.close=actual::close}}}
     internal fun <T> file(member:PrivateIoMember,name:String,purpose:PrivateIoFilePurpose,action:(PrivateIoFile)->T):T=auxiliary{row->
         val file=member.claimFile(name,purpose){actual->synchronized(monitor){row.close={closeFile(actual)}}};action(file)
+    }
+    internal suspend fun <T> retainedFile(member:PrivateIoMember,name:String,retain:(PrivateIoFileOpening,PrivateIoFile?)->Unit,
+        action:suspend(PrivateIoFile)->T):T {
+        val row=reserve();var primary:Throwable?=null
+        try{
+            var captured:PrivateIoFileOpening?=null
+            val file=member.claimFile(name,PrivateIoFilePurpose.SNAPSHOT_READ){actual->
+                synchronized(monitor){captured=actual;row.close={closeFile(actual)}};retain(actual,null)
+            }
+            retain(checkNotNull(captured),file);return action(file)
+        }catch(error:Throwable){primary=error;throw error}
+        finally{try{settle(row)}catch(error:Throwable){if(primary==null)throw error else primary.addSuppressed(error)}}
+    }
+    internal suspend fun removeMetadata(member:PrivateIoMember,file:PrivateIoFile,retain:(PrivateMetadataDisposition)->Unit):Outcome<Unit> {
+        val row=reserve();var primary:Throwable?=null
+        try{
+            return member.removeMetadata(file){actual->
+                synchronized(monitor){row.close={file.verifyMetadataDisposition(actual)}}
+                retain(actual) // No opening/registry monitor held across the private capture.
+            }
+        }catch(error:Throwable){primary=error;throw error}
+        finally{try{settle(row)}catch(error:Throwable){if(primary==null)throw error else primary.addSuppressed(error)}}
     }
     internal fun force(member:PrivateIoMember)=auxiliary{row->member.forceDirectory{actual->synchronized(monitor){row.close={closeFile(actual)}}}}
     internal fun replace(member:PrivateIoMember,file:PrivateIoFile,name:String)=auxiliary{row->member.replace(file,name){actual->synchronized(monitor){row.close={closeFile(actual)}}}}
@@ -102,6 +127,7 @@ internal class GateDraftStore private constructor(private val member:PrivateIoMe
         @Volatile var input:PrivateEditorInput?=null
         @Volatile var capability:PreparedManagedInput?=null
         @Volatile var failure:Failure?=null
+        @Volatile var retirement:ManagedInputRetirement?=null
         override fun snapshot()=EditorInputSnapshot(id,when{failure!=null->EditorInputPhase.ATTENTION;input!=null->EditorInputPhase.SEALED;else->EditorInputPhase.PREPARING},expected,input,false,failure)
     }
     private val monitor=Any()
@@ -116,14 +142,32 @@ internal class GateDraftStore private constructor(private val member:PrivateIoMe
     private val recovered=linkedMapOf<String,EditorInputAuthority>()
     private var encodingBytes=0L
     private val inputs=IdentityHashMap<PrivateEditorInput,Preparation>()
+    // Reference equality is positive capability correlation; ref equality is ONLY
+    // a negative retention guard for any actually committed copied-input record.
+    private val committedReferences=linkedMapOf<DraftId,ManagedInputRef?>()
+    private val uninspectedDrafts=linkedSetOf<DraftId>()
+    private class MetadataRemoval(val row:Preparation,val authority:EditorInputAuthority,val bytes:ByteArray){
+        var opening:PrivateIoFileOpening?=null;var file:PrivateIoFile?=null
+        var disposition:PrivateMetadataDisposition?=null;var failure:Throwable?=null
+    }
+    private val removals=IdentityHashMap<Preparation,MetadataRemoval>()
+    private var retirementIssuer:DurableJobEngine?=null
+    internal fun bindRetirementIssuer(actual:DurableJobEngine)=synchronized(monitor){
+        check(opening.allowsNewControl())
+        val original=retirementIssuer
+        if(original==null){check(preparations.isEmpty());retirementIssuer=actual}else check(original===actual)
+    }
     val binding:PrivateIoStoreBinding
     init{
         opening.attach(this);binding=opening.initialize(member,this)
-        for(name in opening.names(member))if(name.startsWith("input-authority-")){
+        for(name in opening.names(member)){
+          if(name.startsWith("draft-")&&name.endsWith(".bin"))uninspectedDrafts+=DraftId(name.removePrefix("draft-").removeSuffix(".bin"))
+          if(name.startsWith("input-authority-")){
             val id=name.removePrefix("input-authority-").removeSuffix(".bin");UUID.fromString(id)
             val authority=DraftPersistenceCodec.decodeInputAuthority(readBytes(name,DraftPersistenceCodec.MAX_INPUT_AUTHORITY_BYTES.toLong()))
             require(DraftPersistenceCodec.inputAuthorityFacts(authority,true).inputId==id&&recovered.size<64)
             recovered[id]=authority // historical values only; never a live prepared capability
+          }
         }
     }
     companion object {
@@ -151,12 +195,12 @@ internal class GateDraftStore private constructor(private val member:PrivateIoMe
         opening.force(member)
     }
     private fun name(id:DraftId)="draft-${id.value}.bin"
-    override suspend fun ids():List<DraftId> = withContext(Dispatchers.IO){opening.operation{
+    override suspend fun ids():List<DraftId> = withContext(Dispatchers.IO){commitSerial.withLock{opening.operation{
         opening.names(member).filter{it.startsWith("draft-")&&it.endsWith(".bin")}.map{DraftId(it.removePrefix("draft-").removeSuffix(".bin"))}
-    }}
-    override suspend fun load(id:DraftId):DraftRecord?=withContext(Dispatchers.IO){opening.operation{
+    }}}
+    override suspend fun load(id:DraftId):DraftRecord?=withContext(Dispatchers.IO){commitSerial.withLock{opening.operation{
         val metadata=opening.probe(member,name(id))
-        if(metadata is PrivateIoProbe.Missing)null else{
+        val result=if(metadata is PrivateIoProbe.Missing)null else{
             val bytes=readBytes(name(id),DraftPersistenceCodec.MAX_BYTES)
             val decoded=DraftPersistenceCodec.decode(bytes).also{require(it.id==id)}
             val known=synchronized(monitor){committedInputs[id]}
@@ -168,7 +212,15 @@ internal class GateDraftStore private constructor(private val member:PrivateIoMe
                 decoded.copy(save=checkNotNull(decoded.save).copy(input=known.input))
             }
         }
-    }}
+        synchronized(monitor){
+            if(result==null)committedReferences.remove(id)else {
+                check(id in committedReferences||committedReferences.size<256)
+                committedReferences[id]=result.save?.input?.managedRef
+            }
+            uninspectedDrafts.remove(id)
+        }
+        result
+    }}}
     override suspend fun commit(record:DraftRecord)=withContext(Dispatchers.IO){
         // At most one bounded encoder/full-byte candidate at once; no IO under the
         // private registry monitor. Only actual staged reference membership can be captured.
@@ -189,6 +241,7 @@ internal class GateDraftStore private constructor(private val member:PrivateIoMe
                 writeBytes(name(record.id),bytes) // replace, source/dir resource closures, force ACK
                 synchronized(monitor){
                     committedGenerations[record.id]=generation
+                    committedReferences[record.id]=record.save?.input?.managedRef;uninspectedDrafts.remove(record.id)
                     committedInputs.remove(record.id)?.let{committedInputBytes-=it.bytes.size}
                     // A copied input commits facts only, even when encoded bytes are identical.
                     if(original!=null&&capability!=null){
@@ -204,7 +257,7 @@ internal class GateDraftStore private constructor(private val member:PrivateIoMe
     override suspend fun recordInputAuthority(authority:EditorInputAuthority){
         val facts=DraftPersistenceCodec.inputAuthorityFacts(authority,false)
         val bytes=DraftPersistenceCodec.encodeInputAuthority(authority)
-        withContext(Dispatchers.IO){opening.operation{
+        withContext(Dispatchers.IO){commitSerial.withLock{opening.operation{
             val row=synchronized(monitor){preparations.singleOrNull{it.id==facts.inputId}}
                 ?:throw IOException("Original input preparation is not retained")
             val original=checkNotNull(row.input)
@@ -213,7 +266,7 @@ internal class GateDraftStore private constructor(private val member:PrivateIoMe
             DraftPersistenceCodec.validateAuthorityTransition(previous,authority,original,false)
             writeBytes("input-authority-${facts.inputId}.bin",bytes)
             synchronized(monitor){authorities[facts.inputId]=authority}
-        }}
+        }}}
     }
     override suspend fun inputAuthority(inputId:String):EditorInputAuthority? {
         UUID.fromString(inputId)
@@ -226,8 +279,78 @@ internal class GateDraftStore private constructor(private val member:PrivateIoMe
                 input.digest,null,false,null,null,false,false,null,row.failure?.code)
         }
     }
+    /** Pure original issuer handoff. No sidecar IO occurs during Engine publication. */
+    internal fun captureInputRetirement(engine:DurableJobEngine,event:ManagedInputRetirement):Boolean {
+        if(synchronized(monitor){retirementIssuer!==engine})return false
+        check(engine.recognizesManagedInputRetirement(event,event.admission))
+        return synchronized(monitor){
+            val row=preparations.singleOrNull{it.capability===event.admission}?:return@synchronized false
+            check(row.retirement==null||row.retirement===event);row.retirement=event;true
+        }
+    }
+    /** Reclaim metadata only after SAME actual input event + durably DISPOSED editor
+     * authority + absence of every known committed reference. History/ref facts alone
+     * cannot enter this path. Unknown historical drafts conservatively block it. */
+    internal suspend fun compactRetiredMetadata():Outcome<Int> = withContext(Dispatchers.IO){
+        commitSerial.withLock{
+            opening.begin()
+            try{
+                val candidates=synchronized(monitor){preparations.filter{row->
+                    val input=row.input;val cap=row.capability;val event=row.retirement
+                    input!=null&&cap!=null&&event!=null&&event.admission===cap&&inputs[input]===row&&row.failure==null&&
+                        !removals.containsKey(row)&&uninspectedDrafts.isEmpty()&&committedInputs.values.none{it.input===input||it.capability===cap}&&
+                        committedReferences.values.none{it==input.managedRef}&&authorities[row.id]?.let{
+                            DraftPersistenceCodec.inputAuthorityFacts(it,false).phase==PrivateInputPhase.DISPOSED
+                        }==true
+                }}
+                var removed=0
+                for(row in candidates){
+                    val input=checkNotNull(row.input);val cap=checkNotNull(row.capability);val event=checkNotNull(row.retirement)
+                    val authority=synchronized(monitor){checkNotNull(authorities[row.id])}
+                    val facts=DraftPersistenceCodec.inputAuthorityFacts(authority,false);val receipt=checkNotNull(facts.disposed)
+                    check(event.admission===cap&&event.receipt.ref==cap.seal.ref&&input.managedRef==cap.seal.ref&&
+                        event.receipt.sha256==input.digest.hex&&event.receipt.sizeBytes==input.bytes&&event.receipt.actualJob==facts.actualJob&&
+                        event.receipt.acceptedAt==receipt.acceptedAt&&event.receipt.completedAt==receipt.completedAt)
+                    synchronized(monitor){check(removals.size<32)}
+                    val encoded=DraftPersistenceCodec.encodeInputAuthority(authority) // Pure bounded encoding outside registry monitor.
+                    val attempt=synchronized(monitor){check(removals.size<32)
+                        MetadataRemoval(row,authority,encoded).also{removals[row]=it}}
+                    try{
+                        withContext(NonCancellable){
+                            opening.retainedFile(member,"input-authority-${row.id}.bin",{partial,file->attempt.opening=partial;attempt.file=file}){file->
+                                val size=file.size();check(size==attempt.bytes.size.toLong())
+                                val bytes=ByteArray(attempt.bytes.size);var offset=0
+                                try{
+                                    while(offset<bytes.size){val n=file.read(offset.toLong(),bytes,offset,minOf(32768,bytes.size-offset));check(n in 1..minOf(32768,bytes.size-offset));offset+=n}
+                                    check(file.read(size,ByteArray(1))==-1&&bytes.contentEquals(attempt.bytes))
+                                }finally{bytes.fill(0)}
+                                when(val result=opening.removeMetadata(member,file){actual->check(attempt.disposition==null);attempt.disposition=actual}){
+                                    is Outcome.Failed->throw ContentCloseException(result.failure);is Outcome.Success->Unit
+                                }
+                                when(val result=file.verifyMetadataDisposition(checkNotNull(attempt.disposition))){
+                                    is Outcome.Failed->throw ContentCloseException(result.failure);is Outcome.Success->Unit
+                                }
+                            } // Actual file-wrapper close ACK must ALSO precede index retirement.
+                            synchronized(monitor){
+                                check(authorities[row.id]===authority&&inputs[input]===row&&preparations.contains(row)&&
+                                    uninspectedDrafts.isEmpty()&&committedReferences.values.none{it==input.managedRef})
+                                authorities.remove(row.id);inputs.remove(input);preparations.remove(row);removals.remove(row)
+                            }
+                            attempt.bytes.fill(0);removed++
+                        }
+                    }catch(primary:Throwable){attempt.failure=primary;opening.failed(primary);throw primary}
+                }
+                Outcome.Success(removed)
+            }finally{opening.end()}
+        }
+    }
     internal suspend fun stageThrough(files:FileWorkspace,bytes:ByteArray,retain:(OwnedEditorInput)->Unit):PrivateEditorInput {
         require(bytes.size<=32*1024*1024)
+        if(synchronized(monitor){preparations.size+recovered.size>=64}){
+            when(val compacted=compactRetiredMetadata()){
+                is Outcome.Failed->throw ContentCloseException(compacted.failure);is Outcome.Success->Unit
+            }
+        }
         opening.begin()
         var reserved=false
         var frozen:ByteArray?=null

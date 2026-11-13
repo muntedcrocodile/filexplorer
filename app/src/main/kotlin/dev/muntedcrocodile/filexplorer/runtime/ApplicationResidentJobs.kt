@@ -130,6 +130,11 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
         check(engine.recognizesManagedInputRetirement(event,event.admission))
         synchronized(monitor){check(inputRetirements.size<4096&&inputRetirements[event.admission]==null);inputRetirements[event.admission]=event}
         archiveInputs.inputRetired(engine,event) // pure capture/quota only; no metadata IO.
+        owner.residentDrafts.inputRetired(engine,event) // Same actual store/input membership; no facts adoption.
+    }
+    internal fun bindDraftRetirementIssuer(lease:Lease,actual:GateDraftStore){
+        verifyLease(lease,lease.generation)
+        actual.bindRetirementIssuer(checkNotNull(actualEngine)) // Original concrete issuer, no callback/IO under owner monitor.
     }
     internal fun archivePoolFor(actual:Lease):ArchivePrivateContents {
         verifyLease(actual,actual.generation);return checkNotNull(archiveContents)
