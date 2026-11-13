@@ -32,7 +32,6 @@ internal class NativeArchiveSession private constructor(private val delegate:Fil
     private val treeStages=IdentityHashMap<ArchivePrivateTreeStage,Unit>()
     private var codecs:OwnedArchiveCodecs?=null;private var sourceSeal:PrivateContentSeal?=null
     private var rows:List<ArchiveMember> = emptyList();private var ready=false;private var stopped=false;private var disposed=false
-    private var expanded=0L;private var expandedPoisoned=false
     private val budget=staged.budget
     internal fun positivelyClosed()=synchronized(lock){disposed}
     internal fun fact():ArchiveNativeCustodyFact=synchronized(lock){ArchiveNativeCustodyFact(id,
@@ -204,13 +203,12 @@ internal class NativeArchiveSession private constructor(private val delegate:Fil
         val plan=prepareNativeExtraction(selection,outputName,options)
         return mutex.withLock{
             val operation=budget.forOperation(currentCoroutineContext()[Job]);check(operation)
-            if(expandedPoisoned||plan.regularBytes>operation.limits.expandedBytes-expanded)reject(ArchiveCode.LIMIT)
-            expanded+=plan.regularBytes // Original aggregate expansion; no refund on error/cancellation.
+            operation.reserveExpansion(plan.regularBytes) // SAME original acquisition ledger, including all nested sessions.
             actualTrees.produce(plan,operation,sourceOrigins,{actual->synchronized(lock){treeStages[actual]=Unit};retainStage(actual)}){
                 val size=checkNotNull(sourceSeal).sizeBytes
                 val bound=PrivateSeekBounds(minOf(this.operation.limits.workBytes,maxOf(65536L,size*8+65536)),1_000_000,1_000_000,this.operation.deadlineNanos)
                 decodeNativeTreeMembers(actualCodecs(),plan.files,format,password,bound,this.operation,::retainCodec,
-                    {check();this@NativeArchiveSession.check(this.operation)},{expandedPoisoned=true},::sink)
+                    {check();this@NativeArchiveSession.check(this.operation)},{operation.poisonExpansion()},::sink)
             }
         }
     }
@@ -223,8 +221,7 @@ internal class NativeArchiveSession private constructor(private val delegate:Fil
     private suspend fun materializeOriginal(member:ArchiveMember,rawOutputName:String,retainOutput:(PrivateArchiveOutput)->Unit):PrivateArchiveOutput=mutex.withLock{
         val operation=budget.forOperation(currentCoroutineContext()[Job]);check(operation)
         if(!ready||rows.getOrNull(member.ordinal)!==member||member.directory||!member.supported)reject(ArchiveCode.UNSUPPORTED)
-        if(expandedPoisoned||member.size>operation.limits.expandedBytes-expanded)reject(ArchiveCode.LIMIT)
-        expanded+=member.size // no refund on failed/cancelled decode.
+        operation.reserveExpansion(member.size) // No refund on failed/cancelled decode, CRC or output disposal.
         var output:NativePrivateArchiveOutput?=null;var decoded:NativeDecodedMember?=null;var retentionFailure:Throwable?=null
         try{
             withContext(ArchiveProducerContext.issued()){
@@ -238,7 +235,7 @@ internal class NativeArchiveSession private constructor(private val delegate:Fil
                 }){
                     val dependency=inputOpening()
                     decoded=decodeNativeMember(actualCodecs(),member,format,password,bounds(operation),operation,dependency::codec,
-                        {check(operation)},{expandedPoisoned=true}){b,o,n->write(b,o,n)}
+                        {check(operation)},{operation.poisonExpansion()}){b,o,n->write(b,o,n)}
                     dependency.settle().required()
                 }
             }

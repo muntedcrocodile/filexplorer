@@ -22,6 +22,11 @@ data class ArchiveAcquisition(val location:Location,val expected:ObjectEvidence?
 internal class Budget private constructor(private val shared:Shared,private val job:Job?) {
  constructor(limits:ArchiveLimits,job:Job?):this(Shared(limits),job)
  private class Shared(val limits:ArchiveLimits) {
+  // Original acquisition ledger, shared by every immutable operation view and
+  // explicit nested session. Independent of live cache quota/codec unpack calls.
+  val expansionLock=Any()
+  var expansionReserved=0L
+  var expansionPoisoned=false
   val end=System.nanoTime()+limits.milliseconds*1000000
   fun deadline(){if(System.nanoTime()>end)reject(ArchiveCode.LIMIT)}
   val codec=org.apache.commons.compress.archivers.sevenz.SevenZReadBudget(
@@ -47,6 +52,20 @@ internal class Budget private constructor(private val shared:Shared,private val 
   job?.ensureActive()
   try{shared.codec.reserveExternalKdfUpperBound(1024L*1024)}catch(_:org.apache.commons.compress.archivers.sevenz.SevenZReadBudget.LimitException){reject(ArchiveCode.LIMIT)}
  }
+ /** Reserve declared output BEFORE capture/CREATE. No refund after failure,
+  * cancellation, CRC error or disposal; insufficient capacity causes no effect. */
+ fun reserveExpansion(bytes:Long){
+  require(bytes>=0);check()
+  synchronized(shared.expansionLock){
+   if(shared.expansionPoisoned||bytes>limits.expandedBytes-shared.expansionReserved)reject(ArchiveCode.LIMIT)
+   shared.expansionReserved+=bytes
+  }
+ }
+ /** An actual unaccountable output overrun invalidates future reservations in
+  * parent/siblings/children too. Record even when the reporting Job is cancelled. */
+ fun poisonExpansion(){synchronized(shared.expansionLock){
+  shared.expansionPoisoned=true;shared.expansionReserved=limits.expandedBytes
+ }}
  fun input(input:InputStream,bound:Long):CountedInput=CountedInput(input,bound,this)
 }
 internal class CountedInput(input:InputStream,private val bound:Long,private val budget:Budget):FilterInputStream(input) {
