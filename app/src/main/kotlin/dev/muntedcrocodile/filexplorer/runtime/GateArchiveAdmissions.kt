@@ -117,8 +117,10 @@ internal class GateArchiveAdmissions private constructor(private val member:Priv
         while(iterator.hasNext()){
             require(result.size<32);val value=iterator.next()
             val request=value.request;val source=ownedApplicationList(request.sources,1);require(source.size==1)
-            val binding=checkNotNull(request.expectedDestinationDirectory).let{it.copy(descendants=ownedApplicationList(it.descendants,256))}
-            result+=value.copy(request=request.copy(sources=source,expectedDestinationDirectory=binding))
+            val binding=request.expectedDestinationDirectory?.let{it.copy(descendants=ownedApplicationList(it.descendants,256))}
+            val full=ownedApplicationRequest(request.copy(sources=source,expectedDestinationDirectory=binding)) as OperationRequest.Copy
+            val managed=value.managed?.let{facts->facts.copy(originalSource=StrictReadRequest(facts.originalSource,maxOf(1L,facts.sizeBytes)).owned().source)}
+            result+=value.copy(request=full,managed=managed)
         }
         require(result.map{it.id}.toSet().size==result.size)
         return java.util.Collections.unmodifiableList(result)

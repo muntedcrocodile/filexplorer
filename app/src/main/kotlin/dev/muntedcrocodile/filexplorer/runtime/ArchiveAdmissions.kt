@@ -2,6 +2,7 @@ package dev.muntedcrocodile.filexplorer.runtime
 
 import dev.muntedcrocodile.filexplorer.core.*
 import dev.muntedcrocodile.filexplorer.storage.MutationGuarantee
+import dev.muntedcrocodile.filexplorer.jobs.OperationRequestPersistenceCodec
 import java.io.*
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
@@ -11,8 +12,12 @@ import java.security.MessageDigest
 import java.time.Instant
 import java.util.UUID
 
-enum class AdmissionPhase { PREPARED, SUBMITTING, TRACKING, UNKNOWN, RELEASING }
-data class ArchiveAdmission(val id: String, val request: OperationRequest.Copy, val phase: AdmissionPhase, val job: JobId? = null, val attemptPolicy: MutationGuarantee = MutationGuarantee.CONDITIONAL) {
+enum class AdmissionPhase { PREPARING_MANAGED, MANAGED_READY, INPUT_DISPOSING, INPUT_DISPOSED, PREPARED, SUBMITTING, TRACKING, UNKNOWN, RELEASING }
+/** Metadata only; no producer/borrow/consumer/discard permission is decoded. */
+data class ArchiveManagedCopyFacts(val originalSource:SourceObject,val rawName:String,val sizeBytes:Long,val sha256:String,
+    val inputRef:ManagedInputRef?=null,val observedOrigin:Boolean=false,
+    val preparedSha256:String?=null,val preparedSizeBytes:Long?=null)
+data class ArchiveAdmission(val id: String, val request: OperationRequest.Copy, val phase: AdmissionPhase, val job: JobId? = null, val attemptPolicy: MutationGuarantee = MutationGuarantee.CONDITIONAL,val managed:ArchiveManagedCopyFacts?=null) {
     override fun toString() = "ArchiveAdmission(id=$id, phase=$phase)"
 }
 /** Records are retention facts, never replay instructions or permission to adopt/delete cache paths. */
@@ -70,8 +75,11 @@ internal class ArchiveAdmissions(private val root: Path, private val fault: (Str
     }
     override fun close() { if (!closed) { closed = true; try { lock.release() } finally { channel.close() };modes.releaseLegacy(this) } }
     companion object {
+        private val LEGACY_PHASES=setOf(AdmissionPhase.PREPARED,AdmissionPhase.SUBMITTING,AdmissionPhase.TRACKING,AdmissionPhase.UNKNOWN,AdmissionPhase.RELEASING)
         internal const val MAX = 4 * 1024 * 1024
         internal fun encode(records: List<ArchiveAdmission>): ByteArray {
+            val owned=ownedApplicationList(records,32)
+            if(owned.any{it.managed!=null||it.request.destinationRawName!=null||it.request.observedPath!=null||it.phase !in LEGACY_PHASES})return encodeNative(owned)
             val output = ByteArrayOutputStream()
             val bounded = object : FilterOutputStream(output) {
                 private var size = 0
@@ -82,8 +90,8 @@ internal class ArchiveAdmissions(private val root: Path, private val fault: (Str
             }
             val writer = Writer(DataOutputStream(bounded))
             writer.run {
-                n(2); n(records.size)
-                records.forEach { record ->
+                n(2); n(owned.size)
+                owned.forEach { record ->
                     require(record.request.observedPath == null) { "Archive admissions support strong bound Copy only" }
                     text(record.id); text(record.phase.name); text(record.attemptPolicy.name); opt(record.job) { text(it.value) }
                     require(record.request.sources.size == 1)
@@ -101,14 +109,16 @@ internal class ArchiveAdmissions(private val root: Path, private val fault: (Str
             return MessageDigest.getInstance("SHA-256").digest(payload) + payload
         }
         internal fun decode(bytes: ByteArray): List<ArchiveAdmission> {
+            require(bytes.size in 40..MAX)
             val payload = bytes.copyOfRange(32, bytes.size)
             require(MessageDigest.isEqual(bytes.copyOfRange(0, 32), MessageDigest.getInstance("SHA-256").digest(payload)))
             val input = DataInputStream(ByteArrayInputStream(payload))
-            val version = input.readInt(); require(version == 1 || version == 2)
+            val version = input.readInt(); if(version==3)return decodeNative(input)
+            require(version == 1 || version == 2)
             return Reader(input, strictBooleans = version == 2).run {
                 val count = n(); require(count in 0..32)
                 List(count) {
-                    val id = text(); UUID.fromString(id); val phase = AdmissionPhase.valueOf(text()); val policy = MutationGuarantee.valueOf(text()); val job = opt { JobId(text()) }
+                    val id = text(); UUID.fromString(id); val phase = AdmissionPhase.valueOf(text());require(phase in LEGACY_PHASES); val policy = MutationGuarantee.valueOf(text()); val job = opt { JobId(text()) }
                     val source = SourceObject(location(), evidence()); require(source.location is Location.Local && source.expected.objectToken != null && source.expected.revisionToken != null)
                     val destination = location(); val anchor = DirectoryIdentity(location(), text()); val depth = n(); require(depth in 0..256)
                     val binding = DirectoryBinding(anchor, List(depth) { DirectoryIdentity(location(), text()) }); require(binding.parent.location == destination)
@@ -117,6 +127,58 @@ internal class ArchiveAdmissions(private val root: Path, private val fault: (Str
                     ArchiveAdmission(id, OperationRequest.Copy(listOf(source), destination, options, binding), phase, job, policy)
                 }.also { require(input.available() == 0 && it.map { r -> r.id }.distinct().size == it.size) }
             }
+        }
+        private fun encodeNative(records:List<ArchiveAdmission>):ByteArray {
+            val bytes=ByteArrayOutputStream()
+            val bounded=object:FilterOutputStream(bytes){var count=0
+                override fun write(b:Int){require(count<MAX-32);out.write(b);count++}
+                override fun write(data:ByteArray,offset:Int,length:Int){require(length>=0&&length<=MAX-32-count);out.write(data,offset,length);count+=length}
+            }
+            val writer=Writer(DataOutputStream(bounded))
+            fun blob(value:ByteArray){require(value.size<=MAX);writer.n(value.size);writer.output.write(value)}
+            writer.n(3);writer.n(records.size)
+            for(record in records){
+                UUID.fromString(record.id);require(record.request.sources.size==1&&record.request.options.copyVerification==CopyVerification.SHA256_READ_BACK)
+                writer.text(record.id);writer.text(record.phase.name);writer.text(record.attemptPolicy.name);writer.opt(record.job){writer.text(it.value)}
+                blob(OperationRequestPersistenceCodec.encode(ownedApplicationRequest(record.request)))
+                writer.opt(record.managed){facts->
+                    validateManagedFacts(facts)
+                    blob(OperationRequestPersistenceCodec.encode(OperationRequest.Checksum(listOf(facts.originalSource),ChecksumAlgorithm.SHA256)))
+                    writer.text(facts.rawName);writer.output.writeLong(facts.sizeBytes);writer.text(facts.sha256)
+                    writer.opt(facts.inputRef){writer.text(it.value)};writer.output.writeBoolean(facts.observedOrigin)
+                    writer.opt(facts.preparedSha256){writer.text(it)};writer.opt(facts.preparedSizeBytes){writer.output.writeLong(it)}
+                }
+            }
+            val body=bytes.toByteArray();return MessageDigest.getInstance("SHA-256").digest(body)+body
+        }
+        private fun validateManagedFacts(value:ArchiveManagedCopyFacts){
+            require(value.originalSource.location is Location.Local&&value.originalSource.expected.sizeBytes==Metadata.Reported(value.sizeBytes))
+            require(value.sizeBytes in 0..4L*1024*1024*1024&&value.sha256.matches(Regex("[a-f0-9]{64}")))
+            require(value.rawName.isNotEmpty()&&value.rawName.length<=255&&value.rawName !in setOf(".","..")&&value.rawName.none{it=='/'||it=='\u0000'})
+            require(value.originalSource.expected.objectToken!=null&&value.originalSource.expected.revisionToken!=null)
+            val encoded=Charsets.UTF_8.newEncoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT).encode(java.nio.CharBuffer.wrap(value.rawName))
+            require(encoded.remaining() in 1..255)
+            require((value.preparedSha256==null)==(value.preparedSizeBytes==null))
+            value.preparedSha256?.let{require(it.matches(Regex("[a-f0-9]{64}"))&&value.preparedSizeBytes in 0..4L*1024*1024*1024&&value.inputRef!=null)}
+        }
+        private fun decodeNative(input:DataInputStream):List<ArchiveAdmission> {
+            val reader=Reader(input,true)
+            fun blob():ByteArray{val size=reader.n();require(size in 1..MAX&&size<=input.available());return ByteArray(size).also(input::readFully)}
+            val count=reader.n();require(count in 0..32)
+            val records=List(count){
+                val id=reader.text();UUID.fromString(id);val phase=AdmissionPhase.valueOf(reader.text())
+                val policy=MutationGuarantee.valueOf(reader.text());val job=reader.opt{JobId(reader.text())}
+                val request=OperationRequestPersistenceCodec.decode(blob()) as? OperationRequest.Copy?:error("Copy metadata required")
+                require(request.sources.size==1&&request.options.copyVerification==CopyVerification.SHA256_READ_BACK)
+                val managed=reader.opt{
+                    val original=OperationRequestPersistenceCodec.decode(blob()) as? OperationRequest.Checksum?:error("Original source facts required")
+                    require(original.sources.size==1&&original.algorithm==ChecksumAlgorithm.SHA256)
+                    ArchiveManagedCopyFacts(original.sources.single(),reader.text(),input.readLong(),reader.text(),reader.opt{ManagedInputRef(reader.text())},reader.boolean(),reader.opt{reader.text()},reader.opt{input.readLong()}).also(::validateManagedFacts)
+                }
+                ArchiveAdmission(id,request,phase,job,policy,managed)
+            }
+            require(input.available()==0&&records.map{it.id}.distinct().size==records.size)
+            return java.util.Collections.unmodifiableList(records)
         }
         private class Writer(val output: DataOutputStream) {
             fun n(v: Int) = output.writeInt(v)
