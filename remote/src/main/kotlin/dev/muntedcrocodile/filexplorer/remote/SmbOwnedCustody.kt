@@ -1,5 +1,6 @@
 package dev.muntedcrocodile.filexplorer.remote
 
+import dev.muntedcrocodile.filexplorer.core.negativeRetirementContext
 import kotlinx.coroutines.*
 import java.io.IOException
 import java.util.IdentityHashMap
@@ -54,7 +55,9 @@ internal class SmbOwnedState(val socket: OwnedSmbSocket) {
     private var cleanup: () -> Unit = { throw IOException("Owned SMB construction cleanup not configured") }
     private var release: () -> Unit = {}
     private val running = ThreadLocal<Boolean>()
+    private val callbackNegative=ThreadLocal<kotlin.coroutines.CoroutineContext>()
     fun requireCall() { check(running.get() == true) { "Owned SMB requires registered IO" } }
+    fun ownedCallbackContext():kotlin.coroutines.CoroutineContext{requireCall();return callbackNegative.get()?:kotlin.coroutines.EmptyCoroutineContext}
     fun configured(cleanup: () -> Unit, release: () -> Unit) {
         synchronized(lock) { this.cleanup = cleanup; this.release = release; constructing = false }
         finalizeIfReady()
@@ -101,10 +104,13 @@ internal class SmbOwnedState(val socket: OwnedSmbSocket) {
             if (closing || constructing || socket.outputRevoked() || active >= 32) throw IOException("Owned SMB call unavailable")
             active++
         }
-        val actual = scope.async {
+        val caller=currentCoroutineContext()
+        val negative=caller.negativeRetirementContext() + (caller[CanonicalProducer] ?: CanonicalProducer.onThread() ?: kotlin.coroutines.EmptyCoroutineContext)
+        val actual = scope.async(context=negative) {
             synchronized(lock) { if (closing || socket.outputRevoked()) throw IOException("Owned SMB call stopped before execution") }
             running.set(true)
-            try { action() } finally { running.remove() }
+            val before=callbackNegative.get();callbackNegative.set(negative)
+            try { action() } finally { running.remove();if(before==null)callbackNegative.remove()else callbackNegative.set(before) }
         }
         var delivered = false
         try { return actual.await().also { delivered = true } }

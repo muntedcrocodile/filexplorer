@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.remote
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.ThreadContextElement
+import dev.muntedcrocodile.filexplorer.core.NegativeRetirementContext
 
 /** Immutable NEGATIVE context only. It can refuse retirement, never grant admission,
  * resource ownership, a namespace witness or permission to retire an actual issuer.
@@ -12,7 +13,7 @@ import kotlinx.coroutines.ThreadContextElement
 internal class CanonicalProducer private constructor(
     private val manager:Any?,private val owner:Any?,private val previous:CanonicalProducer?,
     private val depth:Int,private val unresolved:Boolean,
-):AbstractCoroutineContextElement(Key),ThreadContextElement<CanonicalProducer?>{
+):AbstractCoroutineContextElement(Key),ThreadContextElement<CanonicalProducer?>,NegativeRetirementContext{
     companion object Key:CoroutineContext.Key<CanonicalProducer>{
         private val activeThread=ThreadLocal<CanonicalProducer?>()
         fun onThread():CanonicalProducer?=activeThread.get() // NEGATIVE synchronous callback context only

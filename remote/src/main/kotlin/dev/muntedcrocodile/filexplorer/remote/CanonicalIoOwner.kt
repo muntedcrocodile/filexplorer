@@ -164,7 +164,8 @@ internal class CanonicalIoOwners(private val backendId: String, private val regi
         }
         override suspend fun <T> call(produce: suspend CanonicalIoProducer.() -> T): T = calls.withLock {
             currentCoroutineContext().ensureActive()
-            val negative = CanonicalProducer.issued(issuer, this, currentCoroutineContext()[CanonicalProducer])
+            val caller=currentCoroutineContext()
+            val negative = caller.negativeRetirementContext() + CanonicalProducer.issued(issuer, this, caller[CanonicalProducer] ?: CanonicalProducer.onThread())
             val producer = Producer()
             val actual = synchronized(state) {
                 check(phase in setOf(ObservedReadState.OPENING, ObservedReadState.OPEN)) { "Canonical owner stopped" }

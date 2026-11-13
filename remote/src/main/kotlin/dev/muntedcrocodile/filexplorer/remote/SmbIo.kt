@@ -146,6 +146,8 @@ internal class SmbConnection private constructor(private val profile: SmbProfile
     }
     fun closeDisposition(): SmbOwnedCloseDisposition = mode?.state?.disposition() ?: error("Legacy SMB has no owned retirement authority")
     suspend fun awaitLocalRetirement(): SmbOwnedCloseDisposition = mode?.state?.awaitRetirement() ?: error("Legacy SMB has no owned retirement authority")
+    /** Negative lifetime only; same actual registered IO call, never admission authority. */
+    internal fun ownedCallbackContext():kotlin.coroutines.CoroutineContext = mode?.state?.ownedCallbackContext()?:kotlin.coroutines.EmptyCoroutineContext
     private val closed = AtomicBoolean()
     val isClosed: Boolean get() = closed.get()
     private val requireEncryptedResponses = AtomicBoolean()

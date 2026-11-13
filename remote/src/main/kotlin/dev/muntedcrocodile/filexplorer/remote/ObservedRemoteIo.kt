@@ -11,7 +11,9 @@ import dev.muntedcrocodile.filexplorer.core.*
 internal suspend fun <T> observedIo(abort: () -> Unit, action: suspend () -> T): T {
     currentCoroutineContext().ensureActive()
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    val task = scope.async { action() }
+    val caller=currentCoroutineContext()
+    val negative=caller.negativeRetirementContext() + (caller[CanonicalProducer] ?: CanonicalProducer.onThread() ?: kotlin.coroutines.EmptyCoroutineContext)
+    val task = scope.async(context=negative) { action() }
     try { return task.await() }
     catch (e: CancellationException) { runCatching(abort); throw e }
     finally { withContext(NonCancellable) { task.join(); scope.cancel() } }

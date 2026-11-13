@@ -805,7 +805,7 @@ class SmbStorageBackend private constructor(profiles: List<SmbProfile>, private 
                     SMB2CreateDisposition.FILE_OPEN, noFollow + SMB2CreateOptions.FILE_NON_DIRECTORY_FILE))
                 ordinary(f, loc, b, source); b.metadata(); f.rename(SmbNames.parts(target).joinToString("\\"), false)
                 producer?.returnedAddress(target)
-                runBlocking(NonCancellable) { retain(target) } // Actual acknowledgement retained BEFORE suspension/query/delivery.
+                runBlocking(NonCancellable + c.ownedCallbackContext()) { retain(target) } // Actual acknowledgement retained BEFORE suspension/query/delivery.
                 val final = ordinary(f, target, b); b.metadata(); val after = entry(p, attrs(held.last()))
                 ObservedPathMutationReceipt(ObservedPathResult(ObservedPathSource(target, PathObservation.from(final), observedKind), ObservedPathDirectory(p, PathObservation.from(after)),
                     listOf(ObservedPathCheck.ORIGINAL_AVAILABLE_FACTS_BEFORE_EFFECT, ObservedPathCheck.EXACT_PARENT_OBSERVATION, ObservedPathCheck.COMPLETE_BOUNDED_NAME_SCAN,

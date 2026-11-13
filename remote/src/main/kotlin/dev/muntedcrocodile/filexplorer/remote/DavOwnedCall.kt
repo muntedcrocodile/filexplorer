@@ -1,5 +1,6 @@
 package dev.muntedcrocodile.filexplorer.remote
 
+import dev.muntedcrocodile.filexplorer.core.negativeRetirementContext
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -36,6 +37,7 @@ internal class DavOwnedCall(private val beforeCancel: () -> Unit = {}, private v
     private var sourceCloseAttempted = false
     private var failure = false
     private var phase = Phase.RESERVED
+    private var callbackNegative:kotlin.coroutines.CoroutineContext=kotlin.coroutines.EmptyCoroutineContext
     fun snapshot(): Snapshot = synchronized(lock) { Snapshot(phase, call != null, response != null,
         task?.isCompleted == false, cancelAttempted, sourceCloseAttempted) }
 
@@ -60,9 +62,12 @@ internal class DavOwnedCall(private val beforeCancel: () -> Unit = {}, private v
     }
     private suspend fun <T> work(action: suspend () -> T): T {
         currentCoroutineContext().ensureActive()
+        val caller=currentCoroutineContext()
+        val negative=caller.negativeRetirementContext() + (caller[CanonicalProducer] ?: CanonicalProducer.onThread() ?: kotlin.coroutines.EmptyCoroutineContext)
         val active = synchronized(lock) {
             check(!stopped && task?.isCompleted != false) { "Owned DAV call stopped or busy" }
-            scope.async(start = CoroutineStart.LAZY) {
+            callbackNegative=negative // ONLY negative lifetime elements; no positive JobUse/context.
+            scope.async(context=negative,start = CoroutineStart.LAZY) {
                 synchronized(lock) { check(!stopped) { "Owned DAV task stopped before acquisition" } }
                 action()
             }.also { task = it; phase = Phase.ACTIVE }
@@ -102,7 +107,8 @@ internal class DavOwnedCall(private val beforeCancel: () -> Unit = {}, private v
         val callback = synchronized(lock) { responseCallback } ?: error("No owned DAV response callback")
         // Synchronous OkHttp interceptor, on the already registered actual execute task.
         // No monitor is held; outer settle joins this exact callback even after caller cancel.
-        try { runBlocking(NonCancellable) { callback(guarded) } }
+        val negative=synchronized(lock){callbackNegative}
+        try { runBlocking(NonCancellable + negative) { callback(guarded) } }
         catch (error: Throwable) {
             // A known response with failed custody delivery must never become a healthy
             // settled owner merely because the execute task and source later close.

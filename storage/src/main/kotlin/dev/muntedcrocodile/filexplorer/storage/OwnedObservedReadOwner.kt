@@ -82,9 +82,10 @@ abstract class OwnedObservedReadOwner(request: ObservedReadRequest,
         }
     }
     private suspend fun <T> perform(action: suspend () -> T): T {
+        val negative=currentCoroutineContext().negativeRetirementContext()
         val actual = synchronized(lock) {
             check(!stopped)
-            scope.async(start = CoroutineStart.LAZY) { synchronized(lock) { check(!stopped) }; action() }.also { task = it }
+            scope.async(context=negative,start = CoroutineStart.LAZY) { synchronized(lock) { check(!stopped) }; action() }.also { task = it }
         }
         try { actual.start(); return actual.await() }
         catch (cancel: CancellationException) { abort(); throw cancel }
