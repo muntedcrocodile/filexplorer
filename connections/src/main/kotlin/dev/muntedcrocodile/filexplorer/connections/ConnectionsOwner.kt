@@ -2,6 +2,7 @@
 package dev.muntedcrocodile.filexplorer.connections
 
 import java.nio.file.Path
+import dev.muntedcrocodile.filexplorer.storage.PrivateIoMember
 import java.util.IdentityHashMap
 import java.util.concurrent.CancellationException
 
@@ -29,18 +30,21 @@ class ConnectionsOwner internal constructor(private val openings:ConnectionState
     private class Lease(val service:Connections,val opening:ConnectionStateOpening):ConnectionServiceLease {var releasing=false}
     private val gate=Any();private val leases=IdentityHashMap<ConnectionServiceLease,Lease>();private var pending=0
     fun open(directory:Path,keys:CredentialKeys=AndroidKeyStoreKeys()):ConnectionsOwnedOpen=openActual(directory,keys,{},false)
+    /** Actual trusted member is required; no raw UI path selects gate authority. */
+    fun open(member:PrivateIoMember,directory:Path,keys:CredentialKeys=AndroidKeyStoreKeys()):ConnectionsOwnedOpen=
+        openActual(directory,keys,{},false,member)
     internal fun legacy(directory:Path,keys:CredentialKeys,fault:(String)->Unit):ConnectionResult<Connections> =
         when(val result=openActual(directory,keys,fault,true)){
             is ConnectionsOwnedOpen.Ready->ConnectionResult.Success(result.service)
             is ConnectionsOwnedOpen.Held->ConnectionResult.Failed(ConnectionCode.IO)
             is ConnectionsOwnedOpen.Refused->ConnectionResult.Failed(result.code)
         }
-    private fun openActual(directory:Path,keys:CredentialKeys,fault:(String)->Unit,legacy:Boolean):ConnectionsOwnedOpen {
+    private fun openActual(directory:Path,keys:CredentialKeys,fault:(String)->Unit,legacy:Boolean,member:PrivateIoMember?=null):ConnectionsOwnedOpen {
         synchronized(gate){if(leases.size+pending>=64)return ConnectionsOwnedOpen.Refused(ConnectionCode.LIMIT);pending++}
         var opening:ConnectionStateOpening?=null
         try{
             val actual=openings.begin();opening=actual
-            val service=Connections.construct(this,actual,directory,keys,fault)
+            val service=Connections.construct(this,actual,directory,keys,fault,member)
             actual.completed()
             val lease=Lease(service,actual)
             synchronized(gate){leases[lease]=lease}

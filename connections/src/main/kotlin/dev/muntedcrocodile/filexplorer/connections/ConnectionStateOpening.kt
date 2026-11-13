@@ -2,6 +2,8 @@
 package dev.muntedcrocodile.filexplorer.connections
 
 import java.io.IOException
+import dev.muntedcrocodile.filexplorer.storage.*
+import dev.muntedcrocodile.filexplorer.core.Outcome
 import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
 import java.nio.channels.OverlappingFileLockException
@@ -73,6 +75,8 @@ internal class ConnectionStateOpening(internal val id:Long,private val io:Connec
     private val claims:ConnectionStateClaims,private val reservation:ConnectionStateClaims.Reservation,private val retired:(ConnectionStateOpening)->Unit){
     private class Resource(val primary:Boolean){
         var actual:FileChannel?=null;var lease:FileLock?=null
+        var privateOpening:PrivateIoFileOpening?=null;var privateFile:PrivateIoFile?=null
+        var probeOpening:PrivateIoProbeOpening?=null
         var running=false;var attempted=false;var confirmed=false;var uncertain=false
     }
     private val gate=Any();private val closeExecutor=Any()
@@ -89,7 +93,7 @@ internal class ConnectionStateOpening(internal val id:Long,private val io:Connec
     fun failure(primary:Throwable){synchronized(gate){if(firstFailure==null)firstFailure=primary}}
     internal fun originalFailureForTest():Throwable?=synchronized(gate){firstFailure}
     internal fun closeCancellation():java.util.concurrent.CancellationException?=synchronized(gate){closeCancellation}
-    fun snapshot()=synchronized(gate){ConnectionOpeningSnapshot(id,phase,resources.count{it.actual!=null&&!it.confirmed},
+    fun snapshot()=synchronized(gate){ConnectionOpeningSnapshot(id,phase,resources.count{(it.actual!=null||it.privateOpening!=null||it.probeOpening!=null)&&!it.confirmed},
         resources.count{it.uncertain},resources.count{it.running},primary?.attempted==true,service!=null,state!=null,firstFailure!=null,exclusion)}
 
     /** Only trusted private directories. Existing parent resolves spelling aliases; leaf
@@ -145,6 +149,45 @@ internal class ConnectionStateOpening(internal val id:Long,private val io:Connec
             throw error
         }finally{synchronized(gate){resource.running=false}}
     }
+    /** Gate-backed mode keeps actual partial channels in this SAME opening owner. */
+    fun acquirePrivatePrimary(member:PrivateIoMember){
+        val resource=reserve(true)
+        try{
+            val file=member.claimFile("owner.lock",PrivateIoFilePurpose.OWNER_LOCK){actual->
+                synchronized(gate){check(resource.privateOpening==null);resource.privateOpening=actual}
+            }
+            synchronized(gate){resource.privateFile=file;exclusion=ConnectionOpeningExclusion.HELD}
+        }catch(primary:Throwable){
+            synchronized(gate){resource.uncertain=true;uncertain=true;phase=ConnectionOpeningPhase.HELD;exclusion=ConnectionOpeningExclusion.UNKNOWN}
+            failure(primary);throw primary
+        }finally{synchronized(gate){resource.running=false}}
+    }
+    fun bindPrivateStore(member:PrivateIoMember,actualService:Any):PrivateIoStoreBinding {
+        val file=synchronized(gate){check(service===actualService);checkNotNull(primary?.privateFile)}
+        return member.bindStore(file,actualService)
+    }
+    private fun <T> privateOperation(action:(Resource)->T):T {
+        val resource=reserve(false);var original:Throwable?=null
+        try{return action(resource)}catch(primary:Throwable){original=primary;failure(primary);throw primary}
+        finally{
+            synchronized(gate){resource.running=false}
+            if(closeOnce(resource))synchronized(gate){resources.remove(resource)}
+            else if(original==null){closeCancellation()?.let{throw it};throw IOException("Connections private auxiliary closure unconfirmed")}
+        }
+    }
+    fun privateProbe(member:PrivateIoMember,name:String):PrivateIoProbe = privateOperation{resource->
+        member.probe(name){actual->synchronized(gate){check(resource.probeOpening==null);resource.probeOpening=actual}}
+    }
+    fun <T> privateFile(member:PrivateIoMember,name:String,purpose:PrivateIoFilePurpose,action:(PrivateIoFile)->T):T = privateOperation{resource->
+        val file=member.claimFile(name,purpose){actual->synchronized(gate){check(resource.privateOpening==null);resource.privateOpening=actual}}
+        synchronized(gate){resource.privateFile=file};action(file)
+    }
+    fun privateForce(member:PrivateIoMember)=privateOperation{resource->
+        member.forceDirectory{actual->synchronized(gate){check(resource.privateOpening==null);resource.privateOpening=actual}}
+    }
+    fun privateReplace(member:PrivateIoMember,source:PrivateIoFile,name:String)=privateOperation{resource->
+        member.replace(source,name){actual->synchronized(gate){check(resource.privateOpening==null);resource.privateOpening=actual}}
+    }
     fun completed()=synchronized(gate){check(!closing&&!uncertain&&firstFailure==null&&exclusion==ConnectionOpeningExclusion.HELD);phase=ConnectionOpeningPhase.OPEN}
     fun <T> query(path:Path,options:Set<OpenOption>,action:(FileChannel)->T):T {
         val resource=acquire(path,options,false)
@@ -178,13 +221,21 @@ internal class ConnectionStateOpening(internal val id:Long,private val io:Connec
     }
     fun force(directory:Path)=query(directory,setOf(StandardOpenOption.READ,LinkOption.NOFOLLOW_LINKS)){it.force(true)}
     private fun closeOnce(resource:Resource):Boolean {
-        val actual=synchronized(gate){
+        synchronized(gate){
             if(resource.confirmed)return true
             if(resource.attempted||resource.uncertain||resource.running)return false
-            resource.attempted=true;resource.actual
-        }?:return false
-        return try{io.close(actual);synchronized(gate){resource.confirmed=true};true}
-        catch(error:Throwable){
+            resource.attempted=true
+        }
+        return try{
+            val result=when{
+                resource.privateOpening!=null->checkNotNull(resource.privateOpening).close()
+                resource.probeOpening!=null->checkNotNull(resource.probeOpening).close()
+                resource.actual!=null->{io.close(checkNotNull(resource.actual));Outcome.Success(Unit)}
+                else->throw IOException("Actual resource capture unavailable")
+            }
+            if(result is Outcome.Failed)throw IOException("Actual private resource closure held")
+            synchronized(gate){resource.confirmed=true};true
+        }catch(error:Throwable){
             synchronized(gate){resource.uncertain=true;uncertain=true;phase=ConnectionOpeningPhase.HELD
                 if(error is java.util.concurrent.CancellationException)closeCancellation=error
                 if(resource.primary)exclusion=ConnectionOpeningExclusion.UNKNOWN}

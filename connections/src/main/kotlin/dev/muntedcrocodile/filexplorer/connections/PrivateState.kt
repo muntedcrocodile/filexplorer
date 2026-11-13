@@ -4,8 +4,13 @@ import java.nio.file.*
 import java.nio.file.StandardOpenOption.*
 import java.nio.file.attribute.PosixFilePermissions
 
+internal interface ConnectionDiskState:AutoCloseable {
+ fun load():ByteArray?
+ fun save(bytes:ByteArray)
+}
+
 /** Only app-private state, never a user document path. No fallback from atomic rename/fsync. */
-internal class PrivateState(directory: Path, private val opening: ConnectionStateOpening, private val fault: (String) -> Unit = {}) : AutoCloseable {
+internal class PrivateState(directory: Path, private val opening: ConnectionStateOpening, private val fault: (String) -> Unit = {}) : ConnectionDiskState {
  val directory: Path
  private var existed = false
  init {
@@ -27,7 +32,7 @@ internal class PrivateState(directory: Path, private val opening: ConnectionStat
   val permissions = Files.getPosixFilePermissions(path, LinkOption.NOFOLLOW_LINKS)
   if (permissions.any { it.name.startsWith("GROUP") || it.name.startsWith("OTHERS") }) fail(ConnectionCode.INVALID)
  }
- fun load(): ByteArray? {
+ override fun load(): ByteArray? {
   if (Files.exists(directory.resolve("profiles.pending"), LinkOption.NOFOLLOW_LINKS)) fail(ConnectionCode.RECOVERY_REQUIRED)
   val path = directory.resolve("profiles.bin")
   if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) { if (existed) fail(ConnectionCode.CORRUPT); return null }
@@ -35,7 +40,7 @@ internal class PrivateState(directory: Path, private val opening: ConnectionStat
   if (!Files.isRegularFile(path,LinkOption.NOFOLLOW_LINKS) || Files.size(path) > 32*1024*1024) fail(ConnectionCode.CORRUPT)
   return opening.readBounded(path,32*1024*1024)
  }
- fun save(bytes: ByteArray) {
+ override fun save(bytes: ByteArray) {
   require(bytes.size <= 32*1024*1024)
   val pending = directory.resolve("profiles.pending")
   opening.writeNew(pending,bytes)

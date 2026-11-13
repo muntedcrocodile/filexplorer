@@ -4,21 +4,27 @@ import dev.muntedcrocodile.filexplorer.core.*
 import java.io.ByteArrayOutputStream
 import java.nio.file.Path
 import java.util.UUID
+import dev.muntedcrocodile.filexplorer.storage.PrivateIoMember
+import dev.muntedcrocodile.filexplorer.storage.PrivateIoStoreBinding
 
 /** Serialized explicit operations. Call disk/crypto operations on a worker thread. No timers,
  * automatic jobs, remote connections, trust discovery or silent recovery are installed. */
 class Connections private constructor(private val owner:ConnectionsOwner,private val opening:ConnectionStateOpening,
- directory:Path,keys:CredentialKeys,fault:(String)->Unit) : AutoCloseable {
- private val disk:PrivateState
+ directory:Path,keys:CredentialKeys,fault:(String)->Unit,member:PrivateIoMember?=null) : AutoCloseable {
+ private val disk:ConnectionDiskState
+ private val privateBinding:PrivateIoStoreBinding?
  private val cipher:CredentialCipher
  private var state:State
  init {
   opening.attachService(this) // actual partial service BEFORE PrivateState/FS/crypto
-  disk=PrivateState(directory,opening,fault)
+  disk=if(member==null)PrivateState(directory,opening,fault)else GatePrivateState(directory,member,opening,fault)
   val bytes=disk.load()
   state=bytes?.let(Codec::state)?:State(UUID.randomUUID().toString(),emptyMap()).also{disk.save(Codec.state(it))}
   cipher=CredentialCipher(keys)
+  privateBinding=(disk as? GatePrivateState)?.bind(this)
  }
+ /** Resource continuity only, not whole graph/mapping authority. */
+ fun privateIoBinding():ConnectionResult<PrivateIoStoreBinding> = result{privateBinding?:fail(ConnectionCode.UNSUPPORTED)}
  private val memory = mutableMapOf<String,ConnectionCredentials>()
  private val prepared = mutableMapOf<String,MutableList<PreparedConnection>>()
  private val claims = PreparedClaims()
@@ -35,7 +41,7 @@ class Connections private constructor(private val owner:ConnectionsOwner,private
   fun open(directory: Path, keys: CredentialKeys = AndroidKeyStoreKeys()): ConnectionResult<Connections> = openForTest(directory,keys) {}
   internal fun openForTest(directory: Path, keys: CredentialKeys, fault: (String) -> Unit): ConnectionResult<Connections> = ConnectionsOwner.legacy.legacy(directory,keys,fault)
   fun inspectOpenings():List<ConnectionsOpeningFacts> = ConnectionsOwner.legacy.inspect()
-  internal fun construct(owner:ConnectionsOwner,opening:ConnectionStateOpening,directory:Path,keys:CredentialKeys,fault:(String)->Unit)=Connections(owner,opening,directory,keys,fault)
+  internal fun construct(owner:ConnectionsOwner,opening:ConnectionStateOpening,directory:Path,keys:CredentialKeys,fault:(String)->Unit,member:PrivateIoMember?=null)=Connections(owner,opening,directory,keys,fault,member)
  }
  private fun available() { if (closed||closeRequested) fail(ConnectionCode.CLOSED); if (poisoned) fail(ConnectionCode.RECOVERY_REQUIRED) }
  private inline fun <T> operation(action:()->T):ConnectionResult<T> = result {

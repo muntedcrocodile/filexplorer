@@ -26,3 +26,8 @@ configurations.matching { it.name.contains("UnitTest") }.configureEach {
 tasks.register("resolveConnectionsDependencies") {
  doLast { configurations.filter { it.isCanBeResolved && (it.name.endsWith("CompileClasspath") || it.name.endsWith("RuntimeClasspath")) }.forEach { it.incoming.resolutionResult.allComponents { } } }
 }
+// Actual Linux native member/channel regressions; no Android target execution.
+tasks.withType<Test>().configureEach {
+ dependsOn(":storage:compileNoReplaceHost")
+ jvmArgs("-Djava.library.path=${project(":storage").layout.buildDirectory.dir("native-host").get().asFile.absolutePath}")
+}
