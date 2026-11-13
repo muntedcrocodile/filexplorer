@@ -230,6 +230,18 @@ class EditorScreenModel(private val runtimeOwner:ApplicationRuntimeOwner) {
   val draft=e.draft ?: throw ScreenFailure(Failure(FailureCode.UNSUPPORTED,"Viewer has no private save copies"))
   java.util.Collections.unmodifiableList(editor.privateInputLedger().filter{it.draft==draft}.take(64))
  }
+ suspend fun privateInputPreparations(handle:EditorDocumentHandle):Outcome<List<EditorInputSnapshot>> = privateCopyAction(handle){e->
+  val draft=e.draft?:throw ScreenFailure(Failure(FailureCode.UNSUPPORTED,"Viewer has no editor preparations"))
+  java.util.Collections.unmodifiableList(editor.inputPreparationAttention(draft).take(64))
+ }
+ suspend fun recoverPrivateInputPreparation(handle:EditorDocumentHandle,ownerId:String):Outcome<PrivateInputFacts> = privateCopyAction(handle){e->
+  val draft=e.draft?:throw ScreenFailure(Failure(FailureCode.UNSUPPORTED,"Viewer has no editor preparations"))
+  if(editor.inputPreparationAttention(draft).none{it.id==ownerId})
+   throw ScreenFailure(Failure(FailureCode.CHANGED,"Preparation belongs to another document or issuer"))
+  editor.recoverInputPreparation(ownerId).ok().also{facts->
+   if(facts.draft!=draft)throw ScreenFailure(Failure(FailureCode.CHANGED,"Recovered copy belongs to another document"))
+  }
+ }
  suspend fun reviewPrivateInputCopy(handle:EditorDocumentHandle,inputId:String):Outcome<EditorPrivateCopyReview> = privateCopyAction(handle){e->
   synchronized(lock){
    privateCopyReviews.values.firstOrNull{it.handle==handle&&it.runtime===e.runtime&&it.facts.inputId==inputId}?.let{return@privateCopyAction it}

@@ -116,19 +116,36 @@ class EditorActivity:Activity(){
  }
  private fun privateCopies(){
   val h=handle?:return
-  io.launch{val result=model.privateInputCopies(h);main.post{
+  io.launch{val result=model.privateInputCopies(h)
+   val pending=if(result is Outcome.Success)model.privateInputPreparations(h)else null
+   main.post{
    if(isDestroyed||isFinishing)return@post
    when(result){
     is Outcome.Failed->warning.text="${result.failure.code}: ${result.failure.message}"
     is Outcome.Success->{val copies=result.value
-     if(copies.isEmpty()){warning.text="No recorded private recovery copies for this draft";return@post}
+     if(pending is Outcome.Failed){warning.text="${pending.failure.code}: ${pending.failure.message}";return@post}
+     val known=copies.map{it.inputId}.toSet()
+     val preparations=(pending as? Outcome.Success)?.value.orEmpty().filter{it.id !in known&&it.input?.id !in known}
+     if(copies.isEmpty()&&preparations.isEmpty()){warning.text="No recorded private recovery copies for this draft";return@post}
      AlertDialog.Builder(this@EditorActivity).setTitle("Private recovery copies")
-      .setItems(copies.map{"${it.inputId.take(8)} · ${it.expectedBytes} bytes · ${it.phase}"}.toTypedArray()){_,index->
+      .setItems((copies.map{"${it.inputId.take(8)} · ${it.expectedBytes} bytes · ${it.phase}"}+
+       preparations.map{"Recover retained ${it.id.take(8)} · ${it.expectedBytes} bytes · ${it.phase}"}).toTypedArray()){_,index->
+       if(index>=copies.size){
+        val chosen=preparations[index-copies.size]
+        warning.text="Recovering original private copy; no save is submitted and newer edits remain"
+        io.launch{val recovered=model.recoverPrivateInputPreparation(h,chosen.id);main.post{
+         if(!isDestroyed&&!isFinishing)when(recovered){
+          is Outcome.Failed->warning.text="${recovered.failure.code}: ${recovered.failure.message}"
+          is Outcome.Success->reviewPrivateCopy(h,recovered.value.inputId)
+         }
+        }}
+       }else{
        val chosen=copies[index]
        if(chosen.phase==PrivateInputPhase.DISPOSING){
         io.launch{val acknowledged=model.reconcilePrivateInputCopy(h,chosen.inputId);main.post{if(!isDestroyed)warning.text=when(acknowledged){is Outcome.Success->"Acknowledged private-copy disposition; draft retained";is Outcome.Failed->"${acknowledged.failure.code}: ${acknowledged.failure.message}"}}}
        }else if(chosen.phase==PrivateInputPhase.DISPOSED){warning.text="Private-copy disposition already acknowledged"}
        else reviewPrivateCopy(h,chosen.inputId)
+       }
       }.setNegativeButton("Keep copies",null).show().also(::track)
     }
    }
