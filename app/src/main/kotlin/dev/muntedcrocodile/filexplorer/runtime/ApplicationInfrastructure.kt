@@ -62,7 +62,7 @@ internal class ApplicationInfrastructure(
     private var privateBootstrap:ApplicationPrivateLocal.Bootstrap?=null
     private var evidence:LocalStrictEvidenceContext?=null
     private var evidenceOpening:PrivateIoEvidenceOpening?=null
-    private enum class FinalStage { ARCHIVES, JOBS, STORES, HELPERS, REMOTES, CONNECTIONS, GATE, ROOT, DONE }
+    private enum class FinalStage { ARCHIVES, WORK, REMOTE_IO, EFFECTS, REMOTES, JOBS, STORES, HELPERS, CONNECTIONS, GATE, ROOT, DONE }
     private var finalStage=FinalStage.ARCHIVES
     fun contextSnapshot():ApplicationPrivateContextSnapshot?=androidContext?.snapshot()
     fun snapshot()=InfrastructureSnapshot(phase,synchronized(monitor){generations.size},rootOpening?.snapshot(),
@@ -195,6 +195,29 @@ internal class ApplicationInfrastructure(
         try{
             if(finalStage==FinalStage.ARCHIVES){
                 if(residentJobs.closeArchiveContents() is Outcome.Failed){phase="WAITING_CHILDREN";return@withLock held()}
+                finalStage=FinalStage.WORK
+            }
+            if(finalStage==FinalStage.WORK){
+                if(residentJobs.quiesceWorkAndJoin() is Outcome.Failed){phase="WAITING_CHILDREN";return@withLock held()}
+                finalStage=FinalStage.REMOTE_IO
+            }
+            if(finalStage==FinalStage.REMOTE_IO){
+                when(val settled=checkNotNull(remotes).settleIoForEffectReconciliation()){
+                    is Outcome.Failed->if(settled.failure.code!=FailureCode.CONFLICT){phase="HELD_CLOSE";return@withLock held()}
+                    else->Unit
+                }
+                finalStage=FinalStage.EFFECTS
+            }
+            if(finalStage==FinalStage.EFFECTS){
+                if(residentJobs.reconcileEffects() is Outcome.Failed){phase="WAITING_CHILDREN";return@withLock held()}
+                finalStage=FinalStage.REMOTES
+            }
+            if(finalStage==FinalStage.REMOTES){
+                try{checkNotNull(remotes).shutdownIfUnreferenced()}
+                catch(refusal:RemoteRouteException){
+                    if(refusal.code==FailureCode.CONFLICT){phase="WAITING_CHILDREN";return@withLock held()}
+                    throw refusal
+                }
                 finalStage=FinalStage.JOBS
             }
             if(finalStage==FinalStage.JOBS){
@@ -211,14 +234,6 @@ internal class ApplicationInfrastructure(
                 val disposition=helpers?.shutdownDisposition()?:HelperShutdownDisposition.ReleasedLocalReferences
                 if(disposition!=HelperShutdownDisposition.ReleasedLocalReferences){phase="WAITING_CHILDREN";return@withLock held()}
                 helperScope.cancel();helperScope.coroutineContext[Job]!!.join()
-                finalStage=FinalStage.REMOTES
-            }
-            if(finalStage==FinalStage.REMOTES){
-                try{checkNotNull(remotes).shutdownIfUnreferenced()}
-                catch(refusal:RemoteRouteException){
-                    if(refusal.code==FailureCode.CONFLICT){phase="OPEN";return@withLock held()}
-                    throw refusal
-                }
                 finalStage=FinalStage.CONNECTIONS
             }
             if(finalStage==FinalStage.CONNECTIONS){

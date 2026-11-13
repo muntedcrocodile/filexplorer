@@ -107,6 +107,7 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
     private var journal:OwnedFileJobJournal?=null
     private var wrapped:OwnedJobJournal?=null
     private var nativeSession:ManagedContentCatalogSession?=null
+    private var effectSession:JobEffectSession?=null
     private var actualEngine:DurableJobEngine?=null
     private var registry:BackendRegistry?=null
     private var originalBackends:List<StorageBackend>?=null
@@ -163,7 +164,14 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
                 val factory=original.managedInputs(context,retainSession={session->
                     check(nativeSession==null);nativeSession=session;port.retainSession(session,proof)
                 },onSessionReady={session->check(nativeSession===session);port.sessionReady(session,proof)})
-                val opened=DurableJobEngine.openManaged(checkNotNull(registry),checkNotNull(wrapped),factory,policy){engine->
+                val effects=original.jobEffects(retainSession={session->
+                    check(effectSession==null);effectSession=session
+                },onSessionReady={session->
+                    check(effectSession===session)
+                    // The actual original Root receives its issuer BEFORE start/worker wake.
+                    actual.remotes.installJobEffectIssuer(session.reserveBackendIssuer(actual.remotes))
+                })
+                val opened=DurableJobEngine.openManagedWithEffects(checkNotNull(registry),checkNotNull(wrapped),factory,effects,policy){engine->
                     check(actualEngine==null);actualEngine=engine;actualCustody.capture(checkNotNull(primary),engine)
                 }
                 check(actualEngine===opened)
@@ -195,16 +203,40 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
             synchronized(monitor){check(actual.calls==0&&leases.remove(actual)===actual)}
         }
     }
-    /** Explicit Application retirement only; never file-policy release. No partial
-     * opening reset/retry or unknown reference eviction. */
+    /** Stop and join actual work while the SAME journal/controllers stay available
+     * for typed late closure and durable effect acknowledgement. */
+    internal suspend fun quiesceWorkAndJoin():Outcome<Unit> {
+        if(runtimeRetirementDependency())return Outcome.Failed(Failure(FailureCode.CONFLICT,"Active operation cannot join resident work"))
+        return withContext(NonCancellable+Dispatchers.IO){serial.withLock{
+            if(phase in setOf("NEW","CLOSED","QUIESCED"))return@withLock Outcome.Success(Unit)
+            if(phase!="READY"||synchronized(monitor){leases.isNotEmpty()})return@withLock held()
+            val result=checkNotNull(custody).quiesceWork(checkNotNull(primary))
+            if(result is Outcome.Success)phase="QUIESCED"
+            else if((result as Outcome.Failed).failure.code!=FailureCode.CONFLICT)phase="HELD"
+            result
+        }}
+    }
+    internal suspend fun reconcileEffects():Outcome<Unit> {
+        if(runtimeRetirementDependency())return Outcome.Failed(Failure(FailureCode.CONFLICT,"Active operation cannot publish its outer effect custody"))
+        return withContext(NonCancellable+Dispatchers.IO){serial.withLock{
+            if(phase in setOf("NEW","CLOSED"))return@withLock Outcome.Success(Unit)
+            if(phase!="QUIESCED")return@withLock held()
+            val result=checkNotNull(actualEngine).reconcileJobEffects()
+            if(result is Outcome.Failed&&result.failure.code!=FailureCode.CONFLICT)phase="HELD"
+            result
+        }}
+    }
+    /** Final engine/journal retirement AFTER actual backend IO and metadata ACKs;
+     * never file-policy release. Known references stay drainable. */
     internal suspend fun closeAndJoin():Outcome<Unit> {
         if(runtimeRetirementDependency())return Outcome.Failed(Failure(FailureCode.CONFLICT,"Active operation cannot close resident jobs"))
         return withContext(NonCancellable+Dispatchers.IO){serial.withLock{
             if(phase=="CLOSED"||phase=="NEW"){phase="CLOSED";return@withLock Outcome.Success(Unit)}
-            if(phase!="READY"||synchronized(monitor){leases.isNotEmpty()})return@withLock held()
-            phase="CLOSING"
+            if(phase!="QUIESCED"||synchronized(monitor){leases.isNotEmpty()})return@withLock held()
             val result=checkNotNull(custody).quiesce(checkNotNull(primary))
-            if(result is Outcome.Success){phase="CLOSED";Outcome.Success(Unit)}else{phase="HELD";result}
+            if(result is Outcome.Success)phase="CLOSED"
+            else if((result as Outcome.Failed).failure.code!=FailureCode.CONFLICT)phase="HELD"
+            result
         }}
     }
     private fun held()=Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original resident job resources remain held"))

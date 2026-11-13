@@ -165,6 +165,15 @@ class ApplicationJobCustody {
         return try { closeJournal(); synchronized(lock) { check(current === slot && slot.engine == null); last = JobCustodyDispositionReceipt(lease.generation, emptyList(), emptyList(), false); current = null }; Outcome.Success(Unit) }
         catch (_: Throwable) { synchronized(lock) { slot.closeFailed = true }; failed(FailureCode.IO, "Unopened journal closure uncertain; reservation retained") }
     }
+    /** Original Application close first joins work without closing the journal that
+     * must receive late actual transport settlement. Legacy final quiesce stays separate. */
+    internal suspend fun quiesceWork(lease:JobCustodyLease):Outcome<Unit> {
+        val slot=synchronized(lock){current?.takeIf{it.lease===lease&&lease.issuer===issuer}}
+            ?:return failed(FailureCode.CHANGED,"Original work owner changed")
+        val engine=synchronized(lock){slot.ready=false;slot.stopping=true;slot.engine}
+            ?:return failed(FailureCode.IO,"Original work owner not captured")
+        return engine.quiesceWorkAndJoin()
+    }
     internal suspend fun quiesce(lease: JobCustodyLease): Outcome<Unit> = withContext(NonCancellable) {
         val slot = synchronized(lock) { current?.takeIf { it.lease === lease } } ?: return@withContext synchronized(lock) {
             if (last?.generation == lease.generation && lease.issuer === issuer) Outcome.Success(Unit) else failed(FailureCode.CHANGED, "Closing generation is stale")

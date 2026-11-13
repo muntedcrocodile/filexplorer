@@ -400,6 +400,26 @@ class RuntimeRemotes internal constructor(private val connections:Connections,
    return if(failed||h.phase==RemoteRoutePhase.CLOSE_FAILED)Outcome.Failed(failure(FailureCode.IO))else Outcome.Success(Unit)
   }finally{h.closeLock.unlock()}
  }
+ /** Actual Application final-close phase, with original journal still OPEN. Retain
+  * claims/attempts while original canonical owners settle; never infer no effect
+  * from empty indices or treat this phase as metadata/namespace disposal. */
+ internal suspend fun settleIoForEffectReconciliation():Outcome<Unit> {
+  if(retirementDependency())return Outcome.Failed(failure(FailureCode.CONFLICT))
+  return withContext(NonCancellable+Dispatchers.IO){
+   val all=synchronized(lock){
+    if(opening!=0||uses.isNotEmpty()||rootOpenings.isNotEmpty()||stages.isNotEmpty()||
+       (!effects.selected()&&holders.values.any{it.attempts.isNotEmpty()}))
+      return@withContext Outcome.Failed(failure(FailureCode.CONFLICT))
+    closed=true;holders.values.toList()
+   }
+   var result:Outcome<Unit> = Outcome.Success(Unit)
+   for(holder in all){
+    val closed=closeHolder(holder)
+    if(closed is Outcome.Failed&&(result is Outcome.Success||closed.failure.code!=FailureCode.CONFLICT))result=closed
+   }
+   result
+  }
+ }
  /** Application infrastructure final release only. Atomically fence new admissions
   * only when existing real helper/file/attempt references are absent. Refusal leaves
   * original routes and raw input live; policy reopen never calls this operation. */
