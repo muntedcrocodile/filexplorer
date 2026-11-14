@@ -210,6 +210,46 @@ class ManagedTreePreparationTest {
             Unit
         }finally{f.close()}
     }
+    @Test fun oneHundredTwentyEightActualNativeFilesUseOriginalPerFileIntentsAndCompleteRealTargetCopy()=runBlocking {
+        val f=Fixture();f.open()
+        try{
+            val count=128
+            val producer=f.namespace.begin("many",PrivateArchiveTreeBounds(maxNameBytes=100_000,maxTotalBytes=count.toLong(),
+                deadlineNanos=System.nanoTime()+120_000_000_000L)){}
+            repeat(count){index->
+                val writer=producer.file(producer.root,"file-$index",1){}
+                assertEquals(1,writer.write(byteArrayOf((index%251).toByte())))
+                writer.sealAndClose{}
+            }
+            val manifest=producer.sealManifest{}.ok()
+            val targets=manifest.entries.map{entry->ManagedTreeTargetMetadata(entry.index,null,entry.directory,
+                EntryMetadata(),preservePosixMode=false,preserveModificationTime=false)}
+            val prepared=f.engine.prepareManagedTree(producer,manifest,targets){}.ok()
+            val source=checkNotNull(prepared.snapshot().root)
+            val destination=f.disk.location(f.user);val actual=f.disk.inspect(destination).ok()
+            val request=OperationRequest.Copy(listOf(source),destination,TransferOptions(CopyVerification.SHA256_READ_BACK,false,false),
+                DirectoryBinding(DirectoryIdentity(destination,actual.evidence.objectToken!!)))
+            val start=System.nanoTime()
+            val id=f.engine.submitManagedTree(request,prepared).ok()
+            val done=withTimeout(60_000){
+                while(true){val job=f.engine.jobs().ok().single{it.id==id}
+                    if(job.state !in setOf(JobState.QUEUED,JobState.RUNNING))return@withTimeout job
+                    delay(5)
+                };error("unreachable")
+            }
+            assertEquals(done.items.flatMap{it.failures}.toString(),JobState.COMPLETED,done.state)
+            withTimeout(5000){while(f.engine.inspectManagedTree(prepared).ok().phase!=ManagedTreePhase.SETTLED)delay(2)}
+            repeat(count){index->assertArrayEquals(byteArrayOf((index%251).toByte()),Files.readAllBytes(f.user.resolve("many/file-$index")))}
+            val row=JournalCodec.decodeImage(f.journal.load()!!).managedTrees.single()
+            assertEquals(count,row.reads.size);assertTrue(row.jobScopeJoined&&row.futureReadsFrozen)
+            assertTrue(row.reads.all{it.actual.phase==ManagedReadPhase.CLOSE_CONFIRMED&&it.actual.eofObserved&&it.actual.observedBytes==1L})
+            assertEquals(0,f.genericPrivateCalls)
+            println("ACTUAL_NATIVE_TREE_PIPELINE files=$count elapsedNanos=${System.nanoTime()-start} journalBytes=${f.journal.load()!!.size}")
+            f.dispose(prepared)
+            assertFalse(Files.exists(rootPath(source)))
+            repeat(count){index->assertArrayEquals(byteArrayOf((index%251).toByte()),Files.readAllBytes(f.user.resolve("many/file-$index")))}
+        }finally{f.close()}
+    }
     @Test fun lostReturnRetainsSameActuallySealedCapabilityWithoutReconstructingItFromFacts()=runBlocking {
         val f=Fixture();f.open()
         val callerThread=java.util.concurrent.atomic.AtomicReference<Thread>()
