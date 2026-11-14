@@ -26,8 +26,17 @@ enum class Newline(val raw: String) { LF("\n"), CRLF("\r\n"), CR("\r") }
 
 /** Non-UI editor. All operated-on content uses FileWorkspace; DraftStore is private app state.
  * One service per store; methods serialize commits and never resubmit an uncertain save. */
-class EditorService(private val workspace: FileWorkspace, private val store: DraftStore,
-    private val limits: EditorLimits = EditorLimits()) {
+class EditorService private constructor(private val workspace: FileWorkspace, private val store: DraftStore,
+    private val limits: EditorLimits,private val preparationRoute:PreparationRoute) {
+    constructor(workspace:FileWorkspace,store:DraftStore,limits:EditorLimits=EditorLimits()):
+        this(workspace,store,limits,PreparationRoute.LEGACY)
+    private enum class PreparationRoute { LEGACY, RESERVED }
+    companion object {
+        /** Explicit algorithm selection, never a Native/graph/admission proof.
+         * The original App factory must supply its SAME registered store/view. */
+        fun withOwnedInputReservations(workspace:FileWorkspace,store:DraftStore,limits:EditorLimits=EditorLimits())=
+            EditorService(workspace,store,limits,PreparationRoute.RESERVED)
+    }
     private val mutex = Mutex()
     private val indexes = mutableMapOf<DraftId, Pair<Long, LineIndex>>()
     private class ReadCustody(val handle: EditorReadHandle, val request: ObservedReadRequest) {
@@ -52,6 +61,9 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
         var recoveredInput:PrivateEditorInput?=null
         var recoveredAuthority:EditorInputAuthority?=null
         var qualificationPublished=false // Guarded by stagingLock; positive private ledger/commit ACK only.
+        var explicitReservation=false
+        var unstartedSettlementAttempted=false
+        var unstartedSettlement:OwnedEditorInputUnstartedSettlement?=null
     }
     private val stagingLock=Any()
     private var stagingStopped=false
@@ -59,10 +71,13 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
     private val recoveredInputs=java.util.concurrent.ConcurrentHashMap<String,String>()
     /** Negative admission fence ONLY. Decline leaves this actual service usable;
      * success never asserts resource closure, consumer settlement or graph coverage. */
-    fun beginRetirement():Outcome<Unit> = synchronized(stagingLock) {
-        if(inputContexts.values.any{!it.qualificationPublished})
-            Outcome.Failed(Failure(FailureCode.CONFLICT,"Original unqualified editor preparation must settle before retirement"))
-        else { stagingStopped=true;Outcome.Success(Unit) }
+    fun beginRetirement():Outcome<Unit> {
+        if(EditorInputProducerContext.onThread()!=null)return Outcome.Failed(Failure(FailureCode.CONFLICT,"Editor producer cannot retire its own service"))
+        return synchronized(stagingLock) {
+            if(inputContexts.values.any{!it.qualificationPublished})
+                Outcome.Failed(Failure(FailureCode.CONFLICT,"Original unqualified editor preparation must settle before retirement"))
+            else { stagingStopped=true;Outcome.Success(Unit) }
+        }
     }
     private fun reserveInputContext(token:String,context:InputPreparationContext)=synchronized(stagingLock){
         if(stagingStopped)fail(FailureCode.CONFLICT,"Original editor staging admission is stopped")
@@ -77,9 +92,28 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
     private val inputReviews = linkedMapOf<String, PrivateInputDispositionReview>()
     @Volatile private var unusable = false
     private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
-    private suspend fun <T> operation(action: suspend () -> T): Outcome<T> = withContext(Dispatchers.IO) { result {
-        mutex.withLock { if (unusable) fail(FailureCode.IO, "Editor owner is closed or private commit failed; reopen drafts"); action() }
-    } }
+    private suspend fun <T> operation(action: suspend () -> T): Outcome<T> {
+        if(currentCoroutineContext()[EditorInputProducerContext]!=null||EditorInputProducerContext.onThread()!=null)
+            return Outcome.Failed(Failure(FailureCode.CONFLICT,"Cannot reenter Editor operations from its owned producer"))
+        return withContext(Dispatchers.IO) { result {
+            mutex.withLock { if (unusable) fail(FailureCode.IO, "Editor owner is closed or private commit failed; reopen drafts"); action() }
+        } }
+    }
+    private suspend fun stageInput(token:String,context:InputPreparationContext,bytes:ByteArray):PrivateEditorInput {
+        fun retain(owner:OwnedEditorInput){
+            if(ownedInputs.putIfAbsent(token,owner)!=null)fail(FailureCode.CHANGED,"Private stage retained more than one original owner")
+            check(inputContexts[token]===context)
+        }
+        if(preparationRoute==PreparationRoute.LEGACY)return store.stageOwned(bytes,::retain)
+        context.explicitReservation=true
+        val negative=currentCoroutineContext().negativeRetirementContext() // BEFORE invocation scope or synchronous factory.
+        return withContext(EditorInputProducerContext(negative)){
+            val original=store.reserveOwnedInput(context.expectedBytes,context.expectedDigest,::retain).get()
+            if(ownedInputs[token]!==original)fail(FailureCode.CHANGED,"Reservation returned another original owner")
+            currentCoroutineContext().ensureActive() // Never start production merely to settle cancelled delivery.
+            store.prepareReservedOwnedInput(original,bytes)
+        }
+    }
     private suspend fun commit(record: DraftRecord, changedOffset: Int? = null) {
         try { store.commit(record) } catch (e: Exception) { unusable = true; throw e }
         indexes[record.id]?.let { (_, index) -> if (changedOffset != null) index.invalidate(changedOffset); indexes[record.id] = record.revision to index }
@@ -491,6 +525,34 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
     fun inputPreparationAttention(id:DraftId):List<EditorInputSnapshot> = inputContexts.entries.mapNotNull{(token,context)->
         if(context.draft!=id)null else preparationSnapshot(token,context)
     }
+    /** Metadata/custody retirement only for this service's explicit original unused
+     * reservation. No input deletion, fallback, submission or public-facts adoption. */
+    suspend fun settleUnstartedInputPreparation(ownerId:String):Outcome<Unit> = operation {
+        if(preparationRoute!=PreparationRoute.RESERVED)fail(FailureCode.UNSUPPORTED,"Original reservation mode is not selected")
+        if(inputContexts.containsKey(ownerId)&&!ownedInputs.containsKey(ownerId))
+            fail(FailureCode.AMBIGUOUS_OUTCOME,"Original opening was not captured; no absence-based retirement")
+        val original=ownedInputs.entries.singleOrNull{it.value.snapshot().id==ownerId}
+            ?:fail(FailureCode.NOT_FOUND,"Original reserved opening unavailable")
+        val token=original.key;val owner=original.value
+        val context=inputContexts[token]?:fail(FailureCode.CHANGED,"Original reservation context unavailable")
+        if(!context.explicitReservation||context.stageReturned||context.recoveredInput!=null||context.recoveredAuthority!=null||context.qualificationPublished)
+            fail(FailureCode.CHANGED,"Original context cannot be retired as unstarted")
+        if(!context.unstartedSettlementAttempted){
+            context.unstartedSettlementAttempted=true // BEFORE issuer/callback/await; never retry unknown delivery.
+            store.settleUnstartedOwnedInput(owner){actual->
+                if(context.unstartedSettlement!=null&&context.unstartedSettlement!==actual)
+                    fail(FailureCode.CHANGED,"Original unstarted receipt changed")
+                context.unstartedSettlement=actual
+            }.get()
+        }
+        val receipt=context.unstartedSettlement?:fail(FailureCode.AMBIGUOUS_OUTCOME,"Original settlement delivery is unconfirmed")
+        store.verifyUnstartedOwnedInputSettlement(owner,receipt).get()
+        // Only SAME actual issuer receipt after all original outer/Core joins/ACKs.
+        synchronized(stagingLock){
+            check(inputContexts[token]===context&&ownedInputs[token]===owner)
+            inputContexts.remove(token);ownedInputs.remove(token);inputFailures.remove(token)
+        }
+    }
     /** Qualify a lost staging result for private custody/discard only. Never submit,
      * re-encode, reread the source, rewrite the edited draft or infer an invocation. */
     suspend fun recoverInputPreparation(ownerId:String):Outcome<PrivateInputFacts> = operation {
@@ -563,10 +625,7 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
             val context=InputPreparationContext(record,policy,bytes.size.toLong(),sha(bytes),frozen)
             try{reserveInputContext(token,context)}catch(primary:Throwable){bytes.fill(0);throw primary}
             try {
-            val input = try { store.stageOwned(bytes) { owner ->
-                if(ownedInputs.putIfAbsent(token,owner)!=null)fail(FailureCode.CHANGED,"Private stage retained more than one original owner")
-                check(inputContexts[token]===context)
-            } } finally { bytes.fill(0) }
+            val input = try { stageInput(token,context,bytes) } finally { bytes.fill(0) }
             context.stageReturned=true
             val owner = ownedInputs[token] ?: fail(FailureCode.IO, "Private stage returned without its actual retained owner")
             val sealed = owner.snapshot()
@@ -748,10 +807,7 @@ class EditorService(private val workspace: FileWorkspace, private val store: Dra
         val context=InputPreparationContext(record,policy,expectedBytes,expectedDigest)
         try{reserveInputContext(token,context)}catch(primary:Throwable){bytes.fill(0);throw primary}
         try{
-            val input=try{store.stageOwned(bytes){owner->
-                if(ownedInputs.putIfAbsent(token,owner)!=null)fail(FailureCode.CHANGED,"Private stage retained more than one original owner")
-                check(inputContexts[token]===context)
-            }}finally{bytes.fill(0)}
+            val input=try{stageInput(token,context,bytes)}finally{bytes.fill(0)}
             context.stageReturned=true
             if(strongInputs.putIfAbsent(input.id,token)!=null)fail(FailureCode.CHANGED,"Strong-save input identity was already retained")
             val owner=ownedInputs[token]?:fail(FailureCode.IO,"Private stage returned without its original retained owner")
