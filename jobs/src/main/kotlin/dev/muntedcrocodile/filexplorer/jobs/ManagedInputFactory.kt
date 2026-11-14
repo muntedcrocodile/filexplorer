@@ -11,15 +11,18 @@ class ManagedInputFactory internal constructor(private val journal: OwnedFileJob
     private val onInputRetired:(ManagedInputRetirement)->Unit={},
     internal val treeNamespace:PrivateArchiveTreeNamespace?=null,
     private val retainTreeSession:(ManagedTreeCatalogSession)->Unit={},
-    private val onTreeRetired:suspend (ManagedTreeRetirement)->Unit={}) {
+    private val onTreeRetired:suspend (ManagedTreeRetirement)->Unit={},
+    private val onIncompleteTreeRetired:suspend(ManagedIncompleteTreeRetirement)->Unit={}) {
     /** Pure concrete namespace selection before original engine opening; no source or
      * consumer authority is created by selecting a factory. Existing factory is unchanged. */
     fun withTrees(namespace:PrivateArchiveTreeNamespace,retainSession:(ManagedTreeCatalogSession)->Unit={},
-        onTreeRetired:suspend (ManagedTreeRetirement)->Unit={}):ManagedInputFactory {
+        onTreeRetired:suspend (ManagedTreeRetirement)->Unit={},
+        onIncompleteTreeRetired:suspend(ManagedIncompleteTreeRetirement)->Unit={}):ManagedInputFactory {
         check(treeNamespace==null)
         return ManagedInputFactory(journal,member,context,retainSession=this.retainSession,onSessionReady=onSessionReady,
-            onInputRetired=onInputRetired,treeNamespace=namespace,retainTreeSession=retainSession,onTreeRetired=onTreeRetired)
+            onInputRetired=onInputRetired,treeNamespace=namespace,retainTreeSession=retainSession,onTreeRetired=onTreeRetired,onIncompleteTreeRetired=onIncompleteTreeRetired)
     }
+    internal suspend fun incompleteTreeRetired(actual:ManagedIncompleteTreeRetirement)=onIncompleteTreeRetired(actual)
     internal suspend fun treeRetired(actual:ManagedTreeRetirement)=onTreeRetired(actual)
     internal fun openTrees(actualManaged:ManagedContentCatalogSession,actualCatalog:Any,
         retain:(ManagedTreeCatalogSession)->Unit):ManagedTreeCatalogSession =

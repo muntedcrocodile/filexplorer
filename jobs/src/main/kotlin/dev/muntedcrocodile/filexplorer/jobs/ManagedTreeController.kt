@@ -76,6 +76,9 @@ internal class ManagedTreeController(private val input:ManagedInputController,
     fun open(){check(session==null);Operation.during(this){input.openTrees{actual->session=actual}}}
     internal fun inspectIncomplete(work:NativeTreeSourceWork,permit:NativeIncompleteTreePermit):Outcome<NativeIncompleteTreeFacts> =
         checkNotNull(session).inspectIncompleteProof(catalog,work,permit)
+    internal suspend fun disposeIncomplete(work:NativeTreeSourceWork,permit:NativeIncompleteTreePermit,ticket:Any,
+        retain:(NativeIncompleteTreeDisposition)->Unit):Outcome<Unit> =
+        checkNotNull(session).disposeIncomplete(catalog,work,permit,ticket,retain)
     suspend fun retirementRefusal():Failure? = if((currentCoroutineContext()[Operation]?:Operation.onThread())?.owner===this ||
         (currentCoroutineContext()[DispositionOperation]?:DispositionOperation.onThread())?.owner===this)
         Failure(FailureCode.IO,"Original tree operation cannot retire its own catalog/task") else null

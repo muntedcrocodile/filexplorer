@@ -68,7 +68,7 @@ class DurableJobEngine private constructor(
         ManagedTreeController(checkNotNull(managedController),managedTrees,scope,checkNotNull(managedFactory),managedRetirementIssuer,::captureObserved){id->records[id]}
     }
     private val incompleteTreeController=managedTreeController?.let{actual->
-        ManagedIncompleteTreeController(incompleteTrees,actual::inspectIncomplete,::captureObserved)
+        ManagedIncompleteTreeController(incompleteTrees,actual::inspectIncomplete,::captureObserved,scope,managedRetirementIssuer,actual::disposeIncomplete,checkNotNull(managedFactory)::incompleteTreeRetired)
     }
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private val active = MutableStateFlow<JobId?>(null)
@@ -343,6 +343,7 @@ class DurableJobEngine private constructor(
         // A concurrent custody call may already be awaiting this original producer
         // or reservation callback. Refuse every own-scope reentry BEFORE its mutex.
         managedController?.retirementRefusal()?.let{reject(FailureCode.CONFLICT,it.message)}
+        incompleteTreeController?.retirementRefusal()?.let{reject(FailureCode.CONFLICT,it.message)}
         if((currentCoroutineContext()[CustodyExecution]?:CustodyExecution.onThread())?.owner===effectIssuer)
             reject(FailureCode.CONFLICT,"Cannot nest original custody operations from their own publication")
         custodyCalls.withLock {
@@ -457,6 +458,10 @@ class DurableJobEngine private constructor(
     suspend fun verifyIncompleteTreeIntent(actual:PreparedIncompleteTree,intent:ManagedIncompleteTreeDispositionIntent):Outcome<Unit> = custodyPort {
         (incompleteTreeController?:reject(FailureCode.UNSUPPORTED,"Original tree catalog unavailable")).verifyIntent(actual,intent)
     }
+    suspend fun disposeIncompleteTree(actual:PreparedIncompleteTree,intent:ManagedIncompleteTreeDispositionIntent):Outcome<ManagedIncompleteTreeDiscardReceipt> = custodyPort {
+        (incompleteTreeController?:reject(FailureCode.UNSUPPORTED,"Original tree catalog unavailable")).discard(actual,intent)
+    }
+    fun recognizesIncompleteTreeRetirement(event:ManagedIncompleteTreeRetirement,actual:PreparedIncompleteTree)=event.belongsTo(managedRetirementIssuer,actual)
     fun recognizesManagedTreeRetirement(event:ManagedTreeRetirement,actual:PreparedManagedTree)=event.belongsTo(managedRetirementIssuer,actual)
     suspend fun reviewManagedTreeDiscard(actual:PreparedManagedTree):Outcome<ManagedTreeDiscardReview> = custodyPort {
         mutex.withLock{(managedTreeController?:reject(FailureCode.UNSUPPORTED,"Original tree catalog unavailable")).reviewDiscard(actual)}
@@ -850,6 +855,7 @@ class DurableJobEngine private constructor(
             return Outcome.Failed(Failure(FailureCode.CONFLICT,"Job execution cannot join its own engine"))
         managedController?.retirementRefusal()?.let{return Outcome.Failed(it)}
         managedTreeController?.retirementRefusal()?.let{return Outcome.Failed(it)}
+        incompleteTreeController?.retirementRefusal()?.let{return Outcome.Failed(it)}
         return withContext(NonCancellable+Dispatchers.IO){workStopping.withLock{
             closing.set(true);observedStreams.abortAll();worker.cancelAndJoin();active.value=null;workQuiesced=true
             Outcome.Success(Unit)
@@ -863,6 +869,7 @@ class DurableJobEngine private constructor(
           throw IllegalStateException("Job execution cannot retire its own engine")
       managedController?.retirementRefusal()?.let { throw ManagedInputFailure(it) }
       managedTreeController?.retirementRefusal()?.let { throw ManagedInputFailure(it) }
+      incompleteTreeController?.retirementRefusal()?.let { throw ManagedInputFailure(it) }
       withContext(NonCancellable + Dispatchers.IO) { shutdownMutex.withLock {
         if (journalCloseConfirmed) return@withLock
         shutdownFailure?.let { throw it }
@@ -873,7 +880,7 @@ class DurableJobEngine private constructor(
             custodyCalls.withLock {
             try {
             observedStreams.closeOutstanding()
-            if(incompleteTreeController?.held()==true)throw TreeReferencesHeld()
+            incompleteTreeController?.closeRefusal()?.let{if(it.code==FailureCode.CONFLICT)throw TreeReferencesHeld()else throw Rejected(it)}
             when(val tree=managedTreeController?.closeAndJoin()) {
                 is Outcome.Failed -> if(tree.failure.code==FailureCode.CONFLICT)throw TreeReferencesHeld()else throw Rejected(tree.failure)
                 else -> Unit

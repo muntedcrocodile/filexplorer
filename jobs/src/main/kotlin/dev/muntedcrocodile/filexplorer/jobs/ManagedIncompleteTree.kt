@@ -5,6 +5,12 @@ import dev.muntedcrocodile.filexplorer.storage.*
 import java.time.Instant
 import java.util.IdentityHashMap
 import java.util.UUID
+import kotlinx.coroutines.*
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+
+/** Negative only, for outer pre-NC retirement guards. False supplies no closure proof. */
+fun hasIncompleteTreeRetirementDependencyOnCurrentThread():Boolean=ManagedIncompleteTreeController.retirementDependency()
 
 @JvmInline value class ManagedIncompleteTreeRef(val value:String) {
     init { require(value.length in 1..128 && value.isNotBlank()) }
@@ -21,6 +27,17 @@ data class ManagedIncompleteTreeDiscardChoice(val acceptedAt:Instant,val acceptL
 /** Original durable-intent reference, NOT a Native effect/retirement acknowledgement. */
 class ManagedIncompleteTreeDispositionIntent private constructor(val admission:PreparedIncompleteTree) {
     internal companion object {fun issue(actual:PreparedIncompleteTree)=ManagedIncompleteTreeDispositionIntent(actual)}
+}
+data class ManagedIncompleteTreeDiscardReceipt(val ref:ManagedIncompleteTreeRef,val acceptedAt:Instant,val completedAt:Instant)
+/** Actual post-Native/full-task and durable completion handoff, never reconstructed from facts. */
+class ManagedIncompleteTreeRetirement private constructor(private val issuer:Any,
+    val admission:PreparedIncompleteTree,val disposition:NativeIncompleteTreeDisposition,
+    val receipt:ManagedIncompleteTreeDiscardReceipt) {
+    internal fun belongsTo(actual:Any,cap:PreparedIncompleteTree)=issuer===actual&&admission===cap
+    internal companion object {
+        fun issue(issuer:Any,cap:PreparedIncompleteTree,actor:NativeIncompleteTreeDisposition,receipt:ManagedIncompleteTreeDiscardReceipt)=
+            ManagedIncompleteTreeRetirement(issuer,cap,actor,receipt)
+    }
 }
 internal data class ManagedIncompleteTreeRecord(val ref:ManagedIncompleteTreeRef,val phase:ManagedIncompleteTreePhase,
     val rawRootName:String,val entriesIncludingRoot:Int,val proofSerial:String,
@@ -46,14 +63,32 @@ internal data class ManagedIncompleteTreeRecord(val ref:ManagedIncompleteTreeRef
  * absent until a separate exact postcommit implementation is installed. */
 internal class ManagedIncompleteTreeController(private val rows:MutableMap<ManagedIncompleteTreeRef,ManagedIncompleteTreeRecord>,
     private val inspectNative:(NativeTreeSourceWork,NativeIncompleteTreePermit)->Outcome<NativeIncompleteTreeFacts>,
-    private val capture:suspend(()->Unit)->Unit) {
+    private val capture:suspend(()->Unit)->Unit,private val scope:CoroutineScope,private val retirementIssuer:Any,
+    private val disposeNative:suspend(NativeTreeSourceWork,NativeIncompleteTreePermit,Any,(NativeIncompleteTreeDisposition)->Unit)->Outcome<Unit>,
+    private val retired:suspend(ManagedIncompleteTreeRetirement)->Unit) {
+    companion object {internal fun retirementDependency()=Disposing.onThread()!=null}
     private val lock=Any()
     private inner class Entry(val work:NativeTreeSourceWork,val permit:NativeIncompleteTreePermit,val facts:NativeIncompleteTreeFacts){
         val ref=ManagedIncompleteTreeRef(UUID.randomUUID().toString())
         var phase=ManagedIncompleteTreePhase.RESERVED;var failure:Failure?=null
         var intent:ManagedIncompleteTreeDispositionIntent?=null;var intentAcknowledged=false
+        var effectAttempted=false;var allocationUnknown=false;var retirementAttempted=false
+        val effectTicket=Any()
+        var actor:NativeIncompleteTreeDisposition?=null
+        var task:Deferred<ManagedIncompleteTreeDiscardReceipt>?=null
         val cap=PreparedIncompleteTree.issue(ref){synchronized(lock){ManagedIncompleteTreeStatus(ref,phase,facts.rawRootName,facts.entriesIncludingRoot,facts.proofSerial,failure)}}
     }
+    private class Disposing(val owner:ManagedIncompleteTreeController):ThreadContextElement<Disposing?>,
+        AbstractCoroutineContextElement(Key) {
+        companion object Key:CoroutineContext.Key<Disposing>{
+            private val active=ThreadLocal<Disposing?>();fun onThread()=active.get()
+        }
+        override fun updateThreadContext(context:CoroutineContext)=active.get().also{active.set(this)}
+        override fun restoreThreadContext(context:CoroutineContext,oldState:Disposing?){active.set(oldState)}
+    }
+    suspend fun retirementRefusal():Failure? =
+        if((currentCoroutineContext()[Disposing]?:Disposing.onThread())?.owner===this)
+            Failure(FailureCode.CONFLICT,"Incomplete disposition cannot retire its own Engine/task")else null
     private val entries=IdentityHashMap<PreparedIncompleteTree,Entry>()
     private fun reject(code:FailureCode,message:String):Nothing=throw ManagedInputFailure(Failure(code,message))
     private fun <T> Outcome<T>.value():T=when(this){is Outcome.Success->value;is Outcome.Failed->throw ManagedInputFailure(failure)}
@@ -105,5 +140,49 @@ internal class ManagedIncompleteTreeController(private val rows:MutableMap<Manag
             actual.phase!=ManagedIncompleteTreePhase.INCOMPLETE_DISPOSING||rows[actual.ref]?.phase!=ManagedIncompleteTreePhase.INCOMPLETE_DISPOSING)
             reject(FailureCode.CHANGED,"Original durable incomplete disposition intent is unconfirmed")
     }}
-    fun held()=synchronized(lock){entries.isNotEmpty()}
+    suspend fun discard(cap:PreparedIncompleteTree,intent:ManagedIncompleteTreeDispositionIntent):ManagedIncompleteTreeDiscardReceipt {
+        currentCoroutineContext().ensureActive()
+        verifyIntent(cap,intent)
+        val actual=synchronized(lock){original(cap).also{
+            if(it.effectAttempted)reject(FailureCode.CHANGED,"Original incomplete effect already attempted; no replay")
+            it.effectAttempted=true // Private acknowledged intent checked before task construction or Native entry.
+        }}
+        val negatives=currentCoroutineContext().negativeRetirementContext()
+        try {
+            val task=try{scope.async(negatives+Disposing(this),start=CoroutineStart.LAZY){
+                withContext(NonCancellable){
+                    verifyIntent(cap,intent)
+                    disposeNative(actual.work,actual.permit,actual.effectTicket){actor->
+                        synchronized(lock){check(actual.actor==null);actual.actor=actor}
+                    }.value()
+                    val actor=synchronized(lock){checkNotNull(actual.actor)}
+                    actor.closeAndJoin().value();actual.work.verifyIncompleteDisposition(actor).value()
+                    val completed=Instant.now()
+                    capture{val row=rows.getValue(actual.ref);check(row.phase==ManagedIncompleteTreePhase.INCOMPLETE_DISPOSING)
+                        rows[actual.ref]=row.copy(phase=ManagedIncompleteTreePhase.INCOMPLETE_DISPOSED,completedAt=completed)}
+                    ManagedIncompleteTreeDiscardReceipt(actual.ref,checkNotNull(rows.getValue(actual.ref).acceptedAt),completed)
+                }
+            }}catch(primary:Throwable){synchronized(lock){actual.allocationUnknown=true};throw primary}
+            synchronized(lock){check(actual.task==null);actual.task=task};task.start()
+            return withContext(NonCancellable){
+                val receipt=task.await();task.join()
+                val event=synchronized(lock){check(!actual.retirementAttempted);actual.retirementAttempted=true
+                    ManagedIncompleteTreeRetirement.issue(retirementIssuer,cap,checkNotNull(actual.actor),receipt)}
+                withContext(Disposing(this@ManagedIncompleteTreeController)){retired(event)}
+                synchronized(lock){actual.phase=ManagedIncompleteTreePhase.INCOMPLETE_DISPOSED;check(entries.remove(cap)===actual)}
+                receipt
+            }
+        }catch(primary:Throwable){
+            synchronized(lock){actual.phase=ManagedIncompleteTreePhase.UNKNOWN
+                actual.failure=Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original incomplete effect/completion/handoff remains held; no replay")}
+            throw primary
+        }
+    }
+    fun closeRefusal():Failure?=synchronized(lock){
+        when {
+            entries.values.any{it.failure!=null||it.allocationUnknown}->Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original incomplete effect/publication uncertainty remains held")
+            entries.isNotEmpty()->Failure(FailureCode.CONFLICT,"Original incomplete references require explicit disposition")
+            else->null
+        }
+    }
 }
