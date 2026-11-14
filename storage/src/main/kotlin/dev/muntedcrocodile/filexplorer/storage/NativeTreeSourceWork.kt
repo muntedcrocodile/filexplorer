@@ -15,8 +15,9 @@ data class NativeTreeSourceWorkSnapshot(val allocation:NativeTreeWorkAllocation,
 
 /** Actual opt-in source task/descendant issuer, never adoption of an external Job.
  * No incomplete-disposition permit or cleanup authority is issued by this owner. */
-class NativeTreeSourceWork internal constructor(internal val producer:PrivateArchiveTreeProducer,private val rawRoot:String){
+class NativeTreeSourceWork internal constructor(internal val producer:PrivateArchiveTreeProducer,private val rawRoot:String,private val chargeOriginalWork:((Int)->Unit)?){
     private val lock=Any();private val closure=Mutex()
+    private val charging=ThreadLocal<Boolean>()
     private val operations=Mutex()
     @Volatile private var operationThread:Thread?=null
     private var operationTask:Deferred<*>?=null
@@ -27,20 +28,46 @@ class NativeTreeSourceWork internal constructor(internal val producer:PrivateArc
     private var manifest=false;private var claim=false;private var read=false
     private val seeks=IdentityHashMap<OwnedPrivateSeekable,Boolean>()
     private class Deny:AbstractCoroutineContextElement(Key),NegativeRetirementContext{companion object Key:CoroutineContext.Key<Deny>}
+    private var incompleteOpening:NativeIncompleteTreeOpening?=null
+    internal fun chargeMetadata(units:Int):Boolean{
+        require(units>=0);producer.cleanupCheckpoint()
+        val charge=chargeOriginalWork?:return false
+        val previous=charging.get();charging.set(true)
+        try{charge(units)}finally{charging.set(previous)}
+        return true
+    }
+    private fun requireIssued(){producer.namespace.member.gate.requireTreeSourceWork(this);check(producer.sourceWork===this)}
+    internal fun requireIncompleteEligibility(){
+        requireIssued()
+        synchronized(lock){
+        check(retained&&joined&&stopped&&!uncertain&&allocation==NativeTreeWorkAllocation.CAPTURED)
+        check(!manifest&&!claim&&!read&&chargeOriginalWork!=null&&seeks.isEmpty())
+    }}
+    suspend fun freezeIncompleteForDisposition(retain:(NativeIncompleteTreeOpening)->Unit):Outcome<NativeIncompleteTreePermit> = freezeIncompleteOwned(retain)
+    internal suspend fun freezeIncompleteOwned(retain:(NativeIncompleteTreeOpening)->Unit,closeActual:(Long)->Int=NativePrivateIo::closeSlot0):Outcome<NativeIncompleteTreePermit>{
+        if(onOperationThread()||currentCoroutineContext().fold(false){v,e->v||e is NegativeRetirementContext})return failed("Cannot prove incomplete tree from itself")
+        val closed=closeAndJoin();if(closed is Outcome.Failed)return closed
+        val opening=try{requireIncompleteEligibility();synchronized(lock){check(incompleteOpening==null)
+            NativeIncompleteTreeOpening(this,closeActual).also{incompleteOpening=it}}}catch(_:Exception){return failed("Incomplete tree eligibility refused")}
+        return opening.start(retain)
+    }
+    fun incompleteOpening():NativeIncompleteTreeOpening?=synchronized(lock){incompleteOpening}
     internal fun captured(){synchronized(lock){check(!retained);retained=true}}
     internal fun captureFailed(t:Throwable){synchronized(lock){if(primary==null)primary=t;uncertain=true}}
     fun snapshot()=synchronized(lock){NativeTreeSourceWorkSnapshot(allocation,task!=null,joined,manifest,claim,read,seeks.size,uncertain||primary!=null)}
     private fun rootThread()=operationThread===Thread.currentThread()
     internal fun checkOperation(){
+        requireIssued()
         val actual=synchronized(lock){check(retained&&!stopped&&!uncertain);seeks.keys.toList()}
         check(rootThread()||actual.any{it.onTreeDataThread(this)}){"Native tree source work requires actual issued operation"}
     }
-    internal fun onOperationThread()=rootThread()||synchronized(lock){seeks.keys.toList()}.any{it.onOperationThread()}
+    internal fun onOperationThread()=charging.get()==true||rootThread()||synchronized(lock){incompleteOpening}?.onOperationThread()==true||synchronized(lock){seeks.keys.toList()}.any{it.onOperationThread()}
     internal fun manifestAttempt(){synchronized(lock){manifest=true}}
     internal fun claimAttempt(){synchronized(lock){claim=true}}
     internal fun readAttempt(){synchronized(lock){read=true}}
     /** Called by original seek retention callback BEFORE its opening IO/task. */
     fun attachSeek(actual:OwnedPrivateSeekable){
+        requireIssued()
         synchronized(lock){check(task?.isActive==true&&!stopped&&!uncertain)}
         synchronized(lock){check(!stopped&&!uncertain&&seeks.size<32&&!seeks.containsKey(actual));seeks[actual]=false}
         try{actual.bindTreeSource(this)}catch(t:Throwable){synchronized(lock){uncertain=true;if(primary==null)primary=t};throw t}
@@ -53,7 +80,7 @@ class NativeTreeSourceWork internal constructor(internal val producer:PrivateArc
     }
     suspend fun <T> run(action:suspend(PrivateArchiveTreeProducer)->T):T=runOwned(action)
     internal suspend fun <T> runOwned(action:suspend(PrivateArchiveTreeProducer)->T,afterJobCaptured:()->Unit={}):T{
-        currentCoroutineContext().ensureActive()
+        currentCoroutineContext().ensureActive();requireIssued()
         val negative=currentCoroutineContext().negativeRetirementContext()
         val actual:Deferred<T>
         synchronized(lock){
@@ -77,7 +104,7 @@ class NativeTreeSourceWork internal constructor(internal val producer:PrivateArc
     /** Synchronous preparation/index/manifest work runs only on this actual
      * captured operation task. No context element or caller Job grants admission. */
     suspend fun <T> io(action:(PrivateArchiveTreeProducer)->T):T {
-        check(!onOperationThread()){"Cannot reenter actual source operation"}
+        requireIssued();check(!onOperationThread()){"Cannot reenter actual source operation"}
         return operations.withLock{
         val negative=currentCoroutineContext().negativeRetirementContext()
         val actual=synchronized(lock){
@@ -95,6 +122,8 @@ class NativeTreeSourceWork internal constructor(internal val producer:PrivateArc
     fun abort(){val actual=synchronized(lock){stopped=true;job};actual?.cancel()}
     suspend fun closeAndJoin():Outcome<Unit>{
         if(onOperationThread()||currentCoroutineContext().fold(false){v,e->v||e is NegativeRetirementContext})return failed("Cannot retire source work from itself")
+        val proof=synchronized(lock){if(joined)incompleteOpening else null}
+        if(proof!=null)return proof.closeAndJoin()
         return withContext(NonCancellable+Dispatchers.IO){closure.withLock{
             synchronized(lock){if(joined)return@withLock Outcome.Success(Unit);stopped=true}
             abort()
@@ -105,6 +134,9 @@ class NativeTreeSourceWork internal constructor(internal val producer:PrivateArc
             for(actual in synchronized(lock){seeks.keys.toList()})if(settleSeek(actual) is Outcome.Failed)return@withLock failed("Actual source seek retained")
             val writers=producer.joinSourceWriters()
             if(writers is Outcome.Failed){synchronized(lock){uncertain=true};return@withLock writers}
+            val resources=producer.joinSourceResources()
+            if(resources is Outcome.Failed){synchronized(lock){uncertain=true};return@withLock resources}
+            producer.knownIncomplete()
             synchronized(lock){joined=true};Outcome.Success(Unit)
         }}
     }

@@ -35,6 +35,7 @@ static struct { int64_t id; struct fx_private_lease lease; } slots[FX_SLOTS];
 /* Owned per-slot getdents remainder. Never skip records at a page boundary or use
  * a caller-controlled directory offset. Fixed BSS, no large stack/allocation. */
 static struct { unsigned char bytes[16384];size_t offset,length;int eof; } user_pages[FX_SLOTS];
+static int64_t incomplete_tree_permit;
 static struct {int64_t id,catalog,anchor,owner,consumer,cap,reserved;int frozen,claim_attempted;} tree_catalog;
 static struct {int64_t id;int node,used;} tree_permits[64];
 
@@ -66,7 +67,7 @@ JNIEXPORT jlong JNICALL JNI(create0)(JNIEnv *env, jobject self) {
     else if (serial == INT64_MAX) error = EOVERFLOW;
     else {
         if (!initialized) { error = fx_private_init(&gate); if (!error) initialized = 1; }
-        if (!error) { memset(&tree_catalog,0,sizeof(tree_catalog));memset(tree_permits,0,sizeof(tree_permits));memset(metadata_removals,0,sizeof(metadata_removals));gate.metadata=metadata_removals;gate.count = 0; gate.tree = tree_manifest; gate.tree_order=tree_order; gate.tree_count = 0; gate.tree_frozen = 0; gate.content_count = 0; gate.poisoned = 0; memset(catalogs, 0, sizeof(catalogs)); memset(managed_permits, 0, sizeof(managed_permits)); gate_id = ++serial; active = 1; }
+        if (!error) { memset(&tree_catalog,0,sizeof(tree_catalog));memset(tree_permits,0,sizeof(tree_permits));memset(metadata_removals,0,sizeof(metadata_removals));gate.metadata=metadata_removals;gate.count = 0; gate.tree = tree_manifest; gate.tree_order=tree_order; gate.tree_count = 0; gate.tree_manifest_attempted=0;gate.tree_claim_attempted=0;gate.tree_read_attempted=0;gate.tree_incomplete_attempted=0; incomplete_tree_permit=0; gate.tree_frozen = 0; gate.content_count = 0; gate.poisoned = 0; memset(catalogs, 0, sizeof(catalogs)); memset(managed_permits, 0, sizeof(managed_permits)); gate_id = ++serial; active = 1; }
     }
     int64_t result = error ? -(int64_t)error : gate_id;
     pthread_mutex_unlock(&bridge); return result;
@@ -695,7 +696,7 @@ static void tree_index(void){
  }
 }
 JNIEXPORT jint JNICALL JNI(treeFreeze0)(JNIEnv *env,jobject self,jlong anchor) {
- (void)env;(void)self;pthread_mutex_lock(&bridge);struct fx_private_lease *a=find(anchor);struct stat s;int error=0;
+ (void)env;(void)self;pthread_mutex_lock(&bridge);struct fx_private_lease *a=find(anchor);struct stat s;int error=0;gate.tree_manifest_attempted=1;
  if(!a || a->error || gate.poisoned || gate.tree_frozen || !gate.tree_count)error=EACCES;
  else if(fstat(a->fd[0],&s) || s.st_dev!=gate.tree_parent_dev || s.st_ino!=gate.tree_parent_ino)error=ESTALE;
  else {gate.tree_frozen=1;for(size_t i=0;i<gate.tree_count;i++)if(gate.tree[i].created!=1 || !gate.tree[i].closed || (!gate.tree[i].directory&&!gate.tree[i].sealed)){error=EACCES;break;}}
@@ -745,21 +746,21 @@ JNIEXPORT jlong JNICALL JNI(treeCatalog0)(JNIEnv *env,jobject self,jlong catalog
  pthread_mutex_unlock(&bridge);return result;
 }
 JNIEXPORT jlong JNICALL JNI(treeClaim0)(JNIEnv *env,jobject self,jlong session,jlong cap){
- (void)env;(void)self;pthread_mutex_lock(&bridge);int64_t result=-EACCES;struct stat s;struct fx_private_lease *a=find(tree_catalog.anchor);
+ (void)env;(void)self;pthread_mutex_lock(&bridge);gate.tree_claim_attempted=1;int64_t result=-EACCES;struct stat s;struct fx_private_lease *a=find(tree_catalog.anchor);
  if(tree_catalog_valid(session)&&!tree_catalog.claim_attempted&&!tree_catalog.frozen){tree_catalog.claim_attempted=1;}else{pthread_mutex_unlock(&bridge);return -EACCES;}
  if(tree_catalog_valid(session)&&gate.tree_frozen==2&&!tree_catalog.consumer&&cap>0&&a&&!fstat(a->fd[0],&s)&&s.st_dev==gate.tree_parent_dev&&s.st_ino==gate.tree_parent_ino){
   if(serial==INT64_MAX)result=-EOVERFLOW;else{tree_catalog.consumer=result=++serial;tree_catalog.cap=cap;}}
  pthread_mutex_unlock(&bridge);return result;
 }
 JNIEXPORT jlong JNICALL JNI(treePermit0)(JNIEnv *env,jobject self,jlong session,jlong consumer,jint node,jlong cap){
- (void)env;(void)self;pthread_mutex_lock(&bridge);int64_t result=-EACCES;
+ (void)env;(void)self;pthread_mutex_lock(&bridge);gate.tree_read_attempted=1;int64_t result=-EACCES;
  if(tree_catalog_valid(session)&&tree_catalog.consumer==consumer&&consumer>0&&!tree_catalog.frozen&&gate.tree_frozen==2&&node>=0&&(size_t)node<gate.tree_count&&!gate.tree[node].directory&&cap>0&&cap<=tree_catalog.cap-tree_catalog.reserved){
   result=-ENOSPC;for(unsigned i=0;i<64;i++)if(!tree_permits[i].id||tree_permits[i].used){if(serial==INT64_MAX){result=-EOVERFLOW;break;}
    tree_catalog.reserved+=cap;tree_permits[i].id=result=++serial;tree_permits[i].node=node;tree_permits[i].used=0;break;}}
  pthread_mutex_unlock(&bridge);return result;
 }
 JNIEXPORT jint JNICALL JNI(treeBorrow0)(JNIEnv *env,jobject self,jlong session,jlong consumer,jlong permit,jlong slot){
- (void)env;(void)self;pthread_mutex_lock(&bridge);int error=EACCES;
+ (void)env;(void)self;pthread_mutex_lock(&bridge);gate.tree_read_attempted=1;int error=EACCES;
  if(tree_catalog_valid(session)&&tree_catalog.consumer==consumer&&consumer>0&&!tree_catalog.frozen){
   for(unsigned i=0;i<64;i++)if(tree_permits[i].id==permit&&!tree_permits[i].used){tree_permits[i].used=1;
    struct fx_private_lease *l=find(slot),*a=find(tree_catalog.anchor);if(l&&a)error=fx_private_tree_inspect(&gate,l,a,tree_permits[i].node,1);break;}}
@@ -794,7 +795,7 @@ JNIEXPORT jint JNICALL JNI(treeRetire0)(JNIEnv *env,jobject self,jlong session,j
   for(size_t i=0;!error&&i<gate.tree_count;i++)if(gate.tree[i].disposition!=3||gate.tree[i].readers)error=EBUSY;
   for(unsigned s=0;!error&&s<FX_SLOTS;s++)if(slots[s].id)for(unsigned f=0;!error&&f<3;f++)if(slots[s].lease.fd[f]>=0){struct stat st;
    if(fstat(slots[s].lease.fd[f],&st))error=errno;else if(fx_private_tree_inode(&gate,&st))error=EBUSY;}
-  if(!error){gate.tree_count=0;gate.tree_frozen=0;memset(tree_permits,0,sizeof(tree_permits));tree_catalog.consumer=0;tree_catalog.claim_attempted=0;tree_catalog.cap=0;tree_catalog.reserved=0;tree_catalog.frozen=0;}}
+  if(!error){gate.tree_count=0;gate.tree_manifest_attempted=0;gate.tree_claim_attempted=0;gate.tree_read_attempted=0;gate.tree_incomplete_attempted=0;incomplete_tree_permit=0;gate.tree_frozen=0;memset(tree_permits,0,sizeof(tree_permits));tree_catalog.consumer=0;tree_catalog.claim_attempted=0;tree_catalog.cap=0;tree_catalog.reserved=0;tree_catalog.frozen=0;}}
  pthread_mutex_unlock(&bridge);return error;
 }
 
@@ -963,4 +964,45 @@ JNIEXPORT jint JNICALL JNI(userUnlinkFile0)(JNIEnv *env,jobject self,jlong paren
  if(!error){error=user_read_policy(f);}
  if(!error){error=fx_private_user_unlink_file(&gate,p,f,name);}
  pthread_mutex_unlock(&bridge);return error;
+}
+
+/* Incomplete proof has no removal/read/catalog-grant entrypoint. Mode3 cannot use
+ * normal manifest/remove paths. Every proof metadata lease is captured by caller. */
+JNIEXPORT jint JNICALL JNI(treeManifestAttempt0)(JNIEnv *env,jobject self){
+ (void)env;(void)self;pthread_mutex_lock(&bridge);gate.tree_manifest_attempted=1;pthread_mutex_unlock(&bridge);return 0;
+}
+JNIEXPORT jint JNICALL JNI(treeIncompleteWriter0)(JNIEnv *env,jobject self,jlong slot,jlong written){
+ (void)env;(void)self;pthread_mutex_lock(&bridge);struct fx_private_lease *l=find(slot);int error=EACCES;struct stat s;
+ if(l&&!l->error&&l->tree_node>0&&written>=0&&!gate.tree_frozen&&!fstat(l->fd[2],&s)){
+  struct fx_private_tree_node *n=&gate.tree[l->tree_node-1];
+  if(n->created==1&&n->writer==slot&&!n->closed&&!n->directory&&!n->validated&&s.st_dev==n->actual.st_dev&&s.st_ino==n->actual.st_ino&&s.st_mode==n->actual.st_mode&&s.st_uid==n->actual.st_uid&&s.st_gid==n->actual.st_gid&&S_ISREG(s.st_mode)&&s.st_nlink==1&&s.st_size==written){n->actual=s;n->cleanup_recorded=1;error=0;}
+ }
+ pthread_mutex_unlock(&bridge);return error;
+}
+JNIEXPORT jint JNICALL JNI(treeIncompleteFreeze0)(JNIEnv *env,jobject self,jlong anchor){
+ (void)env;(void)self;pthread_mutex_lock(&bridge);struct fx_private_lease *a=find(anchor);struct stat s;int error=EACCES;
+ int first=!gate.tree_incomplete_attempted;gate.tree_incomplete_attempted=1;
+ if(first&&a&&!a->error&&!gate.poisoned&&!gate.tree_frozen&&!gate.tree_manifest_attempted&&!gate.tree_claim_attempted&&!gate.tree_read_attempted&&!tree_catalog.claim_attempted&&!tree_catalog.consumer&&!tree_catalog.reserved&&gate.tree_count&&!fstat(a->fd[0],&s)&&s.st_dev==gate.tree_parent_dev&&s.st_ino==gate.tree_parent_ino){
+  gate.tree_frozen=3;error=0;
+  for(size_t i=0;!error&&i<gate.tree_count;i++){struct fx_private_tree_node *n=&gate.tree[i];if(n->created!=1||!n->closed||n->readers||n->validated||n->disposition||(!n->directory&&!n->sealed&&!n->cleanup_recorded))error=EACCES;}
+  for(unsigned i=0;!error&&i<FX_SLOTS;i++)if(slots[i].id)for(unsigned f=0;!error&&f<3;f++)if(slots[i].lease.fd[f]>=0){struct stat st;if(fstat(slots[i].lease.fd[f],&st))error=errno;else if(fx_private_tree_inode(&gate,&st))error=EBUSY;}
+  if(!error)tree_index();
+ }
+ pthread_mutex_unlock(&bridge);return error;
+}
+JNIEXPORT jint JNICALL JNI(treeIncompleteInspect0)(JNIEnv *env,jobject self,jlong slot,jlong anchor,jint node){
+ (void)env;(void)self;pthread_mutex_lock(&bridge);struct fx_private_lease *l=find(slot),*a=find(anchor);int error=l&&a?fx_private_tree_inspect(&gate,l,a,node,3):EBADF;pthread_mutex_unlock(&bridge);return error;
+}
+JNIEXPORT jlong JNICALL JNI(treeIncompleteFinish0)(JNIEnv *env,jobject self){
+ (void)env;(void)self;pthread_mutex_lock(&bridge);int64_t result=-EACCES;
+ if(gate.tree_frozen==3&&!gate.poisoned&&!gate.tree_manifest_attempted&&!gate.tree_claim_attempted&&!gate.tree_read_attempted&&!tree_catalog.claim_attempted&&!tree_catalog.consumer&&!tree_catalog.reserved&&!incomplete_tree_permit){
+  int ready=1;for(size_t i=0;i<gate.tree_count;i++)if(!gate.tree[i].closed||!gate.tree[i].incomplete_validated||gate.tree[i].readers)ready=0;
+  if(ready&&serial<INT64_MAX)result=incomplete_tree_permit=++serial;
+ }
+ pthread_mutex_unlock(&bridge);return result;
+}
+JNIEXPORT jint JNICALL JNI(treeIncompletePermitValid0)(JNIEnv *env,jobject self,jlong permit){
+ (void)env;(void)self;pthread_mutex_lock(&bridge);
+ int valid=permit>0&&incomplete_tree_permit==permit&&gate.tree_frozen==3&&!gate.poisoned&&!gate.tree_manifest_attempted&&!gate.tree_claim_attempted&&!gate.tree_read_attempted&&!tree_catalog.claim_attempted&&!tree_catalog.consumer&&!tree_catalog.reserved;
+ pthread_mutex_unlock(&bridge);return valid?0:EACCES;
 }

@@ -61,6 +61,7 @@ class PrivateIoGate private constructor(private val opening: PrivateIoGateOpenin
     private val managedDispositions = java.util.IdentityHashMap<ManagedInputDisposition, Unit>()
     private val treeSourceWorks=java.util.IdentityHashMap<NativeTreeSourceWork,Unit>()
     internal fun retainTreeSourceWork(actual:NativeTreeSourceWork)=synchronized(monitor){usable();check(treeSourceWorks.size<1);treeSourceWorks[actual]=Unit}
+    internal fun requireTreeSourceWork(actual:NativeTreeSourceWork)=synchronized(monitor){check(treeSourceWorks.containsKey(actual))}
     internal fun retireTreeSourceWork(actual:NativeTreeSourceWork)=synchronized(monitor){check(actual.rootMayRetire());check(treeSourceWorks.remove(actual)!=null);Unit}
     fun inspectTreeSourceWorks():List<NativeTreeSourceWorkSnapshot> = synchronized(monitor){treeSourceWorks.keys.toList()}.map{it.snapshot()}
     private val seekActors = java.util.IdentityHashMap<OwnedPrivateSeekable, Unit>()
@@ -514,6 +515,12 @@ internal object NativePrivateIo {
     external fun treePermit0(session:Long,consumer:Long,node:Int,cap:Long):Long
     external fun treeBorrow0(session:Long,consumer:Long,permit:Long,slot:Long):Int
     external fun treeConsumerFreeze0(session:Long,consumer:Long):Int
+    external fun treeManifestAttempt0():Int
+    external fun treeIncompleteWriter0(slot:Long,written:Long):Int
+    external fun treeIncompleteFreeze0(anchor:Long):Int
+    external fun treeIncompleteInspect0(slot:Long,anchor:Long,node:Int):Int
+    external fun treeIncompleteFinish0():Long
+    external fun treeIncompletePermitValid0(permit:Long):Int
     external fun treeFreeze0(anchor:Long):Int
     external fun treeInspect0(slot:Long,anchor:Long,node:Int):Int
     external fun treeFinish0():Int

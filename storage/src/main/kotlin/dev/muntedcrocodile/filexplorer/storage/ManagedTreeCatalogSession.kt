@@ -35,6 +35,17 @@ class ManagedTreeCatalogSession private constructor(internal val managed:Managed
         managed.validate(actual);namespace.validate()
     }
     internal fun validateOriginal()=validate(catalog)
+    /** SAME private catalog/session/namespace/work/permit only. Facts are NOT a
+     * durable-intent acknowledgement, source or replay/adoption authority. This
+     * reads issuer state/Native latches only, with no new metadata FD/path IO. */
+    fun inspectIncompleteProof(actualCatalog:Any,work:NativeTreeSourceWork,
+        permit:NativeIncompleteTreePermit):Outcome<NativeIncompleteTreeFacts> = try{
+        require(actualCatalog===catalog&&work.producer.namespace===namespace)
+        synchronized(namespace.member.gate.monitor){namespace.requireCatalog(this);namespace.requireProducer(work.producer)}
+        require(permit.opening.matches(work)&&work.incompleteOpening()===permit.opening)
+        val actual=permit.opening.inspectFacts(permit)?:error("Unconfirmed Native incomplete proof")
+        Outcome.Success(actual)
+    }catch(_:Exception){Outcome.Failed(Failure(FailureCode.INVALID_INPUT,"Original incomplete proof issuer unavailable"))}
     /** Facts only, before atomic PLAN admission; no consumer/grant is created. */
     fun inspectManifest(actualCatalog:Any,producer:PrivateArchiveTreeProducer,manifest:PrivateArchiveTreeManifest,
         maxAddressBytes:Long=8L*1024*1024):Outcome<List<ManagedTreePlanNode>> = try {

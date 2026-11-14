@@ -15,7 +15,7 @@
 #define FX_PRIVATE_CONTENTS 128
 #define FX_PRIVATE_TREE_NODES 10001 /* Separate ARCHIVE_TREE role, NOT control quota. */
 struct fx_private_tree_node {
-    unsigned readers; int parent; int directory; int created; int closed; int sealed; int validated; int disposition;
+    unsigned readers; int parent; int directory; int created; int closed; int sealed; int validated; int disposition; int cleanup_recorded; int incomplete_validated;
     unsigned depth; unsigned child_count; unsigned child_name_bytes; int64_t writer;
     char name[256]; struct stat actual; unsigned char sha256[32];
 };
@@ -32,7 +32,7 @@ struct fx_private_lease {
     dev_t parent_dev; ino_t parent_ino;
     int64_t borrowed_from;
     int tree_node; /* index+1, zero means not a tree resource */
-    int tree_validation_node; int tree_validation_ready; int tree_reader_node; int tree_disposition_node;
+    int tree_validation_node; int tree_validation_ready; int tree_reader_node; int tree_disposition_node; int tree_incomplete_node;
 };
 struct fx_private_content {
     int64_t producer;
@@ -50,7 +50,7 @@ struct fx_private_content {
     int frozen;
     unsigned readers;
     int writer_closed;
-    int disposition; /*0live,1intent/unknown,2synced awaitingclose,3disposed,4retired*/
+    int disposition; int cleanup_recorded; int incomplete_validated; /*0live,1intent/unknown,2synced awaitingclose,3disposed,4retired*/
     int64_t disposition_slot;
     int disposition_dir_closed;
     struct stat sealed_stat;
@@ -70,7 +70,7 @@ struct fx_private_gate {
     int poisoned;
     struct fx_metadata_removal *metadata;
     struct fx_private_tree_node *tree; /* bridge-owned fixed table; no large per-thread stack allocation */
-    size_t tree_count; int tree_frozen; int *tree_order;
+    size_t tree_count; int tree_manifest_attempted; int tree_claim_attempted; int tree_read_attempted; int tree_incomplete_attempted; int tree_frozen; int *tree_order;
     dev_t tree_parent_dev; ino_t tree_parent_ino;
     /* This low-level field is not a product graph seal. The JNI layer does not
      * expose a public set-sealed boolean; graph authority is a separate layer. */
