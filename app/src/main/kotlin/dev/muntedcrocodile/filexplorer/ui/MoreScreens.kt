@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.ui
+
+import android.content.Intent
+import android.net.Uri
+import android.os.Environment
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import dev.muntedcrocodile.filexplorer.fs.DocumentFileSystem
+import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.visibleName
+import dev.muntedcrocodile.filexplorer.search.MatchMode
+import dev.muntedcrocodile.filexplorer.search.Search
+import dev.muntedcrocodile.filexplorer.search.SearchEvent
+import dev.muntedcrocodile.filexplorer.search.SearchQuery
+import dev.muntedcrocodile.filexplorer.search.TypeFilter
+import dev.muntedcrocodile.filexplorer.workspace.Format
+import dev.muntedcrocodile.filexplorer.workspace.Workspace
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.launch
+
+@Composable
+fun OverlayHeader(title: String, onClose: () -> Unit, actions: @Composable () -> Unit = {}) {
+    Row(Modifier.fillMaxWidth().background(Fx.panel).padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("✕", color = Fx.muted, fontSize = 16.sp, modifier = Modifier.clickable(onClick = onClose).padding(end = 10.dp))
+        Text(title, color = Fx.fg, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+        actions()
+    }
+}
+
+// ---------------------------------------------------------------- Search
+
+private fun parseSize(text: String): Long? {
+    val t = text.trim().lowercase().replace(" ", "")
+    if (t.isEmpty()) return null
+    val units = listOf("kib" to 1024L, "mib" to 1024L * 1024, "gib" to 1024L * 1024 * 1024, "kb" to 1000L, "mb" to 1_000_000L, "gb" to 1_000_000_000L, "k" to 1000L, "m" to 1_000_000L, "g" to 1_000_000_000L, "b" to 1L)
+    for ((u, m) in units) if (t.endsWith(u)) return t.removeSuffix(u).toDoubleOrNull()?.let { (it * m).toLong() }
+    return t.toLongOrNull()
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun SearchScreen(root: Location, tabId: String, onClose: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var pattern by remember { mutableStateOf("") }
+    var mode by remember { mutableStateOf(MatchMode.LITERAL) }
+    var caseSensitive by remember { mutableStateOf(false) }
+    var type by remember { mutableStateOf(TypeFilter.ANY) }
+    var minSize by remember { mutableStateOf("") }
+    var maxSize by remember { mutableStateOf("") }
+    var days by remember { mutableStateOf("") }
+    var content by remember { mutableStateOf("") }
+    var hidden by remember { mutableStateOf(true) }
+    val results = remember { mutableStateListOf<SearchEvent.Match>() }
+    var status by remember { mutableStateOf<String?>(null) }
+    var problems by remember { mutableIntStateOf(0) }
+    var job by remember { mutableStateOf<Job?>(null) }
+    val running = job?.isActive == true
+    val remote = root is Location.Remote || root is Location.Document
+    val s = Workspace.state.value.defaults
+
+    fun start() {
+        results.clear(); problems = 0
+        val q = SearchQuery(root, pattern, mode, caseSensitive, type, parseSize(minSize), parseSize(maxSize),
+            days.toIntOrNull()?.let { System.currentTimeMillis() - it * 86_400_000L }, null, hidden,
+            content = content.ifEmpty { null })
+        try { Search.nameMatcher(q) } catch (e: Exception) { status = "Invalid pattern: ${e.message}"; return }
+        status = "Searching…"
+        job = scope.launch {
+            try {
+                Search.run(q).flowOn(Dispatchers.IO).collect { ev ->
+                    when (ev) {
+                        is SearchEvent.Match -> if (results.size < 5000) results.add(ev)
+                        is SearchEvent.Progress -> status = "Searching… ${ev.visited} checked · ${ev.current}"
+                        is SearchEvent.Problem -> problems++
+                        is SearchEvent.Finished -> status = "Finished: ${ev.visited} checked, ${ev.matches} found" +
+                            (if (ev.bytesRead > 0) ", ${Format.size(ev.bytesRead, s.sizeFormat)} of content read" else "") +
+                            (if (problems > 0) ", $problems folder(s) unreadable" else "") +
+                            (if (results.size >= 5000) " (showing first 5000)" else "")
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                status = "Stopped: ${results.size} found so far"
+            } catch (e: Exception) {
+                status = "Search failed: ${e.message}"
+            }
+        }
+    }
+
+    Column(Modifier.fillMaxSize().background(Fx.bg)) {
+        OverlayHeader("Search", { job?.cancel(); onClose() })
+        Column(Modifier.padding(horizontal = 8.dp).verticalScroll(rememberScrollState()).weight(1f, fill = false)) {
+            Text("In ${root.display} (recursive; links and archives are not followed)", color = Fx.muted, fontSize = 10.sp)
+            OutlinedTextField(pattern, { pattern = it }, singleLine = true, label = { Text("Name") }, modifier = Modifier.fillMaxWidth())
+            FlowRow(verticalArrangement = Arrangement.Center) {
+                MatchMode.entries.forEach { m -> Row(verticalAlignment = Alignment.CenterVertically) { RadioButton(mode == m, { mode = m }); Text(m.label, fontSize = 11.sp) } }
+                Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(caseSensitive, { caseSensitive = it }); Text("Match case", fontSize = 11.sp) }
+            }
+            FlowRow {
+                TypeFilter.entries.forEach { t -> Row(verticalAlignment = Alignment.CenterVertically) { RadioButton(type == t, { type = t }); Text(t.label, fontSize = 11.sp) } }
+                Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(hidden, { hidden = it }); Text("Hidden", fontSize = 11.sp) }
+            }
+            Row {
+                OutlinedTextField(minSize, { minSize = it }, singleLine = true, label = { Text("Min size") }, modifier = Modifier.weight(1f))
+                OutlinedTextField(maxSize, { maxSize = it }, singleLine = true, label = { Text("Max size") }, modifier = Modifier.weight(1f))
+                OutlinedTextField(days, { days = it.filter(Char::isDigit) }, singleLine = true, label = { Text("Modified ≤ days") }, modifier = Modifier.weight(1f),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+            }
+            OutlinedTextField(content, { content = it }, singleLine = true, label = { Text("Containing text (optional)") }, modifier = Modifier.fillMaxWidth())
+            if (content.isNotEmpty() && remote) Text("Content search downloads each candidate file (up to 8 MB each) from this location.", color = Fx.warn, fontSize = 10.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(vertical = 4.dp)) {
+                if (running) BarButton("Stop", Fx.danger) { job?.cancel() } else BarButton("Search") { start() }
+            }
+        }
+        status?.let { Text(it, color = Fx.muted, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 8.dp)) }
+        if (running) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Fx.accent, trackColor = Fx.panel2)
+        LazyColumn(Modifier.weight(1f)) {
+            items(results) { m ->
+                Column(Modifier.fillMaxWidth().clickable {
+                    val parent = Integration.parentOrNull(m.entry.location)
+                    job?.cancel(); onClose()
+                    if (m.entry.isDirectory) Workspace.navigate(tabId, m.entry.location)
+                    else {
+                        if (parent != null) Workspace.navigate(tabId, parent)
+                        AppState.selection[tabId] = setOf(m.entry.location)
+                    }
+                }.padding(horizontal = 8.dp, vertical = 4.dp)) {
+                    Text(visibleName(m.entry.name) + if (m.entry.isDirectory) "/" else "", color = if (m.entry.isDirectory) Fx.accent else Fx.fg, fontSize = 12.sp)
+                    Text(m.entry.location.display, color = Fx.muted, fontSize = 9.sp)
+                    m.line?.let { Text(it, color = Fx.warn, fontSize = 10.sp, maxLines = 2) }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Locations & access
+
+@Composable
+fun LocationsScreen(onClose: () -> Unit) {
+    val context = LocalContext.current
+    val ws by Workspace.state.collectAsState()
+    var refresh by remember { mutableIntStateOf(0) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle) {
+        val obs = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) refresh++ }
+        lifecycle.addObserver(obs); onDispose { lifecycle.removeObserver(obs) }
+    }
+    val trees = remember(refresh) { Permissions.grantedTrees(context) }
+    val allFiles = remember(refresh) { Permissions.hasAllFiles() }
+    val tabId = ws.activeTab?.id
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri: Uri? ->
+        if (uri != null) {
+            runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) }
+                .recoverCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            refresh++
+            onClose()
+            val loc = DocumentFileSystem.rootOf(uri)
+            if (tabId != null) Workspace.navigate(tabId, loc) else Workspace.openTab(loc)
+        }
+    }
+    fun go(l: Location) { onClose(); if (tabId != null) Workspace.navigate(tabId, l) else Workspace.openTab(l) }
+    Column(Modifier.fillMaxSize().background(Fx.bg)) {
+        OverlayHeader("Locations & access", onClose)
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(10.dp)) {
+            SectionTitle("Storage access")
+            Text(if (allFiles) "All-files access: granted. Android still hides other apps' private data, and on GrapheneOS Storage Scopes may limit what is visible."
+                else "All-files access: not granted. Shared storage will only show what Android allows without it.",
+                color = if (allFiles) Fx.fg else Fx.warn, fontSize = 11.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(vertical = 4.dp)) {
+                BarButton(if (allFiles) "Manage all-files access" else "Grant all-files access") { Permissions.requestAllFiles(context) }
+                BarButton("Add document folder…") { picker.launch(null) }
+            }
+
+            SectionTitle("Places")
+            val places = listOf(
+                "Shared storage" to Location.Local(Environment.getExternalStorageDirectory().absolutePath),
+                "Downloads" to Location.Local(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).absolutePath),
+                "Filesystem root" to Location.Local("/"),
+                "App home (shell home)" to Location.Local(java.io.File(context.filesDir, "home").absolutePath),
+                "Removable / other volumes" to Location.Local("/storage"),
+            )
+            places.forEach { (label, loc) -> LocationRow(label, loc.display) { go(loc) } }
+
+            SectionTitle("Document folders you granted")
+            if (trees.isEmpty()) Text("None. Use \"Add document folder…\" to grant a folder from any storage provider.", color = Fx.muted, fontSize = 10.sp)
+            trees.forEach { uri ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f).clickable { go(DocumentFileSystem.rootOf(uri)) }.padding(vertical = 4.dp)) {
+                        Text(Uri.decode(uri.lastPathSegment ?: uri.toString()), fontSize = 12.sp, color = Fx.accent)
+                        Text(uri.toString(), fontSize = 9.sp, color = Fx.muted)
+                    }
+                    BarButton("Revoke", Fx.danger) { Permissions.releaseTree(context, uri); refresh++ }
+                }
+            }
+
+            SectionTitle("Bookmarks")
+            if (ws.bookmarks.isEmpty()) Text("No bookmarks. Use ☆ in the path bar.", color = Fx.muted, fontSize = 10.sp)
+            ws.bookmarks.forEach { b ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) { LocationRow(b.name, b.location.display) { go(b.location) } }
+                    BarButton("Remove", Fx.danger) { Workspace.removeBookmark(b.location) }
+                }
+            }
+
+            SectionTitle("Remote")
+            LocationRow("Connections (SFTP, SMB, WebDAV)…", "Manage saved servers") { onClose(); AppState.push(Overlay.Connections) }
+            SectionTitle("Editor")
+            LocationRow("Recovery drafts…", "Unsaved edits kept by the editor") { onClose(); AppState.push(Overlay.Drafts) }
+        }
+    }
+}
+
+@Composable
+private fun LocationRow(label: String, detail: String, onClick: () -> Unit) {
+    Column(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 4.dp)) {
+        Text(label, fontSize = 12.sp, color = Fx.accent)
+        Text(detail, fontSize = 9.sp, color = Fx.muted)
+    }
+}
+
+// ---------------------------------------------------------------- About
+
+@Composable
+fun AboutScreen(onClose: () -> Unit) {
+    val context = LocalContext.current
+    val version = remember { runCatching { context.packageManager.getPackageInfo(context.packageName, 0).let { "${it.versionName} (${it.longVersionCode})" } }.getOrDefault("?") }
+    val notices = remember {
+        listOf("filexplorer-shell/notices/zsh-LICENCE.txt", "filexplorer-shell/notices/ncurses-COPYING.txt", "filexplorer-shell/notices/SOURCES.txt",
+            "terminal-notices/PROVENANCE.md", "terminal-notices/termux-LICENSE.md", "terminal-notices/wcwidth-LICENSE.txt")
+            .mapNotNull { p -> runCatching { p to context.assets.open(p).bufferedReader().use { it.readText() } }.getOrNull() }
+    }
+    var open by remember { mutableStateOf<String?>(null) }
+    Column(Modifier.fillMaxSize().background(Fx.bg)) {
+        OverlayHeader("About FileXplorer", onClose)
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(10.dp)) {
+            Text("FileXplorer $version", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            Text("Free software under the GNU Affero General Public License v3.0 or later. Source: https://github.com/muntedcrocodile/filexplorer",
+                fontSize = 11.sp, color = Fx.muted)
+            Text("No telemetry. FileXplorer only connects to servers you configure.", fontSize = 11.sp, color = Fx.muted, modifier = Modifier.padding(top = 4.dp))
+            SectionTitle("Third-party components")
+            Text("zsh 5.9.2 (zsh licence), ncurses 6.6 (MIT-style), Termux terminal emulator (Apache-2.0), Apache Commons Compress (Apache-2.0), " +
+                "zip4j (Apache-2.0), XZ for Java (0BSD), RE2/J (Go licence), sshj (Apache-2.0), smbj (Apache-2.0), Bouncy Castle (MIT), OkHttp (Apache-2.0), " +
+                "AndroidX/Jetpack Compose (Apache-2.0), Kotlin & coroutines (Apache-2.0).", fontSize = 10.sp, color = Fx.muted)
+            notices.forEach { (path, text) ->
+                Text(path.substringAfterLast('/'), color = Fx.accent, fontSize = 11.sp, modifier = Modifier.clickable { open = if (open == path) null else path }.padding(vertical = 4.dp))
+                if (open == path) Text(text, fontSize = 9.sp, color = Fx.muted)
+            }
+        }
+    }
+}

@@ -1,0 +1,462 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.ui
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.FileSystems
+import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.visibleName
+import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
+import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
+import dev.muntedcrocodile.filexplorer.jobs.JobManager
+import dev.muntedcrocodile.filexplorer.ops.Operations
+import dev.muntedcrocodile.filexplorer.workspace.Format
+import dev.muntedcrocodile.filexplorer.workspace.SizeFormat
+import dev.muntedcrocodile.filexplorer.workspace.Strftime
+import dev.muntedcrocodile.filexplorer.workspace.Workspace
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** Runs a quick filesystem action on IO, then refreshes and reports errors as a toast. */
+fun quick(scope: kotlinx.coroutines.CoroutineScope, refresh: Location?, success: String? = null, block: () -> Unit) {
+    scope.launch {
+        val error = withContext(Dispatchers.IO) { try { block(); null } catch (e: FsException) { e.userMessage } catch (e: Exception) { e.message ?: e.javaClass.simpleName } }
+        Workspace.refreshShowing(refresh)
+        AppState.show(error ?: success ?: return@launch)
+    }
+}
+
+@Composable
+fun DialogHost() {
+    val req = AppState.dialog ?: return
+    val close = { AppState.dialog = null }
+    when (req) {
+        is DialogRequest.Details -> DetailsDialog(req, close)
+        is DialogRequest.Create -> CreateDialog(req, close)
+        is DialogRequest.Rename -> RenameDialog(req, close)
+        is DialogRequest.Delete -> DeleteDialog(req, close)
+        is DialogRequest.Transfer -> TransferDialog(req, close)
+        is DialogRequest.Chmod -> ChmodDialog(req, close)
+        is DialogRequest.Chown -> ChownDialog(req, close)
+        is DialogRequest.Link -> LinkDialog(req, close)
+        is DialogRequest.GoToPath -> GoToPathDialog(req, close)
+        is DialogRequest.Bookmark -> BookmarkDialog(req, close)
+        is DialogRequest.Compress -> FeatureDialogs.CompressDialog(req, close)
+        is DialogRequest.Extract -> FeatureDialogs.ExtractDialog(req, close)
+        is DialogRequest.Message -> AlertDialog(onDismissRequest = close, confirmButton = { TextButton(close) { Text("OK") } },
+            title = { Text(req.title) }, text = { Text(req.text, fontSize = 12.sp) })
+    }
+}
+
+@Composable
+private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
+    val context = LocalContext.current
+    val e by produceState(req.entry, req.entry) { value = withContext(Dispatchers.IO) { runCatching { FileSystems.of(req.entry.location).stat(req.entry.location) }.getOrDefault(req.entry) } }
+    val s = Workspace.state.value.let { it.tab(req.tabId)?.let { t -> it.settingsFor(t) } ?: it.defaults }
+    fun t(v: Long?) = if (v == null) "not reported" else Strftime.format(v, s.timeFormat, s.utc) + if (s.utc) " UTC" else ""
+    val rows = buildList {
+        add("Name" to visibleName(e.name))
+        add("Address" to e.location.display)
+        add("Type" to e.type.name.lowercase().replace('_', ' '))
+        add("Size" to (e.size?.let { "${Format.size(it, SizeFormat.EXACT)} bytes (${Format.size(it, s.sizeFormat)})" } ?: "not reported"))
+        add("Mode" to (e.mode?.let { "${Format.mode(e.type, it)} (${Format.octal(it)})" } ?: "not reported"))
+        add("Links" to (e.links?.toString() ?: "not reported"))
+        add("Owner" to (if (e.uid != null) "${e.owner ?: "unresolved"} (${e.uid})" else e.owner ?: "not reported"))
+        add("Group" to (if (e.gid != null) "${e.group ?: "unresolved"} (${e.gid})" else e.group ?: "not reported"))
+        add("Modified" to t(e.modified))
+        add("Accessed" to t(e.accessed))
+        add("Changed" to t(e.changed))
+        add("Inode" to (e.inode?.toString() ?: "not reported"))
+        add("Device" to (e.device?.let { "$it (major ${(it shr 8) and 0xfff}, minor ${(it and 0xff) or ((it shr 12) and 0xfff00)})" } ?: "not reported"))
+        add("Blocks" to (e.blocks?.let { "$it × 512 B = ${Format.size(it * 512, s.sizeFormat)}" } ?: "not reported"))
+        e.linkTarget?.let { add("Link target" to visibleName(it) + if (e.targetType == null) " (does not resolve)" else " (${e.targetType?.name?.lowercase()})") }
+        e.mimeType?.let { add("MIME type" to it) }
+        if (e.synthetic.isNotEmpty()) add("Provider flags" to e.synthetic.sorted().joinToString(", "))
+    }
+    val actions = buildList<Pair<String, () -> Unit>> {
+        if (!e.isDirectory) add("Open" to { close(); Integration.open(context, req.tabId, e) })
+        if (!e.isDirectory) add("Edit as text" to { close(); AppState.push(Overlay.Editor(e.location)) })
+        if (!e.isDirectory) add("Open with…" to { close(); Integration.openExternally(context, e) })
+        if (Integration.looksLikeArchive(e)) add("Browse archive" to { close(); Integration.openArchive(context, req.tabId, e) })
+        if (Integration.looksLikeArchive(e)) add("Extract…" to { AppState.dialog = DialogRequest.Extract(e.location, Integration.parentOrNull(e.location) ?: e.location) })
+        if (e.isDirectory) add("Open in new tab" to { close(); Workspace.openTab(e.location) })
+        add("Rename" to { AppState.dialog = DialogRequest.Rename(e, req.tabId) })
+        add("Copy to…" to { AppState.dialog = DialogRequest.Transfer(listOf(e), false, req.tabId) })
+        add("Move to…" to { AppState.dialog = DialogRequest.Transfer(listOf(e), true, req.tabId) })
+        add("Delete" to { AppState.dialog = DialogRequest.Delete(listOf(e), req.tabId) })
+        if (!e.isDirectory) add("SHA-256" to { close(); Operations.checksum(listOf(e.location), "SHA-256"); AppState.show("Checksum job started (see Jobs)") })
+        if (!e.isDirectory) add("SHA-512" to { close(); Operations.checksum(listOf(e.location), "SHA-512"); AppState.show("Checksum job started (see Jobs)") })
+        add("Permissions…" to { AppState.dialog = DialogRequest.Chmod(listOf(e), req.tabId) })
+        add("Owner…" to { AppState.dialog = DialogRequest.Chown(listOf(e), req.tabId) })
+        add("Symbolic link to this…" to { AppState.dialog = DialogRequest.Link(e, false, req.tabId) })
+        if (!e.isDirectory) add("Hard link to this…" to { AppState.dialog = DialogRequest.Link(e, true, req.tabId) })
+        add("Share" to { close(); Integration.share(context, listOf(e)) })
+        add("Copy address" to {
+            context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("address", e.location.display)); AppState.show("Address copied")
+        })
+    }
+    AlertDialog(onDismissRequest = close, confirmButton = { TextButton(close) { Text("Close") } },
+        title = { Text(visibleName(e.name), fontSize = 14.sp) },
+        text = {
+            Column(Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState())) {
+                rows.forEach { (k, v) ->
+                    Row(Modifier.padding(vertical = 1.dp)) {
+                        Text(k, color = Fx.muted, fontSize = 10.sp, modifier = Modifier.weight(0.32f))
+                        Text(v, fontSize = 11.sp, modifier = Modifier.weight(0.68f))
+                    }
+                }
+                Text("Actions", color = Fx.muted, fontSize = 10.sp, modifier = Modifier.padding(top = 8.dp, bottom = 2.dp))
+                androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    actions.forEach { (label, action) -> BarButton(label, onClick = action) }
+                }
+            }
+        })
+}
+
+@Composable
+private fun CreateDialog(req: DialogRequest.Create, close: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var name by remember { mutableStateOf("") }
+    var folder by remember { mutableStateOf(true) }
+    AlertDialog(onDismissRequest = close,
+        title = { Text("New in ${req.dir.name}", fontSize = 14.sp) },
+        text = {
+            Column {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    RadioButton(folder, { folder = true }); Text("Folder", fontSize = 12.sp)
+                    RadioButton(!folder, { folder = false }); Text("Empty file", fontSize = 12.sp)
+                }
+                OutlinedTextField(name, { name = it }, singleLine = true, label = { Text("Name") })
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                close()
+                quick(scope, req.dir, "Created \"$name\"") {
+                    val fs = FileSystems.of(req.dir)
+                    if (folder) fs.createDirectory(req.dir, name) else fs.createFile(req.dir, name)
+                }
+            }, enabled = name.isNotEmpty()) { Text("Create") }
+        },
+        dismissButton = { TextButton(close) { Text("Cancel") } })
+}
+
+@Composable
+private fun RenameDialog(req: DialogRequest.Rename, close: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var name by remember { mutableStateOf(req.entry.name) }
+    val parent = remember { Integration.parentOrNull(req.entry.location) }
+    AlertDialog(onDismissRequest = close, title = { Text("Rename", fontSize = 14.sp) },
+        text = { OutlinedTextField(name, { name = it }, singleLine = true, label = { Text("New name") }) },
+        confirmButton = {
+            TextButton(onClick = {
+                close()
+                AppState.clearSelection(req.tabId)
+                quick(scope, parent, "Renamed to \"$name\"") { FileSystems.of(req.entry.location).rename(req.entry.location, name) }
+            }, enabled = name.isNotEmpty() && name != req.entry.name) { Text("Rename") }
+        },
+        dismissButton = { TextButton(close) { Text("Cancel") } })
+}
+
+@Composable
+private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
+    val dirs = req.items.count { it.isDirectory && it.type == EntryType.DIRECTORY }
+    AlertDialog(onDismissRequest = close,
+        title = { Text("Permanently delete ${Operations.describe(req.items.map { it.location })}?", fontSize = 14.sp) },
+        text = {
+            Column {
+                Text("This cannot be undone: there is no trash." +
+                    (if (dirs > 0) " Folders are deleted with everything inside them." else "") +
+                    " Symbolic links are removed, not followed.", fontSize = 12.sp)
+                req.items.take(8).forEach { Text("• " + visibleName(it.name) + if (it.isDirectory) "/" else "", fontSize = 11.sp, color = Fx.muted) }
+                if (req.items.size > 8) Text("… and ${req.items.size - 8} more", fontSize = 11.sp, color = Fx.muted)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                close(); AppState.clearSelection(req.tabId)
+                Operations.delete(req.items.map { it.location }); AppState.show("Delete started (see Jobs)")
+            }) { Text("Delete permanently", color = Fx.danger) }
+        },
+        dismissButton = { TextButton(close) { Text("Cancel") } })
+}
+
+@Composable
+private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
+    val ws = Workspace.state.value
+    val source = ws.tab(req.tabId)?.location
+    val candidates = remember {
+        buildList {
+            ws.split?.let { id -> ws.tab(id)?.location?.let { add("Other pane" to it) } }
+            ws.tabs.filter { it.id != req.tabId }.forEach { add("Tab" to it.location) }
+            ws.bookmarks.forEach { add("Bookmark ${it.name}" to it.location) }
+        }.distinctBy { it.second }.filter { it.second != source }
+    }
+    var dest by remember { mutableStateOf(candidates.firstOrNull()?.second ?: source) }
+    var picking by remember { mutableStateOf(false) }
+    var verify by remember { mutableStateOf(false) }
+    var keepTime by remember { mutableStateOf(true) }
+    var keepMode by remember { mutableStateOf(true) }
+    if (picking) {
+        FolderPicker(dest ?: Workspace.home, onPick = { dest = it; picking = false }, onCancel = { picking = false })
+        return
+    }
+    AlertDialog(onDismissRequest = close,
+        title = { Text("${if (req.move) "Move" else "Copy"} ${Operations.describe(req.items.map { it.location })}", fontSize = 14.sp) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text("Destination", color = Fx.muted, fontSize = 10.sp)
+                candidates.forEach { (label, loc) ->
+                    Row(Modifier.fillMaxWidth().clickable { dest = loc }, verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(dest == loc, { dest = loc })
+                        Column { Text(label, fontSize = 10.sp, color = Fx.muted); Text(loc.display, fontSize = 11.sp) }
+                    }
+                }
+                Row(Modifier.fillMaxWidth().clickable { picking = true }, verticalAlignment = Alignment.CenterVertically) {
+                    RadioButton(dest != null && candidates.none { it.second == dest }, { picking = true })
+                    Column { Text("Browse…", fontSize = 11.sp, color = Fx.accent); if (candidates.none { it.second == dest }) dest?.let { Text(it.display, fontSize = 11.sp) } }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(keepTime, { keepTime = it }); Text("Keep modification times", fontSize = 11.sp) }
+                Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(keepMode, { keepMode = it }); Text("Keep permissions where possible", fontSize = 11.sp) }
+                if (!req.move) Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(verify, { verify = it }); Text("Verify copies by SHA-256 read-back", fontSize = 11.sp) }
+                if (req.move) Text("Moves between different storage are verified by SHA-256 read-back before the source is deleted.", fontSize = 10.sp, color = Fx.muted)
+                Text("Existing items are never silently replaced: you'll be asked to replace, skip or keep both.", fontSize = 10.sp, color = Fx.muted)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val d = dest ?: return@TextButton
+                close(); AppState.clearSelection(req.tabId)
+                val o = Operations.TransferOptions(verify, keepTime, keepMode)
+                if (req.move) Operations.move(req.items.map { it.location }, d, o) else Operations.copy(req.items.map { it.location }, d, o)
+                AppState.show("${if (req.move) "Move" else "Copy"} started (see Jobs)")
+            }, enabled = dest != null && dest != source) { Text(if (req.move) "Move" else "Copy") }
+        },
+        dismissButton = { TextButton(close) { Text("Cancel") } })
+}
+
+/** Minimal folder browser used to pick destinations. */
+@Composable
+fun FolderPicker(start: Location, onPick: (Location) -> Unit, onCancel: () -> Unit) {
+    var current by remember { mutableStateOf(start) }
+    val listing by produceState<Pair<List<Entry>, String?>>(emptyList<Entry>() to null, current) {
+        value = withContext(Dispatchers.IO) {
+            try { FileSystems.of(current).list(current).entries.filter { it.isDirectory }.sortedBy { it.name.lowercase() } to null }
+            catch (e: FsException) { emptyList<Entry>() to e.userMessage }
+        }
+    }
+    val parent = remember(current) { Integration.parentOrNull(current) }
+    AlertDialog(onDismissRequest = onCancel, title = { Text("Choose folder", fontSize = 14.sp) },
+        text = {
+            Column {
+                Text(current.display, fontSize = 11.sp, color = Fx.accent)
+                LazyColumn(Modifier.heightIn(max = 380.dp)) {
+                    if (parent != null) item { Text("../", color = Fx.accent, fontSize = 12.sp, modifier = Modifier.fillMaxWidth().clickable { current = parent }.padding(6.dp)) }
+                    listing.second?.let { item { Text(it, color = Fx.danger, fontSize = 11.sp) } }
+                    items(listing.first) { e ->
+                        Text(visibleName(e.name) + "/", fontSize = 12.sp, modifier = Modifier.fillMaxWidth().clickable { current = e.location }.padding(6.dp))
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton({ onPick(current) }) { Text("Use this folder") } },
+        dismissButton = { TextButton(onCancel) { Text("Cancel") } })
+}
+
+@Composable
+private fun ChmodDialog(req: DialogRequest.Chmod, close: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val first = req.items.first()
+    var mode by remember { mutableStateOf(first.mode ?: 0) }
+    var text by remember { mutableStateOf(Format.octal(first.mode).takeIf { it != "?" } ?: "0644") }
+    val caps by produceState<dev.muntedcrocodile.filexplorer.fs.Capabilities?>(null) {
+        value = withContext(Dispatchers.IO) { runCatching { FileSystems.of(first.location).capabilities(first.location) }.getOrNull() }
+    }
+    val bits = listOf("Owner" to listOf(0x100, 0x80, 0x40), "Group" to listOf(0x20, 0x10, 0x8), "Others" to listOf(0x4, 0x2, 0x1))
+    AlertDialog(onDismissRequest = close, title = { Text("Permissions: ${Operations.describe(req.items.map { it.location })}", fontSize = 14.sp) },
+        text = {
+            Column {
+                if (caps?.chmod == false) Text("This location does not support changing permissions. ${caps?.note ?: ""}", color = Fx.warn, fontSize = 11.sp)
+                bits.forEach { (who, b) ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(who, fontSize = 11.sp, modifier = Modifier.weight(1f))
+                        listOf("r", "w", "x").forEachIndexed { i, l ->
+                            Checkbox(mode and b[i] != 0, { on -> mode = if (on) mode or b[i] else mode and b[i].inv(); text = Format.octal(mode) }); Text(l, fontSize = 11.sp)
+                        }
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    listOf("setuid" to 0x800, "setgid" to 0x400, "sticky" to 0x200).forEach { (l, b) ->
+                        Checkbox(mode and b != 0, { on -> mode = if (on) mode or b else mode and b.inv(); text = Format.octal(mode) }); Text(l, fontSize = 10.sp)
+                    }
+                }
+                OutlinedTextField(text, { t -> text = t; t.toIntOrNull(8)?.takeIf { it in 0..0xfff }?.let { mode = it } }, singleLine = true,
+                    label = { Text("Octal") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                Text(Format.mode(first.type, mode), fontSize = 12.sp, color = Fx.accent)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                close()
+                quick(scope, Integration.parentOrNull(first.location), "Permissions changed") {
+                    req.items.forEach { FileSystems.of(it.location).setMode(it.location, mode) }
+                }
+            }, enabled = caps?.chmod != false) { Text("Apply") }
+        },
+        dismissButton = { TextButton(close) { Text("Cancel") } })
+}
+
+@Composable
+private fun ChownDialog(req: DialogRequest.Chown, close: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val first = req.items.first()
+    var uid by remember { mutableStateOf(first.uid?.toString() ?: "") }
+    var gid by remember { mutableStateOf(first.gid?.toString() ?: "") }
+    val caps by produceState<dev.muntedcrocodile.filexplorer.fs.Capabilities?>(null) {
+        value = withContext(Dispatchers.IO) { runCatching { FileSystems.of(first.location).capabilities(first.location) }.getOrNull() }
+    }
+    AlertDialog(onDismissRequest = close, title = { Text("Owner and group", fontSize = 14.sp) },
+        text = {
+            Column {
+                if (caps?.chown != true) Text("Changing ownership is not available here. ${caps?.note ?: ""}", color = Fx.warn, fontSize = 11.sp)
+                Text("Numeric ids; leave blank to keep.", fontSize = 10.sp, color = Fx.muted)
+                OutlinedTextField(uid, { uid = it.filter(Char::isDigit) }, singleLine = true, label = { Text("Owner uid") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                OutlinedTextField(gid, { gid = it.filter(Char::isDigit) }, singleLine = true, label = { Text("Group gid") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                close()
+                quick(scope, Integration.parentOrNull(first.location), "Ownership changed") {
+                    req.items.forEach { FileSystems.of(it.location).setOwner(it.location, uid.toIntOrNull(), gid.toIntOrNull()) }
+                }
+            }, enabled = caps?.chown == true) { Text("Apply") }
+        },
+        dismissButton = { TextButton(close) { Text("Cancel") } })
+}
+
+@Composable
+private fun LinkDialog(req: DialogRequest.Link, close: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val dir = Integration.parentOrNull(req.target.location) ?: req.target.location
+    var name by remember { mutableStateOf(req.target.name + if (req.hard) ".link" else ".symlink") }
+    var target by remember { mutableStateOf((req.target.location as? Location.Local)?.path ?: req.target.name) }
+    AlertDialog(onDismissRequest = close, title = { Text(if (req.hard) "Create hard link" else "Create symbolic link", fontSize = 14.sp) },
+        text = {
+            Column {
+                Text("In ${dir.display}", fontSize = 10.sp, color = Fx.muted)
+                OutlinedTextField(name, { name = it }, singleLine = true, label = { Text("Link name") })
+                if (!req.hard) OutlinedTextField(target, { target = it }, singleLine = true, label = { Text("Target (stored as typed)") })
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                close()
+                quick(scope, dir, "Link created") {
+                    val fs = FileSystems.of(dir)
+                    if (req.hard) fs.createHardLink(dir, name, req.target.location) else fs.createSymlink(dir, name, target)
+                }
+            }, enabled = name.isNotEmpty()) { Text("Create") }
+        },
+        dismissButton = { TextButton(close) { Text("Cancel") } })
+}
+
+@Composable
+private fun GoToPathDialog(req: DialogRequest.GoToPath, close: () -> Unit) {
+    val current = Workspace.state.value.tab(req.tabId)?.location
+    var path by remember { mutableStateOf((current as? Location.Local)?.path ?: "/") }
+    AlertDialog(onDismissRequest = close, title = { Text("Go to local path", fontSize = 14.sp) },
+        text = { OutlinedTextField(path, { path = it }, singleLine = true, label = { Text("Absolute path") }) },
+        confirmButton = {
+            TextButton(onClick = { close(); Workspace.navigate(req.tabId, Location.Local(path.trimEnd('/').ifEmpty { "/" })) },
+                enabled = path.startsWith("/")) { Text("Go") }
+        },
+        dismissButton = { TextButton(close) { Text("Cancel") } })
+}
+
+@Composable
+private fun BookmarkDialog(req: DialogRequest.Bookmark, close: () -> Unit) {
+    var name by remember { mutableStateOf(req.location.name) }
+    AlertDialog(onDismissRequest = close, title = { Text("Bookmark", fontSize = 14.sp) },
+        text = { Column { Text(req.location.display, fontSize = 10.sp, color = Fx.muted); OutlinedTextField(name, { name = it }, singleLine = true, label = { Text("Name") }) } },
+        confirmButton = { TextButton({ close(); Workspace.addBookmark(name, req.location) }, enabled = name.isNotBlank()) { Text("Save") } },
+        dismissButton = { TextButton(close) { Text("Cancel") } })
+}
+
+/** Shows a pending job conflict question, if any. */
+@Composable
+fun ConflictHost() {
+    val jobs by JobManager.jobs.collectAsState()
+    val q = jobs.firstNotNullOfOrNull { it.question } ?: return
+    var all by remember(q) { mutableStateOf(false) }
+    val s = Workspace.state.value.defaults
+    fun describe(e: Entry?) = if (e == null) "unknown" else
+        "${if (e.isDirectory) "folder" else Format.size(e.size, s.sizeFormat)} · modified ${Strftime.format(e.modified, s.timeFormat, s.utc)}"
+    AlertDialog(onDismissRequest = {},
+        title = { Text("\"${visibleName(q.incomingName)}\" already exists", fontSize = 14.sp) },
+        text = {
+            Column {
+                Text("Existing: ${describe(q.existing)}", fontSize = 11.sp)
+                Text("Incoming: ${describe(q.incoming)}", fontSize = 11.sp)
+                Text(q.existing.location.display, fontSize = 10.sp, color = Fx.muted)
+                if (q.existing.isDirectory && q.incoming?.isDirectory == true) Text("Replace merges the folders.", fontSize = 10.sp, color = Fx.muted)
+                Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(all, { all = it }); Text("Do this for all conflicts in this job", fontSize = 11.sp) }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                TextButton({ q.answer.complete(ConflictDecision(ConflictChoice.REPLACE, all)) }) { Text("Replace", color = Fx.danger) }
+                TextButton({ q.answer.complete(ConflictDecision(ConflictChoice.KEEP_BOTH, all)) }) { Text("Keep both") }
+                TextButton({ q.answer.complete(ConflictDecision(ConflictChoice.SKIP, all)) }) { Text("Skip") }
+            }
+        },
+        dismissButton = { TextButton({ q.answer.complete(ConflictDecision(ConflictChoice.CANCEL)) }) { Text("Cancel job") } })
+}
+
+@Composable
+fun ToastHost() {
+    val msg = AppState.toast ?: return
+    LaunchedEffect(msg) { kotlinx.coroutines.delay(3500); if (AppState.toast == msg) AppState.toast = null }
+    Text(msg, color = Fx.fg, fontSize = 12.sp, fontWeight = FontWeight.Medium,
+        modifier = Modifier.padding(12.dp).background(Fx.panel2, androidx.compose.foundation.shape.RoundedCornerShape(8.dp))
+            .clickable { AppState.toast = null }.padding(horizontal = 12.dp, vertical = 8.dp))
+}

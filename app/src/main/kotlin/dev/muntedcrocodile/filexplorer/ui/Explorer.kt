@@ -1,0 +1,366 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.ui
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.os.Environment
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarBorder
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import dev.muntedcrocodile.filexplorer.fs.DocumentFileSystem
+import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.FileSystems
+import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.visibleName
+import dev.muntedcrocodile.filexplorer.workspace.Field
+import dev.muntedcrocodile.filexplorer.workspace.Format
+import dev.muntedcrocodile.filexplorer.workspace.SortKey
+import dev.muntedcrocodile.filexplorer.workspace.Sorting
+import dev.muntedcrocodile.filexplorer.workspace.Strftime
+import dev.muntedcrocodile.filexplorer.workspace.ViewSettings
+import dev.muntedcrocodile.filexplorer.workspace.Workspace
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+fun kindLabel(location: Location): String = when (location) {
+    is Location.Local -> "Local path"
+    is Location.Document -> "Document URI"
+    is Location.Archive -> "Archive member"
+    is Location.Remote -> "Remote"
+}
+
+/** One explorer pane bound to a tab. */
+@Composable
+fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Boolean = false) {
+    val ws by Workspace.state.collectAsState()
+    val dirs by Workspace.dirs.collectAsState()
+    val tab = ws.tab(tabId) ?: return
+    val settings = ws.settingsFor(tab)
+    val dir = dirs[tabId]
+    val selection = AppState.selected(tabId)
+    val context = LocalContext.current
+
+    val sorted = remember(dir?.entries, settings) { dir?.entries?.let { Sorting.sort(it, settings) } ?: emptyList() }
+    val parent = remember(tab.location) { Integration.parentOrNull(tab.location) }
+
+    Column(modifier.background(Fx.bg)) {
+        PathBar(tabId, tab.location, ws.bookmarks.any { it.location == tab.location }, tab.back.isNotEmpty(), tab.forward.isNotEmpty())
+        if (tab.location is Location.Local && !Environment.isExternalStorageManager() &&
+            (tab.location.path.startsWith("/storage/") || tab.location.path.startsWith("/sdcard"))) {
+            Banner("All-files access is off: shared storage listings may be incomplete.", "Grant") { Permissions.requestAllFiles(context) }
+        }
+        StatusLine(dir, sorted.size, settings)
+        SortHeader(tabId, settings)
+        if (dir?.loading == true) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Fx.accent, trackColor = Fx.panel2)
+        val listState = rememberLazyListState()
+        LaunchedEffect(tab.location) { listState.scrollToItem(0) }
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState) {
+            item(key = "..") { ParentRow(tabId, tab.location, parent) }
+            if (dir?.error != null) {
+                item(key = "error") {
+                    Text(dir.error.userMessage, color = Fx.danger, fontSize = 12.sp, modifier = Modifier.padding(10.dp))
+                }
+            } else if (dir != null && !dir.loading && sorted.isEmpty()) {
+                item(key = "empty") {
+                    Text(if (dir.entries.isEmpty()) "Empty folder" else "Only hidden entries (hidden entries are turned off in View)",
+                        color = Fx.muted, fontSize = 11.sp, modifier = Modifier.padding(10.dp))
+                }
+            }
+            items(sorted, key = { it.location.toJson().toString() }) { e ->
+                EntryRow(tabId, e, settings, e.location in selection, selection.isNotEmpty())
+            }
+        }
+        if (selection.isNotEmpty()) SelectionBar(tabId, sorted.filter { it.location in selection }, tab.location)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PathBar(tabId: String, location: Location, bookmarked: Boolean, canBack: Boolean, canForward: Boolean) {
+    val context = LocalContext.current
+    val crumbs by produceState(initialValue = listOf(location to location.name), location) {
+        value = withContext(Dispatchers.IO) {
+            val fs = runCatching { FileSystems.of(location) }.getOrNull()
+            val chain = fs?.let { runCatching { it.breadcrumbs(location) }.getOrNull() } ?: listOf(location)
+            chain.map { l ->
+                l to when (l) {
+                    is Location.Local -> if (l.path == "/") "/" else l.name
+                    is Location.Document -> (fs as? DocumentFileSystem)?.displayName(l) ?: l.name
+                    is Location.Archive -> if (l.path.isEmpty()) l.container.name + "!" else l.name
+                    is Location.Remote -> if (l.path == "/") l.label else l.name
+                }
+            }
+        }
+    }
+    var menu by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().background(Fx.panel).padding(horizontal = 6.dp, vertical = 3.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(kindLabel(location).uppercase(), color = Fx.muted, fontSize = 9.sp, letterSpacing = 0.6.sp)
+            Spacer(Modifier.weight(1f))
+            ToolIcon(Icons.AutoMirrored.Filled.ArrowBack, "Back", enabled = canBack) { Workspace.back(tabId) }
+            ToolIcon(Icons.AutoMirrored.Filled.ArrowForward, "Forward", enabled = canForward) { Workspace.forward(tabId) }
+            ToolIcon(Icons.Default.Refresh, "Refresh") { Workspace.refresh(tabId) }
+            ToolIcon(Icons.Default.Search, "Search here") { AppState.push(Overlay.Search(location, tabId)) }
+            ToolIcon(if (bookmarked) Icons.Default.Star else Icons.Default.StarBorder, if (bookmarked) "Remove bookmark" else "Bookmark",
+                tint = if (bookmarked) Fx.warn else Fx.muted) {
+                if (bookmarked) Workspace.removeBookmark(location) else AppState.dialog = DialogRequest.Bookmark(location)
+            }
+            ToolIcon(Icons.Default.Add, "New file or folder") { AppState.dialog = DialogRequest.Create(location, tabId) }
+            Box {
+                ToolIcon(Icons.Default.MoreVert, "More") { menu = true }
+                DropdownMenu(menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(text = { Text("Go to path…") }, onClick = { menu = false; AppState.dialog = DialogRequest.GoToPath(tabId) })
+                    DropdownMenuItem(text = { Text("Locations & access…") }, onClick = { menu = false; AppState.push(Overlay.Locations) })
+                    DropdownMenuItem(text = { Text("Open in new tab") }, onClick = { menu = false; Workspace.openTab(location) })
+                    DropdownMenuItem(text = { Text("Copy address") }, onClick = {
+                        menu = false
+                        context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("address", location.display))
+                        AppState.show("Address copied")
+                    })
+                    DropdownMenuItem(text = { Text("Select all") }, onClick = {
+                        menu = false
+                        val entries = Workspace.dirs.value[tabId]?.entries.orEmpty()
+                        AppState.selection[tabId] = entries.map { it.location }.toSet()
+                    })
+                }
+            }
+        }
+        // Exact address first: every segment navigates to that ancestor.
+        FlowRow(Modifier.fillMaxWidth().semantics { contentDescription = "Location ${location.display}" }) {
+            crumbs.forEachIndexed { i, (loc, label) ->
+                val current = i == crumbs.lastIndex
+                val sep = when {
+                    i == 0 -> ""
+                    loc is Location.Local && crumbs[i - 1].first.let { it is Location.Local && it.path == "/" } -> ""
+                    loc is Location.Archive && crumbs[i - 1].first !is Location.Archive -> " "
+                    else -> "/"
+                }
+                if (sep.isNotEmpty()) Text(sep, color = Fx.muted, fontSize = 12.sp)
+                Text(visibleName(label), fontSize = 12.sp, fontWeight = if (current) FontWeight.Bold else FontWeight.Normal,
+                    color = if (current) Fx.accent else Fx.fg,
+                    modifier = Modifier.clickable(enabled = !current) { Workspace.navigate(tabId, loc) }.padding(horizontal = 1.dp, vertical = 2.dp))
+            }
+        }
+        if (location !is Location.Local) {
+            Text(location.display, color = Fx.muted, fontSize = 9.sp, modifier = Modifier.padding(top = 1.dp))
+        }
+    }
+}
+
+@Composable
+private fun ToolIcon(icon: ImageVector, description: String, enabled: Boolean = true, tint: Color = Fx.muted, onClick: () -> Unit) {
+    Box(Modifier.size(30.dp).clickable(enabled = enabled, onClick = onClick).semantics { contentDescription = description }, contentAlignment = Alignment.Center) {
+        Icon(icon, null, tint = if (enabled) tint else Fx.border, modifier = Modifier.size(18.dp))
+    }
+}
+
+@Composable
+fun Banner(text: String, action: String?, onAction: () -> Unit) {
+    Row(Modifier.fillMaxWidth().background(Color(0x17F59E0B)).padding(horizontal = 8.dp, vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(text, color = Fx.warn, fontSize = 10.sp, modifier = Modifier.weight(1f))
+        if (action != null) Text(action, color = Fx.warn, fontSize = 10.sp, fontWeight = FontWeight.Bold,
+            modifier = Modifier.border(1.dp, Fx.warn, androidx.compose.foundation.shape.RoundedCornerShape(4.dp)).clickable(onClick = onAction).padding(horizontal = 6.dp, vertical = 1.dp))
+    }
+}
+
+@Composable
+private fun StatusLine(dir: dev.muntedcrocodile.filexplorer.workspace.DirState?, shown: Int, s: ViewSettings) {
+    if (dir == null) return
+    val parts = buildList {
+        add("$shown shown")
+        if (dir.entries.size != shown) add("${dir.entries.size - shown} hidden")
+        dir.totalBlocks?.let { add("total ${it / 2}K") } // ls reports 1K blocks
+        if (!dir.complete) add("partial listing")
+        dir.note?.let { add(it) }
+        if (dir.loadedAt > 0) add("listed " + Strftime.format(dir.loadedAt, "%H:%M:%S", s.utc))
+    }
+    Text(parts.joinToString(" · "), color = if (!dir.complete) Fx.warn else Fx.muted, fontSize = 9.sp,
+        modifier = Modifier.fillMaxWidth().background(Fx.panel2).padding(horizontal = 8.dp, vertical = 2.dp))
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SortHeader(tabId: String, s: ViewSettings) {
+    val keys = listOf(SortKey.NAME, SortKey.SIZE, SortKey.MODIFIED, SortKey.MODE, SortKey.OWNER, SortKey.GROUP, SortKey.LINKS, SortKey.TYPE, SortKey.EXTENSION)
+    FlowRow(Modifier.fillMaxWidth().background(Fx.panel2).padding(horizontal = 6.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        for (k in keys) {
+            val active = s.sortKey == k
+            Text((k.label + if (active) (if (s.ascending) " ↑" else " ↓") else "").uppercase(),
+                color = if (active) Fx.accent else Fx.muted, fontSize = 9.sp, fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                modifier = Modifier.clickable {
+                    val next = if (active) s.copy(ascending = !s.ascending) else s.copy(sortKey = k, ascending = k == SortKey.NAME || k == SortKey.TYPE || k == SortKey.EXTENSION || k == SortKey.OWNER || k == SortKey.GROUP)
+                    Workspace.setTabSettings(tabId, next)
+                }.semantics { contentDescription = "Sort by ${k.label}" + if (active) if (s.ascending) ", ascending" else ", descending" else "" }
+                    .padding(horizontal = 4.dp, vertical = 4.dp))
+        }
+    }
+}
+
+@Composable
+private fun ParentRow(tabId: String, location: Location, parent: Location?) {
+    if (parent != null) {
+        Row(Modifier.fillMaxWidth().background(Color(0x12059669)).clickable { Workspace.navigate(tabId, parent) }
+            .semantics { contentDescription = "Parent folder ${parent.display}" }.padding(horizontal = 8.dp, vertical = 5.dp)) {
+            Text("../", color = Fx.accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.width(8.dp))
+            Text(parent.display, color = Fx.muted, fontSize = 9.sp, modifier = Modifier.weight(1f))
+        }
+    } else {
+        val (text, action) = when (location) {
+            is Location.Local -> "/ is the top of the filesystem" to null
+            is Location.Document -> "Top of this document tree: Android granted access to this folder only" to null
+            is Location.Archive -> "Top of the archive · tap to show it in its folder" to location.container
+            is Location.Remote -> "Top of this connection" to null
+        }
+        val target = action?.let { Integration.parentOrNull(it) }
+        Text(text, color = Fx.muted, fontSize = 9.sp,
+            modifier = Modifier.fillMaxWidth().background(Fx.panel).let { m -> if (target != null) m.clickable { Workspace.navigate(tabId, target) } else m }
+                .padding(horizontal = 8.dp, vertical = 5.dp))
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun EntryRow(tabId: String, e: Entry, s: ViewSettings, selected: Boolean, selecting: Boolean) {
+    val context = LocalContext.current
+    val nameColor = when {
+        e.isDirectory -> Fx.accent
+        e.type == EntryType.SYMLINK -> Fx.warn
+        else -> Fx.fg
+    }
+    Row(
+        Modifier.fillMaxWidth()
+            .background(if (selected) Fx.selection else Color.Transparent)
+            .combinedClickable(
+                onClick = {
+                    if (selecting) AppState.toggle(tabId, e.location)
+                    else if (e.isDirectory) Workspace.navigate(tabId, e.location)
+                    else Integration.open(context, tabId, e)
+                },
+                onLongClick = { AppState.toggle(tabId, e.location) },
+            )
+            .padding(start = 2.dp, end = 4.dp, top = 1.dp, bottom = 1.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Checkbox(selected, onCheckedChange = { AppState.toggle(tabId, e.location) }, modifier = Modifier.size(28.dp),
+            colors = CheckboxDefaults.colors(checkedColor = Fx.accent, uncheckedColor = Fx.border))
+        Column(Modifier.weight(1f).padding(top = 4.dp)) {
+            Row {
+                Text(e.type.glyph.toString(), color = if (e.isDirectory) Fx.accent else if (e.type == EntryType.SYMLINK) Fx.warn else Fx.muted,
+                    fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(12.dp))
+                Text(visibleName(e.name) + if (e.isDirectory) "/" else "", color = nameColor, fontSize = 12.sp,
+                    fontWeight = if (e.isDirectory) FontWeight.SemiBold else FontWeight.Normal, modifier = Modifier.weight(1f))
+                if (Field.SIZE in s.fields && !e.isDirectory) {
+                    Text(Format.size(e.size, s.sizeFormat), color = Fx.fg, fontSize = 11.sp, textAlign = TextAlign.End)
+                }
+            }
+            val meta = buildList {
+                if (Field.MODE in s.fields && (e.mode != null || e.location is Location.Local)) add(Format.mode(e.type, e.mode))
+                if (Field.LINKS in s.fields && e.links != null) add("${e.links}")
+                if (Field.OWNER in s.fields && (e.owner != null || e.uid != null)) add(e.owner ?: e.uid.toString())
+                if (Field.GROUP in s.fields && (e.group != null || e.gid != null)) add(e.group ?: e.gid.toString())
+                if (Field.MODIFIED in s.fields) add(Strftime.format(e.modified, s.timeFormat, s.utc))
+                if (Field.TARGET in s.fields && e.linkTarget != null) add("→ " + visibleName(e.linkTarget) + if (e.targetType == null) " (broken)" else "")
+            }
+            if (meta.isNotEmpty()) Text(meta.joinToString("  "), color = Fx.muted, fontSize = 10.sp, lineHeight = 13.sp)
+        }
+        Box(Modifier.size(28.dp).clickable { AppState.dialog = DialogRequest.Details(e, tabId) }
+            .semantics { contentDescription = "Details and actions for ${e.name}" }, contentAlignment = Alignment.Center) {
+            Text("⋮", color = Fx.muted, fontSize = 14.sp)
+        }
+    }
+    Box(Modifier.fillMaxWidth().padding(start = 30.dp).size(width = 1.dp, height = 0.5.dp).background(Fx.rowLine))
+}
+
+@Composable
+private fun SelectionBar(tabId: String, items: List<Entry>, dir: Location) {
+    val context = LocalContext.current
+    var more by remember { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth().background(Fx.panel2).padding(horizontal = 6.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("${items.size} selected", color = Fx.fg, fontSize = 11.sp, modifier = Modifier.weight(1f))
+        BarButton("Copy") { AppState.dialog = DialogRequest.Transfer(items, false, tabId) }
+        BarButton("Move") { AppState.dialog = DialogRequest.Transfer(items, true, tabId) }
+        BarButton("Delete", Fx.danger) { AppState.dialog = DialogRequest.Delete(items, tabId) }
+        Box {
+            BarButton("More") { more = true }
+            DropdownMenu(more, onDismissRequest = { more = false }) {
+                fun item(label: String, action: () -> Unit) = @Composable { DropdownMenuItem(text = { Text(label) }, onClick = { more = false; action() }) }
+                if (items.size == 1) item("Rename") { AppState.dialog = DialogRequest.Rename(items[0], tabId) }()
+                item("SHA-256") { dev.muntedcrocodile.filexplorer.ops.Operations.checksum(items.map { it.location }, "SHA-256"); AppState.show("Checksum job started (see Jobs)") }()
+                item("SHA-512") { dev.muntedcrocodile.filexplorer.ops.Operations.checksum(items.map { it.location }, "SHA-512"); AppState.show("Checksum job started (see Jobs)") }()
+                item("Permissions (chmod)…") { AppState.dialog = DialogRequest.Chmod(items, tabId) }()
+                item("Owner (chown)…") { AppState.dialog = DialogRequest.Chown(items, tabId) }()
+                if (items.size == 1) item("Create symbolic link to this…") { AppState.dialog = DialogRequest.Link(items[0], false, tabId) }()
+                if (items.size == 1 && !items[0].isDirectory) item("Create hard link to this…") { AppState.dialog = DialogRequest.Link(items[0], true, tabId) }()
+                item("Compress…") { AppState.dialog = DialogRequest.Compress(items, dir, tabId) }()
+                item("Share…") { Integration.share(context, items) }()
+                item("Select all") { AppState.selection[tabId] = Workspace.dirs.value[tabId]?.entries.orEmpty().map { it.location }.toSet() }()
+            }
+        }
+        Box(Modifier.size(28.dp).clickable { AppState.clearSelection(tabId) }.semantics { contentDescription = "Clear selection" }, contentAlignment = Alignment.Center) {
+            Icon(Icons.Default.Close, null, tint = Fx.muted, modifier = Modifier.size(16.dp))
+        }
+    }
+}
+
+@Composable
+fun BarButton(label: String, color: Color = Fx.accent, enabled: Boolean = true, onClick: () -> Unit) {
+    Text(label, color = if (enabled) color else Fx.border, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(horizontal = 2.dp)
+            .border(1.dp, if (enabled) color.copy(alpha = 0.6f) else Fx.border, androidx.compose.foundation.shape.RoundedCornerShape(5.dp))
+            .clickable(enabled = enabled, onClick = onClick).padding(horizontal = 8.dp, vertical = 4.dp))
+}
