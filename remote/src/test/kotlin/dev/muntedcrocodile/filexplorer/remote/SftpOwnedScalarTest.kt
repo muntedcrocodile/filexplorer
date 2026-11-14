@@ -134,13 +134,24 @@ class SftpOwnedScalarTest {
     }
     @Test fun cancelledWaiterRetainsActualProducerUntilGateAndTypedCloseFinish() = runBlocking<Unit> {
         val kit = Kit(); val entered = CompletableDeferred<Unit>(); val proceed = CompletableDeferred<Unit>(); var actual: SftpConnection? = null
+        val cancelled = CompletableDeferred<Unit>(); var actualProducer: Job? = null
         var originalOpening: SftpClientOpening? = null
         val backend = SftpStorageBackend.scalarForTests(listOf(profile), SftpStorageBackend.ScalarTestHooks(kit.custody,
             captured = { c, opening -> actual = c; originalOpening = opening },
-            beforeConnect = { c -> assertSame(actual, c); entered.complete(Unit); proceed.await() }, scriptedAttributes = { attrs() }))
+            beforeConnect = { c ->
+                assertSame(actual, c); actualProducer = currentCoroutineContext()[Job]; entered.complete(Unit)
+                try { awaitCancellation() }
+                finally {
+                    // The original producer observes cancellation but still owns a
+                    // pending finally block. Inspect custody before its actual join.
+                    withContext(NonCancellable) { cancelled.complete(Unit); proceed.await() }
+                }
+            }, scriptedAttributes = { attrs() }))
         try {
             val caller = async { backend.inspect(location()) }
-            withTimeout(3000) { entered.await() }; caller.cancel(); yield()
+            withTimeout(3000) { entered.await() }; caller.cancel()
+            withTimeout(3000) { cancelled.await() }
+            assertTrue(actualProducer!!.isCancelled); assertFalse(actualProducer!!.isCompleted)
             assertFalse(caller.isCompleted)
             val fact = backend.inspectCanonicalIo(10).ok().entries.single()
             assertTrue(fact.actualTaskUnsettled); assertEquals(1, backend.inspectOwnedIo(10).ok().entries.size)
@@ -150,7 +161,8 @@ class SftpOwnedScalarTest {
             assertTrue(originalOpening!!.snapshot().clientCaptured); assertNotNull(actual)
             assertEquals(1, fact.resources)
             proceed.complete(Unit); withTimeout(3000) { caller.join() }
-            assertTrue(caller.isCancelled); assertTrue(backend.inspectOwnedIo(10).ok().entries.isEmpty())
+            assertTrue(caller.isCancelled); assertTrue(actualProducer!!.isCompleted)
+            assertTrue(backend.inspectOwnedIo(10).ok().entries.isEmpty())
             assertEquals(1, kit.sockets.single().closes.get()); assertEquals(0, kit.sockets.single().connects.get()); assertEquals(0, credentials.get())
         } finally { proceed.complete(Unit); backend.close(); kit.teardown() }
     }
