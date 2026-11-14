@@ -15,12 +15,15 @@ internal class NativeLocalStage(
     private val onMetadataRetired:(NativeLocalStage)->Unit,
 ):NativeLocalOpening(issuer,slot,request.location,retirementGate={construction.beforeClose()}),ContentWriter,AsyncContentClose{
     private val constructionState=construction
-    private val request=request.owned()
+    internal val request=request.owned()
     private val metadata=IdentityHashMap<JobEffectEntry,Unit>()
     private val writes=Mutex();private var file:PrivateIoResource?=null;private var position=0L
     @Volatile var actualStage:StagedObject?=null;private set
     @Volatile var createdEntry:DirectoryEntry?=null;private set
     @Volatile var namespaceAttempted=false;private set
+    @Volatile internal var acquisitionComplete=false;private set
+    @Volatile internal var closeConfirmed=false;private set
+    @Volatile internal var latestEntry:DirectoryEntry?=null;private set
     init{require(this.request.kind=="STAGE"&&slot.operation==OwnedIoOperation.WRITER_PREFLIGHT)}
     fun owns(stage:StagedObject)=actualStage===stage
     suspend fun bind(use:CapturedJobEffectUse){
@@ -59,10 +62,10 @@ internal class NativeLocalStage(
             nativeResult(NativePrivateIo.userCreateFile0(output.token,parent.token,privateComponentBytes(name())))
             // Capture known actual result BEFORE subsequent path validation/hooks.
             val entry=heldEntry(address(),output.stat(false),issuer.context.bootId,backend.id)
-            createdEntry=entry;observed=entry
+            createdEntry=entry;latestEntry=entry;observed=entry
             val stage=StagedObject(backend.id,checkNotNull(request.operationId),entry.location,entry.evidence);actualStage=stage
             for(entryOwner in synchronized(metadata){metadata.keys.toList()})entryOwner.returnedAddress(entry.location)
-            retire(parent);validateParent(binding);stage
+            retire(parent);validateParent(binding);acquisitionComplete=true;stage
         }
     }
     override suspend fun write(buffer:ByteArray,offset:Int,length:Int){
@@ -74,14 +77,16 @@ internal class NativeLocalStage(
                 try{val n=NativePrivateIo.userWrite0(checkNotNull(file).token,part,position);if(n<0)nativeResult(-n);check(n in 1..part.size)
                     at+=n;position=Math.addExact(position,n.toLong())}finally{part.fill(0)}
             }
+            latestEntry=heldEntry(address(),checkNotNull(file).stat(false),issuer.context.bootId,backend.id)
         }}}finally{owned.fill(0)}
     }
     override suspend fun checkpoint():ObjectEvidence=writes.withLock{perform{
         val actual=checkNotNull(file);nativeResult(NativePrivateIo.force0(actual.token))
-        heldEntry(address(),actual.stat(false),issuer.context.bootId,backend.id).evidence
+        heldEntry(address(),actual.stat(false),issuer.context.bootId,backend.id).also{latestEntry=it}.evidence
     }}
     override fun physicalRetired(receipt:OwnedIoRegistry.ClosedSlotReceipt){
         for(entry in synchronized(metadata){metadata.keys.toList()})entry.localRetirementConfirmed(receipt)
+        closeConfirmed=true
     }
     override fun close(){if(onThread())throw ContentCloseException(Failure(FailureCode.IO,"Cannot close Native stage from itself"))
         when(val r=runBlocking{closeAndJoin()}){is Outcome.Success->Unit;is Outcome.Failed->throw ContentCloseException(r.failure)}}

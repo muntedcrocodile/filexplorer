@@ -15,6 +15,7 @@ import kotlin.coroutines.CoroutineContext
  * path IO at construction; original App cohort selection is a separate gate. */
 class NativeLocalIo private constructor(internal val gate:PrivateIoGate,internal val context:LocalStrictEvidenceContext,
     internal val reads:OwnedIoRegistry):OwnedIoInspection{
+    internal val stages=NativeLocalStages(this)
     private val operations=IdentityHashMap<NativeLocalOpening,Unit>()
     private val readers=IdentityHashMap<RegisteredLocalStrict,Unit>()
     private val privateReaders=IdentityHashMap<OwnedStrictRead,Unit>()
@@ -26,6 +27,7 @@ class NativeLocalIo private constructor(internal val gate:PrivateIoGate,internal
     private var effectBindingAttempted=false
     private var admitted=false
     internal fun factoryBackend(actual:StorageBackend)=synchronized(gate.monitor){check(factoryBackend==null&&!admitted);factoryBackend=actual}
+    internal fun requireFactoryBackend(actual:StorageBackend)=synchronized(gate.monitor){require(factoryBackend===actual)}
     /** SAME factory-returned delegate/member, before first admission. No facts or
      * public interface can register a replacement delegate for this original IO. */
     fun bindBackendEffects(actualBackend:StorageBackend,member:JobEffectBackendMember){
@@ -50,7 +52,7 @@ class NativeLocalIo private constructor(internal val gate:PrivateIoGate,internal
             synchronized(gate.monitor){check(!actual.stopped);gate.retainNativeLocal(actual,context);actual.active=true};return actual
         }
     }
-    private fun reserveOpening(operation:OwnedIoOperation=OwnedIoOperation.OTHER):Outcome<OwnedIoRegistry.Slot> = synchronized(gate.monitor){
+    internal fun reserveOpening(operation:OwnedIoOperation=OwnedIoOperation.OTHER):Outcome<OwnedIoRegistry.Slot> = synchronized(gate.monitor){
         if(!active||stopped||(effectBindingAttempted&&effectMember==null))return unavailable()
         try{gate.requireEvidence(context)}catch(_:IllegalStateException){return unavailable()}
         admitted=true
@@ -162,6 +164,7 @@ class NativeLocalIo private constructor(internal val gate:PrivateIoGate,internal
         }
     }
     override fun inspectOwnedIo(limit:Int)=reads.inspectOwnedIo(limit)
+    fun inspectStageNamespaces(limit:Int=32):List<NativeLocalStageNamespaceSnapshot> = stages.inspect(limit)
     private fun <T> unavailable():Outcome<T> = Outcome.Failed(Failure(FailureCode.DISCONNECTED,"Original Native Local issuer is unavailable"))
     fun inspectOpenings(limit:Int=32):List<NativeLocalOpeningSnapshot> = synchronized(gate.monitor){
         require(limit in 1..64);Collections.unmodifiableList(operations.keys.take(limit).map{it.snapshot()})
@@ -184,6 +187,7 @@ class NativeLocalIo private constructor(internal val gate:PrivateIoGate,internal
                 is Outcome.Failed->failed=true
                 is Outcome.Success->if(index.value.truncated||index.value.entries.isNotEmpty())failed=true
             }
+            if(stages.hasRetainedNamespace())failed=true
             synchronized(gate.monitor){
                 if(failed && retirementFailure==null)retirementFailure=Failure(FailureCode.IO,"Actual Local work, closure or index publication retained")
                 retirementFailure?.let{Outcome.Failed(it)}?:Outcome.Success(Unit)
