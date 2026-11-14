@@ -61,4 +61,17 @@ class CustodianS8IngressTest {
         assertEquals(CustodianOpeningSettlement.LOCAL_WORK_AND_IO_CONFIRMED,actual.closeAndJoin())
         assertTrue(actual.inspect().workJoined)
     }
+    @Test fun arbitraryHelloCannotReserveSubmissionOrAllocateTaskAndLocalRetirementDoesNotAdmitIt()=runBlocking {
+        val actual=CustodianSshjOpening.capture(profile()){}
+        val fake=object:CustodianS8HelloReceipt{}
+        repeat(2){
+            try{actual.sendFramed(fake,5,ByteArray(128)){fail("Fake HELLO invoked retainer")};fail("Fake HELLO submitted")}
+            catch(_:IOException){}
+            assertTrue(actual.retainedSubmissions().isEmpty())
+            assertEquals(0,actual.inspect().submissions)
+            assertFalse(actual.inspect().producerCaptured);assertNull(actual.inspect().io)
+            assertEquals(CustodianOpeningSettlement.LOCAL_WORK_AND_IO_CONFIRMED,actual.closeAndJoin())
+        }
+    }
+
 }

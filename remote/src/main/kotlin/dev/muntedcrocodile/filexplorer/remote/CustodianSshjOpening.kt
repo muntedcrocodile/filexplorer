@@ -26,7 +26,7 @@ private class CustodianOpeningDependency(val owner:CustodianSshjOpening):
     override fun restoreThreadContext(context:CoroutineContext,oldState:CustodianSshjOpening?){custodianOpeningDependency.set(oldState)}
 }
 internal enum class CustodianOpeningSettlement { LOCAL_WORK_AND_IO_CONFIRMED, HELD }
-internal data class CustodianOpeningFacts(val producerCaptured:Boolean,val retirementCaptured:Boolean,val workJoined:Boolean,val stopped:Boolean,val unknown:Boolean,val io:CustodianIoFacts?,val childSlots:Int,val ingress:CustodianIngressFacts?)
+internal data class CustodianOpeningFacts(val producerCaptured:Boolean,val retirementCaptured:Boolean,val workJoined:Boolean,val stopped:Boolean,val unknown:Boolean,val io:CustodianIoFacts?,val childSlots:Int,val ingress:CustodianIngressFacts?,val submissions:Int)
 
 /** NEW actual coroutine opening above the IO/thread facets. Pure construction and
  * original retention precede every Scope/Job/task/IO allocation. No caller Job,
@@ -49,6 +49,7 @@ internal class CustodianSshjOpening private constructor(private val profile:Sftp
         }
     }
     private val lock=Any();private val retirement=Mutex()
+    private val submissions=CustodianSubmissionLedger()
     private val stopped=AtomicBoolean();private val unknown=AtomicBoolean();private val firstFailure=AtomicReference<Throwable?>()
     private val producerFailure=AtomicReference<Throwable?>()
     private var workJob:CompletableJob?=null
@@ -65,13 +66,13 @@ internal class CustodianSshjOpening private constructor(private val profile:Sftp
     private var closeTask:Deferred<CustodianOpeningSettlement>?=null
     private var retirementConstructionUnknown=false
     private var workJoined=false
-    fun inspect()=synchronized(lock){CustodianOpeningFacts(openTask!=null,closeTask!=null,workJoined,stopped.get(),unknown.get()||producerConstructionUnknown||retirementConstructionUnknown,io?.inspect(),children.size,ingress?.inspect())}
+    fun inspect()=synchronized(lock){CustodianOpeningFacts(openTask!=null,closeTask!=null,workJoined,stopped.get(),unknown.get()||producerConstructionUnknown||retirementConstructionUnknown,io?.inspect(),children.size,ingress?.inspect(),submissions.retained().size)}
     fun originalFailure():Throwable?=firstFailure.get()
     /** Pure nonblocking signal, including when invoked inside an IO monitor.
      * Starting/cancelling/joining the actual retirement task happens outside it. */
-    fun requestClose(){stopped.set(true);ingress?.stop();io?.requestClose()}
+    fun requestClose(){stopped.set(true);submissions.stop();ingress?.stop();io?.requestClose()}
     private suspend fun dependency()=hasCustodianOpeningRetirementDependencyOnCurrentThread()||
-        hasCustodianIoRetirementDependencyOnCurrentThread()||currentCoroutineContext()[CustodianOpeningDependency]!=null
+        hasCustodianIoRetirementDependencyOnCurrentThread()||hasCustodianSubmissionRetirementDependencyOnCurrentThread()||currentCoroutineContext()[CustodianOpeningDependency]!=null
 
     suspend fun open(before:(CustodianIoStage)->Unit={}) {openInternal(null,before)}
     /** Exact actual SSHJ-stream HELLO only; no route/deployment/binary attestation,
@@ -166,6 +167,34 @@ internal class CustodianSshjOpening private constructor(private val profile:Sftp
     fun acknowledgeFrame(hello:CustodianS8HelloReceipt,actual:CustodianS8FrameReceipt){
         (ingress?:throw IOException("Custodian ingress unavailable")).acknowledgeFrame(hello,actual)
     }
+    /** Actual original HELLO membership/live check before admission. The request
+     * and independent actual child task are retained before any fixed-stream write.
+     * Returned Submitted is TRANSPORT ONLY, never INPUT_RESULT/FULL/Written.
+     */
+    suspend fun sendFramed(hello:CustodianS8HelloReceipt,type:Int,payload:ByteArray,
+        retain:(CustodianSubmission)->Unit):CustodianSend {
+        if(dependency())throw IOException("Custodian submission reentry refused")
+        resolveHello(hello)
+        val parent=synchronized(lock){
+            if(stopped.get()||unknown.get())throw IOException("Custodian opening send admission refused")
+            checkNotNull(workJob)
+        }
+        return submissions.submit(parent,type,payload,retain,{requestClose();startRetirement()}){kind,owned->
+            // Same original ingress is checked AGAIN after the real callback/task
+            // boundary; an old receipt cannot make a lost transport current.
+            resolveHello(hello)
+            (io?:throw IOException("Custodian IO missing")).send(kind,owned)
+        }
+    }
+    fun retainedSubmissions():List<CustodianSubmission> = submissions.retained()
+    fun inspectSubmission(actual:CustodianSubmission):CustodianSubmissionFacts=submissions.inspect(actual)
+    fun submissionFailure(actual:CustodianSubmission):Throwable?=submissions.originalFailure(actual)
+    fun transportSubmissionResult(actual:CustodianSubmission):CustodianSend?=submissions.transportResult(actual)
+    /** Observes SAME task/scope only; does not request close or retire metadata. */
+    suspend fun joinSubmission(actual:CustodianSubmission):Boolean {
+        if(dependency())return false
+        return submissions.join(actual)
+    }
     /** Captures an independent cleanup Job+LAZY task before start. No historical
      * Editor/producer negatives are replayed into unrelated later cleanup. Its own
      * negative marker guards callback/self retirement, including naked NC. */
@@ -178,6 +207,7 @@ internal class CustodianSshjOpening private constructor(private val profile:Sftp
                 val job=SupervisorJob();closeJob=job
                 val task=CoroutineScope(job+Dispatchers.IO).async(CustodianOpeningDependency(this),start=CoroutineStart.LAZY){
                     constructing.first{!it}
+                    submissions.awaitConstruction()
                     val original=synchronized(lock){workJob}
                     original?.cancel(producerFailure.get() as? CancellationException) // handlers outside ownership monitor
                     val actual=io
@@ -192,7 +222,7 @@ internal class CustodianSshjOpening private constructor(private val profile:Sftp
                     val returned=io
                     val known=if(returned!==actual)try{returned?.settleIo()}catch(primary:Throwable){unknown.set(true);firstFailure.compareAndSet(null,primary);null} else ioKnown
                     val noIo=synchronized(lock){!ioProductionEntered}
-                    if(!unknown.get()&&!producerConstructionUnknown&&
+                    if(!unknown.get()&&!producerConstructionUnknown&&submissions.constructionKnown()&&
                         ((returned==null&&noIo)||known==CustodianIoSettlement.IO_AND_SSHJ_THREADS_CONFIRMED))
                         CustodianOpeningSettlement.LOCAL_WORK_AND_IO_CONFIRMED else CustodianOpeningSettlement.HELD
                 }
