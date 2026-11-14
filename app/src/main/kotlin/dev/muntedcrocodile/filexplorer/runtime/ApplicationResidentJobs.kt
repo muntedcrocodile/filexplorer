@@ -38,6 +38,10 @@ internal class ApplicationResidentJobs(private val owner:ApplicationInfrastructu
         override suspend fun submitManagedInput(request:OperationRequest,admission:ManagedInputAdmission):Outcome<JobId> = call{actual->
             actual.submitManagedInputWithPolicy(request,admission,policy).also{if(it is Outcome.Success)policies[it.value]=policy}
         }
+        override suspend fun reserveManagedInputPreparation(expectedBytes:Long,retain:(ManagedInputPreparation)->Unit)=call{it.reserveManagedInputPreparation(expectedBytes,retain)}
+        override suspend fun prepareReservedManagedInput(original:ManagedInputPreparation,bytes:ByteArray)=call{it.prepareReservedManagedInput(original,bytes)}
+        override suspend fun settleUnstartedManagedInput(original:ManagedInputPreparation,retain:(ManagedInputUnstartedSettlement)->Unit)=call{it.settleUnstartedManagedInput(original,retain)}
+        override suspend fun verifyUnstartedManagedInputSettlement(original:ManagedInputPreparation,settlement:ManagedInputUnstartedSettlement)=call{it.verifyUnstartedManagedInputSettlement(original,settlement)}
         override suspend fun prepareManagedInput(bytes:ByteArray,retain:(ManagedInputPreparation)->Unit)=call{it.prepareManagedInput(bytes,retain)}
         override suspend fun recoverPreparedManagedInput(original:ManagedInputPreparation,retain:(PreparedManagedInput)->Unit)=call{it.recoverPreparedManagedInput(original,retain)}
         override suspend fun prepareManagedInputFrom(request:StrictReadRequest,admission:PrivateReadAdmission,retain:(ManagedInputPreparation)->Unit)=

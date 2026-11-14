@@ -26,6 +26,15 @@ internal class ApplicationDraftStore(private val owner:ApplicationInfrastructure
         override suspend fun ids()=call{it.ids()}
         override suspend fun load(id:DraftId)=call{it.load(id)}
         override suspend fun commit(record:DraftRecord)=call{it.commit(record)}
+        override fun reserveOwnedInput(expectedBytes:Long,expectedDigest:Digest,retain:(OwnedEditorInput)->Unit):Outcome<OwnedEditorInput> {
+            owner.verifyGeneration(generation);owner.residentJobs.verifyLease(jobs,generation)
+            val actual=synchronized(monitor){check(phase=="OPEN"&&views[this]===this&&!closed&&calls<64);calls++;checkNotNull(store)}
+            try{return actual.reserveThrough(jobs,expectedBytes,expectedDigest,currentEditorReservationNegatives(),retain)}
+            finally{synchronized(monitor){check(calls>0);calls--}}
+        }
+        override suspend fun prepareReservedOwnedInput(original:OwnedEditorInput,bytes:ByteArray)=call{it.prepareReservedThrough(jobs,original,bytes)}
+        override suspend fun settleUnstartedOwnedInput(original:OwnedEditorInput,retain:(OwnedEditorInputUnstartedSettlement)->Unit)=call{it.settleUnstartedThrough(jobs,original,retain)}
+        override suspend fun verifyUnstartedOwnedInputSettlement(original:OwnedEditorInput,actual:OwnedEditorInputUnstartedSettlement)=call{it.verifyUnstartedThrough(jobs,original,actual)}
         override suspend fun stage(bytes:ByteArray)=stageOwned(bytes){}
         override suspend fun stageOwned(bytes:ByteArray,retain:(OwnedEditorInput)->Unit)=call{it.stageThrough(jobs.files,bytes,retain)}
         override suspend fun recoverOwnedInput(original:OwnedEditorInput,retain:(PrivateEditorInput)->Unit)=call{it.recoverThrough(jobs.files,original,retain)}
@@ -39,8 +48,11 @@ internal class ApplicationDraftStore(private val owner:ApplicationInfrastructure
         override fun supportsInputLedger()=true
         override suspend fun inputAuthority(inputId:String)=call{it.inputAuthority(inputId)}
         override suspend fun recordInputAuthority(authority:EditorInputAuthority)=call{it.recordInputAuthority(authority)}
-        override fun close()=synchronized(monitor){
+        override fun close(){
+            synchronized(monitor){store}?.requireLeaseSettled(jobs) // negative actual membership, before any view mutation
+            synchronized(monitor){
             if(!closed){check(calls==0){"Actual draft calls remain held"};check(views.remove(this)===this);closed=true}
+            }
         }
     }
     internal fun inputRetired(engine:DurableJobEngine,event:ManagedInputRetirement){

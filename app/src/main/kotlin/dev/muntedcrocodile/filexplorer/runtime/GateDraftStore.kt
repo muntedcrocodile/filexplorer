@@ -133,10 +133,15 @@ internal class GateDraftStore private constructor(private val member:PrivateIoMe
         var recovering=false
         @Volatile var validationUncertain=false
         @Volatile var retirement:ManagedInputRetirement?=null
+        @Volatile var explicitOpening:GateInputOpening?=null
         override fun snapshot()=EditorInputSnapshot(id,when{failure!=null->EditorInputPhase.ATTENTION;input!=null->EditorInputPhase.SEALED;else->EditorInputPhase.PREPARING},expected,input,false,failure)
     }
     private val monitor=Any()
     private val preparations=ArrayList<Preparation>()
+    private val reservationIssuer=Any()
+    private val reservedOpenings=IdentityHashMap<GateInputOpening,Preparation>()
+    private var reservationSlots=0
+
     private class CommittedInput(val generation:Long,val bytes:ByteArray,val input:PrivateEditorInput,val capability:PreparedManagedInput)
     private val committedInputs=linkedMapOf<DraftId,CommittedInput>()
     private val committedGenerations=linkedMapOf<DraftId,Long>()
@@ -349,6 +354,82 @@ internal class GateDraftStore private constructor(private val member:PrivateIoMe
             }finally{opening.end()}
         }
     }
+    /** Explicit new path only. Row/index/byte reservation precede scope/task allocation,
+     * retainer precedes start/dispatch; no legacy row can gain this private issuer key. */
+    internal fun reserveThrough(jobs:ApplicationResidentJobs.Lease,expectedBytes:Long,expectedDigest:Digest,
+        negative:kotlin.coroutines.CoroutineContext,retain:(OwnedEditorInput)->Unit):Outcome<OwnedEditorInput> {
+        jobs.resident.verifyLease(jobs,jobs.generation)
+        require(expectedBytes in 0..32L*1024*1024&&expectedDigest.algorithm==ChecksumAlgorithm.SHA256&&expectedDigest.hex.matches(Regex("[0-9a-f]{64}")))
+        opening.begin()
+        var original:GateInputOpening?=null;var ready=false
+        try{
+            val quota=synchronized(monitor){
+                if(reservationSlots>=64||expectedBytes>64L*1024*1024-encodingBytes)false
+                else{reservationSlots++;encodingBytes+=expectedBytes;true}
+            }
+            if(!quota){opening.end();return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original Gate opening capacity reached"))} // actual pure pre-allocation refusal only
+
+            val row=Preparation(UUID.randomUUID().toString(),expectedBytes).also{it.expectedDigest=expectedDigest}
+            val actual=GateInputOpening.issue(reservationIssuer,row.id,expectedBytes,expectedDigest,jobs)
+            row.explicitOpening=actual
+            synchronized(monitor){reservedOpenings[actual]=row};original=actual // BEFORE any Scope/Task allocation
+            actual.initialize(negative){core->synchronized(monitor){check(reservedOpenings[actual]===row&&row.actual==null);row.actual=core}}
+            ready=true
+            var primary:Throwable?=null
+            try{actual.retaining{retain(actual)}}catch(failure:Throwable){primary=failure;actual.deliveryFailed(failure);throw failure}
+            finally{try{actual.startReservation()}catch(secondary:Throwable){if(primary==null)throw secondary else primary.addSuppressed(java.io.IOException("Original Gate reservation start remains held"))}}
+            return Outcome.Success(actual)
+        }catch(primary:CancellationException){if(!ready)opening.failed(primary);original?.deliveryFailed(primary);throw primary}
+        catch(primary:Throwable){if(!ready)opening.failed(primary);original?.deliveryFailed(primary);return Outcome.Failed(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original Gate reservation remains held"))}
+    }
+    private fun reservedOwner(original:OwnedEditorInput,jobs:ApplicationResidentJobs.Lease):GateInputOpening {
+        jobs.resident.verifyLease(jobs,jobs.generation)
+        val actual=original as? GateInputOpening?:throw IOException("Foreign or legacy Gate opening")
+        check(actual.issuedBy(reservationIssuer)&&actual.lease===jobs){"Original Gate opening/lease is not a member"}
+        return actual
+    }
+    internal fun requireLeaseSettled(jobs:ApplicationResidentJobs.Lease)=synchronized(monitor){
+        check(reservedOpenings.keys.none{it.lease===jobs}){"Original Gate opening remains held"}
+    }
+    internal suspend fun prepareReservedThrough(jobs:ApplicationResidentJobs.Lease,original:OwnedEditorInput,bytes:ByteArray):PrivateEditorInput {
+        val actual=reservedOwner(original,jobs)
+        val row=synchronized(monitor){checkNotNull(reservedOpenings[actual])}
+        try{return actual.prepare(bytes,before={
+            if(synchronized(monitor){preparations.size+recovered.size>=64})when(val result=compactRetiredMetadata()){
+                is Outcome.Failed->throw ContentCloseException(result.failure);is Outcome.Success->Unit}
+            synchronized(monitor){check(reservedOpenings[actual]===row&&preparations.size+recovered.size<64);preparations+=row}
+        },capture={cap->synchronized(monitor){check(row.capability==null);row.capability=cap}},publish={cap->
+            val known=when(val result=jobs.files.inspectManagedInput(cap)){is Outcome.Success->result.value;is Outcome.Failed->{row.validationUncertain=true;throw ContentCloseException(result.failure)}}
+            if(known!==cap.seal||known.ref!=row.actual?.ref||known.sizeBytes!=row.expected||known.sha256!=row.expectedDigest?.hex){row.validationUncertain=true;error("Original native input did not match frozen bytes")}
+            PrivateEditorInput(row.id,known.source.location,checkNotNull(row.expectedDigest),row.expected,known.ref).also{input->synchronized(monitor){row.input=input;row.failure=null;row.deliveryFailure=null;inputs[input]=row}}
+        },settled={
+            var release=false
+            synchronized(monitor){row.staging=false;if(preparations.any{it===row}&&reservedOpenings[actual]===row){reservedOpenings.remove(actual);reservationSlots--;encodingBytes-=row.expected;release=true}}
+            if(release)opening.end() // actual Task+scope+encoding wipe, not Native/disposition acknowledgement
+        })}catch(primary:Throwable){
+            synchronized(monitor){val failure=Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original Gate production/delivery remains held");row.failure=failure;row.deliveryFailure=failure}
+            throw primary
+        }
+    }
+    internal suspend fun settleUnstartedThrough(jobs:ApplicationResidentJobs.Lease,original:OwnedEditorInput,
+        retain:(OwnedEditorInputUnstartedSettlement)->Unit):Outcome<Unit> {
+        val actual=try{reservedOwner(original,jobs)}catch(_:Throwable){return Outcome.Failed(Failure(FailureCode.INVALID_INPUT,"Original Gate opening unavailable"))}
+        val row=synchronized(monitor){reservedOpenings[actual]}?:return Outcome.Failed(Failure(FailureCode.CONFLICT,"Original Gate opening already retired or transferred"))
+        return actual.settleUnstarted(retain){
+            try{
+                synchronized(monitor){check(reservedOpenings[actual]===row&&preparations.none{it===row});reservedOpenings.remove(actual);reservationSlots--;encodingBytes-=row.expected}
+                opening.end()
+            }catch(primary:Throwable){
+                opening.failed(primary)
+                synchronized(monitor){if(reservedOpenings[actual]==null){reservedOpenings[actual]=row;reservationSlots++;encodingBytes+=row.expected}}
+                throw primary
+            }
+        }
+    }
+    internal suspend fun verifyUnstartedThrough(jobs:ApplicationResidentJobs.Lease,original:OwnedEditorInput,receipt:OwnedEditorInputUnstartedSettlement):Outcome<Unit> {
+        val actual=try{reservedOwner(original,jobs)}catch(_:Throwable){return Outcome.Failed(Failure(FailureCode.INVALID_INPUT,"Original Gate opening unavailable"))}
+        return actual.verifyUnstarted(receipt)
+    }
     internal suspend fun stageThrough(files:FileWorkspace,bytes:ByteArray,retain:(OwnedEditorInput)->Unit):PrivateEditorInput {
         require(bytes.size<=32*1024*1024)
         if(synchronized(monitor){preparations.size+recovered.size>=64}){
@@ -394,7 +475,11 @@ internal class GateDraftStore private constructor(private val member:PrivateIoMe
     /** Original issuer recovery, not serialization/phase adoption or a new staging call. */
     internal suspend fun recoverThrough(files:FileWorkspace,original:OwnedEditorInput,retain:(PrivateEditorInput)->Unit):Outcome<Unit> {
         fun refused(code:FailureCode,message:String)=Outcome.Failed(Failure(code,message))
-        val row=synchronized(monitor){preparations.firstOrNull{it===original}}
+        val row=synchronized(monitor){
+            if(original is GateInputOpening&&original.issuedBy(reservationIssuer))
+                preparations.firstOrNull{it.explicitOpening===original&&it.actual===original.originalCore()}?:reservedOpenings[original]
+            else preparations.firstOrNull{it===original}
+        }
             ?:return refused(FailureCode.INVALID_INPUT,"Original owned preparation is not a member of this store")
         try{opening.begin()}catch(primary:CancellationException){throw primary}catch(_:Throwable){return refused(FailureCode.AMBIGUOUS_OUTCOME,"Original draft metadata owner is held")}
         var reserved=false
@@ -435,13 +520,16 @@ internal class GateDraftStore private constructor(private val member:PrivateIoMe
                     row.failure=null;row.deliveryFailure=null;originalInput
                 }
             }
+            if(original is GateInputOpening)original.recovered(actual,cap,input)
             retain(input) // Same original reference, outside store/issuer monitors and serials.
             currentCoroutineContext().ensureActive()
             return Outcome.Success(Unit)
         }catch(primary:CancellationException){
+            if(original is GateInputOpening)original.deliveryFailed(primary)
             if(reserved)synchronized(monitor){val failure=Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original recovered input delivery remains uncertain");row.deliveryFailure=failure;row.failure=failure}
             throw primary
-        }catch(_:Throwable){
+        }catch(primary:Throwable){
+            if(original is GateInputOpening)original.deliveryFailed(primary)
             if(reserved)synchronized(monitor){val failure=Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original preparation recovery remains held");row.deliveryFailure=failure;row.failure=failure}
             return refused(FailureCode.AMBIGUOUS_OUTCOME,"Original preparation recovery remains held")
         }finally{
@@ -456,11 +544,16 @@ internal class GateDraftStore private constructor(private val member:PrivateIoMe
         val actual=when(val result=files.inspectManagedInput(cap)){is Outcome.Success->result.value;is Outcome.Failed->throw IOException(result.failure.code.name)}
         check(input.managedRef==actual.ref&&actual.ref==cap.seal.ref&&actual.source==cap.seal.source&&actual.sha256==input.digest.hex&&actual.sizeBytes==input.bytes&&actual.source.location==input.location)
     }
-    override fun inputPreparations():List<EditorInputSnapshot> = synchronized(monitor){preparations.map{it.snapshot()}}
+    override fun inputPreparations():List<EditorInputSnapshot> = synchronized(monitor){
+        val pending=reservedOpenings.values.toSet()
+        preparations.filter{it !in pending}.map{it.snapshot()}+reservedOpenings.keys.map{it.snapshot()}
+    }
     override suspend fun stage(bytes:ByteArray):PrivateEditorInput=throw IOException("Actual generation routing is required")
     override suspend fun validate(input:PrivateEditorInput):Unit=throw IOException("Original native validation requires current generation routing")
     override suspend fun release(input:PrivateEditorInput):Unit=throw IOException("Original managed disposition acknowledgement is required")
     override fun close(){
+        check(!hasGateInputRetirementDependencyOnCurrentThread()) { "Cannot retire Gate store from its producer" }
+        synchronized(monitor){check(reservedOpenings.isEmpty()){ "Actual Gate opening remains held" }}
         if(opening.close() is Outcome.Failed)throw IOException("Actual draft owner remains held")
         synchronized(monitor){
             committedInputs.values.forEach{it.bytes.fill(0)}

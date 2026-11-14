@@ -35,7 +35,7 @@ private class RuntimeServiceOperation:ThreadContextElement<RuntimeServiceOperati
 }
 internal suspend fun runtimeRetirementDependency():Boolean =
     currentCoroutineContext().negativeRetirementContext()!=EmptyCoroutineContext||currentCoroutineContext()[RuntimeServiceOperation]!=null||
-        RuntimeServiceOperation.onThread()!=null||ResidentRecoveryOperation.onThread()!=null||ApplicationHelperOperation.onThread()!=null||hasRemoteRetirementDependencyOnCurrentThread()||hasArchiveRetirementDependencyOnCurrentThread()||hasTerminalRetirementDependencyOnCurrentThread()
+        RuntimeServiceOperation.onThread()!=null||hasGateInputRetirementDependencyOnCurrentThread()||ResidentRecoveryOperation.onThread()!=null||ApplicationHelperOperation.onThread()!=null||hasRemoteRetirementDependencyOnCurrentThread()||hasArchiveRetirementDependencyOnCurrentThread()||hasTerminalRetirementDependencyOnCurrentThread()
 
 /** Configuration applies to NEW submissions. Existing journaled job guarantees never change. */
 data class RuntimeConfiguration(val jobs: JobPolicy = JobPolicy(), val editor: EditorLimits = EditorLimits(),
