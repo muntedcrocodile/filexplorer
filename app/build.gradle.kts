@@ -95,8 +95,10 @@ dependencies {
     implementation(libs.bcpkix)
     implementation(libs.okhttp)
     implementation(libs.slf4j.nop)
+    implementation(libs.sora.editor)
     testImplementation(libs.junit)
     testImplementation(libs.coroutines.test)
+    testImplementation(libs.org.json)
 }
 
 // Host unit tests use OkHttp's JVM artifact.
