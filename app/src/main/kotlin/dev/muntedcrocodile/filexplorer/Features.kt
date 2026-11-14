@@ -12,5 +12,6 @@ object Features {
         dev.muntedcrocodile.filexplorer.ops.Operations.register()
         dev.muntedcrocodile.filexplorer.ui.FeatureScreens.wireTerminal()
         dev.muntedcrocodile.filexplorer.archive.Archives.register(context)
+        dev.muntedcrocodile.filexplorer.remote.Remote.register(context)
     }
 }

@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.remote
+
+import dev.muntedcrocodile.filexplorer.fs.Capabilities
+import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.FileSystem
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Listing
+import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.validateName
+import java.io.InputStream
+import java.io.OutputStream
+
+/** [FileSystem] for [Location.Remote]: SFTP, SMB 3 and WebDAV through a shared [SessionPool]. */
+class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
+    override fun handles(location: Location) = location is Location.Remote
+
+    private fun remote(location: Location): Location.Remote =
+        location as? Location.Remote ?: throw FsException(FsError.INVALID, "Not a remote location")
+
+    private fun path(location: Location) = RemotePaths.normalize(remote(location).path)
+
+    private fun at(base: Location.Remote, path: String) = Location.Remote(base.connectionId, path, base.label)
+
+    private fun entry(base: Location.Remote, s: RemoteStat) = Entry(
+        location = at(base, s.path), name = if (s.path == "/") base.name else s.name, type = s.type,
+        size = s.size, modified = s.modified, mode = s.mode, links = s.links, uid = s.uid, gid = s.gid,
+        linkTarget = s.linkTarget, targetType = s.targetType, accessed = s.accessed, changed = s.changed,
+        mimeType = s.mimeType,
+    )
+
+    override fun list(dir: Location): Listing {
+        val r = remote(dir)
+        val items = pool.use(r.connectionId) { it.list(path(r)) }
+        return Listing(items.map { entry(r, it) })
+    }
+
+    override fun stat(location: Location): Entry {
+        val r = remote(location)
+        return entry(r, pool.use(r.connectionId) { it.stat(path(r)) })
+    }
+
+    override fun parent(location: Location): Location? {
+        val r = remote(location)
+        return RemotePaths.parent(RemotePaths.normalize(r.path))?.let { at(r, it) }
+    }
+
+    override fun child(dir: Location, name: String): Location {
+        validateName(name)
+        val r = remote(dir)
+        return at(r, RemotePaths.join(RemotePaths.normalize(r.path), name))
+    }
+
+    override fun capabilities(location: Location): Capabilities {
+        val r = remote(location)
+        return try {
+            pool.use(r.connectionId) { it.capabilities() }
+        } catch (e: FsException) {
+            Capabilities(note = "Not connected: ${e.userMessage}")
+        }
+    }
+
+    override fun openInput(location: Location, offset: Long): InputStream {
+        val r = remote(location)
+        return pool.input(r.connectionId, retry = true) { it.openInput(path(r), offset) }
+    }
+
+    override fun openOutput(location: Location): OutputStream {
+        val r = remote(location)
+        return pool.output(r.connectionId) { it.openOutput(path(r), append = false) }
+    }
+
+    override fun openAppend(location: Location): OutputStream {
+        val r = remote(location)
+        return pool.output(r.connectionId) { it.openOutput(path(r), append = true) }
+    }
+
+    override fun createDirectory(dir: Location, name: String): Location {
+        val target = child(dir, name) as Location.Remote
+        pool.use(target.connectionId, retry = false) { it.mkdir(target.path) }
+        return target
+    }
+
+    override fun createFile(dir: Location, name: String): Location {
+        val target = child(dir, name) as Location.Remote
+        pool.use(target.connectionId, retry = false) { it.createFile(target.path) }
+        return target
+    }
+
+    override fun delete(location: Location) {
+        val r = remote(location)
+        pool.use(r.connectionId, retry = false) { it.delete(path(r)) }
+    }
+
+    override fun rename(location: Location, newName: String): Location {
+        val r = remote(location)
+        val parent = parent(r) ?: throw FsException(FsError.INVALID, "The connection's root folder cannot be renamed")
+        val target = child(parent, newName) as Location.Remote
+        pool.use(r.connectionId, retry = false) { it.rename(path(r), target.path) }
+        return target
+    }
+
+    override fun move(location: Location, newParent: Location, newName: String): Location? {
+        val r = remote(location)
+        if (newParent !is Location.Remote || newParent.connectionId != r.connectionId) return null
+        val target = child(newParent, newName) as Location.Remote
+        val from = path(r)
+        if (target.path == from || target.path.startsWith("$from/")) throw FsException(FsError.INVALID, "A folder cannot be moved into itself")
+        pool.use(r.connectionId, retry = false) { it.rename(from, target.path) }
+        return target
+    }
+
+    /** Copies a file on the server without downloading it; null when the server cannot (caller copies). */
+    fun serverCopy(location: Location, newParent: Location, newName: String): Location? {
+        val r = remote(location)
+        if (newParent !is Location.Remote || newParent.connectionId != r.connectionId) return null
+        val target = child(newParent, newName) as Location.Remote
+        return if (pool.use(r.connectionId, retry = false) { it.copy(path(r), target.path) }) target else null
+    }
+
+    override fun setModified(location: Location, millis: Long): Boolean {
+        val r = remote(location)
+        return pool.use(r.connectionId, retry = false) { it.setModified(path(r), millis) }
+    }
+
+    override fun setMode(location: Location, mode: Int) {
+        val r = remote(location)
+        pool.use(r.connectionId, retry = false) { it.setMode(path(r), mode) }
+    }
+
+    override fun setOwner(location: Location, uid: Int?, gid: Int?) {
+        val r = remote(location)
+        pool.use(r.connectionId, retry = false) { it.setOwner(path(r), uid, gid) }
+    }
+
+    override fun createSymlink(dir: Location, name: String, target: String): Location {
+        val link = child(dir, name) as Location.Remote
+        pool.use(link.connectionId, retry = false) { it.symlink(link.path, target) }
+        return link
+    }
+
+    override fun createHardLink(dir: Location, name: String, existing: Location): Location {
+        val link = child(dir, name) as Location.Remote
+        val src = remote(existing)
+        if (src.connectionId != link.connectionId) throw FsException(FsError.UNSUPPORTED, "Hard links must stay on the same server")
+        pool.use(link.connectionId, retry = false) { it.hardlink(path(src), link.path) }
+        return link
+    }
+
+    override fun replaceContents(location: Location, write: (OutputStream) -> Unit): Boolean {
+        val r = remote(location)
+        return pool.use(r.connectionId, retry = false) { it.replaceContents(path(r), write) }
+    }
+}

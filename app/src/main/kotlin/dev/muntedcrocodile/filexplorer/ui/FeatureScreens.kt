@@ -21,15 +21,23 @@ object FeatureScreens {
     fun Editor(location: Location, onClose: () -> Unit) = Placeholder("Editor", "The editor is being integrated.", onClose)
 
     @Composable
-    fun Connections(onClose: () -> Unit) = Placeholder("Connections", "Remote connections are being integrated.", onClose)
+    fun Connections(onClose: () -> Unit) {
+        dev.muntedcrocodile.filexplorer.remote.ConnectionsScreen(onOpen = { loc ->
+            onClose()
+            val tab = Workspace.state.value.activeTab
+            if (tab != null) Workspace.navigate(tab.id, loc) else Workspace.openTab(loc)
+        }, onClose = onClose)
+    }
 
     @Composable
     fun Drafts(onClose: () -> Unit) = Placeholder("Recovery drafts", "Drafts are being integrated.", onClose)
 
     @Composable
-    fun GlobalHosts() {}
+    fun GlobalHosts() { dev.muntedcrocodile.filexplorer.remote.RemotePromptHost() }
 
-    fun terminalAvailable(location: Location?): Boolean = false
+    /** Remote (SSH) terminals; local ones are handled by [Integration.shellDirectory]. */
+    fun terminalAvailable(location: Location?): Boolean =
+        location is Location.Remote && dev.muntedcrocodile.filexplorer.remote.Remote.shellAvailability(location.connectionId) != false
 
     /** One-line shell status for the tabs drawer. */
     fun terminalState(tabId: String): String? {
@@ -39,7 +47,13 @@ object FeatureScreens {
 
     @Composable
     fun Terminal(tabId: String, location: Location) {
-        val (dir, reason) = Integration.shellDirectory(location)
+        if (location is Location.Remote && terminalAvailable(location)) {
+            dev.muntedcrocodile.filexplorer.terminal.SshTerminalPane(tabId, location, Modifier.fillMaxSize())
+            return
+        }
+        val (dir, reason) = if (location is Location.Remote)
+            null to (dev.muntedcrocodile.filexplorer.remote.Remote.shellUnavailableReason(location.connectionId) ?: "No terminal for this connection")
+            else Integration.shellDirectory(location)
         if (dir == null) {
             // Never show another location's interpreter here; a shell started earlier keeps running.
             Column(Modifier.fillMaxSize().background(Fx.bg).padding(12.dp)) {
@@ -65,7 +79,7 @@ object FeatureScreens {
         Workspace.navigationListeners += { tabId, location ->
             if (location is Location.Local) main.post { TerminalRegistry.get(tabId)?.requestCd(location.path) }
         }
-        Workspace.closeListeners += { tabId -> main.post { TerminalRegistry.close(tabId) } }
+        Workspace.closeListeners += { tabId -> main.post { TerminalRegistry.close(tabId); dev.muntedcrocodile.filexplorer.terminal.SshSessions.close(tabId) } }
     }
 
     @Composable

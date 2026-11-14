@@ -1,0 +1,352 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.remote
+
+import dev.muntedcrocodile.filexplorer.fs.Capabilities
+import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
+import okhttp3.HttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okio.BufferedSink
+import okio.Pipe
+import okio.buffer
+import java.io.ByteArrayInputStream
+import java.io.FilterInputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.URI
+import java.security.KeyStore
+import java.security.cert.CertPathValidatorException
+import java.security.cert.CertificateException
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLPeerUnverifiedException
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
+
+/** WebDAV over HTTPS. Paths are relative to the connection's server folder ("/" = that folder). */
+class WebDavSession private constructor(
+    private val conn: Connection,
+    private val http: OkHttpClient,
+    private val base: HttpUrl,
+    val auth: HttpAuth,
+) : ProtocolSession {
+    @Volatile private var closed = false
+
+    companion object {
+        private val XML = "application/xml; charset=utf-8".toMediaType()
+        private val OCTETS = "application/octet-stream".toMediaType()
+
+        fun baseUrl(conn: Connection): HttpUrl {
+            val b = HttpUrl.Builder().scheme("https").host(conn.host.removePrefix("[").removeSuffix("]")).port(conn.port)
+            RemotePaths.normalize(conn.basePath).split('/').filter { it.isNotEmpty() }.forEach { b.addPathSegment(it) }
+            return b.build()
+        }
+
+        /** The platform trust store, plus [caPem] (if given) trusted for this connection only. */
+        fun trustManager(caPem: String): X509TrustManager {
+            val system = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+                .apply { init(null as KeyStore?) }.trustManagers.filterIsInstance<X509TrustManager>().first()
+            if (caPem.isBlank()) return system
+            val certs = try {
+                CertificateFactory.getInstance("X.509").generateCertificates(ByteArrayInputStream(caPem.trim().toByteArray())).filterIsInstance<X509Certificate>()
+            } catch (e: Exception) {
+                throw FsException(FsError.INVALID, "The private certificate authority could not be read. Paste a PEM certificate (-----BEGIN CERTIFICATE-----).", e)
+            }
+            if (certs.isEmpty()) throw FsException(FsError.INVALID, "No certificate was found in the private certificate authority field.")
+            val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply { load(null, null) }
+            certs.forEachIndexed { i, c -> ks.setCertificateEntry("private-ca-$i", c) }
+            val private = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+                .apply { init(ks) }.trustManagers.filterIsInstance<X509TrustManager>().first()
+            return object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) = system.checkClientTrusted(chain, authType)
+                override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
+                    try {
+                        system.checkServerTrusted(chain, authType)
+                    } catch (e: CertificateException) {
+                        try { private.checkServerTrusted(chain, authType) } catch (_: CertificateException) { throw e }
+                    }
+                }
+                override fun getAcceptedIssuers(): Array<X509Certificate> = system.acceptedIssuers + private.acceptedIssuers
+            }
+        }
+
+        fun open(conn: Connection, creds: RemoteCredentials): WebDavSession {
+            val tm = trustManager(conn.caCertificatePem)
+            val ssl = SSLContext.getInstance("TLS").apply { init(null, arrayOf(tm), null) }
+            val base = baseUrl(conn)
+            var attempt = 0
+            while (true) {
+                val pw = creds.password(conn, retry = attempt > 0)
+                val auth = HttpAuth(conn.username, pw, base.host, base.port)
+                val http = OkHttpClient.Builder()
+                    .sslSocketFactory(ssl.socketFactory, tm)
+                    .authenticator(auth)
+                    .addNetworkInterceptor(auth)
+                    .followSslRedirects(false)
+                    .connectTimeout(15, TimeUnit.SECONDS)
+                    .readTimeout(60, TimeUnit.SECONDS)
+                    .writeTimeout(60, TimeUnit.SECONDS)
+                    .build()
+                val s = WebDavSession(conn, http, base, auth)
+                try {
+                    s.stat("/").also { if (it.type != EntryType.DIRECTORY) throw FsException(FsError.NOT_DIRECTORY, "The server folder ${conn.basePath} is not a WebDAV folder") }
+                    return s
+                } catch (e: FsException) {
+                    s.close()
+                    if (e.error == FsError.AUTH && e.cause is HttpStatus) {
+                        creds.rejected(conn, password = true)
+                        if (++attempt < 3) continue
+                        throw FsException(FsError.AUTH, "The server did not accept the user name or password.", e)
+                    }
+                    throw e
+                }
+            }
+        }
+    }
+
+    /** Carries an HTTP status as a cause, for diagnostics without bodies or headers. */
+    class HttpStatus(val code: Int) : IOException("HTTP $code")
+
+    override val alive: Boolean get() = !closed
+
+    // ---- URLs and errors ----
+
+    fun url(path: String, collection: Boolean = false): HttpUrl {
+        val b = base.newBuilder()
+        RemotePaths.normalize(path).split('/').filter { it.isNotEmpty() }.forEach { b.addPathSegment(it) }
+        if (collection) b.addPathSegment("")
+        return b.build()
+    }
+
+    private val basePath = RemotePaths.normalize(conn.basePath)
+
+    /** Maps a decoded server path back to a connection path, or null when outside the server folder. */
+    fun relative(serverPath: String): String? {
+        val p = WebDavXml.trimSlash(serverPath)
+        return when {
+            basePath == "/" -> p
+            p == basePath -> "/"
+            p.startsWith("$basePath/") -> p.removePrefix(basePath)
+            else -> null
+        }
+    }
+
+    private fun statusError(code: Int, path: String, op: String): FsException {
+        val (err, msg) = when (code) {
+            401 -> FsError.AUTH to "The server did not accept the user name or password"
+            403 -> FsError.ACCESS_DENIED to "Permission denied: $path"
+            404, 410 -> FsError.NOT_FOUND to "Not found: $path"
+            405 -> if (op == "MKCOL") FsError.EXISTS to "Already exists: $path" else FsError.UNSUPPORTED to "The server does not allow this here: $path"
+            409 -> FsError.NOT_FOUND to "The containing folder does not exist: $path"
+            412 -> FsError.EXISTS to "Something named \"${RemotePaths.name(path)}\" already exists here"
+            423 -> FsError.ACCESS_DENIED to "The item is locked on the server: $path"
+            507 -> FsError.IO to "The server is out of space"
+            else -> FsError.IO to "The server refused the operation on $path (HTTP $code)"
+        }
+        return FsException(err, msg, HttpStatus(code))
+    }
+
+    private fun networkError(path: String, e: Throwable): FsException {
+        if (e is FsException) return e
+        // OkHttp reports the first failed route (e.g. IPv6 refused) and attaches the others as suppressed.
+        val chain = (listOf(e) + e.suppressed).flatMap { generateSequence(it) { c -> c.cause }.toList() }
+        if (chain.any { it is javax.net.ssl.SSLException }) {
+            val text = chain.joinToString(" ") { it.message ?: "" }
+            return when {
+                chain.any { it is SSLPeerUnverifiedException } || text.contains("hostname", true) || text.contains("subject alternative", true) ->
+                    FsException(FsError.AUTH, "The server's certificate does not match the address ${conn.host}.", e)
+                chain.any { it is CertificateException || it is java.security.cert.CertPathValidatorException || it is java.security.cert.CertPathBuilderException } ||
+                    text.contains("trust anchor", true) || text.contains("PKIX", false) || text.contains("certification path", true) ->
+                    FsException(FsError.AUTH, "The server's certificate is not trusted. If the server uses a private certificate authority, add that authority's certificate to this connection.", e)
+                else -> FsException(FsError.DISCONNECTED, "A secure connection to ${conn.host} could not be set up.", e)
+            }
+        }
+        val mapped = Ssh.networkError(conn, e)
+        return if (mapped.error == FsError.DISCONNECTED && e is IOException && e !is java.net.ConnectException && e !is java.net.UnknownHostException && e !is java.net.SocketTimeoutException)
+            FsException(FsError.DISCONNECTED, "The connection to ${conn.host} failed while working on $path.", e)
+        else mapped
+    }
+
+    private fun execute(req: Request, path: String): Response {
+        if (closed) throw FsException(FsError.DISCONNECTED, "The connection was closed")
+        return try { http.newCall(req).execute() } catch (e: Exception) { throw networkError(path, e) }
+    }
+
+    private inline fun <T> call(req: Request, path: String, block: (Response) -> T): T = execute(req, path).use(block)
+
+    // ---- PROPFIND ----
+
+    private fun propfind(path: String, depth: Int): List<Pair<String, DavResource>> {
+        val u = url(path)
+        val req = Request.Builder().url(u).header("Depth", depth.toString())
+            .method("PROPFIND", WebDavXml.PROPFIND_BODY.toRequestBody(XML)).build()
+        return call(req, path) { r ->
+            if (r.code != 207) throw statusError(r.code, path, "PROPFIND")
+            val body = r.body.byteStream()
+            val list = try { WebDavXml.parseMultistatus(body, r.request.url.toString()) } catch (e: Exception) {
+                throw FsException(FsError.IO, "The server sent a folder listing that could not be read", e)
+            }
+            list.mapNotNull { res -> relative(res.serverPath)?.let { it to res } }
+        }
+    }
+
+    private fun toStat(path: String, r: DavResource) = RemoteStat(
+        path = path, name = if (path == "/") "/" else RemotePaths.name(path),
+        type = if (r.collection) EntryType.DIRECTORY else EntryType.FILE,
+        size = if (r.collection) null else r.size, modified = r.modified, etag = r.etag,
+        mimeType = if (r.collection) null else r.contentType,
+    )
+
+    override fun stat(path: String): RemoteStat {
+        val p = RemotePaths.normalize(path)
+        val items = propfind(p, 0)
+        val self = items.firstOrNull { it.first == p } ?: items.firstOrNull()
+            ?: throw FsException(FsError.NOT_FOUND, "Not found: $p")
+        return toStat(p, self.second)
+    }
+
+    override fun list(path: String): List<RemoteStat> {
+        val p = RemotePaths.normalize(path)
+        val items = propfind(p, 1)
+        val self = items.firstOrNull { it.first == p }
+        if (self != null && !self.second.collection) throw FsException(FsError.NOT_DIRECTORY, "Not a folder: $p")
+        return items.filter { it.first != p && RemotePaths.parent(it.first) == p }.map { toStat(it.first, it.second) }
+    }
+
+    // ---- content ----
+
+    override fun openInput(path: String, offset: Long): InputStream {
+        val st = stat(path)
+        if (st.type == EntryType.DIRECTORY) throw FsException(FsError.IS_DIRECTORY, "Is a folder: $path")
+        val b = Request.Builder().url(url(path)).get()
+        if (offset > 0) b.header("Range", "bytes=$offset-")
+        val r = execute(b.build(), path)
+        when {
+            r.code == 206 && offset > 0 -> {}
+            r.code == 416 && offset > 0 && st.size == offset -> { r.close(); return ByteArrayInputStream(ByteArray(0)) }
+            r.code == 200 -> {}
+            else -> { r.close(); throw statusError(r.code, path, "GET") }
+        }
+        val stream = r.body.byteStream()
+        if (r.code == 200 && offset > 0) {
+            // The server ignored the range: skip to the offset ourselves.
+            var left = offset
+            while (left > 0) {
+                val n = stream.skip(left)
+                if (n <= 0) { if (stream.read() < 0) break else left-- } else left -= n
+            }
+        }
+        return object : FilterInputStream(stream) {
+            override fun close() { try { super.close() } finally { r.close() } }
+        }
+    }
+
+    override fun openOutput(path: String, append: Boolean): OutputStream {
+        if (append) throw FsException(FsError.UNSUPPORTED, "WebDAV uploads cannot be resumed; the file is sent again from the start")
+        val pipe = Pipe(256 * 1024)
+        val body = object : RequestBody() {
+            override fun contentType() = OCTETS
+            override fun isOneShot() = true
+            override fun writeTo(sink: BufferedSink) { sink.writeAll(pipe.source) }
+        }
+        val req = Request.Builder().url(url(path)).put(body).build()
+        val result = CompletableFuture<Int>()
+        val worker = Thread({
+            try {
+                execute(req, path).use { result.complete(it.code) }
+            } catch (e: Throwable) {
+                result.completeExceptionally(e)
+            } finally {
+                pipe.cancel() // unblock a writer if the server stopped reading early
+            }
+        }, "webdav-put")
+        worker.isDaemon = true
+        worker.start()
+        val sink = pipe.sink.buffer()
+        return object : OutputStream() {
+            var closed = false
+            private fun failure(e: Throwable): Throwable {
+                if (result.isDone) return runCatching { result.get(); e }.getOrElse { (it as? ExecutionException)?.cause ?: it }
+                return networkError(path, e)
+            }
+            override fun write(b: Int) { write(byteArrayOf(b.toByte()), 0, 1) }
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                try { sink.write(b, off, len) } catch (e: IOException) { throw failure(e) }
+            }
+            override fun flush() { try { sink.emit() } catch (e: IOException) { throw failure(e) } }
+            override fun close() {
+                if (closed) return
+                closed = true
+                try { sink.close() } catch (e: IOException) { if (!result.isDone) throw failure(e) }
+                val code = try { result.get() } catch (e: ExecutionException) { throw e.cause ?: e }
+                if (code !in 200..299) throw statusError(code, path, "PUT")
+            }
+        }
+    }
+
+    override fun mkdir(path: String) {
+        call(Request.Builder().url(url(path, collection = true)).method("MKCOL", null).build(), path) { r ->
+            if (r.code != 201 && r.code !in 200..299) throw statusError(r.code, path, "MKCOL")
+        }
+    }
+
+    override fun createFile(path: String) {
+        val req = Request.Builder().url(url(path)).header("If-None-Match", "*").put(ByteArray(0).toRequestBody(OCTETS)).build()
+        call(req, path) { r -> if (r.code !in 200..299) throw statusError(r.code, path, "PUT") }
+    }
+
+    override fun delete(path: String) {
+        if (RemotePaths.normalize(path) == "/") throw FsException(FsError.INVALID, "The server folder itself cannot be deleted")
+        val st = stat(path)
+        if (st.type == EntryType.DIRECTORY && list(path).isNotEmpty()) throw FsException(FsError.NOT_EMPTY, "Folder is not empty: $path")
+        val req = Request.Builder().url(url(path, st.type == EntryType.DIRECTORY)).delete().build()
+        call(req, path) { r -> if (r.code !in 200..299) throw statusError(r.code, path, "DELETE") }
+    }
+
+    private fun transfer(method: String, from: String, to: String) {
+        val st = stat(from)
+        val dir = st.type == EntryType.DIRECTORY
+        val req = Request.Builder().url(url(from, dir)).method(method, null)
+            .header("Destination", url(to, dir).toString()).header("Overwrite", "F")
+            .header("Depth", if (method == "COPY" && !dir) "0" else "infinity").build()
+        call(req, to) { r -> if (r.code !in 200..299) throw statusError(r.code, to, method) }
+    }
+
+    override fun rename(from: String, to: String) {
+        if (RemotePaths.normalize(from) == "/") throw FsException(FsError.INVALID, "The server folder itself cannot be renamed")
+        transfer("MOVE", from, to)
+    }
+
+    /** Server-side copy of a single file (never a folder tree). */
+    override fun copy(from: String, to: String): Boolean {
+        if (stat(from).type == EntryType.DIRECTORY) return false
+        transfer("COPY", from, to)
+        return true
+    }
+
+    override fun capabilities() = Capabilities(
+        write = true, rename = true, chmod = false, chown = false, symlink = false, hardlink = false,
+        setModified = false, atomicReplace = false, nativeMove = true, localShell = false,
+        note = "Web folder (WebDAV): no permissions, ownership, links or changing dates; uploads restart instead of resuming; no terminal",
+    )
+
+    override fun close() {
+        closed = true
+        runCatching { http.connectionPool.evictAll() }
+    }
+
+    /** For tests: hrefs resolve against this. */
+    internal fun baseUri(): URI = base.toUri()
+}

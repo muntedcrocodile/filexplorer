@@ -132,7 +132,7 @@ private fun RequestNotificationPermissionOnce() {
 private object NotificationAsk { var asked = false }
 
 /** TerminalView above the extra-key strip, wired together. */
-private class TerminalWorkspace(context: Context) : LinearLayout(context) {
+internal class TerminalWorkspace(context: Context) : LinearLayout(context) {
     val terminal = TerminalView(context)
     val keys = ExtraKeysView(context)
 

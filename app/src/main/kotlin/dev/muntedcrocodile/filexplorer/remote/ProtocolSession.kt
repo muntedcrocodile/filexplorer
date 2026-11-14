@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.remote
+
+import dev.muntedcrocodile.filexplorer.fs.Capabilities
+import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
+import java.io.Closeable
+import java.io.InputStream
+import java.io.OutputStream
+
+/** Metadata as one protocol reported it. Null = not reported. */
+data class RemoteStat(
+    /** Connection-relative absolute path. */
+    val path: String,
+    val name: String,
+    val type: EntryType,
+    val size: Long? = null,
+    val modified: Long? = null,
+    val accessed: Long? = null,
+    val changed: Long? = null,
+    val mode: Int? = null,
+    val uid: Int? = null,
+    val gid: Int? = null,
+    val links: Long? = null,
+    val linkTarget: String? = null,
+    val targetType: EntryType? = null,
+    val etag: String? = null,
+    val mimeType: String? = null,
+)
+
+/**
+ * One live, authenticated connection speaking a single protocol. Paths are connection-relative
+ * absolute paths ("/" = connection root). Methods block and throw [FsException].
+ */
+interface ProtocolSession : Closeable {
+    val alive: Boolean
+    fun list(path: String): List<RemoteStat>
+    fun stat(path: String): RemoteStat
+    fun openInput(path: String, offset: Long): InputStream
+    /** [append] = continue an existing file at its current end (resume). */
+    fun openOutput(path: String, append: Boolean): OutputStream
+    fun mkdir(path: String)
+    /** Creates an empty file; fails with EXISTS when something is already there. */
+    fun createFile(path: String)
+    /** Deletes a file, link or empty folder. Never recursive. */
+    fun delete(path: String)
+    /** Renames/moves within this connection; refuses to replace an existing target. */
+    fun rename(from: String, to: String)
+    fun capabilities(): Capabilities
+
+    fun setModified(path: String, millis: Long): Boolean = false
+    fun setMode(path: String, mode: Int): Unit = throw FsException(FsError.UNSUPPORTED, "This kind of server has no Unix permissions")
+    fun setOwner(path: String, uid: Int?, gid: Int?): Unit = throw FsException(FsError.UNSUPPORTED, "This kind of server has no Unix ownership")
+    fun symlink(path: String, target: String): Unit = throw FsException(FsError.UNSUPPORTED, "This kind of server has no symbolic links")
+    fun hardlink(existing: String, path: String): Unit = throw FsException(FsError.UNSUPPORTED, "This server cannot create hard links")
+    /** Server-side copy without downloading; false when the protocol cannot. */
+    fun copy(from: String, to: String): Boolean = false
+
+    /** Replaces file contents; true when the replacement was atomic. */
+    fun replaceContents(path: String, write: (OutputStream) -> Unit): Boolean {
+        openOutput(path, append = false).use(write)
+        return false
+    }
+}
+
+internal fun exists(error: FsError, path: String): Nothing = throw FsException(error, when (error) {
+    FsError.EXISTS -> "Something named \"${RemotePaths.name(path)}\" already exists here"
+    else -> path
+})

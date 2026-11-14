@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.remote
+
+import com.hierynomus.msdtyp.AccessMask
+import com.hierynomus.msdtyp.FileTime
+import com.hierynomus.mserref.NtStatus
+import com.hierynomus.msfscc.FileAttributes
+import com.hierynomus.msfscc.fileinformation.FileBasicInformation
+import com.hierynomus.mssmb2.SMB2CreateDisposition
+import com.hierynomus.mssmb2.SMB2CreateOptions
+import com.hierynomus.mssmb2.SMB2Dialect
+import com.hierynomus.mssmb2.SMB2ShareAccess
+import com.hierynomus.mssmb2.SMBApiException
+import com.hierynomus.security.bc.BCSecurityProvider
+import com.hierynomus.smbj.SMBClient
+import com.hierynomus.smbj.SmbConfig
+import com.hierynomus.smbj.auth.AuthenticationContext
+import com.hierynomus.smbj.connection.Connection as SmbConnection
+import com.hierynomus.smbj.session.Session
+import com.hierynomus.smbj.share.DiskShare
+import com.hierynomus.smbj.share.File as SmbFile
+import dev.muntedcrocodile.filexplorer.fs.Capabilities
+import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.EnumSet
+import java.util.concurrent.TimeUnit
+
+/** SMB 3.x share access through smbj. Paths are share-relative ("/" = share root). */
+class SmbSession private constructor(
+    private val conn: Connection,
+    private val client: SMBClient,
+    private val connection: SmbConnection,
+    private val session: Session,
+    private val share: DiskShare,
+) : ProtocolSession {
+
+    companion object {
+        private const val CHUNK = 1 shl 20
+
+        fun open(conn: Connection, creds: RemoteCredentials): SmbSession {
+            Ssh.ensureCrypto()
+            val config = SmbConfig.builder()
+                .withSecurityProvider(BCSecurityProvider())
+                .withDialects(SMB2Dialect.SMB_3_1_1, SMB2Dialect.SMB_3_0_2, SMB2Dialect.SMB_3_0)
+                .withSigningRequired(conn.smbRequireSigning)
+                .withEncryptData(true) // encrypt whenever the server supports it; "require" is enforced below
+                .withTimeout(30, TimeUnit.SECONDS)
+                .withSoTimeout(90, TimeUnit.SECONDS)
+                .build()
+            val client = SMBClient(config)
+            val connection = try {
+                client.connect(conn.host, conn.port)
+            } catch (e: Exception) {
+                runCatching { client.close() }
+                throw Ssh.networkError(conn, e)
+            }
+            try {
+                if (conn.smbRequireEncryption && !connection.negotiatedProtocol.dialect.isSmb3x) {
+                    throw FsException(FsError.UNSUPPORTED, "The server does not support encrypted SMB 3 connections")
+                }
+                var attempt = 0
+                var authenticated: Session? = null
+                while (authenticated == null) {
+                    val pw = creds.password(conn, retry = attempt > 0)
+                    try {
+                        authenticated = connection.authenticate(AuthenticationContext(conn.username, pw.toCharArray(), conn.domain.ifBlank { null }))
+                    } catch (e: SMBApiException) {
+                        if (e.status == NtStatus.STATUS_ACCESS_DENIED) {
+                            throw FsException(FsError.AUTH, "The server refused the sign-in for this account. It may require security settings this connection does not meet.", e)
+                        }
+                        if (e.status == NtStatus.STATUS_LOGON_FAILURE) {
+                            creds.rejected(conn, password = true)
+                            if (++attempt >= 3) throw FsException(FsError.AUTH, "The server did not accept the user name or password.", e)
+                        } else throw e
+                    }
+                }
+                val session: Session = authenticated
+                if (conn.smbRequireEncryption && !session.shouldEncryptData()) {
+                    runCatching { session.close() }
+                    throw FsException(FsError.UNSUPPORTED, "The server does not offer encryption, and this connection requires it.")
+                }
+                if (session.isGuest || session.isAnonymous) {
+                    runCatching { session.close() }
+                    throw FsException(FsError.AUTH, "The server signed you in as a guest instead of your account. Guest access is not used.")
+                }
+                val share = try {
+                    session.connectShare(conn.share)
+                } catch (e: SMBApiException) {
+                    if (e.status == NtStatus.STATUS_BAD_NETWORK_NAME) throw FsException(FsError.NOT_FOUND, "The share \"${conn.share}\" does not exist on ${conn.host}.", e)
+                    throw e
+                }
+                if (share !is DiskShare) {
+                    runCatching { share.close() }
+                    throw FsException(FsError.UNSUPPORTED, "\"${conn.share}\" is not a file share.")
+                }
+                return SmbSession(conn, client, connection, session, share)
+            } catch (e: Throwable) {
+                runCatching { connection.close(true) }
+                runCatching { client.close() }
+                if (e is FsException) throw e
+                if (e is SMBApiException) throw smbError("/", e)
+                throw Ssh.networkError(conn, e)
+            }
+        }
+
+        fun smbError(path: String, e: Throwable): FsException {
+            if (e is FsException) return e
+            if (e !is SMBApiException) {
+                return FsException(FsError.DISCONNECTED, "The connection to the file share was lost while working on $path.", e)
+            }
+            val (err, msg) = when (e.status) {
+                NtStatus.STATUS_OBJECT_NAME_NOT_FOUND, NtStatus.STATUS_OBJECT_PATH_NOT_FOUND, NtStatus.STATUS_NOT_FOUND,
+                NtStatus.STATUS_NO_SUCH_FILE, NtStatus.STATUS_BAD_NETWORK_NAME -> FsError.NOT_FOUND to "Not found: $path"
+                NtStatus.STATUS_ACCESS_DENIED -> FsError.ACCESS_DENIED to "Permission denied: $path"
+                NtStatus.STATUS_OBJECT_NAME_COLLISION -> FsError.EXISTS to "Already exists: $path"
+                NtStatus.STATUS_DIRECTORY_NOT_EMPTY -> FsError.NOT_EMPTY to "Folder is not empty: $path"
+                NtStatus.STATUS_NOT_A_DIRECTORY -> FsError.NOT_DIRECTORY to "Not a folder: $path"
+                NtStatus.STATUS_FILE_IS_A_DIRECTORY -> FsError.IS_DIRECTORY to "Is a folder: $path"
+                NtStatus.STATUS_LOGON_FAILURE -> FsError.AUTH to "The server did not accept the sign-in"
+                NtStatus.STATUS_SHARING_VIOLATION -> FsError.IO to "The file is in use on the server: $path"
+                NtStatus.STATUS_DISK_FULL -> FsError.IO to "The server is out of space"
+                NtStatus.STATUS_NETWORK_SESSION_EXPIRED, NtStatus.STATUS_USER_SESSION_DELETED -> FsError.DISCONNECTED to "The server ended the session"
+                else -> FsError.IO to "The server refused the operation on $path (${e.status})"
+            }
+            return FsException(err, msg, e)
+        }
+
+        fun smbPath(path: String): String = RemotePaths.normalize(path).removePrefix("/").replace('/', '\\')
+    }
+
+    override val alive: Boolean get() = connection.isConnected && share.isConnected
+
+    private inline fun <T> run(path: String, block: () -> T): T = try {
+        block()
+    } catch (e: FsException) {
+        throw e
+    } catch (e: Exception) {
+        throw smbError(path, e)
+    }
+
+    private fun isDir(attrs: Long) = attrs and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value != 0L
+
+    private fun millis(t: FileTime?): Long? = t?.takeIf { it.windowsTimeStamp > 0 }?.toEpochMillis()
+
+    override fun list(path: String): List<RemoteStat> = run(path) {
+        share.list(smbPath(path)).filter { it.fileName != "." && it.fileName != ".." }.map {
+            val dir = isDir(it.fileAttributes)
+            RemoteStat(
+                path = RemotePaths.join(path, it.fileName), name = it.fileName,
+                type = if (dir) EntryType.DIRECTORY else EntryType.FILE,
+                size = if (dir) null else it.endOfFile,
+                modified = millis(it.lastWriteTime), accessed = millis(it.lastAccessTime), changed = millis(it.changeTime),
+            )
+        }
+    }
+
+    override fun stat(path: String): RemoteStat = run(path) {
+        val info = share.getFileInformation(smbPath(path))
+        val dir = info.standardInformation.isDirectory
+        RemoteStat(
+            path = path, name = if (path == "/") "/" else RemotePaths.name(path),
+            type = if (dir) EntryType.DIRECTORY else EntryType.FILE,
+            size = if (dir) null else info.standardInformation.endOfFile,
+            modified = millis(info.basicInformation.lastWriteTime), accessed = millis(info.basicInformation.lastAccessTime),
+            changed = millis(info.basicInformation.changeTime), links = info.standardInformation.numberOfLinks,
+        )
+    }
+
+    private fun openFile(path: String, access: Set<AccessMask>, disposition: SMB2CreateDisposition): SmbFile =
+        share.openFile(smbPath(path), access, null, SMB2ShareAccess.ALL, disposition, EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE))
+
+    override fun openInput(path: String, offset: Long): InputStream = run(path) {
+        val f = openFile(path, EnumSet.of(AccessMask.GENERIC_READ), SMB2CreateDisposition.FILE_OPEN)
+        object : InputStream() {
+            var pos = offset
+            val one = ByteArray(1)
+            override fun read(): Int = if (read(one, 0, 1) <= 0) -1 else one[0].toInt() and 0xff
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (len == 0) return 0
+                val n = try { f.read(b, pos, off, minOf(len, CHUNK)) } catch (e: Exception) { throw smbError(path, e) }
+                if (n <= 0) return -1
+                pos += n
+                return n
+            }
+            override fun close() { runCatching { f.close() } }
+        }
+    }
+
+    override fun openOutput(path: String, append: Boolean): OutputStream = run(path) {
+        val f = openFile(path, EnumSet.of(AccessMask.GENERIC_WRITE, AccessMask.GENERIC_READ),
+            if (append) SMB2CreateDisposition.FILE_OPEN else SMB2CreateDisposition.FILE_OVERWRITE_IF)
+        val start = if (append) f.fileInformation.standardInformation.endOfFile else 0L
+        object : OutputStream() {
+            var pos = start
+            val buf = ByteArray(CHUNK)
+            var fill = 0
+            var closed = false
+            override fun write(b: Int) { write(byteArrayOf(b.toByte()), 0, 1) }
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                var o = off
+                var l = len
+                while (l > 0) {
+                    val n = minOf(l, buf.size - fill)
+                    System.arraycopy(b, o, buf, fill, n)
+                    fill += n; o += n; l -= n
+                    if (fill == buf.size) drain()
+                }
+            }
+            private fun drain() {
+                if (fill == 0) return
+                try { f.write(buf, pos, 0, fill) } catch (e: Exception) { throw smbError(path, e) }
+                pos += fill
+                fill = 0
+            }
+            override fun flush() = drain()
+            override fun close() {
+                if (closed) return
+                closed = true
+                try { drain(); f.flush() } finally { runCatching { f.close() } }
+            }
+        }
+    }
+
+    override fun mkdir(path: String) = run(path) {
+        share.mkdir(smbPath(path))
+    }
+
+    override fun createFile(path: String) = run(path) {
+        openFile(path, EnumSet.of(AccessMask.GENERIC_WRITE), SMB2CreateDisposition.FILE_CREATE).close()
+    }
+
+    override fun delete(path: String) = run(path) {
+        if (path == "/") throw FsException(FsError.INVALID, "The share's root folder cannot be deleted")
+        val info = share.getFileInformation(smbPath(path))
+        if (info.standardInformation.isDirectory) share.rmdir(smbPath(path), false) else share.rm(smbPath(path))
+    }
+
+    private fun renameEntry(from: String, to: String, replace: Boolean) {
+        val entry = share.open(smbPath(from), EnumSet.of(AccessMask.DELETE, AccessMask.FILE_READ_ATTRIBUTES), null,
+            SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN, null)
+        entry.use { it.rename(smbPath(to), replace) }
+    }
+
+    override fun rename(from: String, to: String) = run(from) {
+        if (from == "/") throw FsException(FsError.INVALID, "The share's root folder cannot be renamed")
+        renameEntry(from, to, replace = false)
+    }
+
+    override fun setModified(path: String, millis: Long): Boolean = run(path) {
+        share.setFileInformation(smbPath(path), FileBasicInformation(
+            FileBasicInformation.DONT_SET, FileBasicInformation.DONT_SET, FileTime.ofEpochMillis(millis), FileBasicInformation.DONT_SET, 0L,
+        ))
+        true
+    }
+
+    override fun replaceContents(path: String, write: (OutputStream) -> Unit): Boolean {
+        val parent = RemotePaths.parent(path) ?: throw FsException(FsError.INVALID, "Cannot replace the root folder")
+        val temp = RemotePaths.join(parent, ".${RemotePaths.name(path)}.fx-${System.nanoTime().toString(36)}.tmp")
+        try {
+            openOutput(temp, append = false).use(write)
+            run(path) { renameEntry(temp, path, replace = true) }
+            return true
+        } catch (e: Throwable) {
+            runCatching { share.rm(smbPath(temp)) }
+            throw e
+        }
+    }
+
+    override fun capabilities() = Capabilities(
+        write = true, rename = true, chmod = false, chown = false, symlink = false, hardlink = false,
+        setModified = true, atomicReplace = true, nativeMove = true, localShell = false,
+        note = "Windows file share (SMB ${connection.negotiatedProtocol.dialect.name.removePrefix("SMB_").replace('_', '.')}): " +
+            "no Unix permissions, ownership or links; no terminal",
+    )
+
+    override fun close() {
+        runCatching { share.close() }
+        runCatching { session.close() }
+        runCatching { connection.close() }
+        runCatching { client.close() }
+    }
+}
