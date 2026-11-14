@@ -249,6 +249,9 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
                     check();check(!verified)
                     if(decoded.sizeBytes!=node.member.size)reject(ArchiveCode.SOURCE_FAILED)
                     val observed=writer.sealAndClose{sourceCheckpoint();operation.check(it.toLong())}
+                    // Genuine SAME Native sealAndClose return includes actual lease
+                    // close ACK. Record it even if later source/hash checks fail.
+                    synchronized(lock){val held=writers.single{it.actual===writer};check(!held.attempted);held.attempted=true;held.closed=true}
                     if(observed.sizeBytes!=decoded.sizeBytes||observed.sha256!=decoded.sha256)reject(ArchiveCode.SOURCE_FAILED)
                     synchronized(lock){sealed[node.parts]=observed};verified=true
                 }
