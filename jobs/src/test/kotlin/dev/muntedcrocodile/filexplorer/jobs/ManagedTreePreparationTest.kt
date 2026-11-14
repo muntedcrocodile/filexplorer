@@ -320,6 +320,73 @@ class ManagedTreePreparationTest {
             Unit
         }finally{f.close()}
     }
+    @Test fun actualSourceWorkSeekDescendantSurvivesOriginalEngineClaimReadAndDurableDispositionAcrossReuse()=runBlocking {
+        val f=Fixture();f.open()
+        try {
+            val sourceMember=f.base.child("source-slot",true){}
+            val sourceOwner=Any()
+            val sourceLock=sourceMember.claimFile(".source:owner",PrivateIoFilePurpose.OWNER_LOCK){}
+            val sourceNamespace=PrivateContentNamespace.openArchive(sourceMember,sourceMember.bindStore(sourceLock,sourceOwner),sourceOwner,f.context){}
+            val source=sourceNamespace.createArchiveOutput("payload",3,1000){}
+            source.write(byteArrayOf(11,22,33));source.seal()
+            repeat(2){cycle->
+                var producer:PrivateArchiveTreeProducer?=null
+                val work=f.namespace.prepareSourceWork("owned",PrivateArchiveTreeBounds(maxNameBytes=10000,maxTotalBytes=3,
+                    deadlineNanos=System.nanoTime()+60_000_000_000L),{producer=it}){}
+                val manifest=work.run{actual->
+                    assertSame(producer,actual)
+                    var seek:OwnedPrivateSeekable?=null
+                    source.openBorrowedSeekable(PrivateSeekBounds(10,10,10,System.nanoTime()+60_000_000_000L)){
+                        seek=it;work.attachSeek(it)
+                    }.ok()
+                    seek!!.io{channel->
+                        val bytes=java.nio.ByteBuffer.allocate(3)
+                        assertEquals(3,channel.read(bytes))
+                        val writer=actual.file(actual.root,"file",3){}
+                        assertEquals(3,writer.write(bytes.array()));writer.sealAndClose{}
+                    }
+                    work.settleSeek(seek!!).ok()
+                    work.io{it.sealManifest{}.ok()}
+                }
+                assertTrue(work.snapshot().manifestAttempted)
+                assertFalse(work.snapshot().sourceJoined)
+                val metadata=manifest.entries.map{entry->ManagedTreeTargetMetadata(entry.index,null,entry.directory,
+                    EntryMetadata(),preservePosixMode=false,preserveModificationTime=false)}
+                val prepared=f.engine.prepareManagedTree(producer!!,manifest,metadata){}.ok()
+                val targetPath=Files.createDirectory(f.user.resolve("copy-$cycle"))
+                val destination=f.disk.location(targetPath);val actual=f.disk.inspect(destination).ok()
+                val request=OperationRequest.Copy(listOf(checkNotNull(prepared.snapshot().root)),destination,
+                    TransferOptions(CopyVerification.SHA256_READ_BACK,false,false),
+                    DirectoryBinding(DirectoryIdentity(destination,actual.evidence.objectToken!!)))
+                val id=f.engine.submitManagedTree(request,prepared).ok()
+                val done=withTimeout(15000){
+                    while(true){
+                        val result=f.engine.jobs().ok().single{it.id==id}
+                        if(result.state !in setOf(JobState.QUEUED,JobState.RUNNING))return@withTimeout result
+                        delay(2)
+                    };error("unreachable")
+                }
+                assertEquals(done.items.flatMap{it.failures}.toString(),JobState.COMPLETED,done.state)
+                withTimeout(5000){while(f.engine.inspectManagedTree(prepared).ok().phase!=ManagedTreePhase.SETTLED)delay(2)}
+                assertTrue(work.snapshot().claimAttempted&&work.snapshot().readAttempted)
+                val row=JournalCodec.decodeImage(f.journal.load()!!).managedTrees.single{it.ref==prepared.ref}
+                assertTrue(row.jobScopeJoined&&row.futureReadsFrozen)
+                assertEquals(ManagedReadPhase.CLOSE_CONFIRMED,row.reads.single().actual.phase)
+                assertTrue(row.reads.single().actual.eofObserved)
+                assertArrayEquals(byteArrayOf(11,22,33),Files.readAllBytes(targetPath.resolve("owned/file")))
+                f.dispose(prepared)
+                // Consumer/job joins above are separate from the source-work
+                // retirement performed by the original disposition freeze.
+                assertTrue(work.snapshot().sourceJoined)
+                assertTrue(producer!!.verifyDisposition(f.events.last().disposition) is Outcome.Success)
+                assertTrue(f.gate.inspectTreeSourceWorks().isEmpty())
+                assertArrayEquals(byteArrayOf(11,22,33),Files.readAllBytes(targetPath.resolve("owned/file")))
+            }
+            assertEquals(0,f.genericPrivateCalls)
+            source.dispose{}.ok()
+        }catch(primary:Throwable){try{f.close()}catch(cleanup:Throwable){primary.addSuppressed(cleanup)};throw primary}
+        f.close()
+    }
     /** Kept in a separate test JVM class: intentionally held source/stage bytes and
      * original native owner must survive this failed execution. No forced reset. */
     internal suspend fun interruptedScopeProof() {
