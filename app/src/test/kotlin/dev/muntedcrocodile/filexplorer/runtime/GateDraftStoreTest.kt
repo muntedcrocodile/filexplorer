@@ -40,7 +40,8 @@ class GateDraftStoreTest {
   val lease=resident.borrow(borrow,JobPolicy(),custody,{emptyList()}){}
   val files=BackendFileWorkspace(resident.registry(),lease)
   val store=GateDraftStore.open(borrow.privateDirectories.getValue("drafts")){}
-  var released=false
+  var closed=false
+  var retainedCap:PreparedManagedInput?=null
   try{
    val source="original 🐊 bytes".toByteArray();val expected=source.copyOf();var captured:OwnedEditorInput?=null
    val input=store.stageThrough(files,source){actual->
@@ -48,6 +49,7 @@ class GateDraftStoreTest {
     assertTrue(runBlocking{files.managedInputs().ok()}.isEmpty());source.fill(0)
    }
    val cap=checkNotNull(store.actualManagedInput(input))
+   retainedCap=cap
    assertEquals(input,captured!!.snapshot().input);assertEquals(EditorInputPhase.SEALED,captured!!.snapshot().phase)
    assertEquals(cap.seal.ref,input.managedRef)
    assertEquals(expected.size.toLong(),cap.seal.sizeBytes);assertEquals(input.digest.hex,cap.seal.sha256)
@@ -56,16 +58,22 @@ class GateDraftStoreTest {
    assertNull(store.actualManagedInput(input.copy()))
    try{store.validateThrough(files,input.copy());fail("Copied facts cannot validate") }catch(_:java.io.IOException){}
    assertEquals(listOf(cap.seal.ref),files.managedInputs().ok().map{it.ref})
-   resident.release(lease);released=true;owner.release(borrow.generation)
+   val review=files.reviewManagedInputDiscard(cap).ok()
+   files.discardManagedInput(review,ManagedInputDiscardChoice(java.time.Instant.EPOCH,true)).ok()
+   resident.release(lease);owner.release(borrow.generation)
    resident.quiesceWorkAndJoin().ok();resident.reconcileEffects().ok();resident.closeAndJoin().ok() // Actual managed AUX must settle BEFORE store primary
-   store.close();owner.closeAndJoin().ok()
+   store.close();owner.closeAndJoin().ok();closed=true
   }finally{
-   if(!released){resident.release(lease);owner.release(borrow.generation)}
-   resident.quiesceWorkAndJoin();resident.reconcileEffects();resident.closeAndJoin();store.close()
-   if(owner.closeAndJoin() is Outcome.Success)root.toFile().deleteRecursively()else held+=owner
+   if(closed)root.toFile().deleteRecursively()
+   else held.add(listOf(owner,store,lease,retainedCap)) // original issuer/cap graph retained on any failure
   }
  }
-
+ companion object{private val held=ArrayList<Any>()}
+}
+/** Deliberately uncertain metadata has its own forkEvery1 class. Worker exit is
+ * not logical retirement and no held bytes or root are deleted by this fixture. */
+class GateDraftStoreCloseHeldTest {
+ private fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error(failure.code.name)}
  @Test fun postEffectAuxiliaryCloseFailureRetainsActualPrimaryAndNeverRetries()=runBlocking<Unit>{
   val root=Files.createTempDirectory("gate-draft-close-fault-");val gate=PrivateIoGate.open{};val member=gate.enrollRoot(root){}
   var captured:GateDraftOpening?=null;val original=CancellationException("Before actual draft IO")
@@ -86,10 +94,9 @@ class GateDraftStoreTest {
    assertArrayEquals(DraftPersistenceCodec.encode(record),Files.readAllBytes(root.resolve("draft-${id.value}.bin")))
    assertEquals("HELD",opening.snapshot().phase);assertEquals(1,opening.snapshot().uncertain)
    repeat(2){assertTrue(opening.close() is Outcome.Failed);gate.validateStoreBinding(store.binding,store)}
-   assertEquals(1,attempts.values.max());held+=opening
+   assertEquals(1,attempts.values.max());held.add(listOf(opening,store,gate))
   }finally{
-   // Explicit owned native fixture teardown, never upgrades the held logical opening.
-   gate.closeAndJoin().ok();root.toFile().deleteRecursively()
+   held+=gate // no raw/global teardown or exit-as-retirement claim
   }
  }
  companion object{private val held=ArrayList<Any>()}

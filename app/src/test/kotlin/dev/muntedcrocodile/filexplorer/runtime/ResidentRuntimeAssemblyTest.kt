@@ -44,6 +44,10 @@ class ResidentRuntimeAssemblyTest {
     assertEquals(listOf(prepared.seal.ref),files.managedInputs().ok().map{it.ref})
     val next=files.prepareManagedInput("second generation".toByteArray()){}.ok()
     assertNotEquals(prepared.seal.ref,next.seal.ref)
+    for(originalCap in listOf(prepared,next)){
+     val review=files.reviewManagedInputDiscard(originalCap).ok()
+     files.discardManagedInput(review,ManagedInputDiscardChoice(java.time.Instant.EPOCH,true)).ok()
+    } // Original current-generation port, after the resident-lifetime assertions.
    }
    owner.shutdown().ok();capsule.closeAndJoin().ok()
    assertEquals(OwnedFileJournalPhase.CLOSED,owner.inspectJobJournalOpening()!!.phase)

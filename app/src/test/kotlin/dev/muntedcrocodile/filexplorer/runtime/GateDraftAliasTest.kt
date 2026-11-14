@@ -12,22 +12,23 @@ import java.nio.file.Files
 import java.util.UUID
 import javax.crypto.SecretKey
 
-class GateDraftAliasTest {
- private fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error(failure.code.name)}
- private fun changed(record:DraftRecord,text:String):DraftRecord {
+abstract class GateDraftAliasFixture {
+ protected fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error(failure.code.name)}
+ protected fun changed(record:DraftRecord,text:String):DraftRecord {
   val hex=java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString(""){"%02x".format(it)}
   return record.copy(text=text,contentDigest=Digest(ChecksumAlgorithm.SHA256,hex),revision=record.revision+1)
  }
- private inner class Fixture {
+ protected inner class Fixture {
   val root=Files.createTempDirectory("gate-draft-alias-")
   val keys=object:CredentialKeys{override fun create(id:String):SecretKey=error("No crypto");override fun existing(id:String):SecretKey=error("No crypto")}
-  val owner=ApplicationInfrastructure({root.resolve("runtime")},keys,privateIoRoot={root})
-  val resident=owner.residentJobs
-  lateinit var borrow:ApplicationInfrastructure.Borrow
-  lateinit var lease:ApplicationResidentJobs.Lease
-  lateinit var store:GateDraftStore
+  internal val owner=ApplicationInfrastructure({root.resolve("runtime")},keys,privateIoRoot={root})
+  internal val resident=owner.residentJobs
+  internal lateinit var borrow:ApplicationInfrastructure.Borrow
+  internal lateinit var lease:ApplicationResidentJobs.Lease
+  internal lateinit var store:GateDraftStore
   lateinit var opening:GateDraftOpening
-  val foreign=ArrayList<GateDraftStore>()
+  internal val foreign=ArrayList<GateDraftStore>()
+  val caps=ArrayList<PreparedManagedInput>()
   var failClose=false
   suspend fun open(){
    borrow=owner.borrow{};lease=resident.borrow(borrow,JobPolicy(),ApplicationJobCustody(),{emptyList()}){}
@@ -36,20 +37,27 @@ class GateDraftAliasTest {
   }
   suspend fun record():DraftRecord {
    val input=store.stageThrough(lease.files,"native original".toByteArray()){}
+   caps+=checkNotNull(store.managedInput(input)) // BEFORE any commit/poison makes its getter unavailable
    val source=SourceObject(Location.Local(AbsolutePath("/controlled-fixture-target")),ObjectEvidence("target","revision"))
    return DraftRecord(DraftId(UUID.randomUUID().toString()),ObservedObject(source.location,source.expected),"native original",TextFormat("UTF-8",ByteOrderMark.NONE),0,input.digest,input.digest,emptyList(),emptyList(),SaveAttempt(input,source,0,SavePolicy.REQUIRE_ATOMIC,SaveState.SUBMITTING))
   }
-  suspend fun close(){
+  fun retainHeld(){held+=this} // same actual Root/store/foreign/caps, never equal-facts recovery
+  suspend fun closeHealthy(){
+   for(cap in caps){
+    val review=lease.files.reviewManagedInputDiscard(cap).ok()
+    lease.files.discardManagedInput(review,ManagedInputDiscardChoice(java.time.Instant.EPOCH,true)).ok()
+   }
    resident.release(lease);owner.release(borrow.generation);resident.quiesceWorkAndJoin().ok();resident.reconcileEffects().ok();resident.closeAndJoin().ok()
    foreign.forEach{it.close()}
-   if(opening.close() is Outcome.Failed){held+=opening} // actual logical uncertainty never upgraded
-   // Exact owned native fixture teardown may settle physical FD resources. It does
-   // not turn the uncertain draft publication into a confirmed logical operation.
-   if(owner.closeAndJoin() is Outcome.Success)root.toFile().deleteRecursively()else held+=owner
+   store.close();owner.closeAndJoin().ok();root.toFile().deleteRecursively()
   }
  }
+ companion object{private val held=ArrayList<Any>()}
+}
+class GateDraftAliasTest:GateDraftAliasFixture() {
  @Test fun actualCommittedLoadMayReturnOriginalButCopiedCommitAndForeignStoreCannotMint()=runBlocking<Unit>{
   val f=Fixture();f.open()
+  var verified=false
   try{
    val record=f.record();val original=record.save!!.input;val cap=checkNotNull(f.store.managedInput(original))
    f.store.commit(record);assertSame(original,f.store.load(record.id)!!.save!!.input)
@@ -64,8 +72,11 @@ class GateDraftAliasTest {
    assertNotSame(original,f.store.load(record.id)!!.save!!.input)
    assertNull(f.store.managedInput(f.store.load(record.id)!!.save!!.input))
    f.store.commit(record);assertSame(original,f.store.load(record.id)!!.save!!.input)
-  }finally{f.close()}
+   verified=true
+  }finally{if(verified)f.closeHealthy()else f.retainHeld()}
  }
+}
+class GateDraftChangedBytesHeldTest:GateDraftAliasFixture() {
  @Test fun changedActualBytesPoisonStoreWithoutReusingKnownCommitBinding()=runBlocking<Unit>{
   val f=Fixture();f.open()
   try{
@@ -73,8 +84,10 @@ class GateDraftAliasTest {
    Files.write(f.root.resolve("runtime/drafts/draft-${record.id.value}.bin"),DraftPersistenceCodec.encode(changed(record,"unexpected change")))
    try{f.store.load(record.id);fail("Changed bytes cannot alias") }catch(_:IllegalStateException){}
    assertEquals("HELD",f.opening.snapshot().phase);assertNull(f.store.managedInput(original))
-  }finally{f.close()}
+  }finally{f.retainHeld()}
  }
+}
+class GateDraftPublicationHeldTest:GateDraftAliasFixture() {
  @Test fun postMutationAcknowledgementLossCannotPublishOrReusePreviousBinding()=runBlocking<Unit>{
   val f=Fixture();f.open()
   try{
@@ -86,7 +99,6 @@ class GateDraftAliasTest {
    assertEquals("HELD",f.opening.snapshot().phase);assertNull(f.store.managedInput(original))
    try{f.store.load(record.id);fail("No older binding reuse") }catch(_:IllegalStateException){}
    repeat(2){assertTrue(f.opening.close() is Outcome.Failed)}
-  }finally{f.close()}
+  }finally{f.retainHeld()}
  }
- companion object{private val held=ArrayList<Any>()}
 }

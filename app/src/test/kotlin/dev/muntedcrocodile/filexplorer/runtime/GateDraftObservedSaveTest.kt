@@ -49,6 +49,8 @@ class GateDraftObservedSaveTest {
    override fun close(){viewClosed=true} // fixture reference only; actual primary retired below
   }
   val editor=EditorService(files,view)
+  var retainedCap:PreparedManagedInput?=null
+  var closed=false
   try{
    val row=files.observation(disk.location(target));val id=editor.openObservedDraft(ObservedReadRequest(ObservedPathSource(row.location,PathObservation.from(row)),Instant.EPOCH,1024)).ok()
    editor.edit(id,TextRange(0,3),"new").ok()
@@ -62,6 +64,7 @@ class GateDraftObservedSaveTest {
    val completed=editor.reconcileSave(id).ok();assertEquals(SaveState.COMPLETED,completed.save!!.state)
    assertEquals("new text",Files.readString(target));assertEquals(0,genericPrivate)
    val input=completed.save!!.input
+   retainedCap=checkNotNull(actual.managedInput(input)) // same actual cap before any close/reopen
    assertNull(actual.managedInput(input.copy()))
    assertEquals(PrivateInputPhase.COMPLETED,actual.privateInputFacts().single().phase)
    if(discard){
@@ -71,6 +74,13 @@ class GateDraftObservedSaveTest {
     assertEquals(input.id,receipt.inputId);assertEquals(PrivateInputPhase.DISPOSED,actual.privateInputFacts().single().phase)
     assertEquals(receipt,editor.reconcilePrivateInputDisposition(input.id).ok())
     assertNull(editor.snapshot(id).ok().save);assertEquals("new text",Files.readString(target));assertEquals(0,genericPrivate)
+   }else{
+    // Preserve the asserted historical Editor metadata, but explicitly retire the
+    // fixture's actual Native bytes through their original Core issuer.
+    engine.quiesceWorkAndJoin().ok()
+    val review=files.reviewManagedInputDiscard(checkNotNull(retainedCap)).ok()
+    assertEquals(ManagedDiscardEligibility.VERIFIED_COMPLETED_JOB,review.facts.eligibility)
+    files.discardManagedInput(review,ManagedInputDiscardChoice(Instant.EPOCH,true)).ok()
    }
    editor.close();assertTrue(viewClosed);engine.shutdown();actual.close()
    val reopened=GateDraftStore.open(draftMember){}
@@ -81,8 +91,10 @@ class GateDraftObservedSaveTest {
     assertEquals(if(discard)PrivateInputPhase.DISPOSED else PrivateInputPhase.COMPLETED,reopened.privateInputFacts().single().phase)
     assertNull(reopened.managedInput(input)) // no disk facts -> capability conversion
    }finally{reopened.close()}
+   gate.closeAndJoin().ok();closed=true;root.toFile().deleteRecursively()
   }finally{
-   editor.close();engine.shutdown();actual.close();gate.closeAndJoin().ok();root.toFile().deleteRecursively()
+   if(!closed)held.add(listOf(editor,engine,actual,gate,retainedCap))
   }
  }
+ companion object{private val held=ArrayList<Any>()}
 }

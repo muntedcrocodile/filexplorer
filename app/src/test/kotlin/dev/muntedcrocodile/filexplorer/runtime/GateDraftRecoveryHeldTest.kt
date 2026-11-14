@@ -31,6 +31,7 @@ class GateDraftRecoveryHeldTest {
   val files=object:FileWorkspace by originalFiles {
    override suspend fun recoverPreparedManagedInput(original:ManagedInputPreparation,retain:(PreparedManagedInput)->Unit):Outcome<Unit>{recoverCalls++;return originalFiles.recoverPreparedManagedInput(original,retain)}
   }
+  var retainedCap:PreparedManagedInput?=null
   try{
    var disposed:OwnedEditorInput?=null
    val input=store.stageThrough(files,"original disposition".toByteArray()){disposed=it}
@@ -40,6 +41,7 @@ class GateDraftRecoveryHeldTest {
    assertEquals(0,recoverCalls)
    var original:OwnedEditorInput?=null
    val kept=store.stageThrough(files,"actual held metadata".toByteArray()){original=it}
+   retainedCap=checkNotNull(store.managedInput(kept)) // capture BEFORE deliberate metadata poisoning
    val record=DraftRecord(DraftId(UUID.randomUUID().toString()),ObservedObject(Location.Local(AbsolutePath("/controlled-target")),ObjectEvidence(null,null)),"actual held metadata",TextFormat("UTF-8",ByteOrderMark.NONE),0,kept.digest,kept.digest,emptyList(),emptyList())
    inject=true
    try{store.commit(record);fail("Actual auxiliary report failure") }catch(_:java.io.IOException){}
@@ -47,10 +49,10 @@ class GateDraftRecoveryHeldTest {
    repeat(2){assertTrue(store.recoverThrough(files,original!!){fail("Metadata uncertainty cannot be cleared")} is Outcome.Failed)}
    assertEquals(0,recoverCalls);assertNull(store.managedInput(kept));assertSame(kept,original!!.snapshot().input)
   }finally{
-   engine.shutdown()
-   try{store.close()}catch(_:Throwable){held+=opening}
-   // Exact-owned Native fixture teardown; does NOT release the poisoned logical store.
-   if(gate.closeAndJoin() is Outcome.Success)root.toFile().deleteRecursively()else held+=gate
+   held.add(listOf(engine,store,opening,gate,retainedCap)) // retain original issuer/cap/bytes strongly
+   val failure=runCatching{engine.shutdown()}.exceptionOrNull()
+   assertTrue(failure is JobOwnerCloseDeferred&&engine.recognizesCloseDeferral(failure))
+   // Intentional held class: no primary/native reset, byte deletion or exit-as-retirement.
   }
  }
  companion object{private val held=ArrayList<Any>()}

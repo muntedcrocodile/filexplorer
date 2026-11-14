@@ -38,6 +38,8 @@ class ApplicationDraftStoreTest {
    view=owner.residentDrafts.borrow(borrow,lease){}
    assertEquals(id,owner.residentDrafts.snapshot()!!.id);assertSame(cap,view.managedInput(input));view.validate(input)
    assertTrue(view.inputPreparations().any{it.input===input})
+   val review=lease.files.reviewManagedInputDiscard(cap).ok()
+   lease.files.discardManagedInput(review,ManagedInputDiscardChoice(java.time.Instant.EPOCH,true)).ok()
    view.close();view=null;resident.release(lease);lease=null;owner.release(borrow.generation)
    owner.closeAndJoin().ok();assertEquals("CLOSED",owner.residentDrafts.snapshot()!!.phase)
   }finally{
