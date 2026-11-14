@@ -306,6 +306,12 @@ class DurableJobEngine private constructor(
     private class Stop : Exception()
     private class EffectReferencesHeld:IOException("Original effect references need typed settlement before journal close")
     private class TreeReferencesHeld:IOException("Original tree references require explicit reviewed disposition before journal close")
+    private class InputReferencesHeld:IOException("Original managed input references require explicit settlement or reviewed disposition before journal close")
+    @Volatile private var closeDeferral:JobOwnerCloseDeferred?=null
+    /** Actual private negative result, not a caller-produced failure code or a
+     * resource-close acknowledgement. Cleared before every new close attempt. */
+    fun recognizesCloseDeferral(actual:JobOwnerCloseDeferred):Boolean=
+        closeDeferral===actual&&workQuiesced&&!unusable&&!journalCloseConfirmed&&shutdownFailure==null
     private fun reject(code: FailureCode, message: String, location: Location? = null): Nothing = throw Rejected(Failure(code, message, location))
     private fun <T> Outcome<T>.value(): T = when (this) { is Outcome.Success -> value; is Outcome.Failed -> throw Rejected(failure) }
     private fun backend(location: Location) = registry.resolve(location).value()
@@ -835,6 +841,7 @@ class DurableJobEngine private constructor(
       withContext(NonCancellable + Dispatchers.IO) { shutdownMutex.withLock {
         if (journalCloseConfirmed) return@withLock
         shutdownFailure?.let { throw it }
+        closeDeferral=null
         closing.set(true)
         try {
             quiesceWorkAndJoin().value()
@@ -845,7 +852,10 @@ class DurableJobEngine private constructor(
                 is Outcome.Failed -> if(tree.failure.code==FailureCode.CONFLICT)throw TreeReferencesHeld()else throw Rejected(tree.failure)
                 else -> Unit
             }
-            managedController?.closeAndJoin()?.value()
+            when(val input=managedController?.closeAndJoin()) {
+                is Outcome.Failed -> if(input.failure.code==FailureCode.CONFLICT)throw InputReferencesHeld()else throw Rejected(input.failure)
+                else -> Unit
+            }
             when(val effects=effectSession?.close(effectIssuer)){
                 is Outcome.Failed->if(effects.failure.code==FailureCode.CONFLICT)throw EffectReferencesHeld()else throw Rejected(effects.failure)
                 else->Unit
@@ -853,9 +863,14 @@ class DurableJobEngine private constructor(
             scope.cancel()
             unusable = true
             mutex.withLock { journal.close(); journalCloseConfirmed = true }
-            }catch(failure:Throwable){if(failure !is EffectReferencesHeld && failure !is TreeReferencesHeld)shutdownFailure=failure;throw failure}
+            }catch(failure:Throwable){if(failure !is EffectReferencesHeld && failure !is TreeReferencesHeld && failure !is InputReferencesHeld)shutdownFailure=failure;throw failure}
             }
-        } catch (failure: Throwable) { if(failure !is EffectReferencesHeld && failure !is TreeReferencesHeld)shutdownFailure = failure; throw failure }
+        } catch (failure: Throwable) {
+            if(failure is EffectReferencesHeld || failure is TreeReferencesHeld || failure is InputReferencesHeld){
+                val actual=JobOwnerCloseDeferred.issue();closeDeferral=actual;throw actual
+            }
+            shutdownFailure = failure;throw failure
+        }
     } } }
     private suspend fun running(job: WorkJob) {
         currentCoroutineContext().ensureActive()

@@ -12,6 +12,10 @@ import java.util.concurrent.Executors
 import kotlin.coroutines.CoroutineContext
 
 class ManagedPreparationTest {
+    private suspend fun disposeOriginal(engine:DurableJobEngine,actual:PreparedManagedInput) {
+        val review=(engine.reviewManagedInputDiscard(actual) as Outcome.Success).value
+        assertTrue(engine.discardManagedInput(review,ManagedInputDiscardChoice(java.time.Instant.EPOCH,true)) is Outcome.Success)
+    }
     private class CompletionFence(val caller:Thread,
         val captured:java.util.concurrent.atomic.AtomicReference<ManagedInputPreparation>,
         val task:java.util.concurrent.atomic.AtomicReference<Job>,
@@ -77,6 +81,7 @@ class ManagedPreparationTest {
             assertTrue((engine.jobs() as Outcome.Success).value.isEmpty())
             actual!!.abort() // Completed preparation has no active task to abort or retarget.
             assertEquals(ManagedPreparationPhase.SEALED, actual!!.snapshot().phase)
+            disposeOriginal(engine,prepared.value)
         }
     }
     @Test fun retainCancellationBeforeTaskCreatesNoInputRowOrNativeContent() = runBlocking {
@@ -153,6 +158,7 @@ class ManagedPreparationTest {
             assertEquals(durable.source,recovered!!.seal.source)
             assertEquals(1,JournalCodec.decodeImage(journal.load()!!).managedInputs.size)
             assertTrue(JournalCodec.decodeImage(journal.load()!!).jobs.isEmpty())
+            disposeOriginal(engine,checkNotNull(recovered))
         }
     }
     @Test fun copiedPreparationAndDisposedOriginalRefuseBeforeCapabilityDelivery()=runBlocking {
@@ -201,6 +207,7 @@ class ManagedPreparationTest {
                 assertSame(captured.get(),recovered)
                 assertEquals(ManagedInputPhase.SEALED,JournalCodec.decodeImage(journal.load()!!).managedInputs.single().phase)
                 assertTrue(JournalCodec.decodeImage(journal.load()!!).jobs.isEmpty())
+                disposeOriginal(engine,checkNotNull(recovered))
             }finally{release.countDown();caller.cancelAndJoin();parent.cancel();dispatcher.close()}
         }
     }

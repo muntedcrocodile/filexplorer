@@ -13,6 +13,12 @@ data class CommittedAdmissionMatches(val ids: List<JobId>, val truncated: Boolea
 /** Strong ownership retained when factory cleanup fails, without replacing primary cancellation. */
 class RetainedJobOwnerFailure internal constructor(val ownership: Any) : IllegalStateException("Job owner cleanup retained uncertain ownership")
 
+/** Negative close deferral only. The SAME original Engine must recognize its
+ * current private instance; type/message/facts never prove closure or recovery. */
+class JobOwnerCloseDeferred private constructor():java.io.IOException("Original owner references remain retained; journal closure deferred") {
+    internal companion object { fun issue()=JobOwnerCloseDeferred() }
+}
+
 /** Independently owned request facts, not references handed out in mutable job snapshots. */
 internal fun canonicalOperationRequest(value: OperationRequest): OperationRequest {
     fun <T> owned(values: Iterable<T>, max: Int): List<T> {

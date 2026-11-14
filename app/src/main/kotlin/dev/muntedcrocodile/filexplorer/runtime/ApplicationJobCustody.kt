@@ -180,7 +180,11 @@ class ApplicationJobCustody {
         }
         synchronized(lock) { slot.ready = false; slot.stopping = true }
         val engine = slot.engine ?: return@withContext failed(FailureCode.IO, "Uncaptured reservation needs confirmed journal closure")
-        try { engine.shutdown() } catch (_: Throwable) { synchronized(lock) { slot.closeFailed = true }; return@withContext failed(FailureCode.IO, "Actual job owner close failed; retained") }
+        try { engine.shutdown() } catch (failure: Throwable) {
+            if(failure is dev.muntedcrocodile.filexplorer.jobs.JobOwnerCloseDeferred&&engine.recognizesCloseDeferral(failure))
+                return@withContext failed(FailureCode.CONFLICT,"Original job owner references remain retained; journal stays available")
+            synchronized(lock) { slot.closeFailed = true }; return@withContext failed(FailureCode.IO, "Actual job owner close failed; retained")
+        }
         for (attempt in synchronized(lock) { slot.pending.keys.toList() }) reconcile(lease, attempt)
         val report = engine.inspectOwnerCustody(1000)
         if (report is Outcome.Failed) return@withContext report

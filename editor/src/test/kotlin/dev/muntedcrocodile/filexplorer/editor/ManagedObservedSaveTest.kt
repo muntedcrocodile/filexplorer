@@ -47,6 +47,7 @@ class ManagedObservedSaveTest {
         lateinit var store:DraftStore
         val actualDrafts=FileDraftStore(root.resolve("drafts"))
         val prepared=mutableMapOf<String,PreparedManagedInput>()
+        val retired=java.util.IdentityHashMap<ManagedInputAdmission,ManagedInputRetirement>()
         val inputs=mutableMapOf<String,PrivateEditorInput>()
         val authorities=mutableMapOf<String,EditorInputAuthority>()
         var forgetAdmission=false
@@ -59,10 +60,13 @@ class ManagedObservedSaveTest {
         var draft:DraftId by kotlin.properties.Delegates.notNull()
         suspend fun open() {
             var held:ManagedContentCatalogSession?=null
-            engine=DurableJobEngine.openManaged(registry,OwnedJobJournal(journal),journal.managedInputs(context,{held=it},{ready->
+            engine=DurableJobEngine.openManaged(registry,OwnedJobJournal(journal),journal.managedInputsWithRetirement(context,{held=it},{ready->
                 assertSame(held,ready)
                 val routes=LocalPrivateReadRouter.create(gate,context);routes.register(ready)
                 nativeLocal=LocalStorageBackend.configuredPrivateOnly(gate,context,routes)
+            },onInputRetired={actual->
+                check(engine.recognizesManagedInputRetirement(actual,actual.admission))
+                retired[actual.admission]=actual
             }))
             files=OwnedReadDiskWorkspace(disk,BackendFileWorkspace(registry,engine)).apply { reportAccess=false }
             store=object:DraftStore by actualDrafts {
@@ -117,7 +121,21 @@ class ManagedObservedSaveTest {
             return ObservedPathConsent(listOf(ObservedPathSource(row.location,PathObservation.from(row))),ObservedPathDirectory(parent.location,PathObservation.from(parent)),Instant.EPOCH,ObservedPathLimits(maxBytes=4096))
         }
         suspend fun close() {
-            editor.close();engine.shutdown();gate.closeAndJoin().ok()
+            editor.close()
+            // Explicit HOST fixture cleanup after assertions, using the original
+            // retained caps, actual reviews and Native/durable retirement events.
+            // This is not a test of App sidecar compaction or an implicit release.
+            for(actual in prepared.values.toList())if(!retired.containsKey(actual)){
+                val review=withTimeout(5000){
+                    while(true){val result=engine.reviewManagedInputDiscard(actual)
+                        if(result is Outcome.Success)return@withTimeout result.value
+                        delay(2)
+                    };error("unreachable")
+                }
+                engine.discardManagedInput(review,ManagedInputDiscardChoice(Instant.EPOCH,true)).ok()
+                check(retired[actual]?.let{engine.recognizesManagedInputRetirement(it,actual)}==true)
+            }
+            engine.shutdown();gate.closeAndJoin().ok()
             root.toFile().deleteRecursively()
         }
     }

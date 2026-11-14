@@ -10,6 +10,11 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.CoroutineContext
 
 class UnstartedManagedInputTest {
+    private companion object {
+        // Isolated fault class retains actual issuer/journal/gate through JVM exit.
+        // Process exit is not an acknowledgement or production retirement.
+        val held=ArrayList<Any>()
+    }
     private class JobProbe:ThreadContextElement<Job?>,kotlin.coroutines.AbstractCoroutineContextElement(Key),NegativeRetirementContext{
         companion object Key:CoroutineContext.Key<JobProbe>
         private val active=ThreadLocal<Job?>()
@@ -17,19 +22,28 @@ class UnstartedManagedInputTest {
         override fun updateThreadContext(context:CoroutineContext)=active.get().also{active.set(context[Job])}
         override fun restoreThreadContext(context:CoroutineContext,oldState:Job?){active.set(oldState)}
     }
-    private suspend fun fixture(action:suspend(DurableJobEngine,OwnedFileJobJournal,BackendFileWorkspace,java.nio.file.Path)->Unit){
+    private suspend fun fixture(expectHeld:Boolean=false,action:suspend(DurableJobEngine,OwnedFileJobJournal,BackendFileWorkspace,java.nio.file.Path)->Unit){
         val root=Files.createTempDirectory("unstarted-managed-")
         val gate=PrivateIoGate.open{}
         var engine:DurableJobEngine?=null
+        var retained=false
         try{
             val member=gate.enrollRoot(root){};val context=gate.initializeEvidence{}
             val journal=OwnedFileJobJournal.open(member){}
             val registry=BackendRegistry(emptyList())
             engine=DurableJobEngine.openManaged(registry,journal,journal.managedInputs(context))
             action(engine,journal,BackendFileWorkspace(registry,engine),root)
+            if(expectHeld){
+                var refused=false
+                try{engine.shutdown()}catch(_:Exception){refused=true}
+                assertTrue("Unconfirmed original callback publication must retain the actual journal",refused)
+                assertNotNull(journal.load())
+                held.addAll(listOf(engine,journal,gate,root));retained=true;engine=null
+                return
+            }
             engine.shutdown();engine=null
             assertTrue(gate.closeAndJoin() is Outcome.Success)
-        }finally{engine?.shutdown();gate.closeAndJoin();Files.walk(root).use{it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists)}}
+        }finally{if(!retained){engine?.shutdown();gate.closeAndJoin();Files.walk(root).use{it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists)}}}
     }
     @Test fun sixtyFiveOriginalReservationsSettleWithoutJournalOrNativeProductionAndRejectCopies()=runBlocking {
         fixture{engine,journal,files,root->
@@ -56,6 +70,47 @@ class UnstartedManagedInputTest {
             assertArrayEquals(before,journal.load())
             assertTrue((engine.managedInputs() as Outcome.Success).value.isEmpty())
             assertTrue((engine.jobs() as Outcome.Success).value.isEmpty())
+        }
+    }
+    @Test fun shutdownPreservesOriginalReservationJournalUntilActualUnstartedPublicationAcknowledgement()=runBlocking {
+        fixture{engine,journal,files,_->
+            val before=journal.load()!!
+            val reservation=(files.reserveManagedInputPreparation(0){} as Outcome.Success).value
+            val deferred=try{engine.shutdown();error("Original reservation lost its journal")}catch(actual:JobOwnerCloseDeferred){actual}
+            assertTrue(engine.recognizesCloseDeferral(deferred))
+            val next=try{engine.shutdown();error("Original reservation lost its journal")}catch(actual:JobOwnerCloseDeferred){actual}
+            assertFalse(engine.recognizesCloseDeferral(deferred));assertTrue(engine.recognizesCloseDeferral(next))
+            assertArrayEquals(before,journal.load())
+            assertTrue(files.reserveManagedInputPreparation(0){} is Outcome.Failed)
+            assertTrue(files.prepareReservedManagedInput(reservation,byteArrayOf()) is Outcome.Failed)
+            var receipt:ManagedInputUnstartedSettlement?=null
+            assertTrue(files.settleUnstartedManagedInput(reservation){receipt=it} is Outcome.Success)
+            assertTrue(files.verifyUnstartedManagedInputSettlement(reservation,receipt!!) is Outcome.Success)
+            assertArrayEquals(before,journal.load())
+            engine.shutdown();assertFalse(engine.recognizesCloseDeferral(next))
+        }
+    }
+    @Test fun shutdownPreservesSameSealedInputForOriginalRecoveryReviewAndNativeDurableDisposition()=runBlocking {
+        fixture{engine,journal,files,root->
+            val reservation=(files.reserveManagedInputPreparation(3){} as Outcome.Success).value
+            val prepared=(files.prepareReservedManagedInput(reservation,byteArrayOf(4,7,11)) as Outcome.Success).value
+            val originalSeal=prepared.seal;val before=journal.load()!!
+            var refused=false
+            try{engine.shutdown()}catch(_:java.io.IOException){refused=true}
+            assertTrue("Original sealed bytes must not freeze/lose their journal before reviewed disposition",refused)
+            assertArrayEquals(before,journal.load())
+            assertSame(originalSeal,(files.inspectManagedInput(prepared) as Outcome.Success).value)
+            var recovered:PreparedManagedInput?=null
+            assertTrue(files.recoverPreparedManagedInput(reservation){recovered=it} is Outcome.Success)
+            assertSame(prepared,recovered)
+            assertTrue(files.prepareManagedInput(byteArrayOf()){} is Outcome.Failed)
+            assertTrue(files.submitManagedInput(OperationRequest.Copy(listOf(originalSeal.source),Location.Local(AbsolutePath("/unused"))),prepared) is Outcome.Failed)
+            val unused=(files.reviewManagedInputDiscard(prepared) as Outcome.Success).value
+            assertTrue((files.closeManagedInputDiscardReview(unused) as Outcome.Success).value)
+            val review=(files.reviewManagedInputDiscard(prepared) as Outcome.Success).value
+            assertTrue(files.discardManagedInput(review,ManagedInputDiscardChoice(java.time.Instant.EPOCH,true)) is Outcome.Success)
+            assertEquals(ManagedInputPhase.DISPOSED,JournalCodec.decodeImage(journal.load()!!).managedInputs.single().phase)
+            assertFalse(Files.exists(root.resolve("managed-${reservation.ref.value}")))
         }
     }
     @Test fun realReservedProductionUsesSameOwnerAndCannotBecomeNoEffect()=runBlocking {
@@ -102,8 +157,8 @@ class UnstartedManagedInputTest {
             }finally{releaseChild.complete(Unit);parent.cancelAndJoin()}
         }
     }
-    @Test fun failedReceiptReceiverStaysHeldAndCannotUpgradeThroughReplayOrPublicToken()=runBlocking {
-        fixture{_,journal,files,_->
+    internal suspend fun failedReceiptReceiverProof() {
+        fixture(expectHeld=true){_,journal,files,_->
             val before=journal.load()!!
             val reservation=(files.reserveManagedInputPreparation(1){} as Outcome.Success).value
             var pending:ManagedInputUnstartedSettlement?=null
@@ -184,5 +239,11 @@ class UnstartedManagedInputTest {
                 assertTrue(engine.discardManagedInput(review,ManagedInputDiscardChoice(java.time.Instant.now(),true)) is Outcome.Success)
             }finally{release.complete(Unit);parent.cancelAndJoin()}
         }
+    }
+}
+
+class UnstartedManagedReceiptFailureTest {
+    @Test fun failedReceiptReceiverStaysHeldAndCannotUpgradeThroughReplayOrPublicToken()=runBlocking {
+        UnstartedManagedInputTest().failedReceiptReceiverProof()
     }
 }

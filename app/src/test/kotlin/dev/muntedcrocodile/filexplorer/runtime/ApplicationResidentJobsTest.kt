@@ -41,6 +41,10 @@ class ApplicationResidentJobsTest {
    assertSame(local,f.owner.localPort(current.generation))
    assertEquals(listOf(input.seal.ref),lease.managedInputs().ok().map{it.ref})
    val second=lease.prepareManagedInput("next generation".toByteArray()){}.ok();assertNotEquals(input.seal.ref,second.seal.ref)
+   for(originalCap in listOf(input,second)){
+    val review=lease.reviewManagedInputDiscard(originalCap).ok()
+    lease.discardManagedInput(review,ManagedInputDiscardChoice(java.time.Instant.EPOCH,true)).ok()
+   } // Explicit actual Native/durable fixture retirement AFTER lifetime assertions.
    resident.release(lease);lease=null;f.owner.release(current.generation)
    f.owner.closeAndJoin().ok();assertEquals(ApplicationCustodyPhase.EMPTY,f.custody.inspect().ok().phase)
   }finally{
@@ -63,8 +67,12 @@ class ApplicationResidentJobsTest {
    val releasing=async(Dispatchers.IO){resident.release(lease);released=true}
    yield();assertFalse(releasing.isCompleted)
    assertTrue(f.owner.closeAndJoin() is Outcome.Failed)
-   resume.countDown();preparation.await().ok();releasing.await()
+   resume.countDown();val cap=preparation.await().ok();releasing.await()
    assertTrue(lease.jobs() is Outcome.Failed)
+   val cleanup=resident.borrow(borrow,JobPolicy(),f.custody,{error("No replacement backend")}){}
+   val review=cleanup.reviewManagedInputDiscard(cap).ok()
+   cleanup.discardManagedInput(review,ManagedInputDiscardChoice(java.time.Instant.EPOCH,true)).ok()
+   resident.release(cleanup)
    f.owner.release(borrow.generation);f.owner.closeAndJoin().ok()
   }finally{
    resume.countDown();if(!released)resident.release(lease)
@@ -111,6 +119,8 @@ class ApplicationResidentJobsTest {
    assertEquals(cap.seal,lease.files.inspectManagedInput(cap).ok())
    assertEquals(ManagedPreparationPhase.SEALED,lease.files.managedInputs().ok().single().phase)
    assertTrue(lease.files.jobs().ok().isEmpty())
+   val disposal=lease.files.reviewManagedInputDiscard(cap).ok()
+   lease.files.discardManagedInput(disposal,ManagedInputDiscardChoice(java.time.Instant.EPOCH,true)).ok()
    resident.release(lease);lease=null;f.owner.release(borrow.generation);f.owner.closeAndJoin().ok()
   }finally{
    lease?.let{resident.release(it)}

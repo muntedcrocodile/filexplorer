@@ -69,11 +69,13 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
         var state = ManagedInputDiscardSnapshot(ManagedDiscardPhase.REVIEWED,null,null)
         override fun snapshot() = synchronized(monitor) { state }
     }
-    /** Caller holds the original engine mutex; no IO, freeze or resource allocation. */
+    /** Caller holds the original engine mutex; no IO, freeze or resource allocation.
+     * Admission stop does not revoke SAME-issuer recovery while custodyPort keeps
+     * the original journal live and serializes these calls with final closure. */
     fun reviewDiscard(admission: ManagedInputAdmission): ManagedInputDiscardReview = synchronized(monitor) {
         val input = admission as? ManagedInputController.Preparation
             ?: throw ManagedInputFailure(Failure(FailureCode.INVALID_INPUT,"Foreign managed discard admission"))
-        if (stopped || !preparations.containsKey(input) || input.selecting || input.taskAllocationUnknown ||
+        if (!preparations.containsKey(input) || input.selecting || input.taskAllocationUnknown ||
             input.dispositionReserved || input.dispositionTask != null || input.failure != null)
             throw ManagedInputFailure(Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original managed input is busy or uncertain"))
         val row = rows[input.ref] ?: throw ManagedInputFailure(failed("Original managed catalog row is unavailable"))
@@ -114,7 +116,7 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
         val actual=synchronized(monitor) {
             val original=review as? ManagedInputController.DiscardReview
                 ?: throw ManagedInputFailure(Failure(FailureCode.INVALID_INPUT,"Foreign managed discard review"))
-            if(stopped||!discardReviews.containsKey(original)||original.used||!preparations.containsKey(original.input)||
+            if(!discardReviews.containsKey(original)||original.used||!preparations.containsKey(original.input)||
                 original.input.selecting||original.input.dispositionReserved||original.input.dispositionTask!=null||rows[original.input.ref]!=original.original)
                 throw ManagedInputFailure(Failure(FailureCode.CHANGED,"Original managed discard review changed or was attempted"))
             original.used=true
@@ -528,7 +530,7 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
         val (input,task)=synchronized(monitor) {
             val input=original as? ManagedInputController.Preparation
                 ?:throw ManagedInputFailure(Failure(FailureCode.INVALID_INPUT,"Foreign original preparation"))
-            if(stopped||!preparations.containsKey(input))
+            if(!preparations.containsKey(input))
                 throw ManagedInputFailure(Failure(FailureCode.CHANGED,"Original preparation is unavailable"))
             if(input.selecting||input.dispositionReserved||input.dispositionTask!=null||input.claimTask!=null||input.consumer!=null||
                 input.taskAllocationUnknown||input.abortRequested||input.failure!=null)
@@ -561,7 +563,7 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
         val actual = synchronized(monitor) {
             val original = admission as? ManagedInputController.Preparation
                 ?: throw ManagedInputFailure(Failure(FailureCode.INVALID_INPUT, "Foreign managed preparation"))
-            if (stopped || !preparations.containsKey(original) || original.phase !in setOf(ManagedPreparationPhase.SEALED,ManagedPreparationPhase.CLAIMED,ManagedPreparationPhase.FROZEN) ||
+            if (!preparations.containsKey(original) || original.phase !in setOf(ManagedPreparationPhase.SEALED,ManagedPreparationPhase.CLAIMED,ManagedPreparationPhase.FROZEN) ||
                 original.abortRequested || rows[original.ref]?.phase !in setOf(ManagedInputPhase.SEALED,ManagedInputPhase.CLAIMED,ManagedInputPhase.SETTLED))
                 throw ManagedInputFailure(Failure(FailureCode.CHANGED, "Original sealed preparation is unavailable"))
             original
@@ -855,9 +857,17 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
             synchronized(monitor) { input.dispositionTask }?.join()
         }
         var failure: Failure? = null
+        var referencesHeld = false
         for (input in actual) {
-            var inputFailure = synchronized(monitor) { if (input.reservationTaskAllocationUnknown) failed("Original managed reservation task is unsettled")
-                else if (input.taskAllocationUnknown) input.failure else null }
+            var inputFailure = synchronized(monitor) {
+                if (input.reservationTaskAllocationUnknown || input.taskAllocationUnknown)
+                    input.failure ?: failed("Original managed task allocation is unsettled")
+                else if (input.explicitlyReserved && (input.unstartedSettlementFailed ||
+                    !input.reservationTaskRecorded || input.reservationConstructing || !input.reservationReady ||
+                    input.reservationTask?.isCancelled != false))
+                    input.failure ?: failed("Original reservation callback or publication is unconfirmed")
+                else input.failure
+            }
             val disposition = synchronized(monitor) { input.disposition }
             if(disposition!=null) {
                 val closed=disposition.closeAndJoin()
@@ -872,13 +882,37 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
             }
             val producer = synchronized(monitor) { input.producer }
             if (producer != null && disposition==null) {
-                val result = producer.freezeAndJoin()
-                if (result is Outcome.Failed) inputFailure = inputFailure ?: result.failure
+                val healthy = synchronized(monitor) {
+                    inputFailure == null && input.task?.isCompleted == true && input.committedSeal != null &&
+                        input.phase in setOf(ManagedPreparationPhase.SEALED,ManagedPreparationPhase.CLAIMED,ManagedPreparationPhase.FROZEN) &&
+                        rows[input.ref]?.phase in setOf(ManagedInputPhase.SEALED,ManagedInputPhase.CLAIMED,ManagedInputPhase.SETTLED)
+                }
+                if (healthy) {
+                    // No implicit freeze of a never-admitted sealed input: its held
+                    // descriptor is needed by original inspect/review/disposition.
+                    // Actual job reads were already joined by work quiescence.
+                    referencesHeld = true
+                } else {
+                    val result = producer.freezeAndJoin()
+                    if (result is Outcome.Failed) inputFailure = inputFailure ?: result.failure
+                    inputFailure = inputFailure ?: failed("Original managed production remains unqualified")
+                }
+            } else if (disposition == null) {
+                val unstarted = synchronized(monitor) {
+                    inputFailure == null && input.explicitlyReserved && !input.preparationInvoked &&
+                        input.unstartedSettlement == null && input.reservationTask?.isCompleted == true && input.reservationReady
+                }
+                if (unstarted) referencesHeld = true
+                else inputFailure = inputFailure ?: failed("Original managed reservation remains unqualified")
             }
             failure = failure ?: inputFailure
-            synchronized(monitor) { input.phase = if (inputFailure == null) ManagedPreparationPhase.FROZEN else ManagedPreparationPhase.UNKNOWN
-                if (input.failure == null) input.failure = inputFailure }
+            if(inputFailure!=null)synchronized(monitor) {
+                input.phase = ManagedPreparationPhase.UNKNOWN
+                if (input.failure == null) input.failure = inputFailure
+            }
         }
-        return failure?.let { Outcome.Failed(it) } ?: Outcome.Success(Unit)
+        return failure?.let { Outcome.Failed(it) }
+            ?: if(referencesHeld)Outcome.Failed(Failure(FailureCode.CONFLICT,"Original managed references require explicit settlement or reviewed disposition"))
+            else Outcome.Success(Unit)
     }
 }

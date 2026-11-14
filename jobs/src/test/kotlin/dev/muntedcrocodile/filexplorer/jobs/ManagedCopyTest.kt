@@ -11,6 +11,7 @@ import java.time.Instant
 /** Actual native archive grant -> distinct catalog production -> real worker/readback.
  * The remote adapter is a controlled host disk projection, not protocol acceptance. */
 class ManagedCopyTest {
+    private companion object { val held=ArrayList<Any>() } // Dedicated held class; exit is NOT closure.
     private fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error(failure.toString())}
     private inner class Fixture {
         val root=Files.createTempDirectory("managed-copy-")
@@ -62,7 +63,11 @@ class ManagedCopyTest {
                     ObservedPathDirectory(parent.location,PathObservation.from(parent)),Instant.EPOCH,
                     ObservedPathLimits(maxBytes=1_000_000),disk.kind),destinationRawName=name)
         }
-        suspend fun close(){source?.freezeAndJoin()?.ok();engine.shutdown();gate.closeAndJoin().ok();Files.walk(root).use{it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists)}}
+        suspend fun close(){source?.dispose{}?.ok();source=null;engine.shutdown();gate.closeAndJoin().ok();Files.walk(root).use{it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists)}}
+        suspend fun disposeOriginal(actual:PreparedManagedInput) {
+            withTimeout(5000){while(JournalCodec.decodeImage(journal.load()!!).managedInputs.single{it.ref==actual.seal.ref}.phase !in setOf(ManagedInputPhase.SEALED,ManagedInputPhase.SETTLED))delay(2)}
+            engine.discardManagedInput(engine.reviewManagedInputDiscard(actual).ok(),ManagedInputDiscardChoice(Instant.EPOCH,true)).ok()
+        }
     }
     @Test fun originalArchiveGrantCopiesToSeparateProductionAndExactChosenNameWithNoGenericPrivateIO()=runBlocking {
         val f=Fixture();f.open()
@@ -105,6 +110,7 @@ class ManagedCopyTest {
             assertFalse(result.items.single().checkpoint!!.sourceDeletionConfirmed)
             assertTrue(f.engine.submitManagedInput(request,prepared) is Outcome.Failed)
             assertEquals(1,f.engine.jobs().ok().size)
+            f.disposeOriginal(prepared)
         }catch(primary:Throwable){try{f.close()}catch(cleanup:Throwable){primary.addSuppressed(cleanup)};throw primary}
         f.close()
     }
@@ -138,11 +144,12 @@ class ManagedCopyTest {
                 assertEquals(seal.sha256,recovered!!.seal.sha256)
                 assertEquals(1,JournalCodec.decodeImage(f.journal.load()!!).managedInputs.size)
                 assertTrue(f.engine.jobs().ok().isEmpty());assertEquals(0,f.genericCalls)
+                f.disposeOriginal(prepared)
             }finally{release.complete(Unit);preparing.cancelAndJoin()}
         }catch(primary:Throwable){try{f.close()}catch(cleanup:Throwable){primary.addSuppressed(cleanup)};throw primary}
         f.close()
     }
-    @Test fun interruptedActualWorkerStillFreezesAndRecordsOnlyJoinedNativeConsumers()=runBlocking {
+    internal suspend fun interruptedActualWorkerProof() {
         val f=Fixture();f.open()
         try{
             val actual=f.engine.prepareManagedInput(ByteArray(70_001){(it%251).toByte()}){}.ok()
@@ -159,8 +166,9 @@ class ManagedCopyTest {
             assertTrue(f.engine.reviewManagedInputDiscard(actual) is Outcome.Failed) // Interrupted target has no completed-byte proof.
             assertTrue(Files.exists(java.nio.file.Path.of((actual.seal.source.location as Location.Local).navigationPath.value)))
             assertEquals(0,f.genericCalls)
-        }catch(primary:Throwable){try{f.close()}catch(cleanup:Throwable){primary.addSuppressed(cleanup)};throw primary}
-        f.close()
+            try{f.engine.shutdown();fail("Interrupted unverified input must retain its original journal")}catch(_:java.io.IOException){}
+            assertNotNull(f.journal.load())
+        }finally{held+=f} // Actual original source/journal retained; no fixture reset/delete.
     }
     @Test fun emptyOriginalArchiveRequiresRealEofAndRejectedPreparationCallbackCreatesNoCatalogRow()=runBlocking {
         val f=Fixture();f.open()
@@ -183,6 +191,7 @@ class ManagedCopyTest {
             assertTrue(row.reads.all{it.eofObserved&&it.readCalls==1L&&it.observedBytes==0L})
             assertEquals(0L,Files.size(f.user.resolve("empty selected.zip")))
             assertEquals(0,f.genericCalls)
+            f.disposeOriginal(prepared)
         }catch(primary:Throwable){try{f.close()}catch(cleanup:Throwable){primary.addSuppressed(cleanup)};throw primary}
         f.close()
     }
@@ -224,5 +233,11 @@ class ManagedCopyTest {
         for(version in listOf(10,11))try{JournalCodec.encode(listOf(job),version);fail("Dropped explicit output name")}catch(_:IllegalArgumentException){}
         for(name in listOf("../escape","", ".", "a/child", "\uD800"))try{request.copy(destinationRawName=name);fail(name)}catch(_:IllegalArgumentException){}
         try{request.copy(sources=listOf(source,source));fail()}catch(_:IllegalArgumentException){}
+    }
+}
+
+class ManagedCopyInterruptedTest {
+    @Test fun interruptedActualWorkerStillFreezesAndRecordsOnlyJoinedNativeConsumers()=runBlocking {
+        ManagedCopyTest().interruptedActualWorkerProof()
     }
 }

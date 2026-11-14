@@ -11,6 +11,7 @@ import java.time.Instant
 /** Real native Local private reads + actual disk target/job journal. The remote projection
  * is a host fixture, not authenticated SMB/SFTP/DAV or Android execution evidence. */
 class ManagedAdmissionTest {
+    private companion object { val held=ArrayList<Any>() } // Isolated held case; exit is NOT retirement.
     private fun <T> Outcome<T>.ok(): T = when (this) { is Outcome.Success -> value; is Outcome.Failed -> error(failure.toString()) }
     private inner class Fixture {
         val root = Files.createTempDirectory("managed-job-admission-")
@@ -64,6 +65,10 @@ class ManagedAdmissionTest {
             engine.shutdown(); gate.closeAndJoin().ok()
             Files.walk(root).use { it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists) }
         }
+        suspend fun disposeOriginal(actual:PreparedManagedInput) {
+            withTimeout(5000){while(JournalCodec.decodeImage(journal.load()!!).managedInputs.single{it.ref==actual.seal.ref}.phase !in setOf(ManagedInputPhase.SEALED,ManagedInputPhase.SETTLED))delay(2)}
+            engine.discardManagedInput(engine.reviewManagedInputDiscard(actual).ok(),ManagedInputDiscardChoice(Instant.EPOCH,true)).ok()
+        }
     }
     @Test fun actualAtomicClaimTwoPrivateReadsAndFinalBytesSettleBeforeFutureInputSeal() = runBlocking {
         val f = Fixture(); f.open()
@@ -95,6 +100,7 @@ class ManagedAdmissionTest {
             assertEquals(prepared.seal.sha256, row.items.single().observedPathResult!!.verification!!.digest.hex)
             assertTrue(f.engine.submitManagedInput(request, prepared) is Outcome.Failed)
             assertEquals(1, f.engine.jobs().ok().size)
+            f.disposeOriginal(prepared)
         } finally { f.close() }
     }
     @Test fun copiedRequestAndFakeMarkerCannotEnterPrivateInputOrCreateQueueItems() = runBlocking {
@@ -107,6 +113,7 @@ class ManagedAdmissionTest {
             assertTrue(f.engine.jobs().ok().isEmpty()); assertEquals(0, f.remote.opens); assertEquals(0, f.genericCalls)
             assertEquals("original target", Files.readString(f.target))
             assertEquals(ManagedInputPhase.SEALED, JournalCodec.decodeImage(f.journal.load()!!).managedInputs.single().phase)
+            f.disposeOriginal(prepared)
         } finally { f.close() }
     }
     @Test fun eachAdmissionCapturesChosenPolicyWithoutChangingResidentEngineDefaultOrEarlierJobs() = runBlocking {
@@ -115,6 +122,7 @@ class ManagedAdmissionTest {
             val first = f.engine.prepareManagedInput("one".toByteArray()) {}.ok()
             val chosen = f.engine.submitManagedInputWithPolicy(f.request(first), first, JobPolicy(MutationGuarantee.CHECKED)).ok()
             assertEquals(JobState.COMPLETED, f.done(chosen).state)
+            f.disposeOriginal(first)
             val second = f.engine.prepareManagedInput("two".toByteArray()) {}.ok()
             val ordinary = f.engine.submitManagedInput(f.request(second), second).ok()
             assertEquals(JobState.COMPLETED, f.done(ordinary).state)
@@ -122,6 +130,7 @@ class ManagedAdmissionTest {
             assertEquals(MutationGuarantee.CHECKED, jobs.getValue(chosen).guarantee)
             assertEquals(MutationGuarantee.CONDITIONAL, jobs.getValue(ordinary).guarantee)
             assertEquals("two", Files.readString(f.target)); assertEquals(0, f.genericCalls)
+            f.disposeOriginal(second)
         } finally { f.close() }
     }
     @Test fun explicitNeverAdmittedDiscardFreezesBeforeUnlinkAndRetainsDurableReceipt() = runBlocking {
@@ -185,7 +194,7 @@ class ManagedAdmissionTest {
         } finally { f.close() }
     }
 
-    @Test fun unverifiedAttentionAndForgedReviewCannotAuthorizePrivateDiscard() = runBlocking {
+    internal suspend fun unverifiedAttentionProof() {
         val f=Fixture();f.open()
         try {
             val prepared=f.engine.prepareManagedInput("keep recovery".toByteArray()){}.ok()
@@ -203,20 +212,27 @@ class ManagedAdmissionTest {
             assertTrue(f.engine.reviewManagedInputDiscard(prepared) is Outcome.Failed)
             assertTrue(f.engine.discardManagedInput(review,ManagedInputDiscardChoice(Instant.EPOCH,true)) is Outcome.Failed)
             assertTrue(Files.exists(path));assertEquals("original target",Files.readString(f.target))
-        } finally { f.close() }
+            try{f.engine.shutdown();fail("Unverified original input must retain its issuer journal")}catch(_:java.io.IOException){}
+            assertNotNull(f.journal.load())
+        } finally { held+=f } // No close/reset/delete: actual unresolved source and journal remain held.
     }
-    @Test fun disposedHistoryReopensWithoutReconstructingOriginalAdmissionOrAnyBackendEffect() = runBlocking {
+    @Test fun copiedHistoricalImageReopensOnlyAsFactsWithoutReconstructingOriginalAdmissionOrAnyBackendEffect() = runBlocking {
         val f=Fixture();f.open()
         try {
             val prepared=f.engine.prepareManagedInput("first".toByteArray()){}.ok()
             val review=f.engine.reviewManagedInputDiscard(prepared).ok()
             val receipt=f.engine.discardManagedInput(review,ManagedInputDiscardChoice(Instant.EPOCH,true)).ok()
             // Next preparation moves actual joined disposition into durable history.
-            f.engine.prepareManagedInput("retained second".toByteArray()){}.ok()
+            val second=f.engine.prepareManagedInput("retained second".toByteArray()){}.ok()
+            val historicalImage=f.journal.load()!!
+            f.disposeOriginal(second) // Genuine actual Native/durable ACK before healthy fixture closure.
             f.engine.shutdown();f.gate.closeAndJoin().ok()
             val gate=PrivateIoGate.open{}
             try {
                 val journal=OwnedFileJobJournal.open(gate.enrollRoot(f.privateRoot){}){}
+                // HOST historical-image fixture, NOT process-death recovery or
+                // permission to roll production history back/adopt any source.
+                journal.save(historicalImage)
                 val reopened=DurableJobEngine.open(BackendRegistry(emptyList()),journal)
                 try {
                     val image=JournalCodec.decodeImage(journal.load()!!)
@@ -246,7 +262,14 @@ class ManagedAdmissionTest {
             assertTrue(f.engine.jobs().ok().isEmpty())
             assertEquals(ManagedPreparationPhase.SEALED,f.engine.managedInputs().ok().single().phase)
             assertEquals(0,f.genericCalls)
+            f.disposeOriginal(prepared)
         }finally{f.close()}
     }
 
+}
+
+class ManagedAdmissionAttentionTest {
+    @Test fun unverifiedAttentionAndForgedReviewCannotAuthorizePrivateDiscard()=runBlocking {
+        ManagedAdmissionTest().unverifiedAttentionProof()
+    }
 }
