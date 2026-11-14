@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later
  * PTY bridge: spawns a program on a new pseudo-terminal as a session leader with a
- * controlling terminal, optionally passing one extra descriptor (a socketpair end)
- * as fd 3 for the shell integration side channel. */
+ * controlling terminal, optionally passing a two-pipe side channel for the shell
+ * integration: fd 3 is the read end of the app->shell pipe and fd 4 is the write end
+ * of the shell->app pipe. Pipes (unlike sockets) can be reopened close-on-exec through
+ * /proc/self/fd by the shell, so programs started from the shell do not inherit them. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -49,7 +51,16 @@ static void free_array(char **array) {
     free(array);
 }
 
-/* Returns {masterFd, pid, sideFd}. sideFd is -1 unless withSideChannel. */
+/* Moves fd to a descriptor >= 10 (close-on-exec), closing the original. */
+static int move_high(int fd) {
+    if (fd < 0) return fd;
+    int moved = fcntl(fd, F_DUPFD_CLOEXEC, 10);
+    close(fd);
+    return moved;
+}
+
+/* Returns {masterFd, pid, toShellFd, fromShellFd}; the side fds are -1 unless
+ * withSideChannel. */
 JNIEXPORT jintArray JNICALL JNI(spawn)(JNIEnv *env, jclass cls, jstring jpath, jobjectArray jargv,
                                        jobjectArray jenv, jstring jcwd, jint rows, jint cols,
                                        jboolean withSideChannel) {
@@ -60,7 +71,7 @@ JNIEXPORT jintArray JNICALL JNI(spawn)(JNIEnv *env, jclass cls, jstring jpath, j
     (*env)->ReleaseStringUTFChars(env, jpath, path_utf);
     (*env)->ReleaseStringUTFChars(env, jcwd, cwd_utf);
     char **argv = string_array(env, jargv), **envp = string_array(env, jenv);
-    int master = -1, side[2] = {-1, -1};
+    int master = -1, req[2] = {-1, -1}, evt[2] = {-1, -1};
     jintArray result = NULL;
     char slave_name[128];
 
@@ -69,8 +80,8 @@ JNIEXPORT jintArray JNICALL JNI(spawn)(JNIEnv *env, jclass cls, jstring jpath, j
     if (grantpt(master) || unlockpt(master)) { throw_io(env, "unlockpt", errno); goto done; }
     int rc = ptsname_r(master, slave_name, sizeof(slave_name));
     if (rc) { throw_io(env, "ptsname_r", rc); goto done; }
-    if (withSideChannel && socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, side)) {
-        throw_io(env, "socketpair", errno); goto done;
+    if (withSideChannel && (pipe2(req, O_CLOEXEC) || pipe2(evt, O_CLOEXEC))) {
+        throw_io(env, "pipe2", errno); goto done;
     }
     struct rlimit limit;
     getrlimit(RLIMIT_NOFILE, &limit);
@@ -96,22 +107,34 @@ JNIEXPORT jintArray JNICALL JNI(spawn)(JNIEnv *env, jclass cls, jstring jpath, j
         }
         dup2(slave, 0); dup2(slave, 1); dup2(slave, 2);
         int keep = 3;
-        if (side[1] >= 0) { dup2(side[1], 3); fcntl(3, F_SETFD, 0); keep = 4; }
-        for (rlim_t fd = (rlim_t)keep; fd < max_fd; fd++) close((int)fd);
+        if (req[0] >= 0 && evt[1] >= 0) {
+            /* Move both ends out of the way first so dup2 onto 3/4 cannot clobber them. */
+            int in = move_high(req[0]), out = move_high(evt[1]);
+            if (in < 0 || out < 0 || dup2(in, 3) != 3 || dup2(out, 4) != 4) _exit(124);
+            keep = 5;
+        }
+        if (syscall(__NR_close_range, (unsigned)keep, ~0U, 0) != 0) {
+            for (rlim_t fd = (rlim_t)keep; fd < max_fd; fd++) close((int)fd);
+        }
         if (chdir(cwd) != 0 && chdir("/") != 0) _exit(125);
         execve(path, argv, envp);
         _exit(127);
     }
-    if (side[1] >= 0) { close(side[1]); side[1] = -1; }
-    jint values[3] = {master, pid, side[0]};
-    result = (*env)->NewIntArray(env, 3);
-    if (result) (*env)->SetIntArrayRegion(env, result, 0, 3, values);
-    master = -1; side[0] = -1;
+    if (req[0] >= 0) { close(req[0]); req[0] = -1; }
+    if (evt[1] >= 0) { close(evt[1]); evt[1] = -1; }
+    jint values[4] = {master, pid, req[1], evt[0]};
+    result = (*env)->NewIntArray(env, 4);
+    if (result) {
+        (*env)->SetIntArrayRegion(env, result, 0, 4, values);
+        master = -1; req[1] = -1; evt[0] = -1;
+    }
 
 done:
     if (master >= 0) close(master);
-    if (side[0] >= 0) close(side[0]);
-    if (side[1] >= 0) close(side[1]);
+    for (int i = 0; i < 2; i++) {
+        if (req[i] >= 0) close(req[i]);
+        if (evt[i] >= 0) close(evt[i]);
+    }
     free(path); free(cwd); free_array(argv); free_array(envp);
     return result;
 }
@@ -137,6 +160,12 @@ JNIEXPORT jint JNICALL JNI(waitFor)(JNIEnv *env, jclass cls, jint pid) {
 JNIEXPORT void JNICALL JNI(hangup)(JNIEnv *env, jclass cls, jint pid) {
     (void)env; (void)cls;
     if (pid > 0) kill(-pid, SIGHUP);
+}
+
+/* Sends a signal to the session's process group (the shell is its leader). */
+JNIEXPORT void JNICALL JNI(signalGroup)(JNIEnv *env, jclass cls, jint pid, jint sig) {
+    (void)env; (void)cls;
+    if (pid > 0) kill(-pid, sig);
 }
 
 JNIEXPORT void JNICALL JNI(close)(JNIEnv *env, jclass cls, jint fd) {
