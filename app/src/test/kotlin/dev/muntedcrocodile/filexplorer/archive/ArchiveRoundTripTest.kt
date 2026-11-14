@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.archive
+
+import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
+import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
+import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Before
+import org.junit.Test
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.Paths
+import java.nio.file.attribute.FileTime
+import java.nio.file.attribute.PosixFilePermissions
+import kotlin.random.Random
+
+class ArchiveRoundTripTest {
+    private lateinit var root: Path
+    private lateinit var src: Path
+    private val mtime = 1_609_556_645_000L // 2021-01-02T03:04:05Z
+    private val big = Random(42).nextBytes(200_000)
+
+    @Before fun setUp() {
+        root = TestEnv.init()
+        src = Files.createDirectories(root.resolve("src"))
+        Files.writeString(src.resolve("a.txt"), "hello")
+        Files.setPosixFilePermissions(src.resolve("a.txt"), PosixFilePermissions.fromString("rw-r-----"))
+        Files.setLastModifiedTime(src.resolve("a.txt"), FileTime.fromMillis(mtime))
+        Files.createDirectories(src.resolve("sub/deep"))
+        Files.write(src.resolve("sub/b.bin"), big)
+        Files.writeString(src.resolve("sub/deep/c.txt"), "deep")
+        Files.createDirectories(src.resolve("empty"))
+        Files.createSymbolicLink(src.resolve("link"), Paths.get("a.txt"))
+        Files.createSymbolicLink(src.resolve("sub/uplink"), Paths.get("../a.txt"))
+    }
+
+    private fun create(format: ArchiveFormat, name: String, password: String? = null): Location.Local = runBlocking {
+        val out = Files.createDirectories(root.resolve("out"))
+        val ref = password?.let { ArchivePasswords.remember(it.toCharArray()) }
+        val ctx = FakeJobContext()
+        CreateJob.run(CreateJob.spec(listOf(src.loc()), out.loc(), name, format, ref), ctx)
+        assertTrue(ctx.results.toString(), ctx.results.any { it.outcome == ItemOutcome.DONE })
+        assertFalse("temporary file left behind", Files.list(out).anyMatch { it.fileName.toString().startsWith(".fxpart") })
+        out.resolve(name).loc()
+    }
+
+    private fun extract(
+        archive: Location, dest: Path, members: List<String>? = null, newDir: String? = "x", password: String? = null,
+        maxBytes: Long = ExtractJob.DEFAULT_MAX_BYTES, maxEntries: Int = ExtractJob.DEFAULT_MAX_ENTRIES,
+        ctx: FakeJobContext = FakeJobContext(),
+    ): FakeJobContext = runBlocking {
+        Files.createDirectories(dest)
+        val ref = password?.let { ArchivePasswords.remember(it.toCharArray()) }
+        ExtractJob.run(ExtractJob.spec(archiveRootOf(archive), members, dest.loc(), newDir, ref, maxBytes, maxEntries), ctx)
+        ctx
+    }
+
+    private fun checkListing(container: Location, links: Boolean = true, timeSlack: Long = 0) {
+        val rootLoc = archiveRootOf(container)
+        assertNull(ArchiveFileSystem.parent(rootLoc))
+        assertEquals(listOf("src"), ArchiveFileSystem.list(rootLoc).entries.map { it.name })
+        val srcDir = Location.Archive(container, "src")
+        val names = ArchiveFileSystem.list(srcDir).entries.map { it.name }.toSet()
+        assertEquals(if (links) setOf("a.txt", "sub", "empty", "link") else setOf("a.txt", "sub", "empty"), names)
+        val a = ArchiveFileSystem.stat(Location.Archive(container, "src/a.txt"))
+        assertEquals(EntryType.FILE, a.type)
+        assertEquals(5L, a.size)
+        assertTrue("mtime ${a.modified}", kotlin.math.abs(a.modified!! - mtime) <= timeSlack)
+        assertEquals("hello", ArchiveFileSystem.openInput(Location.Archive(container, "src/a.txt")).use { String(it.readBytes()) })
+        assertArrayEquals(big, ArchiveFileSystem.openInput(Location.Archive(container, "src/sub/b.bin")).use { it.readBytes() })
+        assertEquals(Location.Archive(container, "src/sub"), ArchiveFileSystem.parent(Location.Archive(container, "src/sub/b.bin")))
+        if (links) {
+            val link = ArchiveFileSystem.stat(Location.Archive(container, "src/link"))
+            assertEquals(EntryType.SYMLINK, link.type)
+            assertEquals("a.txt", link.linkTarget)
+            assertEquals(EntryType.FILE, link.targetType)
+            assertEquals("hello", ArchiveFileSystem.openInput(link.location).use { String(it.readBytes()) })
+        }
+        try {
+            ArchiveFileSystem.createDirectory(srcDir, "new")
+            fail("archives must be read-only")
+        } catch (e: FsException) {
+            assertEquals(FsError.UNSUPPORTED, e.error)
+        }
+    }
+
+    private fun checkExtracted(dest: Path, mode: Boolean = true, timeSlack: Long = 0) {
+        val x = dest.resolve("x/src")
+        assertEquals("hello", Files.readString(x.resolve("a.txt")))
+        assertTrue(kotlin.math.abs(Files.getLastModifiedTime(x.resolve("a.txt")).toMillis() - mtime) <= timeSlack)
+        if (mode) assertEquals("rw-r-----", PosixFilePermissions.toString(Files.getPosixFilePermissions(x.resolve("a.txt"))))
+        assertArrayEquals(big, Files.readAllBytes(x.resolve("sub/b.bin")))
+        assertEquals("deep", Files.readString(x.resolve("sub/deep/c.txt")))
+        assertTrue(Files.isDirectory(x.resolve("empty")))
+        assertEquals("a.txt", Files.readSymbolicLink(x.resolve("link")).toString())
+        assertEquals("../a.txt", Files.readSymbolicLink(x.resolve("sub/uplink")).toString())
+        assertFalse(Files.list(x.resolve("sub")).anyMatch { it.fileName.toString().startsWith(".fxpart") })
+    }
+
+    @Test fun zipRoundTrip() = roundTrip(ArchiveFormat.ZIP, "t.zip")
+    @Test fun tarRoundTrip() = roundTrip(ArchiveFormat.TAR, "t.tar")
+    @Test fun tarGzRoundTrip() = roundTrip(ArchiveFormat.TAR_GZ, "t.tar.gz")
+    @Test fun tarXzRoundTrip() = roundTrip(ArchiveFormat.TAR_XZ, "t.tar.xz")
+
+    private fun roundTrip(format: ArchiveFormat, name: String) {
+        val archive = create(format, name)
+        assertEquals(format, ArchiveFormat.detect(Paths.get(archive.path).toFile(), "renamed.bin"))
+        checkListing(archive)
+        val info = ArchiveFileSystem.info(archive)
+        assertEquals(format, info.format)
+        assertFalse(info.encrypted)
+        val ctx = extract(archive, root.resolve("dest"))
+        assertTrue(ctx.results.toString(), ctx.results.all { it.outcome == ItemOutcome.DONE })
+        checkExtracted(root.resolve("dest"))
+    }
+
+    @Test fun selectedMembersLandRelativeToTheirParent() {
+        val archive = create(ArchiveFormat.TAR_GZ, "s.tgz")
+        val dest = root.resolve("sel")
+        extract(archive, dest, members = listOf("src/sub"), newDir = null)
+        assertArrayEquals(big, Files.readAllBytes(dest.resolve("sub/b.bin")))
+        assertFalse(Files.exists(dest.resolve("a.txt")))
+        assertFalse(Files.exists(dest.resolve("src")))
+    }
+
+    @Test fun conflictsKeepBothAndRecoverySkipsFinishedMembers() {
+        val archive = create(ArchiveFormat.ZIP, "c.zip")
+        val dest = root.resolve("conf")
+        extract(archive, dest, newDir = null)
+        val keepBoth = FakeJobContext(onConflict = { _, _ -> ConflictDecision(ConflictChoice.KEEP_BOTH, applyToAll = true) })
+        extract(archive, dest, newDir = null, ctx = keepBoth)
+        assertTrue(keepBoth.conflicts.contains("a.txt"))
+        assertEquals("hello", Files.readString(dest.resolve("src/a (1).txt")))
+
+        // A restarted job re-reads members after its last saved position without asking again.
+        val first = FakeJobContext()
+        val dest2 = root.resolve("recover")
+        extract(archive, dest2, ctx = first)
+        first.state.put("next", 0)
+        val again = FakeJobContext(recovered = true, state = first.state, onConflict = { _, _ -> fail("asked"); throw IllegalStateException() })
+        extract(archive, dest2, ctx = again)
+        assertTrue(again.conflicts.isEmpty())
+        checkExtracted(dest2)
+    }
+
+    @Test fun encryptedZipRoundTrip() {
+        val archive = create(ArchiveFormat.ZIP, "e.zip", password = "s3cret")
+        // Names are visible without the password.
+        assertTrue(ArchiveFileSystem.info(archive).encrypted)
+        assertEquals(listOf("src"), ArchiveFileSystem.list(archiveRootOf(archive)).entries.map { it.name })
+        val a = Location.Archive(archive, "src/a.txt")
+        val missing = runCatching { ArchiveFileSystem.openInput(a).use { it.readBytes() } }.exceptionOrNull()
+        assertEquals(FsError.AUTH, (missing as FsException).error)
+        assertFalse(ArchiveErrors.passwordNeeded(missing)!!.wrongPassword)
+
+        ArchivePasswords.set(archive, "wrong".toCharArray())
+        val wrong = runCatching { ArchiveFileSystem.openInput(a).use { it.readBytes() } }.exceptionOrNull()
+        assertTrue(ArchiveErrors.passwordNeeded(wrong!!)!!.wrongPassword)
+        assertFalse(ArchiveFileSystem.checkPassword(archive, "wrong".toCharArray()))
+        assertTrue(ArchiveFileSystem.checkPassword(archive, "s3cret".toCharArray()))
+
+        ArchivePasswords.set(archive, "s3cret".toCharArray())
+        ArchiveFileSystem.invalidate(archive)
+        // Encrypted ZIP has only the 2-second DOS time.
+        checkListing(archive, timeSlack = 2000)
+        ArchivePasswords.forget(archive)
+
+        // Extraction without a password fails clearly; with one it works.
+        val noPw = runCatching { extract(archive, root.resolve("enc0")) }.exceptionOrNull()
+        assertEquals(FsError.AUTH, (noPw as FsException).error)
+        val ctx = extract(archive, root.resolve("enc"), password = "s3cret")
+        assertTrue(ctx.results.toString(), ctx.results.all { it.outcome == ItemOutcome.DONE })
+        checkExtracted(root.resolve("enc"), timeSlack = 2000)
+        // A job whose password reference is gone (app restarted) fails with a clear message.
+        val lost = runCatching {
+            runBlocking { ExtractJob.run(ExtractJob.spec(archiveRootOf(archive), null, root.resolve("enc").loc(), "y", "missing-ref"), FakeJobContext()) }
+        }.exceptionOrNull()
+        assertTrue(lost!!.message!!.contains("restarted"))
+    }
+
+    @Test fun limitsAreEnforced() {
+        val archive = create(ArchiveFormat.TAR, "l.tar")
+        val byCount = runCatching { extract(archive, root.resolve("lim1"), maxEntries = 3) }.exceptionOrNull()
+        assertEquals(FsError.INVALID, (byCount as FsException).error)
+        assertTrue(byCount.message!!.contains("items"))
+        val bySize = runCatching { extract(archive, root.resolve("lim2"), maxBytes = 100_000) }.exceptionOrNull()
+        assertEquals(FsError.INVALID, (bySize as FsException).error)
+        assertFalse(Files.exists(root.resolve("lim2/x/src/sub/b.bin")))
+    }
+
+    @Test fun expansionBeyondDeclaredSizesIsStopped() {
+        // The same name twice: the listing (and so the up-front check) sees one copy, extraction writes both.
+        val tar = root.resolve("dup.tar")
+        val block = ByteArray(60_000) { 7 }
+        TarFixtures.write(tar) { t ->
+            repeat(2) { t.file("big.bin", block) }
+        }
+        val ok = runCatching { extract(tar.loc(), root.resolve("dup"), maxBytes = 100_000) }.exceptionOrNull()
+        assertTrue(ok is FsException && ok.error == FsError.INVALID && ok.message!!.contains("Stopped"))
+        assertFalse(Files.list(root.resolve("dup/x")).anyMatch { it.fileName.toString().startsWith(".fxpart") })
+    }
+
+    @Test fun unsafeMembersAreNeverWrittenOutside() {
+        val tar = root.resolve("evil.tar")
+        TarFixtures.write(tar) { t ->
+            t.file("../escape.txt", "x".toByteArray())
+            t.file("/abs.txt", "x".toByteArray())
+            t.file("ok.txt", "fine".toByteArray())
+            t.dir("sub/")
+            t.symlink("esc", "../../outside")
+            t.symlink("abslink", "/etc/passwd")
+            t.symlink("inlink", "sub")
+            t.file("inlink/through.txt", "x".toByteArray())
+            t.fifo("pipe")
+            t.chr("tty")
+        }
+        val rootLoc = archiveRootOf(tar.loc())
+        assertEquals(setOf("ok.txt", "sub", "esc", "abslink", "inlink", "pipe", "tty"), ArchiveFileSystem.list(rootLoc).entries.map { it.name }.toSet())
+        assertNotNull(ArchiveFileSystem.list(rootLoc).note)
+
+        val dest = root.resolve("safe")
+        val ctx = extract(tar.loc(), dest)
+        val x = dest.resolve("x")
+        assertEquals("fine", Files.readString(x.resolve("ok.txt")))
+        assertFalse(Files.exists(dest.resolve("escape.txt")))
+        assertFalse(Files.exists(root.resolve("escape.txt")))
+        assertFalse(Files.exists(x.resolve("abs.txt")))
+        assertFalse(Files.exists(x.resolve("esc"), LinkOption.NOFOLLOW_LINKS))
+        assertFalse(Files.exists(x.resolve("abslink"), LinkOption.NOFOLLOW_LINKS))
+        assertTrue(Files.isSymbolicLink(x.resolve("inlink")))
+        assertFalse(Files.exists(x.resolve("sub/through.txt")))
+        assertFalse(Files.exists(x.resolve("pipe"), LinkOption.NOFOLLOW_LINKS))
+        assertFalse(Files.exists(x.resolve("tty"), LinkOption.NOFOLLOW_LINKS))
+        val skipped = ctx.results.filter { it.outcome == ItemOutcome.SKIPPED }.map { it.name }.toSet()
+        assertEquals(setOf("../escape.txt", "/abs.txt", "esc", "abslink", "inlink/through.txt", "pipe", "tty"), skipped)
+    }
+
+    @Test fun nonLocalArchivesNeedConsentedCopies() = runBlocking {
+        val archive = create(ArchiveFormat.ZIP, "remote.zip")
+        val remote = Location.Remote("conn", archive.path)
+        val request = ArchiveStaging.needed(archiveRootOf(remote))
+        assertNotNull(request)
+        assertEquals(Files.size(Paths.get(archive.path)), request!!.sizeBytes)
+        val e = runCatching { ArchiveFileSystem.list(archiveRootOf(remote)) }.exceptionOrNull()
+        assertEquals(request, ArchiveErrors.stagingNeeded(e!!))
+        ArchiveStaging.stage(request)
+        assertNull(ArchiveStaging.needed(archiveRootOf(remote)))
+        assertEquals(listOf("src"), ArchiveFileSystem.list(archiveRootOf(remote)).entries.map { it.name })
+
+        // Archive inside an archive: opened only explicitly, through its own copy.
+        val outer = root.resolve("outer.zip")
+        org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream(outer.toFile()).use { z ->
+            z.putArchiveEntry(org.apache.commons.compress.archivers.zip.ZipArchiveEntry("inner/remote.zip"))
+            Files.newInputStream(Paths.get(archive.path)).use { it.copyTo(z) }
+            z.closeArchiveEntry()
+        }
+        val inner = archiveRootOf(Location.Archive(outer.loc(), "inner/remote.zip"))
+        val innerRequest = ArchiveStaging.needed(inner)!!
+        assertEquals(Location.Archive(outer.loc(), "inner/remote.zip"), innerRequest.container)
+        ArchiveStaging.stage(innerRequest)
+        assertEquals(listOf("src"), ArchiveFileSystem.list(inner).entries.map { it.name })
+        assertEquals("hello", ArchiveFileSystem.openInput(Location.Archive(inner.container, "src/a.txt")).use { String(it.readBytes()) })
+    }
+}

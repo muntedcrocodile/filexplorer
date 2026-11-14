@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.archive
+
+import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.FileSystems
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.validateName
+import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
+import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
+import dev.muntedcrocodile.filexplorer.jobs.ItemResult
+import dev.muntedcrocodile.filexplorer.jobs.JobContext
+import dev.muntedcrocodile.filexplorer.jobs.JobKind
+import dev.muntedcrocodile.filexplorer.jobs.JobManager
+import dev.muntedcrocodile.filexplorer.jobs.Transfer
+import kotlinx.coroutines.CancellationException
+import net.lingala.zip4j.model.ZipParameters
+import net.lingala.zip4j.model.enums.AesKeyStrength
+import net.lingala.zip4j.model.enums.CompressionMethod
+import net.lingala.zip4j.model.enums.EncryptionMethod
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry
+import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
+import org.apache.commons.compress.archivers.tar.TarConstants
+import org.apache.commons.compress.archivers.zip.Zip64Mode
+import org.apache.commons.compress.archivers.zip.ZipArchiveEntry
+import org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream
+import org.apache.commons.compress.compressors.gzip.GzipCompressorOutputStream
+import org.apache.commons.compress.compressors.xz.XZCompressorOutputStream
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.nio.file.attribute.FileTime
+
+/**
+ * Creates a ZIP, TAR, TAR.GZ or TAR.XZ archive from files and directories (recursively, links
+ * stored as links, not followed). The archive is written under a temporary name in the destination
+ * and renamed when complete; a cancelled or failed run removes the partial file. A restarted run
+ * starts the archive again from the beginning.
+ *
+ * Links: TAR stores them natively; ZIP stores them the Info-ZIP way (Unix link mode, target as
+ * content), including encrypted ZIP. Device, FIFO and socket files are skipped and reported.
+ * Times: TAR and plain ZIP keep exact seconds (ZIP via the extended-timestamp field); encrypted
+ * ZIP (zip4j) only has the 2-second DOS time.
+ */
+object CreateJob : JobKind {
+    override val kind = "archive.create"
+
+    /** [passwordRef] (ZIP only) comes from [ArchivePasswords.remember]; the password is never stored. */
+    fun spec(sources: List<Location>, destinationDir: Location, name: String, format: ArchiveFormat, passwordRef: String?): JSONObject {
+        require(format.canCreate) { "Cannot create ${format.label}" }
+        require(passwordRef == null || format == ArchiveFormat.ZIP) { "Only ZIP archives can be encrypted" }
+        return JSONObject()
+            .put("sources", JSONArray().apply { sources.forEach { put(it.toJson()) } })
+            .put("destination", destinationDir.toJson()).put("name", name).put("format", format.name)
+            .apply { if (passwordRef != null) put("passwordRef", passwordRef) }
+    }
+
+    fun submit(spec: JSONObject): String = JobManager.submit(kind, "Create ${spec.getString("name")}", spec)
+
+    private class Item(val location: Location, val path: String, val entry: Entry)
+
+    override suspend fun run(spec: JSONObject, ctx: JobContext) {
+        val ref = spec.optString("passwordRef").takeIf { it.isNotEmpty() }
+        try {
+            create(spec, ctx, ref)
+        } finally {
+            if (ref != null) ArchivePasswords.forgetRef(ref)
+        }
+    }
+
+    private suspend fun create(spec: JSONObject, ctx: JobContext, ref: String?) {
+        val state = ctx.state
+        if (state.optBoolean("renamed")) return
+        val format = ArchiveFormat.valueOf(spec.getString("format"))
+        val password = ref?.let {
+            ArchivePasswords.byRef(it) ?: throw FsException(
+                FsError.AUTH, "The archive password is only kept in memory and was lost when the app restarted. Create the archive again.",
+            )
+        }
+        if (password != null && format != ArchiveFormat.ZIP) throw FsException(FsError.UNSUPPORTED, "Only ZIP archives can be encrypted")
+        val destDir = Location.fromJson(spec.getJSONObject("destination"))
+        var name = spec.getString("name")
+        validateName(name)
+        val fs = FileSystems.of(destDir)
+        val tempName = ".fxpart-${ctx.id.take(8)}-$name".take(200)
+
+        // An interrupted earlier run left its partial file; remove it and start again.
+        DestinationOps.existing(fs, destDir, tempName)?.let { fs.delete(it.location) }
+
+        val sourcesJson = spec.getJSONArray("sources")
+        val sources = (0 until sourcesJson.length()).map { Location.fromJson(sourcesJson.getJSONObject(it)) }
+        val reportedBefore = ctx.previousResults.mapTo(HashSet()) { it.name }
+        fun report(path: String, outcome: ItemOutcome, reason: String) {
+            if (path !in reportedBefore) ctx.result(ItemResult(path, outcome, reason))
+        }
+
+        // 1. Collect everything first so progress has a total and the new file is never included.
+        val items = ArrayList<Item>()
+        val topNames = HashSet<String>()
+        for (src in sources) {
+            ctx.checkpoint()
+            val e = FileSystems.of(src).stat(src)
+            if (!topNames.add(e.name)) { report(e.name, ItemOutcome.SKIPPED, "Another selected item has the same name"); continue }
+            collect(src, e.name, e, items, ctx, ::report)
+        }
+        val totalBytes = items.sumOf { if (it.entry.type == EntryType.FILE) it.entry.size ?: 0 else 0 }
+
+        // 2. Name clash with the final archive.
+        var replace: Entry? = null
+        DestinationOps.existing(fs, destDir, name)?.let { existing ->
+            val decision = ctx.resolveConflict(existing, name, null)
+            when (decision.choice) {
+                ConflictChoice.SKIP -> { report(name, ItemOutcome.SKIPPED, "Already exists; not created"); return }
+                ConflictChoice.KEEP_BOTH -> name = DestinationOps.freeName(fs, destDir, name)
+                ConflictChoice.REPLACE -> {
+                    if (existing.isDirectory) throw FsException(FsError.IS_DIRECTORY, "A directory named $name exists")
+                    replace = existing
+                }
+                ConflictChoice.CANCEL -> throw CancellationException("Cancelled at conflict")
+            }
+        }
+
+        // 3. Write.
+        val temp = fs.createFile(destDir, tempName)
+        state.put("temp", temp.toJson())
+        ctx.saveState()
+        var done = 0L
+        var count = 0
+        try {
+            fs.openOutput(temp).use { raw ->
+                val buffered = raw.buffered(Transfer.BUFFER)
+                val writer = Writer.open(format, buffered, password)
+                for (item in items) {
+                    ctx.checkpoint()
+                    ctx.progress(done, totalBytes, count, items.size, item.path)
+                    val e = item.entry
+                    when (e.type) {
+                        EntryType.DIRECTORY -> writer.directory(item.path, e)
+                        EntryType.SYMLINK -> {
+                            val target = e.linkTarget
+                            if (target == null) report(item.path, ItemOutcome.SKIPPED, "The link target could not be read")
+                            else writer.symlink(item.path, e, target)
+                        }
+                        EntryType.FILE -> {
+                            val input = try {
+                                FileSystems.of(item.location).openInput(item.location)
+                            } catch (x: FsException) {
+                                report(item.path, ItemOutcome.FAILED, x.userMessage); null
+                            }
+                            input?.use { writer.file(item.path, e, it, ctx) { n -> ctx.progress(done + n, totalBytes, count, items.size, item.path) } }
+                                ?.let { done += it }
+                        }
+                        else -> Unit
+                    }
+                    count++
+                }
+                writer.finish()
+                buffered.flush()
+            }
+            if (replace != null) fs.delete(replace!!.location)
+            val final = fs.rename(temp, name)
+            state.put("renamed", true)
+            ctx.saveState()
+            ctx.progress(done, totalBytes, count, items.size, null)
+            ctx.result(ItemResult(final.display, ItemOutcome.DONE, "$count items, ${formatBytes(done)} before compression"))
+        } catch (e: Throwable) {
+            runCatching { fs.delete(temp) }
+            throw e
+        }
+    }
+
+    private suspend fun collect(
+        loc: Location, path: String, e: Entry, out: MutableList<Item>, ctx: JobContext,
+        report: (String, ItemOutcome, String) -> Unit,
+    ) {
+        when (e.type) {
+            EntryType.FILE, EntryType.SYMLINK -> out.add(Item(loc, path, e))
+            EntryType.DIRECTORY -> {
+                out.add(Item(loc, path, e))
+                val fs = FileSystems.of(loc)
+                val listing = fs.list(loc)
+                if (!listing.complete) report(path, ItemOutcome.FAILED, listing.note ?: "Some entries could not be read")
+                for (child in listing.entries.sortedBy { it.name }) {
+                    ctx.checkpoint()
+                    collect(child.location, "$path/${child.name}", child, out, ctx, report)
+                }
+            }
+            else -> report(path, ItemOutcome.SKIPPED, "Special files (devices, FIFOs, sockets) are not stored")
+        }
+    }
+
+    /** Format-specific archive writing. */
+    private abstract class Writer {
+        abstract fun directory(path: String, e: Entry)
+        abstract fun symlink(path: String, e: Entry, target: String)
+        /** Writes the file; returns bytes stored. */
+        abstract suspend fun file(path: String, e: Entry, input: InputStream, ctx: JobContext, onBytes: (Long) -> Unit): Long
+        abstract fun finish()
+
+        companion object {
+            fun open(format: ArchiveFormat, out: OutputStream, password: CharArray?): Writer = when {
+                format == ArchiveFormat.ZIP && password != null -> EncryptedZipWriter(out, password)
+                format == ArchiveFormat.ZIP -> ZipWriter(out)
+                format.isTar -> TarWriter(format, out)
+                else -> throw FsException(FsError.UNSUPPORTED, "Cannot create ${format.label} archives")
+            }
+
+            fun fileMode(e: Entry) = e.mode?.and(0xfff) ?: 0x1a4 // 0644
+            fun dirMode(e: Entry) = e.mode?.and(0xfff) ?: 0x1ed // 0755
+        }
+    }
+
+    private class ZipWriter(out: OutputStream) : Writer() {
+        private val zip = ZipArchiveOutputStream(out).apply { setUseZip64(Zip64Mode.AsNeeded) }
+
+        private fun entry(name: String, e: Entry, unixMode: Int) = ZipArchiveEntry(name).apply {
+            setUnixMode(unixMode)
+            e.modified?.let { setLastModifiedTime(FileTime.fromMillis(it)) }
+        }
+
+        override fun directory(path: String, e: Entry) {
+            zip.putArchiveEntry(entry("$path/", e, 0x4000 or dirMode(e)))
+            zip.closeArchiveEntry()
+        }
+
+        override fun symlink(path: String, e: Entry, target: String) {
+            val bytes = target.toByteArray(Charsets.UTF_8)
+            zip.putArchiveEntry(entry(path, e, 0xA000 or 0x1ff).apply { size = bytes.size.toLong() })
+            zip.write(bytes)
+            zip.closeArchiveEntry()
+        }
+
+        override suspend fun file(path: String, e: Entry, input: InputStream, ctx: JobContext, onBytes: (Long) -> Unit): Long {
+            zip.putArchiveEntry(entry(path, e, 0x8000 or fileMode(e)).apply { e.size?.let { size = it } })
+            val n = Transfer.copy(input, zip, ctx, onBytes = onBytes)
+            zip.closeArchiveEntry()
+            return n
+        }
+
+        override fun finish() = zip.finish()
+    }
+
+    /** AES-256 ZIP through zip4j. Names stay readable; contents are encrypted. */
+    private class EncryptedZipWriter(out: OutputStream, password: CharArray) : Writer() {
+        private val zip = net.lingala.zip4j.io.outputstream.ZipOutputStream(out, password)
+
+        private fun params(name: String, e: Entry, encrypt: Boolean) = ZipParameters().apply {
+            fileNameInZip = name
+            compressionMethod = CompressionMethod.DEFLATE
+            isEncryptFiles = encrypt
+            if (encrypt) { encryptionMethod = EncryptionMethod.AES; aesKeyStrength = AesKeyStrength.KEY_STRENGTH_256 }
+            lastModifiedFileTime = e.modified ?: System.currentTimeMillis()
+        }
+
+        /** Records the Unix mode (and so the file type) the Info-ZIP way in the central directory. */
+        private fun unix(header: net.lingala.zip4j.model.FileHeader?, unixMode: Int, dir: Boolean) {
+            header ?: return
+            val attrs = (unixMode shl 16) or (if (dir) 0x10 else 0)
+            header.externalFileAttributes = byteArrayOf(attrs.toByte(), (attrs shr 8).toByte(), (attrs shr 16).toByte(), (attrs shr 24).toByte())
+            header.versionMadeBy = (3 shl 8) or 51 // Unix, spec 5.1 (AES)
+        }
+
+        override fun directory(path: String, e: Entry) {
+            zip.putNextEntry(params("$path/", e, encrypt = false))
+            unix(zip.closeEntry(), 0x4000 or dirMode(e), dir = true)
+        }
+
+        override fun symlink(path: String, e: Entry, target: String) {
+            zip.putNextEntry(params(path, e, encrypt = true))
+            zip.write(target.toByteArray(Charsets.UTF_8))
+            unix(zip.closeEntry(), 0xA000 or 0x1ff, dir = false)
+        }
+
+        override suspend fun file(path: String, e: Entry, input: InputStream, ctx: JobContext, onBytes: (Long) -> Unit): Long {
+            zip.putNextEntry(params(path, e, encrypt = true))
+            val n = Transfer.copy(input, zip, ctx, onBytes = onBytes)
+            unix(zip.closeEntry(), 0x8000 or fileMode(e), dir = false)
+            return n
+        }
+
+        override fun finish() = zip.close()
+    }
+
+    private class TarWriter(format: ArchiveFormat, out: OutputStream) : Writer() {
+        private val compressed: OutputStream = when (format) {
+            ArchiveFormat.TAR -> out
+            ArchiveFormat.TAR_GZ -> GzipCompressorOutputStream(out)
+            ArchiveFormat.TAR_XZ -> XZCompressorOutputStream(out, 6)
+            else -> throw FsException(FsError.UNSUPPORTED, "Cannot create ${format.label} archives")
+        }
+        private val tar = TarArchiveOutputStream(compressed).apply {
+            setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX)
+            setBigNumberMode(TarArchiveOutputStream.BIGNUMBER_POSIX)
+            setAddPaxHeadersForNonAsciiNames(true)
+        }
+
+        private fun TarArchiveEntry.owner(e: Entry) = apply {
+            e.modified?.let { setModTime(FileTime.fromMillis(it)) }
+            e.uid?.let { setUserId(it.toLong()) }
+            e.gid?.let { setGroupId(it.toLong()) }
+            e.owner?.let { userName = it }
+            e.group?.let { groupName = it }
+        }
+
+        override fun directory(path: String, e: Entry) {
+            tar.putArchiveEntry(TarArchiveEntry("$path/").owner(e).apply { mode = 0x4000 or dirMode(e) })
+            tar.closeArchiveEntry()
+        }
+
+        override fun symlink(path: String, e: Entry, target: String) {
+            tar.putArchiveEntry(TarArchiveEntry(path, TarConstants.LF_SYMLINK).owner(e).apply { linkName = target; mode = 0xA000 or 0x1ff })
+            tar.closeArchiveEntry()
+        }
+
+        override suspend fun file(path: String, e: Entry, input: InputStream, ctx: JobContext, onBytes: (Long) -> Unit): Long {
+            // TAR headers carry the size up front; sources that do not report one are buffered first.
+            var spool: File? = null
+            var source = input
+            var size = e.size
+            try {
+                if (size == null) {
+                    spool = ArchiveStaging.scratchFile()
+                    spool.outputStream().use { Transfer.copy(input, it, ctx) }
+                    size = spool.length()
+                    source = spool.inputStream()
+                }
+                tar.putArchiveEntry(TarArchiveEntry(path).owner(e).apply { this.size = size; mode = 0x8000 or fileMode(e) })
+                val n = source.use { copyExactly(it, size, ctx, onBytes, path) }
+                tar.closeArchiveEntry()
+                return n
+            } finally {
+                spool?.delete()
+            }
+        }
+
+        private suspend fun copyExactly(input: InputStream, size: Long, ctx: JobContext, onBytes: (Long) -> Unit, path: String): Long {
+            val buf = ByteArray(Transfer.BUFFER)
+            var total = 0L
+            var sinceCheck = 0L
+            while (total < size) {
+                val n = input.read(buf, 0, minOf(buf.size.toLong(), size - total).toInt())
+                if (n < 0) throw FsException(FsError.IO, "$path became shorter while it was being archived")
+                tar.write(buf, 0, n)
+                total += n
+                onBytes(total)
+                sinceCheck += n
+                if (sinceCheck >= 4L shl 20) { sinceCheck = 0; ctx.checkpoint() }
+            }
+            if (input.read() >= 0) throw FsException(FsError.IO, "$path grew while it was being archived")
+            return total
+        }
+
+        override fun finish() {
+            tar.finish()
+            if (compressed is GzipCompressorOutputStream) compressed.finish()
+            if (compressed is XZCompressorOutputStream) compressed.finish()
+        }
+    }
+}
