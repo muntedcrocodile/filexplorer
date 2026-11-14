@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.remote
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import dev.muntedcrocodile.filexplorer.ui.Fx
+
+/** Shows whatever remote sign-in or trust question is pending. Place once at the app root. */
+@Composable
+fun RemotePromptHost() {
+    val pending by RemotePrompts.pending.collectAsState()
+    val prompt = pending.firstOrNull() ?: return
+    when (prompt) {
+        is RemotePrompt.TrustHostKey -> TrustDialog(prompt)
+        is RemotePrompt.Password -> SecretDialog(
+            prompt,
+            title = "Password for ${prompt.connectionName}",
+            body = (if (prompt.retry) "The server did not accept that password. Try again.\n" else "") +
+                "Sign in to ${prompt.address} as ${prompt.username}.",
+            label = "Password", multiline = false,
+        )
+        is RemotePrompt.KeyPassphrase -> SecretDialog(
+            prompt,
+            title = "Key passphrase for ${prompt.connectionName}",
+            body = (if (prompt.retry) "That passphrase did not unlock the key. Try again.\n" else "") +
+                "Your private key is protected by a passphrase.",
+            label = "Passphrase", multiline = false,
+        )
+        is RemotePrompt.PrivateKey -> SecretDialog(
+            prompt,
+            title = "Private key for ${prompt.connectionName}",
+            body = (if (prompt.retry) "That key could not be used. Paste an OpenSSH or PEM private key.\n" else "") +
+                "Paste the private key used to sign in to ${prompt.address}.",
+            label = "Private key", multiline = true,
+        )
+    }
+}
+
+@Composable
+private fun SecretDialog(prompt: RemotePrompt, title: String, body: String, label: String, multiline: Boolean) {
+    var value by remember(prompt.id) { mutableStateOf("") }
+    var save by remember(prompt.id) { mutableStateOf(false) }
+    val canSave = when (prompt) {
+        is RemotePrompt.Password -> prompt.canSave
+        is RemotePrompt.KeyPassphrase -> prompt.canSave
+        is RemotePrompt.PrivateKey -> prompt.canSave
+        else -> false
+    }
+    AlertDialog(
+        onDismissRequest = { RemotePrompts.answer(prompt.id, PromptAnswer.Cancel) },
+        properties = DialogProperties(dismissOnClickOutside = false),
+        title = { Text(title, style = MaterialTheme.typography.titleMedium) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(body, style = MaterialTheme.typography.bodyMedium, color = Fx.muted)
+                OutlinedTextField(
+                    value = value, onValueChange = { value = it }, label = { Text(label) },
+                    singleLine = !multiline,
+                    visualTransformation = if (multiline) androidx.compose.ui.text.input.VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = if (multiline) KeyboardType.Ascii else KeyboardType.Password, autoCorrectEnabled = false),
+                    modifier = Modifier.fillMaxWidth().then(if (multiline) Modifier.heightIn(min = 120.dp) else Modifier),
+                    textStyle = MaterialTheme.typography.bodyMedium,
+                )
+                if (canSave) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = save, onCheckedChange = { save = it })
+                        Text("Remember on this device (encrypted)", style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (!save) Text("Otherwise it is kept only until the app closes.", style = MaterialTheme.typography.bodySmall, color = Fx.muted)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = value.isNotEmpty(), onClick = { RemotePrompts.answer(prompt.id, PromptAnswer.Text(value, save)) }) { Text("Sign in") }
+        },
+        dismissButton = { TextButton(onClick = { RemotePrompts.answer(prompt.id, PromptAnswer.Cancel) }) { Text("Cancel") } },
+        containerColor = Fx.panel,
+    )
+}
+
+@Composable
+private fun TrustDialog(prompt: RemotePrompt.TrustHostKey) {
+    AlertDialog(
+        onDismissRequest = { RemotePrompts.answer(prompt.id, PromptAnswer.Cancel) },
+        properties = DialogProperties(dismissOnClickOutside = false),
+        title = { Text("New server: ${prompt.connectionName}", style = MaterialTheme.typography.titleMedium) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "This is the first connection to ${prompt.address}. Check that the server's key fingerprint below " +
+                        "matches the one the server's administrator gave you.",
+                    style = MaterialTheme.typography.bodyMedium, color = Fx.muted,
+                )
+                Text("Key type: ${prompt.algorithm}", style = MaterialTheme.typography.bodyMedium)
+                Text(prompt.fingerprint, style = MaterialTheme.typography.bodyMedium, color = Fx.focus)
+                Text("If you trust it, FileXplorer remembers this key and will refuse to connect if it ever changes.",
+                    style = MaterialTheme.typography.bodySmall, color = Fx.muted)
+            }
+        },
+        confirmButton = { TextButton(onClick = { RemotePrompts.answer(prompt.id, PromptAnswer.Accept) }) { Text("Trust and connect") } },
+        dismissButton = { TextButton(onClick = { RemotePrompts.answer(prompt.id, PromptAnswer.Cancel) }) { Text("Don't connect") } },
+        containerColor = Fx.panel,
+    )
+}

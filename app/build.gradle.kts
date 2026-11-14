@@ -97,6 +97,7 @@ dependencies {
     implementation(libs.slf4j.nop)
     testImplementation(libs.junit)
     testImplementation(libs.coroutines.test)
+    testImplementation("org.json:json:20250517")
 }
 
 // Host unit tests use OkHttp's JVM artifact.
