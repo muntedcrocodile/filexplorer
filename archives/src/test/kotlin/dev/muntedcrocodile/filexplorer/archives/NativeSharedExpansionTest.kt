@@ -40,7 +40,7 @@ class NativeSharedExpansionTest {
     }
     @Test fun wholeTreeAfterNestedMaterializationUsesSameNonrefundableAllowance()=runBlocking {
         val inner=zip(data,"file");val x=Setup(inner,inner.size+2*data.size-1L,true)
-        val trees=ArchivePrivateTrees.open(x.f.treeNamespace!!,x.f.pool,{})
+        val trees=x.f.nativeTrees({})
         try{x.open();val out=x.child.materialize(x.file,"first");(out as AsyncContentClose).closeAndJoin().ok()
             var captured=false;limited{x.child.stageNativeTree(x.child.selectForExtraction(listOf(x.file.location)),"blocked",ExtractionOptions(),trees){captured=true}}
             assertFalse(captured);assertNull(trees.inspect().entry);assertFalse(Files.exists(x.f.root.resolve("private/tree-slot/blocked")))
@@ -48,7 +48,7 @@ class NativeSharedExpansionTest {
     }
     @Test fun parentMaterializationAfterChildTreeCannotResetExpansionAndTreeBytesStayHeld()=runBlocking {
         val inner=zip(data,"file");val x=Setup(inner,2L*inner.size+data.size-1,true)
-        val trees=ArchivePrivateTrees.open(x.f.treeNamespace!!,x.f.pool,{})
+        val trees=x.f.nativeTrees({})
         try{x.open();x.child.stageNativeTree(x.child.selectForExtraction(listOf(x.file.location)),"tree",ExtractionOptions(),trees){}
             var captured=false;limited{val out=x.parent.materializeOwned(x.rootMember,"blocked"){captured=true};(out as AsyncContentClose).closeAndJoin().ok()}
             assertFalse(captured);assertNotNull(trees.inspect().entry)
@@ -83,12 +83,12 @@ class NativeSharedExpansionTest {
             (x.child as AsyncContentClose).closeAndJoin().ok();(x.parent as AsyncContentClose).closeAndJoin().ok()
         }finally{x.finish()}
     }
-    @Test fun failedChildTreeRetainsOriginalPartialNamespaceAndDoesNotRefundOriginalAllowance()=runBlocking {
+    internal fun failedChildTreeRetainsOriginalPartialNamespaceAndDoesNotRefundOriginalAllowance()=runBlocking {
         val inner=zip(data,"file");val header=ByteBuffer.wrap(inner).order(ByteOrder.LITTLE_ENDIAN)
         val central=inner.indices.first{it+4<=inner.size&&header.getInt(it)==0x02014b50}
         header.putInt(central+16,header.getInt(central+16) xor 1)
         val x=Setup(inner,2L*inner.size+data.size-1,true)
-        val trees=ArchivePrivateTrees.open(x.f.treeNamespace!!,x.f.pool,{})
+        val trees=x.f.nativeTrees({})
         try{x.open();var stage:ArchivePrivateTreeStage?=null
             try{x.child.stageNativeTree(x.child.selectForExtraction(listOf(x.file.location)),"partial",ExtractionOptions(),trees){stage=it};fail("Actual tree CRC failure")}
             catch(error:ArchiveException){assertEquals(ArchiveCode.CORRUPT_OR_PASSWORD,error.code)}
@@ -110,12 +110,12 @@ class NativeSharedExpansionTest {
             assertFalse(captured);(x.child as AsyncContentClose).closeAndJoin().ok();(x.parent as AsyncContentClose).closeAndJoin().ok()
         }finally{x.finish()}
     }
-    @Test fun actualTreeSizeOverrunPoisonsParentWhileOriginalIncompleteTreeRemainsHeld()=runBlocking {
+    internal fun actualTreeSizeOverrunPoisonsParentWhileOriginalIncompleteTreeRemainsHeld()=runBlocking {
         val inner=zip(data,"file");val header=ByteBuffer.wrap(inner).order(ByteOrder.LITTLE_ENDIAN)
         val central=inner.indices.first{it+4<=inner.size&&header.getInt(it)==0x02014b50}
         header.putInt(central+24,data.size-1)
         val x=Setup(inner,inner.size+10L*data.size,true)
-        val trees=ArchivePrivateTrees.open(x.f.treeNamespace!!,x.f.pool,{})
+        val trees=x.f.nativeTrees({})
         try{x.open();limited{x.child.stageNativeTree(x.child.selectForExtraction(listOf(x.file.location)),"partial",ExtractionOptions(),trees){}}
             assertEquals(ArchiveTreePhase.ATTENTION,trees.inspect().entry!!.phase)
             val path=x.f.root.resolve("private/tree-slot/partial/file");assertTrue(Files.exists(path))
@@ -142,3 +142,7 @@ class NativeSharedExpansionTest {
         }finally{x.finish()}
     }
 }
+
+class NativeSharedExpansionHeldCase1Test { @Test fun failedChildTreeRetainsOriginalPartialNamespaceAndDoesNotRefundOriginalAllowance(){NativeSharedExpansionTest().failedChildTreeRetainsOriginalPartialNamespaceAndDoesNotRefundOriginalAllowance()} }
+
+class NativeSharedExpansionHeldCase2Test { @Test fun actualTreeSizeOverrunPoisonsParentWhileOriginalIncompleteTreeRemainsHeld(){NativeSharedExpansionTest().actualTreeSizeOverrunPoisonsParentWhileOriginalIncompleteTreeRemainsHeld()} }

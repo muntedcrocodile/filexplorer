@@ -37,7 +37,7 @@ class ArchiveSourcesTest {
         // Models the private catalog postcommit sink ONLY. It is not an Engine,
         // durable journal image, schema13 admission or job retirement event.
         val treeCatalogIdentity=Any()
-        val treeCatalog=if(includeTreeCatalog)run{
+        val treeCatalog=if(includeTreeCatalog||includeTree)run{
             val ns=checkNotNull(treeNamespace);val child=member.child("tree-journal",true){}
             val owner=child.claimFile(".filexplorer:owner",PrivateIoFilePurpose.OWNER_LOCK){};val store=Any()
             val managed=ManagedContentCatalogSession.open(child,child.bindStore(owner,store),store,treeCatalogIdentity,context){}
@@ -85,8 +85,36 @@ class ArchiveSourcesTest {
             while(true){val n=reader!!.read(buffer);if(n == -1)break;output.write(buffer,0,n)}
             assertTrue(reader!!.finish().ok().eofObserved);producer.settleBorrowedRead(reader!!).ok();return output.toByteArray()
         }
+        private val testTrees=ArrayList<ArchiveHostTreeRecord>();private var holdTrees=false
+        fun holdTreeFixtures(){holdTrees=true} // Negative-only test policy; grants no Native retirement.
+        fun nativeTrees(retain:(ArchivePrivateTrees)->Unit={},onProducerCaptured:(ArchivePrivateTreeStage,PrivateArchiveTreeProducer)->Unit={_,_->},
+            onManifestCaptured:(ArchivePrivateTreeStage,PrivateArchiveTreeProducer,PrivateArchiveTreeManifest,List<ArchiveTreeTargetMetadata>)->Unit={_,_,_,_->}):ArchivePrivateTrees {
+            lateinit var record:ArchiveHostTreeRecord
+            val trees=ArchivePrivateTrees.open(checkNotNull(treeNamespace),pool,{record=ArchiveHostTreeRecord(it);testTrees+=record;retain(it)},
+                onProducerCaptured={stage,p->record.stage=stage;record.producer=p;onProducerCaptured(stage,p)},
+                onManifestCaptured={stage,p,m,target->record.stage=stage;record.producer=p;record.manifest=m;onManifestCaptured(stage,p,m,target)})
+            return trees
+        }
         suspend fun teardown(healthy:Boolean=true){
-            if(healthy){assertTrue(pool.closeAndJoin() is Outcome.Success);gate.closeAndJoin().ok()}else{pool.closeAndJoin();opening.closeAndJoin()}
+            if(holdTrees){ArchiveHeldTestOwners.retain(this);return}
+            for(record in testTrees){
+                if(record.stage?.positivelyDisposed()==true)continue
+                if(record.trees.inspect().entry==null)continue // No effect; actual gate close below still authoritative.
+                val stage=record.stage;val p=record.producer;val m=record.manifest
+                if(stage==null||p==null||m==null){ArchiveHeldTestOwners.retain(this);return}
+                try{
+                    val native=checkNotNull(treeCatalog)
+                    native.freezeForDisposition(treeCatalogIdentity,p,m).ok();var actor:ManagedTreeDisposition?=null
+                    native.disposeTree(treeCatalogIdentity,p,m,Any()){actor=it}.ok();stage.acknowledgeDisposition(checkNotNull(actor)).ok()
+                }catch(error:Throwable){ArchiveHeldTestOwners.retain(this);throw error}
+            }
+            val inputs=registry.inspectOwnedIo()
+            if(inputs is Outcome.Failed||inputs is Outcome.Success&&(inputs.value.truncated||inputs.value.entries.isNotEmpty())){
+                ArchiveHeldTestOwners.retain(this);return // Original uncertain source reader also keeps output bytes; Native gate alone cannot attest it.
+            }
+            val closed=if(healthy){assertTrue(pool.closeAndJoin() is Outcome.Success);gate.closeAndJoin()}
+                else{pool.closeAndJoin();opening.closeAndJoin()}
+            if(closed is Outcome.Failed){ArchiveHeldTestOwners.retain(this);return} // NEVER raw-close/reset or delete held bytes.
             fd?.close();Files.walk(root).use{it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists)}
         }
     }
@@ -148,7 +176,7 @@ class ArchiveSourcesTest {
             assertTrue(staged!!.closeAndJoin() is Outcome.Success);f.teardown()
         }catch(error:Throwable){f.teardown(false);throw error}
     }
-    @Test fun actualCloseFailureRetainsOriginalReceiptOwnerAndOutputWithoutRetry()=runBlocking {
+    internal fun actualCloseFailureRetainsOriginalReceiptOwnerAndOutputWithoutRetry()=runBlocking {
         val f=Fixture("preserve actual bytes".toByteArray(),failClose=true);var staged:ArchiveStagedSource?=null
         try{
             try{ArchiveSources(f.files,f.pool).stageObserved(f.request(128),ArchiveConsent.EXPLICIT_UNVERSIONED_STAGING){staged=it};fail("Close failure cannot deliver")}
@@ -183,3 +211,7 @@ class ArchiveSourcesTest {
         }catch(error:Throwable){f.teardown(false);throw error}
     }
 }
+
+private class ArchiveHostTreeRecord(val trees:ArchivePrivateTrees){var stage:ArchivePrivateTreeStage?=null;var producer:PrivateArchiveTreeProducer?=null;var manifest:PrivateArchiveTreeManifest?=null}
+
+class ArchiveSourceCloseFaultTest { @Test fun actualCloseFailureRetainsOriginalReceiptOwnerAndOutputWithoutRetry(){ArchiveSourcesTest().actualCloseFailureRetainsOriginalReceiptOwnerAndOutputWithoutRetry()} }

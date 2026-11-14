@@ -37,7 +37,7 @@ class NativeTreeManifestTest {
         val bytes=tar();val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true)
         var manifest:PrivateArchiveTreeManifest?=null;var intent:List<ArchiveTreeTargetMetadata>?=null
         var actualProducer:PrivateArchiveTreeProducer?=null
-        val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{},onProducerCaptured={_,p->actualProducer=p},
+        val trees=f.nativeTrees({},onProducerCaptured={_,p->actualProducer=p},
             onManifestCaptured={_,p,m,target->assertSame(actualProducer,p);manifest=m;intent=target})
         try{
             val session:ArchiveSession=open(f,bytes,ArchiveFormat.TAR)
@@ -74,7 +74,7 @@ class NativeTreeManifestTest {
     @Test fun reportedLossesAndSyntheticParentsRemainSeparateFromActualNativeFacts()=runBlocking {
         val bytes=zip();val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true)
         var manifest:PrivateArchiveTreeManifest?=null;var intent:List<ArchiveTreeTargetMetadata>?=null
-        val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{},onManifestCaptured={_,_,m,target->manifest=m;intent=target})
+        val trees=f.nativeTrees({},onManifestCaptured={_,_,m,target->manifest=m;intent=target})
         try{
             val session=open(f,bytes,ArchiveFormat.ZIP)
             session.stageNativeTree(all(session),"tree",ExtractionOptions(),trees){}
@@ -91,7 +91,7 @@ class NativeTreeManifestTest {
     }
     @Test fun explicitNoMetadataChoiceStillRetainsOriginalArchiveFactsWithoutApplyingThemToCache()=runBlocking {
         val bytes=tar();val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true);var intent:List<ArchiveTreeTargetMetadata>?=null
-        val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{},onManifestCaptured={_,_,_,target->intent=target})
+        val trees=f.nativeTrees({},onManifestCaptured={_,_,_,target->intent=target})
         try{
             val session:ArchiveSession=open(f,bytes,ArchiveFormat.TAR)
             val options=ExtractionOptions(metadata=ExtractionMetadataPolicy.REQUIRE_EXACT,preservePosixMode=false,preserveModificationTime=false)
@@ -105,7 +105,7 @@ class NativeTreeManifestTest {
     @Test fun manifestIsRetainedBeforeConsumerCallbackFailureWithoutSuccessfulArtifactOrReplay()=runBlocking {
         val bytes=zip();val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true)
         val original=IOException("Controlled post-manifest capture failure");var captured:PrivateArchiveTreeManifest?=null
-        val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{},onManifestCaptured={_,_,m,_->captured=m;throw original})
+        val trees=f.nativeTrees({},onManifestCaptured={_,_,m,_->captured=m;throw original})
         try{
             val session=open(f,bytes,ArchiveFormat.ZIP);var actual:ArchivePrivateTreeStage?=null
             try{session.stageNativeTree(all(session),"tree",ExtractionOptions(),trees){actual=it};fail("Original callback failure")}
@@ -124,7 +124,7 @@ class NativeTreeManifestTest {
         val bytes=zip();val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true)
         val entered=CompletableDeferred<Unit>();val release=CountDownLatch(1)
         var manifest:PrivateArchiveTreeManifest?=null;var caught:Throwable?=null
-        val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{},onManifestCaptured={_,_,m,_->
+        val trees=f.nativeTrees({},onManifestCaptured={_,_,m,_->
             manifest=m;entered.complete(Unit);check(release.await(3,TimeUnit.SECONDS))
         })
         val original=CancellationException("Original actual manifest delivery cancellation")

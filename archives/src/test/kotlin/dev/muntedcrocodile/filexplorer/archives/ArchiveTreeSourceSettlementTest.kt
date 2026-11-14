@@ -27,7 +27,7 @@ class ArchiveTreeSourceSettlementTest {
     @Test fun exactSourceSettlementAllowsParentCloseThenSameTreeCatalogClaimAndActualPrivateRead()=runBlocking {
         val bytes=zip();val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true,includeTreeCatalog=true)
         var p:PrivateArchiveTreeProducer?=null;var m:PrivateArchiveTreeManifest?=null
-        val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{},onManifestCaptured={_,producer,manifest,_->p=producer;m=manifest})
+        val trees=f.nativeTrees({},onManifestCaptured={_,producer,manifest,_->p=producer;m=manifest})
         try{
             val parent=open(f,bytes);val foreign=open(f,bytes)
             val stage=parent.stageNativeTree(all(parent),"tree",ExtractionOptions(),trees){}
@@ -65,7 +65,7 @@ class ArchiveTreeSourceSettlementTest {
         }}.toByteArray()
         val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true)
         var producer:PrivateArchiveTreeProducer?=null
-        val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{},onProducerCaptured={_,p->producer=p})
+        val trees=f.nativeTrees({},onProducerCaptured={_,p->producer=p})
         try{
             val parent=open(f,bytes);val rows=ArrayList<ArchiveMember>();parent.list{rows+=it}
             val child=parent.openNestedOwned(rows.single(),ArchiveFormat.ZIP,ArchiveConsent.EXPLICIT_STAGING,retainSession={})
@@ -85,7 +85,7 @@ class ArchiveTreeSourceSettlementTest {
     @Test fun manifestCallbackAndNakedNonCancellableCannotMintNormalSourceSettlementOrJoinOwnSource()=runBlocking {
         val bytes=zip();val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true)
         lateinit var parent:ArchiveSession;var callbackAttempt=false
-        val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{},onManifestCaptured={stage,_,_,_->
+        val trees=f.nativeTrees({},onManifestCaptured={stage,_,_,_->
             val actual=runBlocking(NonCancellable){parent.detachPreparedTreeSource(stage){callbackAttempt=true}}
             assertTrue(actual is Outcome.Failed);assertFalse(callbackAttempt)
         })
@@ -106,7 +106,7 @@ class ArchiveTreeSourceSettlementTest {
     }
     @Test fun failedRetainerKeepsActualSourceIndexAndEscapedPendingTokenCannotAuthorizeClosureOrRetry()=runBlocking {
         val bytes=zip();val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true)
-        val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{})
+        val trees=f.nativeTrees({})
         val original=IOException("Controlled source detach retention failure");var escaped:ArchivePreparedTreeSourceSettlement?=null
         try{
             val parent=open(f,bytes);val stage=parent.stageNativeTree(all(parent),"tree",ExtractionOptions(),trees){}
@@ -120,7 +120,7 @@ class ArchiveTreeSourceSettlementTest {
         }finally{trees.closeAndJoin();f.teardown(false)}
     }
     @Test fun cancelledTokenRetentionPreservesOriginalCancellationAndUnconfirmedIndex()=runBlocking {
-        val bytes=zip();val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true);val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{})
+        val bytes=zip();val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true);val trees=f.nativeTrees({})
         val original=CancellationException("Original source index cancellation");var escaped:ArchivePreparedTreeSourceSettlement?=null;var caught:Throwable?=null
         try{
             val parent=open(f,bytes);val stage=parent.stageNativeTree(all(parent),"tree",ExtractionOptions(),trees){}
@@ -140,7 +140,7 @@ class ArchiveTreeSourceSettlementTest {
     @Test fun cancelledPreparationWithKnownReportAndJoinedFrozenResourcesStillCannotDetachSource()=runBlocking {
         val bytes=zip();val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true)
         val entered=CompletableDeferred<Unit>();val release=CountDownLatch(1);var captured:ArchivePrivateTreeStage?=null
-        val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{},onManifestCaptured={stage,_,_,_->
+        val trees=f.nativeTrees({},onManifestCaptured={stage,_,_,_->
             captured=stage;stage.extractionReport().ok();entered.complete(Unit);check(release.await(3,TimeUnit.SECONDS))
         })
         val original=CancellationException("Original preparation cancellation");var caught:Throwable?=null

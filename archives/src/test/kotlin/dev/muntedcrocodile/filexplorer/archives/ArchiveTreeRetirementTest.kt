@@ -25,10 +25,10 @@ class ArchiveTreeRetirementTest {
         val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true,includeTreeCatalog=true)
         val originals=IdentityHashMap<ArchivePrivateTreeStage,Original>()
         val manifestFailure=java.io.IOException("Controlled known manifest delivery failure")
-        val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{},onManifestCaptured={stage,p,m,_->
+        val trees=f.nativeTrees({},onManifestCaptured={stage,p,m,_->
             originals[stage]=Original(p,m);if(failManifest)throw manifestFailure
         })
-            .also{if(failPublication)it.publicationFaultForTests()}
+            .also{if(failPublication){f.holdTreeFixtures();it.publicationFaultForTests()}}
         lateinit var session:ArchiveSession
         val catalog get()=f.treeCatalogIdentity
         val native get()=f.treeCatalog!!
@@ -86,7 +86,7 @@ class ArchiveTreeRetirementTest {
         withTimeout(3000){disposal.await().ok()};stage.acknowledgeDisposition(actor!!).ok()
         assertNull(x.trees.inspect().entry);(x.session as AsyncContentClose).closeAndJoin().ok()
     }}
-    @Test fun failedQuotaPublicationRestoresExactOriginalDebitAndOwnerAndNeverUpgradesOnRepeat()=runBlocking {fixture(true){x->
+    internal fun failedQuotaPublicationRestoresExactOriginalDebitAndOwnerAndNeverUpgradesOnRepeat()=runBlocking {fixture(true){x->
         val source=x.f.pool.inspect().ok().entries.single().reservedBytes
         x.f.pool.setAdmissionBudget(source+3)
         val stage=x.stage();val actor=x.nativeDispose(stage)
@@ -114,3 +114,5 @@ class ArchiveTreeRetirementTest {
         x.trees.closeAndJoin().ok();(x.session as AsyncContentClose).closeAndJoin().ok()
     }}
 }
+
+class ArchiveTreeRetirementHeldCase1Test { @Test fun failedQuotaPublicationRestoresExactOriginalDebitAndOwnerAndNeverUpgradesOnRepeat(){ArchiveTreeRetirementTest().failedQuotaPublicationRestoresExactOriginalDebitAndOwnerAndNeverUpgradesOnRepeat()} }

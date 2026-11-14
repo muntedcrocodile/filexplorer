@@ -97,7 +97,7 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
     private val lock=Any();private val closure=Mutex()
     private var nativeWork:NativeTreeSourceWork?=null
     private var runCompletion:CompletableDeferred<Unit>?=null
-    private var failCaptureForTests=false
+    private var failCaptureForTests=false;private var preparing=false
     private val id=UUID.randomUUID().toString();private var phase=ArchiveTreePhase.RESERVED
     private var stopped=false;private var resourcesJoined=false
     private var producer:PrivateArchiveTreeProducer?=null;private var failure:Failure?=null
@@ -140,7 +140,7 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
                 else->null},actual?.taskCaptured?:false)
     }
     internal fun failSourceWorkCaptureForTests()=synchronized(lock){check(nativeWork==null);failCaptureForTests=true}
-    private fun running()=synchronized(lock){runCompletion?.isCompleted==false}
+    private fun running()=synchronized(lock){preparing||runCompletion?.isCompleted==false}
     private suspend fun joinNativeWork():Outcome<Unit>{
         val original=synchronized(lock){nativeWork}?:return attention("Original Native source work is not captured")
         val joined=original.closeAndJoin()
@@ -261,7 +261,8 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
             val operation=budget.forOperation(currentCoroutineContext()[Job]);operation.check()
             val bounds=PrivateArchiveTreeBounds(maxOf(1,plan.memberCount),maxOf(1,plan.depthIncludingRoot-1),
                 plan.componentNameBytes,plan.regularBytes,operation.deadlineNanos)
-            val actual=withContext(ArchiveProducerContext.issued()){
+            synchronized(lock){preparing=true}
+            val actual=try{withContext(Dispatchers.IO+ArchiveProducerContext.issued()){
                 namespace.prepareSourceWork(plan.rootName,bounds,{p->synchronized(lock){producer=p;phase=ArchiveTreePhase.BUILDING}},{work->
                     synchronized(lock){check(nativeWork==null);nativeWork=work}
                     try{
@@ -271,6 +272,7 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
                     }catch(primary:Throwable){synchronized(lock){captureUncertain=true};throw primary}
                 })
             }
+            }finally{synchronized(lock){preparing=false}}
             val completion=CompletableDeferred<Unit>() // Native owner captured BEFORE this completion gate allocation too.
             synchronized(lock){runCompletion=completion}
             try{withContext(ArchiveProducerContext.issued()){actual.run{p->

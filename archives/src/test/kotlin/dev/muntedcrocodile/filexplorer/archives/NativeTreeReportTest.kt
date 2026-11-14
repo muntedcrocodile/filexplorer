@@ -33,7 +33,7 @@ class NativeTreeReportTest {
     @Test fun validatedReportIsPureFrozenOriginalIntentAndSurvivesActualPhysicalDisposition()=runBlocking {
         val bytes=zip();val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true,includeTreeCatalog=true)
         var producer:PrivateArchiveTreeProducer?=null;var manifest:PrivateArchiveTreeManifest?=null;var callbackReport:ArchiveNativeTreeReport?=null
-        val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{},onManifestCaptured={stage,p,m,target->
+        val trees=f.nativeTrees({},onManifestCaptured={stage,p,m,target->
             producer=p;manifest=m;callbackReport=stage.extractionReport().ok()
             assertEquals(target.map{it.nativeIndex},callbackReport!!.targetMetadata.map{it.nativeIndex})
             assertEquals(3L,callbackReport!!.regularBytes)
@@ -70,7 +70,7 @@ class NativeTreeReportTest {
     @Test fun reportExistsInsideFailingCallbackAndCannotBecomePublishedSuccess()=runBlocking {
         val bytes=zip();val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true)
         val original=IOException("Controlled report delivery failure");var captured:ArchivePrivateTreeStage?=null;var report:ArchiveNativeTreeReport?=null
-        val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{},onManifestCaptured={stage,_,_,_->
+        val trees=f.nativeTrees({},onManifestCaptured={stage,_,_,_->
             captured=stage;report=stage.extractionReport().ok();throw original
         })
         try{
@@ -83,11 +83,11 @@ class NativeTreeReportTest {
             assertTrue(trees.closeAndJoin() is Outcome.Failed)
         }finally{trees.closeAndJoin();f.teardown(false)}
     }
-    @Test fun corruptPartialHasNoValidatedReportDespiteActualRetainedBytes()=runBlocking {
+    internal fun corruptPartialHasNoValidatedReportDespiteActualRetainedBytes()=runBlocking {
         val bytes=zip();val header=ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
         val offset=30+(header.getShort(26).toInt() and 65535)+(header.getShort(28).toInt() and 65535)
         bytes[offset]=(bytes[offset].toInt() xor 1).toByte()
-        val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true);val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{})
+        val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true);val trees=f.nativeTrees({})
         var captured:ArchivePrivateTreeStage?=null
         try{
             val session=open(f,bytes)
@@ -103,7 +103,7 @@ class NativeTreeReportTest {
             tar.putArchiveEntry(TarArchiveEntry("file").apply{mode=0;size=1});tar.write(byteArrayOf(21));tar.closeArchiveEntry()
             tar.putArchiveEntry(TarArchiveEntry("link",TarConstants.LF_SYMLINK).apply{linkName="outside"});tar.closeArchiveEntry()
         }}.toByteArray()
-        val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true);val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{})
+        val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true);val trees=f.nativeTrees({})
         try{
             val session=open(f,bytes,ArchiveFormat.TAR)
             val options=ExtractionOptions(UnsupportedExtractionPolicy.REPORT_AND_SKIP,ExtractionMetadataPolicy.REQUIRE_EXACT,false,false)
@@ -118,3 +118,5 @@ class NativeTreeReportTest {
         }finally{trees.closeAndJoin();f.teardown(false)}
     }
 }
+
+class NativeTreeReportHeldCase1Test { @Test fun corruptPartialHasNoValidatedReportDespiteActualRetainedBytes(){NativeTreeReportTest().corruptPartialHasNoValidatedReportDespiteActualRetainedBytes()} }

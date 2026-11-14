@@ -17,7 +17,7 @@ class ArchiveTreeDispatchTest {
     private suspend fun all(s:ArchiveSession)=s.selectForExtraction(listOf(Location.Archive(s.container,"")))
     @Test fun originalNativeSessionDispatchesThroughPublicBaseWithoutSubmittingOrChangingOrigin()=runBlocking {
         val bytes=zip();val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true)
-        val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{})
+        val trees=f.nativeTrees({})
         try{
             val request=f.request(bytes.size.toLong()+1)
             val session:ArchiveSession=ArchiveService(f.files,f.pool).openObserved(request,ArchiveFormat.ZIP,
@@ -51,7 +51,7 @@ class ArchiveTreeDispatchTest {
     }
     @Test fun legacySessionDefaultRefusesBeforeStageCallbackOrNativeEffects()=runBlocking {
         val bytes=zip();val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true)
-        val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{})
+        val trees=f.nativeTrees({})
         try{
             val disk=DiskWorkspace();val source=disk.source(f.input)
             val cache=Files.createDirectory(f.root.resolve("legacy-cache"),

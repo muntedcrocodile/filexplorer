@@ -32,7 +32,7 @@ class NativeTreeStageTest {
     @Test fun directDecodedTreeHasExactNamesBytesAndHashesButNoCompletedArtifactAuthority()=runBlocking {
         val data=ByteArray(70001){(it%241).toByte()};val bytes=zip(listOf("dir/雪.txt" to data,".hidden" to byteArrayOf()))
         val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true);var captured:PrivateArchiveTreeProducer?=null
-        val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{},onProducerCaptured={_,p->captured=p})
+        val trees=f.nativeTrees({},onProducerCaptured={_,p->captured=p})
         try{
             val session=open(f,bytes);var retained:ArchivePrivateTreeStage?=null
             val actual=session.stageNativeTree(selected(session),"chosen tree",ExtractionOptions(),trees){retained=it}
@@ -55,7 +55,7 @@ class NativeTreeStageTest {
     }
     @Test fun treeAndSourceUseSameCacheAllowanceAndPureQuotaRefusalStartsNoNativeTree()=runBlocking {
         val data=ByteArray(1000){13};val bytes=zip(listOf("file" to data));val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true)
-        val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{})
+        val trees=f.nativeTrees({})
         try{
             val session=open(f,bytes);val sourceReservation=f.pool.inspect().ok().entries.single().reservedBytes
             f.pool.setAdmissionBudget(sourceReservation+data.size-1)
@@ -71,12 +71,12 @@ class NativeTreeStageTest {
             assertTrue(trees.closeAndJoin() is Outcome.Failed);assertTrue(f.pool.closeAndJoin() is Outcome.Failed)
         }finally{trees.closeAndJoin();f.teardown(false)}
     }
-    @Test fun corruptMemberRetainsActualPartialWriterTreeAndInputWithoutSourceOrReplay()=runBlocking {
+    internal fun corruptMemberRetainsActualPartialWriterTreeAndInputWithoutSourceOrReplay()=runBlocking {
         val original=zip(listOf("file" to byteArrayOf(3,5,8)),stored=true);val bytes=original.copyOf()
         val header=ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
         val dataOffset=30+(header.getShort(26).toInt() and 65535)+(header.getShort(28).toInt() and 65535)
         bytes[dataOffset]=(bytes[dataOffset].toInt() xor 1).toByte()
-        val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true);val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{})
+        val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true);val trees=f.nativeTrees({})
         try{
             val session=open(f,bytes);var actual:ArchivePrivateTreeStage?=null
             try{session.stageNativeTree(selected(session),"partial",ExtractionOptions(),trees){actual=it};fail("CRC failure cannot deliver a tree")}
@@ -92,10 +92,10 @@ class NativeTreeStageTest {
             assertTrue(trees.closeAndJoin() is Outcome.Failed)
         }finally{trees.closeAndJoin();f.teardown(false)}
     }
-    @Test fun cancellationJoinsOriginalBlockedOuterWorkerAndKeepsCapturedOpeningDiscoverable()=runBlocking {
+    internal fun cancellationJoinsOriginalBlockedOuterWorkerAndKeepsCapturedOpeningDiscoverable()=runBlocking {
         val bytes=zip(listOf("file" to byteArrayOf(1)));val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true)
         val entered=CompletableDeferred<Unit>();val release=CountDownLatch(1)
-        val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{},onProducerCaptured={_,_->entered.complete(Unit);check(release.await(3,TimeUnit.SECONDS))})
+        val trees=f.nativeTrees({},onProducerCaptured={_,_->entered.complete(Unit);check(release.await(3,TimeUnit.SECONDS))})
         val original=CancellationException("Original tree delivery cancelled");var caught:Throwable?=null
         try{
             val session=open(f,bytes)
@@ -104,15 +104,16 @@ class NativeTreeStageTest {
             assertTrue(trees.inspect().entry!!.producerCaptured);assertTrue(trees.inspect().entry!!.workerRunning)
             trees.abort();assertTrue(trees.inspect().entry!!.workerRunning) // Signal is not actual join proof.
             val closing=async(Dispatchers.IO){trees.closeAndJoin()}
-            try{assertNull(withTimeoutOrNull(100){closing.await()})}finally{release.countDown()}
-            withTimeout(3000){caller.join();assertTrue(closing.await() is Outcome.Failed)}
+            assertTrue(withTimeout(3000){closing.await()} is Outcome.Failed) // No Native work task allocated: cannot certify factory settlement.
+            assertFalse(caller.isCompleted) // Original structured IO caller still waits for its actual callback.
+            release.countDown();withTimeout(3000){caller.join()}
             assertTrue(generateSequence(caught){it.cause}.take(16).any{it===original})
-            val fact=trees.inspect().entry!!;assertEquals(ArchiveTreePhase.ATTENTION,fact.phase);assertFalse(fact.workerRunning);assertTrue(fact.resourcesJoined)
+            val fact=trees.inspect().entry!!;assertEquals(ArchiveTreePhase.ATTENTION,fact.phase);assertFalse(fact.workerRunning);assertFalse(fact.resourcesJoined)
             assertFalse(Files.exists(f.root.resolve("private/tree-slot/cancelled")))
             assertArrayEquals(bytes,Files.readAllBytes(f.input))
         }finally{release.countDown();trees.closeAndJoin();f.teardown(false)}
     }
-    @Test fun originalFileProducerThreadDenialSurvivesNakedNonCancellableCallback()=runBlocking {
+    internal fun originalFileProducerThreadDenialSurvivesNakedNonCancellableCallback()=runBlocking {
         var originalPool:ArchivePrivateContents?=null;var guarded=false
         val f=ArchiveSourcesTest().Fixture(byteArrayOf(21),producerCaptured={_,_->
             assertTrue(hasArchiveRetirementDependencyOnCurrentThread())
@@ -126,10 +127,10 @@ class NativeTreeStageTest {
             assertEquals(ArchivePrivatePhase.ATTENTION,f.pool.inspect().ok().entries.single().phase)
         }finally{f.teardown(false)}
     }
-    @Test fun actualTreePreOperationCallbackCannotJoinItsOriginalPoolThroughNakedNc()=runBlocking {
+    internal fun actualTreePreOperationCallbackCannotJoinItsOriginalPoolThroughNakedNc()=runBlocking {
         val bytes=zip(listOf("file" to byteArrayOf(7)));val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true)
         var original:ArchivePrivateTrees?=null;var refused=false
-        val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{},onProducerCaptured={_,_->
+        val trees=f.nativeTrees({},onProducerCaptured={_,_->
             assertTrue(hasArchiveRetirementDependencyOnCurrentThread())
             refused=runBlocking(NonCancellable){original!!.closeAndJoin() is Outcome.Failed}
         });original=trees
@@ -138,10 +139,18 @@ class NativeTreeStageTest {
             try{session.stageNativeTree(selected(session),"self",ExtractionOptions(),trees){};fail("Stopped pre-operation admission")}
             catch(_:IllegalStateException){}
             assertTrue(refused);assertFalse(hasArchiveRetirementDependencyOnCurrentThread())
-            val fact=trees.inspect().entry!!;assertTrue(fact.producerCaptured);assertTrue(fact.resourcesJoined)
+            val fact=trees.inspect().entry!!;assertTrue(fact.producerCaptured);assertFalse(fact.resourcesJoined)
             assertEquals(ArchiveTreePhase.ATTENTION,fact.phase);assertFalse(fact.workerRunning)
             assertFalse(Files.exists(f.root.resolve("private/tree-slot/self")))
             assertTrue(trees.closeAndJoin() is Outcome.Failed)
         }finally{trees.closeAndJoin();f.teardown(false)}
     }
 }
+
+class NativeTreeStageHeldCase1Test { @Test fun corruptMemberRetainsActualPartialWriterTreeAndInputWithoutSourceOrReplay(){NativeTreeStageTest().corruptMemberRetainsActualPartialWriterTreeAndInputWithoutSourceOrReplay()} }
+
+class NativeTreeStageHeldCase2Test { @Test fun cancellationJoinsOriginalBlockedOuterWorkerAndKeepsCapturedOpeningDiscoverable(){NativeTreeStageTest().cancellationJoinsOriginalBlockedOuterWorkerAndKeepsCapturedOpeningDiscoverable()} }
+
+class NativeTreeStageHeldCase3Test { @Test fun originalFileProducerThreadDenialSurvivesNakedNonCancellableCallback(){NativeTreeStageTest().originalFileProducerThreadDenialSurvivesNakedNonCancellableCallback()} }
+
+class NativeTreeStageHeldCase4Test { @Test fun actualTreePreOperationCallbackCannotJoinItsOriginalPoolThroughNakedNc(){NativeTreeStageTest().actualTreePreOperationCallbackCannotJoinItsOriginalPoolThroughNakedNc()} }
