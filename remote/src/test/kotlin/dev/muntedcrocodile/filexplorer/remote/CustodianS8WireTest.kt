@@ -40,6 +40,9 @@ class CustodianS8WireTest {
         }
         val envelope=source.copyOf();envelope[20+32]=1;bad{CustodianS8Wire.verifyHello(frame(envelope),challenge,policy,1)}
         bad{CustodianS8Wire.verifyHello(frame(),challenge,policy,0)};bad{CustodianS8Wire.verifyHello(frame(),challenge,policy,2)}
+        val foreignGeneration=source.copyOf();ByteBuffer.wrap(foreignGeneration,140+64,8).putLong(2)
+        // Both sides agreeing on an unsupported generation cannot extend this fixed profile.
+        bad{CustodianS8Wire.verifyHello(frame(foreignGeneration),challenge,policy,2)}
     }
     @Test fun oldOrOversizedWrongDirectionReservedAndSerialHeadersRefuseBeforeBody(){
         val h=vector().copyOfRange(0,20)

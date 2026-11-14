@@ -13,6 +13,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal object CustodianS8Wire {
     const val MAGIC=0x46584333
     const val VERSION=3
+    const val POLICY_GENERATION=1L
     const val HEADER_BYTES=20
     const val ENVELOPE_BYTES=120
     const val MAX_BODY_BYTES=32768
@@ -107,7 +108,7 @@ internal object CustodianS8Wire {
     /** Pure challenge/policy/profile matching only. A real channel must independently
      * bind the actual returned frame to its original authenticated ingress/owner. */
     fun verifyHello(frame:CustodianWireFrame,challenge:ByteArray,policy:ByteArray,generation:Long):CustodianHelloFacts {
-        require(frame.type==101&&challenge.size==32&&policy.size==16&&generation in 1..LIMIT)
+        require(frame.type==101&&challenge.size==32&&policy.size==16&&generation==POLICY_GENERATION)
         val expectedChallenge=challenge.copyOf();val expectedPolicy=policy.copyOf()
         val envelope=frame.envelopeCopy();val body=frame.bodyCopy()
         require(envelope.take(32).any{it!=0.toByte()}&&(32 until ENVELOPE_BYTES).all{envelope[it]==0.toByte()})
