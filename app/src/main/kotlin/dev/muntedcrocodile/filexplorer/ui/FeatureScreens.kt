@@ -11,6 +11,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.terminal.TerminalPane
+import dev.muntedcrocodile.filexplorer.terminal.TerminalRegistry
+import dev.muntedcrocodile.filexplorer.workspace.Workspace
 
 /** Entry points into feature packages (editor, remote, terminal). */
 object FeatureScreens {
@@ -27,14 +30,42 @@ object FeatureScreens {
     fun GlobalHosts() {}
 
     fun terminalAvailable(location: Location?): Boolean = false
-    fun terminalState(tabId: String): String? = null
+
+    /** One-line shell status for the tabs drawer. */
+    fun terminalState(tabId: String): String? {
+        val s = TerminalRegistry.get(tabId) ?: return null
+        return if (s.exitCode.value != null) "shell exited" else "shell in " + (s.cwd.value ?: "?")
+    }
 
     @Composable
     fun Terminal(tabId: String, location: Location) {
         val (dir, reason) = Integration.shellDirectory(location)
-        Column(Modifier.fillMaxSize().background(Fx.bg).padding(12.dp)) {
-            Text(if (dir != null) "Terminal is being integrated." else "Terminal unavailable: $reason", color = Fx.muted, fontSize = 12.sp)
+        if (dir == null) {
+            // Never show another location's interpreter here; a shell started earlier keeps running.
+            Column(Modifier.fillMaxSize().background(Fx.bg).padding(12.dp)) {
+                Text("Terminal unavailable for this location", color = Fx.warn, fontSize = 13.sp)
+                Text(reason ?: "", color = Fx.muted, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp))
+                if (TerminalRegistry.get(tabId) != null) Text("This tab's shell is still running and will reappear when the tab is back in a local folder.",
+                    color = Fx.muted, fontSize = 11.sp, modifier = Modifier.padding(top = 8.dp))
+            }
+            return
         }
+        TerminalPane(tabId, dir, onCwdChanged = { cwd ->
+            // While an explorer request is pending the shell has not reached it yet; don't snap back.
+            if (TerminalRegistry.get(tabId)?.pendingCd?.value == null) {
+                val current = Workspace.state.value.tab(tabId)?.location
+                if (current !is Location.Local || current.path != cwd) Workspace.navigate(tabId, Location.Local(cwd), fromShell = true)
+            }
+        }, modifier = Modifier.fillMaxSize())
+    }
+
+    /** Explorer navigation and tab lifecycle drive the tab's shell. */
+    fun wireTerminal() {
+        val main = android.os.Handler(android.os.Looper.getMainLooper())
+        Workspace.navigationListeners += { tabId, location ->
+            if (location is Location.Local) main.post { TerminalRegistry.get(tabId)?.requestCd(location.path) }
+        }
+        Workspace.closeListeners += { tabId -> main.post { TerminalRegistry.close(tabId) } }
     }
 
     @Composable

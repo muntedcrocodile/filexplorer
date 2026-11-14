@@ -10,5 +10,6 @@ import android.content.Context
 object Features {
     fun registerAll(context: Context) {
         dev.muntedcrocodile.filexplorer.ops.Operations.register()
+        dev.muntedcrocodile.filexplorer.ui.FeatureScreens.wireTerminal()
     }
 }
