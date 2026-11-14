@@ -2,24 +2,60 @@
 
 # FileXplorer
 
-A technical Android file explorer intended to work on GrapheneOS.
+A technical Android file explorer for people who want exact locations, `ls -al`-level
+metadata and a real shell, built for unrooted GrapheneOS / Android 15+ on ARM64.
 
-Every open directory must expose its full, exact path. Directory contents use a detailed list with the information expected from `ls -al`.
+- **Exact locations first.** The full path (or document URI, archive member, or
+  server address) is the first thing on screen; every segment is clickable and
+  `..` navigates up, stopping honestly at roots and grant boundaries.
+- **Dense listings.** File type and mode, link count, owner/group (names and ids),
+  size, modification time, symlink targets and block totals, wrapping to fit a phone
+  without horizontal scrolling. Sort by any field on raw values; directories first,
+  files first or mixed. Size, timezone and strftime time formats, per-tab overrides
+  and named presets.
+- **Storage.** Local and shared storage (with all-files access), Android document
+  providers (SAF), SFTP, SMB 3 and HTTPS WebDAV, archives (ZIP, 7z, TAR, TAR.GZ,
+  TAR.XZ) browsed as folders.
+- **Operations as jobs.** Copy, move, delete, checksums, extract and compress run as
+  inspectable jobs with progress, pause/resume/cancel, explicit replace / skip /
+  keep-both conflict choices, per-item results and recovery after restarts.
+  Cross-storage moves are verified by SHA-256 read-back before the source is deleted.
+- **Real terminal.** Each tab can have a live zsh on a real PTY in the same
+  directory, typed into directly, with a two-row extra-key strip (ESC, /, -, HOME,
+  ↑, END, PGUP / TAB, CTRL, ALT, ←, ↓, →, PGDN). Shell and explorer follow each
+  other's directory changes at safe points. SSH terminals for SFTP connections.
+- **Editor.** Code/config editor with highlighting, find/replace (regex),
+  go-to-line, undo/redo, encoding/BOM/newline preservation, recovery drafts and
+  external-change detection; streamed and hex viewers for large or binary files.
+- **Private by design.** No telemetry, no analytics, no network access except to
+  servers you configure. Saved credentials are optional and encrypted with the
+  Android Keystore.
 
-## Project status
+## Install
 
-Functionality and UI decisions are agreed: dense B Wrap with a genuine live terminal, Termux-style extra keys, and disabled terminals for locations without shell access. The final specification is published. The native app now composes local/SAF browsing, durable jobs, the approved workspace UI, a retained code editor/viewer and the source-built local zsh terminal with its exact extra-key strip. Protocol, search, archive and credential services also exist, but several user flows, weaker-backend operations, SSH synchronization and recovery features remain unfinished. Host/build checks pass at recorded milestones; no Android runtime acceptance or private release is claimed. HTML previews remain simulations.
+Releases are built and signed automatically from `main`:
+<https://github.com/muntedcrocodile/filexplorer/releases>.
 
-- [Design interview and requirements](docs/design.md)
-- [Agreed functionality](docs/functionality.md)
-- [V1 specification](docs/specifications/filexplorer-v1.md) — implementation issue #1
-- [Domain glossary](GLOSSARY.md)
-- [Foundation build and integration notes](docs/development.md)
-- [Current integration and remaining v1 work](docs/research/application-integration.md)
-- [Implementation progress and milestone history](docs/implementation.md)
-- [Interactive UI examples](docs/ui-examples/index.html) and [design rationale](docs/ui-examples/README.md)
-- UI review
-- [Dense Atlas iterations](docs/ui-examples/atlas-iterations/index.html)
-- [Selected Wrap terminal preview](docs/ui-examples/wrap-terminal/index.html)
+With [Obtainium](https://github.com/ImranR98/Obtainium), add the source URL
+`https://github.com/muntedcrocodile/filexplorer` and it will track new releases.
+The package id is `dev.muntedcrocodile.filexplorer`; the signing certificate
+SHA-256 is recorded in [`distribution-signing.json`](distribution-signing.json).
 
-This repository is private under `muntedcrocodile`.
+## Build
+
+See [docs/development.md](docs/development.md).
+
+## Documentation
+
+- [Specification](docs/specifications/filexplorer-v1.md) and [agreed functionality](docs/functionality.md)
+- [Design interview](docs/design.md), [UI examples](docs/ui-examples/index.html) and the selected [Wrap terminal prototype](docs/ui-examples/wrap-terminal/index.html)
+- [Architecture decisions](docs/adr/) and [glossary](GLOSSARY.md)
+- [Device acceptance results](docs/acceptance.md)
+
+## Licence
+
+FileXplorer is free software: you can redistribute it and/or modify it under the
+terms of the GNU Affero General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later version.
+See [LICENSE](LICENSE). Bundled third-party components keep their own licences
+(see the app's About screen and [terminal/THIRD_PARTY.md](terminal/THIRD_PARTY.md)).

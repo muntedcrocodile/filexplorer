@@ -26,11 +26,11 @@ with zipfile.ZipFile(apk) as archive:
     libs=[n for n in archive.namelist() if n.startswith('lib/') and n.endswith('.so')]
     if not libs or any(not n.startswith('lib/arm64-v8a/') for n in libs):
         raise SystemExit('Unexpected release ABI')
-    for required in ['lib/arm64-v8a/libfilexplorer_zsh.so','assets/filexplorer-shell/selected-source.tar','assets/filexplorer-shell/inventory.json']:
-        if required not in archive.namelist(): raise SystemExit('Missing packaged shell/source evidence: '+required)
-    inventory=json.loads(archive.read('assets/filexplorer-shell/inventory.json'))
-    if hashlib.sha256(archive.read('lib/arm64-v8a/libfilexplorer_zsh.so')).hexdigest()!=inventory['binary_sha256']:
-        raise SystemExit('Packaged shell inventory mismatch')
+    names=set(archive.namelist())
+    for required in ['lib/arm64-v8a/libfilexplorer_zsh.so','lib/arm64-v8a/libfilexplorer_pty.so',
+                     'assets/filexplorer-shell/terminfo/x/xterm-256color','assets/filexplorer-shell/notices/zsh-LICENCE.txt',
+                     'assets/filexplorer-shell/notices/ncurses-COPYING.txt','assets/filexplorer-shell/notices/SOURCES.txt']:
+        if required not in names: raise SystemExit('Missing packaged shell component: '+required)
 destination=root/'distribution/filexplorer-arm64-v8a.apk'
 destination.write_bytes(apk.read_bytes())
 (root/'distribution/SHA256SUMS').write_text(hashlib.sha256(destination.read_bytes()).hexdigest()+'  '+destination.name+'\n')

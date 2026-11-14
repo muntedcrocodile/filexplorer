@@ -24,7 +24,7 @@ with store.open('xb') as output:
     output.write(base64.b64decode(os.environ['FILEXPLORER_KEYSTORE_BASE64'], validate=True))
 store.chmod(0o600)
 with open(os.environ['GITHUB_ENV'], 'a') as out:
-    out.write(f'FILEXPLORER_SIGNING_STORE={store}\nFILEXPLORER_VERSION_CODE={code}\nFILEXPLORER_VERSION_NAME=0.1.0-main.{code}\n')
+    out.write(f'FILEXPLORER_SIGNING_STORE={store}\nFILEXPLORER_VERSION_CODE={code}\nFILEXPLORER_VERSION_NAME=0.2.0-main.{code}\n')
 with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
     out.write(f'tag=main-{code}\nversion_code={code}\n')
 PY
