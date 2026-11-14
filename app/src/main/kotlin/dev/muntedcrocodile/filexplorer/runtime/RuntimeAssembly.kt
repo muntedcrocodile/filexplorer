@@ -158,7 +158,9 @@ internal class RuntimeAssembly(private val root: () -> Path, private val backend
                     }
                     if(!residentManagedJobs)owned.add("drafts") { drafts.close() }
                     owned.remove("drafts-opening") // Completed-store closer is registered first.
-                    val editor = EditorService(files, drafts, configuration.editor)
+                    val editor = if(generationJobs!=null)
+                        EditorService.withOwnedInputReservations(files,drafts,configuration.editor)
+                    else EditorService(files,drafts,configuration.editor) // static legacy construction only; never a refusal fallback
                     owned.remove("drafts"); owned.add("editor") { editor.close() }; checkpoint("editor")
                     val ids = editor.drafts().value(); require(ids.size <= 256)
                     for (id in ids) editor.snapshot(id).value() // validate existing private state, never user content or a save
