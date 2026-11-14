@@ -65,7 +65,7 @@ internal suspend fun decodeNativeMember(codecs:OwnedArchiveCodecs,member:Archive
  * reclaimed only by their exact successful close; unknowns keep the original loan. */
 internal suspend fun decodeNativeTreeMembers(codecs:OwnedArchiveCodecs,nodes:List<ExtractionNode>,format:ArchiveFormat,
     password:CharArray?,bounds:PrivateSeekBounds,operation:Budget,retain:(OwnedArchiveCodecs.Loan)->Unit,
-    checkpoint:()->Unit,onSizeOverrun:()->Unit,sink:(ExtractionNode)->NativeDecodedSink) {
+    checkpoint:()->Unit,onSizeOverrun:()->Unit,treeWork:dev.muntedcrocodile.filexplorer.storage.NativeTreeSourceWork,sink:(ExtractionNode)->NativeDecodedSink) {
     if(nodes.isEmpty())return
     val selected=nodes.associateBy{checkNotNull(it.member).ordinal}
     if(selected.size!=nodes.size)reject(ArchiveCode.INVALID)
@@ -78,7 +78,7 @@ internal suspend fun decodeNativeTreeMembers(codecs:OwnedArchiveCodecs,nodes:Lis
         target.verified(decoded){checkpoint();work?.checkpoint()};found++
     }
     when(format){
-        ArchiveFormat.ZIP->codecs.zip(bounds,operation,retain){zip,work->
+        ArchiveFormat.ZIP->codecs.zip(bounds,operation,retain,treeWork){zip,work->
             var ordinal=0;val entries=zip.entries
             while(entries.hasMoreElements()){
                 val current=entries.nextElement()
@@ -89,7 +89,7 @@ internal suspend fun decodeNativeTreeMembers(codecs:OwnedArchiveCodecs,nodes:Lis
                 }
             }
         }
-        ArchiveFormat.SEVEN_Z->codecs.seven(bounds,operation,password,retain){seven,work->
+        ArchiveFormat.SEVEN_Z->codecs.seven(bounds,operation,password,retain,treeWork){seven,work->
             var ordinal=0
             while(true){val current=seven.nextEntry?:break
                 entry(ordinal++,current.name,current.size,work){target,member->
@@ -104,7 +104,7 @@ internal suspend fun decodeNativeTreeMembers(codecs:OwnedArchiveCodecs,nodes:Lis
                 }
             }
         }
-        else->codecs.tarWork(bounds,operation,format,retain){tar,work->
+        else->codecs.tarWork(bounds,operation,format,retain,treeWork){tar,work->
             var ordinal=0
             while(true){val current=tar.nextEntry?:break
                 entry(ordinal++,current.name,current.size,work){target,member->decodeNativeStream(member,operation,{checkpoint();work.checkpoint()},onSizeOverrun,tar,null,target::write)}

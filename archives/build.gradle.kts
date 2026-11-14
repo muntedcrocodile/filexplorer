@@ -27,6 +27,8 @@ tasks.register("resolveArchivesDependencies") {
 android.testOptions.unitTests.all { test -> test.doFirst { test.systemProperty("archive.test.classpath", test.classpath.asPath) } }
 // Same actual Linux JNI used by storage tests; this does not execute Android code.
 tasks.withType<Test>().configureEach {
+ // Fault classes retain actual UNKNOWN Native owners; fork exit is not typed retirement.
+ forkEvery = 1
  dependsOn(":storage:compileNoReplaceHost")
  inputs.file(project(":storage").layout.buildDirectory.file("native-host/libfilexplorer_storage_noreplace.so"))
  jvmArgs("-Djava.library.path=${project(":storage").layout.buildDirectory.dir("native-host").get().asFile.absolutePath}")

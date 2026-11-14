@@ -21,15 +21,29 @@ class FailedTreeSourceSettlementTest {
     }}.toByteArray().also{if(corrupt){val b=ByteBuffer.wrap(it).order(ByteOrder.LITTLE_ENDIAN);val at=30+(b.getShort(26).toInt() and 65535)+(b.getShort(28).toInt() and 65535);it[at]=(it[at].toInt() xor 1).toByte()}}
     private fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error("Fixture ${failure.code}")}
     private inner class Fixture(corrupt:Boolean=false,callbackFailure:Boolean=false,fixtureParent:java.nio.file.Path?=null){
-        val bytes=zip(corrupt);val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true,fixtureParent=fixtureParent)
+        val bytes=zip(corrupt);val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true,includeTreeCatalog=true,fixtureParent=fixtureParent)
         val callbackError=IOException("Controlled actual retained manifest callback failure")
-        val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{},onManifestCaptured={_,_,_,_->if(callbackFailure)throw callbackError})
+        var actualStage:ArchivePrivateTreeStage?=null;var actualProducer:dev.muntedcrocodile.filexplorer.storage.PrivateArchiveTreeProducer?=null
+        var actualManifest:dev.muntedcrocodile.filexplorer.storage.PrivateArchiveTreeManifest?=null
+        val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{},onProducerCaptured={s,_->actualStage=s},onManifestCaptured={s,p,m,_->
+            actualStage=s;actualProducer=p;actualManifest=m;if(callbackFailure)throw callbackError
+        })
         lateinit var session:ArchiveSession
         suspend fun open(){session=ArchiveService(f.files,f.pool).openObserved(f.request(bytes.size.toLong()+1),ArchiveFormat.ZIP,ArchiveConsent.EXPLICIT_UNVERSIONED_STAGING,retain={})}
         suspend fun selection()=session.selectForExtraction(listOf(Location.Archive(session.container,"")))
-        suspend fun finish(){trees.closeAndJoin();f.teardown(false)}
+        suspend fun finish(){
+            val p=actualProducer;val m=actualManifest;val s=actualStage
+            if(p!=null&&m!=null&&s!=null){
+                try{
+                    val native=f.treeCatalog!!;val c=f.treeCatalogIdentity
+                    native.freezeForDisposition(c,p,m).ok();var actor:dev.muntedcrocodile.filexplorer.storage.ManagedTreeDisposition?=null
+                    native.disposeTree(c,p,m,Any()){actor=it}.ok();s.acknowledgeDisposition(actor!!).ok()
+                    trees.closeAndJoin().ok();(session as AsyncContentClose).closeAndJoin().ok();f.teardown()
+                }catch(error:Throwable){ArchiveHeldTestOwners.retain(this);throw error}
+            }else ArchiveHeldTestOwners.retain(this)
+        }
     }
-    @Test fun crcPrimarySurvivesActualResourceSettlementWithoutManifestCleanupOrQuotaRelease()=runBlocking {
+    internal fun crcPrimarySurvivesActualResourceSettlementWithoutManifestCleanupOrQuotaRelease()=runBlocking {
         val x=Fixture(true);var stage:ArchivePrivateTreeStage?=null
         try{x.open();try{x.session.stageNativeTree(x.selection(),"partial",ExtractionOptions(),x.trees){stage=it};fail("Real CRC failure")}
             catch(error:ArchiveException){assertEquals(ArchiveCode.CORRUPT_OR_PASSWORD,error.code)}
@@ -47,13 +61,13 @@ class FailedTreeSourceSettlementTest {
             assertArrayEquals(x.bytes,Files.readAllBytes(x.f.input))
         }finally{x.finish()}
     }
-    @Test fun actualCancelledPartialWriterJoinsBeforeFailedSourceTokenAndPreservesOriginalCause()=runBlocking {
+    internal fun actualCancelledPartialWriterJoinsBeforeFailedSourceTokenAndPreservesOriginalCause()=runBlocking {
         val x=Fixture();val entered=CompletableDeferred<Unit>();val wait=CompletableDeferred<Unit>()
         val original=CancellationException("Original partial tree cancellation");var caught:Throwable?=null;var stage:ArchivePrivateTreeStage?=null
         try{x.open();val budget=Budget(ArchiveLimits(),null)
             val plan=(x.session as NativeArchiveSession).prepareNativeExtraction(x.selection(),"partial",ExtractionOptions())
             val caller=launch{try{x.trees.produce(plan,budget,x.session.sourceOrigins,{stage=it}){
-                val target=sink(plan.files.single());target.write(data,0,2);entered.complete(Unit);wait.await()
+                io{val target=sink(plan.files.single());target.write(data,0,2)};entered.complete(Unit);wait.await()
             }}catch(error:CancellationException){caught=error;throw error}}
             withTimeout(3000){entered.await()};assertEquals(ArchiveFailedSourceResources.UNSETTLED,stage!!.inspectFailedSource().resources)
             caller.cancel(original);withTimeout(3000){caller.join()}
@@ -65,7 +79,7 @@ class FailedTreeSourceSettlementTest {
             assertNotNull(x.trees.inspect().entry);assertTrue(x.trees.closeAndJoin() is Outcome.Failed)
         }finally{wait.complete(Unit);x.finish()}
     }
-    @Test fun callbackUncertaintyCannotMintTokenEvenAfterActualResourceJoins()=runBlocking {
+    internal fun callbackUncertaintyCannotMintTokenEvenAfterActualResourceJoins()=runBlocking {
         val x=Fixture(callbackFailure=true);var stage:ArchivePrivateTreeStage?=null
         try{x.open();try{x.session.stageNativeTree(x.selection(),"tree",ExtractionOptions(),x.trees){stage=it};fail("Actual callback failure")}
             catch(error:IOException){assertTrue(generateSequence<Throwable>(error){it.cause}.take(16).any{it===x.callbackError})}
@@ -75,7 +89,7 @@ class FailedTreeSourceSettlementTest {
             assertTrue(actual.failedSourceSettlement() is Outcome.Failed);assertNotNull(x.trees.inspect().entry)
         }finally{x.finish()}
     }
-    @Test fun normalPreparationIsNotFailedResourceAuthorityAndFailedTokenDeliveryStaysHeld()=runBlocking {
+    internal fun normalPreparationIsNotFailedResourceAuthorityAndFailedTokenDeliveryStaysHeld()=runBlocking {
         val normal=Fixture()
         try{normal.open();val stage=normal.session.stageNativeTree(normal.selection(),"tree",ExtractionOptions(),normal.trees){}
             assertNull(stage.inspectFailedSource().primaryKind)
@@ -116,7 +130,7 @@ class FailedTreeSourceSettlementTest {
         var stage:ArchivePrivateTreeStage?=null;var actual:java.nio.channels.FileChannel?=null;var closes=0
         val original=IOException("Controlled actual channel closer failure")
         try{x.trees.produce(plan,budget,x.session.sourceOrigins,{stage=it}){
-            codecs.zip(dev.muntedcrocodile.filexplorer.storage.PrivateSeekBounds(1024*1024,100000,100000,budget.deadlineNanos),operation,::retainCodec){_,work->
+            codecs.zip(dev.muntedcrocodile.filexplorer.storage.PrivateSeekBounds(1024*1024,100000,100000,budget.deadlineNanos),operation,::retainCodec,sourceWork()){_,work->
                 work.input({
                     val fd=java.nio.channels.FileChannel.open(x.f.input);actual=fd
                     object:java.io.FilterInputStream(java.nio.channels.Channels.newInputStream(fd)){
@@ -146,3 +160,11 @@ object FailedTreeCloseProbe {
         check(held.isNotEmpty());println("ACTUAL_FAILED_CLOSER_AND_TREE_HELD")
     }
 }
+
+class FailedTreeSourceFaultCase1Test { @Test fun crcPrimarySurvivesActualResourceSettlementWithoutManifestCleanupOrQuotaRelease(){FailedTreeSourceSettlementTest().crcPrimarySurvivesActualResourceSettlementWithoutManifestCleanupOrQuotaRelease()} }
+
+class FailedTreeSourceFaultCase2Test { @Test fun actualCancelledPartialWriterJoinsBeforeFailedSourceTokenAndPreservesOriginalCause(){FailedTreeSourceSettlementTest().actualCancelledPartialWriterJoinsBeforeFailedSourceTokenAndPreservesOriginalCause()} }
+
+class FailedTreeSourceFaultCase3Test { @Test fun callbackUncertaintyCannotMintTokenEvenAfterActualResourceJoins(){FailedTreeSourceSettlementTest().callbackUncertaintyCannotMintTokenEvenAfterActualResourceJoins()} }
+
+class FailedTreeSourceFaultCase4Test { @Test fun normalPreparationIsNotFailedResourceAuthorityAndFailedTokenDeliveryStaysHeld(){FailedTreeSourceSettlementTest().normalPreparationIsNotFailedResourceAuthorityAndFailedTokenDeliveryStaysHeld()} }

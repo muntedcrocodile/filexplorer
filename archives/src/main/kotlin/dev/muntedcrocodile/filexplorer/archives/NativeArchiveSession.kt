@@ -208,7 +208,7 @@ internal class NativeArchiveSession private constructor(private val delegate:Fil
                 val size=checkNotNull(sourceSeal).sizeBytes
                 val bound=PrivateSeekBounds(minOf(this.operation.limits.workBytes,maxOf(65536L,size*8+65536)),1_000_000,1_000_000,this.operation.deadlineNanos)
                 decodeNativeTreeMembers(actualCodecs(),plan.files,format,password,bound,this.operation,::retainCodec,
-                    {check();this@NativeArchiveSession.check(this.operation)},{operation.poisonExpansion()},::sink)
+                    {check();this@NativeArchiveSession.check(this.operation)},{operation.poisonExpansion()},sourceWork(),::sink)
             }
         }
     }

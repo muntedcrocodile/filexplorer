@@ -1,6 +1,7 @@
 package dev.muntedcrocodile.filexplorer.archives
 
 import dev.muntedcrocodile.filexplorer.core.*
+import dev.muntedcrocodile.filexplorer.storage.*
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -47,11 +48,24 @@ class NativeTreeBatchTest {
     }
     private suspend fun fixture(bytes:ByteArray,format:ArchiveFormat,password:CharArray?=null,
         action:suspend(ArchiveSourcesTest.Fixture,NativeArchiveSession,ArchivePrivateTrees)->Unit){
-        val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true);val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{})
+        val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true,includeTreeCatalog=true)
+        var stage:ArchivePrivateTreeStage?=null;var producer:PrivateArchiveTreeProducer?=null;var manifest:PrivateArchiveTreeManifest?=null
+        val trees=ArchivePrivateTrees.open(f.treeNamespace!!,f.pool,{},onProducerCaptured={s,p->stage=s;producer=p},onManifestCaptured={s,p,m,_->stage=s;producer=p;manifest=m})
+        var session:ArchiveSession?=null
         try{
-            val session=ArchiveService(f.files,f.pool).openObserved(f.request(bytes.size.toLong()+1),format,ArchiveConsent.EXPLICIT_UNVERSIONED_STAGING,password,retain={}) as NativeArchiveSession
-            action(f,session,trees)
-        }finally{trees.closeAndJoin();f.teardown(false)}
+            val opened=ArchiveService(f.files,f.pool).openObserved(f.request(bytes.size.toLong()+1),format,ArchiveConsent.EXPLICIT_UNVERSIONED_STAGING,password,retain={}) as NativeArchiveSession
+            session=opened;action(f,opened,trees)
+        }finally{
+            val m=manifest;val p=producer;val s=stage
+            if(m!=null&&p!=null&&s!=null){
+                try{
+                    val native=f.treeCatalog!!;val catalog=f.treeCatalogIdentity
+                    native.freezeForDisposition(catalog,p,m).ok();var actor:ManagedTreeDisposition?=null
+                    native.disposeTree(catalog,p,m,Any()){actor=it}.ok();s.acknowledgeDisposition(actor!!).ok()
+                    trees.closeAndJoin().ok();(session as AsyncContentClose).closeAndJoin().ok();f.teardown()
+                }catch(error:Throwable){ArchiveHeldTestOwners.retain(f,trees,session,stage,producer,manifest);throw error}
+            }else ArchiveHeldTestOwners.retain(f,trees,session,stage,producer) // Unknown/incomplete retained through fork exit, NOT typed cleanup.
+        }
     }
     private suspend fun all(session:ArchiveSession)=session.selectForExtraction(listOf(Location.Archive(session.container,"")))
     @Test fun tenThousandActualZipFilesUseOneOwnedCodecLoanAndExactNamespace()=runBlocking {
@@ -93,7 +107,7 @@ class NativeTreeBatchTest {
             assertArrayEquals(members.last().second,Files.readAllBytes(root.resolve("dir/file11")))
         }
     }
-    @Test fun laterCrcFailureRetainsEarlierActualSealedFileAndBothOriginalWriters()=runBlocking {
+    internal suspend fun laterCrcFailureRetainsEarlierActualSealedFileAndBothOriginalWriters(){
         val members=listOf("first" to byteArrayOf(3,5),"second" to byteArrayOf(8,13));val bytes=zip(members)
         val header=ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
         val second=30+(header.getShort(26).toInt() and 65535)+(header.getShort(28).toInt() and 65535)+2
@@ -107,5 +121,12 @@ class NativeTreeBatchTest {
             assertArrayEquals(members.first().second,Files.readAllBytes(f.root.resolve("private/tree-slot/tree/first")))
             assertArrayEquals(bytes.copyOfRange(offset,offset+2),Files.readAllBytes(f.root.resolve("private/tree-slot/tree/second")))
         }
+    }
+}
+
+/** Intentionally incomplete tree gets its own existing Gradle forkEvery=1 class. */
+class NativeTreeBatchCrcFailureTest {
+    @Test fun laterCrcFailureRetainsEarlierActualSealedFileAndBothOriginalWriters()=runBlocking {
+        NativeTreeBatchTest().laterCrcFailureRetainsEarlierActualSealedFileAndBothOriginalWriters()
     }
 }
