@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.editor
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+
+class TextSearchTest {
+    private fun starts(r: SearchResult) = (0 until r.count).map { r.start(it) }
+
+    @Test fun literalSearchTreatsRegexCharactersLiterally() {
+        val text = "a.b a*b A.B a.b"
+        assertEquals(listOf(0, 8, 12), starts(TextSearch.findAll(text, SearchQuery("a.b"))))
+        assertEquals(listOf(0, 12), starts(TextSearch.findAll(text, SearchQuery("a.b", matchCase = true))))
+        assertEquals(listOf(4), starts(TextSearch.findAll(text, SearchQuery("a*b"))))
+    }
+
+    @Test fun regexAndWholeWord() {
+        val text = "val x = 10\nvar y = 200\nvalue = 3"
+        assertEquals(listOf(8, 19, 31), starts(TextSearch.findAll(text, SearchQuery("\\d+", regex = true))))
+        assertEquals(listOf(0), starts(TextSearch.findAll(text, SearchQuery("val", wholeWord = true, matchCase = true))))
+        assertEquals(listOf(0, 11), starts(TextSearch.findAll(text, SearchQuery("^va[lr]\\b", regex = true))))
+    }
+
+    @Test fun literalReplaceAllIsVerbatim() {
+        val r = TextSearch.replaceAll("x+1 x+1", SearchQuery("x+1"), "\$1\\n")
+        assertEquals(2, r.count)
+        assertEquals("\$1\\n \$1\\n", r.text)
+    }
+
+    @Test fun regexReplacementExpandsGroupsAndEscapes() {
+        val q = SearchQuery("(\\w+)=(?P<value>\\d+)", regex = true)
+        assertEquals("b:1\n;d:22\n;", TextSearch.replaceAll("b=1;d=22;", q, "$1:\${value}\\n").text)
+        assertEquals("1<-b;22<-d;", TextSearch.replaceAll("b=1;d=22;", q, "$2<-$1").text)
+        assertEquals("\$b;\$d;", TextSearch.replaceAll("b=1;d=22;", q, "\\$$1").text)
+        assertEquals("b\td\t", TextSearch.replaceAll("b=1;d=22;", SearchQuery("=\\d+;", regex = true), "\\t").text)
+    }
+
+    @Test fun emptyMatchesReplaceAtEveryLineStart() {
+        val r = TextSearch.replaceAll("one\ntwo\nthree", SearchQuery("^", regex = true), "// ")
+        assertEquals("// one\n// two\n// three", r.text)
+        assertEquals(3, r.count)
+        assertEquals("XbXX", TextSearch.replaceAll("baaa", SearchQuery("a*", regex = true), "X").text)
+    }
+
+    @Test fun replacementAtChecksTheMatchIsStillThere() {
+        val q = SearchQuery("(\\d+)", regex = true)
+        assertEquals("[42]", TextSearch.replacementAt("a 42 b", q, 2, 4, "[$1]"))
+        assertNull(TextSearch.replacementAt("a 42 b", q, 1, 4, "[$1]"))
+    }
+
+    @Test fun invalidPatternsAreUserErrors() {
+        try { TextSearch.findAll("abc", SearchQuery("(unclosed", regex = true)); fail() } catch (e: SearchPatternException) {
+            assertTrue(e.message!!.startsWith("Invalid pattern"))
+        }
+        try { TextSearch.findAll("abc", SearchQuery("(?=a)", regex = true)); fail() } catch (e: SearchPatternException) {
+            assertTrue(e.message!!.contains("lookaround"))
+        }
+        try { TextSearch.replaceAll("abc", SearchQuery("b", regex = true), "$3"); fail() } catch (e: SearchPatternException) {
+            assertTrue(e.message!!.contains("no group 3"))
+        }
+    }
+
+    @Test fun pathologicalPatternsStayLinear() {
+        // Catastrophic for backtracking engines; RE2 handles it in linear time.
+        val text = "a".repeat(50_000) + "!"
+        val r = TextSearch.findAll(text, SearchQuery("(a+)+$", regex = true), timeoutMs = 10_000)
+        assertEquals(0, r.count)
+    }
+
+    @Test fun matchNavigationHelpers() {
+        val r = TextSearch.findAll("ab ab ab", SearchQuery("ab"))
+        assertEquals(3, r.count)
+        assertEquals(1, r.indexAtOrAfter(1))
+        assertEquals(0, r.indexAtOrAfter(7)) // wraps
+        assertEquals(5, r.end(1))
+    }
+}

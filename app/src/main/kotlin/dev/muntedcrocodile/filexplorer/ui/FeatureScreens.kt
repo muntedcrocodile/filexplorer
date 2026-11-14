@@ -18,7 +18,7 @@ import dev.muntedcrocodile.filexplorer.workspace.Workspace
 /** Entry points into feature packages (editor, remote, terminal). */
 object FeatureScreens {
     @Composable
-    fun Editor(location: Location, onClose: () -> Unit) = Placeholder("Editor", "The editor is being integrated.", onClose)
+    fun Editor(location: Location, onClose: () -> Unit) = dev.muntedcrocodile.filexplorer.editor.EditorScreen(location, onClose)
 
     @Composable
     fun Connections(onClose: () -> Unit) {
@@ -30,10 +30,11 @@ object FeatureScreens {
     }
 
     @Composable
-    fun Drafts(onClose: () -> Unit) = Placeholder("Recovery drafts", "Drafts are being integrated.", onClose)
+    fun Drafts(onClose: () -> Unit) = dev.muntedcrocodile.filexplorer.editor.DraftsScreen(
+        onOpen = { loc -> onClose(); AppState.push(Overlay.Editor(loc)) }, onClose = onClose)
 
     @Composable
-    fun GlobalHosts() { dev.muntedcrocodile.filexplorer.remote.RemotePromptHost() }
+    fun GlobalHosts() { dev.muntedcrocodile.filexplorer.remote.RemotePromptHost(); ConsentHost() }
 
     /** Remote (SSH) terminals; local ones are handled by [Integration.shellDirectory]. */
     fun terminalAvailable(location: Location?): Boolean =

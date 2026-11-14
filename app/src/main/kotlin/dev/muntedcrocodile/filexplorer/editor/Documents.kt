@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.editor
+
+import android.content.Context
+import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.FileSystem
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Location
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+
+/** User-adjustable editor settings, stored in the `editor` shared preferences. */
+object EditorSettings {
+    const val PREFS = "editor"
+    const val DEFAULT_EDIT_LIMIT: Long = 16L shl 20
+    const val MIN_EDIT_LIMIT: Long = 64L shl 10
+    const val MAX_EDIT_LIMIT: Long = 128L shl 20
+    private const val KEY_EDIT_LIMIT = "edit_limit_bytes"
+    private const val KEY_WRAP = "word_wrap"
+
+    private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    /** Text files up to this size open in the editor; larger ones open in the read-only viewer. */
+    fun editLimit(context: Context): Long =
+        prefs(context).getLong(KEY_EDIT_LIMIT, DEFAULT_EDIT_LIMIT).coerceIn(MIN_EDIT_LIMIT, MAX_EDIT_LIMIT)
+
+    fun setEditLimit(context: Context, bytes: Long) =
+        prefs(context).edit().putLong(KEY_EDIT_LIMIT, bytes.coerceIn(MIN_EDIT_LIMIT, MAX_EDIT_LIMIT)).apply()
+
+    fun wordWrap(context: Context) = prefs(context).getBoolean(KEY_WRAP, false)
+    fun setWordWrap(context: Context, on: Boolean) = prefs(context).edit().putBoolean(KEY_WRAP, on).apply()
+}
+
+/** What opening a file produced. */
+sealed interface Opened {
+    val location: Location
+
+    /** Editable text that decodes (and re-encodes) exactly. */
+    class Text(
+        override val location: Location,
+        val text: String,
+        val encoding: TextEncoding,
+        val newlines: NewlineInfo,
+        val baseline: Baseline,
+        /** Opened from a recovery draft because the file itself could not be read. */
+        val recovered: Boolean = false,
+    ) : Opened
+
+    /** Text that is not valid in the detected encoding; read-only until the user picks one. */
+    class UnknownEncoding(
+        override val location: Location,
+        val bytes: ByteArray,
+        val baseline: Baseline,
+        val problem: String,
+    ) : Opened
+
+    /** Text above the edit limit: streamed, read-only. */
+    class LargeText(override val location: Location, val size: Long?, val encoding: TextEncoding) : Opened
+
+    /** Not text: read-only hex view. */
+    class Binary(override val location: Location, val size: Long?) : Opened
+}
+
+sealed interface ExternalState {
+    data object Unchanged : ExternalState
+    data class Changed(val size: Long?, val modified: Long?) : ExternalState
+    data object Missing : ExternalState
+}
+
+class SaveOutcome(val baseline: Baseline, val atomic: Boolean)
+
+/** Blocking file access for the editor. Call from Dispatchers.IO. */
+object Documents {
+    const val SNIFF_BYTES = 8192
+
+    fun open(fs: FileSystem, location: Location, editLimit: Long): Opened {
+        val entry = fs.stat(location)
+        if (entry.isDirectory) throw FsException(FsError.IS_DIRECTORY, "${location.name} is a folder")
+        val size = entry.size
+        if (size != null && size > editLimit) {
+            val head = fs.openInput(location).use { readUpTo(it, SNIFF_BYTES.toLong()) }
+            return if (TextCodec.isProbablyText(head)) Opened.LargeText(location, size, TextCodec.sniff(head)) else Opened.Binary(location, size)
+        }
+        val bytes = fs.openInput(location).use { readUpTo(it, editLimit + 1) }
+        val head = bytes.copyOf(minOf(bytes.size, SNIFF_BYTES))
+        if (!TextCodec.isProbablyText(head)) return Opened.Binary(location, size ?: bytes.size.toLong())
+        if (bytes.size > editLimit) return Opened.LargeText(location, size, TextCodec.sniff(head))
+        val baseline = Baseline(bytes.size.toLong(), entry.modified, TextCodec.sha256(bytes))
+        return when (val decoded = TextCodec.decode(bytes, TextCodec.sniff(bytes))) {
+            is DecodeResult.Ok -> Opened.Text(location, decoded.text, decoded.encoding, TextCodec.newlines(decoded.text), baseline)
+            is DecodeResult.Invalid -> Opened.UnknownEncoding(location, bytes, baseline, decoded.message)
+        }
+    }
+
+    /** Decodes bytes already read with an encoding the user chose. */
+    fun reinterpret(location: Location, bytes: ByteArray, baseline: Baseline, encoding: TextEncoding): Opened =
+        when (val decoded = TextCodec.decode(bytes, encoding)) {
+            is DecodeResult.Ok -> Opened.Text(location, decoded.text, decoded.encoding, TextCodec.newlines(decoded.text), baseline)
+            is DecodeResult.Invalid -> Opened.UnknownEncoding(location, bytes, baseline, decoded.message)
+        }
+
+    /** Re-reads the file and decodes it with [encoding]. */
+    fun reopen(fs: FileSystem, location: Location, editLimit: Long, encoding: TextEncoding): Opened {
+        val entry = fs.stat(location)
+        val bytes = fs.openInput(location).use { readUpTo(it, editLimit + 1) }
+        if (bytes.size > editLimit) return Opened.LargeText(location, entry.size, encoding)
+        return reinterpret(location, bytes, Baseline(bytes.size.toLong(), entry.modified, TextCodec.sha256(bytes)), encoding)
+    }
+
+    /**
+     * Whether the file still matches [baseline]. Size and time are compared first; when they match
+     * but cannot be trusted (anything other than a local file), the content is hashed again.
+     */
+    fun checkExternal(fs: FileSystem, location: Location, baseline: Baseline): ExternalState {
+        val entry: Entry = try { fs.stat(location) } catch (e: FsException) {
+            if (e.error == FsError.NOT_FOUND) return ExternalState.Missing else throw e
+        }
+        if (entry.size != null && entry.size != baseline.size) return ExternalState.Changed(entry.size, entry.modified)
+        if (entry.modified != null && baseline.modified != null && entry.modified != baseline.modified) return ExternalState.Changed(entry.size, entry.modified)
+        val statTrusted = location is Location.Local && entry.size != null && entry.modified != null && baseline.modified != null
+        if (statTrusted) return ExternalState.Unchanged
+        val (size, hash) = fs.openInput(location).use { TextCodec.sha256(it) }
+        return if (size == baseline.size && hash == baseline.sha256) ExternalState.Unchanged else ExternalState.Changed(size, entry.modified)
+    }
+
+    /** Writes [bytes] through the backend's replace operation and returns the new baseline. */
+    fun save(fs: FileSystem, location: Location, bytes: ByteArray): SaveOutcome {
+        val atomic = fs.replaceContents(location) { it.write(bytes) }
+        val entry = runCatching { fs.stat(location) }.getOrNull()
+        if (entry?.size != null && entry.size != bytes.size.toLong()) {
+            throw FsException(FsError.IO, "The saved file is ${entry.size} bytes but ${bytes.size} were written")
+        }
+        return SaveOutcome(Baseline(bytes.size.toLong(), entry?.modified, TextCodec.sha256(bytes)), atomic)
+    }
+
+    /** Reads at most [limit] bytes. */
+    fun readUpTo(input: InputStream, limit: Long): ByteArray {
+        val out = ByteArrayOutputStream(minOf(limit, 1L shl 20).toInt())
+        val buf = ByteArray(64 * 1024)
+        var total = 0L
+        while (total < limit) {
+            val r = input.read(buf, 0, minOf(buf.size.toLong(), limit - total).toInt())
+            if (r < 0) break
+            out.write(buf, 0, r)
+            total += r
+        }
+        return out.toByteArray()
+    }
+}

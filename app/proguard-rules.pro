@@ -37,3 +37,7 @@
 -dontwarn edu.umd.cs.findbugs.annotations.**
 -dontwarn javax.annotation.**
 -dontwarn kotlin.reflect.jvm.internal.**
+
+# Code editor component (LGPL, kept unmodified and unobfuscated).
+-keep class io.github.rosemoe.** { *; }
+-dontwarn io.github.rosemoe.**

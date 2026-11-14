@@ -97,6 +97,7 @@ dependencies {
     implementation(libs.bcpkix)
     implementation(libs.okhttp)
     implementation(libs.slf4j.nop)
+    implementation(libs.sora.editor)
     testImplementation(libs.junit)
     testImplementation(libs.coroutines.test)
     // Real org.json for host tests (android.jar only has stubs).

@@ -46,33 +46,25 @@ object Integration {
         }
     }
 
+    /** Opens a file in another app via a temporary URI grant; remote/archive files are staged first (with consent when large). */
     fun openExternally(context: Context, entry: Entry) {
-        val uri = when (val l = entry.location) {
-            is Location.Local -> FileProvider.getUriForFile(context, context.packageName + ".files", File(l.path))
-            is Location.Document -> l.documentUri()
-            else -> { AppState.show("Opening remote or archive files in other apps is not available yet"); return }
+        scope.launch {
+            report(dev.muntedcrocodile.filexplorer.editor.Opener.openExternally(context, entry.location, entry.mimeType ?: mimeOf(entry.name), consent))
         }
-        val mime = entry.mimeType ?: mimeOf(entry.name) ?: "*/*"
-        val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        runCatching { context.startActivity(Intent.createChooser(intent, "Open ${entry.name}").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-            .onFailure { AppState.show("No app can open this file") }
     }
 
     fun share(context: Context, entries: List<Entry>) {
-        val uris = entries.mapNotNull { e ->
-            when (val l = e.location) {
-                is Location.Local -> FileProvider.getUriForFile(context, context.packageName + ".files", File(l.path))
-                is Location.Document -> l.documentUri()
-                else -> null
-            }
+        scope.launch { report(dev.muntedcrocodile.filexplorer.editor.Opener.share(context, entries.map { it.location }, consent)) }
+    }
+
+    private val consent = dev.muntedcrocodile.filexplorer.editor.Opener.StageConsent { name, bytes -> Consent.ask(name, bytes) }
+
+    private fun report(o: dev.muntedcrocodile.filexplorer.editor.Opener.Outcome) {
+        when (o) {
+            is dev.muntedcrocodile.filexplorer.editor.Opener.Outcome.NoApp -> AppState.show("No app can open this file")
+            is dev.muntedcrocodile.filexplorer.editor.Opener.Outcome.Failed -> AppState.show(o.message)
+            else -> {}
         }
-        if (uris.isEmpty()) { AppState.show("Only local and document-provider files can be shared"); return }
-        val intent = if (uris.size == 1) Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, uris[0]).setType(entries[0].mimeType ?: mimeOf(entries[0].name) ?: "*/*")
-            else Intent(Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris)).setType("*/*")
-        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        runCatching { context.startActivity(Intent.createChooser(intent, "Share").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-            .onFailure { AppState.show("No app can receive this share") }
     }
 
     /** Local directory a shell can start in, or null with the reason the terminal is unavailable. */

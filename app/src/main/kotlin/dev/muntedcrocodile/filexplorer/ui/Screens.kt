@@ -224,6 +224,21 @@ fun ViewScreen(modifier: Modifier = Modifier) {
             OutlinedTextField(presetName, { presetName = it }, singleLine = true, label = { Text("New preset name") }, modifier = Modifier.weight(1f))
             BarButton("Save current", enabled = presetName.isNotBlank()) { Workspace.savePreset(presetName.trim(), current); presetName = "" }
         }
+        SectionTitle("Editor & cache")
+        var cacheBytes by remember { mutableStateOf(dev.muntedcrocodile.filexplorer.editor.Opener.stagingCacheSize(context)) }
+        var limitMiB by remember { mutableStateOf((dev.muntedcrocodile.filexplorer.editor.EditorSettings.editLimit(context) shr 20).toString()) }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(limitMiB, { limitMiB = it.filter(Char::isDigit) }, singleLine = true, label = { Text("Edit limit (MiB)") }, modifier = Modifier.weight(1f))
+            BarButton("Apply", enabled = limitMiB.toLongOrNull() != null) {
+                dev.muntedcrocodile.filexplorer.editor.EditorSettings.setEditLimit(context, limitMiB.toLong() shl 20)
+                limitMiB = (dev.muntedcrocodile.filexplorer.editor.EditorSettings.editLimit(context) shr 20).toString()
+            }
+        }
+        Text("Larger text files open in a read-only streaming viewer.", color = Fx.muted, fontSize = 10.sp)
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
+            Text("Copies made for other apps: ${Format.size(cacheBytes, current.sizeFormat)}", fontSize = 11.sp, modifier = Modifier.weight(1f))
+            BarButton("Clear") { dev.muntedcrocodile.filexplorer.editor.Opener.clearStagingCache(context); cacheBytes = dev.muntedcrocodile.filexplorer.editor.Opener.stagingCacheSize(context) }
+        }
         SectionTitle("About")
         BarButton("About & licences") { AppState.push(Overlay.About) }
         Spacer(Modifier.padding(20.dp))

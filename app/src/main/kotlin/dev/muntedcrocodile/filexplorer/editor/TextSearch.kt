@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.editor
+
+import com.google.re2j.Matcher
+import com.google.re2j.Pattern
+import com.google.re2j.PatternSyntaxException
+
+data class SearchQuery(
+    val text: String,
+    val regex: Boolean = false,
+    val matchCase: Boolean = false,
+    val wholeWord: Boolean = false,
+)
+
+/** Matches as packed (start, end) character ranges; [truncated] when the match cap was reached. */
+class SearchResult(private val ranges: LongArray, val count: Int, val truncated: Boolean) {
+    fun start(i: Int) = (ranges[i] ushr 32).toInt()
+    fun end(i: Int) = ranges[i].toInt()
+
+    /** Index of the first match starting at or after [offset], wrapping to 0. */
+    fun indexAtOrAfter(offset: Int): Int {
+        if (count == 0) return -1
+        var lo = 0
+        var hi = count
+        while (lo < hi) { val mid = (lo + hi) ushr 1; if (start(mid) < offset) lo = mid + 1 else hi = mid }
+        return if (lo >= count) 0 else lo
+    }
+
+    companion object { val EMPTY = SearchResult(LongArray(0), 0, false) }
+}
+
+class SearchTimeoutException : RuntimeException("The search took too long and was stopped")
+
+/** The query could not be understood; [message] is user-facing. */
+class SearchPatternException(message: String) : IllegalArgumentException(message)
+
+/**
+ * Literal and regular-expression find/replace. Uses RE2/J, which matches in linear time
+ * (no catastrophic backtracking); a deadline additionally bounds work on huge texts.
+ * RE2 syntax has no backreferences or lookaround.
+ */
+object TextSearch {
+    const val MAX_MATCHES = 100_000
+    const val DEFAULT_TIMEOUT_MS = 3_000L
+
+    fun compile(q: SearchQuery): Pattern {
+        if (q.text.isEmpty()) throw SearchPatternException("Enter something to find")
+        var body = if (q.regex) q.text else Pattern.quote(q.text)
+        if (q.wholeWord) body = "\\b(?:$body)\\b"
+        val flags = Pattern.MULTILINE or (if (q.matchCase) 0 else Pattern.CASE_INSENSITIVE)
+        return try { Pattern.compile(body, flags) } catch (e: PatternSyntaxException) {
+            throw SearchPatternException("Invalid pattern: ${e.description}" +
+                if (q.text.contains("(?=") || q.text.contains("(?!") || q.text.contains("(?<") || Regex("""\\[1-9]""").containsMatchIn(q.text))
+                    " (lookaround and backreferences aren't supported)" else "")
+        }
+    }
+
+    fun findAll(text: CharSequence, q: SearchQuery, timeoutMs: Long = DEFAULT_TIMEOUT_MS): SearchResult {
+        val pattern = compile(q)
+        val m = pattern.matcher(Deadline(text, timeoutMs))
+        var ranges = LongArray(256)
+        var count = 0
+        var truncated = false
+        var from = 0
+        while (from <= text.length && m.find(from)) {
+            if (count == MAX_MATCHES) { truncated = true; break }
+            if (count == ranges.size) ranges = ranges.copyOf(ranges.size * 2)
+            ranges[count++] = (m.start().toLong() shl 32) or m.end().toLong()
+            from = if (m.end() == m.start()) m.end() + 1 else m.end()
+        }
+        return SearchResult(ranges, count, truncated)
+    }
+
+    /** Replacement text for the match [start, end), or null if the pattern no longer matches there. */
+    fun replacementAt(text: CharSequence, q: SearchQuery, start: Int, end: Int, replacement: String): String? {
+        val m = compile(q).matcher(Deadline(text, DEFAULT_TIMEOUT_MS))
+        if (!m.find(start) || m.start() != start || m.end() != end) return null
+        return if (q.regex) expand(m, replacement) else replacement
+    }
+
+    class Replaced(val text: String, val count: Int)
+
+    fun replaceAll(text: CharSequence, q: SearchQuery, replacement: String, timeoutMs: Long = DEFAULT_TIMEOUT_MS): Replaced {
+        val m = compile(q).matcher(Deadline(text, timeoutMs))
+        val sb = StringBuilder(text.length)
+        var last = 0
+        var count = 0
+        var from = 0
+        while (from <= text.length && m.find(from)) {
+            sb.append(text, last, m.start())
+            sb.append(if (q.regex) expand(m, replacement) else replacement)
+            last = m.end()
+            count++
+            if (m.end() == m.start()) {
+                if (m.end() < text.length) sb.append(text[m.end()])
+                last = m.end() + 1
+                from = m.end() + 1
+            } else from = m.end()
+        }
+        if (last < text.length) sb.append(text, last, text.length)
+        return Replaced(sb.toString(), count)
+    }
+
+    /**
+     * Expands a regex replacement template: `$0`–`$9…` and `${name}` insert groups,
+     * `\n` `\t` `\r` insert control characters, and `\x` inserts x literally (so `\$` and `\\`).
+     */
+    fun expand(m: Matcher, template: String): String {
+        val sb = StringBuilder()
+        var i = 0
+        while (i < template.length) {
+            val c = template[i]
+            when {
+                c == '\\' && i + 1 < template.length -> {
+                    when (val e = template[i + 1]) { 'n' -> sb.append('\n'); 't' -> sb.append('\t'); 'r' -> sb.append('\r'); else -> sb.append(e) }
+                    i += 2
+                }
+                c == '$' && i + 1 < template.length && template[i + 1] == '{' -> {
+                    val close = template.indexOf('}', i + 2)
+                    if (close < 0) throw SearchPatternException("Unclosed \${ in replacement")
+                    val name = template.substring(i + 2, close)
+                    val g = name.toIntOrNull()?.let { idx ->
+                        if (idx > m.groupCount()) throw SearchPatternException("The pattern has no group $idx")
+                        m.group(idx)
+                    } ?: try { m.group(name) } catch (e: IllegalArgumentException) { throw SearchPatternException("The pattern has no group named $name") }
+                    sb.append(g ?: "")
+                    i = close + 1
+                }
+                c == '$' && i + 1 < template.length && template[i + 1].isDigit() -> {
+                    // Longest group number that exists, like java.util.regex.
+                    var j = i + 2
+                    var idx = template[i + 1] - '0'
+                    if (idx > m.groupCount()) throw SearchPatternException("The pattern has no group $idx")
+                    while (j < template.length && template[j].isDigit()) {
+                        val next = idx * 10 + (template[j] - '0')
+                        if (next > m.groupCount()) break
+                        idx = next; j++
+                    }
+                    sb.append(m.group(idx) ?: "")
+                    i = j
+                }
+                else -> { sb.append(c); i++ }
+            }
+        }
+        return sb.toString()
+    }
+
+    /** Throws [SearchTimeoutException] from inside the matcher once the deadline passes. */
+    private class Deadline(private val inner: CharSequence, timeoutMs: Long) : CharSequence {
+        private val deadline = System.nanoTime() + timeoutMs * 1_000_000
+        private var calls = 0
+        override val length get() = inner.length
+        override fun get(index: Int): Char {
+            if (++calls and 0xFFFF == 0 && (System.nanoTime() > deadline || Thread.currentThread().isInterrupted)) throw SearchTimeoutException()
+            return inner[index]
+        }
+        override fun subSequence(startIndex: Int, endIndex: Int) = inner.subSequence(startIndex, endIndex)
+        override fun toString() = inner.toString()
+    }
+}

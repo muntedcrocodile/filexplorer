@@ -15,6 +15,8 @@ commons-compress = "1.28.0"
 zip4j = "2.11.6"
 xz = "1.12"
 re2j = "1.8"
+sora-editor = "0.23.6"
+org-json = "20250517"
 
 [libraries]
 kotlin-stdlib = { module = "org.jetbrains.kotlin:kotlin-stdlib", version.ref = "kotlin" }
@@ -42,6 +44,8 @@ commons-compress = { module = "org.apache.commons:commons-compress", version.ref
 zip4j = { module = "net.lingala.zip4j:zip4j", version.ref = "zip4j" }
 xz = { module = "org.tukaani:xz", version.ref = "xz" }
 re2j = { module = "com.google.re2j:re2j", version.ref = "re2j" }
+sora-editor = { module = "io.github.Rosemoe.sora-editor:editor", version.ref = "sora-editor" }
+org-json = { module = "org.json:json", version.ref = "org-json" }
 slf4j-nop = { module = "org.slf4j:slf4j-nop", version = "2.0.17" }
 
 [plugins]
