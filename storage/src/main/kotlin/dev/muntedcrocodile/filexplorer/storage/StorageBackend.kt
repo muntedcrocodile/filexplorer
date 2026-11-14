@@ -172,6 +172,19 @@ class BackendRegistry(backends: List<StorageBackend>) {
 /** Injectable durable engine port. No fake queue/IDs or successful no-op controls. */
 interface JobControlPort {
     suspend fun submit(request: OperationRequest): Outcome<JobId>
+    /** Reserve/capture the actual original issuer owner before any preparation work.
+     * Reservation does not copy/hash bytes, compact metadata, allocate a producer task,
+     * write a journal row or open native content. It grants no consumer/job admission. */
+    suspend fun reserveManagedInputPreparation(expectedBytes:Long,retain:(ManagedInputPreparation)->Unit):Outcome<ManagedInputPreparation> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original managed reservation unavailable"))
+    suspend fun prepareReservedManagedInput(original:ManagedInputPreparation,bytes:ByteArray):Outcome<PreparedManagedInput> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original reserved preparation unavailable"))
+    /** Only an explicit original reservation whose production entry was NEVER invoked.
+     * No native mutation, retry, partial-producer cleanup or null/phase inference. */
+    suspend fun settleUnstartedManagedInput(original:ManagedInputPreparation,retain:(ManagedInputUnstartedSettlement)->Unit):Outcome<Unit> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original unstarted settlement unavailable"))
+    suspend fun verifyUnstartedManagedInputSettlement(original:ManagedInputPreparation,settlement:ManagedInputUnstartedSettlement):Outcome<Unit> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original unstarted settlement verification unavailable"))
     suspend fun prepareManagedInput(bytes: ByteArray, retain: (ManagedInputPreparation) -> Unit): Outcome<PreparedManagedInput> =
         Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Managed input preparation unavailable"))
     /** Distinct managed production from the exact live private source grant; no path

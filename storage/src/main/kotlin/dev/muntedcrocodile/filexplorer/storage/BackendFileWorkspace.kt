@@ -17,6 +17,17 @@ class BackendFileWorkspace(
                 is Outcome.Success -> block(backend.value)
             }
         }
+    override suspend fun reserveManagedInputPreparation(expectedBytes:Long,retain:(ManagedInputPreparation)->Unit)=
+        jobPort.reserveManagedInputPreparation(expectedBytes,retain)
+    override suspend fun prepareReservedManagedInput(original:ManagedInputPreparation,bytes:ByteArray):Outcome<PreparedManagedInput> {
+        if(bytes.size>32*1024*1024)return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Private input exceeds preparation bound"))
+        val owned=bytes.copyOf()
+        return try{withContext(io){jobPort.prepareReservedManagedInput(original,owned)}}finally{owned.fill(0)}
+    }
+    override suspend fun settleUnstartedManagedInput(original:ManagedInputPreparation,retain:(ManagedInputUnstartedSettlement)->Unit)=
+        jobPort.settleUnstartedManagedInput(original,retain)
+    override suspend fun verifyUnstartedManagedInputSettlement(original:ManagedInputPreparation,settlement:ManagedInputUnstartedSettlement)=
+        jobPort.verifyUnstartedManagedInputSettlement(original,settlement)
     override suspend fun prepareManagedInput(bytes: ByteArray, retain: (ManagedInputPreparation) -> Unit): Outcome<PreparedManagedInput> {
         if (bytes.size > 32 * 1024 * 1024) return Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Private input exceeds preparation bound"))
         val owned = bytes.copyOf() // BEFORE first dispatch; never retain the caller's array.

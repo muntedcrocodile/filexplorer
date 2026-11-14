@@ -329,6 +329,9 @@ class DurableJobEngine private constructor(
     /** Recovery-only operations on SAME live issuer after actual work join. No new
      * source/consumer/job admission; final journal close serializes with these calls. */
     private suspend fun <T> custodyPort(action:suspend()->T):Outcome<T> = try {
+        // A concurrent custody call may already be awaiting this original producer
+        // or reservation callback. Refuse every own-scope reentry BEFORE its mutex.
+        managedController?.retirementRefusal()?.let{reject(FailureCode.CONFLICT,it.message)}
         if((currentCoroutineContext()[CustodyExecution]?:CustodyExecution.onThread())?.owner===effectIssuer)
             reject(FailureCode.CONFLICT,"Cannot nest original custody operations from their own publication")
         custodyCalls.withLock {
@@ -345,6 +348,23 @@ class DurableJobEngine private constructor(
     /** Exact original source token check, never a phase/ref/hash/receipt membership lookup. */
     fun recognizesManagedInputRetirement(event:ManagedInputRetirement,admission:ManagedInputAdmission):Boolean=
         event.belongsTo(managedRetirementIssuer,admission)
+    override suspend fun reserveManagedInputPreparation(expectedBytes:Long,retain:(ManagedInputPreparation)->Unit):Outcome<ManagedInputPreparation> = port {
+        val actual=managedController?:reject(FailureCode.UNSUPPORTED,"Actual native managed catalog is not installed")
+        actual.reserve(expectedBytes,retain)
+    }
+    override suspend fun prepareReservedManagedInput(original:ManagedInputPreparation,bytes:ByteArray):Outcome<PreparedManagedInput> = port {
+        val actual=managedController?:reject(FailureCode.UNSUPPORTED,"Actual native managed catalog is not installed")
+        actual.prepareReserved(original,bytes)
+    }
+    override suspend fun settleUnstartedManagedInput(original:ManagedInputPreparation,retain:(ManagedInputUnstartedSettlement)->Unit):Outcome<Unit> {
+        val actual=managedController?:return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original native managed catalog unavailable"))
+        actual.retirementRefusal()?.let{return Outcome.Failed(Failure(FailureCode.CONFLICT,it.message))}
+        return custodyPort{actual.settleUnstarted(original,retain)}
+    }
+    override suspend fun verifyUnstartedManagedInputSettlement(original:ManagedInputPreparation,settlement:ManagedInputUnstartedSettlement):Outcome<Unit> = custodyPort {
+        val actual=managedController?:reject(FailureCode.UNSUPPORTED,"Original native managed catalog unavailable")
+        actual.verifyUnstarted(original,settlement)
+    }
     override suspend fun prepareManagedInput(bytes: ByteArray, retain: (ManagedInputPreparation) -> Unit): Outcome<PreparedManagedInput> = port {
         val actual = managedController ?: reject(FailureCode.UNSUPPORTED, "Actual native managed catalog is not installed")
         actual.prepare(bytes, retain)

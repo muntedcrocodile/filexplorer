@@ -203,7 +203,17 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
         } // Lost delivery cannot erase the actual issued handoff or durable receipt.
     }
 
-    private inner class Preparation(val reservedBytes:Long) : ManagedInputPreparation, PreparedManagedInput {
+    private inner class Preparation(val reservedBytes:Long,val explicitlyReserved:Boolean=false) : ManagedInputPreparation, PreparedManagedInput {
+        val originalIssuer=this@ManagedInputController
+        var reservationConstructing=explicitlyReserved
+        var reservationReady=!explicitlyReserved
+        var reservationTask:Deferred<ManagedInputPreparation>?=null
+        var reservationTaskRecorded=false
+        var reservationTaskAllocationUnknown=false
+        // Positive private pre-attempt ledger; no task/producer/row null inference.
+        var preparationInvoked=!explicitlyReserved
+        var unstartedSettlement:UnstartedSettlement?=null
+        var unstartedSettlementFailed=false
         override val ref = ManagedInputRef(UUID.randomUUID().toString())
         val rawName = "managed-${ref.value}"
         val productionTicket = Any()
@@ -241,6 +251,118 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
                 abortRequested = true; task
             }
             actual?.cancel()
+            synchronized(monitor){reservationTask}?.cancel()
+        }
+    }
+    private inner class UnstartedSettlement(val input:Preparation):ManagedInputUnstartedSettlement {
+        var acknowledged=false
+    }
+    /** No metadata compaction, bytes/hash, production task, journal or Native IO.
+     * The actual private reservation owns its bounded callback task before start. */
+    suspend fun reserve(expectedBytes:Long,retain:(ManagedInputPreparation)->Unit):ManagedInputPreparation {
+        require(expectedBytes in 0..32L*1024*1024)
+        currentCoroutineContext().ensureActive()
+        val input=synchronized(monitor){
+            if(stopped||session==null)throw ManagedInputFailure(Failure(FailureCode.CONFLICT,"Original managed reservation admission is stopped"))
+            if(preparations.size>=64||expectedBytes>4L*1024*1024*1024-preparations.keys.sumOf{it.reservedBytes})
+                throw ManagedInputFailure(Failure(FailureCode.UNSUPPORTED,"Original managed reservation capacity reached"))
+            Preparation(expectedBytes,true).also{preparations[it]=Unit}
+        }
+        val negative=currentCoroutineContext().negativeRetirementContext()
+        val task=try{scope.async(context=negative+ManagedPreparationContext(this),start=CoroutineStart.LAZY){
+            try{
+                currentCoroutineContext().ensureActive()
+                retain(input)
+                currentCoroutineContext().ensureActive()
+                synchronized(monitor){input.reservationReady=true}
+                input as ManagedInputPreparation
+            }finally{synchronized(monitor){input.reservationConstructing=false}}
+        }}catch(primary:Throwable){
+            synchronized(monitor){input.reservationTaskAllocationUnknown=true;input.reservationConstructing=false
+                input.phase=ManagedPreparationPhase.UNKNOWN;input.failure=failed("Original reservation task allocation is unconfirmed")}
+            throw primary
+        }
+        val abort=synchronized(monitor){input.reservationTask=task;input.reservationTaskRecorded=true;stopped||input.abortRequested}
+        task.invokeOnCompletion{synchronized(monitor){input.reservationConstructing=false}}
+        if(abort)task.cancel()else task.start()
+        return try{task.await()}catch(primary:Throwable){
+            task.cancel();withContext(NonCancellable){task.join()};throw primary
+        }
+    }
+    suspend fun prepareReserved(original:ManagedInputPreparation,bytes:ByteArray):PreparedManagedInput {
+        retirementRefusal()?.let{throw ManagedInputFailure(Failure(FailureCode.CONFLICT,it.message))}
+        val (input,reservation)=synchronized(monitor){
+            val actual=original as? ManagedInputController.Preparation
+                ?:throw ManagedInputFailure(Failure(FailureCode.INVALID_INPUT,"Foreign managed reservation"))
+            if(actual.originalIssuer!==this||!preparations.containsKey(actual)||!actual.explicitlyReserved||
+                !actual.reservationTaskRecorded||actual.reservationTaskAllocationUnknown||actual.preparationInvoked||
+                actual.unstartedSettlement!=null||stopped||actual.abortRequested)
+                throw ManagedInputFailure(Failure(FailureCode.CHANGED,"Original reservation cannot enter production"))
+            require(bytes.size.toLong()==actual.reservedBytes)
+            // BEFORE the first copy/await/compaction/task/intent/Native, including
+            // failures. A waiting production call cannot be called never-invoked.
+            actual.preparationInvoked=true
+            actual to checkNotNull(actual.reservationTask)
+        }
+        var owned:ByteArray?=null
+        try{
+            val frozen=bytes.copyOf();owned=frozen // Freeze BEFORE waiting for the callback scope.
+            reservation.await()
+            synchronized(monitor){
+                if(!input.reservationReady||input.reservationConstructing||stopped||input.abortRequested)
+                    throw ManagedInputFailure(Failure(FailureCode.CHANGED,"Original reservation callback is unsettled"))
+            }
+            return prepareActual(input.reservedBytes,{}, {frozen.fill(0)},input){_,producer->
+                var offset=0
+                while(offset<frozen.size){
+                    currentCoroutineContext().ensureActive()
+                    val n=producer.write(frozen,offset,minOf(32768,frozen.size-offset))
+                    check(n in 1..minOf(32768,frozen.size-offset));offset+=n
+                }
+            }
+        }catch(primary:Throwable){
+            synchronized(monitor){if(input.committedSeal==null){input.phase=ManagedPreparationPhase.UNKNOWN
+                input.failure=input.failure?:failed("Original reserved preparation remains held")}}
+            throw primary
+        }finally{owned?.fill(0)}
+    }
+    suspend fun settleUnstarted(original:ManagedInputPreparation,retain:(ManagedInputUnstartedSettlement)->Unit) {
+        retirementRefusal()?.let{throw ManagedInputFailure(Failure(FailureCode.CONFLICT,it.message))}
+        val (input,reservation)=synchronized(monitor){
+            val input=original as? ManagedInputController.Preparation
+                ?:throw ManagedInputFailure(Failure(FailureCode.INVALID_INPUT,"Foreign managed reservation"))
+            if(input.originalIssuer!==this||!preparations.containsKey(input)||!input.explicitlyReserved||
+                !input.reservationTaskRecorded||input.reservationTaskAllocationUnknown||input.preparationInvoked||
+                input.unstartedSettlement!=null||input.unstartedSettlementFailed)
+                throw ManagedInputFailure(Failure(FailureCode.CHANGED,"Original reservation has no unstarted settlement"))
+            input to checkNotNull(input.reservationTask)
+        }
+        reservation.await() // Callback/child failure cannot become successful source settlement.
+        val receipt=synchronized(monitor){
+            if(!preparations.containsKey(input)||input.preparationInvoked||input.unstartedSettlement!=null||!input.reservationReady)
+                throw ManagedInputFailure(Failure(FailureCode.CHANGED,"Original reservation changed during settlement"))
+            UnstartedSettlement(input).also{input.unstartedSettlement=it}
+        }
+        try{
+            withContext(NonCancellable+ManagedPreparationContext(this)){
+                retain(receipt) // Exact pending receipt captured before acknowledgement/delivery.
+                synchronized(monitor){
+                    check(preparations.containsKey(receipt.input)&&!receipt.input.preparationInvoked&&receipt.input.unstartedSettlement===receipt)
+                    preparations.remove(receipt.input)
+                    receipt.acknowledged=true
+                }
+            }
+        }catch(primary:Throwable){synchronized(monitor){if(!receipt.acknowledged)receipt.input.unstartedSettlementFailed=true};throw primary}
+    }
+    fun verifyUnstarted(original:ManagedInputPreparation,settlement:ManagedInputUnstartedSettlement) {
+        synchronized(monitor){
+            val input=original as? ManagedInputController.Preparation
+                ?:throw ManagedInputFailure(Failure(FailureCode.INVALID_INPUT,"Foreign managed reservation"))
+            val receipt=settlement as? ManagedInputController.UnstartedSettlement
+                ?:throw ManagedInputFailure(Failure(FailureCode.INVALID_INPUT,"Foreign unstarted settlement"))
+            if(input.originalIssuer!==this||receipt.input!==input||input.unstartedSettlement!==receipt||
+                !receipt.acknowledged||input.preparationInvoked||input.unstartedSettlementFailed||preparations.containsKey(input))
+                throw ManagedInputFailure(Failure(FailureCode.CHANGED,"Original unstarted acknowledgement is unavailable"))
         }
     }
     private suspend fun compactDisposed() {
@@ -328,10 +450,10 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
             }
         }
     }
-    private suspend fun prepareActual(maxBytes:Long,retain:(ManagedInputPreparation)->Unit,wipe:()->Unit,
+    private suspend fun prepareActual(maxBytes:Long,retain:(ManagedInputPreparation)->Unit,wipe:()->Unit,reserved:Preparation?=null,
         write:suspend(Preparation,ManagedInputProducer)->Unit):PreparedManagedInput {
         try { compactDisposed() } catch(primary:Throwable){wipe();throw primary}
-        val input = try { synchronized(monitor) {
+        val input = reserved ?: try { synchronized(monitor) {
             check(!stopped && session != null)
             if (preparations.size >= 64) throw ManagedInputFailure(Failure(FailureCode.UNSUPPORTED, "Managed input custody capacity reached"))
             val reserved=preparations.keys.sumOf{it.reservedBytes}
@@ -727,13 +849,15 @@ internal class ManagedInputController(private val factory: ManagedInputFactory,
         val actual = synchronized(monitor) { stopped = true; preparations.keys.toList() }
         actual.forEach { it.abort() }
         for (input in actual) {
+            synchronized(monitor){input.reservationTask}?.join()
             synchronized(monitor) { input.task }?.join()
             synchronized(monitor) { input.claimTask }?.join()
             synchronized(monitor) { input.dispositionTask }?.join()
         }
         var failure: Failure? = null
         for (input in actual) {
-            var inputFailure = synchronized(monitor) { if (input.taskAllocationUnknown) input.failure else null }
+            var inputFailure = synchronized(monitor) { if (input.reservationTaskAllocationUnknown) failed("Original managed reservation task is unsettled")
+                else if (input.taskAllocationUnknown) input.failure else null }
             val disposition = synchronized(monitor) { input.disposition }
             if(disposition!=null) {
                 val closed=disposition.closeAndJoin()

@@ -22,6 +22,11 @@ interface ManagedInputPreparation {
     fun abort()
 }
 
+/** Opaque current-process issuer receipt. Implementing this marker, copying a ref or
+ * observing RESERVED/null task fields proves nothing. The SAME original job issuer
+ * must verify its private reservation and acknowledged never-invoked settlement. */
+interface ManagedInputUnstartedSettlement
+
 /** Facts become visible only after the actual SEALED catalog commit. The actual issuer
  * still resolves the original prepared object by identity on submission. */
 class ManagedInputSeal(val ref: ManagedInputRef, source: SourceObject, val sha256: String, val sizeBytes: Long) {

@@ -48,6 +48,19 @@ interface FileWorkspace {
     suspend fun openReadObserved(request: ObservedReadRequest, retain: (OwnedObservedRead) -> Unit): Outcome<Unit> =
         Outcome.Failed(Failure(FailureCode.UNSUPPORTED, "Owned observed read is not implemented"))
     suspend fun submit(request: OperationRequest): Outcome<JobId>
+    /** Reserve/capture the actual original issuer owner before any preparation work.
+     * Reservation does not copy/hash bytes, compact metadata, allocate a producer task,
+     * write a journal row or open native content. It grants no consumer/job admission. */
+    suspend fun reserveManagedInputPreparation(expectedBytes:Long,retain:(ManagedInputPreparation)->Unit):Outcome<ManagedInputPreparation> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original managed reservation unavailable"))
+    suspend fun prepareReservedManagedInput(original:ManagedInputPreparation,bytes:ByteArray):Outcome<PreparedManagedInput> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original reserved preparation unavailable"))
+    /** Only an explicit original reservation whose production entry was NEVER invoked.
+     * No native mutation, retry, partial-producer cleanup or null/phase inference. */
+    suspend fun settleUnstartedManagedInput(original:ManagedInputPreparation,retain:(ManagedInputUnstartedSettlement)->Unit):Outcome<Unit> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original unstarted settlement unavailable"))
+    suspend fun verifyUnstartedManagedInputSettlement(original:ManagedInputPreparation,settlement:ManagedInputUnstartedSettlement):Outcome<Unit> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original unstarted settlement verification unavailable"))
     /** Capture the actual preparation before private journal/native IO. The issuer owns a
      * bounded copy before dispatch; discarded delivery remains discoverable by ref. */
     suspend fun prepareManagedInput(bytes: ByteArray, retain: (ManagedInputPreparation) -> Unit): Outcome<PreparedManagedInput> =
