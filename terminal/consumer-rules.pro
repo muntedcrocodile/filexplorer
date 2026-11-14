@@ -1,1 +1,1 @@
--keep class dev.muntedcrocodile.filexplorer.terminal.NativePty { *; }
+-keep class dev.muntedcrocodile.filexplorer.terminal.Pty { *; }

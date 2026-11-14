@@ -1,14 +1,6 @@
 <resources>
-    <!-- Exact Ledger/Wrap tokens from the approved wrap-terminal reference. -->
+    <!-- Ledger/Wrap tokens from the approved wrap-terminal reference. -->
     <color name="wrap_bg">#0f1418</color>
     <color name="wrap_panel">#161d23</color>
-    <color name="wrap_panel2">#1c242c</color>
-    <color name="wrap_fg">#e2e8ee</color>
-    <color name="wrap_muted">#7c8b98</color>
-    <color name="wrap_border">#28333d</color>
     <color name="wrap_accent">#059669</color>
-    <color name="wrap_focus">#34d399</color>
-    <color name="wrap_warn">#f59e0b</color>
-    <color name="wrap_danger">#ef4444</color>
-    <color name="wrap_selection">#24059669</color>
 </resources>

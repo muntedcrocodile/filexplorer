@@ -1,2 +1,0 @@
-# Unified-diff context deliberately retains upstream blank lines and tabs.
-*.patch whitespace=-blank-at-eol,-space-before-tab

@@ -1,2 +1,0 @@
-# Preserve literal upstream unified-diff context.
-*.patch whitespace=-blank-at-eol,-space-before-tab

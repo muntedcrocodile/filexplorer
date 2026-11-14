@@ -1,2 +1,0 @@
-# Unified diff context must preserve upstream whitespace byte-for-byte.
-*.patch whitespace=-blank-at-eol,-space-before-tab

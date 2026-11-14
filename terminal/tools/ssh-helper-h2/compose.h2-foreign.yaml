@@ -1,6 +1,0 @@
-# SPDX-License-Identifier: Apache-2.0
-# FOREIGN ENDPOINT negative; not a same-endpoint root transition.
-services:
-  sftp-only:
-    image: ${FILEXPLORER_H2_IMAGE:?verified immutable H2 image required}
-    entrypoint: [/bin/bash, /opt/filexplorer-h2/run-fixture.sh]

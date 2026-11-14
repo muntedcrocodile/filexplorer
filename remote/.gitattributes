@@ -1,2 +1,0 @@
-# Preserve upstream license/notice whitespace verbatim.
-src/main/assets/remote-notices/* -whitespace

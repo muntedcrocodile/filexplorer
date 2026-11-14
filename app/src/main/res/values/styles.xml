@@ -1,12 +1,7 @@
 <resources>
-    <style name="WrapTokens">
-        <item name="android:colorAccent">@color/wrap_accent</item>
+    <style name="Theme.FileXplorer" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowBackground">@color/wrap_bg</item>
-        <item name="android:colorBackground">@color/wrap_bg</item>
-        <item name="android:textColorPrimary">@color/wrap_fg</item>
-        <item name="android:textColorSecondary">@color/wrap_muted</item>
-        <item name="android:fontFamily">monospace</item>
-        <item name="android:windowLightStatusBar">false</item>
-        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:statusBarColor">@color/wrap_panel</item>
+        <item name="android:navigationBarColor">@color/wrap_panel</item>
     </style>
 </resources>

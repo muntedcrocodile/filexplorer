@@ -1,6 +1,0 @@
-# SPDX-License-Identifier: Apache-2.0
-# Use ONLY with the existing own project and base compose, --no-build.
-services:
-  ssh:
-    image: ${FILEXPLORER_H1_IMAGE:?verified H1 image required}
-    entrypoint: [/bin/bash, /opt/filexplorer-h1/run-fixture.sh]
