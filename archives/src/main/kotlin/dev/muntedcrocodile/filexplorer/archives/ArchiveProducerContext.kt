@@ -25,3 +25,10 @@ fun hasArchiveRetirementDependencyOnCurrentThread():Boolean=ArchiveProducerConte
 
 internal fun CoroutineContext.deniesArchiveRetirement():Boolean =
     hasArchiveRetirementDependencyOnCurrentThread()||fold(false){denied,element->denied||element is NegativeRetirementContext}
+
+/** Synchronous foreign retention callback: denial only, no Job/scope allocation. */
+internal inline fun <T> withArchiveProducerOnThread(action:()->T):T {
+    val marker=ArchiveProducerContext.issued();val context=kotlin.coroutines.EmptyCoroutineContext
+    val previous=marker.updateThreadContext(context)
+    try{return action()}finally{marker.restoreThreadContext(context,previous)}
+}

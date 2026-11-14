@@ -144,6 +144,7 @@ class FailedTreeSourceSettlementTest {
         val held=stage!!;assertEquals(ArchiveFailedSourceResources.UNCERTAIN,held.inspectFailedSource().resources)
         repeat(2){assertTrue(held.settleFailedSource{fail("No unknown-close upgrade")} is Outcome.Failed)}
         assertEquals(1,closes);assertTrue(held.failedSourceSettlement() is Outcome.Failed)
+        assertTrue(held.retainedIncompleteProof() is Outcome.Failed);assertFalse(held.inspectIncompleteProof().attempted)
         assertNotNull(x.trees.inspect().entry);assertTrue(Files.exists(x.f.root.resolve("private/tree-slot/partial")))
         assertArrayEquals(x.bytes,Files.readAllBytes(x.f.input))
         FailedTreeCloseProbe.hold(x,inputProducer,codecs,stage,actual)

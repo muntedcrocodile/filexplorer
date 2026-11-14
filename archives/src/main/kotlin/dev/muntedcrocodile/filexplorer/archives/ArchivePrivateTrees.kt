@@ -94,6 +94,8 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
     private val producerCaptured:(ArchivePrivateTreeStage,PrivateArchiveTreeProducer)->Unit,
     private val manifestCaptured:(ArchivePrivateTreeStage,PrivateArchiveTreeProducer,PrivateArchiveTreeManifest,List<ArchiveTreeTargetMetadata>)->Unit,
     private val disposed:(ArchivePrivateTreeStage)->Unit) {
+    private val cleanupBudget=budget.forOperation(null) // SAME original counters/end; no caller Job, reset or refund.
+    private val chargeOriginalWork:(Int)->Unit={units->cleanupBudget.check(units.toLong())}
     private val lock=Any();private val closure=Mutex()
     private var nativeWork:NativeTreeSourceWork?=null
     private var runCompletion:CompletableDeferred<Unit>?=null
@@ -120,6 +122,10 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
     private var sourceDetachFailure:Failure?=null
     private var dispositionFailure:Failure?=null
     private var verifiedDisposition:ManagedTreeDisposition?=null
+    private var incompleteAttempted=false;private var incompleteStopRequested=false
+    private var incompleteOpening:NativeIncompleteTreeOpening?=null
+    private var incompleteProof:ArchiveIncompleteTreeProof?=null
+    private var incompleteDeliveryUncertain=false
     private var codecLoansCaptured=0
     private val writers=ArrayList<Writer>();private val loans=ArrayList<Loan>()
     private val directories=HashMap<List<String>,PrivateArchiveTreeDirectory>()
@@ -152,6 +158,57 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
      * Callback failure/disposal does not erase the validated original target intent. */
     fun extractionReport():Outcome<ArchiveNativeTreeReport> = synchronized(lock){
         report?.let{Outcome.Success(it)}?:Outcome.Failed(Failure(FailureCode.CONFLICT,"Original native tree report is not validated"))
+    }
+    private fun captureConfirmedIncompleteProof():ArchiveIncompleteTreeProof? = synchronized(lock){
+        incompleteProof?.let{return@synchronized it}
+        val work=nativeWork?:return@synchronized null;val opening=incompleteOpening?:return@synchronized null
+        val permit=opening.confirmedPermit()?:return@synchronized null
+        ArchiveIncompleteTreeProof.issue(this,work,opening,permit).also{
+            if(incompleteDeliveryUncertain)it.markDeliveryUncertain();incompleteProof=it
+        }
+    }
+    fun retainedIncompleteProof():Outcome<ArchiveIncompleteTreeProof> =
+        captureConfirmedIncompleteProof()?.let{Outcome.Success(it)}?:Outcome.Failed(Failure(FailureCode.CONFLICT,"Original incomplete proof is not confirmed"))
+    fun verifiesIncompleteProof(actual:ArchiveIncompleteTreeProof):Outcome<Unit> {
+        val original=captureConfirmedIncompleteProof()
+        return if(original===actual&&actual.belongsTo(this)&&actual.opening.verifies(actual.permit))Outcome.Success(Unit)
+            else Outcome.Failed(Failure(FailureCode.CONFLICT,"Foreign or unconfirmed original incomplete proof"))
+    }
+    fun inspectIncompleteProof():ArchiveIncompleteProofFact=synchronized(lock){
+        ArchiveIncompleteProofFact(incompleteAttempted,incompleteOpening?.snapshot(),incompleteProof!=null,incompleteDeliveryUncertain)
+    }
+    suspend fun prepareIncompleteDispositionProof(sourceSettlement:ArchiveFailedTreeSourceSettlement,
+        retainOpening:(NativeIncompleteTreeOpening)->Unit,retainProof:(ArchiveIncompleteTreeProof)->Unit):Outcome<ArchiveIncompleteTreeProof>{
+        retirementRefusal()?.let{return it}
+        currentCoroutineContext().ensureActive()
+        val negative=verifiesFailedSourceSettlement(sourceSettlement);if(negative is Outcome.Failed)return negative // Negative consistency ONLY.
+        return closure.withLock{
+            val work=synchronized(lock){
+                if(incompleteAttempted)return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT,"Original incomplete proof attempt is retained; no replay"))
+                incompleteAttempted=true
+                nativeWork?:return@withLock Outcome.Failed(Failure(FailureCode.CONFLICT,"Original Native source work unavailable"))
+            }
+            var openingRetentionFailure:Throwable?=null
+            try{
+                val result=work.freezeIncompleteForDisposition{actual->
+                    synchronized(lock){check(incompleteOpening==null);incompleteOpening=actual}
+                    try{withArchiveProducerOnThread{retainOpening(actual)}}catch(primary:Throwable){openingRetentionFailure=primary;throw primary}
+                }
+                captureConfirmedIncompleteProof() // Actual Native task/scope/metadata ACK, captured BEFORE wrapper delivery.
+                openingRetentionFailure?.let{throw it}
+                if(result is Outcome.Failed)return@withLock result
+                val actual=checkNotNull(captureConfirmedIncompleteProof())
+                check(actual.permit===(result as Outcome.Success).value)
+                currentCoroutineContext().ensureActive()
+                synchronized(lock){if(incompleteStopRequested)reject(ArchiveCode.CLOSED)}
+                withArchiveProducerOnThread{retainProof(actual)}
+                currentCoroutineContext().ensureActive();Outcome.Success(actual)
+            }catch(primary:Throwable){
+                synchronized(lock){incompleteDeliveryUncertain=true;incompleteProof?.markDeliveryUncertain()}
+                captureConfirmedIncompleteProof() // Retain known original result even after lost/cancelled return.
+                throw primary
+            }
+        }
     }
     internal fun retentionFailed(primary:Throwable){synchronized(lock){if(originalPrimary==null)originalPrimary=primary;captureUncertain=true}}
     fun inspectFailedSource():ArchiveFailedTreeSourceFact = synchronized(lock){
@@ -266,7 +323,7 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
                 plan.componentNameBytes,plan.regularBytes,operation.deadlineNanos)
             synchronized(lock){preparing=true}
             val actual=try{withContext(Dispatchers.IO+ArchiveProducerContext.issued()){
-                namespace.prepareSourceWork(plan.rootName,bounds,{p->synchronized(lock){producer=p;phase=ArchiveTreePhase.BUILDING}},{work->
+                namespace.prepareSourceWork(plan.rootName,bounds,chargeOriginalWork,{p->synchronized(lock){producer=p;phase=ArchiveTreePhase.BUILDING}},{work->
                     synchronized(lock){check(nativeWork==null);nativeWork=work}
                     try{
                         if(synchronized(lock){failCaptureForTests})throw java.io.IOException("Controlled Native source-work capture failure")
@@ -342,11 +399,11 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
         return java.util.Collections.unmodifiableList(target)
     }
     internal fun requestStop(cancelActual:Boolean){
-        val held=synchronized(lock){stopped=true;nativeWork to loans.map{it.actual}}
+        val held=synchronized(lock){stopped=true;if(cancelActual&&incompleteAttempted)incompleteStopRequested=true;nativeWork to loans.map{it.actual}}
         for(loan in held.second)try{loan.abort()}catch(_:Throwable){synchronized(lock){failedResourcesUncertain=true};attention("Actual tree codec stop remains unconfirmed")}
         // Every independent signal still runs after another failed; never close a
         // Native FD under active work or replace the original cancellation cause.
-        if(cancelActual)try{held.first?.abort()}catch(_:Throwable){synchronized(lock){failedResourcesUncertain=true};attention("Actual tree worker stop remains unconfirmed")}
+        if(cancelActual)try{held.first?.abort();synchronized(lock){incompleteOpening}?.abort()}catch(_:Throwable){synchronized(lock){failedResourcesUncertain=true};attention("Actual tree worker stop remains unconfirmed")}
     }
     fun abort()=requestStop(true)
     private suspend fun closeWriter(held:Writer):Outcome<Unit>{
@@ -377,15 +434,16 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
         val actual=synchronized(lock){nativeWork}
         return withContext(NonCancellable+Dispatchers.IO){closure.withLock{
             if(synchronized(lock){resourcesJoined})return@withLock if(synchronized(lock){failedResourcesUncertain})
-                attention("Actual tree source resources remain uncertain")else Outcome.Success(Unit)
+                attention("Actual tree source resources remain uncertain")else synchronized(lock){incompleteOpening}?.closeAndJoin()?:Outcome.Success(Unit)
             val actualJoined=joinNativeWork()
             if(actualJoined is Outcome.Failed){synchronized(lock){failedResourcesUncertain=true};return@withLock actualJoined}
             var problem:Failure?=null
             for(loan in synchronized(lock){loans.toList()})when(val result=closeLoan(loan)){is Outcome.Failed->if(problem==null)problem=result.failure;is Outcome.Success->Unit}
             for(writer in synchronized(lock){writers.toList()})when(val result=closeWriter(writer)){is Outcome.Failed->if(problem==null)problem=result.failure;is Outcome.Success->Unit}
-            val original=synchronized(lock){producer}?:run{synchronized(lock){failedResourcesUncertain=true};return@withLock attention("Original tree opening remains unconfirmed")}
-            val retired=try{original.freezeAndJoin()}catch(_:Throwable){attention("Actual tree producer close remains unconfirmed")}
-            when(retired){is Outcome.Failed->if(problem==null)problem=retired.failure;is Outcome.Success->Unit}
+            if(synchronized(lock){producer}==null){synchronized(lock){failedResourcesUncertain=true};return@withLock attention("Original tree opening remains unconfirmed")}
+            // Native SourceWork has typed task/writer/seek/metadata ACKs. Do not
+            // generic-freeze p here: it would destroy known INCOMPLETE_STOPPED and
+            // could stop a separate actual catalog consumer. Catalog owns its freeze.
             if(problem!=null){synchronized(lock){failedResourcesUncertain=true};return@withLock attention("Actual tree resources remain unconfirmed")}
             synchronized(lock){
                 resourcesJoined=true

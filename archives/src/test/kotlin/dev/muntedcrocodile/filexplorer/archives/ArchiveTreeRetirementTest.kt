@@ -38,6 +38,7 @@ class ArchiveTreeRetirementTest {
             name,ExtractionOptions(),trees){}
         suspend fun nativeDispose(stage:ArchivePrivateTreeStage):ManagedTreeDisposition{
             val o=originals.getValue(stage);native.freezeForDisposition(catalog,o.producer,o.manifest).ok()
+            assertEquals(PrivateArchiveTreeState.FROZEN,o.producer.snapshot().state) // Catalog, not archive source-close, owns freeze.
             var actor:ManagedTreeDisposition?=null
             native.disposeTree(catalog,o.producer,o.manifest,Any()){actor=it}.ok()
             return checkNotNull(actor)
@@ -107,7 +108,7 @@ class ArchiveTreeRetirementTest {
         catch(error:java.io.IOException){assertTrue(generateSequence<Throwable>(error){it.cause}.take(16).any{it===x.manifestFailure})}
         val stage=x.originals.keys.single();val original=x.originals.getValue(stage)
         assertEquals(ArchiveTreePhase.ATTENTION,stage.fact().phase);assertTrue(stage.fact().resourcesJoined)
-        assertEquals(PrivateArchiveTreeState.FROZEN,original.producer.snapshot().state)
+        assertEquals(PrivateArchiveTreeState.SEALED,original.producer.snapshot().state)
         val actor=x.nativeDispose(stage);stage.acknowledgeDisposition(actor).ok()
         assertEquals(ArchiveTreePhase.DISPOSED,stage.fact().phase);assertNull(x.trees.inspect().entry)
         assertFalse(Files.exists(x.f.root.resolve("private/tree-slot/tree")))
