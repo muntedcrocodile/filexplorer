@@ -8,11 +8,19 @@ val releaseStorePassword = providers.environmentVariable("FILEXPLORER_SIGNING_ST
 val releaseAlias = providers.environmentVariable("FILEXPLORER_SIGNING_ALIAS").orNull
 val releaseKeyPassword = providers.environmentVariable("FILEXPLORER_SIGNING_KEY_PASSWORD").orNull
 val releaseSigningReady = listOf(releaseStore, releaseStorePassword, releaseAlias, releaseKeyPassword).all { !it.isNullOrBlank() }
+val releaseInstrumentation = providers.gradleProperty("filexplorerReleaseAndroidTest")
+    .map { it.toBooleanStrict() }.getOrElse(false)
+check(!releaseInstrumentation || releaseSigningReady) {
+    "Release instrumentation requires the original private release signing configuration"
+}
 
 android {
     namespace = "dev.muntedcrocodile.filexplorer"
     compileSdk = 37
     buildToolsVersion = "36.0.0"
+    // Keep ordinary debug tooling unchanged. Acceptance artifacts must target the
+    // real release variant and inherit its original private signing identity.
+    if (releaseInstrumentation) testBuildType = "release"
     defaultConfig {
         applicationId = "dev.muntedcrocodile.filexplorer"
         minSdk = 35
@@ -64,7 +72,8 @@ val requirePrivateReleaseSigning by tasks.registering {
         }
     }
 }
-tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn(requirePrivateReleaseSigning) }
+tasks.matching { it.name in setOf("preReleaseBuild", "preReleaseAndroidTestBuild") }
+    .configureEach { dependsOn(requirePrivateReleaseSigning) }
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 dependencies {
     implementation(project(":core"))

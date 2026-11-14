@@ -73,15 +73,24 @@ jobs:
         run: bash tools/ci/prepare-release.sh
       - name: Test modules and build actual release and instrumentation APKs
         shell: bash
-        run: ./gradlew --no-daemon --stacktrace :core:test testDebugUnitTest :app:assembleRelease :app:assembleDebugAndroidTest -PterminalHostVariant=interop -PterminalHostOwner=true
+        run: ./gradlew --no-daemon --stacktrace :core:test testDebugUnitTest :app:assembleRelease :app:assembleReleaseAndroidTest -PfilexplorerReleaseAndroidTest=true -PterminalHostVariant=interop -PterminalHostOwner=true
       - name: Verify APK identity signature ABI sources and alignment
         shell: bash
         run: bash tools/ci/verify-release.sh
+      - name: Verify release instrumentation targets the same signed application
+        shell: bash
+        run: bash tools/ci/verify-release-instrumentation.sh
       - name: Upload build artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: signed-main-apk
           path: distribution/
+          if-no-files-found: error
+      - name: Upload private acceptance APK pair
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: signed-release-instrumentation
+          path: instrumentation/
           if-no-files-found: error
       - name: Preserve host test diagnostics
         if: always()

@@ -11,8 +11,10 @@ local.properties
 .DS_Store
 captures/
 /distribution/
+/instrumentation/
 .externalNativeBuild/
 .cxx/
+__pycache__/
 # Signing material and machine-local configuration never belong in source control.
 *.jks
 *.keystore
