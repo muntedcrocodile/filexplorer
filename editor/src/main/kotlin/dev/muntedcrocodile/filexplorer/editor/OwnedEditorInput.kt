@@ -12,6 +12,11 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
+/** Empty marker is not authority. Only the original store may resolve its SAME
+ * private opening/receipt and actual Core acknowledgement; never phase/ref/hash,
+ * a copied implementation or another store's success. Current-process only. */
+interface OwnedEditorInputUnstartedSettlement
+
 enum class EditorInputPhase { PREPARING, SEALED, ATTENTION }
 data class EditorInputSnapshot(val id: String, val phase: EditorInputPhase, val expectedBytes: Long,
     val input: PrivateEditorInput?, val recovered: Boolean, val failure: Failure?) {

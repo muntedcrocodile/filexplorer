@@ -36,6 +36,19 @@ interface DraftStore : Closeable {
     suspend fun load(id: DraftId): DraftRecord?
     suspend fun commit(record: DraftRecord)
     suspend fun stage(bytes: ByteArray): PrivateEditorInput
+    /** Explicit native reservation mode only. The actual issuer opening must be
+     * captured before compaction/copy/hash/dispatch; no bytes or production here.
+     * Unsupported/missing callback is never permission to use another staging path. */
+    fun reserveOwnedInput(expectedBytes:Long,expectedDigest:Digest,retain:(OwnedEditorInput)->Unit):Outcome<OwnedEditorInput> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original editor reservation unavailable"))
+    suspend fun prepareReservedOwnedInput(original:OwnedEditorInput,bytes:ByteArray):PrivateEditorInput =
+        fail(FailureCode.UNSUPPORTED,"Original reserved editor preparation unavailable")
+    /** SAME original issuer's never-invoked opening only; no partial cleanup,
+     * missing-resource inference, ledger authority, native deletion or retry. */
+    suspend fun settleUnstartedOwnedInput(original:OwnedEditorInput,retain:(OwnedEditorInputUnstartedSettlement)->Unit):Outcome<Unit> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original editor unstarted settlement unavailable"))
+    suspend fun verifyUnstartedOwnedInputSettlement(original:OwnedEditorInput,actual:OwnedEditorInputUnstartedSettlement):Outcome<Unit> =
+        Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Original editor unstarted verification unavailable"))
     /** Separate retained preparation seam. Legacy stage is never assumed delivery-safe. */
     suspend fun stageOwned(bytes: ByteArray, retain: (OwnedEditorInput) -> Unit): PrivateEditorInput =
         fail(FailureCode.UNSUPPORTED, "Owned private editor staging unavailable")
