@@ -36,6 +36,8 @@ class EditorPreparationRecoveryModelTest {
    val before=runtime.withServices{files.jobs().ok()}
    assertEquals(FailureCode.CHANGED,(model.recoverPrivateInputPreparation(second,original.id) as Outcome.Failed).failure.code)
    assertEquals(FailureCode.AMBIGUOUS_OUTCOME,(model.recoverPrivateInputPreparation(first,original.id) as Outcome.Failed).failure.code)
+   assertEquals(FailureCode.CHANGED,(model.settlePrivateInputPreparation(second,original.id) as Outcome.Failed).failure.code)
+   assertEquals(FailureCode.UNSUPPORTED,(model.settlePrivateInputPreparation(first,original.id) as Outcome.Failed).failure.code)
    assertEquals(before,runtime.withServices{files.jobs().ok()})
    assertEquals("original",Files.readString(user.resolve("first")))
   }finally{model.shutdown();owner.shutdown().ok();root.toFile().deleteRecursively()}

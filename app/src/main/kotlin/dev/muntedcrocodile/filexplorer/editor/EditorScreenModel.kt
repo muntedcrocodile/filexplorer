@@ -242,6 +242,12 @@ class EditorScreenModel(private val runtimeOwner:ApplicationRuntimeOwner) {
    if(facts.draft!=draft)throw ScreenFailure(Failure(FailureCode.CHANGED,"Recovered copy belongs to another document"))
   }
  }
+ suspend fun settlePrivateInputPreparation(handle:EditorDocumentHandle,ownerId:String):Outcome<Unit> = privateCopyAction(handle){e->
+  val draft=e.draft?:throw ScreenFailure(Failure(FailureCode.UNSUPPORTED,"Viewer has no editor preparations"))
+  if(editor.inputPreparationAttention(draft).none{it.id==ownerId})
+   throw ScreenFailure(Failure(FailureCode.CHANGED,"Preparation belongs to another document or issuer"))
+  editor.settleUnstartedInputPreparation(ownerId).ok()
+ }
  suspend fun reviewPrivateInputCopy(handle:EditorDocumentHandle,inputId:String):Outcome<EditorPrivateCopyReview> = privateCopyAction(handle){e->
   synchronized(lock){
    privateCopyReviews.values.firstOrNull{it.handle==handle&&it.runtime===e.runtime&&it.facts.inputId==inputId}?.let{return@privateCopyAction it}

@@ -129,16 +129,10 @@ class EditorActivity:Activity(){
      if(copies.isEmpty()&&preparations.isEmpty()){warning.text="No recorded private recovery copies for this draft";return@post}
      AlertDialog.Builder(this@EditorActivity).setTitle("Private recovery copies")
       .setItems((copies.map{"${it.inputId.take(8)} · ${it.expectedBytes} bytes · ${it.phase}"}+
-       preparations.map{"Recover retained ${it.id.take(8)} · ${it.expectedBytes} bytes · ${it.phase}"}).toTypedArray()){_,index->
+       preparations.map{"Unfinished save ${it.id.take(8)} · ${it.expectedBytes} bytes · ${it.phase}"}).toTypedArray()){_,index->
        if(index>=copies.size){
         val chosen=preparations[index-copies.size]
-        warning.text="Recovering original private copy; no save is submitted and newer edits remain"
-        io.launch{val recovered=model.recoverPrivateInputPreparation(h,chosen.id);main.post{
-         if(!isDestroyed&&!isFinishing)when(recovered){
-          is Outcome.Failed->warning.text="${recovered.failure.code}: ${recovered.failure.message}"
-          is Outcome.Success->reviewPrivateCopy(h,recovered.value.inputId)
-         }
-        }}
+        reviewUnfinishedPreparation(h,chosen)
        }else{
        val chosen=copies[index]
        if(chosen.phase==PrivateInputPhase.DISPOSING){
@@ -150,6 +144,26 @@ class EditorActivity:Activity(){
     }
    }
   }}
+ }
+ private fun reviewUnfinishedPreparation(h:EditorDocumentHandle,chosen:EditorInputSnapshot){
+  AlertDialog.Builder(this).setTitle("Unfinished save")
+   .setMessage("Recover a created private copy for review, or release a reservation that never started. Your draft is kept.")
+   .setPositiveButton("Recover copy"){_,_->
+    warning.text="Recovering private copy; no save is submitted"
+    io.launch{val recovered=model.recoverPrivateInputPreparation(h,chosen.id);main.post{
+     if(!isDestroyed&&!isFinishing)when(recovered){
+      is Outcome.Failed->warning.text="${recovered.failure.code}: ${recovered.failure.message}"
+      is Outcome.Success->reviewPrivateCopy(h,recovered.value.inputId)
+     }
+    }}
+   }.setNeutralButton("Release reservation"){_,_->
+    io.launch{val settled=model.settlePrivateInputPreparation(h,chosen.id);main.post{
+     if(!isDestroyed&&!isFinishing)warning.text=when(settled){
+      is Outcome.Failed->"${settled.failure.code}: ${settled.failure.message}"
+      is Outcome.Success->"Unused reservation released. Draft kept."
+     }
+    }}
+   }.setNegativeButton("Keep",null).show().also(::track)
  }
  private fun reviewPrivateCopy(h:EditorDocumentHandle,inputId:String){
   io.launch{val result=model.reviewPrivateInputCopy(h,inputId);main.post{
