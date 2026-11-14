@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.ui
+
+import androidx.compose.foundation.text.selection.LocalTextSelectionColors
+import androidx.compose.foundation.text.selection.TextSelectionColors
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.Typography
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.sp
+
+/** Ledger dark/green tokens from the approved Wrap reference. */
+object Fx {
+    val bg = Color(0xFF0F1418)
+    val panel = Color(0xFF161D23)
+    val panel2 = Color(0xFF1C242C)
+    val fg = Color(0xFFE2E8EE)
+    val muted = Color(0xFF7C8B98)
+    val border = Color(0xFF28333D)
+    val accent = Color(0xFF059669)
+    val accentFg = Color(0xFF04281C)
+    val focus = Color(0xFF34D399)
+    val warn = Color(0xFFF59E0B)
+    val danger = Color(0xFFEF4444)
+    val selection = Color(0x24059669)
+    val rowLine = Color(0x8C28333D)
+    val mono = FontFamily.Monospace
+}
+
+private val scheme = darkColorScheme(
+    primary = Fx.accent, onPrimary = Color.White, secondary = Fx.focus, onSecondary = Fx.accentFg,
+    background = Fx.bg, onBackground = Fx.fg, surface = Fx.panel, onSurface = Fx.fg,
+    surfaceVariant = Fx.panel2, onSurfaceVariant = Fx.muted, outline = Fx.border, error = Fx.danger,
+    surfaceContainer = Fx.panel, surfaceContainerHigh = Fx.panel2, surfaceContainerHighest = Fx.panel2,
+    surfaceContainerLow = Fx.panel, surfaceContainerLowest = Fx.bg,
+)
+
+private val typography = Typography().let { t ->
+    val mono: (TextStyle) -> TextStyle = { it.copy(fontFamily = Fx.mono) }
+    Typography(
+        bodyLarge = mono(t.bodyLarge).copy(fontSize = 14.sp), bodyMedium = mono(t.bodyMedium).copy(fontSize = 12.sp),
+        bodySmall = mono(t.bodySmall).copy(fontSize = 10.sp), labelLarge = mono(t.labelLarge).copy(fontSize = 12.sp),
+        labelMedium = mono(t.labelMedium).copy(fontSize = 11.sp), labelSmall = mono(t.labelSmall).copy(fontSize = 9.sp),
+        titleMedium = mono(t.titleMedium).copy(fontSize = 14.sp), titleSmall = mono(t.titleSmall).copy(fontSize = 12.sp),
+        titleLarge = mono(t.titleLarge).copy(fontSize = 16.sp), headlineSmall = mono(t.headlineSmall).copy(fontSize = 18.sp),
+    )
+}
+
+@Composable
+fun FxTheme(content: @Composable () -> Unit) {
+    MaterialTheme(colorScheme = scheme, typography = typography) {
+        CompositionLocalProvider(LocalTextSelectionColors provides TextSelectionColors(Fx.focus, Fx.selection), content = content)
+    }
+}

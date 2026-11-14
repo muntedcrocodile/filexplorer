@@ -11,4 +11,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent { Text("FileXplorer") }
     }
+
+    companion object {
+        const val EXTRA_PAGE = "page"
+    }
 }
