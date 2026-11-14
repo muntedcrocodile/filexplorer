@@ -82,8 +82,11 @@ internal data class ManagedDisposedHistory(val original: ManagedInputRecord, val
 internal data class JobJournalImage(val jobs: List<WorkJob>, val managedInputs: List<ManagedInputRecord>,
     val disposedInputs: List<ManagedDisposedHistory> = emptyList(),
     val effects:List<JobIoEffectRecord> = emptyList(),val requiresEffectCustody:Boolean=false,
-    val managedTrees:List<ManagedTreeRecord> = emptyList()) {
+    val managedTrees:List<ManagedTreeRecord> = emptyList(),
+    val incompleteTrees:List<ManagedIncompleteTreeRecord> = emptyList()) {
     fun validate() {
+        require(incompleteTrees.size<=4096&&incompleteTrees.map{it.ref}.distinct().size==incompleteTrees.size)
+        incompleteTrees.forEach{it.validate()}
         require(managedTrees.size<=4096 && managedTrees.map{it.ref}.distinct().size==managedTrees.size)
         require(managedTrees.filter{it.phase!=ManagedTreePhase.DISPOSED}.map{it.root.location}.distinct().size==managedTrees.count{it.phase!=ManagedTreePhase.DISPOSED})
         require(managedTrees.mapNotNull{it.job}.distinct().size==managedTrees.count{it.job!=null})

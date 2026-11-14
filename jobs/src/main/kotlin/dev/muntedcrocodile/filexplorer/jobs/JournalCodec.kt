@@ -59,6 +59,7 @@ internal object JournalCodec {
     fun encode(jobs: List<WorkJob>, version: Int = 10): ByteArray = encodeImage(JobJournalImage(jobs, emptyList()), version)
     fun encodeImage(image: JobJournalImage, version: Int = 10): ByteArray {
         val jobs = image.jobs
+        require(version>=15||image.incompleteTrees.isEmpty()) { "Cannot discard original incomplete-tree custody" }
         require(version>=14||image.effects.all{it.request is JobRemoteIoRequest&&(it.returnedAddress==null||it.returnedAddress is Location.Remote)}) {"Cannot drop Local IO effects or cross-context returned facts into an older envelope"}
         require(version >= 13 || image.managedTrees.isEmpty()) { "Cannot drop the original tree catalog" }
         require(version >= 13 || jobs.none { it.plan?.nodes?.any { node -> node.targetMetadata != null || node.sourceSha256 != null } == true }) { "Cannot drop original tree destination metadata intent or source hash" }
@@ -69,7 +70,7 @@ internal object JournalCodec {
         require(version >= 9 || image.managedInputs.isEmpty()) { "Cannot drop managed catalog into an older schema" }
         require(version >= 5 || jobs.none { it.request.observedPathConsent() != null }) { "Cannot drop observed-path authority into an older schema" }
         require(version >= 6 || jobs.none(::hasV6Facts)) { "Cannot discard v6 interpretation/stream facts" }
-        require(version in 3..14) // v3/v4 writers retained for exact migration regression fixtures only.
+        require(version in 3..15) // v3/v4 writers retained for exact migration regression fixtures only.
         require(version >= 7 || jobs.none(::hasV7Facts)) { "Cannot discard v7 owned method/interpretation authority" }
         require(version >= 8 || jobs.none(::hasV8Facts)) { "Cannot discard v8 parent-risk consent" }
         validate(jobs)
@@ -120,13 +121,14 @@ internal object JournalCodec {
             if(version>=14)list(image.effects,::ioEffect)
             else if(version>=11)list(image.effects){remoteEffect(it.remoteOnly())}
             if(version>=13)list(image.managedTrees,::managedTree)
+            if(version>=15)list(image.incompleteTrees,::incompleteTree)
         } }.toByteArray()
         require(payload.size <= 64 * 1024 * 1024 - 32) { "Job journal size limit reached" }
         return MessageDigest.getInstance("SHA-256").digest(payload) + payload
     }
     /** Legacy projection refuses to discard a nonempty authoritative managed catalog. */
     fun decode(bytes: ByteArray): List<WorkJob> = decodeImage(bytes).also {
-        require(it.managedInputs.isEmpty()&&it.disposedInputs.isEmpty()&&it.effects.isEmpty()&&!it.requiresEffectCustody&&it.managedTrees.isEmpty()) { "Managed journal requires its authoritative catalog" }
+        require(it.managedInputs.isEmpty()&&it.disposedInputs.isEmpty()&&it.effects.isEmpty()&&!it.requiresEffectCustody&&it.managedTrees.isEmpty()&&it.incompleteTrees.isEmpty()) { "Managed journal requires its authoritative catalog" }
     }.jobs
     fun decodeImage(bytes: ByteArray): JobJournalImage {
         require(bytes.size in 36..(64 * 1024 * 1024)) { "Invalid journal length" }
@@ -135,7 +137,7 @@ internal object JournalCodec {
         return In(DataInputStream(ByteArrayInputStream(payload))).run {
             val version = n()
             this.version = version
-            require(version in 1..14) { "Unsupported journal version" }
+            require(version in 1..15) { "Unsupported journal version" }
             val requiresEffects=if(version>=12)b()else version>=11
             val jobs = list {
                 val id = JobId(s()); val request = request(version); val guarantee = MutationGuarantee.valueOf(s()); val state = JobState.valueOf(s())
@@ -175,11 +177,12 @@ internal object JournalCodec {
             val effects=if(version>=14)boundedList(100_000,::ioEffect)
                 else if(version>=11)boundedList(100_000){remoteEffect().ioRecord()}else emptyList()
             val trees=if(version>=13)boundedList(4096,::managedTree)else emptyList()
+            val incomplete=if(version>=15)boundedList(4096,::incompleteTree)else emptyList()
             require(input.available() == 0); require(jobs.map { it.id }.distinct().size == jobs.size)
             validate(jobs)
             require(version >= 7 || jobs.none(::hasV7Facts)) { "New authority in older journal" }
             require(version >= 8 || jobs.none(::hasV8Facts)) { "Parent-risk authority in older journal" }
-            JobJournalImage(jobs, managed, disposed, effects,requiresEffects,trees).also { it.validate() }
+            JobJournalImage(jobs, managed, disposed, effects,requiresEffects,trees,incomplete).also { it.validate() }
         }
     }
     private val parentRiskChecks = setOf(ObservedPathCheck.DAV_PARENT_SUBSTITUTION_RISK_ACCEPTED, ObservedPathCheck.DAV_PARENT_CREATION_TIME_CHANGED_AFTER_ACK)
@@ -317,6 +320,10 @@ internal object JournalCodec {
         }
     }
     private class Out(val output: DataOutputStream, val version: Int) {
+        fun incompleteTree(v:ManagedIncompleteTreeRecord){
+            s(v.ref.value);s(v.phase.name);s(v.rawRootName);n(v.entriesIncludingRoot);s(v.proofSerial)
+            opt(v.acceptedAt,::instant);opt(v.completedAt,::instant)
+        }
         fun n(v: Int) = output.writeInt(v)
         fun l(v: Long) = output.writeLong(v)
         fun b(v: Boolean) = output.writeBoolean(v)
@@ -445,6 +452,7 @@ internal object JournalCodec {
         }
     }
     private class In(val input: DataInputStream) {
+        fun incompleteTree()=ManagedIncompleteTreeRecord(ManagedIncompleteTreeRef(s()),ManagedIncompleteTreePhase.valueOf(s()),s(),n(),s(),opt(::instant),opt(::instant))
         fun managedTree():ManagedTreeRecord = ManagedTreeRecord(ManagedTreeRef(s()),ManagedTreePhase.valueOf(s()),source(),s(),n(),l(),opt{JobId(s())},
             boundedList(40_000){ManagedTreeReadRecord(n(),ManagedReadRecord(s(),ManagedReadPhase.valueOf(s()),l(),opt{StrictReadId(s())},l(),l(),b()))},b(),b(),opt(::instant),opt(::instant))
         var version: Int = 0

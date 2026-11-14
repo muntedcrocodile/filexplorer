@@ -74,6 +74,8 @@ internal class ManagedTreeController(private val input:ManagedInputController,
         override fun restoreThreadContext(context:CoroutineContext,oldState:Operation?){active.set(oldState)}
     }
     fun open(){check(session==null);Operation.during(this){input.openTrees{actual->session=actual}}}
+    internal fun inspectIncomplete(work:NativeTreeSourceWork,permit:NativeIncompleteTreePermit):Outcome<NativeIncompleteTreeFacts> =
+        checkNotNull(session).inspectIncompleteProof(catalog,work,permit)
     suspend fun retirementRefusal():Failure? = if((currentCoroutineContext()[Operation]?:Operation.onThread())?.owner===this ||
         (currentCoroutineContext()[DispositionOperation]?:DispositionOperation.onThread())?.owner===this)
         Failure(FailureCode.IO,"Original tree operation cannot retire its own catalog/task") else null

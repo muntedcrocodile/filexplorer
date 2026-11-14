@@ -23,13 +23,14 @@ class DurableJobEngine private constructor(
     initial: List<WorkJob>, initialInputs: List<ManagedInputRecord> = emptyList(),
     managedFactory: ManagedInputFactory? = null, initialDisposed: List<ManagedDisposedHistory> = emptyList(),
     private val effectFactory:JobEffectFactory?=null, initialEffects:List<JobIoEffectRecord> = emptyList(),
-    initialTrees:List<ManagedTreeRecord> = emptyList(),
+    initialTrees:List<ManagedTreeRecord> = emptyList(),initialIncomplete:List<ManagedIncompleteTreeRecord> = emptyList(),
 ) : JobControlPort {
     private val mutex = Mutex()
     private val records = initial.map { it.copy(request = canonicalOperationRequest(it.request)) }.associateByTo(linkedMapOf()) { it.id }
     private val managedInputs = initialInputs.associateByTo(java.util.concurrent.ConcurrentHashMap()) { it.ref }
     private val disposedInputs = initialDisposed.toMutableList() // Durable facts only, never reopened native ownership.
     private val managedTrees=initialTrees.associateByTo(java.util.concurrent.ConcurrentHashMap()){it.ref}
+    private val incompleteTrees=initialIncomplete.associateByTo(java.util.concurrent.ConcurrentHashMap()){it.ref}
     private val effectIssuer=Any()
     private var effectSession:JobEffectSession?=null // Captured before native binding/App callbacks.
     private val effectRecords=initialEffects.associateByTo(linkedMapOf()){it.entry}
@@ -65,6 +66,9 @@ class DurableJobEngine private constructor(
     }
     private val managedTreeController=managedFactory?.treeNamespace?.let{
         ManagedTreeController(checkNotNull(managedController),managedTrees,scope,checkNotNull(managedFactory),managedRetirementIssuer,::captureObserved){id->records[id]}
+    }
+    private val incompleteTreeController=managedTreeController?.let{actual->
+        ManagedIncompleteTreeController(incompleteTrees,actual::inspectIncomplete,::captureObserved)
     }
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private val active = MutableStateFlow<JobId?>(null)
@@ -192,6 +196,7 @@ class DurableJobEngine private constructor(
                 val records = image.jobs
                 val managed = image.managedInputs.map { it.afterRestart() }
                 val trees=image.managedTrees.map{it.afterRestart()}
+                val incomplete=image.incompleteTrees.map{it.afterRestart()}
                 // A persisted lookup is not a live consumer/producer or read-admission permit.
                 // Retain every original fact and stop unfinished claimed work before any wake.
                 for (input in managed) input.jobId?.let { id ->
@@ -264,8 +269,8 @@ class DurableJobEngine private constructor(
                         job.items.filter { it.snapshot.state !in settledItems }.forEach { it.snapshot = it.snapshot.copy(state = ItemState.CANCELLED) }
                     }
                 }
-                journal.save(JournalCodec.encodeImage(JobJournalImage(records, managed, image.disposedInputs,image.effects,image.requiresEffectCustody,trees),if(image.effects.any{it.request is JobLocalIoRequest||it.returnedAddress!=null&&it.returnedAddress !is Location.Remote})14 else if(trees.isNotEmpty()||records.any{it.plan?.nodes?.any{node->node.targetMetadata!=null}==true})13 else if(image.jobs.any{(it.request as? OperationRequest.Copy)?.destinationRawName!=null})12 else if(effects!=null||image.effects.isNotEmpty())11 else 10))
-                DurableJobEngine(registry, journal, policy, records, managed, factory, image.disposedInputs,effects,image.effects,trees).also {
+                journal.save(JournalCodec.encodeImage(JobJournalImage(records, managed, image.disposedInputs,image.effects,image.requiresEffectCustody,trees,incomplete),if(incomplete.isNotEmpty())15 else if(image.effects.any{it.request is JobLocalIoRequest||it.returnedAddress!=null&&it.returnedAddress !is Location.Remote})14 else if(trees.isNotEmpty()||records.any{it.plan?.nodes?.any{node->node.targetMetadata!=null}==true})13 else if(image.jobs.any{(it.request as? OperationRequest.Copy)?.destinationRawName!=null})12 else if(effects!=null||image.effects.isNotEmpty())11 else 10))
+                DurableJobEngine(registry, journal, policy, records, managed, factory, image.disposedInputs,effects,image.effects,trees,incomplete).also {
                     opened = it
                     onOwnerOpened(it) // synchronous custody publication BEFORE native catalog/wake/return
                     it.managedController?.open()
@@ -291,7 +296,7 @@ class DurableJobEngine private constructor(
         if (!permitClosingCapture || unusable) requireUsable()
         val canonical = records.mapValues { canonicalOperationRequest(it.value.request) }
         val addresses = addressKeys()
-        try { journal.save(JournalCodec.encodeImage(JobJournalImage(records.values.toList(), managedInputs.values.toList(), disposedInputs.toList(),effectRecords.values.toList(),effectFactory!=null,managedTrees.values.toList()),if(effectRecords.values.any{it.request is JobLocalIoRequest||it.returnedAddress!=null&&it.returnedAddress !is Location.Remote})14 else if(managedTrees.isNotEmpty()||records.values.any{it.plan?.nodes?.any{node->node.targetMetadata!=null}==true})13 else if(records.values.any{(it.request as? OperationRequest.Copy)?.destinationRawName!=null})12 else if(effectFactory!=null||effectRecords.isNotEmpty())11 else 10)) }
+        try { journal.save(JournalCodec.encodeImage(JobJournalImage(records.values.toList(), managedInputs.values.toList(), disposedInputs.toList(),effectRecords.values.toList(),effectFactory!=null,managedTrees.values.toList(),incompleteTrees.values.toList()),if(incompleteTrees.isNotEmpty())15 else if(effectRecords.values.any{it.request is JobLocalIoRequest||it.returnedAddress!=null&&it.returnedAddress !is Location.Remote})14 else if(managedTrees.isNotEmpty()||records.values.any{it.plan?.nodes?.any{node->node.targetMetadata!=null}==true})13 else if(records.values.any{(it.request as? OperationRequest.Copy)?.destinationRawName!=null})12 else if(effectFactory!=null||effectRecords.isNotEmpty())11 else 10)) }
         catch (e: Throwable) { if (workerFailure == null) workerFailure = e; unusable = true; observedStreams.abortAll(); throw JournalFault(e) }
         committedRequests = canonical; confirmedAddresses = addresses
         confirmedDispositions = dispositionReceipts(managedInputs.values.toList(),disposedInputs)
@@ -431,6 +436,26 @@ class DurableJobEngine private constructor(
     }
     suspend fun inspectManagedTree(actual:PreparedManagedTree):Outcome<ManagedTreeStatus> = custodyPort {
         (managedTreeController?:reject(FailureCode.UNSUPPORTED,"Original native tree catalog is not configured")).inspect(actual)
+    }
+    /** Exact current Native proof -> original journal metadata only. No source,
+     * claim, unlink, namespace retirement or cache acknowledgement is issued. */
+    suspend fun prepareIncompleteTree(work:NativeTreeSourceWork,permit:NativeIncompleteTreePermit,
+        retain:(PreparedIncompleteTree)->Unit):Outcome<PreparedIncompleteTree> = custodyPort {
+        (incompleteTreeController?:reject(FailureCode.UNSUPPORTED,"Original tree catalog unavailable")).prepare(work,permit,retain)
+    }
+    suspend fun inspectIncompleteTree(actual:PreparedIncompleteTree):Outcome<ManagedIncompleteTreeStatus> = custodyPort {
+        (incompleteTreeController?:reject(FailureCode.UNSUPPORTED,"Original tree catalog unavailable")).inspect(actual)
+    }
+    /** Durable intent ONLY. Native effect/retirement method is deliberately absent. */
+    suspend fun beginIncompleteTreeDisposition(actual:PreparedIncompleteTree,choice:ManagedIncompleteTreeDiscardChoice,
+        retain:(ManagedIncompleteTreeDispositionIntent)->Unit):Outcome<ManagedIncompleteTreeDispositionIntent> = custodyPort {
+        (incompleteTreeController?:reject(FailureCode.UNSUPPORTED,"Original tree catalog unavailable")).begin(actual,choice,retain)
+    }
+    suspend fun retainedIncompleteTreeIntent(actual:PreparedIncompleteTree):Outcome<ManagedIncompleteTreeDispositionIntent?> = custodyPort {
+        (incompleteTreeController?:reject(FailureCode.UNSUPPORTED,"Original tree catalog unavailable")).intent(actual)
+    }
+    suspend fun verifyIncompleteTreeIntent(actual:PreparedIncompleteTree,intent:ManagedIncompleteTreeDispositionIntent):Outcome<Unit> = custodyPort {
+        (incompleteTreeController?:reject(FailureCode.UNSUPPORTED,"Original tree catalog unavailable")).verifyIntent(actual,intent)
     }
     fun recognizesManagedTreeRetirement(event:ManagedTreeRetirement,actual:PreparedManagedTree)=event.belongsTo(managedRetirementIssuer,actual)
     suspend fun reviewManagedTreeDiscard(actual:PreparedManagedTree):Outcome<ManagedTreeDiscardReview> = custodyPort {
@@ -848,6 +873,7 @@ class DurableJobEngine private constructor(
             custodyCalls.withLock {
             try {
             observedStreams.closeOutstanding()
+            if(incompleteTreeController?.held()==true)throw TreeReferencesHeld()
             when(val tree=managedTreeController?.closeAndJoin()) {
                 is Outcome.Failed -> if(tree.failure.code==FailureCode.CONFLICT)throw TreeReferencesHeld()else throw Rejected(tree.failure)
                 else -> Unit
