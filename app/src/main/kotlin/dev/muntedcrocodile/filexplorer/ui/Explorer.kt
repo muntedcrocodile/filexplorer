@@ -112,7 +112,17 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
             item(key = "..") { ParentRow(tabId, tab.location, parent) }
             if (dir?.error != null) {
                 item(key = "error") {
-                    Text(dir.error.userMessage, color = Fx.danger, fontSize = 12.sp, modifier = Modifier.padding(10.dp))
+                    val password = dev.muntedcrocodile.filexplorer.archive.ArchiveErrors.passwordNeeded(dir.error)
+                    val copy = dev.muntedcrocodile.filexplorer.archive.ArchiveErrors.stagingNeeded(dir.error)
+                    Column(Modifier.padding(10.dp)) {
+                        Text(when {
+                            password != null -> if (password.wrongPassword) "Wrong password for this archive" else "This archive is encrypted"
+                            copy != null -> "This archive must be copied to the device before it can be browsed"
+                            else -> dir.error.userMessage
+                        }, color = if (password != null || copy != null) Fx.warn else Fx.danger, fontSize = 12.sp)
+                        if (password != null) BarButton("Enter password") { AppState.dialog = DialogRequest.ArchivePassword(password.container, password.wrongPassword, tabId) }
+                        if (copy != null) BarButton("Copy and open…") { AppState.dialog = DialogRequest.ArchiveCopy(copy, tabId, tab.location) }
+                    }
                 }
             } else if (dir != null && !dir.loading && sorted.isEmpty()) {
                 item(key = "empty") {
@@ -332,9 +342,17 @@ private fun SelectionBar(tabId: String, items: List<Entry>, dir: Location) {
     var more by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth().background(Fx.panel2).padding(horizontal = 6.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
         Text("${items.size} selected", color = Fx.fg, fontSize = 11.sp, modifier = Modifier.weight(1f))
-        BarButton("Copy") { AppState.dialog = DialogRequest.Transfer(items, false, tabId) }
-        BarButton("Move") { AppState.dialog = DialogRequest.Transfer(items, true, tabId) }
-        BarButton("Delete", Fx.danger) { AppState.dialog = DialogRequest.Delete(items, tabId) }
+        if (dir is Location.Archive) {
+            BarButton("Extract…") {
+                AppState.dialog = DialogRequest.Extract(Location.Archive(dir.container, ""), Integration.parentOrNull(dir.container) ?: Workspace.home,
+                    items.map { (it.location as Location.Archive).path })
+            }
+            BarButton("Copy") { AppState.dialog = DialogRequest.Transfer(items, false, tabId) }
+        } else {
+            BarButton("Copy") { AppState.dialog = DialogRequest.Transfer(items, false, tabId) }
+            BarButton("Move") { AppState.dialog = DialogRequest.Transfer(items, true, tabId) }
+            BarButton("Delete", Fx.danger) { AppState.dialog = DialogRequest.Delete(items, tabId) }
+        }
         Box {
             BarButton("More") { more = true }
             DropdownMenu(more, onDismissRequest = { more = false }) {

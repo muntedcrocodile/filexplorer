@@ -99,6 +99,7 @@ dependencies {
     implementation(libs.slf4j.nop)
     testImplementation(libs.junit)
     testImplementation(libs.coroutines.test)
+    // Real org.json for host tests (android.jar only has stubs).
     testImplementation("org.json:json:20250517")
 }
 

@@ -9,14 +9,14 @@ import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
+import kotlinx.coroutines.launch
 import java.io.File
 
 /** Glue between the explorer and the feature packages (editor, archives, remote, terminal). */
 object Integration {
-    private val archiveExtensions = listOf(".zip", ".7z", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".jar", ".apk")
+    private val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main)
 
-    fun looksLikeArchive(entry: Entry): Boolean = entry.type != dev.muntedcrocodile.filexplorer.fs.EntryType.DIRECTORY &&
-        archiveExtensions.any { entry.name.lowercase().endsWith(it) }
+    fun looksLikeArchive(entry: Entry): Boolean = dev.muntedcrocodile.filexplorer.archive.isArchive(entry)
 
     fun mimeOf(name: String): String? =
         MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
@@ -28,14 +28,22 @@ object Integration {
     fun open(context: Context, tabId: String, entry: Entry) {
         val mime = entry.mimeType ?: mimeOf(entry.name)
         when {
-            looksLikeArchive(entry) && !entry.name.endsWith(".apk") -> openArchive(context, tabId, entry)
+            looksLikeArchive(entry) -> openArchive(context, tabId, entry)
             isMedia(mime) -> openExternally(context, entry)
             else -> AppState.push(Overlay.Editor(entry.location))
         }
     }
 
+    /** Browses an archive as a folder; non-local archives need an explicit, consented local copy first. */
     fun openArchive(context: Context, tabId: String, entry: Entry) {
-        Workspace.navigate(tabId, Location.Archive(entry.location, ""))
+        val root = dev.muntedcrocodile.filexplorer.archive.archiveRootOf(entry.location)
+        scope.launch {
+            val request = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { dev.muntedcrocodile.filexplorer.archive.ArchiveStaging.needed(root) }.getOrNull()
+            }
+            if (request != null) AppState.dialog = DialogRequest.ArchiveCopy(request, tabId, root)
+            else Workspace.navigate(tabId, root)
+        }
     }
 
     fun openExternally(context: Context, entry: Entry) {

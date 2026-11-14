@@ -1,0 +1,425 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.archive
+
+import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Location
+import org.apache.commons.compress.MemoryLimitException
+import org.apache.commons.compress.PasswordRequiredException
+import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry
+import org.apache.commons.compress.archivers.sevenz.SevenZFile
+import org.apache.commons.compress.archivers.sevenz.SevenZMethod
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.archivers.tar.TarFile
+import org.apache.commons.compress.archivers.zip.UnsupportedZipFeatureException
+import org.apache.commons.compress.archivers.zip.ZipArchiveEntry
+import org.apache.commons.compress.archivers.zip.ZipFile
+import java.io.Closeable
+import java.io.File
+import java.io.FilterInputStream
+import java.io.IOException
+import java.io.InputStream
+
+/** One member as stored in the archive, before path normalization. */
+internal data class RawMember(
+    /** Position in archive order; used to reopen exactly this member even when names repeat. */
+    val ordinal: Int,
+    val rawName: String,
+    val type: EntryType,
+    val size: Long?,
+    val modified: Long?,
+    val mode: Int? = null,
+    val uid: Int? = null,
+    val gid: Int? = null,
+    val owner: String? = null,
+    val group: String? = null,
+    /** Symbolic link target, or for [hardLink] the archive path of the linked member. */
+    val linkTarget: String? = null,
+    val hardLink: Boolean = false,
+    val encrypted: Boolean = false,
+)
+
+internal class MemberList(val members: List<RawMember>, val truncated: Boolean)
+
+/**
+ * Format-specific access to one archive file. Readers are short-lived: open, use, close.
+ * Errors are thrown as [FsException]; password problems carry a [PasswordNeeded] cause.
+ */
+internal abstract class ArchiveReader(
+    protected val file: File,
+    val format: ArchiveFormat,
+    protected val container: Location,
+    protected val password: CharArray?,
+) : Closeable {
+    /** Members in archive order (metadata only), at most [limit]. */
+    abstract fun members(limit: Int): MemberList
+
+    /**
+     * Visits members in archive order. The stream passed to [visitor] reads the current member and
+     * is valid only during that call. Sequential formats (TAR.GZ, TAR.XZ, solid 7z) are read in one pass.
+     */
+    abstract suspend fun forEach(visitor: suspend (RawMember, () -> InputStream) -> Unit)
+
+    /** Opens one member's content. The stream is valid while this reader is open. */
+    abstract fun open(member: RawMember): InputStream
+
+    protected fun tooLarge(e: MemoryLimitException) =
+        FsException(FsError.UNSUPPORTED, "${container.name} needs more memory to decompress than this app allows", e)
+
+    companion object {
+        /** Bytes read as a link target; longer "links" are treated as unreadable. */
+        const val MAX_LINK_TARGET = 4096
+
+        fun open(file: File, format: ArchiveFormat, container: Location, password: CharArray?): ArchiveReader = when (format) {
+            ArchiveFormat.ZIP -> ZipReader(file, container, password)
+            ArchiveFormat.SEVEN_Z -> SevenZReader(file, container, password)
+            ArchiveFormat.TAR -> TarFileReader(file, container, password)
+            else -> TarStreamReader(file, format, container, password)
+        }
+
+        fun typeFromUnixMode(mode: Int): EntryType? = when (mode and 0xF000) {
+            0x4000 -> EntryType.DIRECTORY
+            0xA000 -> EntryType.SYMLINK
+            0x8000 -> EntryType.FILE
+            0x1000 -> EntryType.FIFO
+            0xC000 -> EntryType.SOCKET
+            0x2000 -> EntryType.CHAR_DEVICE
+            0x6000 -> EntryType.BLOCK_DEVICE
+            0 -> null
+            else -> EntryType.OTHER
+        }
+
+        fun readSmall(input: InputStream, max: Int): String? {
+            val bytes = input.readNBytes(max + 1)
+            return if (bytes.size > max) null else String(bytes, Charsets.UTF_8)
+        }
+
+        fun damaged(container: Location, e: Throwable) =
+            FsException(FsError.IO, "${container.name} could not be read: ${e.message ?: e.javaClass.simpleName}", e)
+    }
+}
+
+/** An InputStream that maps read errors and closes extra resources with the stream. */
+internal class GuardedStream(
+    input: InputStream,
+    private val mapError: (IOException) -> Throwable,
+    private val onClose: () -> Unit = {},
+) : FilterInputStream(input) {
+    private var closed = false
+    override fun read(): Int = try { super.read() } catch (e: IOException) { throw mapError(e) }
+    override fun read(b: ByteArray, off: Int, len: Int): Int = try { super.read(b, off, len) } catch (e: IOException) { throw mapError(e) }
+    override fun skip(n: Long): Long = try { super.skip(n) } catch (e: IOException) { throw mapError(e) }
+    override fun close() {
+        if (closed) return
+        closed = true
+        try { super.close() } finally { onClose() }
+    }
+}
+
+// --- ZIP --------------------------------------------------------------------
+
+private class ZipReader(file: File, container: Location, password: CharArray?) :
+    ArchiveReader(file, ArchiveFormat.ZIP, container, password) {
+    private val zip: ZipFile = try {
+        @Suppress("DEPRECATION")
+        ZipFile(file)
+    } catch (e: IOException) {
+        throw damaged(container, e)
+    }
+    private val entries: List<ZipArchiveEntry> = zip.entriesInPhysicalOrder.toList()
+    private var zip4j: net.lingala.zip4j.ZipFile? = null
+
+    private fun encrypted(e: ZipArchiveEntry) = e.generalPurposeBit.usesEncryption()
+
+    private fun convert(i: Int, e: ZipArchiveEntry): RawMember {
+        val unixMode = if (e.platform == ZipArchiveEntry.PLATFORM_UNIX) e.unixMode.takeIf { it != 0 } else null
+        val type = when {
+            e.isDirectory -> EntryType.DIRECTORY
+            unixMode != null -> typeFromUnixMode(unixMode) ?: EntryType.FILE
+            else -> EntryType.FILE
+        }
+        val target = if (type == EntryType.SYMLINK && e.size in 0..MAX_LINK_TARGET.toLong()) {
+            runCatching { open(e).use { readSmall(it, MAX_LINK_TARGET) } }.getOrNull()
+        } else null
+        val modified = runCatching { e.lastModifiedTime?.toMillis() }.getOrNull() ?: e.time.takeIf { it > 0 }
+        return RawMember(
+            ordinal = i, rawName = e.name, type = type,
+            size = if (type == EntryType.DIRECTORY) null else e.size.takeIf { it >= 0 },
+            modified = modified, mode = unixMode?.and(0xfff), linkTarget = target, encrypted = encrypted(e),
+        )
+    }
+
+    override fun members(limit: Int): MemberList =
+        MemberList(entries.asSequence().take(limit).mapIndexed { i, e -> convert(i, e) }.toList(), entries.size > limit)
+
+    override suspend fun forEach(visitor: suspend (RawMember, () -> InputStream) -> Unit) {
+        entries.forEachIndexed { i, e -> visitor(convert(i, e)) { open(e) } }
+    }
+
+    override fun open(member: RawMember): InputStream {
+        val e = entries.getOrNull(member.ordinal)?.takeIf { it.name == member.rawName }
+            ?: throw FsException(FsError.NOT_FOUND, "${member.rawName} is no longer in ${container.name}")
+        return open(e)
+    }
+
+    private fun open(e: ZipArchiveEntry): InputStream {
+        if (encrypted(e)) return openEncrypted(e)
+        return try {
+            GuardedStream(zip.getInputStream(e), { damaged(container, it) })
+        } catch (x: UnsupportedZipFeatureException) {
+            throw FsException(FsError.UNSUPPORTED, "${e.name} uses a ZIP feature that is not supported (${x.feature ?: x.message})", x)
+        } catch (x: IOException) {
+            throw damaged(container, x)
+        }
+    }
+
+    private fun openEncrypted(e: ZipArchiveEntry): InputStream {
+        val pw = password ?: throw ArchiveErrors.needPassword(container, wrong = false)
+        val z = zip4j ?: net.lingala.zip4j.ZipFile(file, pw).also { zip4j = it }
+        try {
+            val header = z.fileHeaders.lastOrNull { it.fileName == e.name }
+                ?: throw FsException(FsError.NOT_FOUND, "${e.name} could not be found for decryption")
+            val raw = z.getInputStream(header)
+            return GuardedStream(raw, { mapZip4j(it) })
+        } catch (x: net.lingala.zip4j.exception.ZipException) {
+            throw mapZip4j(x)
+        }
+    }
+
+    private fun mapZip4j(x: IOException): Throwable {
+        val z = x as? net.lingala.zip4j.exception.ZipException
+        val text = x.message.orEmpty().lowercase()
+        return when {
+            z?.type == net.lingala.zip4j.exception.ZipException.Type.WRONG_PASSWORD ||
+                z?.type == net.lingala.zip4j.exception.ZipException.Type.CHECKSUM_MISMATCH ||
+                "password" in text || "verification failed" in text -> ArchiveErrors.needPassword(container, wrong = true)
+            z?.type == net.lingala.zip4j.exception.ZipException.Type.UNSUPPORTED_ENCRYPTION ->
+                FsException(FsError.UNSUPPORTED, "This ZIP uses an encryption method that is not supported", x)
+            else -> damaged(container, x)
+        }
+    }
+
+    override fun close() {
+        runCatching { zip4j?.close() }
+        zip.close()
+    }
+}
+
+// --- 7z ---------------------------------------------------------------------
+
+private class SevenZReader(file: File, container: Location, password: CharArray?) :
+    ArchiveReader(file, ArchiveFormat.SEVEN_Z, container, password) {
+    private val sz: SevenZFile = try {
+        SevenZFile.builder().setFile(file).setMaxMemoryLimitKiB(ArchiveFormat.DECODER_MEMORY_KIB)
+            .apply { if (password != null) setPassword(password) }.get()
+    } catch (e: PasswordRequiredException) {
+        throw ArchiveErrors.needPassword(container, wrong = false)
+    } catch (e: MemoryLimitException) {
+        throw tooLarge(e)
+    } catch (e: IOException) {
+        // With a password, unreadable (encrypted) headers almost always mean the password is wrong.
+        if (password != null) throw ArchiveErrors.needPassword(container, wrong = true)
+        throw damaged(container, e)
+    }
+    private val entries: List<SevenZArchiveEntry> = sz.entries.toList()
+
+    private fun encrypted(e: SevenZArchiveEntry): Boolean {
+        if (!e.hasStream()) return false
+        // commons-compress fills in an entry's coders only once a stream was requested for it;
+        // requesting one is lazy (nothing is decompressed until read).
+        if (e.contentMethods == null) runCatching { sz.getInputStream(e) }
+        return runCatching { e.contentMethods?.any { it.method == SevenZMethod.AES256SHA256 } == true }.getOrDefault(false)
+    }
+
+    private fun convert(i: Int, e: SevenZArchiveEntry, readLink: Boolean): RawMember {
+        // p7zip stores POSIX mode bits in the high 16 bits with the 0x8000 extension flag.
+        val attrs = if (e.hasWindowsAttributes) e.windowsAttributes else 0
+        val unixMode = if (attrs and 0x8000 != 0) (attrs ushr 16).takeIf { it != 0 } else null
+        val type = when {
+            e.isDirectory -> EntryType.DIRECTORY
+            unixMode != null -> typeFromUnixMode(unixMode) ?: EntryType.FILE
+            else -> EntryType.FILE
+        }
+        val enc = encrypted(e)
+        val target = if (readLink && type == EntryType.SYMLINK && e.size in 0..MAX_LINK_TARGET.toLong() && (!enc || password != null)) {
+            runCatching { sz.getInputStream(e).use { readSmall(it, MAX_LINK_TARGET) } }.getOrNull()
+        } else null
+        return RawMember(
+            ordinal = i, rawName = e.name, type = type,
+            size = if (type == EntryType.DIRECTORY) null else e.size,
+            modified = if (e.hasLastModifiedDate) e.lastModifiedTime.toMillis() else null,
+            mode = unixMode?.and(0xfff), linkTarget = target, encrypted = enc,
+        )
+    }
+
+    override fun members(limit: Int): MemberList = MemberList(
+        entries.asSequence().take(limit).withIndex().filter { !it.value.isAntiItem }.map { convert(it.index, it.value, readLink = true) }.toList(),
+        entries.size > limit,
+    )
+
+    override suspend fun forEach(visitor: suspend (RawMember, () -> InputStream) -> Unit) {
+        var i = 0
+        while (true) {
+            val e = try { sz.nextEntry } catch (x: IOException) { throw mapRead(x, true) } ?: break
+            val index = i++
+            if (e.isAntiItem) continue
+            val member = convert(index, e, readLink = false)
+            val stream = object : InputStream() {
+                override fun read(): Int = sz.read()
+                override fun read(b: ByteArray, off: Int, len: Int): Int = sz.read(b, off, len)
+            }
+            val linked = if (member.type == EntryType.SYMLINK && e.size in 0..MAX_LINK_TARGET.toLong()) {
+                // Sequential reading: the target is the member content, read now.
+                val text = runCatching { GuardedStream(stream, { mapRead(it, member.encrypted) }).let { readSmall(it, MAX_LINK_TARGET) } }.getOrNull()
+                member.copy(linkTarget = text)
+            } else member
+            visitor(linked) { GuardedStream(stream, { mapRead(it, member.encrypted) }) }
+        }
+    }
+
+    override fun open(member: RawMember): InputStream {
+        val e = entries.getOrNull(member.ordinal)?.takeIf { it.name == member.rawName }
+            ?: throw FsException(FsError.NOT_FOUND, "${member.rawName} is no longer in ${container.name}")
+        return try {
+            GuardedStream(sz.getInputStream(e), { mapRead(it, member.encrypted) })
+        } catch (x: IOException) {
+            throw mapRead(x, member.encrypted)
+        }
+    }
+
+    private fun mapRead(x: IOException, encrypted: Boolean): Throwable = when {
+        x is PasswordRequiredException -> ArchiveErrors.needPassword(container, wrong = false)
+        x is MemoryLimitException -> tooLarge(x)
+        encrypted && password != null -> ArchiveErrors.needPassword(container, wrong = true)
+        else -> damaged(container, x)
+    }
+
+    override fun close() = sz.close()
+}
+
+// --- TAR --------------------------------------------------------------------
+
+private fun tarMember(i: Int, e: TarArchiveEntry): RawMember {
+    val type = when {
+        e.isDirectory -> EntryType.DIRECTORY
+        e.isSymbolicLink -> EntryType.SYMLINK
+        e.isLink -> EntryType.FILE
+        e.isCharacterDevice -> EntryType.CHAR_DEVICE
+        e.isBlockDevice -> EntryType.BLOCK_DEVICE
+        e.isFIFO -> EntryType.FIFO
+        e.isFile -> EntryType.FILE
+        else -> EntryType.OTHER
+    }
+    return RawMember(
+        ordinal = i, rawName = e.name, type = type,
+        size = when {
+            type == EntryType.DIRECTORY || e.isLink -> null
+            e.isSparse -> e.realSize
+            else -> e.size
+        },
+        modified = runCatching { e.lastModifiedTime?.toMillis() }.getOrNull() ?: e.modTime?.time,
+        mode = e.mode and 0xfff,
+        uid = e.longUserId.toInt(), gid = e.longGroupId.toInt(),
+        owner = e.userName?.takeIf { it.isNotEmpty() }, group = e.groupName?.takeIf { it.isNotEmpty() },
+        linkTarget = if (e.isSymbolicLink || e.isLink) e.linkName else null,
+        hardLink = e.isLink,
+    )
+}
+
+private fun skippableTarEntry(e: TarArchiveEntry) = e.isGlobalPaxHeader || e.isPaxHeader || e.isGNULongNameEntry || e.isGNULongLinkEntry
+
+/** Uncompressed TAR: headers are read once and members are opened by seeking. */
+private class TarFileReader(file: File, container: Location, password: CharArray?) :
+    ArchiveReader(file, ArchiveFormat.TAR, container, password) {
+    private val tar: TarFile = try { TarFile(file) } catch (e: IOException) { throw damaged(container, e) }
+    private val entries = tar.entries.filter { !skippableTarEntry(it) }
+
+    override fun members(limit: Int) =
+        MemberList(entries.asSequence().take(limit).mapIndexed { i, e -> tarMember(i, e) }.toList(), entries.size > limit)
+
+    override suspend fun forEach(visitor: suspend (RawMember, () -> InputStream) -> Unit) {
+        entries.forEachIndexed { i, e -> visitor(tarMember(i, e)) { open(e) } }
+    }
+
+    override fun open(member: RawMember): InputStream {
+        val e = entries.getOrNull(member.ordinal)?.takeIf { it.name == member.rawName }
+            ?: throw FsException(FsError.NOT_FOUND, "${member.rawName} is no longer in ${container.name}")
+        return open(e)
+    }
+
+    private fun open(e: TarArchiveEntry): InputStream =
+        try { GuardedStream(tar.getInputStream(e), { damaged(container, it) }) } catch (x: IOException) { throw damaged(container, x) }
+
+    override fun close() = tar.close()
+}
+
+/** Compressed TAR: no random access, every operation is one decompression pass. */
+private class TarStreamReader(file: File, format: ArchiveFormat, container: Location, password: CharArray?) :
+    ArchiveReader(file, format, container, password) {
+    private val opened = ArrayList<Closeable>()
+
+    private fun stream(): TarArchiveInputStream {
+        val raw = file.inputStream()
+        return try {
+            TarArchiveInputStream(ArchiveFormat.decompressor(format, raw)).also { opened.add(it) }
+        } catch (e: MemoryLimitException) {
+            raw.close(); throw tooLarge(e)
+        } catch (e: IOException) {
+            raw.close(); throw damaged(container, e)
+        }
+    }
+
+    private inline fun walk(tar: TarArchiveInputStream, action: (Int, TarArchiveEntry) -> Boolean) {
+        var i = 0
+        while (true) {
+            val e = try { tar.nextEntry } catch (x: MemoryLimitException) { throw tooLarge(x) } catch (x: IOException) { throw damaged(container, x) } ?: break
+            if (skippableTarEntry(e)) continue
+            if (!action(i++, e)) break
+        }
+    }
+
+    override fun members(limit: Int): MemberList {
+        val list = ArrayList<RawMember>()
+        var truncated = false
+        stream().use { tar ->
+            walk(tar) { i, e ->
+                if (i >= limit) { truncated = true; false } else { list.add(tarMember(i, e)); true }
+            }
+        }
+        return MemberList(list, truncated)
+    }
+
+    override suspend fun forEach(visitor: suspend (RawMember, () -> InputStream) -> Unit) {
+        stream().use { tar ->
+            var i = 0
+            while (true) {
+                val e = try { tar.nextEntry } catch (x: MemoryLimitException) { throw tooLarge(x) } catch (x: IOException) { throw damaged(container, x) } ?: break
+                if (skippableTarEntry(e)) continue
+                visitor(tarMember(i++, e)) { GuardedStream(NonClosing(tar), { damaged(container, it) }) }
+            }
+        }
+    }
+
+    override fun open(member: RawMember): InputStream {
+        val tar = stream()
+        var found = false
+        try {
+            walk(tar) { i, e ->
+                if (i == member.ordinal && e.name == member.rawName) { found = true; false } else i < member.ordinal
+            }
+        } catch (e: Throwable) {
+            tar.close(); throw e
+        }
+        if (!found) { tar.close(); throw FsException(FsError.NOT_FOUND, "${member.rawName} is no longer in ${container.name}") }
+        return GuardedStream(tar, { damaged(container, it) })
+    }
+
+    override fun close() { opened.forEach { runCatching { it.close() } } }
+}
+
+/** Shields a shared archive stream from being closed by a member consumer. */
+private class NonClosing(input: InputStream) : FilterInputStream(input) {
+    override fun close() {}
+}

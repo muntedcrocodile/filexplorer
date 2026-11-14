@@ -34,7 +34,9 @@ sealed interface DialogRequest {
     data class GoToPath(val tabId: String) : DialogRequest
     data class Bookmark(val location: Location) : DialogRequest
     data class Compress(val items: List<Entry>, val dir: Location, val tabId: String) : DialogRequest
-    data class Extract(val archive: Location, val dir: Location) : DialogRequest
+    data class Extract(val archive: Location, val dir: Location, val members: List<String>? = null) : DialogRequest
+    data class ArchiveCopy(val request: dev.muntedcrocodile.filexplorer.archive.ArchiveStaging.Request, val tabId: String, val target: Location) : DialogRequest
+    data class ArchivePassword(val container: Location, val wrong: Boolean, val tabId: String) : DialogRequest
     data class Message(val title: String, val text: String) : DialogRequest
 }
 

@@ -82,6 +82,8 @@ fun DialogHost() {
         is DialogRequest.Bookmark -> BookmarkDialog(req, close)
         is DialogRequest.Compress -> FeatureDialogs.CompressDialog(req, close)
         is DialogRequest.Extract -> FeatureDialogs.ExtractDialog(req, close)
+        is DialogRequest.ArchiveCopy -> FeatureDialogs.ArchiveCopyDialog(req, close)
+        is DialogRequest.ArchivePassword -> FeatureDialogs.ArchivePasswordDialog(req, close)
         is DialogRequest.Message -> AlertDialog(onDismissRequest = close, confirmButton = { TextButton(close) { Text("OK") } },
             title = { Text(req.title) }, text = { Text(req.text, fontSize = 12.sp) })
     }

@@ -1,0 +1,387 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.archive
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.dp
+import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.validateName
+import dev.muntedcrocodile.filexplorer.ui.Fx
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+// --- shared bits ---------------------------------------------------------------
+
+@Composable
+private fun FxDialog(
+    title: String,
+    onDismiss: () -> Unit,
+    confirm: @Composable () -> Unit,
+    dismiss: @Composable () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Fx.panel,
+        shape = RoundedCornerShape(6.dp),
+        title = { Text(title, style = MaterialTheme.typography.titleMedium, color = Fx.fg) },
+        text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) { content() } },
+        confirmButton = confirm,
+        dismissButton = dismiss,
+    )
+}
+
+@Composable
+private fun Line(text: String, color: Color = Fx.fg) = Text(text, style = MaterialTheme.typography.bodyMedium, color = color)
+
+@Composable
+private fun Muted(text: String) = Text(text, style = MaterialTheme.typography.bodySmall, color = Fx.muted)
+
+@Composable
+private fun Error(text: String) = Text(text, style = MaterialTheme.typography.bodyMedium, color = Fx.danger)
+
+@Composable
+private fun Action(label: String, enabled: Boolean = true, onClick: () -> Unit) =
+    TextButton(onClick = onClick, enabled = enabled) { Text(label, color = if (enabled) Fx.focus else Fx.muted) }
+
+@Composable
+private fun Field(
+    value: String, onChange: (String) -> Unit, label: String, modifier: Modifier = Modifier.fillMaxWidth(),
+    password: Boolean = false, number: Boolean = false,
+) = OutlinedTextField(
+    value = value, onValueChange = onChange, singleLine = true, modifier = modifier,
+    label = { Text(label, style = MaterialTheme.typography.labelMedium) },
+    textStyle = MaterialTheme.typography.bodyMedium,
+    visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
+    keyboardOptions = KeyboardOptions(keyboardType = when { password -> KeyboardType.Password; number -> KeyboardType.Number; else -> KeyboardType.Text }),
+)
+
+@Composable
+private fun Choice(selected: Boolean, label: String, onClick: () -> Unit) {
+    Row(Modifier.fillMaxWidth().clickable(onClick = onClick), verticalAlignment = Alignment.CenterVertically) {
+        RadioButton(selected = selected, onClick = onClick)
+        Text(label, style = MaterialTheme.typography.bodyMedium, color = Fx.fg)
+    }
+}
+
+@Composable
+private fun Toggle(checked: Boolean, label: String, onChange: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().clickable { onChange(!checked) }, verticalAlignment = Alignment.CenterVertically) {
+        Checkbox(checked = checked, onCheckedChange = onChange)
+        Text(label, style = MaterialTheme.typography.bodyMedium, color = Fx.fg)
+    }
+}
+
+@Composable
+private fun Chip(label: String, selected: Boolean, onClick: () -> Unit) {
+    Text(
+        label, style = MaterialTheme.typography.labelLarge, color = if (selected) Fx.focus else Fx.fg,
+        modifier = Modifier
+            .background(if (selected) Fx.selection else Color.Transparent, RoundedCornerShape(4.dp))
+            .border(1.dp, if (selected) Fx.focus else Fx.border, RoundedCornerShape(4.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+    )
+}
+
+private fun messageOf(e: Throwable): String = (e as? FsException)?.userMessage ?: e.message ?: e.javaClass.simpleName
+
+// --- password ------------------------------------------------------------------
+
+/**
+ * Asks for the password of [container] (from [PasswordNeeded.container]) and keeps it in memory for
+ * browsing. Call [onSubmitted] to retry the failed listing or open.
+ */
+@Composable
+fun ArchivePasswordDialog(container: Location, wrongPassword: Boolean, onDismiss: () -> Unit, onSubmitted: () -> Unit) {
+    var password by remember { mutableStateOf("") }
+    FxDialog(
+        title = "Password for ${container.name}",
+        onDismiss = onDismiss,
+        confirm = {
+            Action("Open", enabled = password.isNotEmpty()) {
+                ArchivePasswords.set(container, password.toCharArray())
+                ArchiveFileSystem.invalidate(container)
+                onSubmitted()
+            }
+        },
+        dismiss = { Action("Cancel", onClick = onDismiss) },
+    ) {
+        if (wrongPassword) Error("That password is wrong. Try again.")
+        Field(password, { password = it }, "Password", password = true)
+        Muted("Kept in memory until the app closes; never saved.")
+    }
+}
+
+// --- staging consent -------------------------------------------------------------
+
+/**
+ * Discloses and, once the user agrees, performs the local copy described by [request]
+ * (from [ArchiveStaging.needed] or [ArchiveErrors.stagingNeeded]). When nested archives need
+ * further copies, each is asked for in turn. [onReady] is called when the archive can be opened.
+ */
+@Composable
+fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, onDismiss: () -> Unit) {
+    var current by remember { mutableStateOf(request) }
+    var copying by remember { mutableStateOf(false) }
+    var copied by remember { mutableStateOf(0L) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var job by remember { mutableStateOf<Job?>(null) }
+    val scope = rememberCoroutineScope()
+
+    fun start() {
+        error = null
+        copying = true
+        copied = 0
+        job = scope.launch {
+            try {
+                withContext(Dispatchers.IO) { ArchiveStaging.stage(current) { c, _ -> copied = c } }
+                // Re-check the archive originally asked for: an inner archive may need its own copy next.
+                val next = withContext(Dispatchers.IO) { ArchiveStaging.needed(Location.Archive(request.container, "")) }
+                    ?.takeIf { it.container != current.container }
+                copying = false
+                if (next == null) onReady() else current = next
+            } catch (e: CancellationException) {
+                copying = false
+                throw e
+            } catch (e: Throwable) {
+                copying = false
+                error = ArchiveErrors.passwordNeeded(e)?.let { "${it.container.name} is password protected; open it and enter the password first" }
+                    ?: messageOf(e)
+            }
+        }
+    }
+
+    FxDialog(
+        title = "Copy ${current.name} to open it?",
+        onDismiss = { job?.cancel(); onDismiss() },
+        confirm = { if (!copying) Action(if (error != null) "Try again" else "Copy and open") { start() } },
+        dismiss = { Action("Cancel") { job?.cancel(); onDismiss() } },
+    ) {
+        Line("This archive can't be read where it is. FileXplorer needs to copy it into its own storage first.")
+        Line("Size: ${current.sizeBytes?.let { formatBytes(it) } ?: "unknown"}")
+        Muted("From: ${current.source}")
+        Muted("The copy is kept in the app cache and reused while the original is unchanged.")
+        if (copying) {
+            val total = current.sizeBytes
+            if (total != null && total > 0) {
+                LinearProgressIndicator(progress = { (copied.toFloat() / total).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth(), color = Fx.focus, trackColor = Fx.border)
+            } else {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = Fx.focus, trackColor = Fx.border)
+            }
+            Muted("Copied ${formatBytes(copied)}")
+        }
+        error?.let { Error(it) }
+    }
+}
+
+// --- extract -------------------------------------------------------------------
+
+/**
+ * Starts an extraction job. [archive] is the archive root (or the container file); [members] are
+ * archive paths to extract (null = everything); [defaultDestination] is the directory holding the
+ * archive (or where the user is). Offers a new directory named after the archive, or extracting
+ * directly into the destination.
+ */
+@Composable
+fun ExtractDialog(
+    archive: Location, members: List<String>?, defaultDestination: Location,
+    onDismiss: () -> Unit, onStarted: (jobId: String) -> Unit,
+) {
+    val container = ExtractJob.containerOf(archive)
+    var info by remember { mutableStateOf<ArchiveInfo?>(null) }
+    var staging by remember { mutableStateOf<ArchiveStaging.Request?>(null) }
+    var needsPassword by remember { mutableStateOf(false) }
+    var loadError by remember { mutableStateOf<String?>(null) }
+    var loading by remember { mutableStateOf(true) }
+    var newDir by remember { mutableStateOf(true) }
+    var dirName by remember { mutableStateOf(ArchiveFormat.baseName(container.name)) }
+    var password by remember { mutableStateOf(ArchivePasswords.get(container)?.let { String(it) } ?: "") }
+    var maxGiB by remember { mutableStateOf((ExtractJob.DEFAULT_MAX_BYTES shr 30).toString()) }
+    var maxItems by remember { mutableStateOf(ExtractJob.DEFAULT_MAX_ENTRIES.toString()) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+
+    LaunchedEffect(archive) {
+        val outcome = withContext(Dispatchers.IO) {
+            runCatching {
+                val copy = ArchiveStaging.needed(archive)
+                copy to (if (copy == null) ArchiveFileSystem.info(archive) else null)
+            }
+        }
+        outcome.onSuccess { (copy, summary) -> staging = copy; info = summary }.onFailure { e ->
+            if (ArchiveErrors.passwordNeeded(e) != null) needsPassword = true
+            else ArchiveErrors.stagingNeeded(e)?.let { staging = it } ?: run { loadError = messageOf(e) }
+        }
+        loading = false
+    }
+    val showPassword = needsPassword || info?.encrypted == true || staging != null
+
+    fun start() {
+        error = null
+        val gib = maxGiB.trim().toLongOrNull()
+        val items = maxItems.trim().toIntOrNull()
+        if (gib == null || gib <= 0 || items == null || items <= 0) { error = "Limits must be positive whole numbers"; return }
+        if (newDir) {
+            try { validateName(dirName.trim()) } catch (e: FsException) { error = e.userMessage; return }
+        }
+        if ((needsPassword || info?.encrypted == true) && password.isEmpty()) { error = "Enter the archive password"; return }
+        busy = true
+        scope.launch {
+            try {
+                val pw = password.takeIf { it.isNotEmpty() }?.toCharArray()
+                if (pw != null && staging == null) {
+                    val ok = withContext(Dispatchers.IO) { ArchiveFileSystem.checkPassword(archive, pw) }
+                    if (!ok) { error = "That password is wrong"; busy = false; return@launch }
+                }
+                val ref = pw?.let { ArchivePasswords.remember(it) }
+                val spec = ExtractJob.spec(
+                    archive = archive, members = members, destination = defaultDestination,
+                    newDirectory = if (newDir) dirName.trim() else null, passwordRef = ref,
+                    maxBytes = gib shl 30, maxEntries = items, allowCopy = staging != null,
+                )
+                onStarted(ExtractJob.submit(archive, spec))
+            } catch (e: Throwable) {
+                if (e is CancellationException) throw e
+                error = messageOf(e)
+                busy = false
+            }
+        }
+    }
+
+    FxDialog(
+        title = "Extract ${container.name}",
+        onDismiss = onDismiss,
+        confirm = { Action(if (staging != null) "Copy and extract" else "Extract", enabled = !loading && !busy && loadError == null) { start() } },
+        dismiss = { Action("Cancel", onClick = onDismiss) },
+    ) {
+        when {
+            loading -> Muted("Reading archive…")
+            loadError != null -> Error(loadError!!)
+            else -> {
+                val what = when {
+                    members != null -> "${members.size} selected item${if (members.size == 1) "" else "s"}"
+                    info != null -> "All ${info!!.memberCount} items (${formatBytes(info!!.totalSize)})"
+                    else -> "All items"
+                }
+                Line("${info?.format?.label ?: ""} $what".trim())
+                info?.unsafeMembers?.takeIf { it > 0 }?.let { Muted("$it item(s) with unsafe names will be skipped.") }
+                staging?.let {
+                    Line("The archive will first be copied into app storage (${it.sizeBytes?.let(::formatBytes) ?: "size unknown"}).", Fx.warn)
+                }
+            }
+        }
+        Muted("Destination: ${defaultDestination.display}")
+        Choice(newDir, "Into a new directory") { newDir = true }
+        if (newDir) Field(dirName, { dirName = it }, "Directory name")
+        Choice(!newDir, "Directly here") { newDir = false }
+        if (showPassword) {
+            Field(password, { password = it }, if (staging != null && !needsPassword) "Password (if it has one)" else "Password", password = true)
+        }
+        Muted("Stop if the contents are larger than, or have more items than:")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Field(maxGiB, { maxGiB = it }, "GiB", Modifier.width(96.dp), number = true)
+            Field(maxItems, { maxItems = it }, "Items", Modifier.width(140.dp), number = true)
+        }
+        error?.let { Error(it) }
+    }
+}
+
+// --- create --------------------------------------------------------------------
+
+/** Starts a job creating an archive of [sources] in [destinationDir]. */
+@Composable
+fun CreateArchiveDialog(sources: List<Location>, destinationDir: Location, onDismiss: () -> Unit, onStarted: (String) -> Unit) {
+    val defaultBase = if (sources.size == 1) sources[0].name else destinationDir.name.takeIf { it != "/" && it.isNotEmpty() } ?: "archive"
+    var format by remember { mutableStateOf(ArchiveFormat.ZIP) }
+    var name by remember { mutableStateOf(defaultBase + ArchiveFormat.ZIP.extension) }
+    var encrypt by remember { mutableStateOf(false) }
+    var password by remember { mutableStateOf("") }
+    var confirm by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+
+    fun choose(f: ArchiveFormat) {
+        val base = if (ArchiveFormat.byName(name) != null) ArchiveFormat.baseName(name) else name
+        name = base + f.extension
+        format = f
+        if (f != ArchiveFormat.ZIP) encrypt = false
+    }
+
+    fun start() {
+        error = null
+        val finalName = name.trim()
+        try { validateName(finalName) } catch (e: FsException) { error = e.userMessage; return }
+        if (encrypt && password.isEmpty()) { error = "Enter a password"; return }
+        if (encrypt && password != confirm) { error = "The passwords do not match"; return }
+        busy = true
+        try {
+            val ref = if (encrypt) ArchivePasswords.remember(password.toCharArray()) else null
+            onStarted(CreateJob.submit(CreateJob.spec(sources, destinationDir, finalName, format, ref)))
+        } catch (e: Throwable) {
+            error = messageOf(e)
+            busy = false
+        }
+    }
+
+    FxDialog(
+        title = "Create archive",
+        onDismiss = onDismiss,
+        confirm = { Action("Create", enabled = !busy) { start() } },
+        dismiss = { Action("Cancel", onClick = onDismiss) },
+    ) {
+        Line(if (sources.size == 1) sources[0].name else "${sources.size} items")
+        Muted("In: ${destinationDir.display}")
+        Field(name, { name = it }, "File name")
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            ArchiveFormat.creatable.forEach { f -> Chip(f.label, f == format) { choose(f) } }
+        }
+        if (format == ArchiveFormat.ZIP) {
+            Toggle(encrypt, "Protect with a password (AES-256)") { encrypt = it }
+            if (encrypt) {
+                Field(password, { password = it }, "Password", password = true)
+                Field(confirm, { confirm = it }, "Repeat password", password = true)
+                Muted("File names stay visible; file contents are encrypted. The password is not saved.")
+            }
+        }
+        Muted("Links are stored as links. Devices, FIFOs and sockets are skipped.")
+        error?.let { Error(it) }
+    }
+}

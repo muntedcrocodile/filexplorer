@@ -10,13 +10,29 @@ import androidx.compose.runtime.Composable
 object FeatureDialogs {
     @Composable
     fun CompressDialog(req: DialogRequest.Compress, close: () -> Unit) {
-        AlertDialog(onDismissRequest = close, confirmButton = { TextButton(close) { Text("OK") } },
-            title = { Text("Compress") }, text = { Text("Archive creation is being integrated.") })
+        dev.muntedcrocodile.filexplorer.archive.CreateArchiveDialog(req.items.map { it.location }, req.dir, close) {
+            close(); AppState.clearSelection(req.tabId); AppState.show("Compress started (see Jobs)")
+        }
     }
 
     @Composable
     fun ExtractDialog(req: DialogRequest.Extract, close: () -> Unit) {
-        AlertDialog(onDismissRequest = close, confirmButton = { TextButton(close) { Text("OK") } },
-            title = { Text("Extract") }, text = { Text("Archive extraction is being integrated.") })
+        dev.muntedcrocodile.filexplorer.archive.ExtractDialog(req.archive, req.members, req.dir, close) {
+            close(); AppState.show("Extract started (see Jobs)")
+        }
+    }
+
+    @Composable
+    fun ArchiveCopyDialog(req: DialogRequest.ArchiveCopy, close: () -> Unit) {
+        dev.muntedcrocodile.filexplorer.archive.StagingConsentDialog(req.request, onReady = {
+            close(); dev.muntedcrocodile.filexplorer.workspace.Workspace.navigate(req.tabId, req.target)
+        }, onDismiss = close)
+    }
+
+    @Composable
+    fun ArchivePasswordDialog(req: DialogRequest.ArchivePassword, close: () -> Unit) {
+        dev.muntedcrocodile.filexplorer.archive.ArchivePasswordDialog(req.container, req.wrong, close) {
+            close(); dev.muntedcrocodile.filexplorer.workspace.Workspace.refresh(req.tabId)
+        }
     }
 }
