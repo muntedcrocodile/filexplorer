@@ -12,9 +12,11 @@ internal class NativeLocalStage(
     issuer:NativeLocalIo,slot:OwnedIoRegistry.Slot,private val backend:StorageBackend,
     request:JobLocalIoRequest,
     construction:NativeStageConstruction=NativeStageConstruction(),
+    writerAdmission:NativeLocalWriterAdmission=NativeLocalWriterAdmission(),
     private val onMetadataRetired:(NativeLocalStage)->Unit,
-):NativeLocalOpening(issuer,slot,request.location,retirementGate={construction.beforeClose()}),ContentWriter,AsyncContentClose{
+):NativeLocalOpening(issuer,slot,request.location,retirementGate={when(val result=construction.beforeClose()){is Outcome.Failed->result;is Outcome.Success->writerAdmission.beforeClose()}}),ContentWriter,AsyncContentClose{
     private val constructionState=construction
+    private val writerState=writerAdmission
     internal val request=request.owned()
     private val metadata=IdentityHashMap<JobEffectEntry,Unit>()
     private val writes=Mutex();private var file:PrivateIoResource?=null;private var position=0L
@@ -68,11 +70,34 @@ internal class NativeLocalStage(
             retire(parent);validateParent(binding);acquisitionComplete=true;stage
         }
     }
-    override suspend fun write(buffer:ByteArray,offset:Int,length:Int){
+    internal fun reserveWriter():NativeLocalWriter{
+        check(acquisitionComplete&&!closeConfirmed)
+        check(writes.tryLock()){ "Original Native stage operation remains active" }
+        try{
+            // Null resume never silently continues earlier direct writes. Admission
+            // also serializes with already-entered stage writes/checkpoints.
+            check(position==0L&&latestEntry?.evidence?.sizeBytes?.valueOrNull()==0L)
+            return writerState.reserve(this)
+        }finally{writes.unlock()}
+    }
+    internal fun requireWriter(actual:NativeLocalWriter)=writerState.check(actual)
+    internal fun reserveWriteEffect(actual:NativeLocalWriter,use:CapturedJobEffectUse){
+        requireWriter(actual)
+        val stage=checkNotNull(actualStage)
+        val write=JobLocalIoRequest("WRITE",stage.location as Location.Local,operationId=stage.operationId,stage=stage).owned()
+        var original:JobEffectEntry?=null
+        use.reserve(backend,slot,write,{synchronized(metadata){check(metadata.remove(checkNotNull(original))!=null)};onMetadataRetired(this)},
+            {entry->original=entry;synchronized(metadata){metadata[entry]=Unit}})
+        original!!.returnedAddress(stage.location)
+    }
+    override suspend fun write(buffer:ByteArray,offset:Int,length:Int)=writeFrom(null,buffer,offset,length)
+    internal suspend fun writeFrom(actual:NativeLocalWriter?,buffer:ByteArray,offset:Int,length:Int){
+        writerState.check(actual)
         require(offset>=0&&length>=0&&offset<=buffer.size-length)
         // Bound owned copy before dispatch, even for caller arrays changed later.
         require(length<=32768);val owned=buffer.copyOfRange(offset,offset+length)
         try{writes.withLock{perform{
+            writerState.check(actual)
             var at=0;while(at<owned.size){val part=owned.copyOfRange(at,owned.size)
                 try{val n=NativePrivateIo.userWrite0(checkNotNull(file).token,part,position);if(n<0)nativeResult(-n);check(n in 1..part.size)
                     at+=n;position=Math.addExact(position,n.toLong())}finally{part.fill(0)}
@@ -80,10 +105,14 @@ internal class NativeLocalStage(
             latestEntry=heldEntry(address(),checkNotNull(file).stat(false),issuer.context.bootId,backend.id)
         }}}finally{owned.fill(0)}
     }
-    override suspend fun checkpoint():ObjectEvidence=writes.withLock{perform{
+    override suspend fun checkpoint():ObjectEvidence=checkpointFrom(null)
+    internal suspend fun checkpointFrom(writer:NativeLocalWriter?):ObjectEvidence{
+        writerState.check(writer)
+        return writes.withLock{perform{
+        writerState.check(writer)
         val actual=checkNotNull(file);nativeResult(NativePrivateIo.force0(actual.token))
         heldEntry(address(),actual.stat(false),issuer.context.bootId,backend.id).also{latestEntry=it}.evidence
-    }}
+    }}}
     override fun physicalRetired(receipt:OwnedIoRegistry.ClosedSlotReceipt){
         for(entry in synchronized(metadata){metadata.keys.toList()})entry.localRetirementConfirmed(receipt)
         closeConfirmed=true

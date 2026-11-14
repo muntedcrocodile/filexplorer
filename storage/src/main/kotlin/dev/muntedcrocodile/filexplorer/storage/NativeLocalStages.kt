@@ -34,6 +34,18 @@ internal class NativeLocalStages(private val io:NativeLocalIo){
         try{owner.bind(use);retain(owner);return Outcome.Success(owner.acquire())}
         catch(primary:Throwable){return owner.failed(primary)} // Index retains any unknown/lost result.
     }
+    suspend fun openWrite(backend:StorageBackend,actual:StagedObject,resume:ResumePoint?,use:CapturedJobEffectUse,
+        retain:(NativeLocalWriter)->Unit):Outcome<ContentWriter>{
+        io.requireFactoryBackend(backend)
+        if(resume!=null)return Outcome.Failed(Failure(FailureCode.UNSUPPORTED,"Native writer resume is not implemented"))
+        val original=synchronized(io.gate.monitor){
+            stages.keys.firstOrNull{it.owns(actual)&&!releases.containsKey(it)}
+                ?:return Outcome.Failed(Failure(FailureCode.INVALID_INPUT,"Foreign or releasing Native stage"))
+        }
+        val writer=try{original.reserveWriter()}catch(_:Exception){return Outcome.Failed(Failure(FailureCode.IO,"Original Native writer lease unavailable"))}
+        try{writer.bind(use);retain(writer);writer.ready();return Outcome.Success(writer)}
+        catch(primary:Throwable){return original.failed(primary)}
+    }
     suspend fun release(backend:StorageBackend,actual:StagedObject,use:CapturedJobEffectUse,
         retain:(NativeLocalStageRelease)->Unit,closeActual:(Long)->Int=NativePrivateIo::closeSlot0):Outcome<Unit>{
         io.requireFactoryBackend(backend)
