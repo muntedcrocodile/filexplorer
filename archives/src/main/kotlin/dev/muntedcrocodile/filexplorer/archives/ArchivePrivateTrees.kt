@@ -7,6 +7,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 
+enum class ArchiveTreeScopeAllocation { NOT_ATTEMPTED, ALLOCATING, CAPTURED, UNKNOWN }
+class ArchiveTreeScopeFact internal constructor(val allocation:ArchiveTreeScopeAllocation,val actualJobCaptured:Boolean,
+    val actualScopeCaptured:Boolean,val actualJobUnsettled:Boolean,val actualTaskCaptured:Boolean)
 enum class ArchiveTreePhase { RESERVED, BUILDING, AWAITING_MANIFEST, AWAITING_ADMISSION, QUIESCING, ATTENTION, DISPOSED }
 class ArchiveTreeCustodyFact internal constructor(val id:String,val phase:ArchiveTreePhase,val workerRunning:Boolean,
     val producerCaptured:Boolean,val capturedWriters:Int,val sealedFiles:Int,val reservedBytes:Long,val resourcesJoined:Boolean,
@@ -50,7 +53,7 @@ class ArchivePrivateTrees private constructor(private val namespace:PrivateArchi
                 sharedCache.reserveTree(it,plan.regularBytes);original=it
             }
         }
-        try{retain(actual)}catch(primary:Throwable){actual.retentionFailed(primary);throw primary}
+        try{withContext(ArchiveProducerContext.issued()){retain(actual)}}catch(primary:Throwable){actual.retentionFailed(primary);throw primary}
         actual.produce(decode);return actual
     }
     fun inspect()=ArchiveTreeCustodySnapshot(synchronized(lock){original}?.fact())
@@ -91,7 +94,10 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
     private val producerCaptured:(ArchivePrivateTreeStage,PrivateArchiveTreeProducer)->Unit,
     private val manifestCaptured:(ArchivePrivateTreeStage,PrivateArchiveTreeProducer,PrivateArchiveTreeManifest,List<ArchiveTreeTargetMetadata>)->Unit,
     private val disposed:(ArchivePrivateTreeStage)->Unit) {
-    private val lock=Any();private val closure=Mutex();private val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
+    private val lock=Any();private val closure=Mutex()
+    private var scopeJob:CompletableJob?=null;private var scope:CoroutineScope?=null
+    private var scopeAllocation=ArchiveTreeScopeAllocation.NOT_ATTEMPTED
+    private var allocationFailed=false;private var failAfterJobForTests=false
     private val id=UUID.randomUUID().toString();private var phase=ArchiveTreePhase.RESERVED
     private var task:Deferred<Unit>?=null;private var stopped=false;private var resourcesJoined=false
     private var producer:PrivateArchiveTreeProducer?=null;private var failure:Failure?=null
@@ -122,6 +128,32 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
     val sourceOrigins:List<ArchiveSourceOrigin> = java.util.Collections.unmodifiableList(ArrayList(origins))
     private class Writer(val actual:PrivateArchiveTreeWriter){var attempted=false;var closed=false}
     private class Loan(val actual:OwnedArchiveCodecs.Loan){var attempted=false;var closed=false}
+    fun inspectScopeAllocation():ArchiveTreeScopeFact=synchronized(lock){ArchiveTreeScopeFact(scopeAllocation,scopeJob!=null,scope!=null,scopeJob?.isCompleted==false,task!=null)}
+    internal fun failScopeAfterJobForTests()=synchronized(lock){check(scopeAllocation==ArchiveTreeScopeAllocation.NOT_ATTEMPTED);failAfterJobForTests=true}
+    /** Future actual Native source-work capture MUST precede entering this helper.
+     * Stage construction and original retainer run without any scope/task allocation. */
+    private fun allocateCapturedScope():CoroutineScope {
+        synchronized(lock){check(scopeAllocation==ArchiveTreeScopeAllocation.NOT_ATTEMPTED&&!stopped);scopeAllocation=ArchiveTreeScopeAllocation.ALLOCATING}
+        try{
+            val actualJob=SupervisorJob()
+            synchronized(lock){scopeJob=actualJob} // SAME actual returned Job retained before scope/task creation.
+            if(synchronized(lock){failAfterJobForTests})throw java.io.IOException("Controlled scope allocation failure after actual Job capture")
+            val actualScope=CoroutineScope(actualJob+Dispatchers.IO)
+            synchronized(lock){scope=actualScope;scopeAllocation=ArchiveTreeScopeAllocation.CAPTURED}
+            return actualScope
+        }catch(primary:Throwable){synchronized(lock){allocationFailed=true;scopeAllocation=ArchiveTreeScopeAllocation.UNKNOWN};throw primary}
+    }
+    private suspend fun joinCapturedScope():Outcome<Unit>{
+        val original=synchronized(lock){scopeJob}
+        if(original!=null)try{original.cancel();original.join()}catch(_:Throwable){
+            synchronized(lock){allocationFailed=true;scopeAllocation=ArchiveTreeScopeAllocation.UNKNOWN}
+            return attention("Original captured scope settlement remains uncertain")
+        }
+        return synchronized(lock){
+            if(original==null||allocationFailed||scopeAllocation!=ArchiveTreeScopeAllocation.CAPTURED)
+                attention("Original scope allocation remains unconfirmed")else Outcome.Success(Unit)
+        }
+    }
     internal fun fact()=synchronized(lock){ArchiveTreeCustodyFact(id,phase,task?.isCompleted==false,producer!=null,writers.size,sealed.size,plan.regularBytes,resourcesJoined,codecLoansCaptured,manifest!=null,manifest?.sha256)}
     /** Pure retained preparation facts; phase/hash alone never supplies a report.
      * Callback failure/disposal does not erase the validated original target intent. */
@@ -230,8 +262,12 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
     }
     internal suspend fun produce(decode:suspend Work.()->Unit){
         val negative=currentCoroutineContext().negativeRetirementContext()+ArchiveProducerContext.issued()
-        val actual=synchronized(lock){check(task==null&&!stopped)
-            scope.async(negative,start=CoroutineStart.LAZY){
+        var actual:Deferred<Unit>?=null
+        try{
+        currentCoroutineContext().ensureActive()
+        val originalScope=allocateCapturedScope()
+        val worker=try{synchronized(lock){check(task==null&&!stopped)
+            originalScope.async(negative,start=CoroutineStart.LAZY){
                 val operation=budget.forOperation(currentCoroutineContext()[Job]);operation.check()
                 val bounds=PrivateArchiveTreeBounds(maxOf(1,plan.memberCount),maxOf(1,plan.depthIncludingRoot-1),
                     plan.componentNameBytes,plan.regularBytes,operation.deadlineNanos)
@@ -259,16 +295,15 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
                 synchronized(lock){check(report==null);report=validated} // BEFORE foreign consumer callback/delivery.
                 try{manifestCaptured(this@ArchivePrivateTreeStage,original,finalized,target)}catch(primary:Throwable){synchronized(lock){captureUncertain=true};throw primary}
                 work.check();synchronized(lock){phase=ArchiveTreePhase.AWAITING_ADMISSION}
-            }.also{task=it}
-        }
-        try{
-            actual.start();actual.await()
-            actual.join() // SAME successful source worker/structured children, not a phase or detached task count.
+            }.also{task=it;actual=it}
+        }}catch(primary:Throwable){synchronized(lock){allocationFailed=true;scopeAllocation=ArchiveTreeScopeAllocation.UNKNOWN};throw primary}
+            worker.start();worker.await()
+            worker.join() // SAME successful source worker/structured children, not a phase or detached task count.
             currentCoroutineContext().ensureActive()
             synchronized(lock){
                 check(!stopped&&failure==null&&report!=null&&manifest!=null)
                 check(loans.isEmpty()&&writers.all{it.attempted&&it.closed}) // Actual typed closes performed above.
-                check(normalSourceJoins==null);normalSourceJoins=NormalSourceJoins(actual)
+                check(normalSourceJoins==null);normalSourceJoins=NormalSourceJoins(worker)
             }
         }
         catch(primary:Throwable){
@@ -279,7 +314,7 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
                 catch(_:Throwable){attention("Original tree cleanup remains unconfirmed");primary.addSuppressed(ArchiveException(ArchiveCode.ATTENTION))}
             }
             throw primary
-        }finally{withContext(NonCancellable){actual.join()}}
+        }finally{withContext(NonCancellable){actual?.join()}}
     }
     private fun targetMetadata(actual:PrivateArchiveTreeManifest,operation:Budget):List<ArchiveTreeTargetMetadata>{
         val expected=(plan.directories+plan.files).associateBy{it.parts}
@@ -351,16 +386,17 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
         return withContext(NonCancellable+Dispatchers.IO){closure.withLock{
             if(synchronized(lock){resourcesJoined})return@withLock if(synchronized(lock){failedResourcesUncertain})
                 attention("Actual tree source resources remain uncertain")else Outcome.Success(Unit)
+            if(synchronized(lock){scopeAllocation==ArchiveTreeScopeAllocation.ALLOCATING})return@withLock attention("Original scope allocation is still in progress")
             actual?.join() // Original outer worker, including its joined codec work, before any FD retirement.
             var problem:Failure?=null
             for(loan in synchronized(lock){loans.toList()})when(val result=closeLoan(loan)){is Outcome.Failed->if(problem==null)problem=result.failure;is Outcome.Success->Unit}
             for(writer in synchronized(lock){writers.toList()})when(val result=closeWriter(writer)){is Outcome.Failed->if(problem==null)problem=result.failure;is Outcome.Success->Unit}
+            val joinedScope=joinCapturedScope()
+            if(joinedScope is Outcome.Failed){synchronized(lock){failedResourcesUncertain=true};if(problem==null)problem=joinedScope.failure}
             val original=synchronized(lock){producer}?:run{synchronized(lock){failedResourcesUncertain=true};return@withLock attention("Original tree opening remains unconfirmed")}
             val retired=try{original.freezeAndJoin()}catch(_:Throwable){attention("Actual tree producer close remains unconfirmed")}
             when(retired){is Outcome.Failed->if(problem==null)problem=retired.failure;is Outcome.Success->Unit}
             if(problem!=null){synchronized(lock){failedResourcesUncertain=true};return@withLock attention("Actual tree resources remain unconfirmed")}
-            try{scope.cancel();scope.coroutineContext[Job]!!.join()}
-            catch(_:Throwable){synchronized(lock){failedResourcesUncertain=true};return@withLock attention("Actual tree owner task closure remains unconfirmed")}
             synchronized(lock){
                 resourcesJoined=true
                 if(!failedResourcesUncertain&&actual!=null&&failedSourceJoins==null)
@@ -390,7 +426,7 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
                 for(loan in synchronized(lock){loans.toList()})closeLoan(loan).required()
                 for(writer in synchronized(lock){writers.toList()})closeWriter(writer).required()
                 original.verifyDisposition(actual).required() // SAME actual producer/manifest, full Native ACK.
-                scope.cancel();scope.coroutineContext[Job]!!.join()
+                joinCapturedScope().required()
                 synchronized(lock){resourcesJoined=true;verifiedDisposition=actual}
                 disposed(this@ArchivePrivateTreeStage) // Only actual index and shared negative cache quota.
                 Outcome.Success(Unit)
