@@ -121,7 +121,7 @@ class GateDraftOpening internal constructor(private val closeFile:(PrivateIoFile
 /** Same existing draft bytes/checksum, all enumeration/bytes through actual member.
  * This primary is Application-owned; generation views provide original files for
  * managed staging. It never exposes a control read as user content. */
-internal class GateDraftStore private constructor(private val member:PrivateIoMember,private val opening:GateDraftOpening):DraftStore {
+internal class GateDraftStore private constructor(private val member:PrivateIoMember,private val opening:GateDraftOpening,private val reservationHooks:GateReservationHooks):DraftStore {
     private class Preparation(val id:String,val expected:Long):OwnedEditorInput {
         @Volatile var actual:ManagedInputPreparation?=null
         @Volatile var input:PrivateEditorInput?=null
@@ -182,9 +182,11 @@ internal class GateDraftStore private constructor(private val member:PrivateIoMe
     }
     companion object {
         fun open(member:PrivateIoMember,retain:(GateDraftOpening)->Unit):GateDraftStore=openOwned(member,GateDraftOpening(),retain)
-        internal fun openOwned(member:PrivateIoMember,opening:GateDraftOpening,retain:(GateDraftOpening)->Unit):GateDraftStore {
-            retain(opening) // BEFORE any FS/owner/list/constructor IO
-            try{return GateDraftStore(member,opening)}catch(primary:Throwable){opening.failed(primary);throw primary}
+        internal fun openOwned(member:PrivateIoMember,opening:GateDraftOpening,retain:(GateDraftOpening)->Unit):GateDraftStore =
+            openOwnedWithReservationHooks(member,opening,GateReservationHooks.NONE,retain)
+        internal fun openOwnedWithReservationHooks(member:PrivateIoMember,opening:GateDraftOpening,hooks:GateReservationHooks,retain:(GateDraftOpening)->Unit):GateDraftStore {
+            retain(opening) // actual partial owner BEFORE any FS/owner/list/constructor IO
+            try{return GateDraftStore(member,opening,hooks)}catch(primary:Throwable){opening.failed(primary);throw primary}
         }
     }
     private fun readBytes(name:String,max:Long):ByteArray {
@@ -399,6 +401,7 @@ internal class GateDraftStore private constructor(private val member:PrivateIoMe
                 is Outcome.Failed->throw ContentCloseException(result.failure);is Outcome.Success->Unit}
             synchronized(monitor){check(reservedOpenings[actual]===row&&preparations.size+recovered.size<64);preparations+=row}
         },capture={cap->synchronized(monitor){check(row.capability==null);row.capability=cap}},publish={cap->
+            reservationHooks.beforePublish() // actual cap already captured; outside all registry/issuer monitors
             val known=when(val result=jobs.files.inspectManagedInput(cap)){is Outcome.Success->result.value;is Outcome.Failed->{row.validationUncertain=true;throw ContentCloseException(result.failure)}}
             if(known!==cap.seal||known.ref!=row.actual?.ref||known.sizeBytes!=row.expected||known.sha256!=row.expectedDigest?.hex){row.validationUncertain=true;error("Original native input did not match frozen bytes")}
             PrivateEditorInput(row.id,known.source.location,checkNotNull(row.expectedDigest),row.expected,known.ref).also{input->synchronized(monitor){row.input=input;row.failure=null;row.deliveryFailure=null;inputs[input]=row}}

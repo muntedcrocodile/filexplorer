@@ -22,12 +22,13 @@ internal class GateInputFixture {
  lateinit var borrow:ApplicationInfrastructure.Borrow
  lateinit var lease:ApplicationResidentJobs.Lease
  lateinit var view:DraftStore
+ private var closed=false
  suspend fun open(){
   borrow=owner.borrow{};owner.residentDrafts.preparePrimary(borrow)
   lease=owner.residentJobs.borrow(borrow,JobPolicy(),ApplicationJobCustody(),{emptyList()}){}
   view=owner.residentDrafts.borrow(borrow,lease){}
  }
- suspend fun close(){view.close();owner.residentJobs.release(lease);owner.release(borrow.generation);owner.closeAndJoin().ok();root.toFile().deleteRecursively()}
+ suspend fun close(){if(closed)return;view.close();owner.residentJobs.release(lease);owner.release(borrow.generation);owner.closeAndJoin().ok();closed=true;root.toFile().deleteRecursively()}
  companion object{fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error(failure.code.name)}}
 }
 private fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error(failure.code.name)}

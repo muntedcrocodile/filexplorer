@@ -88,6 +88,8 @@ internal class GateInputOpening private constructor(private val issuer:Any,val i
     }
     suspend fun prepare(bytes:ByteArray,before:suspend()->Unit,capture:(PreparedManagedInput)->Unit,
         publish:suspend(PreparedManagedInput)->PrivateEditorInput,settled:()->Unit):PrivateEditorInput {
+        if(hasGateInputRetirementDependencyOnCurrentThread()||currentCoroutineContext()[GateInputDependency]!=null)
+            throw IOException("Cannot prepare from a Gate producer or retainer") // BEFORE latch/copy/task/await, including naked NC
         synchronized(lock){check(!invoked&&!retiring&&!allocationUnknown);invoked=true} // BEFORE first copy/hash/await/compaction
         var task:Deferred<PrivateEditorInput>?=null
         var original:Throwable?=null
@@ -110,7 +112,10 @@ internal class GateInputOpening private constructor(private val issuer:Any,val i
             original=primary
             if(task==null)synchronized(lock){allocationUnknown=true}
             held(primary)
-            if(primary is CancellationException)originalCore()?.abort()
+            if(primary is CancellationException){
+                try{originalCore()?.abort()}catch(secondary:Throwable){synchronized(lock){if(secondaryFailure==null)secondaryFailure=secondary};primary.addSuppressed(IOException("Original Core abort remains held"))}
+                task?.cancel(primary) // SAME captured preparing Task, outside every row/store/issuer monitor; join remains authority.
+            }
             throw primary
         }finally{
             val actual=task
@@ -162,7 +167,7 @@ internal class GateInputOpening private constructor(private val issuer:Any,val i
             if(actual==null)synchronized(lock){allocationUnknown=true};held(primary);return refused(FailureCode.AMBIGUOUS_OUTCOME)
         }
     }
-    private fun onOwnDependency()=GateInputDependency.current()?.owner===this
+    private fun onOwnDependency()=hasGateInputRetirementDependencyOnCurrentThread()
     private suspend fun finishCandidate(candidate:Receipt):Outcome<Unit> {
         if(onOwnDependency()||currentCoroutineContext()[GateInputDependency]?.owner===this)return refused(FailureCode.CONFLICT)
         return withContext(NonCancellable){finishSerial.withLock {
