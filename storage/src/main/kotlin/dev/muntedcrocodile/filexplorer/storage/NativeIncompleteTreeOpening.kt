@@ -38,6 +38,7 @@ class NativeIncompleteTreeOpening internal constructor(private val work:NativeTr
         if(state!=NativeIncompleteProofState.CONFIRMED||permit!==actual||actual.opening!==this||nativePermit<=0)return false
         try{work.requireIncompleteEligibility();NativePrivateIo.treeIncompletePermitValid0(nativePermit)==0}catch(_:Exception){false}
     }
+    internal fun nativePermit(actual:NativeIncompleteTreePermit):Long {check(verifies(actual));return synchronized(lock){nativePermit}}
     private fun checkpoint(units:Int){checkNotNull(task).ensureActive();check(work.chargeMetadata(units))}
     private fun prove():Long{
         val p=work.producer;val ns=p.namespace

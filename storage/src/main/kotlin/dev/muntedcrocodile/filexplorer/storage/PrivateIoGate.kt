@@ -53,10 +53,13 @@ class PrivateIoGate private constructor(private val opening: PrivateIoGateOpenin
     private val resources = ArrayList<PrivateIoResource>()
     private val dispositions = java.util.IdentityHashMap<PrivateContentDisposition, Unit>()
     private val metadataDispositions = java.util.IdentityHashMap<PrivateMetadataDisposition,Unit>()
-    internal fun retainMetadataDisposition(owner:PrivateMetadataDisposition)=synchronized(monitor){usable();check(dispositions.size+managedDispositions.size+treeDispositions.size+metadataDispositions.size<32);metadataDispositions[owner]=Unit}
+    internal fun retainMetadataDisposition(owner:PrivateMetadataDisposition)=synchronized(monitor){usable();check(dispositions.size+managedDispositions.size+treeDispositions.size+metadataDispositions.size+incompleteDispositions.size<32);metadataDispositions[owner]=Unit}
     internal fun retireMetadataDisposition(owner:PrivateMetadataDisposition)=synchronized(monitor){metadataDispositions.remove(owner);Unit}
+    private val incompleteDispositions=java.util.IdentityHashMap<NativeIncompleteTreeDisposition,Unit>()
+    internal fun retainIncompleteDisposition(actual:NativeIncompleteTreeDisposition)=synchronized(monitor){usable();check(dispositions.size+managedDispositions.size+treeDispositions.size+metadataDispositions.size+incompleteDispositions.size<32);incompleteDispositions[actual]=Unit}
+    internal fun retireIncompleteDisposition(actual:NativeIncompleteTreeDisposition)=synchronized(monitor){check(incompleteDispositions.remove(actual)!=null);Unit}
     private val treeDispositions = java.util.IdentityHashMap<ManagedTreeDisposition, Unit>()
-    internal fun retainTreeDisposition(owner:ManagedTreeDisposition)=synchronized(monitor){usable();check(dispositions.size+managedDispositions.size+treeDispositions.size+metadataDispositions.size<32);treeDispositions[owner]=Unit}
+    internal fun retainTreeDisposition(owner:ManagedTreeDisposition)=synchronized(monitor){usable();check(dispositions.size+managedDispositions.size+treeDispositions.size+metadataDispositions.size+incompleteDispositions.size<32);treeDispositions[owner]=Unit}
     internal fun retireTreeDisposition(owner:ManagedTreeDisposition)=synchronized(monitor){treeDispositions.remove(owner);Unit}
     private val managedDispositions = java.util.IdentityHashMap<ManagedInputDisposition, Unit>()
     private val treeSourceWorks=java.util.IdentityHashMap<NativeTreeSourceWork,Unit>()
@@ -65,13 +68,13 @@ class PrivateIoGate private constructor(private val opening: PrivateIoGateOpenin
     internal fun retireTreeSourceWork(actual:NativeTreeSourceWork)=synchronized(monitor){check(actual.rootMayRetire());check(treeSourceWorks.remove(actual)!=null);Unit}
     fun inspectTreeSourceWorks():List<NativeTreeSourceWorkSnapshot> = synchronized(monitor){treeSourceWorks.keys.toList()}.map{it.snapshot()}
     private val seekActors = java.util.IdentityHashMap<OwnedPrivateSeekable, Unit>()
-    internal fun retainDisposition(owner: PrivateContentDisposition) = synchronized(monitor) { usable(); check(dispositions.size + managedDispositions.size + treeDispositions.size + metadataDispositions.size < 32); dispositions[owner] = Unit }
+    internal fun retainDisposition(owner: PrivateContentDisposition) = synchronized(monitor) { usable(); check(dispositions.size + managedDispositions.size + treeDispositions.size + metadataDispositions.size + incompleteDispositions.size < 32); dispositions[owner] = Unit }
     internal fun retireDisposition(owner: PrivateContentDisposition) = synchronized(monitor) { dispositions.remove(owner); Unit }
-    internal fun retainManagedDisposition(owner: ManagedInputDisposition) = synchronized(monitor) { usable(); check(dispositions.size + managedDispositions.size + treeDispositions.size + metadataDispositions.size < 32); managedDispositions[owner] = Unit }
+    internal fun retainManagedDisposition(owner: ManagedInputDisposition) = synchronized(monitor) { usable(); check(dispositions.size + managedDispositions.size + treeDispositions.size + metadataDispositions.size + incompleteDispositions.size < 32); managedDispositions[owner] = Unit }
     internal fun retireManagedDisposition(owner: ManagedInputDisposition) = synchronized(monitor) { managedDispositions.remove(owner); Unit }
     internal fun retainSeek(owner: OwnedPrivateSeekable) = synchronized(monitor) { usable(); check(seekActors.size < 32); seekActors[owner] = Unit }
     internal fun retireSeek(owner: OwnedPrivateSeekable) = synchronized(monitor) { seekActors.remove(owner); Unit }
-    internal fun onSeekThread(): Boolean = synchronized(monitor) { nativeLocal?.onThread()==true || treeSourceWorks.keys.any{it.onOperationThread()} || seekActors.keys.any { it.onOperationThread() } || treeDispositions.keys.any{it.onOperationThread()} || metadataDispositions.keys.any{it.onOperationThread()} }
+    internal fun onSeekThread(): Boolean = synchronized(monitor) { nativeLocal?.onThread()==true || incompleteDispositions.keys.any{it.onOperationThread()} || treeSourceWorks.keys.any{it.onOperationThread()} || seekActors.keys.any { it.onOperationThread() } || treeDispositions.keys.any{it.onOperationThread()} || metadataDispositions.keys.any{it.onOperationThread()} }
     internal suspend fun closeSeekActors(): Outcome<Unit> {
         // Refuse new factories/actors/FD reservations BEFORE snapshotting actual
         // children. A child must not slip between that snapshot and root closure.
@@ -520,6 +523,10 @@ internal object NativePrivateIo {
     external fun treeIncompleteFreeze0(anchor:Long):Int
     external fun treeIncompleteInspect0(slot:Long,anchor:Long,node:Int):Int
     external fun treeIncompleteFinish0():Long
+    external fun treeIncompleteDisposeBegin0(session:Long,permit:Long):Int
+    external fun treeIncompleteValidate0(session:Long,permit:Long,slot:Long,node:Int):Int
+    external fun treeIncompleteRemove0(session:Long,permit:Long,slot:Long,node:Int):Int
+    external fun treeIncompleteRetire0(session:Long,permit:Long):Int
     external fun treeIncompletePermitValid0(permit:Long):Int
     external fun treeFreeze0(anchor:Long):Int
     external fun treeInspect0(slot:Long,anchor:Long,node:Int):Int

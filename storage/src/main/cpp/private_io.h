@@ -115,6 +115,8 @@ int fx_private_tree_create(struct fx_private_gate *gate, struct fx_private_lease
     struct fx_private_lease *anchor, int parent, const char *name, int directory, int64_t writer);
 int fx_private_tree_remove(struct fx_private_gate *gate, struct fx_private_lease *lease,
     struct fx_private_lease *anchor, int node);
+int fx_private_tree_remove_incomplete(struct fx_private_gate *gate, struct fx_private_lease *lease,
+    struct fx_private_lease *anchor, int node);
 int fx_private_tree_inspect(struct fx_private_gate *gate, struct fx_private_lease *lease,
     struct fx_private_lease *anchor, int node, int for_read);
 #endif

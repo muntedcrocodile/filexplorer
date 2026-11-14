@@ -46,6 +46,34 @@ class ManagedTreeCatalogSession private constructor(internal val managed:Managed
         val actual=permit.opening.inspectFacts(permit)?:error("Unconfirmed Native incomplete proof")
         Outcome.Success(actual)
     }catch(_:Exception){Outcome.Failed(Failure(FailureCode.INVALID_INPUT,"Original incomplete proof issuer unavailable"))}
+    /** Original Engine-private post-INCOMPLETE_DISPOSING commit sink ONLY. The
+     * opaque ticket is held for exact correlation, never proof of a disk commit. */
+    suspend fun disposeIncomplete(actualCatalog:Any,work:NativeTreeSourceWork,permit:NativeIncompleteTreePermit,
+        privateTicket:Any,retain:(NativeIncompleteTreeDisposition)->Unit):Outcome<Unit> =
+        disposeIncompleteOwned(actualCatalog,work,permit,privateTicket,retain)
+    internal suspend fun disposeIncompleteOwned(actualCatalog:Any,work:NativeTreeSourceWork,permit:NativeIncompleteTreePermit,
+        privateTicket:Any,retain:(NativeIncompleteTreeDisposition)->Unit,closeActual:(Long)->Int=NativePrivateIo::closeSlot0):Outcome<Unit>{
+        if(currentCoroutineContext().fold(false){v,e->v||e is NegativeRetirementContext}||work.onOperationThread())
+            return Outcome.Failed(Failure(FailureCode.IO,"Cannot dispose incomplete TREE from owned work"))
+        val actor=try{synchronized(namespace.member.gate.monitor){
+            validate(actualCatalog);namespace.requireCatalog(this);namespace.requireProducer(work.producer)
+            check(work.incompleteDisposition()==null&&claimState==ClaimState.NEW&&consumer==null&&!frozenForDisposition)
+            check(inspectIncompleteProof(actualCatalog,work,permit) is Outcome.Success)
+            NativeIncompleteTreeDisposition(this,work,permit,privateTicket,closeActual).also{work.retainIncompleteDisposition(it)}
+        }}catch(cancel:CancellationException){throw cancel}catch(_:Exception){return Outcome.Failed(Failure(FailureCode.IO,"Original incomplete disposition unavailable; no replay"))}
+        return actor.start(retain)
+    }
+    internal fun validateIncomplete(work:NativeTreeSourceWork,permit:NativeIncompleteTreePermit){
+        validateOriginal();namespace.requireCatalog(this);namespace.requireProducer(work.producer)
+        check(claimState==ClaimState.NEW&&consumer==null&&!frozenForDisposition)
+        check(inspectIncompleteProof(catalog,work,permit) is Outcome.Success)
+    }
+    internal fun confirmIncomplete(actual:NativeIncompleteTreeDisposition,work:NativeTreeSourceWork){
+        check(work.incompleteDisposition()===actual&&work.producer.namespace===namespace)
+        namespace.requireProducer(work.producer)
+        work.producer.incompleteDispositionConfirmed()
+        completedProducer=work.producer
+    }
     /** Facts only, before atomic PLAN admission; no consumer/grant is created. */
     fun inspectManifest(actualCatalog:Any,producer:PrivateArchiveTreeProducer,manifest:PrivateArchiveTreeManifest,
         maxAddressBytes:Long=8L*1024*1024):Outcome<List<ManagedTreePlanNode>> = try {

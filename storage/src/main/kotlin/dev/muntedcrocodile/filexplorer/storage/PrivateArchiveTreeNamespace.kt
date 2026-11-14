@@ -112,6 +112,8 @@ class PrivateArchiveTreeProducer internal constructor(internal val namespace:Pri
     }
     internal fun proofIndexWork():Int=Math.addExact(Math.multiplyExact(names+nodeNames.size,14L),256L).toInt()
     internal fun proofConfirmed(){check(state==PrivateArchiveTreeState.INCOMPLETE_PROVING);state=PrivateArchiveTreeState.INCOMPLETE_PROVEN}
+    internal fun incompleteNodes():List<Int>{check(state==PrivateArchiveTreeState.INCOMPLETE_PROVEN&&actualManifest==null);return nodeNames.keys.reversed()}
+    internal fun incompleteDispositionConfirmed(){check(state==PrivateArchiveTreeState.INCOMPLETE_PROVEN&&actualManifest==null);state=PrivateArchiveTreeState.DISPOSED;namespace.retired(this);namespace.member.gate.retireTreeSourceWork(checkNotNull(sourceWork))}
     internal fun cleanupCheckpoint(){check(System.nanoTime()-bounds.deadlineNanos<0);check(!Thread.currentThread().isInterrupted)}
     private fun create(parent:PrivateArchiveTreeDirectory?,name:String,directory:Boolean,maxBytes:Long,capture:(PrivateIoResource)->Unit={}):Pair<PrivateIoResource,Int> {
         val raw=privateComponentBytes(name);require('\\' !in name)
@@ -275,6 +277,7 @@ class PrivateArchiveTreeProducer internal constructor(internal val namespace:Pri
         if(operationInProgress())return Outcome.Failed(Failure(FailureCode.IO,"Tree operation remains active; no close attempted"))
         if(currentCoroutineContext().fold(false){v,e->v||e is NegativeRetirementContext})return Outcome.Failed(Failure(FailureCode.IO,"Cannot retire tree from owned operation"))
         if(disposalAcknowledged)return checkNotNull(acknowledgedDisposition).closeAndJoin()
+        sourceWork?.incompleteDisposition()?.let{return it.closeAndJoin()}
         sourceWork?.let{val r=it.closeAndJoin();if(r is Outcome.Failed)return r}
         actualConsumer?.let{val closed=it.freezeAndJoin();if(closed is Outcome.Failed)return closed}
         return withContext(NonCancellable+Dispatchers.IO){synchronized(namespace.member.gate.monitor){

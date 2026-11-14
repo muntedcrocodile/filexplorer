@@ -29,6 +29,12 @@ class NativeTreeSourceWork internal constructor(internal val producer:PrivateArc
     private val seeks=IdentityHashMap<OwnedPrivateSeekable,Boolean>()
     private class Deny:AbstractCoroutineContextElement(Key),NegativeRetirementContext{companion object Key:CoroutineContext.Key<Deny>}
     private var incompleteOpening:NativeIncompleteTreeOpening?=null
+    private var disposition:NativeIncompleteTreeDisposition?=null
+    internal fun retainIncompleteDisposition(actual:NativeIncompleteTreeDisposition){synchronized(lock){check(disposition==null);disposition=actual}}
+    fun incompleteDisposition():NativeIncompleteTreeDisposition?=synchronized(lock){disposition}
+    fun verifyIncompleteDisposition(actual:NativeIncompleteTreeDisposition):Outcome<Unit> =
+        if(synchronized(lock){disposition===actual})actual.verifyOriginal(this)else failed("Foreign incomplete disposition")
+
     internal fun chargeMetadata(units:Int):Boolean{
         require(units>=0);producer.cleanupCheckpoint()
         val charge=chargeOriginalWork?:return false
@@ -61,7 +67,7 @@ class NativeTreeSourceWork internal constructor(internal val producer:PrivateArc
         val actual=synchronized(lock){check(retained&&!stopped&&!uncertain);seeks.keys.toList()}
         check(rootThread()||actual.any{it.onTreeDataThread(this)}){"Native tree source work requires actual issued operation"}
     }
-    internal fun onOperationThread()=charging.get()==true||rootThread()||synchronized(lock){incompleteOpening}?.onOperationThread()==true||synchronized(lock){seeks.keys.toList()}.any{it.onOperationThread()}
+    internal fun onOperationThread()=synchronized(lock){disposition}?.onOperationThread()==true||charging.get()==true||rootThread()||synchronized(lock){incompleteOpening}?.onOperationThread()==true||synchronized(lock){seeks.keys.toList()}.any{it.onOperationThread()}
     internal fun manifestAttempt(){synchronized(lock){manifest=true}}
     internal fun claimAttempt(){synchronized(lock){claim=true}}
     internal fun readAttempt(){synchronized(lock){read=true}}
@@ -122,6 +128,8 @@ class NativeTreeSourceWork internal constructor(internal val producer:PrivateArc
     fun abort(){val actual=synchronized(lock){stopped=true;job};actual?.cancel()}
     suspend fun closeAndJoin():Outcome<Unit>{
         if(onOperationThread()||currentCoroutineContext().fold(false){v,e->v||e is NegativeRetirementContext})return failed("Cannot retire source work from itself")
+        val effect=synchronized(lock){disposition}
+        if(effect!=null)return effect.closeAndJoin()
         val proof=synchronized(lock){if(joined)incompleteOpening else null}
         if(proof!=null)return proof.closeAndJoin()
         return withContext(NonCancellable+Dispatchers.IO){closure.withLock{
