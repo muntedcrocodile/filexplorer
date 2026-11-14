@@ -21,6 +21,7 @@ class JobLocalEffectJournalTest {
   val registry=OwnedIoRegistry(disk.id)
   lateinit var membership:JobEffectBackendMember
   lateinit var engine:DurableJobEngine
+  val metadataAcknowledged=CompletableDeferred<Unit>()
   var acknowledgements=0;var creates=0;var persisted:JobIoEffectRecord?=null
   val backend=object:StorageBackend by disk {
    override suspend fun create(parent:DirectoryBinding,rawName:String,kind:CreationKind,guarantee:MutationGuarantee):Outcome<MutationReceipt> {
@@ -32,6 +33,7 @@ class JobLocalEffectJournalTest {
       val bytes=journal.load()!!;assertEquals(14,ByteBuffer.wrap(bytes,32,4).int)
       persisted=JournalCodec.decodeImage(bytes).effects.single().also { assertTrue(it.localRetirementConfirmed&&it.executionScopeJoined) }
       acknowledgements++
+      metadataAcknowledged.complete(Unit)
      }){}
     creates++
     val result=disk.create(parent,rawName,kind,guarantee)
@@ -53,8 +55,16 @@ class JobLocalEffectJournalTest {
    val request=OperationRequest.Create(at,"exact 家",CreationKind.EMPTY_FILE,
     DirectoryBinding(DirectoryIdentity(at,parent.evidence.objectToken!!)))
    val id=engine.submitWithPolicy(request,JobPolicy(MutationGuarantee.CHECKED)).ok()
-   withTimeout(5000){while(acknowledgements==0)delay(2)}
-   assertEquals(JobState.COMPLETED,engine.jobs().ok().single().state)
+   val completed=withTimeout(5000){
+    metadataAcknowledged.await() // Typed effect closure/full-image ACK is not whole-job completion.
+    while(true){
+     val actual=engine.jobs().ok().single{it.id==id}
+     if(actual.state !in setOf(JobState.QUEUED,JobState.RUNNING))return@withTimeout actual
+     delay(2)
+    }
+    error("unreachable")
+   }
+   assertEquals(JobState.COMPLETED,completed.state)
    return id
   }
   suspend fun close(){engine.shutdown();gate.closeAndJoin().ok();root.toFile().deleteRecursively()}
