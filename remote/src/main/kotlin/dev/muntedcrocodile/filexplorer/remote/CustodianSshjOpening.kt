@@ -26,7 +26,7 @@ private class CustodianOpeningDependency(val owner:CustodianSshjOpening):
     override fun restoreThreadContext(context:CoroutineContext,oldState:CustodianSshjOpening?){custodianOpeningDependency.set(oldState)}
 }
 internal enum class CustodianOpeningSettlement { LOCAL_WORK_AND_IO_CONFIRMED, HELD }
-internal data class CustodianOpeningFacts(val producerCaptured:Boolean,val retirementCaptured:Boolean,val workJoined:Boolean,val stopped:Boolean,val unknown:Boolean,val io:CustodianIoFacts?)
+internal data class CustodianOpeningFacts(val producerCaptured:Boolean,val retirementCaptured:Boolean,val workJoined:Boolean,val stopped:Boolean,val unknown:Boolean,val io:CustodianIoFacts?,val childSlots:Int,val ingress:CustodianIngressFacts?)
 
 /** NEW actual coroutine opening above the IO/thread facets. Pure construction and
  * original retention precede every Scope/Job/task/IO allocation. No caller Job,
@@ -52,25 +52,35 @@ internal class CustodianSshjOpening private constructor(private val profile:Sftp
     private val stopped=AtomicBoolean();private val unknown=AtomicBoolean();private val firstFailure=AtomicReference<Throwable?>()
     private val producerFailure=AtomicReference<Throwable?>()
     private var workJob:CompletableJob?=null
-    private var openTask:Deferred<Unit>?=null
+    private var openTask:Deferred<CustodianS8HelloReceipt?>?=null
+    private enum class Child { STDERR, FRAMES }
+    private val children=java.util.EnumMap<Child,Deferred<Unit>?>(Child::class.java)
     private var openAttempted=false
     private var producerConstructionUnknown=false
     private val constructing=MutableStateFlow(false)
     private var ioProductionEntered=false
     @Volatile private var io:CustodianSshjIo?=null
+    @Volatile private var ingress:CustodianS8Ingress?=null
     private var closeJob:CompletableJob?=null
     private var closeTask:Deferred<CustodianOpeningSettlement>?=null
     private var retirementConstructionUnknown=false
     private var workJoined=false
-    fun inspect()=synchronized(lock){CustodianOpeningFacts(openTask!=null,closeTask!=null,workJoined,stopped.get(),unknown.get()||producerConstructionUnknown||retirementConstructionUnknown,io?.inspect())}
+    fun inspect()=synchronized(lock){CustodianOpeningFacts(openTask!=null,closeTask!=null,workJoined,stopped.get(),unknown.get()||producerConstructionUnknown||retirementConstructionUnknown,io?.inspect(),children.size,ingress?.inspect())}
     fun originalFailure():Throwable?=firstFailure.get()
     /** Pure nonblocking signal, including when invoked inside an IO monitor.
      * Starting/cancelling/joining the actual retirement task happens outside it. */
-    fun requestClose(){stopped.set(true);io?.requestClose()}
+    fun requestClose(){stopped.set(true);ingress?.stop();io?.requestClose()}
     private suspend fun dependency()=hasCustodianOpeningRetirementDependencyOnCurrentThread()||
         hasCustodianIoRetirementDependencyOnCurrentThread()||currentCoroutineContext()[CustodianOpeningDependency]!=null
 
-    suspend fun open(before:(CustodianIoStage)->Unit={}) {
+    suspend fun open(before:(CustodianIoStage)->Unit={}) {openInternal(null,before)}
+    /** Exact actual SSHJ-stream HELLO only; no route/deployment/binary attestation,
+     * current controller, source, Native outcome or namespace authority implied. */
+    suspend fun openFramed(policy:ByteArray,before:(CustodianIoStage)->Unit={}):CustodianS8HelloReceipt {
+        require(policy.size==16)
+        return checkNotNull(openInternal(policy.copyOf(),before))
+    }
+    private suspend fun openInternal(policy:ByteArray?,before:(CustodianIoStage)->Unit):CustodianS8HelloReceipt? {
         if(dependency())throw IOException("Custodian opening producer reentry refused")
         val negatives=currentCoroutineContext().negativeRetirementContext()
         val producerContext=negatives+CustodianOpeningDependency(this)
@@ -93,6 +103,13 @@ internal class CustodianSshjOpening private constructor(private val profile:Sftp
                             else CustodianSshjIo.captureForHostProof(profile,hooks.io){io=it}
                         if(stopped.get())throw IOException("Custodian opening stopped before IO")
                         actual.open(before)
+                        if(policy==null)null else {
+                            val framed=CustodianS8Ingress.capture(actual){ingress=it}
+                            startChild(Child.STDERR){actual.drainStderr()}
+                            val receipt=framed.negotiate(policy)
+                            startChild(Child.FRAMES){framed.pump()}
+                            receipt
+                        }
                     }catch(primary:Throwable){
                         producerFailure.compareAndSet(null,primary)
                         firstFailure.compareAndSet(null,primary);requestClose()
@@ -103,7 +120,7 @@ internal class CustodianSshjOpening private constructor(private val profile:Sftp
             }catch(primary:Throwable){synchronized(lock){producerConstructionUnknown=true};firstFailure.compareAndSet(null,primary);requestClose();startRetirement();throw primary}
             finally{constructing.value=false;custodianOpeningDependency.set(previous)}
         task.start()
-        try{task.await()}
+        try{return task.await()}
         catch(primary:CancellationException){
             // Preserve caller cancellation; signal the SAME independent producer.
             // Its actual joins, not the cancelled waiter, establish retirement.
@@ -114,6 +131,40 @@ internal class CustodianSshjOpening private constructor(private val profile:Sftp
             if(currentCoroutineContext().isActive)producerFailure.get()?.let{throw it}
             throw primary
         }
+    }
+    private suspend fun startChild(role:Child,action:suspend()->Unit) {
+        val context=currentCoroutineContext().negativeRetirementContext()+CustodianOpeningDependency(this)
+        val job=synchronized(lock){
+            if(stopped.get()||children.containsKey(role)||children.size>=2)throw IOException("Custodian stream worker admission refused")
+            children[role]=null // actual role reserved BEFORE task construction
+            checkNotNull(workJob)
+        }
+        try{
+            val task=CoroutineScope(job+Dispatchers.IO).async(context,start=CoroutineStart.LAZY){
+                try{action()}catch(primary:Throwable){firstFailure.compareAndSet(null,primary);requestClose();startRetirement();throw primary}
+            }
+            synchronized(lock){children[role]=task}
+            task.start()
+        }catch(primary:Throwable){synchronized(lock){producerConstructionUnknown=true};throw primary}
+    }
+    fun resolveHello(actual:CustodianS8HelloReceipt):CustodianHelloFacts=
+        (ingress?:throw IOException("Custodian ingress unavailable")).resolveHello(actual)
+    fun receivedHello():CustodianS8HelloReceipt=
+        (ingress?:throw IOException("Custodian ingress unavailable")).receivedHello()
+    fun historicalHello(actual:CustodianS8HelloReceipt):CustodianHelloFacts=
+        (ingress?:throw IOException("Custodian ingress unavailable")).historicalHello(actual)
+    suspend fun nextFrame(actual:CustodianS8HelloReceipt,retain:(CustodianS8FrameReceipt)->Unit):CustodianS8FrameReceipt=
+        withContext(CustodianOpeningDependency(this)){
+            (ingress?:throw IOException("Custodian ingress unavailable")).next(actual,retain)
+        }
+    fun resolveFrame(hello:CustodianS8HelloReceipt,actual:CustodianS8FrameReceipt):CustodianWireFrame=
+        (ingress?:throw IOException("Custodian ingress unavailable")).resolveFrame(hello,actual)
+    fun historicalFrame(hello:CustodianS8HelloReceipt,actual:CustodianS8FrameReceipt):CustodianWireFrame=
+        (ingress?:throw IOException("Custodian ingress unavailable")).historicalFrame(hello,actual)
+    fun retainedFrames(hello:CustodianS8HelloReceipt):List<CustodianS8FrameReceipt> =
+        (ingress?:throw IOException("Custodian ingress unavailable")).retainedFrames(hello)
+    fun acknowledgeFrame(hello:CustodianS8HelloReceipt,actual:CustodianS8FrameReceipt){
+        (ingress?:throw IOException("Custodian ingress unavailable")).acknowledgeFrame(hello,actual)
     }
     /** Captures an independent cleanup Job+LAZY task before start. No historical
      * Editor/producer negatives are replayed into unrelated later cleanup. Its own

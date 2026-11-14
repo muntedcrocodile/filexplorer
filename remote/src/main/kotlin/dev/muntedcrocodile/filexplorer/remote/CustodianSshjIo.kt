@@ -60,6 +60,7 @@ internal class CustodianSshjIo private constructor(profile:SftpProfile,private v
     private val firstFailure=AtomicReference<Throwable?>()
     @Volatile private var stage=CustodianIoStage.CAPTURED
     @Volatile private var subsystemMayExist=false
+    @Volatile private var actualSocket:OwnedSshSocket?=null
     @Volatile private var input:CustodianWireReader?=null
     @Volatile private var output:OutputStream?=null
     @Volatile private var stderr:InputStream?=null
@@ -70,6 +71,11 @@ internal class CustodianSshjIo private constructor(profile:SftpProfile,private v
     }
     fun inspect()=CustodianIoFacts(stage,subsystemMayExist,stopped.get(),receiverUnknown.get(),resources.inspect(),threads.inspect())
     internal fun originalFailure():Throwable?=firstFailure.get()
+    /** Negative liveness gate only, never proof of authenticated membership. */
+    internal fun framingLost():Boolean {
+        val socket=actualSocket
+        return stopped.get()||stage!=CustodianIoStage.STREAM||socket==null||socket.outputRevoked()||socket.rawCloseState()!=OwnedSshSocket.RawClose.UNATTEMPTED
+    }
     private fun <T> actual(action:()->T):T=resources.call {
         val old=custodianIoDependency.get();custodianIoDependency.set(this)
         try{action()}finally{custodianIoDependency.set(old)}
@@ -90,6 +96,7 @@ internal class CustodianSshjIo private constructor(profile:SftpProfile,private v
         try{actual {
             phase(CustodianIoStage.ALLOCATING,before)
             val socket=resources.socket(hooks.sockets)
+            actualSocket=socket
             val client=resources.client{threads.allocateClient()}
             hooks.afterClientCaptured(client) // actual references retained by BOTH ledgers first
             configure(client,socket)
