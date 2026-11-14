@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.terminal
+
+import android.content.Context
+import android.os.Looper
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/**
+ * Process-level owner of the tabs' shell sessions, so they survive Activity recreation.
+ * [TerminalService] keeps the process in the foreground while any shell is running.
+ * Main thread only.
+ */
+object TerminalRegistry {
+    private val sessions = LinkedHashMap<String, LocalShellSession>()
+    private var appContext: Context? = null
+    private val _liveCount = MutableStateFlow(0)
+
+    /** Number of sessions whose shell is currently running. */
+    val liveCount: StateFlow<Int> = _liveCount.asStateFlow()
+
+    /** Returns the tab's session, starting a shell in [startDir] if the tab has none. */
+    fun getOrStart(context: Context, tabId: String, startDir: String): ShellSession {
+        checkMain()
+        sessions[tabId]?.let { return it }
+        val app = context.applicationContext
+        appContext = app
+        // The callback may run during construction (start failure); changed() only counts.
+        val session = LocalShellSession(app, tabId, startDir) { changed() }
+        sessions[tabId] = session
+        changed()
+        return session
+    }
+
+    fun get(tabId: String): ShellSession? {
+        checkMain()
+        return sessions[tabId]
+    }
+
+    /** Hangs up the tab's shell and forgets the session. */
+    fun close(tabId: String) {
+        checkMain()
+        sessions.remove(tabId)?.close() ?: return
+        changed()
+    }
+
+    fun closeAll() {
+        checkMain()
+        val all = sessions.values.toList()
+        sessions.clear()
+        all.forEach { it.close() }
+        changed()
+    }
+
+    private fun changed() {
+        val live = sessions.values.count { it.isAlive }
+        _liveCount.value = live
+        appContext?.let { TerminalService.sync(it, live) }
+    }
+
+    private fun checkMain() = check(Looper.myLooper() == Looper.getMainLooper()) { "TerminalRegistry is main-thread only" }
+}

@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.terminal
+
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import com.termux.terminal.TerminalEmulator
+import com.termux.terminal.TerminalOutput
+import com.termux.terminal.TerminalSessionClient
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * A terminal screen (emulator + scrollback) connected to a [TerminalTransport].
+ *
+ * Threading: the emulator is confined to the main thread. Transport output is buffered by
+ * the transport's reader thread (with back-pressure) and fed into the emulator on the main
+ * thread, which is also where rendering and key encoding read emulator state, so no lock
+ * is needed. All public methods must be called on the main thread; listeners are invoked
+ * on the main thread.
+ *
+ * The same session can be re-attached to a new transport after the previous one exited
+ * (shell restart) so the screen, scrollback and any views stay in place.
+ */
+class TerminalSession(columns: Int = 80, rows: Int = 24, transcriptRows: Int = DEFAULT_TRANSCRIPT_ROWS) {
+
+    interface Listener {
+        /** Emulator content changed; redraw. */
+        fun onScreenUpdated() {}
+        fun onTitleChanged(title: String?) {}
+        fun onBell() {}
+        /** A program asked (OSC 52) to put [text] on the clipboard. */
+        fun onCopyToClipboard(text: String) {}
+        fun onStarted() {}
+        fun onExit(code: Int) {}
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private val listeners = CopyOnWriteArrayList<Listener>()
+    private var transport: TerminalTransport? = null
+    private var output: OutputQueue? = null
+
+    /** Exit status of the last transport, or null while one is running / before the first start. */
+    var exitCode: Int? = null
+        private set
+    val isRunning: Boolean get() = transport != null
+
+    private val terminalOutput = object : TerminalOutput() {
+        override fun write(data: ByteArray, offset: Int, count: Int) {
+            transport?.write(data, offset, count)
+        }
+        override fun titleChanged(oldTitle: String?, newTitle: String?) { listeners.forEach { it.onTitleChanged(newTitle) } }
+        override fun onCopyTextToClipboard(text: String) { listeners.forEach { it.onCopyToClipboard(text) } }
+        // Programs may not read the clipboard: pasting is always an explicit user action.
+        override fun onPasteTextFromClipboard() {}
+        override fun onBell() { listeners.forEach { it.onBell() } }
+        override fun onColorsChanged() { listeners.forEach { it.onScreenUpdated() } }
+    }
+
+    init { TerminalTheme.install() }
+
+    val emulator: TerminalEmulator = TerminalEmulator(
+        terminalOutput, columns.coerceAtLeast(MIN_COLUMNS), rows.coerceAtLeast(MIN_ROWS), transcriptRows,
+        object : TerminalSessionClient {},
+    )
+
+    val title: String? get() = emulator.title
+
+    fun addListener(listener: Listener) { listeners.addIfAbsent(listener) }
+    fun removeListener(listener: Listener) { listeners.remove(listener) }
+
+    /** Starts [newTransport] behind this screen. The previous transport must have exited. */
+    fun attach(newTransport: TerminalTransport) {
+        check(transport == null) { "a transport is still attached" }
+        val queue = OutputQueue()
+        transport = newTransport
+        output = queue
+        exitCode = null
+        val scheduled = AtomicBoolean()
+        val drain = object : Runnable {
+            override fun run() {
+                scheduled.set(false)
+                if (output !== queue) return
+                if (feed(queue)) {
+                    // Budget exhausted with output remaining: yield to input/rendering first.
+                    if (scheduled.compareAndSet(false, true)) main.post(this)
+                }
+            }
+        }
+        listeners.forEach { it.onStarted() }
+        newTransport.start(
+            emulator.mColumns, emulator.mRows,
+            onOutput = { bytes, length ->
+                queue.put(bytes, length)
+                if (scheduled.compareAndSet(false, true)) main.post(drain)
+            },
+            onExit = { code ->
+                queue.finish()
+                main.post {
+                    if (transport !== newTransport) return@post
+                    while (feed(queue)) { /* drain everything before reporting */ }
+                    transport = null
+                    output = null
+                    exitCode = code
+                    listeners.forEach { it.onExit(code) }
+                }
+            },
+        )
+    }
+
+    /** Feeds queued output into the emulator; returns true if more remains. */
+    private fun feed(queue: OutputQueue): Boolean {
+        val chunk = drainBuffer
+        val deadline = SystemClock.uptimeMillis() + FEED_BUDGET_MS
+        var any = false
+        var more = true
+        while (more) {
+            val n = queue.take(chunk)
+            if (n <= 0) { more = false; break }
+            emulator.append(chunk, n)
+            any = true
+            if (SystemClock.uptimeMillis() >= deadline) break
+        }
+        if (any) listeners.forEach { it.onScreenUpdated() }
+        return more && queue.available() > 0
+    }
+
+    private val drainBuffer = ByteArray(16 * 1024)
+
+    /** Sends raw bytes to the running program. */
+    fun write(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size) {
+        transport?.write(bytes, offset, length)
+    }
+
+    fun write(text: String) {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        write(bytes, 0, bytes.size)
+    }
+
+    /** Pastes text: strips ESC/C1 controls, maps newlines to CR, brackets it if the program enabled bracketed paste. */
+    fun paste(text: String) {
+        if (transport != null) emulator.paste(text)
+    }
+
+    /** Resizes the emulator and the program's window. */
+    fun resize(columns: Int, rows: Int) {
+        val c = columns.coerceAtLeast(MIN_COLUMNS)
+        val r = rows.coerceAtLeast(MIN_ROWS)
+        if (c == emulator.mColumns && r == emulator.mRows) return
+        emulator.resize(c, r)
+        transport?.resize(c, r)
+        listeners.forEach { it.onScreenUpdated() }
+    }
+
+    /** Shows an application notice on the screen (not sent to the program). */
+    fun printNotice(text: String) {
+        val bytes = text.replace("\n", "\r\n").toByteArray(Charsets.UTF_8)
+        emulator.append(bytes, bytes.size)
+        listeners.forEach { it.onScreenUpdated() }
+    }
+
+    /** Hangs up the running program, if any. Its exit is still reported to listeners. */
+    fun close() {
+        transport?.close()
+    }
+
+    /**
+     * Single-producer/single-consumer byte queue between the transport reader thread and
+     * the main thread. [put] blocks while full, which back-pressures a flooding program.
+     */
+    private class OutputQueue(capacity: Int = 256 * 1024) {
+        private val buffer = ByteArray(capacity)
+        private var head = 0
+        private var size = 0
+        private var finished = false
+        private val lock = Object()
+
+        fun put(src: ByteArray, length: Int) {
+            var off = 0
+            synchronized(lock) {
+                while (off < length) {
+                    while (size == buffer.size && !finished) lock.wait()
+                    if (finished) return
+                    val tail = (head + size) % buffer.size
+                    val n = minOf(length - off, buffer.size - size, buffer.size - tail)
+                    System.arraycopy(src, off, buffer, tail, n)
+                    size += n
+                    off += n
+                }
+            }
+        }
+
+        fun take(dst: ByteArray): Int = synchronized(lock) {
+            if (size == 0) return 0
+            val n = minOf(dst.size, size, buffer.size - head)
+            System.arraycopy(buffer, head, dst, 0, n)
+            head = (head + n) % buffer.size
+            size -= n
+            lock.notifyAll()
+            n
+        }
+
+        fun available(): Int = synchronized(lock) { size }
+
+        /** No more input is accepted, but what is queued stays readable. */
+        fun finish() = synchronized(lock) { finished = true; lock.notifyAll() }
+    }
+
+    companion object {
+        const val DEFAULT_TRANSCRIPT_ROWS = 5000
+        const val MIN_COLUMNS = 4
+        const val MIN_ROWS = 2
+        private const val FEED_BUDGET_MS = 12L
+    }
+}
