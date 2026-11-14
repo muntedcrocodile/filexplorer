@@ -60,6 +60,7 @@ class ManagedTreeCatalogSession private constructor(internal val managed:Managed
         require(limit in 1..64);java.util.Collections.unmodifiableList(inspections.keys.take(limit).map{it.snapshot()})}
     fun claim(actualCatalog:Any,claimTicket:Any,producer:PrivateArchiveTreeProducer,manifest:PrivateArchiveTreeManifest,
         aggregateMaxBytes:Long,retain:(ManagedTreeConsumer)->Unit):ManagedTreeConsumer {
+        producer.sourceWork?.claimAttempt()
         require(aggregateMaxBytes>0)
         val c=synchronized(namespace.member.gate.monitor){validate(actualCatalog);check(consumer==null && claimState==ClaimState.NEW && !frozenForDisposition)
             namespace.requireProducer(producer);producer.requireManifest(manifest);currentProduction(producer);check(producer.actualConsumer==null)
@@ -120,6 +121,7 @@ class ManagedTreeConsumer internal constructor(internal val session:ManagedTreeC
     private val readers=IdentityHashMap<ManagedTreeReadPermit,OwnedStrictRead?>()
     /** Original catalog has durably recorded this exact per-file readINTENT first. */
     fun readIntent(actualCatalog:Any,exactClaimTicket:Any,file:PrivateArchiveTreeFile,readIntentTicket:Any,cap:Long):ManagedTreeReadGrant {
+        producer.sourceWork?.readAttempt()
         require(cap>0)
         return synchronized(session.namespace.member.gate.monitor){
             session.validate(actualCatalog);require(exactClaimTicket===claimTicket && !frozen && !intents.containsKey(readIntentTicket))

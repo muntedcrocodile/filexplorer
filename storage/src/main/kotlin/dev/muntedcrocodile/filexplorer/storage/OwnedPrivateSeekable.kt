@@ -44,6 +44,23 @@ class OwnedPrivateSeekable internal constructor(private val producer: PrivateCon
     init { namespace.member.gate.retainSeek(this) } // BEFORE any scope/task/native slot.
     fun snapshot(): PrivateSeekSnapshot = synchronized(lock) { PrivateSeekSnapshot(id, state, bytes, reads, seeks, unsupported) }
     internal fun onOperationThread() = synchronized(lock) { operation?.thread === Thread.currentThread() || cleanupOperation?.thread === Thread.currentThread() }
+    private var treeSource:NativeTreeSourceWork?=null
+    private val treeSettlementLock=Mutex()
+    private var treeSettlement:Outcome<Unit>?=null
+    internal fun bindTreeSource(work:NativeTreeSourceWork){
+        require(namespace.member.gate===work.producer.namespace.member.gate && namespace.context===work.producer.namespace.context)
+        synchronized(namespace.member.gate.monitor){producer.validateSeek(this)}
+        synchronized(lock){check(treeSource==null&&scope==null&&!opened&&state==PrivateSeekState.OPENING);treeSource=work}
+    }
+    internal fun onTreeDataThread(work:NativeTreeSourceWork)=synchronized(lock){
+        treeSource===work&&operation?.thread===Thread.currentThread()&&operation?.job?.isActive==true&&!stopped&&state==PrivateSeekState.OPEN
+    }
+    internal fun acknowledgedTreeSettlement(work:NativeTreeSourceWork):Boolean=synchronized(lock){treeSource===work&&treeSettlement is Outcome.Success}
+    internal suspend fun settleTreeSource(work:NativeTreeSourceWork):Outcome<Unit> = treeSettlementLock.withLock{
+        synchronized(lock){require(treeSource===work);treeSettlement?.let{return@withLock it}}
+        val actual=producer.settleBorrowedSeekable(this)
+        synchronized(lock){treeSettlement=actual};actual
+    }
     private fun failed(message: String) = Failure(FailureCode.IO, message)
     private fun checkBounds() {
         if (stopped) throw CancellationException("Private codec operation aborted")

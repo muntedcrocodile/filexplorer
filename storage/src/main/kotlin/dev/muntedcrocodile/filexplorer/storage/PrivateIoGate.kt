@@ -59,6 +59,10 @@ class PrivateIoGate private constructor(private val opening: PrivateIoGateOpenin
     internal fun retainTreeDisposition(owner:ManagedTreeDisposition)=synchronized(monitor){usable();check(dispositions.size+managedDispositions.size+treeDispositions.size+metadataDispositions.size<32);treeDispositions[owner]=Unit}
     internal fun retireTreeDisposition(owner:ManagedTreeDisposition)=synchronized(monitor){treeDispositions.remove(owner);Unit}
     private val managedDispositions = java.util.IdentityHashMap<ManagedInputDisposition, Unit>()
+    private val treeSourceWorks=java.util.IdentityHashMap<NativeTreeSourceWork,Unit>()
+    internal fun retainTreeSourceWork(actual:NativeTreeSourceWork)=synchronized(monitor){usable();check(treeSourceWorks.size<1);treeSourceWorks[actual]=Unit}
+    internal fun retireTreeSourceWork(actual:NativeTreeSourceWork)=synchronized(monitor){check(actual.rootMayRetire());check(treeSourceWorks.remove(actual)!=null);Unit}
+    fun inspectTreeSourceWorks():List<NativeTreeSourceWorkSnapshot> = synchronized(monitor){treeSourceWorks.keys.toList()}.map{it.snapshot()}
     private val seekActors = java.util.IdentityHashMap<OwnedPrivateSeekable, Unit>()
     internal fun retainDisposition(owner: PrivateContentDisposition) = synchronized(monitor) { usable(); check(dispositions.size + managedDispositions.size + treeDispositions.size + metadataDispositions.size < 32); dispositions[owner] = Unit }
     internal fun retireDisposition(owner: PrivateContentDisposition) = synchronized(monitor) { dispositions.remove(owner); Unit }
@@ -66,11 +70,15 @@ class PrivateIoGate private constructor(private val opening: PrivateIoGateOpenin
     internal fun retireManagedDisposition(owner: ManagedInputDisposition) = synchronized(monitor) { managedDispositions.remove(owner); Unit }
     internal fun retainSeek(owner: OwnedPrivateSeekable) = synchronized(monitor) { usable(); check(seekActors.size < 32); seekActors[owner] = Unit }
     internal fun retireSeek(owner: OwnedPrivateSeekable) = synchronized(monitor) { seekActors.remove(owner); Unit }
-    internal fun onSeekThread(): Boolean = synchronized(monitor) { nativeLocal?.onThread()==true || seekActors.keys.any { it.onOperationThread() } || treeDispositions.keys.any{it.onOperationThread()} || metadataDispositions.keys.any{it.onOperationThread()} }
+    internal fun onSeekThread(): Boolean = synchronized(monitor) { nativeLocal?.onThread()==true || treeSourceWorks.keys.any{it.onOperationThread()} || seekActors.keys.any { it.onOperationThread() } || treeDispositions.keys.any{it.onOperationThread()} || metadataDispositions.keys.any{it.onOperationThread()} }
     internal suspend fun closeSeekActors(): Outcome<Unit> {
         // Refuse new factories/actors/FD reservations BEFORE snapshotting actual
         // children. A child must not slip between that snapshot and root closure.
         synchronized(monitor) { if (phase == PrivateIoGatePhase.DENY_ALL) phase = PrivateIoGatePhase.CLOSING }
+        for(work in synchronized(monitor){treeSourceWorks.keys.toList()}){
+            if(work.closeAndJoin() is Outcome.Failed||!work.rootMayRetire())return Outcome.Failed(Failure(FailureCode.IO,"Actual tree source work/namespace retained"))
+            synchronized(monitor){treeSourceWorks.remove(work)}
+        }
         nativeLocal?.let{if(it.closeAndJoin() is Outcome.Failed){synchronized(monitor){failedClose()};return Outcome.Failed(Failure(FailureCode.IO,"Actual Local work remains unconfirmed"))}}
         for(owner in synchronized(monitor){metadataDispositions.keys.toList()})if(owner.closeAndJoin() is Outcome.Failed){synchronized(monitor){failedClose()};return Outcome.Failed(Failure(FailureCode.IO,"Actual metadata disposition remains unconfirmed"))}
         for(owner in synchronized(monitor){treeDispositions.keys.toList()})if(owner.closeAndJoin() is Outcome.Failed){synchronized(monitor){failedClose()};return Outcome.Failed(Failure(FailureCode.IO,"Actual TREE disposition remains unconfirmed"))}
