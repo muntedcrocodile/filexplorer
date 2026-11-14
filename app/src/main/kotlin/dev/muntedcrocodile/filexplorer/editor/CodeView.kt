@@ -42,7 +42,11 @@ internal class SyntaxLanguage(private val syntax: Syntax) : Language {
         override fun getInitialState() = 0
         override fun stateEquals(state: Int?, another: Int?) = state == another
         override fun tokenizeLine(line: CharSequence, state: Int, lineIndex: Int): LineTokenizeResult<Int, Token> {
-            val r = syntax.tokenize(line, state)
+            // Highlighting is cosmetic: any failure shows the line unhighlighted instead of crashing.
+            val r = try { syntax.tokenize(line, state) } catch (e: Throwable) {
+                android.util.Log.w("FXEditor", "Highlighter failed: ${e.javaClass.simpleName}")
+                return LineTokenizeResult(state, emptyList())
+            }
             return LineTokenizeResult(r.endState, r.tokens)
         }
 

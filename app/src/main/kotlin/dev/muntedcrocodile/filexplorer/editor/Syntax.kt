@@ -521,6 +521,6 @@ private class Lexer(val s: Syntax, val line: CharSequence, startState: Int) {
         const val ST_FENCE = 7
         /** ST_MULTI + index into [Syntax.multiline]. */
         const val ST_MULTI = 16
-        private val CHAR_LITERAL = Regex("""'(\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}}|.)|[^'\\])'""")
+        private val CHAR_LITERAL = Regex("""'(\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\}|.)|[^'\\])'""")
     }
 }

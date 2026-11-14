@@ -113,9 +113,10 @@ JNIEXPORT jintArray JNICALL JNI(spawn)(JNIEnv *env, jclass cls, jstring jpath, j
             if (in < 0 || out < 0 || dup2(in, 3) != 3 || dup2(out, 4) != 4) _exit(124);
             keep = 5;
         }
-        if (syscall(__NR_close_range, (unsigned)keep, ~0U, 0) != 0) {
-            for (rlim_t fd = (rlim_t)keep; fd < max_fd; fd++) close((int)fd);
-        }
+        /* Close inherited descriptors with a bounded loop. close_range(keep, ~0U) is avoided:
+         * some vendor 4.9 kernels carry a backport that walks the whole 32-bit range inside a
+         * single uninterruptible syscall, spinning forever and ignoring SIGKILL. */
+        for (rlim_t fd = (rlim_t)keep; fd < max_fd; fd++) close((int)fd);
         if (chdir(cwd) != 0 && chdir("/") != 0) _exit(125);
         execve(path, argv, envp);
         _exit(127);

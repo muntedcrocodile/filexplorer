@@ -118,10 +118,16 @@ private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
         }
         if (open) {
             if (j.results.isEmpty()) Text("No item results yet", color = Fx.muted, fontSize = 10.sp)
+            val clipboard = LocalContext.current.getSystemService(android.content.ClipboardManager::class.java)
             j.results.takeLast(500).forEach { r ->
                 val c = when (r.outcome) { ItemOutcome.DONE -> Fx.accent; ItemOutcome.SKIPPED -> Fx.warn; ItemOutcome.FAILED -> Fx.danger }
-                Text("${r.outcome.name.lowercase()}  ${r.name}" + (r.message?.let { "\n    $it" } ?: ""), color = c, fontSize = 10.sp)
+                Text("${r.outcome.name.lowercase()}  ${r.name}" + (r.message?.let { "\n    $it" } ?: ""), color = c, fontSize = 10.sp,
+                    modifier = Modifier.clickable {
+                        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("result", r.message ?: r.name))
+                        AppState.show("Copied")
+                    })
             }
+            if (j.results.isNotEmpty()) Text("Tap a result to copy it", color = Fx.muted, fontSize = 9.sp)
             if (j.status.finished) Row(Modifier.padding(top = 4.dp)) { BarButton("Remove") { JobManager.remove(j.id) } }
         } else if (j.results.isNotEmpty()) {
             Text("Tap for ${j.results.size} item result(s)", color = Fx.muted, fontSize = 9.sp)

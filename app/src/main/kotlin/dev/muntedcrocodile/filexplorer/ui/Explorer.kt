@@ -233,7 +233,7 @@ private fun StatusLine(dir: dev.muntedcrocodile.filexplorer.workspace.DirState?,
     val parts = buildList {
         add("$shown shown")
         if (dir.entries.size != shown) add("${dir.entries.size - shown} hidden")
-        dir.totalBlocks?.let { add("total ${it / 2}K") } // ls reports 1K blocks
+        dir.totalBlocks?.let { add("${Format.size(it * 512, s.sizeFormat)} allocated") }
         if (!dir.complete) add("partial listing")
         dir.note?.let { add(it) }
         if (dir.loadedAt > 0) add("listed " + Strftime.format(dir.loadedAt, "%H:%M:%S", s.utc))
@@ -315,7 +315,7 @@ private fun EntryRow(tabId: String, e: Entry, s: ViewSettings, selected: Boolean
                 Text(visibleName(e.name) + if (e.isDirectory) "/" else "", color = nameColor, fontSize = 12.sp,
                     fontWeight = if (e.isDirectory) FontWeight.SemiBold else FontWeight.Normal, modifier = Modifier.weight(1f))
                 if (Field.SIZE in s.fields && !e.isDirectory) {
-                    Text(Format.size(e.size, s.sizeFormat), color = Fx.fg, fontSize = 11.sp, textAlign = TextAlign.End)
+                    Text(Format.size(e.size, s.sizeFormat), color = Fx.fg, fontSize = 11.sp, textAlign = TextAlign.End, modifier = Modifier.padding(start = 8.dp))
                 }
             }
             val meta = buildList {
@@ -326,7 +326,7 @@ private fun EntryRow(tabId: String, e: Entry, s: ViewSettings, selected: Boolean
                 if (Field.MODIFIED in s.fields) add(Strftime.format(e.modified, s.timeFormat, s.utc))
                 if (Field.TARGET in s.fields && e.linkTarget != null) add("→ " + visibleName(e.linkTarget) + if (e.targetType == null) " (broken)" else "")
             }
-            if (meta.isNotEmpty()) Text(meta.joinToString("  "), color = Fx.muted, fontSize = 10.sp, lineHeight = 13.sp)
+            if (meta.isNotEmpty()) Text(meta.joinToString("  ") { it.replace(' ', '\u00A0') }, color = Fx.muted, fontSize = 10.sp, lineHeight = 13.sp)
         }
         Box(Modifier.size(28.dp).clickable { AppState.dialog = DialogRequest.Details(e, tabId) }
             .semantics { contentDescription = "Details and actions for ${e.name}" }, contentAlignment = Alignment.Center) {
@@ -346,6 +346,7 @@ private fun SelectionBar(tabId: String, items: List<Entry>, dir: Location) {
             BarButton("Extract…") {
                 AppState.dialog = DialogRequest.Extract(Location.Archive(dir.container, ""), Integration.parentOrNull(dir.container) ?: Workspace.home,
                     items.map { (it.location as Location.Archive).path })
+                AppState.clearSelection(tabId)
             }
             BarButton("Copy") { AppState.dialog = DialogRequest.Transfer(items, false, tabId) }
         } else {
@@ -364,7 +365,7 @@ private fun SelectionBar(tabId: String, items: List<Entry>, dir: Location) {
                 item("Owner (chown)…") { AppState.dialog = DialogRequest.Chown(items, tabId) }()
                 if (items.size == 1) item("Create symbolic link to this…") { AppState.dialog = DialogRequest.Link(items[0], false, tabId) }()
                 if (items.size == 1 && !items[0].isDirectory) item("Create hard link to this…") { AppState.dialog = DialogRequest.Link(items[0], true, tabId) }()
-                item("Compress…") { AppState.dialog = DialogRequest.Compress(items, dir, tabId) }()
+                item("Compress…") { AppState.dialog = DialogRequest.Compress(items, dir, tabId); AppState.clearSelection(tabId) }()
                 item("Share…") { Integration.share(context, items) }()
                 item("Select all") { AppState.selection[tabId] = Workspace.dirs.value[tabId]?.entries.orEmpty().map { it.location }.toSet() }()
             }

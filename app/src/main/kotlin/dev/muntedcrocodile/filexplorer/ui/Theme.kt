@@ -53,6 +53,10 @@ private val typography = Typography().let { t ->
 @Composable
 fun FxTheme(content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = scheme, typography = typography) {
-        CompositionLocalProvider(LocalTextSelectionColors provides TextSelectionColors(Fx.focus, Fx.selection), content = content)
+        CompositionLocalProvider(
+            LocalTextSelectionColors provides TextSelectionColors(Fx.focus, Fx.selection),
+            androidx.compose.material3.LocalContentColor provides Fx.fg,
+            content = content,
+        )
     }
 }

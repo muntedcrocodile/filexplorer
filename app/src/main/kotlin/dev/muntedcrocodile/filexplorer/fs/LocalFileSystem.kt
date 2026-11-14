@@ -27,7 +27,9 @@ object LocalFileSystem : FileSystem {
         val isDir = OsConstants.S_ISDIR(st.st_mode) || (OsConstants.S_ISLNK(st.st_mode) && runCatching { OsConstants.S_ISDIR(Os.stat(p).st_mode) }.getOrDefault(false))
         if (!isDir) throw FsException(FsError.NOT_DIRECTORY, "Not a directory: $p")
         val names = File(p).list()
-            ?: throw FsException(if (Os.access(p, OsConstants.R_OK).not()) FsError.ACCESS_DENIED else FsError.IO, "Cannot read directory $p")
+            ?: throw if (runCatching { Os.access(p, OsConstants.R_OK) }.getOrDefault(false))
+                FsException(FsError.IO, "Cannot read directory $p")
+                else FsException(FsError.ACCESS_DENIED, "Android does not allow this app to list $p")
         var failures = 0
         val entries = names.mapNotNull { name ->
             try { entry(Location.Local(joinPath(p, name)), name) } catch (e: FsException) { failures++; null }
@@ -221,7 +223,16 @@ object LocalFileSystem : FileSystem {
             OsConstants.ENOSYS, OsConstants.EOPNOTSUPP, OsConstants.EXDEV -> FsError.UNSUPPORTED
             else -> FsError.IO
         }
-        val reason = runCatching { android.system.Os.strerror(e.errno) }.getOrDefault(e.message ?: "error")
+        val reason = when (kind) {
+            FsError.ACCESS_DENIED -> if (e.errno == OsConstants.EROFS) "Read-only filesystem" else "Permission denied"
+            FsError.NOT_FOUND -> "Not found"
+            FsError.EXISTS -> "Already exists"
+            FsError.NOT_EMPTY -> "Folder is not empty"
+            FsError.NOT_DIRECTORY -> "Not a folder"
+            FsError.IS_DIRECTORY -> "Is a folder"
+            FsError.UNSUPPORTED -> "Not supported here"
+            else -> runCatching { android.system.Os.strerror(e.errno) }.getOrDefault(e.message ?: "error")
+        }
         return FsException(kind, "$reason: $p", e)
     }
 

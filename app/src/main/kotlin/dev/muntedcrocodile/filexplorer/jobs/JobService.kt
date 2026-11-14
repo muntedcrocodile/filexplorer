@@ -17,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.sample
 import kotlinx.coroutines.launch
 
 /** Keeps the process in the foreground while file jobs run, with a progress notification. */
@@ -35,7 +36,9 @@ class JobService : Service() {
             Log.w("FXJobs", "Foreground start refused: ${e.javaClass.simpleName}")
         }
         scope.launch {
-            JobManager.jobs.collectLatest { jobs ->
+            // Android rate-limits notification updates; one per second is plenty.
+            @OptIn(kotlinx.coroutines.FlowPreview::class)
+            JobManager.jobs.sample(1000).collectLatest { jobs ->
                 val active = jobs.filter { !it.status.finished }
                 if (active.isEmpty()) {
                     stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(); return@collectLatest

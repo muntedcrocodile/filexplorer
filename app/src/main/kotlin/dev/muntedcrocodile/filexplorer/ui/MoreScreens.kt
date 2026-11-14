@@ -132,7 +132,9 @@ fun SearchScreen(root: Location, tabId: String, onClose: () -> Unit) {
 
     Column(Modifier.fillMaxSize().background(Fx.bg)) {
         OverlayHeader("Search", { job?.cancel(); onClose() })
-        Column(Modifier.padding(horizontal = 8.dp).verticalScroll(rememberScrollState()).weight(1f, fill = false)) {
+        LazyColumn(Modifier.weight(1f)) {
+          item(key = "form") {
+          Column(Modifier.padding(horizontal = 8.dp)) {
             Text("In ${root.display} (recursive; links and archives are not followed)", color = Fx.muted, fontSize = 10.sp)
             OutlinedTextField(pattern, { pattern = it }, singleLine = true, label = { Text("Name") }, modifier = Modifier.fillMaxWidth())
             FlowRow(verticalArrangement = Arrangement.Center) {
@@ -154,10 +156,12 @@ fun SearchScreen(root: Location, tabId: String, onClose: () -> Unit) {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(vertical = 4.dp)) {
                 if (running) BarButton("Stop", Fx.danger) { job?.cancel() } else BarButton("Search") { start() }
             }
-        }
-        status?.let { Text(it, color = Fx.muted, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 8.dp)) }
-        if (running) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Fx.accent, trackColor = Fx.panel2)
-        LazyColumn(Modifier.weight(1f)) {
+          }
+          }
+          item(key = "status") {
+            status?.let { Text(it, color = Fx.muted, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 8.dp)) }
+            if (running) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Fx.accent, trackColor = Fx.panel2)
+          }
             items(results) { m ->
                 Column(Modifier.fillMaxWidth().clickable {
                     val parent = Integration.parentOrNull(m.entry.location)
@@ -207,7 +211,7 @@ fun LocationsScreen(onClose: () -> Unit) {
         OverlayHeader("Locations & access", onClose)
         Column(Modifier.verticalScroll(rememberScrollState()).padding(10.dp)) {
             SectionTitle("Storage access")
-            Text(if (allFiles) "All-files access: granted. Android still hides other apps' private data, and on GrapheneOS Storage Scopes may limit what is visible."
+            Text(if (allFiles) "All-files access: granted. Android still hides other apps' private data and some system folders; on GrapheneOS, Storage Scopes can also limit what is visible."
                 else "All-files access: not granted. Shared storage will only show what Android allows without it.",
                 color = if (allFiles) Fx.fg else Fx.warn, fontSize = 11.sp)
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(vertical = 4.dp)) {

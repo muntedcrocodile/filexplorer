@@ -57,8 +57,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** Runs a quick filesystem action on IO, then refreshes and reports errors as a toast. */
+private val actionScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Main)
+
+/**
+ * Runs a quick filesystem action on IO, then refreshes and reports the result. Uses an app-level
+ * scope: the dialog that started the action is already gone, and its scope is cancelled with it.
+ */
+@Suppress("UNUSED_PARAMETER")
 fun quick(scope: kotlinx.coroutines.CoroutineScope, refresh: Location?, success: String? = null, block: () -> Unit) {
-    scope.launch {
+    actionScope.launch {
         val error = withContext(Dispatchers.IO) { try { block(); null } catch (e: FsException) { e.userMessage } catch (e: Exception) { e.message ?: e.javaClass.simpleName } }
         Workspace.refreshShowing(refresh)
         AppState.show(error ?: success ?: return@launch)
@@ -382,9 +389,14 @@ private fun LinkDialog(req: DialogRequest.Link, close: () -> Unit) {
     val dir = Integration.parentOrNull(req.target.location) ?: req.target.location
     var name by remember { mutableStateOf(req.target.name + if (req.hard) ".link" else ".symlink") }
     var target by remember { mutableStateOf((req.target.location as? Location.Local)?.path ?: req.target.name) }
+    val caps by produceState<dev.muntedcrocodile.filexplorer.fs.Capabilities?>(null) {
+        value = withContext(Dispatchers.IO) { runCatching { FileSystems.of(dir).capabilities(dir) }.getOrNull() }
+    }
+    val supported = caps?.let { if (req.hard) it.hardlink else it.symlink } != false
     AlertDialog(onDismissRequest = close, title = { Text(if (req.hard) "Create hard link" else "Create symbolic link", fontSize = 14.sp) },
         text = {
             Column {
+                if (!supported) Text("This location cannot store ${if (req.hard) "hard" else "symbolic"} links. ${caps?.note ?: ""}", color = Fx.warn, fontSize = 11.sp)
                 Text("In ${dir.display}", fontSize = 10.sp, color = Fx.muted)
                 OutlinedTextField(name, { name = it }, singleLine = true, label = { Text("Link name") })
                 if (!req.hard) OutlinedTextField(target, { target = it }, singleLine = true, label = { Text("Target (stored as typed)") })
@@ -397,7 +409,7 @@ private fun LinkDialog(req: DialogRequest.Link, close: () -> Unit) {
                     val fs = FileSystems.of(dir)
                     if (req.hard) fs.createHardLink(dir, name, req.target.location) else fs.createSymlink(dir, name, target)
                 }
-            }, enabled = name.isNotEmpty()) { Text("Create") }
+            }, enabled = name.isNotEmpty() && supported) { Text("Create") }
         },
         dismissButton = { TextButton(close) { Text("Cancel") } })
 }

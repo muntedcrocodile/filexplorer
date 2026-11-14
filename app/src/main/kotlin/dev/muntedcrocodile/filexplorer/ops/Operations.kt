@@ -407,6 +407,7 @@ object ChecksumJob : JobKind {
                 val hash = fs.openInput(t).use { Transfer.hash(it, algorithm, ctx) { b -> ctx.progress(base + b, total, i, targets.size, t.name) } }
                 base += e.size ?: 0
                 ctx.result(ItemResult(t.display, ItemOutcome.DONE, "$algorithm ${Transfer.hex(hash)}"))
+                ctx.progress(base, total, i + 1, targets.size, null)
             } catch (e: FsException) {
                 ctx.result(ItemResult(t.display, ItemOutcome.FAILED, e.userMessage))
             }

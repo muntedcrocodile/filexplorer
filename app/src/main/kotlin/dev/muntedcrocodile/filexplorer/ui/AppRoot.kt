@@ -68,7 +68,7 @@ fun AppRoot() {
     }
 
     Box(Modifier.fillMaxSize().background(Fx.bg).safeDrawingPadding()) {
-        ModalNavigationDrawer(drawerState = drawer, gesturesEnabled = overlay == null, drawerContent = {
+        if (overlay == null) ModalNavigationDrawer(drawerState = drawer, drawerContent = {
             ModalDrawerSheet(drawerContainerColor = Fx.panel, modifier = Modifier.width(300.dp)) {
                 TabsDrawer(onDone = { scope.launch { drawer.close() } })
             }

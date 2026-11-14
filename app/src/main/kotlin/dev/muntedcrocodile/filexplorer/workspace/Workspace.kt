@@ -213,9 +213,9 @@ object Workspace {
                 s.copy(tabs = listOf(t), active = t.id, split = null)
             } else {
                 val idx = s.tabs.indexOfFirst { it.id == id }
-                s.copy(tabs = remaining,
-                    active = if (s.active == id) remaining[(idx - 1).coerceAtLeast(0).coerceAtMost(remaining.size - 1)].id else s.active,
-                    split = if (s.split == id) null else s.split)
+                val active = if (s.active == id) remaining[(idx - 1).coerceAtLeast(0).coerceAtMost(remaining.size - 1)].id else s.active
+                val split = s.split.takeIf { it != id && it != active }
+                s.copy(tabs = remaining, active = active, split = split)
             }
         }
         _dirs.update { it - id }
