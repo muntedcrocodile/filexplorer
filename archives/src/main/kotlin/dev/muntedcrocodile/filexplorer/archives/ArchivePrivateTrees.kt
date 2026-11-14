@@ -122,6 +122,7 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
     private var sourceDetachFailure:Failure?=null
     private var dispositionFailure:Failure?=null
     private var verifiedDisposition:ManagedTreeDisposition?=null
+    private var verifiedIncompleteDisposition:NativeIncompleteTreeDisposition?=null
     private var incompleteAttempted=false;private var incompleteStopRequested=false
     private var incompleteOpening:NativeIncompleteTreeOpening?=null
     private var incompleteProof:ArchiveIncompleteTreeProof?=null
@@ -269,7 +270,7 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
         else Outcome.Failed(Failure(FailureCode.CONFLICT,"Foreign or unconfirmed tree source settlement"))
     }
     internal fun positivelyDisposed()=synchronized(lock){phase==ArchiveTreePhase.DISPOSED}
-    internal fun metadataRetired()=synchronized(lock){check(verifiedDisposition!=null&&resourcesJoined);phase=ArchiveTreePhase.DISPOSED}
+    internal fun metadataRetired()=synchronized(lock){check((verifiedDisposition!=null||verifiedIncompleteDisposition!=null)&&resourcesJoined);phase=ArchiveTreePhase.DISPOSED}
     internal fun metadataPublicationFailed()=synchronized(lock){
         dispositionFailure=Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original tree disposition publication remains held")
         phase=ArchiveTreePhase.ATTENTION
@@ -481,6 +482,35 @@ class ArchivePrivateTreeStage internal constructor(private val namespace:Private
                 val failed=Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original tree disposition publication remains held")
                 synchronized(lock){dispositionFailure=failed}
                 attention("Original tree disposition publication remains held")
+            }
+        }}}
+    }
+    /** Physical original owner/index/quota only. Root MUST call solely from the
+     * original Engine-issued post-durable INCOMPLETE_DISPOSED retirement event,
+     * after verifying SAME event/admission. A bare Native actor proves no commit. */
+    suspend fun acknowledgeIncompleteDisposition(actual:NativeIncompleteTreeDisposition):Outcome<Unit>{
+        retirementRefusal()?.let{return it}
+        val proof=synchronized(lock){incompleteProof?.takeIf{it.belongsTo(this)&&it.work===nativeWork&&manifest==null}}
+            ?:return Outcome.Failed(Failure(FailureCode.CONFLICT,"Original incomplete proof is not retained"))
+        val initial=proof.work.verifyIncompleteDisposition(actual)
+        if(initial is Outcome.Failed)return initial // Known foreign/pending actor must not poison original custody.
+        return withContext(NonCancellable){withContext(Dispatchers.IO){closure.withLock{
+            synchronized(lock){dispositionFailure}?.let{return@withLock Outcome.Failed(it)}
+            if(positivelyDisposed())return@withLock if(synchronized(lock){verifiedIncompleteDisposition===actual})Outcome.Success(Unit)
+                else Outcome.Failed(Failure(FailureCode.CONFLICT,"Foreign original incomplete disposition"))
+            try{
+                requestStop(true)
+                joinNativeWork().required()
+                for(loan in synchronized(lock){loans.toList()})closeLoan(loan).required()
+                for(writer in synchronized(lock){writers.toList()})closeWriter(writer).required()
+                proof.work.verifyIncompleteDisposition(actual).required()
+                synchronized(lock){resourcesJoined=true;verifiedIncompleteDisposition=actual}
+                disposed(this@ArchivePrivateTreeStage)
+                Outcome.Success(Unit)
+            }catch(_:Throwable){
+                val failed=Failure(FailureCode.AMBIGUOUS_OUTCOME,"Original incomplete disposition publication remains held")
+                synchronized(lock){dispositionFailure=failed}
+                attention("Original incomplete disposition publication remains held")
             }
         }}}
     }

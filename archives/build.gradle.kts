@@ -20,6 +20,7 @@ dependencies {
  implementation(libs.archive.zip4j)
  implementation(libs.archive.xz)
  testImplementation(libs.junit)
+ testImplementation(project(":jobs"))
 }
 tasks.register("resolveArchivesDependencies") {
  doLast { configurations.filter { it.isCanBeResolved && (it.name.endsWith("CompileClasspath") || it.name.endsWith("RuntimeClasspath")) }.forEach { it.incoming.resolutionResult.allComponents { } } }

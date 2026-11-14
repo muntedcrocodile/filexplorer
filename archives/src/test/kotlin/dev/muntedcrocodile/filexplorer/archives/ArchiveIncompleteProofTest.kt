@@ -15,14 +15,14 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 internal class ArchiveIncompleteProofFixture(val limits:ArchiveLimits=ArchiveLimits(),corrupt:Boolean=true,
-    onManifest:(ArchivePrivateTreeStage)->Unit={}){
+    onManifest:(ArchivePrivateTreeStage)->Unit={},includeEngine:Boolean=false){
     val data=byteArrayOf(3,5,8,13)
     val bytes=ByteArrayOutputStream().also{out->ZipOutputStream(out).use{z->
         z.putNextEntry(ZipEntry("file").apply{method=ZipEntry.STORED;size=4;compressedSize=4;crc=CRC32().also{it.update(data)}.value})
         z.write(data);z.closeEntry()
     }}.toByteArray().also{array->val b=ByteBuffer.wrap(array).order(ByteOrder.LITTLE_ENDIAN)
         val at=array.indices.first{it+4<array.size&&b.getInt(it)==0x02014b50};if(corrupt)b.putInt(at+16,b.getInt(at+16) xor 1)}
-    val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true)
+    val f=ArchiveSourcesTest().Fixture(bytes,includeTree=true,includeEngine=includeEngine)
     var p:PrivateArchiveTreeProducer?=null;var stage:ArchivePrivateTreeStage?=null
     val trees=f.nativeTrees({},onProducerCaptured={_,actual->p=actual},onManifestCaptured={s,_,_,_->onManifest(s)})
     lateinit var session:ArchiveSession

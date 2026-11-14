@@ -17,7 +17,7 @@ import java.time.Instant
 class ArchiveSourcesTest {
     private fun <T> Outcome<T>.ok():T=when(this){is Outcome.Success->value;is Outcome.Failed->error("Fixture ${failure.code}")}
     internal inner class Fixture(bytes:ByteArray,val badRead:Boolean=false,val failClose:Boolean=false,
-        includeTree:Boolean=false,includeTreeCatalog:Boolean=false,fixtureParent:java.nio.file.Path?=null,producerCaptured:(ArchivePrivateArtifact,PrivateContentProducer)->Unit={_,_->}){
+        includeTree:Boolean=false,includeTreeCatalog:Boolean=false,includeEngine:Boolean=false,fixtureParent:java.nio.file.Path?=null,producerCaptured:(ArchivePrivateArtifact,PrivateContentProducer)->Unit={_,_->}){
         val root=fixtureParent?.let{Files.createTempDirectory(it,"archive-source-native-")}
             ?:Files.createTempDirectory("archive-source-native-")
         val input=root.resolve("external")
@@ -37,12 +37,13 @@ class ArchiveSourcesTest {
         // Models the private catalog postcommit sink ONLY. It is not an Engine,
         // durable journal image, schema13 admission or job retirement event.
         val treeCatalogIdentity=Any()
-        val treeCatalog=if(includeTreeCatalog||includeTree)run{
+        val treeCatalog=if((includeTreeCatalog||includeTree)&&!includeEngine)run{
             val ns=checkNotNull(treeNamespace);val child=member.child("tree-journal",true){}
             val owner=child.claimFile(".filexplorer:owner",PrivateIoFilePurpose.OWNER_LOCK){};val store=Any()
             val managed=ManagedContentCatalogSession.open(child,child.bindStore(owner,store),store,treeCatalogIdentity,context){}
             ManagedTreeCatalogSession.open(managed,treeCatalogIdentity,ns){}
         }else null
+        val engineMember=if(includeEngine)member.child("actual-engine",true){}else null
         val router=LocalPrivateReadRouter.create(gate,context).also{r->namespaces.forEach(r::register);r.register(sourceNamespace);treeNamespace?.let(r::register)}
         val captures=ArrayList<Pair<ArchivePrivateArtifact,PrivateContentProducer>>()
         val pool=ArchivePrivateContents.open(namespaces,{},onProducerCaptured={a,p->captures+=a to p;producerCaptured(a,p)},maxCacheBytes=1024*1024)
