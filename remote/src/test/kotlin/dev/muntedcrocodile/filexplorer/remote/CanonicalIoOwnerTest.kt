@@ -372,28 +372,58 @@ class CanonicalIoOwnerTest {
     @Test fun actualResourceCallbackCapturesBeforeAwaitAndUnfulfilledClaimNeverRetires() = runBlocking<Unit> {
         val registry = OwnedIoRegistry("canonical-test"); val owners = CanonicalIoOwners("canonical-test", registry)
         val owner = owners.reserve(request()).ok(); val path = Files.createTempFile("canonical-capture", ".private")
-        val captured = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>()
+        val captured = CompletableDeferred<Unit>(); val cancelled = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>()
+        val closes = AtomicInteger()
         var actual: FileChannel? = null
+        var actualJob: Job? = null
+        var caller: Deferred<Result<Unit>>? = null
+        var retiring: Deferred<Outcome<CanonicalIoRetirement>>? = null
         try {
-            val caller = async { runCatching { owner.call {
-                val slot = claim<FileChannel>({ it.close() })
+            caller = async { runCatching { owner.call {
+                val slot = claim<FileChannel>({ check(closes.incrementAndGet() == 1); it.close() })
                 // This callback occurs in actual producer IO, BEFORE its awaited result.
                 withContext(Dispatchers.IO) {
                     actual = slot.capture(FileChannel.open(path, StandardOpenOption.READ))
-                    captured.complete(Unit); release.await()
+                    actualJob = currentCoroutineContext()[Job]
+                    captured.complete(Unit)
+                    try { awaitCancellation() }
+                    finally { withContext(NonCancellable) {
+                        // Retirement really cancels this producer. Keep its SAME
+                        // finalizer live until an explicit release, rather than
+                        // assume a cancellable await survives cancellation/yield.
+                        cancelled.complete(Unit); release.await()
+                    } }
                 }
             } } }
             withTimeout(3000) { captured.await() }
             assertEquals(1, owners.inspectCanonicalIo(10).ok().entries.single().resources)
             assertTrue(actual!!.isOpen); assertFalse(caller.isCompleted)
-            val retiring = async { owners.retire(owner) }; yield(); assertFalse(retiring.isCompleted)
-            release.complete(Unit); withTimeout(3000) { assertTrue(caller.await().isFailure); retiring.await().ok() }
-            assertFalse(actual!!.isOpen)
+            retiring = async { owners.retire(owner) }
+            withTimeout(3000) { cancelled.await() }
+            assertTrue(actualJob!!.isCancelled); assertFalse(actualJob!!.isCompleted)
+            assertFalse(retiring.isCompleted); assertFalse(caller.isCompleted)
+            val pending = owners.inspectCanonicalIo(10).ok().entries.single()
+            assertTrue(pending.actualTaskUnsettled); assertEquals(1, pending.resources)
+            assertTrue(actual!!.isOpen); assertEquals(0, closes.get())
+            assertEquals(1, registry.inspectOwnedIo(10).ok().entries.size)
+            release.complete(Unit)
+            withTimeout(3000) {
+                val failure = caller.await().exceptionOrNull()
+                assertTrue(failure is CancellationException); assertFalse(failure is TimeoutCancellationException)
+                retiring.await().ok()
+            }
+            assertFalse(actual!!.isOpen); assertEquals(1, closes.get())
+            assertTrue(registry.inspectOwnedIo(10).ok().entries.isEmpty())
             val unfulfilled = owners.reserve(request()).ok()
             try { unfulfilled.call { claim<FileChannel>({ it.close() }); Unit }; fail() } catch (_: CanonicalIoException) { }
             assertTrue(owners.retire(unfulfilled) is Outcome.Failed)
             assertEquals(ObservedReadState.CLOSE_FAILED, owners.inspectCanonicalIo(10).ok().entries.single().phase)
-        } finally { release.complete(Unit); actual?.close(); Files.delete(path) }
+            assertEquals(1, registry.inspectOwnedIo(10).ok().entries.size)
+        } finally {
+            release.complete(Unit)
+            withContext(NonCancellable) { caller?.join(); retiring?.join() }
+            actual?.close(); Files.delete(path)
+        }
     }
 
     @Test fun swallowedAcquisitionFailureCannotReturnHealthyProducerSuccess() = runBlocking<Unit> {
