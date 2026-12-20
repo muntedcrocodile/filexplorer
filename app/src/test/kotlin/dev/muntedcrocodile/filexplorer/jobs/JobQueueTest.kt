@@ -24,13 +24,14 @@ import java.io.File
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class JobQueueTest {
     @get:Rule val temp = TemporaryFolder()
-    private val owner = Executors.newSingleThreadExecutor()
+    private val owner = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, LinkedBlockingQueue())
     private val starts = Channel<ForegroundSession>(Channel.UNLIMITED)
     private val stops = Channel<ForegroundSession>(Channel.UNLIMITED)
     private val foreground = object : JobForeground {
@@ -367,11 +368,25 @@ class JobQueueTest {
             assertTrue(q.await(id, JobStatus.FAILED).error!!.contains("older checkpoint"))
             assertEquals(JobStatus.QUEUED, disk(id).snapshot.status)
             val runs = AtomicInteger()
-            val restarted = queue(name = "ops.delete") { runs.incrementAndGet() }
+            val writes = AtomicInteger()
+            val readOnly = object : JobJournal(temp.root) {
+                var writable = false
+                override fun write(record: JobRecord) {
+                    writes.incrementAndGet()
+                    if (!writable) throw IOException("Read-only disk")
+                    super.write(record)
+                }
+            }
+            val restarted = queue(readOnly, "ops.delete") { runs.incrementAndGet() }
             restarted.loaded.first { it }
-            assertTrue(restarted.jobs.value.single().current!!.contains("Resume"))
-            assertEquals(JobStatus.PAUSED, disk(id).snapshot.status)
+            val restored = restarted.jobs.value.single()
+            assertEquals(JobStatus.PAUSED, restored.status)
+            assertTrue(restored.current!!.contains("Resume"))
+            assertEquals(0, writes.get())
+            assertEquals(JobStatus.QUEUED, disk(id).snapshot.status)
+            assertTrue(temp.root.listFiles()!!.none { it.extension == "bad" })
             assertTrue(starts.tryReceive().isFailure)
+            readOnly.writable = true
             restarted.resume(id)
             starts.receive().promoted()
             restarted.await(id, JobStatus.COMPLETED)
@@ -393,6 +408,49 @@ class JobQueueTest {
             starts.receive().promoted()
             q.await(id, JobStatus.COMPLETED)
             Unit
+        }
+    }
+
+    @Test fun timeoutPreservesAlreadyQueuedStateSave() = queuedWriteBeforeTimeout(withResult = false)
+
+    @Test fun timeoutPreservesAlreadyQueuedItemCommit() = queuedWriteBeforeTimeout(withResult = true)
+
+    private fun queuedWriteBeforeTimeout(withResult: Boolean) = runBlocking {
+        withTimeout(30000) {
+            val entered = CompletableDeferred<Unit>()
+            val renamed = CompletableDeferred<Unit>()
+            val holding = CompletableDeferred<Unit>()
+            val release = CountDownLatch(1)
+            val q = queue { ctx ->
+                entered.complete(Unit)
+                renamed.await()
+                ctx.state.put("renamed", true)
+                if (withResult) ctx.commit(ItemResult("archive", ItemOutcome.DONE)) else ctx.saveState()
+                ctx.checkpoint()
+                error("Work must stop at the execution checkpoint")
+            }
+            val id = q.submit()
+            val session = starts.receive()
+            session.promoted()
+            entered.await()
+            owner.execute {
+                holding.complete(Unit)
+                release.await(30, TimeUnit.SECONDS)
+            }
+            try {
+                holding.await()
+                renamed.complete(Unit)
+                // The worker has submitted its commit, but the owner cannot execute it yet.
+                while (owner.queue.isEmpty()) delay(1)
+                session.unavailable("Timeout")
+            } finally {
+                release.countDown()
+            }
+            q.await(id, JobStatus.PAUSED)
+            val saved = disk(id)
+            assertTrue(saved.state.getBoolean("renamed"))
+            assertEquals(if (withResult) 1 else 0, saved.snapshot.results.size)
+            assertEquals(JobStatus.PAUSED, saved.snapshot.status)
         }
     }
 }

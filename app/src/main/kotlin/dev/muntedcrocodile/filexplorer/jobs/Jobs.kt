@@ -204,8 +204,9 @@ internal class JobQueue(
             tasks[s.id] = task
             if (s.kind == "ops.delete" && s.status == JobStatus.QUEUED) {
                 // A previous cancel may have failed to replace the initial checkpoint.
-                commit(task, s.copy(status = JobStatus.PAUSED, recovered = true,
-                    current = "Deletion was queued before restart. Choose Resume to confirm deletion."))
+                // Keep the original record intact until the user resumes or cancels.
+                record.snapshot = s.copy(status = JobStatus.PAUSED, recovered = true,
+                    current = "Deletion was queued before restart. Choose Resume to confirm deletion.")
             } else if (!s.status.finished) {
                 val status = if (s.status == JobStatus.PAUSED) JobStatus.PAUSED else JobStatus.QUEUED
                 record.snapshot = s.copy(status = status, recovered = true)
@@ -230,7 +231,7 @@ internal class JobQueue(
 
     fun pause(id: String) = command {
         val task = tasks[id] ?: return@command
-        if (task.snapshot.status.finished) return@command
+        if (task.snapshot.status.finished || task.snapshot.status == JobStatus.PAUSED) return@command
         task.runnable.value = false
         commit(task, task.snapshot.copy(status = JobStatus.PAUSED))
     }
@@ -401,8 +402,9 @@ internal class JobQueue(
         private fun <T> onOwner(action: () -> T): T = try {
             owner.submit<T> {
                 if (task.snapshot.status.finished || task.interrupted) throw CancellationException()
-                task.admission?.checkActive()
-                action().also { task.admission?.checkActive() }
+                // A completed operation may have enqueued its checkpoint before timeout.
+                // Let the owner's FIFO order decide whether interruption precedes this write.
+                action()
             }.get()
         } catch (e: ExecutionException) {
             throw requireNotNull(e.cause)
