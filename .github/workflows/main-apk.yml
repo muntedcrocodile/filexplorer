@@ -78,14 +78,21 @@ jobs:
           if-no-files-found: error
       - name: Upload debug APK
         if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+        # PR-only convenience artifact: a storage-quota failure must not fail the build.
+        continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 1
       - name: Preserve test results
         if: always()
+        # Optional on PRs (quota failures must not fail a PR); required on main pushes.
+        continue-on-error: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
+          # 1 day on PRs; 0 = repository default on main pushes.
+          retention-days: ${{ (github.event_name != 'push' || github.ref != 'refs/heads/main') && 1 || 0 }}
           name: test-results
           path: |
             **/build/test-results/**/*.xml
