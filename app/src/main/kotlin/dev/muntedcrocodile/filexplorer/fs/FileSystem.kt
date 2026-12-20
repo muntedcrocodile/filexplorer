@@ -122,7 +122,11 @@ interface FileSystem {
 
     fun createDirectory(dir: Location, name: String): Location
     fun createFile(dir: Location, name: String): Location
-    /** Deletes a file, link, or EMPTY directory. Never recursive. */
+    /**
+     * Requests deletion of a file, link or empty directory only. SAF cannot enforce
+     * emptiness atomically. A provider may recursively delete a child created between
+     * our final complete listing and deleteDocument.
+     */
     fun delete(location: Location)
     fun rename(location: Location, newName: String): Location
     /** Same-backend move; returns null when this backend cannot move directly (caller copies). */
@@ -134,11 +138,8 @@ interface FileSystem {
      * on the parent first. A provider may have to copy into a newly created document, so
      * publication need not be atomic. On ambiguous failure reconcile both names before retry.
      */
-    fun publishNoReplace(staged: Location, newName: String): Location {
-        val dir = parent(staged) ?: throw FsException(FsError.INVALID, "Cannot publish a root")
-        return SiblingPublisher(capabilities(dir), ::stat, { e, name -> rename(e.location, name) },
-            { delete(it.location) }).publish(staged, newName)
-    }
+    fun publishNoReplace(staged: Location, newName: String): Location =
+        throw FsException(FsError.UNSUPPORTED, "Exclusive publication unavailable")
 
     /**
      * Publishes a verified sibling in place of the exact [expected] entry approved for
@@ -166,13 +167,7 @@ interface FileSystem {
         verifyOriginal: PublicationVerifier? = null,
         verifyPublished: PublicationVerifier? = null,
         onCommitted: ((Entry) -> Unit)? = null,
-    ): Location {
-        val dir = parent(staged) ?: throw FsException(FsError.INVALID, "Cannot replace a root")
-        if (parent(expected.location) != dir) throw FsException(FsError.INVALID, "Replacement must be a sibling")
-        return SiblingPublisher(capabilities(dir), ::stat, { e, name -> rename(e.location, name) },
-            { delete(it.location) }, open = { openInput(it) })
-            .replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, onCommitted)
-    }
+    ): Location = throw FsException(FsError.UNSUPPORTED, "Recoverable replacement unavailable")
 
     fun setModified(location: Location, millis: Long): Boolean = false
     fun setMode(location: Location, mode: Int): Unit = throw FsException(FsError.UNSUPPORTED, "chmod is not supported here")
@@ -303,16 +298,25 @@ internal class SiblingPublisher(
             }
             throw failure
         }
+        val published: Entry
         try {
-            val published = stat(result)
+            published = stat(result)
             requireVersion(incoming, published, moved = true)
             verifyPublished?.invoke(result) { open(result) }
             if (verifyPublished != null) requireVersion(published, stat(result))
+        } catch (failure: Throwable) {
+            throw FsException(FsError.IO, "Could not verify ${expected.name}. Check backup $backupName", failure)
+        }
+        try {
             onCommitted?.invoke(published)
+        } catch (failure: Throwable) {
+            throw FsException(FsError.IO, "Verified ${expected.name}, but completion could not be recorded. Check backup $backupName", failure)
+        }
+        try {
             requireVersion(original, stat(backup))
             remove(original)
         } catch (failure: Throwable) {
-            throw FsException(FsError.IO, "Published ${expected.name}. Check backup $backupName", failure)
+            throw FsException(FsError.IO, "Verified ${expected.name}, but cleanup failed. Check backup $backupName", failure)
         }
         return result
     }

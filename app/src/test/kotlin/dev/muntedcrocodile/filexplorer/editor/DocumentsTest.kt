@@ -83,6 +83,13 @@ private class MemoryFs(var atomic: Boolean = false) : FileSystem {
         return to
     }
 
+    private fun publisher(staged: Location) = dev.muntedcrocodile.filexplorer.fs.SiblingPublisher(
+        capabilities(parent(staged)), ::stat, move = { e, name -> rename(e.location, name) },
+        remove = { delete(it.location) }, open = { openInput(it) },
+    )
+
+    override fun publishNoReplace(staged: Location, newName: String) = publisher(staged).publish(staged, newName)
+
     override fun replaceRecoverably(
         staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
         verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
@@ -94,7 +101,7 @@ private class MemoryFs(var atomic: Boolean = false) : FileSystem {
             if (crashAfterPublish) rename(staged, expected.name)
             throw InterruptedException("simulated process death")
         }
-        return super.replaceRecoverably(staged, expected, backupName, expectedStage, verifyOriginal,
+        return publisher(staged).replace(staged, expected, backupName, expectedStage, verifyOriginal,
             verifyPublished, onCommitted)
     }
 }
@@ -179,7 +186,13 @@ class DocumentsTest {
                 assertNull(journal.unsavedDraft(loc))
                 throw InterruptedException("death after committed marker")
             }
-            assertThrows(FsException::class.java) { save(fs, "mine".toByteArray(), base, journal) }
+            val error = assertThrows(FsException::class.java) { save(fs, "mine".toByteArray(), base, journal) }
+            val detail = when (scenario) {
+                "digest" -> "Could not verify"
+                "sync" -> "completion could not be recorded"
+                else -> "cleanup failed"
+            }
+            assertTrue(error.userMessage, error.userMessage.contains(detail))
             assertEquals(scenario == "cleanup", cleanup)
             assertEquals(if (scenario == "digest") 1 else 2, syncs)
             assertEquals("old", String(fs.files.getValue(fs.files.keys.single { it.contains(".fx-backup-") })))
