@@ -14,6 +14,7 @@ import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.common.Message
 import net.schmizz.sshj.common.SSHPacket
 import net.schmizz.sshj.connection.channel.direct.Session
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -397,43 +398,62 @@ class SshTerminalTest {
             writeText("#!/bin/sh\n[ \"\$#\" = 4 ] && [ \"\$*\" = 'new-session -A -s work' ] && pwd -P\n")
             check(setExecutable(true))
         }
-        fun run(path: String, tmux: String, login: String = "/bin/sh"): Pair<Int, String> {
-            val cmd = SshShellTransport.command(conn.copy(tmuxSession = tmux), path)!!
-            val process = ProcessBuilder(when (login) {
-                "/usr/bin/fish" -> listOf(login, "--no-config", "-c", cmd)
-                "/bin/sh" -> listOf(login, "-c", cmd)
-                else -> listOf(login, "-f", "-c", cmd)
-            }).directory(root).redirectErrorStream(true).apply {
+        fun execute(args: List<String>, input: ByteArray = byteArrayOf()): Pair<Int, ByteArray> {
+            val process = ProcessBuilder(args).directory(root).redirectErrorStream(true).apply {
                 environment()["SHELL"] = probe.absolutePath
                 environment()["PATH"] = "${root.absolutePath}:/bin:/usr/bin"
                 environment()["CDPATH"] = "/"
             }.start()
             try {
+                process.outputStream.use { it.write(input) }
                 assertTrue(process.waitFor(5, TimeUnit.SECONDS))
-                return process.exitValue() to process.inputStream.bufferedReader().use { it.readText() }
+                return process.exitValue() to process.inputStream.use { it.readBytes() }
             } finally {
                 if (process.isAlive) process.destroyForcibly()
                 process.waitFor()
             }
         }
-        for (name in listOf("-", "-P", "--", " ", "quote' and \"", "a\nb\n", "雪", "a; false", "\$(false)", "`false`", "*?[]", "\\", "#{foo}")) {
-            val folder = File(root, name)
-            assertTrue(folder.mkdir())
-            for (tmux in listOf("", "work")) {
-                for (path in listOf(name, folder.absolutePath)) {
-                    assertEquals(0 to folder.canonicalPath + "\n", run(path, tmux))
-                }
-            }
+        fun run(path: String, tmux: String, login: String = "/bin/sh"): Pair<Int, ByteArray> {
+            val cmd = SshShellTransport.command(conn.copy(tmuxSession = tmux), path)!!
+            return execute(when (login) {
+                "/usr/bin/fish" -> listOf(login, "--no-config", "-c", cmd)
+                "/bin/sh" -> listOf(login, "-c", cmd)
+                else -> listOf(login, "-f", "-c", cmd)
+            })
         }
         val tricky = "x\\' \" \$(false) !雪\n"
-        assertTrue(File(root, tricky).mkdir())
-        val shells = listOfNotNull("/usr/bin/fish", "/bin/csh", "/usr/bin/tcsh", System.getenv("FILEXPLORER_TEST_TCSH"))
-        for (login in shells.filter { File(it).canExecute() }) {
-            assertEquals(login, 0 to File(root, tricky).canonicalPath + "\n", run(tricky, "work", login))
+        val names = listOf("-", "-P", "--", " ", "quote' and \"", "a\nb\n", "雪", "a; false", "\$(false)", "`false`", "*?[]", "\\", "#{foo}", tricky)
+        // File and ProcessBuilder arguments use the JVM's native filename encoding, which
+        // can be ASCII under LC_ALL=C. Send the actual UTF-8 names over stdin both ways.
+        val paths = names.joinToString("") { "./$it\u0000" }.toByteArray(Charsets.UTF_8)
+        fun directories(action: String) {
+            val (status, output) = execute(listOf("xargs", "-0", action), paths)
+            assertEquals(output.decodeToString(), 0, status)
+        }
+        fun checkFolder(name: String, path: String, tmux: String, login: String = "/bin/sh") {
+            val (status, output) = run(path, tmux, login)
+            assertEquals(output.decodeToString(), 0, status)
+            val expected = "${root.canonicalPath}/$name\n".toByteArray(Charsets.UTF_8)
+            assertArrayEquals("$login $path", expected, output)
+        }
+        directories("mkdir")
+        try {
+            for (name in names) {
+                for (tmux in listOf("", "work")) {
+                    checkFolder(name, name, tmux)
+                    checkFolder(name, "${root.absolutePath}/$name", tmux)
+                }
+            }
+            val shells = listOfNotNull("/usr/bin/fish", "/bin/csh", "/usr/bin/tcsh", System.getenv("FILEXPLORER_TEST_TCSH"))
+            for (login in shells.filter { File(it).canExecute() }) {
+                checkFolder(tricky, tricky, "work", login)
+            }
+        } finally {
+            directories("rmdir")
         }
         for (tmux in listOf("", "work")) {
             val (status, output) = run("missing", tmux)
-            assertTrue(status != 0 && output.isNotBlank())
+            assertTrue(status != 0 && output.decodeToString().isNotBlank())
         }
         assertThrows(IllegalArgumentException::class.java) { SshShellTransport.command(conn, "/bad\u0000") }
     }
