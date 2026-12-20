@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.terminal
+
+import dev.muntedcrocodile.filexplorer.remote.Connection
+import dev.muntedcrocodile.filexplorer.remote.Protocol
+import dev.muntedcrocodile.filexplorer.remote.RemoteCredentials
+import dev.muntedcrocodile.filexplorer.remote.Ssh
+import dev.muntedcrocodile.filexplorer.remote.SshShellTransport
+import dev.muntedcrocodile.filexplorer.remote.TrustedHostKey
+import kotlinx.coroutines.flow.MutableStateFlow
+import net.schmizz.sshj.SSHClient
+import net.schmizz.sshj.connection.channel.direct.Session
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.lang.reflect.Proxy
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import javax.net.SocketFactory
+
+class SshTerminalTest {
+    @get:Rule val temp = TemporaryFolder()
+    private val conn = Connection("test", Protocol.SFTP, "test", "127.0.0.1")
+    private val error = MutableStateFlow<String?>(null)
+    private val exits = mutableListOf<Int>()
+    private val exited = CountDownLatch(1)
+    private val entered = CountDownLatch(1)
+    private val resume = CountDownLatch(1)
+
+    private fun CountDownLatch.expect() = assertTrue(await(10, TimeUnit.SECONDS))
+    private fun exit(code: Int) { exits.add(code); exited.countDown() }
+
+    private val credentials = object : RemoteCredentials {
+        override fun password(c: Connection, retry: Boolean): String {
+            entered.countDown()
+            resume.expect()
+            return ""
+        }
+        override fun privateKey(c: Connection, retry: Boolean) = error("Unexpected key")
+        override fun passphrase(c: Connection, retry: Boolean) = error("Unexpected passphrase")
+        override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) = Unit
+        override fun trustNewHostKey(c: Connection, key: TrustedHostKey) = false
+    }
+
+    private fun transport(connect: (Connection, RemoteCredentials, SocketFactory) -> SSHClient) =
+        SshTransport(SshShellTransport(conn.id, "/data", { conn }, { credentials }, connect), error)
+
+    private class FakeClient : SSHClient() {
+        var disconnected = false
+        var opened = false
+        var executed = false
+        var released = false
+        var onOpen: () -> Unit = {}
+        var onExec: () -> Unit = {}
+        var onResize: (Int, Int) -> Unit = { _, _ -> }
+        var command: String? = null
+        var stdout: InputStream = byteArrayOf().inputStream()
+        var stderr: InputStream = byteArrayOf().inputStream()
+        val input = ByteArrayOutputStream()
+        var sink: OutputStream = input
+        override fun disconnect() { disconnected = true }
+        override fun startSession(): Session {
+            opened = true
+            onOpen()
+            return Proxy.newProxyInstance(javaClass.classLoader,
+                arrayOf(Session::class.java, Session.Command::class.java, Session.Shell::class.java),
+            ) { proxy, method, args ->
+                when (method.name) {
+                    "allocatePTY" -> null
+                    "exec", "startShell" -> {
+                        executed = true
+                        command = args?.firstOrNull() as? String
+                        onExec()
+                        proxy
+                    }
+                    "changeWindowDimensions" -> { onResize(args[0] as Int, args[1] as Int); null }
+                    "getOutputStream" -> sink
+                    "getInputStream" -> stdout
+                    "getErrorStream" -> stderr
+                    "getExitStatus" -> 7
+                    "close" -> { released = true; null }
+                    "join" -> null
+                    else -> error("Unexpected ${method.name}")
+                }
+            } as Session
+        }
+    }
+
+    @Test fun closeDuringConnectDisposesLateClientAndDropsPendingInput() {
+        val client = FakeClient()
+        val t = transport { _, _, _ -> entered.countDown(); resume.expect(); client }
+        t.start(80, 24, { _, _ -> }, ::exit)
+        entered.expect()
+        t.write(byteArrayOf(1))
+        t.close()
+        t.write(byteArrayOf(2))
+        t.resize(100, 33)
+        t.close()
+        resume.countDown()
+        exited.expect()
+        assertEquals(listOf(-1), exits)
+        assertTrue(client.disconnected)
+        assertFalse(client.opened)
+        assertNull(error.value)
+    }
+
+    @Test fun closeAbortsStalledServerBanner() {
+        ServerSocket(0, 1, InetAddress.getByName(conn.host)).use { server ->
+            server.soTimeout = 15000
+            val t = transport { c, source, sockets -> Ssh.connect(c.copy(port = server.localPort), source, sockets) }
+            t.start(80, 24, { _, _ -> }, ::exit)
+            server.accept().use { peer ->
+                peer.soTimeout = 5000
+                t.close()
+                exited.expect()
+                assertEquals(listOf(-1), exits)
+                assertTrue(peer.getInputStream().readBytes().size < 1024)
+            }
+        }
+    }
+
+    @Test fun closeInterruptsCredentialWait() {
+        val t = transport { c, source, _ -> source.password(c, false); error("Authentication continued") }
+        t.start(80, 24, { _, _ -> }, ::exit)
+        entered.expect()
+        t.close()
+        exited.expect()
+        assertEquals(listOf(-1), exits)
+        assertNull(error.value)
+    }
+
+    @Test fun closeDuringSessionOpenNeverExecutes() {
+        val client = FakeClient()
+        client.onOpen = { entered.countDown(); resume.expect() }
+        val t = transport { _, _, _ -> client }
+        t.start(80, 24, { _, _ -> }, ::exit)
+        entered.expect()
+        t.close()
+        resume.countDown()
+        exited.expect()
+        assertTrue(client.disconnected && client.released)
+        assertFalse(client.executed)
+        assertEquals(listOf(-1), exits)
+    }
+
+    @Test fun closeDuringExecDisposesLateChannel() {
+        val client = FakeClient()
+        client.onExec = { entered.countDown(); resume.expect() }
+        val t = transport { _, _, _ -> client }
+        t.start(80, 24, { _, _ -> }, ::exit)
+        entered.expect()
+        t.close()
+        resume.countDown()
+        exited.expect()
+        assertTrue(client.disconnected && client.released)
+        assertEquals(listOf(-1), exits)
+    }
+
+    @Test fun startupFailureAndLateSubmissions() {
+        val t = transport { _, _, _ -> error("offline") }
+        t.start(80, 24, { _, _ -> }, ::exit)
+        exited.expect()
+        t.write(ByteArray(300000))
+        t.resize(90, 40)
+        t.close()
+        assertEquals(listOf(-1), exits)
+        assertEquals("offline", error.value)
+    }
+
+    @Test fun boundedInputRejectsWholeSubmissionBeforeLoginAndIgnoresLateWrites() {
+        val t = transport { _, _, _ -> entered.countDown(); resume.expect(); FakeClient() }
+        t.start(80, 24, { _, _ -> }, ::exit)
+        entered.expect()
+        t.write(ByteArray(256 * 1024))
+        assertNull(error.value)
+        t.write(byteArrayOf(1))
+        assertTrue(error.value!!.contains("discarded"))
+        t.close()
+        error.value = null
+        t.write(ByteArray(300000))
+        assertNull(error.value)
+        resume.countDown()
+        exited.expect()
+    }
+
+    @Test fun tmuxExecResizesTheAllocatedPtyAndCoalescesPendingSizes() {
+        val client = FakeClient()
+        val windows = mutableListOf<Pair<Int, Int>>()
+        client.onResize = { cols, rows -> windows.add(cols to rows); entered.countDown() }
+        client.stdout = object : InputStream() {
+            override fun read(): Int { entered.expect(); return -1 }
+        }
+        val shell = SshShellTransport(conn.id, "/data", { conn.copy(tmuxSession = "work") }, { credentials }) { _, _, _ -> client }
+        val t = SshTransport(shell, error)
+        t.resize(90, 25)
+        t.resize(100, 30)
+        t.start(80, 24, { _, _ -> }, ::exit)
+        exited.expect()
+        assertEquals("cd -- '/data' && exec tmux new-session -A -s 'work'", client.command)
+        assertEquals(listOf(100 to 30), windows)
+        assertEquals(listOf(7), exits)
+    }
+
+    @Test fun blockedWriterIsInterruptedAndJoinedBeforeExit() {
+        val client = FakeClient()
+        val stopped = CountDownLatch(1)
+        client.sink = object : OutputStream() {
+            override fun write(b: Int) {
+                entered.countDown()
+                try {
+                    CountDownLatch(1).expect()
+                } finally {
+                    stopped.countDown()
+                }
+            }
+        }
+        client.stdout = object : InputStream() {
+            override fun read(): Int { resume.expect(); return -1 }
+        }
+        val t = transport { _, _, _ -> client }
+        t.start(80, 24, { _, _ -> }, ::exit)
+        t.write(byteArrayOf(1))
+        entered.expect()
+        t.write(ByteArray(256 * 1024))
+        t.write(byteArrayOf(2))
+        assertTrue(error.value!!.contains("discarded"))
+        resume.countDown()
+        exited.expect()
+        assertEquals(0L, stopped.count)
+        assertEquals(listOf(7), exits)
+    }
+
+    @Test fun naturalExitDrainsBothStreamsSeriallyAndStopsWriter() {
+        val client = FakeClient()
+        val readers = CountDownLatch(2)
+        val active = AtomicInteger()
+        val max = AtomicInteger()
+        val output = StringBuffer()
+        fun stream(value: Int) = object : InputStream() {
+            var sent = false
+            override fun read(): Int {
+                if (sent) return -1
+                sent = true
+                readers.countDown()
+                readers.expect()
+                return value
+            }
+        }
+        client.stdout = stream('o'.code)
+        client.stderr = stream('e'.code)
+        val t = transport { _, _, _ -> client }
+        t.start(80, 24, { data, n ->
+            max.accumulateAndGet(active.incrementAndGet(), ::maxOf)
+            if (data[0] == 'e'.code.toByte()) { entered.countDown(); resume.expect() }
+            output.append(String(data, 0, n))
+            active.decrementAndGet()
+        }, ::exit)
+        entered.expect()
+        assertFalse(exited.await(100, TimeUnit.MILLISECONDS))
+        resume.countDown()
+        exited.expect()
+        assertEquals(1, max.get())
+        assertEquals("eo", output.toString().toList().sorted().joinToString(""))
+        assertEquals(listOf(7), exits)
+        assertTrue(client.released && client.disconnected)
+        t.write(ByteArray(300000))
+        t.resize(50, 30)
+        assertNull(error.value)
+        assertEquals(0, client.input.size())
+    }
+
+    @Test fun posixShellRoundTripsHostileDirectoriesAndFailsClosed() {
+        val root = temp.root
+        val probe = File(root, "probe").apply {
+            writeText("#!/bin/sh\npwd -P\n")
+            check(setExecutable(true))
+        }
+        File(root, "tmux").apply { writeText(probe.readText()); check(setExecutable(true)) }
+        fun run(path: String, tmux: String): Pair<Int, String> {
+            val cmd = SshShellTransport.command(conn.copy(tmuxSession = tmux), path)!!
+            val process = ProcessBuilder("/bin/sh", "-c", cmd).directory(root).redirectErrorStream(true).apply {
+                environment()["SHELL"] = probe.absolutePath
+                environment()["PATH"] = "${root.absolutePath}:/bin:/usr/bin"
+                environment()["CDPATH"] = "/"
+            }.start()
+            assertTrue(process.waitFor(5, TimeUnit.SECONDS))
+            return process.exitValue() to process.inputStream.bufferedReader().readText()
+        }
+        for (name in listOf("-", "-P", "--", " ", "quote' and \"", "a\nb\n", "雪", "a; false", "\$(false)", "`false`", "*?[]", "\\", "#{foo}")) {
+            val folder = File(root, name)
+            assertTrue(folder.mkdir())
+            for (tmux in listOf("", "work")) {
+                for (path in listOf(name, folder.absolutePath)) {
+                    assertEquals(0 to folder.canonicalPath + "\n", run(path, tmux))
+                }
+            }
+        }
+        for (tmux in listOf("", "work")) {
+            val (status, output) = run("missing", tmux)
+            assertTrue(status != 0 && output.isNotBlank())
+        }
+        assertThrows(IllegalArgumentException::class.java) { SshShellTransport.command(conn, "/bad\u0000") }
+    }
+}

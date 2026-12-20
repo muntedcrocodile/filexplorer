@@ -121,7 +121,7 @@ class RemotePathTest {
         assertNull(SshShellTransport.command(c, null))
         assertEquals("cd -- '/srv/my dir' && exec \"\${SHELL:-/bin/sh}\" -l", SshShellTransport.command(c, "/srv/my dir"))
         assertEquals("exec tmux new-session -A -s 'work'", SshShellTransport.command(c.copy(tmuxSession = "work"), null))
-        assertEquals("exec tmux new-session -A -s 'work' -c '/a'\\''b'", SshShellTransport.command(c.copy(tmuxSession = "work"), "/a'b"))
+        assertEquals("cd -- '/a'\\''b' && exec tmux new-session -A -s 'work'", SshShellTransport.command(c.copy(tmuxSession = "work"), "/a'b"))
     }
 
     @Test fun smbPaths() {
