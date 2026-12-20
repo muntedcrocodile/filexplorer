@@ -329,6 +329,11 @@ public final class TerminalEmulator {
         return mScreen;
     }
 
+    /** FileXplorer: the old session is being discarded. Bypass parser and live cursor restoration. */
+    TerminalBuffer normalScreenForRestart() {
+        return mMainBuffer;
+    }
+
     public boolean isAlternateBufferActive() {
         return mScreen == mAltBuffer;
     }

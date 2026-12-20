@@ -8,7 +8,8 @@ https://github.com/termux/termux-app/tree/6e2689f55295fa444be8ac8592c527c2c5ef32
   encoder, Unicode width and output classes from `terminal-emulator/src/main/java`.
   These files are byte-identical at that revision except `TerminalSessionClient`,
   reduced to an emulator-only interface with no-op diagnostics, TerminalEmulator,
-  which submits a framed paste in one write, and TerminalOutput,
+  which submits a framed paste in one write and exposes the normal buffer for
+  restart history, and TerminalOutput,
   which adds an original FileXplorer beforeWrite intent-registration hook before
   response UTF8 encoding. Diagnostic text
   may contain terminal content and is deliberately discarded.

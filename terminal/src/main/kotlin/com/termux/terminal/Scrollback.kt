@@ -7,12 +7,12 @@ package com.termux.terminal
  * screen, live cursor state, saved modes, unfinished escapes or OSC title stack.
  */
 internal fun TerminalEmulator.restoreScrollback(previous: TerminalEmulator) {
-    if (previous.isAlternateBufferActive) {
-        // Bypass any unfinished escape sequence. Reflow needs the saved
-        // main-screen cursor if the alternate screen changed width.
-        previous.doDecSetOrReset(false, 1049)
+    val old = previous.normalScreenForRestart()
+    if (old.mColumns != mColumns) {
+        // A live resize only copies the cursor row through the cursor. History
+        // has no cursor, so use a row beyond the entire screen and transcript.
+        old.resize(mColumns, mRows, old.mTotalRows, intArrayOf(0, old.mScreenRows), TextStyle.NORMAL, false)
     }
-    val old = previous.screen
     val fresh = screen
     var end = old.mScreenRows
     while (end > 0 && old.mLines[old.externalToInternalRow(end - 1)].isBlank) end--
