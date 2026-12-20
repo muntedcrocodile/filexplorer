@@ -140,7 +140,15 @@ class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredent
     private var entered = Secrets()
     private var optedIn = Secrets()
 
-    private fun snapshot(c: Connection) = original ?: store.snapshot(c).also { original = it }
+    private fun snapshot(c: Connection): ConnectionStore.CredentialSnapshot {
+        val current = store.snapshot(c)
+        val used = original
+        if (used != null && current.revision != used.revision) {
+            throw FsException(FsError.AUTH, "Credentials changed. Sign in again.")
+        }
+        original = current
+        return current
+    }
 
     private fun stage(value: Secrets, save: Boolean) {
         entered = entered.merge(value)

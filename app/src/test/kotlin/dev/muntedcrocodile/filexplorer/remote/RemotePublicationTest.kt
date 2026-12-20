@@ -6,6 +6,14 @@ import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import java.util.concurrent.CompletableFuture
 import net.schmizz.sshj.sftp.FileAttributes
 import net.schmizz.sshj.sftp.FileMode
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -294,12 +302,12 @@ class RemotePublicationTest {
     @Test fun cancelledCollectionCheckUsesFreshSessionAndPreservesUncertainRecoveryPath() {
         for (restoreStatus in listOf(201, 412)) {
             requests.clear()
-            val cancellation = RemoteCancellation()
+            val operation = CompletableFuture<Job>()
             withServer({ request ->
                 when {
                     request.method == "MOVE" -> Reply(if (request.path == "/folder/") 201 else restoreStatus)
                     request.headers.getFirst("Depth") == "1" -> {
-                        cancellation.cancel()
+                        operation.get().cancel()
                         Reply(503)
                     }
                     else -> Reply(207, resource(request.path, collection = true))
@@ -310,8 +318,16 @@ class RemotePublicationTest {
                 val pool = SessionPool({ profile }, InteractiveCredentials(ConnectionStore(dir, dir, null)), opener = { session })
                 try {
                     val location = Location.Remote(profile.id, "/folder", profile.address, profile.fingerprint)
-                    val error = assertThrows(Exception::class.java) {
-                        cancellation.run { RemoteFileSystem(pool).delete(location) }
+                    val error = runBlocking {
+                        val failure = CompletableDeferred<Throwable?>()
+                        val job = launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+                            failure.complete(runCatching {
+                                withRemoteCancellation { RemoteFileSystem(pool).delete(location) }
+                            }.exceptionOrNull())
+                        }
+                        operation.complete(job)
+                        job.start()
+                        withTimeout(10000) { failure.await() }
                     }
                     assertFalse(session.alive)
                     assertEquals(listOf("PROPFIND", "MOVE", "PROPFIND", "MOVE"), requests.map { it.method })

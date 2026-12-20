@@ -123,6 +123,18 @@ class ConnectionSafetyTest {
         assertEquals(Secrets(privateKey = "saved key"), store().secrets(c.id))
     }
 
+    @Test fun attemptCannotReadCredentialsAcrossProfilesOrRevisions() {
+        val s = store()
+        val other = profile.copy(id = "b")
+        s.save(profile, Secrets("first", "key"))
+        s.save(other, Secrets("second"))
+        val login = InteractiveCredentials(s).forAttempt()
+        assertEquals("first", login.password(profile, false))
+        assertThrows(FsException::class.java) { login.password(other, false) }
+        s.save(profile, Secrets(privateKey = "changed"))
+        assertThrows(FsException::class.java) { login.privateKey(profile, false) }
+    }
+
     @Test fun staleRejectionCannotRemoveAnEditedCredential() {
         val s = store()
         s.save(profile, Secrets("first"))
