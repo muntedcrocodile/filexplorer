@@ -63,7 +63,7 @@ See [docs/development.md](docs/development.md).
 - [Specification](docs/specifications/filexplorer-v1.md) and [agreed functionality](docs/functionality.md)
 - [Design interview](docs/design.md), [UI examples](docs/ui-examples/index.html) and the selected [Wrap terminal prototype](docs/ui-examples/wrap-terminal/index.html)
 - [Architecture decisions](docs/adr/) and [glossary](GLOSSARY.md)
-- [Device acceptance results](docs/acceptance.md)
+- Historical device reports and [remaining acceptance requirements](AGENTS.md)
 
 ## Licence
 
