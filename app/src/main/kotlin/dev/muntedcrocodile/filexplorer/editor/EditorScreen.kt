@@ -26,6 +26,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -62,7 +63,16 @@ private fun EditorHost(location: Location, selected: Draft?, onClose: () -> Unit
     val editLimit = remember { EditorSettings.editLimit(context) }
     var state by remember(location) { mutableStateOf<Loading>(Loading.Busy) }
     var recovery by remember(location) { mutableStateOf(selected) }
+    var recoveryNotice by remember(location) { mutableStateOf<String?>(null) }
     LaunchedEffect(location, recovery) {
+        recoveryNotice = withContext(Dispatchers.IO) {
+            val journal = SaveJournal.of(context)
+            if (!journal.pending(location)) null else try {
+                journal.reconcile(FileSystems.of(location), location)
+            } catch (e: Exception) {
+                "Could not resolve an interrupted save. ${e.message}"
+            }
+        }
         val draft = recovery
         state = if (draft == null) openLocation(context, location, editLimit) else withContext(Dispatchers.IO) {
             DraftStore.of(context).recover(draft.key)?.let { Loading.Ready(it) }
@@ -70,6 +80,11 @@ private fun EditorHost(location: Location, selected: Draft?, onClose: () -> Unit
         }
     }
     Column(Modifier.fillMaxSize().background(Fx.bg).windowInsetsPadding(WindowInsets.safeDrawing)) {
+        recoveryNotice?.let {
+            // Show the recovery result before the editor can present its draft prompt.
+            MessageDialog("Save recovery", it) { recoveryNotice = null }
+            return@Column
+        }
         when (val s = state) {
             Loading.Busy -> {
                 BackHandler(onBack = onClose)
@@ -96,42 +111,71 @@ private fun EditorHost(location: Location, selected: Draft?, onClose: () -> Unit
                 }
             }
             is Loading.Ready -> when (val o = s.opened) {
-                is Opened.Binary -> HexViewer(location, o.size, onClose)
-                is Opened.LargeText -> LargeTextViewer(location, o.size, o.encoding, editLimit, onClose)
-                is Opened.Text, is Opened.UnknownEncoding -> TextEditor(o, editLimit, onClose, onReplaced = { state = Loading.Ready(it) })
+                is Opened.Binary -> HexViewer(o.location, o.size, onClose)
+                is Opened.LargeText -> LargeTextViewer(o.location, o.size, o.encoding, editLimit, onClose)
+                is Opened.Text, is Opened.UnknownEncoding -> key(o.location) {
+                    TextEditor(o, editLimit, onClose, onReplaced = { state = Loading.Ready(it) })
+                }
             }
         }
     }
+}
+
+/** Prefer a sibling wherever exclusive publication is available. The user sees the
+ * actual directory before accepting a copy, including the offline Downloads fallback. */
+internal fun copyDirectory(location: Location): Location {
+    try {
+        val fs = FileSystems.of(location)
+        val parent = fs.parent(location)
+        if (parent != null && fs.capabilities(parent).publishNoReplace) return parent
+    } catch (_: FsException) {
+        // Recovery must remain available when the original provider is disconnected.
+    }
+    return Location.Local(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).absolutePath)
 }
 
 @Composable
 private fun ExportDraft(draft: Draft) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val target = remember(draft) {
-        val sibling = (draft.location as? Location.Local)?.let { File(it.path).parentFile }
-        val directory = sibling ?: Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        File(directory, "Recovered-${UUID.randomUUID()}.txt")
-    }
-    var confirm by remember { mutableStateOf(false) }
+    val name = remember(draft) { "Recovered-${UUID.randomUUID()}.txt" }
+    var parent by remember(draft) { mutableStateOf<Location?>(null) }
     var running by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<String?>(null) }
-    TextButton(enabled = !running, onClick = { confirm = true }) { Text("Save draft as file…", color = Fx.focus) }
-    if (confirm) ChoiceDialog("Save draft as file?", "Save a new UTF-8 copy at ${target.path}? The draft and original stay unchanged.",
-        listOf("Cancel", "Save"), onChoice = { choice ->
-            confirm = false
-            if (choice == 1) {
-                running = true
-                scope.launch {
-                    try {
-                        withContext(Dispatchers.IO) { DraftStore.of(context).export(draft, target) }
-                        result = "Saved ${target.path}"
-                    } catch (e: Exception) {
-                        result = "Couldn’t export draft. ${e.message}"
-                    } finally { running = false }
+    TextButton(enabled = !running, onClick = {
+        running = true
+        scope.launch {
+            try {
+                parent = withContext(Dispatchers.IO) { copyDirectory(draft.location) }
+            } catch (e: Exception) {
+                result = "Couldn’t choose a destination. ${e.message}"
+            } finally { running = false }
+        }
+    }) { Text("Save draft as file…", color = Fx.focus) }
+    parent?.let { directory ->
+        ChoiceDialog("Save draft as file?", "Save a new UTF-8 copy named $name in ${directory.display}? The draft and original stay unchanged.",
+            listOf("Cancel", "Save"), onChoice = { choice ->
+                parent = null
+                if (choice == 1) {
+                    running = true
+                    scope.launch {
+                        try {
+                            val path = withContext(Dispatchers.IO) {
+                                val store = DraftStore.of(context)
+                                if (directory is Location.Local) {
+                                    val file = File(directory.path, name)
+                                    store.export(draft, file)
+                                    file.path
+                                } else store.exportSibling(draft, FileSystems.of(directory), directory, name).display
+                            }
+                            result = "Saved $path"
+                        } catch (e: Exception) {
+                            result = "Couldn’t export draft. ${e.message}"
+                        } finally { running = false }
+                    }
                 }
-            }
-        }, onDismiss = { confirm = false })
+            }, onDismiss = { parent = null })
+    }
     result?.let { MessageDialog("Draft export", it) { result = null } }
 }
 

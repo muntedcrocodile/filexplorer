@@ -58,6 +58,9 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.muntedcrocodile.filexplorer.fs.Capabilities
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.ui.Fx
@@ -110,6 +113,7 @@ internal class DraftTransition(private val freeze: (Boolean) -> Unit) {
 private class EditSession(val context: Context, val location: Location, val editLimit: Long, val onReplaced: (Opened) -> Unit) {
     val fs by lazy { FileSystems.of(location) }
     val drafts = DraftStore.of(context)
+    private val journal = SaveJournal.of(context)
     private val budget = EditBudget()
     private val draftLock = Mutex()
 
@@ -253,7 +257,7 @@ private class EditSession(val context: Context, val location: Location, val edit
     private suspend fun offerDraft() {
         val draft = withContext(Dispatchers.IO) { drafts.find(location) } ?: return
         if (writeBlocker() != null) return
-        val changedSince = draft.baseline != null && baseline != null && draft.baseline.sha256 != baseline!!.sha256
+        val changedSince = draft.baseline == null || baseline?.let { !Documents.sameVersion(draft.baseline, it) } == true
         val text = "Changes to ${location.name} from ${formatTime(draft.savedAt)} were not saved before the editor closed." +
             if (changedSince) "\n\nThe file has changed since then. If you restore and save, you'll be asked before it is overwritten." else ""
         when (choose("Restore unsaved changes?", text, listOf("Discard", "Not now", "Restore"), destructive = setOf(0))) {
@@ -273,7 +277,7 @@ private class EditSession(val context: Context, val location: Location, val edit
         syntax = if (text.length > budget.highlightLimit) Syntax.PLAIN else Syntax.detect(location.name, text.take(256).substringBefore('\n'))
         v.setEditorLanguage(SyntaxLanguage(syntax))
         setWholeText(v, text)
-        draft.baseline?.let { baseline = it }
+        baseline = draft.baseline
         readOnly = writeBlocker()
         notice = "Restored unsaved changes from ${formatTime(draft.savedAt)}."
         changes++; drafted = changes; dirty = true
@@ -326,59 +330,113 @@ private class EditSession(val context: Context, val location: Location, val edit
             }
         }
         busy = "Checking for changes made elsewhere…"
-        if (caps == null) {
-            caps = withContext(Dispatchers.IO) { runCatching { fs.capabilities(location) }.getOrNull() }
-        }
-        val external = try {
-            baseline?.let { b -> withContext(Dispatchers.IO) { Documents.checkExternal(fs, location, b) } } ?: ExternalState.Unchanged
-        } catch (e: Exception) {
-            tell("Can't save", "Couldn't check whether ${location.name} changed: ${errorText(e)}. Nothing was written.")
-            return false
-        }
-        when (external) {
-            is ExternalState.Changed -> when (choose(
-                "File changed elsewhere",
-                "${location.name} was changed by something else since you opened it. Overwrite it with your version, or reload it and lose your changes?",
-                listOf("Cancel", "Reload", "Overwrite"), destructive = setOf(1, 2),
-            )) {
-                2 -> Unit
-                1 -> { reload(); return false }
-                else -> return false
-            }
-            ExternalState.Missing -> if (choose(
-                    "File no longer exists",
-                    "${location.name} was deleted or moved since you opened it. Saving will create it again at ${location.display}.",
-                    listOf("Cancel", "Save"),
-                ) != 1) return false
-            ExternalState.Unchanged -> Unit
-        }
-        if (caps?.atomicReplace != true && !nonAtomicAccepted) {
-            if (choose("Save ${location.name}?", "This location can't save atomically; an interruption could leave a partial file.", listOf("Cancel", "Save")) != 1) return false
-            nonAtomicAccepted = true
-        }
-        busy = "Saving…"
         try {
-            val out = withContext(Dispatchers.IO) { Documents.save(fs, location, bytes) }
-            baseline = out.baseline
-            newlines = withContext(Dispatchers.Default) { TextCodec.newlines(text) }
-            val current = finishSave(snapshot, { changes }, {
-                dirty = false
-                drafted = changes
-                deleteDraft()
-            }, {
-                // A periodic draft may already contain this edit with the pre-save baseline.
-                drafted = -1
-                writeDraft()
-            })
-            if (notice?.startsWith("Restored") == true || notice?.startsWith("These are recovered") == true) notice = null
-            toast(context, if (current) "Saved ${location.name}" else "Newer changes are still unsaved")
-            return current
-        } catch (e: Exception) {
-            tell("Couldn't save", "Saving ${location.name} failed: ${errorText(e)}." +
-                if (!(caps?.atomicReplace ?: false)) " The file may now be incomplete; your text is still here and kept as unsaved changes." else " The file was not changed.")
+            val parent = withContext(Dispatchers.IO) { fs.parent(location) }
+            val options = withContext(Dispatchers.IO) { parent?.let { fs.capabilities(it) } }
+            if (parent == null || options?.recoverableReplace != true || !options.publishNoReplace ||
+                baseline?.entry?.type?.let { it != EntryType.FILE } == true) {
+                return saveAs(snapshot, text, enc, bytes)
+            }
+            // Keep the edit independently recoverable before the first namespace change.
             writeDraft()
+            var conflict = false
+            while (true) {
+                val observed = try {
+                    withContext(Dispatchers.IO) { Documents.observe(fs, location) }
+                } catch (e: FsException) {
+                    if (e.error == FsError.UNSUPPORTED) return saveAs(snapshot, text, enc, bytes)
+                    if (e.error != FsError.EXISTS && e.error != FsError.NOT_FOUND) throw e
+                    if (choose("File changed elsewhere", "The file changed while checking it.", listOf("Cancel", "Check again")) != 1) return false
+                    conflict = true
+                    continue
+                }
+                val loaded = baseline
+                val approved = when {
+                    observed == null -> {
+                        if (choose("File no longer exists",
+                                "${location.name} was deleted or moved. Create a new file at ${location.display}?",
+                                listOf("Cancel", "Save")) != 1) return false
+                        null
+                    }
+                    !conflict && loaded != null && Documents.sameVersion(loaded, observed) ->
+                        if (loaded.entry != null) loaded else observed
+                    else -> {
+                        when (choose("File changed elsewhere",
+                            "${location.name} changed since it was opened. Overwrite this version, or reload it and lose your edits?",
+                            listOf("Cancel", "Reload", "Overwrite"), destructive = setOf(1, 2))) {
+                            2 -> observed
+                            1 -> { reload(); return false }
+                            else -> return false
+                        }
+                    }
+                }
+                if (approved != null && !nonAtomicAccepted) {
+                    if (choose("Save ${location.name}?", "The original will move to a backup before the new file takes its place. A concurrent change may escape the final check. An interruption can leave both files for recovery.",
+                            listOf("Cancel", "Save")) != 1) return false
+                    nonAtomicAccepted = true
+                }
+                busy = "Saving…"
+                val out = try {
+                    withContext(Dispatchers.IO) { Documents.save(fs, location, bytes, approved, journal) }
+                } catch (e: FsException) {
+                    if (e.error != FsError.EXISTS && e.error != FsError.NOT_FOUND && e.error != FsError.UNSUPPORTED) throw e
+                    notice = withContext(Dispatchers.IO) { journal.reconcile(fs, location) } ?: e.userMessage
+                    if (e.error == FsError.UNSUPPORTED) return saveAs(snapshot, text, enc, bytes)
+                    conflict = true
+                    continue
+                }
+                baseline = out.baseline
+                newlines = withContext(Dispatchers.Default) { TextCodec.newlines(text) }
+                val current = markSaved(snapshot)
+                toast(context, if (current) "Saved ${location.name}" else "Newer changes are still unsaved")
+                return current
+            }
+        } catch (e: Exception) {
+            writeDraft()
+            tell("Couldn't save", "Saving ${location.name} failed. ${errorText(e)}. Your edits remain here. Reopen to check for an interrupted save.")
             return false
         }
+    }
+
+    private suspend fun markSaved(snapshot: Long): Boolean {
+        val current = finishSave(snapshot, { changes }, {
+            dirty = false
+            drafted = changes
+            deleteDraft()
+        }, {
+            drafted = -1
+            writeDraft()
+        })
+        if (notice?.startsWith("Restored") == true || notice?.startsWith("These are recovered") == true) notice = null
+        return current
+    }
+
+    private suspend fun saveAs(snapshot: Long, text: String, enc: TextEncoding, bytes: ByteArray): Boolean {
+        val parent = withContext(Dispatchers.IO) { copyDirectory(location) }
+        val answer = CompletableDeferred<String?>()
+        dialog = {
+            NumberDialog("Save as…", "New file name",
+                "Safe replacement is unavailable. Save a new file in ${parent.display}. The original stays unchanged.",
+                onValue = { name ->
+                    try { validateName(name); answer.complete(name); null }
+                    catch (e: FsException) { e.userMessage }
+                }, onDismiss = { answer.complete(null) }, confirmText = "Save")
+        }
+        val name = try { answer.await() } finally { dialog = null } ?: return false
+        val (target, saved) = withContext(Dispatchers.IO) {
+            val destination = FileSystems.of(parent)
+            val hash = TextCodec.sha256(bytes)
+            val target = destination.publishCopy(parent, name, bytes.size.toLong(), hash) { it.write(bytes) }
+            val saved = Documents.observe(destination, target)
+            if (saved == null || saved.sha256 != hash) throw FsException(FsError.IO, "Could not verify the new file")
+            target to saved
+        }
+        val current = markSaved(snapshot)
+        if (current) {
+            onReplaced(Opened.Text(target, text, enc, TextCodec.newlines(text), saved))
+            toast(context, "Saved ${target.display}")
+        } else tell("Copy saved", "Saved ${target.display}. Newer changes are still open here.")
+        return current
     }
 
     private suspend fun replaceFromFile(action: String, load: suspend () -> Opened) {

@@ -153,6 +153,7 @@ object Opener {
     internal data class Version(
         val location: Location, val size: Long?, val modified: Long?, val changed: Long?,
         val device: Long?, val inode: Long?, val mtimeNanos: Long? = null, val ctimeNanos: Long? = null,
+        val etag: String? = null,
     ) {
         val key: String? get() = if (location is Location.Local && size != null && modified != null &&
             changed != null && device != null && inode != null && mtimeNanos != null && ctimeNanos != null)
@@ -174,7 +175,7 @@ object Opener {
         val entry = if (location is Location.Archive) ArchiveFileSystem.resolvedEntry(location)
             else FileSystems.of(location).stat(location)
         if (entry.isDirectory) throw FsException(FsError.IS_DIRECTORY, "Folders can't be opened in another app")
-        return Version(entry.location, entry.size, entry.modified, entry.changed, entry.device, entry.inode)
+        return Version(entry.location, entry.size, entry.modified, entry.changed, entry.device, entry.inode, etag = entry.etag)
     }
 
     internal suspend fun stage(

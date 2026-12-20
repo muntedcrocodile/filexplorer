@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.editor
 
+import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.Location
 import org.json.JSONObject
 import java.io.DataInputStream
@@ -13,11 +16,32 @@ import java.nio.file.StandardOpenOption
 import java.io.IOException
 
 /** What the original file looked like when editing started; used to spot changes made elsewhere. */
-data class Baseline(val size: Long, val modified: Long?, val sha256: String) {
-    fun toJson(): JSONObject = JSONObject().put("size", size).put("sha256", sha256).apply { modified?.let { put("modified", it) } }
+data class Baseline(val size: Long, val modified: Long?, val sha256: String, val entry: Entry? = null) {
+    fun toJson(): JSONObject = JSONObject().put("size", size).put("sha256", sha256).apply {
+        modified?.let { put("modified", it) }
+        entry?.let { e ->
+            put("entry", JSONObject().put("location", e.location.toJson()).put("name", e.name)
+                .put("type", e.type.name).put("size", e.size).put("modified", e.modified)
+                .put("mode", e.mode).put("links", e.links).put("uid", e.uid).put("gid", e.gid)
+                .put("link", e.linkTarget).put("inode", e.inode).put("device", e.device)
+                .put("changed", e.changed).put("etag", e.etag))
+        }
+    }
 
     companion object {
-        fun fromJson(o: JSONObject) = Baseline(o.getLong("size"), if (o.has("modified")) o.getLong("modified") else null, o.getString("sha256"))
+        private fun JSONObject.long(key: String) = if (has(key)) getLong(key) else null
+
+        fun fromJson(o: JSONObject): Baseline {
+            val entry = o.optJSONObject("entry")?.run {
+                Entry(Location.fromJson(getJSONObject("location")), getString("name"), EntryType.valueOf(getString("type")),
+                    size = long("size"), modified = long("modified"), mode = long("mode")?.toInt(),
+                    links = long("links"), uid = long("uid")?.toInt(), gid = long("gid")?.toInt(),
+                    linkTarget = if (has("link")) getString("link") else null,
+                    inode = long("inode"), device = long("device"), changed = long("changed"),
+                    etag = if (has("etag")) getString("etag") else null)
+            }
+            return Baseline(o.getLong("size"), o.long("modified"), o.getString("sha256"), entry)
+        }
     }
 }
 
@@ -120,17 +144,26 @@ class DraftStore(
 
     /** Verify before creating the output. Seek the same descriptor back to the payload,
      * so publication of another generation cannot swap in unchecked bytes between passes. */
-    internal fun export(draft: Draft, target: File) {
+    internal fun export(draft: Draft, target: File) = verifiedPayload(draft) { input, _ ->
+        Files.newOutputStream(target.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).use {
+            input.copyTo(it, 64 * 1024)
+        }
+    }
+
+    internal fun exportSibling(draft: Draft, fs: FileSystem, parent: Location, name: String): Location =
+        verifiedPayload(draft) { input, size ->
+            fs.publishCopy(parent, name, size, draft.textSha256) { input.copyTo(it, 64 * 1024) }
+        }
+
+    private fun <T> verifiedPayload(draft: Draft, action: (FileInputStream, Long) -> T): T =
         withRecord(draft.key) { current, input ->
             if (current != draft) throw IOException("Draft changed. Reopen the recovery list.")
             val start = input.channel.position()
-            if (TextCodec.sha256(input).second != draft.textSha256) throw IOException("Draft checksum mismatch")
+            val (size, hash) = TextCodec.sha256(input)
+            if (hash != draft.textSha256) throw IOException("Draft checksum mismatch")
             input.channel.position(start)
-            Files.newOutputStream(target.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).use {
-                input.copyTo(it, 64 * 1024)
-            }
+            action(input, size)
         }
-    }
 
     private fun <T> read(key: String, block: (Draft, DataInputStream) -> T): T? = try {
         withRecord(key) { draft, stream -> block(draft, DataInputStream(stream)) }

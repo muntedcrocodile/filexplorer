@@ -86,7 +86,7 @@ class StagingCacheTest {
         val version = Opener.Version(Location.Local("/storage/file"), 4, 1, 2, 3, 4, 5, 6)
         assertNotNull(version.key)
         for (changed in listOf(version.copy(modified = 9), version.copy(ctimeNanos = 9),
-            version.copy(inode = 9), version.copy(mtimeNanos = 9), version.copy(changed = 9))) {
+            version.copy(inode = 9), version.copy(etag = "changed"), version.copy(mtimeNanos = 9), version.copy(changed = 9))) {
             for (failAt in 1..2) {
                 val cache = StagingCache(tmp.newFolder())
                 val batch = cache.Batch()

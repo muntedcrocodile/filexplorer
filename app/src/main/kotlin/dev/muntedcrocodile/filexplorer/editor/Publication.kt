@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.editor
+
+import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.FileSystem
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.validateName
+import dev.muntedcrocodile.filexplorer.remote.Protocol
+import dev.muntedcrocodile.filexplorer.remote.Remote
+import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.OutputStream
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import org.json.JSONObject
+
+internal fun FileSystem.statIfPresent(location: Location): Entry? = try {
+    stat(location)
+} catch (e: FsException) {
+    if (e.error != FsError.NOT_FOUND) throw e
+    null
+}
+
+internal fun Entry.version() = copy(accessed = null, blocks = null, owner = null, group = null,
+    synthetic = emptySet(), mimeType = null, targetType = null)
+
+internal fun FileSystem.matches(entry: Entry, size: Long, hash: String): Boolean {
+    if (entry.type != EntryType.FILE || entry.size != null && entry.size != size) return false
+    if (statIfPresent(entry.location)?.version() != entry.version()) return false
+    val digest = openInput(entry.location).use { TextCodec.sha256(it) }
+    return digest.first == size && digest.second == hash && statIfPresent(entry.location)?.version() == entry.version()
+}
+
+internal fun FileSystem.stage(
+    parent: Location, size: Long, sha256: String, mode: Int? = null,
+    createOnWrite: Boolean = this is RemoteFileSystem && parent is Location.Remote &&
+        Remote.store.get(parent.connectionId)?.protocol == Protocol.WEBDAV,
+    write: (OutputStream) -> Unit,
+): Entry {
+    val caps = capabilities(parent)
+    if (!caps.publishNoReplace) throw FsException(FsError.UNSUPPORTED, "Safe publication unavailable here")
+    val name = ".fx-edit-${UUID.randomUUID()}"
+    val stage = if (createOnWrite) child(parent, name) else createFile(parent, name)
+    try {
+        if (mode != null && caps.chmod) setMode(stage, mode and 0x1ff)
+        val receipt = writeWithReceipt(stage) { output ->
+            write(output)
+            if (output is FileOutputStream && stage is Location.Local) output.fd.sync()
+        }
+        val entry = stat(stage)
+        if (entry.name != name || entry.location != stage || (receipt != null && entry.etag != receipt) ||
+            !matches(entry, size, sha256)) throw IOException("Could not verify the staged file")
+        return entry
+    } catch (e: Exception) {
+        // A failed remote PUT can be ambiguous. Never remove a name of uncertain ownership.
+        throw IOException("Could not prepare the copy. Check $name. ${e.message}", e)
+    }
+}
+
+internal fun FileSystem.publishCopy(
+    parent: Location, name: String, size: Long, hash: String, write: (OutputStream) -> Unit,
+): Location {
+    validateName(name)
+    // A provider child lookup can itself report absence. The final operation still
+    // refuses any arrival between this early check and publication.
+    val existing = try {
+        statIfPresent(child(parent, name))
+    } catch (e: FsException) {
+        if (e.error != FsError.NOT_FOUND) throw e
+        null
+    }
+    if (existing != null) throw FsException(FsError.EXISTS, "Already exists: $name")
+    val staged = stage(parent, size, hash, write = write)
+    try {
+        return publishNoReplace(staged.location, name)
+    } catch (e: Exception) {
+        val message = "Could not confirm publication. Check $name and ${staged.name}. ${e.message}"
+        if (e is FsException) throw FsException(e.error, message, e)
+        throw IOException(message, e)
+    }
+}
+
+/** The editor persists an intent before moving the original. Read or restore only the
+ * recorded generation. A newer destination always wins and is never overwritten. */
+internal class SaveJournal(private val directory: File) {
+    private fun record(location: Location) =
+        File(directory, TextCodec.sha256(location.toJson().toString().toByteArray()) + ".json")
+
+    fun pending(location: Location) = record(location).exists()
+
+    fun <T> exclusive(location: Location, action: () -> T): T {
+        val file = record(location)
+        if (!active.add(file)) throw IOException("Another save is in progress")
+        try { return action() } finally { active.remove(file) }
+    }
+
+    fun begin(location: Location, original: Baseline, staged: Entry, hash: String, size: Long): String {
+        val file = record(location)
+        if (file.exists()) throw IOException("Reopen the file to reconcile the interrupted save")
+        val backup = ".fx-backup-${UUID.randomUUID()}"
+        val json = JSONObject().put("destination", location.toJson()).put("backup", backup)
+            .put("original", original.toJson()).put("stage", staged.name)
+            .put("incoming", Baseline(size, staged.modified, hash, staged).toJson())
+        directory.mkdirs()
+        val part = File.createTempFile("save-", ".tmp", directory)
+        try {
+            FileOutputStream(part).use {
+                it.write(json.toString().toByteArray())
+                it.fd.sync()
+            }
+            if (!part.renameTo(file)) throw IOException("Could not record save for recovery")
+        } finally { part.delete() }
+        return backup
+    }
+
+    fun finish(location: Location) {
+        if (!record(location).delete()) throw IOException("Could not retire save record")
+    }
+
+    fun reconcile(fs: FileSystem, location: Location): String? = exclusive(location) {
+        if (!pending(location)) return@exclusive null
+        val json = JSONObject(record(location).readText())
+        require(Location.fromJson(json.getJSONObject("destination")) == location)
+        val parent = fs.parent(location) ?: throw IOException("Missing save parent")
+        val original = Baseline.fromJson(json.getJSONObject("original"))
+        val incoming = Baseline.fromJson(json.getJSONObject("incoming"))
+        val backupName = json.getString("backup")
+        val stageName = json.getString("stage")
+        require(backupName.startsWith(".fx-backup-") && stageName.startsWith(".fx-edit-"))
+        validateName(backupName)
+        validateName(stageName)
+        val backup = fs.statIfPresent(fs.child(parent, backupName))
+        val staged = fs.statIfPresent(fs.child(parent, stageName))
+        val destination = fs.statIfPresent(location)
+        val message = when {
+            destination == null && backup == null -> "The original and backup are missing."
+            destination == null && backup != null -> {
+                if (!fs.matches(backup, original.size, original.sha256) ||
+                    original.entry?.inode?.let { it != backup.inode || original.entry.device != backup.device } == true) {
+                    throw IOException("Cannot verify the original. Check $backupName and $stageName")
+                }
+                val restored = fs.publishNoReplace(backup.location, location.name)
+                if (restored != location || !fs.matches(fs.stat(restored), original.size, original.sha256)) {
+                    throw IOException("Could not confirm restoration of ${location.name}. Check $backupName and $stageName")
+                }
+                "Restored the original after an interrupted save."
+            }
+            backup != null -> "An interrupted save left a backup at ${backup.location.display}. Both files were kept."
+            else -> null
+        }
+        // A staged file can still be the only copy of the edit. Keep it and name it.
+        val leftover = staged?.let {
+            val verified = it.version() == incoming.entry?.version() && fs.matches(it, incoming.size, incoming.sha256)
+            if (verified) "Edited copy kept at ${it.location.display}." else "Check unverified file ${it.location.display}."
+        }
+        finish(location)
+        listOfNotNull(message, leftover).joinToString(" ").ifBlank { null }
+    }
+
+    companion object {
+        private val active = ConcurrentHashMap.newKeySet<File>()
+        fun of(context: android.content.Context) = SaveJournal(File(context.filesDir, "editor-saves"))
+    }
+}
