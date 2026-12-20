@@ -1,6 +1,9 @@
 # Agreed FileXplorer functionality
 
-Status: functionality agreed, with B Wrap selected and a subsequent correction requiring genuine live terminal input and disabled terminals where real shells are unavailable. See [the design interview](design.md) for the decision history.
+The [design interview](design.md) records the decisions behind these requirements.
+The [v1 specification](specifications/filexplorer-v1.md#implementation-status)
+tracks differences between the agreement and the [ADR-0012 rebuild](adr/0012-rebuild-the-application-layer.md).
+Full implementation and device acceptance remain open.
 
 ## Product and access
 
@@ -13,7 +16,7 @@ Status: functionality agreed, with B Wrap selected and a subsequent correction r
 
 - Independent open directory contexts are **tabs**, each owning both an explorer view and a terminal, with a shared current location, navigation history, and selection.
 - Directory changes in either the terminal or explorer change the current directory for both. Explorer requests wait at the last confirmed shared location until shell integration acknowledges a safe boundary. Show pending navigation, never interrupt work automatically, and leave both views unchanged if the change fails. Shell reports update the explorer; unrelated child-process cwd does not redefine the parent shell's cwd.
-- Support multiple tabs, bookmarks, explicit refresh, and more than one visible directory. Visual arrangement is deferred to the design examples.
+- Support multiple tabs, bookmarks, explicit refresh, and more than one visible directory. Use the selected [B Wrap layout](ui-examples/wrap-terminal/index.html).
 - Use list view throughout directory browsing; hidden entries are included, `.` is omitted, and `..` is an explicit parent-navigation entry. The user's first UI review introduced `..` in place of the back button, superseding the earlier decision to omit both dot entries.
 - Expose `ls -al` information: file type/mode, link count, owner/group, exact byte size, modification time, symbolic-link targets, and block totals where supplied by the backend.
 - Resolve owner/group names where possible while making numeric IDs available. Identify missing and synthetic metadata rather than inventing values or implying universal POSIX support.
@@ -25,6 +28,9 @@ Status: functionality agreed, with B Wrap selected and a subsequent correction r
 - Sorting supports all entries together or directories/files separately, with either group first. Default: sort groups separately with directories first. Other earlier proposed defaults do not override this user choice.
 
 ## Selected UI direction and requested refinements
+
+The current explorer shows a toolbar with Back and Forward before the path.
+The agreed layout below still calls for the path first and no Back button.
 
 - B Wrap from the dense Atlas iterations is the selected UI direction.
 - Use Ledger's dark/green colour treatment.
@@ -46,7 +52,7 @@ Status: functionality agreed, with B Wrap selected and a subsequent correction r
 - Jobs have durable per-item checkpoints and phase journals, pause/resume controls, and automatic recovery of previously running work after restart, reboot, or network loss when Android permits execution and credentials are available.
 - Revalidate the source, destination, and retained bytes before recovering; resume at verified offsets where supported, otherwise restart only the unfinished item. Completed items remain complete and paused jobs remain paused.
 - Reconcile verification, publication, and source-deletion phases after crashes. Stop for changed files, new conflicts, or ambiguous outcomes; automatic move-source deletion retains its required identity, verification and durability gates. Trash and rollback of already completed items remain outside the accepted scope.
-- Keep strong identity-bound operations as the default. Offer an explicit observed-path mode for copy/edit/rename/delete when a backend lacks stable identity evidence, as selected by the user in ADR-0008. Persist the exact choice, paths and available observations; disclose that a replacement at the same path may be affected despite rechecks. Use every available check, never invent identity/durability or silently downgrade after a failed strong check. Moves retain their sources when required durability proof is missing; unknown outcomes are not replayed.
+- [ADR-0012](adr/0012-rebuild-the-application-layer.md) replaced the separate observed-path, SFTP path-resolution and WebDAV parent-time modes (ADRs 0008, 0009 and 0011). Rebuilt backends operate on the selected address according to their capabilities. A reused path can identify a different object. Never assume identity or durability, silently downgrade a failed check, infer additional consent or replay a mutation whose outcome is unknown. Retain move sources when destination durability is unproved.
 - Preserve symbolic links as links during recursive copies rather than following them; fail explicitly when the destination cannot represent them. Normally copy hard-linked files independently unless explicitly creating a hard link.
 - Search recursively by filename with literal/glob/regex matching, metadata filters, optional text-content search, cancellation, streamed results, and complete location addresses. Do not follow links or recursively search archive contents by default; disclose remote-content download costs.
 
@@ -68,7 +74,11 @@ Status: functionality agreed, with B Wrap selected and a subsequent correction r
 
 ## Terminal
 
-- A real interactive packaged FOSS zsh shell with native synchronization integration, connected to a PTY and terminal emulator, plus PTY-backed interactive SSH shell sessions. Each tab retains its own session; do not implement the terminal as repeated one-command execution or a command-and-send form.
+The [current terminal](../terminal/README.md) supports local directory synchronization
+and SSH PTY sessions. The [synchronized SSH helper](adr/0010-use-an-explicit-ssh-helper-with-a-real-inner-pty.md)
+and encrypted history/transcripts remain outstanding.
+
+- A real interactive packaged FOSS zsh shell with directory synchronization via standard zsh hooks and a private channel, connected to a PTY and terminal emulator, plus PTY-backed interactive SSH shell sessions. Each tab retains its own session; do not implement the terminal as repeated one-command execution or a command-and-send form.
 - Deliver keystrokes, input-method composition, paste, control characters, cursor/navigation keys, and resize events to the live terminal session. Support terminal output/escape sequences, scrollback, password entry without forced echo, and interaction with foreground terminal programs.
 - Match the user's Termux reference with a compact two-row extra-key strip above the software keyboard: first row ESC, /, -, HOME, Up, END, PGUP; second row TAB, CTRL, ALT, Left, Down, Right, PGDN. Keep it inside the terminal workspace and usable while foreground programs run. Ctrl/Alt are stateful modifiers with visible active state and next-key behavior; all keys use the terminal's mode-aware input encoding rather than textual command substitution.
 - User input continues to reach running foreground programs. Only explorer-originated automatic directory requests wait for a safe shell boundary; do not freeze ordinary terminal input while a command runs.
@@ -101,7 +111,7 @@ Status: functionality agreed, with B Wrap selected and a subsequent correction r
 - Native Android application without Google Play dependencies; Android 15+ ARM64 baseline, hardware-keyboard support, and accessibility support.
 - Verify app-visible storage/job behavior through a shared application-facing contract against local, document-provider, SFTP, SMB, and WebDAV fixtures, plus Android UI tests.
 - Cover 10,000-entry directories, long paths, files over 4 GiB, interruption, concurrent external edits, and large-file viewing; keep blocking work off the UI thread.
-- The user has authorized testing on the shared non-GrapheneOS Android device. Take exclusive use of the phone before testing.
+- The user has authorized testing on the shared non-GrapheneOS Android device. Follow the [device testing rules](../AGENTS.md) for exclusive access.
 - Successful verification on the shared test device is sufficient for initial delivery. The user will test on their own GrapheneOS device. Automated real-GrapheneOS validation is not a release gate and must not be claimed.
 - Keep a stable private APK signing identity outside Git.
 - Terminal acceptance covers real PTY input/output and resize, control keys, password echo behavior, a foreground interactive program, and directory synchronization while work is running; a simulated browser command form does not satisfy these tests.

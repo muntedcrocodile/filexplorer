@@ -6,7 +6,7 @@ Date: 2026-11-14
 
 The first implementation grew a large "custody/evidence" architecture in which every
 read and mutation had to be admitted through identity and durability proofs. Device
-testing on 2026-11-14 (`docs/research/device-triage-20261114/REPORT.md`) showed the
+testing on 2026-11-14 ([triage report](../research/device-triage-20261114/REPORT.md)) showed the
 result was unusable: local paths were refused outright, copy/rename/delete/create/
 save/checksum all failed behind unmet evidence gates, archives failed to open, the
 terminal was never connected, and the interface exposed internal jargon.
@@ -22,16 +22,22 @@ entry. The packaged shell is now unmodified upstream zsh; directory synchronisat
 uses standard zsh features (a `chpwd` hook and `zle -F` on a private side channel)
 instead of zsh patches.
 
-Safety properties from the specification are kept where they protect the user's data:
-no silent overwrite (explicit replace/skip/keep-both), SHA-256 read-back before a
-cross-storage move deletes its source, sources that change during a copy are kept,
-symlinks are copied as links, deletes are confirmed, archive extraction cannot escape
-its destination, and the terminal never injects commands. ADR-0008/0009/0011's
-explicit observed-path choices are no longer needed as separate modes: backends
-report what they can do and operations act on the address the user chose.
+The specification's safety requirements still apply. Require explicit replace,
+skip or keep-both decisions. Verify cross-storage moves by SHA-256 read-back
+before deleting the source and retain sources that change during a copy.
+Copy symlinks as links, confirm deletions, contain archive extraction within its
+destination and never inject terminal commands.
+
+The rebuild retires
+the separate modes for [observed-path operations](0008-offer-explicit-observed-path-operations.md),
+[SFTP path resolution](0009-permit-explicit-sftp-path-resolution-risk.md)
+and [WebDAV parent creation-time changes](0011-confirm-operation-scoped-webdav-parent-creation-time-risk.md).
+Backends report what they can do and operations act on the address the user chose.
 
 ## Consequences
 
 Large parts of the previous code and its research evidence were removed (they remain
-in Git history). Behaviour is validated by unit tests and by device acceptance on the
-shared Android phone rather than by proof records.
+in Git history). Validate behaviour with unit tests
+and [device acceptance](../../AGENTS.md) on the shared Android
+phone. See the [implementation status](../specifications/filexplorer-v1.md#implementation-status)
+for differences between the rebuilt app and the agreed scope.
