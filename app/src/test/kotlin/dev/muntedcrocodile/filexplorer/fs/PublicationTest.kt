@@ -199,6 +199,27 @@ class PublicationTest {
         override fun createDirectory(dir: Location, name: String) = error("unused")
     }
 
+    @Test fun finalProviderListingMustBeCompleteAndEmptyBeforeDelete() {
+        val folder = Entry(dir, "dir", EntryType.DIRECTORY)
+        var deletes = 0
+        fun attempt(children: () -> Listing) = deleteDocumentChecked(folder, children) { deletes++; true }
+        val failures = listOf<() -> Listing>(
+            { Listing(emptyList(), complete = false) },
+            { Listing(listOf(file("child", 1)), complete = false) },
+            { throw IllegalStateException("cursor failed") },
+            { throw FsException(FsError.NOT_FOUND, "child query failed") },
+        )
+        for (listing in failures) {
+            assertEquals(FsError.IO, assertThrows(FsException::class.java) { attempt(listing) }.error)
+        }
+        assertEquals(FsError.NOT_EMPTY, assertThrows(FsException::class.java) {
+            attempt { Listing(listOf(file("child", 1))) }
+        }.error)
+        assertEquals(0, deletes)
+        attempt { Listing(emptyList()) }
+        assertEquals(1, deletes)
+    }
+
     @Test fun documentCreationVerifiesBeforeConsumingStageAndNeverReplaces() {
         val fs = Documents()
         assertTrue(fs.capabilities(dir).publishNoReplace)
