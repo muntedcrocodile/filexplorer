@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.remote
+
+import com.sun.net.httpserver.HttpServer
+import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Location
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+class RemoteLifetimeTest {
+    @get:Rule val folder = TemporaryFolder()
+    private val store by lazy { ConnectionStore(folder.root, folder.root, null) }
+    private val creds by lazy { InteractiveCredentials(store) }
+    private val conn = Connection("remote", Protocol.WEBDAV, "label", "127.0.0.1")
+    private val root = Location.Remote(conn.id, "/", conn.address, conn.fingerprint)
+    private fun session(port: Int = 443) = WebDavSession(conn, OkHttpClient(),
+        "http://127.0.0.1:$port/".toHttpUrl(), HttpAuth("", "", conn.host, port))
+
+    @Test fun cancellationRemovesSignInAndTrustPrompts() = runBlocking {
+        store.save(conn.copy(protocol = Protocol.SFTP, username = "me"))
+        val c = store.get(conn.id)!!
+        for (hostKey in listOf(false, true)) {
+            val job = launch(Dispatchers.IO) {
+                withRemoteCancellation {
+                    if (hostKey) creds.trustNewHostKey(c, TrustedHostKey("ssh-ed25519", "abc"))
+                    else creds.password(c, false)
+                }
+            }
+            withTimeout(5000) {
+                val prompt = RemotePrompts.pending.first { it.isNotEmpty() }.single()
+                job.cancelAndJoin()
+                assertTrue(RemotePrompts.pending.value.isEmpty())
+                RemotePrompts.answer(prompt.id, PromptAnswer.Accept)
+            }
+            assertNull(store.get(c.id)!!.hostKey)
+            assertTrue(store.secrets(c.id).isEmpty)
+        }
+    }
+
+    @Test fun concurrentTrustPromptsDoNotOverwriteTheFirstPin() = runBlocking {
+        store.save(conn.copy(protocol = Protocol.SFTP, username = "me"))
+        val c = store.get(conn.id)!!
+        val pin = TrustedHostKey("ssh-ed25519", "first")
+        withTimeout(5000) {
+            val first = async(Dispatchers.IO) { creds.trustNewHostKey(c, pin) }
+            val prompt = RemotePrompts.pending.first { it.isNotEmpty() }.single()
+            val other = async(Dispatchers.IO) { creds.trustNewHostKey(c, pin.copy(fingerprint = "second")) }
+            RemotePrompts.answer(prompt.id, PromptAnswer.Accept)
+            assertTrue(first.await())
+            assertFalse(other.await())
+            assertEquals(pin, store.get(conn.id)?.hostKey)
+            assertTrue(RemotePrompts.pending.value.isEmpty())
+        }
+    }
+
+    @Test fun stalePromptAnswerAfterEditIsRefused() = runBlocking {
+        store.save(conn.copy(protocol = Protocol.SFTP, username = "me"))
+        val c = store.get(conn.id)!!
+        withTimeout(5000) {
+            val result = async(Dispatchers.IO) { creds.trustNewHostKey(c, TrustedHostKey("ssh-ed25519", "old")) }
+            val prompt = RemotePrompts.pending.first { it.isNotEmpty() }.single()
+            store.save(c.copy(host = "new"))
+            RemotePrompts.answer(prompt.id, PromptAnswer.Accept)
+            assertFalse(result.await())
+            assertNull(store.get(c.id)?.hostKey)
+        }
+    }
+
+    @Test fun cancellingStalledSshHandshakeClosesSocket() = runBlocking {
+        Ssh.ensureCrypto()
+        ServerSocket().use { server ->
+            server.bind(InetSocketAddress("127.0.0.1", 0))
+            server.soTimeout = 10000
+            val c = conn.copy(protocol = Protocol.SFTP, username = "me", port = server.localPort)
+            val pool = SessionPool({ c }, creds)
+            try {
+                val job = launch(Dispatchers.IO) {
+                    withRemoteCancellation {
+                        runCatching { pool.use(root.copy(fingerprint = c.fingerprint)) { fail("Unexpected session") } }
+                    }
+                }
+                server.accept().use { socket ->
+                    socket.soTimeout = 5000
+                    withTimeout(5000) { job.cancelAndJoin() }
+                    assertEquals(-1, socket.getInputStream().apply { readBytes() }.read())
+                }
+            } finally { pool.shutdown() }
+        }
+    }
+
+    @Test fun cancellationUnblocksReadAfterResponseHeaders() = runBlocking {
+        val ready = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            exchange.use {
+                it.requestBody.readBytes()
+                it.sendResponseHeaders(207, 0)
+                it.responseBody.write("<multistatus xmlns=\"DAV:\">".toByteArray())
+                it.responseBody.flush()
+                ready.countDown()
+                release.await(10, TimeUnit.SECONDS)
+            }
+        }
+        server.start()
+        val pool = SessionPool({ conn }, creds, opener = { session(server.address.port) })
+        try {
+            val job = launch(Dispatchers.IO) {
+                withRemoteCancellation { runCatching { RemoteFileSystem(pool).list(root) } }
+            }
+            assertTrue(ready.await(5, TimeUnit.SECONDS))
+            withTimeout(3000) { job.cancelAndJoin() }
+            assertNull(pool.current(conn.id))
+        } finally {
+            release.countDown()
+            server.stop(0)
+            pool.shutdown()
+        }
+    }
+
+    @Test fun invalidateAndIdleReaperRespectExclusiveBorrowers() {
+        val pool = SessionPool({ conn }, creds, idleMillis = 0, opener = { session() })
+        lateinit var first: ProtocolSession
+        val stream = pool.input(root, false) { first = it; "data".byteInputStream() }
+        pool.invalidate(conn.id)
+        val second = pool.use(root) { it }
+        assertNotSame(first, second)
+        assertTrue(first.alive)
+        stream.close()
+        assertFalse(first.alive)
+        pool.use(root) {
+            assertSame(second, it)
+            pool.closeIdle()
+            assertTrue(it.alive)
+        }
+        pool.closeIdle()
+        assertFalse(second.alive)
+        pool.shutdown()
+    }
+
+    @Test fun connectionInvalidatedDuringOpenIsDisposedAndNeverPublished() {
+        lateinit var stale: ProtocolSession
+        lateinit var pool: SessionPool
+        pool = SessionPool({ conn }, creds, opener = {
+            session().also { stale = it; pool.invalidate(conn.id) }
+        })
+        assertThrows(FsException::class.java) { pool.use(root) { fail() } }
+        assertFalse(stale.alive)
+        assertNull(pool.current(conn.id))
+        pool.shutdown()
+    }
+
+    @Test fun staleOrUnboundLocationsFailBeforeAcquisition() {
+        val pool = SessionPool({ conn.copy(username = "other") }, creds, opener = { error("Unexpected connection") })
+        for (loc in listOf(root, root.copy(fingerprint = null))) {
+            assertThrows(FsException::class.java) { RemoteFileSystem(pool).delete(loc) }
+        }
+        pool.shutdown()
+    }
+}

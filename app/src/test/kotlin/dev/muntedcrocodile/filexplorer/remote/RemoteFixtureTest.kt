@@ -5,6 +5,12 @@ import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -342,17 +348,46 @@ class RemoteFixtureTest {
         } finally { t2.close() }
     }
 
+    @Test fun cancellingUnknownHostDuringRealHandshakeDismissesVerifierPrompt() = runBlocking {
+        val dir = java.nio.file.Files.createTempDirectory("fx-fixture-trust").toFile()
+        val store = ConnectionStore(dir, dir, null)
+        val conn = sftpConn(key = null)
+        store.save(conn)
+        val p = SessionPool(store::get, InteractiveCredentials(store))
+        try {
+            val worker = launch(Dispatchers.IO) {
+                withRemoteCancellation {
+                    runCatching { p.use(Location.Remote(conn.id, "/", conn.address, conn.fingerprint)) { fail() } }
+                }
+            }
+            val prompt = withTimeout(15_000) {
+                RemotePrompts.pending.first { it.isNotEmpty() }.single() as RemotePrompt.TrustHostKey
+            }
+            assertEquals(sshHost.fingerprint, prompt.fingerprint)
+            withTimeout(5000) {
+                worker.cancelAndJoin()
+                RemotePrompts.pending.first { it.isEmpty() }
+            }
+            RemotePrompts.answer(prompt.id, PromptAnswer.Accept)
+            assertNull(store.get(conn.id)?.hostKey)
+            assertNull(p.current(conn.id))
+        } finally {
+            p.shutdown()
+            dir.deleteRecursively()
+        }
+    }
+
     @Test fun remoteFileSystemThroughPool() {
         val conn = sftpConn()
         val p = pool(conn, FixedCredentials(secret("password")))
         val fs = RemoteFileSystem(p)
-        val root = Location.Remote(conn.id, "/data", conn.address)
+        val root = Location.Remote(conn.id, "/data", conn.address, conn.fingerprint)
         val entries = fs.list(root).entries
         val hello = entries.single { it.name == "hello.txt" }
-        assertEquals(Location.Remote(conn.id, "/data/hello.txt", conn.address), hello.location)
+        assertEquals(root.copy(path = "/data/hello.txt"), hello.location)
         assertEquals("sftp://fixture@127.0.0.1:22222/data/hello.txt", hello.location.display)
         assertEquals("BEGIN fixture v1\n", fs.openInput(fs.child(root, "transfers").let { fs.child(it, "payload.bin") }).use { String(it.readNBytes(17)) })
-        assertEquals("END fixture v1\n", fs.openInput(Location.Remote(conn.id, "/data/transfers/payload.bin"), 16777201).use { String(it.readBytes()) })
+        assertEquals("END fixture v1\n", fs.openInput(root.copy(path = "/data/transfers/payload.bin"), 16777201).use { String(it.readBytes()) })
         assertNull(fs.parent(Location.Remote(conn.id, "/")))
         // A dropped connection is reopened transparently for reads.
         p.current(conn.id)!!.close()

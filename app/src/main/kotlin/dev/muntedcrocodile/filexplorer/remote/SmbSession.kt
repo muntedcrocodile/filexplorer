@@ -34,6 +34,7 @@ import java.util.concurrent.TimeUnit
 class SmbSession private constructor(
     private val conn: Connection,
     private val client: SMBClient,
+    private val sockets: RemoteSockets,
     private val connection: SmbConnection,
     private val session: Session,
     private val share: DiskShare,
@@ -43,9 +44,20 @@ class SmbSession private constructor(
         private const val CHUNK = 1 shl 20
 
         fun open(conn: Connection, creds: RemoteCredentials): SmbSession {
+            val sockets = RemoteSockets()
+            val hook = RemoteCancellation.current?.onCancel(sockets::close)
+            try { return open(conn, creds, sockets) }
+            catch (e: Throwable) { sockets.close(); throw e }
+            finally { hook?.close() }
+        }
+
+        private fun open(conn: Connection, creds: RemoteCredentials, sockets: RemoteSockets): SmbSession {
+            validateSmbName(conn.share)
+            smbPath(conn.startPath)
             Ssh.ensureCrypto()
             val config = SmbConfig.builder()
                 .withSecurityProvider(BCSecurityProvider())
+                .withSocketFactory(sockets)
                 .withDialects(SMB2Dialect.SMB_3_1_1, SMB2Dialect.SMB_3_0_2, SMB2Dialect.SMB_3_0)
                 .withSigningRequired(conn.smbRequireSigning)
                 .withEncryptData(true) // encrypt whenever the server supports it; "require" is enforced below
@@ -98,7 +110,7 @@ class SmbSession private constructor(
                     runCatching { share.close() }
                     throw FsException(FsError.UNSUPPORTED, "\"${conn.share}\" is not a file share.")
                 }
-                return SmbSession(conn, client, connection, session, share)
+                return SmbSession(conn, client, sockets, connection, session, share)
             } catch (e: Throwable) {
                 runCatching { connection.close(true) }
                 runCatching { client.close() }
@@ -153,6 +165,7 @@ class SmbSession private constructor(
 
     override fun list(path: String): List<RemoteStat> = run(path) {
         share.list(smbPath(path)).filter { it.fileName != "." && it.fileName != ".." }.map {
+            validateSmbName(it.fileName)
             val dir = isDir(it.fileAttributes)
             RemoteStat(
                 path = RemotePaths.join(path, it.fileName), name = it.fileName,
@@ -323,11 +336,14 @@ class SmbSession private constructor(
 
     override fun capabilities() = smbCapabilities(connection.negotiatedProtocol.dialect.name.removePrefix("SMB_").replace('_', '.'))
 
+    override fun abort() = sockets.close()
+
     override fun close() {
         runCatching { share.close() }
         runCatching { session.close() }
         runCatching { connection.close() }
         runCatching { client.close() }
+        sockets.close()
     }
 }
 

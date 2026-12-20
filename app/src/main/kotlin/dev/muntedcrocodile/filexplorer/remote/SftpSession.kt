@@ -253,6 +253,8 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
 
     override fun capabilities() = sftpCapabilities(posixRenameSupported, hardlinkSupported)
 
+    override fun abort() { client.socket?.close() }
+
     override fun close() {
         runCatching { sftp.close() }
         runCatching { client.disconnect() }
