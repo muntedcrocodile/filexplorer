@@ -14,8 +14,15 @@ import dev.muntedcrocodile.filexplorer.fs.validateName
 import java.io.InputStream
 import java.io.OutputStream
 
+/** Collection isolation and rollback must stay on a WebDAV session. */
+internal interface WebDavCollections {
+    fun isWebDav(location: Location.Remote): Boolean
+    fun deleteObserved(expected: Entry, isolationName: String)
+    fun restoreCollection(original: Location.Remote, isolationName: String)
+}
+
 /** [FileSystem] for [Location.Remote]: SFTP, SMB 3 and WebDAV through a shared [SessionPool]. */
-class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
+class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollections {
     override fun handles(location: Location) = location is Location.Remote
 
     private fun remote(location: Location): Location.Remote =
@@ -126,6 +133,22 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
     override fun delete(location: Location) {
         val r = remote(location)
         pool.use(r.connectionId, retry = false) { it.delete(path(r)) }
+    }
+
+    override fun isWebDav(location: Location.Remote) = pool.connection(location.connectionId).protocol == Protocol.WEBDAV
+
+    private fun withWebDav(location: Location.Remote, block: (WebDavSession) -> Unit) =
+        pool.use(location.connectionId, retry = false) { session ->
+            block(session as? WebDavSession ?: throw FsException(FsError.INVALID, "Expected a WebDAV collection"))
+        }
+
+    override fun restoreCollection(original: Location.Remote, isolationName: String) = withWebDav(original) {
+        val parent = parent(original) ?: throw FsException(FsError.INVALID, "Cannot restore the server root")
+        it.restoreBackup(path(child(parent, isolationName)), path(original), EntryType.DIRECTORY)
+    }
+
+    override fun deleteObserved(expected: Entry, isolationName: String) = withWebDav(remote(expected.location)) {
+        it.deleteObserved(path(expected.location), expected.type, expected.etag, isolationName)
     }
 
     override fun deleteObserved(expected: Entry) {

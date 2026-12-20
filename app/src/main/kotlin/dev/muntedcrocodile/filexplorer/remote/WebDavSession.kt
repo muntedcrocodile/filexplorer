@@ -475,7 +475,7 @@ class WebDavSession internal constructor(
         if (st.type == EntryType.DIRECTORY) deleteCollection(st) else deleteFile(st, st.etag)
     }
 
-    internal fun deleteObserved(path: String, type: EntryType, etag: String?) {
+    internal fun deleteObserved(path: String, type: EntryType, etag: String?, isolationName: String? = null) {
         if (type == EntryType.FILE) {
             // deleteBackup verifies the observation and binds it to DELETE with If-Match.
             deleteBackup(path, etag)
@@ -484,7 +484,7 @@ class WebDavSession internal constructor(
         if (type != EntryType.DIRECTORY || strongEtag(etag) == null)
             throw FsException(FsError.UNSUPPORTED, "Cannot protect deletion without a strong ETag")
         // The exclusive MOVE which isolates this collection uses the verified validator.
-        deleteCollection(RemoteStat(path, RemotePaths.name(path), type, etag = etag))
+        deleteCollection(RemoteStat(path, RemotePaths.name(path), type, etag = etag), isolationName)
     }
 
     override fun deleteBackup(path: String, etag: String?) {
@@ -517,11 +517,11 @@ class WebDavSession internal constructor(
      * WebDAV offers no non-recursive collection DELETE, and a private name is not
      * an access control mechanism.
      */
-    private fun deleteCollection(original: RemoteStat) {
+    private fun deleteCollection(original: RemoteStat, isolationName: String? = null) {
         val path = original.path
         val parent = RemotePaths.parent(path) ?: throw FsException(FsError.INVALID, "Cannot delete the server root")
         requireEmptyCollection(path, path)
-        val hidden = RemotePaths.join(parent, ".${original.name}.filexplorer-delete-${UUID.randomUUID()}")
+        val hidden = RemotePaths.join(parent, isolationName ?: webDavIsolationName(original.name))
         try {
             transfer("MOVE", original, hidden)
         } catch (failure: FsException) {
@@ -638,3 +638,6 @@ private class ExactRange(
 
     override fun close() = response.close()
 }
+
+internal fun webDavDeletePrefix(original: String) = ".$original.filexplorer-delete-"
+internal fun webDavIsolationName(original: String) = webDavDeletePrefix(original) + UUID.randomUUID()

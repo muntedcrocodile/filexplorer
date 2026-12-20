@@ -27,6 +27,9 @@ import dev.muntedcrocodile.filexplorer.remote.Connection
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.remote.RemotePaths
+import dev.muntedcrocodile.filexplorer.remote.WebDavCollections
+import dev.muntedcrocodile.filexplorer.remote.webDavDeletePrefix
+import dev.muntedcrocodile.filexplorer.remote.webDavIsolationName
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
 import java.io.File
 import java.io.IOException
@@ -271,6 +274,49 @@ private fun Item.checkRemoval(): Entry {
     return observed
 }
 
+private fun Item.webDavFolder(): WebDavCollections? {
+    if (source.type != EntryType.DIRECTORY) return null
+    val location = source.location as? Location.Remote ?: return null
+    return (fs as? WebDavCollections)?.takeIf { it.isWebDav(location) }
+}
+
+/** Never adopt a prefix match. Only the exact job-owned sibling may be moved,
+ * and only by a WebDAV MOVE with Overwrite: F, even after observing a free name. */
+private fun Item.reconcileDelete(isolation: JSONObject?): ItemResult {
+    val original = source.location
+    if (isolation == null) {
+        checkParents()
+        if (original is Location.Remote && webDavFolder() != null) {
+            // Older journals recorded no random suffix. Never take ownership by prefix.
+            val parent = fs.parent(original) ?: invalid("Cannot reconcile the server root")
+            val siblings = fs.list(parent)
+            val candidates = siblings.entries.filter { it.name.startsWith(webDavDeletePrefix(source.name)) ||
+                it.name.startsWith(".${source.name}.filexplorer-delete-") }
+            if (!siblings.complete || candidates.isNotEmpty())
+                invalid("Check ${original.path} and its hidden siblings: ${candidates.joinToString { it.name }}")
+        }
+        if (orMissing { fs.stat(original) } != null)
+            invalid("Deletion was interrupted. Confirm again to delete this item.")
+        return ItemResult(rel, ItemOutcome.DONE)
+    }
+    original as Location.Remote
+    val name = isolation.getString("hidden")
+    val parent = RemotePaths.parent(original.path) ?: damaged()
+    val hidden = original.copy(path = RemotePaths.join(parent, name))
+    try {
+        checkParents()
+        val dav = webDavFolder() ?: invalid("WebDAV connection unavailable")
+        val sibling = orMissing { fs.stat(hidden) }
+        val current = orMissing { fs.stat(original) }
+        if (sibling == null && current == null) return ItemResult(rel, ItemOutcome.DONE)
+        if (sibling?.type != EntryType.DIRECTORY || current != null) invalid("Deletion was interrupted")
+        dav.restoreCollection(original, name)
+        return ItemResult(rel, ItemOutcome.FAILED, "Deletion interrupted. Restored ${original.path} from ${hidden.path}")
+    } catch (e: FsException) {
+        return ItemResult(rel, ItemOutcome.FAILED, "${e.userMessage}. Check ${original.path} and ${hidden.path}")
+    }
+}
+
 /** No fresh walk on recovery. An unacknowledged delete may already have succeeded. */
 object DeleteJob : JobKind {
     override val kind = "ops.delete"
@@ -293,20 +339,28 @@ object DeleteJob : JobKind {
                 val result = try {
                     when {
                         item in blocked -> ItemResult(item.rel, ItemOutcome.SKIPPED, "Kept because a child could not be deleted")
-                        ctx.state.optString("deleting") == key -> {
-                            item.checkParents()
-                            if (orMissing { item.fs.stat(item.source.location) } != null)
-                                invalid("Deletion was interrupted. Confirm again to delete this item.")
-                            ItemResult(item.rel, ItemOutcome.DONE)
-                        }
+                        ctx.state.optString("deleting") == key -> item.reconcileDelete(ctx.state.optJSONObject("isolation"))
                         else -> {
                             ctx.checkpoint()
                             val expected = item.checkRemoval()
+                            val dav = item.webDavFolder()
+                            val hidden = dav?.let {
+                                val original = expected.location as Location.Remote
+                                val parent = RemotePaths.parent(original.path) ?: invalid("Cannot delete the server root")
+                                val name = webDavIsolationName(expected.name)
+                                val sibling = original.copy(path = RemotePaths.join(parent, name))
+                                if (orMissing { item.fs.stat(sibling) } != null) invalid("Isolation name is already in use: $name")
+                                name
+                            }
                             ctx.checkpoint()
                             ctx.state.put("deleting", key)
-                            ctx.saveState(listOf("deleting"))
+                            if (hidden != null) ctx.state.put("isolation", JSONObject()
+                                .put("original", (expected.location as Location.Remote).path)
+                                .put("prefix", webDavDeletePrefix(expected.name)).put("hidden", hidden))
+                            ctx.saveState(listOf("deleting"), listOf("isolation"))
                             item.checkParents()
-                            item.fs.deleteObserved(expected)
+                            if (dav != null) dav.deleteObserved(expected, requireNotNull(hidden))
+                            else item.fs.deleteObserved(expected)
                             ItemResult(item.rel, ItemOutcome.DONE)
                         }
                     }
@@ -314,8 +368,9 @@ object DeleteJob : JobKind {
                     ItemResult(item.rel, ItemOutcome.FAILED, e.userMessage)
                 }
                 ctx.state.remove("deleting")
+                ctx.state.remove("isolation")
                 outcomes.put(key, result.outcome.name)
-                ctx.commit(result, listOf("deleting"), listOf("outcomes", key))
+                ctx.commit(result, listOf("deleting"), listOf("isolation"), listOf("outcomes", key))
             }
             if (outcomes.getString(key) != ItemOutcome.DONE.name) item.parent?.let { blocked.add(it) }
             done++
@@ -504,7 +559,7 @@ private fun String.planIndex(size: Int): Int {
 }
 
 private fun JSONObject.validateDelete(items: List<Item>) = decode {
-    keys().forEach { valid(it == "outcomes" || it == "deleting") }
+    keys().forEach { valid(it == "outcomes" || it == "deleting" || it == "isolation") }
     val outcomes = if (has("outcomes")) getJSONObject("outcomes") else JSONObject()
     outcomes.keys().forEach { key ->
         key.planIndex(items.size)
@@ -512,7 +567,23 @@ private fun JSONObject.validateDelete(items: List<Item>) = decode {
     }
     val next = items.lastIndex - outcomes.length()
     for (i in next + 1..items.lastIndex) valid(outcomes.has(i.toString()))
-    if (has("deleting")) valid(next >= 0 && opt("deleting") == next.toString())
+    if (has("deleting")) {
+        valid(next >= 0 && opt("deleting") == next.toString())
+        for (i in next + 1..items.lastIndex) {
+            if (items[i].parent === items[next]) valid(outcomes.opt(items[i].key) == ItemOutcome.DONE.name)
+        }
+    }
+    if (has("isolation")) {
+        valid(has("deleting"))
+        val source = items[next].source
+        val original = source.location as? Location.Remote ?: damaged()
+        valid(source.type == EntryType.DIRECTORY && original.name == source.name && RemotePaths.parent(original.path) != null)
+        val intent = getJSONObject("isolation")
+        val prefix = webDavDeletePrefix(source.name)
+        valid(intent.length() == 3 && intent.opt("original") == original.path && intent.opt("prefix") == prefix &&
+            intent.opt("hidden") is String && intent.ownedName("hidden", prefix))
+        validateName(intent.getString("hidden"))
+    }
 }
 
 private fun JSONObject.validateLegacy() = decode {
@@ -606,17 +677,18 @@ private fun JSONObject.validateReceipt(item: Item, dir: Location?, outcome: Any?
         "writing" -> valid(has("stageName") && !has("stage"))
         "copied", "verified", "publishing" -> valid(has("stage"))
         "published" -> valid(has("final"))
+        "retained" -> valid(move && folder && has("final") && outcome == "DONE")
         "deleting", "deleted" -> valid(move && (native || has("final")))
         else -> damaged()
     }
     if (native) valid(item.parent == null && item.source.location is Location.Local && dir is Location.Local &&
         !has("replace") && !has("stageName"))
-    if (has("final")) valid(phase in setOf("published", "deleting", "deleted"))
+    if (has("final")) valid(phase in setOf("published", "deleting", "deleted", "retained"))
     if (has("stage") || (has("final") && !folder)) {
         valid(has("stage") && has("stageName") && type in setOf(EntryType.FILE, EntryType.SYMLINK))
         if (type == EntryType.FILE) valid(has("hash"))
     }
-    if (outcome == "DONE") valid(phase in setOf("published", "deleting", "deleted"))
+    if (outcome == "DONE") valid(phase in setOf("published", "deleting", "deleted", "retained"))
     if (phase == "deleted") valid(outcome == "DONE")
     if (phase == "deleting") valid(outcome == "DONE" || outcome == "FAILED")
     if (outcome == "SKIPPED") valid(phase.isEmpty())
@@ -699,6 +771,9 @@ private class TransferRun(
         // Children first, including metadata. Never chmod a folder merged with an existing one.
         for (item in plan.asReversed()) {
             job.checkpoint()
+            val retain = move && item.source.type == EntryType.DIRECTORY && item.rel !in legacy &&
+                state.optJSONObject("item${item.key}")?.optString("phase") == "published" &&
+                (item.source.location is Location.Document || item.webDavFolder() != null)
             if (item in directories && item.rel !in legacy && !outcomes.has(item.key)) {
                 try {
                     targetParent(item)
@@ -709,13 +784,14 @@ private class TransferRun(
                         item in issues -> "Folder metadata left unchanged because some children were not copied"
                         else -> metadata(item, dir)
                     }
-                    item.record(Outcome.DONE, note)
+                    if (retain) item.retainFolder(note) else item.record(Outcome.DONE, note)
                 } catch (e: FsException) {
                     item.record(Outcome.FAILED, e.userMessage)
                 }
             }
             if (outcomes.optString(item.key) == Outcome.DONE.name) {
-                if (move && item !in issues) removeSource(item)
+                if (retain && item.receipt().optString("phase") != "retained") item.retainFolder(null)
+                if (move && item !in issues && item.receipt().optString("phase") != "retained") removeSource(item)
             } else issues.add(item)
             if (item in issues) item.parent?.let { issues.add(it) }
         }
@@ -727,6 +803,11 @@ private class TransferRun(
                     "Source folder kept: FileXplorer could not verify the copy made before an app update."), listOf(key))
             }
         }
+    }
+
+    private fun Item.retainFolder(note: String?) {
+        receipt().put("phase", "retained")
+        record(Outcome.DONE, listOfNotNull("Source folder kept", note).joinToString(". "))
     }
 
     private fun restoreLegacy(item: Item) {

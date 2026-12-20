@@ -2,9 +2,15 @@
 package dev.muntedcrocodile.filexplorer.ops
 
 import dev.muntedcrocodile.filexplorer.archive.FakeJobContext
+import dev.muntedcrocodile.filexplorer.archive.JavaIoFileSystem
 import dev.muntedcrocodile.filexplorer.archive.TestEnv
 import dev.muntedcrocodile.filexplorer.archive.loc
+import dev.muntedcrocodile.filexplorer.fs.Capabilities
+import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
+import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
@@ -17,6 +23,9 @@ import dev.muntedcrocodile.filexplorer.jobs.JobJournal
 import dev.muntedcrocodile.filexplorer.jobs.JobRecord
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.jobs.JobStatus
+import dev.muntedcrocodile.filexplorer.remote.WebDavCollections
+import dev.muntedcrocodile.filexplorer.remote.webDavDeletePrefix
+import dev.muntedcrocodile.filexplorer.remote.webDavIsolationName
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
@@ -100,6 +109,109 @@ class OperationJournalTest {
         runBlocking { DeleteJob.run(spec, next) }
         assertEquals("new", Files.readString(file))
     }
+
+    /** Crash after the server accepts MOVE but before DELETE or the result commit. */
+    private class Collections : FileSystem by JavaIoFileSystem, WebDavCollections {
+        val original = Location.Remote(UUID.randomUUID().toString(), "/folder")
+        val unrelated = webDavIsolationName(original.name)
+        val folders = mutableSetOf(original.name, unrelated)
+        lateinit var isolated: String
+        var restores = 0
+        var deletes = 0
+        override fun handles(location: Location) = location is Location.Remote && location.connectionId == original.connectionId
+        override fun isWebDav(location: Location.Remote) = handles(location)
+        override fun capabilities(location: Location) = Capabilities()
+        override fun stat(location: Location): Entry {
+            if (location.name !in folders) throw FsException(FsError.NOT_FOUND, "missing")
+            return Entry(location, location.name, EntryType.DIRECTORY, etag = "\"confirmed\"")
+        }
+        override fun parent(location: Location): Location? = null
+        override fun list(dir: Location) = Listing(emptyList())
+        override fun deleteObserved(expected: Entry, isolationName: String) {
+            deletes++
+            assertEquals(stat(original), expected)
+            assertTrue(folders.add(isolationName))
+            assertTrue(folders.remove(original.name))
+            isolated = isolationName
+            throw CancellationException()
+        }
+        override fun restoreCollection(original: Location.Remote, isolationName: String) {
+            restores++
+            assertEquals(this.original, original)
+            assertEquals(isolated, isolationName)
+            assertTrue(folders.add(original.name))
+            assertTrue(folders.remove(isolationName))
+        }
+    }
+
+    private fun interruptedCollection(dav: Collections): Pair<JSONObject, FakeJobContext> {
+        FileSystems.register(dav)
+        val spec = runBlocking { Operations.prepareDelete(listOf(dav.stat(dav.original))) }
+        val next = interrupt(DeleteJob.kind, spec) { DeleteJob.run(spec, it) }
+        val intent = next.state.getJSONObject("isolation")
+        assertEquals(dav.original.path, intent.getString("original"))
+        assertEquals(webDavDeletePrefix(dav.original.name), intent.getString("prefix"))
+        assertEquals(dav.isolated, intent.getString("hidden"))
+        return spec to next
+    }
+
+    @Test fun restoreOnlyTheExactWebDavSiblingAfterJournalReplay() {
+        val dav = Collections()
+        val (spec, next) = interruptedCollection(dav)
+        runBlocking { DeleteJob.run(spec, next) }
+        assertEquals(1, dav.deletes)
+        assertEquals(1, dav.restores)
+        assertEquals(setOf(dav.original.name, dav.unrelated), dav.folders)
+        assertEquals(ItemOutcome.FAILED, next.results.single().outcome)
+        assertTrue(next.results.single().message!!.contains("Restored"))
+        assertFalse(next.state.has("isolation"))
+    }
+
+    @Test fun recreatedWebDavFolderBlocksRestoreAndReportsBothNames() {
+        val dav = Collections()
+        val (spec, next) = interruptedCollection(dav)
+        dav.folders.add(dav.original.name)
+        runBlocking { DeleteJob.run(spec, next) }
+        assertEquals(0, dav.restores)
+        assertEquals(setOf(dav.original.name, dav.unrelated, dav.isolated), dav.folders)
+        val result = next.results.single()
+        assertEquals(ItemOutcome.FAILED, result.outcome)
+        assertTrue(result.message!!.contains(dav.original.path) && result.message!!.contains(dav.isolated))
+    }
+
+    @Test fun confirmedWebDavDeleteDoesNotAdoptUnrelatedPrefixMatches() {
+        val dav = Collections()
+        val (spec, next) = interruptedCollection(dav)
+        dav.folders.remove(dav.isolated)
+        runBlocking { DeleteJob.run(spec, next) }
+        assertEquals(0, dav.restores)
+        assertEquals(setOf(dav.unrelated), dav.folders)
+        assertEquals(ItemOutcome.DONE, next.results.single().outcome)
+    }
+
+    @Test fun corruptWebDavIntentNeverMovesAnotherFolder() {
+        val dav = Collections()
+        val (spec, next) = interruptedCollection(dav)
+        next.state.getJSONObject("isolation").put("hidden", "../other")
+        val failure = assertThrows(FsException::class.java) { runBlocking { DeleteJob.run(spec, next) } }
+        assertEquals(FsError.INVALID, failure.error)
+        assertEquals(0, dav.restores)
+        assertEquals(setOf(dav.unrelated, dav.isolated), dav.folders)
+    }
+
+    @Test fun webDavMoveKeepsTheSourceFolderAcrossJournalReplay() {
+        val dav = Collections()
+        FileSystems.register(dav)
+        val spec = JSONObject().put("sources", JSONArray().put(dav.original.toJson()))
+            .put("dest", dest.loc().toJson()).put("move", true)
+        val next = interrupt(TransferJob.kind, spec) { TransferJob.run(spec, it) }
+        assertTrue(next.results.single().message!!.contains("Source folder kept"))
+        runBlocking { TransferJob.run(spec, next) }
+        assertTrue(Files.isDirectory(dest.resolve(dav.original.name)))
+        assertEquals(0, dav.deletes)
+        assertEquals(1, next.results.size)
+    }
+
     private fun move(vararg inputs: java.nio.file.Path) = JSONObject().put("sources", JSONArray(inputs.map { it.loc().toJson() }))
         .put("dest", dest.loc().toJson()).put("move", true)
 

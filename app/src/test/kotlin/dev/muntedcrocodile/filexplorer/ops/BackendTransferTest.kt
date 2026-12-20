@@ -23,6 +23,7 @@ import dev.muntedcrocodile.filexplorer.remote.Connection
 import dev.muntedcrocodile.filexplorer.remote.HttpAuth
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.WebDavSession
+import dev.muntedcrocodile.filexplorer.remote.webDavIsolationName
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
@@ -100,6 +101,7 @@ class BackendTransferTest {
 
     private inner class Provider : FileSystem by JavaIoFileSystem {
         var listings = 0
+        var folderDeletes = 0
         val bytes = mutableMapOf<Location, ByteArray>()
         override fun handles(location: Location) = location is Location.Document && location.treeUri == dir.treeUri
         override fun parent(location: Location) = if (location == dir) null else dir
@@ -126,7 +128,29 @@ class BackendTransferTest {
         }
         override fun writeWithReceipt(location: Location, write: (OutputStream) -> Unit) =
             super<FileSystem>.writeWithReceipt(location, write)
-        override fun delete(location: Location) { bytes.remove(location) }
+        override fun delete(location: Location) {
+            if (location == dir) folderDeletes++
+            bytes.remove(location)
+        }
+        override fun deleteObserved(expected: Entry) = super<FileSystem>.deleteObserved(expected)
+    }
+
+    @Test fun copyMoveKeepsTheSafFolderEvenAfterDeletingItsVerifiedChild() {
+        val provider = Provider()
+        provider.bytes[doc("child")] = "verified".toByteArray()
+        FileSystems.register(provider)
+        FileSystems.register(TransferTestFs(root))
+        val spec = JSONObject().put("sources", JSONArray().put(dir.toJson())).put("dest", root.loc().toJson())
+            .put("move", true)
+        val job = FakeJobContext()
+        runBlocking { TransferJob.run(spec, job) }
+        assertEquals("verified", Files.readString(root.resolve("folder/child")))
+        assertTrue(provider.bytes.isEmpty())
+        assertEquals(0, provider.folderDeletes)
+        assertEquals("retained", job.state.getJSONObject("item0").getString("phase"))
+        assertTrue(job.results.last().message!!.contains("Source folder kept"))
+        runBlocking { TransferJob.run(spec, FakeJobContext(recovered = true, state = job.state)) }
+        assertEquals(0, provider.folderDeletes)
     }
 
     @Test fun safMissesAndBothPublicationPhasesShareOneListing() {
@@ -173,6 +197,36 @@ class BackendTransferTest {
             }
             assertEquals(setOf(doc("stage"), doc("target")), provider.bytes.keys)
         }
+    }
+
+    @Test fun webDavCollectionUsesTheJournalledNameAndConditionalExclusiveMove() {
+        val hidden = webDavIsolationName("folder")
+        val profile = Connection("dav", Protocol.WEBDAV, "Test", "example.invalid")
+        val moves = mutableListOf<okhttp3.Request>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val resource = """<multistatus xmlns="DAV:"><response><href>${request.url.encodedPath}</href><propstat><prop>
+                <resourcetype><collection/></resourcetype><getetag>"current"</getetag></prop>
+                <status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"""
+            val code = when (request.method) {
+                "PROPFIND" -> 207
+                "MOVE" -> { moves.add(request); 201 }
+                "DELETE" -> 204
+                else -> error(request.method)
+            }
+            Response.Builder().request(request).protocol(okhttp3.Protocol.HTTP_1_1).message("fixture")
+                .code(code).body((if (code == 207) resource else "").toResponseBody()).build()
+        }.build()
+        WebDavSession(profile, client, WebDavSession.baseUrl(profile), HttpAuth("", "", profile.host, 443)).use {
+            it.deleteObserved("/folder", EntryType.DIRECTORY, "\"current\"", hidden)
+            it.restoreBackup("/$hidden", "/folder", EntryType.DIRECTORY)
+        }
+        assertEquals(2, moves.size)
+        assertTrue(moves.first().header("Destination")!!.endsWith("/$hidden/"))
+        assertEquals("\"current\"", moves.first().header("If-Match"))
+        assertEquals("/$hidden/", moves.last().url.encodedPath)
+        assertTrue(moves.last().header("Destination")!!.endsWith("/folder/"))
+        assertTrue(moves.all { it.header("Overwrite") == "F" })
     }
 
     @Test fun webDavNeverReplacesTheVerifiedValidatorWithAFreshOne() {

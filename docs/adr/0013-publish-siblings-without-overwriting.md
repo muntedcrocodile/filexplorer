@@ -124,3 +124,13 @@ For SAF the worker indexes one complete listing per parent and adds its own
 creations. A miss still requires createDocument to return a distinct ID and
 the requested name. Conflicts invalidate the index. Publication checks for
 cancellation while copying and reading back the new document.
+
+After a copy-based move, a backend must enforce empty-only folder removal
+before the worker may delete a source folder. SAF and WebDAV cannot provide
+this guarantee. The job reports “Source folder kept” even if a complete
+listing appears empty.
+
+For an explicit WebDAV folder delete the job journals the public path and
+exact random isolation name before MOVE. Recovery restores that sibling with
+Overwrite: F when the public name is free. If restoration is uncertain the
+job reports both paths. A matching prefix alone never establishes ownership.
