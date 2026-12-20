@@ -107,11 +107,15 @@ object TransferJob : JobKind {
         // Legacy "done" meant processed, including skips and failures. Never replay or delete those items.
         val legacy = ctx.state.optJSONArray("done") ?: JSONArray()
         val legacyKeys = (0 until legacy.length()).map { legacy.getString(it) }.toSet()
+        val legacyIssues: Set<String> = if (legacyKeys.isEmpty()) emptySet() else ctx.previousResults
+            .filter { it.outcome == ItemOutcome.SKIPPED || it.outcome == ItemOutcome.FAILED }
+            .mapTo(HashSet()) { it.name }
         val outcomes = ctx.state.optJSONObject("outcomes") ?: JSONObject().also { ctx.state.put("outcomes", it) }
         fun processed(key: String) = key in legacyKeys || outcomes.has(key)
         fun record(key: String, outcome: Outcome, message: String?) {
-            outcomes.put(key, outcome.name)
+            // A concurrent pause can persist state between these calls. Publish the result first.
             ctx.result(ItemResult(key, outcome.result, message))
+            outcomes.put(key, outcome.name)
             ctx.saveState()
         }
 
@@ -145,9 +149,23 @@ object TransferJob : JobKind {
             val srcFs = FileSystems.of(item.src)
             ctx.progress(bytesDone, totalBytes, itemsDone, plan.size, item.rel)
 
-            if (processed(item.rel)) {
-                // Without a successful directory checkpoint, its children must stay skipped too.
-                if (item.rel in legacyKeys || outcomes.optString(item.rel) != Outcome.DONE.name) continue
+            if (item.rel in legacyKeys) {
+                // Old successful directory creations had no result. Restore only the parent
+                // mapping for pending children, never deletion eligibility for the legacy item.
+                if (item.entry.type != EntryType.DIRECTORY || item.rel in legacyIssues) continue
+                val name = ctx.state.optJSONObject("renamed")?.optString(item.rel)?.takeIf { it.isNotEmpty() } ?: item.entry.name
+                val folder = try {
+                    destFs.list(targetDir).takeIf { it.complete }?.entries
+                        ?.singleOrNull { it.name == name }?.takeIf { it.type == EntryType.DIRECTORY }
+                } catch (_: FsException) { null }
+                if (folder != null) dirMap[item.rel] = folder.location
+                else ctx.result(ItemResult(item.rel, ItemOutcome.FAILED,
+                    "Recovery could not confirm this folder. Its items were not copied and the sources were kept."))
+                continue
+            }
+
+            if (outcomes.has(item.rel)) {
+                if (outcomes.optString(item.rel) != Outcome.DONE.name) continue
                 if (item.entry.type == EntryType.DIRECTORY) {
                     Operations.findChild(destFs, targetDir, item.entry.name)?.let { dirMap[item.rel] = it.location }
                         ?: Operations.findChild(destFs, targetDir, ctx.state.optJSONObject("renamed")?.optString(item.rel) ?: "")?.let { dirMap[item.rel] = it.location }
@@ -214,9 +232,8 @@ object TransferJob : JobKind {
                         }
                         dirMap[item.rel] = dirLoc
                         if (preserveMode && item.entry.mode != null && destFs.capabilities(dirLoc).chmod) runCatching { destFs.setMode(dirLoc, item.entry.mode) }
+                        record(item.rel, Outcome.DONE, null)
                         transferred.add(item.rel)
-                        outcomes.put(item.rel, Outcome.DONE.name)
-                        ctx.saveState()
                     }
                     EntryType.SYMLINK -> {
                         val target = item.entry.linkTarget ?: throw FsException(FsError.IO, "Cannot read link target")

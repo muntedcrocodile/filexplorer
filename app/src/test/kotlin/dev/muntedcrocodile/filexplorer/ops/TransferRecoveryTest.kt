@@ -7,6 +7,7 @@ import dev.muntedcrocodile.filexplorer.archive.loc
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
+import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
@@ -32,22 +33,36 @@ class TransferRecoveryTest {
         .put("sources", JSONArray(names.map { source.resolve(it).loc().toJson() }))
         .put("dest", dest.loc().toJson()).put("move", true).put("verify", true)
 
-    private fun interruptAfter(spec: JSONObject, ctx: JobContext, checkpoints: Int) {
+    private data class Snapshot(val state: JSONObject, val results: List<ItemResult> = emptyList())
+
+    private fun interruptAfter(spec: JSONObject, ctx: JobContext, checkpoints: Int, atResult: Boolean = false): Snapshot {
+        lateinit var snapshot: Snapshot
         val interrupted = object : JobContext by ctx {
             var saves = 0
-            override fun saveState() {
+            private fun persist() {
+                snapshot = Snapshot(JSONObject(state.toString()), previousResults.toList())
                 if (++saves == checkpoints) throw CancellationException("Interrupted before source deletion")
+            }
+            override fun result(item: ItemResult) {
+                ctx.result(item)
+                if (atResult) persist()
+            }
+            override fun saveState() {
+                if (!atResult) persist()
             }
         }
         assertThrows(CancellationException::class.java) { runBlocking { TransferJob.run(spec, interrupted) } }
         assertEquals(checkpoints, interrupted.saves)
+        return snapshot
     }
 
-    private fun resume(spec: JSONObject, state: JSONObject) = runBlocking {
-        val recovered = FakeJobContext(recovered = true, state = JSONObject(state.toString())) { _, name ->
+    private fun resume(spec: JSONObject, snapshot: Snapshot) = runBlocking {
+        val recovered = FakeJobContext(recovered = true, state = JSONObject(snapshot.state.toString())) { _, name ->
             error("Unexpected repeat conflict for $name")
         }
+        recovered.results.addAll(snapshot.results)
         TransferJob.run(spec, recovered)
+        recovered.results
     }
 
     @Test fun onlySuccessfulCopiesAreDeletedAfterInterruption() {
@@ -60,11 +75,11 @@ class TransferRecoveryTest {
         val first = FakeJobContext { _, name ->
             ConflictDecision(if (name == "skipped") ConflictChoice.SKIP else ConflictChoice.REPLACE)
         }
-        interruptAfter(spec, first, 3)
-        assertEquals(listOf(ItemOutcome.DONE, ItemOutcome.SKIPPED, ItemOutcome.FAILED), first.results.map { it.outcome })
+        val saved = interruptAfter(spec, first, 3)
+        assertEquals(listOf(ItemOutcome.DONE, ItemOutcome.SKIPPED, ItemOutcome.FAILED), saved.results.map { it.outcome })
         assertTrue(Files.exists(source.resolve("copied")))
 
-        resume(spec, first.state)
+        resume(spec, saved)
         assertFalse(Files.exists(source.resolve("copied")))
         assertEquals("payload", Files.readString(dest.resolve("copied")))
         assertEquals("original", Files.readString(source.resolve("skipped")))
@@ -84,16 +99,16 @@ class TransferRecoveryTest {
                 if (current == "changed" && bytesDone > 0) Files.setLastModifiedTime(changed, FileTime.fromMillis(1000))
             }
         }
-        interruptAfter(spec, first, 2)
-        assertEquals("CHANGED", first.state.getJSONObject("outcomes").getString("changed"))
+        val saved = interruptAfter(spec, first, 2)
+        assertEquals("CHANGED", saved.state.getJSONObject("outcomes").getString("changed"))
 
-        resume(spec, first.state)
+        resume(spec, saved)
         assertEquals("payload", Files.readString(changed))
         assertEquals("private", Files.readString(source.resolve("folder/child")))
         assertFalse(Files.exists(dest.resolve("folder/child")))
     }
 
-    @Test fun legacyCheckpointsPreserveBothSidesAndDoNotEnterAmbiguousFolders() {
+    @Test fun legacyCheckpointsPreserveBothSidesAndRespectSkippedFolders() {
         Files.writeString(source.resolve("file"), "original")
         Files.writeString(dest.resolve("file"), "keep")
         Files.createDirectory(source.resolve("folder"))
@@ -102,12 +117,84 @@ class TransferRecoveryTest {
         Files.writeString(source.resolve("pending"), "remaining")
         val legacy = JSONObject().put("done", JSONArray(listOf("file", "folder")))
 
-        resume(move("file", "folder", "pending"), legacy)
+        val skipped = ItemResult("folder", ItemOutcome.SKIPPED)
+        val results = resume(move("file", "folder", "pending"), Snapshot(legacy, listOf(skipped)))
+        assertEquals(listOf(ItemOutcome.SKIPPED, ItemOutcome.DONE), results.map { it.outcome })
         assertEquals("original", Files.readString(source.resolve("file")))
         assertEquals("keep", Files.readString(dest.resolve("file")))
         assertEquals("private", Files.readString(source.resolve("folder/child")))
         assertFalse(Files.exists(dest.resolve("folder/child")))
         assertEquals("remaining", Files.readString(dest.resolve("pending")))
         assertFalse(Files.exists(source.resolve("pending")))
+    }
+
+    @Test fun legacyCopyRestoresFolderForPendingChildren() {
+        Files.createDirectory(source.resolve("Photos"))
+        Files.writeString(source.resolve("Photos/new"), "pending")
+        Files.createDirectory(dest.resolve("Photos"))
+        val legacy = JSONObject().put("done", JSONArray(listOf("Photos")))
+
+        val results = resume(move("Photos").put("move", false), Snapshot(legacy))
+        assertEquals(ItemOutcome.DONE, results.single().outcome)
+        assertEquals("pending", Files.readString(dest.resolve("Photos/new")))
+        assertEquals("pending", Files.readString(source.resolve("Photos/new")))
+    }
+
+    @Test fun legacyMoveRestoresRenamedFolderAndPreservesCompletedChildren() {
+        Files.createDirectory(source.resolve("Photos"))
+        Files.writeString(source.resolve("Photos/old"), "original")
+        Files.writeString(source.resolve("Photos/new"), "pending")
+        Files.createDirectory(dest.resolve("Photos"))
+        Files.createDirectory(dest.resolve("Photos (1)"))
+        Files.writeString(dest.resolve("Photos (1)/old"), "keep")
+        val legacy = JSONObject().put("done", JSONArray(listOf("Photos", "Photos/old")))
+            .put("renamed", JSONObject().put("Photos", "Photos (1)"))
+
+        val results = resume(move("Photos"), Snapshot(legacy))
+        assertEquals(ItemOutcome.DONE, results.single().outcome)
+        assertEquals("pending", Files.readString(dest.resolve("Photos (1)/new")))
+        assertFalse(Files.exists(dest.resolve("Photos/new")))
+        assertFalse(Files.exists(source.resolve("Photos/new")))
+        assertEquals("original", Files.readString(source.resolve("Photos/old")))
+        assertEquals("keep", Files.readString(dest.resolve("Photos (1)/old")))
+    }
+
+    @Test fun missingLegacyDestinationReportsOneFailureAndKeepsSubtree() {
+        Files.createDirectory(source.resolve("Photos"))
+        Files.writeString(source.resolve("Photos/new"), "pending")
+        Files.createDirectory(dest.resolve("Photos"))
+        val legacy = JSONObject().put("done", JSONArray(listOf("Photos")))
+            .put("renamed", JSONObject().put("Photos", "Photos (1)"))
+
+        val results = resume(move("Photos"), Snapshot(legacy))
+        assertEquals("Photos", results.single().name)
+        assertEquals(ItemOutcome.FAILED, results.single().outcome)
+        Files.createDirectory(dest.resolve("Photos (1)"))
+        assertEquals(results, resume(move("Photos"), Snapshot(legacy, results)))
+        assertEquals("pending", Files.readString(source.resolve("Photos/new")))
+        assertFalse(Files.exists(dest.resolve("Photos/new")))
+        assertFalse(Files.exists(dest.resolve("Photos (1)/new")))
+    }
+
+    @Test fun failureResultIsPersistedBeforeOutcome() {
+        Files.writeString(source.resolve("failed"), "blocked")
+        Files.createDirectory(dest.resolve("failed"))
+        val spec = move("failed")
+        val saved = interruptAfter(spec, FakeJobContext(), 1, atResult = true)
+        assertEquals(ItemOutcome.FAILED, saved.results.single().outcome)
+        assertFalse(saved.state.getJSONObject("outcomes").has("failed"))
+
+        Files.delete(dest.resolve("failed"))
+        val results = resume(spec, saved)
+        assertEquals(listOf(ItemOutcome.FAILED, ItemOutcome.DONE), results.map { it.outcome })
+        assertEquals("blocked", Files.readString(dest.resolve("failed")))
+    }
+
+    @Test fun directoryResultIsPersistedBeforeOutcome() {
+        Files.createDirectory(source.resolve("Photos"))
+        val saved = interruptAfter(move("Photos"), FakeJobContext(), 1, atResult = true)
+        assertEquals(ItemResult("Photos", ItemOutcome.DONE), saved.results.single())
+        assertFalse(saved.state.getJSONObject("outcomes").has("Photos"))
+        assertTrue(Files.isDirectory(source.resolve("Photos")))
     }
 }
