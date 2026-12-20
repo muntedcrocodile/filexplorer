@@ -15,7 +15,7 @@ class PtyHostTest {
     @Test fun nativeStartupResizeCancellationAndReaping() {
         assumeTrue(File("/dev/ptmx").exists() && File("/proc/self/fd").isDirectory)
         val dir = Files.createTempDirectory("fx-pty").toFile()
-        val jdk = File(System.getProperty("java.home"))
+        val jdk = File(checkNotNull(System.getProperty("java.home")))
         fun run(vararg args: String) {
             val log = File(dir, "log")
             val child = ProcessBuilder(*args).redirectErrorStream(true).redirectOutput(log).start()
@@ -31,7 +31,7 @@ class PtyHostTest {
                 "-I$jdk/include", "-I$jdk/include/linux", "src/main/cpp/pty.c",
                 "-o", "$dir/libfilexplorer_pty.so")
             val cp = listOf(PtyProbe::class.java, Pty::class.java, Unit::class.java)
-                .joinToString(File.pathSeparator) { File(it.protectionDomain.codeSource.location.toURI()).path }
+                .joinToString(File.pathSeparator) { File(checkNotNull(it.protectionDomain).codeSource.location.toURI()).path }
             run("python3", "-c", """
                 import os, resource, sys
                 soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)

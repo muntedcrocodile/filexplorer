@@ -46,7 +46,7 @@ if [[ ${FILEXPLORER_SYNC-} == 1 && -o interactive ]]; then
   # Never pass raw inheritable endpoints to personal settings or commands.
   sysopen -r -o cloexec -u _fx_in /proc/self/fd/3 2>/dev/null || _fx_in=-1
   sysopen -w -o cloexec -u _fx_out /proc/self/fd/4 2>/dev/null || _fx_out=-1
-  exec 3<&- 4>&-
+  exec 3<&-
 
   _fx_send() {
     (( ! ZSH_SUBSHELL && _fx_out >= 0 )) || return 0
@@ -137,6 +137,7 @@ if [[ ${FILEXPLORER_SYNC-} == 1 && -o interactive ]]; then
 
   if (( _fx_in >= 0 && _fx_out >= 0 )) &&
      zle -N _fx_on_request && zle -F -w $_fx_in _fx_on_request; then
+    exec 4>&-
     chpwd_functions+=(_fx_report_cwd)
     precmd_functions+=(_fx_precmd)
     preexec_functions+=(_fx_preexec)
@@ -149,6 +150,9 @@ if [[ ${FILEXPLORER_SYNC-} == 1 && -o interactive ]]; then
     if (( _fx_in >= 0 )); then exec {_fx_in}<&-; fi
     if (( _fx_out >= 0 )); then exec {_fx_out}>&-; fi
     _fx_in=-1 _fx_out=-1
+    # Report EOF is the failure notification. Publish it last, once all
+    # request readers and any private report writer have been released.
+    exec 4>&-
   fi
 fi
 unset FILEXPLORER_SYNC
