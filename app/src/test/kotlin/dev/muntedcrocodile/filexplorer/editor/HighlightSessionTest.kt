@@ -33,7 +33,7 @@ class HighlightSessionTest {
             import ctypes as c, ctypes.util, sys, re
             name = ctypes.util.find_library('icui18n')
             icu = c.CDLL(name)
-            version = re.search(r'[0-9]+', name)
+            version = re.search(r'[0-9]+', name.split('icui18n')[-1])
             def function(name):
                 if hasattr(icu, name): return getattr(icu, name)
                 return getattr(icu, name + '_' + version.group())
