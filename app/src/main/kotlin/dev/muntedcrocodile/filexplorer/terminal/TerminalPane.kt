@@ -93,7 +93,7 @@ fun TerminalPane(tabId: String, startDir: String, onCwdChanged: (String) -> Unit
                 },
                 Warn, action = "Restart", onAction = {
                     if (code == LocalShellSession.CLOSED) {
-                        session = TerminalRegistry.getOrStart(context, tabId, startDir)
+                        session = TerminalRegistry.restartClosed(context, tabId, startDir)
                     } else session.restart()
                 },
             )
