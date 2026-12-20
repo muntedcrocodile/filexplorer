@@ -10,6 +10,8 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /** App-visible local filesystem through POSIX calls (lstat/readlink/rename/...). */
 object LocalFileSystem : FileSystem {
@@ -65,17 +67,45 @@ object LocalFileSystem : FileSystem {
     override fun parent(location: Location): Location? = parentPath(path(location))?.let { Location.Local(it) }
     override fun child(dir: Location, name: String) = Location.Local(joinPath(path(dir), name))
 
+    private val publicationSupport = ConcurrentHashMap<Long, Boolean>()
+
     override fun capabilities(location: Location): Capabilities {
         val p = path(location)
-        return localCapabilities(isSharedStorage(p), runCatching { Os.access(p, OsConstants.W_OK) }.getOrDefault(false))
+        val writable = runCatching { Os.access(p, OsConstants.W_OK) }.getOrDefault(false)
+        val supported = writable && runCatching {
+            val dir = if (File(p).isDirectory) p else parentPath(p) ?: return@runCatching false
+            val device = Os.stat(dir).st_dev
+            publicationSupport.computeIfAbsent(device) {
+                try { probePublication(dir) } catch (failure: FsException) {
+                    if (failure.error != FsError.UNSUPPORTED) throw failure
+                    false
+                }
+            }
+        }.getOrDefault(false)
+        return localCapabilities(isSharedStorage(p), writable, supported)
     }
 
-    internal fun localCapabilities(shared: Boolean, writable: Boolean): Capabilities {
+    private fun probePublication(dir: String): Boolean {
+        val from = joinPath(dir, ".fx-probe-${UUID.randomUUID()}")
+        val to = "$from-moved"
+        val created = localOps.reserve(from, false)
+        try {
+            moveExclusive(from, to)
+            return created.matches(stat(Location.Local(to)))
+        } finally {
+            for (name in listOf(from, to)) {
+                val current = runCatching { stat(Location.Local(name)) }.getOrNull()
+                if (current != null && created.matches(current)) localOps.unlink(name, false)
+            }
+        }
+    }
+
+    internal fun localCapabilities(shared: Boolean, writable: Boolean, supported: Boolean = false): Capabilities {
         return Capabilities(
             write = writable, rename = writable, chmod = !shared, chown = false,
             symlink = !shared && writable, hardlink = !shared && writable, setModified = writable,
             atomicReplace = writable, nativeMove = writable, localShell = true,
-            publishNoReplace = writable, recoverableReplace = writable,
+            publishNoReplace = writable && supported, recoverableReplace = writable && supported,
             note = when {
                 shared -> "Shared storage (FUSE): permissions, ownership and links cannot be changed"
                 !writable -> "Read-only for this app"
@@ -126,8 +156,7 @@ object LocalFileSystem : FileSystem {
 
     override fun delete(location: Location) {
         val p = path(location)
-        lstatOrThrow(p)
-        errno(p) { Os.remove(p) } // remove(3) also removes empty directories; never recursive
+        localOps.unlink(p, OsConstants.S_ISDIR(lstatOrThrow(p).st_mode))
     }
 
     override fun rename(location: Location, newName: String): Location {
@@ -150,23 +179,58 @@ object LocalFileSystem : FileSystem {
         }
     }
 
-    private fun moveExclusive(from: String, to: String) {
-        val code = LocalRename.noReplace(from.encodeToByteArray(throwOnInvalidSequence = true),
-            to.encodeToByteArray(throwOnInvalidSequence = true))
-        if (code == 0) return
-        if (code != OsConstants.ENOSYS && code != OsConstants.EINVAL) {
-            throw map(to, ErrnoException("renameat2", code))
+    private fun publisher(staged: Location): SiblingPublisher {
+        val dir = parent(staged) ?: throw FsException(FsError.INVALID, "Cannot publish a root")
+        fun moveSibling(from: Location, name: String, owned: Boolean): Location {
+            val target = child(dir, name)
+            moveExclusive(path(from), path(target), owned)
+            return target
         }
-        linkExclusive(from, to, { stat(Location.Local(it)) }, link = {
-            try {
-                Os.link(from, to)
-            } catch (e: ErrnoException) {
-                if (e.errno == OsConstants.EPERM || e.errno == OsConstants.EINVAL) {
-                    throw FsException(FsError.UNSUPPORTED, "Exclusive rename is unavailable here", e)
-                }
-                throw map(to, e)
+        return SiblingPublisher(capabilities(dir), ::stat,
+            move = { e, name -> moveSibling(e.location, name, e.location == staged) },
+            remove = { localOps.unlink(path(it.location), false) },
+            restore = { backup, name, _ -> moveSibling(backup, name, true) })
+    }
+
+    override fun publishNoReplace(staged: Location, newName: String) = publisher(staged).publish(staged, newName)
+
+    override fun replaceRecoverably(staged: Location, expected: Entry, backupName: String): Location {
+        if (parent(expected.location) != parent(staged)) throw FsException(FsError.INVALID, "Replacement must be a sibling")
+        return publisher(staged).replace(staged, expected, backupName)
+    }
+
+    private fun moveExclusive(from: String, to: String, ownedSource: Boolean = false) =
+        localOps.moveExclusive(from, to, ownedSource)
+
+    private val localOps = object : LocalMoveOps {
+        override fun stat(name: String) = LocalFileSystem.stat(Location.Local(name))
+        override fun noReplace(from: String, to: String) = LocalRename.noReplace(
+            from.encodeToByteArray(throwOnInvalidSequence = true), to.encodeToByteArray(throwOnInvalidSequence = true))
+        override fun link(from: String, to: String): Int = try {
+            Os.link(from, to)
+            0
+        } catch (e: ErrnoException) { e.errno }
+
+        override fun fail(path: String, code: Int): Nothing = throw map(path, ErrnoException("exclusive move", code))
+
+        override fun reserve(name: String, directory: Boolean): Reservation = errno(name) {
+            val st = if (directory) {
+                Os.mkdir(name, 0x1c0)
+                Os.lstat(name)
+            } else {
+                val fd = Os.open(name, OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_NOFOLLOW or
+                    OsConstants.O_CLOEXEC or OsConstants.O_WRONLY, 0x180)
+                try { Os.fstat(fd) } finally { Os.close(fd) }
             }
-        }, unlink = { errno(from) { Os.remove(from) } })
+            Reservation(st.st_dev, st.st_ino, directory)
+        }
+
+        override fun rename(from: String, to: String) = errno(to) { Os.rename(from, to) }
+
+        override fun unlink(name: String, directory: Boolean) {
+            val code = LocalRename.unlink(name.encodeToByteArray(throwOnInvalidSequence = true), directory)
+            if (code != 0) fail(name, code)
+        }
     }
 
     fun exists(p: String) = try { Os.lstat(p); true } catch (e: ErrnoException) { false }
@@ -305,6 +369,7 @@ internal object LocalRename {
 
     /** Zero or errno. */
     @JvmStatic external fun noReplace(source: ByteArray, destination: ByteArray): Int
+    @JvmStatic external fun unlink(name: ByteArray, directory: Boolean): Int
 }
 
 /**
@@ -313,17 +378,63 @@ internal object LocalRename {
  * check. Job stages use random private names and writers with directory access
  * could already remove them directly.
  */
-internal fun linkExclusive(from: String, to: String, stat: (String) -> Entry, link: () -> Unit, unlink: () -> Unit) {
-    val before = stat(from)
-    if (before.type != EntryType.FILE || before.device == null || before.inode == null) {
-        throw FsException(FsError.UNSUPPORTED, "Exclusive rename is unavailable for this entry")
-    }
-    link()
+private fun checkLinked(from: String, to: String, before: Entry, stat: (String) -> Entry) {
     for (name in listOf(to, from)) {
         val now = stat(name)
         if (before.device != now.device || before.inode != now.inode) {
             throw FsException(FsError.IO, "Entry changed while linking. Check $from and $to")
         }
     }
-    unlink()
+}
+
+internal data class Reservation(val device: Long, val inode: Long, val directory: Boolean) {
+    fun matches(e: Entry) = e.device == device && e.inode == inode &&
+        e.type == (if (directory) EntryType.DIRECTORY else EntryType.FILE) && (directory || e.size == 0L)
+}
+
+internal interface LocalMoveOps {
+    fun stat(name: String): Entry
+    fun noReplace(from: String, to: String): Int
+    fun fail(path: String, code: Int): Nothing
+    fun link(from: String, to: String): Int
+    fun reserve(name: String, directory: Boolean): Reservation
+    fun rename(from: String, to: String)
+    fun unlink(name: String, directory: Boolean)
+}
+
+// Linux arm64 syscall errno values. Android's OsConstants are zero in host unit tests.
+private const val EPERM = 1
+private const val EXDEV = 18
+private const val EINVAL = 22
+private const val ENOSYS = 38
+private const val EOPNOTSUPP = 95
+
+internal fun LocalMoveOps.moveExclusive(from: String, to: String, ownedSource: Boolean) {
+    when (val code = noReplace(from, to)) {
+        0 -> return
+        ENOSYS, EINVAL -> Unit
+        else -> fail(to, code)
+    }
+    val source = stat(from)
+    if (ownedSource && source.type == EntryType.FILE) {
+        when (val code = link(from, to)) {
+            0 -> {
+                checkLinked(from, to, source, ::stat)
+                unlink(from, false)
+                return
+            }
+            EPERM, ENOSYS, EXDEV, EOPNOTSUPP -> Unit
+            else -> fail(to, code)
+        }
+    }
+    // FUSE can lack both flagged rename and link. Only replace our own empty reservation.
+    val reserved = reserve(to, source.type == EntryType.DIRECTORY)
+    try {
+        if (!reserved.matches(stat(to))) throw FsException(FsError.EXISTS, "Destination changed: $to")
+        rename(from, to)
+    } catch (failure: Throwable) {
+        runCatching { if (reserved.matches(stat(to))) unlink(to, reserved.directory) }
+            .onFailure { failure.addSuppressed(it) }
+        throw failure
+    }
 }
