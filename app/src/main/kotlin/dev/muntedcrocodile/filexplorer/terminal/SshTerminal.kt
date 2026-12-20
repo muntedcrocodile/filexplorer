@@ -25,15 +25,15 @@ import dev.muntedcrocodile.filexplorer.remote.SshShellTransport
 import dev.muntedcrocodile.filexplorer.ui.Fx
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import java.util.concurrent.Executors
+import kotlin.concurrent.thread
 
 /** Adapts the remote package's SSH PTY channel to the terminal module's transport interface. */
-private class SshTransport(private val ssh: SshShellTransport, private val error: MutableStateFlow<String?>) : TerminalTransport {
-    // Network writes happen off the caller's thread, in order.
-    private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "fx-ssh-io").apply { isDaemon = true } }
-
-    override fun start(cols: Int, rows: Int, onOutput: (bytes: ByteArray, length: Int) -> Unit, onExit: (code: Int) -> Unit) {
-        io.execute {
+internal class SshTransport(
+    private val ssh: SshShellTransport,
+    private val error: MutableStateFlow<String?>,
+) : TerminalTransport {
+    override fun start(cols: Int, rows: Int, onOutput: (ByteArray, Int) -> Unit, onExit: (Int) -> Unit) {
+        thread(name = "fx-ssh-start", isDaemon = true) {
             try {
                 ssh.start(cols, rows, onOutput, onExit)
             } catch (e: Exception) {
@@ -44,21 +44,15 @@ private class SshTransport(private val ssh: SshShellTransport, private val error
     }
 
     override fun write(bytes: ByteArray, offset: Int, length: Int) {
-        val copy = bytes.copyOfRange(offset, offset + length)
-        io.execute { runCatching { ssh.write(copy) }.onFailure { error.value = it.message } }
+        if (!ssh.write(bytes, offset, length)) error.value = "Terminal input full. Input discarded."
     }
 
-    override fun resize(cols: Int, rows: Int) { io.execute { ssh.resize(cols, rows) } }
-
-    override fun close() {
-        // Disconnect from another thread so a blocked start/write is interrupted.
-        Thread({ ssh.close() }, "fx-ssh-close").start()
-        io.shutdown()
-    }
+    override fun resize(cols: Int, rows: Int) = ssh.resize(cols, rows)
+    override fun close() = ssh.close()
 }
 
 /** An SSH terminal session owned by a tab (one per tab and connection). */
-class SshSession internal constructor(val connectionId: String, private val startPath: String?) {
+class SshSession internal constructor(val connectionId: String, val startPath: String?) {
     val terminal = TerminalSession()
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error
@@ -102,7 +96,7 @@ fun SshTerminalPane(tabId: String, location: Location.Remote, modifier: Modifier
     val error by session.error.collectAsState()
     val exit by session.exitCode.collectAsState()
     Column(modifier.background(Fx.bg).imePadding()) {
-        Text("SSH ${location.label} · started in ${location.path} · not synchronised with the explorer",
+        Text("SSH ${location.label} · requested ${session.startPath} · not synchronised with the explorer",
             color = Fx.muted, fontSize = 10.sp, maxLines = 1,
             modifier = Modifier.fillMaxWidth().background(Fx.panel2).padding(horizontal = 8.dp, vertical = 3.dp))
         error?.let { Text(it, color = Fx.danger, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)) }
