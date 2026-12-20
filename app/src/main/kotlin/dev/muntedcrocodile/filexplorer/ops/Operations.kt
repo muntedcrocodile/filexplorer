@@ -184,6 +184,9 @@ private suspend fun plan(roots: List<Location>, selected: List<Entry>? = null, c
 
 private class Item(val index: Int, val source: Entry, val parent: Item?) {
     val key = index.toString() // index into the frozen plan, never a display name
+    var hasChildren = false
+        private set
+    init { parent?.hasChildren = true }
     val rel: String = if (parent == null) source.name else "${parent.rel}/${source.name}"
     val fs get() = FileSystems.of(source.location)
     fun checkParents() {
@@ -206,10 +209,10 @@ private fun JSONArray.items(): List<Item> {
 private fun Item.checkRemoval() {
     checkParents()
     if (source.type == EntryType.DIRECTORY) {
-        source.recheck(childrenChanged = true)
+        source.recheck(childrenChanged = hasChildren)
         if (source.contents().isNotEmpty()) invalid("Folder is no longer empty. Kept ${source.name}")
     }
-    source.recheck(childrenChanged = true)
+    source.recheck(childrenChanged = hasChildren)
 }
 
 /** No fresh walk on recovery. An unacknowledged delete may already have succeeded. */
@@ -327,6 +330,7 @@ object TransferJob : JobKind {
         val sources = Operations.locations(spec.getJSONArray("sources"))
         val dest = Location.fromJson(spec.getJSONObject("dest"))
         val state = ctx.state
+        if (state.has("plan") && !state.has("outcomes")) invalid("Missing transfer outcomes")
         if (state.has("done") && state.optJSONArray("done") == null) invalid("Damaged transfer checkpoint")
         if (state.has("outcomes")) {
             val outcomes = state.optJSONObject("outcomes") ?: invalid("Damaged transfer outcomes")
@@ -514,11 +518,17 @@ private class TransferRun(
             val final = child(fs, dir, name)
             val stage = child(fs, dir, receipt.getString("stageName"))
             val backup = receipt.optString("backup").takeIf { it.isNotEmpty() }?.let { child(fs, dir, it) }
-            if (stage != null || backup != null || final == null)
-                invalid("Interrupted publication. Check $name, ${receipt.getString("stageName")} and ${receipt.optString("backup")}")
             val before = receipt.getJSONObject("stage").entry()
-            if (before.inode != null && !aliases(before, final)) invalid("Destination changed. Source kept.")
-            return finish(item, final, recovering = true)
+            if (stage == null && backup == null && final != null) {
+                if (before.inode != null && !aliases(before, final)) invalid("Destination changed. Source kept.")
+                return finish(item, final, recovering = true)
+            }
+            // Retry only when the complete pre-publication state is still present.
+            val unchanged = if (replace == null) final == null else final != null && replace.matches(final)
+            if (backup != null || !unchanged || stage == null || !before.matches(stage)) {
+                val names = listOfNotNull(name, receipt.getString("stageName"), receipt.opt("backup") as? String)
+                invalid("Interrupted publication. Check ${names.joinToString()}. Source kept.")
+            }
         }
         if (phase == "published") {
             val final = receipt.getJSONObject("final").entry()
@@ -535,8 +545,8 @@ private class TransferRun(
         if (!src.matches(item.fs.stat(src.location)))
             return item.record(Outcome.CHANGED, "Source changed before copying. Source kept.")
         // Only the local backend offers exclusive native moves with a reconcilable inode.
-        if ((phase.isEmpty() || phase == "moving") && move && item.parent == null && replace == null && src.location is Location.Local &&
-            dir is Location.Local && src.inode != null && src.device != null &&
+        if ((phase.isEmpty() || phase == "moving") && move && item.parent == null && replace == null &&
+            src.location is Location.Local && dir is Location.Local && src.inode != null && src.device != null &&
             fs === item.fs && fs.capabilities(dir).nativeMove) {
             item.phase("moving")
             job.checkpoint()
@@ -605,6 +615,11 @@ private class TransferRun(
                     val digest = MessageDigest.getInstance("SHA-256")
                     var copied = 0L
                     val worker = currentCoroutineContext()[kotlinx.coroutines.Job]
+                    job.checkpoint()
+                    targetParent(item)
+                    owned?.recheck()
+                    item.checkParents()
+                    src.recheck()
                     val etag = item.fs.openInput(src.location).use { input ->
                         fs.writeWithReceipt(path) { output ->
                             // The backend's blocking writer calls us synchronously on the IO worker.
@@ -629,7 +644,8 @@ private class TransferRun(
             }
             owned = stage
             job.checkpoint()
-            if (src.type == EntryType.FILE && (verify || saved != null)) verifyBytes(stage, receipt)
+            if (src.type == EntryType.FILE && (verify || saved != null || replace != null || dir !is Location.Local))
+                verifyBytes(item, stage)
             if (src.type == EntryType.SYMLINK && stage.linkTarget != src.linkTarget) invalid("Link target changed")
             item.phase("verified")
             job.checkpoint()
@@ -659,11 +675,12 @@ private class TransferRun(
         }
     }
 
-    private suspend fun verifyBytes(entry: Entry, receipt: JSONObject) {
+    private suspend fun verifyBytes(item: Item, entry: Entry) {
         job.checkpoint()
+        targetParent(item)
         entry.recheck()
         val actual = fs.openInput(entry.location).use { Transfer.hash(it, "SHA-256", job) }
-        if (Transfer.hex(actual) != receipt.getString("hash")) invalid("SHA-256 read-back did not match. Source kept.")
+        if (Transfer.hex(actual) != item.receipt().getString("hash")) invalid("SHA-256 read-back did not match. Source kept.")
         entry.recheck()
     }
 
@@ -677,10 +694,14 @@ private class TransferRun(
         final.recheck()
         val notes = mutableListOf<String>()
         if (src.type == EntryType.FILE) {
+            if (src.size != null && final.size != null && src.size != final.size)
+                invalid("Published byte count does not match. Source kept.")
             if (verify || recovering) {
-                verifyBytes(final, receipt)
+                verifyBytes(item, final)
                 notes.add("SHA-256 verified")
             }
+            targetParent(item)
+            final.recheck()
             metadata(item, final)?.let(notes::add)
         } else {
             if (src.linkTarget != final.linkTarget) invalid("Link target changed")
@@ -722,7 +743,7 @@ private class TransferRun(
                 targetParent(item)
                 final.recheck(childrenChanged = true)
                 if (src.type == EntryType.FILE) {
-                    verifyBytes(final, receipt)
+                    verifyBytes(item, final)
                     // Some backends expose only coarse timestamps or no validators at all.
                     item.checkParents()
                     src.recheck()
