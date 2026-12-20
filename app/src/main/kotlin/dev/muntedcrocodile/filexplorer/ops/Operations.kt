@@ -92,6 +92,10 @@ object TransferJob : JobKind {
 
     private class Item(val src: Location, val entry: Entry, val rel: String)
 
+    private enum class Outcome(val result: ItemOutcome) {
+        DONE(ItemOutcome.DONE), SKIPPED(ItemOutcome.SKIPPED), FAILED(ItemOutcome.FAILED), CHANGED(ItemOutcome.FAILED)
+    }
+
     override suspend fun run(spec: JSONObject, ctx: JobContext) {
         val sources = Operations.locations(spec.getJSONArray("sources"))
         val dest = Location.fromJson(spec.getJSONObject("dest"))
@@ -100,9 +104,16 @@ object TransferJob : JobKind {
         val preserveTime = spec.optBoolean("preserveTime", true)
         val preserveMode = spec.optBoolean("preserveMode", true)
         val destFs = FileSystems.of(dest)
-        val done = ctx.state.optJSONArray("done") ?: JSONArray().also { ctx.state.put("done", it) }
-        val doneSet = (0 until done.length()).map { done.getString(it) }.toMutableSet()
-        fun markDone(key: String) { doneSet.add(key); done.put(key); ctx.saveState() }
+        // Legacy "done" meant processed, including skips and failures. Never replay or delete those items.
+        val legacy = ctx.state.optJSONArray("done") ?: JSONArray()
+        val legacyKeys = (0 until legacy.length()).map { legacy.getString(it) }.toSet()
+        val outcomes = ctx.state.optJSONObject("outcomes") ?: JSONObject().also { ctx.state.put("outcomes", it) }
+        fun processed(key: String) = key in legacyKeys || outcomes.has(key)
+        fun record(key: String, outcome: Outcome, message: String?) {
+            outcomes.put(key, outcome.name)
+            ctx.result(ItemResult(key, outcome.result, message))
+            ctx.saveState()
+        }
 
         // Refuse to copy a directory into itself.
         for (s in sources) {
@@ -116,8 +127,8 @@ object TransferJob : JobKind {
             Operations.walk(s) { loc, e, rel -> plan.add(Item(loc, e, rel)) }
         }
         val totalBytes = plan.filter { it.entry.type == EntryType.FILE }.sumOf { it.entry.size ?: 0L }
-        var bytesDone = plan.filter { it.rel in doneSet && it.entry.type == EntryType.FILE }.sumOf { it.entry.size ?: 0L }
-        var itemsDone = plan.count { it.rel in doneSet }
+        var bytesDone = plan.filter { processed(it.rel) && it.entry.type == EntryType.FILE }.sumOf { it.entry.size ?: 0L }
+        var itemsDone = plan.count { processed(it.rel) }
         ctx.progress(bytesDone, totalBytes, itemsDone, plan.size, null)
 
         // Destination directory for each planned relative directory (after conflict decisions).
@@ -134,7 +145,9 @@ object TransferJob : JobKind {
             val srcFs = FileSystems.of(item.src)
             ctx.progress(bytesDone, totalBytes, itemsDone, plan.size, item.rel)
 
-            if (item.rel in doneSet) {
+            if (processed(item.rel)) {
+                // Without a successful directory checkpoint, its children must stay skipped too.
+                if (item.rel in legacyKeys || outcomes.optString(item.rel) != Outcome.DONE.name) continue
                 if (item.entry.type == EntryType.DIRECTORY) {
                     Operations.findChild(destFs, targetDir, item.entry.name)?.let { dirMap[item.rel] = it.location }
                         ?: Operations.findChild(destFs, targetDir, ctx.state.optJSONObject("renamed")?.optString(item.rel) ?: "")?.let { dirMap[item.rel] = it.location }
@@ -152,7 +165,7 @@ object TransferJob : JobKind {
                     if (existing != null) {
                         val d = ctx.resolveConflict(existing, name, item.entry)
                         when (d.choice) {
-                            ConflictChoice.SKIP -> { ctx.result(ItemResult(item.rel, ItemOutcome.SKIPPED, "Already exists at destination")); skippedRoots.add(item.rel); markDone(item.rel); proceed = false }
+                            ConflictChoice.SKIP -> { record(item.rel, Outcome.SKIPPED, "Already exists at destination"); skippedRoots.add(item.rel); proceed = false }
                             ConflictChoice.KEEP_BOTH -> name = Operations.uniqueName(destFs, targetDir, name)
                             ConflictChoice.REPLACE -> if (!existing.isDirectory || !item.entry.isDirectory) {
                                 // Replace a single object: delete it first only for a same-backend rename.
@@ -165,9 +178,8 @@ object TransferJob : JobKind {
                     if (srcFs === destFs && Operations.findChild(destFs, targetDir, name) == null) {
                         val moved = runCatching { srcFs.move(item.src, targetDir, name) }.getOrElse { if (it is FsException && it.error == FsError.EXISTS) throw it; null }
                         if (moved != null) {
-                            ctx.result(ItemResult(item.rel, ItemOutcome.DONE, "Moved"))
+                            record(item.rel, Outcome.DONE, "Moved")
                             skippedRoots.add(item.rel) // children moved with it
-                            markDone(item.rel)
                             itemsDone += plan.count { it.rel == item.rel || it.rel.startsWith(item.rel + "/") }
                             bytesDone += plan.filter { (it.rel == item.rel || it.rel.startsWith(item.rel + "/")) && it.entry.type == EntryType.FILE }.sumOf { it.entry.size ?: 0 }
                             continue
@@ -184,7 +196,7 @@ object TransferJob : JobKind {
                         else if (existing.isDirectory && existing.type == EntryType.DIRECTORY) {
                             val d = if (parentRel.isEmpty()) ctx.resolveConflict(existing, wantedName, item.entry) else null
                             when (d?.choice) {
-                                ConflictChoice.SKIP -> { ctx.result(ItemResult(item.rel, ItemOutcome.SKIPPED, "Folder already exists")); skippedRoots.add(item.rel); markDone(item.rel); continue }
+                                ConflictChoice.SKIP -> { record(item.rel, Outcome.SKIPPED, "Folder already exists"); skippedRoots.add(item.rel); continue }
                                 ConflictChoice.KEEP_BOTH -> {
                                     val n = Operations.uniqueName(destFs, targetDir, wantedName)
                                     ctx.state.put("renamed", (ctx.state.optJSONObject("renamed") ?: JSONObject()).put(item.rel, n))
@@ -195,7 +207,7 @@ object TransferJob : JobKind {
                         } else {
                             val d = ctx.resolveConflict(existing, wantedName, item.entry)
                             when (d.choice) {
-                                ConflictChoice.SKIP -> { ctx.result(ItemResult(item.rel, ItemOutcome.SKIPPED, "A file with this name exists")); skippedRoots.add(item.rel); markDone(item.rel); continue }
+                                ConflictChoice.SKIP -> { record(item.rel, Outcome.SKIPPED, "A file with this name exists"); skippedRoots.add(item.rel); continue }
                                 ConflictChoice.REPLACE -> { destFs.delete(existing.location); destFs.createDirectory(targetDir, wantedName) }
                                 else -> destFs.createDirectory(targetDir, Operations.uniqueName(destFs, targetDir, wantedName))
                             }
@@ -203,7 +215,8 @@ object TransferJob : JobKind {
                         dirMap[item.rel] = dirLoc
                         if (preserveMode && item.entry.mode != null && destFs.capabilities(dirLoc).chmod) runCatching { destFs.setMode(dirLoc, item.entry.mode) }
                         transferred.add(item.rel)
-                        markDone(item.rel)
+                        outcomes.put(item.rel, Outcome.DONE.name)
+                        ctx.saveState()
                     }
                     EntryType.SYMLINK -> {
                         val target = item.entry.linkTarget ?: throw FsException(FsError.IO, "Cannot read link target")
@@ -212,37 +225,31 @@ object TransferJob : JobKind {
                         if (existing != null) {
                             val d = ctx.resolveConflict(existing, wantedName, item.entry)
                             when (d.choice) {
-                                ConflictChoice.SKIP -> { ctx.result(ItemResult(item.rel, ItemOutcome.SKIPPED, "Already exists")); markDone(item.rel); continue }
+                                ConflictChoice.SKIP -> { record(item.rel, Outcome.SKIPPED, "Already exists"); continue }
                                 ConflictChoice.REPLACE -> { if (existing.isDirectory && existing.type == EntryType.DIRECTORY) throw FsException(FsError.EXISTS, "A folder with this name exists"); destFs.delete(existing.location) }
                                 else -> name = Operations.uniqueName(destFs, targetDir, wantedName)
                             }
                         }
                         if (!destFs.capabilities(targetDir).symlink) throw FsException(FsError.UNSUPPORTED, "The destination cannot store symbolic links (link → $target)")
                         destFs.createSymlink(targetDir, name, target)
-                        ctx.result(ItemResult(item.rel, ItemOutcome.DONE, "Link copied as link → $target"))
+                        record(item.rel, Outcome.DONE, "Link copied as link → $target")
                         transferred.add(item.rel)
-                        markDone(item.rel)
                     }
                     EntryType.FILE -> {
-                        val outcome = copyFile(item, targetDir, wantedName, srcFs, destFs, ctx, move, verify, preserveTime, preserveMode) { b ->
+                        val (outcome, message) = copyFile(item, targetDir, wantedName, srcFs, destFs, ctx, move, verify, preserveTime, preserveMode) { b ->
                             ctx.progress(bytesDone + b, totalBytes, itemsDone, plan.size, item.rel)
                         }
                         bytesDone += item.entry.size ?: 0
-                        if (outcome != null) {
-                            ctx.result(outcome)
-                            if (outcome.outcome == ItemOutcome.DONE) transferred.add(item.rel)
-                        }
-                        markDone(item.rel)
+                        record(item.rel, outcome, message)
+                        if (outcome == Outcome.DONE) transferred.add(item.rel)
                     }
                     else -> {
-                        ctx.result(ItemResult(item.rel, ItemOutcome.SKIPPED, "Special file (${item.entry.type.name.lowercase().replace('_', ' ')}) not copied"))
-                        markDone(item.rel)
+                        record(item.rel, Outcome.SKIPPED, "Special file (${item.entry.type.name.lowercase().replace('_', ' ')}) not copied")
                     }
                 }
             } catch (e: FsException) {
-                ctx.result(ItemResult(item.rel, ItemOutcome.FAILED, e.userMessage))
+                record(item.rel, Outcome.FAILED, e.userMessage)
                 if (item.entry.type == EntryType.DIRECTORY) skippedRoots.add(item.rel)
-                markDone(item.rel)
             }
             itemsDone++
             ctx.progress(bytesDone, totalBytes, itemsDone, plan.size, null)
@@ -279,18 +286,17 @@ object TransferJob : JobKind {
         }
     }
 
-    /** Copies one file; returns the item result (null when nothing to report). */
     private suspend fun copyFile(
         item: Item, targetDir: Location, wantedName: String, srcFs: FileSystem, destFs: FileSystem, ctx: JobContext,
         move: Boolean, verify: Boolean, preserveTime: Boolean, preserveMode: Boolean, onBytes: (Long) -> Unit,
-    ): ItemResult? {
+    ): Pair<Outcome, String?> {
         val before = srcFs.stat(item.src)
         var name = wantedName
         var replace: Entry? = null
         Operations.findChild(destFs, targetDir, name)?.let { existing ->
             val d = ctx.resolveConflict(existing, name, before)
             when (d.choice) {
-                ConflictChoice.SKIP -> return ItemResult(item.rel, ItemOutcome.SKIPPED, "Already exists at destination")
+                ConflictChoice.SKIP -> return Outcome.SKIPPED to "Already exists at destination"
                 ConflictChoice.KEEP_BOTH -> name = Operations.uniqueName(destFs, targetDir, name)
                 ConflictChoice.REPLACE -> {
                     if (existing.type == EntryType.DIRECTORY) throw FsException(FsError.IS_DIRECTORY, "A folder with this name exists")
@@ -349,9 +355,9 @@ object TransferJob : JobKind {
             else if (srcFs.capabilities(item.src).chmod) notes.add("mode not preserved (destination has no POSIX modes)")
         }
         if (changed) {
-            return ItemResult(item.rel, ItemOutcome.FAILED, "Source changed while copying; ${if (move) "source kept, " else ""}copy may not match")
+            return Outcome.CHANGED to "Source changed while copying; ${if (move) "source kept, " else ""}copy may not match"
         }
-        return ItemResult(item.rel, ItemOutcome.DONE, notes.joinToString("; ").ifEmpty { null })
+        return Outcome.DONE to notes.joinToString("; ").ifEmpty { null }
     }
 }
 
