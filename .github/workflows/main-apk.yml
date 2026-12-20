@@ -30,8 +30,18 @@ jobs:
         run: |
           python3 -m unittest discover -s tools/ci -p 'test_*.py'
           python3 -m unittest discover -s shell-runtime/tools -p 'test_*.py'
+      - name: Prepare host PTY and JNI tests
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y zsh
+          command -v cc
+          test -f "$JAVA_HOME/include/jni.h"
       - name: Unit tests
-        run: ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest :terminal:testDebugUnitTest
+        env:
+          FX_HOST_ZSH: /usr/bin/zsh
+        run: |
+          ./gradlew --no-daemon --no-build-cache --stacktrace :app:testDebugUnitTest :terminal:testDebugUnitTest
+          python3 tools/ci/require_tests.py terminal/build/test-results/testDebugUnitTest ZshIntegrationAssetTest
       - name: Prepare signing and increasing version code
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         id: release
