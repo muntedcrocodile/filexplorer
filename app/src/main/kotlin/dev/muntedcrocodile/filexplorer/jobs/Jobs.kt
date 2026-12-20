@@ -21,6 +21,12 @@ import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
+import java.nio.channels.FileChannel
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.nio.file.StandardOpenOption.READ
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -338,4 +344,121 @@ object JobManager {
             recovered = rec.optBoolean("recovered"),
         )
     }
+}
+
+/** Only the queue owner can modify a record. Workers get their own mutable state. */
+internal class JobRecord(
+    var snapshot: JobSnapshot,
+    val spec: JSONObject = JSONObject(),
+    var state: JSONObject = JSONObject(),
+) {
+    fun encode(): JSONObject = with(snapshot) {
+        JSONObject().put("version", 1).put("id", id).put("kind", kind).put("title", title)
+            .put("spec", spec).put("state", state).put("status", status.name)
+            .put("created", created).put("finished", finished).put("recovered", recovered)
+            .put("bytesDone", bytesDone).put("bytesTotal", bytesTotal)
+            .put("itemsDone", itemsDone).put("itemsTotal", itemsTotal)
+            .put("current", current).put("error", error)
+            .put("results", JSONArray().apply { results.forEach { put(it.toJson()) } })
+    }
+
+    companion object {
+        fun decode(file: File): JobRecord {
+            val input = org.json.JSONTokener(file.readText())
+            val rec = JSONObject(input)
+            require(input.nextClean() == '\u0000')
+            // Original records had no version. Reject future formats before replay.
+            require(!rec.has("version") || rec.get("version") == 1)
+            val id = rec.get("id") as String
+            require(UUID.fromString(id).toString() == id && file.name == "$id.json")
+            fun number(key: String): Long? {
+                if (rec.isNull(key)) return null
+                val n = rec.get(key)
+                require(n is Long || n is Int)
+                return (n as Number).toLong()
+            }
+            fun count(key: String) = number(key)?.let { Math.toIntExact(it) }
+            fun string(key: String) = if (rec.isNull(key)) null else rec.get(key) as String
+            val results = rec.getJSONArray("results")
+            val snapshot = JobSnapshot(
+                id, (rec.get("kind") as String).also { require(it.isNotBlank()) },
+                rec.get("title") as String, JobStatus.valueOf(rec.get("status") as String),
+                created = requireNotNull(number("created")), finished = number("finished"),
+                bytesDone = number("bytesDone") ?: 0L, bytesTotal = number("bytesTotal"),
+                itemsDone = count("itemsDone") ?: 0, itemsTotal = count("itemsTotal"),
+                current = string("current"), error = string("error"),
+                recovered = if (rec.has("recovered")) rec.get("recovered") as Boolean else false,
+                results = List(results.length()) { i ->
+                    val item = results.getJSONObject(i)
+                    require(item.get("name") is String && item.get("outcome") is String)
+                    require(item.isNull("message") || item.get("message") is String)
+                    ItemResult.fromJson(item)
+                },
+            )
+            return JobRecord(snapshot, rec.getJSONObject("spec"), rec.getJSONObject("state"))
+        }
+    }
+}
+
+/** All access, including removal and recovery, runs on the queue's serial IO thread. */
+internal class JobJournal(private val dir: File) {
+    private fun sync(directory: File) = FileChannel.open(directory.toPath(), READ).use { it.force(true) }
+
+    private fun prepare() {
+        if (!dir.isDirectory) {
+            Files.createDirectory(dir.toPath())
+            sync(requireNotNull(dir.parentFile))
+        }
+    }
+
+    fun write(record: JobRecord) {
+        prepare()
+        val id = record.snapshot.id
+        val tmp = File.createTempFile("$id-", ".tmp", dir)
+        try {
+            tmp.outputStream().use {
+                it.write(record.encode().toString().toByteArray())
+                it.fd.sync()
+            }
+            Files.move(tmp.toPath(), File(dir, "$id.json").toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+            sync(dir)
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    fun remove(id: String) {
+        if (Files.deleteIfExists(File(dir, "$id.json").toPath())) sync(dir)
+    }
+
+    private fun quarantine(file: File) {
+        Files.move(file.toPath(), File(dir, "${UUID.randomUUID()}.bad").toPath(), ATOMIC_MOVE)
+        sync(dir)
+    }
+
+    /** If even a terminal write fails, retire any old replayable checkpoint. */
+    fun retire(id: String) {
+        val file = File(dir, "$id.json")
+        if (file.exists()) quarantine(file)
+    }
+
+    fun load(): List<JobRecord> {
+        prepare()
+        val files = dir.listFiles { f -> f.name.endsWith(".json") } ?: throw IOException("Cannot read job directory")
+        return files.map { file ->
+            try {
+                JobRecord.decode(file)
+            } catch (e: Exception) {
+                val moved = runCatching { quarantine(file) }.isSuccess
+                val failed = failure(if (moved) "Damaged or unsupported job record moved aside" else "Cannot read or move job record")
+                if (moved) runCatching { write(failed) }
+                failed
+            }
+        }
+    }
+
+    fun failure(message: String) = JobRecord(JobSnapshot(
+        UUID.randomUUID().toString(), "journal", "Job recovery", JobStatus.FAILED,
+        error = message, finished = System.currentTimeMillis(),
+    ))
 }
