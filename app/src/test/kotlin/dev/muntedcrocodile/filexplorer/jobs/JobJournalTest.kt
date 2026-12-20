@@ -4,12 +4,16 @@ package dev.muntedcrocodile.filexplorer.jobs
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertThrows
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
+import java.io.RandomAccessFile
 import java.util.UUID
 
 class JobJournalTest {
@@ -122,7 +126,7 @@ class JobJournalTest {
         assertEquals(file.length(), saved.offset)
     }
 
-    @Test fun interiorCorruptionQuarantinesOnlyAffectedJob() {
+    @Test fun overwrittenSeparatorCannotHideTheLastSyncedCheckpoint() {
         val dir = temp.newFolder()
         val journal = JobJournal(dir)
         val good = running()
@@ -130,13 +134,54 @@ class JobJournalTest {
         val bad = running()
         journal.write(bad)
         val file = File(dir, "${bad.snapshot.id}.json")
-        file.appendText(JSONObject().put("offset", file.length()).put("status", "RUNNING")
-            .put("result", JSONObject().put("outcome", "UNKNOWN")).toString() + "\n")
-        file.appendBytes(bad.entry()) // a verified frame after the damage makes it interior
+        bad.append(ItemResult("first", ItemOutcome.DONE))
+        journal.write(bad)
+        val boundary = file.length()
+        bad.append(ItemResult("last", ItemOutcome.DONE))
+        journal.write(bad)
+        RandomAccessFile(file, "rw").use {
+            it.seek(boundary - 1)
+            it.write('!'.code)
+            it.fd.sync()
+        }
+        val damaged = file.readBytes()
         val records = journal.load()
         assertEquals(good.snapshot, records.single { it.snapshot.status == JobStatus.RUNNING }.snapshot)
         assertEquals(1, records.count { it.snapshot.status == JobStatus.FAILED })
-        assertEquals(1, dir.listFiles()!!.count { it.extension == "bad" })
+        assertArrayEquals(damaged, dir.listFiles()!!.single { it.extension == "bad" }.readBytes())
+    }
+
+    @Test fun damagedLengthCannotSwallowTheLastFrame() {
+        val dir = temp.newFolder()
+        val journal = JobJournal(dir)
+        val job = running()
+        journal.write(job)
+        val start = job.offset
+        repeat(2) {
+            job.stageState(JSONObject().put("n", it))
+            journal.write(job)
+        }
+        val file = File(dir, "${job.snapshot.id}.json")
+        RandomAccessFile(file, "rw").use {
+            it.seek(start)
+            it.writeBytes("7fffffff")
+        }
+        assertEquals(JobStatus.FAILED, journal.load().single().snapshot.status)
+        assertEquals(job.offset, dir.listFiles()!!.single { it.extension == "bad" }.length())
+    }
+
+    @Test fun validChecksumAtWrongOffsetDoesNotTurnTornTailIntoInteriorDamage() {
+        val dir = temp.newFolder()
+        val journal = JobJournal(dir)
+        val job = running()
+        journal.write(job)
+        val file = File(dir, "${job.snapshot.id}.json")
+        file.appendText("junk")
+        file.appendBytes(job.entry()) // valid CRC but stale offset
+        val recovered = journal.load().single()
+        assertEquals(job.offset, recovered.offset)
+        assertEquals(job.snapshot, recovered.snapshot)
+        assertTrue(file.exists())
     }
 
     @Test fun legacyRecordMigratesOnWriteAndHandlesReplacementsAndRemovals() {
@@ -271,9 +316,12 @@ class JobJournalTest {
         job.stageState(JSONObject().put("n", n + 1))
         job.append(ItemResult("at-compaction", ItemOutcome.DONE))
         // Simulate death with a fully synced sibling still awaiting atomic rename.
-        val staged = File.createTempFile(job.snapshot.id, ".tmp", dir)
+        val staged = File.createTempFile("${job.snapshot.id}-", ".tmp", dir)
+        val unrelated = File(dir, "${job.snapshot.id}-other.tmp").apply { writeText("keep") }
         staged.outputStream().use { it.write(job.entry(full = true)); it.fd.sync() }
         val before = journal.load().single()
+        assertFalse(staged.exists())
+        assertTrue(unrelated.exists())
         assertEquals(n, before.state.getInt("n"))
         assertEquals("retained", before.snapshot.results.single().name)
         journal.write(job)
@@ -306,5 +354,36 @@ class JobJournalTest {
         journal.write(legacy)
         assertTrue(file.readText().startsWith("[\"FXJ\",3]"))
         assertEquals(listOf("old", "new"), journal.load().single().snapshot.results.map { it.name })
+    }
+
+    @Test fun snapshotStagingFailureFallsBackToDeltaAndDefersRetry() {
+        val dir = temp.newFolder()
+        val journal = object : JobJournal(dir, minLogBytes = 256) {
+            var attempts = 0
+            override fun stageSnapshot(tmp: File, bytes: ByteArray) {
+                if (++attempts == 1) return super.stageSnapshot(tmp, bytes)
+                tmp.writeBytes(bytes.copyOf(128))
+                throw IOException("Room for a delta only")
+            }
+        }
+        val job = running()
+        job.spec.put("source", "x".repeat(512))
+        journal.write(job)
+        while (!job.needsSnapshot(256)) journal.write(job)
+        val previous = job.offset
+        job.stageState(JSONObject().put("n", 1))
+        job.append(ItemResult("saved", ItemOutcome.DONE))
+        val expected = previous + job.entry().size
+        journal.write(job)
+        assertEquals(expected, job.offset)
+        assertFalse(job.needsSnapshot(256))
+        job.stageState(JSONObject().put("n", 2))
+        journal.write(job)
+        assertEquals(2, journal.attempts)
+        assertTrue(dir.listFiles()!!.none { it.extension == "bad" || it.extension == "tmp" })
+        val recovered = journal.load().single()
+        assertEquals(2, recovered.state.getInt("n"))
+        assertEquals("saved", recovered.snapshot.results.single().name)
+        assertEquals(job.offset, recovered.offset)
     }
 }

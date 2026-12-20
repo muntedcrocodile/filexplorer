@@ -19,12 +19,15 @@ import kotlinx.coroutines.flow.first
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.DataInput
+import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.RandomAccessFile
 import java.nio.channels.FileChannel
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.StandardOpenOption.READ
@@ -295,6 +298,10 @@ internal class JobQueue(
             try {
                 journal.write(task.record)
             } catch (terminal: Exception) {
+                if (task.record.directorySyncPending) {
+                    task.record.snapshot = task.snapshot.copy(error = "Could not sync the replacement journal. Recovery is uncertain.")
+                    return false
+                }
                 runCatching { journal.retire(next.id) }.onFailure {
                     task.record.snapshot = task.snapshot.copy(error = "Journal unavailable. An older checkpoint may remain on disk.")
                 }
@@ -592,7 +599,7 @@ private object StateChanges {
             when (new) {
                 is JSONObject -> {
                     require(old == null || old is JSONObject) { "Select the ancestor whose type changed" }
-                    val prior = old as? JSONObject
+                    val prior = old
                     if (prior == null) compare(old, JSONObject())
                     for ((key, scopes) in children) {
                         path.add(key)
@@ -602,7 +609,7 @@ private object StateChanges {
                 }
                 is JSONArray -> {
                     require(old == null || old is JSONArray) { "Select the ancestor whose type changed" }
-                    val prior = old as? JSONArray
+                    val prior = old
                     if (prior == null) compare(old, JSONArray())
                     val shrinking = (prior?.length() ?: 0) > new.length()
                     // Apply appends in ascending order and tail removals in descending order.
@@ -721,13 +728,20 @@ internal class JobRecord(
     }
 
     private var baseBytes = 0L
+    private var retryAt = 0L
+    var directorySyncPending = false
+
+    fun deferCompaction(minLogBytes: Long) {
+        retryAt = offset + maxOf(minLogBytes, baseBytes)
+    }
 
     // Keep replay bounded without rewriting a large, growing snapshot every fixed N items.
     fun needsSnapshot(minLogBytes: Long) =
-        offset == 0L || offset - baseBytes >= maxOf(minLogBytes, baseBytes)
+        offset == 0L || (offset >= retryAt && offset - baseBytes >= maxOf(minLogBytes, baseBytes))
 
     fun advance(bytes: Int, full: Boolean = false) {
         if (full) {
+            retryAt = 0L
             baseBytes = bytes.toLong()
             offset = baseBytes
         } else offset += bytes
@@ -748,16 +762,52 @@ internal class JobRecord(
             return prefix + body + '\n'.code.toByte()
         }
 
-        private fun unframe(bytes: ByteArray): ByteArray {
-            require(bytes.size > PREFIX && bytes[8] == 32.toByte() && bytes[17] == 32.toByte())
-            val length = bytes.decodeToString(0, 8)
-            val checksum = bytes.decodeToString(9, 17)
-            require(length == hex((bytes.size - PREFIX).toLong()))
-            val crc = CRC32().apply { update(bytes, PREFIX, bytes.size - PREFIX) }.value
-            require(checksum == hex(crc))
-            return bytes.copyOfRange(PREFIX, bytes.size)
+        private fun readFrame(input: DataInput, remaining: Long): ByteArray {
+            require(remaining > PREFIX + 1)
+            val prefix = ByteArray(PREFIX).also { input.readFully(it) }
+            require(prefix[8] == 32.toByte() && prefix[17] == 32.toByte())
+            val length = prefix.decodeToString(0, 8)
+            val size = length.toInt(16)
+            require(size > 0 && hex(size.toLong()) == length && size <= remaining - PREFIX - 1)
+            val body = ByteArray(size).also { input.readFully(it) }
+            require(input.readUnsignedByte() == 10)
+            require(prefix.decodeToString(9, 17) == hex(CRC32().apply { update(body) }.value))
+            return body
         }
 
+        // A bad length can swallow the next prefix, and a bad separator can join frames.
+        // Rescan from inside the failed frame, independently of either field.
+        private fun hasLaterFrame(file: File, start: Long, end: Long): Boolean {
+            file.inputStream().use { raw ->
+                raw.channel.position(start)
+                val scan = raw.buffered()
+                RandomAccessFile(file, "r").use { probe ->
+                    var hexDigits = 0
+                    var pos = start
+                    while (pos < end) {
+                        val b = scan.read()
+                        if (b < 0) throw IOException("Job journal changed during recovery")
+                        if (b == 32 && hexDigits >= 8) {
+                            val candidate = pos - 8
+                            probe.seek(candidate)
+                            try {
+                                val entry = parse(readFrame(probe, end - candidate))
+                                if (number(entry, "offset") == candidate) return true
+                            } catch (io: IOException) {
+                                throw io
+                            } catch (_: Exception) {
+                                // This run of hexadecimal digits was not a valid frame.
+                            }
+                        }
+                        hexDigits = if (b in 48..57 || b in 97..102) hexDigits + 1 else 0
+                        pos++
+                    }
+                }
+            }
+            return false
+        }
+
+        /** Only the legacy version 2 format uses line boundaries to locate payloads. */
         private fun line(input: InputStream): ByteArray? {
             val buffer = ByteArrayOutputStream()
             while (true) {
@@ -776,35 +826,35 @@ internal class JobRecord(
             return false
         }
 
-        fun decode(file: File): JobRecord = file.inputStream().buffered().use { input ->
+        fun decode(file: File): JobRecord = file.inputStream().use { raw ->
+            val size = raw.channel.size()
+            val input = DataInputStream(raw.buffered())
             val framed = header(input, HEADER)
             if (!framed && !header(input, OLD_HEADER)) return base(file, parse(input.readBytes()))
-            val initial = requireNotNull(line(input))
-            val record = base(file, parse(if (framed) unframe(initial) else initial))
-            record.advance(HEADER.length + initial.size + 1, full = true)
-            while (true) {
-                val bytes = line(input) ?: break
+            val overhead = if (framed) PREFIX + 1 else 1
+            fun payload(offset: Long) = if (framed) readFrame(input, size - offset) else requireNotNull(line(input))
+            val initial = payload(HEADER.length.toLong())
+            val record = base(file, parse(initial))
+            record.advance(HEADER.length + initial.size + overhead, full = true)
+            while (record.offset < size) {
                 try {
-                    val entry = parse(if (framed) unframe(bytes) else bytes)
+                    val bytes = payload(record.offset)
+                    val entry = parse(bytes)
                     require(number(entry, "offset") == record.offset)
                     val next = metadata(entry, record.snapshot)
                     val item = if (entry.has("result")) result(entry.getJSONObject("result")) else null
                     if (entry.has("changes")) StateChanges.apply(record.state, entry.getJSONArray("changes"))
                     record.snapshot = next
                     if (item != null) record.append(item)
-                    record.advance(bytes.size + 1)
+                    record.advance(bytes.size + overhead)
+                } catch (io: IOException) {
+                    throw io
                 } catch (e: Exception) {
-                    // A surviving LF, even one inside a damaged payload, does not prove a commit.
-                    // A valid subsequent frame distinguishes interior corruption from a torn tail.
-                    while (true) {
-                        val later = line(input) ?: break
-                        if (!framed || runCatching { unframe(later) }.isSuccess) throw e
-                    }
+                    val interior = if (framed) hasLaterFrame(file, record.offset + 1, size) else line(input) != null
+                    if (interior) throw e
+                    Logger.getLogger("FXJobs").warning("Ignoring invalid journal tail at byte ${record.offset} in ${file.name}")
                     break
                 }
-            }
-            if (record.offset < file.length()) {
-                Logger.getLogger("FXJobs").warning("Ignoring invalid journal tail at byte ${record.offset} in ${file.name}")
             }
             if (!framed) record.offset = 0L // migrate a v2 log on the first required write
             record
@@ -873,7 +923,7 @@ internal open class JobJournal(
     private val dir: File,
     private val minLogBytes: Long = 1024L * 1024L,
 ) {
-    private fun sync(directory: File) = FileChannel.open(directory.toPath(), READ).use { it.force(true) }
+    protected open fun sync(directory: File) = FileChannel.open(directory.toPath(), READ).use { it.force(true) }
 
     private fun prepare() {
         if (!dir.isDirectory) {
@@ -884,32 +934,76 @@ internal open class JobJournal(
 
     open fun write(record: JobRecord) {
         prepare()
-        val id = record.snapshot.id
-        val file = File(dir, "$id.json")
-        val full = record.needsSnapshot(minLogBytes)
-        val bytes = record.entry(full)
-        if (!full) {
-            RandomAccessFile(file, "rw").use { log ->
-                check(log.length() >= record.offset) { "Truncated job journal" }
-                if (log.length() > record.offset) log.setLength(record.offset)
-                log.seek(record.offset)
-                log.write(bytes)
-                log.fd.sync()
+        val file = File(dir, "${record.snapshot.id}.json")
+        if (record.needsSnapshot(minLogBytes)) {
+            try {
+                replaceWithSnapshot(record, file)
+            } catch (e: Exception) {
+                if (record.offset == 0L) throw e // creation and migration have no appendable base
+                // Release staging space before attempting the smaller write. Back off even
+                // if that fails so a terminal checkpoint also gets an append attempt.
+                record.deferCompaction(minLogBytes)
+                Logger.getLogger("FXJobs").warning("Deferring compaction of ${file.name}: ${e.javaClass.simpleName}")
+                append(record, file)
             }
-            record.advance(bytes.size)
-            return
-        }
-        val tmp = File.createTempFile("$id-", ".tmp", dir)
-        try {
-            tmp.outputStream().use {
-                it.write(bytes)
-                it.fd.sync()
-            }
-            Files.move(tmp.toPath(), file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+        } else append(record, file)
+
+        // This is outside the fallback boundary. The new file is already visible.
+        if (record.directorySyncPending) {
             sync(dir)
-            record.advance(bytes.size, full = true)
-        } finally {
+            record.directorySyncPending = false
+        }
+    }
+
+    private fun append(record: JobRecord, file: File) {
+        val bytes = record.entry(full = false)
+        RandomAccessFile(file, "rw").use { log ->
+            check(log.length() >= record.offset) { "Truncated job journal" }
+            if (log.length() > record.offset) log.setLength(record.offset)
+            log.seek(record.offset)
+            log.write(bytes)
+            log.fd.sync()
+        }
+        record.advance(bytes.size)
+    }
+
+    protected open fun stageSnapshot(tmp: File, bytes: ByteArray) {
+        tmp.outputStream().use {
+            it.write(bytes)
+            it.fd.sync()
+        }
+    }
+
+    private fun replaceWithSnapshot(record: JobRecord, file: File) {
+        val bytes = record.entry(full = true)
+        val tmp = File.createTempFile("${record.snapshot.id}-", ".tmp", dir)
+        try {
+            stageSnapshot(tmp, bytes)
+            Files.move(tmp.toPath(), file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+        } catch (e: Exception) {
             tmp.delete()
+            throw e
+        }
+        record.advance(bytes.size, full = true)
+        record.directorySyncPending = true
+    }
+
+    // File.createTempFile uses a decimal suffix after our canonical UUID and dash.
+    private val stagingName = Regex("[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}-[0-9]+[.]tmp")
+
+    private fun reapSnapshots(files: Array<File>) {
+        var removed = false
+        for (file in files) {
+            if (!stagingName.matches(file.name) || !Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) continue
+            if (file.delete()) removed = true
+            else Logger.getLogger("FXJobs").warning("Could not remove stale snapshot ${file.name}")
+        }
+        if (removed) {
+            try {
+                sync(dir)
+            } catch (e: IOException) {
+                Logger.getLogger("FXJobs").warning("Could not sync journal cleanup. Will retry on next launch.")
+            }
         }
     }
 
@@ -932,6 +1026,7 @@ internal open class JobJournal(
     fun load(): List<JobRecord> {
         prepare()
         val files = dir.listFiles() ?: throw IOException("Cannot read job directory")
+        reapSnapshots(files)
         return files.mapNotNull { file ->
             // The quarantine file itself is the durable failure marker, even on a full disk.
             if (file.extension == "bad") return@mapNotNull quarantined(file)

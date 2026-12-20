@@ -47,13 +47,19 @@ The owner attempts a terminal failure checkpoint and, if that also fails,
 tries to retire the stale record. A fully unwritable directory can prevent
 both actions.
 
-Recovery checks the frame length, checksum, offset, JSON fields, edits and
-result before accepting an entry. If any edit fails, the owner reverses all
-earlier edits in that delta. A missing terminator or invalid tail is logged
-and ignored, including a damaged payload whose final LF survived. The next
-append replaces the tail at the last verified offset. A malformed initial
-snapshot, unsupported format or damaged interior followed by a valid frame
-quarantines the job. A read IO error leaves the file in place for retry.
+Recovery reads the fixed prefix and exactly the declared number of payload
+bytes, then verifies the LF at the expected position. It checks the checksum,
+offset, JSON fields, edits and result before accepting an entry. If any edit
+fails, the owner reverses earlier edits in that delta.
+
+A damaged length or separator can hide later commits. After a bad frame,
+recovery searches again starting one byte past that frame's start. A later
+frame counts only if its length, terminator and CRC are valid and the payload
+records its actual starting byte offset. Finding one means interior damage.
+The entire file is preserved in quarantine, as it is for a malformed initial
+snapshot or unsupported format. Without a later verified frame, recovery
+logs and ignores the invalid tail. The next append replaces that tail at
+the last verified offset. A read IO error leaves the file in place for retry.
 
 ## Bounded work and compaction
 
@@ -76,7 +82,21 @@ byte length, the next checkpoint replaces the file with one full snapshot
 including that checkpoint. Scaling the threshold with retained data avoids
 frequent rewrites of large, growing result histories. Creation, migration
 and compaction all sync a unique sibling temporary file, atomically rename
-it over the destination, then sync the directory. Recovery ignores staged
-temporary files. Before rename the old log is authoritative. After rename
-the complete new snapshot is authoritative and the next frame starts at
-its end.
+it over the destination, then sync the directory.
+
+Before rename the old log is authoritative. If a compaction fails at this
+stage, the owner frees the staging space, appends and syncs the pending delta
+in the existing log, and defers another compaction attempt for one more
+threshold of log growth. An append failure follows normal checkpoint failure
+handling. Creation and migration have no appendable base for this fallback.
+
+After rename the replacement is authoritative. The owner resets the offset
+to the new snapshot length and clears the staged delta before directory
+sync. If that sync fails, the worker stops and the terminal failure checkpoint
+uses the new offset and retries directory sync. Persistent sync failure is
+reported as uncertain durability and leaves the replacement in place.
+
+At startup, before any writer runs, the owner removes stale regular files
+named `<canonical-job-uuid>-<decimal-suffix>.tmp` and syncs the directory.
+Other files and symbolic links are left alone. A cleanup failure is logged
+without blocking recovery of the published records.
