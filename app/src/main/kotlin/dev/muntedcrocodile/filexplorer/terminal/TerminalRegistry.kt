@@ -14,19 +14,20 @@ import kotlinx.coroutines.flow.asStateFlow
  */
 object TerminalRegistry {
     private val sessions = LinkedHashMap<String, LocalShellSession>()
+    // Hold closing sessions (and the service) until the transport has reaped its supervisor.
+    private val retiring = mutableSetOf<LocalShellSession>()
     private var appContext: Context? = null
     private val _liveCount = MutableStateFlow(0)
 
     /** Number of sessions whose shell is currently running. */
     val liveCount: StateFlow<Int> = _liveCount.asStateFlow()
 
-    /** Returns the tab's session, starting a shell in [startDir] if the tab has none. */
+    /** Returns the tab's session, ready to start in [startDir] after layout. */
     fun getOrStart(context: Context, tabId: String, startDir: String): ShellSession {
         checkMain()
         sessions[tabId]?.let { return it }
         val app = context.applicationContext
         appContext = app
-        // The callback may run during construction (start failure); changed() only counts.
         val session = LocalShellSession(app, tabId, startDir) { changed() }
         sessions[tabId] = session
         changed()
@@ -41,7 +42,7 @@ object TerminalRegistry {
     /** Hangs up the tab's shell and forgets the session. */
     fun close(tabId: String) {
         checkMain()
-        sessions.remove(tabId)?.close() ?: return
+        retire(sessions.remove(tabId) ?: return)
         changed()
     }
 
@@ -49,12 +50,18 @@ object TerminalRegistry {
         checkMain()
         val all = sessions.values.toList()
         sessions.clear()
-        all.forEach { it.close() }
+        all.forEach(::retire)
         changed()
     }
 
+    private fun retire(session: LocalShellSession) {
+        if (session.isAlive) retiring += session
+        session.close()
+    }
+
     private fun changed() {
-        val live = sessions.values.count { it.isAlive }
+        retiring.removeAll { !it.isAlive }
+        val live = retiring.size + sessions.values.count { it.isAlive }
         _liveCount.value = live
         appContext?.let { TerminalService.sync(it, live) }
     }
