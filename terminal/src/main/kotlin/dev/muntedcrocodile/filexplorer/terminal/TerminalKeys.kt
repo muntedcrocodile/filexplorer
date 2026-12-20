@@ -15,12 +15,10 @@ object TerminalKeys {
      * unchanged when only Ctrl applies.
      */
     fun encodeCodePoint(codePoint: Int, ctrl: Boolean, alt: Boolean): String {
-        var cp = codePoint
+        // Normalise soft-keyboard Enter before Ctrl+J produces a literal LF.
+        var cp = if (codePoint == '\n'.code) '\r'.code else codePoint
         if (ctrl) cp = controlCode(cp) ?: cp
-        val text = when (cp) {
-            '\n'.code -> "\r" // soft keyboards commit '\n' for Enter
-            else -> String(Character.toChars(cp))
-        }
+        val text = String(Character.toChars(cp))
         return if (alt) ESC + text else text
     }
 
