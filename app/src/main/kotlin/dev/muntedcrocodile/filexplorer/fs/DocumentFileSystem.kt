@@ -10,6 +10,7 @@ import android.webkit.MimeTypeMap
 import java.io.FileNotFoundException
 import java.io.InputStream
 import java.io.OutputStream
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -45,7 +46,7 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
                 entries.add(e)
             }
             val loading = it.extras?.getBoolean(DocumentsContract.EXTRA_LOADING) == true
-            if (loading) partial = true
+            if (loading || it.extras?.getString(DocumentsContract.EXTRA_ERROR) != null) partial = true
         }
         return Listing(entries, totalBlocks = null, complete = !partial,
             note = if (partial) "The provider reported a partial listing; refresh to load more" else null)
@@ -78,7 +79,8 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
             modified = if (c.isNull(4)) null else c.getLong(4).takeIf { it > 0 },
             mimeType = mime,
             synthetic = buildSet {
-                if (flags and (Document.FLAG_SUPPORTS_WRITE or Document.FLAG_DIR_SUPPORTS_CREATE) != 0) add("writable")
+                val writeFlag = if (isDir) Document.FLAG_DIR_SUPPORTS_CREATE else Document.FLAG_SUPPORTS_WRITE
+                if (flags and writeFlag != 0) add("writable")
                 if (flags and Document.FLAG_SUPPORTS_DELETE != 0) add("deletable")
                 if (flags and Document.FLAG_SUPPORTS_RENAME != 0) add("renamable")
                 if (flags and Document.FLAG_SUPPORTS_MOVE != 0) add("movable")
@@ -103,20 +105,22 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
     override fun child(dir: Location, name: String): Location {
         val d = doc(dir)
         // Provider ids are opaque: find the child by listing instead of constructing an id.
-        val match = list(dir).entries.firstOrNull { it.name == name }
+        val listing = list(dir)
+        if (!listing.complete) throw FsException(FsError.IO, "Incomplete document listing")
+        val matches = listing.entries.filter { it.name == name }
+        if (matches.size > 1) throw FsException(FsError.EXISTS, "Ambiguous document name: $name")
+        val match = matches.singleOrNull()
             ?: throw FsException(FsError.NOT_FOUND, "No entry named \"$name\" in ${d.display}")
         return match.location
     }
 
-    fun childOrNull(dir: Location, name: String): Location? = try { child(dir, name) } catch (e: FsException) { null }
+    fun childOrNull(dir: Location, name: String): Location? = try { child(dir, name) } catch (e: FsException) {
+        if (e.error == FsError.NOT_FOUND) null else throw e
+    }
 
     override fun capabilities(location: Location): Capabilities {
         val e = runCatching { stat(location) }.getOrNull()
-        val s = e?.synthetic ?: emptySet()
-        return Capabilities(
-            write = "writable" in s, rename = "renamable" in s, nativeMove = "movable" in s,
-            note = "Document provider: Android grants access to this tree only; POSIX metadata, links and a shell are unavailable",
-        )
+        return documentCapabilities(e)
     }
 
     override fun openInput(location: Location, offset: Long): InputStream {
@@ -154,18 +158,33 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
     private fun create(dir: Location, name: String, mime: String): Location {
         validateName(name)
         val d = doc(dir)
-        if (childOrNull(dir, name) != null) throw FsException(FsError.EXISTS, "Already exists: $name")
+        val before = list(dir)
+        if (!before.complete) throw FsException(FsError.IO, "Incomplete document listing")
+        if (before.entries.any { it.name == name }) throw FsException(FsError.EXISTS, "Already exists: $name")
         val uri = guard(d) { DocumentsContract.createDocument(resolver, d.documentUri(), mime, name) }
             ?: throw FsException(FsError.IO, "Provider refused to create $name")
         val created = Location.Document(d.treeUri, DocumentsContract.getDocumentId(uri))
-        val actual = runCatching { stat(created).name }.getOrNull()
-        if (actual != null && actual != name) {
+        if (created == d || before.entries.any { it.location == created }) {
+            throw FsException(FsError.IO, "Provider returned an existing document")
+        }
+        val actual = try {
+            stat(created).name
+        } catch (failure: Throwable) {
+            runCatching { DocumentsContract.deleteDocument(resolver, uri) }.onFailure { failure.addSuppressed(it) }
+            throw failure
+        }
+        if (actual != name) {
             // Providers may silently rename (e.g. "name (1)"); never leave an unexpected object behind.
             runCatching { DocumentsContract.deleteDocument(resolver, uri) }
             throw FsException(FsError.EXISTS, "Provider would have created \"$actual\" instead of \"$name\"")
         }
         parents[d.treeUri to created.documentId] = d.documentId
         return created
+    }
+
+    override fun publishNoReplace(staged: Location, newName: String): Location {
+        val dir = parent(staged) ?: throw FsException(FsError.INVALID, "Unknown document parent")
+        return publishDocument(dir, staged, newName)
     }
 
     override fun delete(location: Location) {
@@ -215,4 +234,55 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
         fun rootOf(tree: Uri): Location.Document =
             Location.Document(tree.toString(), DocumentsContract.getTreeDocumentId(tree))
     }
+}
+
+internal fun documentCapabilities(e: Entry?): Capabilities {
+    val flags = e?.synthetic.orEmpty()
+    return Capabilities(
+        write = "writable" in flags, rename = "renamable" in flags, nativeMove = "movable" in flags,
+        publishNoReplace = e?.type == EntryType.DIRECTORY && "writable" in flags,
+        recoverableReplace = false,
+        note = "Document provider: new documents may be visible during publication. Safe replacement is unavailable.",
+    )
+}
+
+/**
+ * SAF rename has no no-overwrite flag. createDocument creates a separate document and
+ * can uniquify the name. Require the exact name and ID and verify the copy before
+ * consuming the staged document. A provider cannot guarantee an atomic replacement.
+ */
+internal fun FileSystem.publishDocument(dir: Location, staged: Location, name: String): Location {
+    validateName(name)
+    val source = stat(staged)
+    if (!capabilities(dir).publishNoReplace || source.type != EntryType.FILE || "deletable" !in source.synthetic) {
+        throw FsException(FsError.UNSUPPORTED, "Cannot publish this document safely")
+    }
+    if (source.name == name) throw FsException(FsError.EXISTS, "Already exists: $name")
+    val target = createFile(dir, name)
+    if (target == staged) throw FsException(FsError.IO, "Provider reused the staging document")
+    try {
+        if (child(dir, name) != target) throw FsException(FsError.EXISTS, "Document name conflict: $name")
+        val digest = MessageDigest.getInstance("SHA-256")
+        val count = java.security.DigestInputStream(openInput(staged), digest).use { data ->
+            openOutput(target).use { data.copyTo(it) }
+        }
+        val expected = digest.digest()
+        openInput(target).use { input ->
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                digest.update(buffer, 0, n)
+            }
+        }
+        if ((source.size != null && source.size != count) || !expected.contentEquals(digest.digest()) ||
+            child(dir, name) != target || stat(staged) != source) {
+            throw FsException(FsError.IO, "Could not verify the published document")
+        }
+    } catch (failure: Throwable) {
+        runCatching { delete(target) }.onFailure { failure.addSuppressed(it) }
+        throw failure
+    }
+    delete(staged)
+    return target
 }

@@ -67,12 +67,15 @@ object LocalFileSystem : FileSystem {
 
     override fun capabilities(location: Location): Capabilities {
         val p = path(location)
-        val shared = isSharedStorage(p)
-        val writable = runCatching { Os.access(p, OsConstants.W_OK) }.getOrDefault(false)
+        return localCapabilities(isSharedStorage(p), runCatching { Os.access(p, OsConstants.W_OK) }.getOrDefault(false))
+    }
+
+    internal fun localCapabilities(shared: Boolean, writable: Boolean): Capabilities {
         return Capabilities(
             write = writable, rename = writable, chmod = !shared, chown = false,
             symlink = !shared && writable, hardlink = !shared && writable, setModified = writable,
             atomicReplace = writable, nativeMove = writable, localShell = true,
+            publishNoReplace = writable, recoverableReplace = writable,
             note = when {
                 shared -> "Shared storage (FUSE): permissions, ownership and links cannot be changed"
                 !writable -> "Read-only for this app"
@@ -131,28 +134,50 @@ object LocalFileSystem : FileSystem {
         validateName(newName)
         val p = path(location)
         val target = joinPath(parentPath(p) ?: "/", newName)
-        noReplace(target)
-        errno(p) { Os.rename(p, target) }
+        moveExclusive(p, target)
         return Location.Local(target)
     }
 
     override fun move(location: Location, newParent: Location, newName: String): Location? {
         if (newParent !is Location.Local) return null
         validateName(newName)
-        val p = path(location)
         val target = joinPath(newParent.path, newName)
-        noReplace(target)
         return try {
-            Os.rename(p, target)
+            moveExclusive(path(location), target)
             Location.Local(target)
-        } catch (e: ErrnoException) {
-            if (e.errno == OsConstants.EXDEV) null else throw map(p, e)
+        } catch (e: FsException) {
+            if ((e.cause as? ErrnoException)?.errno == OsConstants.EXDEV) null else throw e
         }
     }
 
-    /** rename(2) silently replaces; refuse instead so conflicts are always explicit. */
-    private fun noReplace(target: String) {
-        if (exists(target)) throw FsException(FsError.EXISTS, "Already exists: $target")
+    private fun moveExclusive(from: String, to: String) {
+        val code = LocalRename.noReplace(from.encodeToByteArray(throwOnInvalidSequence = true),
+            to.encodeToByteArray(throwOnInvalidSequence = true))
+        if (code == 0) return
+        if (code != OsConstants.ENOSYS && code != OsConstants.EINVAL) {
+            throw map(to, ErrnoException("renameat2", code))
+        }
+        // link(2) installs the new name exclusively. Never undo it on a later error:
+        // a concurrent actor might already have replaced either name.
+        val before = lstatOrThrow(from)
+        if (!OsConstants.S_ISREG(before.st_mode)) {
+            throw FsException(FsError.UNSUPPORTED, "Exclusive rename is unavailable for this entry")
+        }
+        try {
+            Os.link(from, to)
+        } catch (e: ErrnoException) {
+            if (e.errno == OsConstants.EPERM || e.errno == OsConstants.EINVAL) {
+                throw FsException(FsError.UNSUPPORTED, "Exclusive rename is unavailable here", e)
+            }
+            throw map(to, e)
+        }
+        for (name in listOf(to, from)) {
+            val now = lstatOrThrow(name)
+            if (before.st_dev != now.st_dev || before.st_ino != now.st_ino) {
+                throw FsException(FsError.IO, "Entry changed while linking. Check $from and $to")
+            }
+        }
+        errno(from) { Os.remove(from) }
     }
 
     fun exists(p: String) = try { Os.lstat(p); true } catch (e: ErrnoException) { false }
@@ -283,4 +308,12 @@ object LocalFileSystem : FileSystem {
             else -> null
         }
     }
+}
+
+@androidx.annotation.Keep
+internal object LocalRename {
+    init { System.loadLibrary("filexplorer_pty") }
+
+    /** Zero or errno. */
+    @JvmStatic external fun noReplace(source: ByteArray, destination: ByteArray): Int
 }
