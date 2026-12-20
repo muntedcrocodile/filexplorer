@@ -19,12 +19,14 @@ ZSHRC = Path(__file__).resolve().parents[1] / 'src/main/assets/filexplorer-termi
 
 
 class Shell:
-    def __init__(self, zsh, root, sync=True, deny=None):
+    def __init__(self, zsh, root, sync=True, deny=None, personal=None):
         self.root = root
         home, zdot, self.start = root / 'home', root / 'zsh', root / 'start dir'
         for d in (home, zdot, self.start):
             d.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ZSHRC, zdot / '.zshrc')
+        if personal:
+            (home / '.zshrc').write_text(personal)
         if deny:
             (zdot / '.zshenv').write_text(
                 'sysopen() { [[ ${@[-1]} != /proc/self/fd/' + str(deny) +
@@ -200,6 +202,17 @@ def main():
         # Count actual prompt colour prefixes, excluding the OSC title.
         assert out.count(b'\x1b[32m') == 1 and b'\x1b[7m%' not in out, out
 
+    @case('partial startup line survives', personal="print -rn -- partial-startup\n")
+    def _(sh, root):
+        prompt_ready(sh)
+        sh.wait_output(rb'partial-startup {70,80}\r.*\x1b\[32m')
+
+    @case('personal prompt_sp choice survives first command', personal="unsetopt prompt_sp\n")
+    def _(sh, root):
+        prompt_ready(sh)
+        sh.type('[[ ! -o prompt_sp ]] && print personal-$((2+3))\r')
+        sh.wait_output(rb'personal-5')
+
     for denied in (3, 4):
         @case(f'denied reopen of fd {denied} disables sync and closes both pipes', deny=denied)
         def _(sh, root):
@@ -242,6 +255,33 @@ def main():
         sh.type('\r')
         sh.wait_output(rb'paste=' + re.escape(os.fsencode(sh.start)))
         assert sh.event({'cdok'}) == ('cdok', '22', str(root))
+
+    @case('request during a paused bracketed paste waits for the command')
+    def _(sh, root):
+        prompt_ready(sh)
+        sh.type(b'\x1b[200~')
+        time.sleep(0.15)
+        sh.cd(23, root)
+        sh.cd(24, root)
+        assert sh.event({'cdok', 'cdskip'}) == ('cdskip', '23')
+        sh.no_event({'cwd', 'cdok'}, 0.2)
+        sh.type(b'print -r -- paused=$PWD\x1b[201~\r')
+        sh.wait_output(rb'paused=' + re.escape(os.fsencode(sh.start)))
+        assert sh.event({'cdok'}) == ('cdok', '24', str(root))
+
+    @case('request after a key prefix waits for the binding to complete',
+          personal="KEYTIMEOUT=500\nbindkey -s '^Xq' 'print -r -- binding=$PWD'\n")
+    def _(sh, root):
+        prompt_ready(sh)
+        sh.type(b'\x18')
+        time.sleep(0.15)
+        sh.cd(25, root)
+        sh.cd(26, root)
+        assert sh.event({'cdok', 'cdskip'}) == ('cdskip', '25')
+        sh.no_event({'cwd', 'cdok'}, 0.2)
+        sh.type(b'q\r')
+        sh.wait_output(rb'binding=' + re.escape(os.fsencode(sh.start)))
+        assert sh.event({'cdok'}) == ('cdok', '26', str(root))
 
     @case('cleanup escalates when the shell ignores HUP')
     def _(sh, root):
@@ -363,14 +403,19 @@ def main():
     @case('job control: Ctrl+Z suspends, fg resumes')
     def _(sh, root):
         prompt_ready(sh)
-        sh.type('sleep 30\r')
+        sh.type('cat\r')
         sh.event({'busy'})
         time.sleep(0.3)
         m = sh.mark()
         sh.type(b'\x1a')
         sh.wait_output(rb'suspended', m)
         sh.event({'idle'})
-        sh.type('kill %1\r')
+        sh.type('fg\r')
+        sh.event({'busy'})
+        sh.wait_output(rb'\[1\].*continued', m)
+        sh.type('resumed-cat\r')
+        sh.wait_output(rb'resumed-cat\r\nresumed-cat', m)
+        sh.type(b'\x04')
         sh.event({'idle'})
 
     @case('basic completion completes a filename without compinit')
@@ -414,7 +459,8 @@ def main():
         sh = Shell(zsh, Path(tmp), sync=False)
         try:
             m = sh.mark()
-            sh.type('echo plain-$((1+1))\r')
+            assert sh.events.get(timeout=5) == ('<eof>',)
+            sh.type("/bin/sh -c 'test ! -e /proc/$$/fd/3 && test ! -e /proc/$$/fd/4 && echo plain-$((1+1))'\r")
             sh.wait_output(rb'plain-2', m)
             print('PASS  no side channel: plain interactive shell works')
         except AssertionError as e:
