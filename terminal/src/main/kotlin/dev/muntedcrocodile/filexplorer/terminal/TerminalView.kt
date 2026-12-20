@@ -101,12 +101,10 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         scrollRemainder = 0f
     }
 
-    private val listener = object : TerminalSession.Listener {
+    private val listener = object : TerminalViewListener({ session?.isRunning == true }) {
         override fun onScreenUpdated() = this@TerminalView.onScreenUpdated()
         override fun onCopyToClipboard(text: String) = copyToClipboard(text)
-        override fun onExit(code: Int) {
-            // An earlier listener can synchronously attach a replacement.
-            if (session?.isRunning == true) return
+        override fun onStopped() {
             stopFling()
             resetInput(false)
             invalidate()
@@ -564,33 +562,30 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         private fun active() = inputConnection === this && generation === emulator &&
             isAttachedToWindow && hasFocus() && hasWindowFocus() && session?.isRunning == true
 
+        private val composition = TerminalComposition(
+            active = ::active,
+            text = { editable },
+            clear = {
+                super.finishComposingText()
+                editable?.clear()
+            },
+            send = this@TerminalView::sendCommittedText,
+        )
+
         fun hasComposition() = editable?.isNotEmpty() == true
 
         fun cancel() {
             if (inputConnection === this) inputConnection = null
-            editable?.clear()
-            super.finishComposingText()
+            composition.cancel()
         }
 
-        override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
-            if (!active()) return false
-            super.finishComposingText()
-            editable?.clear()
-            if (text != null) sendCommittedText(text)
-            return true
-        }
+        override fun commitText(text: CharSequence?, newCursorPosition: Int) =
+            composition.commit(text ?: "")
 
         override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean =
             active() && super.setComposingText(text, newCursorPosition)
 
-        override fun finishComposingText(): Boolean {
-            if (!active()) return false
-            val text = editable?.toString().orEmpty()
-            val finished = super.finishComposingText()
-            editable?.clear()
-            sendCommittedText(text)
-            return finished
-        }
+        override fun finishComposingText() = composition.commit()
 
         // BaseInputConnection would queue this event for delivery to a future binding.
         override fun sendKeyEvent(event: KeyEvent): Boolean =
@@ -619,8 +614,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         }
 
         override fun performEditorAction(actionCode: Int): Boolean {
-            if (!active()) return false
-            finishComposingText()
+            if (!finishComposingText()) return false
             sendInput("\r")
             return true
         }
@@ -712,5 +706,34 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         const val MENU_COPY = 1
         const val MENU_PASTE = 2
         const val MENU_SELECT_ALL = 3
+    }
+}
+
+/** A preceding listener can reattach synchronously and recreate the focused editor
+ * before the old exit notification reaches the view. */
+internal abstract class TerminalViewListener(private val running: () -> Boolean) : TerminalSession.Listener {
+    final override fun onExit(code: Int) {
+        if (!running()) onStopped()
+    }
+
+    abstract fun onStopped()
+}
+
+/** One connection's editable. A lifecycle cancellation must never flush pending text. */
+internal class TerminalComposition(
+    private val active: () -> Boolean,
+    private val text: () -> CharSequence?,
+    private val clear: () -> Unit,
+    private val send: (String) -> Unit,
+) {
+    fun cancel() = clear()
+
+    fun commit(replacement: CharSequence? = null): Boolean {
+        if (!active()) return false
+        // Snapshot before clearing, including when the IME passes the editable itself.
+        val value = (replacement ?: text())?.toString().orEmpty()
+        clear()
+        if (value.isNotEmpty()) send(value)
+        return true
     }
 }
