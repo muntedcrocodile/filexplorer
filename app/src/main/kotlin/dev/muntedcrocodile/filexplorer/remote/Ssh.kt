@@ -6,6 +6,7 @@ import dev.muntedcrocodile.filexplorer.fs.FsException
 import net.schmizz.keepalive.KeepAliveProvider
 import net.schmizz.sshj.DefaultConfig
 import net.schmizz.sshj.SSHClient
+import net.schmizz.sshj.SecurityProfile
 import net.schmizz.sshj.common.Buffer
 import net.schmizz.sshj.common.KeyType
 import net.schmizz.sshj.common.SecurityUtils
@@ -30,6 +31,7 @@ import java.security.MessageDigest
 import java.security.PublicKey
 import java.security.Security
 import java.util.Base64
+import javax.net.SocketFactory
 
 /** SSH connection set-up shared by the SFTP backend and the SSH terminal. */
 object Ssh {
@@ -62,18 +64,24 @@ object Ssh {
     fun algorithm(key: PublicKey): String = KeyType.fromKey(key).toString()
 
     private class Verifier(val conn: Connection, val creds: RemoteCredentials) : HostKeyVerifier {
+        private val cancellation = RemoteCancellation.current
+        private var pinned = conn.hostKey
         var changed: TrustedHostKey? = null
         var declined = false
 
         override fun verify(hostname: String, port: Int, key: PublicKey): Boolean {
             val seen = TrustedHostKey(algorithm(key), fingerprint(key))
-            val trusted = conn.hostKey
+            val trusted = pinned
             if (trusted != null) {
                 if (trusted == seen) return true
                 changed = seen
                 return false
             }
-            if (creds.trustNewHostKey(conn, seen)) return true
+            val trust = { creds.trustNewHostKey(conn, seen) }
+            if (cancellation?.run(trust) ?: trust()) {
+                pinned = seen
+                return true
+            }
             declined = true
             return false
         }
@@ -87,16 +95,25 @@ object Ssh {
         override fun shouldRetry(resource: Resource<*>?) = false
     }
 
+    // No legacy fallback, including for previously saved profiles.
+    internal fun config() = DefaultConfig(SecurityProfile.DEFAULT).apply {
+        keepAliveProvider = KeepAliveProvider.KEEP_ALIVE
+        setKeyExchangeFactories(keyExchangeFactories.filterNot { "sha1" in it.name || "group1-" in it.name })
+        setKeyAlgorithms(keyAlgorithms.filterNot { it.name.startsWith("ssh-dss") || it.name.startsWith("ssh-rsa") })
+        setCipherFactories(cipherFactories.filter { "-gcm" in it.name || "-ctr" in it.name || "poly1305" in it.name })
+        setMACFactories(getMACFactories().filter { it.name.startsWith("hmac-sha2-") })
+    }
+
     /** Opens, verifies and authenticates an SSH connection. Throws [FsException] with a plain-language reason. */
-    fun connect(conn: Connection, creds: RemoteCredentials): SSHClient {
+    fun connect(conn: Connection, creds: RemoteCredentials, socketFactory: SocketFactory? = null): SSHClient {
         ensureCrypto()
         val verifier = Verifier(conn, creds)
         fun open(): SSHClient {
-            val config = DefaultConfig().apply { keepAliveProvider = KeepAliveProvider.KEEP_ALIVE }
-            val client = SSHClient(config)
+            val client = SSHClient(config())
+            if (socketFactory != null) client.socketFactory = socketFactory
             client.addHostKeyVerifier(verifier)
             client.connectTimeout = 15_000
-            client.timeout = 0
+            client.timeout = 90_000
             try {
                 client.connect(conn.host, conn.port)
             } catch (e: Exception) {
