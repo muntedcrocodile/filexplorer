@@ -8,10 +8,10 @@ Android views. Typing goes straight to the program; there is no command field.
 
 | Piece | Where | Notes |
 |---|---|---|
-| `Pty` + `src/main/cpp/pty.c` | `:terminal` | A per-tab child subreaper starts the shell as a session leader with a controlling PTY. It enumerates inherited fds in `/proc/self/fd`. Only stdio and optional fds 3/4 reach the program. A close-on-exec pipe reports setup failures including `chdir` and `execve`. |
+| `Pty` + `src/main/cpp/pty.c` | `:terminal` | A per-tab child subreaper starts the shell as a session leader with a controlling PTY. It enumerates inherited fds in `/proc/self/fd`. Only stdio and optional fds 3/4 reach the program. A close-on-exec socket gates shell creation and reports setup failures including `chdir` and `execve`. |
 | `TerminalTransport` | `:terminal` | Transport-agnostic byte stream (`start/write/resize/close`), used by local and SSH terminals. |
 | `SshShellTransport` | `:app` | A start folder or tmux session requires a Unix account shell that passes single-quoted arguments literally (including sh, fish and csh) and a POSIX `/bin/sh` with `printf %b`. Paths cross the login shell as octal bytes. Failure to enter the folder stops startup. SSH folders are unsynchronised. Closing the tab disconnects the client. A tmux request already sent may leave a persistent session. |
-| `LocalPtyTransport` | `:terminal` | A worker waits up to 5 s for exec. Close wakes I/O, discards queued input and closes the master after I/O stops, independently of reaping. Cancellation or app pipe loss triggers HUP, then KILL after 500 ms for surviving children, including adopted jobs in other groups. |
+| `LocalPtyTransport` | `:terminal` | A worker waits up to 5 s for an exec attempt without a reported error. EOF can also mean death during exec. Close wakes I/O, discards queued input and closes the master after I/O stops, independently of reaping. Cancellation or app pipe loss triggers HUP, then KILL after 500 ms for surviving children, including adopted jobs in other groups. |
 | `TerminalSession` | `:terminal` | Emulator + scrollback. Output is fed into the emulator **on the main thread** (bounded queue with back-pressure, 12 ms slices); rendering and key encoding read emulator state on the same thread, so no locking. Re-attachable to a new transport (restart preserves normal scrollback and starts a fresh emulator). Programs may write the clipboard (OSC 52) but never read it. |
 | `TerminalView` | `:terminal` | Renderer, pinch-zoom font (persisted), drag/fling/wheel scrollback (wheel/arrow events for full-screen programs), long-press selection + floating Copy/Paste/Select all, Ctrl+Shift+C/V, Shift+Insert. IME: committed text is sent and the editor emptied (never duplicated); uncommitted composition stays hidden and is cancelled on focus loss, detach or a new binding. Hardware keys via Termux `KeyHandler` (Ctrl, left Alt = Meta, right Alt = AltGr, dead keys). |
 | `ExtraKeysView`, `ModifierLatch` | `:terminal` | Two rows: `ESC / - HOME ↑ END PGUP` / `TAB CTRL ALT ← ↓ → PGDN`. Non-focusable keys (focus and IME stay on the terminal). CTRL/ALT: tap = next key, long press = lock. Arrows/pages repeat. Encoded for the current cursor/keypad mode. |
@@ -31,12 +31,15 @@ Directory changes never inject keystrokes. The app copies the shipped zshrc to
 * The primary shell reports `cwd <path>` from `chpwd` and `precmd`, plus
   `idle` and `busy` around commands. Subshells cannot report directory changes.
 * A single writer orders accepted typing and requests. The input queue holds
-  up to 256 KiB and 2,048 entries. A full queue rejects the new submission
+  up to 256 KiB and 2,048 input entries, plus one reserved directory-request
+  slot of up to 4,096 bytes. A bracketed paste is one input entry. A full
+  queue rejects the new submission
   with a visible warning. One queued directory request can be replaced, with
   the replacement placed after preceding input. A request must fit a single
   atomic Linux pipe write (4,096 bytes). Failed writes report an error.
 * `zle -F -w` reads `cd <id> <path>` and drains superseded records. Only the
-  idle primary prompt with empty `BUFFER` and `PREBUFFER`, zero tty `PENDING`
+  idle primary prompt with empty `BUFFER` and `PREBUFFER`, no key prefix in
+  progress, zero tty `PENDING`
   and zero `KEYS_QUEUED_COUNT` can apply `builtin cd`. Line-init and pre-redraw
   recheck deferred requests. Results are `cdok`, `cderr` or `cdskip` (superseded
   or cancelled by the user's own directory change).
@@ -68,8 +71,10 @@ builtin compctl defaults, no `compinit`. Personal settings: `$HOME/.zshrc`.
 
 Tag `FXTerminal`; failures only. Terminal content, typed input and the directories visited are never logged.
 
-## Not yet proven
+## Device coverage
 
-No device/emulator was available when this was written: everything Android-side is
-compile- and unit-tested only. See the hand-off notes in the commit message for the
-on-device checklist.
+The 103801 smoke test
+confirmed zsh startup and command execution, with no runaway process observed
+after exit or force-stop. It also exposed a duplicate prompt. The TD-7 APK
+still needs device checks for prompt layout, IME and restart behavior, directory
+sync, and guardian cleanup under Android procfs and process policies.

@@ -113,6 +113,7 @@ internal class LocalShellSession(
 
     private fun onShellExit(code: Int) {
         val failure = transport?.startupFailure
+        val ioFailure = transport?.ioFailure
         transport = null
         directory.stop()
         if (closed) {
@@ -126,7 +127,11 @@ internal class LocalShellSession(
             start(cwd.value ?: startDir)
             return
         }
-        terminal.printNotice(if (code < 0) "\n[Shell could not be started: ${failure ?: "unknown error"}]\n" else "\n[Shell exited with status $code]\n")
+        terminal.printNotice(when {
+            ioFailure != null -> "\n[Terminal I/O failed: ${ioFailure.message}]\n"
+            code < 0 -> "\n[Shell could not be started: ${failure ?: "unknown error"}]\n"
+            else -> "\n[Shell exited with status $code]\n"
+        })
         _exitCode.value = code
         onLifecycleChanged()
     }
