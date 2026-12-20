@@ -26,6 +26,7 @@ import dev.muntedcrocodile.filexplorer.fs.FsException
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.EnumSet
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /** SMB 3.x share access through smbj. Paths are share-relative ("/" = share root). */
@@ -150,7 +151,7 @@ class SmbSession private constructor(
             val dir = isDir(it.fileAttributes)
             RemoteStat(
                 path = RemotePaths.join(path, it.fileName), name = it.fileName,
-                type = if (dir) EntryType.DIRECTORY else EntryType.FILE,
+                type = smbType(it.fileAttributes, dir),
                 size = if (dir) null else it.endOfFile,
                 modified = millis(it.lastWriteTime), accessed = millis(it.lastAccessTime), changed = millis(it.changeTime),
             )
@@ -158,11 +159,13 @@ class SmbSession private constructor(
     }
 
     override fun stat(path: String): RemoteStat = run(path) {
-        val info = share.getFileInformation(smbPath(path))
+        val info = share.open(smbPath(path), EnumSet.of(AccessMask.FILE_READ_ATTRIBUTES), null,
+            SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN, EnumSet.of(SMB2CreateOptions.FILE_OPEN_REPARSE_POINT))
+            .use { it.fileInformation }
         val dir = info.standardInformation.isDirectory
         RemoteStat(
             path = path, name = if (path == "/") "/" else RemotePaths.name(path),
-            type = if (dir) EntryType.DIRECTORY else EntryType.FILE,
+            type = smbType(info.basicInformation.fileAttributes, dir),
             size = if (dir) null else info.standardInformation.endOfFile,
             modified = millis(info.basicInformation.lastWriteTime), accessed = millis(info.basicInformation.lastAccessTime),
             changed = millis(info.basicInformation.changeTime), links = info.standardInformation.numberOfLinks,
@@ -170,10 +173,36 @@ class SmbSession private constructor(
     }
 
     private fun openFile(path: String, access: Set<AccessMask>, disposition: SMB2CreateDisposition): SmbFile =
-        share.openFile(smbPath(path), access, null, SMB2ShareAccess.ALL, disposition, EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE))
+        share.openFile(smbPath(path), access, null, SMB2ShareAccess.ALL, disposition,
+            EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE, SMB2CreateOptions.FILE_OPEN_REPARSE_POINT))
+
+    private fun regularFile(path: String, writing: Boolean, create: Boolean): Pair<SmbFile, Long> {
+        val before = try { stat(path) } catch (e: FsException) {
+            if (!create || e.error != FsError.NOT_FOUND) throw e
+            null
+        }
+        if (before != null) requireSmbRegular(before.type)
+        val access = EnumSet.of(AccessMask.GENERIC_READ)
+        if (writing) access.add(AccessMask.GENERIC_WRITE)
+        val file = openFile(path, access, if (before == null) SMB2CreateDisposition.FILE_CREATE else SMB2CreateDisposition.FILE_OPEN)
+        try {
+            val info = file.fileInformation
+            requireSmbRegular(smbType(info.basicInformation.fileAttributes, info.standardInformation.isDirectory))
+            val size = info.standardInformation.endOfFile
+            if (before != null && (before.size != size || before.modified != millis(info.basicInformation.lastWriteTime) ||
+                    before.changed != millis(info.basicInformation.changeTime))) {
+                throw FsException(FsError.IO, "SMB file changed during open")
+            }
+            if (writing && create && before != null) file.setLength(0)
+            return file to size
+        } catch (failure: Throwable) {
+            runCatching { file.close() }.onFailure { failure.addSuppressed(it) }
+            throw failure
+        }
+    }
 
     override fun openInput(path: String, offset: Long): InputStream = run(path) {
-        val f = openFile(path, EnumSet.of(AccessMask.GENERIC_READ), SMB2CreateDisposition.FILE_OPEN)
+        val (f) = regularFile(path, writing = false, create = false)
         object : InputStream() {
             var pos = offset
             val one = ByteArray(1)
@@ -190,9 +219,8 @@ class SmbSession private constructor(
     }
 
     override fun openOutput(path: String, append: Boolean): OutputStream = run(path) {
-        val f = openFile(path, EnumSet.of(AccessMask.GENERIC_WRITE, AccessMask.GENERIC_READ),
-            if (append) SMB2CreateDisposition.FILE_OPEN else SMB2CreateDisposition.FILE_OVERWRITE_IF)
-        val start = if (append) f.fileInformation.standardInformation.endOfFile else 0L
+        val (f, size) = regularFile(path, writing = true, create = !append)
+        val start = if (append) size else 0L
         object : OutputStream() {
             var pos = start
             val buf = ByteArray(CHUNK)
@@ -240,7 +268,7 @@ class SmbSession private constructor(
 
     private fun renameEntry(from: String, to: String, replace: Boolean) {
         val entry = share.open(smbPath(from), EnumSet.of(AccessMask.DELETE, AccessMask.FILE_READ_ATTRIBUTES), null,
-            SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN, null)
+            SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN, EnumSet.of(SMB2CreateOptions.FILE_OPEN_REPARSE_POINT))
         entry.use { it.rename(smbPath(to), replace) }
     }
 
@@ -258,28 +286,50 @@ class SmbSession private constructor(
 
     override fun replaceContents(path: String, write: (OutputStream) -> Unit): Boolean {
         val parent = RemotePaths.parent(path) ?: throw FsException(FsError.INVALID, "Cannot replace the root folder")
-        val temp = RemotePaths.join(parent, ".${RemotePaths.name(path)}.fx-${System.nanoTime().toString(36)}.tmp")
+        val original = try { stat(path) } catch (e: FsException) {
+            if (e.error != FsError.NOT_FOUND) throw e
+            null
+        }
+        if (original != null) requireSmbRegular(original.type)
+        val temp = RemotePaths.join(parent, ".fx-${UUID.randomUUID()}.tmp")
+        createFile(temp)
         try {
             openOutput(temp, append = false).use(write)
-            run(path) { renameEntry(temp, path, replace = true) }
-            return true
+            if (original != null && original != stat(path)) throw FsException(FsError.IO, "File changed during save")
         } catch (e: Throwable) {
-            runCatching { share.rm(smbPath(temp)) }
+            runCatching { share.rm(smbPath(temp)) }.onFailure { e.addSuppressed(it) }
             throw e
         }
+        run(path) { renameEntry(temp, path, replace = original != null) }
+        return true
     }
 
-    override fun capabilities() = Capabilities(
-        write = true, rename = true, chmod = false, chown = false, symlink = false, hardlink = false,
-        setModified = true, atomicReplace = true, nativeMove = true, localShell = false,
-        note = "Windows file share (SMB ${connection.negotiatedProtocol.dialect.name.removePrefix("SMB_").replace('_', '.')}): " +
-            "no Unix permissions, ownership or links; no terminal",
-    )
+    override fun capabilities() = smbCapabilities(connection.negotiatedProtocol.dialect.name.removePrefix("SMB_").replace('_', '.'))
 
     override fun close() {
         runCatching { share.close() }
         runCatching { session.close() }
         runCatching { connection.close() }
         runCatching { client.close() }
+    }
+}
+
+internal fun smbCapabilities(dialect: String) = Capabilities(
+    write = true, rename = true, setModified = true, atomicReplace = true, nativeMove = true,
+    publishNoReplace = true, recoverableReplace = true,
+    note = "Windows file share (SMB $dialect): no Unix permissions, ownership or links; no terminal",
+)
+
+internal fun smbType(attributes: Long, directory: Boolean): EntryType = when {
+    // FILE_ATTRIBUTE_DEVICE (0x40) has no smbj enum value.
+    attributes and (FileAttributes.FILE_ATTRIBUTE_REPARSE_POINT.value or 0x40L) != 0L -> EntryType.OTHER
+    directory || attributes and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value != 0L -> EntryType.DIRECTORY
+    else -> EntryType.FILE
+}
+
+internal fun requireSmbRegular(type: EntryType) {
+    if (type != EntryType.FILE) {
+        throw FsException(if (type == EntryType.DIRECTORY) FsError.IS_DIRECTORY else FsError.UNSUPPORTED,
+            "SMB requires a regular file")
     }
 }

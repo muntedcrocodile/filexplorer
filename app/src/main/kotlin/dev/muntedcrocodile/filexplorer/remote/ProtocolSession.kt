@@ -40,6 +40,10 @@ interface ProtocolSession : Closeable {
     fun openInput(path: String, offset: Long): InputStream
     /** [append] = continue an existing file at its current end (resume). */
     fun openOutput(path: String, append: Boolean): OutputStream
+    fun writeWithReceipt(path: String, write: (OutputStream) -> Unit): String? {
+        openOutput(path, append = false).use(write)
+        return null
+    }
     fun mkdir(path: String)
     /** Creates an empty file; fails with EXISTS when something is already there. */
     fun createFile(path: String)
@@ -47,6 +51,14 @@ interface ProtocolSession : Closeable {
     fun delete(path: String)
     /** Renames/moves within this connection; refuses to replace an existing target. */
     fun rename(from: String, to: String)
+    /** Check protocol requirements for both entries before moving either one. */
+    fun checkPublish(type: EntryType, etag: String?) {}
+    /** Only used for an admitted sibling publish. Bind server validators where available. */
+    fun publishNoReplace(from: String, to: String, etag: String?) {
+        if (!capabilities().publishNoReplace) throw FsException(FsError.UNSUPPORTED, "Safe publication is unavailable here")
+        rename(from, to)
+    }
+    fun deleteBackup(path: String, etag: String?) = delete(path)
     fun capabilities(): Capabilities
 
     fun setModified(path: String, millis: Long): Boolean = false

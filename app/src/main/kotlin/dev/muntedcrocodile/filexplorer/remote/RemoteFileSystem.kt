@@ -8,6 +8,7 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.SiblingPublisher
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import java.io.InputStream
 import java.io.OutputStream
@@ -27,7 +28,7 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
         location = at(base, s.path), name = if (s.path == "/") base.name else s.name, type = s.type,
         size = s.size, modified = s.modified, mode = s.mode, links = s.links, uid = s.uid, gid = s.gid,
         linkTarget = s.linkTarget, targetType = s.targetType, accessed = s.accessed, changed = s.changed,
-        mimeType = s.mimeType,
+        mimeType = s.mimeType, etag = s.etag,
     )
 
     override fun list(dir: Location): Listing {
@@ -69,6 +70,36 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
     override fun openOutput(location: Location): OutputStream {
         val r = remote(location)
         return pool.output(r.connectionId) { it.openOutput(path(r), append = false) }
+    }
+
+    override fun writeWithReceipt(location: Location, write: (OutputStream) -> Unit): String? =
+        pool.use(remote(location).connectionId, retry = false) { it.writeWithReceipt(path(location), write) }
+
+    // Pin every phase, including rollback, to the same session. A reconnect could rebind
+    // a saved connection and a replay could repeat a committed mutation.
+    private fun publisher(staged: Location, block: (SiblingPublisher) -> Location): Location {
+        val base = remote(staged)
+        val dir = parent(base) ?: throw FsException(FsError.INVALID, "Cannot publish a root")
+        return pool.use(base.connectionId, retry = false) { session ->
+            block(SiblingPublisher(session.capabilities(),
+                stat = { entry(base, session.stat(path(it))) },
+                move = { from, name ->
+                    val target = child(dir, name)
+                    session.publishNoReplace(path(from.location), path(target), from.etag)
+                    target
+                },
+                remove = { session.deleteBackup(path(it.location), it.etag) },
+                preflight = { session.checkPublish(it.type, it.etag) },
+            ))
+        }
+    }
+
+    override fun publishNoReplace(staged: Location, newName: String) =
+        publisher(staged) { it.publish(staged, newName) }
+
+    override fun replaceRecoverably(staged: Location, expected: Entry, backupName: String): Location {
+        if (parent(expected.location) != parent(staged)) throw FsException(FsError.INVALID, "Replacement must be a sibling")
+        return publisher(staged) { it.replace(staged, expected, backupName) }
     }
 
     override fun openAppend(location: Location): OutputStream {

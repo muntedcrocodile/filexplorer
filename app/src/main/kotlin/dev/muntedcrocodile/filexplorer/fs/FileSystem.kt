@@ -138,20 +138,18 @@ interface FileSystem {
      * A failure can leave the backup or a committed destination. Reconcile all three names,
      * never blindly retry, delete or truncate. This is neither atomic nor proof of durability.
      *
-     * [allowObservedPath] requires an explicit, persisted user choice (ADR 0008) when no
-     * stable file identity is available. Metadata checks alone cannot exclude path races.
-     * The caller remains responsible for admission, including SFTP resolution policy.
+     * On remote backends this checks all reported metadata at the chosen address
+     * (ADR 0012). Rechecks alone cannot exclude path races.
      */
     fun replaceRecoverably(
         staged: Location,
         expected: Entry,
         backupName: String = ".fx-backup-${UUID.randomUUID()}",
-        allowObservedPath: Boolean = false,
     ): Location {
         val dir = parent(staged) ?: throw FsException(FsError.INVALID, "Cannot replace a root")
         if (parent(expected.location) != dir) throw FsException(FsError.INVALID, "Replacement must be a sibling")
         return SiblingPublisher(capabilities(dir), ::stat, { e, name -> rename(e.location, name) },
-            { delete(it.location) }).replace(staged, expected, backupName, allowObservedPath)
+            { delete(it.location) }).replace(staged, expected, backupName)
     }
 
     fun setModified(location: Location, millis: Long): Boolean = false
@@ -228,14 +226,11 @@ internal class SiblingPublisher(
         return move(incoming, name)
     }
 
-    fun replace(staged: Location, expected: Entry, backupName: String, allowObservedPath: Boolean): Location {
+    fun replace(staged: Location, expected: Entry, backupName: String): Location {
         validateName(expected.name)
         validateName(backupName)
         if (!caps.publishNoReplace || !caps.recoverableReplace) {
             throw FsException(FsError.UNSUPPORTED, "Cannot preserve the original here")
-        }
-        if ((expected.inode == null || expected.device == null) && !allowObservedPath) {
-            throw FsException(FsError.UNSUPPORTED, "Replacement requires observed-path approval")
         }
         supported(expected)
         val incoming = stat(staged)
