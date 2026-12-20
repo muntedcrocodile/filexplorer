@@ -256,7 +256,10 @@ def main():
         sh.wait_output(rb'paste=' + re.escape(os.fsencode(sh.start)))
         assert sh.event({'cdok'}) == ('cdok', '22', str(root))
 
-    @case('request during a paused bracketed paste waits for the command')
+    # ZLE ends an incomplete paste after KEYTIMEOUT (normally 400 ms).
+    # Keep it active across the deliberate pause even on a busy host.
+    @case('request during a paused bracketed paste waits for the command',
+          personal="KEYTIMEOUT=500\n")
     def _(sh, root):
         prompt_ready(sh)
         sh.type(b'\x1b[200~')
