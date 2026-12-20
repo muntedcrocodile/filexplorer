@@ -283,6 +283,38 @@ def main():
         sh.wait_output(rb'binding=' + re.escape(os.fsencode(sh.start)))
         assert sh.event({'cdok'}) == ('cdok', '26', str(root))
 
+    for insert in (False, True):
+        @case('idle vi prompt drains requests after ' + ('Esc i' if insert else 'Esc'),
+              personal='bindkey -v\nKEYTIMEOUT=10\n'
+                       'mark-map() { print -r -- "map-$KEYMAP"; }\nzle -N zle-keymap-select mark-map\n')
+        def _(sh, root, insert=insert):
+            prompt_ready(sh)
+            sh.type(b'\x1b')
+            sh.wait_output(rb'map-vicmd')
+            if insert:
+                mark = sh.mark()
+                sh.type(b'i')
+                sh.wait_output(rb'map-main', mark)
+            sh.cd(33, root)
+            assert sh.event({'cwd'}) == ('cwd', str(root))
+            assert sh.event({'cdok'}) == ('cdok', '33', str(root))
+
+    @case('empty incremental search defers cd across a clear-screen redraw')
+    def _(sh, root):
+        prompt_ready(sh)
+        sh.type(b'\x12')  # Ctrl+R
+        sh.wait_output(rb'bck-i-search:')
+        sh.cd(34, root)
+        sh.cd(35, root)
+        assert sh.event({'cwd', 'cdok', 'cdskip'}) == ('cdskip', '34')
+        mark = sh.mark()
+        sh.type(b'\x0c')  # Ctrl+L
+        sh.wait_output(rb'bck-i-search:', mark)
+        sh.no_event({'cwd', 'cdok'}, 0.2)
+        sh.type(b'\x07')  # Ctrl+G leaves the search
+        assert sh.event({'cwd'}) == ('cwd', str(root))
+        assert sh.event({'cdok'}) == ('cdok', '35', str(root))
+
     @case('named-command minibuffer keeps the original cwd until the widget returns',
           personal='observe-dir() { print -r -- "$PWD" > "$HOME/observed"; }\nzle -N observe-dir\n')
     def _(sh, root):

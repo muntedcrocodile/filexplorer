@@ -39,10 +39,12 @@ Directory changes never inject keystrokes. The app copies the shipped zshrc to
 * `zle -F -w` reads `cd <id> <path>` and drains superseded records. Only the
   idle primary prompt with empty `BUFFER` and `PREBUFFER`, no key prefix in
   progress, zero tty `PENDING` and zero `KEYS_QUEUED_COUNT` can apply `builtin cd`.
-  The outer reader uses `_fx_primary`, an alias for the user's `main` bindings.
-  Nested readers such as the named-command prompt use `main` and defer requests
-  until the next line-init or pre-redraw hook. Results are `cdok`, `cderr` or `cdskip` (superseded
-  or cancelled by the user's own directory change).
+  The outer reader uses `_fx_primary`, an alias for the user's `main` bindings,
+  or `vicmd` in vi command mode. Named-command prompts and incremental searches
+  defer requests, including during redraws. The `zle-isearch-update` and
+  `zle-isearch-exit` hooks track searches even when the search string is empty.
+  Results are `cdok`, `cderr` or `cdskip` (superseded or cancelled by the user's
+  own directory change).
 
 On Linux, `PtyHostTest` builds the production JNI bridge with the host C compiler
 and runs it in a bounded JVM. `ZshIntegrationAssetTest` runs the PTY protocol

@@ -36,7 +36,7 @@ precmd_functions+=(_fx_title)
 # applied only from ZLE at an idle primary prompt with an empty command line, so nothing
 # is ever typed into the terminal and running programs keep receiving all input.
 if [[ ${FILEXPLORER_SYNC-} == 1 && -o interactive ]]; then
-  typeset -gi _fx_in=-1 _fx_out=-1 _fx_applying=0
+  typeset -gi _fx_in=-1 _fx_out=-1 _fx_applying=0 _fx_search=0
   typeset -g _fx_cwd= _fx_pid= _fx_ppath=
 
   # Never pass raw inheritable endpoints to personal settings or commands.
@@ -63,6 +63,10 @@ if [[ ${FILEXPLORER_SYNC-} == 1 && -o interactive ]]; then
 
   _fx_apply() {
     [[ -n $_fx_pid ]] || return 0
+    # Both the fd watcher and redraw hooks run inside incremental search.
+    # An empty search has no ISEARCHMATCH_ACTIVE and can even use vicmd.
+    (( ! _fx_search )) || return 0
+    [[ $KEYMAP == _fx_primary || $KEYMAP == vicmd ]] || return 0
     # Safe boundary: editing the primary prompt with an empty command line. A running
     # program, a continuation line, vared/select or a half-typed command all wait.
     [[ $CONTEXT == start && -z $BUFFER && -z $PREBUFFER ]] || return 0
@@ -127,15 +131,21 @@ if [[ ${FILEXPLORER_SYNC-} == 1 && -o interactive ]]; then
     # The fd watcher can interrupt getkeycmd or a bracketed-paste widget.
     # KEYS retains the consumed prefix until the next key read, even when
     # the tty and unget queue are empty. Defer to the post-widget hook.
-    [[ $KEYMAP == _fx_primary && -z $KEYS ]] && _fx_apply
+    [[ -z $KEYS ]] && _fx_apply
     return 0
   }
 
+  _fx_search_update() { _fx_search=1 }
+  _fx_search_exit() { _fx_search=0 }
   _fx_line_hook() {
+    if [[ $WIDGET == zle-line-init ]]; then _fx_search=0; fi
     # Stock named-command and search minibuffers select "main" again
     # and clear KEYS. Give the outer reader a distinct name for the same
     # bindings so a nested read cannot look like an idle primary prompt.
-    if [[ $WIDGET == zle-line-init && $CONTEXT == start && $KEYMAP == main ]]; then
+    # Stock vi-insert also selects main. Restore the outer alias when
+    # the vi widget has finished, without relabelling a nested reader.
+    if [[ $CONTEXT == start && $KEYMAP == main && $_fx_search == 0 &&
+          ( $WIDGET == zle-line-init || $LASTWIDGET == vi-* ) ]]; then
       bindkey -A main _fx_primary && zle -K _fx_primary
     fi
     _fx_apply
@@ -148,6 +158,8 @@ if [[ ${FILEXPLORER_SYNC-} == 1 && -o interactive ]]; then
     shift
     if [[ $KEYMAP == _fx_primary ]]; then
       zle "$widget" -K main -- "$@"
+    elif [[ $KEYMAP == vicmd ]]; then
+      bindkey -A vicmd _fx_nested_vi && zle "$widget" -K _fx_nested_vi -- "$@"
     else
       zle "$widget" -- "$@"
     fi
@@ -166,6 +178,8 @@ if [[ ${FILEXPLORER_SYNC-} == 1 && -o interactive ]]; then
     preexec_functions+=(_fx_preexec)
     zle -N describe-key-briefly _fx_describe_key
     zle -N read-command _fx_read_command
+    zle -N zle-isearch-update _fx_search_update
+    zle -N zle-isearch-exit _fx_search_exit
     zle -N zle-line-init _fx_line_hook
     zle -N zle-line-pre-redraw _fx_line_hook
     _fx_send ready 1
