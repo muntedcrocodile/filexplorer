@@ -10,7 +10,7 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 
 class PublicationTest {
-    private val local = LocalFileSystem.localCapabilities(shared = true, writable = true)
+    private val local = LocalFileSystem.localCapabilities(shared = true, writable = true, supported = true)
     private val sftp = sftpCapabilities(posixRename = true, hardlink = false)
     private val smb = smbCapabilities("3.1.1")
     private val dav = webDavCapabilities()
@@ -72,24 +72,130 @@ class PublicationTest {
         assertThrows(FsException::class.java) { fs.replace(at("stage"), file("old", 1), bad) }
     }
 
-    @Test fun exclusiveLinkFallbackRefusesCollisionsAndChangedSources() {
-        val names = mutableMapOf("a" to file("a", 1), "b" to file("b", 2))
-        fun publish(after: () -> Unit = {}) = linkExclusive("a", "b", names::getValue, link = {
-            if (names.putIfAbsent("b", names.getValue("a")) != null) throw FsException(FsError.EXISTS, "b")
-            after()
-        }, unlink = { names.remove("a") })
-        assertEquals(FsError.EXISTS, assertThrows(FsException::class.java) { publish() }.error)
-        assertEquals(2L, names.remove("b")?.inode)
-        assertThrows(FsException::class.java) { publish { names["a"] = file("a", 3) } }
-        assertEquals(3L, names["a"]?.inode)
-        assertEquals(1L, names.remove("b")?.inode)
-        names["a"] = file("a", 3).copy(type = EntryType.DIRECTORY)
-        assertEquals(FsError.UNSUPPORTED, assertThrows(FsException::class.java) { publish() }.error)
-        assertFalse("b" in names)
-        names["a"] = file("a", 4)
-        publish()
-        assertFalse("a" in names)
-        assertEquals(4L, names["b"]?.inode)
+    private inner class Moves(val source: Entry, var code: Int = 22) : LocalMoveOps {
+        val entries = mutableMapOf("a" to source)
+        val calls = mutableListOf<String>()
+        var linkError = 0
+        var afterReserve: () -> Unit = {}
+        var beforeRename: () -> Unit = {}
+        var afterLink: () -> Unit = {}
+        fun move(owned: Boolean = false) = moveExclusive("a", "b", owned)
+        override fun noReplace(from: String, to: String) = code
+        override fun stat(name: String) = entries.getValue(name)
+        override fun fail(path: String, code: Int): Nothing =
+            throw FsException(if (code == 17) FsError.EXISTS else FsError.IO, path)
+        override fun link(from: String, to: String): Int {
+            calls.add("link")
+            if (linkError == 0) {
+                if (entries.putIfAbsent(to, stat(from)) != null) return 17
+                afterLink()
+            }
+            return linkError
+        }
+        override fun reserve(name: String, directory: Boolean): Reservation {
+            calls.add(if (directory) "mkdir" else "open")
+            val placeholder = file(name, 42).copy(size = 0, type = if (directory) EntryType.DIRECTORY else EntryType.FILE)
+            if (entries.putIfAbsent(name, placeholder) != null) fail(name, 17)
+            afterReserve()
+            return Reservation(7, 42, directory)
+        }
+        override fun rename(from: String, to: String) {
+            calls.add("rename")
+            beforeRename()
+            entries[to] = entries.remove(from)!!
+        }
+        override fun unlink(name: String, directory: Boolean) {
+            calls.add(if (directory) "rmdir:$name" else "unlink:$name")
+            entries.remove(name)
+        }
+    }
+
+    @Test fun exclusiveErrnoDispatchAndFileReservation() {
+        val file = file("a", 1)
+        val collision = Moves(file, 17)
+        assertEquals(FsError.EXISTS, assertThrows(FsException::class.java) { collision.move(true) }.error)
+        assertTrue(collision.calls.isEmpty())
+        for (code in listOf(22, 38)) {
+            val public = Moves(file, code)
+            public.move()
+            assertEquals(listOf("open", "rename"), public.calls)
+            assertEquals(file, public.entries["b"])
+        }
+        for (linkFailure in listOf(1, 18, 38, 95)) {
+            val stage = Moves(file).apply { linkError = linkFailure }
+            stage.move(true)
+            assertEquals(listOf("link", "open", "rename"), stage.calls)
+        }
+        val linked = Moves(file)
+        linked.move(true)
+        assertEquals(listOf("link", "unlink:a"), linked.calls)
+        val raced = Moves(file)
+        raced.afterLink = { raced.entries["a"] = file.copy(inode = 2) }
+        assertThrows(FsException::class.java) { raced.move(true) }
+        assertEquals(2L, raced.entries["a"]?.inode)
+        assertEquals(1L, raced.entries["b"]?.inode)
+    }
+
+    @Test fun cleanupIsRestrictedToOwnedFileOrDirectoryReservation() {
+        for (directory in listOf(false, true)) {
+            val source = file("a", 1).copy(type = if (directory) EntryType.DIRECTORY else EntryType.FILE)
+            val example = Moves(source)
+            example.beforeRename = { throw FsException(FsError.NOT_EMPTY, "added child") }
+            assertThrows(FsException::class.java) { example.move() }
+            assertEquals(if (directory) "mkdir" else "open", example.calls.first())
+            assertEquals(if (directory) "rmdir:b" else "unlink:b", example.calls.last())
+            assertEquals(source, example.entries["a"])
+            val race = Moves(source)
+            race.afterReserve = { race.entries["b"] = file("b", 77) }
+            assertThrows(FsException::class.java) { race.move() }
+            assertEquals(1, race.calls.size)
+            assertEquals(77L, race.entries["b"]?.inode)
+            val occupied = Moves(source)
+            occupied.entries["b"] = file("b", 88)
+            assertEquals(FsError.EXISTS, assertThrows(FsException::class.java) { occupied.move() }.error)
+            assertEquals(88L, occupied.entries["b"]?.inode)
+        }
+    }
+
+    @Test fun symlinkIsPublishedAsALink() {
+        val link = file("a", 1).copy(type = EntryType.SYMLINK, linkTarget = "original")
+        val fs = Moves(link)
+        fs.move(true)
+        assertEquals(link, fs.entries["b"])
+        assertEquals(listOf("open", "rename"), fs.calls)
+    }
+
+    @Test fun unavailableProbeAndUnimplementedHookDeclinePublication() {
+        assertFalse(LocalFileSystem.localCapabilities(true, true, false).publishNoReplace)
+        assertFalse(LocalFileSystem.localCapabilities(true, true, false).recoverableReplace)
+        assertEquals(FsError.UNSUPPORTED, assertThrows(FsException::class.java) {
+            Documents().publishNoReplace(at("stage"), "new")
+        }.error)
+    }
+
+    @Test fun occupiedBackupAndPostPublishFailuresPreserveBothVersions() {
+        val stage = file("stage", 1)
+        val old = file("old", 2)
+        val ns = Namespace(local)
+        ns.items.putAll(listOf(stage, old, file("saved", 3)).associateBy { it.location })
+        assertThrows(FsException::class.java) { ns.backend.replace(stage.location, old, "saved") }
+        assertEquals(setOf(1L, 2L, 3L), ns.items.values.map { it.inode }.toSet())
+        for (verify in listOf(false, true)) {
+            val items = mutableMapOf(stage.location to stage, old.location to old)
+            val publisher = SiblingPublisher(local, { key ->
+                if (verify && key == old.location && stage.location !in items) error("verification")
+                items.getValue(key)
+            }, { e, name ->
+                items.remove(e.location)
+                items[at(name)] = e.copy(location = at(name), name = name)
+                at(name)
+            }, { error("cleanup") })
+            val ex = assertThrows(FsException::class.java) { publisher.replace(stage.location, old, "saved") }
+            assertTrue(ex.message!!.contains(if (verify) "Could not verify" else "cleanup failed"))
+            assertTrue(ex.message!!.contains("saved"))
+            assertEquals(1L, items[old.location]?.inode)
+            assertEquals(2L, items[at("saved")]?.inode)
+        }
     }
 
     @Test fun webDavMoveCanReissueValidatorsAndRestoreWithNewVersion() {
@@ -177,6 +283,7 @@ class PublicationTest {
     private inner class Documents : FileSystem {
         val bytes = mutableMapOf<Location, ByteArray>(at("stage") to byteArrayOf(1, 2))
         var corrupt = false
+        var autoRename = false
         override fun handles(location: Location) = true
         override fun parent(location: Location) = dir
         override fun child(dir: Location, name: String) = at(name)
@@ -190,8 +297,9 @@ class PublicationTest {
         }
         override fun createFile(dir: Location, name: String): Location {
             if (at(name) in bytes) throw FsException(FsError.EXISTS, name)
-            bytes[at(name)] = byteArrayOf()
-            return at(name)
+            val created = at(if (autoRename) "$name (1)" else name)
+            bytes[created] = byteArrayOf()
+            return created
         }
         override fun delete(location: Location) { bytes.remove(location) }
         override fun rename(location: Location, newName: String) = error("SAF must not rename over a sibling")
@@ -229,8 +337,17 @@ class PublicationTest {
         assertThrows(FsException::class.java) { fs.replaceRecoverably(at("stage"), fs.stat(at("target"))) }
         assertArrayEquals(byteArrayOf(9), fs.bytes[at("target")])
         fs.corrupt = true
-        assertThrows(FsException::class.java) { fs.publishDocument(dir, at("stage"), "new") }
-        assertFalse(at("new") in fs.bytes)
+        val error = assertThrows(FsException::class.java) { fs.publishDocument(dir, at("stage"), "new") }
+        assertTrue(error.message!!.contains("new") && error.message!!.contains("stage"))
+        assertArrayEquals(byteArrayOf(3, 4), fs.bytes[at("new")])
+        assertArrayEquals(byteArrayOf(1, 2), fs.bytes[at("stage")])
+        fs.autoRename = true
+        val conflict = assertThrows(FsException::class.java) { fs.publishDocument(dir, at("stage"), "other") }
+        assertEquals(FsError.EXISTS, conflict.error)
+        assertTrue(conflict.message!!.contains("other (1)"))
+        assertEquals(0, fs.bytes[at("other (1)")]!!.size)
+        fs.bytes.remove(at("new"))
+        fs.autoRename = false
         fs.corrupt = false
         fs.publishDocument(dir, at("stage"), "new")
         assertArrayEquals(byteArrayOf(1, 2), fs.bytes[at("new")])

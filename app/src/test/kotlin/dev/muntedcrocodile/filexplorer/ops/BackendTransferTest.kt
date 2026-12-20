@@ -171,7 +171,7 @@ class BackendTransferTest {
                     if (++calls == cut) throw CancellationException()
                 }
             }
-            assertEquals(setOf(doc("stage")), provider.bytes.keys)
+            assertEquals(setOf(doc("stage"), doc("target")), provider.bytes.keys)
         }
     }
 

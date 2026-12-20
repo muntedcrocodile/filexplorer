@@ -10,7 +10,10 @@ import net.schmizz.sshj.sftp.FileAttributes
 import net.schmizz.sshj.sftp.FileMode
 import net.schmizz.sshj.sftp.OpenMode
 import net.schmizz.sshj.sftp.RemoteFile
+import net.schmizz.sshj.sftp.RenameFlags
+import net.schmizz.sshj.sftp.Response
 import net.schmizz.sshj.sftp.SFTPClient
+import net.schmizz.sshj.sftp.SFTPException
 import java.io.FilterInputStream
 import java.io.FilterOutputStream
 import java.io.InputStream
@@ -176,9 +179,7 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
     }
 
     override fun rename(from: String, to: String) = run(from) {
-        if (lstatOrNull(to) != null) exists(FsError.EXISTS, to)
-        // Standard SFTP RENAME refuses an occupied target. POSIX rename overwrites it.
-        sftp.rename(from, to, emptySet())
+        sftpRenameExclusive(to, { lstatOrNull(to) != null }) { flags -> sftp.rename(from, to, flags) }
     }
 
     override fun setModified(path: String, millis: Long): Boolean = run(path) {
@@ -260,13 +261,15 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
 }
 
 
+/** Safe publication also requires standard RENAME conformance (draft-ietf-secsh-filexfer-02 §6.5). */
 internal fun sftpCapabilities(posixRename: Boolean, hardlink: Boolean) = Capabilities(
     write = true, rename = true, chmod = true, chown = true, symlink = true,
     hardlink = hardlink, setModified = true, atomicReplace = posixRename, nativeMove = true,
     publishNoReplace = posixRename, recoverableReplace = posixRename,
     note = buildList {
         add("SFTP cannot prevent a path changing during open")
-        if (!posixRename) add("safe replacement is unavailable on this server")
+        if (posixRename) add("safe publication requires standard RENAME to refuse occupied names")
+        else add("safe replacement is unavailable on this server")
         if (!hardlink) add("hard links are not offered by this server")
     }.joinToString("; "),
 )
@@ -283,5 +286,18 @@ internal fun requireRegular(actual: FileAttributes, before: FileAttributes? = nu
         (before.has(FileAttributes.Flag.UIDGID) && (!actual.has(FileAttributes.Flag.UIDGID) ||
             actual.uid != before.uid || actual.gid != before.gid))) {
         throw FsException(FsError.IO, "SFTP file changed during open")
+    }
+}
+
+/** Standard SFTP v3 RENAME, without the overwriting POSIX extension, including rollback. */
+internal fun sftpRenameExclusive(to: String, occupied: () -> Boolean, rename: (Set<RenameFlags>) -> Unit) {
+    if (occupied()) exists(FsError.EXISTS, to)
+    try {
+        rename(emptySet())
+    } catch (e: SFTPException) {
+        if (e.statusCode == Response.StatusCode.FAILURE && runCatching(occupied).getOrDefault(false)) {
+            throw FsException(FsError.EXISTS, "Already exists: $to", e)
+        }
+        throw e
     }
 }

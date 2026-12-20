@@ -25,3 +25,17 @@ Java_dev_muntedcrocodile_filexplorer_fs_LocalRename_noReplace(
     return syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, RENAME_NOREPLACE) == 0
         ? 0 : errno;
 }
+
+// Android's public Os.remove also removes directories. Never substitute one operation for the other.
+JNIEXPORT jint JNICALL
+Java_dev_muntedcrocodile_filexplorer_fs_LocalRename_unlink(
+        JNIEnv *env, jclass cls, jbyteArray name, jboolean directory) {
+    (void)cls;
+    char path[PATH_MAX];
+    jsize n = (*env)->GetArrayLength(env, name);
+    if (n >= PATH_MAX) return ENAMETOOLONG;
+    (*env)->GetByteArrayRegion(env, name, 0, n, (jbyte *)path);
+    if ((*env)->ExceptionCheck(env) || memchr(path, 0, n)) return EINVAL;
+    path[n] = '\0';
+    return unlinkat(AT_FDCWD, path, directory ? AT_REMOVEDIR : 0) == 0 ? 0 : errno;
+}

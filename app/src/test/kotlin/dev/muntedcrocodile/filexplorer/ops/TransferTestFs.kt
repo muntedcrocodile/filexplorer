@@ -5,6 +5,7 @@ import dev.muntedcrocodile.filexplorer.archive.JavaIoFileSystem
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.SiblingPublisher
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
@@ -23,9 +24,11 @@ internal open class TransferTestFs(private val root: Path) : FileSystem by JavaI
         listing.copy(entries = listing.entries.map { stat(it.location) })
     }
     override fun deleteObserved(expected: Entry) = super<FileSystem>.deleteObserved(expected)
-    override fun publishNoReplace(staged: Location, newName: String) = super<FileSystem>.publishNoReplace(staged, newName)
+    private fun publisher(staged: Location) = SiblingPublisher(capabilities(requireNotNull(parent(staged))), ::stat,
+        move = { e, name -> rename(e.location, name) }, remove = { delete(it.location) })
+    override fun publishNoReplace(staged: Location, newName: String) = publisher(staged).publish(staged, newName)
     override fun replaceRecoverably(staged: Location, expected: Entry, backupName: String) =
-        super<FileSystem>.replaceRecoverably(staged, expected, backupName)
+        publisher(staged).replace(staged, expected, backupName)
     override fun writeWithReceipt(location: Location, write: (java.io.OutputStream) -> Unit) =
         super<FileSystem>.writeWithReceipt(location, write)
 }
