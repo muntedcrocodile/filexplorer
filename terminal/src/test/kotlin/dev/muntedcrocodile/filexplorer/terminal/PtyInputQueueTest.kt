@@ -55,6 +55,23 @@ class PtyInputQueueTest {
         }
     }
 
+    @Test fun finalInputSlotAdmitsOneWholeFrameIndependentlyOfTheRequestSlot() {
+        val frame = "\u001b[200~paste\u001b[201~".toByteArray()
+        for (withRequest in listOf(false, true)) {
+            val q = PtyInputQueue()
+            if (withRequest) assertTrue(q.request(1, ByteArray(4096)))
+            repeat(2047) { assertTrue(q.input(byteArrayOf(1), 0, 1)) }
+            assertTrue(q.input(frame, 0, frame.size))
+            assertFalse(q.input(frame, 0, frame.size))
+            if (withRequest) assertEquals(1L, q.take()!!.requestId)
+            repeat(2047) { assertEquals(1, q.take()!!.data.size) }
+            assertArrayEquals(frame, q.take()!!.data)
+            // A sentinel must immediately follow the admitted frame.
+            assertTrue(q.input(byteArrayOf(2), 0, 1))
+            assertArrayEquals(byteArrayOf(2), q.take()!!.data)
+        }
+    }
+
     @Test fun closingWakesAnEmptyConsumer() {
         val q = PtyInputQueue()
         val stopped = CountDownLatch(1)
