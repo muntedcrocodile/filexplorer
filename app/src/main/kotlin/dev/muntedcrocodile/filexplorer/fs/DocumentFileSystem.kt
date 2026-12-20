@@ -176,17 +176,7 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
         if (created == d || before.entries.any { it.location == created }) {
             throw FsException(FsError.IO, "Provider returned an existing document")
         }
-        val actual = try {
-            stat(created).name
-        } catch (failure: Throwable) {
-            runCatching { delete(created) }.onFailure { failure.addSuppressed(it) }
-            throw failure
-        }
-        if (actual != name) {
-            // Providers may silently rename (e.g. "name (1)"); never leave an unexpected object behind.
-            runCatching { delete(created) }
-            throw FsException(FsError.EXISTS, "Provider would have created \"$actual\" instead of \"$name\"")
-        }
+        requireDocumentName(name, stat(created))
         parents[d.treeUri to created.documentId] = d.documentId
         return created
     }
@@ -281,14 +271,16 @@ internal fun FileSystem.publishDocument(dir: Location, staged: Location, name: S
         throw FsException(FsError.UNSUPPORTED, "Cannot publish this document safely")
     }
     if (source.name == name) throw FsException(FsError.EXISTS, "Already exists: $name")
-    val target = createFile(dir, name)
-    if (target == staged) throw FsException(FsError.IO, "Provider reused the staging document")
     try {
+        val target = createFile(dir, name)
+        if (target == staged) throw FsException(FsError.IO, "Provider reused the staging document")
+        requireDocumentName(name, stat(target))
         if (child(dir, name) != target) throw FsException(FsError.EXISTS, "Document name conflict: $name")
         val digest = MessageDigest.getInstance("SHA-256")
         val count = java.security.DigestInputStream(openInput(staged), digest).use { data ->
             openOutput(target).use { data.copyTo(it) }
         }
+        val written = stat(target)
         val expected = digest.digest()
         openInput(target).use { input ->
             val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
@@ -299,13 +291,22 @@ internal fun FileSystem.publishDocument(dir: Location, staged: Location, name: S
             }
         }
         if ((source.size != null && source.size != count) || !expected.contentEquals(digest.digest()) ||
+            written.location != target || stat(target) != written ||
             child(dir, name) != target || stat(staged) != source) {
             throw FsException(FsError.IO, "Could not verify the published document")
         }
-    } catch (failure: Throwable) {
-        runCatching { delete(target) }.onFailure { failure.addSuppressed(it) }
-        throw failure
+        delete(staged)
+        return target
+    } catch (failure: Exception) {
+        // SAF has no conditional delete. Even matching size and mtime cannot prove
+        // ownership after a digest mismatch. Preserve both names for reconciliation.
+        throw FsException((failure as? FsException)?.error ?: FsError.IO,
+            "Publication failed. Check destination $name and stage ${source.name}. ${failure.message}", failure)
     }
-    delete(staged)
-    return target
+}
+
+internal fun requireDocumentName(name: String, created: Entry) {
+    if (created.name != name) {
+        throw FsException(FsError.EXISTS, "Provider created ${created.name} instead of $name")
+    }
 }

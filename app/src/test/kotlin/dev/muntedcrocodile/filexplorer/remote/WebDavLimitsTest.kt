@@ -38,7 +38,7 @@ class WebDavLimitsTest {
             val result = WebDavXml.listing(xml(response), url)
             assertFalse(result.complete)
             assertEquals("/x", result.resources.single().serverPath)
-            assertThrows(java.io.IOException::class.java) { WebDavXml.parseMutationStatus(xml(mutation), url) }
+            assertThrows(IllegalArgumentException::class.java) { WebDavXml.parseMutationStatus(xml(mutation), url) }
         }
     }
 

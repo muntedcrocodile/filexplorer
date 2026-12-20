@@ -28,9 +28,10 @@ data class DavResource(
     val modified: Long?,
     val etag: String?,
     val contentType: String?,
+    val encodedPath: String,
 )
 
-data class DavStatus(val serverPath: String, val code: Int)
+data class DavStatus(val serverPath: String, val code: Int, val encodedPath: String = serverPath)
 
 object WebDavXml {
     const val PROPFIND_BODY = """<?xml version="1.0" encoding="utf-8"?>
@@ -99,20 +100,26 @@ object WebDavXml {
 
     /** Filter decoded characters before SAX, including tokens split across reads on Android. */
     private class SafeXml(private val source: Reader) : Reader() {
-        private val forbidden = "<!DOCTYPE"
-        private var matched = 0
+        private var doctype = 0
+        private var entity = 0
+
+        private fun advance(token: String, matched: Int, ch: Char): Int {
+            val next = when {
+                ch == '<' -> 1
+                matched > 0 && ch.equals(token[matched], ignoreCase = true) -> matched + 1
+                else -> 0
+            }
+            require(next < token.length) { "WebDAV document types and entity declarations are forbidden" }
+            return next
+        }
 
         override fun read(chars: CharArray, offset: Int, length: Int): Int {
             val count = source.read(chars, offset, length)
             for (i in offset until offset + count) {
                 val ch = chars[i]
                 require(ch != '\u0000')
-                matched = when (ch) {
-                    forbidden[matched] -> matched + 1
-                    forbidden[0] -> 1
-                    else -> 0
-                }
-                require(matched != forbidden.length) { "WebDAV document types are forbidden" }
+                doctype = advance("<!DOCTYPE", doctype, ch)
+                entity = advance("<!ENTITY", entity, ch)
             }
             return count
         }
@@ -205,7 +212,8 @@ object WebDavXml {
                 require(code in 200..599 && code != 207 && !hasPropstat && hrefs.isNotEmpty())
                 for (href in hrefs) {
                     require(href.isNotEmpty())
-                    statuses.add(DavStatus(hrefToPath(href, base), code))
+                    val resolved = resolveHref(href, base)
+                    statuses.add(DavStatus(trimSlash(resolved.path), code, resolved.rawPath))
                 }
                 return
             }
@@ -214,9 +222,10 @@ object WebDavXml {
                 complete = false
                 return
             }
-            resources.add(DavResource(hrefToPath(href, base), props["resourcetype"].toBoolean(),
+            val resolved = resolveHref(href, base)
+            resources.add(DavResource(trimSlash(resolved.path), props["resourcetype"].toBoolean(),
                 props["getcontentlength"]?.toLongOrNull(), props["getlastmodified"]?.let(::parseHttpDate),
-                props["getetag"]?.ifEmpty { null }, props["getcontenttype"]?.ifEmpty { null }))
+                props["getetag"]?.ifEmpty { null }, props["getcontenttype"]?.ifEmpty { null }, resolved.rawPath))
         }
     }
 
@@ -228,6 +237,7 @@ object WebDavXml {
             parser.parse(input, handler)
         } catch (e: Exception) {
             val interrupted = (e is EOFException || e is SAXParseException) && handler.resources.isNotEmpty()
+            if (mutation && e is Limit) throw IllegalArgumentException("WebDAV response exceeds limit", e)
             if (mutation || (e !is Limit && !interrupted)) throw e
             handler.complete = false
             handler.truncated = true
@@ -255,15 +265,32 @@ object WebDavXml {
             ?.groupValues?.get(1)?.toIntOrNull() ?: 0
 
     /** Resolves an href (absolute URL or path, percent-encoded) to a decoded server path. */
-    fun hrefToPath(href: String, base: URI): String {
-        val resolved = base.resolve(URI(encodeLoose(href)))
+    fun hrefToPath(href: String, base: URI): String = trimSlash(resolveHref(href, base).path)
+
+    private fun resolveHref(href: String, base: URI): URI {
+        val resolved = URI(base.resolve(URI(encodeLoose(href))).toASCIIString())
         fun port(uri: URI) = if (uri.port == -1 && uri.scheme.equals("https", true)) 443 else uri.port
         require(resolved.scheme.equals(base.scheme, true) && resolved.host.equals(base.host, true) &&
             port(resolved) == port(base) && resolved.userInfo == null && resolved.query == null && resolved.fragment == null)
         require(!resolved.rawPath.contains("%2f", ignoreCase = true))
         val decoded = resolved.path ?: "/"
         require(decoded.split('/').none { it == "." || it == ".." })
-        return trimSlash(decoded)
+        return resolved
+    }
+
+    private val escape = Regex("%[0-9A-Fa-f]{2}")
+    private const val UNRESERVED = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~"
+
+    /** Decoding reserved octets can change URI identity, even on the same origin. */
+    fun samePath(a: String, b: String, collection: Boolean): Boolean {
+        fun canonical(path: String): String {
+            val raw = if (collection) path.removeSuffix("/") else path
+            return escape.replace(raw) {
+                val ch = it.value.substring(1).toInt(16).toChar()
+                if (ch in UNRESERVED) ch.toString() else it.value.uppercase(Locale.ROOT)
+            }
+        }
+        return canonical(a) == canonical(b)
     }
 
     /** Some servers send unencoded spaces or other characters in hrefs; encode only what URI rejects. */

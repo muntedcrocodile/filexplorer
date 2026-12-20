@@ -240,36 +240,7 @@ class SmbSession private constructor(
 
     override fun openOutput(path: String, append: Boolean): OutputStream = run(path) {
         val (f, size) = regularFile(path, writing = true, create = !append)
-        val start = if (append) size else 0L
-        object : OutputStream() {
-            var pos = start
-            val buf = ByteArray(CHUNK)
-            var fill = 0
-            var closed = false
-            override fun write(b: Int) { write(byteArrayOf(b.toByte()), 0, 1) }
-            override fun write(b: ByteArray, off: Int, len: Int) {
-                var o = off
-                var l = len
-                while (l > 0) {
-                    val n = minOf(l, buf.size - fill)
-                    System.arraycopy(b, o, buf, fill, n)
-                    fill += n; o += n; l -= n
-                    if (fill == buf.size) drain()
-                }
-            }
-            private fun drain() {
-                if (fill == 0) return
-                try { f.write(buf, pos, 0, fill) } catch (e: Exception) { throw smbError(path, e) }
-                pos += fill
-                fill = 0
-            }
-            override fun flush() = drain()
-            override fun close() {
-                if (closed) return
-                closed = true
-                try { drain(); f.flush() } finally { runCatching { f.close() } }
-            }
-        }
+        smbOutput(path, if (append) size else 0L, CHUNK, f::write, f::flush, f::close)
     }
 
     override fun mkdir(path: String) = run(path) {
@@ -282,8 +253,16 @@ class SmbSession private constructor(
 
     override fun delete(path: String) = run(path) {
         if (path == "/") throw FsException(FsError.INVALID, "The share's root folder cannot be deleted")
-        val info = share.getFileInformation(smbPath(path))
-        if (info.standardInformation.isDirectory) share.rmdir(smbPath(path), false) else share.rm(smbPath(path))
+        deleteSmbEntry(
+            open = { access, options ->
+                share.open(smbPath(path), access, null, SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN, options)
+            },
+            type = { handle ->
+                val info = handle.fileInformation
+                smbType(info.basicInformation.fileAttributes, info.standardInformation.isDirectory)
+            },
+            markDeleted = { it.deleteOnClose() },
+        )
     }
 
     private fun renameEntry(from: String, to: String, replace: Boolean) {
@@ -374,8 +353,90 @@ private val reservedDevice = Regex("""CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|(
 /** A Windows separator, stream suffix or device alias is never a single disk filename. */
 internal fun validateSmbName(name: String) {
     validateName(name)
-    if (name.any { it.isISOControl() || it in "\\:\"<>|?*" } || name.last() in ". " ||
+    if (name.length > 255 || name.any { it.isISOControl() || it in "\\:\"<>|?*" } || name.last() in ". " ||
         reservedDevice.matches(name.substringBefore('.').trimEnd(' '))) {
         throw FsException(FsError.INVALID, "Invalid Windows file name")
+    }
+}
+
+internal fun <T : AutoCloseable> deleteSmbEntry(
+    open: (Set<AccessMask>, Set<SMB2CreateOptions>) -> T,
+    type: (T) -> EntryType,
+    markDeleted: (T) -> Unit,
+) {
+    open(EnumSet.of(AccessMask.DELETE, AccessMask.FILE_READ_ATTRIBUTES),
+        EnumSet.of(SMB2CreateOptions.FILE_OPEN_REPARSE_POINT)).use { handle ->
+        when (type(handle)) {
+            EntryType.FILE, EntryType.DIRECTORY -> markDeleted(handle)
+            else -> throw FsException(FsError.UNSUPPORTED, "Cannot delete an SMB reparse point or device")
+        }
+    }
+}
+
+internal fun smbOutput(
+    path: String, start: Long, chunk: Int,
+    send: (ByteArray, Long, Int, Int) -> Long,
+    flushRemote: () -> Unit,
+    closeRemote: () -> Unit,
+): OutputStream = object : OutputStream() {
+    private var pos = start
+    private val buffer = ByteArray(chunk)
+    private var fill = 0
+    private var closed = false
+    private var failed = false
+
+    override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
+    override fun write(b: ByteArray, off: Int, len: Int) {
+        if (closed || failed) throw FsException(FsError.IO, "SMB output unavailable: $path")
+        var offset = off
+        var left = len
+        while (left > 0) {
+            val n = minOf(left, buffer.size - fill)
+            System.arraycopy(b, offset, buffer, fill, n)
+            fill += n
+            offset += n
+            left -= n
+            if (fill == buffer.size) drain()
+        }
+    }
+
+    private fun drain() {
+        if (fill == 0) return
+        if (failed) throw FsException(FsError.IO, "Unconfirmed SMB write: $path")
+        try {
+            val written = send(buffer, pos, 0, fill)
+            if (written != fill.toLong()) throw FsException(FsError.IO, "Incomplete SMB write: $path")
+            pos += written
+            fill = 0
+        } catch (e: Exception) {
+            failed = true // Never resend an ambiguous write during close.
+            throw SmbSession.smbError(path, e)
+        }
+    }
+
+    private fun flushConfirmed() {
+        if (failed) throw FsException(FsError.IO, "Unconfirmed SMB write: $path")
+        drain()
+        try {
+            flushRemote()
+        } catch (e: Exception) {
+            failed = true
+            throw SmbSession.smbError(path, e)
+        }
+    }
+
+    override fun flush() {
+        if (closed) throw FsException(FsError.IO, "SMB output closed: $path")
+        flushConfirmed()
+    }
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        try {
+            AutoCloseable { closeRemote() }.use { flushConfirmed() }
+        } catch (e: Exception) {
+            throw SmbSession.smbError(path, e)
+        }
     }
 }
