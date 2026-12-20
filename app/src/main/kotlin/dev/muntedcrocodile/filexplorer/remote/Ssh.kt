@@ -128,6 +128,11 @@ object Ssh {
                             client.auth(conn.username, AuthPassword(finder { pw }), AuthKeyboardInteractive(PasswordResponseProvider(finder { pw })))
                             break
                         } catch (e: UserAuthException) {
+                            // SSHJ wraps exceptions from an auth method in an exhaustion error.
+                            // A normal server rejection returns false and has no nested cause.
+                            if (e.cause != null || !client.isConnected || client.socket.isClosed || Thread.currentThread().isInterrupted) {
+                                throw FsException(FsError.DISCONNECTED, "The SSH connection was interrupted during sign-in.", e)
+                            }
                             creds.rejected(conn, password = true)
                             if (++attempt >= 3) throw FsException(FsError.AUTH, "The server did not accept the user name or password.", e)
                             if (!client.isConnected) { runCatching { client.disconnect() }; client = open() }
