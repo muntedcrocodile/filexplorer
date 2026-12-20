@@ -92,7 +92,7 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
                 preflight = { session.checkPublish(it.type, it.etag) },
                 validateComponent = session::validateComponent,
                 moveChangesValidators = session.moveChangesValidators,
-                restore = { backup, name -> session.rename(path(backup), path(child(dir, name))) },
+                restore = { backup, name, type -> session.restoreBackup(path(backup), path(child(dir, name)), type) },
             ))
         }
     }

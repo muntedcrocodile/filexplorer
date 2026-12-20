@@ -142,6 +142,42 @@ class RemotePublicationTest {
         }
     }
 
+    @Test fun conflictAndHidden404AfterRollbackAreFailures() {
+        withServer({ request ->
+            when {
+                request.method == "MOVE" -> Reply(201)
+                request.path == "/conflict" -> Reply(409)
+                request.path == "/folder" -> Reply(207, resource(request.path, collection = true))
+                else -> Reply(404)
+            }
+        }) { session ->
+            assertEquals(FsError.IO, assertThrows(FsException::class.java) { session.delete("/conflict") }.error)
+            assertEquals(FsError.IO, assertThrows(FsException::class.java) { session.delete("/folder") }.error)
+            assertEquals("MOVE", requests.last().method)
+            assertTrue(requests.last().headers.getFirst("Destination").endsWith("/folder/"))
+            assertEquals(FsError.NOT_FOUND, assertThrows(FsException::class.java) { session.delete("/absent") }.error)
+        }
+    }
+
+    @Test fun restoreUsesConfirmedBackupWithoutRepeatingFailedPropfind() {
+        withServer({ request ->
+            when {
+                request.method == "MOVE" -> Reply(201)
+                request.path == "/.backup" -> Reply(403)
+                else -> Reply(207, resource(request.path))
+            }
+        }) { session ->
+            session.publishNoReplace("/original", "/.backup", tag)
+            assertThrows(FsException::class.java) { session.stat("/.backup") }
+            session.restoreBackup("/.backup", "/original", EntryType.FILE)
+        }
+        assertEquals(listOf("PROPFIND", "MOVE", "PROPFIND", "MOVE"), requests.map { it.method })
+        val restore = requests.last()
+        assertEquals("/.backup", restore.path)
+        assertEquals("F", restore.headers.getFirst("Overwrite"))
+        assertTrue(restore.headers.getFirst("Destination").endsWith("/original"))
+    }
+
     @Test fun unvalidatedFileDeletesAreNeverSent() {
         withServer({ Reply(207, when (it.path) {
             "/wrong" -> resource("/other")
@@ -239,9 +275,20 @@ class RemotePublicationTest {
 
     @Test fun writeReceiptBelongsToThisUpload() {
         withServer({ Reply(201, headers = mapOf("ETag" to tag)) }) { session ->
-            assertEquals(tag, session.writeWithReceipt("/file") { it.write(1) })
+            assertEquals(tag, session.writeWithReceipt("/.stage") { it.write(1) })
         }
         assertEquals(listOf("PUT"), requests.map { it.method })
+        assertEquals("*", requests.single().headers.getFirst("If-None-Match"))
+    }
+
+    @Test fun receiptRefusesExistingStageAndLegacySaveKeepsItsContract() {
+        withServer({ if (it.headers.getFirst("If-None-Match") == "*") Reply(412) else Reply(204) }) { session ->
+            val error = assertThrows(FsException::class.java) { session.writeWithReceipt("/.stage") { it.write(1) } }
+            assertEquals(FsError.EXISTS, error.error)
+            assertFalse(session.replaceContents("/existing") { it.write(2) })
+        }
+        assertEquals(listOf("/.stage", "/existing"), requests.map { it.path })
+        assertNull(requests.last().headers.getFirst("If-None-Match"))
     }
 
     @Test fun throwingWriterDoesNotFinishAPartialPut() {
@@ -249,7 +296,7 @@ class RemotePublicationTest {
         withServer({ destination = "committed"; Reply(201) }) { session ->
             val failure = IOException("injected failure")
             val caught = assertThrows(IOException::class.java) {
-                session.writeWithReceipt("/file") { out ->
+                session.writeWithReceipt("/.stage") { out ->
                     out.write(ByteArray(16384))
                     out.flush()
                     assertTrue(bodyStarted.await(10, TimeUnit.SECONDS))

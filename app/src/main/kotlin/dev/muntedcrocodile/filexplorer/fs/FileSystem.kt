@@ -103,7 +103,13 @@ interface FileSystem {
     fun openInput(location: Location, offset: Long = 0): InputStream
     /** Creates or truncates the file and returns a stream writing it. */
     fun openOutput(location: Location): OutputStream
-    /** As [openOutput], returning the exact successful write response ETag when available. */
+    /**
+     * Writes only to an exclusive, job-owned staging name. Never pass a final destination.
+     * WebDAV requires an unused address and creates it conditionally. For other backends
+     * supply the stage already created with [createFile]. A failed writer can leave partial
+     * staging data. Verify the stage before [publishNoReplace] or [replaceRecoverably].
+     * Returns the successful write response ETag when available.
+     */
     fun writeWithReceipt(location: Location, write: (OutputStream) -> Unit): String? {
         openOutput(location).use(write)
         return null
@@ -201,7 +207,7 @@ internal class SiblingPublisher(
     private val preflight: (Entry) -> Unit = {},
     private val validateComponent: (String) -> Unit = ::validateName,
     private val moveChangesValidators: Boolean = false,
-    private val restore: (Location, String) -> Unit = { backup, name -> move(stat(backup), name) },
+    private val restore: (Location, String, EntryType) -> Unit = { backup, name, _ -> move(stat(backup), name) },
 ) {
     private fun supported(e: Entry) {
         validateComponent(e.name)
@@ -269,7 +275,7 @@ internal class SiblingPublisher(
             try {
                 // The successful exclusive move is the namespace receipt. In particular,
                 // never demand the pre-MOVE validator again to put a WebDAV backup back.
-                restore(backup, expected.name)
+                restore(backup, expected.name, approved.type)
             } catch (restore: Throwable) {
                 failure.addSuppressed(restore)
                 throw FsException(FsError.IO, "Could not restore ${expected.name}. Check backup $backupName", failure)

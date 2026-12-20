@@ -30,9 +30,14 @@ A failed or ambiguous operation requires reconciliation of all three names.
   with the POSIX rename extension but uses standard no-overwrite SFTP RENAME for
   each move. Only an explicitly replacing save uses the POSIX extension.
 - WebDAV file publication uses MOVE with Overwrite F and a strong source ETag.
+  Use `writeWithReceipt` only on a fresh staging name with If-None-Match star.
+  A server may truncate when PUT starts, so cancellation alone cannot protect
+  an existing destination. Verify and publish the stage separately.
   Require reported sizes before replacement. A successful MOVE acknowledges
   the namespace change and may assign a new ETag and modification time. Check
   type, size and available identity across the move, then use the new validator.
+  Restore a confirmed backup directly with an exclusive MOVE even if the
+  server refuses to return metadata for its temporary name.
   Mutations reject redirects and inspect each result in a 207 response.
   To delete an empty collection, first MOVE it to a unique hidden sibling with
   Overwrite F. Require a complete Depth 1 listing of that sibling containing
@@ -48,6 +53,11 @@ between requests. Use unique random names owned by the job for staging and backu
 The link fallback's unlink and backup cleanup by path can race another writer
 after the final check. This is not a privilege boundary because a writer with
 that directory access could already delete entries directly.
+
+A third party can write same-length data to a WebDAV destination between MOVE
+and verification. The move can change its validators, so this write can go
+undetected. The later writer supersedes both versions just as it would after
+the replacement completes. Backup cleanup follows the same rule in either case.
 
 ADR 0012 removed ADR 0009's separate observed-path mode. SFTP checks the path
 before opening and checks the resulting handle before payload I/O or truncation.

@@ -154,7 +154,7 @@ class WebDavSession internal constructor(
             403 -> FsError.ACCESS_DENIED to "Permission denied: $path"
             404, 410 -> FsError.NOT_FOUND to "Not found: $path"
             405 -> if (op == "MKCOL") FsError.EXISTS to "Already exists: $path" else FsError.UNSUPPORTED to "The server does not allow this here: $path"
-            409 -> FsError.NOT_FOUND to "The containing folder does not exist: $path"
+            409 -> FsError.IO to "WebDAV conflict on $path (HTTP 409)"
             412 -> FsError.EXISTS to "Something named \"${RemotePaths.name(path)}\" already exists here"
             423 -> FsError.ACCESS_DENIED to "The item is locked on the server: $path"
             507 -> FsError.IO to "The server is out of space"
@@ -294,7 +294,11 @@ class WebDavSession internal constructor(
         }
     }
 
-    override fun writeWithReceipt(path: String, write: (OutputStream) -> Unit): String? {
+    /** PUT can truncate on arrival, even if later cancelled. Only create a new stage here. */
+    override fun writeWithReceipt(path: String, write: (OutputStream) -> Unit): String? =
+        put(path, createOnly = true, write)
+
+    private fun put(path: String, createOnly: Boolean, write: (OutputStream) -> Unit): String? {
         if (closed) throw FsException(FsError.DISCONNECTED, "The connection was closed")
         lateinit var call: okhttp3.Call
         var writerFailure: Throwable? = null
@@ -316,7 +320,9 @@ class WebDavSession internal constructor(
                 }
             }
         }
-        call = http.newCall(Request.Builder().url(url(path)).put(body).build())
+        val request = Request.Builder().url(url(path)).put(body)
+        if (createOnly) request.header("If-None-Match", "*")
+        call = http.newCall(request.build())
         try {
             return call.execute().use {
                 checkMutation(it, path)
@@ -328,7 +334,7 @@ class WebDavSession internal constructor(
     }
 
     override fun replaceContents(path: String, write: (OutputStream) -> Unit): Boolean {
-        writeWithReceipt(path, write)
+        put(path, createOnly = false, write)
         return false
     }
 
@@ -455,7 +461,8 @@ class WebDavSession internal constructor(
             transfer("MOVE", original, hidden)
         } catch (failure: FsException) {
             // Never claim a colliding destination or blindly undo an unconfirmed MOVE.
-            throw FsException(failure.error, "Folder move not confirmed. Check $path and $hidden", failure)
+            val error = if (failure.error == FsError.NOT_FOUND) FsError.IO else failure.error
+            throw FsException(error, "Folder move not confirmed. Check $path and $hidden", failure)
         }
         try {
             val contents = propfind(hidden, 1)
@@ -470,13 +477,21 @@ class WebDavSession internal constructor(
             call(req.delete().build(), hidden) { checkMutation(it, hidden) }
         } catch (failure: Throwable) {
             try {
-                transfer("MOVE", original.copy(path = hidden, etag = null), path)
+                restoreBackup(hidden, path, original.type)
             } catch (restore: Throwable) {
                 failure.addSuppressed(restore)
                 throw FsException(FsError.IO, "Could not restore $path. Check $hidden", failure)
             }
+            if (failure is FsException && failure.error == FsError.NOT_FOUND) {
+                throw FsException(FsError.IO, "Could not verify the moved folder. Restored $path", failure)
+            }
             throw failure
         }
+    }
+
+    override fun restoreBackup(from: String, to: String, type: EntryType) {
+        // The preceding MOVE confirmed ownership. PROPFIND may be the operation that failed.
+        transfer("MOVE", RemoteStat(from, RemotePaths.name(from), type), to)
     }
 
     private fun transfer(method: String, st: RemoteStat, to: String) {

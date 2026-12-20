@@ -41,6 +41,7 @@ interface ProtocolSession : Closeable {
     fun openInput(path: String, offset: Long): InputStream
     /** [append] = continue an existing file at its current end (resume). */
     fun openOutput(path: String, append: Boolean): OutputStream
+    /** Exclusive staging only. WebDAV requires a fresh path and may leave a partial stage on failure. */
     fun writeWithReceipt(path: String, write: (OutputStream) -> Unit): String? {
         openOutput(path, append = false).use(write)
         return null
@@ -62,6 +63,8 @@ interface ProtocolSession : Closeable {
         if (!capabilities().publishNoReplace) throw FsException(FsError.UNSUPPORTED, "Safe publication is unavailable here")
         rename(from, to)
     }
+    /** Restore a confirmed backup without overwriting a competing entry. */
+    fun restoreBackup(from: String, to: String, type: EntryType) = rename(from, to)
     fun deleteBackup(path: String, etag: String?) = delete(path)
     fun capabilities(): Capabilities
 
