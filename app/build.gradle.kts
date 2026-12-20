@@ -76,6 +76,8 @@ if (emulatorSmoke) {
     androidComponents.beforeVariants { it.enable = it.buildType == "smoke" }
 }
 
+apply(from = "licences.gradle.kts")
+
 val requireReleaseSigning by tasks.registering {
     doLast {
         check(releaseSigningReady && file(checkNotNull(releaseStore)).isFile) {
