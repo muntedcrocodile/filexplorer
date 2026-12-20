@@ -104,10 +104,17 @@ object TransferJob : JobKind {
         val preserveTime = spec.optBoolean("preserveTime", true)
         val preserveMode = spec.optBoolean("preserveMode", true)
         val destFs = FileSystems.of(dest)
+        // Damaged recovery data must never be read as "nothing done yet": that would replay and delete.
+        if (ctx.state.has("done") && ctx.state.optJSONArray("done") == null ||
+            ctx.state.has("outcomes") && ctx.state.optJSONObject("outcomes") == null) {
+            throw FsException(FsError.INVALID, "This job's recovery record is damaged. Nothing more was copied or deleted; the sources were kept.")
+        }
         // Legacy "done" meant processed, including skips and failures. Never replay or delete those items.
         val legacy = ctx.state.optJSONArray("done") ?: JSONArray()
         val legacyKeys = (0 until legacy.length()).map { legacy.getString(it) }.toSet()
-        val legacyIssues: Set<String> = if (legacyKeys.isEmpty()) emptySet() else ctx.previousResults
+        // Durable skip/failure results: a result is published before its outcome is stored, so a
+        // result without an outcome still decides the item (keep its source, never replay it).
+        val resultIssues: Set<String> = ctx.previousResults
             .filter { it.outcome == ItemOutcome.SKIPPED || it.outcome == ItemOutcome.FAILED }
             .mapTo(HashSet()) { it.name }
         val outcomes = ctx.state.optJSONObject("outcomes") ?: JSONObject().also { ctx.state.put("outcomes", it) }
@@ -152,7 +159,12 @@ object TransferJob : JobKind {
             if (item.rel in legacyKeys) {
                 // Old successful directory creations had no result. Restore only the parent
                 // mapping for pending children, never deletion eligibility for the legacy item.
-                if (item.entry.type != EntryType.DIRECTORY || item.rel in legacyIssues) continue
+                if (item.entry.type != EntryType.DIRECTORY) {
+                    if (move && item.rel !in resultIssues) ctx.result(ItemResult(item.rel, ItemOutcome.SKIPPED,
+                        "Source kept: copied before an app update and could not be confirmed. Check it and delete it yourself."))
+                    continue
+                }
+                if (item.rel in resultIssues) continue
                 val name = ctx.state.optJSONObject("renamed")?.optString(item.rel)?.takeIf { it.isNotEmpty() } ?: item.entry.name
                 val folder = try {
                     destFs.list(targetDir).takeIf { it.complete }?.entries
@@ -161,6 +173,12 @@ object TransferJob : JobKind {
                 if (folder != null) dirMap[item.rel] = folder.location
                 else ctx.result(ItemResult(item.rel, ItemOutcome.FAILED,
                     "Recovery could not confirm this folder. Its items were not copied and the sources were kept."))
+                continue
+            }
+
+            if (!outcomes.has(item.rel) && item.rel in resultIssues) {
+                // Interrupted between publishing a skip/failure and storing its outcome.
+                if (item.entry.type == EntryType.DIRECTORY) skippedRoots.add(item.rel)
                 continue
             }
 
@@ -274,14 +292,22 @@ object TransferJob : JobKind {
 
         // Move: delete sources whose content is safely at the destination, deepest first.
         if (move) {
+            // Folders that still hold (or may hold) a kept item are never removed.
+            val keptAncestors = HashSet<String>()
+            for (item in plan) if (item.rel !in transferred) {
+                var rel = item.rel
+                while (rel.contains('/')) { rel = rel.substringBeforeLast('/'); keptAncestors.add(rel) }
+            }
             for (item in plan.asReversed()) {
                 ctx.checkpoint()
                 if (item.rel !in transferred) continue
-                if (skippedRoots.any { item.rel == it || item.rel.startsWith("$it/") } && item.rel !in transferred) continue
+                if (item.rel in keptAncestors) continue
                 val srcFs = FileSystems.of(item.src)
                 try {
                     if (item.entry.type == EntryType.DIRECTORY) {
-                        if (srcFs.list(item.src).entries.isEmpty()) srcFs.delete(item.src)
+                        // Folder deletion can be recursive (SAF), so only a complete, empty listing authorises it.
+                        val listing = srcFs.list(item.src)
+                        if (listing.complete && listing.entries.isEmpty()) srcFs.delete(item.src)
                         else ctx.result(ItemResult(item.rel, ItemOutcome.FAILED, "Source folder kept: some items were not moved"))
                     } else srcFs.delete(item.src)
                 } catch (e: FsException) {
