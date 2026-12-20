@@ -5,6 +5,7 @@ import com.sun.net.httpserver.HttpServer
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Location
 import net.schmizz.sshj.sftp.FileAttributes
 import net.schmizz.sshj.sftp.FileMode
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -113,6 +114,48 @@ class RemotePublicationTest {
         }
     }
 
+    @Test fun propfindRetriesOnlyTheSameCollectionWithTrailingSlash() {
+        for ((code, headers) in listOf(301 to mapOf("Location" to "/folder/"), 308 to emptyMap())) {
+            requests.clear()
+            withServer({ request ->
+                if (request.path == "/folder") Reply(code, headers = headers)
+                else Reply(207, resource("/folder/", collection = true))
+            }) { session -> assertEquals(EntryType.DIRECTORY, session.stat("/folder").type) }
+            assertEquals(listOf("/folder", "/folder/"), requests.map { it.path })
+            assertTrue(requests.all { it.method == "PROPFIND" })
+        }
+    }
+
+    @Test fun propfindRefusesChangedOriginPathAndRepeatedRedirect() {
+        for (location in listOf("https://other.test/folder/", "/elsewhere/", "/folder/?query", "/folder/")) {
+            requests.clear()
+            withServer({ Reply(301, headers = mapOf("Location" to location)) }) { session ->
+                assertThrows(FsException::class.java) { session.stat("/folder") }
+            }
+            assertEquals(if (location == "/folder/") 2 else 1, requests.size)
+        }
+    }
+
+    @Test fun overLimitEnumerationIsVisibleAsPartialAtTheFileSystemBoundary() {
+        val xml = resource("/folder/", collection = true).replace("</multistatus>",
+            "<x>" + "a".repeat(20_000) + "</x></multistatus>")
+        withServer({ Reply(207, xml) }) { session ->
+            val profile = Connection("id", Protocol.WEBDAV, "Example", "localhost")
+            val dir = java.nio.file.Files.createTempDirectory("fx-dav-limit").toFile()
+            val pool = SessionPool({ profile }, InteractiveCredentials(ConnectionStore(dir, dir, null)), opener = { session })
+            try {
+                val location = Location.Remote(profile.id, "/folder", profile.address, profile.fingerprint)
+                val listing = RemoteFileSystem(pool).list(location)
+                assertFalse(listing.complete)
+                assertTrue(listing.note.orEmpty().contains("Partial"))
+                assertThrows(FsException::class.java) { session.stat("/folder") }
+            } finally {
+                pool.shutdown()
+                dir.deleteRecursively()
+            }
+        }
+    }
+
     @Test fun mutationsNeverFollowRedirects() {
         withServer({ if (it.path == "/follow") Reply(201) else Reply(302, headers = mapOf("Location" to "/follow")) }) {
             assertThrows(FsException::class.java) { it.createFile("/one") }
@@ -130,7 +173,7 @@ class RemotePublicationTest {
         val headers = requests.single { it.method == "DELETE" }.headers
         assertEquals("0", headers.getFirst("Depth"))
         assertEquals(tag, headers.getFirst("If-Match"))
-        assertEquals("([$tag])", headers.getFirst("If"))
+        assertEquals("<http://${headers.getFirst("Host")}/one> ([$tag])", headers.getFirst("If"))
     }
 
     @Test fun member404IsNeverReportedAsMissingRoot() {
@@ -215,7 +258,8 @@ class RemotePublicationTest {
         assertEquals("F", requests[1].headers.getFirst("Overwrite"))
         assertEquals(privatePath, requests[2].path)
         assertEquals(privatePath, requests[3].path)
-        assertEquals("([$tag])", requests[3].headers.getFirst("If"))
+        val headers = requests[3].headers
+        assertEquals("<http://${headers.getFirst("Host")}$privatePath> ([$tag])", headers.getFirst("If"))
         assertTrue(childPresent)
     }
 

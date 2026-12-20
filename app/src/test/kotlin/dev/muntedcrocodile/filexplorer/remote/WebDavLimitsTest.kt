@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.remote
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class WebDavLimitsTest {
+    private val header = "<multistatus xmlns=\"DAV:\">"
+    private val footer = "</multistatus>"
+    private val response = "<response><href>/x</href><propstat><prop><resourcetype/></prop>" +
+        "<status>HTTP/1.1 200 OK</status></propstat></response>"
+    private val url = "https://host/"
+
+    @Test fun boundedEnumerationReturnsPartialAndStrictConsumersFailClosed() {
+        val xml = header + response.repeat(WebDavXml.MAX_ENTRIES + 1) + footer
+        val result = WebDavXml.listing(xml.byteInputStream(), url)
+        assertFalse(result.complete)
+        assertEquals(WebDavXml.MAX_ENTRIES, result.resources.size)
+        assertThrows(IllegalArgumentException::class.java) {
+            WebDavXml.parseMultistatus(xml.byteInputStream(), url, requireComplete = true)
+        }
+    }
+
+    @Test fun decodedByteDepthAndFieldLimitsReportPartial() {
+        for (extra in listOf("<!--" + "x".repeat(WebDavXml.MAX_BYTES) + "-->",
+            "<x>".repeat(50) + "</x>".repeat(50), "<x>" + "a".repeat(20_000) + "</x>")) {
+            val result = WebDavXml.listing((header + response + extra + footer).byteInputStream(), url)
+            assertFalse(result.complete)
+            assertEquals("/x", result.resources.single().serverPath)
+        }
+    }
+
+    @Test fun truncatedXmlDoesNotPromoteAnIncompleteListingToSuccess() {
+        val xml = header + response + "<response>"
+        val result = WebDavXml.listing(xml.byteInputStream(), url)
+        assertFalse(result.complete)
+        assertEquals("/x", result.resources.single().serverPath)
+        assertThrows(IllegalArgumentException::class.java) { WebDavXml.parseMultistatus(xml.byteInputStream(), url) }
+    }
+
+    @Test fun doctypeRejectedAcrossReadBoundariesEvenWithoutEntities() {
+        val xml = "<!DOCTYPE multistatus>" + header + footer
+        val stream = object : java.io.ByteArrayInputStream(xml.toByteArray()) {
+            override fun read(b: ByteArray, off: Int, len: Int) = super.read(b, off, minOf(1, len))
+        }
+        assertThrows(Exception::class.java) { WebDavXml.listing(stream, url) }
+    }
+}

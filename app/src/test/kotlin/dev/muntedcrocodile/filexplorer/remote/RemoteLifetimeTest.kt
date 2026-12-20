@@ -128,6 +128,37 @@ class RemoteLifetimeTest {
         }
     }
 
+    @Test fun cancellationUnblocksUploadWaitingForConfirmation() = runBlocking {
+        val received = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            exchange.use {
+                it.requestBody.readBytes()
+                received.countDown()
+                release.await(10, TimeUnit.SECONDS)
+            }
+        }
+        server.start()
+        val pool = SessionPool({ conn }, creds, opener = { session(server.address.port) })
+        try {
+            val job = launch(Dispatchers.IO) {
+                withRemoteCancellation {
+                    runCatching {
+                        RemoteFileSystem(pool).openOutput(root.copy(path = "/stage")).use { it.write(1) }
+                    }
+                }
+            }
+            assertTrue(received.await(5, TimeUnit.SECONDS))
+            withTimeout(3000) { job.cancelAndJoin() }
+            assertNull(pool.current(conn.id))
+        } finally {
+            release.countDown()
+            server.stop(0)
+            pool.shutdown()
+        }
+    }
+
     @Test fun invalidateAndIdleReaperRespectExclusiveBorrowers() {
         val pool = SessionPool({ conn }, creds, idleMillis = 0, opener = { session() })
         lateinit var first: ProtocolSession
