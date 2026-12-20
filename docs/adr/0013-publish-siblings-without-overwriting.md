@@ -16,8 +16,9 @@ Callers close and verify a staged sibling, then check the destination parent's
 consumes the stage without overwriting an existing destination. For an approved
 replacement, record the staging, destination and unique backup names before
 calling `replaceRecoverably`. The backend rechecks the approved entry, moves it
-to the backup, verifies the moved entry, publishes the stage, verifies the result
-and removes the backup. Each move refuses an occupied target, including rollback.
+to the backup, verifies the moved entry and rechecks the verified stage before
+publication. The editor checks both digests through the publishing session and
+persists completion, including a journal directory sync, before backup deletion. Each move refuses an occupied target, including rollback.
 A failed or ambiguous operation requires reconciliation of all three names.
 
 - Local moves use `renameat2(RENAME_NOREPLACE)`. On kernels rejecting that flag

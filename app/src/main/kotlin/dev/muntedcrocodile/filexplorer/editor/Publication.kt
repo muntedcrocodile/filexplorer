@@ -11,6 +11,9 @@ import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
+import android.system.Os
+import android.system.OsConstants
+import java.nio.channels.FileChannel
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -85,11 +88,21 @@ internal fun FileSystem.publishCopy(
     }
 }
 
+private fun syncDirectory(directory: File) {
+    if (android.os.Build.VERSION.SDK_INT == 0) {
+        FileChannel.open(directory.toPath()).use { it.force(true) }
+        return
+    }
+    val fd = Os.open(directory.path, OsConstants.O_DIRECTORY or OsConstants.O_RDONLY or OsConstants.O_CLOEXEC, 0)
+    try { Os.fsync(fd) } finally { Os.close(fd) }
+}
+
 /** The editor persists an intent before moving the original. Read or restore only the
  * recorded generation. A newer destination always wins and is never overwritten. */
 internal class SaveJournal(
     private val directory: File,
     val drafts: DraftStore = DraftStore(File(directory, "drafts")),
+    private val sync: (File) -> Unit = ::syncDirectory,
 ) {
     private fun record(location: Location) =
         File(directory, TextCodec.sha256(location.toJson().toString().toByteArray()) + ".json")
@@ -115,6 +128,45 @@ internal class SaveJournal(
                 Location.fromJson(JSONObject(file.readText()).getJSONObject("destination")).takeIf { record(it) == file }
             } catch (_: Exception) { null }
         }
+
+    data class Pending(val location: Location, val backup: String, val stage: String, val draft: Draft?)
+
+    fun pendingRow(location: Location): Pending {
+        val json = JSONObject(record(location).readText())
+        require(Location.fromJson(json.getJSONObject("destination")) == location)
+        return Pending(location, json.getString("backup"), json.getString("stage"), unsavedDraft(location))
+    }
+
+    /** Called after confirmation. Never delete unverified siblings or a newer draft. */
+    fun discard(row: Pending) = exclusive(row.location) {
+        if (pendingRow(row.location) != row) throw IOException("The interrupted save changed. Reopen unsaved changes.")
+        drafts.discardIfCurrent(row.location, row.draft)
+        finish(row.location)
+    }
+
+    /** Recheck the journal and the moved file after the user confirms restoration.
+     * This path intentionally does not depend on being able to read the stage. */
+    fun restoreBackup(fs: FileSystem, row: Pending) = exclusive(row.location) {
+        val location = row.location
+        if (pendingRow(location) != row) throw IOException("The interrupted save changed")
+        val json = JSONObject(record(location).readText())
+        if (json.optBoolean("complete") || !json.has("original")) throw IOException("No uncommitted original")
+        val original = Baseline.fromJson(json.getJSONObject("original"))
+        val parent = fs.parent(location) ?: throw IOException("Missing save parent")
+        validateName(row.backup)
+        require(row.backup.startsWith(".fx-backup-"))
+        if (fs.statIfPresent(location) != null) throw IOException("The destination is occupied")
+        val backup = fs.stat(fs.child(parent, row.backup))
+        if (!fs.matches(backup, original.size, original.sha256) ||
+            original.entry?.inode?.let { it != backup.inode || original.entry.device != backup.device } == true) {
+            throw IOException("Cannot verify the original. Check ${row.backup}")
+        }
+        val restored = fs.publishNoReplace(backup.location, location.name)
+        if (restored != location || !fs.matches(fs.stat(restored), original.size, original.sha256)) {
+            throw IOException("Could not confirm restoration of ${location.name}")
+        }
+        finish(location)
+    }
 
     fun <T> exclusive(location: Location, action: () -> T): T {
         val file = record(location)
@@ -143,15 +195,21 @@ internal class SaveJournal(
                 it.fd.sync()
             }
             if (!part.renameTo(file)) throw IOException("Could not record save for recovery")
+            sync(directory)
         } finally { part.delete() }
     }
 
     /** Keep the verified destination digest and draft ID durable until retirement.
      * Either side of each rename/delete can be replayed after process death. */
-    fun complete(location: Location) {
+    fun recordCompletion(location: Location) {
         val file = record(location)
         val json = JSONObject(file.readText())
         if (!json.optBoolean("complete")) persist(file, json.put("complete", true))
+    }
+
+    fun retireCompleted(location: Location) {
+        val json = JSONObject(record(location).readText())
+        check(json.optBoolean("complete"))
         drafts.retire(location, json.getString("generation"))
         finish(location)
     }
@@ -167,8 +225,8 @@ internal class SaveJournal(
         // A completed record was persisted only after verifying the destination digest.
         // Retiring its exact draft requires no network connection or new mutation.
         if (json.optBoolean("complete")) {
-            complete(location)
-            return@exclusive "The interrupted save completed."
+            retireCompleted(location)
+            return@exclusive "The interrupted save completed. If cleanup was interrupted, check ${json.getString("backup")}."
         }
         val parent = fs.parent(location) ?: throw IOException("Missing save parent")
         val original = json.optJSONObject("original")?.let { Baseline.fromJson(it) }
@@ -190,17 +248,8 @@ internal class SaveJournal(
                 (backup?.let { " Backup kept at ${it.location.display}." } ?: "")
             original == null -> "The new file could not be confirmed."
             destination == null && backup == null -> "The original and backup are missing."
-            destination == null && backup != null -> {
-                if (!fs.matches(backup, original.size, original.sha256) ||
-                    original.entry?.inode?.let { it != backup.inode || original.entry.device != backup.device } == true) {
-                    throw IOException("Cannot verify the original. Check $backupName and $stageName")
-                }
-                val restored = fs.publishNoReplace(backup.location, location.name)
-                if (restored != location || !fs.matches(fs.stat(restored), original.size, original.sha256)) {
-                    throw IOException("Could not confirm restoration of ${location.name}. Check $backupName and $stageName")
-                }
-                "Restored the original after an interrupted save."
-            }
+            destination == null && backup != null ->
+                throw IOException("Use Unsaved changes to confirm restoration of $backupName. The draft and $stageName were kept.")
             backup != null -> "An interrupted save left a backup at ${backup.location.display}. Both files were kept."
             else -> null
         }
@@ -209,7 +258,10 @@ internal class SaveJournal(
             val verified = it.version() == incoming.entry?.version() && fs.matches(it, incoming.size, incoming.sha256)
             if (verified) "Edited copy kept at ${it.location.display}." else "Check unverified file ${it.location.display}."
         }
-        if (committed && json.has("generation")) complete(location) else finish(location)
+        if (committed && json.has("generation")) {
+            recordCompletion(location)
+            retireCompleted(location)
+        } else finish(location)
         listOfNotNull(message, leftover).joinToString(" ").ifBlank { null }
     }
 

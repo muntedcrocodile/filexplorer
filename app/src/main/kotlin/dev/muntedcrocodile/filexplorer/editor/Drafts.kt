@@ -154,6 +154,14 @@ class DraftStore(
         if (current.generation == generation && !file.delete()) throw IOException("Could not retire the saved draft")
     }
 
+    internal fun discardIfCurrent(location: Location, confirmed: Draft?) = synchronized(publicationLock) {
+        if (find(location) != confirmed) throw IOException("The draft changed. Reopen unsaved changes.")
+        if (confirmed != null) {
+            delete(confirmed.key)
+            if (File(dir, "${confirmed.key}.txt").exists()) throw IOException("Could not discard the draft")
+        }
+    }
+
     internal fun requirePersisted(draft: Draft) {
         if (draft.generation == null) throw IOException("Missing draft generation")
         verifiedPayload(draft) { _, _ -> Unit }

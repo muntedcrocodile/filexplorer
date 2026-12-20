@@ -2,6 +2,7 @@
 package dev.muntedcrocodile.filexplorer.editor
 
 import android.content.Context
+import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FsError
@@ -167,26 +168,38 @@ object Documents {
         } catch (e: Exception) {
             throw FsException(FsError.IO, "Could not persist the save record. The original is unchanged. Check ${staged.name}.", e)
         }
-        val saved = if (expected == null) {
-            fs.publishNoReplace(staged.location, location.name)
+        val result = if (expected == null) {
+            val saved = fs.publishNoReplace(staged.location, location.name)
+            val entry = fs.stat(saved)
+            if (saved != location || !fs.matches(entry, size, hash)) {
+                throw FsException(FsError.IO, "Could not verify the saved file")
+            }
+            journal.recordCompletion(location)
+            entry
         } else {
-            // Recheck after the possibly slow upload, immediately before the backend
-            // revalidates the approved Entry and moves it aside.
             if (!fs.matches(expected, approved.size, approved.sha256)) {
                 throw FsException(FsError.EXISTS, "File changed during save")
             }
-            fs.replaceRecoverably(staged.location, expected, backup) { moved ->
-                // Coarse mtimes and a stable inode do not exclude a same-length edit.
-                if (!fs.matches(fs.stat(moved), approved.size, approved.sha256)) {
-                    throw FsException(FsError.EXISTS, "Original changed before backup")
-                }
-            }
+            lateinit var verified: Entry
+            fs.replaceRecoverably(staged.location, expected, backup, expectedStage = staged,
+                verifyOriginal = { _, open ->
+                    if (open().use { TextCodec.sha256(it) } != (approved.size to approved.sha256)) {
+                        throw FsException(FsError.EXISTS, "Original changed before backup")
+                    }
+                },
+                verifyPublished = { saved, open ->
+                    if (saved != location || open().use { TextCodec.sha256(it) } != (size to hash)) {
+                        throw FsException(FsError.IO, "Could not verify the saved file")
+                    }
+                },
+                onCommitted = { published ->
+                    journal.recordCompletion(location)
+                    verified = published
+                },
+            )
+            verified
         }
-        val result = fs.stat(saved)
-        if (saved != location || !fs.matches(result, size, hash)) {
-            throw FsException(FsError.IO, "Could not verify the saved file")
-        }
-        journal.complete(location)
+        journal.retireCompleted(location)
         SaveOutcome(Baseline(size, result.modified, hash, result), atomic = false)
     }
 

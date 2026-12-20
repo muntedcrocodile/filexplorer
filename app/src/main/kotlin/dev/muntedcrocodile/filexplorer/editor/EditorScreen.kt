@@ -66,7 +66,7 @@ private fun EditorHost(location: Location, selected: Draft?, onClose: () -> Unit
     LaunchedEffect(location, recovery) {
         recoveryNotice = withContext(Dispatchers.IO) {
             val journal = SaveJournal.of(context)
-            if (!journal.pending(location)) null else try {
+            if (recovery != null || !journal.pending(location)) null else try {
                 journal.reconcile(FileSystems.of(location), location)
             } catch (e: Exception) {
                 "Could not resolve an interrupted save. ${e.message}"
@@ -191,6 +191,53 @@ private suspend fun openLocation(context: Context, location: Location, editLimit
     }
 }
 
+@Composable
+private fun PendingSaveRow(
+    row: SaveJournal.Pending, journal: SaveJournal, retry: () -> Unit, recover: (Draft) -> Unit, refresh: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var restore by remember(row) { mutableStateOf<Boolean?>(null) }
+    var running by remember(row) { mutableStateOf(false) }
+    var message by remember(row) { mutableStateOf<String?>(null) }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
+        Text("Interrupted save · ${row.location.name}", style = MaterialTheme.typography.bodyLarge, color = Fx.fg)
+        Text(row.location.display, style = MaterialTheme.typography.bodySmall, color = Fx.muted, maxLines = 2)
+        Row {
+            TextButton(enabled = !running, onClick = retry) { Text("Retry", color = Fx.focus) }
+            TextButton(enabled = !running, onClick = { restore = true }) { Text("Restore backup…", color = Fx.focus) }
+            TextButton(enabled = !running, onClick = { restore = false }) { Text("Discard", color = Fx.danger) }
+        }
+        row.draft?.let { draft ->
+            TextButton(enabled = !running, onClick = { recover(draft) }) { Text("Open unsaved changes", color = Fx.focus) }
+            ExportDraft(draft)
+        }
+    }
+    restore?.let { restoring ->
+        ChoiceDialog(
+            if (restoring) "Restore backup?" else "Discard interrupted save?",
+            if (restoring) "Restore ${row.backup} to ${row.location.display} only if the backup verifies and the destination is vacant? The draft and any staged copy at ${row.stage} will be kept."
+            else "Remove the recovery record and its unsaved draft for ${row.location.display}? Files on the backend, including ${row.backup} and ${row.stage}, will be left alone.",
+            listOf("Cancel", if (restoring) "Restore" else "Discard"), destructive = if (restoring) emptySet() else setOf(1),
+            onChoice = { choice ->
+                restore = null
+                if (choice == 1) {
+                    running = true
+                    scope.launch {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                if (restoring) journal.restoreBackup(FileSystems.of(row.location), row) else journal.discard(row)
+                            }
+                            refresh()
+                        } catch (e: Exception) { message = e.message ?: "Could not update recovery" }
+                        finally { running = false }
+                    }
+                }
+            }, onDismiss = { restore = null },
+        )
+    }
+    message?.let { MessageDialog("Save recovery", it) { message = null } }
+}
+
 /** Lists recovery drafts (unsaved editor changes) by file name and address. */
 @Composable
 fun DraftsScreen(@Suppress("UNUSED_PARAMETER") onOpen: (Location) -> Unit, onClose: () -> Unit) {
@@ -203,10 +250,17 @@ fun DraftsScreen(@Suppress("UNUSED_PARAMETER") onOpen: (Location) -> Unit, onClo
     val store = remember { DraftStore.of(context) }
     var drafts by remember { mutableStateOf<List<Draft>?>(null) }
     var confirmDelete by remember { mutableStateOf<Draft?>(null) }
-    var pending by remember { mutableStateOf(emptyList<Location>()) }
-    LaunchedEffect(Unit) {
-        pending = withContext(Dispatchers.IO) { SaveJournal.of(context).pendingLocations() }
-        drafts = withContext(Dispatchers.IO) { store.list().filterNot { it.location in pending } }
+    val journal = remember { SaveJournal.of(context) }
+    var revision by remember { mutableStateOf(0) }
+    var pending by remember { mutableStateOf(emptyList<SaveJournal.Pending>()) }
+    LaunchedEffect(revision) {
+        pending = withContext(Dispatchers.IO) {
+            journal.pendingLocations().mapNotNull { location ->
+                try { journal.pendingRow(location) } catch (_: Exception) { null }
+            }
+        }
+        val locations = pending.mapTo(hashSetOf()) { it.location }
+        drafts = withContext(Dispatchers.IO) { store.list().filterNot { it.location in locations } }
     }
     BackHandler(onBack = onClose)
     Column(Modifier.fillMaxSize().background(Fx.bg).windowInsetsPadding(WindowInsets.safeDrawing)) {
@@ -217,11 +271,9 @@ fun DraftsScreen(@Suppress("UNUSED_PARAMETER") onOpen: (Location) -> Unit, onClo
             list.isEmpty() && pending.isEmpty() -> CenterNote("No unsaved changes are waiting.")
             else -> androidx.compose.foundation.lazy.LazyColumn(Modifier.fillMaxSize()) {
                 items(pending.size) { i ->
-                    val location = pending[i]
-                    Column(Modifier.fillMaxWidth().clickable { pendingSave = location }.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                        Text("Interrupted save · ${location.name}", style = MaterialTheme.typography.bodyLarge, color = Fx.fg)
-                        Text(location.display, style = MaterialTheme.typography.bodySmall, color = Fx.muted, maxLines = 2)
-                    }
+                    val row = pending[i]
+                    PendingSaveRow(row, journal, retry = { pendingSave = row.location },
+                        recover = { selected = it }, refresh = { revision++ })
                     HorizontalDivider(color = Fx.rowLine)
                 }
                 items(list.size, key = { list[it].key }) { i ->

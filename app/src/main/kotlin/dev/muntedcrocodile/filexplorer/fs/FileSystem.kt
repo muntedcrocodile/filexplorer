@@ -6,6 +6,9 @@ import java.io.OutputStream
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 
+/** Readers exist only during the callback, on the session performing the moves. */
+typealias PublicationVerifier = (location: Location, open: () -> InputStream) -> Unit
+
 enum class EntryType(val glyph: Char) {
     DIRECTORY('d'), FILE('-'), SYMLINK('l'), FIFO('p'), SOCKET('s'), CHAR_DEVICE('c'), BLOCK_DEVICE('b'), OTHER('?')
 }
@@ -146,6 +149,9 @@ interface FileSystem {
      *
      * [verifyOriginal] runs against the moved backup before publication. Throwing
      * rejects the replacement and attempts the same no-overwrite rollback.
+     * Pass [expectedStage] from verification to reject drift before either move.
+     * [verifyPublished] and [onCommitted] must succeed before backup cleanup.
+     * Use only the supplied openers for verification. Do not retain them.
      *
      * On remote backends this checks all reported metadata at the chosen address
      * (ADR 0012). Use unique random, job-owned staging and backup names. Path-based
@@ -156,12 +162,16 @@ interface FileSystem {
         staged: Location,
         expected: Entry,
         backupName: String = ".fx-backup-${UUID.randomUUID()}",
-        verifyOriginal: (Location) -> Unit = {},
+        expectedStage: Entry? = null,
+        verifyOriginal: PublicationVerifier? = null,
+        verifyPublished: PublicationVerifier? = null,
+        onCommitted: ((Entry) -> Unit)? = null,
     ): Location {
         val dir = parent(staged) ?: throw FsException(FsError.INVALID, "Cannot replace a root")
         if (parent(expected.location) != dir) throw FsException(FsError.INVALID, "Replacement must be a sibling")
         return SiblingPublisher(capabilities(dir), ::stat, { e, name -> rename(e.location, name) },
-            { delete(it.location) }).replace(staged, expected, backupName, verifyOriginal)
+            { delete(it.location) }, open = { openInput(it) })
+            .replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, onCommitted)
     }
 
     fun setModified(location: Location, millis: Long): Boolean = false
@@ -211,6 +221,7 @@ internal class SiblingPublisher(
     private val preflight: (Entry) -> Unit = {},
     private val validateComponent: (String) -> Unit = ::validateName,
     private val moveChangesValidators: Boolean = false,
+    private val open: (Location) -> InputStream = { error("No verification reader") },
     private val restore: (Location, String, EntryType) -> Unit = { backup, name, _ -> move(stat(backup), name) },
 ) {
     private fun supported(e: Entry) {
@@ -246,7 +257,9 @@ internal class SiblingPublisher(
     }
 
     fun replace(
-        staged: Location, expected: Entry, backupName: String, verifyOriginal: (Location) -> Unit = {},
+        staged: Location, expected: Entry, backupName: String, expectedStage: Entry? = null,
+        verifyOriginal: PublicationVerifier? = null, verifyPublished: PublicationVerifier? = null,
+        onCommitted: ((Entry) -> Unit)? = null,
     ): Location {
         validateComponent(staged.name)
         validateComponent(backupName)
@@ -255,6 +268,7 @@ internal class SiblingPublisher(
         }
         supported(expected)
         val incoming = stat(staged)
+        expectedStage?.let { requireVersion(it, incoming) }
         supported(incoming)
         if (moveChangesValidators && (incoming.size == null || expected.size == null)) {
             throw FsException(FsError.UNSUPPORTED, "Cannot verify moved files without their sizes")
@@ -275,8 +289,8 @@ internal class SiblingPublisher(
             original = stat(backup)
             requireVersion(approved, original, moved = true)
             supported(original)
-            verifyOriginal(backup)
-            requireVersion(incoming, stat(staged))
+            verifyOriginal?.invoke(backup) { open(backup) }
+            requireVersion(expectedStage ?: incoming, stat(staged))
             result = move(incoming, expected.name)
         } catch (failure: Throwable) {
             try {
@@ -290,7 +304,11 @@ internal class SiblingPublisher(
             throw failure
         }
         try {
-            requireVersion(incoming, stat(result), moved = true)
+            val published = stat(result)
+            requireVersion(incoming, published, moved = true)
+            verifyPublished?.invoke(result) { open(result) }
+            if (verifyPublished != null) requireVersion(published, stat(result))
+            onCommitted?.invoke(published)
             requireVersion(original, stat(backup))
             remove(original)
         } catch (failure: Throwable) {
