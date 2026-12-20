@@ -30,6 +30,7 @@ import java.security.MessageDigest
 import java.security.PublicKey
 import java.security.Security
 import java.util.Base64
+import javax.net.SocketFactory
 
 /** SSH connection set-up shared by the SFTP backend and the SSH terminal. */
 object Ssh {
@@ -88,12 +89,13 @@ object Ssh {
     }
 
     /** Opens, verifies and authenticates an SSH connection. Throws [FsException] with a plain-language reason. */
-    fun connect(conn: Connection, creds: RemoteCredentials): SSHClient {
+    fun connect(conn: Connection, creds: RemoteCredentials, socketFactory: SocketFactory? = null): SSHClient {
         ensureCrypto()
         val verifier = Verifier(conn, creds)
         fun open(): SSHClient {
             val config = DefaultConfig().apply { keepAliveProvider = KeepAliveProvider.KEEP_ALIVE }
             val client = SSHClient(config)
+            if (socketFactory != null) client.socketFactory = socketFactory
             client.addHostKeyVerifier(verifier)
             client.connectTimeout = 15_000
             client.timeout = 0
