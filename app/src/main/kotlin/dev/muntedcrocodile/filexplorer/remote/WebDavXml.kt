@@ -3,8 +3,10 @@ package dev.muntedcrocodile.filexplorer.remote
 
 import org.w3c.dom.Element
 import org.w3c.dom.Node
+import org.xml.sax.InputSource
 import java.io.InputStream
 import java.net.URI
+import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
@@ -19,15 +21,34 @@ data class DavResource(
     val modified: Long?,
     val etag: String?,
     val contentType: String?,
+    val encodedPath: String,
 )
 
-data class DavStatus(val serverPath: String, val code: Int)
+data class DavStatus(val serverPath: String, val code: Int, val encodedPath: String = serverPath)
 
 object WebDavXml {
     const val PROPFIND_BODY = """<?xml version="1.0" encoding="utf-8"?>
 <D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/><D:getlastmodified/><D:getetag/><D:getcontenttype/></D:prop></D:propfind>"""
 
     private const val DAV = "DAV:"
+    internal const val MAX_BYTES = 4 * 1024 * 1024
+
+    // Android may reject the DOM factory's feature switches. Decode once before
+    // parsing so no alternate XML encoding can bypass the declaration check.
+    private fun parse(body: InputStream): Element {
+        val bytes = body.readNBytes(MAX_BYTES + 1)
+        require(bytes.size in 2..MAX_BYTES)
+        val encoding = when {
+            bytes[0] == 0xfe.toByte() && bytes[1] == 0xff.toByte() -> Charsets.UTF_16BE
+            bytes[0] == 0xff.toByte() && bytes[1] == 0xfe.toByte() -> Charsets.UTF_16LE
+            bytes[0] == 0.toByte() -> Charsets.UTF_16BE
+            bytes[1] == 0.toByte() -> Charsets.UTF_16LE
+            else -> Charsets.UTF_8
+        }
+        val xml = encoding.newDecoder().decode(ByteBuffer.wrap(bytes)).toString().removePrefix("\uFEFF")
+        require('\u0000' !in xml && !xml.contains("<!DOCTYPE", true) && !xml.contains("<!ENTITY", true))
+        return factory().newDocumentBuilder().parse(InputSource(xml.reader())).documentElement
+    }
 
     private fun factory(): DocumentBuilderFactory = DocumentBuilderFactory.newInstance().apply {
         isNamespaceAware = true
@@ -51,8 +72,7 @@ object WebDavXml {
 
     /** Parses a 207 Multi-Status body. [requestUrl] resolves relative hrefs. */
     fun parseMultistatus(body: InputStream, requestUrl: String, requireComplete: Boolean = false): List<DavResource> {
-        val doc = factory().newDocumentBuilder().parse(body)
-        val root = doc.documentElement
+        val root = parse(body)
         require(root.namespaceURI == DAV && root.localName == "multistatus")
         val base = URI(requestUrl)
         return children(root, "response").mapNotNull { resp ->
@@ -69,8 +89,10 @@ object WebDavXml {
             fun property(name: String) = props.firstNotNullOfOrNull { child(it, name) }
             val type = property("resourcetype") ?: throw IllegalArgumentException("Missing WebDAV resource type")
             val collection = child(type, "collection") != null
+            val resolved = resolveHref(href, base)
             DavResource(
-                serverPath = hrefToPath(href, base),
+                serverPath = trimSlash(resolved.path),
+                encodedPath = resolved.rawPath,
                 collection = collection,
                 size = property("getcontentlength")?.textContent?.trim()?.toLongOrNull(),
                 modified = property("getlastmodified")?.textContent?.trim()?.let(::parseHttpDate),
@@ -82,7 +104,7 @@ object WebDavXml {
 
     /** Mutations use response/status, distinct from the property-level successes of PROPFIND. */
     fun parseMutationStatus(body: InputStream, requestUrl: String): List<DavStatus> {
-        val root = factory().newDocumentBuilder().parse(body).documentElement
+        val root = parse(body)
         require(root.namespaceURI == DAV && root.localName == "multistatus")
         val base = URI(requestUrl)
         return children(root, "response").flatMap { response ->
@@ -91,7 +113,8 @@ object WebDavXml {
             children(response, "href").also { require(it.isNotEmpty()) }.map {
                 val href = it.textContent.trim()
                 require(href.isNotEmpty())
-                DavStatus(hrefToPath(href, base), code)
+                val resolved = resolveHref(href, base)
+                DavStatus(trimSlash(resolved.path), code, resolved.rawPath)
             }
         }.also { require(it.isNotEmpty()) }
     }
@@ -101,15 +124,32 @@ object WebDavXml {
             ?.groupValues?.get(1)?.toIntOrNull() ?: 0
 
     /** Resolves an href (absolute URL or path, percent-encoded) to a decoded server path. */
-    fun hrefToPath(href: String, base: URI): String {
-        val resolved = base.resolve(URI(encodeLoose(href)))
+    fun hrefToPath(href: String, base: URI): String = trimSlash(resolveHref(href, base).path)
+
+    private fun resolveHref(href: String, base: URI): URI {
+        val resolved = URI(base.resolve(URI(encodeLoose(href))).toASCIIString())
         fun port(uri: URI) = if (uri.port == -1 && uri.scheme.equals("https", true)) 443 else uri.port
         require(resolved.scheme.equals(base.scheme, true) && resolved.host.equals(base.host, true) &&
             port(resolved) == port(base) && resolved.userInfo == null && resolved.query == null && resolved.fragment == null)
         require(!resolved.rawPath.contains("%2f", ignoreCase = true))
         val decoded = resolved.path ?: "/"
         require(decoded.split('/').none { it == "." || it == ".." })
-        return trimSlash(decoded)
+        return resolved
+    }
+
+    private val escape = Regex("%[0-9A-Fa-f]{2}")
+    private const val UNRESERVED = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~"
+
+    /** Decoding reserved octets can change URI identity, even on the same origin. */
+    fun samePath(a: String, b: String, collection: Boolean): Boolean {
+        fun canonical(path: String): String {
+            val raw = if (collection) path.removeSuffix("/") else path
+            return escape.replace(raw) {
+                val ch = it.value.substring(1).toInt(16).toChar()
+                if (ch in UNRESERVED) ch.toString() else it.value.uppercase(Locale.ROOT)
+            }
+        }
+        return canonical(a) == canonical(b)
     }
 
     /** Some servers send unencoded spaces or other characters in hrefs; encode only what URI rejects. */

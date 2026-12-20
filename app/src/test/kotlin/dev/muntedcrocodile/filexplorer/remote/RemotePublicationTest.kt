@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.remote
 
+import com.hierynomus.msdtyp.AccessMask
+import com.hierynomus.mssmb2.SMB2CreateOptions
 import com.sun.net.httpserver.HttpServer
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import net.schmizz.sshj.sftp.FileAttributes
 import net.schmizz.sshj.sftp.FileMode
+import net.schmizz.sshj.sftp.Response.StatusCode
+import net.schmizz.sshj.sftp.SFTPException
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import org.junit.Assert.*
@@ -18,6 +22,82 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 
 class RemotePublicationTest {
+    @Test fun sftpV3FailureRequiresPositiveCollisionEvidence() {
+        val failure = SFTPException(StatusCode.FAILURE, "rename failed")
+        for (confirmed in listOf(true, false, null)) {
+            var checks = 0
+            val error = assertThrows(Exception::class.java) {
+                sftpRenameExclusive("/target", {
+                    if (++checks == 1) false else confirmed ?: throw IOException("stat failed")
+                }) { flags ->
+                    assertTrue(flags.isEmpty())
+                    throw failure
+                }
+            }
+            assertEquals(2, checks)
+            if (confirmed == true) assertEquals(FsError.EXISTS, (error as FsException).error)
+            else assertSame(failure, error)
+        }
+        val denied = SFTPException(StatusCode.PERMISSION_DENIED, "denied")
+        var checks = 0
+        assertSame(denied, assertThrows(SFTPException::class.java) {
+            sftpRenameExclusive("/target", { ++checks > 1 }) { throw denied }
+        })
+        assertEquals(1, checks)
+        assertEquals(FsError.EXISTS, assertThrows(FsException::class.java) {
+            sftpRenameExclusive("/target", { true }) { fail("occupied target") }
+        }.error)
+    }
+
+    @Test fun smbDeleteChecksAndDeletesOnOneNoFollowHandle() {
+        for (flags in listOf(0x80L, 0x10L, 0x400L, 0x410L)) {
+            var closed = false
+            var deleted = false
+            val handle = AutoCloseable { closed = true }
+            val error = runCatching {
+                deleteSmbEntry(open = { access, options ->
+                    assertTrue(AccessMask.DELETE in access)
+                    assertTrue(SMB2CreateOptions.FILE_OPEN_REPARSE_POINT in options)
+                    handle
+                }, type = {
+                    assertSame(handle, it)
+                    smbType(flags, false)
+                }, markDeleted = {
+                    assertFalse(closed)
+                    assertSame(handle, it)
+                    deleted = true
+                })
+            }.exceptionOrNull()
+            assertTrue(closed)
+            if (flags and 0x400L != 0L) {
+                assertEquals(FsError.UNSUPPORTED, (error as FsException).error)
+                assertFalse(deleted)
+            } else {
+                assertNull(error)
+                assertTrue(deleted)
+            }
+        }
+    }
+
+    @Test fun smbStageRequiresFullWriteFlushAndClose() {
+        for (failure in listOf("short", "flush", "close", "none")) {
+            val events = mutableListOf<String>()
+            val output = smbOutput("/stage", 0, 4, { _, _, _, size ->
+                events += "write"
+                if (failure == "short") 1L else size.toLong()
+            }, {
+                events += "flush"
+                if (failure == "flush") throw IOException("flush failed")
+            }, {
+                events += "close"
+                if (failure == "close") throw IOException("close failed")
+            })
+            val error = runCatching { output.use { it.write(ByteArray(4)) } }.exceptionOrNull()
+            if (failure == "none") assertNull(error) else assertTrue(error is FsException)
+            assertEquals(if (failure == "short") listOf("write", "close") else listOf("write", "flush", "close"), events)
+        }
+    }
+
     @Test fun sftpRejectsUnreportedAndSpecialTypesAndChangedHandles() {
         fun attrs(type: FileMode.Type, size: Long = 7) = FileAttributes.Builder().withType(type).withSize(size).build()
         val regular = attrs(FileMode.Type.REGULAR)
@@ -31,6 +111,19 @@ class RemotePublicationTest {
         assertThrows(FsException::class.java) { requireRegular(attrs(FileMode.Type.REGULAR, 3), regular) }
     }
 
+    @Test fun smbExplicitFlushFailureCannotBeRetriedAsSuccessfulClose() {
+        var flushes = 0
+        var closed = false
+        val output = smbOutput("/stage", 0, 4, { _, _, _, n -> n.toLong() }, {
+            if (++flushes == 1) throw IOException("flush failed")
+        }, { closed = true })
+        output.write(1)
+        assertEquals(FsError.DISCONNECTED, assertThrows(FsException::class.java) { output.flush() }.error)
+        assertThrows(FsException::class.java) { output.close() }
+        assertEquals(1, flushes)
+        assertTrue(closed)
+    }
+
     @Test fun smbRejectsDirectoriesDevicesAndReparsePoints() {
         requireSmbRegular(smbType(0x80, false))
         for (flags in listOf(0x10L, 0x40L, 0x400L, 0x410L)) {
@@ -40,6 +133,8 @@ class RemotePublicationTest {
     }
 
     @Test fun smbRejectsAlternatePathsStreamsAndDeviceAliases() {
+        validateSmbName("x".repeat(255))
+        assertEquals(FsError.INVALID, assertThrows(FsException::class.java) { validateSmbName("x".repeat(256)) }.error)
         for (name in listOf("notes\\draft", "a/b", "a:b", "a\tb", "a\u007fb", "a.", "a ", "CoN",
             "nul.txt", "AUX.", "prn", "COM1", "Lpt9.pdf", "CONIN$", "CONOUT$", "COM¹", "LPT².txt")) {
             assertEquals(name, FsError.INVALID, assertThrows(FsException::class.java) { validateSmbName(name) }.error)
@@ -113,11 +208,87 @@ class RemotePublicationTest {
         }
     }
 
-    @Test fun mutationsNeverFollowRedirects() {
-        withServer({ if (it.path == "/follow") Reply(201) else Reply(302, headers = mapOf("Location" to "/follow")) }) {
-            assertThrows(FsException::class.java) { it.createFile("/one") }
+    @Test fun mutationsNeverFollowRedirectsOrRetry503() {
+        for (response in listOf(Reply(302, headers = mapOf("Location" to "/follow")),
+            Reply(503, headers = mapOf("Retry-After" to "0")))) {
+            requests.clear()
+            withServer({ if (it.method == "PROPFIND") Reply(207, resource(it.path)) else response }) {
+                assertThrows(FsException::class.java) { it.rename("/one", "/two") }
+                assertThrows(FsException::class.java) { it.copy("/one", "/two") }
+                assertThrows(FsException::class.java) { it.delete("/one") }
+                assertThrows(FsException::class.java) { it.mkdir("/dir") }
+                assertThrows(FsException::class.java) { it.createFile("/one") }
+            }
+            assertEquals(listOf("MOVE", "COPY", "DELETE", "MKCOL", "PUT"),
+                requests.map { it.method }.filter { it != "PROPFIND" })
+            assertTrue(requests.none { it.path == "/follow" })
         }
-        assertEquals(listOf("PUT"), requests.map { it.method })
+    }
+
+    @Test fun propfindFollowsOnlyOneSameOriginAddedSlash() {
+        withServer({ req ->
+            when (req.path) {
+                "/permanent" -> Reply(301, headers = mapOf("Location" to "/permanent/"))
+                "/canonical" -> Reply(308, headers = mapOf("Location" to "/canonical/"))
+                "/other" -> Reply(301, headers = mapOf("Location" to "/elsewhere/"))
+                "/foreign" -> Reply(301, headers = mapOf("Location" to "http://127.0.0.1:1/foreign/"))
+                "/loop", "/loop/" -> Reply(308, headers = mapOf("Location" to "/loop/"))
+                else -> Reply(207, resource(req.path, true))
+            }
+        }) { session ->
+            for (path in listOf("/permanent", "/canonical")) {
+                assertEquals(EntryType.DIRECTORY, session.stat(path).type)
+            }
+            for (path in listOf("/other", "/foreign", "/loop")) {
+                assertThrows(FsException::class.java) { session.stat(path) }
+            }
+        }
+        assertTrue(requests.all { it.method == "PROPFIND" && it.headers.getFirst("Depth") == "0" })
+        assertEquals(listOf("/permanent", "/permanent/", "/canonical", "/canonical/", "/other", "/foreign",
+            "/loop", "/loop/"), requests.map { it.path })
+    }
+
+    @Test fun statRequiresExactlyOneMatchingEncodedHref() {
+        withServer({ req -> Reply(207, when (req.path) {
+            "/duplicate", "/extra" -> resource(req.path).substringBefore("</multistatus>") +
+                resource(if (req.path == "/duplicate") req.path else "/another").substringAfter("DAV:\">")
+            "/a;b" -> resource("/a%3Bb")
+            "/plain" -> resource("/plain/")
+            "/folder" -> resource("/folder/", true)
+            else -> resource("/%78")
+        }) }) { session ->
+            for (path in listOf("/duplicate", "/extra", "/a;b", "/plain")) {
+                assertThrows(FsException::class.java) { session.stat(path) }
+            }
+            assertEquals("/x", session.stat("/x").path)
+            assertEquals(EntryType.DIRECTORY, session.stat("/folder").type)
+        }
+    }
+
+    @Test fun mutationCannotConfirmAFileUsingADifferentEncodedHref() {
+        withServer({ req ->
+            val href = if (req.path == "/a;b") "/a%3bb" else "/plain/"
+            if (req.method == "PROPFIND") Reply(207, resource(req.path))
+            else Reply(207, """<multistatus xmlns="DAV:"><response><href>$href</href>
+                <status>HTTP/1.1 204 OK</status></response></multistatus>""")
+        }) { session ->
+            for (path in listOf("/a;b", "/plain")) assertThrows(FsException::class.java) { session.delete(path) }
+        }
+    }
+
+    @Test fun bothMultiStatusParsersRejectLargeBodiesAndDeclarationsBeforeDom() {
+        val base = "https://example.org/"
+        fun reject(bytes: ByteArray) {
+            assertThrows(IllegalArgumentException::class.java) { WebDavXml.parseMultistatus(bytes.inputStream(), base) }
+            assertThrows(IllegalArgumentException::class.java) { WebDavXml.parseMutationStatus(bytes.inputStream(), base) }
+        }
+        reject(ByteArray(WebDavXml.MAX_BYTES + 1) { ' '.code.toByte() })
+        for (encoding in listOf(Charsets.UTF_8, Charsets.UTF_16, Charsets.UTF_16LE, Charsets.UTF_16BE)) {
+            for (prefix in listOf("<!DOCTYPE multistatus>", "<!ENTITY e 'test'>")) {
+                reject((prefix + mixed).toByteArray(encoding))
+            }
+            assertEquals(2, WebDavXml.parseMutationStatus(mixed.toByteArray(encoding).inputStream(), base).size)
+        }
     }
 
     @Test fun deletionUsesValidatorsAndFailsOnPartialResult() {
@@ -147,7 +318,7 @@ class RemotePublicationTest {
             when {
                 request.method == "MOVE" -> Reply(201)
                 request.path == "/conflict" -> Reply(409)
-                request.path == "/folder" -> Reply(207, resource(request.path, collection = true))
+                request.path.trimEnd('/') == "/folder" -> Reply(207, resource(request.path, collection = true))
                 else -> Reply(404)
             }
         }) { session ->
@@ -200,7 +371,7 @@ class RemotePublicationTest {
                     Reply(201)
                 }
                 "PROPFIND" -> {
-                    if (request.headers.getFirst("Depth") == "1") childPresent = true
+                    if (request.path == privatePath) childPresent = true
                     Reply(207, resource(request.path, collection = true))
                 }
                 "DELETE" -> {
@@ -210,12 +381,14 @@ class RemotePublicationTest {
                 else -> Reply(400)
             }
         }) { it.delete("/folder") }
-        assertTrue(privatePath.startsWith("/.fx-delete-"))
-        assertEquals(listOf("PROPFIND", "MOVE", "PROPFIND", "DELETE"), requests.map { it.method })
-        assertEquals("F", requests[1].headers.getFirst("Overwrite"))
-        assertEquals(privatePath, requests[2].path)
+        assertTrue(privatePath.startsWith("/.folder.filexplorer-delete-"))
+        assertEquals(listOf("PROPFIND", "PROPFIND", "MOVE", "PROPFIND", "DELETE"), requests.map { it.method })
+        assertEquals("1", requests[1].headers.getFirst("Depth"))
+        assertEquals("/folder/", requests[1].path)
+        assertEquals("F", requests[2].headers.getFirst("Overwrite"))
         assertEquals(privatePath, requests[3].path)
-        assertEquals("([$tag])", requests[3].headers.getFirst("If"))
+        assertEquals(privatePath, requests[4].path)
+        assertEquals("([$tag])", requests[4].headers.getFirst("If"))
         assertTrue(childPresent)
     }
 
@@ -224,15 +397,26 @@ class RemotePublicationTest {
             if (request.method == "MOVE") Reply(201) else {
                 val listing = resource(request.path, true)
                 val child = resource(request.path + "new").substringAfter("DAV:\">").substringBefore("</multistatus>")
-                Reply(207, if (request.headers.getFirst("Depth") == "1")
+                Reply(207, if (request.path.startsWith("/.folder."))
                     listing.replace("</multistatus>", child + "</multistatus>") else listing)
             }
         }) { session ->
             assertEquals(FsError.NOT_EMPTY, assertThrows(FsException::class.java) { session.delete("/folder") }.error)
         }
-        assertEquals(listOf("PROPFIND", "MOVE", "PROPFIND", "MOVE"), requests.map { it.method })
+        assertEquals(listOf("PROPFIND", "PROPFIND", "MOVE", "PROPFIND", "MOVE"), requests.map { it.method })
         assertEquals("F", requests.last().headers.getFirst("Overwrite"))
         assertTrue(requests.last().headers.getFirst("Destination").endsWith("/folder/"))
+    }
+
+    @Test fun nonEmptyPublicFolderIsNeverMoved() {
+        withServer({ request ->
+            val listing = resource(request.path, true)
+            Reply(207, if (request.headers.getFirst("Depth") == "1") listing.substringBefore("</multistatus>") +
+                resource("/folder/new").substringAfter("DAV:\">") else listing)
+        }) { session ->
+            assertEquals(FsError.NOT_EMPTY, assertThrows(FsException::class.java) { session.delete("/folder") }.error)
+        }
+        assertEquals(listOf("PROPFIND", "PROPFIND"), requests.map { it.method })
     }
 
     @Test fun incompleteListingNeverTriggersDelete() {
@@ -244,7 +428,7 @@ class RemotePublicationTest {
                 else -> Reply(207, resource(request.path, true))
             }
         }) { session -> assertThrows(FsException::class.java) { session.delete("/folder") } }
-        assertEquals(listOf("PROPFIND", "MOVE", "PROPFIND", "MOVE"), requests.map { it.method })
+        assertEquals(listOf("PROPFIND", "PROPFIND"), requests.map { it.method })
     }
 
     @Test fun failedCollectionDeleteAndRestoreReportsPrivateName() {
@@ -263,10 +447,11 @@ class RemotePublicationTest {
         assertEquals("F", requests.last().headers.getFirst("Overwrite"))
     }
 
-    @Test fun moveIsConditionalAndRefusesCollision() {
+    @Test fun conditionalMoveDoesNotAssume412IsACollision() {
         withServer({ if (it.method == "PROPFIND") Reply(207, resource("/stage")) else Reply(412) }) {
             val error = assertThrows(FsException::class.java) { it.publishNoReplace("/stage", "/target", tag) }
-            assertEquals(FsError.EXISTS, error.error)
+            assertEquals(FsError.IO, error.error)
+            assertTrue(error.message!!.contains("condition failed"))
         }
         val headers = requests.single { it.method == "MOVE" }.headers
         assertEquals("F", headers.getFirst("Overwrite"))
@@ -321,12 +506,40 @@ class RemotePublicationTest {
         }
     }
 
-    @Test fun moveAccepts204AndBindsTheCurrentEtag() {
-        withServer({ if (it.method == "PROPFIND") Reply(207, resource(it.path)) else Reply(204) }) {
-            assertTrue(it.moveChangesValidators)
-            it.publishNoReplace("/stage", "/new", tag)
+    @Test fun conditionalMoveReportsConfirmedCollision() {
+        withServer({ if (it.method == "PROPFIND") Reply(207, resource(it.path)) else Reply(412) }) {
+            val error = assertThrows(FsException::class.java) { it.publishNoReplace("/stage", "/new", tag) }
+            assertEquals(FsError.EXISTS, error.error)
         }
-        assertEquals(tag, requests.last().headers.getFirst("If-Match"))
+    }
+
+    @Test fun exclusiveMutationRequires201() {
+        for (code in listOf(200, 204)) {
+            withServer({ if (it.method == "PROPFIND") Reply(207, resource(it.path)) else Reply(code) }) {
+                assertTrue(it.moveChangesValidators)
+                val error = assertThrows(FsException::class.java) { it.publishNoReplace("/stage", "/new", tag) }
+                assertEquals(FsError.IO, error.error)
+                assertTrue(error.message!!.contains("/stage") && error.message!!.contains("/new"))
+                assertEquals(tag, requests.last().headers.getFirst("If-Match"))
+                val put = assertThrows(FsException::class.java) { it.createFile("/stage") }
+                assertEquals(FsError.IO, put.error)
+                assertTrue(put.message!!.contains("/stage"))
+            }
+        }
+    }
+
+    @Test fun fullResponseToRangeMustMatchKnownLengthIncludingChunkedRemainder() {
+        withServer({ req ->
+            if (req.method == "PROPFIND") Reply(207, resource(req.path))
+            else Reply(200, req.path.substringAfterLast('/'), chunked = req.path.startsWith("/chunk/"))
+        }) { session ->
+            for (body in listOf("0123", "012345")) {
+                assertThrows(FsException::class.java) { session.openInput("/fixed/$body", 2).close() }
+                assertThrows(FsException::class.java) { session.openInput("/chunk/$body", 2).use { it.readBytes() } }
+            }
+            assertThrows(FsException::class.java) { session.openInput("/chunk/012345", 5).use { it.read() } }
+            assertEquals("234", session.openInput("/chunk/01234", 2).use { String(it.readBytes()) })
+        }
     }
 
     @Test fun validatesRangesAndRefusesEofDuringFallbackSkip() {
