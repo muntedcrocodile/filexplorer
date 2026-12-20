@@ -8,46 +8,50 @@ Android views. Typing goes straight to the program; there is no command field.
 
 | Piece | Where | Notes |
 |---|---|---|
-| `Pty` + `src/main/cpp/pty.c` | `:terminal` | `spawn` forks a session leader with the PTY as controlling tty. Optional side channel: fd 3 = app→shell pipe, fd 4 = shell→app pipe. Other fds closed (`close_range`). |
+| `Pty` + `src/main/cpp/pty.c` | `:terminal` | A per-tab child subreaper starts the shell as a session leader with a controlling PTY. It enumerates inherited fds in `/proc/self/fd`. Only stdio and optional fds 3/4 reach the program. A close-on-exec pipe reports setup failures including `chdir` and `execve`. |
 | `TerminalTransport` | `:terminal` | Transport-agnostic byte stream (`start/write/resize/close`), so an SSH channel can plug in later. |
-| `LocalPtyTransport` | `:terminal` | Reader, queued writer and waiter threads. All blocking IO polls a self-pipe so descriptors are only closed after their threads stop. `close()` = SIGHUP, SIGKILL after 3 s. |
-| `TerminalSession` | `:terminal` | Emulator + scrollback. Output is fed into the emulator **on the main thread** (bounded queue with back-pressure, 12 ms slices); rendering and key encoding read emulator state on the same thread, so no locking. Re-attachable to a new transport (restart keeps the screen). Programs may write the clipboard (OSC 52) but never read it. |
-| `TerminalView` | `:terminal` | Renderer, pinch-zoom font (persisted), drag/fling/wheel scrollback (wheel/arrow events for full-screen programs), long-press selection + floating Copy/Paste/Select all, Ctrl+Shift+C/V, Shift+Insert. IME: committed text is sent and the editor emptied (never duplicated); composition stays local, drawn underlined at the cursor. Hardware keys via Termux `KeyHandler` (Ctrl, left Alt = Meta, right Alt = AltGr, dead keys). |
+| `LocalPtyTransport` | `:terminal` | A worker waits up to 5 s for exec. Close wakes I/O, discards queued input and closes the master after I/O stops, independently of reaping. Cancellation or app pipe loss triggers HUP, then KILL after 500 ms for surviving children, including adopted jobs in other groups. |
+| `TerminalSession` | `:terminal` | Emulator + scrollback. Output is fed into the emulator **on the main thread** (bounded queue with back-pressure, 12 ms slices); rendering and key encoding read emulator state on the same thread, so no locking. Re-attachable to a new transport (restart preserves normal scrollback and starts a fresh emulator). Programs may write the clipboard (OSC 52) but never read it. |
+| `TerminalView` | `:terminal` | Renderer, pinch-zoom font (persisted), drag/fling/wheel scrollback (wheel/arrow events for full-screen programs), long-press selection + floating Copy/Paste/Select all, Ctrl+Shift+C/V, Shift+Insert. IME: committed text is sent and the editor emptied (never duplicated); uncommitted composition stays hidden and is cancelled on focus loss, detach or a new binding. Hardware keys via Termux `KeyHandler` (Ctrl, left Alt = Meta, right Alt = AltGr, dead keys). |
 | `ExtraKeysView`, `ModifierLatch` | `:terminal` | Two rows: `ESC / - HOME ↑ END PGUP` / `TAB CTRL ALT ← ↓ → PGDN`. Non-focusable keys (focus and IME stay on the terminal). CTRL/ALT: tap = next key, long press = lock. Arrows/pages repeat. Encoded for the current cursor/keypad mode. |
 | `ShellProtocol`, `ZshIntegration`, `assets/filexplorer-terminal/zshrc` | `:terminal` | Directory sync, below. |
 | `ShellSession`, `TerminalRegistry`, `TerminalService`, `TerminalPane` | `:app`, package `dev.muntedcrocodile.filexplorer.terminal` | Process-level session ownership, foreground service, Compose entry point. |
 
 ## Directory synchronisation
 
-The app never types into the terminal. The zshrc (copied to `$ZDOTDIR/.zshrc` on every
-launch) talks over the fd 3/4 pipes using NUL-framed records (`ShellProtocol`):
+Directory changes never inject keystrokes. The app copies the shipped zshrc to
+`$ZDOTDIR/.zshrc` at launch. The two pipes use NUL-framed records (`ShellProtocol`).
 
-* It reopens fds 3/4 close-on-exec through `/proc/self/fd` (`sysopen -o cloexec`), so
-  commands run from the shell do not inherit them (falls back to the raw fds if not
-  permitted).
-* `chpwd`/`precmd` report `cwd <path>`; `ready 1` at startup; `idle`/`busy` around commands.
-* `zle -F -w` handles `cd <id> <path>` only while ZLE is active, and applies it with
-  `builtin cd` only at the primary prompt (`$CONTEXT == start`) with an empty command
-  line; otherwise it stays queued (re-checked in `zle-line-init`/`zle-line-pre-redraw`).
-  Results: `cdok`, `cderr` (missing/notdir/denied/failed), `cdskip` (superseded by a newer
-  request or by the user's own `cd`). All waiting records are drained first, so only the
-  newest request runs.
+* The shell reopens fd 3 (requests) and fd 4 (reports) with `sysopen -o cloexec`
+  through `/proc/self/fd`, then closes both original descriptors unconditionally.
+  Only successful setup of both private ends and the ZLE watcher enables
+  `ready 1`. EOF or an unsupported version disables sync and clears pending
+  requests. Shell startup and optional sync readiness are separate.
+* The primary shell reports `cwd <path>` from `chpwd` and `precmd`, plus
+  `idle` and `busy` around commands. Subshells cannot report directory changes.
+* A single writer orders accepted typing and requests. The input queue holds
+  up to 256 KiB and 2,048 entries. A full queue rejects the new submission
+  with a visible warning. One queued directory request can be replaced, with
+  the replacement placed after preceding input. A request must fit a single
+  atomic Linux pipe write (4,096 bytes). Failed writes report an error.
+* `zle -F -w` reads `cd <id> <path>` and drains superseded records. Only the
+  idle primary prompt with empty `BUFFER` and `PREBUFFER`, zero tty `PENDING`
+  and zero `KEYS_QUEUED_COUNT` can apply `builtin cd`. Line-init and pre-redraw
+  recheck deferred requests. Results are `cdok`, `cderr` or `cdskip` (superseded
+  or cancelled by the user's own directory change).
 
-Host proof (the Android binary cannot run on the build host):
+On Linux, `PtyHostTest` builds the production JNI bridge with the host C compiler
+and runs it in a bounded JVM. `ZshIntegrationAssetTest` runs the PTY protocol
+suite with `FX_HOST_ZSH` or an installed `/usr/bin/zsh`. For the packaged module
+selection, build host zsh 5.9.2 with the same static modules as shell-runtime.
 
 ```bash
-# build a host zsh 5.9.2 with the same static module list as shell-runtime, then:
 python3 terminal/tools/zsh_sync_host_test.py --zsh /path/to/host/zsh
-FX_HOST_ZSH=/path/to/host/zsh ./gradlew :terminal:testDebugUnitTest   # adds `zsh -n`
+FX_HOST_ZSH=/path/to/host/zsh ./gradlew :terminal:testDebugUnitTest --tests '*ZshIntegrationAssetTest'
 ```
 
-It runs the shipped zshrc on a real PTY with the same pipe layout and checks: startup
-report without errors, odd path bytes (tabs, newlines, quotes, `$()`), missing/not-dir
-errors, a foreground `cat` keeps receiving input while a request waits (and nothing is
-injected), `read -s` hidden input is not echoed while a request waits, half-typed lines
-defer the request, supersession, the user's own `cd` dropping a stale request, no fd
-3/4 leakage into commands with tty stdio, job control, basic completion, and a closed
-request pipe.
+Android policy, job cleanup on force-stop and vendor kernel behaviour require
+device checks. User-space deadlines cannot recover an uninterruptible kernel call.
 
 ## Shell environment
 

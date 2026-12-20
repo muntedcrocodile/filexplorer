@@ -16,6 +16,13 @@ class TerminalKeysTest {
         assertEquals("\r", TerminalKeys.encodeCodePoint(cp('\n'), false, false))
     }
 
+    @Test fun ctrlJStaysDistinctFromEnterAndCtrlM() {
+        assertEquals("\n", TerminalKeys.encodeCodePoint(cp('j'), true, false))
+        assertEquals("\u001b\n", TerminalKeys.encodeCodePoint(cp('J'), true, true))
+        assertEquals("\r", TerminalKeys.encodeCodePoint(cp('m'), true, false))
+        assertEquals("\r", TerminalKeys.encodeCodePoint(cp('\n'), true, false))
+    }
+
     @Test fun ctrlLettersBecomeControlCharacters() {
         assertEquals("\u0003", TerminalKeys.encodeCodePoint(cp('c'), ctrl = true, alt = false))
         assertEquals("\u0003", TerminalKeys.encodeCodePoint(cp('C'), ctrl = true, alt = false))

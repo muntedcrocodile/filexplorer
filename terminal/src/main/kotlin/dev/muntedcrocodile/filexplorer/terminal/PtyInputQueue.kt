@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.terminal
+
+/**
+ * One order for PTY input and managed requests. A replacement goes at the tail,
+ * after intervening keystrokes. Refuse a whole new submission on overload.
+ */
+internal class PtyInputQueue(private val capacity: Int = 256 * 1024) {
+    class Entry(val data: ByteArray, val requestId: Long? = null)
+
+    private val lock = Object()
+    private val entries = ArrayDeque<Entry>()
+    private var bytes = 0
+    private var request: Entry? = null
+    private var closed = false
+
+    fun input(data: ByteArray, offset: Int, size: Int): Boolean = synchronized(lock) {
+        if (closed) return true
+        if (size > capacity - bytes || entries.size >= 2048) return false
+        entries.addLast(Entry(data.copyOfRange(offset, offset + size)))
+        bytes += size
+        lock.notifyAll()
+        true
+    }
+
+    fun request(id: Long, record: ByteArray): Boolean = synchronized(lock) {
+        // Linux PIPE_BUF. A nonblocking write is all-or-nothing, so a stalled
+        // sync pipe cannot split a record or block input to a foreground job.
+        if (closed || record.size > 4096) return false
+        request?.let { entries.remove(it) }
+        request = Entry(record, id).also { entries.addLast(it) }
+        lock.notifyAll()
+        true
+    }
+
+    fun take(): Entry? = synchronized(lock) {
+        while (!closed && entries.isEmpty()) lock.wait()
+        val next = entries.removeFirstOrNull() ?: return null
+        if (next === request) request = null else bytes -= next.data.size
+        next
+    }
+
+    fun close() = synchronized(lock) {
+        closed = true
+        entries.clear()
+        request = null
+        bytes = 0
+        lock.notifyAll()
+    }
+}

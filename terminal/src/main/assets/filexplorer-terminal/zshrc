@@ -25,6 +25,15 @@ _fx_title() { print -Pn '\e]0;%~\a' }
 typeset -ga precmd_functions chpwd_functions preexec_functions
 precmd_functions+=(_fx_title)
 
+# PROMPT_SP prints a reverse-video % followed by a full row of spaces. There is
+# no previous command on launch, and reflow during the first layout can expose it.
+unsetopt prompt_sp
+_fx_restore_sp() {
+  setopt prompt_sp
+  preexec_functions=(${preexec_functions:#_fx_restore_sp})
+}
+preexec_functions+=(_fx_restore_sp)
+
 # ---------------------------------------------------------------- directory sync
 # The app passes two pipes: fd 3 (requests from the app) and fd 4 (reports to the app),
 # framed as NUL-terminated fields with an empty field ending each record. Requests are
@@ -34,17 +43,18 @@ if [[ ${FILEXPLORER_SYNC-} == 1 && -o interactive ]]; then
   typeset -gi _fx_in=-1 _fx_out=-1 _fx_applying=0
   typeset -g _fx_cwd= _fx_pid= _fx_ppath=
 
-  # Reopen the inherited pipes close-on-exec so programs run from the shell do not
-  # inherit them. If /proc reopening is not permitted, keep using the raw descriptors.
-  if sysopen -r -o cloexec -u _fx_in /proc/self/fd/3 2>/dev/null; then exec 3<&-; else _fx_in=3; fi
-  if sysopen -w -o cloexec -u _fx_out /proc/self/fd/4 2>/dev/null; then exec 4>&-; else _fx_out=4; fi
+  # Never pass raw inheritable endpoints to personal settings or commands.
+  sysopen -r -o cloexec -u _fx_in /proc/self/fd/3 2>/dev/null || _fx_in=-1
+  sysopen -w -o cloexec -u _fx_out /proc/self/fd/4 2>/dev/null || _fx_out=-1
+  exec 3<&-
 
   _fx_send() {
-    (( _fx_out >= 0 )) || return 0
+    (( ! ZSH_SUBSHELL && _fx_out >= 0 )) || return 0
     print -rN -u $_fx_out -- "$@" '' 2>/dev/null || _fx_out=-1
   }
 
   _fx_report_cwd() {
+    (( ! ZSH_SUBSHELL )) || return 0
     [[ $PWD != "$_fx_cwd" ]] || return 0
     _fx_cwd=$PWD
     _fx_send cwd "$PWD"
@@ -60,6 +70,9 @@ if [[ ${FILEXPLORER_SYNC-} == 1 && -o interactive ]]; then
     # Safe boundary: editing the primary prompt with an empty command line. A running
     # program, a continuation line, vared/select or a half-typed command all wait.
     [[ $CONTEXT == start && -z $BUFFER && -z $PREBUFFER ]] || return 0
+    # A command or bracketed paste typed during a foreground job can still
+    # be in the tty or ZLE's key queue at line-init.
+    (( ! ZSH_SUBSHELL && PENDING == 0 && KEYS_QUEUED_COUNT == 0 )) || return 0
     local id=$_fx_pid target=$_fx_ppath reason
     _fx_pid= _fx_ppath=
     _fx_applying=1
@@ -122,17 +135,25 @@ if [[ ${FILEXPLORER_SYNC-} == 1 && -o interactive ]]; then
   _fx_precmd() { _fx_report_cwd; _fx_send idle }
   _fx_preexec() { _fx_send busy }
 
-  chpwd_functions+=(_fx_report_cwd)
-  precmd_functions+=(_fx_precmd)
-  preexec_functions+=(_fx_preexec)
-  zle -N zle-line-init _fx_line_hook
-  zle -N zle-line-pre-redraw _fx_line_hook
-  if (( _fx_in >= 0 )); then
-    zle -N _fx_on_request
-    zle -F -w $_fx_in _fx_on_request
+  if (( _fx_in >= 0 && _fx_out >= 0 )) &&
+     zle -N _fx_on_request && zle -F -w $_fx_in _fx_on_request; then
+    exec 4>&-
+    chpwd_functions+=(_fx_report_cwd)
+    precmd_functions+=(_fx_precmd)
+    preexec_functions+=(_fx_preexec)
+    zle -N zle-line-init _fx_line_hook
+    zle -N zle-line-pre-redraw _fx_line_hook
+    _fx_send ready 1
+    _fx_report_cwd
+  else
+    # EOF before ready explicitly disables sync in the app.
+    if (( _fx_in >= 0 )); then exec {_fx_in}<&-; fi
+    if (( _fx_out >= 0 )); then exec {_fx_out}>&-; fi
+    _fx_in=-1 _fx_out=-1
+    # Report EOF is the failure notification. Publish it last, once all
+    # request readers and any private report writer have been released.
+    exec 4>&-
   fi
-  _fx_send ready 1
-  _fx_report_cwd
 fi
 unset FILEXPLORER_SYNC
 

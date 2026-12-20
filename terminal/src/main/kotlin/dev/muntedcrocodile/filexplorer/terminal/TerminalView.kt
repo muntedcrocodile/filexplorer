@@ -5,10 +5,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.Typeface
-import android.text.Editable
 import android.text.InputType
 import android.text.Selection
 import android.util.AttributeSet
@@ -64,7 +62,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         set(value) {
             if (field == value) return
             field = value
-            inputMethodManager.restartInput(this)
+            resetInput()
         }
 
     private val inputMethodManager get() = context.getSystemService(InputMethodManager::class.java)
@@ -91,13 +89,23 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     private var actionMode: ActionMode? = null
 
     private var inputConnection: TerminalInputConnection? = null
-    private val composingPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private fun resetInput(restart: Boolean = true) {
+        inputConnection?.cancel()
+        combiningAccent = 0
+        if (restart && isAttachedToWindow && hasFocus()) inputMethodManager.restartInput(this)
+    }
 
     private val listener = object : TerminalSession.Listener {
         override fun onScreenUpdated() = this@TerminalView.onScreenUpdated()
         override fun onCopyToClipboard(text: String) = copyToClipboard(text)
-        override fun onExit(code: Int) = invalidate()
-        override fun onStarted() { topRow = 0; invalidate() }
+        override fun onExit(code: Int) { resetInput(false); invalidate() }
+        override fun onStarted() {
+            resetInput()
+            modifiers?.clear()
+            clearSelection()
+            topRow = 0
+            invalidate()
+        }
     }
 
     init {
@@ -113,6 +121,8 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         if (session === newSession) return
         if (isAttachedToWindow) session?.removeListener(listener)
         session = newSession
+        modifiers?.clear()
+        resetInput()
         topRow = 0
         clearSelection()
         if (isAttachedToWindow) newSession.addListener(listener)
@@ -129,6 +139,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     override fun onDetachedFromWindow() {
         // Sessions outlive views (and activities): never leave a listener behind.
         session?.removeListener(listener)
+        resetInput(false)
         actionMode?.finish()
         super.onDetachedFromWindow()
     }
@@ -190,25 +201,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         val sel = selectionBounds()
         if (sel != null) renderer.render(emu, canvas, topRow, sel[1], sel[3], sel[0], sel[2])
         else renderer.render(emu, canvas, topRow, -1, -1, -1, -1)
-        drawComposing(canvas, emu)
         canvas.restore()
-    }
-
-    /** Draws uncommitted IME composition at the cursor, underlined; it is not sent until committed. */
-    private fun drawComposing(canvas: Canvas, emu: TerminalEmulator) {
-        val text = inputConnection?.composingText() ?: return
-        if (text.isEmpty()) return
-        composingPaint.typeface = Typeface.MONOSPACE
-        composingPaint.textSize = textSizePx.toFloat()
-        val x = emu.cursorCol * renderer.fontWidth
-        val rowTop = (emu.cursorRow - topRow) * renderer.fontLineSpacing.toFloat()
-        val w = composingPaint.measureText(text)
-        composingPaint.color = TerminalTheme.PANEL2
-        canvas.drawRect(x, rowTop, x + w, rowTop + renderer.fontLineSpacing, composingPaint)
-        composingPaint.color = TerminalTheme.FG
-        canvas.drawText(text, x, rowTop + renderer.fontLineSpacing - composingPaint.descent(), composingPaint)
-        composingPaint.color = TerminalTheme.FOCUS
-        canvas.drawRect(x, rowTop + renderer.fontLineSpacing - 2 * density, x + w, rowTop + renderer.fontLineSpacing, composingPaint)
     }
 
     // ------------------------------------------------------------------ touch
@@ -498,12 +491,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     /** Sends an extra-strip key, applying and clearing the latched modifiers. */
     fun sendExtraKey(key: TerminalKeys.Extra) {
         val emu = emulator ?: return
-        val ic = inputConnection
-        if (!ic?.composingText().isNullOrEmpty()) {
-            // Commit what is being composed first, then resynchronise the IME.
-            ic?.finishComposingText()
-            inputMethodManager.restartInput(this)
-        }
+        if (inputConnection?.hasComposition() == true) resetInput()
         val (ctrl, alt) = modifiers?.consume() ?: (false to false)
         TerminalKeys.encodeExtra(key, ctrl, alt, emu.isCursorKeysApplicationMode, emu.isKeypadApplicationMode)
             ?.let { sendInput(it) }
@@ -550,53 +538,48 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
             EditorInfo.IME_ACTION_NONE
         outAttrs.initialSelStart = 0
         outAttrs.initialSelEnd = 0
+        resetInput(false)
         return TerminalInputConnection().also { inputConnection = it }
     }
 
-    /**
-     * Committed text goes straight to the program and the editor buffer is emptied, so
-     * nothing is sent twice; composing text stays local (drawn at the cursor) until the
-     * IME commits or finishes it. Deletions beyond the local buffer become DEL keys.
-     */
+    // Each connection belongs to one binding and one transport generation.
+    // Never draw candidates locally: the peer may have disabled tty echo.
     private inner class TerminalInputConnection : BaseInputConnection(this@TerminalView, true) {
-        fun composingText(): String? {
-            val e = editable ?: return null
-            val start = getComposingSpanStart(e)
-            val end = getComposingSpanEnd(e)
-            if (start < 0 || end <= start) return null
-            return e.subSequence(start, end).toString()
-        }
+        private val generation = emulator
+        private fun active() = inputConnection === this && generation === emulator &&
+            isAttachedToWindow && hasFocus() && hasWindowFocus() && session?.isRunning == true
 
-        private fun flush() {
-            val e: Editable = editable ?: return
-            if (getComposingSpanStart(e) >= 0) return // still composing: keep it local
-            if (e.isEmpty()) return
-            val text = e.toString()
-            e.clear()
-            sendCommittedText(text)
+        fun hasComposition() = editable?.isNotEmpty() == true
+
+        fun cancel() {
+            if (inputConnection === this) inputConnection = null
+            editable?.clear()
+            super.finishComposingText()
         }
 
         override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
-            super.commitText(text, newCursorPosition)
-            flush()
-            invalidate()
+            if (!active()) return false
+            super.finishComposingText()
+            editable?.clear()
+            if (text != null) sendCommittedText(text)
             return true
         }
 
-        override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
-            super.setComposingText(text, newCursorPosition)
-            invalidate()
-            return true
-        }
+        override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean =
+            active() && super.setComposingText(text, newCursorPosition)
 
         override fun finishComposingText(): Boolean {
-            super.finishComposingText()
-            flush()
-            invalidate()
-            return true
+            if (!active()) return false
+            editable?.clear()
+            return super.finishComposingText()
         }
 
+        // BaseInputConnection would queue this event for delivery to a future binding.
+        override fun sendKeyEvent(event: KeyEvent): Boolean =
+            active() && this@TerminalView.dispatchKeyEvent(event)
+
         override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+            if (!active()) return false
             val e = editable
             val local = if (e == null) 0 else min(beforeLength, max(0, Selection.getSelectionStart(e)))
             if (local > 0) super.deleteSurroundingText(local, 0)
@@ -606,6 +589,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         }
 
         override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+            if (!active()) return false
             val e = editable
             val cursor = if (e == null) 0 else max(0, Selection.getSelectionStart(e))
             val localCodePoints = if (e == null) 0 else Character.codePointCount(e, 0, cursor)
@@ -617,15 +601,15 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         }
 
         override fun performEditorAction(actionCode: Int): Boolean {
-            flush()
+            if (!active()) return false
+            finishComposingText()
             sendInput("\r")
             return true
         }
 
         override fun closeConnection() {
-            finishComposingText()
+            cancel()
             super.closeConnection()
-            if (inputConnection === this) inputConnection = null
         }
     }
 
@@ -688,7 +672,12 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
 
     override fun onFocusChanged(gainFocus: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
         super.onFocusChanged(gainFocus, direction, previouslyFocusedRect)
-        if (!gainFocus) combiningAccent = 0
+        if (!gainFocus) resetInput(false)
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        resetInput(restart = hasWindowFocus)
     }
 
     private companion object {

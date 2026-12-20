@@ -11,7 +11,7 @@ import org.junit.Test
 
 /**
  * Static checks of the shipped zshrc. The end-to-end behaviour is exercised against a
- * real zsh by terminal/tools/zsh_sync_host_test.py; set FX_HOST_ZSH to also syntax-check here.
+ * real zsh by terminal/tools/zsh_sync_host_test.py; FX_HOST_ZSH selects a specific host binary.
  */
 class ZshIntegrationAssetTest {
     private val asset = File("src/main/assets/" + ZshIntegration.ZSHRC_ASSET)
@@ -35,11 +35,18 @@ class ZshIntegrationAssetTest {
         assertTrue(text.contains("SAVEHIST=0"))
     }
 
-    @Test fun hostZshSyntaxCheck() {
-        val zsh = System.getenv("FX_HOST_ZSH")
-        assumeTrue("FX_HOST_ZSH not set", !zsh.isNullOrEmpty())
-        val p = ProcessBuilder(zsh, "-n", asset.absolutePath).redirectErrorStream(true).start()
-        assertTrue(p.waitFor(30, TimeUnit.SECONDS))
-        assertEquals(p.inputStream.bufferedReader().readText(), 0, p.exitValue())
+    @Test fun hostZshProtocol() {
+        val zsh = System.getenv("FX_HOST_ZSH") ?: "/usr/bin/zsh"
+        assumeTrue("host zsh unavailable", File(zsh).canExecute())
+        val log = File.createTempFile("fx-zsh", ".log")
+        val p = ProcessBuilder("python3", "tools/zsh_sync_host_test.py", "--zsh", zsh)
+            .redirectErrorStream(true).redirectOutput(log).start()
+        try {
+            assertTrue("zsh protocol timeout", p.waitFor(150, TimeUnit.SECONDS))
+            assertEquals(log.readText(), 0, p.exitValue())
+        } finally {
+            if (p.isAlive) p.destroyForcibly()
+            log.delete()
+        }
     }
 }
