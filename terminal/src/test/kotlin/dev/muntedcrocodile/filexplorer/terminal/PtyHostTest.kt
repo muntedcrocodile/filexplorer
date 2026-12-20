@@ -13,13 +13,13 @@ import org.junit.Test
 /** Run the production JNI entry points in a disposable JVM with an outer deadline. */
 class PtyHostTest {
     @Test fun hiddenChildrenGetIndependentGraceAndThrottledDiscoveryAlongsideStuckJobs() {
-        assumeTrue(File("/proc/self/fd").isDirectory)
+        assumeTrue(File("/proc/thread-self/children").canRead())
         val dir = Files.createTempDirectory("fx-guardian").toFile()
         val jdk = File(checkNotNull(System.getProperty("java.home")))
         try {
             runProbe(dir, 60, "cc", "-Wall", "-Wextra", "-Werror",
                 "-I$jdk/include", "-I$jdk/include/linux", "src/test/cpp/guardian_test.c",
-                "-Wl,--wrap=open,--wrap=waitid,--wrap=kill,--wrap=clock_gettime,--wrap=poll",
+                "-Wl,--wrap=open,--wrap=syscall,--wrap=waitpid,--wrap=waitid,--wrap=kill,--wrap=clock_gettime,--wrap=poll",
                 "-o", "$dir/guardian_test")
             runProbe(dir, 30, "$dir/guardian_test")
         } finally {
@@ -28,6 +28,7 @@ class PtyHostTest {
     }
 
     @Test fun nativeStartupResizeCancellationAndReaping() {
+        assumeTrue(File("/proc/thread-self/children").canRead())
         assumeTrue(File("/dev/ptmx").exists() && File("/proc/self/fd").isDirectory)
         val dir = Files.createTempDirectory("fx-pty").toFile()
         val jdk = File(checkNotNull(System.getProperty("java.home")))

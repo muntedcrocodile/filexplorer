@@ -139,52 +139,69 @@ static void escalate(int64_t now) {
     }
 }
 
-/* This is our own task's child list. Unlike /proc listings it doesn't
- * require ptrace access to adopted jobs (e.g. non-dumpable processes). */
-static int signal_children(void) {
-    int fd = open("/proc/thread-self/children", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return -1; // optional CONFIG_PROC_CHILDREN
-    int id = 0;
-    char buf[1024];
-    for (;;) {
-        ssize_t n = read(fd, buf, sizeof(buf));
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) {
-            close(fd);
-            if (n == 0) begin_grace(id);
-            return n < 0 ? -1 : 0;
-        }
-        for (ssize_t i = 0; i < n; i++) {
-            if (buf[i] >= '0' && buf[i] <= '9') id = id * 10 + (buf[i] - '0');
-            else { begin_grace(id); id = 0; }
+/* At shutdown consume at most one read per round. A PID plus its
+ * separator takes at least two bytes, a getdents64 record at least 24.
+ * The open fd holds the position; partial decimal PIDs span reads. */
+#define LIST_BATCH 128
+struct listing { int fd, task, partial; };
+
+static int read_children(struct listing *list) {
+    char buf[2 * LIST_BATCH];
+    ssize_t n = read(list->fd, buf, sizeof(buf));
+    for (ssize_t i = 0; i < n; i++) {
+        if (buf[i] >= '0' && buf[i] <= '9')
+            list->partial = list->partial * 10 + (buf[i] - '0');
+        else {
+            begin_grace(list->partial);
+            list->partial = 0;
         }
     }
+    if (n == 0 && list->partial) begin_grace(list->partial);
+    return (int)n;
 }
 
-static int visit_proc(const struct endpoints *keep) {
-    int dir = open(keep ? "/proc/self/fd" : "/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+static int read_proc(int dir, const struct endpoints *keep) {
+    _Alignas(struct entry64) char buf[24 * LIST_BATCH];
+    long count = syscall(SYS_getdents64, dir, buf, sizeof(buf));
+    for (long off = 0; off < count;) {
+        struct entry64 *ent = (struct entry64 *)(buf + off);
+        off += ent->size;
+        int id = number(ent->name);
+        if (id < 0) continue;
+        if (keep) {
+            if (id != dir && id != keep->cancel && id != keep->status &&
+                id != keep->requests && id != keep->reports)
+                syscall(SYS_close, id);
+        } else begin_grace(id);
+    }
+    return (int)count;
+}
+
+/* Startup must finish the inherited descriptor sweep before forking. */
+static int close_inherited(const struct endpoints *keep) {
+    int dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir < 0) return -1;
-    for (;;) {
-        _Alignas(struct entry64) char buf[4096];
-        long count = syscall(SYS_getdents64, dir, buf, sizeof(buf));
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) {
-            int error = errno;
-            close(dir);
-            errno = error;
-            return (int)count;
-        }
-        for (long off = 0; off < count;) {
-            struct entry64 *ent = (struct entry64 *)(buf + off);
-            off += ent->size;
-            int id = number(ent->name);
-            if (id < 0) continue;
-            if (keep) {
-                if (id != dir && id != keep->cancel && id != keep->status &&
-                    id != keep->requests && id != keep->reports)
-                    syscall(SYS_close, id);
-            } else begin_grace(id);
-        }
+    int n;
+    do { n = read_proc(dir, keep); } while (n > 0 || (n < 0 && errno == EINTR));
+    int error = errno;
+    close(dir);
+    errno = error;
+    return n;
+}
+
+static void list_children(struct listing *list) {
+    if (list->fd < 0) {
+        list->fd = open("/proc/thread-self/children", O_RDONLY | O_CLOEXEC);
+        list->task = list->fd >= 0;
+        list->partial = 0;
+        if (!list->task) // optional CONFIG_PROC_CHILDREN
+            list->fd = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (list->fd < 0) return;
+    }
+    int n = list->task ? read_children(list) : read_proc(list->fd, NULL);
+    if (n == 0 || (n < 0 && errno != EINTR)) {
+        close(list->fd);
+        list->fd = -1;
     }
 }
 
@@ -237,18 +254,55 @@ static int exit_code(int status) {
  * Throttle every batch, including after KILL and at PID-space wraparound.
  * Scale the pause with scan time, capped at one second for responsiveness. */
 #define PROBE_BATCH 4096
-static void shutdown_round(pid_t shell, int *probe, int skip_listing) {
+static void shutdown_round(pid_t shell, int *probe, struct listing *list, pid_t adopted_near) {
     int64_t start = now_ms();
     escalate(start);
     if (shell > 0) begin_grace(shell);
-    if (!skip_listing && signal_children() < 0) visit_proc(NULL);
-    for (int i = 0; i < PROBE_BATCH; i++) {
+    // Check hidden PIDs before the listing can take the last grace slots.
+    // Never step past an unchecked PID when the timer table fills.
+    for (int i = 0; i < PROBE_BATCH && pending_count < GRACE_SLOTS; i++) {
         begin_grace(*probe);
         if (++(*probe) == PID_LIMIT) *probe = 1;
     }
+    // Newly adopted descendants may be just behind the sweep cursor.
+    if (adopted_near > 0)
+        for (int i = 1; i <= LIST_BATCH; i++) begin_grace(adopted_near + i);
+    if (list && pending_count < GRACE_SLOTS) list_children(list);
     int64_t elapsed = now_ms() - start;
     int pause_ms = elapsed < 3 ? 25 : elapsed > 100 ? 1000 : (int)elapsed * 10;
     while (poll(NULL, 0, pause_ms) < 0 && errno == EINTR) {}
+}
+
+/* Revisit cancellation and escalation even during a stream of exits. */
+#define REAP_BATCH 64
+static int wait_for_jobs(pid_t shell, struct pollfd *cancel, int skip_listing) {
+    struct listing list = {.fd = -1};
+    int code = 125, stopping = 0, probe = shell;
+    for (;;) {
+        pid_t adopted_near = 0;
+        for (int i = 0; i < REAP_BATCH; i++) {
+            int status;
+            pid_t child = waitpid(-1, &status, WNOHANG);
+            if (child == -1) {
+                if (errno == EINTR) continue;
+                return errno == ECHILD ? code : 125;
+            }
+            if (!child) break;
+            forget_child(child);
+            if (child == shell) {
+                code = exit_code(status);
+                probe = shell;
+                shell = -1;
+                stopping = 1;
+            } else if (!adopted_near) adopted_near = child;
+        }
+        if (!stopping) {
+            int rc = poll(cancel, 1, 100);
+            if (rc == 0 || (rc < 0 && errno == EINTR)) continue;
+            stopping = 1;
+        }
+        shutdown_round(shell, &probe, skip_listing ? NULL : &list, adopted_near);
+    }
 }
 
 /* One guardian per terminal. It never owns the master while waiting. Death
@@ -262,7 +316,7 @@ static void supervise(struct endpoints e, const char *slave_name, struct winsize
     for (int s = 1; s < 32; s++) signal(s, SIG_DFL);
     sigprocmask(SIG_SETMASK, &none, NULL);
     /* No other app handles (including the PTY master) survive this sweep. */
-    if (visit_proc(&e) < 0) report(e.status, "enumerate fds", errno);
+    if (close_inherited(&e) < 0) report(e.status, "enumerate fds", errno);
 #ifdef FX_PTY_TEST
     if (ws.ws_row == 901) raise(SIGSTOP); // controlled pre-release stall
 #endif
@@ -289,35 +343,11 @@ static void supervise(struct endpoints e, const char *slave_name, struct winsize
     close(e.status);
     if (e.requests >= 0) { close(e.requests); close(e.reports); }
 
-    int code = 125, status;
-    int stopping = 0, probe = shell, skip_listing = 0;
+    int skip_listing = 0;
 #ifdef FX_PTY_TEST
     skip_listing = ws.ws_row == 903;
 #endif
-    for (;;) {
-        pid_t child = waitpid(-1, &status, WNOHANG);
-        if (child == -1) {
-            if (errno == EINTR) continue;
-            _exit(errno == ECHILD ? code : 125);
-        }
-        if (child > 0) {
-            forget_child(child);
-            if (child == shell) {
-                code = exit_code(status);
-                // Revisit nearby PIDs once for jobs newly orphaned by the shell.
-                probe = shell;
-                shell = -1;
-                stopping = 1;
-            }
-            continue;
-        }
-        if (!stopping) {
-            int rc = poll(&cancel, 1, 100);
-            if (rc == 0 || (rc < 0 && errno == EINTR)) continue;
-            stopping = 1;
-        }
-        shutdown_round(shell, &probe, skip_listing);
-    }
+    _exit(wait_for_jobs(shell, &cancel, skip_listing));
 }
 
 /* Reserve descriptors outside the stdio and sync range before fork. */
