@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.editor
+
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ensureActive
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.util.UUID
+import kotlin.coroutines.coroutineContext
+
+/**
+ * One coordinator per cache root. Only metadata operations hold the monitor. A generation
+ * is reserved before copying and through chooser launch, including multi-file requests.
+ * Android has no receiver-finished callback. Keep handed-off generations for a grace
+ * period across process restarts. Already-open descriptors survive later unlinking.
+ */
+internal class StagingCache(
+    private val root: File,
+    private val quota: Long = 512L shl 20,
+    private val now: () -> Long = System::currentTimeMillis,
+) {
+    private class Copy(val dir: File) {
+        val ready = CompletableDeferred<File>()
+        var users = 0
+        var handedOff = false
+        var bytes = 0L
+    }
+
+    private val active = mutableMapOf<String, Copy>()
+    private var retained: Long? = null
+
+    inner class Batch {
+        private val held = mutableListOf<String>()
+
+        /** Run on IO. Cancellation while switching back to Main still leaves a releasable pin. */
+        suspend fun stage(key: String, name: String, expected: Long?, open: () -> InputStream): File {
+            val copy: Copy
+            val leader: Boolean
+            synchronized(this@StagingCache) {
+                val current = active[key]
+                leader = current == null
+                copy = current ?: run {
+                    sweep()
+                    if (expected != null && (expected < 0 || expected > available())) throw full()
+                    val dir = File(root, UUID.randomUUID().toString())
+                    if (!dir.mkdirs()) throw IOException("Could not create staging directory")
+                    Copy(dir).also { active[key] = it }
+                }
+                copy.users++
+                held.add(key)
+            }
+            if (leader) {
+                try {
+                    copy.ready.complete(write(copy, name, expected, open))
+                } catch (e: Throwable) {
+                    copy.ready.completeExceptionally(e)
+                    throw e
+                }
+            }
+            return copy.ready.await()
+        }
+
+        fun finish(handedOff: Boolean) = synchronized(this@StagingCache) {
+            for (key in held) {
+                val copy = active.getValue(key)
+                if (handedOff) copy.handedOff = true
+                if (--copy.users == 0) {
+                    active.remove(key)
+                    if (copy.handedOff) {
+                        copy.dir.setLastModified(now())
+                        retained = retained?.plus(copy.bytes)
+                    } else {
+                        copy.dir.deleteRecursively()
+                        retained = null
+                    }
+                }
+            }
+            held.clear()
+        }
+    }
+
+    private suspend fun write(copy: Copy, name: String, expected: Long?, open: () -> InputStream): File {
+        val target = File(copy.dir, safeName(name))
+        val part = File.createTempFile("copy-", ".part", copy.dir)
+        try {
+            open().use { input ->
+                part.outputStream().use { output ->
+                    val buffer = ByteArray(128 * 1024)
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        // Read at most one probe byte beyond the disclosed size or quota.
+                        val room = synchronized(this) {
+                            minOf(available(), expected?.minus(copy.bytes) ?: Long.MAX_VALUE)
+                        }
+                        val count = input.read(buffer, 0, minOf(buffer.size.toLong(), room.coerceAtLeast(0) + 1).toInt())
+                        if (count < 0) break
+                        synchronized(this) {
+                            if (expected != null && count > expected - copy.bytes) throw changed()
+                            if (count > available()) throw full()
+                            copy.bytes += count
+                        }
+                        output.write(buffer, 0, count)
+                    }
+                }
+            }
+            if (expected != null && copy.bytes != expected) throw changed()
+            coroutineContext.ensureActive()
+            if (!part.renameTo(target)) throw IOException("Could not finish the local copy")
+            return target
+        } finally {
+            part.delete()
+        }
+    }
+
+    private fun available(): Long {
+        if (retained == null) measureRetained()
+        return quota - retained!! - active.values.sumOf { it.bytes }
+    }
+
+    private fun measureRetained() {
+        val pinned = active.values.mapTo(hashSetOf()) { it.dir }
+        retained = root.listFiles().orEmpty().filterNot { it in pinned }.sumOf { it.bytesOnDisk() }
+    }
+
+    @Synchronized fun size(): Long = root.bytesOnDisk()
+
+    /** A clear never races a writer or a pending handoff. Expired/abandoned copies are
+     * also swept at the next stage, without relying on an explicit Clear. */
+    @Synchronized fun sweep(): Long {
+        val pinned = active.values.mapTo(hashSetOf()) { it.dir }
+        val cutoff = now() - GRACE_MS
+        var freed = 0L
+        root.listFiles().orEmpty().forEach { dir ->
+            if (dir !in pinned && dir.lastModified() <= cutoff) {
+                val bytes = dir.bytesOnDisk()
+                if (dir.deleteRecursively()) freed += bytes
+            }
+        }
+        measureRetained()
+        return freed
+    }
+
+    private fun File.bytesOnDisk() = walkBottomUp().filter { it.isFile }.sumOf { it.length() }
+    private fun full() = IOException("Not enough space in the staging cache. Try again after active shares expire.")
+    private fun changed() = IOException("The file size changed during copying. Try again.")
+
+    companion object {
+        const val GRACE_MS = 60 * 60 * 1000L
+
+        private fun safeName(name: String): String =
+            name.take(200).map { if (it == '/' || it.isISOControl()) '_' else it }.joinToString("")
+                .let { if (it.isEmpty() || it == "." || it == "..") "file" else it }
+    }
+}
