@@ -172,12 +172,12 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.slf4j.nop)
     implementation(libs.sora.editor)
-    androidTestImplementation("androidx.test:runner:1.7.0")
+    androidTestImplementation(libs.androidx.test.runner)
     androidTestImplementation(libs.junit)
     testImplementation(libs.junit)
     testImplementation(libs.coroutines.test)
     // Real org.json for host tests (android.jar only has stubs).
-    testImplementation("org.json:json:20250517")
+    testImplementation(libs.org.json)
 }
 
 // Host unit tests use OkHttp's JVM artifact.
