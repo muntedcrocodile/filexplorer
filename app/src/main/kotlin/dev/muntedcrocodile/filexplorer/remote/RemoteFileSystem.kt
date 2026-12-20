@@ -100,9 +100,11 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
     override fun publishNoReplace(staged: Location, newName: String) =
         publisher(staged) { it.publish(staged, newName) }
 
-    override fun replaceRecoverably(staged: Location, expected: Entry, backupName: String): Location {
+    override fun replaceRecoverably(
+        staged: Location, expected: Entry, backupName: String, verifyOriginal: (Location) -> Unit,
+    ): Location {
         if (parent(expected.location) != parent(staged)) throw FsException(FsError.INVALID, "Replacement must be a sibling")
-        return publisher(staged) { it.replace(staged, expected, backupName) }
+        return publisher(staged) { it.replace(staged, expected, backupName, verifyOriginal) }
     }
 
     override fun openAppend(location: Location): OutputStream {

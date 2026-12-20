@@ -12,6 +12,10 @@ import android.system.Os
 import android.system.OsConstants
 import android.system.StructStat
 import dev.muntedcrocodile.filexplorer.archive.ArchiveFileSystem
+import dev.muntedcrocodile.filexplorer.archive.ArchiveStaging
+import java.nio.file.Files
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
@@ -77,17 +81,20 @@ object Opener {
         context: Context,
         locations: List<Location>,
         consent: StageConsent,
-        launch: (ArrayList<Uri>) -> Outcome,
+        launch: (ArrayList<Uri>, List<String>) -> Outcome,
     ): Outcome {
         if (locations.isEmpty()) return Outcome.Failed("Nothing to share")
         val batch = cache(context).Batch()
         var started = false
         try {
             val uris = ArrayList<Uri>()
+            val names = mutableListOf<String>()
             for (location in locations) {
-                uris.add(uriFor(context, location, consent, batch) ?: return Outcome.Declined)
+                val (uri, name) = uriFor(context, location, consent, batch) ?: return Outcome.Declined
+                uris.add(uri)
+                names.add(name)
             }
-            return launch(uris).also { started = it == Outcome.Started }
+            return launch(uris, names).also { started = it == Outcome.Started }
         } catch (e: CancellationException) {
             throw e
         } catch (e: FsException) {
@@ -105,16 +112,17 @@ object Opener {
         location: Location,
         mimeType: String? = null,
         consent: StageConsent = StageConsent { _, _ -> true },
-    ): Outcome = handoff(context, listOf(location), consent) { uris ->
+    ): Outcome = handoff(context, listOf(location), consent) { uris, names ->
         val uri = uris.single()
-        val type = mimeType ?: mimeTypeFor(location.name)
+        val name = names.single()
+        val type = if (location is Location.Archive) mimeTypeFor(name) else mimeType ?: mimeTypeFor(name)
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, type)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            clipData = ClipData.newRawUri(location.name, uri)
+            clipData = ClipData.newRawUri(name, uri)
             if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        start(context, Intent.createChooser(intent, "Open ${location.name} with").apply {
+        start(context, Intent.createChooser(intent, "Open $name with").apply {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         })
@@ -125,20 +133,20 @@ object Opener {
         context: Context,
         locations: List<Location>,
         consent: StageConsent = StageConsent { _, _ -> true },
-    ): Outcome = handoff(context, locations, consent) { uris ->
-        val types = locations.map { mimeTypeFor(it.name) }.distinct()
+    ): Outcome = handoff(context, locations, consent) { uris, names ->
+        val types = names.map { mimeTypeFor(it) }.distinct()
         val type = when {
             types.size == 1 -> types[0]
             types.map { it.substringBefore('/') }.distinct().size == 1 -> types[0].substringBefore('/') + "/*"
             else -> "*/*"
         }
-        val clip = ClipData.newRawUri(locations[0].name, uris[0]).apply { uris.drop(1).forEach { addItem(ClipData.Item(it)) } }
+        val clip = ClipData.newRawUri(names[0], uris[0]).apply { uris.drop(1).forEach { addItem(ClipData.Item(it)) } }
         val intent = if (uris.size == 1) Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, uris[0])
         else Intent(Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
         intent.type = type
         intent.clipData = clip
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        val chooser = Intent.createChooser(intent, if (uris.size == 1) "Share ${locations[0].name}" else "Share ${uris.size} files").apply {
+        val chooser = Intent.createChooser(intent, if (uris.size == 1) "Share ${names[0]}" else "Share ${uris.size} files").apply {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
@@ -149,11 +157,21 @@ object Opener {
         context.startActivity(intent); Outcome.Started
     } catch (e: ActivityNotFoundException) { Outcome.NoApp }
 
+    internal data class ContainerVersion(
+        val identity: ArchiveStaging.Identity, val path: String, val fileKey: Any?, val size: Long, val modified: FileTime,
+    )
+
+    private fun containerVersion(container: Location): ContainerVersion {
+        val resolved = ArchiveStaging.resolve(container)
+        val attrs = Files.readAttributes(resolved.file.toPath(), BasicFileAttributes::class.java)
+        return ContainerVersion(resolved.identity, resolved.file.path, attrs.fileKey(), attrs.size(), attrs.lastModifiedTime())
+    }
+
     /** Only a complete descriptor identity can name a coalescible generation. */
     internal data class Version(
         val location: Location, val size: Long?, val modified: Long?, val changed: Long?,
         val device: Long?, val inode: Long?, val mtimeNanos: Long? = null, val ctimeNanos: Long? = null,
-        val etag: String? = null,
+        val etag: String? = null, val container: ContainerVersion? = null,
     ) {
         val key: String? get() = if (location is Location.Local && size != null && modified != null &&
             changed != null && device != null && inode != null && mtimeNanos != null && ctimeNanos != null)
@@ -172,17 +190,22 @@ object Opener {
 
     internal fun sourceVersion(location: Location): Version {
         if (location is Location.Local) return descriptorVersion(location, Os.lstat(location.path))
-        val entry = if (location is Location.Archive) ArchiveFileSystem.resolvedEntry(location)
+        val container = (location as? Location.Archive)?.let { containerVersion(it.container) }
+        val entry = if (location is Location.Archive) ArchiveFileSystem.resolvedEntry(location).also {
+            if (container != containerVersion(location.container)) throw IOException("Archive changed while resolving member")
+        }
             else FileSystems.of(location).stat(location)
         if (entry.isDirectory) throw FsException(FsError.IS_DIRECTORY, "Folders can't be opened in another app")
-        return Version(entry.location, entry.size, entry.modified, entry.changed, entry.device, entry.inode, etag = entry.etag)
+        return Version(entry.location, entry.size, entry.modified, entry.changed, entry.device, entry.inode, etag = entry.etag, container = container)
     }
 
     internal suspend fun stage(
         location: Location, threshold: Long, consent: StageConsent, batch: StagingCache.Batch,
+        resolvedName: (String) -> Unit = {},
     ): File? {
         val version = withContext(Dispatchers.IO) { sourceVersion(location) }
         val source = version.location
+        resolvedName(source.name)
         if ((version.size == null || version.size > threshold) && !consent.allow(source.name, version.size)) return null
         return withContext(Dispatchers.IO) {
             // Check again before joining an existing copy, even if another request already validated it.
@@ -200,10 +223,11 @@ object Opener {
 
     private suspend fun uriFor(
         context: Context, location: Location, consent: StageConsent, batch: StagingCache.Batch,
-    ): Uri? {
-        if (location is Location.Document) return location.documentUri()
-        val copy = stage(location, stageThreshold(context), consent, batch) ?: return null
-        return withContext(Dispatchers.IO) { FileProvider.getUriForFile(context, "${context.packageName}.files", copy) }
+    ): Pair<Uri, String>? {
+        if (location is Location.Document) return location.documentUri() to location.name
+        var name = location.name
+        val copy = stage(location, stageThreshold(context), consent, batch) { name = it } ?: return null
+        return withContext(Dispatchers.IO) { FileProvider.getUriForFile(context, "${context.packageName}.files", copy) } to name
     }
 
     /** Reject links and special files. Verify the descriptor actually opened, including

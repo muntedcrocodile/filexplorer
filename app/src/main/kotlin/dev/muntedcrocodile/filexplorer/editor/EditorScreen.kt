@@ -4,7 +4,6 @@ package dev.muntedcrocodile.filexplorer.editor
 import android.content.Context
 import android.widget.Toast
 import android.os.Environment
-import java.io.File
 import java.util.UUID
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -162,11 +161,7 @@ private fun ExportDraft(draft: Draft) {
                         try {
                             val path = withContext(Dispatchers.IO) {
                                 val store = DraftStore.of(context)
-                                if (directory is Location.Local) {
-                                    val file = File(directory.path, name)
-                                    store.export(draft, file)
-                                    file.path
-                                } else store.exportSibling(draft, FileSystems.of(directory), directory, name).display
+                                store.exportSibling(draft, FileSystems.of(directory), directory, name).display
                             }
                             result = "Saved $path"
                         } catch (e: Exception) {
@@ -183,7 +178,7 @@ private suspend fun openLocation(context: Context, location: Location, editLimit
     try {
         Loading.Ready(Documents.open(FileSystems.of(location), location, editLimit))
     } catch (e: FsException) {
-        val draft = runCatching { DraftStore.of(context).find(location) }.getOrNull()
+        val draft = runCatching { SaveJournal.of(context).unsavedDraft(location) }.getOrNull()
         Loading.Failed(
             when (e.error) {
                 FsError.NOT_FOUND -> "${location.name} no longer exists."
@@ -192,7 +187,7 @@ private suspend fun openLocation(context: Context, location: Location, editLimit
             }, draft,
         )
     } catch (e: Exception) {
-        Loading.Failed("Couldn't open ${location.name}: ${e.message ?: e.javaClass.simpleName}", DraftStore.of(context).find(location))
+        Loading.Failed("Couldn't open ${location.name}: ${e.message ?: e.javaClass.simpleName}", SaveJournal.of(context).unsavedDraft(location))
     }
 }
 
@@ -201,20 +196,34 @@ private suspend fun openLocation(context: Context, location: Location, editLimit
 fun DraftsScreen(@Suppress("UNUSED_PARAMETER") onOpen: (Location) -> Unit, onClose: () -> Unit) {
     val context = LocalContext.current
     // Stay inside the drafts overlay. Its historical onOpen callback can only route a location.
+    var pendingSave by remember { mutableStateOf<Location?>(null) }
+    pendingSave?.let { EditorHost(it, null, onClose); return }
     var selected by remember { mutableStateOf<Draft?>(null) }
     selected?.let { EditorHost(it.location, it, onClose); return }
     val store = remember { DraftStore.of(context) }
     var drafts by remember { mutableStateOf<List<Draft>?>(null) }
     var confirmDelete by remember { mutableStateOf<Draft?>(null) }
-    LaunchedEffect(Unit) { drafts = withContext(Dispatchers.IO) { store.list() } }
+    var pending by remember { mutableStateOf(emptyList<Location>()) }
+    LaunchedEffect(Unit) {
+        pending = withContext(Dispatchers.IO) { SaveJournal.of(context).pendingLocations() }
+        drafts = withContext(Dispatchers.IO) { store.list().filterNot { it.location in pending } }
+    }
     BackHandler(onBack = onClose)
     Column(Modifier.fillMaxSize().background(Fx.bg).windowInsetsPadding(WindowInsets.safeDrawing)) {
         EditorTopBar("Unsaved changes", "Recovered editor drafts", onClose)
         val list = drafts
         when {
             list == null -> CircularProgressIndicator(Modifier.padding(24.dp), color = Fx.accent)
-            list.isEmpty() -> CenterNote("No unsaved changes are waiting.")
+            list.isEmpty() && pending.isEmpty() -> CenterNote("No unsaved changes are waiting.")
             else -> androidx.compose.foundation.lazy.LazyColumn(Modifier.fillMaxSize()) {
+                items(pending.size) { i ->
+                    val location = pending[i]
+                    Column(Modifier.fillMaxWidth().clickable { pendingSave = location }.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                        Text("Interrupted save · ${location.name}", style = MaterialTheme.typography.bodyLarge, color = Fx.fg)
+                        Text(location.display, style = MaterialTheme.typography.bodySmall, color = Fx.muted, maxLines = 2)
+                    }
+                    HorizontalDivider(color = Fx.rowLine)
+                }
                 items(list.size, key = { list[it].key }) { i ->
                     val d = list[i]
                     Row(Modifier.fillMaxWidth().clickable { selected = d }.padding(horizontal = 12.dp, vertical = 8.dp)) {

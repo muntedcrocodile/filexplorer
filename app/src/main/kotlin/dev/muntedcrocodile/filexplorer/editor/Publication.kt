@@ -87,11 +87,34 @@ internal fun FileSystem.publishCopy(
 
 /** The editor persists an intent before moving the original. Read or restore only the
  * recorded generation. A newer destination always wins and is never overwritten. */
-internal class SaveJournal(private val directory: File) {
+internal class SaveJournal(
+    private val directory: File,
+    val drafts: DraftStore = DraftStore(File(directory, "drafts")),
+) {
     private fun record(location: Location) =
         File(directory, TextCodec.sha256(location.toJson().toString().toByteArray()) + ".json")
 
     fun pending(location: Location) = record(location).exists()
+
+    /** A failed unlink must not turn a confirmed save into a restore prompt. */
+    fun unsavedDraft(location: Location): Draft? {
+        val draft = drafts.find(location) ?: return null
+        if (!pending(location) || draft.generation == null) return draft
+        val json = try {
+            JSONObject(record(location).readText())
+        } catch (_: Exception) {
+            // A missing or unreadable journal is not evidence that the draft was saved.
+            return drafts.find(location)
+        }
+        return draft.takeUnless { json.optBoolean("complete") && json.optString("generation") == it.generation }
+    }
+
+    fun pendingLocations(): List<Location> = directory.listFiles { f -> f.name.endsWith(".json") }.orEmpty()
+        .mapNotNull { file ->
+            try {
+                Location.fromJson(JSONObject(file.readText()).getJSONObject("destination")).takeIf { record(it) == file }
+            } catch (_: Exception) { null }
+        }
 
     fun <T> exclusive(location: Location, action: () -> T): T {
         val file = record(location)
@@ -99,13 +122,19 @@ internal class SaveJournal(private val directory: File) {
         try { return action() } finally { active.remove(file) }
     }
 
-    fun begin(location: Location, original: Baseline, staged: Entry, hash: String, size: Long): String {
+    fun begin(location: Location, original: Baseline?, staged: Entry, hash: String, size: Long, draft: Draft): String {
         val file = record(location)
         if (file.exists()) throw IOException("Reopen the file to reconcile the interrupted save")
         val backup = ".fx-backup-${UUID.randomUUID()}"
         val json = JSONObject().put("destination", location.toJson()).put("backup", backup)
-            .put("original", original.toJson()).put("stage", staged.name)
+            .put("original", original?.toJson()).put("stage", staged.name)
+            .put("generation", requireNotNull(draft.generation))
             .put("incoming", Baseline(size, staged.modified, hash, staged).toJson())
+        persist(file, json)
+        return backup
+    }
+
+    private fun persist(file: File, json: JSONObject) {
         directory.mkdirs()
         val part = File.createTempFile("save-", ".tmp", directory)
         try {
@@ -115,10 +144,19 @@ internal class SaveJournal(private val directory: File) {
             }
             if (!part.renameTo(file)) throw IOException("Could not record save for recovery")
         } finally { part.delete() }
-        return backup
     }
 
-    fun finish(location: Location) {
+    /** Keep the verified destination digest and draft ID durable until retirement.
+     * Either side of each rename/delete can be replayed after process death. */
+    fun complete(location: Location) {
+        val file = record(location)
+        val json = JSONObject(file.readText())
+        if (!json.optBoolean("complete")) persist(file, json.put("complete", true))
+        drafts.retire(location, json.getString("generation"))
+        finish(location)
+    }
+
+    private fun finish(location: Location) {
         if (!record(location).delete()) throw IOException("Could not retire save record")
     }
 
@@ -126,8 +164,14 @@ internal class SaveJournal(private val directory: File) {
         if (!pending(location)) return@exclusive null
         val json = JSONObject(record(location).readText())
         require(Location.fromJson(json.getJSONObject("destination")) == location)
+        // A completed record was persisted only after verifying the destination digest.
+        // Retiring its exact draft requires no network connection or new mutation.
+        if (json.optBoolean("complete")) {
+            complete(location)
+            return@exclusive "The interrupted save completed."
+        }
         val parent = fs.parent(location) ?: throw IOException("Missing save parent")
-        val original = Baseline.fromJson(json.getJSONObject("original"))
+        val original = json.optJSONObject("original")?.let { Baseline.fromJson(it) }
         val incoming = Baseline.fromJson(json.getJSONObject("incoming"))
         val backupName = json.getString("backup")
         val stageName = json.getString("stage")
@@ -137,7 +181,14 @@ internal class SaveJournal(private val directory: File) {
         val backup = fs.statIfPresent(fs.child(parent, backupName))
         val staged = fs.statIfPresent(fs.child(parent, stageName))
         val destination = fs.statIfPresent(location)
+        // The process may have died after publication but before recording completion.
+        // A consumed stage and the exact incoming digest prove the edit is present.
+        val committed = destination != null && staged == null &&
+            fs.matches(destination, incoming.size, incoming.sha256)
         val message = when {
+            committed -> "The interrupted save completed." +
+                (backup?.let { " Backup kept at ${it.location.display}." } ?: "")
+            original == null -> "The new file could not be confirmed."
             destination == null && backup == null -> "The original and backup are missing."
             destination == null && backup != null -> {
                 if (!fs.matches(backup, original.size, original.sha256) ||
@@ -158,12 +209,12 @@ internal class SaveJournal(private val directory: File) {
             val verified = it.version() == incoming.entry?.version() && fs.matches(it, incoming.size, incoming.sha256)
             if (verified) "Edited copy kept at ${it.location.display}." else "Check unverified file ${it.location.display}."
         }
-        finish(location)
+        if (committed && json.has("generation")) complete(location) else finish(location)
         listOfNotNull(message, leftover).joinToString(" ").ifBlank { null }
     }
 
     companion object {
         private val active = ConcurrentHashMap.newKeySet<File>()
-        fun of(context: android.content.Context) = SaveJournal(File(context.filesDir, "editor-saves"))
+        fun of(context: android.content.Context) = SaveJournal(File(context.filesDir, "editor-saves"), DraftStore.of(context))
     }
 }

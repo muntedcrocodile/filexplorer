@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.editor
 
+import dev.muntedcrocodile.filexplorer.archive.JavaIoFileSystem
+import dev.muntedcrocodile.filexplorer.fs.FileSystem
+import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
@@ -81,13 +84,22 @@ class RecoveryTest {
         assertNull(store.recover(key))
         val draft = store.list().single()
         val target = File(original.parentFile, "recovered.txt")
-        store.export(draft, target)
+        val fs = object : FileSystem by JavaIoFileSystem {
+            override fun capabilities(location: Location) = JavaIoFileSystem.capabilities(location).copy(publishNoReplace = true)
+            override fun publishNoReplace(staged: Location, newName: String): Location {
+                assertFalse(target.exists())
+                assertArrayEquals(bytes, File((staged as Location.Local).path).readBytes())
+                return rename(staged, newName)
+            }
+        }
+        fun export(file: File) = store.exportSibling(draft, fs, Location.Local(file.parent!!), file.name)
+        export(target)
         assertArrayEquals(bytes, target.readBytes())
-        assertThrows(IOException::class.java) { store.export(draft, original) }
+        assertThrows(FsException::class.java) { export(original) }
         assertEquals("unchanged", original.readText())
         payload.appendText("corruption")
         val rejected = File(original.parentFile, "bad.txt")
-        assertThrows(IOException::class.java) { store.export(draft, rejected) }
+        assertThrows(IOException::class.java) { export(rejected) }
         assertFalse(rejected.exists())
     }
 

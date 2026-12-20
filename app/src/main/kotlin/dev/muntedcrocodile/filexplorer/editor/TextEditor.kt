@@ -255,7 +255,7 @@ private class EditSession(val context: Context, val location: Location, val edit
     }
 
     private suspend fun offerDraft() {
-        val draft = withContext(Dispatchers.IO) { drafts.find(location) } ?: return
+        val draft = withContext(Dispatchers.IO) { journal.unsavedDraft(location) } ?: return
         if (writeBlocker() != null) return
         val changedSince = draft.baseline == null || baseline?.let { !Documents.sameVersion(draft.baseline, it) } == true
         val text = "Changes to ${location.name} from ${formatTime(draft.savedAt)} were not saved before the editor closed." +
@@ -329,22 +329,36 @@ private class EditSession(val context: Context, val location: Location, val edit
                 return false
             }
         }
+        val recovery = try {
+            draftLock.withLock {
+                if (changes != snapshot) {
+                    notice = "Newer edits are still unsaved. Save again to include them."
+                    return false
+                }
+                val base = baseline
+                val newline = newlineForNew
+                withContext(Dispatchers.IO) {
+                    drafts.save(location, base, enc, newline, text)
+                }.also { drafted = snapshot }
+            }
+        } catch (e: Exception) {
+            tell("Can't save", "Could not persist a recovery draft. The original is unchanged. ${errorText(e)}")
+            return false
+        }
         busy = "Checking for changes made elsewhere…"
         try {
             val parent = withContext(Dispatchers.IO) { fs.parent(location) }
             val options = withContext(Dispatchers.IO) { parent?.let { fs.capabilities(it) } }
             if (parent == null || options?.recoverableReplace != true || !options.publishNoReplace ||
                 baseline?.entry?.type?.let { it != EntryType.FILE } == true) {
-                return saveAs(snapshot, text, enc, bytes)
+                return saveAs(snapshot, text, enc, bytes, recovery)
             }
-            // Keep the edit independently recoverable before the first namespace change.
-            writeDraft()
             var conflict = false
             while (true) {
                 val observed = try {
                     withContext(Dispatchers.IO) { Documents.observe(fs, location) }
                 } catch (e: FsException) {
-                    if (e.error == FsError.UNSUPPORTED) return saveAs(snapshot, text, enc, bytes)
+                    if (e.error == FsError.UNSUPPORTED) return saveAs(snapshot, text, enc, bytes, recovery)
                     if (e.error != FsError.EXISTS && e.error != FsError.NOT_FOUND) throw e
                     if (choose("File changed elsewhere", "The file changed while checking it.", listOf("Cancel", "Check again")) != 1) return false
                     conflict = true
@@ -377,11 +391,11 @@ private class EditSession(val context: Context, val location: Location, val edit
                 }
                 busy = "Saving…"
                 val out = try {
-                    withContext(Dispatchers.IO) { Documents.save(fs, location, bytes, approved, journal) }
+                    withContext(Dispatchers.IO) { Documents.save(fs, location, bytes, approved, journal, recovery) }
                 } catch (e: FsException) {
                     if (e.error != FsError.EXISTS && e.error != FsError.NOT_FOUND && e.error != FsError.UNSUPPORTED) throw e
                     notice = withContext(Dispatchers.IO) { journal.reconcile(fs, location) } ?: e.userMessage
-                    if (e.error == FsError.UNSUPPORTED) return saveAs(snapshot, text, enc, bytes)
+                    if (e.error == FsError.UNSUPPORTED) return saveAs(snapshot, text, enc, bytes, recovery)
                     conflict = true
                     continue
                 }
@@ -402,7 +416,6 @@ private class EditSession(val context: Context, val location: Location, val edit
         val current = finishSave(snapshot, { changes }, {
             dirty = false
             drafted = changes
-            deleteDraft()
         }, {
             drafted = -1
             writeDraft()
@@ -411,7 +424,7 @@ private class EditSession(val context: Context, val location: Location, val edit
         return current
     }
 
-    private suspend fun saveAs(snapshot: Long, text: String, enc: TextEncoding, bytes: ByteArray): Boolean {
+    private suspend fun saveAs(snapshot: Long, text: String, enc: TextEncoding, bytes: ByteArray, recovery: Draft): Boolean {
         val parent = withContext(Dispatchers.IO) { copyDirectory(location) }
         val answer = CompletableDeferred<String?>()
         dialog = {
@@ -429,6 +442,7 @@ private class EditSession(val context: Context, val location: Location, val edit
             val target = destination.publishCopy(parent, name, bytes.size.toLong(), hash) { it.write(bytes) }
             val saved = Documents.observe(destination, target)
             if (saved == null || saved.sha256 != hash) throw FsException(FsError.IO, "Could not verify the new file")
+            drafts.retire(location, requireNotNull(recovery.generation))
             target to saved
         }
         val current = markSaved(snapshot)

@@ -144,6 +144,9 @@ interface FileSystem {
      * A failure can leave the backup or a committed destination. Reconcile all three names,
      * never blindly retry, delete or truncate. This is neither atomic nor proof of durability.
      *
+     * [verifyOriginal] runs against the moved backup before publication. Throwing
+     * rejects the replacement and attempts the same no-overwrite rollback.
+     *
      * On remote backends this checks all reported metadata at the chosen address
      * (ADR 0012). Use unique random, job-owned staging and backup names. Path-based
      * cleanup can race another writer to those names. This is not a privilege
@@ -153,11 +156,12 @@ interface FileSystem {
         staged: Location,
         expected: Entry,
         backupName: String = ".fx-backup-${UUID.randomUUID()}",
+        verifyOriginal: (Location) -> Unit = {},
     ): Location {
         val dir = parent(staged) ?: throw FsException(FsError.INVALID, "Cannot replace a root")
         if (parent(expected.location) != dir) throw FsException(FsError.INVALID, "Replacement must be a sibling")
         return SiblingPublisher(capabilities(dir), ::stat, { e, name -> rename(e.location, name) },
-            { delete(it.location) }).replace(staged, expected, backupName)
+            { delete(it.location) }).replace(staged, expected, backupName, verifyOriginal)
     }
 
     fun setModified(location: Location, millis: Long): Boolean = false
@@ -241,7 +245,9 @@ internal class SiblingPublisher(
         return move(incoming, name)
     }
 
-    fun replace(staged: Location, expected: Entry, backupName: String): Location {
+    fun replace(
+        staged: Location, expected: Entry, backupName: String, verifyOriginal: (Location) -> Unit = {},
+    ): Location {
         validateComponent(staged.name)
         validateComponent(backupName)
         if (!caps.publishNoReplace || !caps.recoverableReplace) {
@@ -269,6 +275,7 @@ internal class SiblingPublisher(
             original = stat(backup)
             requireVersion(approved, original, moved = true)
             supported(original)
+            verifyOriginal(backup)
             requireVersion(incoming, stat(staged))
             result = move(incoming, expected.name)
         } catch (failure: Throwable) {

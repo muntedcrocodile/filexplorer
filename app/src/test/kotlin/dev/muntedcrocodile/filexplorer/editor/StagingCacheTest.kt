@@ -127,13 +127,15 @@ class StagingCacheTest {
                 it.symlink("unsafe", "../outside")
             }
             val link = Location.Archive(tar.loc(), "link")
+            var resolved = ""
             var asked = false
             val file = Opener.stage(link, 1, Opener.StageConsent { name, size ->
                 asked = true
                 assertEquals("target.txt", name)
                 assertEquals(7L, size)
                 true
-            }, batch)
+            }, batch) { resolved = it }
+            assertEquals("target.txt", resolved)
             assertTrue(asked)
             assertEquals("target.txt", file!!.name)
             assertEquals("payload", file.readText())
@@ -141,6 +143,36 @@ class StagingCacheTest {
                 Opener.sourceVersion(link.copy(path = "unsafe"))
             }
             Unit
+        } finally {
+            batch.finish(false)
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test fun swappingTheContainerWithIdenticalMemberMetadataDuringConsentAbortsStaging() = runBlocking {
+        val root = TestEnv.init()
+        val tar = root.resolve("change.tar")
+        val cache = StagingCache(tmp.newFolder())
+        val batch = cache.Batch()
+        try {
+            TarFixtures.write(tar) { it.file("same.txt", "before".toByteArray()) }
+            val member = Location.Archive(tar.loc(), "same.txt")
+            val before = Opener.sourceVersion(member)
+            try {
+                Opener.stage(member, 1, Opener.StageConsent { _, _ ->
+                    val next = root.resolve("next.tar")
+                    TarFixtures.write(next) { it.file("same.txt", "after!".toByteArray()) }
+                    java.nio.file.Files.setLastModifiedTime(next, java.nio.file.Files.getLastModifiedTime(tar))
+                    java.nio.file.Files.move(next, tar, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                    true
+                }, batch)
+                fail("Changed container")
+            } catch (_: IOException) {
+                val after = Opener.sourceVersion(member)
+                assertEquals(before.copy(container = after.container), after)
+                assertNotEquals(before.container, after.container)
+                assertEquals(0L, cache.size())
+            }
         } finally {
             batch.finish(false)
             root.toFile().deleteRecursively()

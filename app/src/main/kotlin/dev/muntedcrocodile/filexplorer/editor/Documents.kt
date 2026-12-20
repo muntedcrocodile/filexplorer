@@ -138,7 +138,7 @@ object Documents {
 
     /** Null approval means the user agreed to recreate a missing file, never overwrite it. */
     internal fun save(
-        fs: FileSystem, location: Location, bytes: ByteArray, approved: Baseline?, journal: SaveJournal,
+        fs: FileSystem, location: Location, bytes: ByteArray, approved: Baseline?, journal: SaveJournal, draft: Draft,
     ): SaveOutcome = journal.exclusive(location) {
         if (journal.pending(location)) throw FsException(FsError.IO, "Reopen to reconcile the interrupted save")
         val parent = fs.parent(location) ?: throw FsException(FsError.UNSUPPORTED, "No writable parent")
@@ -148,30 +148,45 @@ object Documents {
         }
         val size = bytes.size.toLong()
         val hash = TextCodec.sha256(bytes)
-        val saved = if (approved == null) {
-            fs.publishCopy(parent, location.name, size, hash) { it.write(bytes) }
+        try {
+            require(draft.location == location)
+            journal.drafts.requirePersisted(draft)
+        } catch (e: Exception) {
+            throw FsException(FsError.IO, "Cannot verify the recovery draft. The original is unchanged.", e)
+        }
+        val expected = approved?.entry
+        if (approved != null && (expected == null || expected.location != location || expected.type != EntryType.FILE)) {
+            throw FsException(FsError.UNSUPPORTED, "Cannot safely replace this entry")
+        }
+        if (fs.statIfPresent(location)?.version() != expected?.version()) {
+            throw FsException(FsError.EXISTS, "File changed before save")
+        }
+        val staged = fs.stage(parent, size, hash, expected?.mode) { it.write(bytes) }
+        val backup = try {
+            journal.begin(location, approved, staged, hash, size, draft)
+        } catch (e: Exception) {
+            throw FsException(FsError.IO, "Could not persist the save record. The original is unchanged. Check ${staged.name}.", e)
+        }
+        val saved = if (expected == null) {
+            fs.publishNoReplace(staged.location, location.name)
         } else {
-            val expected = approved.entry ?: throw FsException(FsError.INVALID, "File version unavailable")
-            if (expected.location != location || expected.type != EntryType.FILE) {
-                throw FsException(FsError.UNSUPPORTED, "Cannot safely replace this entry")
-            }
-            if (fs.statIfPresent(location)?.version() != expected.version()) {
-                throw FsException(FsError.EXISTS, "File changed before save")
-            }
-            val staged = fs.stage(parent, size, hash, expected.mode) { it.write(bytes) }
-            val backup = journal.begin(location, approved, staged, hash, size)
             // Recheck after the possibly slow upload, immediately before the backend
             // revalidates the approved Entry and moves it aside.
             if (!fs.matches(expected, approved.size, approved.sha256)) {
                 throw FsException(FsError.EXISTS, "File changed during save")
             }
-            fs.replaceRecoverably(staged.location, expected, backup)
+            fs.replaceRecoverably(staged.location, expected, backup) { moved ->
+                // Coarse mtimes and a stable inode do not exclude a same-length edit.
+                if (!fs.matches(fs.stat(moved), approved.size, approved.sha256)) {
+                    throw FsException(FsError.EXISTS, "Original changed before backup")
+                }
+            }
         }
         val result = fs.stat(saved)
         if (saved != location || !fs.matches(result, size, hash)) {
             throw FsException(FsError.IO, "Could not verify the saved file")
         }
-        if (approved != null) journal.finish(location)
+        journal.complete(location)
         SaveOutcome(Baseline(size, result.modified, hash, result), atomic = false)
     }
 

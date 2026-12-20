@@ -16,10 +16,18 @@ internal class BudgetInputConnection(
     private fun permits(text: CharSequence, composing: Boolean): Boolean {
         if (!editable()) return false
         val active = composition()
+        // Sora commits by deleting the composition and then editing at the cursor.
+        // Only a collapsed caret at its end guarantees the preflighted replacement.
+        if (!composing && active != null && selection() != (active.second to active.second)) return false
         val (start, end) = active ?: selection()
         if (!content.permitsRange(start, end, text)) return false
         val deleteFirst = if (composing) active == null else active != null
-        return !deleteFirst || start == end || content.permitsRange(start, end, "")
+        if (!deleteFirst || start == end) return true
+        // A lone LF is dispatched as an Enter key without deleting a composition.
+        if (!composing && text.length == 1 && text[0] == '\n') return true
+        // A leading newline can trigger additional indentation after deletion.
+        if (text.firstOrNull() == '\r' || text.firstOrNull() == '\n') return false
+        return content.permitsRange(start, end, "")
     }
 
     override fun setComposingText(text: CharSequence, newCursorPosition: Int): Boolean =

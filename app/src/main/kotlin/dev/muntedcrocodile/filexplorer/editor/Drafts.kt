@@ -11,9 +11,8 @@ import java.io.DataOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.nio.file.Files
-import java.nio.file.StandardOpenOption
 import java.io.IOException
+import java.util.UUID
 
 /** What the original file looked like when editing started; used to spot changes made elsewhere. */
 data class Baseline(val size: Long, val modified: Long?, val sha256: String, val entry: Entry? = null) {
@@ -59,6 +58,7 @@ data class Draft(
     val savedAt: Long,
     val textLength: Int,
     val textSha256: String,
+    val generation: String? = null,
 )
 
 /** A length-prefixed JSON header and UTF-8 payload share one atomic publication.
@@ -78,6 +78,7 @@ class DraftStore(
         }
         val meta = JSONObject()
             .put("version", 2)
+            .put("generation", UUID.randomUUID().toString())
             .put("location", location.toJson())
             .put("fileName", location.name)
             .put("address", location.display)
@@ -100,8 +101,10 @@ class DraftStore(
                 out.write(bytes)
                 file.fd.sync()
             }
-            if (!publish(tmp, File(dir, "$key.txt"))) throw IOException("Could not store draft")
-            File(dir, "$key.json").delete()
+            synchronized(publicationLock) {
+                if (!publish(tmp, File(dir, "$key.txt"))) throw IOException("Could not store draft")
+                File(dir, "$key.json").delete()
+            }
         } finally {
             tmp.delete()
         }
@@ -136,20 +139,28 @@ class DraftStore(
 
     fun delete(location: Location) = delete(keyFor(location))
 
-    fun delete(key: String) {
+    fun delete(key: String) = synchronized(publicationLock) {
         require(KEY.matches(key))
         File(dir, "$key.json").delete()
         File(dir, "$key.txt").delete()
+        Unit
+    }
+
+    /** Check and unlink under the same lock used by every store publishing a generation. */
+    internal fun retire(location: Location, generation: String) = synchronized(publicationLock) {
+        val file = File(dir, "${keyFor(location)}.txt")
+        if (!file.exists()) return@synchronized
+        val current = find(location) ?: throw IOException("Could not identify the saved draft")
+        if (current.generation == generation && !file.delete()) throw IOException("Could not retire the saved draft")
+    }
+
+    internal fun requirePersisted(draft: Draft) {
+        if (draft.generation == null) throw IOException("Missing draft generation")
+        verifiedPayload(draft) { _, _ -> Unit }
     }
 
     /** Verify before creating the output. Seek the same descriptor back to the payload,
      * so publication of another generation cannot swap in unchecked bytes between passes. */
-    internal fun export(draft: Draft, target: File) = verifiedPayload(draft) { input, _ ->
-        Files.newOutputStream(target.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).use {
-            input.copyTo(it, 64 * 1024)
-        }
-    }
-
     internal fun exportSibling(draft: Draft, fs: FileSystem, parent: Location, name: String): Location =
         verifiedPayload(draft) { input, size ->
             fs.publishCopy(parent, name, size, draft.textSha256) { input.copyTo(it, 64 * 1024) }
@@ -200,9 +211,11 @@ class DraftStore(
         savedAt = o.getLong("savedAt"),
         textLength = o.getInt("textLength"),
         textSha256 = o.getString("textSha256"),
+        generation = o.optString("generation").takeIf { it.isNotBlank() },
     )
 
     companion object {
+        private val publicationLock = Any()
         private const val MAGIC = -0x00adb9be // Leading FF is never valid legacy UTF-8.
         private const val MAX_HEADER = 1024 * 1024
         private val KEY = Regex("[a-f0-9]{32}")
