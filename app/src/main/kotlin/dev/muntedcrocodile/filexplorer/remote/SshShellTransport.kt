@@ -8,22 +8,80 @@ import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.connection.ConnectionException
 import net.schmizz.sshj.connection.channel.Channel
 import net.schmizz.sshj.connection.channel.direct.Session
-import java.io.InputStream
+import net.schmizz.sshj.common.Message
+import net.schmizz.sshj.common.SSHPacket
+import net.schmizz.sshj.connection.channel.direct.SessionChannel
+import java.io.OutputStream
 import java.net.InetAddress
 import java.net.Socket
 import java.net.SocketException
 import java.nio.ByteBuffer
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 import javax.net.SocketFactory
+import kotlin.concurrent.withLock
 import kotlin.concurrent.thread
+
+/** Merge SSH extended data on SSHJ's packet dispatcher, before its two streams diverge.
+ * Route through the ordinary data handler to retain SSHJ's window accounting. */
+internal class TerminalChannel(client: SSHClient) : SessionChannel(client.connection, client.remoteCharset) {
+    override fun gotExtendedData(packet: SSHPacket) {
+        if (packet.readUInt32AsInt() != 1) throw ConnectionException("Invalid terminal extended data type")
+        super.handle(Message.CHANNEL_DATA, packet)
+    }
+}
+
+/** Order cancellation at the socket, including requests still buffered inside SSHJ.
+ * The UI only signals cancellation. A packet admitted under the send lock is in flight
+ * and may already have reached the server (including a persistent tmux launch). */
+internal open class TerminalSocket(private val checkOpen: () -> Unit) : Socket() {
+    private val send = ReentrantLock()
+    private val disposal = Any()
+    @Volatile private var closing = false
+
+    override fun getOutputStream(): OutputStream {
+        val wire = super.getOutputStream()
+        return object : OutputStream() {
+            override fun write(b: Int) = write(byteArrayOf(b.toByte()))
+            override fun write(bytes: ByteArray, offset: Int, length: Int) = send.withLock {
+                checkOpen()
+                if (closing) throw SocketException("SSH socket closed")
+                wire.write(bytes, offset, length)
+            }
+            override fun close() = this@TerminalSocket.close()
+        }
+    }
+
+    final override fun close(): Unit = synchronized(disposal) {
+        if (closing) return
+        closing = true
+        // Wait for an admitted packet off the UI thread. If TCP is stalled, abort that
+        // in-flight write too. No subsequent packet can pass the admission check.
+        val acquired = try {
+            send.tryLock(250, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+        if (acquired) send.unlock()
+        dispose()
+    }
+
+    protected open fun dispose() = super.close()
+}
 
 /** One tab, one SSH connection. Only the startup worker and then the reader own SSHJ resources.
  * Cancellation aborts the underlying socket independently of blocked SSHJ channel operations. */
-class SshShellTransport(
+class SshShellTransport internal constructor(
     private val connectionId: String,
     private val startPath: String?,
     private val lookup: (String) -> Connection? = { Remote.store.get(it) },
     private val credentials: () -> RemoteCredentials = { Remote.credentials },
+    private val newSocket: (() -> Unit) -> TerminalSocket = ::TerminalSocket,
+    private val openSession: (SSHClient) -> Session = { client ->
+        check(client.isConnected && client.isAuthenticated)
+        TerminalChannel(client).apply { open() }
+    },
     private val connect: (Connection, RemoteCredentials, SocketFactory) -> SSHClient = Ssh::connect,
 ) {
     private val lock = Any()
@@ -31,6 +89,9 @@ class SshShellTransport(
     private var started = false
     @Volatile private var closed = false
     private var socket: Socket? = null
+    private var abort: Thread? = null
+    @Volatile internal var ioFailure: String? = null
+        private set
     private val prompts = mutableSetOf<Thread>()
 
     companion object {
@@ -80,9 +141,14 @@ class SshShellTransport(
 
     // SSHJ requests an unconnected socket for each attempt, including authentication retries.
     private val sockets = object : SocketFactory() {
-        override fun createSocket(): Socket = synchronized(lock) {
-            checkOpen()
-            Socket().also { socket = it }
+        override fun createSocket(): Socket {
+            // Retire the preceding attempt even if SSHJ disconnected only partially.
+            val prior = synchronized(lock) { checkOpen(); socket }
+            prior?.close()
+            return synchronized(lock) {
+                checkOpen()
+                newSocket(::checkOpen).also { socket = it }
+            }
         }
         override fun createSocket(host: String, port: Int): Socket = unsupported()
         override fun createSocket(host: InetAddress, port: Int): Socket = unsupported()
@@ -106,6 +172,10 @@ class SshShellTransport(
     }
 
     private fun cancellable(source: RemoteCredentials) = object : RemoteCredentials by source {
+        override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) {
+            checkOpen()
+            source.rejected(c, password, privateKey, passphrase)
+        }
         override fun password(c: Connection, retry: Boolean) = prompt { source.password(c, retry) }
         override fun privateKey(c: Connection, retry: Boolean) = prompt { source.privateKey(c, retry) }
         override fun passphrase(c: Connection, retry: Boolean) = prompt { source.passphrase(c, retry) }
@@ -132,7 +202,7 @@ class SshShellTransport(
             client = c
             checkOpen()
             val s = try {
-                c.startSession()
+                openSession(c)
             } catch (e: Exception) {
                 throw Ssh.networkError(conn, e)
             }
@@ -175,19 +245,6 @@ class SshShellTransport(
     }
 
     private fun runChannel(ch: Channel, window: Session.Shell, onOutput: (ByteArray, Int) -> Unit): Int {
-        val outputLock = Any()
-        fun pump(stream: InputStream) {
-            val buf = ByteArray(16 * 1024)
-            try {
-                while (!closed) {
-                    val n = stream.read(buf)
-                    if (n < 0) break
-                    if (n > 0) synchronized(outputLock) { if (!closed) onOutput(buf, n) }
-                }
-            } catch (_: Exception) {
-                close()
-            }
-        }
         val writer = thread(name = "fx-ssh-in", isDaemon = true) {
             try {
                 val out = ch.outputStream
@@ -203,26 +260,37 @@ class SshShellTransport(
                     }
                 }
             } catch (_: Exception) {
-                close()
+                if (!closed) {
+                    ioFailure = "Could not send terminal input or window size."
+                    queue.close()
+                    // Stop the network without cancelling the reader. SSHJ delivers buffered
+                    // channel bytes before EOF or its transport exception.
+                    abortSocket()
+                }
             }
         }
         val cmd = ch as? Session.Command
-        var stderr: Thread? = null
+        var status = -1
         try {
-            cmd?.errorStream?.let { stream ->
-                stderr = thread(name = "fx-ssh-err", isDaemon = true) { pump(stream) }
+            val stream = ch.inputStream
+            val buf = ByteArray(16 * 1024)
+            while (!closed) {
+                val n = stream.read(buf)
+                if (n < 0) break
+                if (n > 0 && !closed) onOutput(buf, n)
             }
-            pump(ch.inputStream)
-            stderr?.join()
-            runCatching { ch.join(3, TimeUnit.SECONDS) }
-            return cmd?.exitStatus ?: cmd?.exitSignal?.let { 128 + signalNumber(it.name) } ?: -1
+            if (!closed) {
+                ch.join(3, TimeUnit.SECONDS)
+                status = cmd?.exitStatus ?: cmd?.exitSignal?.let { 128 + signalNumber(it.name) } ?: -1
+            }
+        } catch (_: Exception) {
+            if (!closed && ioFailure == null) ioFailure = "The SSH terminal connection was interrupted."
         } finally {
             close()
-            // A writer can be waiting for SSH channel window credit, even on normal EOF.
             writer.interrupt()
-            stderr?.join()
             writer.join()
         }
+        return if (ioFailure == null) status else -1
     }
 
     private fun signalNumber(name: String) = when (name) {
@@ -238,21 +306,35 @@ class SshShellTransport(
         queue.request(0, ByteBuffer.allocate(8).putInt(cols.coerceAtLeast(1)).putInt(rows.coerceAtLeast(1)).array())
     }
 
+    private fun abortSocket() = synchronized(lock) {
+        socket?.let { active ->
+            socket = null
+            abort = thread(name = "fx-ssh-close", isDaemon = true) { runCatching { active.close() } }
+        }
+    }
+
     fun close() {
-        val active = synchronized(lock) {
+        synchronized(lock) {
             if (closed) return
             closed = true
             queue.close()
             prompts.forEach { it.interrupt() }
-            socket.also { socket = null }
+            abortSocket()
         }
-        if (active != null) thread(name = "fx-ssh-close", isDaemon = true) { runCatching { active.close() } }
     }
 
     private fun release(client: SSHClient?, session: Session?, channel: Channel?) {
         close()
+        // Credential waits can restore the interrupted flag. Still wait for disposal
+        // before SSHJ cleanup or reporting exit to the tab.
+        var interrupted = Thread.interrupted()
+        val closer = synchronized(lock) { abort }
+        while (closer != null && closer.isAlive) {
+            try { closer.join() } catch (_: InterruptedException) { interrupted = true }
+        }
         runCatching { channel?.close() }
         if (channel !== session) runCatching { session?.close() }
         runCatching { client?.disconnect() }
+        if (interrupted) Thread.currentThread().interrupt()
     }
 }

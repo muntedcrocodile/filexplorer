@@ -35,7 +35,10 @@ internal class SshTransport(
     override fun start(cols: Int, rows: Int, onOutput: (ByteArray, Int) -> Unit, onExit: (Int) -> Unit) {
         thread(name = "fx-ssh-start", isDaemon = true) {
             try {
-                ssh.start(cols, rows, onOutput, onExit)
+                ssh.start(cols, rows, onOutput) { code ->
+                    ssh.ioFailure?.let { error.value = it }
+                    onExit(code)
+                }
             } catch (e: Exception) {
                 error.value = (e as? FsException)?.userMessage ?: e.message ?: e.javaClass.simpleName
                 onExit(-1)
