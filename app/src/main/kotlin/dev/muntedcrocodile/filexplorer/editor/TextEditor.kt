@@ -90,6 +90,22 @@ internal suspend fun finishSave(
     return false
 }
 
+/** Exclude overlapping draft actions and freeze all input before the first suspension. */
+internal class DraftTransition(private val freeze: (Boolean) -> Unit) {
+    var active = false
+        private set
+
+    suspend fun run(block: suspend () -> Unit) {
+        if (active) return
+        active = true
+        freeze(true)
+        try { block() } finally {
+            active = false
+            freeze(false)
+        }
+    }
+}
+
 /** Editing state for one open file. Everything here runs on the main thread; file work hops to IO. */
 private class EditSession(val context: Context, val location: Location, val editLimit: Long, val onReplaced: (Opened) -> Unit) {
     val fs by lazy { FileSystems.of(location) }
@@ -170,6 +186,11 @@ private class EditSession(val context: Context, val location: Location, val edit
         return try { answer.await() } finally { dialog = null }
     }
 
+    private val draftTransition = DraftTransition { frozen ->
+        busy = if (frozen) "Updating draft…" else null
+        view?.isEditable = !frozen && readOnly == null
+    }
+
     // ---- loading ----
 
     private fun writeBlocker(): String? = caps?.let { if (!it.write) "This file is read-only for FileXplorer." else null }
@@ -226,13 +247,17 @@ private class EditSession(val context: Context, val location: Location, val edit
         }
         caps = withContext(Dispatchers.IO) { runCatching { fs.capabilities(location) }.getOrNull() }
         show(initial)
-        val draft = withContext(Dispatchers.IO) { runCatching { drafts.find(location) }.getOrNull() } ?: return
+        draftTransition.run { offerDraft() }
+    }
+
+    private suspend fun offerDraft() {
+        val draft = withContext(Dispatchers.IO) { drafts.find(location) } ?: return
         if (writeBlocker() != null) return
         val changedSince = draft.baseline != null && baseline != null && draft.baseline.sha256 != baseline!!.sha256
         val text = "Changes to ${location.name} from ${formatTime(draft.savedAt)} were not saved before the editor closed." +
             if (changedSince) "\n\nThe file has changed since then. If you restore and save, you'll be asked before it is overwritten." else ""
         when (choose("Restore unsaved changes?", text, listOf("Discard", "Not now", "Restore"), destructive = setOf(0))) {
-            0 -> withContext(Dispatchers.IO) { drafts.delete(location) }
+            0 -> deleteDraft()
             2 -> restore(draft)
         }
     }
@@ -250,7 +275,6 @@ private class EditSession(val context: Context, val location: Location, val edit
         setWholeText(v, text)
         draft.baseline?.let { baseline = it }
         readOnly = writeBlocker()
-        v.isEditable = readOnly == null
         notice = "Restored unsaved changes from ${formatTime(draft.savedAt)}."
         changes++; drafted = changes; dirty = true
     }
@@ -259,9 +283,9 @@ private class EditSession(val context: Context, val location: Location, val edit
 
     suspend fun writeDraft() {
         val v = view ?: return
-        if (!dirty || readOnly != null || changes == drafted) return
+        if (draftTransition.active || !dirty || readOnly != null || changes == drafted) return
         draftLock.withLock {
-            if (!dirty || changes == drafted) return
+            if (draftTransition.active || !dirty || changes == drafted) return
             val count = changes
             val text = v.text.toString()
             val enc = encoding
@@ -385,7 +409,14 @@ private class EditSession(val context: Context, val location: Location, val edit
         if (!dirty) { onClose(); return }
         when (choose("Save changes?", "Your changes to ${location.name} haven't been saved.", listOf("Cancel", "Discard", "Save"), destructive = setOf(1))) {
             2 -> if (save()) onClose()
-            1 -> { deleteDraft(); onClose() }
+            1 -> draftTransition.run {
+                val revision = changes
+                deleteDraft()
+                if (changes == revision) {
+                    dirty = false
+                    onClose()
+                } else drafted = -1
+            }
         }
     }
 

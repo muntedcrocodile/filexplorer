@@ -6,7 +6,10 @@ import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.StandardOpenOption
 import java.io.IOException
 
 /** What the original file looked like when editing started; used to spot changes made elsewhere. */
@@ -115,26 +118,42 @@ class DraftStore(
         File(dir, "$key.txt").delete()
     }
 
-    private fun <T> read(key: String, block: (Draft, DataInputStream) -> T): T? {
-        if (!KEY.matches(key)) return null
-        return try {
-            DataInputStream(File(dir, "$key.txt").inputStream().buffered()).use { input ->
-                input.mark(4)
-                val header = if (input.read() == 0xff) {
-                    input.reset()
-                    require(input.readInt() == MAGIC)
-                    val size = input.readInt()
-                    require(size in 1..MAX_HEADER)
-                    String(ByteArray(size).also(input::readFully), Charsets.UTF_8)
-                } else {
-                    input.reset()
-                    File(dir, "$key.json").readText()
-                }
-                val draft = parse(key, JSONObject(header))
-                require(keyFor(draft.location) == key)
-                block(draft, input)
+    /** Verify before creating the output. Seek the same descriptor back to the payload,
+     * so publication of another generation cannot swap in unchecked bytes between passes. */
+    internal fun export(draft: Draft, target: File) {
+        withRecord(draft.key) { current, input ->
+            if (current != draft) throw IOException("Draft changed. Reopen the recovery list.")
+            val start = input.channel.position()
+            if (TextCodec.sha256(input).second != draft.textSha256) throw IOException("Draft checksum mismatch")
+            input.channel.position(start)
+            Files.newOutputStream(target.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).use {
+                input.copyTo(it, 64 * 1024)
             }
-        } catch (_: Exception) { null }
+        }
+    }
+
+    private fun <T> read(key: String, block: (Draft, DataInputStream) -> T): T? = try {
+        withRecord(key) { draft, stream -> block(draft, DataInputStream(stream)) }
+    } catch (_: Exception) { null }
+
+    private fun <T> withRecord(key: String, block: (Draft, FileInputStream) -> T): T {
+        require(KEY.matches(key))
+        return File(dir, "$key.txt").inputStream().use { stream ->
+            val input = DataInputStream(stream)
+            val framed = input.read() == 0xff
+            stream.channel.position(0)
+            val header = if (framed) {
+                require(input.readInt() == MAGIC)
+                val size = input.readInt()
+                require(size in 1..MAX_HEADER)
+                String(ByteArray(size).also(input::readFully), Charsets.UTF_8)
+            } else {
+                File(dir, "$key.json").readText()
+            }
+            val draft = parse(key, JSONObject(header))
+            require(keyFor(draft.location) == key)
+            block(draft, stream)
+        }
     }
 
     private fun parse(key: String, o: JSONObject) = Draft(

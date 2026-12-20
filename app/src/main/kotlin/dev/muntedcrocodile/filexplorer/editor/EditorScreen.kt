@@ -3,6 +3,9 @@ package dev.muntedcrocodile.filexplorer.editor
 
 import android.content.Context
 import android.widget.Toast
+import android.os.Environment
+import java.io.File
+import java.util.UUID
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -25,6 +28,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -76,7 +81,9 @@ private fun EditorHost(location: Location, selected: Draft?, onClose: () -> Unit
                 BackHandler(onBack = onClose)
                 EditorTopBar(location.name, location.display, onClose)
                 CenterNote(s.message, Fx.danger) {
-                    if (s.draft != null) {
+                    if (recovery != null) {
+                        ExportDraft(recovery!!)
+                    } else if (s.draft != null) {
                         Text(
                             "Unsaved changes from ${formatTime(s.draft.savedAt)} are kept for this file.",
                             color = Fx.muted, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 12.dp),
@@ -95,6 +102,37 @@ private fun EditorHost(location: Location, selected: Draft?, onClose: () -> Unit
             }
         }
     }
+}
+
+@Composable
+private fun ExportDraft(draft: Draft) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val target = remember(draft) {
+        val sibling = (draft.location as? Location.Local)?.let { File(it.path).parentFile }
+        val directory = sibling ?: Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        File(directory, "Recovered-${UUID.randomUUID()}.txt")
+    }
+    var confirm by remember { mutableStateOf(false) }
+    var running by remember { mutableStateOf(false) }
+    var result by remember { mutableStateOf<String?>(null) }
+    TextButton(enabled = !running, onClick = { confirm = true }) { Text("Save draft as file…", color = Fx.focus) }
+    if (confirm) ChoiceDialog("Save draft as file?", "Save a new UTF-8 copy at ${target.path}? The draft and original stay unchanged.",
+        listOf("Cancel", "Save"), onChoice = { choice ->
+            confirm = false
+            if (choice == 1) {
+                running = true
+                scope.launch {
+                    try {
+                        withContext(Dispatchers.IO) { DraftStore.of(context).export(draft, target) }
+                        result = "Saved ${target.path}"
+                    } catch (e: Exception) {
+                        result = "Couldn’t export draft. ${e.message}"
+                    } finally { running = false }
+                }
+            }
+        }, onDismiss = { confirm = false })
+    result?.let { MessageDialog("Draft export", it) { result = null } }
 }
 
 private suspend fun openLocation(context: Context, location: Location, editLimit: Long): Loading = withContext(Dispatchers.IO) {

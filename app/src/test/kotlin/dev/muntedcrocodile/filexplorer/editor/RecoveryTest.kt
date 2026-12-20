@@ -2,6 +2,8 @@
 package dev.muntedcrocodile.filexplorer.editor
 
 import dev.muntedcrocodile.filexplorer.fs.Location
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -61,6 +63,55 @@ class RecoveryTest {
         store.save(loc, null, TextEncoding.UTF8, NewlineStyle.LF, "second")
         assertFalse(sidecar.exists())
         assertEquals("second", store.recover(key)!!.text)
+    }
+
+    @Test fun legacyDraftOverLineBudgetExportsWithoutReplacingAnything() {
+        val dir = temp.newFolder()
+        val original = temp.newFile().apply { writeText("unchanged") }
+        val loc = Location.Local(original.path)
+        val store = DraftStore(dir)
+        val key = store.keyFor(loc)
+        val text = "ä".repeat(EditBudget().maxLine * 4) + "\r\n🦀"
+        val bytes = text.toByteArray()
+        val payload = File(dir, "$key.txt").apply { writeBytes(bytes) }
+        File(dir, "$key.json").writeText(JSONObject().put("version", 1).put("location", loc.toJson())
+            .put("fileName", loc.name).put("address", loc.display).put("charset", "UTF-16LE")
+            .put("newline", "CRLF").put("savedAt", 100).put("textLength", text.length)
+            .put("textSha256", TextCodec.sha256(bytes)).toString())
+        assertNull(store.recover(key))
+        val draft = store.list().single()
+        val target = File(original.parentFile, "recovered.txt")
+        store.export(draft, target)
+        assertArrayEquals(bytes, target.readBytes())
+        assertThrows(IOException::class.java) { store.export(draft, original) }
+        assertEquals("unchanged", original.readText())
+        payload.appendText("corruption")
+        val rejected = File(original.parentFile, "bad.txt")
+        assertThrows(IOException::class.java) { store.export(draft, rejected) }
+        assertFalse(rejected.exists())
+    }
+
+    @Test fun restoreAndDiscardExcludeInputAndEachOtherDuringBlockedIo() = runBlocking {
+        var editable = true
+        val guard = DraftTransition { editable = !it }
+        for (action in listOf("restore", "discard")) {
+            val entered = CompletableDeferred<Unit>()
+            val resume = CompletableDeferred<Unit>()
+            val job = launch {
+                guard.run {
+                    entered.complete(Unit)
+                    resume.await()
+                    assertFalse(action, editable)
+                }
+            }
+            entered.await()
+            assertFalse(action, editable)
+            guard.run { fail("Overlapping transition") }
+            assertTrue(guard.active)
+            resume.complete(Unit)
+            job.join()
+            assertTrue(editable)
+        }
     }
 
     @Test fun onlyCurrentRevisionClosesEvenIfDraftCleanupSuspends() = runBlocking {
