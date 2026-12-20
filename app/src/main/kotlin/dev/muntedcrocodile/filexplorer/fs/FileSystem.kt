@@ -139,7 +139,9 @@ interface FileSystem {
      * never blindly retry, delete or truncate. This is neither atomic nor proof of durability.
      *
      * On remote backends this checks all reported metadata at the chosen address
-     * (ADR 0012). Rechecks alone cannot exclude path races.
+     * (ADR 0012). Use unique random, job-owned staging and backup names. Path-based
+     * cleanup can race another writer to those names. This is not a privilege
+     * boundary because that writer could already remove entries in this directory.
      */
     fun replaceRecoverably(
         staged: Location,
@@ -197,8 +199,12 @@ internal class SiblingPublisher(
     private val move: (Entry, String) -> Location,
     private val remove: (Entry) -> Unit,
     private val preflight: (Entry) -> Unit = {},
+    private val validateComponent: (String) -> Unit = ::validateName,
+    private val moveChangesValidators: Boolean = false,
+    private val restore: (Location, String) -> Unit = { backup, name -> move(stat(backup), name) },
 ) {
     private fun supported(e: Entry) {
+        validateComponent(e.name)
         if (e.type != EntryType.FILE && !(e.type == EntryType.SYMLINK && caps.symlink)) {
             throw FsException(FsError.UNSUPPORTED, "Cannot publish this type of entry here")
         }
@@ -207,10 +213,12 @@ internal class SiblingPublisher(
 
     private fun requireVersion(expected: Entry, actual: Entry, moved: Boolean = false) {
         // Rename can change ctime and the name. Reads can change atime.
+        val checkValidators = !moved || !moveChangesValidators
         if ((!moved && (expected.location != actual.location || expected.name != actual.name ||
                 expected.changed != actual.changed)) ||
             expected.type != actual.type || expected.device != actual.device || expected.inode != actual.inode ||
-            expected.modified != actual.modified || expected.size != actual.size || expected.etag != actual.etag ||
+            expected.size != actual.size ||
+            (checkValidators && (expected.modified != actual.modified || expected.etag != actual.etag)) ||
             expected.mode != actual.mode || expected.uid != actual.uid || expected.gid != actual.gid ||
             (expected.links != null && expected.links != actual.links) || expected.linkTarget != actual.linkTarget) {
             throw FsException(FsError.EXISTS, "Entry changed: ${expected.name}")
@@ -218,7 +226,8 @@ internal class SiblingPublisher(
     }
 
     fun publish(staged: Location, name: String): Location {
-        validateName(name)
+        validateComponent(name)
+        validateComponent(staged.name)
         if (!caps.publishNoReplace) throw FsException(FsError.UNSUPPORTED, "Safe publication is unavailable here")
         val incoming = stat(staged)
         supported(incoming)
@@ -227,14 +236,17 @@ internal class SiblingPublisher(
     }
 
     fun replace(staged: Location, expected: Entry, backupName: String): Location {
-        validateName(expected.name)
-        validateName(backupName)
+        validateComponent(staged.name)
+        validateComponent(backupName)
         if (!caps.publishNoReplace || !caps.recoverableReplace) {
             throw FsException(FsError.UNSUPPORTED, "Cannot preserve the original here")
         }
         supported(expected)
         val incoming = stat(staged)
         supported(incoming)
+        if (moveChangesValidators && (incoming.size == null || expected.size == null)) {
+            throw FsException(FsError.UNSUPPORTED, "Cannot verify moved files without their sizes")
+        }
         if (incoming.location == expected.location || setOf(incoming.name, expected.name, backupName).size != 3) {
             throw FsException(FsError.INVALID, "Staging, destination and backup must be distinct")
         }
@@ -250,13 +262,14 @@ internal class SiblingPublisher(
         try {
             original = stat(backup)
             requireVersion(approved, original, moved = true)
+            supported(original)
             requireVersion(incoming, stat(staged))
             result = move(incoming, expected.name)
         } catch (failure: Throwable) {
             try {
-                val saved = stat(backup)
-                requireVersion(approved, saved, moved = true)
-                move(saved, expected.name)
+                // The successful exclusive move is the namespace receipt. In particular,
+                // never demand the pre-MOVE validator again to put a WebDAV backup back.
+                restore(backup, expected.name)
             } catch (restore: Throwable) {
                 failure.addSuppressed(restore)
                 throw FsException(FsError.IO, "Could not restore ${expected.name}. Check backup $backupName", failure)

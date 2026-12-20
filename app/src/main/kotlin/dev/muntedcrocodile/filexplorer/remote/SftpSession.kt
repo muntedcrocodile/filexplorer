@@ -94,7 +94,12 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
         override fun close() { try { super.close() } finally { runCatching { rf.close() } } }
     }
 
-    /** SFTP v3 cannot constrain OPEN itself. Never truncate until FSTAT succeeds. */
+    /**
+     * SFTP v3 cannot constrain OPEN itself. A raced FIFO can block OPEN before FSTAT.
+     * The user can cancel the job, though cancellation cannot prove server termination.
+     * ADR 0012 removed a separate observed-path opt-in. Recheck before OPEN and on the
+     * handle before any payload I/O or truncation.
+     */
     private inline fun <T> openRegular(path: String, modes: EnumSet<OpenMode>, before: FileAttributes?,
         block: (RemoteFile, FileAttributes) -> T): T {
         before?.let { requireRegular(it) }

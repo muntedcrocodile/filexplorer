@@ -12,7 +12,10 @@ import okhttp3.OkHttpClient
 import org.junit.Assert.*
 import org.junit.Test
 import java.net.InetSocketAddress
+import java.io.IOException
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 
 class RemotePublicationTest {
     @Test fun sftpRejectsUnreportedAndSpecialTypesAndChangedHandles() {
@@ -34,6 +37,17 @@ class RemotePublicationTest {
             assertThrows(FsException::class.java) { requireSmbRegular(smbType(flags, false)) }
         }
         assertEquals(EntryType.DIRECTORY, smbType(0, true))
+    }
+
+    @Test fun smbRejectsAlternatePathsStreamsAndDeviceAliases() {
+        for (name in listOf("notes\\draft", "a/b", "a:b", "a\tb", "a\u007fb", "a.", "a ", "CoN",
+            "nul.txt", "AUX.", "prn", "COM1", "Lpt9.pdf", "CONIN$", "CONOUT$", "COM¹", "LPT².txt")) {
+            assertEquals(name, FsError.INVALID, assertThrows(FsException::class.java) { validateSmbName(name) }.error)
+        }
+        for (name in listOf("com10", "auxiliary", ".stage", "notes 1.txt")) validateSmbName(name)
+        assertThrows(FsException::class.java) { SmbSession.smbPath("/ok/notes\\draft") }
+        assertThrows(FsException::class.java) { SmbSession.smbPath("/nul.txt/file") }
+        assertEquals("dir\\real.txt", SmbSession.smbPath("/dir/real.txt"))
     }
 
     private val tag = "\"one\""
@@ -58,9 +72,12 @@ class RemotePublicationTest {
         }
     }
 
-    private data class Reply(val code: Int, val body: String = "", val headers: Map<String, String> = emptyMap())
+    private data class Reply(val code: Int, val body: String = "", val headers: Map<String, String> = emptyMap(),
+        val chunked: Boolean = false)
     private data class Request(val method: String, val path: String, val headers: com.sun.net.httpserver.Headers)
     private val requests = CopyOnWriteArrayList<Request>()
+    private val bodyStarted = CountDownLatch(1)
+    private val bodyAborted = CountDownLatch(1)
 
     /** Real HTTP calls exercise OkHttp's follow-up and streaming behavior. Bound to loopback only. */
     private fun withServer(reply: (Request) -> Reply, block: (WebDavSession) -> Unit) {
@@ -69,11 +86,19 @@ class RemotePublicationTest {
             exchange.use {
                 val request = Request(it.requestMethod, it.requestURI.path, it.requestHeaders)
                 requests += request
-                it.requestBody.use { body -> body.readBytes() }
+                try {
+                    it.requestBody.use { body ->
+                        if (body.read() >= 0) bodyStarted.countDown()
+                        body.readBytes()
+                    }
+                } catch (_: IOException) {
+                    bodyAborted.countDown()
+                    return@use
+                }
                 val response = reply(request)
                 response.headers.forEach { (key, value) -> it.responseHeaders.add(key, value) }
                 val bytes = response.body.toByteArray()
-                it.sendResponseHeaders(response.code, if (bytes.isEmpty()) -1 else bytes.size.toLong())
+                it.sendResponseHeaders(response.code, if (response.chunked) 0 else if (bytes.isEmpty()) -1 else bytes.size.toLong())
                 if (bytes.isNotEmpty()) it.responseBody.use { output -> output.write(bytes) }
             }
         }
@@ -98,13 +123,23 @@ class RemotePublicationTest {
     @Test fun deletionUsesValidatorsAndFailsOnPartialResult() {
         withServer({ if (it.method == "PROPFIND") Reply(207, resource("/one")) else Reply(207, mixed) }) {
             val error = assertThrows(FsException::class.java) { it.delete("/one") }
-            assertEquals(FsError.ACCESS_DENIED, error.error)
+            assertEquals(FsError.IO, error.error)
+            assertTrue(error.message!!.contains("423"))
             assertTrue(error.message!!.contains("/two"))
         }
         val headers = requests.single { it.method == "DELETE" }.headers
         assertEquals("0", headers.getFirst("Depth"))
         assertEquals(tag, headers.getFirst("If-Match"))
         assertEquals("([$tag])", headers.getFirst("If"))
+    }
+
+    @Test fun member404IsNeverReportedAsMissingRoot() {
+        withServer({ if (it.method == "PROPFIND") Reply(207, resource("/one")) else Reply(207, mixed.replace("423", "404")) }) {
+            val error = assertThrows(FsException::class.java) { it.delete("/one") }
+            assertEquals(FsError.IO, error.error)
+            assertTrue(error.message!!.contains("/two"))
+            assertTrue(error.message!!.contains("404"))
+        }
     }
 
     @Test fun unvalidatedFileDeletesAreNeverSent() {
@@ -207,6 +242,44 @@ class RemotePublicationTest {
             assertEquals(tag, session.writeWithReceipt("/file") { it.write(1) })
         }
         assertEquals(listOf("PUT"), requests.map { it.method })
+    }
+
+    @Test fun throwingWriterDoesNotFinishAPartialPut() {
+        var destination = "original"
+        withServer({ destination = "committed"; Reply(201) }) { session ->
+            val failure = IOException("injected failure")
+            val caught = assertThrows(IOException::class.java) {
+                session.writeWithReceipt("/file") { out ->
+                    out.write(ByteArray(16384))
+                    out.flush()
+                    assertTrue(bodyStarted.await(10, TimeUnit.SECONDS))
+                    throw failure
+                }
+            }
+            assertSame(failure, caught)
+            assertTrue(bodyAborted.await(10, TimeUnit.SECONDS))
+            assertEquals("original", destination)
+        }
+    }
+
+    @Test fun chunkedRangeMustMatchTheDeclaredByteCount() {
+        withServer({ request ->
+            if (request.method == "PROPFIND") Reply(207, resource(request.path))
+            else Reply(206, request.path.removePrefix("/"), mapOf("Content-Range" to "bytes 2-4/5"), chunked = true)
+        }) { session ->
+            for (path in listOf("/23", "/2345")) {
+                assertThrows(FsException::class.java) { session.openInput(path, 2).use { it.readBytes() } }
+            }
+            assertEquals("234", session.openInput("/234", 2).use { String(it.readBytes()) })
+        }
+    }
+
+    @Test fun moveAccepts204AndBindsTheCurrentEtag() {
+        withServer({ if (it.method == "PROPFIND") Reply(207, resource(it.path)) else Reply(204) }) {
+            assertTrue(it.moveChangesValidators)
+            it.publishNoReplace("/stage", "/new", tag)
+        }
+        assertEquals(tag, requests.last().headers.getFirst("If-Match"))
     }
 
     @Test fun validatesRangesAndRefusesEofDuringFallbackSkip() {

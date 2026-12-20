@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.fs
 
 import dev.muntedcrocodile.filexplorer.remote.sftpCapabilities
 import dev.muntedcrocodile.filexplorer.remote.smbCapabilities
+import dev.muntedcrocodile.filexplorer.remote.validateSmbName
 import dev.muntedcrocodile.filexplorer.remote.webDavCapabilities
 import org.junit.Assert.*
 import org.junit.Test
@@ -60,6 +61,77 @@ class PublicationTest {
     @Test fun smbPublishAndRecovery() = exercise(smb)
     @Test fun sftpPublishAndRecovery() = exercise(sftp)
     @Test fun webDavPublishAndRecovery() = exercise(dav)
+
+    @Test fun smbValidatesStageDestinationAndBackupBeforeAnyMove() {
+        val fs = SiblingPublisher(smb, stat = { file(it.name, 1) }, move = { _, _ -> error("premature move") },
+            remove = { error("premature delete") }, validateComponent = ::validateSmbName)
+        val bad = "notes\\draft.txt"
+        assertThrows(FsException::class.java) { fs.publish(at("stage"), bad) }
+        assertThrows(FsException::class.java) { fs.replace(at(bad), file("old", 1), "saved") }
+        assertThrows(FsException::class.java) { fs.replace(at("stage"), file(bad, 1), "saved") }
+        assertThrows(FsException::class.java) { fs.replace(at("stage"), file("old", 1), bad) }
+    }
+
+    @Test fun exclusiveLinkFallbackRefusesCollisionsAndChangedSources() {
+        val names = mutableMapOf("a" to file("a", 1), "b" to file("b", 2))
+        fun publish(after: () -> Unit = {}) = linkExclusive("a", "b", names::getValue, link = {
+            if (names.putIfAbsent("b", names.getValue("a")) != null) throw FsException(FsError.EXISTS, "b")
+            after()
+        }, unlink = { names.remove("a") })
+        assertEquals(FsError.EXISTS, assertThrows(FsException::class.java) { publish() }.error)
+        assertEquals(2L, names.remove("b")?.inode)
+        assertThrows(FsException::class.java) { publish { names["a"] = file("a", 3) } }
+        assertEquals(3L, names["a"]?.inode)
+        assertEquals(1L, names.remove("b")?.inode)
+        names["a"] = file("a", 3).copy(type = EntryType.DIRECTORY)
+        assertEquals(FsError.UNSUPPORTED, assertThrows(FsException::class.java) { publish() }.error)
+        assertFalse("b" in names)
+        names["a"] = file("a", 4)
+        publish()
+        assertFalse("a" in names)
+        assertEquals(4L, names["b"]?.inode)
+    }
+
+    @Test fun webDavMoveCanReissueValidatorsAndRestoreWithNewVersion() {
+        for (fail in listOf(false, true)) {
+            val old = file("target", 2).copy(size = 9, etag = "\"old\"", modified = 1)
+            val stage = file("stage", 1).copy(size = 7, etag = "\"stage\"", modified = 2)
+            val items = mutableMapOf(old.location to old, stage.location to stage)
+            val backend = SiblingPublisher(dav, items::getValue, move = { e, name ->
+                assertEquals(e, items[e.location])
+                if (fail && e == stage) throw FsException(FsError.IO, "injected publish failure")
+                val to = at(name)
+                assertFalse(to in items)
+                items.remove(e.location)
+                items[to] = e.copy(name = name, location = to, modified = e.modified!! + 1, etag = "\"new-$name\"")
+                to
+            }, remove = { assertEquals(it, items.remove(it.location)) }, moveChangesValidators = true)
+            if (fail) assertThrows(FsException::class.java) { backend.replace(stage.location, old, "saved") }
+            else backend.replace(stage.location, old, "saved")
+            assertFalse(at("saved") in items)
+            assertEquals(if (fail) 2L else 1L, items[old.location]?.inode)
+            assertEquals("\"new-target\"", items[old.location]?.etag)
+        }
+    }
+
+    @Test fun missingRecoveryEvidenceRefusesBeforeBackupAndMismatchRestores() {
+        val old = file("target", 2).copy(size = 9)
+        val stage = file("stage", 1).copy(size = 7)
+        val items = mutableMapOf(old.location to old, stage.location to stage)
+        var moves = 0
+        val backend = SiblingPublisher(dav, items::getValue, move = { e, name ->
+            moves++
+            val to = at(name)
+            items.remove(e.location)
+            items[to] = e.copy(name = name, location = to, size = 10)
+            to
+        }, remove = { error("unexpected cleanup") }, moveChangesValidators = true)
+        assertThrows(FsException::class.java) { backend.replace(stage.location, old.copy(size = null), "saved") }
+        assertEquals(0, moves)
+        assertThrows(FsException::class.java) { backend.replace(stage.location, old, "saved") }
+        assertEquals(2, moves)
+        assertEquals(2L, items[old.location]?.inode)
+    }
 
     @Test fun unsupportedBackendsRefuseBeforeTouchingAnything() {
         val readOnly = LocalFileSystem.localCapabilities(shared = false, writable = false)

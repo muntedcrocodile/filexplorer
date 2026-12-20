@@ -30,6 +30,9 @@ A failed or ambiguous operation requires reconciliation of all three names.
   with the POSIX rename extension but uses standard no-overwrite SFTP RENAME for
   each move. Only an explicitly replacing save uses the POSIX extension.
 - WebDAV file publication uses MOVE with Overwrite F and a strong source ETag.
+  Require reported sizes before replacement. A successful MOVE acknowledges
+  the namespace change and may assign a new ETag and modification time. Check
+  type, size and available identity across the move, then use the new validator.
   Mutations reject redirects and inspect each result in a 207 response.
   To delete an empty collection, first MOVE it to a unique hidden sibling with
   Overwrite F. Require a complete Depth 1 listing of that sibling containing
@@ -41,7 +44,16 @@ A failed or ambiguous operation requires reconciliation of all three names.
 
 These operations do not establish durability. A crash can leave a backup or a
 staged entry. A metadata recheck on a remote path cannot exclude every change
-between requests. SFTP can block on a raced special file before the handle check.
+between requests. Use unique random names owned by the job for staging and backup.
+The link fallback's unlink and backup cleanup by path can race another writer
+after the final check. This is not a privilege boundary because a writer with
+that directory access could already delete entries directly.
+
+ADR 0012 removed ADR 0009's separate observed-path mode. SFTP checks the path
+before opening and checks the resulting handle before payload I/O or truncation.
+A raced FIFO can block OPEN before the handle check. The user can cancel the job,
+though local cancellation does not guarantee server-side termination.
+
 A writer using the original WebDAV path after the MOVE cannot add a child to the
 moved collection through that path. A writer already holding the private name
 can still race the final check when the server lacks a membership-sensitive ETag.

@@ -5,6 +5,7 @@ import dev.muntedcrocodile.filexplorer.fs.Capabilities
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.validateName
 import java.io.Closeable
 import java.io.InputStream
 import java.io.OutputStream
@@ -51,6 +52,9 @@ interface ProtocolSession : Closeable {
     fun delete(path: String)
     /** Renames/moves within this connection; refuses to replace an existing target. */
     fun rename(from: String, to: String)
+    fun validateComponent(name: String) = validateName(name)
+    /** A successful MOVE can reissue both the validator and the modification timestamp. */
+    val moveChangesValidators: Boolean get() = false
     /** Check protocol requirements for both entries before moving either one. */
     fun checkPublish(type: EntryType, etag: String?) {}
     /** Only used for an admitted sibling publish. Bind server validators where available. */

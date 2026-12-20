@@ -17,6 +17,7 @@ import okio.Pipe
 import okio.buffer
 import java.io.ByteArrayInputStream
 import java.io.FilterInputStream
+import java.io.FilterOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -123,6 +124,7 @@ class WebDavSession internal constructor(
     class HttpStatus(val code: Int) : IOException("HTTP $code")
 
     override val alive: Boolean get() = !closed
+    override val moveChangesValidators: Boolean get() = true
 
     // ---- URLs and errors ----
 
@@ -249,6 +251,7 @@ class WebDavSession internal constructor(
                 (st.etag != null && r.header("ETag")?.let { it != st.etag } == true)) {
                 throw FsException(FsError.IO, "WebDAV representation changed")
             }
+            var rangeLength: Long? = null
             when {
                 r.code == 206 && offset > 0 -> {
                     val parts = Regex("""bytes (\d+)-(\d+)/(\d+|\*)""", RegexOption.IGNORE_CASE)
@@ -263,6 +266,7 @@ class WebDavSession internal constructor(
                         (st.size != null && last != st.size - 1) || (length >= 0 && length != last - offset + 1)) {
                         throw FsException(FsError.IO, "Invalid WebDAV response range")
                     }
+                    if (length < 0) rangeLength = last - offset + 1
                 }
                 r.code == 416 && offset > 0 && st.size == offset && r.header("Content-Range") == "bytes */$offset" -> {
                     r.close()
@@ -271,6 +275,7 @@ class WebDavSession internal constructor(
                 r.code != 200 -> throw statusError(r.code, path, "GET")
             }
             val stream = r.body.byteStream()
+            if (rangeLength != null) return ExactRange(r, stream, rangeLength)
             if (r.code == 200 && offset > 0) {
                 var left = offset
                 while (left > 0) {
@@ -289,15 +294,45 @@ class WebDavSession internal constructor(
         }
     }
 
-    override fun openOutput(path: String, append: Boolean): OutputStream = upload(path, append) {}
-
     override fun writeWithReceipt(path: String, write: (OutputStream) -> Unit): String? {
-        var tag: String? = null
-        upload(path, false) { tag = it }.use(write)
-        return tag
+        if (closed) throw FsException(FsError.DISCONNECTED, "The connection was closed")
+        lateinit var call: okhttp3.Call
+        var writerFailure: Throwable? = null
+        val body = object : RequestBody() {
+            override fun contentType() = OCTETS
+            override fun isOneShot() = true
+            override fun writeTo(sink: BufferedSink) {
+                // Only OkHttp may complete the request body, after the callback returns.
+                val stream = object : FilterOutputStream(sink.outputStream()) {
+                    override fun write(b: ByteArray, off: Int, len: Int) = out.write(b, off, len)
+                    override fun close() = flush()
+                }
+                try {
+                    write(stream)
+                } catch (failure: Throwable) {
+                    writerFailure = failure
+                    call.cancel()
+                    throw failure
+                }
+            }
+        }
+        call = http.newCall(Request.Builder().url(url(path)).put(body).build())
+        try {
+            return call.execute().use {
+                checkMutation(it, path)
+                it.header("ETag")
+            }
+        } catch (e: Exception) {
+            throw writerFailure ?: networkError(path, e)
+        }
     }
 
-    private fun upload(path: String, append: Boolean, receipt: (String?) -> Unit): OutputStream {
+    override fun replaceContents(path: String, write: (OutputStream) -> Unit): Boolean {
+        writeWithReceipt(path, write)
+        return false
+    }
+
+    override fun openOutput(path: String, append: Boolean): OutputStream {
         if (append) throw FsException(FsError.UNSUPPORTED, "WebDAV uploads cannot be resumed; the file is sent again from the start")
         val pipe = Pipe(256 * 1024)
         val body = object : RequestBody() {
@@ -306,12 +341,12 @@ class WebDavSession internal constructor(
             override fun writeTo(sink: BufferedSink) { sink.writeAll(pipe.source) }
         }
         val req = Request.Builder().url(url(path)).put(body).build()
-        val result = CompletableFuture<String?>()
+        val result = CompletableFuture<Unit>()
         val worker = Thread({
             try {
                 execute(req, path).use {
                     checkMutation(it, path)
-                    result.complete(it.header("ETag"))
+                    result.complete(Unit)
                 }
             } catch (e: Throwable) {
                 result.completeExceptionally(e)
@@ -337,7 +372,7 @@ class WebDavSession internal constructor(
                 if (closed) return
                 closed = true
                 try { sink.close() } catch (e: IOException) { if (!result.isDone) throw failure(e) }
-                try { receipt(result.get()) } catch (e: ExecutionException) { throw e.cause ?: e }
+                try { result.get() } catch (e: ExecutionException) { throw e.cause ?: e }
             }
         }
     }
@@ -347,7 +382,8 @@ class WebDavSession internal constructor(
         fun success(code: Int) = when (op) {
             "MKCOL" -> code == 201
             "PUT" -> code == 200 || code == 201 || code == 204
-            "MOVE", "COPY" -> code == 201 // Overwrite: F
+            "MOVE" -> code == 201 || code == 204
+            "COPY" -> code == 201
             "DELETE" -> code == 200 || code == 204
             else -> false
         }
@@ -358,7 +394,13 @@ class WebDavSession internal constructor(
                 throw FsException(FsError.IO, "Unreadable WebDAV mutation results", e)
             }
             val failure = results.firstOrNull { !success(it.code) }
-            if (failure != null) throw statusError(failure.code, failure.serverPath, op)
+            if (failure != null) {
+                // A missing member is not evidence that the requested root is gone.
+                val member = response.request.url.newBuilder().encodedPath("/").apply {
+                    failure.serverPath.split('/').filter { it.isNotEmpty() }.forEach { addPathSegment(it) }
+                }.build()
+                throw FsException(FsError.IO, "Partial WebDAV $op at $member (HTTP ${failure.code})", HttpStatus(failure.code))
+            }
             if (results.none { relative(it.serverPath) == path }) {
                 throw FsException(FsError.IO, "WebDAV did not confirm $op for $path")
             }
@@ -402,6 +444,8 @@ class WebDavSession internal constructor(
      * Collection DELETE is recursive. Isolate the original first so later arrivals at
      * its public path are never included. A writer already using the private name can
      * still race the final check if the server has no membership-sensitive ETag.
+     * WebDAV offers no non-recursive collection DELETE, and a private name is not
+     * an access control mechanism.
      */
     private fun deleteCollection(original: RemoteStat) {
         val path = original.path
@@ -487,3 +531,30 @@ internal fun webDavCapabilities() = Capabilities(
     publishNoReplace = true, recoverableReplace = true,
     note = "WebDAV needs strong ETags for safe file publication and deletion. Empty folders are moved before deletion.",
 )
+
+/** A chunked 206 has no transport length against which OkHttp can check Content-Range. */
+private class ExactRange(
+    private val response: Response,
+    private val source: InputStream,
+    private var remaining: Long,
+) : InputStream() {
+    private val one = ByteArray(1)
+    override fun read(): Int = if (read(one, 0, 1) < 0) -1 else one[0].toInt() and 0xff
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        if (len == 0) return 0
+        if (remaining == 0L) return -1
+        try {
+            val n = source.read(b, off, minOf(len.toLong(), remaining).toInt())
+            if (n < 0) throw FsException(FsError.IO, "Short WebDAV range response")
+            remaining -= n
+            if (remaining == 0L && source.read() != -1) throw FsException(FsError.IO, "Long WebDAV range response")
+            return n
+        } catch (failure: Throwable) {
+            close()
+            throw failure
+        }
+    }
+
+    override fun close() = response.close()
+}

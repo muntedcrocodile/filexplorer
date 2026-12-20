@@ -23,6 +23,7 @@ import dev.muntedcrocodile.filexplorer.fs.Capabilities
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.validateName
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.EnumSet
@@ -129,7 +130,11 @@ class SmbSession private constructor(
             return FsException(err, msg, e)
         }
 
-        fun smbPath(path: String): String = RemotePaths.normalize(path).removePrefix("/").replace('/', '\\')
+        fun smbPath(path: String): String {
+            val parts = path.split('/').filter { it.isNotEmpty() }
+            parts.forEach(::validateSmbName)
+            return parts.joinToString("\\")
+        }
     }
 
     override val alive: Boolean get() = connection.isConnected && share.isConnected
@@ -267,9 +272,21 @@ class SmbSession private constructor(
     }
 
     private fun renameEntry(from: String, to: String, replace: Boolean) {
+        val destination = smbPath(to)
         val entry = share.open(smbPath(from), EnumSet.of(AccessMask.DELETE, AccessMask.FILE_READ_ATTRIBUTES), null,
             SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN, EnumSet.of(SMB2CreateOptions.FILE_OPEN_REPARSE_POINT))
-        entry.use { it.rename(smbPath(to), replace) }
+        entry.use { it.rename(destination, replace) }
+    }
+
+    override fun validateComponent(name: String) = validateSmbName(name)
+
+    override fun deleteBackup(path: String, etag: String?) = run(path) {
+        openFile(path, EnumSet.of(AccessMask.DELETE, AccessMask.FILE_READ_ATTRIBUTES), SMB2CreateDisposition.FILE_OPEN)
+            .use { file ->
+                val info = file.fileInformation
+                requireSmbRegular(smbType(info.basicInformation.fileAttributes, info.standardInformation.isDirectory))
+                file.deleteOnClose()
+            }
     }
 
     override fun rename(from: String, to: String) = run(from) {
@@ -297,7 +314,7 @@ class SmbSession private constructor(
             openOutput(temp, append = false).use(write)
             if (original != null && original != stat(path)) throw FsException(FsError.IO, "File changed during save")
         } catch (e: Throwable) {
-            runCatching { share.rm(smbPath(temp)) }.onFailure { e.addSuppressed(it) }
+            runCatching { deleteBackup(temp, null) }.onFailure { e.addSuppressed(it) }
             throw e
         }
         run(path) { renameEntry(temp, path, replace = original != null) }
@@ -331,5 +348,16 @@ internal fun requireSmbRegular(type: EntryType) {
     if (type != EntryType.FILE) {
         throw FsException(if (type == EntryType.DIRECTORY) FsError.IS_DIRECTORY else FsError.UNSUPPORTED,
             "SMB requires a regular file")
+    }
+}
+
+private val reservedDevice = Regex("""CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|(?:COM|LPT)[1-9¹²³]""", RegexOption.IGNORE_CASE)
+
+/** A Windows separator, stream suffix or device alias is never a single disk filename. */
+internal fun validateSmbName(name: String) {
+    validateName(name)
+    if (name.any { it.isISOControl() || it in "\\:\"<>|?*" } || name.last() in ". " ||
+        reservedDevice.matches(name.substringBefore('.').trimEnd(' '))) {
+        throw FsException(FsError.INVALID, "Invalid Windows file name")
     }
 }

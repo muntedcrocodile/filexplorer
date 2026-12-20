@@ -157,27 +157,16 @@ object LocalFileSystem : FileSystem {
         if (code != OsConstants.ENOSYS && code != OsConstants.EINVAL) {
             throw map(to, ErrnoException("renameat2", code))
         }
-        // link(2) installs the new name exclusively. Never undo it on a later error:
-        // a concurrent actor might already have replaced either name.
-        val before = lstatOrThrow(from)
-        if (!OsConstants.S_ISREG(before.st_mode)) {
-            throw FsException(FsError.UNSUPPORTED, "Exclusive rename is unavailable for this entry")
-        }
-        try {
-            Os.link(from, to)
-        } catch (e: ErrnoException) {
-            if (e.errno == OsConstants.EPERM || e.errno == OsConstants.EINVAL) {
-                throw FsException(FsError.UNSUPPORTED, "Exclusive rename is unavailable here", e)
+        linkExclusive(from, to, { stat(Location.Local(it)) }, link = {
+            try {
+                Os.link(from, to)
+            } catch (e: ErrnoException) {
+                if (e.errno == OsConstants.EPERM || e.errno == OsConstants.EINVAL) {
+                    throw FsException(FsError.UNSUPPORTED, "Exclusive rename is unavailable here", e)
+                }
+                throw map(to, e)
             }
-            throw map(to, e)
-        }
-        for (name in listOf(to, from)) {
-            val now = lstatOrThrow(name)
-            if (before.st_dev != now.st_dev || before.st_ino != now.st_ino) {
-                throw FsException(FsError.IO, "Entry changed while linking. Check $from and $to")
-            }
-        }
-        errno(from) { Os.remove(from) }
+        }, unlink = { errno(from) { Os.remove(from) } })
     }
 
     fun exists(p: String) = try { Os.lstat(p); true } catch (e: ErrnoException) { false }
@@ -316,4 +305,25 @@ internal object LocalRename {
 
     /** Zero or errno. */
     @JvmStatic external fun noReplace(source: ByteArray, destination: ByteArray): Int
+}
+
+/**
+ * link(2) installs a name exclusively. Never undo a link on error because either
+ * name could have changed. Unlink by path can still race a writer after the last
+ * check. Job stages use random private names and writers with directory access
+ * could already remove them directly.
+ */
+internal fun linkExclusive(from: String, to: String, stat: (String) -> Entry, link: () -> Unit, unlink: () -> Unit) {
+    val before = stat(from)
+    if (before.type != EntryType.FILE || before.device == null || before.inode == null) {
+        throw FsException(FsError.UNSUPPORTED, "Exclusive rename is unavailable for this entry")
+    }
+    link()
+    for (name in listOf(to, from)) {
+        val now = stat(name)
+        if (before.device != now.device || before.inode != now.inode) {
+            throw FsException(FsError.IO, "Entry changed while linking. Check $from and $to")
+        }
+    }
+    unlink()
 }
