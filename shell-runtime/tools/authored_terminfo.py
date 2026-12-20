@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Pinned host tic and ORIGINAL data. Host tools are never packaged/executed on Android."""
-import hashlib,json,os,shutil,struct,subprocess,tarfile,sys
+import hashlib,json,os,re,shutil,struct,subprocess,tarfile,sys
 sys.dont_write_bytecode=True
 from pathlib import Path
 R=Path(__file__).resolve().parents[2]
@@ -17,19 +17,18 @@ def unpack(archive,dest):
    parts=Path(member.name).parts[1:]
    if parts:member.name=str(Path(*parts));tf.extract(member,dest,filter='data')
 def verify_source():
- assert sha(SOURCE)==SOURCE_SHA,'Approved original source changed; review required'
+ if sha(SOURCE)!=SOURCE_SHA:
+  raise ValueError('Approved original source changed; review required')
  lines=[l for l in SOURCE.read_text().splitlines() if l and not l.startswith('#')]
  assert lines[0].split('|')[0]==NAME and not any('use=' in l for l in lines)
  assert len([l for l in lines if not l[0].isspace()])==1
  return SOURCE
 
-def host_tools(archive):
+def host_tools(archive, work):
  verify_source();assert sha(archive)==NCURSES_SHA
  compiler=subprocess.check_output(['gcc','--version'],text=True).splitlines()[0]
  recipe=hashlib.sha256((sha(Path(__file__))+NCURSES_SHA+SOURCE_SHA+compiler).encode()).hexdigest()
- out=R/'shell-runtime/build/terminfo-tools'/recipe[:16];marker=out/'complete.json'
- if marker.exists():
-  inv=json.loads(marker.read_text());assert sha(out/'compiled/x'/NAME)==inv['compiled_sha256'];assert sha(out/'manifest.txt')==inv['manifest_sha256'];return out
+ out=work/'terminfo-tools';marker=out/'complete.json'
  out.mkdir(parents=True,exist_ok=False);src=out/'ncurses';build=out/'build';prefix=out/'prefix';unpack(archive,src);build.mkdir()
  # Replace upstream database before any generation. Tool build installs NO database.
  shutil.copyfile(SOURCE,src/'misc/terminfo.src')
@@ -49,14 +48,28 @@ def host_tools(archive):
  inv=dict(recipe=recipe,source_sha256=SOURCE_SHA,ncurses_archive_sha256=NCURSES_SHA,compiled_sha256=digest,compiled_bytes=len(data),manifest_sha256=sha(out/'manifest.txt'),generation=generation,format='terminfo32-le-v1',tic_version=subprocess.check_output([str(prefix/'bin/tic'),'-V'],text=True).strip(),tic_binary_sha256=sha(prefix/'bin/tic'),host_compiler=compiler,host_tools_not_shipped=True)
  marker.write_text(json.dumps(inv,indent=2)+'\n');return out
 
-def verify_lock(tools):
- lock=json.loads((R/'shell-runtime/terminfo/selection.json').read_text());inv=json.loads((tools/'complete.json').read_text())
- assert lock['term']==NAME and lock['source_sha256']==SOURCE_SHA and lock['compiled_sha256']==inv['compiled_sha256'] and lock['manifest_sha256']==inv['manifest_sha256']
- return lock
+LOCK = SOURCE.with_name('selection.json')
+
+
+def verify_lock(compiled, manifest):
+    lock = json.loads(LOCK.read_text())
+    digest = sha(compiled)
+    expected = dict(term=NAME, entry='x/' + NAME, source_sha256=sha(verify_source()),
+                    compiled_sha256=digest, manifest_sha256=sha(manifest),
+                    compiled_bytes=compiled.stat().st_size, format='terminfo32-le-v1',
+                    generation=SOURCE_SHA + '-' + digest + '-ti32v1', expected_fallback_count=1)
+    if any(lock.get(key) != value for key, value in expected.items()):
+        raise ValueError('Authored terminfo does not match selection.json')
+    return lock
+
 
 def verify_fallback(path):
- text=path.read_text();assert NAME in text and 'filexplorer-candidate' not in text
- assert '/* fallback entries for: '+NAME+' */' in text and 'static const TERMTYPE2 fallbacks[1]' in text
- assert text.count('static char xterm_256color_alias_data[]')==1
- original=json.loads((R/'docs/research/zsh-native-terminfo-inputs.json').read_text())
- assert all(n+'|' not in text and '/* '+n+' */' not in text for n in original['entry_closure'] if n!=NAME)
+    text = path.read_text()
+    # Match the complete alias list to the sole approved entry. No external
+    # research snapshot or historical list of disallowed names is needed.
+    entry = next(line for line in SOURCE.read_text().splitlines() if line.startswith(NAME + '|'))
+    aliases = re.findall(r'static char (\w+_alias_data)\[\] = "([^"]*)";', text)
+    if (aliases != [('xterm_256color_alias_data', entry.rstrip(','))]
+            or text.count('/* fallback entries for: ' + NAME + ' */') != 1
+            or text.count('static const TERMTYPE2 fallbacks[1]') != 1):
+        raise ValueError('Unexpected ncurses fallback')
