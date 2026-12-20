@@ -1,6 +1,7 @@
 // Terminal emulator (vendored Termux emulator/renderer, Apache-2.0), the PTY JNI
 // bridge and the Android terminal view used by local and SSH sessions.
 plugins { alias(libs.plugins.android.library) }
+val emulatorSmoke = providers.gradleProperty("filexplorerSmoke").orNull == "true"
 android {
     namespace = "dev.muntedcrocodile.filexplorer.terminal"
     compileSdk = 37
@@ -8,7 +9,7 @@ android {
     ndkVersion = "29.0.14206865"
     defaultConfig {
         minSdk = 35
-        ndk { abiFilters += "arm64-v8a" }
+        ndk { abiFilters += if (emulatorSmoke) "x86_64" else "arm64-v8a" }
         consumerProguardFiles("consumer-rules.pro")
     }
     externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt"); version = "3.22.1" } }

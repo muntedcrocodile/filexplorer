@@ -12,17 +12,19 @@ val releaseAlias = providers.environmentVariable("FILEXPLORER_SIGNING_ALIAS").or
 val releaseKeyPassword = providers.environmentVariable("FILEXPLORER_SIGNING_KEY_PASSWORD").orNull
 val releaseSigningReady = listOf(releaseStore, releaseStorePassword, releaseAlias, releaseKeyPassword).all { !it.isNullOrBlank() }
 
+val emulatorSmoke = providers.gradleProperty("filexplorerSmoke").orNull == "true"
 android {
     namespace = "dev.muntedcrocodile.filexplorer"
     compileSdk = 37
     buildToolsVersion = "36.0.0"
     defaultConfig {
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         applicationId = "dev.muntedcrocodile.filexplorer"
         minSdk = 35
         targetSdk = 37
         versionCode = distributionCode
         versionName = distributionName
-        ndk { abiFilters += "arm64-v8a" }
+        ndk { abiFilters += if (emulatorSmoke) "x86_64" else "arm64-v8a" }
     }
     if (releaseSigningReady) {
         signingConfigs.create("release") {
@@ -43,6 +45,14 @@ android {
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
+    if (emulatorSmoke) {
+        buildTypes.create("smoke") {
+            initWith(buildTypes.getByName("release"))
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += "release"
+        }
+        testBuildType = "smoke"
+    }
     buildFeatures { compose = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -59,6 +69,11 @@ android {
         jniLibs.keepDebugSymbols += "**/libfilexplorer_zsh.so"
     }
     testOptions { unitTests.isReturnDefaultValues = true }
+}
+
+// Never produce a distributable variant with the emulator ABI or test key.
+if (emulatorSmoke) {
+    androidComponents.beforeVariants { it.enable = it.buildType == "smoke" }
 }
 
 val requireReleaseSigning by tasks.registering {
@@ -98,6 +113,8 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.slf4j.nop)
     implementation(libs.sora.editor)
+    androidTestImplementation("androidx.test:runner:1.7.0")
+    androidTestImplementation(libs.junit)
     testImplementation(libs.junit)
     testImplementation(libs.coroutines.test)
     // Real org.json for host tests (android.jar only has stubs).

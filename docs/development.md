@@ -2,11 +2,16 @@
 
 ## Requirements
 
-- JDK 17 (Gradle toolchain) — the Gradle daemon itself may run on 17 or 21.
+- Linux x86_64 for the native build. CI uses Ubuntu 24.04 with Temurin JDK 17.
+  Java and Kotlin target JVM 17. The scripts do not provision a JDK toolchain.
 - Android SDK with `platforms;android-37.0`, `build-tools;36.0.0`,
-  `ndk;29.0.14206865` and `cmake;3.22.1`. Point `local.properties`
-  (`sdk.dir=...`) or `ANDROID_HOME` at it.
-- Python 3, GNU make, gcc and gawk (for the shell build, below).
+  `ndk;29.0.14206865` and `cmake;3.22.1`. Gradle passes the SDK resolved via
+  `local.properties` (`sdk.dir=...`) or `ANDROID_HOME` to the shell task.
+  Export `ANDROID_HOME` for standalone shell builds and release verification.
+- Python 3.12+ (tar extraction filters), GNU make, GCC, binutils, gawk, sed,
+  curl and standard Linux build utilities. The host PTY harness additionally
+  needs ncurses development headers. Protocol fixtures need Docker Engine 28+
+  and Compose v2 as described in [the fixture guide](../test-fixtures/protocols/README.md).
 
 ## Modules
 
@@ -28,7 +33,12 @@ the NDK for `aarch64-linux-android35`, and emits:
 - `build/zsh/assets/filexplorer-shell/` — compiled terminfo for `xterm-256color`
   (an entry authored to match the bundled emulator) and licence notices.
 
-Gradle runs the script automatically before building `:shell-runtime`.
+Gradle runs the script before building `:shell-runtime`. The script validates
+the entire bundle against its recipe and file hashes, including the selected
+terminfo entry, generated fallback and notices. Only the native library and
+assets are packaged. CI restores native outputs keyed by ABI, compiler, NDK,
+recipe and terminfo inputs. A cache miss uses the private `build-sources-v1`
+archives or upstream mirrors, with the same SHA-256 pins in both cases.
 
 ## Commands
 
@@ -43,9 +53,42 @@ Release builds require the signing variables used by CI (`FILEXPLORER_SIGNING_ST
 
 ## CI and releases
 
-`.github/workflows/main-apk.yml` runs unit tests for every push and pull request.
-On `main` it builds the release APK signed with the project key (held only in
-encrypted repository secrets), verifies package id, version code, signing certificate
-(against `distribution-signing.json`), ABI and 16 KiB alignment, and publishes a GitHub
-release `main-<versionCode>` containing `filexplorer-arm64-v8a.apk` and `SHA256SUMS`.
-Version codes increase with every run (`100000 + run × 100 + attempt`).
+`.github/workflows/main-apk.yml` runs on pushes to `main`, pull requests and
+manual dispatches. Branch pushes without a PR do not trigger it. Runs share
+a concurrency group per ref. A newer pending run can replace a pending run,
+and a PR update cancels the running PR check.
+
+Standard GitHub-hosted Ubuntu jobs run in parallel. One runs the host unit
+and packaging checks and builds the APK. A second runs the Docker protocol
+fixtures and pinned host zsh PTY harness, with the opt-in JVM suites enabled
+and skips treated as failures. A third runs instrumentation on a fresh API 35
+x86_64 emulator. `-PfilexplorerSmoke=true` selects only the app's debug-key
+`smoke` variant, which inherits release shrinking and uses x86_64 PTY and
+shell binaries. It opens an app-private directory, loads a three-line text
+file in the editor and waits for a real shell cwd report. This does not
+establish ARM64 device or GrapheneOS acceptance.
+
+PRs and manual dispatches produce a debug APK, including dispatches on
+`main`. Only a push to `main` builds the signed ARM64 release. The keystore
+and credentials come from encrypted repository secrets during preparation
+and signing. A private local backup is recorded in `distribution-signing.json`.
+CI verifies package ID, version code, certificate fingerprint, ABI, shell
+assets, ZIP alignment and each native library's 16 KiB ELF load segments.
+
+After all three jobs pass, publication checks the candidate version code
+(`100000 + run_number × 100 + run_attempt`) against published versions.
+An older or equal rerun can retain its Actions artifact without publishing
+a release. A newer version produces `main-<versionCode>` with
+`filexplorer-arm64-v8a.apk`, `SHA256SUMS` and verification reports.
+See [Install](../README.md#install) for private-repository access.
+
+### Gradle dependency verification
+
+Gradle checks artifact and metadata SHA-256 values against
+`gradle/verification-metadata.xml`. Investigate unexpected mismatches before
+changing any pin. After an intentional dependency or plugin change, run
+`./gradlew --write-verification-metadata sha256 help` and repeat for the
+affected tasks with `./gradlew --write-verification-metadata sha256 <tasks>`.
+Include `-PfilexplorerSmoke=true` when resolving the smoke variant. Review
+the diff against the publishers' checksums, remove obsolete entries, commit
+the XML and rerun the affected tasks without the write flag.
