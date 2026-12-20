@@ -104,14 +104,31 @@ object TransferJob : JobKind {
         val preserveTime = spec.optBoolean("preserveTime", true)
         val preserveMode = spec.optBoolean("preserveMode", true)
         val destFs = FileSystems.of(dest)
+        // Damaged recovery data must never be read as "nothing done yet": that would replay and delete.
+        if (ctx.state.has("done") && ctx.state.optJSONArray("done") == null ||
+            ctx.state.has("outcomes") && ctx.state.optJSONObject("outcomes") == null) {
+            throw FsException(FsError.INVALID, "This job's recovery record is damaged. Nothing more was copied or deleted; the sources were kept.")
+        }
         // Legacy "done" meant processed, including skips and failures. Never replay or delete those items.
         val legacy = ctx.state.optJSONArray("done") ?: JSONArray()
         val legacyKeys = (0 until legacy.length()).map { legacy.getString(it) }.toSet()
+        // Durable skip/failure results: a result is published before its outcome is stored, so a
+        // result without an outcome still decides the item (keep its source, never replay it).
+        val resultIssues: Set<String> = ctx.previousResults
+            .filter { it.outcome == ItemOutcome.SKIPPED || it.outcome == ItemOutcome.FAILED }
+            .mapTo(HashSet()) { it.name }
         val outcomes = ctx.state.optJSONObject("outcomes") ?: JSONObject().also { ctx.state.put("outcomes", it) }
+        val known = Outcome.values().mapTo(HashSet()) { it.name }
+        if (outcomes.keys().asSequence().any { outcomes.opt(it) !is String || outcomes.getString(it) !in known }) {
+            throw FsException(FsError.INVALID, "This job's recovery record is damaged. Nothing more was copied or deleted; the sources were kept.")
+        }
+        // Legacy folders confirmed at the destination: their source folders are kept (reported at the end).
+        val legacyFoldersKept = ArrayList<Item>()
         fun processed(key: String) = key in legacyKeys || outcomes.has(key)
         fun record(key: String, outcome: Outcome, message: String?) {
-            outcomes.put(key, outcome.name)
+            // A concurrent pause can persist state between these calls. Publish the result first.
             ctx.result(ItemResult(key, outcome.result, message))
+            outcomes.put(key, outcome.name)
             ctx.saveState()
         }
 
@@ -145,9 +162,34 @@ object TransferJob : JobKind {
             val srcFs = FileSystems.of(item.src)
             ctx.progress(bytesDone, totalBytes, itemsDone, plan.size, item.rel)
 
-            if (processed(item.rel)) {
-                // Without a successful directory checkpoint, its children must stay skipped too.
-                if (item.rel in legacyKeys || outcomes.optString(item.rel) != Outcome.DONE.name) continue
+            if (item.rel in legacyKeys) {
+                // Old successful directory creations had no result. Restore only the parent
+                // mapping for pending children, never deletion eligibility for the legacy item.
+                if (item.entry.type != EntryType.DIRECTORY) {
+                    if (move && item.rel !in resultIssues) ctx.result(ItemResult(item.rel, ItemOutcome.SKIPPED,
+                        "Source kept: FileXplorer could not verify the copy made before an app update."))
+                    continue
+                }
+                if (item.rel in resultIssues) continue
+                val name = ctx.state.optJSONObject("renamed")?.optString(item.rel)?.takeIf { it.isNotEmpty() } ?: item.entry.name
+                val folder = try {
+                    destFs.list(targetDir).takeIf { it.complete }?.entries
+                        ?.singleOrNull { it.name == name }?.takeIf { it.type == EntryType.DIRECTORY }
+                } catch (_: FsException) { null }
+                if (folder != null) { dirMap[item.rel] = folder.location; if (move) legacyFoldersKept.add(item) }
+                else ctx.result(ItemResult(item.rel, ItemOutcome.FAILED,
+                    "Recovery could not confirm this folder. Its items were not copied and the sources were kept."))
+                continue
+            }
+
+            if (!outcomes.has(item.rel) && item.rel in resultIssues) {
+                // Interrupted between publishing a skip/failure and storing its outcome.
+                if (item.entry.type == EntryType.DIRECTORY) skippedRoots.add(item.rel)
+                continue
+            }
+
+            if (outcomes.has(item.rel)) {
+                if (outcomes.optString(item.rel) != Outcome.DONE.name) continue
                 if (item.entry.type == EntryType.DIRECTORY) {
                     Operations.findChild(destFs, targetDir, item.entry.name)?.let { dirMap[item.rel] = it.location }
                         ?: Operations.findChild(destFs, targetDir, ctx.state.optJSONObject("renamed")?.optString(item.rel) ?: "")?.let { dirMap[item.rel] = it.location }
@@ -214,9 +256,8 @@ object TransferJob : JobKind {
                         }
                         dirMap[item.rel] = dirLoc
                         if (preserveMode && item.entry.mode != null && destFs.capabilities(dirLoc).chmod) runCatching { destFs.setMode(dirLoc, item.entry.mode) }
+                        record(item.rel, Outcome.DONE, null)
                         transferred.add(item.rel)
-                        outcomes.put(item.rel, Outcome.DONE.name)
-                        ctx.saveState()
                     }
                     EntryType.SYMLINK -> {
                         val target = item.entry.linkTarget ?: throw FsException(FsError.IO, "Cannot read link target")
@@ -257,20 +298,34 @@ object TransferJob : JobKind {
 
         // Move: delete sources whose content is safely at the destination, deepest first.
         if (move) {
+            // Folders that still hold (or may hold) a kept item are never removed.
+            val keptAncestors = HashSet<String>()
+            for (item in plan) if (item.rel !in transferred) {
+                var rel = item.rel
+                while (rel.contains('/')) { rel = rel.substringBeforeLast('/'); keptAncestors.add(rel) }
+            }
             for (item in plan.asReversed()) {
                 ctx.checkpoint()
                 if (item.rel !in transferred) continue
-                if (skippedRoots.any { item.rel == it || item.rel.startsWith("$it/") } && item.rel !in transferred) continue
+                if (item.rel in keptAncestors) continue
                 val srcFs = FileSystems.of(item.src)
                 try {
                     if (item.entry.type == EntryType.DIRECTORY) {
-                        if (srcFs.list(item.src).entries.isEmpty()) srcFs.delete(item.src)
+                        // Folder deletion can be recursive (SAF), so only a complete, empty listing authorises it.
+                        val listing = srcFs.list(item.src)
+                        if (listing.complete && listing.entries.isEmpty()) srcFs.delete(item.src)
                         else ctx.result(ItemResult(item.rel, ItemOutcome.FAILED, "Source folder kept: some items were not moved"))
                     } else srcFs.delete(item.src)
                 } catch (e: FsException) {
                     if (e.error != FsError.NOT_FOUND) ctx.result(ItemResult(item.rel, ItemOutcome.FAILED, "Copied, but the source could not be removed: ${e.userMessage}"))
                 }
             }
+        }
+        // Reported only at the end, so a restart before this point never reads it as an earlier Skip.
+        for (item in legacyFoldersKept) {
+            val kept = runCatching { FileSystems.of(item.src).stat(item.src) }.isSuccess
+            if (kept) ctx.result(ItemResult(item.rel, ItemOutcome.DONE,
+                "Source folder kept: FileXplorer could not verify the copy made before an app update."))
         }
         Workspace.refreshShowing(null)
     }
