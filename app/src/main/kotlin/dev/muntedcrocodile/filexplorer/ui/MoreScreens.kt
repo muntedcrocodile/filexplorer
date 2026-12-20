@@ -272,27 +272,29 @@ private fun LocationRow(label: String, detail: String, onClick: () -> Unit) {
 fun AboutScreen(onClose: () -> Unit) {
     val context = LocalContext.current
     val version = remember { runCatching { context.packageManager.getPackageInfo(context.packageName, 0).let { "${it.versionName} (${it.longVersionCode})" } }.getOrDefault("?") }
-    val notices = remember {
-        listOf("filexplorer-shell/notices/zsh-LICENCE.txt", "filexplorer-shell/notices/ncurses-COPYING.txt", "filexplorer-shell/notices/SOURCES.txt",
-            "terminal-notices/PROVENANCE.md", "terminal-notices/termux-LICENSE.txt", "terminal-notices/wcwidth-LICENSE.txt",
-            "notices/sora-editor-LGPL-2.1.txt")
-            .mapNotNull { p -> runCatching { p to context.assets.open(p).bufferedReader().use { it.readText() } }.getOrNull() }
+    val scroll = rememberScrollState()
+    val licences = rememberLicences()
+    var selected by remember { mutableStateOf<Licence?>(null) }
+    selected?.let { licence ->
+        LicenceScreen(licence) { selected = null }
+        return
     }
-    var open by remember { mutableStateOf<String?>(null) }
     Column(Modifier.fillMaxSize().background(Fx.bg)) {
         OverlayHeader("About FileXplorer", onClose)
-        Column(Modifier.verticalScroll(rememberScrollState()).padding(10.dp)) {
+        Column(Modifier.verticalScroll(scroll).padding(10.dp)) {
             Text("FileXplorer $version", fontSize = 13.sp, fontWeight = FontWeight.Bold)
             Text("Free software under the GNU Affero General Public License v3.0 or later. Source: https://github.com/muntedcrocodile/filexplorer",
                 fontSize = 11.sp, color = Fx.muted)
             Text("No telemetry. FileXplorer only connects to servers you configure.", fontSize = 11.sp, color = Fx.muted, modifier = Modifier.padding(top = 4.dp))
-            SectionTitle("Third-party components")
-            Text("zsh 5.9.2 (zsh licence), ncurses 6.6 (MIT-style), Termux terminal emulator (Apache-2.0), Apache Commons Compress (Apache-2.0), " +
-                "zip4j (Apache-2.0), XZ for Java (0BSD), RE2/J (Go licence), sshj (Apache-2.0), smbj (Apache-2.0), Bouncy Castle (MIT), OkHttp (Apache-2.0), " +
-                "sora-editor (LGPL-2.1, unmodified), AndroidX/Jetpack Compose (Apache-2.0), Kotlin & coroutines (Apache-2.0).", fontSize = 10.sp, color = Fx.muted)
-            notices.forEach { (path, text) ->
-                Text(path.substringAfterLast('/'), color = Fx.accent, fontSize = 11.sp, modifier = Modifier.clickable { open = if (open == path) null else path }.padding(vertical = 4.dp))
-                if (open == path) Text(text, fontSize = 9.sp, color = Fx.muted)
+            SectionTitle("Open-source licences")
+            if (licences == null) {
+                Text("Loading licences…", color = Fx.muted, fontSize = 11.sp)
+            } else if (licences.isEmpty()) {
+                Text("Could not read the licence list.", color = Fx.warn, fontSize = 11.sp)
+            } else {
+                licences.forEach { licence ->
+                    LocationRow(licence.name, licence.summary) { selected = licence }
+                }
             }
         }
     }

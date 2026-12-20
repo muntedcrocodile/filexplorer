@@ -61,6 +61,7 @@ android {
     testOptions { unitTests.isReturnDefaultValues = true }
 }
 
+apply(from = "licences.gradle.kts")
 val requireReleaseSigning by tasks.registering {
     doLast {
         check(releaseSigningReady && file(checkNotNull(releaseStore)).isFile) {

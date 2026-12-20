@@ -1,0 +1,361 @@
+[
+  {
+    "name": "AndroidX",
+    "summary": "Apache 2.0",
+    "files": [
+      "terminal-notices/Apache-2.0.txt"
+    ],
+    "modules": [
+      "androidx.activity:activity",
+      "androidx.activity:activity-compose",
+      "androidx.activity:activity-ktx",
+      "androidx.annotation:annotation-experimental",
+      "androidx.annotation:annotation-jvm",
+      "androidx.arch.core:core-common",
+      "androidx.arch.core:core-runtime",
+      "androidx.autofill:autofill",
+      "androidx.collection:collection-jvm",
+      "androidx.collection:collection-ktx",
+      "androidx.concurrent:concurrent-futures",
+      "androidx.core:core",
+      "androidx.core:core-ktx",
+      "androidx.core:core-viewtree",
+      "androidx.customview:customview-poolingcontainer",
+      "androidx.emoji2:emoji2",
+      "androidx.graphics:graphics-path",
+      "androidx.interpolator:interpolator",
+      "androidx.lifecycle:lifecycle-common-java8",
+      "androidx.lifecycle:lifecycle-common-jvm",
+      "androidx.lifecycle:lifecycle-livedata-core",
+      "androidx.lifecycle:lifecycle-process",
+      "androidx.lifecycle:lifecycle-runtime-android",
+      "androidx.lifecycle:lifecycle-runtime-compose-android",
+      "androidx.lifecycle:lifecycle-runtime-ktx-android",
+      "androidx.lifecycle:lifecycle-service",
+      "androidx.lifecycle:lifecycle-viewmodel-android",
+      "androidx.lifecycle:lifecycle-viewmodel-compose-android",
+      "androidx.lifecycle:lifecycle-viewmodel-ktx",
+      "androidx.lifecycle:lifecycle-viewmodel-savedstate-android",
+      "androidx.navigationevent:navigationevent-android",
+      "androidx.navigationevent:navigationevent-compose-android",
+      "androidx.profileinstaller:profileinstaller",
+      "androidx.savedstate:savedstate-android",
+      "androidx.savedstate:savedstate-compose-android",
+      "androidx.savedstate:savedstate-ktx",
+      "androidx.startup:startup-runtime",
+      "androidx.tracing:tracing",
+      "androidx.versionedparcelable:versionedparcelable",
+      "androidx.window:window",
+      "androidx.window:window-core-android"
+    ]
+  },
+  {
+    "name": "Apache Commons Codec",
+    "summary": "Apache 2.0",
+    "files": [
+      "notices/commons-codec-NOTICE.txt",
+      "terminal-notices/Apache-2.0.txt"
+    ],
+    "modules": [
+      "commons-codec:commons-codec"
+    ]
+  },
+  {
+    "name": "Apache Commons Compress",
+    "summary": "Apache 2.0",
+    "files": [
+      "notices/commons-compress-NOTICE.txt",
+      "terminal-notices/Apache-2.0.txt"
+    ],
+    "modules": [
+      "org.apache.commons:commons-compress"
+    ]
+  },
+  {
+    "name": "Apache Commons IO",
+    "summary": "Apache 2.0",
+    "files": [
+      "notices/commons-io-NOTICE.txt",
+      "terminal-notices/Apache-2.0.txt"
+    ],
+    "modules": [
+      "commons-io:commons-io"
+    ]
+  },
+  {
+    "name": "Apache Commons Lang",
+    "summary": "Apache 2.0",
+    "files": [
+      "notices/commons-lang3-NOTICE.txt",
+      "terminal-notices/Apache-2.0.txt"
+    ],
+    "modules": [
+      "org.apache.commons:commons-lang3"
+    ]
+  },
+  {
+    "name": "ASN One",
+    "summary": "Apache 2.0",
+    "files": [
+      "terminal-notices/Apache-2.0.txt"
+    ],
+    "modules": [
+      "com.hierynomus:asn-one"
+    ]
+  },
+  {
+    "name": "Bouncy Castle",
+    "summary": "MIT",
+    "files": [
+      "notices/BouncyCastle-LICENSE.txt"
+    ],
+    "modules": [
+      "org.bouncycastle:bcpkix-jdk18on",
+      "org.bouncycastle:bcprov-jdk18on",
+      "org.bouncycastle:bcutil-jdk18on"
+    ]
+  },
+  {
+    "name": "FileXplorer terminfo",
+    "summary": "Apache 2.0",
+    "files": [
+      "terminal-notices/PROVENANCE.md",
+      "filexplorer-shell/notices/SOURCES.txt",
+      "terminal-notices/Apache-2.0.txt"
+    ],
+    "modules": []
+  },
+  {
+    "name": "Guava ListenableFuture",
+    "summary": "Apache 2.0",
+    "files": [
+      "terminal-notices/Apache-2.0.txt"
+    ],
+    "modules": [
+      "com.google.guava:listenablefuture"
+    ]
+  },
+  {
+    "name": "JetBrains annotations",
+    "summary": "Apache 2.0",
+    "files": [
+      "terminal-notices/Apache-2.0.txt"
+    ],
+    "modules": [
+      "org.jetbrains:annotations"
+    ]
+  },
+  {
+    "name": "Jetpack Compose",
+    "summary": "Apache 2.0",
+    "files": [
+      "terminal-notices/Apache-2.0.txt"
+    ],
+    "modules": [
+      "androidx.compose.animation:animation-android",
+      "androidx.compose.animation:animation-core-android",
+      "androidx.compose.foundation:foundation-android",
+      "androidx.compose.foundation:foundation-layout-android",
+      "androidx.compose.material3:material3-android",
+      "androidx.compose.material:material-icons-core-android",
+      "androidx.compose.material:material-icons-extended-android",
+      "androidx.compose.material:material-ripple-android",
+      "androidx.compose.runtime:runtime-android",
+      "androidx.compose.runtime:runtime-annotation-android",
+      "androidx.compose.runtime:runtime-retain-android",
+      "androidx.compose.runtime:runtime-saveable-android",
+      "androidx.compose.ui:ui-android",
+      "androidx.compose.ui:ui-geometry-android",
+      "androidx.compose.ui:ui-graphics-android",
+      "androidx.compose.ui:ui-text-android",
+      "androidx.compose.ui:ui-unit-android",
+      "androidx.compose.ui:ui-util-android"
+    ]
+  },
+  {
+    "name": "JSpecify",
+    "summary": "Apache 2.0",
+    "files": [
+      "terminal-notices/Apache-2.0.txt"
+    ],
+    "modules": [
+      "org.jspecify:jspecify"
+    ]
+  },
+  {
+    "name": "Kotlin coroutines",
+    "summary": "Apache 2.0",
+    "files": [
+      "notices/kotlinx-coroutines-NOTICE.txt",
+      "terminal-notices/Apache-2.0.txt"
+    ],
+    "modules": [
+      "org.jetbrains.kotlinx:kotlinx-coroutines-android",
+      "org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm"
+    ]
+  },
+  {
+    "name": "Kotlin serialization",
+    "summary": "Apache 2.0",
+    "files": [
+      "notices/kotlinx-serialization-NOTICE.txt",
+      "terminal-notices/Apache-2.0.txt"
+    ],
+    "modules": [
+      "org.jetbrains.kotlinx:kotlinx-serialization-core-jvm"
+    ]
+  },
+  {
+    "name": "Kotlin standard library",
+    "summary": "Apache 2.0 and third-party notices",
+    "files": [
+      "notices/kotlin-NOTICES.txt",
+      "terminal-notices/Apache-2.0.txt"
+    ],
+    "modules": [
+      "org.jetbrains.kotlin:kotlin-stdlib"
+    ]
+  },
+  {
+    "name": "MBassador",
+    "summary": "MIT",
+    "files": [
+      "notices/MBassador-LICENSE.txt"
+    ],
+    "modules": [
+      "net.engio:mbassador"
+    ]
+  },
+  {
+    "name": "ncurses 6.6",
+    "summary": "ncurses licence",
+    "files": [
+      "filexplorer-shell/notices/ncurses-COPYING.txt",
+      "filexplorer-shell/notices/SOURCES.txt"
+    ],
+    "modules": []
+  },
+  {
+    "name": "OkHttp",
+    "summary": "Apache 2.0 • Public Suffix List (MPL 2.0)",
+    "files": [
+      "notices/PublicSuffixList-MPL-2.0.txt",
+      "terminal-notices/Apache-2.0.txt"
+    ],
+    "modules": [
+      "com.squareup.okhttp3:okhttp-android"
+    ]
+  },
+  {
+    "name": "Okio",
+    "summary": "Apache 2.0",
+    "files": [
+      "terminal-notices/Apache-2.0.txt"
+    ],
+    "modules": [
+      "com.squareup.okio:okio-jvm"
+    ]
+  },
+  {
+    "name": "RE2/J",
+    "summary": "Go licence (BSD 3-Clause)",
+    "files": [
+      "notices/RE2J-LICENSE.txt"
+    ],
+    "modules": [
+      "com.google.re2j:re2j"
+    ]
+  },
+  {
+    "name": "SLF4J",
+    "summary": "MIT",
+    "files": [
+      "notices/SLF4J-LICENSE.txt"
+    ],
+    "modules": [
+      "org.slf4j:slf4j-api",
+      "org.slf4j:slf4j-nop"
+    ]
+  },
+  {
+    "name": "SMBJ",
+    "summary": "Apache 2.0",
+    "files": [
+      "notices/smbj-LICENSE_HEADER.txt",
+      "terminal-notices/Apache-2.0.txt"
+    ],
+    "modules": [
+      "com.hierynomus:smbj"
+    ]
+  },
+  {
+    "name": "Sora Editor",
+    "summary": "LGPL 2.1 • unmodified",
+    "files": [
+      "notices/sora-editor-LGPL-2.1.txt"
+    ],
+    "modules": [
+      "io.github.Rosemoe.sora-editor:editor"
+    ]
+  },
+  {
+    "name": "SSHJ",
+    "summary": "Apache 2.0",
+    "files": [
+      "notices/sshj-NOTICE.txt",
+      "terminal-notices/Apache-2.0.txt"
+    ],
+    "modules": [
+      "com.hierynomus:sshj"
+    ]
+  },
+  {
+    "name": "Termux terminal emulator and renderer",
+    "summary": "Apache 2.0",
+    "files": [
+      "terminal-notices/termux-LICENSE.txt",
+      "terminal-notices/PROVENANCE.md",
+      "terminal-notices/Apache-2.0.txt"
+    ],
+    "modules": []
+  },
+  {
+    "name": "wcwidth",
+    "summary": "MIT and Markus Kuhn permission notice",
+    "files": [
+      "terminal-notices/wcwidth-LICENSE.txt"
+    ],
+    "modules": []
+  },
+  {
+    "name": "XZ for Java",
+    "summary": "0BSD",
+    "files": [
+      "notices/XZ-COPYING.txt"
+    ],
+    "modules": [
+      "org.tukaani:xz"
+    ]
+  },
+  {
+    "name": "zip4j",
+    "summary": "Apache 2.0",
+    "files": [
+      "notices/zip4j-NOTICE.txt",
+      "terminal-notices/Apache-2.0.txt"
+    ],
+    "modules": [
+      "net.lingala.zip4j:zip4j"
+    ]
+  },
+  {
+    "name": "zsh 5.9.2",
+    "summary": "zsh licence and source notices",
+    "files": [
+      "filexplorer-shell/notices/zsh-LICENCE.txt",
+      "filexplorer-shell/notices/SOURCES.txt",
+      "notices/zsh-source-notices.txt"
+    ],
+    "modules": []
+  }
+]
