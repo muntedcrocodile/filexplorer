@@ -7,8 +7,10 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
@@ -23,6 +25,7 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
@@ -39,7 +42,18 @@ class JobQueueTest {
         override fun stop(session: ForegroundSession) { stops.trySend(session) }
     }
 
-    @After fun shutdown() { owner.shutdown() }
+    private val completions = ConcurrentLinkedQueue<CompletableDeferred<Unit>>()
+
+    @After fun shutdown() {
+        // A durable pause or cancellation can be visible before the worker finishes.
+        // Keep the executor open until the queue's completion handlers have posted.
+        try {
+            runBlocking { withTimeout(30000) { completions.forEach { it.await() } } }
+        } finally {
+            owner.shutdown()
+            assertTrue(owner.awaitTermination(30, TimeUnit.SECONDS))
+        }
+    }
 
     private fun queue(
         journal: JobJournal = JobJournal(temp.root),
@@ -49,7 +63,12 @@ class JobQueueTest {
         val caller = Thread.currentThread()
         val kind = object : JobKind {
             override val kind = name
-            override suspend fun run(spec: JSONObject, ctx: JobContext) = runJob(ctx)
+            override suspend fun run(spec: JSONObject, ctx: JobContext) {
+                val finished = CompletableDeferred<Unit>()
+                completions.add(finished)
+                currentCoroutineContext().job.invokeOnCompletion { finished.complete(Unit) }
+                runJob(ctx)
+            }
         }
         return JobQueue({
             check(Thread.currentThread() !== caller)
@@ -536,6 +555,71 @@ class JobQueueTest {
             assertFalse(selected.state.has("unselected"))
             assertEquals(full.snapshot.results, selected.snapshot.results)
             assertEquals(full.state.toString(), selected.state.toString())
+        }
+    }
+
+    @Test fun failedCompactionDoesNotFailWorkerOrRetireItsJournal() = runBlocking {
+        withTimeout(30000) {
+            val journal = object : JobJournal(temp.root, minLogBytes = 1) {
+                var attempts = 0
+                override fun stageSnapshot(tmp: File, bytes: ByteArray) {
+                    if (++attempts > 1) throw IOException("No room for a second snapshot")
+                    super.stageSnapshot(tmp, bytes)
+                }
+            }
+            val q = queue(journal) { ctx ->
+                repeat(4) {
+                    ctx.state.put("n", it + 1)
+                    ctx.commit(ItemResult("item-$it", ItemOutcome.DONE))
+                }
+            }
+            val id = q.submit()
+            starts.receive().promoted()
+            q.await(id, JobStatus.COMPLETED)
+            assertTrue(journal.attempts > 1)
+            val saved = disk(id)
+            assertEquals(JobStatus.COMPLETED, saved.snapshot.status)
+            assertEquals(4, saved.state.getInt("n"))
+            assertEquals(4, saved.snapshot.results.size)
+            assertTrue(temp.root.listFiles()!!.none { it.extension == "bad" })
+        }
+    }
+
+    @Test fun directorySyncFailureAfterRenameUsesReplacementOffsetForTerminalCheckpoint() =
+        checkDirectorySyncFailure(persistent = false)
+
+    @Test fun repeatedDirectorySyncFailureReportsUncertainDurabilityAndPreservesReplacement() =
+        checkDirectorySyncFailure(persistent = true)
+
+    private fun checkDirectorySyncFailure(persistent: Boolean) = runBlocking {
+        withTimeout(30000) {
+            val journal = object : JobJournal(temp.root, minLogBytes = 1) {
+                var syncs = 0
+                override fun sync(directory: File) {
+                    syncs++
+                    if (syncs == 2 || (persistent && syncs > 2)) throw IOException("Directory sync failed after compaction")
+                    super.sync(directory)
+                }
+            }
+            val q = queue(journal) { ctx ->
+                repeat(5) {
+                    ctx.state.put("n", it + 1)
+                    ctx.commit(ItemResult("item-$it", ItemOutcome.DONE))
+                }
+            }
+            val id = q.submit()
+            starts.receive().promoted()
+            val failed = q.await(id, JobStatus.FAILED)
+            stops.receive()
+            assertEquals(persistent, failed.error!!.contains("uncertain"))
+            assertEquals(3, journal.syncs)
+            val saved = disk(id)
+            assertEquals(JobStatus.FAILED, saved.snapshot.status)
+            assertEquals(failed.results, saved.snapshot.results)
+            assertTrue(saved.snapshot.results.isNotEmpty())
+            assertEquals(saved.snapshot.results.size, saved.state.getInt("n"))
+            assertEquals(File(temp.root, "$id.json").length(), saved.offset)
+            assertTrue(temp.root.listFiles()!!.none { it.extension == "bad" })
         }
     }
 }
