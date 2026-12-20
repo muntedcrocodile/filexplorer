@@ -62,13 +62,23 @@ internal class BoundedContent(text: String, private val budget: EditBudget, priv
         maxUndoStackSize = 100
     }
 
+    fun permitsRange(start: Int, end: Int, value: CharSequence): Boolean {
+        if (start !in 0..length || end !in start..length) return false
+        val s = indexer.getCharPosition(start)
+        val e = indexer.getCharPosition(end)
+        return permits(s.line, s.column, e.line, e.column, value, end - start)
+    }
+
+    private fun permits(sl: Int, sc: Int, el: Int, ec: Int, value: CharSequence, removed: Int): Boolean {
+        val ok = budget.permits(value, length - removed, lineCount - (el - sl), sc, getColumnCount(el) - ec)
+        if (!ok) refused()
+        return ok
+    }
+
     private fun allow(sl: Int, sc: Int, el: Int, ec: Int, value: CharSequence): Boolean {
         if (isUndoManagerWorking) return true
         val removed = getCharIndex(el, ec) - getCharIndex(sl, sc)
-        if (!budget.permits(value, length - removed, lineCount - (el - sl), sc, getColumnCount(el) - ec)) {
-            refused()
-            return false
-        }
+        if (!permits(sl, sc, el, ec, value, removed)) return false
         if (history.needsReset(removed, value.length)) {
             isUndoEnabled = false
             isUndoEnabled = true

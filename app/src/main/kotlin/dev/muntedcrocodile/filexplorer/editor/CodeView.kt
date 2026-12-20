@@ -5,6 +5,9 @@ import android.content.Context
 import android.graphics.Typeface
 import android.os.Bundle
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import io.github.rosemoe.sora.widget.compositionBounds
 import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicBoolean
 import io.github.rosemoe.sora.lang.EmptyLanguage
@@ -155,6 +158,13 @@ internal class LedgerScheme : EditorColorScheme(true) {
 }
 
 internal fun createCodeEditor(context: Context): CodeEditor = object : CodeEditor(context) {
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
+        val target = super.onCreateInputConnection(outAttrs) ?: return null
+        val content = text as? BoundedContent ?: return null
+        return BudgetInputConnection(target, content, { isEditable && text === content },
+            { cursor.left to cursor.right }, { compositionBounds() })
+    }
+
     // Sora's default accessibility action replaces the Content object, bypassing both
     // the memory budget and the normal unsaved-change event.
     override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean {
