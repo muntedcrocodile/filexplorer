@@ -18,13 +18,17 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
+import java.io.RandomAccessFile
 import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.StandardOpenOption.READ
+import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
@@ -456,15 +460,19 @@ internal class JobQueue(
             }
         }
 
-        override fun result(item: ItemResult) = onOwner {
-            save(task.snapshot.copy(results = task.snapshot.results + item))
-            publish()
-        }
+        override fun result(item: ItemResult) = appendResult(item, includeState = false)
 
-        override fun commit(result: ItemResult) = onOwner {
-            task.record.state = JSONObject(state.toString())
-            save(task.snapshot.copy(results = task.snapshot.results + result))
-            publish()
+        override fun commit(result: ItemResult) = appendResult(result, includeState = true)
+
+        private fun appendResult(item: ItemResult, includeState: Boolean) = onOwner {
+            if (includeState) task.record.stageState(state)
+            task.record.append(item)
+            save(task.snapshot)
+            val now = System.currentTimeMillis()
+            if (now - lastPublish >= 200) {
+                lastPublish = now
+                publish()
+            }
         }
 
         override val previousResults get() = onOwner { task.snapshot.results }
@@ -497,9 +505,100 @@ internal class JobQueue(
         }
 
         override fun saveState() = onOwner {
-            // Detach nested objects before the worker resumes mutating them.
-            task.record.state = JSONObject(state.toString())
+            task.record.stageState(state)
             save(task.snapshot)
+        }
+    }
+}
+
+/** Frozen-size views let old UI snapshots share the append-only history safely. */
+private class ResultView(private val history: List<ItemResult>) : AbstractList<ItemResult>() {
+    override val size = history.size
+    override fun get(index: Int): ItemResult {
+        if (index !in indices) throw IndexOutOfBoundsException()
+        return history[index]
+    }
+}
+
+/** Each edit is [path, value] for a set or [path] for a removal. Paths preserve literal keys. */
+private object StateChanges {
+    fun diff(before: JSONObject, after: JSONObject): JSONArray {
+        val edits = JSONArray()
+        val path = ArrayList<Any>()
+
+        fun compare(old: Any?, new: Any?) {
+            if (old === new || (old != null && new != null && old == new)) return
+            if (old is JSONObject && new is JSONObject) {
+                old.keys().forEach { key ->
+                    path.add(key)
+                    compare(old.get(key), if (new.has(key)) new.get(key) else null)
+                    path.removeAt(path.lastIndex)
+                }
+                new.keys().forEach { key ->
+                    if (!old.has(key)) {
+                        path.add(key)
+                        compare(null, new.get(key))
+                        path.removeAt(path.lastIndex)
+                    }
+                }
+            } else if (old is JSONArray && new is JSONArray) {
+                for (i in 0 until new.length()) {
+                    path.add(i)
+                    compare(old.opt(i), new.get(i))
+                    path.removeAt(path.lastIndex)
+                }
+                for (i in old.length() - 1 downTo new.length()) {
+                    path.add(i)
+                    compare(old.get(i), null)
+                    path.removeAt(path.lastIndex)
+                }
+            } else {
+                val edit = JSONArray().put(JSONArray(path))
+                if (new != null) edit.put(new)
+                edits.put(edit)
+            }
+        }
+
+        compare(before, after)
+        // Detach only the changed values from the worker's mutable objects.
+        return if (edits.length() == 0) edits else JSONArray(edits.toString())
+    }
+
+    fun apply(state: JSONObject, edits: JSONArray) {
+        for (i in 0 until edits.length()) {
+            val edit = edits.getJSONArray(i)
+            require(edit.length() in 1..2)
+            val path = edit.getJSONArray(0)
+            require(path.length() > 0)
+            var parent: Any = state
+            for (j in 0 until path.length() - 1) {
+                val key = path.get(j)
+                parent = when (parent) {
+                    is JSONObject -> parent.get(key as String)
+                    is JSONArray -> parent.get(key as Int)
+                    else -> error("Invalid job state path")
+                }
+            }
+            val key = path.get(path.length() - 1)
+            when (parent) {
+                is JSONObject -> {
+                    require(key is String)
+                    if (edit.length() == 2) parent.put(key, edit.get(1))
+                    else {
+                        require(parent.has(key))
+                        parent.remove(key)
+                    }
+                }
+                is JSONArray -> {
+                    require(key is Int && key in 0..parent.length())
+                    if (edit.length() == 2) parent.put(key, edit.get(1))
+                    else {
+                        require(key == parent.length() - 1)
+                        parent.remove(key)
+                    }
+                }
+                else -> error("Invalid job state path")
+            }
         }
     }
 }
@@ -508,56 +607,143 @@ internal class JobQueue(
 internal class JobRecord(
     var snapshot: JobSnapshot,
     val spec: JSONObject = JSONObject(),
-    var state: JSONObject = JSONObject(),
+    val state: JSONObject = JSONObject(),
 ) {
-    fun encode(): JSONObject = with(snapshot) {
-        JSONObject().put("version", 1).put("id", id).put("kind", kind).put("title", title)
-            .put("spec", spec).put("state", state).put("status", status.name)
-            .put("created", created).put("finished", finished).put("recovered", recovered)
+    private val history = Collections.synchronizedList(ArrayList(snapshot.results))
+    private var pendingResult: ItemResult? = null
+    private var changes: JSONArray? = null
+    var offset = 0L
+        private set
+
+    fun stageState(updated: JSONObject) {
+        val edits = StateChanges.diff(state, updated)
+        if (edits.length() > 0) {
+            StateChanges.apply(state, edits)
+            changes = edits
+        }
+    }
+
+    fun append(item: ItemResult) {
+        history.add(item)
+        snapshot = snapshot.copy(results = ResultView(history))
+        pendingResult = item
+    }
+
+    private fun metadata() = with(snapshot) {
+        JSONObject().put("status", status.name).put("finished", finished).put("recovered", recovered)
             .put("bytesDone", bytesDone).put("bytesTotal", bytesTotal)
             .put("itemsDone", itemsDone).put("itemsTotal", itemsTotal)
             .put("current", current).put("error", error)
+    }
+
+    fun encode(): JSONObject = with(snapshot) {
+        metadata().put("version", 1).put("id", id).put("kind", kind).put("title", title)
+            .put("spec", spec).put("state", state).put("created", created)
             .put("results", JSONArray().apply { results.forEach { put(it.toJson()) } })
     }
 
+    fun entry(): ByteArray {
+        val body = if (offset == 0L) HEADER + encode() else metadata()
+            .put("offset", offset).put("changes", changes).put("result", pendingResult?.toJson()).toString()
+        return (body + "\n").toByteArray()
+    }
+
+    fun advance(bytes: Int) {
+        offset += bytes
+        pendingResult = null
+        changes = null
+    }
+
     companion object {
-        fun decode(file: File, text: String = file.readText()): JobRecord {
+        private const val HEADER = "[\"FXJ\",2]\n"
+
+        /** Only LF-terminated entries count. A partial tail is replaced on the next append. */
+        private fun line(input: InputStream): ByteArray? {
+            val buffer = ByteArrayOutputStream()
+            while (true) {
+                when (val b = input.read()) {
+                    -1 -> return null
+                    10 -> return buffer.toByteArray()
+                    else -> buffer.write(b)
+                }
+            }
+        }
+
+        fun decode(file: File): JobRecord = file.inputStream().buffered().use { input ->
+            input.mark(HEADER.length)
+            if (!HEADER.all { input.read() == it.code }) {
+                input.reset()
+                return base(file, parse(input.readBytes()))
+            }
+            val initial = requireNotNull(line(input))
+            val record = base(file, parse(initial))
+            record.advance(HEADER.length + initial.size + 1)
+            while (true) {
+                val bytes = line(input) ?: break
+                val entry = parse(bytes)
+                require(number(entry, "offset") == record.offset)
+                record.snapshot = metadata(entry, record.snapshot)
+                if (entry.has("changes")) StateChanges.apply(record.state, entry.getJSONArray("changes"))
+                if (entry.has("result")) record.append(result(entry.getJSONObject("result")))
+                record.advance(bytes.size + 1)
+            }
+            record
+        }
+
+        private fun parse(bytes: ByteArray): JSONObject {
+            val text = try {
+                bytes.decodeToString(throwOnInvalidSequence = true)
+            } catch (e: java.nio.charset.CharacterCodingException) {
+                throw IllegalArgumentException("Invalid job record encoding", e)
+            }
             val input = org.json.JSONTokener(text)
             val rec = try {
                 JSONObject(input)
             } catch (e: StackOverflowError) {
-                throw IOException("Job record is too deeply nested", e)
+                throw IllegalArgumentException("Job record is too deeply nested", e)
             }
             require(input.nextClean() == '\u0000')
-            // Original records had no version. Reject future formats before replay.
-            require(!rec.has("version") || rec.get("version") == 1)
-            val id = rec.get("id") as String
-            require(UUID.fromString(id).toString() == id && file.name == "$id.json")
-            fun number(key: String): Long? {
-                if (rec.isNull(key)) return null
-                val n = rec.get(key)
-                require(n is Long || n is Int)
-                return (n as Number).toLong()
-            }
-            fun count(key: String) = number(key)?.let { Math.toIntExact(it) }
+            return rec
+        }
+
+        private fun result(item: JSONObject): ItemResult {
+            require(item.get("name") is String && item.get("outcome") is String)
+            require(item.isNull("message") || item.get("message") is String)
+            return ItemResult.fromJson(item)
+        }
+
+        private fun number(rec: JSONObject, key: String): Long? {
+            if (rec.isNull(key)) return null
+            val n = rec.get(key)
+            require(n is Long || n is Int)
+            return (n as Number).toLong()
+        }
+
+        private fun metadata(rec: JSONObject, base: JobSnapshot): JobSnapshot {
+            fun count(key: String) = number(rec, key)?.let { Math.toIntExact(it) }
             fun string(key: String) = if (rec.isNull(key)) null else rec.get(key) as String
-            val results = rec.getJSONArray("results")
-            val snapshot = JobSnapshot(
-                id, (rec.get("kind") as String).also { require(it.isNotBlank()) },
-                rec.get("title") as String, JobStatus.valueOf(rec.get("status") as String),
-                created = requireNotNull(number("created")), finished = number("finished"),
-                bytesDone = number("bytesDone") ?: 0L, bytesTotal = number("bytesTotal"),
+            return base.copy(
+                status = JobStatus.valueOf(rec.get("status") as String),
+                finished = number(rec, "finished"),
+                bytesDone = number(rec, "bytesDone") ?: 0L, bytesTotal = number(rec, "bytesTotal"),
                 itemsDone = count("itemsDone") ?: 0, itemsTotal = count("itemsTotal"),
                 current = string("current"), error = string("error"),
                 recovered = if (rec.has("recovered")) rec.get("recovered") as Boolean else false,
-                results = List(results.length()) { i ->
-                    val item = results.getJSONObject(i)
-                    require(item.get("name") is String && item.get("outcome") is String)
-                    require(item.isNull("message") || item.get("message") is String)
-                    ItemResult.fromJson(item)
-                },
             )
-            return JobRecord(snapshot, rec.getJSONObject("spec"), rec.getJSONObject("state"))
+        }
+
+        private fun base(file: File, rec: JSONObject): JobRecord {
+            require(!rec.has("version") || rec.get("version") == 1)
+            val id = rec.get("id") as String
+            require(UUID.fromString(id).toString() == id && file.name == "$id.json")
+            val results = rec.getJSONArray("results")
+            val snapshot = JobSnapshot(
+                id, (rec.get("kind") as String).also { require(it.isNotBlank()) },
+                rec.get("title") as String, JobStatus.QUEUED,
+                created = requireNotNull(number(rec, "created")),
+                results = List(results.length()) { i -> result(results.getJSONObject(i)) },
+            )
+            return JobRecord(metadata(rec, snapshot), rec.getJSONObject("spec"), rec.getJSONObject("state"))
         }
     }
 }
@@ -576,14 +762,28 @@ internal open class JobJournal(private val dir: File) {
     open fun write(record: JobRecord) {
         prepare()
         val id = record.snapshot.id
+        val file = File(dir, "$id.json")
+        val bytes = record.entry()
+        if (record.offset > 0L) {
+            RandomAccessFile(file, "rw").use { log ->
+                check(log.length() >= record.offset) { "Truncated job journal" }
+                if (log.length() > record.offset) log.setLength(record.offset)
+                log.seek(record.offset)
+                log.write(bytes)
+                log.fd.sync()
+            }
+            record.advance(bytes.size)
+            return
+        }
         val tmp = File.createTempFile("$id-", ".tmp", dir)
         try {
             tmp.outputStream().use {
-                it.write(record.encode().toString().toByteArray())
+                it.write(bytes)
                 it.fd.sync()
             }
-            Files.move(tmp.toPath(), File(dir, "$id.json").toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+            Files.move(tmp.toPath(), file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
             sync(dir)
+            record.advance(bytes.size)
         } finally {
             tmp.delete()
         }
@@ -612,14 +812,11 @@ internal open class JobJournal(private val dir: File) {
             // The quarantine file itself is the durable failure marker, even on a full disk.
             if (file.extension == "bad") return@mapNotNull quarantined(file)
             if (file.extension != "json") return@mapNotNull null
-            val contents = try {
-                file.readText()
+            try {
+                JobRecord.decode(file)
             } catch (e: IOException) {
                 Logger.getLogger("FXJobs").warning("Cannot read ${file.name}. Will retry on next launch.")
-                return@mapNotNull null
-            }
-            try {
-                JobRecord.decode(file, contents)
+                null
             } catch (e: Exception) {
                 val id = UUID.randomUUID().toString()
                 try {
