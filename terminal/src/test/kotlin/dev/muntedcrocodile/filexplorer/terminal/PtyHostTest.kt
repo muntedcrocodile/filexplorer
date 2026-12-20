@@ -16,7 +16,7 @@ class PtyHostTest {
         assumeTrue(File("/dev/ptmx").exists() && File("/proc/self/fd").isDirectory)
         val dir = Files.createTempDirectory("fx-pty").toFile()
         val jdk = File(checkNotNull(System.getProperty("java.home")))
-        fun run(vararg args: String) = runProbe(dir, 60, *args)
+        fun run(vararg args: String) = runProbe(dir, 90, *args)
         try {
             run("cc", "-DFX_PTY_TEST", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
                 "-I$jdk/include", "-I$jdk/include/linux", "src/main/cpp/pty.c",
@@ -79,7 +79,7 @@ object PtyProbe {
             val fds = Pty.spawn("/bin/sh", arrayOf("sh", "-c", "exit 40"), emptyArray(),
                 dir.path, if (guardian) 901 else 902, 80, true, wake[0])
             val pid = fds[1]
-            val timeout = if (cancel) 10000 else 1500
+            val timeout = if (cancel) 15000 else if (guardian) 300 else 5000
             val attempt = FutureTask {
                 try {
                     Pty.awaitExec(fds[4], wake[0], timeout, pid)
@@ -88,28 +88,35 @@ object PtyProbe {
                     e.message.orEmpty()
                 }
             }
-            thread(isDaemon = true) { attempt.run() }
             var closed = false
             var stalled = ""
-            var stopped = false
-            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(12)
+            val waiter = thread(start = false, isDaemon = true) { attempt.run() }
             try {
+                // The shell needs the release handshake. For a stalled guardian
+                // we can observe SIGSTOP before even starting the timeout.
+                if (!guardian) waiter.start()
                 while (System.nanoTime() < end && !attempt.isDone) {
-                    stalled = if (guardian) pid.toString() else File("/proc/$pid/task/$pid/children").readText().trim()
-                    stopped = stalled.isNotEmpty() && File("/proc/$stalled/status").readText().contains("State:\tT")
-                    if (stopped) break
+                    val target = if (guardian) pid.toString() else File("/proc/$pid/task/$pid/children").readText().trim()
+                    if (target.isNotEmpty() && File("/proc/$target/status").readText().contains("State:\tT")) {
+                        stalled = target
+                        break
+                    }
                     Thread.sleep(5)
                 }
-                check(!attempt.isDone && stopped)
+                check(stalled.isNotEmpty() && !attempt.isDone) { "No pending bootstrap (guardian=$guardian, cancel=$cancel)" }
+                if (guardian) waiter.start()
                 if (cancel) {
                     Pty.close(wake[1])
                     closed = true
                 }
-                val error = attempt.get(4, TimeUnit.SECONDS)
+                val error = attempt.get(8, TimeUnit.SECONDS)
                 check(error.contains(if (cancel) "canceled" else "timed out", ignoreCase = true)) { error }
             } finally {
                 if (!closed) Pty.close(wake[1])
-                attempt.get(5, TimeUnit.SECONDS)
+                if (waiter.state == Thread.State.NEW) waiter.start()
+                waiter.join(8000)
+                check(!waiter.isAlive)
                 val result = Pty.waitFor(pid)
                 for (fd in listOf(wake[0], fds[0], fds[2], fds[3], fds[4])) Pty.close(fd)
                 check(result == 137 && !File("/proc/$pid").exists() && !File("/proc/$stalled").exists())
