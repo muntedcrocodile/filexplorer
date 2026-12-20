@@ -1,11 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer
 
+import android.Manifest
+import android.app.Activity
 import android.app.Application
+import android.content.pm.PackageManager
+import android.os.Bundle
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.snapshotFlow
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import dev.muntedcrocodile.filexplorer.fs.DocumentFileSystem
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.LocalFileSystem
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
+import dev.muntedcrocodile.filexplorer.ui.AppState
+import dev.muntedcrocodile.filexplorer.ui.Page
+import kotlinx.coroutines.launch
 
 class FileXplorerApp : Application() {
     override fun onCreate() {
@@ -15,10 +27,43 @@ class FileXplorerApp : Application() {
         FileSystems.register(DocumentFileSystem(contentResolver))
         Features.registerAll(this)
         JobManager.start(this)
+        registerActivityLifecycleCallbacks(JobNotificationPermission())
     }
 
     companion object {
         lateinit var instance: FileXplorerApp
             private set
     }
+}
+
+/** Register before STARTED, but ask only on a visible Jobs page, once per process. */
+private class JobNotificationPermission : Application.ActivityLifecycleCallbacks {
+    private var asked = false
+
+    override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
+        if (activity !is MainActivity) return
+        val permission = Manifest.permission.POST_NOTIFICATIONS
+        val launcher = activity.activityResultRegistry.register(
+            "file-job-notifications", activity, ActivityResultContracts.RequestPermission()
+        ) { granted ->
+            if (!granted) AppState.show("Notifications are off. Follow progress in Jobs or enable notifications in Settings.")
+        }
+        activity.lifecycleScope.launch {
+            activity.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                snapshotFlow { AppState.page == Page.JOBS && AppState.overlays.isEmpty() }.collect { visible ->
+                    if (visible && !asked && activity.checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
+                        asked = true
+                        launcher.launch(permission)
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onActivityStarted(activity: Activity) = Unit
+    override fun onActivityResumed(activity: Activity) = Unit
+    override fun onActivityPaused(activity: Activity) = Unit
+    override fun onActivityStopped(activity: Activity) = Unit
+    override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+    override fun onActivityDestroyed(activity: Activity) = Unit
 }
