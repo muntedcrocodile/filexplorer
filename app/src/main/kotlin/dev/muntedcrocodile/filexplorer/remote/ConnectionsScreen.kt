@@ -40,6 +40,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -57,6 +58,7 @@ import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.ui.Fx
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -66,6 +68,7 @@ import kotlinx.coroutines.withContext
  */
 @Composable
 fun ConnectionsScreen(onOpen: (Location.Remote) -> Unit, onClose: () -> Unit) {
+    val storageProblem by Remote.store.problem.collectAsState()
     val connections by Remote.store.connections.collectAsState()
     var editing by remember { mutableStateOf<Connection?>(null) }
     var deleting by remember { mutableStateOf<Connection?>(null) }
@@ -90,7 +93,7 @@ fun ConnectionsScreen(onOpen: (Location.Remote) -> Unit, onClose: () -> Unit) {
             }
         }
         HorizontalDivider(color = Fx.border)
-        error?.let {
+        (error ?: storageProblem)?.let {
             Text(it, color = Fx.danger, style = MaterialTheme.typography.bodyMedium,
                 modifier = Modifier.fillMaxWidth().background(Fx.panel2).clickable { error = null }.padding(12.dp))
         }
@@ -109,7 +112,7 @@ fun ConnectionsScreen(onOpen: (Location.Remote) -> Unit, onClose: () -> Unit) {
                         error = null
                         scope.launch {
                             try {
-                                val loc = withContext(Dispatchers.IO) { Remote.startLocation(c.id) }
+                                val loc = withContext(Dispatchers.IO) { withRemoteCancellation { Remote.startLocation(c.id) } }
                                 onOpen(loc)
                             } catch (e: FsException) {
                                 error = "${c.label}: ${e.userMessage}"
@@ -150,7 +153,11 @@ fun ConnectionsScreen(onOpen: (Location.Remote) -> Unit, onClose: () -> Unit) {
             title = { Text("Delete \"${c.label}\"?", style = MaterialTheme.typography.titleMedium) },
             text = { Text("This removes the saved connection and any password or key saved for it on this device. Files on the server are not touched.",
                 style = MaterialTheme.typography.bodyMedium) },
-            confirmButton = { TextButton(onClick = { Remote.store.delete(c.id); deleting = null }) { Text("Delete", color = Fx.danger) } },
+            confirmButton = { TextButton(onClick = { deleting = null
+                scope.launch {
+                    runCatching { withContext(Dispatchers.IO) { Remote.store.delete(c.id) } }
+                        .onFailure { error = "Could not delete the saved connection. Check device storage." }
+                } }) { Text("Delete", color = Fx.danger) } },
             dismissButton = { TextButton(onClick = { deleting = null }) { Text("Cancel") } },
             containerColor = Fx.panel,
         )
@@ -210,20 +217,57 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
     var privateKey by remember(initial.id) { mutableStateOf("") }
     var passphrase by remember(initial.id) { mutableStateOf("") }
     var problems by remember(initial.id) { mutableStateOf<List<String>>(emptyList()) }
+    var testJob by remember(initial.id) { mutableStateOf<Job?>(null) }
     var testing by remember(initial.id) { mutableStateOf(false) }
     var report by remember(initial.id) { mutableStateOf<Remote.TestReport?>(null) }
-    val known = remember(initial.id) { Remote.store.secrets(initial.id) }
+    var stored by remember(initial.id) { mutableStateOf(Secrets()) }
+    var revision by remember(initial.id) { mutableStateOf(0L) }
+    var saving by remember(initial.id) { mutableStateOf(false) }
+    LaunchedEffect(initial.id) {
+        if (!isNew) runCatching { withContext(Dispatchers.IO) { Remote.store.secrets(initial) } }
+            .onSuccess { stored = it }
+            .onFailure { problems = listOf(it.message ?: "Could not read credentials") }
+    }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     BackHandler(onBack = onDone)
 
-    fun readText(uri: Uri?): String? = uri?.let { u ->
-        runCatching { context.contentResolver.openInputStream(u)?.use { it.readBytes().take(256 * 1024).toByteArray().toString(Charsets.UTF_8) } }.getOrNull()
-    }
-    val pickKey = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> readText(uri)?.let { privateKey = it } }
-    val pickCa = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> readText(uri)?.let { c = c.copy(caCertificatePem = it) } }
-
     fun current(): Connection = c.copy(port = portText.trim().toIntOrNull() ?: c.protocol.defaultPort, label = c.label.ifBlank { c.host }.trim(), host = c.host.trim())
+    fun retained(conn: Connection) = if (conn.fingerprint == initial.fingerprint) stored else Secrets()
+    val known = retained(current())
+    fun changeEndpoint(next: Connection, port: String = portText) {
+        revision++
+        testJob?.cancel()
+        password = ""
+        privateKey = ""
+        passphrase = ""
+        report = null
+        c = next.copy(hostKey = null, caCertificatePem = "")
+        portText = port
+    }
+
+    fun load(uri: Uri?, certificate: Boolean) {
+        if (uri == null) return
+        val start = revision
+        scope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    val text = checkNotNull(context.contentResolver.openInputStream(uri)).use(::readCredential)
+                    if (certificate) normalizeCa(text).also { require(it.isNotEmpty()) } else text
+                }
+            }
+            if (start != revision) return@launch
+            result.onSuccess {
+                if (certificate) c = c.copy(caCertificatePem = it) else privateKey = it
+            }.onFailure {
+                problems = listOf(if (certificate) "Cannot read this certificate. Select only PEM certificates up to 256 KiB."
+                    else "Cannot read this private key. Select a UTF-8 file up to 256 KiB.")
+            }
+        }
+    }
+    val pickKey = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { load(it, false) }
+    val pickCa = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { load(it, true) }
+
     fun typedSecrets() = Secrets(
         password = password.ifEmpty { null },
         privateKey = privateKey.ifBlank { null },
@@ -234,14 +278,19 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
         Row(Modifier.fillMaxWidth().background(Fx.panel).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onDone) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Cancel", tint = Fx.fg) }
             Text(if (isNew) "New connection" else "Edit ${initial.label}", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-            TextButton(onClick = {
+            TextButton(enabled = !saving && !testing, onClick = {
                 val conn = current()
                 val errs = conn.validate()
                 problems = errs
                 if (errs.isEmpty()) {
-                    runCatching { Remote.store.save(conn, known.merge(typedSecrets())) }
-                        .onSuccess { onDone() }
-                        .onFailure { problems = listOf(it.message ?: "Could not save") }
+                    val input = typedSecrets()
+                    saving = true
+                    scope.launch {
+                        runCatching {
+                            withContext(Dispatchers.IO) { Remote.store.saveEdit(initial.takeUnless { isNew }, conn, input) }
+                        }.onSuccess { onDone() }.onFailure { problems = listOf(it.message ?: "Could not save") }
+                        saving = false
+                    }
                 }
             }) { Text("Save") }
         }
@@ -254,14 +303,14 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
             Choice(Protocol.entries.map { it.title to (it == c.protocol) }) { i ->
                 val p = Protocol.entries[i]
                 if (p != c.protocol) {
-                    c = c.copy(protocol = p, hostKey = null)
+                    changeEndpoint(c.copy(protocol = p))
                     if (portText.isBlank() || portText.toIntOrNull() in Protocol.entries.map { it.defaultPort }) portText = ""
                 }
             }
             Field("Name", c.label, { c = c.copy(label = it) }, hint = "e.g. Home server")
-            Field("Server address", c.host, { c = c.copy(host = it) }, hint = "host name or IP address")
-            Field("Port", portText, { portText = it.filter(Char::isDigit).take(5) }, hint = c.protocol.defaultPort.toString(), number = true)
-            Field("User name", c.username, { c = c.copy(username = it) })
+            Field("Server address", c.host, { changeEndpoint(c.copy(host = it)) }, hint = "host name or IP address")
+            Field("Port", portText, { changeEndpoint(c, it.filter(Char::isDigit).take(5)) }, hint = c.protocol.defaultPort.toString(), number = true)
+            Field("User name", c.username, { changeEndpoint(c.copy(username = it)) })
 
             when (c.protocol) {
                 Protocol.SFTP -> {
@@ -297,8 +346,8 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
                 Protocol.SMB -> {
                     Field("Password", password, { password = it }, secret = true,
                         hint = if (known.password != null) "Leave empty to keep the current password" else "Leave empty to be asked when connecting")
-                    Field("Share name", c.share, { c = c.copy(share = it.trim()) }, hint = "e.g. files")
-                    Field("Domain or workgroup (optional)", c.domain, { c = c.copy(domain = it.trim()) })
+                    Field("Share name", c.share, { changeEndpoint(c.copy(share = it.trim())) }, hint = "e.g. files")
+                    Field("Domain or workgroup (optional)", c.domain, { changeEndpoint(c.copy(domain = it.trim())) })
                     Check("Require signed traffic (protects against tampering)", c.smbRequireSigning) { c = c.copy(smbRequireSigning = it) }
                     Check("Require encryption", c.smbRequireEncryption) { c = c.copy(smbRequireEncryption = it) }
                     Field("Start folder (optional)", c.startPath, { c = c.copy(startPath = it) }, hint = "folder inside the share, e.g. /photos")
@@ -307,7 +356,7 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
                 Protocol.WEBDAV -> {
                     Field("Password", password, { password = it }, secret = true,
                         hint = if (known.password != null) "Leave empty to keep the current password" else "Leave empty to be asked when connecting")
-                    Field("Folder on the server", c.basePath, { c = c.copy(basePath = it.trim()) }, hint = "e.g. /remote.php/dav/files/me")
+                    Field("Folder on the server", c.basePath, { changeEndpoint(c.copy(basePath = it.trim())) }, hint = "e.g. /remote.php/dav/files/me")
                     Field("Start folder (optional)", c.startPath, { c = c.copy(startPath = it) }, hint = "inside the folder above")
                     Text("Always uses HTTPS. Certificates are checked against the device's trusted authorities.",
                         style = MaterialTheme.typography.bodySmall, color = Fx.muted)
@@ -326,18 +375,25 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
             )
 
             Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedButton(enabled = !testing, onClick = {
+                OutlinedButton(enabled = !testing && !saving, onClick = {
                     val conn = current()
                     val errs = conn.validate()
                     problems = errs
                     if (errs.isNotEmpty()) return@OutlinedButton
+                    val start = revision
+                    val input = retained(conn).merge(typedSecrets())
                     testing = true
                     report = null
-                    scope.launch {
-                        val r = withContext(Dispatchers.IO) { Remote.test(conn, known.merge(typedSecrets())) }
-                        r.acceptedHostKey?.let { c = c.copy(hostKey = it) }
-                        report = r
-                        testing = false
+                    testJob = scope.launch {
+                        try {
+                            val r = withContext(Dispatchers.IO) { withRemoteCancellation { Remote.test(conn, input) } }
+                            if (revision == start && current() == conn) {
+                                r.acceptedHostKey?.let { c = c.copy(hostKey = it) }
+                                report = r
+                            }
+                        } finally {
+                            testing = false
+                        }
                     }
                 }) { Text("Test connection") }
                 if (testing) {

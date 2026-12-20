@@ -2,6 +2,8 @@
 package dev.muntedcrocodile.filexplorer.remote
 
 import org.json.JSONObject
+import java.security.MessageDigest
+import java.util.Base64
 
 enum class Protocol(val title: String, val defaultPort: Int, val scheme: String) {
     SFTP("SFTP (SSH)", 22, "sftp"),
@@ -45,6 +47,24 @@ data class Connection(
     /** Save passwords/keys encrypted on this device instead of asking once per app session. */
     val saveSecrets: Boolean = false,
 ) {
+    /** Length-prefixed fields keep boundaries unambiguous, including for IPv6 and SMB accounts. */
+    val fingerprint: String by lazy {
+        val fields = buildList {
+            add("remote-v1")
+            add(protocol.name)
+            add(host)
+            add(port.toString())
+            add(username)
+            when (protocol) {
+                Protocol.SMB -> { add(domain); add(share) }
+                Protocol.WEBDAV -> add(RemotePaths.normalize(basePath))
+                Protocol.SFTP -> Unit
+            }
+        }
+        val bytes = fields.joinToString("") { "${it.length}:$it" }.toByteArray()
+        Base64.getUrlEncoder().withoutPadding().encodeToString(MessageDigest.getInstance("SHA-256").digest(bytes))
+    }
+
     /** Exact, secret-free address, e.g. "sftp://me@host:2222", "smb://host/share", "https://host/dav". */
     val address: String get() {
         val user = if (username.isNotBlank() && protocol != Protocol.WEBDAV) "${username}@" else ""
@@ -79,8 +99,14 @@ data class Connection(
         if (protocol != Protocol.WEBDAV && username.isBlank()) add("Enter a user name")
         if (protocol == Protocol.SMB && share.isBlank()) add("Enter the share name")
         if (protocol == Protocol.SMB && share.any { it == '/' || it == '\\' }) add("The share name cannot contain slashes")
+        if (protocol == Protocol.SMB && runCatching { validateSmbName(share); SmbSession.smbPath(startPath) }.isFailure) {
+            add("Invalid Windows share or start folder")
+        }
         if (tmuxSession.isNotEmpty() && !tmuxSession.all { it.isLetterOrDigit() || it in "-_." }) add("The tmux session name may only use letters, digits, '-', '_' and '.'")
         if (startPath.isNotBlank() && !startPath.startsWith("/")) add("The start folder must begin with /")
+        if (caCertificatePem.isNotEmpty() && runCatching { normalizeCa(caCertificatePem) }.isFailure) {
+            add("Use only PEM certificates up to 256 KiB. Do not include private keys.")
+        }
         if (protocol == Protocol.WEBDAV && !basePath.startsWith("/")) add("The server folder must begin with /")
     }
 
