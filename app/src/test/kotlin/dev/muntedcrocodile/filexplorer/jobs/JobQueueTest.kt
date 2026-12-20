@@ -453,4 +453,89 @@ class JobQueueTest {
             assertEquals(JobStatus.PAUSED, saved.snapshot.status)
         }
     }
+
+    private class CountedObject : JSONObject() {
+        var visits = 0
+
+        override fun opt(name: String?): Any? {
+            visits++
+            return super.opt(name)
+        }
+
+        override fun keys(): MutableIterator<String> {
+            visits += length()
+            return super.keys()
+        }
+    }
+
+    @Test fun scopedCommitsVisitOneOutcomeRegardlessOfPlanSize() = runBlocking {
+        withTimeout(60000) {
+            val visits = mutableListOf<Pair<Int, Int>>()
+            val q = queue { ctx ->
+                val plan = CountedObject()
+                val outcomes = CountedObject()
+                ctx.state.put("plan", plan).put("outcomes", outcomes)
+                for (size in listOf(1, 10000)) {
+                    for (i in plan.length() until size) {
+                        plan.put(i.toString(), i)
+                        outcomes.put(i.toString(), "pending")
+                    }
+                    ctx.saveState()
+                    val key = (size - 1).toString()
+                    plan.visits = 0
+                    outcomes.visits = 0
+                    outcomes.put(key, "done")
+                    ctx.commit(ItemResult(key, ItemOutcome.DONE), listOf("outcomes", key))
+                    visits.add(plan.visits to outcomes.visits)
+                    plan.visits = 0
+                    outcomes.visits = 0
+                    outcomes.put(key, "saved")
+                    ctx.saveState(listOf("outcomes", key))
+                    visits.add(plan.visits to outcomes.visits)
+                }
+            }
+            val id = q.submit()
+            starts.receive().promoted()
+            q.await(id, JobStatus.COMPLETED)
+            assertEquals(List(4) { 0 to 1 }, visits)
+            val recovered = disk(id)
+            assertEquals(10000, recovered.state.getJSONObject("plan").length())
+            assertEquals("saved", recovered.state.getJSONObject("outcomes").getString("9999"))
+            assertEquals(listOf("0", "9999"), recovered.snapshot.results.map { it.name })
+        }
+    }
+
+    @Test fun scopedSaveAndCommitRecoverLikeFullDiffWithoutLeakingOtherChanges() = runBlocking {
+        withTimeout(30000) {
+            suspend fun run(scoped: Boolean): JobRecord {
+                val q = queue { ctx ->
+                    val outcomes = JSONObject().put("a/b.c", "first").put("remove", 1)
+                    ctx.state.put("outcomes", outcomes).put("items", JSONArray().put(0))
+                    if (scoped) {
+                        ctx.saveState(listOf("outcomes", "a/b.c"), listOf("outcomes", "remove"), listOf("items", "0"))
+                    } else ctx.saveState()
+                    outcomes.put("a/b.c", "updated").remove("remove")
+                    outcomes.put("nested", JSONObject().put("null", JSONObject.NULL))
+                    ctx.state.getJSONArray("items").put(1).put(2)
+                    val item = ItemResult("file", ItemOutcome.DONE)
+                    if (scoped) {
+                        ctx.state.put("unselected", "must stay in memory")
+                        ctx.commit(item, listOf("outcomes", "a/b.c"), listOf("outcomes", "remove"),
+                            listOf("outcomes", "nested", "null"), listOf("outcomes", "nested"),
+                            listOf("items", "2"), listOf("items", "1"), listOf("items", "1"))
+                    } else ctx.commit(item)
+                }
+                val id = q.submit()
+                starts.receive().promoted()
+                q.await(id, JobStatus.COMPLETED)
+                stops.receive()
+                return disk(id)
+            }
+            val full = run(false)
+            val selected = run(true)
+            assertFalse(selected.state.has("unselected"))
+            assertEquals(full.snapshot.results, selected.snapshot.results)
+            assertEquals(full.state.toString(), selected.state.toString())
+        }
+    }
 }
