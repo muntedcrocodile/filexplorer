@@ -88,12 +88,12 @@ internal fun FileSystem.publishCopy(
     }
 }
 
-private fun syncDirectory(directory: File) {
+internal fun syncRecoveryDirectory(directory: File) {
     if (android.os.Build.VERSION.SDK_INT == 0) {
         FileChannel.open(directory.toPath()).use { it.force(true) }
         return
     }
-    val fd = Os.open(directory.path, OsConstants.O_DIRECTORY or OsConstants.O_RDONLY or OsConstants.O_CLOEXEC, 0)
+    val fd = Os.open(directory.path, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC, 0)
     try { Os.fsync(fd) } finally { Os.close(fd) }
 }
 
@@ -102,7 +102,7 @@ private fun syncDirectory(directory: File) {
 internal class SaveJournal(
     private val directory: File,
     val drafts: DraftStore = DraftStore(File(directory, "drafts")),
-    private val sync: (File) -> Unit = ::syncDirectory,
+    private val sync: (File) -> Unit = ::syncRecoveryDirectory,
 ) {
     private fun record(location: Location) =
         File(directory, TextCodec.sha256(location.toJson().toString().toByteArray()) + ".json")
@@ -216,6 +216,7 @@ internal class SaveJournal(
 
     private fun finish(location: Location) {
         if (!record(location).delete()) throw IOException("Could not retire save record")
+        sync(directory)
     }
 
     fun reconcile(fs: FileSystem, location: Location): String? = exclusive(location) {
@@ -261,7 +262,11 @@ internal class SaveJournal(
         if (committed && json.has("generation")) {
             recordCompletion(location)
             retireCompleted(location)
-        } else finish(location)
+        } else if (backup == null) {
+            finish(location)
+        }
+        // An occupied destination can prevent restoration. Retain the recovery
+        // actions until the user moves it aside, retries or discards the record.
         listOfNotNull(message, leftover).joinToString(" ").ifBlank { null }
     }
 

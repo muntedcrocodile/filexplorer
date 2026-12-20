@@ -347,6 +347,11 @@ private class EditSession(val context: Context, val location: Location, val edit
         }
         busy = "Checking for changes made elsewhere…"
         try {
+            // An unresolved save still protects its backup. Allow recovery into a
+            // separate file without starting another replacement at that location.
+            if (withContext(Dispatchers.IO) { journal.pending(location) }) {
+                return saveAs(snapshot, text, enc, bytes, recovery)
+            }
             val parent = withContext(Dispatchers.IO) { fs.parent(location) }
             val options = withContext(Dispatchers.IO) { parent?.let { fs.capabilities(it) } }
             if (parent == null || options?.recoverableReplace != true || !options.publishNoReplace ||

@@ -104,6 +104,7 @@ class DraftStore(
             synchronized(publicationLock) {
                 if (!publish(tmp, File(dir, "$key.txt"))) throw IOException("Could not store draft")
                 File(dir, "$key.json").delete()
+                syncRecoveryDirectory(dir)
             }
         } finally {
             tmp.delete()
@@ -151,7 +152,10 @@ class DraftStore(
         val file = File(dir, "${keyFor(location)}.txt")
         if (!file.exists()) return@synchronized
         val current = find(location) ?: throw IOException("Could not identify the saved draft")
-        if (current.generation == generation && !file.delete()) throw IOException("Could not retire the saved draft")
+        if (current.generation == generation) {
+            if (!file.delete()) throw IOException("Could not retire the saved draft")
+            syncRecoveryDirectory(dir)
+        }
     }
 
     internal fun discardIfCurrent(location: Location, confirmed: Draft?) = synchronized(publicationLock) {

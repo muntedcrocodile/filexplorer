@@ -35,6 +35,7 @@ private class MemoryFs(var atomic: Boolean = false) : FileSystem {
     var failPublish = false
     var crashAfterBackup = false
     var crashAfterPublish = false
+    var beforePublisher: (Location) -> Unit = {}
     var beforeBackup: () -> Unit = {}
     var beforeCleanup: () -> Unit = {}
     var corruptPublication = false
@@ -87,6 +88,7 @@ private class MemoryFs(var atomic: Boolean = false) : FileSystem {
         verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
     ): Location {
         approved = expected
+        beforePublisher(staged)
         if (crashAfterBackup || crashAfterPublish) {
             rename(expected.location, backupName)
             if (crashAfterPublish) rename(staged, expected.name)
@@ -107,6 +109,42 @@ class DocumentsTest {
     private fun save(fs: MemoryFs, bytes: ByteArray, base: Baseline?, journal: SaveJournal): SaveOutcome {
         val draft = journal.drafts.save(loc, base, TextEncoding.UTF8, NewlineStyle.LF, String(bytes))
         return Documents.save(fs, loc, bytes, base, journal, draft)
+    }
+
+    @Test fun publisherRefusesStageChangedSinceTheCallerVerifiedIt() {
+        val fs = fsWith("old".toByteArray())
+        val base = Documents.observe(fs, loc)!!
+        val journal = SaveJournal(tmp.newFolder())
+        fs.beforePublisher = { stage -> fs.times[(stage as Location.Remote).path] = 9000L }
+        fs.beforeBackup = { org.junit.Assert.fail("Original moved before stage identity check") }
+        val failure = assertThrows(FsException::class.java) { save(fs, "mine".toByteArray(), base, journal) }
+        assertEquals(FsError.EXISTS, failure.error)
+        assertEquals("old", String(fs.files.getValue(loc.path)))
+    }
+
+    @Test fun verificationUsesOnlyThePublishersReaderAndCommitsBeforeCleanup() {
+        val events = mutableListOf<String>()
+        fun at(name: String) = Location.Local("/docs/$name")
+        val entries = listOf("stage", "original").associateWith { name ->
+            Entry(at(name), name, EntryType.FILE, size = 4)
+        }.toMutableMap()
+        val publisher = dev.muntedcrocodile.filexplorer.fs.SiblingPublisher(
+            Capabilities(publishNoReplace = true, recoverableReplace = true),
+            stat = { entries.getValue(it.name) },
+            move = { from, name ->
+                events.add("move $name")
+                entries[name] = entries.remove(from.name)!!.copy(name = name, location = at(name))
+                at(name)
+            },
+            remove = { events.add("delete ${it.name}") },
+            open = { events.add("read ${it.name}"); it.name.byteInputStream() },
+        )
+        val verify: PublicationVerifier = { file, open ->
+            assertEquals(file.name, open().bufferedReader().use { it.readText() })
+        }
+        publisher.replace(at("stage"), entries.getValue("original"), "backup", entries.getValue("stage"),
+            verify, verify) { events.add("commit") }
+        assertEquals(listOf("move backup", "read backup", "move original", "read original", "commit", "delete backup"), events)
     }
 
     @Test fun changedStageIsRejectedBeforePublication() {
@@ -230,7 +268,7 @@ class DocumentsTest {
             assertEquals(listOf(loc), fresh.pendingLocations())
             fresh.reconcile(fs, loc)
             assertEquals(if (scenario == "unverified") draft else newer, fresh.drafts.find(loc))
-            assertTrue(fresh.pendingLocations().isEmpty())
+            assertEquals(scenario == "unverified", fresh.pending(loc))
         }
     }
 
@@ -362,6 +400,12 @@ class DocumentsTest {
             }
             assertEquals(if (race) "other" else "old", String(fs.files.getValue(loc.path)))
             assertEquals(race, fs.files.keys.any { it.contains(".fx-backup-") })
+            if (race) {
+                assertTrue(fresh.pending(loc))
+                fs.files.remove(loc.path)
+                fresh.restoreBackup(fs, fresh.pendingRow(loc))
+                assertEquals("old", String(fs.files.getValue(loc.path)))
+            }
             assertNull(fresh.reconcile(fs, loc))
         }
     }
