@@ -46,7 +46,15 @@ class WebDavSession internal constructor(
 ) : ProtocolSession {
     // WebDAV methods must never turn into a GET or move to another resource.
     private val http = client.newBuilder().followRedirects(false).followSslRedirects(false)
-        .retryOnConnectionFailure(false).build()
+        .retryOnConnectionFailure(false)
+        .addNetworkInterceptor { chain ->
+            val request = chain.request()
+            val response = chain.proceed(request)
+            // OkHttp also retries HTTP 503 with Retry-After: 0 independently of connection retries.
+            if (response.code == 503 && request.method != "GET" && request.method != "PROPFIND") {
+                response.newBuilder().removeHeader("Retry-After").build()
+            } else response
+        }.build()
     @Volatile private var closed = false
 
     companion object {
@@ -155,7 +163,7 @@ class WebDavSession internal constructor(
             404, 410 -> FsError.NOT_FOUND to "Not found: $path"
             405 -> if (op == "MKCOL") FsError.EXISTS to "Already exists: $path" else FsError.UNSUPPORTED to "The server does not allow this here: $path"
             409 -> FsError.IO to "WebDAV conflict on $path (HTTP 409)"
-            412 -> FsError.EXISTS to "Something named \"${RemotePaths.name(path)}\" already exists here"
+            412 -> FsError.IO to "The item changed or a WebDAV condition failed: $path"
             423 -> FsError.ACCESS_DENIED to "The item is locked on the server: $path"
             507 -> FsError.IO to "The server is out of space"
             else -> FsError.IO to "The server refused the operation on $path (HTTP $code)"
@@ -197,7 +205,15 @@ class WebDavSession internal constructor(
         val u = url(path, collection = depth == 1 || path == "/")
         val req = Request.Builder().url(u).header("Depth", depth.toString())
             .method("PROPFIND", WebDavXml.PROPFIND_BODY.toRequestBody(XML)).build()
-        return call(req, path) { r ->
+        val first = execute(req, path)
+        val canonical = u.newBuilder().addPathSegment("").build()
+        val redirect = first.code in setOf(301, 308) && !u.encodedPath.endsWith('/') &&
+            first.header("Location")?.let { u.resolve(it) } == canonical
+        val response = if (redirect) {
+            first.close()
+            execute(req.newBuilder().url(canonical).build(), path)
+        } else first
+        return response.use { r ->
             if (r.code != 207) throw statusError(r.code, path, "PROPFIND")
             val body = r.body.byteStream()
             val list = try { WebDavXml.parseMultistatus(body, r.request.url.toString(), requireComplete = true) } catch (e: Exception) {
@@ -205,6 +221,12 @@ class WebDavSession internal constructor(
             }
             list.map { res ->
                 val name = relative(res.serverPath) ?: throw FsException(FsError.IO, "Unexpected WebDAV resource")
+                // A decoded name must round-trip to the same resource before it can be used for I/O.
+                val expected = if (depth == 0) r.request.url else url(name)
+                if (!WebDavXml.samePath(res.encodedPath, expected.encodedPath, res.collection) ||
+                    (redirect && !res.collection)) {
+                    throw FsException(FsError.IO, "Unexpected WebDAV href for $path")
+                }
                 name to res
             }
         }
@@ -220,7 +242,7 @@ class WebDavSession internal constructor(
     override fun stat(path: String): RemoteStat {
         val p = RemotePaths.normalize(path)
         val items = propfind(p, 0)
-        val self = items.singleOrNull { it.first == p }
+        val self = items.singleOrNull()?.takeIf { it.first == p }
             ?: throw FsException(FsError.IO, "Missing or ambiguous WebDAV response for $p")
         return toStat(p, self.second)
     }
@@ -277,6 +299,10 @@ class WebDavSession internal constructor(
             val stream = r.body.byteStream()
             if (rangeLength != null) return ExactRange(r, stream, rangeLength)
             if (r.code == 200 && offset > 0) {
+                val length = r.body.contentLength()
+                if (st.size != null && (offset > st.size || (length >= 0 && length != st.size))) {
+                    throw FsException(FsError.IO, "Unexpected full WebDAV response length")
+                }
                 var left = offset
                 while (left > 0) {
                     val n = stream.skip(left)
@@ -284,6 +310,7 @@ class WebDavSession internal constructor(
                     else if (stream.read() >= 0) left--
                     else throw FsException(FsError.IO, "WebDAV response ended before the requested offset")
                 }
+                if (length < 0 && st.size != null) return ExactRange(r, stream, st.size - offset)
             }
             return object : FilterInputStream(stream) {
                 override fun close() { try { super.close() } finally { r.close() } }
@@ -384,7 +411,24 @@ class WebDavSession internal constructor(
     }
 
     private fun checkMutation(response: Response, path: String) {
-        val op = response.request.method
+        val request = response.request
+        val op = request.method
+        val createOnly = op == "PUT" && request.header("If-None-Match") == "*"
+        val exclusive = request.header("Overwrite") == "F"
+        val target = request.header("Destination")?.let { request.url.resolve(it) } ?: request.url
+        if (response.code == 412) {
+            // A source validator can fail even when the destination is still free.
+            val collision = createOnly || (exclusive &&
+                (request.header("If-Match") == null || runCatching { stat(path) }.isSuccess))
+            if (collision) throw FsException(FsError.EXISTS, "Already exists: $path", HttpStatus(412))
+            throw statusError(412, path, op)
+        }
+        fun ambiguous(): Nothing {
+            val names = if (exclusive) "${request.url} and $target" else "$target"
+            throw FsException(FsError.IO, "Unconfirmed WebDAV $op (HTTP ${response.code}). Check $names")
+        }
+        val requiresCreation = createOnly || (op == "MOVE" && exclusive)
+        if (requiresCreation && (response.code == 200 || response.code == 204)) ambiguous()
         fun success(code: Int) = when (op) {
             "MKCOL" -> code == 201
             "PUT" -> code == 200 || code == 201 || code == 204
@@ -402,12 +446,11 @@ class WebDavSession internal constructor(
             val failure = results.firstOrNull { !success(it.code) }
             if (failure != null) {
                 // A missing member is not evidence that the requested root is gone.
-                val member = response.request.url.newBuilder().encodedPath("/").apply {
-                    failure.serverPath.split('/').filter { it.isNotEmpty() }.forEach { addPathSegment(it) }
-                }.build()
+                val member = request.url.newBuilder().encodedPath(failure.encodedPath).build()
                 throw FsException(FsError.IO, "Partial WebDAV $op at $member (HTTP ${failure.code})", HttpStatus(failure.code))
             }
-            if (results.none { relative(it.serverPath) == path }) {
+            if (requiresCreation) ambiguous()
+            if (results.none { WebDavXml.samePath(it.encodedPath, target.encodedPath, target.encodedPath.endsWith('/')) }) {
                 throw FsException(FsError.IO, "WebDAV did not confirm $op for $path")
             }
         } else if (!success(response.code)) throw statusError(response.code, path, op)
@@ -446,8 +489,17 @@ class WebDavSession internal constructor(
         call(req, path) { checkMutation(it, path) }
     }
 
+    private fun requireEmptyCollection(path: String, original: String): DavResource {
+        val contents = propfind(path, 1)
+        val self = contents.singleOrNull { it.first == path }?.second
+        if (self?.collection != true) throw FsException(FsError.IO, "Could not verify folder: $path")
+        if (contents.size != 1) throw FsException(FsError.NOT_EMPTY, "Folder is not empty: $original")
+        return self
+    }
+
     /**
-     * Collection DELETE is recursive. Isolate the original first so later arrivals at
+     * Collection DELETE is recursive. Require complete server listings before and
+     * after isolating the empty folder. Isolation ensures later arrivals at
      * its public path are never included. A writer already using the private name can
      * still race the final check if the server has no membership-sensitive ETag.
      * WebDAV offers no non-recursive collection DELETE, and a private name is not
@@ -456,7 +508,8 @@ class WebDavSession internal constructor(
     private fun deleteCollection(original: RemoteStat) {
         val path = original.path
         val parent = RemotePaths.parent(path) ?: throw FsException(FsError.INVALID, "Cannot delete the server root")
-        val hidden = RemotePaths.join(parent, ".fx-delete-${UUID.randomUUID()}")
+        requireEmptyCollection(path, path)
+        val hidden = RemotePaths.join(parent, ".${original.name}.filexplorer-delete-${UUID.randomUUID()}")
         try {
             transfer("MOVE", original, hidden)
         } catch (failure: FsException) {
@@ -465,10 +518,7 @@ class WebDavSession internal constructor(
             throw FsException(error, "Folder move not confirmed. Check $path and $hidden", failure)
         }
         try {
-            val contents = propfind(hidden, 1)
-            val self = contents.singleOrNull { it.first == hidden }?.second
-            if (self?.collection != true) throw FsException(FsError.IO, "Could not verify the moved folder")
-            if (contents.size != 1) throw FsException(FsError.NOT_EMPTY, "Folder is not empty: $path")
+            val self = requireEmptyCollection(hidden, path)
             val req = Request.Builder().url(url(hidden, collection = true)).header("Depth", "infinity")
             self.etag?.let { value ->
                 val tag = strongEtag(value) ?: throw FsException(FsError.UNSUPPORTED, "Cannot validate the moved folder")
@@ -547,7 +597,7 @@ internal fun webDavCapabilities() = Capabilities(
     note = "WebDAV needs strong ETags for safe file publication and deletion. Empty folders are moved before deletion.",
 )
 
-/** A chunked 206 has no transport length against which OkHttp can check Content-Range. */
+/** Check chunked responses against Content-Range or the known size after skipping a prefix. */
 private class ExactRange(
     private val response: Response,
     private val source: InputStream,
@@ -558,8 +608,11 @@ private class ExactRange(
 
     override fun read(b: ByteArray, off: Int, len: Int): Int {
         if (len == 0) return 0
-        if (remaining == 0L) return -1
         try {
+            if (remaining == 0L) {
+                if (source.read() != -1) throw FsException(FsError.IO, "Long WebDAV range response")
+                return -1
+            }
             val n = source.read(b, off, minOf(len.toLong(), remaining).toInt())
             if (n < 0) throw FsException(FsError.IO, "Short WebDAV range response")
             remaining -= n
