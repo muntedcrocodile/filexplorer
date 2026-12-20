@@ -8,9 +8,9 @@ package com.termux.terminal
  */
 internal fun TerminalEmulator.restoreScrollback(previous: TerminalEmulator) {
     if (previous.isAlternateBufferActive) {
-        previous.reset() // abandon incomplete parser state before leaving the alternate screen
-        val normal = "\u001b[?1049l".toByteArray()
-        previous.append(normal, normal.size)
+        // Bypass any unfinished escape sequence. Reflow needs the saved
+        // main-screen cursor if the alternate screen changed width.
+        previous.doDecSetOrReset(false, 1049)
     }
     val old = previous.screen
     val fresh = screen

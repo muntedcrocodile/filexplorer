@@ -16,7 +16,7 @@ internal class PtyInputQueue(private val capacity: Int = 256 * 1024) {
 
     fun input(data: ByteArray, offset: Int, size: Int): Boolean = synchronized(lock) {
         if (closed) return true
-        if (size > capacity - bytes || entries.size >= 2048) return false
+        if (size > capacity - bytes || entries.size >= (if (request == null) 2048 else 2049)) return false
         entries.addLast(Entry(data.copyOfRange(offset, offset + size)))
         bytes += size
         lock.notifyAll()

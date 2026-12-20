@@ -95,11 +95,24 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         if (restart && isAttachedToWindow && hasFocus()) inputMethodManager.restartInput(this)
     }
 
+    private fun stopFling() {
+        removeCallbacks(flingStep)
+        scroller.forceFinished(true)
+        scrollRemainder = 0f
+    }
+
     private val listener = object : TerminalSession.Listener {
         override fun onScreenUpdated() = this@TerminalView.onScreenUpdated()
         override fun onCopyToClipboard(text: String) = copyToClipboard(text)
-        override fun onExit(code: Int) { resetInput(false); invalidate() }
+        override fun onExit(code: Int) {
+            // An earlier listener can synchronously attach a replacement.
+            if (session?.isRunning == true) return
+            stopFling()
+            resetInput(false)
+            invalidate()
+        }
         override fun onStarted() {
+            stopFling()
             resetInput()
             modifiers?.clear()
             clearSelection()
@@ -120,6 +133,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     fun attach(newSession: TerminalSession) {
         if (session === newSession) return
         if (isAttachedToWindow) session?.removeListener(listener)
+        stopFling()
         session = newSession
         modifiers?.clear()
         resetInput()
@@ -139,6 +153,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     override fun onDetachedFromWindow() {
         // Sessions outlive views (and activities): never leave a listener behind.
         session?.removeListener(listener)
+        stopFling()
         resetInput(false)
         actionMode?.finish()
         super.onDetachedFromWindow()
@@ -570,8 +585,11 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
 
         override fun finishComposingText(): Boolean {
             if (!active()) return false
+            val text = editable?.toString().orEmpty()
+            val finished = super.finishComposingText()
             editable?.clear()
-            return super.finishComposingText()
+            sendCommittedText(text)
+            return finished
         }
 
         // BaseInputConnection would queue this event for delivery to a future binding.
@@ -636,6 +654,9 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         }
         if (event.isShiftPressed && keyCode == KeyEvent.KEYCODE_INSERT) { pasteFromClipboard(); return true }
 
+        if (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) {
+            inputConnection?.finishComposingText()
+        }
         val latchCtrl = modifiers?.ctrlActive == true
         val latchAlt = modifiers?.altActive == true
         val meta = event.metaState
