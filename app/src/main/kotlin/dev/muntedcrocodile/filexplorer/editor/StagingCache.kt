@@ -12,8 +12,8 @@ import kotlin.coroutines.coroutineContext
 /**
  * One coordinator per cache root. Only metadata operations hold the monitor. A generation
  * is reserved before copying and through chooser launch, including multi-file requests.
- * Android has no receiver-finished callback. Keep handed-off generations for a grace
- * period across process restarts. Already-open descriptors survive later unlinking.
+ * Android has no receiver-finished callback. Keep handed-off generations for one hour from launch,
+ * including across process restarts. Already-open descriptors survive later unlinking.
  */
 internal class StagingCache(
     private val root: File,
@@ -23,7 +23,7 @@ internal class StagingCache(
     private class Copy(val dir: File) {
         val ready = CompletableDeferred<File>()
         var users = 0
-        var handedOff = false
+        var launchedAt: Long? = null
         var bytes = 0L
     }
 
@@ -34,25 +34,30 @@ internal class StagingCache(
         private val held = mutableListOf<String>()
 
         /** Run on IO. Cancellation while switching back to Main still leaves a releasable pin. */
-        suspend fun stage(key: String, name: String, expected: Long?, open: () -> InputStream): File {
+        suspend fun stage(
+            key: String?, name: String, expected: Long?,
+            verify: (InputStream) -> Unit = {},
+            open: () -> InputStream,
+        ): File {
+            val id = key ?: UUID.randomUUID().toString()
             val copy: Copy
             val leader: Boolean
             synchronized(this@StagingCache) {
-                val current = active[key]
+                val current = active[id]
                 leader = current == null
                 copy = current ?: run {
                     sweep()
                     if (expected != null && (expected < 0 || expected > available())) throw full()
                     val dir = File(root, UUID.randomUUID().toString())
                     if (!dir.mkdirs()) throw IOException("Could not create staging directory")
-                    Copy(dir).also { active[key] = it }
+                    Copy(dir).also { active[id] = it }
                 }
                 copy.users++
-                held.add(key)
+                held.add(id)
             }
             if (leader) {
                 try {
-                    copy.ready.complete(write(copy, name, expected, open))
+                    copy.ready.complete(write(copy, name, expected, verify, open))
                 } catch (e: Throwable) {
                     copy.ready.completeExceptionally(e)
                     throw e
@@ -64,11 +69,12 @@ internal class StagingCache(
         fun finish(handedOff: Boolean) = synchronized(this@StagingCache) {
             for (key in held) {
                 val copy = active.getValue(key)
-                if (handedOff) copy.handedOff = true
+                if (handedOff) copy.launchedAt = now()
                 if (--copy.users == 0) {
                     active.remove(key)
-                    if (copy.handedOff) {
-                        copy.dir.setLastModified(now())
+                    val launchedAt = copy.launchedAt
+                    if (launchedAt != null) {
+                        copy.dir.setLastModified(launchedAt)
                         retained = retained?.plus(copy.bytes)
                     } else {
                         copy.dir.deleteRecursively()
@@ -80,11 +86,14 @@ internal class StagingCache(
         }
     }
 
-    private suspend fun write(copy: Copy, name: String, expected: Long?, open: () -> InputStream): File {
+    private suspend fun write(
+        copy: Copy, name: String, expected: Long?, verify: (InputStream) -> Unit, open: () -> InputStream,
+    ): File {
         val target = File(copy.dir, safeName(name))
         val part = File.createTempFile("copy-", ".part", copy.dir)
         try {
             open().use { input ->
+                verify(input)
                 part.outputStream().use { output ->
                     val buffer = ByteArray(128 * 1024)
                     while (true) {
@@ -103,6 +112,7 @@ internal class StagingCache(
                         output.write(buffer, 0, count)
                     }
                 }
+                verify(input)
             }
             if (expected != null && copy.bytes != expected) throw changed()
             coroutineContext.ensureActive()

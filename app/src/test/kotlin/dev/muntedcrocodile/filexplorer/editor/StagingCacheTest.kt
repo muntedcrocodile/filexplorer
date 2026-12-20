@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.editor
 
+import dev.muntedcrocodile.filexplorer.archive.TarFixtures
+import dev.muntedcrocodile.filexplorer.archive.TestEnv
+import dev.muntedcrocodile.filexplorer.archive.loc
+import dev.muntedcrocodile.filexplorer.fs.Location
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -76,6 +80,71 @@ class StagingCacheTest {
         }
         batch.finish(false)
         assertEquals(0L, cache.size())
+    }
+
+    @Test fun sameSizeDriftBeforeOrDuringCopyNeverPublishes() = runBlocking {
+        val version = Opener.Version(Location.Local("/storage/file"), 4, 1, 2, 3, 4, 5, 6)
+        assertNotNull(version.key)
+        for (changed in listOf(version.copy(modified = 9), version.copy(ctimeNanos = 9),
+            version.copy(inode = 9), version.copy(mtimeNanos = 9), version.copy(changed = 9))) {
+            for (failAt in 1..2) {
+                val cache = StagingCache(tmp.newFolder())
+                val batch = cache.Batch()
+                var checks = 0
+                try {
+                    batch.stage(version.key, "file", 4, verify = {
+                        version.verify(if (++checks == failAt) changed else version)
+                    }) { "data".byteInputStream() }
+                    fail("Must reject drift")
+                } catch (_: IOException) {
+                    assertEquals(failAt, checks)
+                    assertEquals(0L, cache.size())
+                } finally { batch.finish(false) }
+            }
+        }
+    }
+
+    @Test fun weakVersionsGetIndependentCopies() = runBlocking {
+        val weak = Opener.Version(Location.Remote("server", "/file"), 4, 1234, null, null, null)
+        assertNull(weak.key)
+        val batch = StagingCache(tmp.newFolder()).Batch()
+        val a = batch.stage(weak.key, "file", 4) { "data".byteInputStream() }
+        val b = batch.stage(weak.key, "file", 4) { "next".byteInputStream() }
+        assertNotEquals(a, b)
+        assertEquals("data", a.readText())
+        assertEquals("next", b.readText())
+        batch.finish(false)
+    }
+
+    @Test fun archiveLinkConsentAndCopyUseResolvedTarget() = runBlocking {
+        val root = TestEnv.init()
+        val tar = root.resolve("links.tar")
+        val batch = StagingCache(tmp.newFolder()).Batch()
+        try {
+            TarFixtures.write(tar) {
+                it.file("target.txt", "payload".toByteArray())
+                it.symlink("link", "target.txt")
+                it.symlink("unsafe", "../outside")
+            }
+            val link = Location.Archive(tar.loc(), "link")
+            var asked = false
+            val file = Opener.stage(link, 1, Opener.StageConsent { name, size ->
+                asked = true
+                assertEquals("target.txt", name)
+                assertEquals(7L, size)
+                true
+            }, batch)
+            assertTrue(asked)
+            assertEquals("target.txt", file!!.name)
+            assertEquals("payload", file.readText())
+            assertThrows(dev.muntedcrocodile.filexplorer.fs.FsException::class.java) {
+                Opener.sourceVersion(link.copy(path = "unsafe"))
+            }
+            Unit
+        } finally {
+            batch.finish(false)
+            root.toFile().deleteRecursively()
+        }
     }
 
     @Test fun onlyPublicResolvedPathsCanBeStaged() {

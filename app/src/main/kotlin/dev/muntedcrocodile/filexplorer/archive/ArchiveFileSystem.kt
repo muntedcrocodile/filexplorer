@@ -195,6 +195,14 @@ object ArchiveFileSystem : FileSystem {
         return entryOf(a.container, node, opened.index)
     }
 
+    /** The member whose bytes openInput would return, including safe in-archive links. */
+    internal fun resolvedEntry(location: Location.Archive): Entry {
+        val (opened, start) = node(location)
+        val target = resolveLink(start, opened.index)
+            ?: throw FsException(FsError.NOT_FOUND, "The archive link is unsafe, cyclic or missing")
+        return entryOf(location.container, target, opened.index)
+    }
+
     private fun entryOf(container: Location, node: Node, idx: ArchiveIndex): Entry {
         val loc = Location.Archive(container, node.path)
         val name = if (node.path.isEmpty()) container.name else ArchivePaths.nameOf(node.path)

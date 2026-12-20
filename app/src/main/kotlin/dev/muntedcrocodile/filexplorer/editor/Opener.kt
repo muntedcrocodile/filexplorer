@@ -10,10 +10,10 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.system.Os
 import android.system.OsConstants
+import android.system.StructStat
+import dev.muntedcrocodile.filexplorer.archive.ArchiveFileSystem
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
-import dev.muntedcrocodile.filexplorer.fs.Entry
-import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
@@ -24,6 +24,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.InputStream
+import java.io.FileInputStream
+import java.io.IOException
 
 /**
  * Hands files to other apps. Document-provider files use temporary read grants.
@@ -147,36 +149,72 @@ object Opener {
         context.startActivity(intent); Outcome.Started
     } catch (e: ActivityNotFoundException) { Outcome.NoApp }
 
+    /** Only a complete descriptor identity can name a coalescible generation. */
+    internal data class Version(
+        val location: Location, val size: Long?, val modified: Long?, val changed: Long?,
+        val device: Long?, val inode: Long?, val mtimeNanos: Long? = null, val ctimeNanos: Long? = null,
+    ) {
+        val key: String? get() = if (location is Location.Local && size != null && modified != null &&
+            changed != null && device != null && inode != null && mtimeNanos != null && ctimeNanos != null)
+            "${location.toJson()}|$size|$modified|$changed|$device|$inode|$mtimeNanos|$ctimeNanos" else null
+
+        fun verify(actual: Version) {
+            if (this != actual) throw IOException("The source changed. Try again.")
+        }
+    }
+
+    private fun descriptorVersion(location: Location.Local, stat: StructStat): Version {
+        if (!OsConstants.S_ISREG(stat.st_mode)) denyLocal()
+        return Version(location, stat.st_size, stat.st_mtime, stat.st_ctime, stat.st_dev, stat.st_ino,
+            stat.st_mtim?.tv_nsec, stat.st_ctim?.tv_nsec)
+    }
+
+    internal fun sourceVersion(location: Location): Version {
+        if (location is Location.Local) return descriptorVersion(location, Os.lstat(location.path))
+        val entry = if (location is Location.Archive) ArchiveFileSystem.resolvedEntry(location)
+            else FileSystems.of(location).stat(location)
+        if (entry.isDirectory) throw FsException(FsError.IS_DIRECTORY, "Folders can't be opened in another app")
+        return Version(entry.location, entry.size, entry.modified, entry.changed, entry.device, entry.inode)
+    }
+
+    internal suspend fun stage(
+        location: Location, threshold: Long, consent: StageConsent, batch: StagingCache.Batch,
+    ): File? {
+        val version = withContext(Dispatchers.IO) { sourceVersion(location) }
+        val source = version.location
+        if ((version.size == null || version.size > threshold) && !consent.allow(source.name, version.size)) return null
+        return withContext(Dispatchers.IO) {
+            // Check again before joining an existing copy, even if another request already validated it.
+            version.verify(sourceVersion(location))
+            batch.stage(version.key, source.name, version.size, verify = { input ->
+                if (source is Location.Local) {
+                    version.verify(descriptorVersion(source, Os.fstat((input as FileInputStream).fd)))
+                }
+                version.verify(sourceVersion(location))
+            }) {
+                if (source is Location.Local) openLocal(source) else FileSystems.of(source).openInput(source)
+            }
+        }
+    }
+
     private suspend fun uriFor(
         context: Context, location: Location, consent: StageConsent, batch: StagingCache.Batch,
     ): Uri? {
         if (location is Location.Document) return location.documentUri()
-        val fs = FileSystems.of(location)
-        val entry = withContext(Dispatchers.IO) { fs.stat(location) }
-        if (entry.isDirectory) throw FsException(FsError.IS_DIRECTORY, "Folders can't be opened in another app")
-        if (location is Location.Local && entry.type != EntryType.FILE) denyLocal()
-        if ((entry.size == null || entry.size > stageThreshold(context)) && !consent.allow(location.name, entry.size)) return null
-        val key = "${location.toJson()}|${entry.size}|${entry.modified}|${entry.device}|${entry.inode}|${entry.changed}"
-        return withContext(Dispatchers.IO) {
-            val copy = batch.stage(key, location.name, entry.size) {
-                if (location is Location.Local) openLocal(location, entry) else fs.openInput(location)
-            }
-            FileProvider.getUriForFile(context, "${context.packageName}.files", copy)
-        }
+        val copy = stage(location, stageThreshold(context), consent, batch) ?: return null
+        return withContext(Dispatchers.IO) { FileProvider.getUriForFile(context, "${context.packageName}.files", copy) }
     }
 
     /** Reject links and special files. Verify the descriptor actually opened, including
      * the resolved parent path and identity from before the consent prompt. */
-    private fun openLocal(location: Location.Local, entry: Entry): InputStream {
+    private fun openLocal(location: Location.Local): InputStream {
         val file = File(location.path)
         val path = file.canonicalPath
         if (!allowedLocal(path)) denyLocal()
         val fd = Os.open(location.path, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or
             OsConstants.O_NONBLOCK or OsConstants.O_CLOEXEC, 0)
         try {
-            val st = Os.fstat(fd)
-            if (!OsConstants.S_ISREG(st.st_mode) || st.st_dev != entry.device || st.st_ino != entry.inode ||
-                st.st_size != entry.size || file.canonicalPath != path) denyLocal()
+            if (file.canonicalPath != path) denyLocal()
             val pinned = ParcelFileDescriptor.dup(fd)
             try {
                 val resolved = Os.readlink("/proc/self/fd/${pinned.fd}")
