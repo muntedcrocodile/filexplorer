@@ -215,6 +215,23 @@ class OperationJournalTest {
     private fun move(vararg inputs: java.nio.file.Path) = JSONObject().put("sources", JSONArray(inputs.map { it.loc().toJson() }))
         .put("dest", dest.loc().toJson()).put("move", true)
 
+    @Test fun plannedDoneResultWithoutAnOutcomeVetoesReplayBeforeAnyWrite() {
+        val spec = move(file)
+        interrupt(TransferJob.kind, spec, phase = "writing", before = true) { TransferJob.run(spec, it) }
+        val record = journal.load().single()
+        assertTrue(record.state.has("plan"))
+        assertFalse(record.state.getJSONObject("outcomes").has("0"))
+        record.append(ItemResult("file", ItemOutcome.DONE))
+        journal.write(record)
+        val loaded = journal.load().single()
+        val next = FakeJobContext(recovered = true, state = loaded.state)
+        next.results.addAll(loaded.snapshot.results)
+        val error = assertThrows(FsException::class.java) { runBlocking { TransferJob.run(loaded.spec, next) } }
+        assertEquals(FsError.INVALID, error.error)
+        assertTrue(Files.exists(file))
+        assertFalse(Files.exists(dest.resolve("file")))
+    }
+
     @Test fun oldDoneResultWithoutReceiptNeverReplays() {
         val spec = move(file)
         val record = JobRecord(JobSnapshot(UUID.randomUUID().toString(), TransferJob.kind, "Legacy", JobStatus.RUNNING), spec)

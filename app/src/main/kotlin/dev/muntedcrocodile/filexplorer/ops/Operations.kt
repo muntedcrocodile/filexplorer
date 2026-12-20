@@ -478,7 +478,7 @@ object TransferJob : JobKind {
             ctx.saveState()
         }
         val items = (state.optJSONArray("plan") ?: damaged()).checkedPlan(sources)
-        val destination = state.validateTransfer(items, dest, spec.getBoolean("move"))
+        val destination = state.validateTransfer(items, dest, spec.getBoolean("move"), ctx.previousResults)
         TransferRun(spec, ctx, destination, targetFs, items, sync).run()
         Workspace.refreshShowing(null)
     }
@@ -602,7 +602,9 @@ private fun JSONObject.validateLegacy() = decode {
     if (!has("plan")) keys().forEach { valid(it in setOf("done", "renamed", "outcomes")) }
 }
 
-private fun JSONObject.validateTransfer(items: List<Item>, dest: Location, move: Boolean): Entry = decode {
+private fun JSONObject.validateTransfer(
+    items: List<Item>, dest: Location, move: Boolean, results: List<ItemResult>,
+): Entry = decode {
     val destination = getJSONObject("destination").checkedEntry()
     valid(destination.location == dest && destination.type == EntryType.DIRECTORY)
     val outcomes = getJSONObject("outcomes")
@@ -623,6 +625,30 @@ private fun JSONObject.validateTransfer(items: List<Item>, dest: Location, move:
     val legacy = buildSet<String> {
         optJSONArray("done")?.let { for (i in 0 until it.length()) add(it.getString(i)) }
         optJSONObject("legacyOutcomes")?.keys()?.forEach { add(it) }
+    }
+    // Names are never authorization. An unmatched durable result vetoes replay,
+    // including when two plan entries share a relative name. A copied item may
+    // have both DONE and a later removal failure, so count each outcome separately.
+    if (results.isNotEmpty()) {
+        val decided = HashMap<Pair<String, ItemOutcome>, Int>()
+        fun account(item: Item, outcome: ItemOutcome) {
+            val key = item.rel to outcome
+            decided[key] = (decided[key] ?: 0) + 1
+        }
+        for (item in items) {
+            val outcome = outcomes.opt(item.key) as? String ?: continue
+            account(item, Outcome.valueOf(outcome).result)
+            val phase = optJSONObject("item${item.key}")?.optString("phase")
+            if (outcome == "FAILED" && phase in setOf("published", "deleting")) account(item, ItemOutcome.DONE)
+            if (phase == "retained") account(item, ItemOutcome.DONE) // pre-retention DONE on upgrade
+        }
+        for (result in results) {
+            if (result.name in legacy) continue
+            val key = result.name to result.outcome
+            val remaining = decided[key] ?: damaged()
+            valid(remaining > 0)
+            decided[key] = remaining - 1
+        }
     }
     for (item in items) {
         val result = outcomes.opt(item.key)
