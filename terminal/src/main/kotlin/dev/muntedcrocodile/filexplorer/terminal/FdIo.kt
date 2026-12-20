@@ -6,6 +6,7 @@ import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants.EAGAIN
 import android.system.OsConstants.EINTR
+import android.system.OsConstants.EIO
 import android.system.OsConstants.POLLERR
 import android.system.OsConstants.POLLHUP
 import android.system.OsConstants.POLLIN
@@ -57,8 +58,10 @@ internal fun awaitFd(fd: FileDescriptor, events: Int, wakeup: Wakeup): Ready {
         }
         if (wakeup.woken || wake.revents.toInt() != 0) return Ready.WOKEN
         val r = target.revents.toInt()
+        if (r and POLLNVAL != 0) throw IOException("invalid terminal descriptor")
         if (r and events != 0) return Ready.FD
-        if (r and (POLLHUP or POLLERR or POLLNVAL) != 0) return Ready.HANGUP
+        if (r and POLLHUP != 0) return Ready.HANGUP
+        if (r and POLLERR != 0) throw IOException("terminal poll error")
     }
 }
 
@@ -73,7 +76,8 @@ internal fun pollRead(fd: FileDescriptor, buffer: ByteArray, wakeup: Wakeup): In
                     return if (n <= 0) -1 else n
                 } catch (e: ErrnoException) {
                     if (e.errno == EAGAIN || e.errno == EINTR) continue
-                    return -1 // EIO: the slave side is gone
+                    if (e.errno == EIO) return -1 // PTY slave closed
+                    throw IOException("terminal read", e)
                 }
             }
         }
@@ -90,7 +94,8 @@ internal fun pollWriteFully(fd: FileDescriptor, bytes: ByteArray, offset: Int, l
             off += Os.write(fd, bytes, off, end - off)
         } catch (e: ErrnoException) {
             if (e.errno == EAGAIN || e.errno == EINTR) continue
-            return false
+            if (e.errno == EIO) return false // PTY slave closed
+            throw IOException("terminal write", e)
         }
     }
     return true

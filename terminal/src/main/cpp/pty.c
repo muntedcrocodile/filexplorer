@@ -19,6 +19,7 @@
 #include <time.h>
 #include <poll.h>
 #include <sys/syscall.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -32,25 +33,41 @@ static void throw_io(JNIEnv *env, const char *what, int err) {
     if (cls) (*env)->ThrowNew(env, cls, message);
 }
 
-static char **string_array(JNIEnv *env, jobjectArray array) {
-    if (!array) return NULL;
-    jsize n = (*env)->GetArrayLength(env, array);
-    char **out = calloc((size_t)n + 1, sizeof(char *));
-    if (!out) return NULL;
-    for (jsize i = 0; i < n; i++) {
-        jstring s = (jstring)(*env)->GetObjectArrayElement(env, array, i);
-        const char *utf = (*env)->GetStringUTFChars(env, s, NULL);
-        out[i] = strdup(utf);
-        (*env)->ReleaseStringUTFChars(env, s, utf);
-        (*env)->DeleteLocalRef(env, s);
-    }
-    return out;
-}
-
 static void free_array(char **array) {
     if (!array) return;
     for (char **p = array; *p; p++) free(*p);
     free(array);
+}
+
+static const char *string_chars(JNIEnv *env, jstring s) {
+    const char *utf = s ? (*env)->GetStringUTFChars(env, s, NULL) : NULL;
+    if (!utf && !(*env)->ExceptionCheck(env)) throw_io(env, "shell string", s ? ENOMEM : EINVAL);
+    return utf;
+}
+
+static char **string_array(JNIEnv *env, jobjectArray array) {
+    if (!array) { throw_io(env, "shell vector", EINVAL); return NULL; }
+    jsize n = (*env)->GetArrayLength(env, array);
+    if ((*env)->ExceptionCheck(env)) return NULL;
+    char **out = calloc((size_t)n + 1, sizeof(char *));
+    if (!out) { throw_io(env, "shell vector", ENOMEM); return NULL; }
+    for (jsize i = 0; i < n; i++) {
+        jstring s = (jstring)(*env)->GetObjectArrayElement(env, array, i);
+        if ((*env)->ExceptionCheck(env)) goto fail;
+        const char *utf = string_chars(env, s);
+        if (!utf) {
+            if (s) (*env)->DeleteLocalRef(env, s);
+            goto fail;
+        }
+        out[i] = strdup(utf);
+        (*env)->ReleaseStringUTFChars(env, s, utf);
+        (*env)->DeleteLocalRef(env, s);
+        if (!out[i]) { throw_io(env, "shell argument", ENOMEM); goto fail; }
+    }
+    return out;
+fail:
+    free_array(out);
+    return NULL;
 }
 
 /* In both post-fork children avoid stdio, allocation and Android's fdsan
@@ -75,9 +92,48 @@ static int number(const char *s) {
 
 struct endpoints { int cancel, status, requests, reports; };
 
+/* Linux PID_MAX_LIMIT. The guardian alone dirties pages in this bitmap.
+ * Clear on reap, so a later adoption reusing the number gets its own HUP. */
+#define PID_LIMIT (1 << 22)
+static unsigned char hung_up[PID_LIMIT / 8];
+
+static int signal_child(int id, int sig) {
+    if (id <= 0 || id >= PID_LIMIT) return 0;
+    unsigned char mask = 1u << (id % 8);
+    if (sig == SIGHUP && (hung_up[id / 8] & mask)) return 0;
+    /* The sole waiter pins the PID between the ownership check and kill. */
+    siginfo_t info = {0};
+    if (waitid(P_PID, (id_t)id, &info, WEXITED | WNOHANG | WNOWAIT) ||
+        info.si_pid || kill(id, sig)) return 0;
+    if (sig == SIGHUP) hung_up[id / 8] |= mask;
+    return 1;
+}
+
+/* This is our own task's child list. Unlike /proc listings it doesn't
+ * require ptrace access to adopted jobs (e.g. non-dumpable processes). */
+static int signal_children(int sig) {
+    int fd = open("/proc/thread-self/children", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1; // optional CONFIG_PROC_CHILDREN
+    int id = 0, count = 0;
+    char buf[1024];
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            close(fd);
+            return n < 0 ? -1 : count + signal_child(id, sig);
+        }
+        for (ssize_t i = 0; i < n; i++) {
+            if (buf[i] >= '0' && buf[i] <= '9') id = id * 10 + (buf[i] - '0');
+            else { count += signal_child(id, sig); id = 0; }
+        }
+    }
+}
+
 static int visit_proc(const struct endpoints *keep, int sig) {
     int dir = open(keep ? "/proc/self/fd" : "/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir < 0) return -1;
+    int signalled = 0;
     for (;;) {
         _Alignas(struct entry64) char buf[4096];
         long count = syscall(SYS_getdents64, dir, buf, sizeof(buf));
@@ -86,7 +142,7 @@ static int visit_proc(const struct endpoints *keep, int sig) {
             int error = errno;
             close(dir);
             errno = error;
-            return (int)count;
+            return count < 0 ? -1 : signalled;
         }
         for (long off = 0; off < count;) {
             struct entry64 *ent = (struct entry64 *)(buf + off);
@@ -97,14 +153,7 @@ static int visit_proc(const struct endpoints *keep, int sig) {
                 if (id != dir && id != keep->cancel && id != keep->status &&
                     id != keep->requests && id != keep->reports)
                     syscall(SYS_close, id);
-            } else if (id > 0) {
-                /* Never signal a PID merely because it was listed. Only this
-                 * single-threaded subreaper can reap one of its own children,
-                 * so the number stays pinned until after kill returns. */
-                siginfo_t info = {0};
-                if (waitid(P_PID, (id_t)id, &info, WEXITED | WNOHANG | WNOWAIT) == 0 &&
-                    info.si_pid == 0) kill(id, sig);
-            }
+            } else signalled += signal_child(id, sig);
         }
     }
 }
@@ -165,12 +214,26 @@ static void supervise(struct endpoints e, const char *slave_name, struct winsize
     sigprocmask(SIG_SETMASK, &none, NULL);
     /* No other app handles (including the PTY master) survive this sweep. */
     if (visit_proc(&e, 0) < 0) report(e.status, "enumerate fds", errno);
+#ifdef FX_PTY_TEST
+    if (ws.ws_row == 901) raise(SIGSTOP); // controlled pre-release stall
+#endif
     if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) < 0) report(e.status, "subreaper", errno);
     struct pollfd cancel = {.fd = e.cancel, .events = POLLIN};
     if (poll(&cancel, 1, 0) > 0) _exit(125);
-    pid_t shell = fork();
+    // Until the app acknowledges readiness it can kill us without
+    // orphaning a shell. After that point only this guardian owns teardown.
+    report(e.status, "guardian", 0);
+    char go;
+    ssize_t n;
+    do { n = read(e.status, &go, 1); } while (n < 0 && errno == EINTR);
+    if (n != 1 || poll(&cancel, 1, 0) > 0) _exit(125);
+    // Fork semantics without re-entering inherited pthread_atfork handlers.
+    pid_t shell = (pid_t)syscall(SYS_clone, SIGCHLD, NULL, NULL, NULL, 0);
     if (shell < 0) report(e.status, "fork shell", errno);
     if (shell == 0) {
+#ifdef FX_PTY_TEST
+        if (ws.ws_row == 902) syscall(SYS_kill, syscall(SYS_getpid), SIGSTOP);
+#endif
         run_shell(e, slave_name, ws, path, argv, envp, cwd);
         _exit(126);
     }
@@ -179,6 +242,7 @@ static void supervise(struct endpoints e, const char *slave_name, struct winsize
 
     int code = 125, status;
     int64_t deadline = 0;
+    int probe = shell, grace_probe = shell;
     for (;;) {
         pid_t child = waitpid(-1, &status, WNOHANG);
         if (child == -1) {
@@ -186,6 +250,7 @@ static void supervise(struct endpoints e, const char *slave_name, struct winsize
             _exit(errno == ECHILD ? code : 125);
         }
         if (child > 0) {
+            if (child < PID_LIMIT) hung_up[child / 8] &= ~(1u << (child % 8));
             if (child == shell) {
                 code = exit_code(status);
                 shell = -1;
@@ -197,11 +262,29 @@ static void supervise(struct endpoints e, const char *slave_name, struct winsize
             int rc = poll(&cancel, 1, 100);
             if (rc == 0 || (rc < 0 && errno == EINTR)) continue;
             deadline = now_ms() + 500;
-            kill(shell, SIGHUP); // unreaped direct child, including before setsid
         } else {
             int sig = now_ms() < deadline ? SIGHUP : SIGKILL;
-            if (shell > 0) kill(shell, sig);
-            else if (visit_proc(NULL, sig) < 0) _exit(125);
+            if (shell > 0) signal_child(shell, sig);
+            int listed = -1, sent = 0;
+#ifdef FX_PTY_TEST
+            if (ws.ws_row != 903) // simulate both absent children file and hidden /proc entries
+#endif
+            {
+                listed = signal_children(sig);
+                sent = listed < 0 ? visit_proc(NULL, sig) : listed;
+            }
+            if (sent <= 0 && shell <= 0 && (listed < 0 || sig == SIGKILL)) {
+                // Optional CONFIG_PROC_CHILDREN may be absent and /proc may
+                // hide jobs. Check ownership directly, starting near the shell
+                // and interleaving reaps. Restart at escalation for survivors.
+                int *cursor = sig == SIGHUP ? &grace_probe : &probe;
+                for (int i = 0; i < 16384; i++) {
+                    int id = *cursor;
+                    if (++*cursor == PID_LIMIT) *cursor = 1;
+                    if (signal_child(id, sig)) break;
+                }
+                if (sig == SIGKILL) continue;
+            }
             poll(NULL, 0, 25);
         }
     }
@@ -221,11 +304,13 @@ JNIEXPORT jintArray JNICALL JNI(spawn)(JNIEnv *env, jclass cls, jstring jpath, j
                                        jobjectArray jenv, jstring jcwd, jint rows, jint cols,
                                        jboolean withSideChannel, jint cancel) {
     (void)cls;
-    const char *path = (*env)->GetStringUTFChars(env, jpath, NULL);
-    const char *cwd = (*env)->GetStringUTFChars(env, jcwd, NULL);
-    char **argv = string_array(env, jargv), **envp = string_array(env, jenv);
+    const char *path = NULL, *cwd = NULL;
+    char **argv = NULL, **envp = NULL;
     int master = -1, req[2] = {-1, -1}, evt[2] = {-1, -1}, status[2] = {-1, -1};
-    jintArray result = (*env)->NewIntArray(env, 5);
+    jintArray result = NULL;
+    if (!(path = string_chars(env, jpath)) || !(cwd = string_chars(env, jcwd)) ||
+        !(argv = string_array(env, jargv)) || !(envp = string_array(env, jenv))) goto done;
+    result = (*env)->NewIntArray(env, 5);
     char slave_name[128];
     if (!result) goto done;
     master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK);
@@ -233,7 +318,7 @@ JNIEXPORT jintArray JNICALL JNI(spawn)(JNIEnv *env, jclass cls, jstring jpath, j
     if (grantpt(master) || unlockpt(master)) { throw_io(env, "unlockpt", errno); goto done; }
     int rc = ptsname_r(master, slave_name, sizeof(slave_name));
     if (rc) { throw_io(env, "ptsname_r", rc); goto done; }
-    if (pipe2(status, O_CLOEXEC) || high(&status[1]) ||
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, status) || high(&status[1]) ||
         (withSideChannel && (pipe2(req, O_CLOEXEC) || pipe2(evt, O_CLOEXEC) ||
                              high(&req[0]) || high(&evt[1]) ||
                              fcntl(req[1], F_SETFL, O_NONBLOCK) < 0 ||
@@ -259,31 +344,40 @@ done:
         if (evt[i] >= 0) close(evt[i]);
         if (status[i] >= 0) close(status[i]);
     }
-    (*env)->ReleaseStringUTFChars(env, jpath, path);
-    (*env)->ReleaseStringUTFChars(env, jcwd, cwd);
+    if (path) (*env)->ReleaseStringUTFChars(env, jpath, path);
+    if (cwd) (*env)->ReleaseStringUTFChars(env, jcwd, cwd);
     free_array(argv); free_array(envp);
     return result;
 }
 
-JNIEXPORT void JNICALL JNI(awaitExec)(JNIEnv *env, jclass cls, jint status, jint cancel, jint timeout) {
+JNIEXPORT void JNICALL JNI(awaitExec)(JNIEnv *env, jclass cls, jint status, jint cancel, jint timeout, jint guardian) {
     (void)cls;
     int64_t deadline = now_ms() + timeout;
     struct pollfd fds[] = {{status, POLLIN, 0}, {cancel, POLLIN, 0}};
-    int attempted = 0;
+    int released = 0, attempted = 0;
     for (;;) {
         int64_t left = deadline - now_ms();
         int rc = left > 0 ? poll(fds, 2, (int)left) : 0;
         if (rc < 0 && errno == EINTR) continue;
-        if (rc <= 0) { throw_io(env, "shell startup", rc ? errno : ETIMEDOUT); return; }
-        if (fds[1].revents) { throw_io(env, "shell startup", ECANCELED); return; }
+        if (rc <= 0) { throw_io(env, "shell startup", rc ? errno : ETIMEDOUT); break; }
+        if (fds[1].revents) { throw_io(env, "shell startup", ECANCELED); break; }
         struct startup msg;
         ssize_t n = read(status, &msg, sizeof(msg));
         if (n < 0 && errno == EINTR) continue;
-        if (n == 0 && attempted) return; // CLOEXEC
-        if (n != sizeof(msg)) { throw_io(env, "shell bootstrap", EIO); return; }
-        if (msg.error) { throw_io(env, msg.stage, msg.error); return; }
-        attempted = 1;
+        // CLOEXEC or death after the attempt marker. Not proof of a live image.
+        if (n == 0 && attempted) return;
+        if (n != sizeof(msg)) { throw_io(env, "shell bootstrap", EIO); break; }
+        if (msg.error) { throw_io(env, msg.stage, msg.error); break; }
+        if (!released) {
+            if (send(status, "G", 1, MSG_NOSIGNAL) != 1) {
+                throw_io(env, "guardian release", errno);
+                break;
+            }
+            released = 1;
+        } else attempted = 1;
     }
+    // The caller must not start its waitpid until this method returns.
+    if (!released && guardian > 0) kill(guardian, SIGKILL);
 }
 
 JNIEXPORT jintArray JNICALL JNI(wakeup)(JNIEnv *env, jclass cls) {
