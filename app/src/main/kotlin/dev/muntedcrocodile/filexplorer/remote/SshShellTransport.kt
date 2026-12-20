@@ -5,12 +5,15 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.terminal.PtyInputQueue
 import net.schmizz.sshj.SSHClient
+import net.schmizz.sshj.common.SSHException
+import net.schmizz.sshj.common.SSHPacket
 import net.schmizz.sshj.connection.ConnectionException
 import net.schmizz.sshj.connection.channel.Channel
+import net.schmizz.sshj.connection.channel.ChannelInputStream
 import net.schmizz.sshj.connection.channel.direct.Session
-import net.schmizz.sshj.common.Message
-import net.schmizz.sshj.common.SSHPacket
 import net.schmizz.sshj.connection.channel.direct.SessionChannel
+import net.schmizz.sshj.transport.Transport
+import net.schmizz.sshj.transport.TransportException
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.Socket
@@ -22,12 +25,43 @@ import javax.net.SocketFactory
 import kotlin.concurrent.withLock
 import kotlin.concurrent.thread
 
-/** Merge SSH extended data on SSHJ's packet dispatcher, before its two streams diverge.
- * Route through the ordinary data handler to retain SSHJ's window accounting. */
-internal class TerminalChannel(client: SSHClient) : SessionChannel(client.connection, client.remoteCharset) {
-    override fun gotExtendedData(packet: SSHPacket) {
-        if (packet.readUInt32AsInt() != 1) throw ConnectionException("Invalid terminal extended data type")
-        super.handle(Message.CHANNEL_DATA, packet)
+/** Merge data and extended data at dispatch, retaining SSHJ's packet checks and receive window. */
+internal class TerminalChannel(
+    client: SSHClient,
+    windowTransport: Transport = client.transport,
+) : SessionChannel(client.connection, client.remoteCharset) {
+    // Only this input stream uses the adapter. Its sole outbound message is WINDOW_ADJUST.
+    // SSHJ copies bytes to the caller before sending that message. Defer a failed send to
+    // the stream's normal error path, which returns those bytes and drains its buffer first.
+    private val adjustments = object : Transport by windowTransport {
+        override fun write(packet: SSHPacket): Long = try {
+            windowTransport.write(packet)
+        } catch (e: TransportException) {
+            terminalInput.notifyError(e)
+            -1L // ChannelInputStream ignores the sequence number.
+        }
+    }
+    private val terminalInput: ChannelInputStream =
+        ChannelInputStream(this, adjustments, lwin, trans.config.channelReadTimeoutMs)
+
+    override fun getInputStream() = terminalInput
+
+    override fun receiveInto(stream: ChannelInputStream, packet: SSHPacket) =
+        super.receiveInto(terminalInput, packet)
+
+    override fun eofInputStreams() {
+        terminalInput.eof()
+        super.eofInputStreams()
+    }
+
+    override fun closeAllStreams() {
+        terminalInput.close()
+        super.closeAllStreams()
+    }
+
+    override fun notifyError(error: SSHException) {
+        terminalInput.notifyError(error)
+        super.notifyError(error)
     }
 }
 
@@ -263,8 +297,7 @@ class SshShellTransport internal constructor(
                 if (!closed) {
                     ioFailure = "Could not send terminal input or window size."
                     queue.close()
-                    // Stop the network without cancelling the reader. SSHJ delivers buffered
-                    // channel bytes before EOF or its transport exception.
+                    // Stop the network without cancelling TerminalChannel's buffered drain.
                     abortSocket()
                 }
             }

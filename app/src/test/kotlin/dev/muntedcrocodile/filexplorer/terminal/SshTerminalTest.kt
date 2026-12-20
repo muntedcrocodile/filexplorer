@@ -14,6 +14,8 @@ import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.common.Message
 import net.schmizz.sshj.common.SSHPacket
 import net.schmizz.sshj.connection.channel.direct.Session
+import net.schmizz.sshj.transport.Transport
+import net.schmizz.sshj.transport.TransportException
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -298,6 +300,55 @@ class SshTerminalTest {
         assertEquals("Z", data.toString())
         assertEquals(listOf(-1), exits)
         assertTrue(error.value!!.contains("send"))
+    }
+
+    @Test fun failedWindowAdjustmentDrainsTheCurrentReadAndRemainingSshjPacketsBeforeExit() {
+        val client = FakeClient()
+        val disposed = CountDownLatch(1)
+        val adjustments = AtomicInteger()
+        val expected = ByteArray(64 * 1024) { (it xor (it shr 14)).toByte() }
+        client.connection.windowSize = expected.size.toLong()
+        val channel = TerminalChannel(client, object : Transport by client.transport {
+            override fun write(packet: SSHPacket): Long {
+                assertEquals(Message.CHANNEL_WINDOW_ADJUST, packet.readMessageID())
+                adjustments.incrementAndGet()
+                entered.countDown()
+                disposed.expect()
+                throw TransportException("Socket closed during window adjustment")
+            }
+        })
+        // Exhaust the real receive window. The first 16 KiB read must send an adjustment.
+        val chunk = 16 * 1024
+        for (offset in expected.indices step chunk) {
+            channel.handle(Message.CHANNEL_DATA, SSHPacket().putString(expected, offset, chunk))
+        }
+        assertEquals(0L, channel.localWinSize)
+        client.stdout = channel.inputStream
+        client.sink = object : OutputStream() {
+            override fun write(b: Int) { throw IOException("write failed") }
+        }
+        val ssh = SshShellTransport(conn.id, "/data", { conn }, { credentials }, newSocket = { check ->
+            object : TerminalSocket(check) {
+                override fun dispose() { super.dispose(); disposed.countDown() }
+            }
+        }, openSession = { it.startSession() }) { _, _, sockets -> sockets.createSocket(); client }
+        val data = ByteArrayOutputStream()
+        var sizeAtExit = -1
+        val tab = SshTransport(ssh, error)
+        tab.start(80, 24, { bytes, n -> data.write(bytes, 0, n) }, {
+            sizeAtExit = data.size()
+            exit(it)
+        })
+        try {
+            entered.expect()
+            tab.write(byteArrayOf(1))
+            exited.expect()
+            assertEquals(1, adjustments.get())
+            assertEquals(expected.size, sizeAtExit)
+            assertArrayEquals(expected, data.toByteArray())
+            assertEquals(listOf(-1), exits)
+            assertTrue(error.value!!.contains("send"))
+        } finally { tab.close() }
     }
 
     @Test fun closeBeforeExecPacketBlocksSendAndWaitsForSingleDisposalAcrossRetry() {
