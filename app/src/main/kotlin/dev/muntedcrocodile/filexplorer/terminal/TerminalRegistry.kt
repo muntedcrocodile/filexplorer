@@ -36,7 +36,7 @@ object TerminalRegistry {
 
     fun get(tabId: String): ShellSession? {
         checkMain()
-        return sessions[tabId]
+        return sessions[tabId]?.takeUnless { it.exitCode.value == LocalShellSession.CLOSED }
     }
 
     /** Hangs up the tab's shell and forgets the session. */
@@ -48,10 +48,16 @@ object TerminalRegistry {
 
     fun closeAll() {
         checkMain()
-        val all = sessions.values.toList()
-        sessions.clear()
-        all.forEach(::retire)
+        // Keep CLOSED at tab scope across page switches and Activity recreation.
+        // These sessions stay counted until reaped. Only tab removal forgets them.
+        sessions.values.toList().forEach { it.close() }
         changed()
+    }
+
+    internal fun restartClosed(context: Context, tabId: String, startDir: String): ShellSession {
+        checkMain()
+        if (sessions[tabId]?.exitCode?.value == LocalShellSession.CLOSED) close(tabId)
+        return getOrStart(context, tabId, startDir)
     }
 
     private fun retire(session: LocalShellSession) {

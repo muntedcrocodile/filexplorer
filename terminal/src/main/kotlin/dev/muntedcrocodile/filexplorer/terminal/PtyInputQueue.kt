@@ -14,9 +14,14 @@ internal class PtyInputQueue(private val capacity: Int = 256 * 1024) {
     private var request: Entry? = null
     private var closed = false
 
+    /**
+     * Atomically enqueue one terminal write, including an entire framed paste.
+     * Both local and SSH writers must pass through the original write boundary.
+     * False means overload, with no bytes enqueued. Writes after close are ignored.
+     */
     fun input(data: ByteArray, offset: Int, size: Int): Boolean = synchronized(lock) {
         if (closed) return true
-        if (size > capacity - bytes || entries.size >= 2048) return false
+        if (size > capacity - bytes || entries.size >= (if (request == null) 2048 else 2049)) return false
         entries.addLast(Entry(data.copyOfRange(offset, offset + size)))
         bytes += size
         lock.notifyAll()

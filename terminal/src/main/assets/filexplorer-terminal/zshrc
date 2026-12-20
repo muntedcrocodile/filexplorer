@@ -25,14 +25,10 @@ _fx_title() { print -Pn '\e]0;%~\a' }
 typeset -ga precmd_functions chpwd_functions preexec_functions
 precmd_functions+=(_fx_title)
 
-# PROMPT_SP prints a reverse-video % followed by a full row of spaces. There is
-# no previous command on launch, and reflow during the first layout can expose it.
-unsetopt prompt_sp
-_fx_restore_sp() {
-  setopt prompt_sp
-  preexec_functions=(${preexec_functions:#_fx_restore_sp})
-}
-preexec_functions+=(_fx_restore_sp)
+# Keep PROMPT_SP's partial-line protection, but omit the reverse-video
+# prompt character which can become visible during initial layout reflow.
+# Personal settings below can override the marker or either prompt option.
+: ${PROMPT_EOL_MARK=''}
 
 # ---------------------------------------------------------------- directory sync
 # The app passes two pipes: fd 3 (requests from the app) and fd 4 (reports to the app),
@@ -128,7 +124,11 @@ if [[ ${FILEXPLORER_SYNC-} == 1 && -o interactive ]]; then
         _fx_pid=$rec[2] _fx_ppath=$rec[3]
       fi
     done
-    _fx_apply
+    # The fd watcher can interrupt getkeycmd or a bracketed-paste widget.
+    # KEYS retains the consumed prefix until the next key read, even when
+    # the tty and unget queue are empty. Defer to the post-widget hook.
+    [[ -z $KEYS ]] && _fx_apply
+    return 0
   }
 
   _fx_line_hook() { _fx_apply }

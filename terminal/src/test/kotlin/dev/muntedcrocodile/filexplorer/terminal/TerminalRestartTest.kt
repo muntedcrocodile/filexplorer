@@ -25,4 +25,16 @@ class TerminalRestartTest {
         assertEquals("new", fresh.getSelectedText(0, 0, 39, 0))
         assertFalse(fresh.screen.transcriptText.contains("private"))
     }
+
+    @Test fun restartReflowsNormalRowsWithTheSavedCursorAfterAlternateResize() {
+        fun emulator(cols: Int) = TerminalEmulator(MockTerminalOutput(), cols, 8, 200, object : TerminalSessionClient {})
+        val old = emulator(40)
+        val data = "entire normal row\r\n\u001b[?1049hprivate\u001b]0;unfinished".toByteArray()
+        old.append(data, data.size)
+        old.resize(30, 8)
+        val fresh = emulator(30)
+        fresh.restoreScrollback(old)
+        assertEquals("entire normal row", fresh.getSelectedText(0, -1, 29, -1))
+        assertFalse(fresh.screen.transcriptText.contains("private"))
+    }
 }

@@ -2,8 +2,7 @@
 package dev.muntedcrocodile.filexplorer.terminal
 
 import java.io.File
-import java.util.concurrent.TimeUnit
-import org.junit.Assert.assertEquals
+import java.nio.file.Files
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -36,17 +35,15 @@ class ZshIntegrationAssetTest {
     }
 
     @Test fun hostZshProtocol() {
-        val zsh = System.getenv("FX_HOST_ZSH") ?: "/usr/bin/zsh"
-        assumeTrue("host zsh unavailable", File(zsh).canExecute())
-        val log = File.createTempFile("fx-zsh", ".log")
-        val p = ProcessBuilder("python3", "tools/zsh_sync_host_test.py", "--zsh", zsh)
-            .redirectErrorStream(true).redirectOutput(log).start()
+        val override = System.getenv("FX_HOST_ZSH")
+        val zsh = File(override ?: "/usr/bin/zsh")
+        if (override == null) assumeTrue("host zsh unavailable", zsh.canExecute())
+        assertTrue("Invalid FX_HOST_ZSH: $zsh", zsh.isAbsolute && zsh.isFile && zsh.canExecute())
+        val dir = Files.createTempDirectory("fx-zsh").toFile()
         try {
-            assertTrue("zsh protocol timeout", p.waitFor(150, TimeUnit.SECONDS))
-            assertEquals(log.readText(), 0, p.exitValue())
+            runProbe(dir, 150, "python3", "tools/zsh_sync_host_test.py", "--zsh", zsh.path)
         } finally {
-            if (p.isAlive) p.destroyForcibly()
-            log.delete()
+            check(dir.deleteRecursively())
         }
     }
 }

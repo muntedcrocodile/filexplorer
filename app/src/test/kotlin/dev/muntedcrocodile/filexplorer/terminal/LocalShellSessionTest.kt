@@ -1,10 +1,38 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.terminal
 
+import android.content.Context
+import android.content.ContextWrapper
 import org.junit.Assert.*
 import org.junit.Test
 
 class LocalShellSessionTest {
+    @Test fun exitAllPersistsAcrossPaneRecreationUntilRestartOrTabRemoval() {
+        val context = object : ContextWrapper(null) {
+            override fun getApplicationContext(): Context = this
+        }
+        val tab = "notification-close"
+        fun mount() = TerminalRegistry.getOrStart(context, tab, "/")
+        try {
+            val initial = mount()
+            TerminalRegistry.closeAll()
+            val recreated = mount()
+            assertSame(initial, recreated)
+            recreated.startIfNeeded()
+            assertEquals(LocalShellSession.CLOSED, recreated.exitCode.value)
+            assertNull(TerminalRegistry.get(tab))
+            val restarted = TerminalRegistry.restartClosed(context, tab, "/")
+            assertNotSame(initial, restarted)
+            assertSame(restarted, mount())
+            assertNull(restarted.exitCode.value)
+            TerminalRegistry.closeAll()
+            TerminalRegistry.close(tab)
+            assertNull(mount().exitCode.value)
+        } finally {
+            TerminalRegistry.close(tab)
+        }
+    }
+
     private val sent = mutableListOf<String>()
     private val sync = LocalDirectorySync { _, path -> sent.add(path) }.apply { start() }
     private val ready = ShellProtocol.Message.Ready(ShellProtocol.VERSION)
