@@ -5,6 +5,12 @@ import dev.muntedcrocodile.filexplorer.archive.FakeJobContext
 import dev.muntedcrocodile.filexplorer.archive.TestEnv
 import dev.muntedcrocodile.filexplorer.archive.loc
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
+import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
+import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.jobs.JobJournal
@@ -36,17 +42,30 @@ class OperationJournalTest {
     @After fun cleanup() { root.toFile().deleteRecursively() }
 
     /** Exercise real scoped diffs and disk replay. A JSON snapshot of worker state can hide missing paths. */
-    private fun interrupt(kind: String, spec: JSONObject, execute: suspend (JobContext) -> Unit): FakeJobContext {
+    private fun structure(value: Any?): Any? = when (value) {
+        is JSONObject -> value.keys().asSequence().associateWith { structure(value.get(it)) }
+        is JSONArray -> List(value.length()) { structure(value.get(it)) }
+        is Number -> value.toLong()
+        else -> value
+    }
+
+    private fun interrupt(
+        kind: String, spec: JSONObject, phase: String? = null, before: Boolean = false,
+        worker: FakeJobContext = FakeJobContext(), execute: suspend (JobContext) -> Unit,
+    ): FakeJobContext {
         val record = JobRecord(JobSnapshot(UUID.randomUUID().toString(), kind, "Test", JobStatus.RUNNING), spec)
         journal.write(record)
-        val first = object : JobContext by FakeJobContext() {
+        val first = object : JobContext by worker {
             override fun saveState() {
                 record.stageState(state)
                 journal.write(record)
             }
             override fun saveState(vararg paths: List<String>) {
+                val cut = phase != null && phase == state.optJSONObject("item0")?.optString("phase")
+                if (cut && before) throw CancellationException()
                 record.stageState(state, paths)
                 journal.write(record)
+                if (cut) throw CancellationException()
             }
             override fun commit(result: ItemResult, vararg paths: List<String>) {
                 record.stageState(state, paths)
@@ -57,7 +76,8 @@ class OperationJournalTest {
         }
         assertThrows(CancellationException::class.java) { runBlocking { execute(first) } }
         val loaded = journal.load().single()
-        assertEquals(JSONObject(first.state.toString()).toString(), loaded.state.toString())
+        if (!before) assertEquals(structure(first.state), structure(loaded.state))
+        if (phase != null && !before) assertEquals(phase, loaded.state.getJSONObject("item0").getString("phase"))
         return FakeJobContext(recovered = true, state = loaded.state) { _, _ -> error("Repeated conflict") }
             .also { it.results.addAll(loaded.snapshot.results) }
     }
@@ -80,4 +100,126 @@ class OperationJournalTest {
         runBlocking { DeleteJob.run(spec, next) }
         assertEquals("new", Files.readString(file))
     }
+    private fun move(vararg inputs: java.nio.file.Path) = JSONObject().put("sources", JSONArray(inputs.map { it.loc().toJson() }))
+        .put("dest", dest.loc().toJson()).put("move", true)
+
+    @Test fun oldDoneResultWithoutReceiptNeverReplays() {
+        val spec = move(file)
+        val record = JobRecord(JobSnapshot(UUID.randomUUID().toString(), TransferJob.kind, "Legacy", JobStatus.RUNNING), spec)
+        journal.write(record)
+        record.append(ItemResult("file", ItemOutcome.DONE))
+        journal.write(record)
+        val loaded = journal.load().single()
+        val next = FakeJobContext(recovered = true, state = loaded.state)
+        next.results.addAll(loaded.snapshot.results)
+        runBlocking { TransferJob.run(loaded.spec, next) }
+        assertTrue(Files.exists(file))
+        assertFalse(Files.exists(dest.resolve("file")))
+        assertEquals(ItemOutcome.SKIPPED, next.results.last().outcome)
+    }
+
+    @Test fun ambiguousDoneFolderDoesNotMoveNewDescendants() {
+        val spec = move(source)
+        val record = JobRecord(JobSnapshot(UUID.randomUUID().toString(), TransferJob.kind, "Legacy", JobStatus.RUNNING), spec)
+        journal.write(record)
+        record.append(ItemResult("source", ItemOutcome.DONE))
+        journal.write(record)
+        Files.createDirectory(dest.resolve("source"))
+        val loaded = journal.load().single()
+        val next = FakeJobContext(recovered = true, state = loaded.state)
+        next.results.addAll(loaded.snapshot.results)
+        runBlocking { TransferJob.run(loaded.spec, next) }
+        assertTrue(Files.exists(file))
+        assertFalse(Files.exists(dest.resolve("source/file")))
+        assertEquals(ItemOutcome.SKIPPED, next.results.last().outcome)
+    }
+
+    @Test fun doneReceiptNeverAuthorizesAReplacementWithTheSameNameBytesAndTime() {
+        val spec = move(file)
+        val next = interrupt(TransferJob.kind, spec) { TransferJob.run(spec, it) }
+        val time = Files.getLastModifiedTime(file)
+        Files.move(file, source.resolve("original"))
+        Files.setLastModifiedTime(Files.writeString(file, "verified"), time)
+        runBlocking { TransferJob.run(spec, next) }
+        assertTrue(Files.exists(file))
+        assertEquals(ItemOutcome.FAILED, next.results.last().outcome)
+    }
+
+    @Test fun damageAnywhereStopsBeforeEvenTheFirstMutation() {
+        val second = Files.writeString(source.resolve("other"), "two")
+        val spec = move(file, second)
+        val next = interrupt(TransferJob.kind, spec, phase = "writing") { TransferJob.run(spec, it) }
+        val mutations = listOf<(JSONObject) -> Unit>(
+            { it.put("item1", "invalid") },
+            { it.put("item1", JSONObject().put("phase", "published").put("name", "other")) },
+            { it.put("item-1", JSONObject()) },
+            { it.getJSONObject("item0").put("stageName", 8) },
+            { it.getJSONObject("item0").put("phase", "unknown") },
+            { it.getJSONArray("plan").getJSONObject(1).put("parent", "0") },
+            { it.getJSONArray("plan").getJSONObject(1).put("size", "3") },
+            { it.getJSONObject("outcomes").put("1", "DONE") },
+            { it.getJSONObject("outcomes").put("02", "FAILED") },
+        )
+        for (corrupt in mutations) {
+            val context = FakeJobContext(recovered = true, state = JSONObject(next.state.toString()).also(corrupt))
+            val e = assertThrows(FsException::class.java) { runBlocking { TransferJob.run(spec, context) } }
+            assertEquals(FsError.INVALID, e.error)
+            assertTrue(Files.exists(file) && Files.exists(second))
+            assertEquals(0, dest.toFile().list()!!.size)
+        }
+    }
+
+    @Test fun stageNameIsDurableBeforeWriteAndNeverReassignedOverUnknownData() {
+        val spec = move(file)
+        val next = interrupt(TransferJob.kind, spec, phase = "writing") { TransferJob.run(spec, it) }
+        val receipt = next.state.getJSONObject("item0")
+        val path = Files.writeString(dest.resolve(receipt.getString("stageName")), "partial")
+        runBlocking { TransferJob.run(spec, next) }
+        assertEquals("partial", Files.readString(path))
+        assertEquals(path.fileName.toString(), receipt.getString("stageName"))
+        assertEquals(ItemOutcome.FAILED, next.results.single().outcome)
+        assertTrue(Files.exists(file))
+    }
+
+    @Test fun interruptedReplacementRestoresTheBackupExclusively() {
+        val target = Files.writeString(dest.resolve("file"), "old")
+        val spec = move(file)
+        // Preserve the stage as a process death would, bypassing worker cleanup.
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun replaceRecoverably(staged: Location, expected: dev.muntedcrocodile.filexplorer.fs.Entry,
+                backupName: String): Location {
+                Files.move(target, dest.resolve(backupName))
+                throw CancellationException()
+            }
+        })
+        val next = interrupt(TransferJob.kind, spec) { TransferJob.run(spec, it) }
+        assertFalse(Files.exists(target))
+        runBlocking { TransferJob.run(spec, next) }
+        assertEquals("old", Files.readString(target))
+        assertTrue(Files.exists(file))
+        assertTrue(next.results.single().message!!.contains("Restored"))
+    }
+
+    private fun keepBoth(before: Boolean) {
+        val existing = Files.createDirectory(dest.resolve("source"))
+        val other = Files.writeString(root.resolve("file"), "other")
+        val spec = move(source, file, other).put("move", false)
+        val worker = FakeJobContext { _, _ -> ConflictDecision(ConflictChoice.KEEP_BOTH) }
+        val loaded = interrupt(TransferJob.kind, spec, "published", before, worker) { TransferJob.run(spec, it) }
+        val next = FakeJobContext(recovered = true, state = loaded.state) { _, name ->
+            assertEquals("file", name)
+            ConflictDecision(ConflictChoice.KEEP_BOTH)
+        }
+        runBlocking { TransferJob.run(spec, next) }
+        assertFalse(Files.exists(existing.resolve("file")))
+        if (before) {
+            assertFalse(Files.exists(dest.resolve("source (1)/file")))
+            assertEquals(ItemOutcome.FAILED, next.results.first().outcome)
+        } else assertEquals("verified", Files.readString(dest.resolve("source (1)/file")))
+        assertEquals("verified", Files.readString(dest.resolve("file")))
+        assertEquals("other", Files.readString(dest.resolve("file (1)")))
+    }
+
+    @Test fun repeatedNamesRecoverKeepBothAfterDurableCommit() = keepBoth(false)
+    @Test fun keepBothBeforeSaveDoesNotAdoptUnconfirmedDirectory() = keepBoth(true)
 }

@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.remote
 
 import dev.muntedcrocodile.filexplorer.fs.Capabilities
 import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
@@ -125,6 +126,24 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
     override fun delete(location: Location) {
         val r = remote(location)
         pool.use(r.connectionId, retry = false) { it.delete(path(r)) }
+    }
+
+    override fun deleteObserved(expected: Entry) {
+        val r = remote(expected.location)
+        pool.use(r.connectionId, retry = false) { session ->
+            val path = path(r)
+            if (session is WebDavSession) {
+                session.deleteObserved(path, expected.type, expected.etag)
+            } else {
+                val now = entry(r, session.stat(path))
+                if (now.copy(accessed = expected.accessed) != expected || expected.etag != null ||
+                    (expected.type == EntryType.FILE &&
+                        (expected.size == null || expected.modified == null))) {
+                    throw FsException(FsError.INVALID, "Cannot confirm the version of ${expected.name}")
+                }
+                session.delete(path)
+            }
+        }
     }
 
     override fun rename(location: Location, newName: String): Location {

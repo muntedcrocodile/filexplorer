@@ -166,14 +166,19 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
 
     private fun create(dir: Location, name: String, mime: String): Location {
         validateName(name)
-        val d = doc(dir)
         val before = list(dir)
         if (!before.complete) throw FsException(FsError.IO, "Incomplete document listing")
         if (before.entries.any { it.name == name }) throw FsException(FsError.EXISTS, "Already exists: $name")
+        return createChecked(dir, name, mime) { id -> before.entries.any { it.location == id } }
+    }
+
+    internal fun createChecked(dir: Location, name: String, mime: String, occupied: (Location) -> Boolean): Location {
+        validateName(name)
+        val d = doc(dir)
         val uri = guard(d) { DocumentsContract.createDocument(resolver, d.documentUri(), mime, name) }
             ?: throw FsException(FsError.IO, "Provider refused to create $name")
         val created = Location.Document(d.treeUri, DocumentsContract.getDocumentId(uri))
-        if (created == d || before.entries.any { it.location == created }) {
+        if (created == d || occupied(created)) {
             throw FsException(FsError.IO, "Provider returned an existing document")
         }
         val actual = try {
@@ -274,38 +279,118 @@ internal fun documentCapabilities(e: Entry?): Capabilities {
  * can uniquify the name. Require the exact name and ID and verify the copy before
  * consuming the staged document. A provider cannot guarantee an atomic replacement.
  */
-internal fun FileSystem.publishDocument(dir: Location, staged: Location, name: String): Location {
+internal fun FileSystem.publishDocument(
+    dir: Location, staged: Location, name: String, check: () -> Unit = {},
+): Location {
     validateName(name)
     val source = stat(staged)
     if (!capabilities(dir).publishNoReplace || source.type != EntryType.FILE || "deletable" !in source.synthetic) {
         throw FsException(FsError.UNSUPPORTED, "Cannot publish this document safely")
     }
     if (source.name == name) throw FsException(FsError.EXISTS, "Already exists: $name")
+    check()
     val target = createFile(dir, name)
     if (target == staged) throw FsException(FsError.IO, "Provider reused the staging document")
     try {
         if (child(dir, name) != target) throw FsException(FsError.EXISTS, "Document name conflict: $name")
         val digest = MessageDigest.getInstance("SHA-256")
         val count = java.security.DigestInputStream(openInput(staged), digest).use { data ->
-            openOutput(target).use { data.copyTo(it) }
+            openOutput(target).use { output ->
+                var copied = 0L
+                val buffer = ByteArray(256 * 1024)
+                while (true) {
+                    check()
+                    val n = data.read(buffer)
+                    check()
+                    if (n < 0) break
+                    output.write(buffer, 0, n)
+                    copied += n
+                }
+                copied
+            }
         }
         val expected = digest.digest()
         openInput(target).use { input ->
-            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            val buffer = ByteArray(256 * 1024)
             while (true) {
+                check()
                 val n = input.read(buffer)
+                check()
                 if (n < 0) break
                 digest.update(buffer, 0, n)
             }
         }
         if ((source.size != null && source.size != count) || !expected.contentEquals(digest.digest()) ||
-            child(dir, name) != target || stat(staged) != source) {
+            child(dir, name) != target || stat(target).name != name || stat(staged) != source) {
             throw FsException(FsError.IO, "Could not verify the published document")
         }
+        check()
     } catch (failure: Throwable) {
         runCatching { delete(target) }.onFailure { failure.addSuppressed(it) }
         throw failure
     }
     delete(staged)
     return target
+}
+
+/** One transfer owns this view. createDocument is authoritative on misses. */
+internal class DocumentTransfer(private val backend: FileSystem) : FileSystem by backend {
+    private class Index(entries: List<Entry>) {
+        val names = HashMap<String, Location>()
+        val ids = HashSet<Location>()
+        init { entries.forEach { add(it.name, it.location) } }
+        fun add(name: String, location: Location) {
+            if (names.put(name, location) != null || !ids.add(location))
+                throw FsException(FsError.EXISTS, "Ambiguous document: $name")
+        }
+    }
+    private val directories = HashMap<Location, Index>()
+
+    private fun index(dir: Location) = directories.getOrPut(dir) {
+        val contents = backend.list(dir)
+        if (!contents.complete) throw FsException(FsError.IO, "Incomplete document listing")
+        Index(contents.entries)
+    }
+
+    override fun child(dir: Location, name: String): Location {
+        val id = index(dir).names[name] ?: throw FsException(FsError.NOT_FOUND, "Missing document: $name")
+        if (backend.stat(id).name != name) {
+            directories.remove(dir)
+            throw FsException(FsError.EXISTS, "Document changed: $name")
+        }
+        return id
+    }
+
+    override fun createFile(dir: Location, name: String) = create(dir, name, false)
+    override fun createDirectory(dir: Location, name: String) = create(dir, name, true)
+
+    private fun create(dir: Location, name: String, folder: Boolean): Location {
+        validateName(name)
+        val index = index(dir)
+        if (name in index.names) throw FsException(FsError.EXISTS, "Already exists: $name")
+        try {
+            val created = if (backend is DocumentFileSystem) {
+                val mime = if (folder) Document.MIME_TYPE_DIR else
+                    MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
+                        ?: "application/octet-stream"
+                backend.createChecked(dir, name, mime, index.ids::contains)
+            } else if (folder) backend.createDirectory(dir, name) else backend.createFile(dir, name)
+            if (created == dir || backend.stat(created).name != name)
+                throw FsException(FsError.EXISTS, "Document name conflict: $name")
+            index.add(name, created)
+            return created
+        } catch (failure: Throwable) {
+            directories.remove(dir)
+            throw failure
+        }
+    }
+
+    override fun delete(location: Location) {
+        val parent = backend.parent(location)
+        val name = backend.stat(location).name
+        backend.delete(location)
+        val index = directories[parent] ?: return
+        index.names.remove(name, location)
+        index.ids.remove(location)
+    }
 }

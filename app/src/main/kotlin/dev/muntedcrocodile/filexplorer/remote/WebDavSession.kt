@@ -432,6 +432,18 @@ class WebDavSession internal constructor(
         if (st.type == EntryType.DIRECTORY) deleteCollection(st) else deleteFile(st, st.etag)
     }
 
+    internal fun deleteObserved(path: String, type: EntryType, etag: String?) {
+        if (type == EntryType.FILE) {
+            // deleteBackup verifies the observation and binds it to DELETE with If-Match.
+            deleteBackup(path, etag)
+            return
+        }
+        if (type != EntryType.DIRECTORY || strongEtag(etag) == null)
+            throw FsException(FsError.UNSUPPORTED, "Cannot protect deletion without a strong ETag")
+        // The exclusive MOVE which isolates this collection uses the verified validator.
+        deleteCollection(RemoteStat(path, RemotePaths.name(path), type, etag = etag))
+    }
+
     override fun deleteBackup(path: String, etag: String?) {
         if (RemotePaths.normalize(path) == "/") throw FsException(FsError.INVALID, "The server folder itself cannot be deleted")
         deleteFile(stat(path), etag)

@@ -121,6 +121,19 @@ interface FileSystem {
     fun createFile(dir: Location, name: String): Location
     /** Deletes a file, link, or EMPTY directory. Never recursive. */
     fun delete(location: Location)
+
+    /** Delete only the version observed by the caller. Backends issuing validators must
+     * bind them to the mutation instead of substituting a newer value from stat(). */
+    fun deleteObserved(expected: Entry) {
+        if (expected.etag != null || (expected.location !is Location.Document &&
+                (expected.device == null || expected.inode == null))) {
+            throw FsException(FsError.UNSUPPORTED, "Cannot guard deletion of ${expected.name}")
+        }
+        val current = stat(expected.location)
+        if (current.copy(accessed = expected.accessed) != expected)
+            throw FsException(FsError.INVALID, "Changed before deletion: ${expected.name}")
+        delete(expected.location)
+    }
     fun rename(location: Location, newName: String): Location
     /** Same-backend move; returns null when this backend cannot move directly (caller copies). */
     fun move(location: Location, newParent: Location, newName: String): Location? = null

@@ -22,6 +22,7 @@ internal open class TransferTestFs(private val root: Path) : FileSystem by JavaI
     override fun list(dir: Location) = JavaIoFileSystem.list(dir).let { listing ->
         listing.copy(entries = listing.entries.map { stat(it.location) })
     }
+    override fun deleteObserved(expected: Entry) = super<FileSystem>.deleteObserved(expected)
     override fun publishNoReplace(staged: Location, newName: String) = super<FileSystem>.publishNoReplace(staged, newName)
     override fun replaceRecoverably(staged: Location, expected: Entry, backupName: String) =
         super<FileSystem>.replaceRecoverably(staged, expected, backupName)

@@ -68,3 +68,26 @@ A writer using the original WebDAV path after the MOVE cannot add a child to the
 moved collection through that path. A writer already holding the private name
 can still race the final check when the server lacks a membership-sensitive ETag.
 A hidden name is not an access control mechanism.
+
+## Transfer and deletion recovery
+
+A copy-based move reads back the published file and checks the source against
+the saved plan before removal. On local destinations, including moves across
+volumes, the worker also syncs the file and its containing directory. Sync
+failure keeps the source. On SAF and remote destinations the provider or
+server acknowledgement is the available evidence. It does not guarantee that
+the other device has flushed its storage. WebDAV file deletion carries the
+verified source ETag through to the conditional request. A later observation
+cannot authorize removal of a newer version.
+
+Each transfer records a fresh stage name before creation or conditional PUT,
+and the backup name before replacement. Recovery checks all three names.
+When the original is confirmed at its backup name and the destination is
+empty, an exclusive move restores it. An ambiguous stage is left recorded for
+inspection. A legacy result without source observations never authorizes
+deletion.
+
+For SAF the worker indexes one complete listing per parent and adds its own
+creations. A miss still requires createDocument to return a distinct ID and
+the requested name. Conflicts invalidate the index. Publication checks for
+cancellation while copying and reading back the new document.
