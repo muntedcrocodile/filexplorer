@@ -78,9 +78,22 @@ private fun NewlineStyle.sora() = when (this) { NewlineStyle.LF -> LineSeparator
 
 private fun errorText(e: Throwable) = (e as? FsException)?.userMessage ?: e.message ?: e.javaClass.simpleName
 
+/** Draft deletion suspends too. Only the final check on Main may authorize closing. */
+internal suspend fun finishSave(
+    saved: Long,
+    revision: () -> Long,
+    clearDraft: suspend () -> Unit,
+    keepDraft: suspend () -> Unit,
+): Boolean {
+    if (revision() == saved) clearDraft()
+    if (revision() == saved) return true
+    keepDraft()
+    return false
+}
+
 /** Editing state for one open file. Everything here runs on the main thread; file work hops to IO. */
 private class EditSession(val context: Context, val location: Location, val editLimit: Long, val onReplaced: (Opened) -> Unit) {
-    val fs = FileSystems.of(location)
+    val fs by lazy { FileSystems.of(location) }
     val drafts = DraftStore.of(context)
     private val draftLock = Mutex()
 
@@ -173,12 +186,12 @@ private class EditSession(val context: Context, val location: Location, val edit
                 v.setEditorLanguage(SyntaxLanguage(syntax))
                 encoding = o.encoding; encodingKnown = true; undecodable = null; baseline = o.baseline
                 newlines = o.newlines
-                newlineForNew = o.newlines.dominant ?: NewlineStyle.LF
+                newlineForNew = o.draftNewline ?: o.newlines.dominant ?: NewlineStyle.LF
                 v.lineSeparator = newlineForNew.sora()
                 setWholeText(v, o.text)
                 readOnly = writeBlocker()
                 notice = when {
-                    o.recovered -> "These are recovered unsaved changes; the original file couldn't be read."
+                    o.recovered -> "These are recovered unsaved changes."
                     o.newlines.mixed -> "This file mixes line endings (${o.newlines.label}). They are kept exactly as they are; new lines use ${newlineForNew.label}."
                     else -> null
                 }
@@ -201,9 +214,12 @@ private class EditSession(val context: Context, val location: Location, val edit
     }
 
     suspend fun start(initial: Opened) {
+        if (initial is Opened.Text && initial.recovered) {
+            show(initial)
+            return
+        }
         caps = withContext(Dispatchers.IO) { runCatching { fs.capabilities(location) }.getOrNull() }
         show(initial)
-        if (initial is Opened.Text && initial.recovered) return
         val draft = withContext(Dispatchers.IO) { runCatching { drafts.find(location) }.getOrNull() } ?: return
         if (writeBlocker() != null) return
         val changedSince = draft.baseline != null && baseline != null && draft.baseline.sha256 != baseline!!.sha256
@@ -237,12 +253,13 @@ private class EditSession(val context: Context, val location: Location, val edit
     suspend fun writeDraft() {
         val v = view ?: return
         if (!dirty || readOnly != null || changes == drafted) return
-        val count = changes
-        val text = v.text.toString()
-        val enc = encoding
-        val nl = newlineForNew
-        val base = baseline
         draftLock.withLock {
+            if (!dirty || changes == drafted) return
+            val count = changes
+            val text = v.text.toString()
+            val enc = encoding
+            val nl = newlineForNew
+            val base = baseline
             try {
                 withContext(Dispatchers.IO) { drafts.save(location, base, enc, nl, text) }
                 drafted = count
@@ -259,7 +276,12 @@ private class EditSession(val context: Context, val location: Location, val edit
     /** Returns true when the file now holds the editor's text. */
     suspend fun save(): Boolean {
         val v = view ?: return false
-        if (busy != null) return false
+        if (busy != null || dialog != null) return false
+        busy = "Preparing to save…"
+        return try { saveSnapshot(v) } finally { busy = null }
+    }
+
+    private suspend fun saveSnapshot(v: CodeEditor): Boolean {
         readOnly?.let { tell("Can't save", it); return false }
         val snapshot = changes
         val text = v.text.toString()
@@ -273,14 +295,15 @@ private class EditSession(val context: Context, val location: Location, val edit
             }
         }
         busy = "Checking for changes made elsewhere…"
+        if (caps == null) {
+            caps = withContext(Dispatchers.IO) { runCatching { fs.capabilities(location) }.getOrNull() }
+        }
         val external = try {
             baseline?.let { b -> withContext(Dispatchers.IO) { Documents.checkExternal(fs, location, b) } } ?: ExternalState.Unchanged
         } catch (e: Exception) {
-            busy = null
             tell("Can't save", "Couldn't check whether ${location.name} changed: ${errorText(e)}. Nothing was written.")
             return false
         }
-        busy = null
         when (external) {
             is ExternalState.Changed -> when (choose(
                 "File changed elsewhere",
@@ -298,7 +321,7 @@ private class EditSession(val context: Context, val location: Location, val edit
                 ) != 1) return false
             ExternalState.Unchanged -> Unit
         }
-        if (caps?.atomicReplace == false && !nonAtomicAccepted) {
+        if (caps?.atomicReplace != true && !nonAtomicAccepted) {
             if (choose("Save ${location.name}?", "This location can't save atomically; an interruption could leave a partial file.", listOf("Cancel", "Save")) != 1) return false
             nonAtomicAccepted = true
         }
@@ -307,20 +330,24 @@ private class EditSession(val context: Context, val location: Location, val edit
             val out = withContext(Dispatchers.IO) { Documents.save(fs, location, bytes) }
             baseline = out.baseline
             newlines = withContext(Dispatchers.Default) { TextCodec.newlines(text) }
-            if (changes == snapshot) {
+            val current = finishSave(snapshot, { changes }, {
                 dirty = false
                 drafted = changes
                 deleteDraft()
-            }
+            }, {
+                // A periodic draft may already contain this edit with the pre-save baseline.
+                drafted = -1
+                writeDraft()
+            })
             if (notice?.startsWith("Restored") == true || notice?.startsWith("These are recovered") == true) notice = null
-            toast(context, "Saved ${location.name}")
-            return true
+            toast(context, if (current) "Saved ${location.name}" else "Newer changes are still unsaved")
+            return current
         } catch (e: Exception) {
             tell("Couldn't save", "Saving ${location.name} failed: ${errorText(e)}." +
                 if (!(caps?.atomicReplace ?: false)) " The file may now be incomplete; your text is still here and kept as unsaved changes." else " The file was not changed.")
             writeDraft()
             return false
-        } finally { busy = null }
+        }
     }
 
     suspend fun reload() {
@@ -337,7 +364,7 @@ private class EditSession(val context: Context, val location: Location, val edit
         !dirty || choose("Discard changes?", "$action discards your unsaved changes.", listOf("Cancel", "Discard"), destructive = setOf(1)) == 1
 
     suspend fun requestClose(onClose: () -> Unit) {
-        if (busy != null) return
+        if (busy != null || dialog != null) return
         if (!dirty) { onClose(); return }
         when (choose("Save changes?", "Your changes to ${location.name} haven't been saved.", listOf("Cancel", "Discard", "Save"), destructive = setOf(1))) {
             2 -> if (save()) onClose()
@@ -348,6 +375,7 @@ private class EditSession(val context: Context, val location: Location, val edit
     // ---- encoding & line endings ----
 
     suspend fun reopenWithEncoding() {
+        if (busy != null) return
         val note = if (encodingKnown) "Reads the file's bytes again using the encoding you pick." else readOnly
         val enc = pickEncoding("Reopen with encoding", note) ?: return
         if (!confirmDiscard("Reopening")) return
@@ -362,6 +390,7 @@ private class EditSession(val context: Context, val location: Location, val edit
     }
 
     suspend fun saveWithEncoding() {
+        if (busy != null) return
         val v = view ?: return
         if (readOnly != null) return
         val enc = pickEncoding("Save with encoding", "The text stays the same; the next save writes it as the encoding you pick.") ?: return
@@ -469,7 +498,7 @@ private class EditSession(val context: Context, val location: Location, val edit
 
     suspend fun replaceAll() {
         val v = view ?: return
-        if (readOnly != null || query.isEmpty()) return
+        if (busy != null || readOnly != null || query.isEmpty()) return
         val text = v.text.toString()
         val q = searchQuery
         val repl = replacement
@@ -546,7 +575,7 @@ internal fun TextEditor(initial: Opened, editLimit: Long, onClose: () -> Unit, o
                     DropdownMenuItem(text = { Text("Save with encoding…") }, enabled = editable, onClick = { menu = false; scope.launch { session.saveWithEncoding() } })
                     DropdownMenuItem(text = { Text("Reload from file") }, onClick = {
                         menu = false
-                        scope.launch { if (session.confirmDiscard("Reloading")) session.reload() }
+                        scope.launch { if (session.busy == null && session.confirmDiscard("Reloading")) session.reload() }
                     })
                 }
             }

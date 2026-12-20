@@ -3,7 +3,10 @@ package dev.muntedcrocodile.filexplorer.editor
 
 import dev.muntedcrocodile.filexplorer.fs.Location
 import org.json.JSONObject
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.File
+import java.io.IOException
 import java.io.FileOutputStream
 
 /** What the original file looked like when editing started; used to spot changes made elsewhere. */
@@ -28,24 +31,23 @@ data class Draft(
     val newline: NewlineStyle,
     val savedAt: Long,
     val textLength: Int,
+    val textSha256: String,
 )
 
-/**
- * Drafts live in `filesDir/drafts` as `<key>.json` (metadata) plus `<key>.txt` (UTF-8 text).
- * Each file is written to a temporary sibling and renamed, text first, so a crash never leaves
- * metadata pointing at half-written text.
- */
-class DraftStore(private val dir: File) {
-
+/** A length-prefixed JSON header and UTF-8 payload share one atomic publication.
+ * The old sidecar is only consulted for legacy, unframed UTF-8 drafts. */
+class DraftStore(
+    private val dir: File,
+    private val publish: (File, File) -> Boolean = File::renameTo,
+) {
     fun keyFor(location: Location): String = TextCodec.sha256(location.toJson().toString().toByteArray()).take(32)
 
     fun save(location: Location, baseline: Baseline?, encoding: TextEncoding, newline: NewlineStyle, text: String, now: Long = System.currentTimeMillis()): Draft {
         dir.mkdirs()
         val key = keyFor(location)
         val bytes = text.toByteArray(Charsets.UTF_8)
-        writeAtomically(File(dir, "$key.txt"), bytes)
         val meta = JSONObject()
-            .put("version", 1)
+            .put("version", 2)
             .put("location", location.toJson())
             .put("fileName", location.name)
             .put("address", location.display)
@@ -56,34 +58,78 @@ class DraftStore(private val dir: File) {
             .put("textLength", text.length)
             .put("textSha256", TextCodec.sha256(bytes))
         baseline?.let { meta.put("baseline", it.toJson()) }
-        writeAtomically(File(dir, "$key.json"), meta.toString().toByteArray(Charsets.UTF_8))
+        val header = meta.toString().toByteArray()
+        if (header.size > MAX_HEADER) throw IOException("Draft metadata too large")
+        val tmp = File.createTempFile(key, ".tmp", dir)
+        try {
+            FileOutputStream(tmp).use { file ->
+                val out = DataOutputStream(file)
+                out.writeInt(MAGIC)
+                out.writeInt(header.size)
+                out.write(header)
+                out.write(bytes)
+                file.fd.sync()
+            }
+            if (!publish(tmp, File(dir, "$key.txt"))) throw IOException("Could not store draft")
+            File(dir, "$key.json").delete()
+        } finally {
+            tmp.delete()
+        }
         return parse(key, meta)
     }
 
-    fun find(location: Location): Draft? = read(keyFor(location))
+    fun find(location: Location): Draft? = read(keyFor(location)) { draft, _ -> draft }
 
-    fun list(): List<Draft> = (dir.listFiles { f -> f.name.endsWith(".json") } ?: emptyArray())
-        .mapNotNull { read(it.name.removeSuffix(".json")) }
+    fun list(): List<Draft> = (dir.listFiles { f -> f.name.endsWith(".txt") } ?: emptyArray())
+        .mapNotNull { read(it.nameWithoutExtension) { draft, _ -> draft } }
         .sortedByDescending { it.savedAt }
 
-    /** The draft's text, or null when it is missing or damaged. */
-    fun text(draft: Draft): String? {
-        val bytes = runCatching { File(dir, "${draft.key}.txt").readBytes() }.getOrNull() ?: return null
-        val meta = runCatching { JSONObject(File(dir, "${draft.key}.json").readText()) }.getOrNull() ?: return null
-        if (meta.optString("textSha256") != TextCodec.sha256(bytes)) return null
-        return String(bytes, Charsets.UTF_8)
+    fun text(draft: Draft): String? = read(draft.key) { current, input ->
+        if (current == draft) verifiedText(current, input) else null
+    }
+
+    /** Metadata and payload are read from one open generation, even across concurrent renames. */
+    fun recover(key: String): Opened.Text? = read(key) { draft, input ->
+        val text = verifiedText(draft, input) ?: return@read null
+        Opened.Text(draft.location, text, draft.encoding, TextCodec.newlines(text),
+            draft.baseline ?: Baseline(-1, null, ""), recovered = true, draftNewline = draft.newline)
+    }
+
+    private fun verifiedText(draft: Draft, input: DataInputStream): String? {
+        val bytes = input.readBytes()
+        if (TextCodec.sha256(bytes) != draft.textSha256) return null
+        return String(bytes, Charsets.UTF_8).takeIf { it.length == draft.textLength }
     }
 
     fun delete(location: Location) = delete(keyFor(location))
 
     fun delete(key: String) {
+        require(KEY.matches(key))
         File(dir, "$key.json").delete()
         File(dir, "$key.txt").delete()
     }
 
-    private fun read(key: String): Draft? = runCatching {
-        parse(key, JSONObject(File(dir, "$key.json").readText()))
-    }.getOrNull()
+    private fun <T> read(key: String, block: (Draft, DataInputStream) -> T): T? {
+        if (!KEY.matches(key)) return null
+        return try {
+            DataInputStream(File(dir, "$key.txt").inputStream().buffered()).use { input ->
+                input.mark(4)
+                val header = if (input.read() == 0xff) {
+                    input.reset()
+                    require(input.readInt() == MAGIC)
+                    val size = input.readInt()
+                    require(size in 1..MAX_HEADER)
+                    String(ByteArray(size).also(input::readFully), Charsets.UTF_8)
+                } else {
+                    input.reset()
+                    File(dir, "$key.json").readText()
+                }
+                val draft = parse(key, JSONObject(header))
+                require(keyFor(draft.location) == key)
+                block(draft, input)
+            }
+        } catch (_: Exception) { null }
+    }
 
     private fun parse(key: String, o: JSONObject) = Draft(
         key = key,
@@ -94,16 +140,14 @@ class DraftStore(private val dir: File) {
         encoding = TextEncoding(o.getString("charset"), o.optBoolean("bom")),
         newline = runCatching { NewlineStyle.valueOf(o.getString("newline")) }.getOrDefault(NewlineStyle.LF),
         savedAt = o.getLong("savedAt"),
-        textLength = o.optInt("textLength"),
+        textLength = o.getInt("textLength"),
+        textSha256 = o.getString("textSha256"),
     )
 
-    private fun writeAtomically(target: File, bytes: ByteArray) {
-        val tmp = File(target.parentFile, target.name + ".tmp")
-        FileOutputStream(tmp).use { it.write(bytes); it.fd.sync() }
-        if (!tmp.renameTo(target)) { tmp.delete(); throw java.io.IOException("Could not store draft") }
-    }
-
     companion object {
+        private const val MAGIC = -0x00adb9be // Leading FF is never valid legacy UTF-8.
+        private const val MAX_HEADER = 1024 * 1024
+        private val KEY = Regex("[a-f0-9]{32}")
         fun of(context: android.content.Context) = DraftStore(File(context.filesDir, "drafts"))
     }
 }

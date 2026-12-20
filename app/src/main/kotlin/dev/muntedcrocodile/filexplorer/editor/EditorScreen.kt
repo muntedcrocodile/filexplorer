@@ -49,12 +49,20 @@ private sealed interface Loading {
  * Android back and the close button both go through the unsaved-changes prompt.
  */
 @Composable
-fun EditorScreen(location: Location, onClose: () -> Unit) {
+fun EditorScreen(location: Location, onClose: () -> Unit) = EditorHost(location, null, onClose)
+
+@Composable
+private fun EditorHost(location: Location, selected: Draft?, onClose: () -> Unit) {
     val context = LocalContext.current
     val editLimit = remember { EditorSettings.editLimit(context) }
     var state by remember(location) { mutableStateOf<Loading>(Loading.Busy) }
-    LaunchedEffect(location) {
-        state = openLocation(context, location, editLimit)
+    var recovery by remember(location) { mutableStateOf(selected) }
+    LaunchedEffect(location, recovery) {
+        val draft = recovery
+        state = if (draft == null) openLocation(context, location, editLimit) else withContext(Dispatchers.IO) {
+            DraftStore.of(context).recover(draft.key)?.let { Loading.Ready(it) }
+                ?: Loading.Failed("The unsaved changes are missing or damaged.", null)
+        }
     }
     Column(Modifier.fillMaxSize().background(Fx.bg).windowInsetsPadding(WindowInsets.safeDrawing)) {
         when (val s = state) {
@@ -74,9 +82,8 @@ fun EditorScreen(location: Location, onClose: () -> Unit) {
                             color = Fx.muted, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 12.dp),
                         )
                         TextButton(onClick = {
-                            val text = DraftStore.of(context).text(s.draft)
-                            state = if (text == null) Loading.Failed("The unsaved changes are damaged and can't be opened.", null)
-                            else Loading.Ready(Opened.Text(location, text, s.draft.encoding, TextCodec.newlines(text), s.draft.baseline ?: Baseline(-1, null, ""), recovered = true))
+                            state = Loading.Busy
+                            recovery = s.draft
                         }) { Text("Open unsaved changes", color = Fx.focus) }
                     }
                 }
@@ -103,14 +110,17 @@ private suspend fun openLocation(context: Context, location: Location, editLimit
             }, draft,
         )
     } catch (e: Exception) {
-        Loading.Failed("Couldn't open ${location.name}: ${e.message ?: e.javaClass.simpleName}", null)
+        Loading.Failed("Couldn't open ${location.name}: ${e.message ?: e.javaClass.simpleName}", DraftStore.of(context).find(location))
     }
 }
 
 /** Lists recovery drafts (unsaved editor changes) by file name and address. */
 @Composable
-fun DraftsScreen(onOpen: (Location) -> Unit, onClose: () -> Unit) {
+fun DraftsScreen(@Suppress("UNUSED_PARAMETER") onOpen: (Location) -> Unit, onClose: () -> Unit) {
     val context = LocalContext.current
+    // Stay inside the drafts overlay. Its historical onOpen callback can only route a location.
+    var selected by remember { mutableStateOf<Draft?>(null) }
+    selected?.let { EditorHost(it.location, it, onClose); return }
     val store = remember { DraftStore.of(context) }
     var drafts by remember { mutableStateOf<List<Draft>?>(null) }
     var confirmDelete by remember { mutableStateOf<Draft?>(null) }
@@ -125,7 +135,7 @@ fun DraftsScreen(onOpen: (Location) -> Unit, onClose: () -> Unit) {
             else -> androidx.compose.foundation.lazy.LazyColumn(Modifier.fillMaxSize()) {
                 items(list.size, key = { list[it].key }) { i ->
                     val d = list[i]
-                    Row(Modifier.fillMaxWidth().clickable { onOpen(d.location) }.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    Row(Modifier.fillMaxWidth().clickable { selected = d }.padding(horizontal = 12.dp, vertical = 8.dp)) {
                         Column(Modifier.weight(1f)) {
                             Text(d.fileName, style = MaterialTheme.typography.bodyLarge, color = Fx.fg, maxLines = 1)
                             Text(d.address, style = MaterialTheme.typography.bodySmall, color = Fx.muted, maxLines = 2)
