@@ -5,6 +5,7 @@ import dev.muntedcrocodile.filexplorer.fs.Capabilities
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.validateName
 import java.io.Closeable
 import java.io.InputStream
 import java.io.OutputStream
@@ -40,6 +41,11 @@ interface ProtocolSession : Closeable {
     fun openInput(path: String, offset: Long): InputStream
     /** [append] = continue an existing file at its current end (resume). */
     fun openOutput(path: String, append: Boolean): OutputStream
+    /** Exclusive staging only. WebDAV requires a fresh path and may leave a partial stage on failure. */
+    fun writeWithReceipt(path: String, write: (OutputStream) -> Unit): String? {
+        openOutput(path, append = false).use(write)
+        return null
+    }
     fun mkdir(path: String)
     /** Creates an empty file; fails with EXISTS when something is already there. */
     fun createFile(path: String)
@@ -47,6 +53,19 @@ interface ProtocolSession : Closeable {
     fun delete(path: String)
     /** Renames/moves within this connection; refuses to replace an existing target. */
     fun rename(from: String, to: String)
+    fun validateComponent(name: String) = validateName(name)
+    /** A successful MOVE can reissue both the validator and the modification timestamp. */
+    val moveChangesValidators: Boolean get() = false
+    /** Check protocol requirements for both entries before moving either one. */
+    fun checkPublish(type: EntryType, etag: String?) {}
+    /** Only used for an admitted sibling publish. Bind server validators where available. */
+    fun publishNoReplace(from: String, to: String, etag: String?) {
+        if (!capabilities().publishNoReplace) throw FsException(FsError.UNSUPPORTED, "Safe publication is unavailable here")
+        rename(from, to)
+    }
+    /** Restore a confirmed backup without overwriting a competing entry. */
+    fun restoreBackup(from: String, to: String, type: EntryType) = rename(from, to)
+    fun deleteBackup(path: String, etag: String?) = delete(path)
     fun capabilities(): Capabilities
 
     fun setModified(path: String, millis: Long): Boolean = false

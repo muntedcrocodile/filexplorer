@@ -21,6 +21,8 @@ data class DavResource(
     val contentType: String?,
 )
 
+data class DavStatus(val serverPath: String, val code: Int)
+
 object WebDavXml {
     const val PROPFIND_BODY = """<?xml version="1.0" encoding="utf-8"?>
 <D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/><D:getlastmodified/><D:getetag/><D:getcontenttype/></D:prop></D:propfind>"""
@@ -48,37 +50,65 @@ object WebDavXml {
     private fun child(e: Element, local: String) = children(e, local).firstOrNull()
 
     /** Parses a 207 Multi-Status body. [requestUrl] resolves relative hrefs. */
-    fun parseMultistatus(body: InputStream, requestUrl: String): List<DavResource> {
+    fun parseMultistatus(body: InputStream, requestUrl: String, requireComplete: Boolean = false): List<DavResource> {
         val doc = factory().newDocumentBuilder().parse(body)
-        val root = doc.documentElement ?: return emptyList()
+        val root = doc.documentElement
+        require(root.namespaceURI == DAV && root.localName == "multistatus")
         val base = URI(requestUrl)
         return children(root, "response").mapNotNull { resp ->
-            val href = child(resp, "href")?.textContent?.trim() ?: return@mapNotNull null
-            var props: Element? = null
-            for (ps in children(resp, "propstat")) {
-                val status = child(ps, "status")?.textContent ?: ""
-                if (statusCode(status) in 200..299) { props = child(ps, "prop"); break }
+            val href = children(resp, "href").singleOrNull()?.textContent?.trim()
+            val props = children(resp, "propstat").mapNotNull { ps ->
+                val status = statusCode(child(ps, "status")?.textContent.orEmpty())
+                if (status in 200..299) child(ps, "prop") else null
             }
-            val p = props ?: return@mapNotNull null
-            val collection = child(p, "resourcetype")?.let { child(it, "collection") != null } ?: false
+            // A failure response must not be mistaken for evidence of an empty collection.
+            if (href.isNullOrEmpty() || props.isEmpty() || child(resp, "status") != null) {
+                require(!requireComplete) { "Incomplete WebDAV response" }
+                return@mapNotNull null
+            }
+            fun property(name: String) = props.firstNotNullOfOrNull { child(it, name) }
+            val type = property("resourcetype") ?: throw IllegalArgumentException("Missing WebDAV resource type")
+            val collection = child(type, "collection") != null
             DavResource(
                 serverPath = hrefToPath(href, base),
                 collection = collection,
-                size = child(p, "getcontentlength")?.textContent?.trim()?.toLongOrNull(),
-                modified = child(p, "getlastmodified")?.textContent?.trim()?.let(::parseHttpDate),
-                etag = child(p, "getetag")?.textContent?.trim()?.takeIf { it.isNotEmpty() },
-                contentType = child(p, "getcontenttype")?.textContent?.trim()?.takeIf { it.isNotEmpty() },
+                size = property("getcontentlength")?.textContent?.trim()?.toLongOrNull(),
+                modified = property("getlastmodified")?.textContent?.trim()?.let(::parseHttpDate),
+                etag = property("getetag")?.textContent?.trim()?.takeIf { it.isNotEmpty() },
+                contentType = property("getcontenttype")?.textContent?.trim()?.takeIf { it.isNotEmpty() },
             )
         }
     }
 
+    /** Mutations use response/status, distinct from the property-level successes of PROPFIND. */
+    fun parseMutationStatus(body: InputStream, requestUrl: String): List<DavStatus> {
+        val root = factory().newDocumentBuilder().parse(body).documentElement
+        require(root.namespaceURI == DAV && root.localName == "multistatus")
+        val base = URI(requestUrl)
+        return children(root, "response").flatMap { response ->
+            val code = statusCode(children(response, "status").single().textContent)
+            require(code in 200..599 && code != 207 && children(response, "propstat").isEmpty())
+            children(response, "href").also { require(it.isNotEmpty()) }.map {
+                val href = it.textContent.trim()
+                require(href.isNotEmpty())
+                DavStatus(hrefToPath(href, base), code)
+            }
+        }.also { require(it.isNotEmpty()) }
+    }
+
     private fun statusCode(statusLine: String): Int =
-        statusLine.trim().split(' ').getOrNull(1)?.toIntOrNull() ?: 0
+        Regex("""HTTP/\d+(?:\.\d+)?\s+(\d{3})(?:\s+.*)?""").matchEntire(statusLine.trim())
+            ?.groupValues?.get(1)?.toIntOrNull() ?: 0
 
     /** Resolves an href (absolute URL or path, percent-encoded) to a decoded server path. */
     fun hrefToPath(href: String, base: URI): String {
         val resolved = base.resolve(URI(encodeLoose(href)))
+        fun port(uri: URI) = if (uri.port == -1 && uri.scheme.equals("https", true)) 443 else uri.port
+        require(resolved.scheme.equals(base.scheme, true) && resolved.host.equals(base.host, true) &&
+            port(resolved) == port(base) && resolved.userInfo == null && resolved.query == null && resolved.fragment == null)
+        require(!resolved.rawPath.contains("%2f", ignoreCase = true))
         val decoded = resolved.path ?: "/"
+        require(decoded.split('/').none { it == "." || it == ".." })
         return trimSlash(decoded)
     }
 
