@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.editor
 
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
+import java.nio.charset.CharsetDecoder
+import java.nio.charset.CodingErrorAction
+
 /** One displayed row; [offset] is the byte offset of the line start, null for a continuation chunk. */
 data class PageRow(val offset: Long?, val text: String)
 
@@ -20,106 +25,123 @@ class TextPager(
     private val pageBytes: Int = 256 * 1024,
     private val chunkChars: Int = 2000,
 ) {
-    private val unit = when (encoding.charset) { "UTF-16LE", "UTF-16BE" -> 2; "UTF-32LE", "UTF-32BE" -> 4; else -> 1 }
     private val bomLength = encoding.bomBytes().size.toLong()
+    private val charset = encoding.charset()
+    private val restartable = encoding.isUnicode || charset.name().uppercase() in setOf(
+        "SHIFT_JIS", "WINDOWS-31J", "GB18030", "GBK", "BIG5", "EUC-JP", "EUC-KR",
+    )
+    private val boundaries = LinkedHashSet<Long>()
 
-    /** The page starting at [offset]; with [align], moves forward to the next line start first. */
-    fun pageAt(offset: Long, align: Boolean = false): TextPage {
-        var start = maxOf(offset, bomLength)
-        start -= (start - bomLength) % unit
-        var buf = read(start, pageBytes)
-        if (align && start > bomLength && buf.isNotEmpty()) {
-            val skip = alignForward(buf, 0, minOf(buf.size, 64 * 1024))
-            start += skip
-            buf = read(start, pageBytes)
+    init {
+        require(pageBytes > 0 && chunkChars > 0)
+    }
+
+    fun pageAt(offset: Long, align: Boolean = false): TextPage =
+        page(offset.coerceAtLeast(bomLength), null, align)
+
+    fun pageBefore(end: Long): TextPage =
+        if (end <= bomLength) pageAt(0) else page(maxOf(bomLength, end - pageBytes), end, true)
+
+    /** Unicode can resynchronize within a few bytes. Legacy encodings may have ambiguous
+     * trail bytes or shift states. Replay from a proven boundary, discarding decoded prefix
+     * in bounded blocks. For stateful encodings only the beginning is a safe restart. */
+    private fun seek(decoder: CharsetDecoder, offset: Long): Long {
+        val target = maxOf(bomLength, offset - 8)
+        if (encoding.isUnicode) return target - (target - bomLength) % 4
+        var pos = if (restartable) boundaries.filter { it <= offset }.maxOrNull() ?: bomLength else bomLength
+        val scratch = CharBuffer.allocate(8192)
+        while (pos < target) {
+            val bytes = read(pos, minOf(256 * 1024L, target - pos).toInt())
+            val input = ByteBuffer.wrap(bytes)
+            do { scratch.clear() } while (decoder.decode(input, scratch, false).isOverflow)
+            if (input.position() == 0) break
+            pos += input.position()
         }
-        val atEof = buf.size < pageBytes || (fileSize != null && start + buf.size >= fileSize)
-        val length = if (atEof) buf.size else cutBack(buf, buf.size)
-        return decode(buf, start, length)
+        return pos
     }
 
-    /** The page that ends exactly at [end]. */
-    fun pageBefore(end: Long): TextPage {
-        if (end <= bomLength) return pageAt(0)
-        var start = maxOf(bomLength, end - pageBytes)
-        start -= (start - bomLength) % unit
-        val buf = read(start, (end - start).toInt())
-        val skip = if (start > bomLength) alignForward(buf, 0, buf.size) else 0
-        val page = decode(buf.copyOfRange(skip, buf.size), start + skip, buf.size - skip)
-        return page
-    }
-
-    private fun isNewlineAt(buf: ByteArray, i: Int): Boolean = when (encoding.charset) {
-        "UTF-16LE" -> i + 1 < buf.size && buf[i].toInt() == 0x0A && buf[i + 1].toInt() == 0
-        "UTF-16BE" -> i + 1 < buf.size && buf[i].toInt() == 0 && buf[i + 1].toInt() == 0x0A
-        "UTF-32LE" -> i + 3 < buf.size && buf[i].toInt() == 0x0A && buf[i + 1].toInt() == 0 && buf[i + 2].toInt() == 0 && buf[i + 3].toInt() == 0
-        "UTF-32BE" -> i + 3 < buf.size && buf[i].toInt() == 0 && buf[i + 1].toInt() == 0 && buf[i + 2].toInt() == 0 && buf[i + 3].toInt() == 0x0A
-        else -> buf[i].toInt() == 0x0A
-    }
-
-    /** Bytes to skip from [from] so the page starts after a line break, or at least on a character boundary. */
-    private fun alignForward(buf: ByteArray, from: Int, limit: Int): Int {
-        var i = from
-        while (i < limit) { if (isNewlineAt(buf, i)) return i + unit - from; i += unit }
-        return charBoundary(buf, from) - from
-    }
-
-    private fun charBoundary(buf: ByteArray, at: Int): Int {
-        if (encoding.charset != "UTF-8") return at
-        var i = at
-        while (i < buf.size && i < at + 3 && (buf[i].toInt() and 0xC0) == 0x80) i++
-        return i
-    }
-
-    /** Length to keep so the page ends just after its last line break (or on a character boundary). */
-    private fun cutBack(buf: ByteArray, length: Int): Int {
-        var i = length - unit
-        i -= i % unit
-        val floor = maxOf(0, length - pageBytes / 2)
-        while (i >= floor) { if (isNewlineAt(buf, i)) return i + unit; i -= unit }
-        // One enormous line: cut on a character boundary.
-        if (encoding.charset == "UTF-8") {
-            var j = length
-            while (j > 0 && j > length - 4 && (buf[j - 1].toInt() and 0xC0) == 0x80) j--
-            if (j > 0 && (buf[j - 1].toInt() and 0xff) >= 0xC0) j-- // lead byte without its continuation
-            return if (j > 0) j else length
+    /** Decode one scalar at a time, retaining the actual byte boundary for each character.
+     * A little lookahead keeps CRLF and surrogate pairs together at either page edge. */
+    @Synchronized
+    private fun page(offset: Long, before: Long?, align: Boolean): TextPage {
+        val decoder = charset.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPLACE)
+            .onUnmappableCharacter(CodingErrorAction.REPLACE)
+        val base = seek(decoder, offset)
+        val want = pageBytes + 32
+        val bytes = read(base, want)
+        val eof = bytes.size < want || fileSize != null && base + bytes.size >= fileSize
+        val input = ByteBuffer.wrap(bytes)
+        val output = CharBuffer.allocate(2)
+        val text = StringBuilder()
+        val ends = IntArray(bytes.size * 2 + 1)
+        while (input.hasRemaining()) {
+            output.clear().limit(1)
+            val result = decoder.decode(input, output, eof)
+            if (result.isOverflow && output.position() == 0) {
+                output.limit(2)
+                decoder.decode(input, output, eof)
+            }
+            if (output.position() == 0) break
+            output.flip()
+            while (output.hasRemaining()) {
+                text.append(output.get())
+                ends[text.length] = input.position()
+            }
         }
-        if (encoding.charset.startsWith("UTF-16")) {
-            // Don't split a surrogate pair: a high surrogate unit is D8..DB.
-            val hiIndex = if (encoding.charset == "UTF-16LE") length - 1 else length - 2
-            if (length >= 2 && (buf[hiIndex].toInt() and 0xFC) == 0xD8) return length - 2
-        }
-        return length
-    }
+        fun position(i: Int) = base + ends[i]
+        fun next(i: Int): Int = if (i + 1 < text.length &&
+            ((text[i] == '\r' && text[i + 1] == '\n') || ends[i + 1] == ends[i + 2])) i + 2 else i + 1
+        fun newline(i: Int) = text[i] == '\r' || text[i] == '\n'
 
-    private fun decode(buf: ByteArray, start: Long, length: Int): TextPage {
+        var start = 0
+        while (start < text.length && position(start) < offset) start = next(start)
+        if (align && offset > bomLength) {
+            var i = start
+            while (i < text.length && position(i) - offset < minOf(65536, pageBytes)) {
+                val e = next(i)
+                if (newline(i)) {
+                    if (position(e) < (before ?: position(text.length))) start = e
+                    break
+                }
+                i = e
+            }
+        }
+        // An aligned jump may have consumed most of the window. Start a fresh page there.
+        if (before == null && align && position(start) > offset) return pageAt(position(start))
+        val first = position(start)
+        var end = start
+        var lastBreak = start
+        while (end < text.length) {
+            val e = next(end)
+            if (before != null && position(e) > before) break
+            if (before == null && end > start && position(e) - first > pageBytes) break
+            if (newline(end)) lastBreak = e
+            end = e
+        }
+        if (before == null && end < text.length && position(lastBreak) - first >= pageBytes / 2 && lastBreak > start) {
+            end = lastBreak
+        }
         val rows = ArrayList<PageRow>()
-        var lineStart = 0
-        var i = 0
-        while (i < length) {
-            if (isNewlineAt(buf, i)) {
-                addLine(rows, buf, start, lineStart, i)
-                lineStart = i + unit
-                i += unit
-            } else i += unit
+        var i = start
+        while (i < end) {
+            val line = i
+            while (i < end && !newline(i)) i = next(i)
+            var part = line
+            do {
+                var cut = minOf(i, part + chunkChars)
+                if (cut < i && text[cut - 1].isHighSurrogate()) cut += if (cut - part == 1) 1 else -1
+                rows.add(PageRow(if (part == line) position(part) else null, text.substring(part, cut)))
+                part = cut
+            } while (part < i)
+            if (i < end) i = next(i)
         }
-        if (lineStart < length) addLine(rows, buf, start, lineStart, length)
-        return TextPage(start, start + length, rows)
-    }
-
-    private fun addLine(rows: MutableList<PageRow>, buf: ByteArray, base: Long, from: Int, to: Int) {
-        var text = TextCodec.decodeForDisplay(buf, encoding.copy(bom = false), from, to)
-        if (text.endsWith('\r')) text = text.dropLast(1)
-        if (text.length <= chunkChars) { rows.add(PageRow(base + from, text)); return }
-        var k = 0
-        var first = true
-        while (k < text.length) {
-            var e = minOf(text.length, k + chunkChars)
-            if (e < text.length && Character.isHighSurrogate(text[e - 1])) e--
-            rows.add(PageRow(if (first) base + from else null, text.substring(k, e)))
-            first = false
-            k = e
+        if (restartable) {
+            boundaries.add(first)
+            boundaries.add(position(end))
+            while (boundaries.size > 128) boundaries.remove(boundaries.first())
         }
+        return TextPage(first, position(end), rows)
     }
 }
 

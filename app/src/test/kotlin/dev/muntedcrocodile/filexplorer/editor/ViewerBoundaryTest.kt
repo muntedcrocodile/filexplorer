@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.editor
+
+import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.FileSystem
+import dev.muntedcrocodile.filexplorer.fs.LocalFileSystem
+import dev.muntedcrocodile.filexplorer.fs.Location
+import org.junit.Assert.*
+import org.junit.Test
+
+class ViewerBoundaryTest {
+    private fun reader(bytes: ByteArray): (Long, Int) -> ByteArray = { off, length ->
+        bytes.copyOfRange(off.toInt().coerceAtMost(bytes.size), (off + length).toInt().coerceAtMost(bytes.size))
+    }
+
+    @Test fun unknownBinaryProbesUntilEofAndAllowsDistantOffsets() {
+        val bytes = ByteArray(3 * HexPage.BLOCK) { it.toByte() }
+        val location = Location.Local("/binary")
+        val source = object : FileSystem by LocalFileSystem {
+            override fun stat(location: Location) = Entry(location, location.name, EntryType.FILE)
+            override fun openInput(location: Location, offset: Long) = bytes.inputStream(offset.toInt(), bytes.size - offset.toInt())
+        }
+        assertNull((Documents.open(source, location, 8192) as Opened.Binary).size)
+        val read = reader(bytes)
+        val first = HexPage.load(0, read)!!
+        assertTrue(first.hasNext)
+        assertEquals(HexPage.BLOCK, first.count)
+        assertTrue(HexPage.load(first.end, read)!!.hasNext)
+        val last = HexPage.load(bytes.lastIndex.toLong(), read)!!
+        assertFalse(last.hasNext)
+        assertEquals(bytes.size.toLong(), last.end)
+        assertNull(HexPage.load(last.end, read))
+    }
+
+    @Test fun crAndSplitCrLfKeepByteOffsets() {
+        val data = "aa\rbb\r\ncc\rdd\n".toByteArray()
+        val pager = TextPager(reader(data), null, TextEncoding.UTF8, pageBytes = 6)
+        val rows = mutableListOf<PageRow>()
+        var at = 0L
+        while (at < data.size) {
+            val page = pager.pageAt(at)
+            assertTrue(page.end > at)
+            rows.addAll(page.rows)
+            at = page.end
+        }
+        assertEquals(listOf(PageRow(0, "aa"), PageRow(3, "bb"), PageRow(7, "cc"), PageRow(10, "dd")), rows)
+        assertEquals(7L, pager.pageAt(4, align = true).start)
+    }
+
+    @Test fun multibyteJumpsAndBackwardPagesStayOnCharacters() {
+        for ((name, sample) in listOf("Shift_JIS" to "表漢字", "UTF-16LE" to "🦀", "UTF-16BE" to "🦀", "UTF-8" to "🦀")) {
+            val text = sample.repeat(60)
+            val encoding = TextEncoding(name)
+            val bytes = text.toByteArray(encoding.charset())
+            val pager = TextPager(reader(bytes), null, encoding, pageBytes = 17, chunkChars = 3)
+            val result = StringBuilder()
+            var at = 0L
+            while (at < bytes.size) {
+                val page = pager.pageAt(at)
+                assertEquals(at, page.start)
+                assertTrue(page.end > at)
+                result.append(page.rows.joinToString("") { it.text })
+                at = page.end
+            }
+            assertEquals(text, result.toString())
+            val backward = StringBuilder()
+            while (at > 0) {
+                val page = pager.pageBefore(at)
+                assertTrue(page.start < at)
+                assertEquals(at, page.end)
+                backward.insert(0, page.rows.joinToString("") { it.text })
+                at = page.start
+            }
+            assertEquals(text, backward.toString())
+            val jump = TextPager(reader(bytes), null, encoding, pageBytes = 17).pageAt(101, align = true)
+            val value = jump.rows.joinToString("") { it.text }
+            assertTrue(value.isNotEmpty())
+            assertArrayEquals(bytes.copyOfRange(jump.start.toInt(), jump.end.toInt()), value.toByteArray(encoding.charset()))
+        }
+    }
+}
