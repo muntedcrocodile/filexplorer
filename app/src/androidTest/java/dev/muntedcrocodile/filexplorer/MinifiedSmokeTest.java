@@ -14,6 +14,7 @@ import androidx.test.platform.app.InstrumentationRegistry;
 import org.junit.Test;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 
 import static org.junit.Assert.*;
@@ -29,9 +30,10 @@ public final class MinifiedSmokeTest {
         File workspace = new File(app.getFilesDir(), "workspace.json");
         assertTrue("Expected a clean emulator", workspace.createNewFile());
         File folder = Files.createTempDirectory(app.getFilesDir().toPath(), "smoke").toFile();
-        Files.writeString(new File(folder, "sample.txt").toPath(), "first\nsecond\nthird");
-        Files.writeString(workspace.toPath(), "{\"tabs\":[{\"id\":\"smoke\",\"location\":"
-                + "{\"k\":\"local\",\"path\":\"" + folder.getCanonicalPath() + "\"}}]}");
+        Files.write(new File(folder, "sample.txt").toPath(), "first\nsecond\nthird".getBytes(StandardCharsets.UTF_8));
+        String state = "{\"tabs\":[{\"id\":\"smoke\",\"location\":"
+                + "{\"k\":\"local\",\"path\":\"" + folder.getCanonicalPath() + "\"}}]}";
+        Files.write(workspace.toPath(), state.getBytes(StandardCharsets.UTF_8));
         ui.grantRuntimePermission(app.getPackageName(), Manifest.permission.POST_NOTIFICATIONS);
         Intent launch = app.getPackageManager().getLaunchIntentForPackage(app.getPackageName());
         assertNotNull(launch);
