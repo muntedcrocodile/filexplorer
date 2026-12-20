@@ -126,7 +126,7 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
         val session = old.secrets.merge(entered)
         val memoryOnly = old.memoryOnly.merge(entered).without(optedIn)
         if (optedIn.isEmpty) {
-            memory[c.id] = CredentialSnapshot(session, ++nextRevision, memoryOnly)
+            RemoteCancellation.commit { memory[c.id] = CredentialSnapshot(session, ++nextRevision, memoryOnly) }
         } else {
             commit(conn.copy(saveSecrets = true).inheritSessions(conn), readSaved(conn).merge(optedIn), session, memoryOnly)
         }
@@ -148,8 +148,9 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
         val memoryOnly = old.memoryOnly.without(mask)
         val saved = readSaved(conn)
         val remaining = saved.without(mask.without(old.memoryOnly))
-        if (saved == remaining) memory[c.id] = CredentialSnapshot(session, ++nextRevision, memoryOnly)
-        else commit(conn, remaining, session, memoryOnly)
+        if (saved == remaining) {
+            RemoteCancellation.commit { memory[c.id] = CredentialSnapshot(session, ++nextRevision, memoryOnly) }
+        } else commit(conn, remaining, session, memoryOnly)
         return memory.getValue(c.id)
     }
 
@@ -267,7 +268,11 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
                 it.write(snapshot.toString().toByteArray())
                 it.fd.sync()
             }
-            check(tmp.renameTo(file)) { "Could not save connections" }
+            // The store lock still protects the checked revision. Only the rename commits
+            // the decision. Cancellation during encryption or sync leaves both snapshots intact.
+            RemoteCancellation.commit {
+                check(tmp.renameTo(file)) { "Could not save connections" }
+            }
         } finally {
             tmp.delete()
         }

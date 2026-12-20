@@ -30,6 +30,18 @@ class WebDavLimitsTest {
         }
     }
 
+    @Test fun utf16ByteLimitPreservesCompletedEntriesButNeverConfirmsAMutation() {
+        val mutation = "<response><href>/x</href><status>HTTP/1.1 204 OK</status></response>"
+        val padding = "<!--" + "x".repeat(WebDavXml.MAX_BYTES / 2) + "-->"
+        for (charset in listOf(Charsets.UTF_16LE, Charsets.UTF_16BE)) {
+            fun xml(entry: String) = ("\uFEFF" + header + entry + padding + footer).byteInputStream(charset)
+            val result = WebDavXml.listing(xml(response), url)
+            assertFalse(result.complete)
+            assertEquals("/x", result.resources.single().serverPath)
+            assertThrows(java.io.IOException::class.java) { WebDavXml.parseMutationStatus(xml(mutation), url) }
+        }
+    }
+
     @Test fun boundedEnumerationReturnsPartialAndStrictConsumersFailClosed() {
         val xml = header + response.repeat(WebDavXml.MAX_ENTRIES + 1) + footer
         val result = WebDavXml.listing(xml.byteInputStream(), url)

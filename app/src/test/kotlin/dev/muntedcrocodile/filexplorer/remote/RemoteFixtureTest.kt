@@ -370,14 +370,30 @@ class RemoteFixtureTest {
             val s = ConnectionStore(dir, dir, null)
             val c = sftpConn(key = if (trust) null else sshHost)
             s.save(c)
-            val t = SshShellTransport(c.id, null, s::get) { InteractiveCredentials(s) }
+            val closing = CountDownLatch(1)
+            val answered = CountDownLatch(1)
+            val t = SshShellTransport(c.id, null, s::get) {
+                // Pause close before the prompt's own cancellation callback. The real
+                // answer can win the future while the terminal is being torn down.
+                checkNotNull(RemoteCancellation.current).onCancel {
+                    closing.countDown()
+                    answered.await(5, TimeUnit.SECONDS)
+                }
+                InteractiveCredentials(s)
+            }
             try {
                 val worker = async(Dispatchers.IO) { runCatching { t.start(80, 24, { _, _ -> }, {}) } }
                 val prompt = withTimeout(15000) { RemotePrompts.pending.first { it.isNotEmpty() }.single() }
                 assertEquals(trust, prompt is RemotePrompt.TrustHostKey)
-                t.close()
-                RemotePrompts.answer(prompt.id, if (trust) PromptAnswer.Accept else PromptAnswer.Text("late", true))
+                val closer = async(Dispatchers.IO) { t.close() }
+                try {
+                    assertTrue(closing.await(5, TimeUnit.SECONDS))
+                    RemotePrompts.answer(prompt.id, if (trust) PromptAnswer.Accept else PromptAnswer.Text("late", true))
+                } finally {
+                    answered.countDown()
+                }
                 withTimeout(5000) {
+                    closer.await()
                     assertTrue(worker.await().isFailure)
                     RemotePrompts.pending.first { it.isEmpty() }
                 }

@@ -17,6 +17,8 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.InputStream
 import java.util.Base64
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.spec.GCMParameterSpec
@@ -191,14 +193,64 @@ class ConnectionSafetyTest {
         val saved = Secrets("password", "private key", "passphrase")
         s.save(profile, saved)
         val scope = RemoteCancellation()
+        val login = InteractiveCredentials(s).forAttempt()
         scope.run {
+            assertEquals(saved.password, login.password(profile, false))
             scope.cancel()
             assertThrows(java.util.concurrent.CancellationException::class.java) {
-                InteractiveCredentials(s).rejected(profile, password = true, privateKey = true, passphrase = true)
+                login.rejected(profile, password = true, privateKey = true, passphrase = true)
             }
         }
         assertEquals(saved, s.secrets(profile.id))
         assertEquals(saved, store().secrets(profile.id))
+    }
+
+    @Test fun cancellationWhilePreparingARevisionCheckedCommitKeepsMemoryAndDisk() = runBlocking {
+        for (reject in listOf(true, false)) {
+            val preparing = CountDownLatch(1)
+            val resume = CountDownLatch(1)
+            var armed = false
+            val paused = object : SecretCipher by cipher {
+                override fun decrypt(blob: ByteArray, aad: ByteArray?): ByteArray {
+                    if (armed) {
+                        preparing.countDown()
+                        check(resume.await(5, TimeUnit.SECONDS))
+                    }
+                    return cipher.decrypt(blob, aad)
+                }
+            }
+            val saved = Secrets("original", "private key")
+            store().save(profile, saved)
+            val s = ConnectionStore(folder.root, folder.root, paused)
+            val scope = RemoteCancellation()
+            val before = file.readBytes()
+            val login = InteractiveCredentials(s).forAttempt()
+            assertEquals("original", login.password(profile, false))
+            if (!reject) withTimeout(5000) {
+                val reply = async(Dispatchers.IO) { login.password(profile, true) }
+                RemotePrompts.answer(RemotePrompts.pending.first { it.isNotEmpty() }.single().id,
+                    PromptAnswer.Text("replacement", save = true))
+                assertEquals("replacement", reply.await())
+            }
+            armed = true
+            val worker = async(Dispatchers.IO) {
+                runCatching {
+                    scope.run {
+                        if (reject) login.rejected(profile, password = true) else login.authenticated(profile)
+                    }
+                }.exceptionOrNull()
+            }
+            try {
+                assertTrue(preparing.await(5, TimeUnit.SECONDS))
+                scope.cancel()
+            } finally {
+                resume.countDown()
+            }
+            assertTrue(worker.await() is java.util.concurrent.CancellationException)
+            assertArrayEquals(before, file.readBytes())
+            assertEquals(saved, s.secrets(profile.id))
+            assertEquals(saved, store().secrets(profile.id))
+        }
     }
 
     @Test fun failedEncryptionOrRenameLeavesPreviousSnapshotAndSessionCache() {

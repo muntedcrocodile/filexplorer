@@ -28,10 +28,19 @@ suspend fun <T> withRemoteCancellation(block: suspend () -> T): T {
     }
 }
 
-internal class RemoteCancellation {
+internal class RemoteCancellation(private val fence: Any = Any()) {
     companion object {
         val local = ThreadLocal<RemoteCancellation>()
         val current: RemoteCancellation? get() = local.get()
+
+        /** The final store change and cancellation must have one observable order. */
+        fun commit(change: () -> Unit) {
+            val scope = current ?: return change()
+            synchronized(scope.fence) {
+                scope.check()
+                change()
+            }
+        }
     }
 
     private val actions = mutableSetOf<() -> Unit>()
@@ -42,10 +51,10 @@ internal class RemoteCancellation {
     }
 
     fun onCancel(action: () -> Unit): Closeable {
-        synchronized(actions) {
+        synchronized(fence) {
             if (!cancelled) {
                 actions.add(action)
-                return Closeable { synchronized(actions) { actions.remove(action) } }
+                return Closeable { synchronized(fence) { actions.remove(action) } }
             }
         }
         action()
@@ -53,7 +62,7 @@ internal class RemoteCancellation {
     }
 
     fun cancel() {
-        val callbacks = synchronized(actions) {
+        val callbacks = synchronized(fence) {
             cancelled = true
             actions.toList().also { actions.clear() }
         }

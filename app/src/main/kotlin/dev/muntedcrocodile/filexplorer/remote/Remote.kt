@@ -190,11 +190,13 @@ object Remote {
             try {
                 s.allocatePTY(SshShellTransport.TERM, 80, 24, 0, 0, emptyMap())
             } catch (e: ConnectionException) {
+                Ssh.checkShellRefusal(e, client.isConnected && client.transport.isRunning)
                 return false to "the server refused the terminal request"
             }
             try {
                 s.startShell()
             } catch (e: ConnectionException) {
+                Ssh.checkShellRefusal(e, client.isConnected && client.transport.isRunning)
                 return false to "the server refused to start a shell"
             }
             return true to ""

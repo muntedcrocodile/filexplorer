@@ -17,6 +17,7 @@ import net.schmizz.sshj.transport.TransportException
 import net.schmizz.sshj.transport.verification.HostKeyVerifier
 import net.schmizz.sshj.userauth.UserAuthException
 import net.schmizz.sshj.userauth.method.AuthKeyboardInteractive
+import net.schmizz.sshj.userauth.method.AuthNone
 import net.schmizz.sshj.userauth.method.AuthPassword
 import net.schmizz.sshj.userauth.method.PasswordResponseProvider
 import net.schmizz.sshj.userauth.password.PasswordFinder
@@ -33,6 +34,7 @@ import java.security.PublicKey
 import java.security.Security
 import java.util.Base64
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.SocketFactory
 
 /** SSH connection set-up shared by the SFTP backend and the SSH terminal. */
@@ -106,7 +108,7 @@ object Ssh {
         setMACFactories(getMACFactories().filter { it.name.startsWith("hmac-sha2-") })
     }
 
-    internal fun checkAuthTransport(error: UserAuthException, connected: Boolean) {
+    internal fun checkAuthTransport(error: Throwable, connected: Boolean) {
         RemoteCancellation.current?.check()
         if (!connected || generateSequence<Throwable>(error) { it.cause }.any {
                 it is TransportException || it is ConnectionException || it is SocketException ||
@@ -114,6 +116,69 @@ object Ssh {
             }) {
             throw FsException(FsError.IO, "The connection failed during sign-in. Try again.", error)
         }
+    }
+
+    internal fun checkShellRefusal(error: ConnectionException, connected: Boolean) {
+        // SSHJ 0.50 reports SSH_MSG_CHANNEL_FAILURE as a bare "Request failed".
+        // Wrapped errors, timeouts and closed channels do not establish shell policy.
+        if (!connected || error.cause != null || error.message != "Request failed") {
+            throw FsException(FsError.DISCONNECTED, "The terminal connection was lost.", error)
+        }
+    }
+
+    private fun anotherFactor(): Nothing = throw FsException(FsError.AUTH,
+        "The server needs another sign-in factor that FileXplorer does not support")
+
+    internal interface PasswordAuth {
+        val connected: Boolean
+        val partial: Boolean
+        val allowed: Collection<String>
+        fun authenticate(method: String, secret: () -> String)
+    }
+
+    // SSHJ retains only the last exception in a multi-method auth call. Inspect the
+    // reply to each method before trying the next, including the initial method list.
+    internal fun passwordLogin(conn: Connection, login: RemoteCredentials, auth: PasswordAuth) {
+        fun attempt(method: String, secret: () -> String): Boolean {
+            RemoteCancellation.current?.check()
+            try {
+                auth.authenticate(method, secret)
+                return true
+            } catch (e: IOException) {
+                checkAuthTransport(e, auth.connected)
+                if (auth.partial) anotherFactor()
+                // SSHJ wraps method errors as the cause. Only a plain failure reply
+                // (authenticate returned false) is evidence of server rejection.
+                if (e !is UserAuthException || e.cause != null) {
+                    throw FsException(FsError.IO, "The connection failed during sign-in. Try again.", e)
+                }
+                return false
+            }
+        }
+
+        // Discover supported methods without sending a password. This distinguishes
+        // keyboard-only servers from a change of methods after accepting a factor.
+        if (attempt("none") { error("No password for method discovery") }) {
+            throw FsException(FsError.AUTH, "The server did not require a password for this account.")
+        }
+        val methods = listOf("password", "keyboard-interactive")
+        repeat(3) { retry ->
+            if (methods.none { it in auth.allowed }) anotherFactor()
+            val pw = login.password(conn, retry > 0)
+            var rejected = false
+            for (method in methods) {
+                if (method !in auth.allowed) continue
+                val submitted = AtomicBoolean()
+                if (attempt(method) { submitted.set(true); pw }) return
+                if (submitted.get()) {
+                    if (method !in auth.allowed) anotherFactor()
+                    rejected = true
+                }
+            }
+            if (!rejected) anotherFactor()
+            login.rejected(conn, password = true)
+        }
+        throw FsException(FsError.AUTH, "The server did not accept the user name or password.")
     }
 
     /** Opens, verifies and authenticates an SSH connection. Throws [FsException] with a plain-language reason. */
@@ -148,20 +213,20 @@ object Ssh {
         val client = open()
         try {
             when (conn.sftpAuth) {
-                SftpAuth.PASSWORD -> {
-                    var attempt = 0
-                    while (true) {
-                        val pw = login.password(conn, retry = attempt > 0)
-                        try {
-                            client.auth(conn.username, AuthPassword(finder { pw }), AuthKeyboardInteractive(PasswordResponseProvider(finder { pw })))
-                            break
-                        } catch (e: UserAuthException) {
-                            checkAuthTransport(e, client.isConnected)
-                            login.rejected(conn, password = true)
-                            if (++attempt >= 3) throw FsException(FsError.AUTH, "The server did not accept the user name or password.", e)
+                SftpAuth.PASSWORD -> passwordLogin(conn, login, object : PasswordAuth {
+                    override val connected get() = client.isConnected && client.transport.isRunning
+                    override val partial get() = client.userAuth.hadPartialSuccess()
+                    override val allowed get() = client.userAuth.allowedMethods
+                    override fun authenticate(method: String, secret: () -> String) {
+                        val request = when (method) {
+                            "none" -> AuthNone()
+                            "password" -> AuthPassword(finder(secret))
+                            "keyboard-interactive" -> AuthKeyboardInteractive(PasswordResponseProvider(finder(secret)))
+                            else -> error("Unknown SSH method")
                         }
+                        client.auth(conn.username, request)
                     }
-                }
+                })
                 SftpAuth.KEY -> {
                     var keyText = login.privateKey(conn, retry = false)
                     var attempt = 0
@@ -191,6 +256,7 @@ object Ssh {
                             break
                         } catch (e: UserAuthException) {
                             checkAuthTransport(e, client.isConnected)
+                            if (client.userAuth.hadPartialSuccess()) anotherFactor()
                             throw FsException(FsError.AUTH, "The server did not accept this key for user ${conn.username}.", e)
                         }
                     }

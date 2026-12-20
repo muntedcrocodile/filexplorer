@@ -29,7 +29,7 @@ class SshShellTransport(
     @Volatile private var input: OutputStream? = null
     private val exited = AtomicBoolean()
     private val fence = Any()
-    private val setup = RemoteCancellation()
+    private val setup = RemoteCancellation(fence)
     private val sockets = RemoteSockets()
     private var started = false
     private var closing = false
@@ -74,14 +74,14 @@ class SshShellTransport(
             try {
                 s.allocatePTY(TERM, cols.coerceAtLeast(1), rows.coerceAtLeast(1), 0, 0, emptyMap())
             } catch (e: ConnectionException) {
-                Remote.recordShell(connectionId, false)
+                recordRefusal(e, c.isConnected && c.transport.isRunning)
                 throw FsException(FsError.UNSUPPORTED, "The server does not allow an interactive terminal for this account (it refused the terminal request).", e)
             }
             val cmd = command(conn, startPath)
             val ch = try {
                 if (cmd == null) s.startShell() else s.exec(cmd)
             } catch (e: ConnectionException) {
-                Remote.recordShell(connectionId, false)
+                recordRefusal(e, c.isConnected && c.transport.isRunning)
                 throw FsException(FsError.UNSUPPORTED, "The server does not allow a shell for this account (it refused to start one).", e)
             }
             publish(ch, { it.close() }) {
@@ -96,6 +96,12 @@ class SshShellTransport(
             if (e is FsException) throw e
             throw Ssh.networkError(conn, e)
         }
+    }
+
+    internal fun recordRefusal(error: ConnectionException, connected: Boolean) = synchronized(fence) {
+        ensureOpen()
+        Ssh.checkShellRefusal(error, connected)
+        Remote.recordShell(connectionId, false)
     }
 
     private fun ensureOpen() {
@@ -161,6 +167,7 @@ class SshShellTransport(
         val resources = synchronized(fence) {
             if (closing) return
             closing = true
+            setup.cancel()
             input = null
             Triple(channel, session, client).also {
                 channel = null
@@ -168,7 +175,6 @@ class SshShellTransport(
                 client = null
             }
         }
-        setup.cancel()
         sockets.close()
         runCatching { resources.first?.close() }
         runCatching { resources.second?.close() }
