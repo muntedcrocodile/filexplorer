@@ -459,7 +459,11 @@ private class TransferRun(
     }
 
     private fun restoreLegacy(item: Item) {
-        if (outcomes.has(item.key) || item.source.type != EntryType.DIRECTORY || item.rel in legacyIssues) return
+        if (outcomes.has(item.key) || item.rel in legacyIssues) return
+        if (item.source.type != EntryType.DIRECTORY) {
+            if (move) item.record(Outcome.SKIPPED, "Source kept. A copy from before the update cannot be confirmed.")
+            return
+        }
         val old = state.optJSONObject("legacyOutcomes")?.optString(item.rel)
         if (!old.isNullOrEmpty() && old != Outcome.DONE.name) return
         val name = state.optJSONObject("renamed")?.optString(item.rel)?.takeIf { it.isNotEmpty() } ?: item.source.name
@@ -545,7 +549,7 @@ private class TransferRun(
         if (!src.matches(item.fs.stat(src.location)))
             return item.record(Outcome.CHANGED, "Source changed before copying. Source kept.")
         // Only the local backend offers exclusive native moves with a reconcilable inode.
-        if ((phase.isEmpty() || phase == "moving") && move && item.parent == null && replace == null &&
+        if (legacy.isEmpty() && (phase.isEmpty() || phase == "moving") && move && item.parent == null && replace == null &&
             src.location is Location.Local && dir is Location.Local && src.inode != null && src.device != null &&
             fs === item.fs && fs.capabilities(dir).nativeMove) {
             item.phase("moving")

@@ -5,6 +5,10 @@ import dev.muntedcrocodile.filexplorer.archive.FakeJobContext
 import dev.muntedcrocodile.filexplorer.archive.TestEnv
 import dev.muntedcrocodile.filexplorer.archive.loc
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Listing
+import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
@@ -119,7 +123,9 @@ class TransferRecoveryTest {
 
         val skipped = ItemResult("folder", ItemOutcome.SKIPPED)
         val results = resume(move("file", "folder", "pending"), Snapshot(legacy, listOf(skipped)))
-        assertEquals(listOf(ItemOutcome.SKIPPED, ItemOutcome.DONE), results.map { it.outcome })
+        assertEquals(listOf("folder" to ItemOutcome.SKIPPED, "file" to ItemOutcome.SKIPPED, "pending" to ItemOutcome.DONE),
+            results.map { it.name to it.outcome })
+        assertTrue(results[1].message!!.startsWith("Source kept"))
         assertEquals("original", Files.readString(source.resolve("file")))
         assertEquals("keep", Files.readString(dest.resolve("file")))
         assertEquals("private", Files.readString(source.resolve("folder/child")))
@@ -151,7 +157,8 @@ class TransferRecoveryTest {
             .put("renamed", JSONObject().put("Photos", "Photos (1)"))
 
         val results = resume(move("Photos"), Snapshot(legacy))
-        assertEquals(ItemOutcome.DONE, results.single().outcome)
+        assertEquals(mapOf("Photos/old" to ItemOutcome.SKIPPED, "Photos/new" to ItemOutcome.DONE), results.associate { it.name to it.outcome })
+        assertEquals(2, results.size)
         assertEquals("pending", Files.readString(dest.resolve("Photos (1)/new")))
         assertFalse(Files.exists(dest.resolve("Photos/new")))
         assertFalse(Files.exists(source.resolve("Photos/new")))
@@ -188,6 +195,97 @@ class TransferRecoveryTest {
         val results = resume(spec, saved)
         assertEquals(saved.results, results)
         assertTrue(Files.exists(source.resolve("failed")))
+        assertFalse(Files.exists(dest.resolve("failed")))
+    }
+
+    @Test fun skipResultWithoutOutcomeKeepsSourceAndIsNotAskedAgain() {
+        Files.writeString(source.resolve("skipped"), "original")
+        Files.writeString(dest.resolve("skipped"), "keep")
+        val spec = move("skipped")
+        // Old workers could persist a result before writing the outcome.
+        val saved = Snapshot(JSONObject().put("outcomes", JSONObject()),
+            listOf(ItemResult("skipped", ItemOutcome.SKIPPED)))
+        assertEquals(ItemOutcome.SKIPPED, saved.results.single().outcome)
+        assertFalse(saved.state.getJSONObject("outcomes").has("skipped"))
+
+        resume(spec, saved) // Fails the test if the conflict is asked again.
+        assertEquals("original", Files.readString(source.resolve("skipped")))
+        assertEquals("keep", Files.readString(dest.resolve("skipped")))
+    }
+
+    @Test fun damagedOutcomesStopRecoveryAndKeepSources() {
+        Files.writeString(source.resolve("file"), "original")
+        val damaged = JSONObject().put("outcomes", JSONArray())
+        val error = assertThrows(FsException::class.java) { resume(move("file"), Snapshot(damaged)) }
+        assertEquals(FsError.INVALID, error.error)
+        assertEquals("original", Files.readString(source.resolve("file")))
+        assertFalse(Files.exists(dest.resolve("file")))
+        val damagedLegacy = JSONObject().put("done", JSONObject())
+        assertThrows(FsException::class.java) { resume(move("file"), Snapshot(damagedLegacy)) }
+        assertEquals("original", Files.readString(source.resolve("file")))
+    }
+
+    @Test fun doneFolderWithRetainedChildIsKeptEvenWhenItsListingLooksEmpty() {
+        val folder = Files.createDirectories(root.resolve("partial-src/folder"))
+        Files.writeString(folder.resolve("a"), "copied")
+        Files.writeString(folder.resolve("b"), "skip me")
+        Files.createDirectory(dest.resolve("folder"))
+        Files.writeString(dest.resolve("folder").resolve("b"), "existing")
+        val partialFs = PartialListing(root)
+        FileSystems.register(partialFs)
+        val spec = JSONObject().put("sources", JSONArray(listOf(folder.loc().toJson())))
+            .put("dest", dest.loc().toJson()).put("move", true).put("verify", true)
+        val ctx = FakeJobContext { _, name -> ConflictDecision(if (name == "b") ConflictChoice.SKIP else ConflictChoice.REPLACE) }
+        partialFs.partial = false
+        val armed = object : JobContext by ctx {
+            override fun commit(result: ItemResult, vararg paths: List<String>) {
+                ctx.commit(result)
+                if (result.name == "folder/b") partialFs.partial = true
+            }
+        }
+        try { runBlocking { TransferJob.run(spec, armed) } } finally { partialFs.partial = false }
+        assertEquals("skip me", Files.readString(folder.resolve("b")))
+        assertTrue(Files.isDirectory(folder))
+    }
+
+    @Test fun incompleteEmptyListingNeverAuthorisesFolderDeletion() {
+        val folder = Files.createDirectories(root.resolve("partial-src/folder"))
+        Files.writeString(folder.resolve("a"), "copied")
+        val partialFs = PartialListing(root)
+        FileSystems.register(partialFs)
+        val spec = JSONObject().put("sources", JSONArray(listOf(folder.loc().toJson())))
+            .put("dest", dest.loc().toJson()).put("move", true).put("verify", true)
+        val ctx = FakeJobContext()
+        partialFs.partial = false
+        val armed = object : JobContext by ctx {
+            override fun commit(result: ItemResult, vararg paths: List<String>) {
+                ctx.commit(result)
+                if (result.name == "folder/a") { Files.writeString(folder.resolve("late"), "new"); partialFs.partial = true }
+            }
+        }
+        try { runBlocking { TransferJob.run(spec, armed) } } finally { partialFs.partial = false }
+        assertEquals("new", Files.readString(folder.resolve("late")))
+        assertEquals("copied", Files.readString(dest.resolve("folder/a")))
+        assertTrue(ctx.results.any { it.name == "folder" && it.outcome == ItemOutcome.FAILED })
+    }
+
+    /** A provider-like source whose listings can turn incomplete and whose folder delete is recursive (as SAF). */
+    private class PartialListing(root: java.nio.file.Path) : TransferTestFs(root) {
+        var partial = false
+        override fun list(dir: Location): Listing =
+            if (partial) super.list(dir).copy(entries = emptyList(), complete = false) else super.list(dir)
+        override fun delete(location: Location) {
+            val file = java.io.File((location as Location.Local).path)
+            if (file.isDirectory) file.deleteRecursively() else super.delete(location)
+        }
+    }
+
+    @Test fun failureWithoutOutcomeStillDecidesLegacyItem() {
+        Files.writeString(source.resolve("failed"), "blocked")
+        val results = listOf(ItemResult("failed", ItemOutcome.FAILED))
+        val saved = Snapshot(JSONObject().put("outcomes", JSONObject()), results)
+        assertEquals(results, resume(move("failed"), saved))
+        assertEquals("blocked", Files.readString(source.resolve("failed")))
         assertFalse(Files.exists(dest.resolve("failed")))
     }
 
