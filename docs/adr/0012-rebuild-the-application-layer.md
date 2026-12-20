@@ -6,7 +6,7 @@ Date: 2026-11-14
 
 The first implementation grew a large "custody/evidence" architecture in which every
 read and mutation had to be admitted through identity and durability proofs. Device
-testing on 2026-11-14 ([triage report](../research/device-triage-20261114/REPORT.md)) showed the
+testing on 2026-11-14 ([triage report](../acceptance/device-triage-103601-old-app.md)) showed the
 result was unusable: local paths were refused outright, copy/rename/delete/create/
 save/checksum all failed behind unmet evidence gates, archives failed to open, the
 terminal was never connected, and the interface exposed internal jargon.
