@@ -96,7 +96,7 @@ fun SshTerminalPane(tabId: String, location: Location.Remote, modifier: Modifier
     val error by session.error.collectAsState()
     val exit by session.exitCode.collectAsState()
     Column(modifier.background(Fx.bg).imePadding()) {
-        Text("SSH ${location.label} · requested ${session.startPath} · not synchronised with the explorer",
+        Text("SSH ${location.label} · Start folder: ${session.startPath} · not synchronised with the explorer",
             color = Fx.muted, fontSize = 10.sp, maxLines = 1,
             modifier = Modifier.fillMaxWidth().background(Fx.panel2).padding(horizontal = 8.dp, vertical = 3.dp))
         error?.let { Text(it, color = Fx.danger, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)) }

@@ -36,21 +36,40 @@ class SshShellTransport(
     companion object {
         const val TERM = "xterm-256color"
 
-        /** A relative operand must bypass CDPATH and the special "cd -" even when quoted. */
+        /**
+         * sshd passes exec to the account shell. Use only single-quoted fixed syntax and
+         * octal byte escapes there (also literal in fish and csh), then decode with /bin/sh.
+         * The trailing dot preserves trailing newlines across command substitution.
+         * ADR-0010 helper deferred by PM decision (TD scope); see issue #3.
+         */
         fun command(conn: Connection, startPath: String?): String? {
             val dir = startPath?.takeIf { it.isNotEmpty() }
-            val tmux = conn.tmuxSession.takeIf { it.isNotBlank() }
-            require(dir?.contains('\u0000') != true && tmux?.contains('\u0000') != true) { "Invalid SSH start command" }
+            val tmux = conn.tmuxSession.takeIf { it.isNotEmpty() }
+            require(dir?.contains('\u0000') != true) { "Invalid SSH start folder" }
+            // Stored profiles may bypass the editor. tmux interprets formats and target separators.
+            require(tmux == null || tmux.all { it.isLetterOrDigit() || it == '-' || it == '_' }) {
+                "Use only letters, digits, underscores or hyphens in a tmux session name."
+            }
             if (dir == null && tmux == null) return null
-            return buildString {
+            val script = buildString {
                 if (dir != null) {
-                    val path = if (dir.startsWith('/')) dir else "./$dir"
-                    append("cd -- ").append(RemotePaths.shellQuote(path)).append(" && ")
+                    append("d=\$(printf \"%b.\" \"\$1\") && cd -- \"\${d%.}\" && shift && ")
                 }
-                // A new tmux session inherits the client's working directory. Passing the path
-                // through -c would also subject it to tmux format expansion.
-                if (tmux != null) append("exec tmux new-session -A -s ").append(RemotePaths.shellQuote(tmux))
+                if (tmux != null) append("exec tmux new-session -A -s \"\$1\"")
                 else append("exec \"\${SHELL:-/bin/sh}\" -l")
+            }
+            return buildString {
+                append("/bin/sh -c '").append(script).append("' filexplorer")
+                if (dir != null) {
+                    // Bypass CDPATH and the special "cd -" for relative paths.
+                    val path = if (dir.startsWith('/')) dir else "./$dir"
+                    append(" '")
+                    for (byte in path.toByteArray()) {
+                        append("\\0").append((byte.toInt() and 255).toString(8).padStart(3, '0'))
+                    }
+                    append("'")
+                }
+                if (tmux != null) append(" '").append(tmux).append("'")
             }
         }
     }

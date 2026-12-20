@@ -208,7 +208,7 @@ class SshTerminalTest {
         t.resize(100, 30)
         t.start(80, 24, { _, _ -> }, ::exit)
         exited.expect()
-        assertEquals("cd -- '/data' && exec tmux new-session -A -s 'work'", client.command)
+        assertEquals(SshShellTransport.command(conn.copy(tmuxSession = "work"), "/data"), client.command)
         assertEquals(listOf(100 to 30), windows)
         assertEquals(listOf(7), exits)
     }
@@ -281,22 +281,42 @@ class SshTerminalTest {
         assertEquals(0, client.input.size())
     }
 
-    @Test fun posixShellRoundTripsHostileDirectoriesAndFailsClosed() {
+    @Test fun invalidStoredTmuxNamesFailBeforeConnection() {
+        for (name in listOf("a.b", "a:b", "#{user}", "#(false)", " ", "a\nb", "a'b", "a/b", "x\u0000")) {
+            assertThrows(IllegalArgumentException::class.java) {
+                SshShellTransport.command(conn.copy(tmuxSession = name), "/data")
+            }
+        }
+    }
+
+    @Test fun loginShellRoundTripsHostileDirectoriesAndFailsClosed() {
         val root = temp.root
         val probe = File(root, "probe").apply {
             writeText("#!/bin/sh\npwd -P\n")
             check(setExecutable(true))
         }
-        File(root, "tmux").apply { writeText(probe.readText()); check(setExecutable(true)) }
-        fun run(path: String, tmux: String): Pair<Int, String> {
+        File(root, "tmux").apply {
+            writeText("#!/bin/sh\n[ \"\$#\" = 4 ] && [ \"\$*\" = 'new-session -A -s work' ] && pwd -P\n")
+            check(setExecutable(true))
+        }
+        fun run(path: String, tmux: String, login: String = "/bin/sh"): Pair<Int, String> {
             val cmd = SshShellTransport.command(conn.copy(tmuxSession = tmux), path)!!
-            val process = ProcessBuilder("/bin/sh", "-c", cmd).directory(root).redirectErrorStream(true).apply {
+            val process = ProcessBuilder(when (login) {
+                "/usr/bin/fish" -> listOf(login, "--no-config", "-c", cmd)
+                "/bin/csh", "/usr/bin/tcsh" -> listOf(login, "-f", "-c", cmd)
+                else -> listOf(login, "-c", cmd)
+            }).directory(root).redirectErrorStream(true).apply {
                 environment()["SHELL"] = probe.absolutePath
                 environment()["PATH"] = "${root.absolutePath}:/bin:/usr/bin"
                 environment()["CDPATH"] = "/"
             }.start()
-            assertTrue(process.waitFor(5, TimeUnit.SECONDS))
-            return process.exitValue() to process.inputStream.bufferedReader().readText()
+            try {
+                assertTrue(process.waitFor(5, TimeUnit.SECONDS))
+                return process.exitValue() to process.inputStream.bufferedReader().use { it.readText() }
+            } finally {
+                if (process.isAlive) process.destroyForcibly()
+                process.waitFor()
+            }
         }
         for (name in listOf("-", "-P", "--", " ", "quote' and \"", "a\nb\n", "雪", "a; false", "\$(false)", "`false`", "*?[]", "\\", "#{foo}")) {
             val folder = File(root, name)
@@ -306,6 +326,11 @@ class SshTerminalTest {
                     assertEquals(0 to folder.canonicalPath + "\n", run(path, tmux))
                 }
             }
+        }
+        val tricky = "x\\' \" \$(false) !雪\n"
+        assertTrue(File(root, tricky).mkdir())
+        for (login in listOf("/usr/bin/fish", "/bin/csh", "/usr/bin/tcsh").filter { File(it).canExecute() }) {
+            assertEquals(login, 0 to File(root, tricky).canonicalPath + "\n", run(tricky, "work", login))
         }
         for (tmux in listOf("", "work")) {
             val (status, output) = run("missing", tmux)
