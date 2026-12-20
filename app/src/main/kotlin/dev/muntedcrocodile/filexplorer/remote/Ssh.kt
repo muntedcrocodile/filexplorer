@@ -88,6 +88,17 @@ object Ssh {
         override fun shouldRetry(resource: Resource<*>?) = false
     }
 
+    /** Only an ordinary server rejection (no nested method failure) may invalidate the password. */
+    internal fun checkPasswordRejection(error: UserAuthException, connected: Boolean) {
+        if (connected && !Thread.currentThread().isInterrupted) {
+            val method = error.cause ?: return
+            if (method is UserAuthException && method.cause == null) {
+                throw FsException(FsError.AUTH, "The server requested an unsupported password sign-in step.", error)
+            }
+        }
+        throw FsException(FsError.DISCONNECTED, "The SSH connection was interrupted during sign-in.", error)
+    }
+
     /** Opens, verifies and authenticates an SSH connection. Throws [FsException] with a plain-language reason. */
     fun connect(conn: Connection, creds: RemoteCredentials, socketFactory: SocketFactory? = null): SSHClient {
         ensureCrypto()
@@ -128,11 +139,7 @@ object Ssh {
                             client.auth(conn.username, AuthPassword(finder { pw }), AuthKeyboardInteractive(PasswordResponseProvider(finder { pw })))
                             break
                         } catch (e: UserAuthException) {
-                            // SSHJ wraps exceptions from an auth method in an exhaustion error.
-                            // A normal server rejection returns false and has no nested cause.
-                            if (e.cause != null || !client.isConnected || client.socket.isClosed || Thread.currentThread().isInterrupted) {
-                                throw FsException(FsError.DISCONNECTED, "The SSH connection was interrupted during sign-in.", e)
-                            }
+                            checkPasswordRejection(e, client.isConnected && !client.socket.isClosed)
                             creds.rejected(conn, password = true)
                             if (++attempt >= 3) throw FsException(FsError.AUTH, "The server did not accept the user name or password.", e)
                             if (!client.isConnected) { runCatching { client.disconnect() }; client = open() }

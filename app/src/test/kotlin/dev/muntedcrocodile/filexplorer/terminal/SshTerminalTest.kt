@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.terminal
 
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.remote.Connection
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.RemoteCredentials
@@ -16,6 +18,9 @@ import net.schmizz.sshj.common.SSHPacket
 import net.schmizz.sshj.connection.channel.direct.Session
 import net.schmizz.sshj.transport.Transport
 import net.schmizz.sshj.transport.TransportException
+import net.schmizz.sshj.userauth.UserAuthException
+import net.schmizz.sshj.userauth.method.AuthPassword
+import net.schmizz.sshj.userauth.password.PasswordUtils
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -103,6 +108,20 @@ class SshTerminalTest {
                 }
             } as Session
         }
+    }
+
+    @Test fun passwordChangeRequestIsAnAuthErrorAndNeverARejectedPassword() {
+        val method = AuthPassword(PasswordUtils.createOneOff(charArrayOf()))
+        val changeRequest = assertThrows(UserAuthException::class.java) {
+            method.handle(Message.USERAUTH_60, SSHPacket())
+        }
+        fun classify(cause: Throwable, connected: Boolean) = assertThrows(FsException::class.java) {
+            Ssh.checkPasswordRejection(UserAuthException("Exhausted available authentication methods", cause), connected)
+        }.error
+        assertEquals(FsError.AUTH, classify(changeRequest, connected = true))
+        assertEquals(FsError.DISCONNECTED, classify(changeRequest, connected = false))
+        assertEquals(FsError.DISCONNECTED, classify(UserAuthException(TransportException("Lost connection")), connected = true))
+        Ssh.checkPasswordRejection(UserAuthException("Exhausted available authentication methods"), connected = true)
     }
 
     @Test fun closeDuringConnectDisposesLateClientAndDropsPendingInput() {
