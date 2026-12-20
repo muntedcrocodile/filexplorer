@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.jobs
+
+import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.Location
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+
+class JobQueueTest {
+    @get:Rule val temp = TemporaryFolder()
+    private val owner = Executors.newSingleThreadExecutor()
+    private val starts = Channel<ForegroundSession>(Channel.UNLIMITED)
+    private val stops = Channel<ForegroundSession>(Channel.UNLIMITED)
+    private val foreground = object : JobForeground {
+        override fun start(session: ForegroundSession) { starts.trySend(session) }
+        override fun stop(session: ForegroundSession) { stops.trySend(session) }
+    }
+
+    @After fun shutdown() { owner.shutdown() }
+
+    private fun queue(runJob: suspend (JobContext) -> Unit): JobQueue {
+        val caller = Thread.currentThread()
+        val kind = object : JobKind {
+            override val kind = "test"
+            override suspend fun run(spec: JSONObject, ctx: JobContext) = runJob(ctx)
+        }
+        return JobQueue({
+            check(Thread.currentThread() !== caller)
+            JobJournal(temp.root)
+        }, mapOf("test" to kind), foreground, { error("No Android context") }, owner).also { it.start() }
+    }
+
+    private fun JobQueue.submit() = submit("test", "Job", JSONObject())
+    private suspend fun JobQueue.await(id: String, status: JobStatus): JobSnapshot =
+        jobs.first { list -> list.any { it.id == id && it.status == status } }.single { it.id == id }
+
+    private fun disk(id: String) = JobRecord.decode(File(temp.root, "$id.json"))
+
+    @Test fun cancelQueuedJobIsDurableAndNeverRunsAfterRestart() = runBlocking {
+        withTimeout(30000) {
+            val ran = AtomicInteger()
+            val q = queue { ran.incrementAndGet(); awaitCancellation() }
+            val first = q.submit()
+            val second = q.submit()
+            val third = q.submit()
+            starts.receive().promoted()
+            q.await(second, JobStatus.RUNNING)
+            q.await(third, JobStatus.QUEUED)
+            q.cancel(third)
+            q.await(third, JobStatus.CANCELLED)
+            assertEquals(JobStatus.CANCELLED, disk(third).snapshot.status)
+            q.cancel(first)
+            q.cancel(second)
+            stops.receive()
+            val restarted = queue { ran.incrementAndGet() }
+            restarted.await(third, JobStatus.CANCELLED)
+            assertTrue(starts.tryReceive().isFailure)
+            assertTrue(ran.get() <= 2)
+            restarted.remove(third)
+            restarted.jobs.first { jobs -> jobs.none { it.id == third } }
+            assertFalse(File(temp.root, "$third.json").exists())
+        }
+    }
+
+    @Test fun cancelDuringPromotionIgnoresLateCallback() = runBlocking {
+        withTimeout(30000) {
+            val q = queue { error("Must never run") }
+            val id = q.submit()
+            val old = starts.receive()
+            q.cancel(id)
+            assertEquals(old, stops.receive())
+            val next = q.submit()
+            val pending = starts.receive()
+            old.promoted()
+            pending.unavailable("Refused")
+            q.await(next, JobStatus.PAUSED)
+            assertEquals(JobStatus.CANCELLED, disk(id).snapshot.status)
+            assertEquals(JobStatus.PAUSED, disk(next).snapshot.status)
+        }
+    }
+
+    @Test fun timeoutPausesAndExplicitResumeRequiresFreshPromotion() = runBlocking {
+        withTimeout(30000) {
+            val ready = CompletableDeferred<Unit>()
+            val q = queue { ctx ->
+                if (!ctx.recovered) {
+                    ctx.state.put("item", 7)
+                    ctx.saveState()
+                    ready.complete(Unit)
+                    awaitCancellation()
+                }
+                check(ctx.state.getInt("item") == 7)
+            }
+            val id = q.submit()
+            val session = starts.receive()
+            session.promoted()
+            ready.await()
+            session.unavailable("Timeout")
+            assertEquals("Timeout", q.await(id, JobStatus.PAUSED).current)
+            assertEquals(JobStatus.PAUSED, disk(id).snapshot.status)
+            q.resume(id)
+            val replacement = starts.receive()
+            q.await(id, JobStatus.QUEUED)
+            replacement.promoted()
+            q.await(id, JobStatus.COMPLETED)
+            assertEquals(replacement, stops.receive())
+        }
+    }
+
+    @Test fun pausedAndWaitingJobsFreeBothSlotsAndStopService() = runBlocking {
+        withTimeout(30000) {
+            val firstEntered = CompletableDeferred<Unit>()
+            val proceed = CompletableDeferred<Unit>()
+            val sequence = AtomicInteger()
+            val q = queue { ctx ->
+                when (sequence.incrementAndGet()) {
+                    1 -> {
+                        firstEntered.complete(Unit)
+                        proceed.await()
+                        ctx.checkpoint()
+                    }
+                    2 -> ctx.resolveConflict(Entry(Location.Local("/file"), "file", EntryType.FILE), "file", null)
+                }
+            }
+            val paused = q.submit()
+            val original = starts.receive()
+            original.promoted()
+            firstEntered.await()
+            val waiting = q.submit()
+            val question = q.await(waiting, JobStatus.WAITING).question!!
+            q.pause(paused)
+            q.await(paused, JobStatus.PAUSED)
+            proceed.complete(Unit)
+            assertEquals(original, stops.receive())
+            val a = q.submit()
+            val b = q.submit()
+            starts.receive().promoted()
+            q.await(a, JobStatus.COMPLETED)
+            q.await(b, JobStatus.COMPLETED)
+            stops.receive()
+            question.answer.complete(ConflictDecision(ConflictChoice.SKIP))
+            starts.receive().promoted()
+            q.await(waiting, JobStatus.COMPLETED)
+            stops.receive()
+            q.resume(paused)
+            starts.receive().promoted()
+            q.await(paused, JobStatus.COMPLETED)
+            stops.receive()
+            Unit
+        }
+    }
+
+    @Test fun finalProgressAndResultsAreKeptForShortJobs() = runBlocking {
+        withTimeout(30000) {
+            val q = queue { ctx ->
+                ctx.progress(0, 10, 0, 1, "file")
+                ctx.progress(10, 10, 1, 1, null)
+                ctx.result(ItemResult("file", ItemOutcome.DONE))
+            }
+            val id = q.submit()
+            starts.receive().promoted()
+            q.await(id, JobStatus.COMPLETED)
+            val saved = disk(id).snapshot
+            assertEquals(10L, saved.bytesDone)
+            assertEquals(1, saved.itemsDone)
+            assertEquals(ItemOutcome.DONE, saved.results.single().outcome)
+        }
+    }
+
+    @Test fun failedCheckpointStopsWorkerBeforeNextPhase() = runBlocking {
+        withTimeout(30000) {
+            val phase = AtomicInteger()
+            val q = queue { ctx ->
+                val target = File(temp.root, "${ctx.id}.json")
+                check(target.delete() && target.mkdir()) // force atomic replacement to fail
+                phase.incrementAndGet()
+                ctx.saveState()
+                phase.incrementAndGet()
+            }
+            val id = q.submit()
+            starts.receive().promoted()
+            assertTrue(q.await(id, JobStatus.FAILED).error!!.contains("checkpoint"))
+            stops.receive()
+            assertEquals(1, phase.get())
+            assertTrue(temp.root.listFiles()!!.none { it.extension in setOf("tmp", "json") })
+        }
+    }
+
+    @Test fun checkpointsAndPauseCommandsCannotPublishStaleNestedState() = runBlocking {
+        withTimeout(30000) {
+            val begin = CompletableDeferred<Unit>()
+            val done = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val q = queue { ctx ->
+                val items = JSONArray()
+                ctx.state.put("items", items)
+                begin.await()
+                repeat(50) {
+                    items.put(it)
+                    ctx.saveState()
+                }
+                done.complete(Unit)
+                release.await()
+                ctx.checkpoint()
+            }
+            val id = q.submit()
+            starts.receive().promoted()
+            q.await(id, JobStatus.RUNNING)
+            begin.complete(Unit)
+            repeat(12) { q.pause(id); q.resume(id) }
+            q.pause(id)
+            var previous = 0
+            while (!done.isCompleted) {
+                val items = disk(id).state.optJSONArray("items")
+                val count = items?.length() ?: 0
+                assertTrue(count >= previous)
+                repeat(count) { assertEquals(it, items!!.getInt(it)) }
+                previous = count
+                delay(1)
+            }
+            release.complete(Unit)
+            stops.receive()
+            assertEquals(JobStatus.PAUSED, disk(id).snapshot.status)
+            assertEquals(50, disk(id).state.getJSONArray("items").length())
+            q.cancel(id)
+            q.await(id, JobStatus.CANCELLED)
+            Unit
+        }
+    }
+}
