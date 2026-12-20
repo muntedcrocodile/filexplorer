@@ -5,7 +5,8 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
+import java.util.Timer
+import java.util.TimerTask
 
 /**
  * Archive passwords, kept in memory only (never written to disk or job records).
@@ -13,30 +14,69 @@ import java.util.concurrent.ConcurrentHashMap
  * so a job record can name its password without containing it.
  */
 object ArchivePasswords {
-    private val byContainer = ConcurrentHashMap<Location, CharArray>()
-    private val byRef = ConcurrentHashMap<String, CharArray>()
+    private val tabs = PasswordCache<Location>()
+    private val jobs = PasswordCache<String>()
 
-    fun set(container: Location, password: CharArray) { byContainer.put(container, password.copyOf())?.fill('\u0000') }
-    fun get(container: Location): CharArray? = byContainer[container]
-    fun forget(container: Location) { byContainer.remove(container)?.fill('\u0000') }
+    fun set(container: Location, password: CharArray, tabId: String? = null) {
+        tabs.put(container, password, tabId)
+        ArchiveFileSystem.invalidate(container)
+    }
+
+    internal fun get(container: Location) = tabs.borrow(container)
+    fun forget(container: Location) = tabs.remove(container)
+    fun closeTab(tabId: String) = tabs.release(tabId)
 
     /** Keeps [password] for a job and returns the reference to put in the job spec. */
     fun remember(password: CharArray): String {
         val ref = UUID.randomUUID().toString()
-        byRef[ref] = password.copyOf()
+        jobs.put(ref, password)
         return ref
     }
 
-    fun byRef(ref: String): CharArray? = byRef[ref]
-    fun forgetRef(ref: String) { byRef.remove(ref)?.fill('\u0000') }
-
-    fun clearAll() {
-        byContainer.values.forEach { it.fill('\u0000') }
-        byContainer.clear()
-        byRef.values.forEach { it.fill('\u0000') }
-        byRef.clear()
-    }
+    internal fun byRef(ref: String) = jobs.borrow(ref)
+    fun forgetRef(ref: String) = jobs.remove(ref)
+    fun clearAll() { tabs.clear(); jobs.clear() }
 }
+
+/** One credential per container or queued job, with a hard five-minute expiry.
+ * A running reader/job owns a private copy until its finally block.
+ */
+internal class PasswordCache<K>(private val lifetimeMs: Long = 300_000) {
+    private class Secret(val chars: CharArray, val owner: String?, val expiry: TimerTask, val start: Long)
+    private val values = HashMap<K, Secret>()
+
+    @Synchronized fun put(key: K, password: CharArray, owner: String? = null) {
+        remove(key)
+        val expiry = object : TimerTask() {
+            override fun run() = synchronized(this@PasswordCache) {
+                if (values[key]?.expiry === this) remove(key)
+            }
+        }
+        values[key] = Secret(password.copyOf(), owner, expiry, System.nanoTime())
+        timer.schedule(expiry, lifetimeMs)
+    }
+
+    @Synchronized fun borrow(key: K): CharArray? {
+        val value = values[key] ?: return null
+        if ((System.nanoTime() - value.start) / 1_000_000 < lifetimeMs) return value.chars.copyOf()
+        remove(key)
+        return null
+    }
+
+    @Synchronized fun remove(key: K) {
+        val value = values.remove(key) ?: return
+        value.expiry.cancel()
+        value.chars.fill('\u0000')
+    }
+
+    @Synchronized fun release(owner: String) = values.filterValues { it.owner == owner }.keys.forEach(::remove)
+    @Synchronized fun clear() = values.keys.toList().forEach(::remove)
+
+    companion object { private val timer = Timer("Archive credential expiry", true) }
+}
+
+internal inline fun <T> CharArray?.usePassword(block: (CharArray?) -> T): T =
+    try { block(this) } finally { this?.fill('\u0000') }
 
 /** Why an archive needs a password; attached as the cause of an [FsError.AUTH] exception. */
 class PasswordNeeded(val container: Location, val wrongPassword: Boolean) :
