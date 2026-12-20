@@ -12,7 +12,7 @@ exact startup file shipped in terminal/src/main/assets/filexplorer-terminal/zshr
 The Android binary cannot run here; this proves the shell-side protocol and the safe
 boundary behaviour, not Android execution.
 """
-import argparse, fcntl, os, queue, re, select, shutil, signal, sys, tempfile, termios, threading, time
+import argparse, fcntl, os, queue, re, select, shutil, signal, subprocess, sys, tempfile, termios, threading, time
 from pathlib import Path
 
 ZSHRC = Path(__file__).resolve().parents[1] / 'src/main/assets/filexplorer-terminal/zshrc'
@@ -37,20 +37,26 @@ class Shell:
         self.evt_r, evt_w = os.pipe()
         self.master, slave = os.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, b'\x18\x00\x50\x00\x00\x00\x00\x00')
-        pid = os.fork()
-        if pid == 0:
-            os.setsid()
-            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
-            for fd in (0, 1, 2):
-                os.dup2(slave, fd)
-            os.dup2(req_r, 100); os.dup2(evt_w, 101)
-            if sync:
-                os.dup2(100, 3, inheritable=True); os.dup2(101, 4, inheritable=True)
-            os.closerange(5 if sync else 3, 4096)
-            os.chdir(self.start)
-            os.execve(zsh, ['-zsh', '-i'], env)
+        # Use a fresh interpreter for the fd mapping, never Python code
+        # running after fork with locks inherited from reader threads.
+        setup = """
+import fcntl, os, sys, termios
+slave, requests, reports = map(int, sys.argv[1:])
+fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+for fd in (0, 1, 2):
+    os.dup2(slave, fd)
+if 'FILEXPLORER_SYNC' in os.environ:
+    os.dup2(requests, 100)
+    os.dup2(reports, 101)
+    os.dup2(100, 3)
+    os.dup2(101, 4)
+os.closerange(5 if 'FILEXPLORER_SYNC' in os.environ else 3, max(slave, requests, reports, 101) + 1)
+os.execve(os.environ['SHELL'], ['-zsh', '-i'], os.environ)
+"""
+        self.child = subprocess.Popen(
+            [sys.executable, '-I', '-c', setup, str(slave), str(req_r), str(evt_w)],
+            start_new_session=True, cwd=self.start, env=env, pass_fds=(slave, req_r, evt_w))
         os.close(slave); os.close(req_r); os.close(evt_w)
-        self.pid = pid
         self.output = b''
         self.lock = threading.Lock()
         self.events = queue.Queue()
@@ -153,19 +159,14 @@ class Shell:
             thread.join(1)
         os.close(self.master)
         os.close(self.evt_r)
-        for sig, grace in ((signal.SIGHUP, 0.5), (signal.SIGKILL, 2)):
-            try:
-                os.kill(self.pid, sig)
-            except ProcessLookupError:
-                pass
-            deadline = time.monotonic() + grace
-            while time.monotonic() < deadline:
-                pid, status = os.waitpid(self.pid, os.WNOHANG)
-                if pid:
-                    assert not any(t.is_alive() for t in self.readers), 'reader failed to stop'
-                    return status
-                time.sleep(0.01)
-        raise AssertionError(f'child {self.pid} did not exit after KILL')
+        self.child.send_signal(signal.SIGHUP)
+        try:
+            status = self.child.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            self.child.kill()
+            status = self.child.wait(timeout=2)
+        assert not any(t.is_alive() for t in self.readers), 'reader failed to stop'
+        return status
 
 
 def prompt_ready(sh):
@@ -357,7 +358,7 @@ def main():
         sh.type("/bin/sh -c 'ls /proc/$$/fd | tr \"\\n\" \" \"; echo; test -t 0 && test -t 1 && test -t 2 && echo TTY-OK'\r")
         line = sh.wait_output(rb'\r\n([0-9 ]+)\r\n', m).group(1).split()
         sh.wait_output(rb'TTY-OK', m)
-        assert {b'0', b'1', b'2'} <= set(line) and not {b'3', b'4'} & set(line), line
+        assert set(line) == {b'0', b'1', b'2'}, line
 
     @case('job control: Ctrl+Z suspends, fg resumes')
     def _(sh, root):
