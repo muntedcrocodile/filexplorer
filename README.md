@@ -36,8 +36,21 @@ metadata and a real shell, built for unrooted GrapheneOS / Android 15+ on ARM64.
 Releases are built and signed automatically from `main`:
 <https://github.com/muntedcrocodile/filexplorer/releases>.
 
-With [Obtainium](https://github.com/ImranR98/Obtainium), add the source URL
-`https://github.com/muntedcrocodile/filexplorer` and it will track new releases.
+The repository is private. For a manual download, sign in to GitHub with an
+account that has access and open the releases link above.
+
+For updates through [Obtainium](https://wiki.obtainium.imranr.dev/sources/#github):
+
+1. In GitHub's [fine-grained personal access tokens](https://github.com/settings/personal-access-tokens),
+   generate a token with an expiry date. Under **Only select repositories**, choose
+   only `muntedcrocodile/filexplorer`. Set [**Contents** to **Read-only**](https://docs.github.com/en/rest/releases/assets#get-a-release-asset)
+   and leave **Metadata** at **Read-only**. No other permissions are needed.
+   If GitHub doesn't offer this repository for your account, use the manual download.
+2. In Obtainium **Settings**, paste the token into **GitHub access token**.
+   Keep it out of URLs, logs and screenshots. Replace it there when it expires.
+3. Open **Add App** and enter this source URL exactly:
+   `https://github.com/muntedcrocodile/filexplorer`.
+
 The package id is `dev.muntedcrocodile.filexplorer`; the signing certificate
 SHA-256 is recorded in [`distribution-signing.json`](distribution-signing.json).
 
