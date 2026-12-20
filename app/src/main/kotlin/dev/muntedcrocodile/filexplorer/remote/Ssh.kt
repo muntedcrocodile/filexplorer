@@ -8,6 +8,8 @@ import net.schmizz.sshj.DefaultConfig
 import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.common.Buffer
 import net.schmizz.sshj.common.KeyType
+import net.schmizz.sshj.common.Message
+import net.schmizz.sshj.common.SSHPacket
 import net.schmizz.sshj.common.SecurityUtils
 import net.schmizz.sshj.sftp.Response
 import net.schmizz.sshj.sftp.SFTPException
@@ -88,6 +90,15 @@ object Ssh {
         override fun shouldRetry(resource: Resource<*>?) = false
     }
 
+    // SSHJ's default password update provider returns null, serialized as an empty new
+    // password. FileXplorer has no password-change flow, so decline before any reply.
+    internal fun passwordMethod(password: String): AuthPassword = object : AuthPassword(finder { password }) {
+        override fun handle(message: Message, packet: SSHPacket) {
+            if (message == Message.USERAUTH_60) throw UserAuthException("Password change required")
+            super.handle(message, packet)
+        }
+    }
+
     /** Only an ordinary server rejection (no nested method failure) may invalidate the password. */
     internal fun checkPasswordRejection(error: UserAuthException, connected: Boolean) {
         if (connected && !Thread.currentThread().isInterrupted) {
@@ -136,7 +147,7 @@ object Ssh {
                     while (true) {
                         val pw = creds.password(conn, retry = attempt > 0)
                         try {
-                            client.auth(conn.username, AuthPassword(finder { pw }), AuthKeyboardInteractive(PasswordResponseProvider(finder { pw })))
+                            client.auth(conn.username, passwordMethod(pw), AuthKeyboardInteractive(PasswordResponseProvider(finder { pw })))
                             break
                         } catch (e: UserAuthException) {
                             checkPasswordRejection(e, client.isConnected && !client.socket.isClosed)

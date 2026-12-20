@@ -19,8 +19,6 @@ import net.schmizz.sshj.connection.channel.direct.Session
 import net.schmizz.sshj.transport.Transport
 import net.schmizz.sshj.transport.TransportException
 import net.schmizz.sshj.userauth.UserAuthException
-import net.schmizz.sshj.userauth.method.AuthPassword
-import net.schmizz.sshj.userauth.password.PasswordUtils
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -111,9 +109,9 @@ class SshTerminalTest {
     }
 
     @Test fun passwordChangeRequestIsAnAuthErrorAndNeverARejectedPassword() {
-        val method = AuthPassword(PasswordUtils.createOneOff(charArrayOf()))
+        val method = Ssh.passwordMethod("")
         val changeRequest = assertThrows(UserAuthException::class.java) {
-            method.handle(Message.USERAUTH_60, SSHPacket())
+            method.handle(Message.USERAUTH_60, SSHPacket().putString("Password expired").putString("en"))
         }
         fun classify(cause: Throwable, connected: Boolean) = assertThrows(FsException::class.java) {
             Ssh.checkPasswordRejection(UserAuthException("Exhausted available authentication methods", cause), connected)
