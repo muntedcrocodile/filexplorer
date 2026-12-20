@@ -4,6 +4,7 @@ package dev.muntedcrocodile.filexplorer.editor
 import android.content.Context
 import android.graphics.Typeface
 import android.os.Bundle
+import android.view.accessibility.AccessibilityNodeInfo
 import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicBoolean
 import io.github.rosemoe.sora.lang.EmptyLanguage
@@ -153,7 +154,18 @@ internal class LedgerScheme : EditorColorScheme(true) {
     }
 }
 
-internal fun createCodeEditor(context: Context): CodeEditor = CodeEditor(context).apply {
+internal fun createCodeEditor(context: Context): CodeEditor = object : CodeEditor(context) {
+    // Sora's default accessibility action replaces the Content object, bypassing both
+    // the memory budget and the normal unsaved-change event.
+    override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean {
+        if (action != AccessibilityNodeInfo.ACTION_SET_TEXT) return super.performAccessibilityAction(action, arguments)
+        val content = text as? BoundedContent ?: return false
+        if (!isEditable) return false
+        val value = arguments?.getCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE) ?: ""
+        return content.replaceDocument(value)
+    }
+}.apply {
+    isEditable = false
     colorScheme = LedgerScheme()
     typefaceText = Typeface.MONOSPACE
     typefaceLineNumber = Typeface.MONOSPACE

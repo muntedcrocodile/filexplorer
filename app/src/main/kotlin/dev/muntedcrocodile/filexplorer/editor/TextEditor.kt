@@ -63,7 +63,6 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.ui.Fx
 import io.github.rosemoe.sora.event.ContentChangeEvent
 import io.github.rosemoe.sora.event.SelectionChangeEvent
-import io.github.rosemoe.sora.text.Content
 import io.github.rosemoe.sora.text.LineSeparator
 import io.github.rosemoe.sora.widget.CodeEditor
 import kotlinx.coroutines.CompletableDeferred
@@ -95,6 +94,7 @@ internal suspend fun finishSave(
 private class EditSession(val context: Context, val location: Location, val editLimit: Long, val onReplaced: (Opened) -> Unit) {
     val fs by lazy { FileSystems.of(location) }
     val drafts = DraftStore.of(context)
+    private val budget = EditBudget()
     private val draftLock = Mutex()
 
     var view by mutableStateOf<CodeEditor?>(null)
@@ -140,6 +140,10 @@ private class EditSession(val context: Context, val location: Location, val edit
     fun attach(v: CodeEditor) {
         v.subscribeAlways(ContentChangeEvent::class.java) { e ->
             if (e.action != ContentChangeEvent.ACTION_SET_NEW_TEXT) { changes++; dirty = true }
+            if (syntax != Syntax.PLAIN && v.text.length > budget.highlightLimit) {
+                syntax = Syntax.PLAIN
+                v.setEditorLanguage(SyntaxLanguage(syntax))
+            }
             canUndo = v.canUndo(); canRedo = v.canRedo(); lineCount = v.lineCount
             textVersion++
         }
@@ -172,7 +176,9 @@ private class EditSession(val context: Context, val location: Location, val edit
 
     /** Builds the editor's line structure off the main thread, then swaps it in. */
     private suspend fun setWholeText(v: CodeEditor, text: String) {
-        val content = withContext(Dispatchers.Default) { Content(text) }
+        val content = withContext(Dispatchers.Default) {
+            BoundedContent(text, budget) { notice = "Edit exceeds the safe document or line size limit." }
+        }
         v.setText(content, true, null)
         canUndo = false; canRedo = false; lineCount = v.lineCount
         results = SearchResult.EMPTY; current = -1
@@ -182,7 +188,7 @@ private class EditSession(val context: Context, val location: Location, val edit
         val v = view ?: return
         when (o) {
             is Opened.Text -> {
-                syntax = Syntax.detect(location.name, o.text.take(256).substringBefore('\n'))
+                syntax = if (o.text.length > budget.highlightLimit) Syntax.PLAIN else Syntax.detect(location.name, o.text.take(256).substringBefore('\n'))
                 v.setEditorLanguage(SyntaxLanguage(syntax))
                 encoding = o.encoding; encodingKnown = true; undecodable = null; baseline = o.baseline
                 newlines = o.newlines
@@ -239,7 +245,8 @@ private class EditSession(val context: Context, val location: Location, val edit
         newlines = TextCodec.newlines(text)
         newlineForNew = draft.newline
         v.lineSeparator = newlineForNew.sora()
-        if (syntax == Syntax.PLAIN) { syntax = Syntax.detect(location.name, text.take(256).substringBefore('\n')); v.setEditorLanguage(SyntaxLanguage(syntax)) }
+        syntax = if (text.length > budget.highlightLimit) Syntax.PLAIN else Syntax.detect(location.name, text.take(256).substringBefore('\n'))
+        v.setEditorLanguage(SyntaxLanguage(syntax))
         setWholeText(v, text)
         draft.baseline?.let { baseline = it }
         readOnly = writeBlocker()
@@ -350,14 +357,24 @@ private class EditSession(val context: Context, val location: Location, val edit
         }
     }
 
-    suspend fun reload() {
-        busy = "Reloading…"
-        val o = try { withContext(Dispatchers.IO) { Documents.open(fs, location, editLimit) } } catch (e: Exception) {
-            busy = null; tell("Couldn't reload", errorText(e)); return
+    private suspend fun replaceFromFile(action: String, load: suspend () -> Opened) {
+        val v = view ?: return
+        busy = action
+        v.isEditable = false
+        try {
+            val opened = load()
+            deleteDraft()
+            show(opened)
+        } catch (e: Exception) {
+            tell("Couldn't open file", errorText(e))
+        } finally {
+            v.isEditable = readOnly == null
+            busy = null
         }
-        busy = null
-        deleteDraft()
-        show(o)
+    }
+
+    suspend fun reload() = replaceFromFile("Reloading…") {
+        withContext(Dispatchers.IO) { Documents.open(fs, location, editLimit) }
     }
 
     suspend fun confirmDiscard(action: String): Boolean =
@@ -381,12 +398,10 @@ private class EditSession(val context: Context, val location: Location, val edit
         if (!confirmDiscard("Reopening")) return
         val bytes = undecodable
         val base = baseline
-        val o = try {
+        replaceFromFile("Reopening…") {
             if (bytes != null && base != null) withContext(Dispatchers.Default) { Documents.reinterpret(location, bytes, base, enc) }
             else withContext(Dispatchers.IO) { Documents.reopen(fs, location, editLimit, enc) }
-        } catch (e: Exception) { tell("Couldn't reopen", errorText(e)); return }
-        deleteDraft()
-        show(o)
+        }
     }
 
     suspend fun saveWithEncoding() {
@@ -395,7 +410,11 @@ private class EditSession(val context: Context, val location: Location, val edit
         if (readOnly != null) return
         val enc = pickEncoding("Save with encoding", "The text stays the same; the next save writes it as the encoding you pick.") ?: return
         if (enc == encoding) return
-        val r = withContext(Dispatchers.Default) { TextCodec.encode(v.text.toString(), enc) }
+        val text = v.text.toString()
+        busy = "Checking encoding…"
+        val r = try {
+            withContext(Dispatchers.Default) { TextCodec.encode(text, enc) }
+        } finally { busy = null }
         if (r is EncodeResult.Unrepresentable) {
             tell("Can't use ${enc.label}", "Line ${r.line}, column ${r.column} contains ${r.display}, which ${enc.label} can't represent. The encoding was not changed.")
             return
@@ -406,10 +425,15 @@ private class EditSession(val context: Context, val location: Location, val edit
     }
 
     fun convertNewlines(style: NewlineStyle) {
+        if (busy != null) return
         val v = view ?: return
         if (readOnly != null) return
         val text = v.text.toString()
         val converted = TextCodec.convertNewlines(text, style)
+        if (!budget.permits(converted)) {
+            notice = "Conversion exceeds the editor memory limit."
+            return
+        }
         newlineForNew = style
         v.lineSeparator = style.sora()
         if (converted != text) replaceWhole(v, converted)
@@ -419,9 +443,7 @@ private class EditSession(val context: Context, val location: Location, val edit
 
     /** Replaces the whole content as one undoable edit. */
     private fun replaceWhole(v: CodeEditor, text: String) {
-        val c = v.text
-        val last = c.lineCount - 1
-        c.replace(0, 0, last, c.getColumnCount(last), text)
+        (v.text as BoundedContent).replaceDocument(text)
     }
 
     // ---- find & replace ----
@@ -475,9 +497,11 @@ private class EditSession(val context: Context, val location: Location, val edit
     }
 
     suspend fun replaceCurrent() {
+        if (busy != null) return
         val v = view ?: return
         if (readOnly != null) return
         if (!selectionIs(current)) { goTo(forward = true); return }
+        val revision = changes
         val start = results.start(current)
         val end = results.end(current)
         val text = v.text.toString()
@@ -486,11 +510,13 @@ private class EditSession(val context: Context, val location: Location, val edit
         val out = try { withContext(Dispatchers.Default) { TextSearch.replacementAt(text, q, start, end, repl) } } catch (e: SearchPatternException) {
             findError = e.message; return
         } catch (e: SearchTimeoutException) { findError = e.message; return }
+        if (revision != changes) return
         if (out == null) { runSearch(); return }
         val ix = v.text.indexer
         val s = ix.getCharPosition(start)
         val e = ix.getCharPosition(end)
         v.text.replace(s.line, s.column, e.line, e.column, out)
+        if (revision == changes) return
         val after = v.text.indexer.getCharPosition(start + out.length)
         v.setSelection(after.line, after.column)
         advanceAfterSearch = true
@@ -502,9 +528,15 @@ private class EditSession(val context: Context, val location: Location, val edit
         val text = v.text.toString()
         val q = searchQuery
         val repl = replacement
+        val revision = changes
         busy = "Replacing…"
         try {
             val r = withContext(Dispatchers.Default) { TextSearch.replaceAll(text, q, repl) }
+            if (revision != changes) {
+                findError = "The text changed. Try replacing again."
+                return
+            }
+            if (!budget.permits(r.text)) throw SearchPatternException("Replacement exceeds the safe document or line size limit")
             if (r.count > 0) replaceWhole(v, r.text)
             toast(context, if (r.count == 1) "Replaced 1 match" else "Replaced ${r.count} matches")
         } catch (e: SearchPatternException) { findError = e.message } catch (e: SearchTimeoutException) { findError = e.message } finally { busy = null }
@@ -543,7 +575,7 @@ internal fun TextEditor(initial: Opened, editLimit: Long, onClose: () -> Unit, o
     Column(Modifier.fillMaxSize().background(Fx.bg).imePadding()) {
         val subtitle = (if (session.dirty) "Unsaved · " else "") + session.location.display
         EditorTopBar(session.location.name, subtitle, onBack = { scope.launch { session.requestClose(onClose) } }) {
-            val editable = session.readOnly == null
+            val editable = session.readOnly == null && session.busy == null
             IconButton(onClick = { view?.undo() }, enabled = editable && session.canUndo) {
                 Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo", tint = if (editable && session.canUndo) Fx.fg else Fx.border)
             }

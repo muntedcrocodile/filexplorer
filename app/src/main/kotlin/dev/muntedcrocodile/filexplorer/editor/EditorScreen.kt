@@ -61,7 +61,7 @@ private fun EditorHost(location: Location, selected: Draft?, onClose: () -> Unit
         val draft = recovery
         state = if (draft == null) openLocation(context, location, editLimit) else withContext(Dispatchers.IO) {
             DraftStore.of(context).recover(draft.key)?.let { Loading.Ready(it) }
-                ?: Loading.Failed("The unsaved changes are missing or damaged.", null)
+                ?: Loading.Failed("The unsaved changes are missing, damaged or too large to edit safely.", null)
         }
     }
     Column(Modifier.fillMaxSize().background(Fx.bg).windowInsetsPadding(WindowInsets.safeDrawing)) {

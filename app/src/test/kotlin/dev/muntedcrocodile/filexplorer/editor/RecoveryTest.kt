@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.editor
 
 import dev.muntedcrocodile.filexplorer.fs.Location
 import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -42,6 +43,24 @@ class RecoveryTest {
         store.save(loc, null, TextEncoding.UTF8, NewlineStyle.LF, "new")
         assertNull(store.text(draft))
         assertEquals("new", store.recover(draft.key)!!.text)
+    }
+
+    @Test fun legacySidecarIsReadableAndMigratedOnlyOnSuccessfulPublish() {
+        val dir = temp.newFolder()
+        val store = DraftStore(dir)
+        val loc = Location.Local("/legacy")
+        val key = store.keyFor(loc)
+        val bytes = "first".toByteArray()
+        File(dir, "$key.txt").writeBytes(bytes)
+        val sidecar = File(dir, "$key.json")
+        sidecar.writeText(JSONObject().put("version", 1).put("location", loc.toJson())
+            .put("fileName", loc.name).put("address", loc.display).put("charset", "UTF-8")
+            .put("newline", "LF").put("savedAt", 100).put("textLength", 5)
+            .put("textSha256", TextCodec.sha256(bytes)).toString())
+        assertEquals("first", store.recover(key)!!.text)
+        store.save(loc, null, TextEncoding.UTF8, NewlineStyle.LF, "second")
+        assertFalse(sidecar.exists())
+        assertEquals("second", store.recover(key)!!.text)
     }
 
     @Test fun onlyCurrentRevisionClosesEvenIfDraftCleanupSuspends() = runBlocking {

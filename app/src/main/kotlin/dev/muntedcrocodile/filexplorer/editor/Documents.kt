@@ -74,38 +74,42 @@ class SaveOutcome(val baseline: Baseline, val atomic: Boolean)
 /** Blocking file access for the editor. Call from Dispatchers.IO. */
 object Documents {
     const val SNIFF_BYTES = 8192
+    private val budget = EditBudget()
 
     fun open(fs: FileSystem, location: Location, editLimit: Long): Opened {
         val entry = fs.stat(location)
         if (entry.isDirectory) throw FsException(FsError.IS_DIRECTORY, "${location.name} is a folder")
         val size = entry.size
-        if (size != null && size > editLimit) {
+        val limit = minOf(editLimit, budget.maxChars.toLong())
+        if (size != null && size > limit) {
             val head = fs.openInput(location).use { readUpTo(it, SNIFF_BYTES.toLong()) }
             return if (TextCodec.isProbablyText(head)) Opened.LargeText(location, size, TextCodec.sniff(head)) else Opened.Binary(location, size)
         }
-        val bytes = fs.openInput(location).use { readUpTo(it, editLimit + 1) }
+        val bytes = fs.openInput(location).use { readUpTo(it, limit + 1) }
         val head = bytes.copyOf(minOf(bytes.size, SNIFF_BYTES))
-        if (!TextCodec.isProbablyText(head)) return Opened.Binary(location, size ?: bytes.size.toLong())
-        if (bytes.size > editLimit) return Opened.LargeText(location, size, TextCodec.sniff(head))
+        if (!TextCodec.isProbablyText(head)) return Opened.Binary(location, size ?: bytes.size.toLong().takeIf { it <= limit })
+        if (bytes.size > limit) return Opened.LargeText(location, size, TextCodec.sniff(head))
         val baseline = Baseline(bytes.size.toLong(), entry.modified, TextCodec.sha256(bytes))
-        return when (val decoded = TextCodec.decode(bytes, TextCodec.sniff(bytes))) {
-            is DecodeResult.Ok -> Opened.Text(location, decoded.text, decoded.encoding, TextCodec.newlines(decoded.text), baseline)
-            is DecodeResult.Invalid -> Opened.UnknownEncoding(location, bytes, baseline, decoded.message)
-        }
+        return reinterpret(location, bytes, baseline, TextCodec.sniff(bytes))
     }
 
     /** Decodes bytes already read with an encoding the user chose. */
     fun reinterpret(location: Location, bytes: ByteArray, baseline: Baseline, encoding: TextEncoding): Opened =
-        when (val decoded = TextCodec.decode(bytes, encoding)) {
-            is DecodeResult.Ok -> Opened.Text(location, decoded.text, decoded.encoding, TextCodec.newlines(decoded.text), baseline)
-            is DecodeResult.Invalid -> Opened.UnknownEncoding(location, bytes, baseline, decoded.message)
+        if (bytes.size > budget.maxChars) Opened.LargeText(location, bytes.size.toLong(), encoding)
+        else when (val decoded = TextCodec.decode(bytes, encoding)) {
+            is DecodeResult.Ok -> if (!budget.permits(decoded.text)) Opened.LargeText(location, bytes.size.toLong(), encoding)
+                else Opened.Text(location, decoded.text, decoded.encoding, TextCodec.newlines(decoded.text), baseline)
+            is DecodeResult.Invalid -> if (!budget.permits(TextCodec.decodeForDisplay(bytes, TextEncoding.UTF8)))
+                Opened.LargeText(location, bytes.size.toLong(), encoding)
+                else Opened.UnknownEncoding(location, bytes, baseline, decoded.message)
         }
 
     /** Re-reads the file and decodes it with [encoding]. */
     fun reopen(fs: FileSystem, location: Location, editLimit: Long, encoding: TextEncoding): Opened {
         val entry = fs.stat(location)
-        val bytes = fs.openInput(location).use { readUpTo(it, editLimit + 1) }
-        if (bytes.size > editLimit) return Opened.LargeText(location, entry.size, encoding)
+        val limit = minOf(editLimit, budget.maxChars.toLong())
+        val bytes = fs.openInput(location).use { readUpTo(it, limit + 1) }
+        if (bytes.size > limit) return Opened.LargeText(location, entry.size, encoding)
         return reinterpret(location, bytes, Baseline(bytes.size.toLong(), entry.modified, TextCodec.sha256(bytes)), encoding)
     }
 

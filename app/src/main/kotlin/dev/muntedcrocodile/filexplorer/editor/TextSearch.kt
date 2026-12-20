@@ -43,6 +43,12 @@ object TextSearch {
     const val MAX_MATCHES = 100_000
     const val DEFAULT_TIMEOUT_MS = 3_000L
 
+    private val limit = EditBudget().maxChars
+
+    private fun checkRoom(length: Int, adding: Int, max: Int) {
+        if (adding > max - length) throw SearchPatternException("Replacement exceeds the editor memory limit")
+    }
+
     fun compile(q: SearchQuery): Pattern {
         if (q.text.isEmpty()) throw SearchPatternException("Enter something to find")
         var body = if (q.regex) q.text else Pattern.quote(q.text)
@@ -75,29 +81,39 @@ object TextSearch {
     fun replacementAt(text: CharSequence, q: SearchQuery, start: Int, end: Int, replacement: String): String? {
         val m = compile(q).matcher(Deadline(text, DEFAULT_TIMEOUT_MS))
         if (!m.find(start) || m.start() != start || m.end() != end) return null
-        return if (q.regex) expand(m, replacement) else replacement
+        val room = limit - (text.length - (end - start))
+        return if (q.regex) expand(m, replacement, room) else replacement.also { checkRoom(0, it.length, room) }
     }
 
     class Replaced(val text: String, val count: Int)
 
-    fun replaceAll(text: CharSequence, q: SearchQuery, replacement: String, timeoutMs: Long = DEFAULT_TIMEOUT_MS): Replaced {
+    fun replaceAll(text: CharSequence, q: SearchQuery, replacement: String, timeoutMs: Long = DEFAULT_TIMEOUT_MS, maxChars: Int = limit): Replaced {
         val m = compile(q).matcher(Deadline(text, timeoutMs))
-        val sb = StringBuilder(text.length)
+        val sb = StringBuilder(minOf(text.length, maxChars))
         var last = 0
         var count = 0
         var from = 0
         while (from <= text.length && m.find(from)) {
+            checkRoom(sb.length, m.start() - last, maxChars)
             sb.append(text, last, m.start())
-            sb.append(if (q.regex) expand(m, replacement) else replacement)
+            val value = if (q.regex) expand(m, replacement, maxChars - sb.length) else replacement
+            checkRoom(sb.length, value.length, maxChars)
+            sb.append(value)
             last = m.end()
             count++
             if (m.end() == m.start()) {
-                if (m.end() < text.length) sb.append(text[m.end()])
+                if (m.end() < text.length) {
+                    checkRoom(sb.length, 1, maxChars)
+                    sb.append(text[m.end()])
+                }
                 last = m.end() + 1
                 from = m.end() + 1
             } else from = m.end()
         }
-        if (last < text.length) sb.append(text, last, text.length)
+        if (last < text.length) {
+            checkRoom(sb.length, text.length - last, maxChars)
+            sb.append(text, last, text.length)
+        }
         return Replaced(sb.toString(), count)
     }
 
@@ -105,11 +121,12 @@ object TextSearch {
      * Expands a regex replacement template: `$0`–`$9…` and `${name}` insert groups,
      * `\n` `\t` `\r` insert control characters, and `\x` inserts x literally (so `\$` and `\\`).
      */
-    fun expand(m: Matcher, template: String): String {
+    fun expand(m: Matcher, template: String, maxChars: Int = limit): String {
         val sb = StringBuilder()
         var i = 0
         while (i < template.length) {
             val c = template[i]
+            if (c != '$') checkRoom(sb.length, 1, maxChars)
             when {
                 c == '\\' && i + 1 < template.length -> {
                     when (val e = template[i + 1]) { 'n' -> sb.append('\n'); 't' -> sb.append('\t'); 'r' -> sb.append('\r'); else -> sb.append(e) }
@@ -123,6 +140,7 @@ object TextSearch {
                         if (idx > m.groupCount()) throw SearchPatternException("The pattern has no group $idx")
                         m.group(idx)
                     } ?: try { m.group(name) } catch (e: IllegalArgumentException) { throw SearchPatternException("The pattern has no group named $name") }
+                    checkRoom(sb.length, g?.length ?: 0, maxChars)
                     sb.append(g ?: "")
                     i = close + 1
                 }
@@ -136,10 +154,12 @@ object TextSearch {
                         if (next > m.groupCount()) break
                         idx = next; j++
                     }
-                    sb.append(m.group(idx) ?: "")
+                    val group = m.group(idx) ?: ""
+                    checkRoom(sb.length, group.length, maxChars)
+                    sb.append(group)
                     i = j
                 }
-                else -> { sb.append(c); i++ }
+                else -> { checkRoom(sb.length, 1, maxChars); sb.append(c); i++ }
             }
         }
         return sb.toString()

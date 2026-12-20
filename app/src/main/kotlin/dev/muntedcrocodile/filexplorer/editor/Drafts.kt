@@ -6,8 +6,8 @@ import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
-import java.io.IOException
 import java.io.FileOutputStream
+import java.io.IOException
 
 /** What the original file looked like when editing started; used to spot changes made elsewhere. */
 data class Baseline(val size: Long, val modified: Long?, val sha256: String) {
@@ -45,7 +45,10 @@ class DraftStore(
     fun save(location: Location, baseline: Baseline?, encoding: TextEncoding, newline: NewlineStyle, text: String, now: Long = System.currentTimeMillis()): Draft {
         dir.mkdirs()
         val key = keyFor(location)
-        val bytes = text.toByteArray(Charsets.UTF_8)
+        val bytes = when (val encoded = TextCodec.encode(text, TextEncoding.UTF8)) {
+            is EncodeResult.Ok -> encoded.bytes
+            is EncodeResult.Unrepresentable -> throw IOException("Invalid Unicode in draft")
+        }
         val meta = JSONObject()
             .put("version", 2)
             .put("location", location.toJson())
@@ -96,9 +99,12 @@ class DraftStore(
     }
 
     private fun verifiedText(draft: Draft, input: DataInputStream): String? {
-        val bytes = input.readBytes()
+        val budget = EditBudget()
+        if (draft.textLength !in 0..budget.maxChars) return null
+        val bytes = Documents.readUpTo(input, 3L * draft.textLength + 1)
+        if (bytes.size > 3L * draft.textLength) return null
         if (TextCodec.sha256(bytes) != draft.textSha256) return null
-        return String(bytes, Charsets.UTF_8).takeIf { it.length == draft.textLength }
+        return String(bytes, Charsets.UTF_8).takeIf { it.length == draft.textLength && budget.permits(it) }
     }
 
     fun delete(location: Location) = delete(keyFor(location))
