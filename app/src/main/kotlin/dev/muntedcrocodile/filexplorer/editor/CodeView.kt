@@ -4,6 +4,8 @@ package dev.muntedcrocodile.filexplorer.editor
 import android.content.Context
 import android.graphics.Typeface
 import android.os.Bundle
+import java.util.concurrent.CancellationException
+import java.util.concurrent.atomic.AtomicBoolean
 import io.github.rosemoe.sora.lang.EmptyLanguage
 import io.github.rosemoe.sora.lang.Language
 import io.github.rosemoe.sora.lang.analysis.AnalyzeManager
@@ -24,6 +26,33 @@ import io.github.rosemoe.sora.widget.SymbolPairMatch
 import io.github.rosemoe.sora.widget.component.EditorAutoCompletion
 import io.github.rosemoe.sora.widget.schemes.EditorColorScheme
 
+/** Disable a broken grammar for this editor. Cancellation and VM failures must propagate. */
+internal class HighlightSession(
+    private val tokenize: (CharSequence, Int) -> LineTokens,
+    private val warn: (Throwable) -> Unit,
+) {
+    private val failed = AtomicBoolean()
+    private val plain = LineTokens(emptyList(), 0)
+
+    fun line(text: CharSequence, state: Int): LineTokens {
+        if (failed.get()) return plain
+        return try {
+            tokenize(text, state)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: RuntimeException) {
+            disable(e)
+        } catch (e: LinkageError) {
+            disable(e)
+        }
+    }
+
+    private fun disable(e: Throwable): LineTokens {
+        if (failed.compareAndSet(false, true)) warn(e)
+        return plain
+    }
+}
+
 /** Connects the line lexer in [Syntax] to sora-editor's incremental, background highlighter. */
 internal class SyntaxLanguage(private val syntax: Syntax) : Language {
     private val manager = Analyzer(syntax)
@@ -39,14 +68,14 @@ internal class SyntaxLanguage(private val syntax: Syntax) : Language {
     override fun destroy() = manager.destroy()
 
     private class Analyzer(private val syntax: Syntax) : AsyncIncrementalAnalyzeManager<Int, Token>() {
+        private val highlighter = HighlightSession(syntax::tokenize) {
+            android.util.Log.w("FXEditor", "Highlighter disabled: ${it.javaClass.simpleName}")
+        }
+
         override fun getInitialState() = 0
         override fun stateEquals(state: Int?, another: Int?) = state == another
         override fun tokenizeLine(line: CharSequence, state: Int, lineIndex: Int): LineTokenizeResult<Int, Token> {
-            // Highlighting is cosmetic: any failure shows the line unhighlighted instead of crashing.
-            val r = try { syntax.tokenize(line, state) } catch (e: Throwable) {
-                android.util.Log.w("FXEditor", "Highlighter failed: ${e.javaClass.simpleName}")
-                return LineTokenizeResult(state, emptyList())
-            }
+            val r = highlighter.line(line, state)
             return LineTokenizeResult(r.endState, r.tokens)
         }
 
