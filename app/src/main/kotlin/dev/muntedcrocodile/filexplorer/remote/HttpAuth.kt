@@ -31,6 +31,10 @@ class HttpAuth(
     @Volatile private var basic = false
     @Volatile private var digest: DigestState? = null
     private val random = SecureRandom()
+    @Volatile internal var rejectedPassword = false
+        private set
+    @Volatile internal var acceptedPassword = false
+        private set
 
     val scheme: String? get() = when { digest != null -> "Digest"; basic -> "Basic"; else -> null }
 
@@ -38,7 +42,25 @@ class HttpAuth(
         val req = chain.request()
         if (req.header("Authorization") != null || !sameOrigin(req)) return chain.proceed(req)
         val header = authorization(req) ?: return chain.proceed(req)
-        return chain.proceed(req.newBuilder().header("Authorization", header).build())
+        val sent = req.newBuilder().header("Authorization", header).build()
+        return chain.proceed(sent).also { response ->
+            rejectedPassword = passwordRejected(sent, response)
+            acceptedPassword = response.isSuccessful
+        }
+    }
+
+    // Inspect the actual network request. OkHttp's application-level response may
+    // carry the pre-interceptor request, which does not include Authorization.
+    internal fun passwordRejected(sent: Request, response: Response): Boolean {
+        if (!sameOrigin(sent) || response.code != 401) return false
+        val used = sent.header("Authorization")?.substringBefore(' ') ?: return false
+        return response.challenges().any { challenge ->
+            val params = challenge.authParams
+            challenge.scheme.equals(used, true) && (used.equals("Basic", true) ||
+                (used.equals("Digest", true) && !params["nonce"].isNullOrBlank() &&
+                    supportedAlgorithm(params["algorithm"]) && !params["stale"].equals("true", true) &&
+                    params["qop"]?.split(',')?.any { it.trim().equals("auth", true) } != false))
+        }
     }
 
     private fun sameOrigin(req: Request) = req.url.isHttps && req.url.host.equals(host, ignoreCase = true) && req.url.port == port

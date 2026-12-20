@@ -31,7 +31,7 @@ class SessionPool(
 
     private val idle = mutableMapOf<String, Slot>()
     private val active = mutableSetOf<Slot>()
-    private val opening = mutableMapOf<RemoteCancellation, String>()
+    private val opening = mutableMapOf<RemoteCancellation, Connection>()
     private var stopped = false
     private val reaper = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "remote-idle").apply { isDaemon = true } }
 
@@ -75,11 +75,11 @@ class SessionPool(
             check(!stopped)
             conn = checked(location)
             old = idle.remove(conn.id)
-            if (old != null && !Remote.needsReconnect(old.connection, conn) && old.session.alive) {
+            if (old != null && old.connection.sessionGeneration === conn.sessionGeneration && old.session.alive) {
                 active.add(old)
                 return old
             }
-            opening[setup] = conn.id
+            opening[setup] = conn
         }
         old?.dispose()
         val hook = RemoteCancellation.current?.onCancel(setup::cancel)
@@ -88,7 +88,7 @@ class SessionPool(
             val slot = Slot(conn, session)
             try {
                 synchronized(this) {
-                    if (opening.remove(setup) == null || Remote.needsReconnect(conn, checked(location))) {
+                    if (opening.remove(setup) == null || conn.sessionGeneration !== checked(location).sessionGeneration) {
                         throw FsException(FsError.DISCONNECTED, "Connection changed during sign-in")
                     }
                     setup.check()
@@ -149,6 +149,7 @@ class SessionPool(
                 val disconnected = e is FsException && e.error == FsError.DISCONNECTED
                 if (disconnected) lease.slot.retired = true
                 lease.close()
+                if (e is FsException && e.cause is WebDavSession.RecoveryRequired) throw e
                 lease.check()
                 if (!mayRetry || !disconnected) throw e
                 mayRetry = false
@@ -182,13 +183,17 @@ class SessionPool(
 
     fun invalidate(id: String) = retire(id)
 
-    private fun retire(id: String? = null) {
-        fun matches(key: String) = id == null || key == id
+    /** A post-publication callback must leave borrowers of the new profile alone. */
+    internal fun invalidate(previous: Connection) = retire(previous.id, previous.sessionGeneration)
+
+    private fun retire(id: String? = null, generation: Any? = null) {
+        fun matches(conn: Connection) = (id == null || conn.id == id) &&
+            (generation == null || conn.sessionGeneration === generation)
         val detached: List<Slot>
         val pending: List<RemoteCancellation>
         synchronized(this) {
-            active.filter { matches(it.connection.id) }.forEach { it.retired = true }
-            detached = idle.keys.filter(::matches).mapNotNull(idle::remove)
+            active.filter { matches(it.connection) }.forEach { it.retired = true }
+            detached = idle.filterValues { matches(it.connection) }.keys.mapNotNull(idle::remove)
             pending = opening.filterValues(::matches).keys.toList()
             pending.forEach(opening::remove)
         }

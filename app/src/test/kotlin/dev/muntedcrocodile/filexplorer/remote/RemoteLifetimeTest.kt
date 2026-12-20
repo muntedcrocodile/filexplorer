@@ -58,6 +58,7 @@ class RemoteLifetimeTest {
             RemotePrompts.answer(prompt.id, PromptAnswer.Accept)
             assertTrue(first.await())
             assertFalse(other.await())
+            assertEquals(0, RemotePrompts.trustGateCount)
             assertEquals(pin, store.get(conn.id)?.hostKey)
             assertTrue(RemotePrompts.pending.value.isEmpty())
         }
@@ -157,6 +158,49 @@ class RemoteLifetimeTest {
             server.stop(0)
             pool.shutdown()
         }
+    }
+
+    @Test fun publishingNewProfileBeforeInvalidationDoesNotCancelItsOpeningOrLease() {
+        store.save(conn)
+        val edited = conn.copy(host = "edited")
+        val location = root.copy(fingerprint = edited.fingerprint)
+        lateinit var pool: SessionPool
+        lateinit var previous: Connection
+        pool = SessionPool(store::get, creds, opener = {
+            if (it.host == "edited") pool.invalidate(previous)
+            session()
+        })
+        try {
+            val stream = pool.input(root, false) { "old".byteInputStream() }
+            store.onChanged = { old, _ ->
+                previous = old!!
+                val acquired = pool.use(location) {
+                    pool.invalidate(previous)
+                    it
+                }
+                pool.invalidate(previous)
+                assertSame(acquired, pool.current(conn.id))
+            }
+            store.save(edited)
+            stream.close()
+            assertTrue(pool.current(conn.id)!!.alive)
+        } finally { pool.shutdown() }
+    }
+
+    @Test fun closingBeforeStartIsIdempotentAndPreventsConnection() {
+        val t = SshShellTransport("id", null, { error("Unexpected lookup") }, { creds })
+        t.close()
+        t.close()
+        assertThrows(FsException::class.java) { t.start(80, 24, { _, _ -> }, {}) }
+    }
+
+    @Test fun trustGatesAreReclaimedAfterExceptionsAndConcurrentWaiters() {
+        repeat(20) { index ->
+            assertThrows(IllegalStateException::class.java) {
+                RemotePrompts.withTrustLock(conn.copy(port = index + 1)) { error("abandoned") }
+            }
+        }
+        assertEquals(0, RemotePrompts.trustGateCount)
     }
 
     @Test fun invalidateAndIdleReaperRespectExclusiveBorrowers() {

@@ -6,6 +6,8 @@ import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import okhttp3.Call
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.EventListener
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -105,12 +107,13 @@ class WebDavSession internal constructor(
         }
 
         fun open(conn: Connection, creds: RemoteCredentials): WebDavSession {
+            val login = creds.forAttempt()
             val tm = trustManager(conn.caCertificatePem)
             val ssl = SSLContext.getInstance("TLS").apply { init(null, arrayOf(tm), null) }
             val base = baseUrl(conn)
             var attempt = 0
             while (true) {
-                val pw = creds.password(conn, retry = attempt > 0)
+                val pw = login.password(conn, retry = attempt > 0)
                 val auth = HttpAuth(conn.username, pw, base.host, base.port)
                 val http = OkHttpClient.Builder()
                     .sslSocketFactory(ssl.socketFactory, tm)
@@ -124,15 +127,19 @@ class WebDavSession internal constructor(
                 val hook = RemoteCancellation.current?.onCancel(s::abort)
                 try {
                     s.stat("/").also { if (it.type != EntryType.DIRECTORY) throw FsException(FsError.NOT_DIRECTORY, "The server folder ${conn.basePath} is not a WebDAV folder") }
+                    if (auth.acceptedPassword) login.authenticated(conn)
                     return s
                 } catch (e: FsException) {
                     s.close()
-                    if (e.error == FsError.AUTH && e.cause is HttpStatus) {
+                    if (e.error == FsError.AUTH && (e.cause as? HttpStatus)?.code == 401 && auth.rejectedPassword) {
                         RemoteCancellation.current?.check()
-                        creds.rejected(conn, password = true)
+                        login.rejected(conn, password = true)
                         if (++attempt < 3) continue
                         throw FsException(FsError.AUTH, "The server did not accept the user name or password.", e)
                     }
+                    throw e
+                } catch (e: Throwable) {
+                    s.close()
                     throw e
                 } finally {
                     hook?.close()
@@ -513,6 +520,19 @@ class WebDavSession internal constructor(
         call(req, path) { checkMutation(it, path) }
     }
 
+    /** Preserve recovery instructions even when the caller has cancelled its job. */
+    internal class RecoveryRequired(cause: Throwable) : IOException(cause)
+
+    private fun restoreCollection(hidden: String, path: String) {
+        // The original session may be aborting. Reuse only its fixed origin, TLS
+        // policy and accepted authentication, never its calls or connection pool.
+        val fresh = http.newBuilder().connectionPool(ConnectionPool()).dispatcher(Dispatcher())
+            .callTimeout(20, TimeUnit.SECONDS).build()
+        WebDavSession(conn, fresh, base, auth).use {
+            it.restoreBackup(hidden, path, EntryType.DIRECTORY)
+        }
+    }
+
     /**
      * Collection DELETE is recursive. Isolate the original first so later arrivals at
      * its public path are never included. A writer already using the private name can
@@ -529,7 +549,7 @@ class WebDavSession internal constructor(
         } catch (failure: FsException) {
             // Never claim a colliding destination or blindly undo an unconfirmed MOVE.
             val error = if (failure.error == FsError.NOT_FOUND) FsError.IO else failure.error
-            throw FsException(error, "Folder move not confirmed. Check $path and $hidden", failure)
+            throw FsException(error, "Folder move not confirmed. Check $path and $hidden", RecoveryRequired(failure))
         }
         try {
             val contents = propfind(hidden, 1)
@@ -544,10 +564,10 @@ class WebDavSession internal constructor(
             call(req.delete().build(), hidden) { checkMutation(it, hidden) }
         } catch (failure: Throwable) {
             try {
-                restoreBackup(hidden, path, original.type)
+                restoreCollection(hidden, path)
             } catch (restore: Throwable) {
                 failure.addSuppressed(restore)
-                throw FsException(FsError.IO, "Could not restore $path. Check $hidden", failure)
+                throw FsException(FsError.IO, "Could not restore $path. Check $hidden", RecoveryRequired(failure))
             }
             if (failure is FsException && failure.error == FsError.NOT_FOUND) {
                 throw FsException(FsError.IO, "Could not verify the moved folder. Restored $path", failure)

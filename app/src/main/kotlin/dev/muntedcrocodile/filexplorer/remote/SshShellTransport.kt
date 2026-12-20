@@ -25,10 +25,14 @@ class SshShellTransport(
 ) {
     private var client: SSHClient? = null
     private var session: Session? = null
-    private var channel: Channel? = null
-    private var input: OutputStream? = null
+    @Volatile private var channel: Channel? = null
+    @Volatile private var input: OutputStream? = null
     private val exited = AtomicBoolean()
-    private val closing = AtomicBoolean()
+    private val fence = Any()
+    private val setup = RemoteCancellation()
+    private val sockets = RemoteSockets()
+    private var started = false
+    private var closing = false
 
     companion object {
         const val TERM = "xterm-256color"
@@ -55,16 +59,18 @@ class SshShellTransport(
      * Throws [FsException] (UNSUPPORTED when the server refuses a terminal for this account).
      */
     fun start(cols: Int, rows: Int, onOutput: (ByteArray, Int) -> Unit, onExit: (Int) -> Unit) {
-        check(client == null) { "Already started" }
+        synchronized(fence) {
+            check(!started) { "Already started" }
+            started = true
+            ensureOpen()
+        }
         val conn = lookup(connectionId) ?: throw FsException(FsError.NOT_FOUND, "This saved connection no longer exists")
         if (!conn.terminalCapable) throw FsException(FsError.UNSUPPORTED, "A terminal is only available for SSH (SFTP) connections")
-        val c = Ssh.connect(conn, credentials())
-        client = c
-        val s: Session
-        val ch: Channel
         try {
-            s = c.startSession()
-            session = s
+            val c = setup.run { Ssh.connect(conn, credentials(), sockets) }
+            publish(c, { it.disconnect() }) { client = it }
+            val s = c.startSession()
+            publish(s, { it.close() }) { session = it }
             try {
                 s.allocatePTY(TERM, cols.coerceAtLeast(1), rows.coerceAtLeast(1), 0, 0, emptyMap())
             } catch (e: ConnectionException) {
@@ -72,22 +78,39 @@ class SshShellTransport(
                 throw FsException(FsError.UNSUPPORTED, "The server does not allow an interactive terminal for this account (it refused the terminal request).", e)
             }
             val cmd = command(conn, startPath)
-            ch = try {
+            val ch = try {
                 if (cmd == null) s.startShell() else s.exec(cmd)
             } catch (e: ConnectionException) {
                 Remote.recordShell(connectionId, false)
                 throw FsException(FsError.UNSUPPORTED, "The server does not allow a shell for this account (it refused to start one).", e)
             }
-            channel = ch
-            input = ch.outputStream
-            Remote.recordShell(connectionId, true)
+            publish(ch, { it.close() }) {
+                channel = it
+                input = it.outputStream
+                Remote.recordShell(connectionId, true)
+                (ch as? Session.Command)?.errorStream?.let { stream -> pump(stream, onOutput, onExit, primary = false) }
+                pump(ch.inputStream, onOutput, onExit, primary = true)
+            }
         } catch (e: Throwable) {
             close()
             if (e is FsException) throw e
             throw Ssh.networkError(conn, e)
         }
-        pump(ch.inputStream, onOutput, onExit, primary = true)
-        (ch as? Session.Command)?.errorStream?.let { pump(it, onOutput, onExit, primary = false) }
+    }
+
+    private fun ensureOpen() {
+        if (closing) throw FsException(FsError.DISCONNECTED, "Terminal closed during setup")
+    }
+
+    private fun <T> publish(resource: T, discard: (T) -> Unit, install: (T) -> Unit) {
+        synchronized(fence) {
+            if (!closing) {
+                install(resource)
+                return
+            }
+        }
+        runCatching { discard(resource) }
+        throw FsException(FsError.DISCONNECTED, "Terminal closed during setup")
     }
 
     private fun pump(stream: InputStream, onOutput: (ByteArray, Int) -> Unit, onExit: (Int) -> Unit, primary: Boolean) {
@@ -135,9 +158,20 @@ class SshShellTransport(
     }
 
     fun close() {
-        if (!closing.compareAndSet(false, true)) return
-        runCatching { channel?.close() }
-        runCatching { session?.close() }
-        runCatching { client?.disconnect() }
+        val resources = synchronized(fence) {
+            if (closing) return
+            closing = true
+            input = null
+            Triple(channel, session, client).also {
+                channel = null
+                session = null
+                client = null
+            }
+        }
+        setup.cancel()
+        sockets.close()
+        runCatching { resources.first?.close() }
+        runCatching { resources.second?.close() }
+        runCatching { resources.third?.disconnect() }
     }
 }

@@ -11,6 +11,25 @@ class WebDavLimitsTest {
         "<status>HTTP/1.1 200 OK</status></propstat></response>"
     private val url = "https://host/"
 
+    @Test fun utf8AndUtf16WithOrWithoutBomAreBoundedAndFilteredBeforeSax() {
+        val mutation = "<response><href>/x</href><status>HTTP/1.1 204 OK</status></response>"
+        for (charset in listOf(Charsets.UTF_8, Charsets.UTF_16LE, Charsets.UTF_16BE)) {
+            for (bom in listOf("", "\uFEFF")) {
+                val encoding = if (bom.isNotEmpty() && charset != Charsets.UTF_8) "UTF-16" else charset.name()
+                val declaration = "$bom<?xml version=\"1.0\" encoding=\"$encoding\"?>"
+                fun xml(content: String, doctype: String = "") =
+                    (declaration + doctype + header + content + footer).toByteArray(charset).inputStream()
+                assertEquals("/x", WebDavXml.parseMultistatus(xml(response), url).single().serverPath)
+                assertEquals(204, WebDavXml.parseMutationStatus(xml(mutation), url).single().code)
+                val forbidden = "<!DOCTYPE multistatus>"
+                assertThrows(IllegalArgumentException::class.java) { WebDavXml.listing(xml(response, forbidden), url) }
+                assertThrows(IllegalArgumentException::class.java) {
+                    WebDavXml.parseMutationStatus(xml(mutation, forbidden), url)
+                }
+            }
+        }
+    }
+
     @Test fun boundedEnumerationReturnsPartialAndStrictConsumersFailClosed() {
         val xml = header + response.repeat(WebDavXml.MAX_ENTRIES + 1) + footer
         val result = WebDavXml.listing(xml.byteInputStream(), url)

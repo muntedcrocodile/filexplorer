@@ -47,6 +47,12 @@ data class Connection(
     /** Save passwords/keys encrypted on this device instead of asking once per app session. */
     val saveSecrets: Boolean = false,
 ) {
+    /** Process-local identity of sessions admitted by this profile. Excluded from JSON and equality. */
+    internal var sessionGeneration: Any = Any()
+        private set
+
+    internal fun inheritSessions(from: Connection) = apply { sessionGeneration = from.sessionGeneration }
+
     /** Length-prefixed fields keep boundaries unambiguous, including for IPv6 and SMB accounts. */
     val fingerprint: String by lazy {
         val fields = buildList {
@@ -139,6 +145,12 @@ data class Secrets(
     val passphrase: String? = null,
 ) {
     val isEmpty get() = password == null && privateKey == null && passphrase == null
+
+    internal fun without(mask: Secrets) = Secrets(
+        password.takeIf { mask.password == null },
+        privateKey.takeIf { mask.privateKey == null },
+        passphrase.takeIf { mask.passphrase == null },
+    )
 
     fun merge(other: Secrets) = Secrets(
         password = other.password ?: password,

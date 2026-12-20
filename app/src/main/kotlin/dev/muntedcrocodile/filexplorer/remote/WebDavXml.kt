@@ -10,6 +10,9 @@ import java.io.EOFException
 import java.io.IOException
 import java.io.InputStreamReader
 import java.io.InputStream
+import java.io.PushbackInputStream
+import java.io.PushbackReader
+import java.io.Reader
 import java.net.URI
 import java.text.SimpleDateFormat
 import java.util.Locale
@@ -41,35 +44,80 @@ object WebDavXml {
     private const val MAX_TEXT = 16_384
     private class Limit : IOException("WebDAV listing limit exceeded")
 
-    /**
-     * Force a single strict UTF-8 decoder. Reject declarations *before* SAX sees them,
-     * even when Android doesn't implement Xerces' disallow-doctype-decl feature.
-     */
-    private class SafeXml(input: InputStream) : InputStream() {
-        private val source = input
+    private class BoundedXml(private val source: InputStream) : InputStream() {
         private var remaining = MAX_BYTES
-        private val forbidden = "<!DOCTYPE".toByteArray()
-        private var matched = 0
         private val one = ByteArray(1)
 
         override fun read(): Int = if (read(one, 0, 1) < 0) -1 else one[0].toInt() and 255
         override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
             val count = source.read(bytes, offset, minOf(length, remaining + 1))
-            if (count <= 0) return count
             if (count > remaining) throw Limit()
-            remaining -= count
+            if (count > 0) remaining -= count
+            return count
+        }
+    }
+
+    private fun decode(body: InputStream): Reader {
+        val stream = PushbackInputStream(BoundedXml(body), 4)
+        val prefix = ByteArray(4)
+        var size = 0
+        while (size < prefix.size) {
+            val b = stream.read()
+            if (b < 0) break
+            prefix[size++] = b.toByte()
+        }
+        val a = prefix[0].toInt() and 255
+        val b = prefix[1].toInt() and 255
+        // Without a BOM the opening XML declaration identifies UTF-16 byte order.
+        val (charset, skip) = when {
+            a == 0xfe && b == 0xff -> Charsets.UTF_16BE to 2
+            a == 0xff && b == 0xfe -> Charsets.UTF_16LE to 2
+            a == 0xef && b == 0xbb && prefix[2] == 0xbf.toByte() -> Charsets.UTF_8 to 3
+            a == 0 && b != 0 -> Charsets.UTF_16BE to 0
+            b == 0 && a != 0 -> Charsets.UTF_16LE to 0
+            else -> Charsets.UTF_8 to 0
+        }
+        stream.unread(prefix, skip, size - skip)
+        val input = PushbackReader(InputStreamReader(stream, charset.newDecoder()), 512)
+        val start = StringBuilder()
+        while (start.length < 512) {
+            val next = input.read()
+            if (next < 0) break
+            start.append(next.toChar())
+            if (start.length == 5 && start.toString() != "<?xml") break
+            if (next == '>'.code) break
+        }
+        if (start.startsWith("<?xml") && start.getOrNull(5)?.isWhitespace() == true) {
+            require(start.endsWith("?>")) { "Invalid XML declaration" }
+            val declared = Regex("""encoding\s*=\s*["']([^"']+)["']""").find(start)?.groupValues?.get(1)
+            require(declared == null || declared.equals(charset.name(), true) ||
+                (charset != Charsets.UTF_8 && declared.equals("UTF-16", true))) { "Unexpected WebDAV encoding" }
+        }
+        input.unread(start.toString().toCharArray())
+        return SafeXml(input)
+    }
+
+    /** Filter decoded characters before SAX, including tokens split across reads on Android. */
+    private class SafeXml(private val source: Reader) : Reader() {
+        private val forbidden = "<!DOCTYPE"
+        private var matched = 0
+
+        override fun read(chars: CharArray, offset: Int, length: Int): Int {
+            val count = source.read(chars, offset, length)
             for (i in offset until offset + count) {
-                val b = bytes[i]
-                require(b != 0.toByte())
-                matched = when (b) {
+                val ch = chars[i]
+                require(ch != '\u0000')
+                matched = when (ch) {
                     forbidden[matched] -> matched + 1
                     forbidden[0] -> 1
                     else -> 0
                 }
-                require(matched != forbidden.size) { "WebDAV document types are forbidden" }
+                require(matched != forbidden.length) { "WebDAV document types are forbidden" }
             }
             return count
         }
+
+        override fun close() = source.close()
     }
 
     internal data class Result(val resources: List<DavResource>, val complete: Boolean)
@@ -175,7 +223,7 @@ object WebDavXml {
     private fun parse(body: InputStream, url: String, mutation: Boolean): Handler {
         val handler = Handler(URI(url), mutation)
         val parser = SAXParserFactory.newInstance().apply { isNamespaceAware = true }.newSAXParser()
-        val input = InputSource(InputStreamReader(SafeXml(body), Charsets.UTF_8.newDecoder()))
+        val input = InputSource(decode(body))
         try {
             parser.parse(input, handler)
         } catch (e: Exception) {

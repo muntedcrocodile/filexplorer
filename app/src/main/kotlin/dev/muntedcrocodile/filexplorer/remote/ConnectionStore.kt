@@ -26,7 +26,9 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
     private val file = File(secretDir, "remote-connections-v2.json")
     private val legacyProfiles = File(dir, "connections.json")
     private val legacySecrets = File(secretDir, "remote-secrets.json")
-    private val memory = mutableMapOf<String, Secrets>()
+    internal data class CredentialSnapshot(val secrets: Secrets, val revision: Long, val memoryOnly: Secrets)
+    private val memory = mutableMapOf<String, CredentialSnapshot>()
+    private var nextRevision = 0L
     private var blobs = emptyMap<String, String>()
     private val _connections = MutableStateFlow<List<Connection>>(emptyList())
     val connections: StateFlow<List<Connection>> = _connections
@@ -73,6 +75,7 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
         // Give each edit a fresh snapshot for outstanding trust prompts, even if the
         // caller supplies a previously saved Connection instance again.
         val conn = input.copy(caCertificatePem = normalizeCa(input.caCertificatePem))
+        if (old != null && !Remote.needsReconnect(old, conn)) conn.inheritSessions(old)
         val id = conn.id
         val same = old != null && old.fingerprint == conn.fingerprint
         val entered = typed ?: Secrets()
@@ -81,8 +84,10 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
             same && old.saveSecrets -> readSaved(old).merge(entered)
             else -> entered
         }
-        val session = if (same) memory[id]?.merge(entered) ?: saved.merge(entered) else entered
-        commit(conn, saved, session)
+        val previous = memory[id]?.takeIf { same }
+        val session = (previous?.secrets ?: saved).merge(entered)
+        val memoryOnly = if (conn.saveSecrets) previous?.memoryOnly?.without(entered) ?: Secrets() else session
+        commit(conn, saved, session, memoryOnly)
         onChanged(old, conn)
     }
 
@@ -93,55 +98,66 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
         onChanged(old, null)
     }
 
-    @Synchronized fun secrets(id: String): Secrets {
-        val c = get(id) ?: return Secrets()
-        return memory.getOrPut(id) { readSaved(c) }
+    @Synchronized fun secrets(id: String): Secrets = get(id)?.let { snapshot(it).secrets } ?: Secrets()
+
+    @Synchronized internal fun snapshot(c: Connection): CredentialSnapshot {
+        val conn = current(c)
+        return memory.getOrPut(c.id) { CredentialSnapshot(readSaved(conn), ++nextRevision, Secrets()) }
     }
 
-    @Synchronized internal fun secrets(c: Connection): Secrets = secrets(current(c).id)
+    internal fun secrets(c: Connection): Secrets = snapshot(c).secrets
 
     @Synchronized fun remember(id: String, update: Secrets) {
         val c = get(id) ?: return
         remember(c, update, c.saveSecrets)
     }
 
-    /** A prompt authorizes just its own fields. Never serialize the session cache. */
     @Synchronized internal fun remember(c: Connection, update: Secrets, save: Boolean) {
-        RemoteCancellation.current?.check()
-        val conn = current(c)
-        val session = secrets(c.id).merge(update)
-        val saved = readSaved(conn)
-        val next = if (save) saved.merge(update) else saved.without(update)
-        if (next == saved) memory[c.id] = session
-        else commit(conn.copy(saveSecrets = save || conn.saveSecrets), next, session)
+        accept(c, snapshot(c).revision, update, if (save) update else Secrets())
     }
 
-    private fun Secrets.without(mask: Secrets) = Secrets(
-        password.takeIf { mask.password == null },
-        privateKey.takeIf { mask.privateKey == null },
-        passphrase.takeIf { mask.passphrase == null },
-    )
+    /** Commit only the authenticated attempt and only the fields individually opted in. */
+    @Synchronized internal fun accept(c: Connection, revision: Long, entered: Secrets, optedIn: Secrets) {
+        RemoteCancellation.current?.check()
+        val conn = current(c)
+        val old = snapshot(conn)
+        if (old.revision != revision) throw FsException(FsError.AUTH, "Credentials changed. Sign in again.")
+        if (entered.isEmpty) return
+        val session = old.secrets.merge(entered)
+        val memoryOnly = old.memoryOnly.merge(entered).without(optedIn)
+        if (optedIn.isEmpty) {
+            memory[c.id] = CredentialSnapshot(session, ++nextRevision, memoryOnly)
+        } else {
+            commit(conn.copy(saveSecrets = true).inheritSessions(conn), readSaved(conn).merge(optedIn), session, memoryOnly)
+        }
+    }
 
     @Synchronized fun forget(id: String, password: Boolean = false, privateKey: Boolean = false, passphrase: Boolean = false) {
         val c = get(id) ?: return
-        forget(c, password, privateKey, passphrase)
+        forget(c, snapshot(c).revision, Secrets("".takeIf { password }, "".takeIf { privateKey }, "".takeIf { passphrase }))
     }
 
-    @Synchronized internal fun forget(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) {
+    /** An old failure must never erase a newer replacement or an independent saved field. */
+    @Synchronized internal fun forget(c: Connection, revision: Long, mask: Secrets): CredentialSnapshot? {
         RemoteCancellation.current?.check()
         val conn = current(c)
-        val mask = Secrets("".takeIf { password }, "".takeIf { privateKey }, "".takeIf { passphrase })
-        val session = secrets(c.id).without(mask)
+        val old = snapshot(conn)
+        if (old.revision != revision) return null
+        if (mask.isEmpty) return old
+        val session = old.secrets.without(mask)
+        val memoryOnly = old.memoryOnly.without(mask)
         val saved = readSaved(conn)
-        if (saved == saved.without(mask)) memory[c.id] = session
-        else commit(conn, saved.without(mask), session)
+        val remaining = saved.without(mask.without(old.memoryOnly))
+        if (saved == remaining) memory[c.id] = CredentialSnapshot(session, ++nextRevision, memoryOnly)
+        else commit(conn, remaining, session, memoryOnly)
+        return memory.getValue(c.id)
     }
 
     /** Reference comparison also rejects an edit away and back while the question was visible. */
     @Synchronized internal fun trust(expected: Connection, key: TrustedHostKey): Boolean {
         RemoteCancellation.current?.check()
         if (expected.hostKey != null || get(expected.id) !== expected) return false
-        val updated = expected.copy(hostKey = key)
+        val updated = expected.copy(hostKey = key).inheritSessions(expected)
         persist(connections.value.map { if (it.id == expected.id) updated else it }, blobs)
         onChanged(expected, updated)
         return true
@@ -178,10 +194,10 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
         }
     }
 
-    private fun commit(c: Connection, saved: Secrets, session: Secrets) {
+    private fun commit(c: Connection, saved: Secrets, session: Secrets, memoryOnly: Secrets) {
         val records = if (saved.isEmpty) blobs - c.id else blobs + (c.id to encode(c, saved))
         persist(connections.value.filter { it.id != c.id } + c, records)
-        memory[c.id] = session
+        memory[c.id] = CredentialSnapshot(session, ++nextRevision, memoryOnly)
     }
 
     private fun load() {

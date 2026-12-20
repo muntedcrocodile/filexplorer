@@ -7,6 +7,7 @@ import net.schmizz.keepalive.KeepAliveProvider
 import net.schmizz.sshj.DefaultConfig
 import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.SecurityProfile
+import net.schmizz.sshj.connection.ConnectionException
 import net.schmizz.sshj.common.Buffer
 import net.schmizz.sshj.common.KeyType
 import net.schmizz.sshj.common.SecurityUtils
@@ -31,6 +32,7 @@ import java.security.MessageDigest
 import java.security.PublicKey
 import java.security.Security
 import java.util.Base64
+import java.util.concurrent.TimeoutException
 import javax.net.SocketFactory
 
 /** SSH connection set-up shared by the SFTP backend and the SSH terminal. */
@@ -104,10 +106,21 @@ object Ssh {
         setMACFactories(getMACFactories().filter { it.name.startsWith("hmac-sha2-") })
     }
 
+    internal fun checkAuthTransport(error: UserAuthException, connected: Boolean) {
+        RemoteCancellation.current?.check()
+        if (!connected || generateSequence<Throwable>(error) { it.cause }.any {
+                it is TransportException || it is ConnectionException || it is SocketException ||
+                    it is SocketTimeoutException || it is TimeoutException
+            }) {
+            throw FsException(FsError.IO, "The connection failed during sign-in. Try again.", error)
+        }
+    }
+
     /** Opens, verifies and authenticates an SSH connection. Throws [FsException] with a plain-language reason. */
     fun connect(conn: Connection, creds: RemoteCredentials, socketFactory: SocketFactory? = null): SSHClient {
         ensureCrypto()
-        val verifier = Verifier(conn, creds)
+        val login = creds.forAttempt()
+        val verifier = Verifier(conn, login)
         fun open(): SSHClient {
             val client = SSHClient(config())
             if (socketFactory != null) client.socketFactory = socketFactory
@@ -132,31 +145,30 @@ object Ssh {
             return client
         }
 
-        var client = open()
+        val client = open()
         try {
             when (conn.sftpAuth) {
                 SftpAuth.PASSWORD -> {
                     var attempt = 0
                     while (true) {
-                        val pw = creds.password(conn, retry = attempt > 0)
+                        val pw = login.password(conn, retry = attempt > 0)
                         try {
                             client.auth(conn.username, AuthPassword(finder { pw }), AuthKeyboardInteractive(PasswordResponseProvider(finder { pw })))
                             break
                         } catch (e: UserAuthException) {
-                            RemoteCancellation.current?.check()
-                            creds.rejected(conn, password = true)
+                            checkAuthTransport(e, client.isConnected)
+                            login.rejected(conn, password = true)
                             if (++attempt >= 3) throw FsException(FsError.AUTH, "The server did not accept the user name or password.", e)
-                            if (!client.isConnected) { runCatching { client.disconnect() }; client = open() }
                         }
                     }
                 }
                 SftpAuth.KEY -> {
-                    var keyText = creds.privateKey(conn, retry = false)
+                    var keyText = login.privateKey(conn, retry = false)
                     var attempt = 0
                     while (true) {
                         var asked = false
                         val provider = try {
-                            val kp = client.loadKeys(keyText, null as String?, finder { asked = true; creds.passphrase(conn, retry = attempt > 0) })
+                            val kp = client.loadKeys(keyText, null as String?, finder { asked = true; login.passphrase(conn, retry = attempt > 0) })
                             kp.private // decrypt now so a wrong passphrase is reported here
                             kp
                         } catch (e: FsException) {
@@ -164,25 +176,27 @@ object Ssh {
                         } catch (e: Exception) {
                             if (asked) {
                                 RemoteCancellation.current?.check()
-                                creds.rejected(conn, passphrase = true)
+                                login.rejected(conn, passphrase = true)
                                 if (++attempt >= 3) throw FsException(FsError.AUTH, "The key passphrase was not correct.", e)
                                 continue
                             }
                             RemoteCancellation.current?.check()
-                            creds.rejected(conn, privateKey = true)
+                            login.rejected(conn, privateKey = true)
                             if (++attempt >= 3) throw FsException(FsError.AUTH, "The private key could not be read. Use an OpenSSH or PEM private key.", e)
-                            keyText = creds.privateKey(conn, retry = true)
+                            keyText = login.privateKey(conn, retry = true)
                             continue
                         }
                         try {
                             client.authPublickey(conn.username, provider)
                             break
                         } catch (e: UserAuthException) {
+                            checkAuthTransport(e, client.isConnected)
                             throw FsException(FsError.AUTH, "The server did not accept this key for user ${conn.username}.", e)
                         }
                     }
                 }
             }
+            login.authenticated(conn)
             return client
         } catch (e: Throwable) {
             runCatching { client.disconnect() }

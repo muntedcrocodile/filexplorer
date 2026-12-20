@@ -6,6 +6,7 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -361,6 +362,32 @@ class RemoteFixtureTest {
             assertEquals(127, tm.code)
             assertTrue(tm.text(), tm.text().contains("tmux"))
         } finally { t2.close() }
+    }
+
+    @Test fun terminalCloseDismissesSetupPromptsAndRejectsLateAnswers() = runBlocking {
+        for (trust in listOf(true, false)) {
+            val dir = java.nio.file.Files.createTempDirectory("fx-term-close").toFile()
+            val s = ConnectionStore(dir, dir, null)
+            val c = sftpConn(key = if (trust) null else sshHost)
+            s.save(c)
+            val t = SshShellTransport(c.id, null, s::get) { InteractiveCredentials(s) }
+            try {
+                val worker = async(Dispatchers.IO) { runCatching { t.start(80, 24, { _, _ -> }, {}) } }
+                val prompt = withTimeout(15000) { RemotePrompts.pending.first { it.isNotEmpty() }.single() }
+                assertEquals(trust, prompt is RemotePrompt.TrustHostKey)
+                t.close()
+                RemotePrompts.answer(prompt.id, if (trust) PromptAnswer.Accept else PromptAnswer.Text("late", true))
+                withTimeout(5000) {
+                    assertTrue(worker.await().isFailure)
+                    RemotePrompts.pending.first { it.isEmpty() }
+                }
+                assertEquals(c.hostKey, s.get(c.id)?.hostKey)
+                assertTrue(s.secrets(c.id).isEmpty)
+            } finally {
+                t.close()
+                dir.deleteRecursively()
+            }
+        }
     }
 
     @Test fun cancellingUnknownHostDuringRealHandshakeDismissesVerifierPrompt() = runBlocking {

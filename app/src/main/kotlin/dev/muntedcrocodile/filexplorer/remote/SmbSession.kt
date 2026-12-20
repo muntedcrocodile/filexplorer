@@ -46,7 +46,7 @@ class SmbSession private constructor(
         fun open(conn: Connection, creds: RemoteCredentials): SmbSession {
             val sockets = RemoteSockets()
             val hook = RemoteCancellation.current?.onCancel(sockets::close)
-            try { return open(conn, creds, sockets) }
+            try { return open(conn, creds.forAttempt(), sockets) }
             catch (e: Throwable) { sockets.close(); throw e }
             finally { hook?.close() }
         }
@@ -101,6 +101,7 @@ class SmbSession private constructor(
                     runCatching { session.close() }
                     throw FsException(FsError.AUTH, "The server signed you in as a guest instead of your account. Guest access is not used.")
                 }
+                creds.authenticated(conn)
                 val share = try {
                     session.connectShare(conn.share)
                 } catch (e: SMBApiException) {

@@ -48,7 +48,9 @@ A failed or ambiguous operation requires reconciliation of all three names.
 ## Consequences
 
 These operations do not establish durability. A crash can leave a backup or a
-staged entry. A metadata recheck on a remote path cannot exclude every change
+staged entry. A crash after moving a WebDAV collection can leave it under its
+hidden sibling name before the client can attempt recovery or report that name.
+A metadata recheck on a remote path cannot exclude every change
 between requests. Use unique random names owned by the job for staging and backup.
 The link fallback's unlink and backup cleanup by path can race another writer
 after the final check. This is not a privilege boundary because a writer with

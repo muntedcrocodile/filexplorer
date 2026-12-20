@@ -98,7 +98,7 @@ class ConnectionSafetyTest {
         s.remember(profile, Secrets(passphrase = "phrase"), true)
         s.saveEdit(s.get("a"), profile.copy(label = "renamed"), Secrets())
         assertEquals(Secrets("replacement", "key", "phrase"), s.secrets("a"))
-        assertEquals(Secrets(null, "key", "phrase"), store().secrets("a"))
+        assertEquals(Secrets("old", "key", "phrase"), store().secrets("a"))
     }
 
     @Test fun uncheckedDialogDoesNotOptInWhenAnotherFieldIsLaterSaved() = runBlocking {
@@ -115,9 +115,63 @@ class ConnectionSafetyTest {
             RemotePrompts.answer(RemotePrompts.pending.first { it.isNotEmpty() }.single().id,
                 PromptAnswer.Text("saved key", save = true))
             assertEquals("saved key", key.await())
+            assertTrue(s.secrets(c.id).isEmpty)
+            assertTrue(store().secrets(c.id).isEmpty)
+            credentials.authenticated(c)
         }
         assertEquals(Secrets("memory only", "saved key"), s.secrets(c.id))
         assertEquals(Secrets(privateKey = "saved key"), store().secrets(c.id))
+    }
+
+    @Test fun staleRejectionCannotRemoveAnEditedCredential() {
+        val s = store()
+        s.save(profile, Secrets("first"))
+        val login = InteractiveCredentials(s).forAttempt()
+        assertEquals("first", login.password(profile, false))
+        s.save(profile, Secrets("second"))
+        assertThrows(FsException::class.java) { login.rejected(profile, password = true) }
+        assertEquals("second", s.secrets("a").password)
+        assertEquals("second", store().secrets("a").password)
+    }
+
+    @Test fun rejectedPromptAndUncheckedReplacementLeaveIndependentSavedPassword() = runBlocking {
+        val s = store()
+        s.save(profile, Secrets("independent"))
+        val factory = InteractiveCredentials(s)
+        suspend fun prompt(login: RemoteCredentials, value: String, save: Boolean) = withTimeout(5000) {
+            val reply = async(Dispatchers.IO) { login.password(profile, true) }
+            RemotePrompts.answer(RemotePrompts.pending.first { it.isNotEmpty() }.single().id,
+                PromptAnswer.Text(value, save))
+            assertEquals(value, reply.await())
+        }
+        val first = factory.forAttempt()
+        prompt(first, "wrong", true)
+        first.rejected(profile, password = true)
+        assertEquals("independent", s.secrets("a").password)
+        val second = factory.forAttempt()
+        prompt(second, "memory", false)
+        second.authenticated(profile)
+        assertEquals("memory", s.secrets("a").password)
+        assertEquals("independent", store().secrets("a").password)
+        val third = factory.forAttempt()
+        assertEquals("memory", third.password(profile, false))
+        third.rejected(profile, password = true)
+        assertEquals("independent", store().secrets("a").password)
+    }
+
+    @Test fun slowSuccessfulPromptCannotOverwriteAnotherSignIn() = runBlocking {
+        val s = store()
+        s.save(profile)
+        val login = InteractiveCredentials(s).forAttempt()
+        withTimeout(5000) {
+            val reply = async(Dispatchers.IO) { login.password(profile, false) }
+            val prompt = RemotePrompts.pending.first { it.isNotEmpty() }.single()
+            s.remember("a", Secrets("newer"))
+            RemotePrompts.answer(prompt.id, PromptAnswer.Text("late", true))
+            reply.await()
+        }
+        assertThrows(FsException::class.java) { login.authenticated(profile) }
+        assertEquals("newer", store().secrets("a").password)
     }
 
     @Test fun cancellationDuringAuthenticationCannotForgetSavedFields() {

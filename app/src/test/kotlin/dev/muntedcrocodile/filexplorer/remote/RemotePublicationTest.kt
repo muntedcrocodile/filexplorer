@@ -291,6 +291,48 @@ class RemotePublicationTest {
         assertEquals(listOf("PROPFIND", "MOVE", "PROPFIND", "MOVE"), requests.map { it.method })
     }
 
+    @Test fun cancelledCollectionCheckUsesFreshSessionAndPreservesUncertainRecoveryPath() {
+        for (restoreStatus in listOf(201, 412)) {
+            requests.clear()
+            val cancellation = RemoteCancellation()
+            withServer({ request ->
+                when {
+                    request.method == "MOVE" -> Reply(if (request.path == "/folder/") 201 else restoreStatus)
+                    request.headers.getFirst("Depth") == "1" -> {
+                        cancellation.cancel()
+                        Reply(503)
+                    }
+                    else -> Reply(207, resource(request.path, collection = true))
+                }
+            }) { session ->
+                val profile = Connection("id", Protocol.WEBDAV, "Example", "localhost")
+                val dir = java.nio.file.Files.createTempDirectory("fx-dav-rollback").toFile()
+                val pool = SessionPool({ profile }, InteractiveCredentials(ConnectionStore(dir, dir, null)), opener = { session })
+                try {
+                    val location = Location.Remote(profile.id, "/folder", profile.address, profile.fingerprint)
+                    val error = assertThrows(Exception::class.java) {
+                        cancellation.run { RemoteFileSystem(pool).delete(location) }
+                    }
+                    assertFalse(session.alive)
+                    assertEquals(listOf("PROPFIND", "MOVE", "PROPFIND", "MOVE"), requests.map { it.method })
+                    val hidden = requests[2].path.trimEnd('/')
+                    val restore = requests.last()
+                    assertEquals(hidden, restore.path.trimEnd('/'))
+                    assertTrue(restore.headers.getFirst("Destination").endsWith("/folder/"))
+                    assertEquals("F", restore.headers.getFirst("Overwrite"))
+                    if (restoreStatus == 201) assertTrue(error is java.util.concurrent.CancellationException)
+                    else {
+                        assertEquals(FsError.IO, (error as FsException).error)
+                        assertTrue(error.userMessage.contains(hidden))
+                    }
+                } finally {
+                    pool.shutdown()
+                    dir.deleteRecursively()
+                }
+            }
+        }
+    }
+
     @Test fun failedCollectionDeleteAndRestoreReportsPrivateName() {
         withServer({ request ->
             when (request.method) {

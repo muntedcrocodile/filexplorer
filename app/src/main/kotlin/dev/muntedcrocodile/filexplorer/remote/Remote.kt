@@ -42,7 +42,7 @@ object Remote {
         store.onChanged = { old, new ->
             val id = (old ?: new)?.id
             if (id != null && (new == null || old == null || needsReconnect(old, new))) {
-                pool.invalidate(id)
+                if (old != null) pool.invalidate(old)
                 shell.remove(id)
             }
         }
