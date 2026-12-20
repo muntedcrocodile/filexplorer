@@ -17,8 +17,6 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    outputs:
-      tag: ${{ steps.release.outputs.tag }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -42,42 +40,11 @@ jobs:
         run: |
           ./gradlew --no-daemon --no-build-cache --stacktrace :app:testDebugUnitTest :terminal:testDebugUnitTest
           python3 tools/ci/require_tests.py terminal/build/test-results/testDebugUnitTest ZshIntegrationAssetTest
-      - name: Prepare signing and increasing version code
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        id: release
-        env:
-          FILEXPLORER_KEYSTORE_BASE64: ${{ secrets.FILEXPLORER_KEYSTORE_BASE64 }}
-        run: bash tools/ci/prepare-release.sh
-      - name: Build signed release APK
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        env:
-          FILEXPLORER_VERSION_CODE: ${{ steps.release.outputs.version_code }}
-          FILEXPLORER_VERSION_NAME: 0.2.0-main.${{ steps.release.outputs.version_code }}
-          FILEXPLORER_SIGNING_STORE: ${{ runner.temp }}/filexplorer-release.p12
-          FILEXPLORER_SIGNING_STORE_PASSWORD: ${{ secrets.FILEXPLORER_SIGNING_STORE_PASSWORD }}
-          FILEXPLORER_SIGNING_ALIAS: ${{ secrets.FILEXPLORER_SIGNING_ALIAS }}
-          FILEXPLORER_SIGNING_KEY_PASSWORD: ${{ secrets.FILEXPLORER_SIGNING_KEY_PASSWORD }}
-        run: ./gradlew --no-daemon --stacktrace :app:assembleRelease
-      - name: Remove signing material
-        if: always()
-        run: rm -f -- "$RUNNER_TEMP/filexplorer-release.p12"
       - name: Build debug APK (pull requests and manual runs)
-        if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
         run: ./gradlew --no-daemon --stacktrace :app:assembleDebug
-      - name: Verify APK identity, signature, ABI and alignment
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        env:
-          FILEXPLORER_VERSION_CODE: ${{ steps.release.outputs.version_code }}
-        run: bash tools/ci/verify-release.sh
-      - name: Upload signed APK
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: signed-main-apk
-          path: distribution/
-          if-no-files-found: error
       - name: Upload debug APK
-        if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+        if: github.event_name == 'pull_request'
         # PR-only convenience artifact: a storage-quota failure must not fail the build.
         continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -87,12 +54,10 @@ jobs:
           retention-days: 1
       - name: Preserve test results
         if: always()
-        # Optional on PRs (quota failures must not fail a PR); required on main pushes.
-        continue-on-error: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
+        continue-on-error: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          # 1 day on PRs; 0 = repository default on main pushes.
-          retention-days: ${{ (github.event_name != 'push' || github.ref != 'refs/heads/main') && 1 || 0 }}
+          retention-days: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 1 || 0 }}
           name: test-results
           path: |
             **/build/test-results/**/*.xml
@@ -169,7 +134,9 @@ jobs:
         run: python3 tools/ci/require_tests.py app/build/outputs/androidTest-results/connected MinifiedSmokeTest
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
+        continue-on-error: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
         with:
+          retention-days: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 1 || 0 }}
           name: smoke-results
           path: app/build/reports/androidTests/connected/
           if-no-files-found: ignore
@@ -181,21 +148,41 @@ jobs:
     needs: [build, integration, smoke]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 60
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: ./tools/ci/setup
         with:
-          name: signed-main-apk
-          path: distribution
+          abi: arm64-v8a
+      - name: Prepare signing and increasing version code
+        id: release
+        env:
+          FILEXPLORER_KEYSTORE_BASE64: ${{ secrets.FILEXPLORER_KEYSTORE_BASE64 }}
+        run: bash tools/ci/prepare-release.sh
+      - name: Build signed release APK
+        env:
+          FILEXPLORER_VERSION_CODE: ${{ steps.release.outputs.version_code }}
+          FILEXPLORER_VERSION_NAME: 0.2.0-main.${{ steps.release.outputs.version_code }}
+          FILEXPLORER_SIGNING_STORE: ${{ runner.temp }}/filexplorer-release.p12
+          FILEXPLORER_SIGNING_STORE_PASSWORD: ${{ secrets.FILEXPLORER_SIGNING_STORE_PASSWORD }}
+          FILEXPLORER_SIGNING_ALIAS: ${{ secrets.FILEXPLORER_SIGNING_ALIAS }}
+          FILEXPLORER_SIGNING_KEY_PASSWORD: ${{ secrets.FILEXPLORER_SIGNING_KEY_PASSWORD }}
+        run: ./gradlew --no-daemon --stacktrace :app:assembleRelease
+      - name: Remove signing material
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/filexplorer-release.p12"
+      - name: Verify APK identity, signature, ABI and alignment
+        env:
+          FILEXPLORER_VERSION_CODE: ${{ steps.release.outputs.version_code }}
+        run: bash tools/ci/verify-release.sh
       - name: Publish release for Obtainium
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: |
           cat > "$RUNNER_TEMP/release-notes.md" <<NOTES
           Automated signed ARM64 build of main at ${GITHUB_SHA}.
@@ -211,3 +198,6 @@ jobs:
             status=$?
             if [[ "$status" -ne 3 ]]; then exit "$status"; fi
           fi
+      - name: Explain dependency verification failures
+        if: failure() && hashFiles('**/build/reports/dependency-verification/**/dependency-verification-report.html') != ''
+        run: echo '::error::Review the failing artifact. For intentional changes run ./gradlew --write-verification-metadata sha256 help and the affected tasks, verify new hashes and commit gradle/verification-metadata.xml. See docs/development.md.'

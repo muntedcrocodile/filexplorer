@@ -58,8 +58,8 @@ manual dispatches. Branch pushes without a PR do not trigger it. Runs share
 a concurrency group per ref. A newer pending run can replace a pending run,
 and a PR update cancels the running PR check.
 
-Standard GitHub-hosted Ubuntu jobs run in parallel. One runs the host unit
-and packaging checks and builds the APK. A second runs the Docker protocol
+Three checks run in parallel on standard GitHub-hosted Ubuntu runners.
+One runs the host unit and packaging checks. A second runs the Docker protocol
 fixtures and pinned host zsh PTY harness, with the opt-in JVM suites enabled
 and skips treated as failures. A third runs instrumentation on a fresh API 35
 x86_64 emulator. `-PfilexplorerSmoke=true` selects only the app's debug-key
@@ -68,18 +68,27 @@ shell binaries. It opens an app-private directory, loads a three-line text
 file in the editor and waits for a real shell cwd report. This does not
 establish ARM64 device or GrapheneOS acceptance.
 
-PRs and manual dispatches produce a debug APK, including dispatches on
-`main`. Only a push to `main` builds the signed ARM64 release. The keystore
-and credentials come from encrypted repository secrets during preparation
-and signing. A private local backup is recorded in `distribution-signing.json`.
-CI verifies package ID, version code, certificate fingerprint, ABI, shell
-assets, ZIP alignment and each native library's 16 KiB ELF load segments.
+PRs and manual dispatches build a debug APK, including dispatches on
+`main`. Only PRs upload that APK as an optional one-day Actions artifact.
+Unit and emulator test reports are also optional one-day uploads on PRs and
+pushes to `main`. An upload quota failure on those runs cannot mask a failed
+test or block an otherwise successful release. Manual runs use the repository
+retention default for test reports and fail if a report upload fails.
 
-After all three jobs pass, publication checks the candidate version code
-(`100000 + run_number × 100 + run_attempt`) against published versions.
-An older or equal rerun can retain its Actions artifact without publishing
-a release. A newer version produces `main-<versionCode>` with
-`filexplorer-arm64-v8a.apk`, `SHA256SUMS` and verification reports.
+Only a push to `main` can start the signed release job, after all three
+checks pass. That job builds, verifies and publishes the ARM64 APK on one
+runner. The keystore and credentials come from encrypted repository secrets
+during preparation and signing. A private local backup is recorded in
+`distribution-signing.json`. CI verifies the package ID, version code,
+certificate fingerprint, ABI, shell and notice assets, ZIP alignment and
+each native library's 16 KiB ELF load segments.
+
+The release job compares the candidate version code
+(`100000 + run_number × 100 + run_attempt`) with published versions. It
+skips publication for an older or equal version. For a newer version the
+job uploads `filexplorer-arm64-v8a.apk`, `SHA256SUMS` and verification reports
+directly from its local `distribution/` directory to the GitHub release
+`main-<versionCode>`. The signed APK never uses Actions artifact storage.
 See [Install](../README.md#install) for private-repository access.
 
 ### Gradle dependency verification
