@@ -29,7 +29,7 @@ LLVM = NDK / 'toolchains/llvm/prebuilt/linux-x86_64'
 API = 35
 
 ARCHIVES = {
-    'zsh-5.9.2.tar.xz': ('https://www.zsh.org/pub/zsh-5.9.2.tar.xz',
+    'zsh-5.9.2.tar.xz': ('https://www.zsh.org/pub/old/zsh-5.9.2.tar.xz',
                          '36fa734374b44783582cec09bcd67822e2f992c779ec1624ab5596df078d2f81'),
     'ncurses-6.6.tar.gz': ('https://invisible-island.net/archives/ncurses/ncurses-6.6.tar.gz',
                            '355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11'),
