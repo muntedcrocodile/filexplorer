@@ -4,6 +4,7 @@ package dev.muntedcrocodile.filexplorer.ops
 import dev.muntedcrocodile.filexplorer.archive.FakeJobContext
 import dev.muntedcrocodile.filexplorer.archive.TestEnv
 import dev.muntedcrocodile.filexplorer.archive.loc
+import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
@@ -27,6 +28,8 @@ class TransferRecoveryTest {
     private val source = Files.createDirectory(root.resolve("source"))
     private val dest = Files.createDirectory(root.resolve("dest"))
 
+    init { FileSystems.register(TransferTestFs(root)) }
+
     @After fun cleanUp() { root.toFile().deleteRecursively() }
 
     private fun move(vararg names: String) = JSONObject()
@@ -35,7 +38,7 @@ class TransferRecoveryTest {
 
     private data class Snapshot(val state: JSONObject, val results: List<ItemResult> = emptyList())
 
-    private fun interruptAfter(spec: JSONObject, ctx: JobContext, checkpoints: Int, atResult: Boolean = false): Snapshot {
+    private fun interruptAfter(spec: JSONObject, ctx: JobContext, checkpoints: Int): Snapshot {
         lateinit var snapshot: Snapshot
         val interrupted = object : JobContext by ctx {
             var saves = 0
@@ -43,12 +46,9 @@ class TransferRecoveryTest {
                 snapshot = Snapshot(JSONObject(state.toString()), previousResults.toList())
                 if (++saves == checkpoints) throw CancellationException("Interrupted before source deletion")
             }
-            override fun result(item: ItemResult) {
-                ctx.result(item)
-                if (atResult) persist()
-            }
-            override fun saveState() {
-                if (!atResult) persist()
+            override fun commit(result: ItemResult, vararg paths: List<String>) {
+                ctx.commit(result)
+                persist()
             }
         }
         assertThrows(CancellationException::class.java) { runBlocking { TransferJob.run(spec, interrupted) } }
@@ -100,7 +100,7 @@ class TransferRecoveryTest {
             }
         }
         val saved = interruptAfter(spec, first, 2)
-        assertEquals("CHANGED", saved.state.getJSONObject("outcomes").getString("changed"))
+        assertEquals("CHANGED", saved.state.getJSONObject("outcomes").getString("2"))
 
         resume(spec, saved)
         assertEquals("payload", Files.readString(changed))
@@ -176,25 +176,26 @@ class TransferRecoveryTest {
         assertFalse(Files.exists(dest.resolve("Photos (1)/new")))
     }
 
-    @Test fun failureResultIsPersistedBeforeOutcome() {
+    @Test fun failureAndOutcomeCommitTogetherAndAreNeverReplayed() {
         Files.writeString(source.resolve("failed"), "blocked")
         Files.createDirectory(dest.resolve("failed"))
         val spec = move("failed")
-        val saved = interruptAfter(spec, FakeJobContext(), 1, atResult = true)
+        val saved = interruptAfter(spec, FakeJobContext(), 1)
         assertEquals(ItemOutcome.FAILED, saved.results.single().outcome)
-        assertFalse(saved.state.getJSONObject("outcomes").has("failed"))
+        assertEquals("FAILED", saved.state.getJSONObject("outcomes").getString("0"))
 
         Files.delete(dest.resolve("failed"))
         val results = resume(spec, saved)
-        assertEquals(listOf(ItemOutcome.FAILED, ItemOutcome.DONE), results.map { it.outcome })
-        assertEquals("blocked", Files.readString(dest.resolve("failed")))
+        assertEquals(saved.results, results)
+        assertTrue(Files.exists(source.resolve("failed")))
+        assertFalse(Files.exists(dest.resolve("failed")))
     }
 
-    @Test fun directoryResultIsPersistedBeforeOutcome() {
+    @Test fun directoryAndOutcomeCommitBeforeRemoval() {
         Files.createDirectory(source.resolve("Photos"))
-        val saved = interruptAfter(move("Photos"), FakeJobContext(), 1, atResult = true)
+        val saved = interruptAfter(move("Photos"), FakeJobContext(), 1)
         assertEquals(ItemResult("Photos", ItemOutcome.DONE), saved.results.single())
-        assertFalse(saved.state.getJSONObject("outcomes").has("Photos"))
+        assertEquals("DONE", saved.state.getJSONObject("outcomes").getString("0"))
         assertTrue(Files.isDirectory(source.resolve("Photos")))
     }
 }

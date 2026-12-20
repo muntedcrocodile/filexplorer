@@ -208,22 +208,34 @@ private fun RenameDialog(req: DialogRequest.Rename, close: () -> Unit) {
 
 @Composable
 private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
+    var plan by remember(req) { mutableStateOf<org.json.JSONObject?>(null) }
+    var error by remember(req) { mutableStateOf<String?>(null) }
+    LaunchedEffect(req) {
+        try {
+            plan = withContext(Dispatchers.IO) { Operations.prepareDelete(req.items) }
+        } catch (e: FsException) {
+            error = e.userMessage
+        }
+    }
     val dirs = req.items.count { it.isDirectory && it.type == EntryType.DIRECTORY }
     AlertDialog(onDismissRequest = close,
         title = { Text("Permanently delete ${Operations.describe(req.items.map { it.location })}?", fontSize = 14.sp) },
         text = {
             Column {
                 Text("This cannot be undone: there is no trash." +
-                    (if (dirs > 0) " Folders are deleted with everything inside them." else "") +
+                    (if (dirs > 0) " Only items included in this confirmation will be deleted." else "") +
                     " Symbolic links are removed, not followed.", fontSize = 12.sp)
+                Text(error ?: plan?.let { "Checked ${it.getJSONArray("plan").length()} item(s)" }
+                    ?: "Checking items…", fontSize = 11.sp, color = if (error != null) Fx.danger else Fx.muted)
                 req.items.take(8).forEach { Text("• " + visibleName(it.name) + if (it.isDirectory) "/" else "", fontSize = 11.sp, color = Fx.muted) }
                 if (req.items.size > 8) Text("… and ${req.items.size - 8} more", fontSize = 11.sp, color = Fx.muted)
             }
         },
         confirmButton = {
-            TextButton(onClick = {
+            TextButton(enabled = plan != null, onClick = {
+                val confirmed = plan ?: return@TextButton
                 close(); AppState.clearSelection(req.tabId)
-                Operations.delete(req.items.map { it.location }); AppState.show("Delete started (see Jobs)")
+                Operations.delete(confirmed); AppState.show("Delete started (see Jobs)")
             }) { Text("Delete permanently", color = Fx.danger) }
         },
         dismissButton = { TextButton(close) { Text("Cancel") } })
@@ -245,6 +257,21 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
     var verify by remember { mutableStateOf(false) }
     var keepTime by remember { mutableStateOf(true) }
     var keepMode by remember { mutableStateOf(true) }
+    var checked by remember(req, dest) { mutableStateOf(false) }
+    var error by remember(req, dest) { mutableStateOf<String?>(null) }
+    var supportsTime by remember(req, dest) { mutableStateOf(false) }
+    LaunchedEffect(req, dest) {
+        val target = dest ?: return@LaunchedEffect
+        try {
+            supportsTime = withContext(Dispatchers.IO) {
+                Operations.checkDestination(req.items, target)
+                FileSystems.of(target).capabilities(target).setModified
+            }
+            checked = true
+        } catch (e: FsException) {
+            error = e.userMessage
+        }
+    }
     if (picking) {
         FolderPicker(dest ?: Workspace.home, onPick = { dest = it; picking = false }, onCancel = { picking = false })
         return
@@ -264,10 +291,15 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
                     RadioButton(dest != null && candidates.none { it.second == dest }, { picking = true })
                     Column { Text("Browse…", fontSize = 11.sp, color = Fx.accent); if (candidates.none { it.second == dest }) dest?.let { Text(it.display, fontSize = 11.sp) } }
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(keepTime, { keepTime = it }); Text("Keep modification times", fontSize = 11.sp) }
+                error?.let { Text(it, fontSize = 11.sp, color = Fx.danger) }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(keepTime && supportsTime, { keepTime = it }, enabled = supportsTime)
+                    Text(if (checked && !supportsTime) "This destination cannot preserve modification times"
+                        else "Keep modification times where supported", fontSize = 11.sp)
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(keepMode, { keepMode = it }); Text("Keep permissions where possible", fontSize = 11.sp) }
                 if (!req.move) Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(verify, { verify = it }); Text("Verify copies by SHA-256 read-back", fontSize = 11.sp) }
-                if (req.move) Text("Moves between different storage are verified by SHA-256 read-back before the source is deleted.", fontSize = 10.sp, color = Fx.muted)
+                if (req.move) Text("When a move copies a file, SHA-256 read-back verifies it before deletion.", fontSize = 10.sp, color = Fx.muted)
                 Text("Existing items are never silently replaced: you'll be asked to replace, skip or keep both.", fontSize = 10.sp, color = Fx.muted)
             }
         },
@@ -275,10 +307,10 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
             TextButton(onClick = {
                 val d = dest ?: return@TextButton
                 close(); AppState.clearSelection(req.tabId)
-                val o = Operations.TransferOptions(verify, keepTime, keepMode)
+                val o = Operations.TransferOptions(verify, keepTime && supportsTime, keepMode)
                 if (req.move) Operations.move(req.items.map { it.location }, d, o) else Operations.copy(req.items.map { it.location }, d, o)
                 AppState.show("${if (req.move) "Move" else "Copy"} started (see Jobs)")
-            }, enabled = dest != null && dest != source) { Text(if (req.move) "Move" else "Copy") }
+            }, enabled = checked && dest != null && dest != source) { Text(if (req.move) "Move" else "Copy") }
         },
         dismissButton = { TextButton(close) { Text("Cancel") } })
 }

@@ -1,0 +1,321 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.ops
+
+import dev.muntedcrocodile.filexplorer.archive.FakeJobContext
+import dev.muntedcrocodile.filexplorer.archive.TestEnv
+import dev.muntedcrocodile.filexplorer.archive.loc
+import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.FileSystems
+import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
+import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
+import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
+import dev.muntedcrocodile.filexplorer.jobs.ItemResult
+import dev.muntedcrocodile.filexplorer.jobs.JobContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Test
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.attribute.FileTime
+
+class OperationSafetyTest {
+    private val root = TestEnv.init()
+    private val source = Files.createDirectory(root.resolve("source"))
+    private val dest = Files.createDirectory(root.resolve("dest"))
+    private val file = Files.writeString(source.resolve("file"), "source")
+    private val fs = TransferTestFs(root)
+    private val job = FakeJobContext()
+    init { FileSystems.register(fs) }
+
+    @After fun cleanup() { root.toFile().deleteRecursively() }
+
+    private fun transfer(vararg inputs: Path, move: Boolean = true, dir: Path = dest) = JSONObject()
+        .put("dest", dir.loc().toJson()).put("sources", JSONArray(inputs.map { it.loc().toJson() })).put("move", move)
+
+    private fun recovered(ctx: FakeJobContext = job) = FakeJobContext(recovered = true,
+        state = JSONObject(ctx.state.toString())) { _, name -> error("Repeated conflict for $name") }
+        .also { it.results.addAll(ctx.results) }
+
+    private fun stopAfterCommit(ctx: FakeJobContext = job) = object : JobContext by ctx {
+        override fun commit(result: ItemResult, vararg paths: List<String>) {
+            ctx.commit(result)
+            throw CancellationException()
+        }
+    }
+
+    @Test fun aliasesAreRejectedBeforeResolvingAConflict() {
+        Files.createLink(dest.resolve("file"), file)
+        assertThrows(FsException::class.java) { runBlocking { TransferJob.run(transfer(file), job) } }
+        val alias = Files.createSymbolicLink(root.resolve("alias"), source)
+        assertThrows(FsException::class.java) { runBlocking { Operations.checkDestination(listOf(fs.stat(file.loc())), alias.loc()) } }
+        assertTrue(job.conflicts.isEmpty())
+        assertEquals("source", Files.readString(file))
+    }
+
+    @Test fun sourceEditedAfterCopyWithSameSizeAndMtimeIsKept() {
+        val spec = transfer(file)
+        val original = Files.getLastModifiedTime(file)
+        assertThrows(CancellationException::class.java) { runBlocking { TransferJob.run(spec, stopAfterCommit()) } }
+        Files.writeString(file, "edited")
+        Files.setLastModifiedTime(file, original)
+        val next = recovered()
+        runBlocking { TransferJob.run(spec, next) }
+        assertEquals("edited", Files.readString(file))
+        assertEquals("source", Files.readString(dest.resolve("file")))
+        assertEquals(ItemOutcome.FAILED, next.results.last().outcome)
+    }
+
+    @Test fun partialListingsBlockBothPlanningAndFinalRemoval() {
+        var partial = true
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun list(dir: Location) = super.list(dir).let {
+                if (partial) it.copy(entries = emptyList(), complete = false) else it
+            }
+        })
+        val selected = listOf(fs.stat(source.loc()))
+        assertThrows(FsException::class.java) { runBlocking { Operations.prepareDelete(selected) } }
+        assertThrows(FsException::class.java) { runBlocking { TransferJob.run(transfer(source), job) } }
+        partial = false
+        val spec = runBlocking { Operations.prepareDelete(selected) }
+        partial = true
+        runBlocking { DeleteJob.run(spec, job) }
+        assertTrue(Files.exists(source))
+        assertEquals(ItemOutcome.FAILED, job.results.last().outcome)
+    }
+
+    @Test fun deleteResumeDoesNotWalkOrDeleteNewAndRestoredFiles() {
+        val spec = runBlocking { Operations.prepareDelete(listOf(fs.stat(source.loc()))) }
+        assertThrows(CancellationException::class.java) { runBlocking { DeleteJob.run(spec, stopAfterCommit()) } }
+        assertFalse(Files.exists(file))
+        Files.writeString(file, "restored")
+        val added = Files.writeString(source.resolve("new"), "new")
+        runBlocking { DeleteJob.run(spec, recovered()) }
+        assertEquals("restored", Files.readString(file))
+        assertTrue(Files.exists(added))
+    }
+
+    @Test fun interruptedUnacknowledgedDeleteNeverRetriesAgainstAReusedPath() {
+        val spec = runBlocking { Operations.prepareDelete(listOf(fs.stat(file.loc()))) }
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun delete(location: Location) {
+                super.delete(location)
+                Files.writeString(file, "new")
+                throw CancellationException()
+            }
+        })
+        assertThrows(CancellationException::class.java) { runBlocking { DeleteJob.run(spec, job) } }
+        val next = recovered()
+        runBlocking { DeleteJob.run(spec, next) }
+        assertEquals("new", Files.readString(file))
+        assertEquals(ItemOutcome.FAILED, next.results.single().outcome)
+    }
+
+    @Test fun moveChecksPublishedBytesEvenWhenBackendIsSharedAndVerifyIsOff() {
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun openInput(location: Location, offset: Long): InputStream =
+                if (location == dest.resolve("file").loc()) "broken".byteInputStream() else super.openInput(location, offset)
+        })
+        runBlocking { TransferJob.run(transfer(file), job) }
+        assertEquals(ItemOutcome.FAILED, job.results.single().outcome)
+        assertTrue(Files.exists(file))
+    }
+
+    @Test fun failedStagedWritePreservesApprovedReplacement() {
+        val original = Files.writeString(dest.resolve("file"), "previous")
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun openOutput(location: Location) = object : OutputStream() {
+                override fun write(b: Int) { throw IOException("full") }
+            }
+        })
+        runBlocking { TransferJob.run(transfer(file), job) }
+        assertEquals(ItemOutcome.FAILED, job.results.single().outcome)
+        assertEquals("previous", Files.readString(original))
+        assertEquals(1, dest.toFile().list()!!.size)
+        assertTrue(Files.exists(file))
+    }
+
+    @Test fun directoryReplacedByLinkAfterPlanningIsNotEntered() {
+        val outside = Files.createDirectory(root.resolve("outside"))
+        val hidden = Files.writeString(outside.resolve("file"), "private")
+        val spec = runBlocking { Operations.prepareDelete(listOf(fs.stat(source.loc()))) }
+        Files.move(source, root.resolve("moved"))
+        Files.createSymbolicLink(source, outside)
+        runBlocking { DeleteJob.run(spec, job) }
+        assertEquals("private", Files.readString(hidden))
+        assertTrue(Files.isSymbolicLink(source))
+    }
+
+    @Test fun planningChecksCancellationInsideOneFolder() {
+        repeat(30) { Files.writeString(source.resolve("file$it"), "x") }
+        var checks = 0
+        val interrupted = object : JobContext by job {
+            override suspend fun checkpoint() { if (++checks == 12) throw CancellationException() }
+        }
+        assertThrows(CancellationException::class.java) { runBlocking { TransferJob.run(transfer(source), interrupted) } }
+        assertFalse(job.state.has("plan"))
+        assertEquals(0, dest.toFile().list()!!.size)
+    }
+
+    @Test fun cancellationAtEofPreventsPublicationAndCleansStage() {
+        var cancelled = false
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun openInput(location: Location, offset: Long) = object : java.io.FilterInputStream(super.openInput(location, offset)) {
+                override fun read(b: ByteArray, off: Int, len: Int) = super.read(b, off, len).also { if (it < 0) cancelled = true }
+            }
+        })
+        val interrupted = object : JobContext by job {
+            override suspend fun checkpoint() { if (cancelled) throw CancellationException() }
+        }
+        assertThrows(CancellationException::class.java) { runBlocking { TransferJob.run(transfer(file), interrupted) } }
+        assertTrue(Files.exists(file))
+        assertEquals(0, dest.toFile().list()!!.size)
+    }
+
+    @Test fun conflictLookupUsesPointQueriesAndDirectoryMetadataIsAppliedLast() {
+        repeat(20) { Files.writeString(source.resolve("file$it"), "x") }
+        val time = FileTime.fromMillis(100000000)
+        Files.setLastModifiedTime(source, time)
+        val target = dest.resolve("source")
+        var lookups = 0
+        var metadata = 0
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun list(dir: Location) = super.list(dir).also { assertEquals(source.loc(), dir) }
+            override fun child(dir: Location, name: String): Location {
+                lookups++
+                return super.child(dir, name)
+            }
+            override fun setMode(location: Location, mode: Int) {
+                if (location == target.loc()) {
+                    metadata++
+                    assertEquals(21, target.toFile().list()!!.size)
+                }
+                super.setMode(location, mode)
+            }
+        })
+        runBlocking { TransferJob.run(transfer(source, move = false), job) }
+        assertEquals(1, metadata)
+        assertEquals(time, Files.getLastModifiedTime(target))
+        assertTrue(lookups in 21..100)
+    }
+
+    @Test fun repeatedNamesUseIndependentReceiptsAndRestoreKeepBothFolder() {
+        val existing = Files.createDirectory(dest.resolve("source"))
+        val other = Files.writeString(root.resolve("file"), "other")
+        val spec = transfer(source, file, other, move = false)
+        val first = FakeJobContext { _, _ -> ConflictDecision(ConflictChoice.KEEP_BOTH) }
+        val interrupted = object : JobContext by first {
+            override fun saveState(vararg paths: List<String>) {
+                if (state.optJSONObject("item0")?.optString("phase") == "published") throw CancellationException()
+            }
+        }
+        assertThrows(CancellationException::class.java) { runBlocking { TransferJob.run(spec, interrupted) } }
+        val next = FakeJobContext(recovered = true, state = JSONObject(first.state.toString())) { _, name ->
+            assertEquals("file", name)
+            ConflictDecision(ConflictChoice.KEEP_BOTH)
+        }
+        runBlocking { TransferJob.run(spec, next) }
+        assertFalse(Files.exists(existing.resolve("file")))
+        assertEquals("source", Files.readString(dest.resolve("source (1)/file")))
+        assertEquals("source", Files.readString(dest.resolve("file")))
+        assertEquals("other", Files.readString(dest.resolve("file (1)")))
+    }
+
+    @Test fun committedPublicationIsReconciledWithoutRepeatingConflict() {
+        Files.writeString(dest.resolve("file"), "old")
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun replaceRecoverably(staged: Location, expected: Entry, backupName: String): Location {
+                assertEquals(backupName, job.state.getJSONObject("item0").getString("backup"))
+                super.replaceRecoverably(staged, expected, backupName)
+                throw CancellationException()
+            }
+        })
+        val spec = transfer(file)
+        assertThrows(CancellationException::class.java) { runBlocking { TransferJob.run(spec, job) } }
+        runBlocking { TransferJob.run(spec, recovered()) }
+        assertFalse(Files.exists(file))
+        assertEquals("source", Files.readString(dest.resolve("file")))
+    }
+
+    @Test fun checksumRestoresCapturedLengthsAndCountsSkippedAndFailedInputs() {
+        val second = Files.writeString(root.resolve("next"), "abc")
+        val targets = listOf(file, second, source, root.resolve("missing"))
+        val spec = JSONObject().put("targets", JSONArray(targets.map { it.loc().toJson() })).put("algorithm", "SHA-256")
+        assertThrows(CancellationException::class.java) { runBlocking { ChecksumJob.run(spec, stopAfterCommit()) } }
+        Files.delete(file)
+        var last = ""
+        val next = object : JobContext by recovered() {
+            override fun progress(bytesDone: Long, bytesTotal: Long?, itemsDone: Int, itemsTotal: Int?, current: String?) {
+                last = "$bytesDone/$bytesTotal $itemsDone/$itemsTotal"
+            }
+        }
+        runBlocking { ChecksumJob.run(spec, next) }
+        assertEquals("9/9 4/4", last)
+    }
+    @Test fun nativeRenameBeforeCommitIsReconciledAndRemainingRootsContinue() {
+        val second = Files.writeString(source.resolve("second"), "two")
+        var first = true
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun capabilities(location: Location) = super.capabilities(location).copy(nativeMove = true)
+            override fun move(location: Location, newParent: Location, newName: String): Location {
+                val moved = Files.move(Path.of((location as Location.Local).path), dest.resolve(newName))
+                if (first) {
+                    first = false
+                    throw CancellationException()
+                }
+                return moved.loc()
+            }
+        })
+        val spec = transfer(file, second)
+        assertThrows(CancellationException::class.java) { runBlocking { TransferJob.run(spec, job) } }
+        assertFalse(Files.exists(file))
+        assertTrue(Files.exists(second))
+        val next = recovered()
+        runBlocking { TransferJob.run(spec, next) }
+        assertEquals(listOf(ItemOutcome.DONE, ItemOutcome.DONE), next.results.map { it.outcome })
+        assertEquals("two", Files.readString(dest.resolve("second")))
+    }
+
+    @Test fun deleteRefusesChangedTargetBetweenConfirmationAndAdmission() {
+        val spec = runBlocking { Operations.prepareDelete(listOf(fs.stat(file.loc()))) }
+        Files.writeString(file, "a different document")
+        runBlocking { DeleteJob.run(spec, job) }
+        assertEquals(ItemOutcome.FAILED, job.results.single().outcome)
+        assertTrue(Files.exists(file))
+    }
+
+    @Test fun cancellationBeforePublicationDoesNotReplaceTheDestination() {
+        val target = Files.writeString(dest.resolve("file"), "previous")
+        val interrupted = object : JobContext by job {
+            override suspend fun checkpoint() {
+                if (state.optJSONObject("item0")?.optString("phase") == "publishing") throw CancellationException()
+            }
+        }
+        assertThrows(CancellationException::class.java) { runBlocking { TransferJob.run(transfer(file), interrupted) } }
+        assertEquals("previous", Files.readString(target))
+        assertEquals(1, dest.toFile().list()!!.size)
+        assertTrue(Files.exists(file))
+    }
+
+    @Test fun replacementCapabilityIsRequiredAndTimeLossIsReported() {
+        val target = Files.writeString(dest.resolve("file"), "previous")
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun capabilities(location: Location) =
+                super.capabilities(location).copy(recoverableReplace = false, setModified = false)
+        })
+        runBlocking { TransferJob.run(transfer(file), job) }
+        assertEquals(ItemOutcome.FAILED, job.results.single().outcome)
+        assertEquals("previous", Files.readString(target))
+        val copy = FakeJobContext { _, _ -> ConflictDecision(ConflictChoice.KEEP_BOTH) }
+        runBlocking { TransferJob.run(transfer(file, move = false), copy) }
+        assertTrue(copy.results.single().message!!.contains("time not preserved"))
+    }
+}

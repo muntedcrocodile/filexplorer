@@ -19,16 +19,15 @@ object Transfer {
     ): Long {
         val buf = ByteArray(BUFFER)
         var total = 0L
-        var sinceCheck = 0
         while (true) {
+            ctx.checkpoint()
             val n = input.read(buf)
+            ctx.checkpoint()
             if (n < 0) break
             output.write(buf, 0, n)
             digest?.update(buf, 0, n)
             total += n
             onBytes(total)
-            sinceCheck += n
-            if (sinceCheck >= 4 * 1024 * 1024) { sinceCheck = 0; ctx.checkpoint() }
         }
         output.flush()
         return total
@@ -39,15 +38,14 @@ object Transfer {
         val md = MessageDigest.getInstance(algorithm)
         val buf = ByteArray(BUFFER)
         var total = 0L
-        var sinceCheck = 0
         while (true) {
+            ctx?.checkpoint()
             val n = input.read(buf)
+            ctx?.checkpoint()
             if (n < 0) break
             md.update(buf, 0, n)
             total += n
             onBytes(total)
-            sinceCheck += n
-            if (ctx != null && sinceCheck >= 4 * 1024 * 1024) { sinceCheck = 0; ctx.checkpoint() }
         }
         return md.digest()
     }
