@@ -85,4 +85,20 @@ class ArchiveCredentialTest {
         }
         assertEquals(listOf(1, 2), values)
     }
+
+    @Test fun newEncryptedArchiveIsReadableByZip4j() = runBlocking {
+        val root = TestEnv.init()
+        val source = Files.writeString(root.resolve("file"), "content")
+        val password = "päss密".toCharArray()
+        val ref = ArchivePasswords.remember(password)
+        val ctx = FakeJobContext()
+        CreateJob.run(CreateJob.spec(listOf(source.loc()), root.loc(), "created.zip", ArchiveFormat.ZIP, ref), ctx)
+        assertNull(ArchivePasswords.byRef(ref))
+        assertFalse(ctx.state.toString().contains(String(password)))
+        net.lingala.zip4j.ZipFile(root.resolve("created.zip").toFile(), password).use { zip ->
+            val header = zip.fileHeaders.single()
+            assertTrue(header.isEncrypted)
+            assertEquals("content", zip.getInputStream(header).use { String(it.readBytes()) })
+        }
+    }
 }

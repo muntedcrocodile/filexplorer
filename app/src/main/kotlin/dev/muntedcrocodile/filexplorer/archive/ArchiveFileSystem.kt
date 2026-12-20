@@ -266,6 +266,9 @@ object ArchiveFileSystem : FileSystem {
         val a = arc(location)
         val (opened, start) = node(location)
         if (start.isDir) throw FsException(FsError.IS_DIRECTORY, "Is a directory: ${a.path}")
+        if (start.member?.let { it.encrypted && it.type == EntryType.SYMLINK && it.linkTarget == null } == true) {
+            throw ArchiveErrors.needPassword(a.container, wrong = false)
+        }
         val node = resolveLink(start, opened.index)
             ?: throw FsException(FsError.NOT_FOUND, "The link ${start.path} points outside the archive or to a missing member")
         if (node.isDir) throw FsException(FsError.IS_DIRECTORY, "Is a directory: ${node.path}")

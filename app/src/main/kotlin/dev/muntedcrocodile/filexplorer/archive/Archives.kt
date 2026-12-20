@@ -7,6 +7,10 @@ import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
+import dev.muntedcrocodile.filexplorer.workspace.Workspace
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import java.io.File
 
 /**
@@ -27,6 +31,15 @@ object Archives {
         FileSystems.register(ArchiveFileSystem)
         JobManager.register(ExtractJob)
         JobManager.register(CreateJob)
+        // Process lifetime, like the registered backend. Readers own their copies.
+        CoroutineScope(Dispatchers.Default).launch {
+            var owners = emptySet<String>()
+            Workspace.state.collect { workspace ->
+                val current = workspace.tabs.mapTo(HashSet()) { it.id }
+                (owners - current).forEach(ArchivePasswords::closeTab)
+                owners = current
+            }
+        }
     }
 }
 

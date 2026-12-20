@@ -126,8 +126,8 @@ private class ZipReader(file: File, container: Location, password: CharArray?, p
     private val zip: ZipFile = try {
         budget.zip(file)
         @Suppress("DEPRECATION")
-        // ZIP's default OEM encoding for unflagged names. UTF-8 and Unicode extras take precedence.
-        ZipFile(file, if (java.nio.charset.Charset.isSupported("IBM437")) "IBM437" else "UTF-8", true)
+        // A one-to-one byte mapping for unflagged names, before applying CP437 below.
+        ZipFile(file, "ISO-8859-1", true)
     } catch (e: IOException) {
         throw damaged(container, e)
     }
@@ -141,6 +141,17 @@ private class ZipReader(file: File, container: Location, password: CharArray?, p
         throw e
     }
     private var zip4j: net.lingala.zip4j.ZipFile? = null
+    private var headers: Map<Long, net.lingala.zip4j.model.FileHeader>? = null
+
+    /** The ZIP default is CP437. It is not one of Android's guaranteed charsets. Commons
+     * handles UTF-8 flags and validated Unicode path extra fields before this fallback.
+     */
+    private fun name(e: ZipArchiveEntry): String {
+        if (e.nameSource != ZipArchiveEntry.NameSource.NAME || e.generalPurposeBit.usesUTF8ForNames()) return e.name
+        val upper = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐" +
+            "└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u00a0"
+        return buildString { for (c in e.name) append(if (c.code < 128) c else upper[c.code - 128]) }
+    }
 
     private fun encrypted(e: ZipArchiveEntry) = e.generalPurposeBit.usesEncryption()
 
@@ -156,7 +167,7 @@ private class ZipReader(file: File, container: Location, password: CharArray?, p
         } else null
         val modified = runCatching { e.lastModifiedTime?.toMillis() }.getOrNull() ?: e.time.takeIf { it > 0 }
         return RawMember(
-            ordinal = i, rawName = e.name, type = type,
+            ordinal = i, rawName = name(e), type = type,
             size = if (type == EntryType.DIRECTORY) null else e.size.takeIf { it >= 0 },
             modified = modified, mode = unixMode?.and(0xfff), linkTarget = target, encrypted = encrypted(e),
         )
@@ -170,7 +181,7 @@ private class ZipReader(file: File, container: Location, password: CharArray?, p
     }
 
     override fun open(member: RawMember): InputStream {
-        val e = entries.getOrNull(member.ordinal)?.takeIf { it.name == member.rawName }
+        val e = entries.getOrNull(member.ordinal)?.takeIf { name(it) == member.rawName }
             ?: throw FsException(FsError.NOT_FOUND, "${member.rawName} is no longer in ${container.name}")
         return open(e)
     }
@@ -194,8 +205,14 @@ private class ZipReader(file: File, container: Location, password: CharArray?, p
         val pw = password ?: throw ArchiveErrors.needPassword(container, wrong = false)
         val z = zip4j ?: net.lingala.zip4j.ZipFile(file, pw).also { zip4j = it }
         try {
-            val header = z.fileHeaders.singleOrNull { it.offsetLocalHeader == e.localHeaderOffset }
+            val byOffset = headers ?: z.fileHeaders.associateBy { it.offsetLocalHeader }.also {
+                budget.requireLimit(it.size == entries.size, "distinct ZIP member offsets")
+                headers = it
+            }
+            val header = byOffset[e.localHeaderOffset]
                 ?: throw FsException(FsError.NOT_FOUND, "${e.name} could not be found for decryption")
+            budget.requireLimit(header.compressedSize == e.compressedSize && header.uncompressedSize == e.size,
+                "matching encrypted ZIP member sizes")
             val raw = z.getInputStream(header)
             return GuardedStream(raw, { mapZip4j(it) })
         } catch (x: IOException) {
@@ -394,6 +411,8 @@ private class TarStreamReader(file: File, format: ArchiveFormat, container: Loca
                     return record
                 }
             }.also { opened.add(it) }
+        } catch (e: FsException) {
+            raw.close(); throw e
         } catch (e: MemoryLimitException) {
             raw.close(); throw tooLarge(e)
         } catch (e: IOException) {

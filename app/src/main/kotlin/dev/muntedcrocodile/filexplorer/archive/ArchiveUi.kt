@@ -129,7 +129,10 @@ private fun messageOf(e: Throwable): String = (e as? FsException)?.userMessage ?
  * browsing. Call [onSubmitted] to retry the failed listing or open.
  */
 @Composable
-fun ArchivePasswordDialog(container: Location, wrongPassword: Boolean, onDismiss: () -> Unit, tabId: String? = null, onSubmitted: () -> Unit) {
+fun ArchivePasswordDialog(
+    container: Location, wrongPassword: Boolean, onDismiss: () -> Unit,
+    tabId: String? = dev.muntedcrocodile.filexplorer.workspace.Workspace.state.value.active, onSubmitted: () -> Unit,
+) {
     var password by remember { mutableStateOf("") }
     FxDialog(
         title = "Password for ${container.name}",

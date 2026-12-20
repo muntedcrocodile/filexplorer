@@ -86,6 +86,8 @@ internal class ArchiveDestination(private val root: Location, private val ctx: J
         ctx.saveState()
     }
 
+    fun created(rel: String) = pins.getJSONObject(rel).getBoolean("created")
+
     private fun verify(rel: String, entry: Entry): Location {
         val pin = pins.optJSONObject(rel) ?: conflict("Missing directory receipt for " + rel)
         if (entry.type != EntryType.DIRECTORY || pin.location() != entry.location ||
@@ -97,7 +99,7 @@ internal class ArchiveDestination(private val root: Location, private val ctx: J
         var dir = verify("", verifyRoot())
         var path = ""
         if (rel.isNotEmpty()) for (name in rel.split('/')) {
-            validateName(name)
+            checkName(name)
             path = childPath(path, name)
             dir = verify(path, fs.stat(fs.child(dir, name)))
         }
@@ -108,7 +110,7 @@ internal class ArchiveDestination(private val root: Location, private val ctx: J
         if (pins.has(rel)) return directory(rel)
         val parent = ArchivePaths.parentOf(rel).orEmpty()
         val name = ArchivePaths.nameOf(rel)
-        validateName(name)
+        checkName(name)
         val dir = ensure(parent, create)
         val existing = DestinationOps.existing(fs, dir, name)
         if (existing != null && existing.type != EntryType.DIRECTORY) {
@@ -116,8 +118,9 @@ internal class ArchiveDestination(private val root: Location, private val ctx: J
         }
         if (existing != null && exclusive) conflict("Directory already exists: " + name)
         if (existing == null && !create) conflict("Link target changed: " + rel)
-        if (existing == null) mutate(parent) { fs.createDirectory(it, name) }
+        val made = if (existing == null) mutate(parent) { fs.createDirectory(it, name) } else null
         val current = fs.stat(fs.child(directory(parent), name))
+        if (made is Location.Document && made != current.location) conflict("Provider changed the destination directory")
         if (existing != null && existing.location !is Location.Remote && !existing.receipt().identifies(current)) {
             conflict("Directory changed: " + rel)
         }
@@ -126,8 +129,15 @@ internal class ArchiveDestination(private val root: Location, private val ctx: J
     }
 
     fun existing(parent: String, name: String): Entry? {
-        validateName(name)
+        checkName(name)
         return DestinationOps.existing(fs, directory(parent), name)
+    }
+
+    private fun checkName(name: String) {
+        validateName(name)
+        if (root is Location.Remote && '\\' in name) {
+            throw FsException(FsError.INVALID, "A remote name cannot contain a backslash")
+        }
     }
 
     /** The returned location from a local mutation is fd-relative and must not escape this block. */

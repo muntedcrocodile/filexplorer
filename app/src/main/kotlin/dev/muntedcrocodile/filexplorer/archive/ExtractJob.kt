@@ -114,15 +114,23 @@ object ExtractJob : JobKind {
         }
 
         private fun checkContainer() {
-            if (ArchiveStaging.resolve(container).identity.version != state.getString("containerVersion")) {
+            val current = try {
+                ArchiveStaging.resolve(container).identity.version
+            } catch (e: FsException) {
+                if (ArchiveErrors.stagingNeeded(e) == null && e.error != FsError.NOT_FOUND) throw e
+                throw FsException(FsError.INVALID, "Archive changed or the original copy is missing. Start a new extraction.")
+            }
+            if (current != state.getString("containerVersion")) {
                 throw FsException(FsError.INVALID, "Archive changed. Start a new extraction into a separate directory.")
             }
         }
 
-        private fun budget() = ArchiveBudget(
-            maxBytes = if (maxBytes < DEFAULT_MAX_BYTES) maxBytes + (1L shl 20) else maxBytes,
-            maxEntries = maxEntries,
-        )
+        private fun budget(): ArchiveBudget {
+            // TAR scans also read headers, padding and end markers. Charge selected reads for
+            // every skipped payload. Full extraction independently charges every output byte.
+            val scan = minOf(Long.MAX_VALUE - (1L shl 20), maxBytes) + (1L shl 20)
+            return ArchiveBudget(scan, maxEntries, payloadBytes = if (selection == null) scan else maxBytes)
+        }
 
         private suspend fun extract(password: CharArray?, recovered: Entry?) {
             val opened = openArchive(password)
@@ -150,10 +158,15 @@ object ExtractJob : JobKind {
             verifyReceipts()
             ArchiveReader.open(opened.file, idx.format, container, password, budget()).use { reader ->
                 reader.forEach { m, open ->
-                    if (m.ordinal < next || receipts.has(m.ordinal.toString())) return@forEach
+                    val key = m.ordinal.toString()
+                    if (receipts.has(key)) return@forEach
+                    if (m.ordinal < next) conflict("Missing extraction receipt for " + m.rawName)
                     ctx.checkpoint()
                     checkContainer()
                     handle(m, open)
+                    // Directories have separate identity pins. Skips and unselected members
+                    // also advance the decoder, but have no published file to reconcile.
+                    if (!receipts.has(key)) receipts.put(key, false)
                     next = m.ordinal + 1
                     save()
                 }
@@ -237,7 +250,7 @@ object ExtractJob : JobKind {
             // Only the last publication to a given output can still occupy the name.
             val checked = HashSet<String>()
             for (ordinal in receipts.keys().asSequence().map { it.toInt() }.sortedDescending()) {
-                val receipt = receipts.getJSONObject(ordinal.toString())
+                val receipt = receipts.optJSONObject(ordinal.toString()) ?: continue
                 val parent = receipt.getString("parent")
                 val name = receipt.getString("name")
                 if (!checked.add(childPath(parent, name))) continue
@@ -278,8 +291,9 @@ object ExtractJob : JobKind {
             try {
                 when {
                     m.type == EntryType.DIRECTORY -> {
-                        dest.ensure(childPath(root, rel))
-                        if (m.modified != null || m.mode != null) {
+                        val directory = childPath(root, rel)
+                        dest.ensure(directory)
+                        if (dest.created(directory) && (m.modified != null || m.mode != null)) {
                             dirMeta.put(rel, JSONArray().put(m.modified ?: -1).put(m.mode ?: -1))
                         }
                         extracted++
@@ -387,7 +401,8 @@ object ExtractJob : JobKind {
             if (!fs.capabilities(dest.directory(parent)).hardlink) noLinks()
             val (name, replace) = placement(parent, ArchivePaths.nameOf(rel), m)
             verify()
-            val entry = publication.link(parent, name, replace, m.ordinal, ::verify) { dir, temp ->
+            val entry = publication.link(parent, name, replace, m.ordinal, ::verify,
+                { receipt.matches(it, moved = true) }) { dir, temp ->
                 dest.mutate(targetParent) { from -> fs.createHardLink(dir, temp, fs.child(from, targetName)) }
             }
             record(m.ordinal, entry, parent)
@@ -431,7 +446,9 @@ object ExtractJob : JobKind {
             val pinned = targetEntry().receipt()
             val entry = publication.link(parent, name, replace, m.ordinal, {
                 if (!pinned.identifies(targetEntry())) conflict("Link target changed")
-            }) { dir, temp -> fs.createSymlink(dir, temp, target) }
+            }, { it.type == EntryType.SYMLINK && it.linkTarget == target }) { dir, temp ->
+                fs.createSymlink(dir, temp, target)
+            }
             record(m.ordinal, entry, parent)
             extracted++
         }

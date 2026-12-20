@@ -17,9 +17,11 @@ internal class ArchiveBudget(
     val maxBytes: Long = ExtractJob.DEFAULT_MAX_BYTES,
     val maxEntries: Int = ExtractJob.DEFAULT_MAX_ENTRIES,
     private val indexBytes: Long = 32L shl 20,
+    private val payloadBytes: Long = maxBytes,
 ) {
     private var metadata = 0L
     private var declared = 0L
+    private var packed = 0L
     private var expanded = 0L
     private var count = 0
     private val started = System.nanoTime()
@@ -44,9 +46,14 @@ internal class ArchiveBudget(
     }
 
     fun declare(size: Long, compressed: Long? = null) {
-        requireLimit(size in 0..(maxBytes - declared), "expanded size")
+        requireLimit(size in 0..(payloadBytes - declared), "expanded size")
         declared += size
-        if (compressed != null) ratio(size, compressed)
+        if (compressed != null) {
+            ratio(size, compressed)
+            requireLimit(compressed <= Long.MAX_VALUE - packed, "compressed size")
+            packed += compressed
+            ratio(declared, packed)
+        }
     }
 
     fun ratio(bytes: Long, compressed: Long) {

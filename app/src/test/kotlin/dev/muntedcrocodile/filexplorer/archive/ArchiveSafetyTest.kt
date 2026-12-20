@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.archive
 
+import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.FileSystem
+import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import kotlinx.coroutines.runBlocking
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry
+import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
+import org.apache.commons.compress.archivers.tar.TarConstants
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -49,11 +56,64 @@ class ArchiveSafetyTest {
         assertEquals("other", Files.readString(out.resolve("a")))
     }
 
+    @Test fun failurePublishingAfterBackupRestoresOriginal() {
+        archive()
+        val output = Files.writeString(out.resolve("file"), "keep")
+        val ctx = FakeJobContext()
+        FileSystems.register(object : FileSystem by JavaIoFileSystem {
+            override fun handles(location: Location) = location == out.loc()
+            override fun replaceRecoverably(staged: Location, expected: Entry, backupName: String): Location {
+                assertEquals(backupName, ctx.state.getJSONObject("pending").getString("backup"))
+                return super<FileSystem>.replaceRecoverably(staged, expected, backupName)
+            }
+            override fun rename(location: Location, newName: String): Location {
+                if (location.name.startsWith(".fxpart-")) throw FsException(FsError.IO, "publish refused")
+                return JavaIoFileSystem.rename(location, newName)
+            }
+        })
+        assertEquals(FsError.IO, assertThrows(FsException::class.java) { extract(ctx) }.error)
+        assertEquals("keep", Files.readString(output))
+        assertFalse(out.toFile().list()!!.any { it.startsWith(".fx-backup-") })
+    }
+
+    @Test fun extractedKeepBothMoveRecoveredWithoutAnotherConflict() {
+        archive()
+        Files.writeString(out.resolve("file"), "original")
+        val first = FakeJobContext(onConflict = { _, _ -> ConflictDecision(ConflictChoice.KEEP_BOTH) })
+        var snapshot: JSONObject? = null
+        extract(object : JobContext by first {
+            override fun saveState() {
+                val pending = state.optJSONObject("pending") ?: return
+                if (pending.has("sealed") && !pending.has("published")) snapshot = JSONObject(state.toString())
+            }
+        })
+        val again = FakeJobContext(recovered = true, state = snapshot!!)
+        extract(again)
+        assertTrue(again.conflicts.isEmpty())
+        assertEquals(2, out.toFile().list()!!.size)
+        assertEquals("new", Files.readString(out.resolve("file (1)")))
+        assertEquals("original", Files.readString(out.resolve("file")))
+    }
+
+    @Test fun selectedLaterMemberStillChargesSkippedPayload() {
+        TarFixtures.write(tar) { it.file("skip", ByteArray(8192)); it.file("selected", byteArrayOf(1)) }
+        val gzip = root.resolve("skip.tgz")
+        GZIPOutputStream(Files.newOutputStream(gzip)).use { Files.copy(tar, it) }
+        val selected = ExtractJob.spec(gzip.loc(), listOf("selected"), out.loc(), null, null, maxBytes = 1024)
+        assertEquals(FsError.INVALID, assertThrows(FsException::class.java) {
+            runBlocking { ExtractJob.run(selected, FakeJobContext()) }
+        }.error)
+        assertFalse(Files.exists(out.resolve("selected")))
+    }
+
     @Test fun changedContainerAndChangedOutputStopResume() {
         archive()
         val ctx = FakeJobContext()
         extract(ctx)
         extract(resume(ctx))
+        val missing = resume(ctx)
+        missing.state.getJSONObject("receipts").remove("0")
+        assertEquals(FsError.EXISTS, assertThrows(FsException::class.java) { extract(missing) }.error)
         Files.move(out.resolve("file"), root.resolve("published"))
         Files.writeString(out.resolve("file"), "new")
         assertEquals(FsError.EXISTS, assertThrows(FsException::class.java) { extract(resume(ctx)) }.error)
@@ -90,6 +150,28 @@ class ArchiveSafetyTest {
         assertEquals("first", Files.readString(out.resolve("moved/a")))
         val linkedRoot = ExtractJob.spec(tar.loc(), null, sub.loc(), null, null)
         assertThrows(FsException::class.java) { runBlocking { ExtractJob.run(linkedRoot, FakeJobContext()) } }
+    }
+
+    @Test fun hardLinksUseOnlyAnUnchangedPublishedFile() {
+        TarArchiveOutputStream(Files.newOutputStream(tar)).use { stream ->
+            stream.putArchiveEntry(TarArchiveEntry("source").apply { size = 1 })
+            stream.write(1)
+            stream.closeArchiveEntry()
+            for (name in listOf("ok", "occupied")) {
+                stream.putArchiveEntry(TarArchiveEntry(name, TarConstants.LF_LINK).apply { linkName = "source" })
+                stream.closeArchiveEntry()
+            }
+        }
+        val original = Files.writeString(out.resolve("occupied"), "keep")
+        val ctx = FakeJobContext(onConflict = { _, _ ->
+            Files.move(out.resolve("source"), root.resolve("moved"))
+            Files.write(out.resolve("source"), byteArrayOf(2))
+            ConflictDecision(ConflictChoice.REPLACE)
+        })
+        extract(ctx)
+        assertTrue(Files.isSameFile(root.resolve("moved"), out.resolve("ok")))
+        assertEquals("keep", Files.readString(original))
+        assertTrue(ctx.results.any { it.name == "occupied" && it.outcome == ItemOutcome.SKIPPED })
     }
 
     @Test fun lostPasswordCleansOnlyVerifiedPartialStage() {
@@ -168,5 +250,16 @@ class ArchiveSafetyTest {
                 ArchiveReader.open(zip.toFile(), ArchiveFormat.ZIP, zip.loc(), null, budget).close()
             }.error)
         }
+    }
+
+    @Test fun detectionBoundsGzipHeaderBeforeIndexing() {
+        val gzip = root.resolve("header.tgz")
+        Files.newOutputStream(gzip).use { out ->
+            out.write(byteArrayOf(31, -117, 8, 8, 0, 0, 0, 0, 0, 0))
+            out.write(ByteArray((1 shl 20) + 1) { 65 })
+        }
+        assertEquals(FsError.INVALID, assertThrows(FsException::class.java) {
+            ArchiveFormat.detect(gzip.toFile(), "header.tgz")
+        }.error)
     }
 }

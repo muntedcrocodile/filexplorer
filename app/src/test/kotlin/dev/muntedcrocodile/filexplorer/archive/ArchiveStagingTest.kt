@@ -53,4 +53,14 @@ class ArchiveStagingTest {
             ArchiveStaging.budgetBytes = previous
         }
     }
+
+    @Test fun jobConsentDoesNotAuthorizeAnotherContainer() = runBlocking {
+        val root = TestEnv.init()
+        val first = Location.Remote("conn", Files.write(root.resolve("first"), ByteArray(1)).toString())
+        val second = Location.Remote("conn", Files.write(root.resolve("second"), ByteArray(1)).toString())
+        val spec = ExtractJob.spec(second, null, root.loc(), null, null, copyRequest = ArchiveStaging.needed(first))
+        val error = runCatching { ExtractJob.run(spec, FakeJobContext()) }.exceptionOrNull()!!
+        assertEquals(second, ArchiveErrors.stagingNeeded(error)?.container)
+        assertEquals(0L, ArchiveStaging.usedBytes())
+    }
 }

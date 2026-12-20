@@ -6,7 +6,9 @@ import dev.muntedcrocodile.filexplorer.fs.FsException
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
 import org.apache.commons.compress.compressors.xz.XZCompressorInputStream
+import org.apache.commons.compress.utils.InputStreamStatistics
 import java.io.File
+import java.io.FilterInputStream
 import java.io.InputStream
 
 enum class ArchiveFormat(val label: String, val extension: String, val canCreate: Boolean) {
@@ -70,7 +72,9 @@ enum class ArchiveFormat(val label: String, val extension: String, val canCreate
         private fun requireTar(file: File, format: ArchiveFormat, name: String): ArchiveFormat {
             val head = ByteArray(512)
             val n = try {
-                decompressor(format, file.inputStream()).use { readFully(it, head) }
+                file.inputStream().use { raw -> decompressor(format, raw).use { readFully(it, head) } }
+            } catch (e: FsException) {
+                throw e
             } catch (e: Exception) {
                 throw FsException(FsError.IO, "The compressed data is damaged: ${e.message}", e)
             }
@@ -81,10 +85,31 @@ enum class ArchiveFormat(val label: String, val extension: String, val canCreate
         /** Wraps a raw container stream with the decompressor a TAR variant needs. */
         fun decompressor(format: ArchiveFormat, raw: InputStream): InputStream = when (format) {
             TAR -> raw
-            TAR_GZ -> GzipCompressorInputStream(raw.buffered(), true)
+            TAR_GZ -> gzip(raw)
             TAR_XZ -> XZCompressorInputStream(raw.buffered(), true, DECODER_MEMORY_KIB)
             TAR_BZ2 -> BZip2CompressorInputStream(raw.buffered(), true)
             else -> throw IllegalArgumentException("Not a TAR variant")
+        }
+
+        /** GZIP names/comments are zero terminated. Bound the bytes the decoder can consume
+         * without returning data, including its constructor and concatenated member headers.
+         */
+        private fun gzip(raw: InputStream): InputStream {
+            val source = object : FilterInputStream(raw) {
+                var consumed = 0
+                private fun count(n: Int) {
+                    if (n > 0) consumed += n
+                    if (consumed > 1 shl 20) throw FsException(FsError.INVALID, "GZIP header or padding exceeds the limit")
+                }
+                override fun read(): Int = super.read().also { if (it >= 0) count(1) }
+                override fun read(b: ByteArray, off: Int, len: Int): Int = super.read(b, off, len).also(::count)
+            }
+            val decoded = GzipCompressorInputStream(source.buffered(), true)
+            return object : FilterInputStream(decoded), InputStreamStatistics by decoded {
+                override fun read(): Int = super.read().also { source.consumed = 0 }
+                override fun read(b: ByteArray, off: Int, len: Int): Int =
+                    super.read(b, off, len).also { source.consumed = 0 }
+            }
         }
 
         /** A TAR header has "ustar" at 257 or at least a valid header checksum. */

@@ -12,8 +12,8 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.Remote
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import java.io.FileOutputStream
@@ -66,22 +66,23 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
         try {
             if (dir is Location.Remote && Remote.pool.connection(dir.connectionId).protocol == Protocol.WEBDAV) {
                 // PUT creates this fresh name conditionally. There is no pre-created document.
-                val job = currentCoroutineContext()[Job]
+                val job = currentCoroutineContext().job
                 val tag = dest.mutate(parent) { checked ->
-                    fs.writeWithReceipt(fs.child(checked, temp)) { out -> runBlocking(job!!) { counted(out) } }
+                    fs.writeWithReceipt(fs.child(checked, temp)) { out -> runBlocking(job) { counted(out) } }
                 }
                 val stage = dest.existing(parent, temp) ?: conflict("Missing staged upload")
                 if (tag == null || tag != stage.etag || tag.startsWith("W/")) conflict("Cannot verify staged upload " + temp)
                 own(intent, stage)
             } else {
-                dest.mutate(parent) { fs.createFile(it, temp) }
+                val created = dest.mutate(parent) { fs.createFile(it, temp) }
                 val stage = dest.existing(parent, temp) ?: conflict("Missing staging file")
+                if (created is Location.Document && created != stage.location) conflict("Provider changed the staging document")
                 own(intent, stage)
                 val current = dest.existing(parent, temp) ?: conflict("Missing staging file")
                 if (current != stage) conflict("Staging file changed")
                 if (fs === LocalFileSystem) {
                     val fd = dest.mutate(parent) {
-                        Os.open((fs.child(it, temp) as Location.Local).path,
+                        Os.open(fs.child(it, temp).path,
                             OsConstants.O_WRONLY or OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC or OsConstants.O_NONBLOCK, 0)
                     }
                     try {
@@ -91,7 +92,7 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
                         }
                         counted(FileOutputStream(fd))
                     } finally { Os.close(fd) }
-                } else fs.openOutput(current.location).use { counted(it) }
+                } else dest.mutate(parent) { fs.openOutput(current.location) }.use { counted(it) }
             }
             val written = dest.existing(parent, temp) ?: conflict("Staging file disappeared")
             if (written.type != EntryType.FILE || (written.size != null && written.size != length) ||
@@ -115,11 +116,15 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
 
     fun link(
         parent: String, name: String, approved: Entry?, ordinal: Int,
-        verify: () -> Unit, create: (Location, String) -> Unit,
+        verify: () -> Unit, validateStage: (Entry) -> Boolean, create: (Location, String) -> Unit,
     ): Entry {
         val intent = begin(parent, name, approved, ordinal)
         verify()
         dest.mutate(parent) { create(it, intent.getString("temp")) }
+        val stage = dest.existing(parent, intent.getString("temp")) ?: conflict("Missing staged link")
+        if (!validateStage(stage)) conflict("Link target changed while staging " + name)
+        intent.put("owner", stage.receipt())
+        ctx.saveState()
         return publish(intent, approved, verify)
     }
 
@@ -128,6 +133,9 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
         val name = intent.getString("name")
         val temp = intent.getString("temp")
         val stage = dest.existing(parent, temp) ?: conflict("Staging entry disappeared")
+        if (stage.location !is Location.Remote && !intent.getJSONObject("owner").identifies(stage)) {
+            conflict("Staging entry changed: " + temp)
+        }
         intent.put("sealed", stage.receipt())
         ctx.saveState()
         verify()
@@ -163,8 +171,14 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
             val result = dest.existing(parent, name)
             val published = intent.optJSONObject("published")
             val staged = dest.existing(parent, temp)
-            if (result != null && staged == null &&
-                (published?.matches(result) ?: sealed.matches(result, moved = true))) return result
+            if (result != null && (published?.matches(result) ?: sealed.matches(result, moved = true))) {
+                if (staged == null) return result
+                // The local link/unlink fallback can be interrupted with both names visible.
+                if (result.location is Location.Local && sealed.matches(staged)) {
+                    dest.mutate(parent) { fs.delete(fs.child(it, temp)) }
+                    return result
+                }
+            }
             if (published != null || staged == null || !sealed.matches(staged)) {
                 conflict("Cannot confirm publication of " + name + ". Check " + temp + " before retrying.")
             }

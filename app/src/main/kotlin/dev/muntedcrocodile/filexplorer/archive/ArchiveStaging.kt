@@ -20,6 +20,7 @@ import java.util.UUID
 
 /** Explicitly consented, immutable local generations of non-local archive containers. */
 object ArchiveStaging {
+    @ConsistentCopyVisibility
     data class Request internal constructor(val container: Location, val sizeBytes: Long?, val version: String) {
         val name get() = container.name
         val source get() = container.display
@@ -64,7 +65,11 @@ object ArchiveStaging {
         if (container is Location.Local) FileSystems.of(container).localPath(container)?.let(::File) else null
 
     internal fun identityOf(container: Location): Identity {
-        val e = FileSystems.of(container).stat(container)
+        val fs = FileSystems.of(container)
+        val observed = fs.stat(container)
+        val e = if (observed.type == EntryType.SYMLINK && container is Location.Local) {
+            fs.stat(Location.Local(File(container.path).canonicalPath))
+        } else observed
         if (e.type != EntryType.FILE) throw FsException(FsError.INVALID, "Choose a regular archive file")
         val parent = if (container is Location.Archive) resolve(container.container).identity.version else null
         val version = JSONArray().put(e.size).put(e.modified).put(e.device).put(e.inode)
