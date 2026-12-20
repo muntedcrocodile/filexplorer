@@ -24,16 +24,20 @@ def verify_source():
  assert len([l for l in lines if not l[0].isspace()])==1
  return SOURCE
 
+def build_environment(**tools):
+    # Host flags and signing variables must not influence configure or make.
+    env = {key: os.environ[key] for key in ('PATH', 'HOME', 'TMPDIR') if key in os.environ}
+    return dict(env, LC_ALL='C', **tools)
+
+
 def host_tools(archive, work):
  verify_source();assert sha(archive)==NCURSES_SHA
- compiler=subprocess.check_output(['gcc','--version'],text=True).splitlines()[0]
- recipe=hashlib.sha256((sha(Path(__file__))+NCURSES_SHA+SOURCE_SHA+compiler).encode()).hexdigest()
- out=work/'terminfo-tools';marker=out/'complete.json'
+ out=work/'terminfo-tools'
  out.mkdir(parents=True,exist_ok=False);src=out/'ncurses';build=out/'build';prefix=out/'prefix';unpack(archive,src);build.mkdir()
  # Replace upstream database before any generation. Tool build installs NO database.
  shutil.copyfile(SOURCE,src/'misc/terminfo.src')
  def run(args,cwd):
-  env=dict(os.environ,CC='gcc',AR='ar',RANLIB='ranlib',LC_ALL='C')
+  env=build_environment(CC='gcc',AR='ar',RANLIB='ranlib')
   with (out/'build.log').open('a') as log:
    log.write(repr([str(x) for x in args])+'\n');log.flush()
    subprocess.run([str(x) for x in args],cwd=cwd,env=env,stdout=log,stderr=subprocess.STDOUT,check=True)
@@ -45,8 +49,9 @@ def host_tools(archive, work):
  digest=sha(files[0]);generation=SOURCE_SHA+'-'+digest+'-ti32v1'
  text=f'FXTERMINFO1\nterm={NAME}\nsource={SOURCE_SHA}\ncompiled={digest}\nsize={len(data)}\nformat=terminfo32-le-v1\nentry=x/{NAME}\ngeneration={generation}\n'
  (out/'manifest.txt').write_text(text)
- inv=dict(recipe=recipe,source_sha256=SOURCE_SHA,ncurses_archive_sha256=NCURSES_SHA,compiled_sha256=digest,compiled_bytes=len(data),manifest_sha256=sha(out/'manifest.txt'),generation=generation,format='terminfo32-le-v1',tic_version=subprocess.check_output([str(prefix/'bin/tic'),'-V'],text=True).strip(),tic_binary_sha256=sha(prefix/'bin/tic'),host_compiler=compiler,host_tools_not_shipped=True)
- marker.write_text(json.dumps(inv,indent=2)+'\n');return out
+ verify_lock(files[0], out/'manifest.txt')
+ return out
+
 
 LOCK = SOURCE.with_name('selection.json')
 

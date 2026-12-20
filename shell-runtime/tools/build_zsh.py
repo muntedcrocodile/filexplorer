@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Build the packaged interactive shell: upstream zsh 5.9.2 linked statically
-against upstream ncurses 6.6 (terminfo library only) for Android arm64.
+against upstream ncurses 6.6 (terminfo library only) for Android arm64 or the x86_64 emulator.
 
 Outputs (ignored by Git, consumed by the :shell-runtime Gradle module):
   build/zsh/jniLibs/arm64-v8a/libfilexplorer_zsh.so   the zsh executable
@@ -157,8 +157,9 @@ def main():
     nb.mkdir()
     # Only the authored entry (which matches the bundled emulator) is compiled in as fallback.
     shutil.copyfile(authored.verify_source(), ns / 'misc/terminfo.src')
-    env = dict(os.environ, CC=str(LLVM / f'bin/{TARGET}{API}-clang'),
-               AR=str(LLVM / 'bin/llvm-ar'), RANLIB=str(LLVM / 'bin/llvm-ranlib'))
+    env = authored.build_environment(
+        CC=str(LLVM / f'bin/{TARGET}{API}-clang'),
+        AR=str(LLVM / 'bin/llvm-ar'), RANLIB=str(LLVM / 'bin/llvm-ranlib'))
     run([ns / 'configure', f'--srcdir={ns}', f'--prefix={prefix}', f'--host={TARGET}',
          '--build=x86_64-pc-linux-gnu', '--with-termlib', '--without-shared', '--without-debug',
          '--without-progs', '--without-tests', '--without-ada', '--without-cxx', '--without-cxx-binding',
