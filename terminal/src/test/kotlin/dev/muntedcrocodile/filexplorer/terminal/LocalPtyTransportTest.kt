@@ -70,4 +70,47 @@ class LocalPtyTransportTest {
         assertEquals(listOf(1.toByte()), writes)
         assertNull(t.ioFailure)
     }
+
+    @Test fun startupInputWaitsForTheLatestPendingSize() {
+        val t = transport()
+        val handshake = CountDownLatch(1)
+        val resizing = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val exited = CountDownLatch(1)
+        val writes = mutableListOf<Pair<Int, Int>>()
+        var applied = 80 to 24
+        t.startWorker(80, 24, { exited.countDown() }) {
+            handshake.await()
+            var writer: Thread? = null
+            t.resizeLoop(80, 24, onReady = {
+                writer = thread(isDaemon = true) {
+                    t.writeLoop {
+                        writes += applied
+                        t.close()
+                        false
+                    }
+                }
+            }) { w, h ->
+                resizing.countDown()
+                release.await()
+                applied = w to h
+            }
+            writer?.join()
+            0
+        }
+        try {
+            t.resize(90, 30)
+            t.write(byteArrayOf(1), 0, 1)
+            handshake.countDown()
+            assertTrue(resizing.await(5, TimeUnit.SECONDS))
+            t.resize(100, 32)
+            release.countDown()
+            assertTrue(exited.await(5, TimeUnit.SECONDS))
+            assertEquals(listOf(100 to 32), writes)
+        } finally {
+            handshake.countDown()
+            release.countDown()
+            t.close()
+        }
+    }
 }

@@ -38,8 +38,13 @@ internal class PtyInputQueue(private val capacity: Int = 256 * 1024) {
         true
     }
 
-    fun take(): Entry? = synchronized(lock) {
-        while (!closed && entries.isEmpty()) lock.wait()
+    fun take(): Entry? = take { }
+
+    internal fun take(onEmptyWait: () -> Unit): Entry? = synchronized(lock) {
+        while (!closed && entries.isEmpty()) {
+            onEmptyWait()
+            lock.wait()
+        }
         val next = entries.removeFirstOrNull() ?: return null
         if (next === request) request = null else bytes -= next.data.size
         next
