@@ -274,7 +274,7 @@ fun AboutScreen(onClose: () -> Unit) {
     val version = remember { runCatching { context.packageManager.getPackageInfo(context.packageName, 0).let { "${it.versionName} (${it.longVersionCode})" } }.getOrDefault("?") }
     val notices = remember {
         listOf("filexplorer-shell/notices/zsh-LICENCE.txt", "filexplorer-shell/notices/ncurses-COPYING.txt", "filexplorer-shell/notices/SOURCES.txt",
-            "terminal-notices/PROVENANCE.md", "terminal-notices/termux-LICENSE.md", "terminal-notices/wcwidth-LICENSE.txt",
+            "terminal-notices/PROVENANCE.md", "terminal-notices/termux-LICENSE.txt", "terminal-notices/wcwidth-LICENSE.txt",
             "notices/sora-editor-LGPL-2.1.txt")
             .mapNotNull { p -> runCatching { p to context.assets.open(p).bufferedReader().use { it.readText() } }.getOrNull() }
     }
