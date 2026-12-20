@@ -35,7 +35,10 @@ internal class SshTransport(
     override fun start(cols: Int, rows: Int, onOutput: (ByteArray, Int) -> Unit, onExit: (Int) -> Unit) {
         thread(name = "fx-ssh-start", isDaemon = true) {
             try {
-                ssh.start(cols, rows, onOutput, onExit)
+                ssh.start(cols, rows, onOutput) { code ->
+                    ssh.ioFailure?.let { error.value = it }
+                    onExit(code)
+                }
             } catch (e: Exception) {
                 error.value = (e as? FsException)?.userMessage ?: e.message ?: e.javaClass.simpleName
                 onExit(-1)
@@ -96,7 +99,7 @@ fun SshTerminalPane(tabId: String, location: Location.Remote, modifier: Modifier
     val error by session.error.collectAsState()
     val exit by session.exitCode.collectAsState()
     Column(modifier.background(Fx.bg).imePadding()) {
-        Text("SSH ${location.label} · requested ${session.startPath} · not synchronised with the explorer",
+        Text("SSH ${location.label} · Start folder: ${session.startPath} · not synchronised with the explorer",
             color = Fx.muted, fontSize = 10.sp, maxLines = 1,
             modifier = Modifier.fillMaxWidth().background(Fx.panel2).padding(horizontal = 8.dp, vertical = 3.dp))
         error?.let { Text(it, color = Fx.danger, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)) }

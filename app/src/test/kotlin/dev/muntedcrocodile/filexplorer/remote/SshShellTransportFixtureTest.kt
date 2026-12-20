@@ -9,7 +9,12 @@ import org.junit.Assert.assertTrue
 import org.junit.BeforeClass
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.io.FilterInputStream
+import java.io.FilterOutputStream
+import java.net.SocketException
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.TimeUnit
 
 /** Same opt-in fixture, pinned host and generated credentials as RemoteFixtureTest. */
@@ -18,7 +23,8 @@ class SshShellTransportFixtureTest {
         @BeforeClass @JvmStatic fun locate() = RemoteFixtureTest.locate()
     }
 
-    private val conn = Connection("terminal-test", Protocol.SFTP, "fixture", "127.0.0.1", 22222,
+    private val conn = Connection("terminal-test", Protocol.SFTP, "fixture", "127.0.0.1",
+        System.getenv("FILEXPLORER_SSH_FIXTURE_PORT")?.toInt() ?: 22222,
         username = "fixture", hostKey = TrustedHostKey("ssh-ed25519", RemoteFixtureTest.fingerprintOf("ssh-host.pub")))
     private val credentials = object : RemoteCredentials {
         override fun password(c: Connection, retry: Boolean): String {
@@ -89,6 +95,67 @@ class SshShellTransportFixtureTest {
             assertTrue(code!! > 0)
             assertTrue(output.toString(Charsets.UTF_8).contains("td8-missing-"))
         } finally { tab.close() }
+    }
+
+    @Test fun closeWhileWaitingForServerAuthReplyKeepsCredentials() {
+        val provided = AtomicBoolean()
+        val rejected = AtomicInteger()
+        val reply = CountDownLatch(1)
+        val disposed = CountDownLatch(1)
+        val source = object : RemoteCredentials by credentials {
+            override fun password(c: Connection, retry: Boolean) =
+                credentials.password(c, retry).also { provided.set(true) }
+            override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) {
+                rejected.incrementAndGet()
+            }
+        }
+        val ssh = SshShellTransport(conn.id, "/data", { conn }, { source }, newSocket = { check ->
+            object : TerminalSocket(check) {
+                private val requests = AtomicInteger()
+                override fun getOutputStream() = object : FilterOutputStream(super.getOutputStream()) {
+                    override fun write(b: ByteArray, off: Int, len: Int) {
+                        if (provided.get()) requests.incrementAndGet()
+                        out.write(b, off, len)
+                    }
+                }
+                override fun getInputStream() = object : FilterInputStream(super.getInputStream()) {
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        val n = super.read(b, off, len)
+                        // Hold the server response after the SSH userauth service acceptance.
+                        if (n > 0 && requests.get() >= 2) {
+                            reply.countDown()
+                            disposed.await(10, TimeUnit.SECONDS)
+                            throw SocketException("Cancelled while waiting for authentication")
+                        }
+                        return n
+                    }
+                }
+                override fun dispose() { super.dispose(); disposed.countDown() }
+            }
+        })
+        val tab = SshTransport(ssh, error)
+        tab.start(80, 24, { _, _ -> }, { code = it; exited.countDown() })
+        try {
+            assertTrue(reply.await(15, TimeUnit.SECONDS))
+            tab.close()
+            assertTrue(exited.await(10, TimeUnit.SECONDS))
+            assertEquals(0, rejected.get())
+            assertEquals(-1, code)
+            assertNull(error.value)
+        } finally { tab.close() }
+    }
+
+    @Test fun actualPasswordRejectionStillAllowsRetry() {
+        val rejected = AtomicInteger()
+        val source = object : RemoteCredentials by credentials {
+            override fun password(c: Connection, retry: Boolean) =
+                if (retry) credentials.password(c, false) else "invalid-fixture-password"
+            override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) {
+                if (password) rejected.incrementAndGet()
+            }
+        }
+        Ssh.connect(conn, source).use { assertTrue(it.isAuthenticated) }
+        assertEquals(1, rejected.get())
     }
 
     @Test fun closeInterruptsAuthenticationOnRealConnection() {
