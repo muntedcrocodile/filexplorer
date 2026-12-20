@@ -10,6 +10,7 @@ mkdir -p distribution
 "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$apk" > distribution/apk-signature.txt
 "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 -v 4 "$apk" > distribution/apk-alignment.txt
 python3 tools/ci/verify_elf.py "$apk" > distribution/elf-alignment.txt
+python3 tools/ci/verify_notices.py "$apk"
 "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$apk" > distribution/apk-badging.txt
 python3 - <<'PY'
 import hashlib, json, os, re, shutil, zipfile

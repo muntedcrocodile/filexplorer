@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Verify the notice inventory against actual APK contents."""
+import json
+import sys
+import zipfile
+
+
+def verify(apk):
+    with zipfile.ZipFile(apk) as archive:
+        index = json.loads(archive.read('assets/notices/index.json'))
+        if not isinstance(index, list) or not index:
+            raise ValueError('Expected a non-empty notice inventory')
+        for entry in index:
+            files = entry['files']
+            if not isinstance(files, list) or not files:
+                raise ValueError('Expected a non-empty notice file list')
+            for path in files:
+                member = 'assets/' + path
+                if not archive.read(member):
+                    raise ValueError('Empty packaged notice: ' + member)
+        print(f'Verified packaged notices for {len(index)} entries')
+
+
+if __name__ == '__main__':
+    verify(sys.argv[1])
