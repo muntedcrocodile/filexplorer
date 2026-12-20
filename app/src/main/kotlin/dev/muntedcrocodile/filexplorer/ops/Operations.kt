@@ -341,7 +341,7 @@ object TransferJob : JobKind {
         if (!state.has("plan")) {
             val done = state.optJSONArray("done") ?: JSONArray()
             for (i in 0 until done.length()) if (done.opt(i) !is String) invalid("Damaged transfer checkpoint")
-            val excluded = ctx.previousResults.filter { it.outcome != ItemOutcome.DONE }
+            val excluded = ctx.previousResults
             excluded.forEach { done.put(it.name) }
             if (done.length() > 0) state.put("done", done)
             val plan = plan(sources, check = ctx::checkpoint)
@@ -456,12 +456,20 @@ private class TransferRun(
             } else issues.add(item)
             if (item in issues) item.parent?.let { issues.add(it) }
         }
+        if (move) for (item in directories.keys) {
+            if (item.rel in legacy && !state.has("reported${item.key}")) {
+                val key = "reported${item.key}"
+                state.put(key, true)
+                job.commit(ItemResult(item.rel, ItemOutcome.DONE,
+                    "Source folder kept: FileXplorer could not verify the copy made before an app update."), listOf(key))
+            }
+        }
     }
 
     private fun restoreLegacy(item: Item) {
         if (outcomes.has(item.key) || item.rel in legacyIssues) return
         if (item.source.type != EntryType.DIRECTORY) {
-            if (move) item.record(Outcome.SKIPPED, "Source kept. A copy from before the update cannot be confirmed.")
+            if (move) item.record(Outcome.SKIPPED, "Source kept: FileXplorer could not verify the copy made before an app update.")
             return
         }
         val old = state.optJSONObject("legacyOutcomes")?.optString(item.rel)
