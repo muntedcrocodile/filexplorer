@@ -2,7 +2,9 @@
 package dev.muntedcrocodile.filexplorer.editor
 
 import org.junit.Assert.*
+import org.junit.Assume
 import org.junit.Test
+import java.io.IOException
 import java.util.concurrent.CancellationException
 
 class HighlightSessionTest {
@@ -32,7 +34,9 @@ class HighlightSessionTest {
         val script = """
             import ctypes as c, ctypes.util, sys, re
             name = ctypes.util.find_library('icui18n')
-            icu = c.CDLL(name)
+            if not name: sys.exit(77)
+            try: icu = c.CDLL(name)
+            except OSError: sys.exit(77)
             version = re.search(r'[0-9]+', name.split('icui18n')[-1])
             def function(name):
                 if hasattr(icu, name): return getattr(icu, name)
@@ -49,8 +53,17 @@ class HighlightSessionTest {
                     sys.exit(f'ICU error {status.value} compiling {pattern}')
                 close(handle)
         """.trimIndent()
-        val process = ProcessBuilder(listOf("python3", "-c", script) + SyntaxPattern.entries.map { it.source })
-            .redirectErrorStream(true).start()
-        assertEquals(process.inputStream.bufferedReader().readText(), 0, process.waitFor())
+        val ci = System.getenv("CI").equals("true", ignoreCase = true)
+        val process = try {
+            ProcessBuilder(listOf("python3", "-c", script) + SyntaxPattern.entries.map { it.source })
+                .redirectErrorStream(true).start()
+        } catch (e: IOException) {
+            if (!ci) Assume.assumeNoException("python3 is required for ICU tests", e)
+            throw e
+        }
+        val message = process.inputStream.bufferedReader().readText()
+        val result = process.waitFor()
+        if (result == 77 && !ci) Assume.assumeTrue("libicui18n is missing", false)
+        assertEquals(if (result == 77) "libicui18n is required on CI" else message, 0, result)
     }
 }
