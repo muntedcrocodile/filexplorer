@@ -5,6 +5,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -121,7 +122,7 @@ class JobJournalTest {
         assertEquals(file.length(), saved.offset)
     }
 
-    @Test fun invalidCommittedLineQuarantinesOnlyAffectedJob() {
+    @Test fun interiorCorruptionQuarantinesOnlyAffectedJob() {
         val dir = temp.newFolder()
         val journal = JobJournal(dir)
         val good = running()
@@ -131,6 +132,7 @@ class JobJournalTest {
         val file = File(dir, "${bad.snapshot.id}.json")
         file.appendText(JSONObject().put("offset", file.length()).put("status", "RUNNING")
             .put("result", JSONObject().put("outcome", "UNKNOWN")).toString() + "\n")
+        file.appendBytes(bad.entry()) // a verified frame after the damage makes it interior
         val records = journal.load()
         assertEquals(good.snapshot, records.single { it.snapshot.status == JobStatus.RUNNING }.snapshot)
         assertEquals(1, records.count { it.snapshot.status == JobStatus.FAILED })
@@ -162,5 +164,147 @@ class JobJournalTest {
         val nested = recovered.state.getJSONObject("nested")
         assertTrue(nested.has("key/with.dot") && nested.isNull("key/with.dot"))
         assertTrue(!nested.has("remove"))
+    }
+    @Test fun damagedFinalPayloadWithValidJsonAndSurvivingLfKeepsVerifiedPrefix() {
+        val dir = temp.newFolder()
+        val journal = JobJournal(dir)
+        val job = running()
+        journal.write(job)
+        val file = File(dir, "${job.snapshot.id}.json")
+        job.stageState(JSONObject().put("n", 1))
+        job.append(ItemResult("one", ItemOutcome.DONE))
+        journal.write(job)
+        val prefix = file.length()
+        job.stageState(JSONObject().put("n", 2))
+        job.append(ItemResult("two", ItemOutcome.DONE))
+        val damaged = job.entry().decodeToString().replace("two", "six")
+        assertTrue(damaged.endsWith("\n") && "six" in damaged)
+        file.appendText(damaged)
+        val restored = journal.load().single()
+        assertEquals(prefix, restored.offset)
+        assertEquals(1, restored.state.getInt("n"))
+        assertEquals(listOf("one"), restored.snapshot.results.map { it.name })
+        assertTrue(dir.listFiles()!!.none { it.extension == "bad" })
+        restored.append(ItemResult("new", ItemOutcome.DONE))
+        journal.write(restored)
+        assertEquals(listOf("one", "new"), journal.load().single().snapshot.results.map { it.name })
+    }
+
+    @Test fun rejectedScopedArrayGapRollsBackEarlierScalarBeforeWiderRetry() {
+        val dir = temp.newFolder()
+        val journal = JobJournal(dir)
+        val job = running()
+        job.state.put("n", 0).put("items", JSONArray())
+        journal.write(job)
+        val updated = JSONObject().put("n", 2).put("items", JSONArray().put("a").put("b"))
+        assertThrows(IllegalArgumentException::class.java) {
+            job.stageState(updated, arrayOf(listOf("n"), listOf("items", "1")))
+        }
+        assertEquals(0, job.state.getInt("n"))
+        assertEquals(0, job.state.getJSONArray("items").length())
+        job.stageState(updated, arrayOf(listOf("n"), listOf("items")))
+        job.append(ItemResult("both", ItemOutcome.DONE))
+        journal.write(job)
+        val recovered = journal.load().single()
+        assertEquals(2, recovered.state.getInt("n"))
+        assertEquals("b", recovered.state.getJSONArray("items").getString(1))
+        assertEquals("both", recovered.snapshot.results.single().name)
+    }
+
+    @Test fun ancestorTypeChangesRequireAnExplicitAncestorScope() {
+        val types = listOf(JSONObject().put("0", "old"), JSONArray().put("old"), 42)
+        for (old in types) for (new in types) {
+            if (old === new) continue
+            val job = running()
+            job.state.put("parent", old).put("other", 1)
+            val updated = JSONObject().put("parent", new).put("other", 2)
+            assertThrows(IllegalArgumentException::class.java) {
+                job.stageState(updated, arrayOf(listOf("other"), listOf("parent", "0")))
+            }
+            assertEquals(1, job.state.getInt("other"))
+            assertEquals(old, job.state.get("parent"))
+            job.stageState(updated, arrayOf(listOf("parent")))
+            assertEquals(new.toString(), job.state.get("parent").toString())
+            assertEquals(1, job.state.getInt("other"))
+        }
+    }
+
+    @Test fun androidPaddedNullSlotsAreValuesForFullAndScopedChanges() {
+        // Android JSONArray.put(index, value) can pad the gap with Java null.
+        val padded = object : JSONArray() {
+            override fun opt(index: Int): Any? = if (index in 0..1) null else super.opt(index)
+            override fun get(index: Int): Any {
+                check(index !in 0..1) { "Android throws for a raw null slot" }
+                return super.get(index)
+            }
+        }.put(0).put(0).put("last")
+        val updated = JSONObject().put("items", padded)
+        for (scoped in listOf(true, false)) {
+            val journal = JobJournal(temp.newFolder())
+            val job = running()
+            job.state.put("items", JSONArray().put("replace"))
+            journal.write(job)
+            val paths = if (scoped) Array(3) { listOf("items", it.toString()) } else emptyArray()
+            job.stageState(updated, paths)
+            journal.write(job)
+            val items = journal.load().single().state.getJSONArray("items")
+            assertEquals(3, items.length())
+            assertTrue(items.isNull(0) && items.isNull(1))
+            assertEquals("last", items.getString(2))
+        }
+    }
+
+    @Test fun compactionRecoversOldOrNewSnapshotAndResumesAtNewOffset() {
+        val dir = temp.newFolder()
+        val journal = JobJournal(dir, minLogBytes = 256)
+        val job = running()
+        job.append(ItemResult("retained", ItemOutcome.DONE))
+        journal.write(job)
+        val file = File(dir, "${job.snapshot.id}.json")
+        var n = 0
+        while (!job.needsSnapshot(256)) {
+            job.stageState(JSONObject().put("n", ++n))
+            journal.write(job)
+            assertTrue(n < 10)
+        }
+        val oldLength = file.length()
+        job.stageState(JSONObject().put("n", n + 1))
+        job.append(ItemResult("at-compaction", ItemOutcome.DONE))
+        // Simulate death with a fully synced sibling still awaiting atomic rename.
+        val staged = File.createTempFile(job.snapshot.id, ".tmp", dir)
+        staged.outputStream().use { it.write(job.entry(full = true)); it.fd.sync() }
+        val before = journal.load().single()
+        assertEquals(n, before.state.getInt("n"))
+        assertEquals("retained", before.snapshot.results.single().name)
+        journal.write(job)
+        assertTrue(file.length() < oldLength)
+        val after = journal.load().single()
+        assertEquals(n + 1, after.state.getInt("n"))
+        assertEquals(2, after.snapshot.results.size)
+        assertEquals(file.length(), after.offset)
+        job.stageState(JSONObject().put("n", n + 2))
+        journal.write(job)
+        assertTrue(file.length() > after.offset)
+        val last = journal.load().single()
+        assertEquals(n + 2, last.state.getInt("n"))
+        assertEquals(after.snapshot.results, last.snapshot.results)
+        assertEquals(file.length(), last.offset)
+    }
+
+    @Test fun versionTwoLogMigratesWithItsHistoryOnNextWrite() {
+        val dir = temp.newFolder()
+        val journal = JobJournal(dir)
+        val job = running()
+        val file = File(dir, "${job.snapshot.id}.json")
+        file.writeText("[\"FXJ\",2]\n" + job.encode() + "\n")
+        file.appendText(JSONObject().put("status", "RUNNING").put("offset", file.length())
+            .put("result", ItemResult("old", ItemOutcome.DONE).toJson()).toString() + "\n")
+        val legacy = journal.load().single()
+        assertEquals("old", legacy.snapshot.results.single().name)
+        assertTrue(file.readText().startsWith("[\"FXJ\",2]"))
+        legacy.append(ItemResult("new", ItemOutcome.DONE))
+        journal.write(legacy)
+        assertTrue(file.readText().startsWith("[\"FXJ\",3]"))
+        assertEquals(listOf("old", "new"), journal.load().single().snapshot.results.map { it.name })
     }
 }

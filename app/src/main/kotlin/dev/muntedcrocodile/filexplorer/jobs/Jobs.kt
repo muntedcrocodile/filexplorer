@@ -35,6 +35,7 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.logging.Logger
+import java.util.zip.CRC32
 
 enum class JobStatus { QUEUED, RUNNING, PAUSED, WAITING, COMPLETED, COMPLETED_WITH_ISSUES, FAILED, CANCELLED;
     val finished get() = this == COMPLETED || this == COMPLETED_WITH_ISSUES || this == FAILED || this == CANCELLED
@@ -530,6 +531,10 @@ private class ResultView(private val history: List<ItemResult>) : AbstractList<I
 
 /** Each edit is [path, value] for a set or [path] for a removal. Paths preserve literal keys. */
 private object StateChanges {
+    // Android pads a sparse JSONArray with Java nulls. Missing slots mean deletion only
+    // outside the array, while in-bounds nulls must be represented by a JSON null value.
+    private fun JSONArray.item(i: Int): Any? = if (i in 0 until length()) opt(i) ?: JSONObject.NULL else null
+
     fun diff(before: JSONObject, after: JSONObject, paths: Array<out List<String>>): JSONArray {
         val edits = JSONArray()
         val path = ArrayList<Any>()
@@ -552,12 +557,12 @@ private object StateChanges {
             } else if (old is JSONArray && new is JSONArray) {
                 for (i in 0 until new.length()) {
                     path.add(i)
-                    compare(old.opt(i), new.get(i))
+                    compare(old.item(i), new.item(i))
                     path.removeAt(path.lastIndex)
                 }
                 for (i in old.length() - 1 downTo new.length()) {
                     path.add(i)
-                    compare(old.get(i), null)
+                    compare(old.item(i), null)
                     path.removeAt(path.lastIndex)
                 }
             } else {
@@ -586,6 +591,7 @@ private object StateChanges {
             val children = selected.groupBy { it[depth] }
             when (new) {
                 is JSONObject -> {
+                    require(old == null || old is JSONObject) { "Select the ancestor whose type changed" }
                     val prior = old as? JSONObject
                     if (prior == null) compare(old, JSONObject())
                     for ((key, scopes) in children) {
@@ -595,6 +601,7 @@ private object StateChanges {
                     }
                 }
                 is JSONArray -> {
+                    require(old == null || old is JSONArray) { "Select the ancestor whose type changed" }
                     val prior = old as? JSONArray
                     if (prior == null) compare(old, JSONArray())
                     val shrinking = (prior?.length() ?: 0) > new.length()
@@ -604,11 +611,11 @@ private object StateChanges {
                     }.sorted()
                     for (i in if (shrinking) indices.asReversed() else indices) {
                         path.add(i)
-                        scoped(prior?.opt(i), new.opt(i), children.getValue(i.toString()))
+                        scoped(prior?.item(i), new.item(i), children.getValue(i.toString()))
                         path.removeAt(path.lastIndex)
                     }
                 }
-                else -> error("Job state scope descends through a scalar")
+                else -> throw IllegalArgumentException("Select the ancestor whose type changed")
             }
         }
 
@@ -617,41 +624,52 @@ private object StateChanges {
         return if (edits.length() == 0) edits else JSONArray(edits.toString())
     }
 
+    /** Roll back the touched slots in reverse order if any later edit is rejected. */
     fun apply(state: JSONObject, edits: JSONArray) {
-        for (i in 0 until edits.length()) {
-            val edit = edits.getJSONArray(i)
-            require(edit.length() in 1..2)
-            val path = edit.getJSONArray(0)
-            require(path.length() > 0)
-            var parent: Any = state
-            for (j in 0 until path.length() - 1) {
-                val key = path.get(j)
-                parent = when (parent) {
-                    is JSONObject -> parent.get(key as String)
-                    is JSONArray -> parent.get(key as Int)
+        val undo = ArrayList<() -> Unit>(edits.length())
+        try {
+            for (i in 0 until edits.length()) {
+                val edit = edits.getJSONArray(i)
+                require(edit.length() in 1..2)
+                val path = edit.getJSONArray(0)
+                require(path.length() > 0)
+                var node: Any = state
+                for (j in 0 until path.length() - 1) {
+                    val key = path.get(j)
+                    node = when (node) {
+                        is JSONObject -> node.get(key as String)
+                        is JSONArray -> node.get(key as Int)
+                        else -> error("Invalid job state path")
+                    }
+                }
+                val key = path.get(path.length() - 1)
+                when (val parent = node) {
+                    is JSONObject -> {
+                        require(key is String)
+                        val old = parent.opt(key)
+                        if (edit.length() == 2) parent.put(key, edit.get(1))
+                        else {
+                            require(old != null)
+                            parent.remove(key)
+                        }
+                        undo.add { if (old == null) parent.remove(key) else parent.put(key, old) }
+                    }
+                    is JSONArray -> {
+                        require(key is Int && key in 0..parent.length())
+                        val old = parent.item(key)
+                        if (edit.length() == 2) parent.put(key, edit.get(1))
+                        else {
+                            require(key == parent.length() - 1)
+                            parent.remove(key)
+                        }
+                        undo.add { if (old == null) parent.remove(key) else parent.put(key, old) }
+                    }
                     else -> error("Invalid job state path")
                 }
             }
-            val key = path.get(path.length() - 1)
-            when (parent) {
-                is JSONObject -> {
-                    require(key is String)
-                    if (edit.length() == 2) parent.put(key, edit.get(1))
-                    else {
-                        require(parent.has(key))
-                        parent.remove(key)
-                    }
-                }
-                is JSONArray -> {
-                    require(key is Int && key in 0..parent.length())
-                    if (edit.length() == 2) parent.put(key, edit.get(1))
-                    else {
-                        require(key == parent.length() - 1)
-                        parent.remove(key)
-                    }
-                }
-                else -> error("Invalid job state path")
-            }
+        } catch (e: Exception) {
+            for (i in undo.indices.reversed()) undo[i]()
+            throw e
         }
     }
 }
@@ -695,22 +713,51 @@ internal class JobRecord(
             .put("results", JSONArray().apply { results.forEach { put(it.toJson()) } })
     }
 
-    fun entry(): ByteArray {
-        val body = if (offset == 0L) HEADER + encode() else metadata()
-            .put("offset", offset).put("changes", changes).put("result", pendingResult?.toJson()).toString()
-        return (body + "\n").toByteArray()
+    fun entry(full: Boolean = offset == 0L): ByteArray {
+        val body = if (full) encode() else metadata()
+            .put("offset", offset).put("changes", changes).put("result", pendingResult?.toJson())
+        val frame = frame(body.toString().toByteArray())
+        return if (full) HEADER.toByteArray() + frame else frame
     }
 
-    fun advance(bytes: Int) {
-        offset += bytes
+    private var baseBytes = 0L
+
+    // Keep replay bounded without rewriting a large, growing snapshot every fixed N items.
+    fun needsSnapshot(minLogBytes: Long) =
+        offset == 0L || offset - baseBytes >= maxOf(minLogBytes, baseBytes)
+
+    fun advance(bytes: Int, full: Boolean = false) {
+        if (full) {
+            baseBytes = bytes.toLong()
+            offset = baseBytes
+        } else offset += bytes
         pendingResult = null
         changes = null
     }
 
     companion object {
-        private const val HEADER = "[\"FXJ\",2]\n"
+        private const val HEADER = "[\"FXJ\",3]\n"
+        private const val OLD_HEADER = "[\"FXJ\",2]\n"
+        private const val PREFIX = 18
 
-        /** Only LF-terminated entries count. A partial tail is replaced on the next append. */
+        private fun hex(value: Long) = value.toString(16).padStart(8, '0')
+
+        private fun frame(body: ByteArray): ByteArray {
+            val crc = CRC32().apply { update(body) }.value
+            val prefix = "${hex(body.size.toLong())} ${hex(crc)} ".toByteArray()
+            return prefix + body + '\n'.code.toByte()
+        }
+
+        private fun unframe(bytes: ByteArray): ByteArray {
+            require(bytes.size > PREFIX && bytes[8] == 32.toByte() && bytes[17] == 32.toByte())
+            val length = bytes.decodeToString(0, 8)
+            val checksum = bytes.decodeToString(9, 17)
+            require(length == hex((bytes.size - PREFIX).toLong()))
+            val crc = CRC32().apply { update(bytes, PREFIX, bytes.size - PREFIX) }.value
+            require(checksum == hex(crc))
+            return bytes.copyOfRange(PREFIX, bytes.size)
+        }
+
         private fun line(input: InputStream): ByteArray? {
             val buffer = ByteArrayOutputStream()
             while (true) {
@@ -722,24 +769,44 @@ internal class JobRecord(
             }
         }
 
+        private fun header(input: InputStream, value: String): Boolean {
+            input.mark(value.length)
+            if (value.all { input.read() == it.code }) return true
+            input.reset()
+            return false
+        }
+
         fun decode(file: File): JobRecord = file.inputStream().buffered().use { input ->
-            input.mark(HEADER.length)
-            if (!HEADER.all { input.read() == it.code }) {
-                input.reset()
-                return base(file, parse(input.readBytes()))
-            }
+            val framed = header(input, HEADER)
+            if (!framed && !header(input, OLD_HEADER)) return base(file, parse(input.readBytes()))
             val initial = requireNotNull(line(input))
-            val record = base(file, parse(initial))
-            record.advance(HEADER.length + initial.size + 1)
+            val record = base(file, parse(if (framed) unframe(initial) else initial))
+            record.advance(HEADER.length + initial.size + 1, full = true)
             while (true) {
                 val bytes = line(input) ?: break
-                val entry = parse(bytes)
-                require(number(entry, "offset") == record.offset)
-                record.snapshot = metadata(entry, record.snapshot)
-                if (entry.has("changes")) StateChanges.apply(record.state, entry.getJSONArray("changes"))
-                if (entry.has("result")) record.append(result(entry.getJSONObject("result")))
-                record.advance(bytes.size + 1)
+                try {
+                    val entry = parse(if (framed) unframe(bytes) else bytes)
+                    require(number(entry, "offset") == record.offset)
+                    val next = metadata(entry, record.snapshot)
+                    val item = if (entry.has("result")) result(entry.getJSONObject("result")) else null
+                    if (entry.has("changes")) StateChanges.apply(record.state, entry.getJSONArray("changes"))
+                    record.snapshot = next
+                    if (item != null) record.append(item)
+                    record.advance(bytes.size + 1)
+                } catch (e: Exception) {
+                    // A surviving LF, even one inside a damaged payload, does not prove a commit.
+                    // A valid subsequent frame distinguishes interior corruption from a torn tail.
+                    while (true) {
+                        val later = line(input) ?: break
+                        if (!framed || runCatching { unframe(later) }.isSuccess) throw e
+                    }
+                    break
+                }
             }
+            if (record.offset < file.length()) {
+                Logger.getLogger("FXJobs").warning("Ignoring invalid journal tail at byte ${record.offset} in ${file.name}")
+            }
+            if (!framed) record.offset = 0L // migrate a v2 log on the first required write
             record
         }
 
@@ -802,7 +869,10 @@ internal class JobRecord(
 }
 
 /** All access, including removal and recovery, runs on the queue's serial IO thread. */
-internal open class JobJournal(private val dir: File) {
+internal open class JobJournal(
+    private val dir: File,
+    private val minLogBytes: Long = 1024L * 1024L,
+) {
     private fun sync(directory: File) = FileChannel.open(directory.toPath(), READ).use { it.force(true) }
 
     private fun prepare() {
@@ -816,8 +886,9 @@ internal open class JobJournal(private val dir: File) {
         prepare()
         val id = record.snapshot.id
         val file = File(dir, "$id.json")
-        val bytes = record.entry()
-        if (record.offset > 0L) {
+        val full = record.needsSnapshot(minLogBytes)
+        val bytes = record.entry(full)
+        if (!full) {
             RandomAccessFile(file, "rw").use { log ->
                 check(log.length() >= record.offset) { "Truncated job journal" }
                 if (log.length() > record.offset) log.setLength(record.offset)
@@ -836,7 +907,7 @@ internal open class JobJournal(private val dir: File) {
             }
             Files.move(tmp.toPath(), file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
             sync(dir)
-            record.advance(bytes.size)
+            record.advance(bytes.size, full = true)
         } finally {
             tmp.delete()
         }
