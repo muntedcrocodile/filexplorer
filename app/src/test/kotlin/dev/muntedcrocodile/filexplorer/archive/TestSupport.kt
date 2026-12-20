@@ -63,6 +63,7 @@ object JavaIoFileSystem : FileSystem {
         Entry(
             location = location, name = location.name, type = type, size = a.size(),
             modified = a.lastModifiedTime().toMillis(), mode = mode,
+            inode = Files.getAttribute(path, "unix:ino", NF) as Long, device = Files.getAttribute(path, "unix:dev", NF) as Long,
             linkTarget = if (type == EntryType.SYMLINK) Files.readSymbolicLink(path).toString() else null,
             targetType = if (type == EntryType.SYMLINK) runCatching { if (Files.isDirectory(path)) EntryType.DIRECTORY else EntryType.FILE }.getOrNull() else null,
         )
@@ -71,7 +72,7 @@ object JavaIoFileSystem : FileSystem {
     override fun parent(location: Location) = parentPath((location as Location.Local).path)?.let { Location.Local(it) }
     override fun child(dir: Location, name: String) = Location.Local(joinPath((dir as Location.Local).path, name))
     override fun capabilities(location: Location) =
-        Capabilities(write = true, rename = true, chmod = true, symlink = true, hardlink = true, setModified = true)
+        Capabilities(write = true, rename = true, publishNoReplace = true, recoverableReplace = true, chmod = true, symlink = true, hardlink = true, setModified = true)
 
     override fun openInput(location: Location, offset: Long): InputStream = io(location) {
         Files.newInputStream(p(location)).also { it.skip(offset) }

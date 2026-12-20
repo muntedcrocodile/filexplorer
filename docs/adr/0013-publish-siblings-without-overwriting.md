@@ -68,3 +68,9 @@ A writer using the original WebDAV path after the MOVE cannot add a child to the
 moved collection through that path. A writer already holding the private name
 can still race the final check when the server lacks a membership-sensitive ETag.
 A hidden name is not an access control mechanism.
+
+Archive jobs recheck every remote destination directory component before each
+mutation and on recovery, reject links and skip link materialisation. SFTP, SMB
+and WebDAV expose no stable directory handle here. Another client with write
+access to the tree could swap a verified directory for a link between a check
+and a write. These checks do not establish a privilege boundary.

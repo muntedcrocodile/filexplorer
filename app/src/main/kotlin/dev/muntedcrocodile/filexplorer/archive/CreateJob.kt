@@ -66,30 +66,43 @@ object CreateJob : JobKind {
     override suspend fun run(spec: JSONObject, ctx: JobContext) {
         val ref = spec.optString("passwordRef").takeIf { it.isNotEmpty() }
         try {
-            create(spec, ctx, ref)
+            val dest = ArchiveDestination(Location.fromJson(spec.getJSONObject("destination")), ctx)
+            val publication = ArchivePublication(dest, ctx)
+            val receipt = ctx.state.optJSONObject("output")
+            if (receipt != null) {
+                val entry = dest.existing("", receipt.getString("name"))
+                if (entry == null || !receipt.matches(entry)) conflict("Cannot verify the previously created archive")
+                finish(entry, ctx)
+                return
+            }
+            publication.recover()?.let { finish(it, ctx); return }
+            (ref?.let { ArchivePasswords.byRef(it) }).usePassword { password ->
+                if (ref != null && password == null) throw FsException(
+                    FsError.AUTH, "Archive password expired or the app restarted. Create the archive again.",
+                )
+                create(spec, ctx, password, dest, publication)
+            }
         } finally {
             if (ref != null) ArchivePasswords.forgetRef(ref)
         }
     }
 
-    private suspend fun create(spec: JSONObject, ctx: JobContext, ref: String?) {
-        val state = ctx.state
-        if (state.optBoolean("renamed")) return
+    private fun finish(entry: Entry, ctx: JobContext) {
+        val result = ItemResult(entry.location.display, ItemOutcome.DONE, ctx.state.getString("summary"))
+        if (result !in ctx.previousResults) ctx.result(result)
+        ctx.state.put("output", entry.receipt()).remove("pending")
+        ctx.saveState()
+    }
+
+    private suspend fun create(
+        spec: JSONObject, ctx: JobContext, password: CharArray?, dest: ArchiveDestination, publication: ArchivePublication,
+    ) {
         val format = ArchiveFormat.valueOf(spec.getString("format"))
-        val password = ref?.let {
-            ArchivePasswords.byRef(it) ?: throw FsException(
-                FsError.AUTH, "The archive password is only kept in memory and was lost when the app restarted. Create the archive again.",
-            )
-        }
         if (password != null && format != ArchiveFormat.ZIP) throw FsException(FsError.UNSUPPORTED, "Only ZIP archives can be encrypted")
-        val destDir = Location.fromJson(spec.getJSONObject("destination"))
         var name = spec.getString("name")
         validateName(name)
-        val fs = FileSystems.of(destDir)
-        val tempName = ".fxpart-${ctx.id.take(8)}-$name".take(200)
-
-        // An interrupted earlier run left its partial file; remove it and start again.
-        DestinationOps.existing(fs, destDir, tempName)?.let { fs.delete(it.location) }
+        val destDir = dest.directory("")
+        val fs = dest.fs
 
         val sourcesJson = spec.getJSONArray("sources")
         val sources = (0 until sourcesJson.length()).map { Location.fromJson(sourcesJson.getJSONObject(it)) }
@@ -111,7 +124,7 @@ object CreateJob : JobKind {
 
         // 2. Name clash with the final archive.
         var replace: Entry? = null
-        DestinationOps.existing(fs, destDir, name)?.let { existing ->
+        dest.existing("", name)?.let { existing ->
             val decision = ctx.resolveConflict(existing, name, null)
             when (decision.choice) {
                 ConflictChoice.SKIP -> { report(name, ItemOutcome.SKIPPED, "Already exists; not created"); return }
@@ -124,53 +137,41 @@ object CreateJob : JobKind {
             }
         }
 
-        // 3. Write.
-        val temp = fs.createFile(destDir, tempName)
-        state.put("temp", temp.toJson())
-        ctx.saveState()
         var done = 0L
         var count = 0
-        try {
-            fs.openOutput(temp).use { raw ->
-                val buffered = raw.buffered(Transfer.BUFFER)
-                val writer = Writer.open(format, buffered, password)
-                for (item in items) {
-                    ctx.checkpoint()
-                    ctx.progress(done, totalBytes, count, items.size, item.path)
-                    val e = item.entry
-                    when (e.type) {
-                        EntryType.DIRECTORY -> writer.directory(item.path, e)
-                        EntryType.SYMLINK -> {
-                            val target = e.linkTarget
-                            if (target == null) report(item.path, ItemOutcome.SKIPPED, "The link target could not be read")
-                            else writer.symlink(item.path, e, target)
-                        }
-                        EntryType.FILE -> {
-                            val input = try {
-                                FileSystems.of(item.location).openInput(item.location)
-                            } catch (x: FsException) {
-                                report(item.path, ItemOutcome.FAILED, x.userMessage); null
-                            }
-                            input?.use { writer.file(item.path, e, it, ctx) { n -> ctx.progress(done + n, totalBytes, count, items.size, item.path) } }
-                                ?.let { done += it }
-                        }
-                        else -> Unit
+        val final = publication.file("", name, replace, 0) { raw ->
+            val buffered = raw.buffered(Transfer.BUFFER)
+            val writer = Writer.open(format, buffered, password)
+            for (item in items) {
+                ctx.checkpoint()
+                ctx.progress(done, totalBytes, count, items.size, item.path)
+                val e = item.entry
+                when (e.type) {
+                    EntryType.DIRECTORY -> writer.directory(item.path, e)
+                    EntryType.SYMLINK -> {
+                        val target = e.linkTarget
+                        if (target == null) report(item.path, ItemOutcome.SKIPPED, "The link target could not be read")
+                        else writer.symlink(item.path, e, target)
                     }
-                    count++
+                    EntryType.FILE -> {
+                        val input = try {
+                            FileSystems.of(item.location).openInput(item.location)
+                        } catch (x: FsException) {
+                            report(item.path, ItemOutcome.FAILED, x.userMessage); null
+                        }
+                        input?.use { writer.file(item.path, e, it, ctx) { n -> ctx.progress(done + n, totalBytes, count, items.size, item.path) } }
+                            ?.let { done += it }
+                    }
+                    else -> Unit
                 }
-                writer.finish()
-                buffered.flush()
+                count++
             }
-            if (replace != null) fs.delete(replace!!.location)
-            val final = fs.rename(temp, name)
-            state.put("renamed", true)
-            ctx.saveState()
-            ctx.progress(done, totalBytes, count, items.size, null)
-            ctx.result(ItemResult(final.display, ItemOutcome.DONE, "$count items, ${formatBytes(done)} before compression"))
-        } catch (e: Throwable) {
-            runCatching { fs.delete(temp) }
-            throw e
+            writer.finish()
+            buffered.flush()
+            ctx.state.put("summary", "$count items, " + formatBytes(done) + " before compression")
         }
+        ctx.progress(done, totalBytes, count, items.size, null)
+        finish(final, ctx)
     }
 
     private suspend fun collect(
@@ -323,8 +324,7 @@ object CreateJob : JobKind {
             var size = e.size
             try {
                 if (size == null) {
-                    spool = ArchiveStaging.scratchFile()
-                    spool.outputStream().use { Transfer.copy(input, it, ctx) }
+                    spool = ArchiveStaging.spool(input) { ctx.checkpoint() }
                     size = spool.length()
                     source = spool.inputStream()
                 }
@@ -333,7 +333,7 @@ object CreateJob : JobKind {
                 tar.closeArchiveEntry()
                 return n
             } finally {
-                spool?.delete()
+                spool?.let(ArchiveStaging::discard)
             }
         }
 

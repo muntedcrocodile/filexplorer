@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.archive
 
-import dev.muntedcrocodile.filexplorer.fs.Capabilities
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
@@ -45,19 +44,19 @@ object ExtractJob : JobKind {
      * Selected members are placed in the destination relative to their own parent directory.
      * [newDirectory] creates a directory with that name inside [destination] (a free name is chosen if taken).
      * [passwordRef] comes from [ArchivePasswords.remember]; the password itself is never stored.
-     * [allowCopy] records that the user agreed to a local copy of a non-local archive.
+     * [copyRequest] records that the user agreed to a local copy of a non-local archive.
      */
     fun spec(
         archive: Location, members: List<String>?, destination: Location, newDirectory: String?,
         passwordRef: String?, maxBytes: Long = DEFAULT_MAX_BYTES, maxEntries: Int = DEFAULT_MAX_ENTRIES,
-        allowCopy: Boolean = false,
+        copyRequest: ArchiveStaging.Request? = null,
     ): JSONObject = JSONObject()
         .put("archive", archive.toJson())
         .apply { if (members != null) put("members", JSONArray(members)) }
         .put("destination", destination.toJson())
         .apply { if (newDirectory != null) put("newDirectory", newDirectory) }
         .apply { if (passwordRef != null) put("passwordRef", passwordRef) }
-        .put("maxBytes", maxBytes).put("maxEntries", maxEntries).put("allowCopy", allowCopy)
+        .put("maxBytes", maxBytes).put("maxEntries", maxEntries).put("copyConsent", copyRequest?.consent())
 
     fun submit(archive: Location, spec: JSONObject): String =
         JobManager.submit(kind, "Extract ${containerOf(archive).name}", spec)
@@ -75,7 +74,7 @@ object ExtractJob : JobKind {
         }
     }
 
-    private class Run(val spec: JSONObject, val ctx: JobContext, passwordRef: String?) {
+    private class Run(val spec: JSONObject, val ctx: JobContext, val passwordRef: String?) {
         val archive = Location.fromJson(spec.getJSONObject("archive"))
         val container = containerOf(archive)
         val selection: List<String>? = spec.optJSONArray("members")?.let { a -> (0 until a.length()).map { a.getString(it) } }
@@ -84,17 +83,13 @@ object ExtractJob : JobKind {
         val maxBytes = spec.optLong("maxBytes", DEFAULT_MAX_BYTES)
         val maxEntries = spec.optInt("maxEntries", DEFAULT_MAX_ENTRIES)
         val fs: FileSystem = FileSystems.of(destination)
-        val password: CharArray? = if (passwordRef != null) {
-            ArchivePasswords.byRef(passwordRef) ?: throw FsException(
-                FsError.AUTH, "The archive password is only kept in memory and was lost when the app restarted. Start the extraction again.",
-            )
-        } else ArchivePasswords.get(container)
-
         val state = ctx.state
-        val dirs = HashMap<String, Location>()
-        val hardTargets = HashMap<String, Location>()
-        lateinit var root: Location
-        lateinit var caps: Capabilities
+        val dest = ArchiveDestination(destination, ctx)
+        val publication = ArchivePublication(dest, ctx)
+        val receipts = state.optJSONObject("receipts") ?: JSONObject().also { state.put("receipts", it) }
+        val dirMeta = state.optJSONObject("dirMeta") ?: JSONObject().also { state.put("dirMeta", it) }
+        val hardTargets = state.optJSONObject("hardTargets") ?: JSONObject().also { state.put("hardTargets", it) }
+        lateinit var root: String
         var bytes = state.optLong("bytes", 0)
         var entries = state.optInt("entries", 0)
         var extracted = state.optInt("extracted", 0)
@@ -104,49 +99,85 @@ object ExtractJob : JobKind {
         var next = state.optInt("next", 0)
         var declaredTotal: Long? = null
         var countTotal: Int? = null
-        var lastSave = 0L
-        val tempPrefix = ".fxpart-${ctx.id.take(8)}-"
-
         suspend fun execute() {
-            val opened = openArchive()
+            if (maxBytes <= 0 || maxEntries <= 0) throw FsException(FsError.INVALID, "Invalid archive limits")
+            val recovered = publication.recover()
+            if (state.has("containerVersion")) checkContainer()
+            else if (next > 0 || receipts.length() > 0 || recovered != null) conflict("Cannot verify the original archive")
+            val secret = if (passwordRef != null) ArchivePasswords.byRef(passwordRef) else ArchivePasswords.get(container)
+            secret.usePassword { password ->
+                if (passwordRef != null && password == null) throw FsException(
+                    FsError.AUTH, "Archive password expired or the app restarted. Start extraction again.",
+                )
+                extract(password, recovered)
+            }
+        }
+
+        private fun checkContainer() {
+            if (ArchiveStaging.resolve(container).identity.version != state.getString("containerVersion")) {
+                throw FsException(FsError.INVALID, "Archive changed. Start a new extraction into a separate directory.")
+            }
+        }
+
+        private fun budget() = ArchiveBudget(
+            maxBytes = if (maxBytes < DEFAULT_MAX_BYTES) maxBytes + (1L shl 20) else maxBytes,
+            maxEntries = maxEntries,
+        )
+
+        private suspend fun extract(password: CharArray?, recovered: Entry?) {
+            val opened = openArchive(password)
+            if (!state.has("containerVersion")) {
+                state.put("containerVersion", opened.identity.version)
+                ctx.saveState()
+            }
+            checkContainer()
             val idx = opened.index
             if (idx.anyEncrypted && password == null) {
                 throw FsException(FsError.AUTH, "${container.name} is password protected. Start the extraction again and enter the password.")
             }
             selection?.forEach { if (idx.nodes[it] == null) throw FsException(FsError.NOT_FOUND, "$it is not in ${container.name}") }
             precheck(idx)
-            caps = fs.capabilities(destination)
             root = prepareRoot()
-            restoreState()
-            val hardSet = idx.nodes.values.mapNotNullTo(HashSet()) { n -> n.member?.takeIf { it.hardLink }?.linkTarget?.let { ArchivePaths.safeOrNull(it) } }
-
-            ArchiveReader.open(opened.file, idx.format, container, password).use { reader ->
+            if (recovered != null) {
+                val pending = publication.pending!!
+                record(pending.getInt("ordinal"), recovered, pending.getString("parent"))
+                bytes = pending.optLong("bytes", bytes)
+                next = pending.getInt("ordinal") + 1
+                extracted++
+                entries++
+                save()
+            }
+            verifyReceipts()
+            ArchiveReader.open(opened.file, idx.format, container, password, budget()).use { reader ->
                 reader.forEach { m, open ->
-                    if (m.ordinal < next) return@forEach
+                    if (m.ordinal < next || receipts.has(m.ordinal.toString())) return@forEach
                     ctx.checkpoint()
-                    handle(m, open, hardSet)
+                    checkContainer()
+                    handle(m, open)
                     next = m.ordinal + 1
-                    save(force = false)
+                    save()
                 }
             }
+            checkContainer()
             finishDirectories()
-            save(force = true)
+            save()
             val summary = buildString {
                 append("$extracted extracted")
                 if (skipped > 0) append(", $skipped skipped")
                 if (failed > 0) append(", $failed failed")
                 append(" (${formatBytes(bytes)})")
             }
-            ctx.result(ItemResult(root.display, if (failed > 0) ItemOutcome.FAILED else ItemOutcome.DONE, summary))
+            val result = ItemResult(dest.directory(root).display, if (failed > 0) ItemOutcome.FAILED else ItemOutcome.DONE, summary)
+            if (result !in ctx.previousResults) ctx.result(result)
         }
 
-        private suspend fun openArchive(): ArchiveFileSystem.Opened {
+        private suspend fun openArchive(password: CharArray?): ArchiveFileSystem.Opened {
             repeat(8) {
                 try {
-                    return ArchiveFileSystem.open(container, password)
+                    return ArchiveFileSystem.open(container, password, budget())
                 } catch (e: FsException) {
                     val request = ArchiveErrors.stagingNeeded(e) ?: throw e
-                    if (!spec.optBoolean("allowCopy")) throw e
+                    if (request.consent() != spec.optString("copyConsent")) throw e
                     ctx.progress(0, request.sizeBytes, 0, null, "Copying ${request.name} to app storage")
                     ArchiveStaging.stage(request) { copied, total ->
                         ctx.progress(copied, total, 0, null, "Copying ${request.name} to app storage")
@@ -184,33 +215,41 @@ object ExtractJob : JobKind {
             countTotal = count
         }
 
-        private fun prepareRoot(): Location {
-            state.optJSONObject("root")?.let { return Location.fromJson(it) }
-            val name = spec.optString("newDirectory").takeIf { it.isNotEmpty() }
-            val dest = fs.stat(destination)
-            if (!dest.isDirectory) throw FsException(FsError.NOT_DIRECTORY, "${destination.display} is not a directory")
-            val r = if (name == null) destination else {
-                val free = if (DestinationOps.existing(fs, destination, name) == null) name else DestinationOps.freeName(fs, destination, name)
-                fs.createDirectory(destination, free)
-            }
-            state.put("root", r.toJson())
+        private fun prepareRoot(): String {
+            if (state.has("rootPath")) return state.getString("rootPath").also { dest.directory(it) }
+            val name = spec.optString("newDirectory")
+            val path = if (name.isEmpty() || dest.existing("", name) == null) name
+                else DestinationOps.freeName(fs, destination, name)
+            if (path.isNotEmpty()) dest.ensure(path, exclusive = true)
+            state.put("rootPath", path)
             ctx.saveState()
-            return r
+            return path
         }
 
-        private fun restoreState() {
-            state.optJSONObject("dirs")?.let { o -> o.keys().forEach { k -> dirs[k] = Location.fromJson(o.getJSONObject(k)) } }
-            state.optJSONObject("hard")?.let { o -> o.keys().forEach { k -> hardTargets[k] = Location.fromJson(o.getJSONObject(k)) } }
-            if (!state.has("dirs")) state.put("dirs", JSONObject())
-            if (!state.has("dirMeta")) state.put("dirMeta", JSONObject())
-            if (!state.has("hard")) state.put("hard", JSONObject())
+        private fun record(ordinal: Int, entry: Entry, parent: String) {
+            val receipt = entry.receipt().put("parent", parent)
+            receipts.put(ordinal.toString(), receipt)
+            publication.pending?.optString("hardPath")?.takeIf { it.isNotEmpty() }?.let { hardTargets.put(it, ordinal) }
+            state.remove("pending")
         }
 
-        private fun save(force: Boolean) {
+        private fun verifyReceipts() {
+            // Only the last publication to a given output can still occupy the name.
+            val checked = HashSet<String>()
+            for (ordinal in receipts.keys().asSequence().map { it.toInt() }.sortedDescending()) {
+                val receipt = receipts.getJSONObject(ordinal.toString())
+                val parent = receipt.getString("parent")
+                val name = receipt.getString("name")
+                if (!checked.add(childPath(parent, name))) continue
+                val actual = dest.existing(parent, name)
+                if (actual == null || !receipt.matches(actual)) conflict("Cannot verify earlier output: " + name)
+            }
+        }
+
+        private fun save() {
             state.put("bytes", bytes).put("entries", entries).put("extracted", extracted).put("skipped", skipped)
                 .put("failed", failed).put("reported", reported).put("next", next)
-            val now = System.currentTimeMillis()
-            if (force || now - lastSave > 1000) { lastSave = now; ctx.saveState() }
+            ctx.saveState()
         }
 
         private fun report(path: String, outcome: ItemOutcome, reason: String) {
@@ -226,7 +265,7 @@ object ExtractJob : JobKind {
 
         private fun progress(current: String?) = ctx.progress(bytes, declaredTotal, entries, countTotal, current)
 
-        private suspend fun handle(m: RawMember, open: () -> InputStream, hardSet: Set<String>) {
+        private suspend fun handle(m: RawMember, open: () -> InputStream) {
             val path = when (val p = ArchivePaths.normalize(m.rawName)) {
                 is MemberPath.Unsafe -> { if (selection == null) { entries++; report(m.rawName, ItemOutcome.SKIPPED, "Not extracted: ${p.reason}") }; return }
                 MemberPath.Root -> return
@@ -239,45 +278,40 @@ object ExtractJob : JobKind {
             try {
                 when {
                     m.type == EntryType.DIRECTORY -> {
-                        ensureDir(rel)
+                        dest.ensure(childPath(root, rel))
                         if (m.modified != null || m.mode != null) {
-                            state.getJSONObject("dirMeta").put(rel, JSONArray().put(m.modified ?: -1).put(m.mode ?: -1))
+                            dirMeta.put(rel, JSONArray().put(m.modified ?: -1).put(m.mode ?: -1))
                         }
                         extracted++
                     }
                     m.type == EntryType.FILE && m.hardLink -> hardLink(rel, m)
-                    m.type == EntryType.FILE -> writeFile(rel, m, open, path in hardSet, path)
+                    m.type == EntryType.FILE -> writeFile(rel, m, open, path)
                     m.type == EntryType.SYMLINK -> symlink(rel, m)
                     else -> throw Skip(ItemOutcome.SKIPPED, "Special files (devices, FIFOs, sockets) are never created")
                 }
             } catch (e: Skip) {
+                if (publication.pending != null) conflict("Link changed during publication: " + rel)
                 report(rel, e.outcome, e.reason)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: FsException) {
+                if (publication.pending != null || e.error == FsError.EXISTS) throw e
+                if (e.error == FsError.NOT_DIRECTORY) {
+                    report(rel, ItemOutcome.SKIPPED, e.userMessage)
+                    return
+                }
                 if (e.error == FsError.AUTH || e.error == FsError.INVALID || e.error == FsError.CANCELLED) throw e
                 report(rel, ItemOutcome.FAILED, e.userMessage)
             } catch (e: java.io.IOException) {
+                if (publication.pending != null) throw e
                 report(rel, ItemOutcome.FAILED, e.message ?: e.javaClass.simpleName)
             }
         }
 
-        /** Directory for [rel], created as needed; never passes through links or files. */
-        private fun ensureDir(rel: String?): Location {
-            if (rel.isNullOrEmpty()) return root
-            dirs[rel]?.let { return it }
-            val parent = ensureDir(ArchivePaths.parentOf(rel))
-            val name = ArchivePaths.nameOf(rel)
-            val existing = DestinationOps.existing(fs, parent, name)
-            val loc = when {
-                existing == null -> fs.createDirectory(parent, name)
-                existing.type == EntryType.DIRECTORY -> existing.location
-                existing.type == EntryType.SYMLINK -> throw Skip(ItemOutcome.SKIPPED, "Not extracted: the path goes through a link ($rel)")
-                else -> throw Skip(ItemOutcome.FAILED, "A file is in the way of directory $rel")
-            }
-            dirs[rel] = loc
-            state.getJSONObject("dirs").put(rel, loc.toJson())
-            return loc
+        private fun parent(rel: String): String {
+            val dir = ArchivePaths.parentOf(rel)?.let { childPath(root, it) } ?: root
+            dest.ensure(dir)
+            return dir
         }
 
         private fun incoming(m: RawMember, name: String) = Entry(
@@ -286,11 +320,11 @@ object ExtractJob : JobKind {
         )
 
         /** Resolves a name clash. Returns the name to write and the entry to replace, or throws Skip. */
-        private suspend fun placement(dir: Location, name: String, m: RawMember, sameAsOurs: (Entry) -> Boolean): Pair<String, Entry?>? {
-            val existing = DestinationOps.existing(fs, dir, name) ?: return name to null
-            // After a restart, members finished just before the interruption are already in place.
-            if (ctx.recovered && sameAsOurs(existing)) return null
+        private suspend fun placement(parent: String, name: String, m: RawMember): Pair<String, Entry?> {
+            val existing = dest.existing(parent, name) ?: return name to null
             val decision = ctx.resolveConflict(existing, name, incoming(m, name))
+            checkContainer()
+            val dir = dest.directory(parent)
             return when (decision.choice) {
                 ConflictChoice.SKIP -> throw Skip(ItemOutcome.SKIPPED, "Already exists; skipped")
                 ConflictChoice.KEEP_BOTH -> DestinationOps.freeName(fs, dir, name) to null
@@ -302,37 +336,18 @@ object ExtractJob : JobKind {
             }
         }
 
-        private suspend fun writeFile(rel: String, m: RawMember, open: () -> InputStream, isHardTarget: Boolean, archivePath: String) {
-            val dir = ensureDir(ArchivePaths.parentOf(rel))
-            val name = ArchivePaths.nameOf(rel)
-            val tempName = tempPrefix + m.ordinal
-            if (ctx.recovered) DestinationOps.existing(fs, dir, tempName)?.let { fs.delete(it.location) } // left over from the interrupted run
-            val place = placement(dir, name, m) { e ->
-                e.type == EntryType.FILE && e.size == m.size && (m.modified == null || e.modified == null || kotlin.math.abs(e.modified - m.modified) < 2000)
+        private suspend fun writeFile(rel: String, m: RawMember, open: () -> InputStream, archivePath: String) {
+            val parent = parent(rel)
+            val (name, replace) = placement(parent, ArchivePaths.nameOf(rel), m)
+            val before = bytes
+            val result = publication.file(parent, name, replace, m.ordinal, m.modified, m.mode) { out ->
+                open().use { copyBounded(it, out, rel) }
+                if (m.size != null && bytes - before != m.size) throw FsException(FsError.IO, "Incomplete member: " + rel)
+                checkContainer()
+                publication.pending!!.put("bytes", bytes).put("hardPath", archivePath)
             }
-            if (place == null) {
-                extracted++
-                if (isHardTarget) rememberHardTarget(archivePath, fs.child(dir, name))
-                return
-            }
-            val (finalName, replace) = place
-            val temp = fs.createFile(dir, tempName)
-            try {
-                fs.openOutput(temp).use { out -> open().use { input -> copyBounded(input, out, rel) } }
-                if (replace != null) fs.delete(replace.location)
-                val final = fs.rename(temp, finalName)
-                applyMetadata(final, m.modified, m.mode, directory = false)
-                if (isHardTarget) rememberHardTarget(archivePath, final)
-                extracted++
-            } catch (e: Throwable) {
-                runCatching { fs.delete(temp) }
-                throw e
-            }
-        }
-
-        private fun rememberHardTarget(path: String, loc: Location) {
-            hardTargets[path] = loc
-            state.getJSONObject("hard").put(path, loc.toJson())
+            record(m.ordinal, result, parent)
+            extracted++
         }
 
         private suspend fun copyBounded(input: InputStream, out: java.io.OutputStream, rel: String) {
@@ -341,7 +356,7 @@ object ExtractJob : JobKind {
             while (true) {
                 val n = input.read(buf)
                 if (n < 0) break
-                if (bytes + n > maxBytes) throw FsException(
+                if (n > maxBytes - bytes) throw FsException(
                     FsError.INVALID, "Stopped: the archive expands to more than ${formatBytes(maxBytes)} (the limit)",
                 )
                 out.write(buf, 0, n)
@@ -353,63 +368,82 @@ object ExtractJob : JobKind {
             progress(rel)
         }
 
+        private fun noLinks(): Nothing = throw Skip(ItemOutcome.SKIPPED, "Links not extracted on this storage")
+
         private suspend fun hardLink(rel: String, m: RawMember) {
+            if (destination !is Location.Local) noLinks()
             val targetPath = m.linkTarget?.let { ArchivePaths.safeOrNull(it) }
-                ?: throw Skip(ItemOutcome.SKIPPED, "Not extracted: hard link to an unsafe or missing name")
-            val target = hardTargets[targetPath]
-                ?: throw Skip(ItemOutcome.SKIPPED, "Not extracted: hard link to $targetPath, which was not extracted")
-            val dir = ensureDir(ArchivePaths.parentOf(rel))
-            val name = ArchivePaths.nameOf(rel)
-            val targetSize = runCatching { fs.stat(target).size }.getOrNull()
-            val place = placement(dir, name, m) { e -> e.type == EntryType.FILE && e.size == targetSize } ?: run { extracted++; return }
-            val (finalName, replace) = place
-            if (replace != null) fs.delete(replace.location)
-            if (caps.hardlink) {
-                fs.createHardLink(dir, finalName, target)
-            } else {
-                val temp = fs.createFile(dir, tempPrefix + m.ordinal)
-                try {
-                    fs.openOutput(temp).use { out -> fs.openInput(target).use { input -> copyBounded(input, out, rel) } }
-                    val final = fs.rename(temp, finalName)
-                    applyMetadata(final, m.modified, m.mode, directory = false)
-                } catch (e: Throwable) {
-                    runCatching { fs.delete(temp) }
-                    throw e
+                ?: throw Skip(ItemOutcome.SKIPPED, "Unsafe hard link")
+            val receipt = receipts.optJSONObject(hardTargets.optString(targetPath)) ?: throw Skip(ItemOutcome.SKIPPED, "Target was not extracted")
+            val targetParent = receipt.getString("parent")
+            val targetName = receipt.getString("name")
+            fun verify() {
+                val current = dest.existing(targetParent, targetName)
+                if (current == null || current.type != EntryType.FILE || !receipt.matches(current)) {
+                    throw Skip(ItemOutcome.SKIPPED, "Hard link target changed")
                 }
             }
+            val parent = parent(rel)
+            if (!fs.capabilities(dest.directory(parent)).hardlink) noLinks()
+            val (name, replace) = placement(parent, ArchivePaths.nameOf(rel), m)
+            verify()
+            val entry = publication.link(parent, name, replace, m.ordinal, ::verify) { dir, temp ->
+                dest.mutate(targetParent) { from -> fs.createHardLink(dir, temp, fs.child(from, targetName)) }
+            }
+            record(m.ordinal, entry, parent)
             extracted++
         }
 
         private suspend fun symlink(rel: String, m: RawMember) {
-            val target = m.linkTarget ?: throw Skip(ItemOutcome.FAILED, "The link target could not be read")
-            ArchivePaths.linkEscape(rel, target)?.let { throw Skip(ItemOutcome.SKIPPED, "Not extracted: $it ($target)") }
-            if (!caps.symlink) throw Skip(ItemOutcome.SKIPPED, "Links cannot be created in this destination (link to $target)")
-            val dir = ensureDir(ArchivePaths.parentOf(rel))
-            val name = ArchivePaths.nameOf(rel)
-            val place = placement(dir, name, m) { e -> e.type == EntryType.SYMLINK && e.linkTarget == target } ?: run { extracted++; return }
-            val (finalName, replace) = place
-            if (replace != null) fs.delete(replace.location)
-            fs.createSymlink(dir, finalName, target)
+            if (destination !is Location.Local) noLinks()
+            val target = m.linkTarget ?: throw Skip(ItemOutcome.FAILED, "Unreadable link target")
+            ArchivePaths.linkEscape(rel, target)?.let { throw Skip(ItemOutcome.SKIPPED, it) }
+            val parent = parent(rel)
+            if (!fs.capabilities(dest.directory(parent)).symlink) noLinks()
+            val (name, replace) = placement(parent, ArchivePaths.nameOf(rel), m)
+            // Inspect the original sequence, including components cancelled by a later '..'.
+            // A lexical reduction alone would hide an intervening symlink.
+            fun targetEntry(): Entry {
+                var at = parent
+                var current = fs.stat(dest.directory(at))
+                for (part in target.split('/')) {
+                    if (current.type != EntryType.DIRECTORY) throw Skip(ItemOutcome.SKIPPED, "Unsafe link target")
+                    when (part) {
+                        "", "." -> Unit
+                        ".." -> {
+                            if (at == root) throw Skip(ItemOutcome.SKIPPED, "Link leaves destination")
+                            at = ArchivePaths.parentOf(at).orEmpty()
+                            current = fs.stat(dest.directory(at))
+                        }
+                        else -> {
+                            current = dest.existing(at, part) ?: throw Skip(ItemOutcome.SKIPPED, "Missing link target")
+                            if (current.type != EntryType.FILE && current.type != EntryType.DIRECTORY) {
+                                throw Skip(ItemOutcome.SKIPPED, "Link target goes through a link or special file")
+                            }
+                            at = childPath(at, part)
+                            if (current.type == EntryType.DIRECTORY) dest.ensure(at, create = false)
+                        }
+                    }
+                }
+                if (at == childPath(parent, name)) throw Skip(ItemOutcome.SKIPPED, "Self-referential link")
+                return current
+            }
+            val pinned = targetEntry().receipt()
+            val entry = publication.link(parent, name, replace, m.ordinal, {
+                if (!pinned.identifies(targetEntry())) conflict("Link target changed")
+            }) { dir, temp -> fs.createSymlink(dir, temp, target) }
+            record(m.ordinal, entry, parent)
             extracted++
         }
 
-        private fun applyMetadata(loc: Location, modified: Long?, mode: Int?, directory: Boolean) {
-            if (mode != null && caps.chmod) {
-                // Drop setuid/setgid/sticky; the owner always keeps access to what was extracted.
-                val keep = if (directory) 0x1c0 else 0x180
-                runCatching { fs.setMode(loc, (mode and 0x1ff) or keep) }
-            }
-            if (modified != null && modified > 0) runCatching { fs.setModified(loc, modified) }
-        }
-
-        /** Directory times and modes are applied last, after their contents were written. */
         private fun finishDirectories() {
-            val meta = state.getJSONObject("dirMeta")
-            val keys = meta.keys().asSequence().toList().sortedByDescending { it.count { c -> c == '/' } }
+            val keys = dirMeta.keys().asSequence().toList().sortedByDescending { it.count { c -> c == '/' } }
             for (rel in keys) {
-                val loc = dirs[rel] ?: continue
-                val a = meta.getJSONArray(rel)
-                applyMetadata(loc, a.getLong(0).takeIf { it > 0 }, a.getInt(1).takeIf { it >= 0 }, directory = true)
+                val path = childPath(root, rel)
+                val entry = fs.stat(dest.directory(path))
+                val values = dirMeta.getJSONArray(rel)
+                dest.metadata(ArchivePaths.parentOf(path).orEmpty(), entry,
+                    values.getLong(0).takeIf { it > 0 }, values.getInt(1).takeIf { it >= 0 })
             }
         }
     }

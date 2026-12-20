@@ -129,15 +129,15 @@ private fun messageOf(e: Throwable): String = (e as? FsException)?.userMessage ?
  * browsing. Call [onSubmitted] to retry the failed listing or open.
  */
 @Composable
-fun ArchivePasswordDialog(container: Location, wrongPassword: Boolean, onDismiss: () -> Unit, onSubmitted: () -> Unit) {
+fun ArchivePasswordDialog(container: Location, wrongPassword: Boolean, onDismiss: () -> Unit, tabId: String? = null, onSubmitted: () -> Unit) {
     var password by remember { mutableStateOf("") }
     FxDialog(
         title = "Password for ${container.name}",
         onDismiss = onDismiss,
         confirm = {
             Action("Open", enabled = password.isNotEmpty()) {
-                ArchivePasswords.set(container, password.toCharArray())
-                ArchiveFileSystem.invalidate(container)
+                password.toCharArray().usePassword { ArchivePasswords.set(container, it!!, tabId) }
+                password = ""
                 onSubmitted()
             }
         },
@@ -145,7 +145,7 @@ fun ArchivePasswordDialog(container: Location, wrongPassword: Boolean, onDismiss
     ) {
         if (wrongPassword) Error("That password is wrong. Try again.")
         Field(password, { password = it }, "Password", password = true)
-        Muted("Kept in memory until the app closes; never saved.")
+        Muted("Kept in memory for up to five minutes.")
     }
 }
 
@@ -232,7 +232,7 @@ fun ExtractDialog(
     var loading by remember { mutableStateOf(true) }
     var newDir by remember { mutableStateOf(true) }
     var dirName by remember { mutableStateOf(ArchiveFormat.baseName(container.name)) }
-    var password by remember { mutableStateOf(ArchivePasswords.get(container)?.let { String(it) } ?: "") }
+    var password by remember { mutableStateOf("") }
     var maxGiB by remember { mutableStateOf((ExtractJob.DEFAULT_MAX_BYTES shr 30).toString()) }
     var maxItems by remember { mutableStateOf(ExtractJob.DEFAULT_MAX_ENTRIES.toString()) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -258,7 +258,7 @@ fun ExtractDialog(
         error = null
         val gib = maxGiB.trim().toLongOrNull()
         val items = maxItems.trim().toIntOrNull()
-        if (gib == null || gib <= 0 || items == null || items <= 0) { error = "Limits must be positive whole numbers"; return }
+        if (gib == null || gib !in 1..(Long.MAX_VALUE shr 30) || items == null || items <= 0) { error = "Limits must be positive whole numbers"; return }
         if (newDir) {
             try { validateName(dirName.trim()) } catch (e: FsException) { error = e.userMessage; return }
         }
@@ -266,16 +266,18 @@ fun ExtractDialog(
         busy = true
         scope.launch {
             try {
-                val pw = password.takeIf { it.isNotEmpty() }?.toCharArray()
-                if (pw != null && staging == null) {
-                    val ok = withContext(Dispatchers.IO) { ArchiveFileSystem.checkPassword(archive, pw) }
-                    if (!ok) { error = "That password is wrong"; busy = false; return@launch }
+                val ref = password.takeIf { it.isNotEmpty() }?.toCharArray().usePassword { pw ->
+                    if (pw != null && staging == null) {
+                        val ok = withContext(Dispatchers.IO) { ArchiveFileSystem.checkPassword(archive, pw) }
+                        if (!ok) { error = "That password is wrong"; busy = false; return@launch }
+                    }
+                    pw?.let { ArchivePasswords.remember(it) }
                 }
-                val ref = pw?.let { ArchivePasswords.remember(it) }
+                password = ""
                 val spec = ExtractJob.spec(
                     archive = archive, members = members, destination = defaultDestination,
                     newDirectory = if (newDir) dirName.trim() else null, passwordRef = ref,
-                    maxBytes = gib shl 30, maxEntries = items, allowCopy = staging != null,
+                    maxBytes = gib shl 30, maxEntries = items, copyRequest = staging,
                 )
                 onStarted(ExtractJob.submit(archive, spec))
             } catch (e: Throwable) {
@@ -304,7 +306,7 @@ fun ExtractDialog(
                 Line("${info?.format?.label ?: ""} $what".trim())
                 info?.unsafeMembers?.takeIf { it > 0 }?.let { Muted("$it item(s) with unsafe names will be skipped.") }
                 staging?.let {
-                    Line("The archive will first be copied into app storage (${it.sizeBytes?.let(::formatBytes) ?: "size unknown"}).", Fx.warn)
+                    Line("${it.source} will first be copied into app storage (${it.sizeBytes?.let(::formatBytes) ?: "size unknown"}).", Fx.warn)
                 }
             }
         }
@@ -353,7 +355,9 @@ fun CreateArchiveDialog(sources: List<Location>, destinationDir: Location, onDis
         if (encrypt && password != confirm) { error = "The passwords do not match"; return }
         busy = true
         try {
-            val ref = if (encrypt) ArchivePasswords.remember(password.toCharArray()) else null
+            val ref = if (encrypt) password.toCharArray().usePassword { ArchivePasswords.remember(it!!) } else null
+            password = ""
+            confirm = ""
             onStarted(CreateJob.submit(CreateJob.spec(sources, destinationDir, finalName, format, ref)))
         } catch (e: Throwable) {
             error = messageOf(e)
