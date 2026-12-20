@@ -21,7 +21,11 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class JobQueueTest {
@@ -36,16 +40,20 @@ class JobQueueTest {
 
     @After fun shutdown() { owner.shutdown() }
 
-    private fun queue(runJob: suspend (JobContext) -> Unit): JobQueue {
+    private fun queue(
+        journal: JobJournal = JobJournal(temp.root),
+        name: String = "test",
+        runJob: suspend (JobContext) -> Unit,
+    ): JobQueue {
         val caller = Thread.currentThread()
         val kind = object : JobKind {
-            override val kind = "test"
+            override val kind = name
             override suspend fun run(spec: JSONObject, ctx: JobContext) = runJob(ctx)
         }
         return JobQueue({
             check(Thread.currentThread() !== caller)
-            JobJournal(temp.root)
-        }, mapOf("test" to kind), foreground, { error("No Android context") }, owner).also { it.start() }
+            journal
+        }, mapOf(name to kind), foreground, { error("No Android context") }, owner).also { it.start() }
     }
 
     private fun JobQueue.submit() = submit("test", "Job", JSONObject())
@@ -242,6 +250,148 @@ class JobQueueTest {
             assertEquals(50, disk(id).state.getJSONArray("items").length())
             q.cancel(id)
             q.await(id, JobStatus.CANCELLED)
+            Unit
+        }
+    }
+
+    @Test fun stateAndResultPublishInOneSynchronousCommit() = runBlocking {
+        withTimeout(30000) {
+            val writes = mutableListOf<Pair<Int, Int>>()
+            val journal = object : JobJournal(temp.root) {
+                override fun write(record: JobRecord) {
+                    super.write(record)
+                    writes.add(record.state.optInt("done") to record.snapshot.results.size)
+                }
+            }
+            val q = queue(journal) { ctx ->
+                ctx.state.put("done", 1)
+                ctx.commit(ItemResult("one", ItemOutcome.DONE))
+                val saved = disk(ctx.id)
+                check(saved.state.getInt("done") == 1 && saved.snapshot.results.single().name == "one")
+                ctx.state.put("done", 2)
+            }
+            val id = q.submit()
+            starts.receive().promoted()
+            q.await(id, JobStatus.COMPLETED)
+            assertEquals(listOf(0 to 0, 0 to 0, 1 to 1, 1 to 1), writes)
+        }
+    }
+
+    @Test fun timeoutDuringAdmissionPreventsLaunchAndStopsAdmittedWorkerAtCheckpoint() = runBlocking {
+        withTimeout(30000) {
+            val firstEntered = CompletableDeferred<Unit>()
+            val checkNow = CompletableDeferred<Unit>()
+            val exited = CompletableDeferred<Unit>()
+            val writing = CompletableDeferred<Unit>()
+            val release = CountDownLatch(1)
+            val admissions = AtomicInteger()
+            val startsOrContinues = AtomicInteger()
+            val journal = object : JobJournal(temp.root) {
+                override fun write(record: JobRecord) {
+                    if (record.snapshot.status == JobStatus.RUNNING && admissions.incrementAndGet() == 2) {
+                        writing.complete(Unit)
+                        check(release.await(30, TimeUnit.SECONDS))
+                    }
+                    super.write(record)
+                }
+            }
+            val q = queue(journal) { ctx ->
+                if (startsOrContinues.incrementAndGet() == 1) {
+                    firstEntered.complete(Unit)
+                    checkNow.await()
+                    try {
+                        ctx.checkpoint()
+                        startsOrContinues.incrementAndGet()
+                    } finally {
+                        exited.complete(Unit)
+                    }
+                }
+            }
+            val first = q.submit()
+            val session = starts.receive()
+            session.promoted()
+            firstEntered.await()
+            val second = q.submit()
+            try {
+                writing.await()
+                session.unavailable("Timeout")
+                assertTrue(session.revoked)
+                checkNow.complete(Unit)
+                exited.await()
+            } finally {
+                release.countDown()
+            }
+            q.await(first, JobStatus.PAUSED)
+            q.await(second, JobStatus.PAUSED)
+            assertEquals(1, startsOrContinues.get())
+            assertEquals(JobStatus.PAUSED, disk(second).snapshot.status)
+            assertTrue(starts.tryReceive().isFailure)
+        }
+    }
+
+    @Test fun missingDataSyncTypeLeavesQueueGatedUntilRetry() = runBlocking {
+        withTimeout(30000) {
+            val runs = AtomicInteger()
+            val q = queue { runs.incrementAndGet() }
+            val id = q.submit()
+            val session = starts.receive()
+            assertFalse(JobService.confirmDataSync(session, 0))
+            session.promoted() // stale callback must not override revocation
+            q.jobs.first { jobs -> jobs.any { it.id == id && it.current?.contains("retry") == true } }
+            assertEquals(JobStatus.QUEUED, disk(id).snapshot.status)
+            assertTrue(starts.tryReceive().isFailure)
+            assertEquals(0, runs.get())
+            q.pause(id)
+            q.resume(id)
+            val retry = starts.receive()
+            assertTrue(JobService.confirmDataSync(retry, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC))
+            retry.promoted()
+            q.await(id, JobStatus.COMPLETED)
+            assertEquals(1, runs.get())
+        }
+    }
+
+    @Test fun failedCancellationLeavingQueuedDeleteRequiresExplicitResume() = runBlocking {
+        withTimeout(30000) {
+            val broken = object : JobJournal(temp.root) {
+                override fun write(record: JobRecord) {
+                    if (record.snapshot.status.finished) throw IOException("Read-only disk")
+                    super.write(record)
+                }
+                override fun retire(id: String) { throw IOException("Read-only disk") }
+            }
+            val q = queue(broken, "ops.delete") { error("Must not start") }
+            val id = q.submit("ops.delete", "Delete", JSONObject())
+            starts.receive()
+            q.cancel(id)
+            assertTrue(q.await(id, JobStatus.FAILED).error!!.contains("older checkpoint"))
+            assertEquals(JobStatus.QUEUED, disk(id).snapshot.status)
+            val runs = AtomicInteger()
+            val restarted = queue(name = "ops.delete") { runs.incrementAndGet() }
+            restarted.loaded.first { it }
+            assertTrue(restarted.jobs.value.single().current!!.contains("Resume"))
+            assertEquals(JobStatus.PAUSED, disk(id).snapshot.status)
+            assertTrue(starts.tryReceive().isFailure)
+            restarted.resume(id)
+            starts.receive().promoted()
+            restarted.await(id, JobStatus.COMPLETED)
+            assertEquals(1, runs.get())
+        }
+    }
+
+    @Test fun loadingPublishesRecordsBeforeReadyAndRecoversRunningDeletes() = runBlocking {
+        withTimeout(30000) {
+            val id = UUID.randomUUID().toString()
+            JobJournal(temp.root).write(JobRecord(JobSnapshot(id, "ops.delete", "Delete", JobStatus.RUNNING)))
+            val release = CountDownLatch(1)
+            owner.execute { release.await(30, TimeUnit.SECONDS) }
+            val q = queue(name = "ops.delete") { check(it.recovered) }
+            assertFalse(q.loaded.value)
+            release.countDown()
+            q.loaded.first { it }
+            assertEquals(id, q.jobs.value.single().id)
+            starts.receive().promoted()
+            q.await(id, JobStatus.COMPLETED)
             Unit
         }
     }

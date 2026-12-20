@@ -30,6 +30,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.logging.Logger
 
 enum class JobStatus { QUEUED, RUNNING, PAUSED, WAITING, COMPLETED, COMPLETED_WITH_ISSUES, FAILED, CANCELLED;
     val finished get() = this == COMPLETED || this == COMPLETED_WITH_ISSUES || this == FAILED || this == CANCELLED
@@ -76,6 +77,8 @@ interface JobContext {
     suspend fun checkpoint()
     fun progress(bytesDone: Long, bytesTotal: Long?, itemsDone: Int, itemsTotal: Int?, current: String?)
     fun result(item: ItemResult)
+    /** Append [result] and commit the current [state] together. In-memory contexts already own state. */
+    fun commit(result: ItemResult) = this.result(result)
     /** Previous results (after recovery) so completed items are not repeated. */
     val previousResults: List<ItemResult>
     /** Asks the user (or applies an earlier "apply to all" choice). */
@@ -98,6 +101,7 @@ object JobManager {
     private val kinds = ConcurrentHashMap<String, JobKind>()
     private lateinit var queue: JobQueue
     val jobs get() = queue.jobs
+    val loaded: StateFlow<Boolean> get() = queue.loaded
 
     fun register(kind: JobKind) { kinds[kind.kind] = kind }
 
@@ -125,8 +129,25 @@ internal interface JobForeground {
 
 internal class ForegroundSession(
     val promoted: () -> Unit,
-    val unavailable: (String) -> Unit,
-)
+    private val onUnavailable: (String, Boolean) -> Unit,
+) {
+    @Volatile var revoked = false
+        private set
+
+    // Revoke on the service thread, before stopSelf. Never wait here for journal IO.
+    @Synchronized
+    fun unavailable(reason: String, keepQueued: Boolean = false) {
+        if (revoked) return
+        revoked = true
+        onUnavailable(reason, keepQueued)
+    }
+
+    // Observe revocation only after the owner has been sent the interruption command.
+    @Synchronized
+    fun checkActive() {
+        if (revoked) throw CancellationException("Foreground service stopped")
+    }
+}
 
 /**
  * One serial IO owner orders recovery, UI commands and every journal mutation.
@@ -145,12 +166,16 @@ internal class JobQueue(
     private val tasks = linkedMapOf<String, Task>()
     private val snapshots = MutableStateFlow<List<JobSnapshot>>(emptyList())
     val jobs: StateFlow<List<JobSnapshot>> = snapshots.asStateFlow()
+    private val ready = MutableStateFlow(false)
+    val loaded: StateFlow<Boolean> = ready.asStateFlow()
     private var session: ForegroundSession? = null
     private var promoted = false
 
     private class Task(val record: JobRecord) {
         val snapshot get() = record.snapshot
         val runnable = MutableStateFlow(false)
+        @Volatile var admission: ForegroundSession? = null
+        var blocked = false
         var worker: Job? = null
         var slot = false
         var interrupted = false
@@ -167,7 +192,7 @@ internal class JobQueue(
         snapshots.value = tasks.values.filterNot { it.removed }.map { it.snapshot }.sortedByDescending { it.created }
     }
 
-    fun start() = command {
+    fun start() = owner.execute {
         val records = try {
             journal.load()
         } catch (e: Exception) {
@@ -175,12 +200,20 @@ internal class JobQueue(
         }
         for (record in records.sortedBy { it.snapshot.created }) {
             val s = record.snapshot
-            if (!s.status.finished) {
+            val task = Task(record)
+            tasks[s.id] = task
+            if (s.kind == "ops.delete" && s.status == JobStatus.QUEUED) {
+                // A previous cancel may have failed to replace the initial checkpoint.
+                commit(task, s.copy(status = JobStatus.PAUSED, recovered = true,
+                    current = "Deletion was queued before restart. Choose Resume to confirm deletion."))
+            } else if (!s.status.finished) {
                 val status = if (s.status == JobStatus.PAUSED) JobStatus.PAUSED else JobStatus.QUEUED
                 record.snapshot = s.copy(status = status, recovered = true)
             }
-            tasks[s.id] = Task(record)
         }
+        schedule()
+        publish()
+        ready.value = true
     }
 
     fun submit(kind: String, title: String, spec: JSONObject): String {
@@ -204,7 +237,9 @@ internal class JobQueue(
 
     fun resume(id: String) = command {
         val task = tasks[id] ?: return@command
-        if (task.snapshot.status != JobStatus.PAUSED) return@command
+        if (task.snapshot.status != JobStatus.PAUSED && !task.blocked) return@command
+        if (task.snapshot.status.finished) return@command
+        task.blocked = false
         val status = when {
             task.snapshot.question != null -> JobStatus.WAITING
             task.slot && !task.interrupted -> JobStatus.RUNNING
@@ -264,20 +299,25 @@ internal class JobQueue(
     }
 
     private fun schedule() {
+        if (session?.revoked == true) return
         var slots = tasks.values.count { it.slot }
-        val queued = tasks.values.filter { it.snapshot.status == JobStatus.QUEUED && !it.interrupted }
+        val queued = tasks.values.filter { it.snapshot.status == JobStatus.QUEUED && !it.interrupted && !it.blocked }
         if (queued.isEmpty() && slots == 0) return stopForeground()
         if (session == null && queued.isNotEmpty()) {
             lateinit var request: ForegroundSession
             request = ForegroundSession(
                 promoted = { command { if (session === request) promoted = true } },
-                unavailable = { reason -> command { if (session === request) interrupt(reason) } },
+                onUnavailable = { reason, keepQueued ->
+                    command { if (session === request) interrupt(reason, keepQueued) }
+                },
             )
             session = request
             foreground.start(request)
         }
-        if (!promoted) return
+        val request = session ?: return
+        if (!promoted || request.revoked) return
         for (task in queued) {
+            if (request.revoked) return
             if (slots >= 2) break
             val kind = kinds[task.snapshot.kind]
             if (kind == null) {
@@ -285,6 +325,9 @@ internal class JobQueue(
                 continue
             }
             if (!commit(task, task.snapshot.copy(status = JobStatus.RUNNING))) continue
+            // A timeout can arrive during fsync, before its owner command gets a turn.
+            if (request.revoked) return
+            task.admission = request
             task.slot = true
             slots++
             task.runnable.value = true
@@ -299,12 +342,17 @@ internal class JobQueue(
         promoted = false
     }
 
-    private fun interrupt(reason: String) {
+    private fun interrupt(reason: String, keepQueued: Boolean) {
         session = null
         promoted = false
         for (task in tasks.values) {
             val s = task.snapshot
-            if (s.status.finished || (!task.slot && s.status != JobStatus.QUEUED)) continue
+            if (s.status.finished || (!task.slot && s.status != JobStatus.QUEUED && s.status != JobStatus.RUNNING)) continue
+            if (keepQueued && s.status == JobStatus.QUEUED) {
+                task.blocked = true
+                commit(task, s.copy(current = reason))
+                continue
+            }
             task.runnable.value = false
             task.interrupted = task.worker != null
             task.worker?.cancel()
@@ -353,14 +401,15 @@ internal class JobQueue(
         private fun <T> onOwner(action: () -> T): T = try {
             owner.submit<T> {
                 if (task.snapshot.status.finished || task.interrupted) throw CancellationException()
-                action()
+                task.admission?.checkActive()
+                action().also { task.admission?.checkActive() }
             }.get()
         } catch (e: ExecutionException) {
             throw requireNotNull(e.cause)
         }
 
         private fun save(next: JobSnapshot) {
-            if (!commit(task, next)) {
+            if (!this@JobQueue.commit(task, next)) {
                 publish()
                 throw CancellationException("Job checkpoint failed")
             }
@@ -372,12 +421,14 @@ internal class JobQueue(
                 onOwner {
                     if (!task.runnable.value) {
                         task.slot = false
+                        task.admission = null
                         schedule()
                         publish()
                     }
                 }
                 task.runnable.first { it }
             }
+            task.admission?.checkActive()
         }
 
         private var pendingProgress: ((JobSnapshot) -> JobSnapshot)? = null
@@ -408,6 +459,12 @@ internal class JobQueue(
             publish()
         }
 
+        override fun commit(result: ItemResult) = onOwner {
+            task.record.state = JSONObject(state.toString())
+            save(task.snapshot.copy(results = task.snapshot.results + result))
+            publish()
+        }
+
         override val previousResults get() = onOwner { task.snapshot.results }
 
         override suspend fun resolveConflict(existing: Entry, incomingName: String, incoming: Entry?): ConflictDecision {
@@ -417,6 +474,7 @@ internal class JobQueue(
             onOwner {
                 task.runnable.value = false
                 task.slot = false
+                task.admission = null
                 val paused = task.snapshot.status == JobStatus.PAUSED
                 save(task.snapshot.copy(status = if (paused) JobStatus.PAUSED else JobStatus.WAITING,
                     question = ConflictQuestion(existing, incomingName, incoming, answer)))
@@ -461,8 +519,8 @@ internal class JobRecord(
     }
 
     companion object {
-        fun decode(file: File): JobRecord {
-            val input = org.json.JSONTokener(file.readText())
+        fun decode(file: File, text: String = file.readText()): JobRecord {
+            val input = org.json.JSONTokener(text)
             val rec = try {
                 JSONObject(input)
             } catch (e: StackOverflowError) {
@@ -503,7 +561,7 @@ internal class JobRecord(
 }
 
 /** All access, including removal and recovery, runs on the queue's serial IO thread. */
-internal class JobJournal(private val dir: File) {
+internal open class JobJournal(private val dir: File) {
     private fun sync(directory: File) = FileChannel.open(directory.toPath(), READ).use { it.force(true) }
 
     private fun prepare() {
@@ -513,7 +571,7 @@ internal class JobJournal(private val dir: File) {
         }
     }
 
-    fun write(record: JobRecord) {
+    open fun write(record: JobRecord) {
         prepare()
         val id = record.snapshot.id
         val tmp = File.createTempFile("$id-", ".tmp", dir)
@@ -540,7 +598,7 @@ internal class JobJournal(private val dir: File) {
     }
 
     /** If even a terminal write fails, retire any old replayable checkpoint. */
-    fun retire(id: String) {
+    open fun retire(id: String) {
         val file = File(dir, "$id.json")
         if (file.exists()) quarantine(file, id)
     }
@@ -552,8 +610,14 @@ internal class JobJournal(private val dir: File) {
             // The quarantine file itself is the durable failure marker, even on a full disk.
             if (file.extension == "bad") return@mapNotNull quarantined(file)
             if (file.extension != "json") return@mapNotNull null
+            val contents = try {
+                file.readText()
+            } catch (e: IOException) {
+                Logger.getLogger("FXJobs").warning("Cannot read ${file.name}. Will retry on next launch.")
+                return@mapNotNull null
+            }
             try {
-                JobRecord.decode(file)
+                JobRecord.decode(file, contents)
             } catch (e: Exception) {
                 val id = UUID.randomUUID().toString()
                 try {

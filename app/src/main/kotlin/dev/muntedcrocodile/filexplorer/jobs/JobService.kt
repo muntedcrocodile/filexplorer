@@ -52,6 +52,10 @@ class JobService : Service() {
                 NotificationChannel(CHANNEL, "File jobs", NotificationManager.IMPORTANCE_LOW)
             )
             startForeground(ID, build("Preparing file jobs", null), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            if (!confirmDataSync(requested, foregroundServiceType)) {
+                stopJobs()
+                return START_NOT_STICKY
+            }
         } catch (e: Exception) {
             Log.w("FXJobs", "Foreground promotion refused: ${e.javaClass.simpleName}")
             stopJobs("Android refused foreground work. Open the app and resume.")
@@ -106,6 +110,12 @@ class JobService : Service() {
         // Keep all session transitions on Main alongside Service lifecycle callbacks.
         private var requested: ForegroundSession? = null
         private var running: JobService? = null
+
+        internal fun confirmDataSync(session: ForegroundSession?, type: Int): Boolean {
+            if (type and ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC != 0) return true
+            session?.unavailable("Android did not start the transfer service. Pause and resume to retry.", keepQueued = true)
+            return false
+        }
 
         internal fun controller(app: Context) = object : JobForeground {
             private val main = Handler(Looper.getMainLooper())

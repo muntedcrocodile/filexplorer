@@ -38,4 +38,19 @@ class JobJournalTest {
             assertTrue(dir.listFiles()!!.none { it.extension == "tmp" })
         }
     }
+
+    @Test fun ioFailureLeavesEntryAloneForNextLoad() {
+        val dir = temp.newFolder()
+        val journal = JobJournal(dir)
+        val record = JobRecord(JobSnapshot(UUID.randomUUID().toString(), "test", "Job", JobStatus.PAUSED))
+        val unreadable = File(dir, "${record.snapshot.id}.json")
+        // Reading a directory as a file fails even when the test process is privileged.
+        assertTrue(unreadable.mkdir())
+        assertTrue(journal.load().isEmpty())
+        assertTrue(unreadable.isDirectory)
+        assertTrue(dir.listFiles()!!.none { it.extension == "bad" })
+        assertTrue(unreadable.delete())
+        journal.write(record)
+        assertEquals(record.snapshot, journal.load().single().snapshot)
+    }
 }
