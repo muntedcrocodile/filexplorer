@@ -77,7 +77,11 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
 
     // Pin every phase, including rollback, to the same session. A reconnect could rebind
     // a saved connection and a replay could repeat a committed mutation.
-    private fun publisher(staged: Location, block: (SiblingPublisher) -> Location): Location {
+    internal fun publisher(
+        staged: Location,
+        beforeMutation: ((ProtocolSession, Location.Remote) -> Unit)? = null,
+        block: (SiblingPublisher) -> Location,
+    ): Location {
         val base = remote(staged)
         val dir = parent(base) ?: throw FsException(FsError.INVALID, "Cannot publish a root")
         return pool.use(base.connectionId, retry = false) { session ->
@@ -85,14 +89,21 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
                 stat = { entry(base, session.stat(path(it))) },
                 move = { from, name ->
                     val target = child(dir, name)
+                    beforeMutation?.invoke(session, dir as Location.Remote)
                     session.publishNoReplace(path(from.location), path(target), from.etag)
                     target
                 },
-                remove = { session.deleteBackup(path(it.location), it.etag) },
+                remove = {
+                    beforeMutation?.invoke(session, dir as Location.Remote)
+                    session.deleteBackup(path(it.location), it.etag)
+                },
                 preflight = { session.checkPublish(it.type, it.etag) },
                 validateComponent = session::validateComponent,
                 moveChangesValidators = session.moveChangesValidators,
-                restore = { backup, name, type -> session.restoreBackup(path(backup), path(child(dir, name)), type) },
+                restore = { backup, name, type ->
+                    beforeMutation?.invoke(session, dir as Location.Remote)
+                    session.restoreBackup(path(backup), path(child(dir, name)), type)
+                },
             ))
         }
     }

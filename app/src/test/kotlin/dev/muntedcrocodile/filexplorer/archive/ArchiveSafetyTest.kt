@@ -11,7 +11,11 @@ import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
 import org.apache.commons.compress.archivers.tar.TarConstants
@@ -194,7 +198,14 @@ class ArchiveSafetyTest {
             assertEquals("foreign", Files.readString(stage))
             Files.delete(stage)
             Files.move(root.resolve("held"), stage)
-            assertEquals(FsError.AUTH, assertThrows(FsException::class.java) { recover() }.error)
+            if (create) {
+                assertEquals(FsError.AUTH, assertThrows(FsException::class.java) { recover() }.error)
+            } else runBlocking {
+                val job = launch { ExtractJob.run(spec.put("passwordRef", ref), ctx) }
+                withTimeout(5000) { ArchivePasswords.prompts.first { it.any { prompt -> prompt.id == ctx.id } } }
+                assertFalse(Files.exists(stage))
+                job.cancelAndJoin()
+            }
             assertFalse(Files.exists(stage))
         }
     }

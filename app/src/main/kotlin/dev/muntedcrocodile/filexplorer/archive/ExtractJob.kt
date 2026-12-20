@@ -68,7 +68,7 @@ object ExtractJob : JobKind {
     override suspend fun run(spec: JSONObject, ctx: JobContext) {
         val passwordRef = spec.optString("passwordRef").takeIf { it.isNotEmpty() }
         try {
-            Run(spec, ctx, passwordRef).execute()
+            ArchivePasswords.withJob(ctx.id) { Run(spec, ctx, passwordRef).execute() }
         } finally {
             if (passwordRef != null) ArchivePasswords.forgetRef(passwordRef)
         }
@@ -102,50 +102,9 @@ object ExtractJob : JobKind {
         suspend fun execute() {
             if (maxBytes <= 0 || maxEntries <= 0) throw FsException(FsError.INVALID, "Invalid archive limits")
             val recovered = publication.recover()
-            if (state.has("containerVersion")) checkContainer()
-            else if (next > 0 || receipts.length() > 0 || recovered != null) conflict("Cannot verify the original archive")
-            val secret = if (passwordRef != null) ArchivePasswords.byRef(passwordRef) else ArchivePasswords.get(container)
-            secret.usePassword { password ->
-                if (passwordRef != null && password == null) throw FsException(
-                    FsError.AUTH, "Archive password expired or the app restarted. Start extraction again.",
-                )
-                extract(password, recovered)
+            if (!state.has("containerVersion") && (next > 0 || receipts.length() > 0 || recovered != null)) {
+                conflict("Cannot verify the original archive")
             }
-        }
-
-        private fun checkContainer() {
-            val current = try {
-                ArchiveStaging.resolve(container).identity.version
-            } catch (e: FsException) {
-                if (ArchiveErrors.stagingNeeded(e) == null && e.error != FsError.NOT_FOUND) throw e
-                throw FsException(FsError.INVALID, "Archive changed or the original copy is missing. Start a new extraction.")
-            }
-            if (current != state.getString("containerVersion")) {
-                throw FsException(FsError.INVALID, "Archive changed. Start a new extraction into a separate directory.")
-            }
-        }
-
-        private fun budget(): ArchiveBudget {
-            // TAR scans also read headers, padding and end markers. Charge selected reads for
-            // every skipped payload. Full extraction independently charges every output byte.
-            val scan = minOf(Long.MAX_VALUE - (1L shl 20), maxBytes) + (1L shl 20)
-            return ArchiveBudget(scan, maxEntries, payloadBytes = if (selection == null) scan else maxBytes)
-        }
-
-        private suspend fun extract(password: CharArray?, recovered: Entry?) {
-            val opened = openArchive(password)
-            if (!state.has("containerVersion")) {
-                state.put("containerVersion", opened.identity.version)
-                ctx.saveState()
-            }
-            checkContainer()
-            val idx = opened.index
-            if (idx.anyEncrypted && password == null) {
-                throw FsException(FsError.AUTH, "${container.name} is password protected. Start the extraction again and enter the password.")
-            }
-            selection?.forEach { if (idx.nodes[it] == null) throw FsException(FsError.NOT_FOUND, "$it is not in ${container.name}") }
-            precheck(idx)
-            root = prepareRoot()
             if (recovered != null) {
                 val pending = publication.pending!!
                 record(pending.getInt("ordinal"), recovered, pending.getString("parent"))
@@ -155,8 +114,65 @@ object ExtractJob : JobKind {
                 entries++
                 save()
             }
+            resolveArchive().use { source ->
+                leased = source
+                val version = source.identity.version
+                if (state.has("containerVersion") && state.getString("containerVersion") != version) {
+                    throw FsException(FsError.INVALID, "Archive changed. Start a new extraction into a separate directory.")
+                }
+                if (source.consent != null) {
+                    if (source.consent != spec.optString("copyConsent") || !state.has("copyUsed")) {
+                        conflict("Cannot confirm consent for this archive copy")
+                    }
+                    state.put("copyUsed", version)
+                }
+                state.put("containerVersion", version)
+                ctx.saveState()
+                withCredentials()
+            }
+        }
+
+        private suspend fun withCredentials() {
+            var secret = passwordRef?.let(ArchivePasswords::byRef)
+            if (secret == null && passwordRef != null) {
+                if (!ctx.recovered) throw FsException(FsError.AUTH, "Archive password expired or the app restarted.")
+                secret = ArchivePasswords.await(ctx, container, false)
+            }
+            while (true) {
+                try {
+                    secret.usePassword { extract(it) }
+                    return
+                } catch (failure: FsException) {
+                    val request = ArchiveErrors.passwordNeeded(failure)
+                    if (!ctx.recovered || request?.container != container) throw failure
+                    secret = ArchivePasswords.await(ctx, container, request.wrongPassword)
+                }
+            }
+        }
+
+        private lateinit var leased: ArchiveStaging.Resolved
+
+        private fun checkContainer() = leased.check()
+
+        private fun budget(): ArchiveBudget {
+            // TAR scans also read headers, padding and end markers. Charge selected reads for
+            // every skipped payload. Full extraction independently charges every output byte.
+            val scan = minOf(Long.MAX_VALUE - (1L shl 20), maxBytes) + (1L shl 20)
+            return ArchiveBudget(scan, maxEntries, payloadBytes = if (selection == null) scan else maxBytes)
+        }
+
+        private suspend fun extract(password: CharArray?) {
+            val opened = ArchiveFileSystem.index(container, password, budget(), leased)
+            checkContainer()
+            val idx = opened.index
+            if (idx.anyEncrypted && password == null) {
+                throw ArchiveErrors.needPassword(container, false)
+            }
+            selection?.forEach { if (idx.nodes[it] == null) throw FsException(FsError.NOT_FOUND, "$it is not in ${container.name}") }
+            precheck(idx)
+            root = prepareRoot()
             verifyReceipts()
-            ArchiveReader.open(opened.file, idx.format, container, password, budget()).use { reader ->
+            opened.reader(container, password, budget()).use { reader ->
                 reader.forEach { m, open ->
                     val key = m.ordinal.toString()
                     if (receipts.has(key)) return@forEach
@@ -184,13 +200,19 @@ object ExtractJob : JobKind {
             if (result !in ctx.previousResults) ctx.result(result)
         }
 
-        private suspend fun openArchive(password: CharArray?): ArchiveFileSystem.Opened {
+        private suspend fun resolveArchive(): ArchiveStaging.Resolved {
             repeat(8) {
                 try {
-                    return ArchiveFileSystem.open(container, password, budget())
+                    return ArchiveStaging.resolve(container)
                 } catch (e: FsException) {
-                    val request = ArchiveErrors.stagingNeeded(e) ?: throw e
-                    if (request.consent() != spec.optString("copyConsent")) throw e
+                    if (state.has("containerVersion") &&
+                        (ArchiveErrors.stagingNeeded(e) != null || e.error == FsError.NOT_FOUND)) {
+                        throw FsException(FsError.INVALID, "Archive changed or the original copy is missing. Start a new extraction.")
+                    }
+                    val request = ArchiveErrors.stagingNeeded(e)?.approved(spec.optString("copyConsent")) ?: throw e
+                    if (state.has("copyUsed")) throw e
+                    state.put("copyUsed", true)
+                    ctx.saveState()
                     ctx.progress(0, request.sizeBytes, 0, null, "Copying ${request.name} to app storage")
                     ArchiveStaging.stage(request) { copied, total ->
                         ctx.progress(copied, total, 0, null, "Copying ${request.name} to app storage")
@@ -240,7 +262,7 @@ object ExtractJob : JobKind {
         }
 
         private fun record(ordinal: Int, entry: Entry, parent: String) {
-            val receipt = entry.receipt().put("parent", parent)
+            val receipt = publication.receipt(entry).put("parent", parent)
             receipts.put(ordinal.toString(), receipt)
             publication.pending?.optString("hardPath")?.takeIf { it.isNotEmpty() }?.let { hardTargets.put(it, ordinal) }
             state.remove("pending")
@@ -255,7 +277,7 @@ object ExtractJob : JobKind {
                 val name = receipt.getString("name")
                 if (!checked.add(childPath(parent, name))) continue
                 val actual = dest.existing(parent, name)
-                if (actual == null || !receipt.matches(actual)) conflict("Cannot verify earlier output: " + name)
+                if (actual == null || !publication.proves(receipt, actual)) conflict("Cannot verify earlier output: " + name)
             }
         }
 

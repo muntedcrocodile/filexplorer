@@ -4,9 +4,16 @@ package dev.muntedcrocodile.filexplorer.archive
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
-import java.util.UUID
+import dev.muntedcrocodile.filexplorer.jobs.JobContext
+import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import java.util.Timer
 import java.util.TimerTask
+import java.util.UUID
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.asContextElement
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
 
 /**
  * Archive passwords, kept in memory only (never written to disk or job records).
@@ -14,17 +21,60 @@ import java.util.TimerTask
  * so a job record can name its password without containing it.
  */
 object ArchivePasswords {
-    private val tabs = PasswordCache<Location>()
+    private val scope = ThreadLocal<String?>()
+    private val tabs = PasswordCache<Pair<String, Location>>()
     private val jobs = PasswordCache<String>()
+    internal val owner get() = scope.get()
+
+    /** Wrap each tab's listing, staging, navigation and viewer calls here. The scope
+     * follows dispatcher switches. Unscoped calls cannot borrow tab passwords.
+     */
+    suspend fun <T> withTab(tabId: String, block: suspend () -> T): T =
+        withContext(scope.asContextElement("tab:$tabId")) { block() }
+
+    internal suspend fun <T> withJob(id: String, block: suspend () -> T): T =
+        withContext(scope.asContextElement("job:$id")) { block() }
 
     fun set(container: Location, password: CharArray, tabId: String? = null) {
-        tabs.put(container, password, tabId)
+        val key = tabId?.let { "tab:$it" } ?: owner ?: return
+        tabs.put(key to container, password, key)
         ArchiveFileSystem.invalidate(container)
     }
 
-    internal fun get(container: Location) = tabs.borrow(container)
-    fun forget(container: Location) = tabs.remove(container)
-    fun closeTab(tabId: String) = tabs.release(tabId)
+    internal fun get(container: Location) = owner?.let { tabs.borrow(it to container) }
+    fun forget(container: Location) { owner?.let { tabs.remove(it to container) } }
+    fun closeTab(tabId: String) = tabs.release("tab:$tabId")
+
+    internal class Prompt(val id: String, val container: Location, val wrong: Boolean) {
+        val ready = CompletableDeferred<Unit>()
+        @Synchronized fun submit(password: CharArray) {
+            val key = "job:$id"
+            password.usePassword {
+                if (!ready.isActive) return
+                tabs.put(key to container, it!!, key)
+            }
+            JobManager.resume(id)
+            ready.complete(Unit)
+        }
+        @Synchronized fun cancel() = ready.cancel()
+    }
+
+    internal val prompts = MutableStateFlow<List<Prompt>>(emptyList())
+
+    internal suspend fun await(ctx: JobContext, container: Location, wrong: Boolean): CharArray {
+        val prompt = Prompt(ctx.id, container, wrong)
+        JobManager.pause(ctx.id)
+        prompts.update { it + prompt }
+        try {
+            prompt.ready.await()
+            ctx.checkpoint()
+            return get(container) ?: throw ArchiveErrors.needPassword(container, false)
+        } finally {
+            prompt.cancel()
+            prompts.update { it - prompt }
+            forget(container)
+        }
+    }
 
     /** Keeps [password] for a job and returns the reference to put in the job spec. */
     fun remember(password: CharArray): String {
@@ -33,7 +83,7 @@ object ArchivePasswords {
         return ref
     }
 
-    internal fun byRef(ref: String) = jobs.borrow(ref)
+    internal fun byRef(ref: String) = jobs.take(ref)
     fun forgetRef(ref: String) = jobs.remove(ref)
     fun clearAll() { tabs.clear(); jobs.clear() }
 }
@@ -62,6 +112,9 @@ internal class PasswordCache<K>(private val lifetimeMs: Long = 300_000) {
         remove(key)
         return null
     }
+
+    /** A queued reference transfers ownership to the first running job only. */
+    @Synchronized fun take(key: K) = borrow(key).also { remove(key) }
 
     @Synchronized fun remove(key: K) {
         val value = values.remove(key) ?: return

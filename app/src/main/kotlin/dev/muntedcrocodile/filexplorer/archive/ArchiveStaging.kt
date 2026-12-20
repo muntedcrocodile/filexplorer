@@ -1,38 +1,94 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.archive
 
+import android.os.ParcelFileDescriptor
+import android.system.Os
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.LocalFileSystem
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.jobs.Transfer
+import java.io.Closeable
+import java.io.File
+import java.io.InputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.DigestInputStream
+import java.security.MessageDigest
+import java.util.UUID
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
-import java.io.InputStream
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
-import java.util.UUID
 
 /** Explicitly consented, immutable local generations of non-local archive containers. */
 object ArchiveStaging {
     @ConsistentCopyVisibility
-    data class Request internal constructor(val container: Location, val sizeBytes: Long?, val version: String) {
+    data class Request internal constructor(
+        val container: Location, val sizeBytes: Long?, val version: String,
+        internal val ticket: String?, internal val owner: String?,
+    ) {
         val name get() = container.name
         val source get() = container.display
-        internal fun consent() = JSONArray().put(container.toJson()).put(version).toString()
+        // Accessed only under the container's staging mutex. Eviction must not renew consent.
+        internal var consumed = false
+            private set
+        internal fun consume() { if (ticket != null) consumed = true }
+        internal fun consent() = JSONArray().put(container.toJson()).put(version).put(ticket).toString()
+        internal fun approved(consent: String): Request? {
+            val parts = runCatching { JSONArray(consent) }.getOrNull() ?: return null
+            val approved = if (ticket == null) this else copy(ticket = parts.optString(2).takeIf { it.isNotEmpty() } ?: return null)
+            return approved.takeIf { it.consent() == consent }
+        }
     }
 
-    internal data class Identity(val size: Long?, val modified: Long?, val version: String)
-    internal data class Resolved(val file: File, val identity: Identity)
-    private data class Generation(val file: File, val version: String, val length: Long)
+    internal data class Identity(val size: Long?, val modified: Long?, val version: String, val strong: Boolean) {
+        fun request(container: Location) = Request(container, size, version,
+            if (strong) null else UUID.randomUUID().toString(), ArchivePasswords.owner)
+    }
+
+    internal class Resolved(
+        val file: File, val identity: Identity, val check: () -> Unit, val consent: String? = null,
+        private val release: () -> Unit,
+    ) : Closeable {
+        private var closed = false
+        @Synchronized override fun close() {
+            if (!closed) {
+                closed = true
+                release()
+            }
+        }
+    }
+
+    private data class Key(val container: Location, val owner: String?)
+    private class Generation(val file: File, val version: String, val length: Long, val sha256: String, val ticket: String?) {
+        var leases = 0
+        var verified = true
+
+        /** Validate persisted bytes once on first access, outside the cache monitor. */
+        @Synchronized fun verify() {
+            if (verified) return
+            val digest = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buffer = ByteArray(Transfer.BUFFER)
+                while (true) {
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    digest.update(buffer, 0, n)
+                }
+            }
+            if (Transfer.hex(digest.digest()) != sha256) changed()
+            verified = true
+        }
+    }
 
     @Volatile private var dir: File? = null
-    private val staged = HashMap<Location, Generation>()
+    private val staged = HashMap<Key, Generation>()
+    private val retired = HashSet<Generation>()
     private val locks = Array(64) { Mutex() }
     private val active = HashMap<File, Long>()
     private var epoch = 0L
@@ -42,6 +98,7 @@ object ArchiveStaging {
     @Synchronized fun init(directory: File) {
         dir = directory.apply { mkdirs() }
         staged.clear()
+        retired.clear()
         epoch++
         for (generation in directory.listFiles().orEmpty().sortedBy { it.lastModified() }) {
             try {
@@ -51,7 +108,13 @@ object ArchiveStaging {
                 val length = meta.getLong("length")
                 require(file.isFile && file.length() == length)
                 val loc = Location.fromJson(meta.getJSONObject("container"))
-                staged.put(loc, Generation(file, meta.getString("version"), length))?.file?.parentFile?.deleteRecursively()
+                val ticket = meta.optString("ticket").takeIf { it.isNotEmpty() }
+                val owner = meta.optString("owner").takeIf { it.isNotEmpty() }
+                require(ticket == null || owner?.startsWith("job:") == true)
+                val sha256 = meta.getString("sha256")
+                val value = Generation(file, meta.getString("version"), length, sha256, ticket)
+                value.verified = false
+                staged.put(Key(loc, owner), value)?.file?.parentFile?.deleteRecursively()
             } catch (_: Exception) {
                 generation.deleteRecursively()
             }
@@ -71,34 +134,80 @@ object ArchiveStaging {
             fs.stat(Location.Local(File(container.path).canonicalPath))
         } else observed
         if (e.type != EntryType.FILE) throw FsException(FsError.INVALID, "Choose a regular archive file")
-        val parent = if (container is Location.Archive) resolve(container.container).identity.version else null
+        val parent = if (container is Location.Archive) resolve(container.container).use { it.identity.version } else null
         val version = JSONArray().put(e.size).put(e.modified).put(e.device).put(e.inode)
             .put(e.changed).put(e.etag).put(parent).toString()
-        return Identity(e.size, e.modified, version)
+        val strong = parent != null || (e.inode != null && e.device != null && e.modified != null) ||
+            (e.etag?.let { it.startsWith('"') && it.endsWith('"') } == true)
+        return Identity(e.size, e.modified, version, strong)
     }
 
-    @Synchronized private fun current(container: Location, identity: Identity): File? {
-        val generation = staged[container] ?: return null
-        return generation.file.takeIf { it.isFile && it.length() == generation.length && identity.version == generation.version }
+    @Synchronized private fun current(key: Key, identity: Identity): Generation? {
+        val generation = staged[key] ?: return null
+        return generation.takeIf { it.file.isFile && it.file.length() == it.length && identity.version == it.version }
     }
 
+    /** New navigation or extraction requests never reuse a weak source's earlier consent. */
     fun needed(location: Location): Request? {
         val container = if (location is Location.Archive) location.container else location
         if (localFile(container) != null) return null
-        if (container is Location.Archive) needed(container)?.let { return it }
+        if (container is Location.Archive) {
+            try { resolve(container.container).close() } catch (e: FsException) {
+                return ArchiveErrors.stagingNeeded(e) ?: throw e
+            }
+        }
         val identity = identityOf(container)
-        if (current(container, identity) != null) return null
-        return Request(container, identity.size, identity.version)
+        if (identity.strong && current(Key(container, null), identity) != null) return null
+        return identity.request(container)
     }
 
+    /** Android readers reopen the same pinned inode through procfs. Host file backends
+     * without an Android descriptor revalidate the source at each library open.
+     */
     internal fun resolve(container: Location): Resolved {
         val identity = identityOf(container)
-        val file = localFile(container) ?: current(container, identity)
-            ?: throw FsException(FsError.UNSUPPORTED, "Copy " + container.name + " to app storage before opening it",
-                StagingNeeded(Request(container, identity.size, identity.version)))
-        // A different generation is a different input even for providers with weak metadata.
-        return Resolved(file, if (container is Location.Local) identity else
-            identity.copy(version = identity.version + ":" + file.parentFile!!.name))
+        localFile(container)?.let { file ->
+            val check = { if (identityOf(container) != identity) changed() }
+            if (FileSystems.of(container) !== LocalFileSystem) return Resolved(file, identity, check) {}
+            val fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+            try {
+                val stat = Os.fstat(fd.fileDescriptor)
+                val version = JSONArray(identity.version)
+                if (stat.st_dev != version.getLong(2) || stat.st_ino != version.getLong(3)) changed()
+                check()
+                return Resolved(File("/proc/self/fd/" + fd.fd), identity, check) { fd.close() }
+            } catch (failure: Throwable) {
+                fd.close()
+                throw failure
+            }
+        }
+        val key = Key(container, if (identity.strong) null else ArchivePasswords.owner)
+        val generation = synchronized(this) {
+            val value = current(key, identity)
+                ?: throw FsException(FsError.UNSUPPORTED, "Copy " + container.name + " to app storage before opening it",
+                    StagingNeeded(identity.request(container)))
+            value.leases++
+            value
+        }
+        try {
+            generation.verify()
+            val pinned = identity.copy(version = identity.version + ":" + generation.sha256)
+            val consent = generation.ticket?.let { Request(container, identity.size, identity.version, it, key.owner).consent() }
+            return Resolved(generation.file, pinned, {
+                if (!generation.file.isFile || generation.file.length() != generation.length) changed()
+            }, consent) { release(generation) }
+        } catch (failure: Throwable) {
+            synchronized(this) {
+                if (staged[key] === generation) remove(key)
+                release(generation)
+            }
+            throw failure
+        }
+    }
+
+    @Synchronized private fun release(generation: Generation) {
+        generation.leases--
+        if (generation.leases == 0 && generation in retired) retire(generation)
     }
 
     suspend fun stage(request: Request, onProgress: (Long, Long?) -> Unit = { _, _ -> }): File {
@@ -106,8 +215,13 @@ object ArchiveStaging {
         return locks[container.hashCode() and (locks.size - 1)].withLock {
             val start = synchronized(this) { epoch }
             val identity = identityOf(container)
-            if (request != Request(container, identity.size, identity.version)) changed()
-            current(container, identity)?.let { return@withLock it }
+            if (request.consumed || request.version != identity.version || request.sizeBytes != identity.size ||
+                identity.strong != (request.ticket == null)) changed()
+            val key = Key(container, if (identity.strong) null else request.owner ?: request.ticket)
+            current(key, identity)?.let {
+                if (identity.strong) return@withLock it.file
+                if (it.ticket == request.ticket) changed()
+            }
             if ((identity.size ?: 0) > budgetBytes) quota()
             val id = UUID.randomUUID()
             val part = File(directory(), "part-$id")
@@ -115,19 +229,23 @@ object ArchiveStaging {
             if (!part.mkdir()) throw FsException(FsError.IO, "Cannot create an archive staging directory")
             val data = File(part, "data")
             try {
-                val count = FileSystems.of(container).openInput(container).use { input ->
+                val digest = MessageDigest.getInstance("SHA-256")
+                val count = DigestInputStream(FileSystems.of(container).openInput(container), digest).use { input ->
                     copy(input, data, identity.size) { onProgress(it, identity.size) }
                 }
+                val sha256 = Transfer.hex(digest.digest())
                 if (identityOf(container) != identity || data.length() != count) changed()
                 File(part, "meta").writeText(JSONObject().put("container", container.toJson())
-                    .put("version", identity.version).put("length", count).toString())
+                    .put("version", identity.version).put("length", count).put("sha256", sha256)
+                    .put("ticket", request.ticket).put("owner", key.owner).toString())
                 currentCoroutineContext().ensureActive()
                 synchronized(this) {
                     if (epoch != start) throw FsException(FsError.CANCELLED, "Archive cache cleared during copy")
                     Files.move(part.toPath(), final.toPath(), StandardCopyOption.ATOMIC_MOVE)
                     val file = File(final, "data")
                     active.remove(data)
-                    staged.put(container, Generation(file, identity.version, count))?.file?.parentFile?.deleteRecursively()
+                    staged.put(key, Generation(file, identity.version, count, sha256, request.ticket))?.let(::retire)
+                    request.consume()
                     ArchiveFileSystem.invalidate(container)
                     file
                 }
@@ -178,7 +296,7 @@ object ArchiveStaging {
         return count
     }
 
-    @Synchronized fun usedBytes(): Long = active.values.sum() + staged.values.sumOf { it.length }
+    @Synchronized fun usedBytes(): Long = active.values.sum() + staged.values.sumOf { it.length } + retired.sumOf { it.length }
 
     /** Never unlink a live spool. In-flight downloads cannot publish across a clear. */
     @Synchronized fun clear() {
@@ -188,17 +306,26 @@ object ArchiveStaging {
 
     private fun evict(extra: Long) {
         while (extra > budgetBytes - usedBytes()) {
-            val oldest = staged.minByOrNull { it.value.file.lastModified() } ?: break
+            val oldest = staged.filterValues { it.leases == 0 }.minByOrNull { it.value.file.lastModified() } ?: break
             if (!remove(oldest.key)) break
         }
     }
 
-    private fun remove(container: Location): Boolean {
-        val generation = staged[container] ?: return true
-        if (!generation.file.parentFile!!.deleteRecursively()) return false
-        staged.remove(container)
-        ArchiveFileSystem.invalidate(container)
-        return true
+    private fun remove(key: Key): Boolean {
+        val generation = staged.remove(key) ?: return true
+        ArchiveFileSystem.invalidate(key.container)
+        return retire(generation)
+    }
+
+    private fun retire(generation: Generation): Boolean {
+        val directory = generation.file.parentFile!!
+        File(directory, "meta").delete()
+        if (generation.leases == 0 && directory.deleteRecursively()) {
+            retired.remove(generation)
+            return true
+        }
+        retired.add(generation)
+        return false
     }
 
     private fun changed(): Nothing = throw FsException(FsError.INVALID, "Archive changed. Review the copy request again.")

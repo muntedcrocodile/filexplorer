@@ -71,11 +71,11 @@ object CreateJob : JobKind {
             val receipt = ctx.state.optJSONObject("output")
             if (receipt != null) {
                 val entry = dest.existing("", receipt.getString("name"))
-                if (entry == null || !receipt.matches(entry)) conflict("Cannot verify the previously created archive")
-                finish(entry, ctx)
+                if (entry == null || !publication.proves(receipt, entry)) conflict("Cannot verify the previously created archive")
+                finish(entry, ctx, publication)
                 return
             }
-            publication.recover()?.let { finish(it, ctx); return }
+            publication.recover()?.let { finish(it, ctx, publication); return }
             (ref?.let { ArchivePasswords.byRef(it) }).usePassword { password ->
                 if (ref != null && password == null) throw FsException(
                     FsError.AUTH, "Archive password expired or the app restarted. Create the archive again.",
@@ -87,10 +87,10 @@ object CreateJob : JobKind {
         }
     }
 
-    private fun finish(entry: Entry, ctx: JobContext) {
+    private fun finish(entry: Entry, ctx: JobContext, publication: ArchivePublication) {
         val result = ItemResult(entry.location.display, ItemOutcome.DONE, ctx.state.getString("summary"))
         if (result !in ctx.previousResults) ctx.result(result)
-        ctx.state.put("output", entry.receipt()).remove("pending")
+        ctx.state.put("output", publication.receipt(entry)).remove("pending")
         ctx.saveState()
     }
 
@@ -171,7 +171,7 @@ object CreateJob : JobKind {
             ctx.state.put("summary", "$count items, " + formatBytes(done) + " before compression")
         }
         ctx.progress(done, totalBytes, count, items.size, null)
-        finish(final, ctx)
+        finish(final, ctx, publication)
     }
 
     private suspend fun collect(

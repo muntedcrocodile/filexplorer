@@ -18,22 +18,34 @@ internal class ArchiveBudget(
     val maxEntries: Int = ExtractJob.DEFAULT_MAX_ENTRIES,
     private val indexBytes: Long = 32L shl 20,
     private val payloadBytes: Long = maxBytes,
+    private val nanoTime: () -> Long = System::nanoTime,
 ) {
+    var beforeOpen: () -> Unit = {}
     private var metadata = 0L
     private var declared = 0L
     private var packed = 0L
     private var expanded = 0L
     private var count = 0
-    private val started = System.nanoTime()
+    private var activeNanos = 0L
+    private var decoding = false
 
     fun requireLimit(ok: Boolean, what: String) {
         if (!ok) throw FsException(FsError.INVALID, "Stopped: archive exceeds the $what limit")
     }
 
-    fun checkTime() = requireLimit(System.nanoTime() - started < 300_000_000_000L, "decoder time")
+    /** Charge only synchronous decoder calls. Visitors may pause or wait for a user indefinitely. */
+    fun <T> decode(block: () -> T): T {
+        if (decoding) return block()
+        val started = nanoTime()
+        decoding = true
+        return try { block() } finally {
+            decoding = false
+            activeNanos += nanoTime() - started
+            requireLimit(activeNanos < 300_000_000_000L, "decoder time")
+        }
+    }
 
     fun metadata(bytes: Long) {
-        checkTime()
         requireLimit(bytes in 0..(indexBytes - metadata), "index memory")
         metadata += bytes
     }
@@ -67,8 +79,7 @@ internal class ArchiveBudget(
             private val single = ByteArray(1)
             override fun read(): Int = if (read(single, 0, 1) < 0) -1 else single[0].toInt() and 255
             override fun read(b: ByteArray, off: Int, len: Int): Int {
-                checkTime()
-                val n = super.read(b, off, minOf(len, 64 * 1024))
+                val n = decode { input.read(b, off, minOf(len, 64 * 1024)) }
                 if (n > 0) {
                     requireLimit(n <= maxBytes - expanded, "expanded size")
                     expanded += n

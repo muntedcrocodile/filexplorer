@@ -23,6 +23,7 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -152,6 +153,34 @@ fun ArchivePasswordDialog(
     }
 }
 
+/** Mount once alongside existing dialogs. Answers resume only the interrupted
+ * extraction identified by the prompt. No secret enters saved UI state.
+ */
+@Composable
+fun ArchiveJobPasswordHost() {
+    val waiting by ArchivePasswords.prompts.collectAsState()
+    val prompt = waiting.firstOrNull() ?: return
+    var password by remember(prompt) { mutableStateOf("") }
+    fun cancel() {
+        password = ""
+        prompt.cancel()
+    }
+    FxDialog(
+        title = "Resume extraction of " + prompt.container.name,
+        onDismiss = ::cancel,
+        confirm = {
+            Action("Resume", enabled = password.isNotEmpty()) {
+                prompt.submit(password.toCharArray())
+                password = ""
+            }
+        },
+        dismiss = { Action("Cancel extraction", onClick = ::cancel) },
+    ) {
+        if (prompt.wrong) Error("That password is wrong. Try again.")
+        Field(password, { password = it }, "Password", password = true)
+    }
+}
+
 // --- staging consent -------------------------------------------------------------
 
 /**
@@ -174,10 +203,18 @@ fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, o
         copied = 0
         job = scope.launch {
             try {
-                withContext(Dispatchers.IO) { ArchiveStaging.stage(current) { c, _ -> copied = c } }
-                // Re-check the archive originally asked for: an inner archive may need its own copy next.
-                val next = withContext(Dispatchers.IO) { ArchiveStaging.needed(Location.Archive(request.container, "")) }
-                    ?.takeIf { it.container != current.container }
+                suspend fun copyAndCheck(): ArchiveStaging.Request? {
+                    ArchiveStaging.stage(current) { c, _ -> copied = c }
+                    // An inner archive may need its own copy next.
+                    return ArchiveStaging.needed(Location.Archive(request.container, ""))
+                        ?.takeIf { it.container != current.container }
+                }
+                val next = withContext(Dispatchers.IO) {
+                    val owner = request.owner
+                    if (owner != null && owner.startsWith("tab:")) {
+                        ArchivePasswords.withTab(owner.removePrefix("tab:")) { copyAndCheck() }
+                    } else copyAndCheck()
+                }
                 copying = false
                 if (next == null) onReady() else current = next
             } catch (e: CancellationException) {
@@ -200,7 +237,8 @@ fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, o
         Line("This archive can't be read where it is. FileXplorer needs to copy it into its own storage first.")
         Line("Size: ${current.sizeBytes?.let { formatBytes(it) } ?: "unknown"}")
         Muted("From: ${current.source}")
-        Muted("The copy is kept in the app cache and reused while the original is unchanged.")
+        Muted(if (current.ticket == null) "The copy is cached while the original is unchanged."
+            else "This storage cannot confirm changes. A new request will require a fresh copy.")
         if (copying) {
             val total = current.sizeBytes
             if (total != null && total > 0) {

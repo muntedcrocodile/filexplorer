@@ -74,3 +74,6 @@ mutation and on recovery, reject links and skip link materialisation. SFTP, SMB
 and WebDAV expose no stable directory handle here. Another client with write
 access to the tree could swap a verified directory for a link between a check
 and a write. These checks do not establish a privilege boundary.
+Recovery treats a journalled, unique random staging name as job-owned when the
+backend has no stable ID. A writer who substitutes another file at that private
+name can race cleanup too.

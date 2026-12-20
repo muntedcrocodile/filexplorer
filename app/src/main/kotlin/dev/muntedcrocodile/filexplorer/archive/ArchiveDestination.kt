@@ -14,6 +14,8 @@ import dev.muntedcrocodile.filexplorer.fs.LocalFileSystem
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
+import dev.muntedcrocodile.filexplorer.remote.ProtocolSession
+import dev.muntedcrocodile.filexplorer.remote.RemotePaths
 import org.json.JSONObject
 
 internal fun Entry.receipt(): JSONObject = JSONObject().put("location", location.toJson()).put("name", name)
@@ -71,10 +73,25 @@ internal class ArchiveDestination(private val root: Location, private val ctx: J
             if (at.name == ".." || at.name == ".") conflict("Invalid destination")
             at = fs.parent(at)
         }
-        for (component in chain.asReversed()) {
-            if (fs.stat(component).type != EntryType.DIRECTORY) conflict("Destination goes through a link or file: " + component.display)
+        return chain.asReversed().map { component ->
+            fs.stat(component).also {
+                if (it.type != EntryType.DIRECTORY) conflict("Destination goes through a link or file: " + component.display)
+            }
+        }.last()
+    }
+
+    /** Rewalk on the same session as each move, rollback or backup deletion. */
+    fun rewalk(session: ProtocolSession, parent: Location.Remote) {
+        var path = "/"
+        fun verify() {
+            if (session.stat(path).type != EntryType.DIRECTORY) conflict("Remote destination changed: " + path)
         }
-        return fs.stat(root)
+        verify()
+        for (name in parent.path.split('/').filter { it.isNotEmpty() }) {
+            checkName(name)
+            path = RemotePaths.join(path, name)
+            verify()
+        }
     }
 
     private fun pin(rel: String, entry: Entry, created: Boolean) {
