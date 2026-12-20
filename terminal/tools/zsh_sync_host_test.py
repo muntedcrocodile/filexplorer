@@ -19,12 +19,16 @@ ZSHRC = Path(__file__).resolve().parents[1] / 'src/main/assets/filexplorer-termi
 
 
 class Shell:
-    def __init__(self, zsh, root, sync=True):
+    def __init__(self, zsh, root, sync=True, deny=None):
         self.root = root
         home, zdot, self.start = root / 'home', root / 'zsh', root / 'start dir'
         for d in (home, zdot, self.start):
             d.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ZSHRC, zdot / '.zshrc')
+        if deny:
+            (zdot / '.zshenv').write_text(
+                'sysopen() { [[ ${@[-1]} != /proc/self/fd/' + str(deny) +
+                ' ]] && builtin sysopen "$@" }\n')
         env = {'HOME': str(home), 'ZDOTDIR': str(zdot), 'TERM': 'xterm-256color',
                'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'SHELL': zsh}
         if sync:
@@ -50,11 +54,20 @@ class Shell:
         self.output = b''
         self.lock = threading.Lock()
         self.events = queue.Queue()
-        threading.Thread(target=self._read_pty, daemon=True).start()
-        threading.Thread(target=self._read_events, daemon=True).start()
+        self.stop = threading.Event()
+        self.readers = [threading.Thread(target=fn, daemon=True)
+                        for fn in (self._read_pty, self._read_events)]
+        for thread in self.readers:
+            thread.start()
+
+    def readable(self, fd):
+        while not self.stop.is_set():
+            if select.select([fd], [], [], 0.1)[0]:
+                return True
+        return False
 
     def _read_pty(self):
-        while True:
+        while self.readable(self.master):
             try:
                 data = os.read(self.master, 4096)
             except OSError:
@@ -66,7 +79,7 @@ class Shell:
 
     def _read_events(self):
         field, fields = b'', []
-        while True:
+        while self.readable(self.evt_r):
             try:
                 data = os.read(self.evt_r, 4096)
             except OSError:
@@ -89,10 +102,10 @@ class Shell:
         os.write(self.req_w, b'cd\0' + str(rid).encode() + b'\0' + os.fsencode(path) + b'\0\0')
 
     def event(self, kinds, timeout=5):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             try:
-                ev = self.events.get(timeout=max(0.01, deadline - time.time()))
+                ev = self.events.get(timeout=max(0.01, deadline - time.monotonic()))
             except queue.Empty:
                 break
             if ev[0] in kinds:
@@ -100,8 +113,8 @@ class Shell:
         raise AssertionError(f'no {kinds} event within {timeout}s; output tail: {self.tail()!r}')
 
     def no_event(self, kinds, wait=1.0):
-        deadline = time.time() + wait
-        while time.time() < deadline:
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
             try:
                 ev = self.events.get(timeout=0.05)
             except queue.Empty:
@@ -114,9 +127,9 @@ class Shell:
             return len(self.output)
 
     def wait_output(self, pattern, since=0, timeout=5):
-        deadline = time.time() + timeout
+        deadline = time.monotonic() + timeout
         rx = re.compile(pattern)
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             with self.lock:
                 m = rx.search(self.output, since)
             if m:
@@ -128,13 +141,31 @@ class Shell:
         with self.lock:
             return self.output[-n:]
 
+    def close_requests(self):
+        if self.req_w is not None:
+            os.close(self.req_w)
+            self.req_w = None
+
     def close(self):
-        try:
-            os.kill(self.pid, signal.SIGHUP)
-        except ProcessLookupError:
-            pass
-        _, status = os.waitpid(self.pid, 0)
-        return status
+        self.stop.set()
+        self.close_requests()
+        for thread in self.readers:
+            thread.join(1)
+        os.close(self.master)
+        os.close(self.evt_r)
+        for sig, grace in ((signal.SIGHUP, 0.5), (signal.SIGKILL, 2)):
+            try:
+                os.kill(self.pid, sig)
+            except ProcessLookupError:
+                pass
+            deadline = time.monotonic() + grace
+            while time.monotonic() < deadline:
+                pid, status = os.waitpid(self.pid, os.WNOHANG)
+                if pid:
+                    assert not any(t.is_alive() for t in self.readers), 'reader failed to stop'
+                    return status
+                time.sleep(0.01)
+        raise AssertionError(f'child {self.pid} did not exit after KILL')
 
 
 def prompt_ready(sh):
@@ -149,9 +180,9 @@ def main():
     zsh = os.path.abspath(args.zsh)
     results = []
 
-    def case(name):
+    def case(name, **options):
         def wrap(fn):
-            results.append((name, fn))
+            results.append((name, fn, options))
             return fn
         return wrap
 
@@ -164,6 +195,58 @@ def main():
         with sh.lock:
             out = sh.output
         assert b'zsh:' not in out and b'\x1b[31m' not in out, f'startup error or failure status: {out!r}'
+
+        # Count actual prompt colour prefixes, excluding the OSC title.
+        assert out.count(b'\x1b[32m') == 1 and b'\x1b[7m%' not in out, out
+
+    for denied in (3, 4):
+        @case(f'denied reopen of fd {denied} disables sync and closes both pipes', deny=denied)
+        def _(sh, root):
+            assert sh.event({'ready', 'cwd', '<eof>'}) == ('<eof>',)
+            try:
+                sh.cd(1, root)
+                raise AssertionError('request reader leaked')
+            except BrokenPipeError:
+                pass
+            sh.type('echo usable-$((1+2))\r')
+            sh.wait_output(rb'usable-3')
+
+    @case('subshell, command substitution and background function cannot publish cwd')
+    def _(sh, root):
+        prompt_ready(sh)
+        sh.type('f() { cd /; }; (cd /); x=$(cd /); f & wait\r')
+        assert sh.event({'cwd', 'idle'}) == ('idle',)
+        sh.no_event({'cwd'}, 0.2)
+
+    @case('deferred cd waits for typeahead at line-init')
+    def _(sh, root):
+        prompt_ready(sh)
+        sh.type('sleep 1')
+        sh.wait_output(rb'sleep 1')
+        sh.cd(20, root)
+        sh.cd(21, root)
+        sh.event({'cdskip'})
+        sh.type('\r')
+        sh.event({'busy'})
+        sh.type('print -r -- here=$PWD\r')
+        sh.wait_output(rb'here=' + re.escape(os.fsencode(sh.start)))
+        assert sh.event({'cdok'}) == ('cdok', '21', str(root))
+
+    @case('immediate request after bracketed paste waits for the pasted command')
+    def _(sh, root):
+        prompt_ready(sh)
+        sh.type(b'\x1b[200~print -r -- paste=$PWD\x1b[201~')
+        sh.cd(22, root)
+        sh.no_event({'cwd', 'cdok'}, 0.3)
+        sh.type('\r')
+        sh.wait_output(rb'paste=' + re.escape(os.fsencode(sh.start)))
+        assert sh.event({'cdok'}) == ('cdok', '22', str(root))
+
+    @case('cleanup escalates when the shell ignores HUP')
+    def _(sh, root):
+        prompt_ready(sh)
+        sh.type("trap '' HUP; print armed-$((4+5))\r")
+        sh.wait_output(rb'armed-9')
 
     @case('idle prompt: cd request applied, odd path bytes preserved, prompt redrawn')
     def _(sh, root):
@@ -305,17 +388,17 @@ def main():
     @case('closing the request pipe leaves the shell usable')
     def _(sh, root):
         prompt_ready(sh)
-        os.close(sh.req_w)
+        sh.close_requests()
         time.sleep(0.3)
         m = sh.mark()
         sh.type('echo still-$((6*7))\r')
         sh.wait_output(rb'still-42', m)
 
     failures = 0
-    for name, fn in results:
+    for name, fn, options in results:
         with tempfile.TemporaryDirectory(prefix='fxzsh-') as tmp:
             root = Path(tmp)
-            sh = Shell(zsh, root)
+            sh = Shell(zsh, root, **options)
             try:
                 fn(sh, root)
                 print(f'PASS  {name}')
