@@ -139,11 +139,13 @@ class SshShellTransport internal constructor(
          */
         fun command(conn: Connection, startPath: String?): String? {
             val dir = startPath?.takeIf { it.isNotEmpty() }
-            val tmux = conn.tmuxSession.takeIf { it.isNotEmpty() }
+            // tmux normalizes dots to underscores before new-session -A looks up a session.
+            // Preserve that mapping for saved profiles while keeping target syntax off the wire.
+            val tmux = conn.tmuxSession.takeIf { it.isNotEmpty() }?.replace('.', '_')
             require(dir?.contains('\u0000') != true) { "Invalid SSH start folder" }
             // Stored profiles may bypass the editor. tmux interprets formats and target separators.
             require(tmux == null || tmux.all { it.isLetterOrDigit() || it == '-' || it == '_' }) {
-                "Use only letters, digits, underscores or hyphens in a tmux session name."
+                "Use only letters, digits, dots, underscores or hyphens in a tmux session name."
             }
             if (dir == null && tmux == null) return null
             val script = buildString {

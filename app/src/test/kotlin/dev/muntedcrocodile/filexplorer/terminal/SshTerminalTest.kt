@@ -431,10 +431,26 @@ class SshTerminalTest {
         assertTrue((prefix + paste).contentEquals(client.input.toByteArray()))
     }
 
+    @Test fun launchPreservesDottedTmuxNamesAcceptedByTheEditor() {
+        val profile = conn.copy(username = "fixture")
+        for (name in listOf("work.prod", "a..b", ".-a_1.", "雪.prod")) {
+            val dotted = profile.copy(tmuxSession = name)
+            assertTrue(dotted.validate().isEmpty())
+            val mapped = name.replace('.', '_')
+            for (dir in listOf(null, "/data")) {
+                val command = SshShellTransport.command(dotted, dir)!!
+                assertEquals(SshShellTransport.command(profile.copy(tmuxSession = mapped), dir), command)
+                assertTrue(command.endsWith(" '$mapped'"))
+            }
+        }
+    }
+
     @Test fun invalidStoredTmuxNamesFailBeforeConnection() {
-        for (name in listOf("a.b", "a:b", "#{user}", "#(false)", " ", "a\nb", "a'b", "a/b", "x\u0000")) {
+        for (name in listOf("a:b", "#{user}", "#(false)", " ", "a\nb", "a'b", "a/b", "x\u0000")) {
+            val profile = conn.copy(username = "fixture", tmuxSession = name)
+            assertTrue(profile.validate().isNotEmpty())
             assertThrows(IllegalArgumentException::class.java) {
-                SshShellTransport.command(conn.copy(tmuxSession = name), "/data")
+                SshShellTransport.command(profile, "/data")
             }
         }
     }
