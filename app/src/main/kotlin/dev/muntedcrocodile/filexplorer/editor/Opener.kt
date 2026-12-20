@@ -13,9 +13,6 @@ import android.system.OsConstants
 import android.system.StructStat
 import dev.muntedcrocodile.filexplorer.archive.ArchiveFileSystem
 import dev.muntedcrocodile.filexplorer.archive.ArchiveStaging
-import java.nio.file.Files
-import java.nio.file.attribute.BasicFileAttributes
-import java.nio.file.attribute.FileTime
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
@@ -157,21 +154,13 @@ object Opener {
         context.startActivity(intent); Outcome.Started
     } catch (e: ActivityNotFoundException) { Outcome.NoApp }
 
-    internal data class ContainerVersion(
-        val identity: ArchiveStaging.Identity, val path: String, val fileKey: Any?, val size: Long, val modified: FileTime,
-    )
-
-    private fun containerVersion(container: Location): ContainerVersion {
-        val resolved = ArchiveStaging.resolve(container)
-        val attrs = Files.readAttributes(resolved.file.toPath(), BasicFileAttributes::class.java)
-        return ContainerVersion(resolved.identity, resolved.file.path, attrs.fileKey(), attrs.size(), attrs.lastModifiedTime())
-    }
+    private fun containerVersion(container: Location) = ArchiveStaging.resolve(container).generation
 
     /** Only a complete descriptor identity can name a coalescible generation. */
     internal data class Version(
         val location: Location, val size: Long?, val modified: Long?, val changed: Long?,
         val device: Long?, val inode: Long?, val mtimeNanos: Long? = null, val ctimeNanos: Long? = null,
-        val etag: String? = null, val container: ContainerVersion? = null,
+        val etag: String? = null, val container: ArchiveStaging.Generation? = null,
     ) {
         val key: String? get() = if (location is Location.Local && size != null && modified != null &&
             changed != null && device != null && inode != null && mtimeNanos != null && ctimeNanos != null)

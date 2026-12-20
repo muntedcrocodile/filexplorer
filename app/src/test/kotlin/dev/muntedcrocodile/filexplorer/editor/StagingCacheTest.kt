@@ -179,6 +179,29 @@ class StagingCacheTest {
         }
     }
 
+    @Test fun inPlaceRewritePreservingSizeAndMtimeInvalidatesIndexAndMemberStream() {
+        val root = TestEnv.init()
+        val archive = dev.muntedcrocodile.filexplorer.archive.ArchiveFileSystem
+        val tar = root.resolve("inplace.tar")
+        try {
+            TarFixtures.write(tar) { it.file("first.txt", "before".toByteArray()) }
+            val original = Location.Archive(tar.loc(), "first.txt")
+            val version = Opener.sourceVersion(original)
+            val stream = archive.openInput(original)
+            val mtime = java.nio.file.Files.getLastModifiedTime(tar)
+            val replacement = root.resolve("new.tar")
+            TarFixtures.write(replacement) { it.file("other.txt", "after!".toByteArray()) }
+            java.nio.file.Files.write(tar, java.nio.file.Files.readAllBytes(replacement))
+            java.nio.file.Files.setLastModifiedTime(tar, mtime)
+            val after = archive.open(tar.loc()).generation
+            assertEquals(version.container!!.copy(changedNanos = after.changedNanos), after)
+            assertNotEquals(version.container, after)
+            assertThrows(dev.muntedcrocodile.filexplorer.fs.FsException::class.java) { stream.close() }
+            assertThrows(dev.muntedcrocodile.filexplorer.fs.FsException::class.java) { archive.stat(original) }
+            assertEquals("after!", archive.openInput(original.copy(path = "other.txt")).use { String(it.readBytes()) })
+        } finally { root.toFile().deleteRecursively() }
+    }
+
     @Test fun onlyPublicResolvedPathsCanBeStaged() {
         assertTrue(Opener.allowedLocal("/storage/emulated/0/Download/image.png"))
         assertFalse(Opener.allowedLocal("/data/user/0/app/files/drafts/private"))

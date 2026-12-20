@@ -92,7 +92,9 @@ object ArchiveFileSystem : FileSystem {
     /** Members indexed for browsing; larger archives are listed partially. */
     var browseLimit = 500_000
 
-    private data class Key(val container: Location, val identity: ArchiveStaging.Identity)
+    // TD-5 generation binding: Key, Opened, open and openInput. Check the same
+    // generation after indexing, when opening a member and when closing its stream.
+    private data class Key(val container: Location, val generation: ArchiveStaging.Generation)
     private const val CACHE_SIZE = 8
     private val cache = object : LinkedHashMap<Key, ArchiveIndex>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, ArchiveIndex>) = size > CACHE_SIZE
@@ -102,13 +104,13 @@ object ArchiveFileSystem : FileSystem {
 
     private fun arc(location: Location) = location as Location.Archive
 
-    internal class Opened(val file: File, val index: ArchiveIndex)
+    internal class Opened(val file: File, val index: ArchiveIndex, val generation: ArchiveStaging.Generation)
 
     /** Resolves the container to a readable file and its (cached) index. */
     internal fun open(container: Location, password: CharArray? = ArchivePasswords.get(container)): Opened {
         val resolved = ArchiveStaging.resolve(container)
-        val key = Key(container, resolved.identity)
-        synchronized(cache) { cache[key] }?.let { return Opened(resolved.file, it) }
+        val key = Key(container, resolved.generation)
+        synchronized(cache) { cache[key] }?.let { return Opened(resolved.file, it, resolved.generation) }
         val format = ArchiveFormat.detect(resolved.file, container.name)
         val list: MemberList
         var headersEncrypted = false
@@ -119,12 +121,13 @@ object ArchiveFileSystem : FileSystem {
             // Distinguish "listing needed the password" from "only contents are encrypted".
             headersEncrypted = runCatching { ArchiveReader.open(resolved.file, format, container, null).close() }.isFailure
         }
+        ArchiveStaging.requireGeneration(container, resolved.generation)
         val index = ArchiveIndex.build(format, list, headersEncrypted, resolved.identity.modified)
         synchronized(cache) {
             cache.keys.removeAll { it.container == container }
             cache[key] = index
         }
-        return Opened(resolved.file, index)
+        return Opened(resolved.file, index, resolved.generation)
     }
 
     /** Drops cached indexes of [container] (e.g. after a new password or a fresh copy). */
@@ -274,7 +277,11 @@ object ArchiveFileSystem : FileSystem {
         if (m.type != EntryType.FILE) throw FsException(FsError.UNSUPPORTED, "${node.path} is a special file and has no content")
         val reader = ArchiveReader.open(opened.file, opened.index.format, a.container, ArchivePasswords.get(a.container))
         try {
-            val stream = GuardedStream(reader.open(m), { it }, { reader.close() })
+            val stream = GuardedStream(reader.open(m), { it }) {
+                reader.close()
+                ArchiveStaging.requireGeneration(a.container, opened.generation)
+            }
+            ArchiveStaging.requireGeneration(a.container, opened.generation)
             var left = offset
             while (left > 0) {
                 val n = stream.skip(left)
