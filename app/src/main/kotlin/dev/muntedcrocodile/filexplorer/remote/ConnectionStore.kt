@@ -107,6 +107,7 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
 
     /** A prompt authorizes just its own fields. Never serialize the session cache. */
     @Synchronized internal fun remember(c: Connection, update: Secrets, save: Boolean) {
+        RemoteCancellation.current?.check()
         val conn = current(c)
         val session = secrets(c.id).merge(update)
         val saved = readSaved(conn)
@@ -127,6 +128,7 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
     }
 
     @Synchronized internal fun forget(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) {
+        RemoteCancellation.current?.check()
         val conn = current(c)
         val mask = Secrets("".takeIf { password }, "".takeIf { privateKey }, "".takeIf { passphrase })
         val session = secrets(c.id).without(mask)
@@ -137,6 +139,7 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
 
     /** Reference comparison also rejects an edit away and back while the question was visible. */
     @Synchronized internal fun trust(expected: Connection, key: TrustedHostKey): Boolean {
+        RemoteCancellation.current?.check()
         if (expected.hostKey != null || get(expected.id) !== expected) return false
         val updated = expected.copy(hostKey = key)
         persist(connections.value.map { if (it.id == expected.id) updated else it }, blobs)

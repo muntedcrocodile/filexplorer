@@ -120,6 +120,21 @@ class ConnectionSafetyTest {
         assertEquals(Secrets(privateKey = "saved key"), store().secrets(c.id))
     }
 
+    @Test fun cancellationDuringAuthenticationCannotForgetSavedFields() {
+        val s = store()
+        val saved = Secrets("password", "private key", "passphrase")
+        s.save(profile, saved)
+        val scope = RemoteCancellation()
+        scope.run {
+            scope.cancel()
+            assertThrows(java.util.concurrent.CancellationException::class.java) {
+                InteractiveCredentials(s).rejected(profile, password = true, privateKey = true, passphrase = true)
+            }
+        }
+        assertEquals(saved, s.secrets(profile.id))
+        assertEquals(saved, store().secrets(profile.id))
+    }
+
     @Test fun failedEncryptionOrRenameLeavesPreviousSnapshotAndSessionCache() {
         val s = store()
         s.save(profile, Secrets("initial"))

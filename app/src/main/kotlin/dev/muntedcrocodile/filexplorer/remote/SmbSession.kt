@@ -86,6 +86,7 @@ class SmbSession private constructor(
                             throw FsException(FsError.AUTH, "The server refused the sign-in for this account. It may require security settings this connection does not meet.", e)
                         }
                         if (e.status == NtStatus.STATUS_LOGON_FAILURE) {
+                            RemoteCancellation.current?.check()
                             creds.rejected(conn, password = true)
                             if (++attempt >= 3) throw FsException(FsError.AUTH, "The server did not accept the user name or password.", e)
                         } else throw e

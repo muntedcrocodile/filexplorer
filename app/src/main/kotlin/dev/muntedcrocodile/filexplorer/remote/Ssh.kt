@@ -143,6 +143,7 @@ object Ssh {
                             client.auth(conn.username, AuthPassword(finder { pw }), AuthKeyboardInteractive(PasswordResponseProvider(finder { pw })))
                             break
                         } catch (e: UserAuthException) {
+                            RemoteCancellation.current?.check()
                             creds.rejected(conn, password = true)
                             if (++attempt >= 3) throw FsException(FsError.AUTH, "The server did not accept the user name or password.", e)
                             if (!client.isConnected) { runCatching { client.disconnect() }; client = open() }
@@ -162,10 +163,12 @@ object Ssh {
                             throw e
                         } catch (e: Exception) {
                             if (asked) {
+                                RemoteCancellation.current?.check()
                                 creds.rejected(conn, passphrase = true)
                                 if (++attempt >= 3) throw FsException(FsError.AUTH, "The key passphrase was not correct.", e)
                                 continue
                             }
+                            RemoteCancellation.current?.check()
                             creds.rejected(conn, privateKey = true)
                             if (++attempt >= 3) throw FsException(FsError.AUTH, "The private key could not be read. Use an OpenSSH or PEM private key.", e)
                             keyText = creds.privateKey(conn, retry = true)
