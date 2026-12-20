@@ -118,6 +118,12 @@ object TransferJob : JobKind {
             .filter { it.outcome == ItemOutcome.SKIPPED || it.outcome == ItemOutcome.FAILED }
             .mapTo(HashSet()) { it.name }
         val outcomes = ctx.state.optJSONObject("outcomes") ?: JSONObject().also { ctx.state.put("outcomes", it) }
+        val known = Outcome.values().mapTo(HashSet()) { it.name }
+        if (outcomes.keys().asSequence().any { outcomes.opt(it) !is String || outcomes.getString(it) !in known }) {
+            throw FsException(FsError.INVALID, "This job's recovery record is damaged. Nothing more was copied or deleted; the sources were kept.")
+        }
+        // Legacy folders confirmed at the destination: their source folders are kept (reported at the end).
+        val legacyFoldersKept = ArrayList<Item>()
         fun processed(key: String) = key in legacyKeys || outcomes.has(key)
         fun record(key: String, outcome: Outcome, message: String?) {
             // A concurrent pause can persist state between these calls. Publish the result first.
@@ -161,7 +167,7 @@ object TransferJob : JobKind {
                 // mapping for pending children, never deletion eligibility for the legacy item.
                 if (item.entry.type != EntryType.DIRECTORY) {
                     if (move && item.rel !in resultIssues) ctx.result(ItemResult(item.rel, ItemOutcome.SKIPPED,
-                        "Source kept: copied before an app update and could not be confirmed. Check it and delete it yourself."))
+                        "Source kept: FileXplorer could not verify the copy made before an app update."))
                     continue
                 }
                 if (item.rel in resultIssues) continue
@@ -170,7 +176,7 @@ object TransferJob : JobKind {
                     destFs.list(targetDir).takeIf { it.complete }?.entries
                         ?.singleOrNull { it.name == name }?.takeIf { it.type == EntryType.DIRECTORY }
                 } catch (_: FsException) { null }
-                if (folder != null) dirMap[item.rel] = folder.location
+                if (folder != null) { dirMap[item.rel] = folder.location; if (move) legacyFoldersKept.add(item) }
                 else ctx.result(ItemResult(item.rel, ItemOutcome.FAILED,
                     "Recovery could not confirm this folder. Its items were not copied and the sources were kept."))
                 continue
@@ -314,6 +320,12 @@ object TransferJob : JobKind {
                     if (e.error != FsError.NOT_FOUND) ctx.result(ItemResult(item.rel, ItemOutcome.FAILED, "Copied, but the source could not be removed: ${e.userMessage}"))
                 }
             }
+        }
+        // Reported only at the end, so a restart before this point never reads it as an earlier Skip.
+        for (item in legacyFoldersKept) {
+            val kept = runCatching { FileSystems.of(item.src).stat(item.src) }.isSuccess
+            if (kept) ctx.result(ItemResult(item.rel, ItemOutcome.DONE,
+                "Source folder kept: FileXplorer could not verify the copy made before an app update."))
         }
         Workspace.refreshShowing(null)
     }
