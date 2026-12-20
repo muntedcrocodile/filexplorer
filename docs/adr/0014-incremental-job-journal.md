@@ -49,7 +49,13 @@ untouched for retry on the next launch.
 
 For a fixed-size item and edit, writes are proportional to the new data plus
 status fields and the digits in offsets and indices. Existing results share
-append-only storage with fixed-length UI views. The mutable JSON state API
-still requires comparing the worker's state with the last checkpoint to find
-edits. Long jobs accumulate log entries until removal, and startup replays
-that history on the IO thread.
+append-only storage with fixed-length UI views. Long jobs accumulate log
+entries until removal, and startup replays that history on the IO thread.
+
+Workers can pass changed paths to `saveState` and `commit`. For example,
+`commit(item, listOf("outcomes", key))` looks up one outcome without scanning
+the plan or other outcomes. Segments are literal keys in objects and decimal
+indices in arrays. Include all changed subtrees, including consecutive new
+array indices or removed tail indices. Unlisted changes stay in worker memory
+until selected. No paths or an empty path compares the whole state. Both
+forms write the same edits and use the same recovery code.

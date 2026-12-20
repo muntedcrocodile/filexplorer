@@ -83,6 +83,8 @@ interface JobContext {
     fun result(item: ItemResult)
     /** Append [result] and commit the current [state] together. In-memory contexts already own state. */
     fun commit(result: ItemResult) = this.result(result)
+    /** As [commit], comparing only the changed subtrees specified by [paths]. */
+    fun commit(result: ItemResult, vararg paths: List<String>) = commit(result)
     /** Previous results (after recovery) so completed items are not repeated. */
     val previousResults: List<ItemResult>
     /** Asks the user (or applies an earlier "apply to all" choice). */
@@ -90,6 +92,8 @@ interface JobContext {
     /** Durable per-job state; call [saveState] after each completed item/phase. */
     val state: JSONObject
     fun saveState()
+    /** Each path names literal keys (decimal indices inside arrays). No paths selects all state. */
+    fun saveState(vararg paths: List<String>) = saveState()
     /** True when this run resumes a job interrupted by process death. */
     val recovered: Boolean
 }
@@ -460,12 +464,14 @@ internal class JobQueue(
             }
         }
 
-        override fun result(item: ItemResult) = appendResult(item, includeState = false)
+        override fun result(item: ItemResult) = appendResult(item, null)
 
-        override fun commit(result: ItemResult) = appendResult(result, includeState = true)
+        override fun commit(result: ItemResult) = appendResult(result, emptyArray())
 
-        private fun appendResult(item: ItemResult, includeState: Boolean) = onOwner {
-            if (includeState) task.record.stageState(state)
+        override fun commit(result: ItemResult, vararg paths: List<String>) = appendResult(result, paths)
+
+        private fun appendResult(item: ItemResult, paths: Array<out List<String>>?) = onOwner {
+            if (paths != null) task.record.stageState(state, paths)
             task.record.append(item)
             save(task.snapshot)
             val now = System.currentTimeMillis()
@@ -504,8 +510,10 @@ internal class JobQueue(
             return decision
         }
 
-        override fun saveState() = onOwner {
-            task.record.stageState(state)
+        override fun saveState() { saveState(*emptyArray()) }
+
+        override fun saveState(vararg paths: List<String>) = onOwner {
+            task.record.stageState(state, paths)
             save(task.snapshot)
         }
     }
@@ -522,7 +530,7 @@ private class ResultView(private val history: List<ItemResult>) : AbstractList<I
 
 /** Each edit is [path, value] for a set or [path] for a removal. Paths preserve literal keys. */
 private object StateChanges {
-    fun diff(before: JSONObject, after: JSONObject): JSONArray {
+    fun diff(before: JSONObject, after: JSONObject, paths: Array<out List<String>>): JSONArray {
         val edits = JSONArray()
         val path = ArrayList<Any>()
 
@@ -559,7 +567,52 @@ private object StateChanges {
             }
         }
 
-        compare(before, after)
+        // Group only the requested paths. Never enumerate siblings on the way to a scope.
+        // An ancestor scope subsumes descendants, and a missing parent is created only once.
+        fun scoped(old: Any?, new: Any?, selected: List<List<String>>) {
+            val depth = path.size
+            if (selected.any { it.size == depth }) {
+                compare(old, new)
+                return
+            }
+            if (new == null) {
+                // Deleting an ancestor requires naming it. Preserve unselected siblings.
+                when (old) {
+                    is JSONObject -> scoped(old, JSONObject(), selected)
+                    is JSONArray -> scoped(old, JSONArray(), selected)
+                }
+                return
+            }
+            val children = selected.groupBy { it[depth] }
+            when (new) {
+                is JSONObject -> {
+                    val prior = old as? JSONObject
+                    if (prior == null) compare(old, JSONObject())
+                    for ((key, scopes) in children) {
+                        path.add(key)
+                        scoped(prior?.opt(key), new.opt(key), scopes)
+                        path.removeAt(path.lastIndex)
+                    }
+                }
+                is JSONArray -> {
+                    val prior = old as? JSONArray
+                    if (prior == null) compare(old, JSONArray())
+                    val shrinking = (prior?.length() ?: 0) > new.length()
+                    // Apply appends in ascending order and tail removals in descending order.
+                    val indices = children.keys.map { key ->
+                        key.toInt().also { require(it >= 0 && it.toString() == key) }
+                    }.sorted()
+                    for (i in if (shrinking) indices.asReversed() else indices) {
+                        path.add(i)
+                        scoped(prior?.opt(i), new.opt(i), children.getValue(i.toString()))
+                        path.removeAt(path.lastIndex)
+                    }
+                }
+                else -> error("Job state scope descends through a scalar")
+            }
+        }
+
+        if (paths.isEmpty()) compare(before, after) else scoped(before, after, paths.asList())
         // Detach only the changed values from the worker's mutable objects.
         return if (edits.length() == 0) edits else JSONArray(edits.toString())
     }
@@ -615,8 +668,8 @@ internal class JobRecord(
     var offset = 0L
         private set
 
-    fun stageState(updated: JSONObject) {
-        val edits = StateChanges.diff(state, updated)
+    fun stageState(updated: JSONObject, paths: Array<out List<String>> = emptyArray()) {
+        val edits = StateChanges.diff(state, updated, paths)
         if (edits.length() > 0) {
             StateChanges.apply(state, edits)
             changes = edits
