@@ -48,6 +48,46 @@ class ViewerBoundaryTest {
         assertEquals(7L, pager.pageAt(4, align = true).start)
     }
 
+    @Test fun singleByteCodecsSeekDirectly() {
+        for (name in listOf("windows-1252", "ISO-8859-1", "KOI8-R", "IBM437")) {
+            val offsets = mutableListOf<Long>()
+            val pager = TextPager({ start, length ->
+                offsets.add(start)
+                ByteArray(length) { 65 }
+            }, null, TextEncoding(name), pageBytes = 1024)
+            val far = 1L shl 33
+            val page = pager.pageAt(far)
+            pager.pageAt(page.end)
+            assertEquals(name, listOf(far, far + 1024), offsets)
+        }
+    }
+
+    @Test fun consecutiveLegacyPagesAndForwardJumpDoNotReplayPrefix() {
+        for (name in listOf("Shift_JIS", "ISO-2022-JP")) {
+            val encoding = TextEncoding(name)
+            val data = "漢".repeat(20000).toByteArray(encoding.charset())
+            val offsets = mutableListOf<Long>()
+            var total = 0L
+            val read = reader(data)
+            val pager = TextPager({ off, len ->
+                offsets.add(off)
+                read(off, len).also { total += it.size }
+            }, data.size.toLong(), encoding, pageBytes = 512)
+            var at = 0L
+            repeat(30) {
+                val page = pager.pageAt(at)
+                assertTrue(name, page.end > at)
+                assertTrue(name, page.rows.all { row -> row.text.all { it == '漢' } })
+                at = page.end
+            }
+            assertTrue("$name read $total for $at", total <= at + 1200)
+            val jump = pager.pageAt(30_000, align = true)
+            assertTrue(jump.rows.first().text.startsWith("漢"))
+            assertEquals(name, 1, offsets.count { it == 0L })
+            assertTrue("$name read $total", total < 32_500)
+        }
+    }
+
     @Test fun multibyteJumpsAndBackwardPagesStayOnCharacters() {
         for ((name, sample) in listOf("Shift_JIS" to "表漢字", "UTF-16LE" to "🦀", "UTF-16BE" to "🦀", "UTF-8" to "🦀")) {
             val text = sample.repeat(60)

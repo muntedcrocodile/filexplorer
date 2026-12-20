@@ -27,10 +27,23 @@ class TextPager(
 ) {
     private val bomLength = encoding.bomBytes().size.toLong()
     private val charset = encoding.charset()
+    private val singleByte = charset.canEncode() && charset.newEncoder().maxBytesPerChar() == 1f
     private val restartable = encoding.isUnicode || charset.name().uppercase() in setOf(
         "SHIFT_JIS", "WINDOWS-31J", "GB18030", "GBK", "BIG5", "EUC-JP", "EUC-KR",
     )
     private val boundaries = LinkedHashSet<Long>()
+
+    // Stateful decoders cannot be cloned. Carry one live forward checkpoint, including
+    // any already-decoded lookahead past the last displayed line.
+    private class Forward(
+        val decoder: CharsetDecoder,
+        val start: Long,
+        val offset: Long,
+        val tail: String,
+        val ends: IntArray,
+        val eof: Boolean,
+    )
+    private var forward: Forward? = null
 
     init {
         require(pageBytes > 0 && chunkChars > 0)
@@ -45,10 +58,11 @@ class TextPager(
     /** Unicode can resynchronize within a few bytes. Legacy encodings may have ambiguous
      * trail bytes or shift states. Replay from a proven boundary, discarding decoded prefix
      * in bounded blocks. For stateful encodings only the beginning is a safe restart. */
-    private fun seek(decoder: CharsetDecoder, offset: Long): Long {
+    private fun seek(decoder: CharsetDecoder, offset: Long, resume: Long?): Long {
+        if (singleByte) return offset
         val target = maxOf(bomLength, offset - 8)
         if (encoding.isUnicode) return target - (target - bomLength) % 4
-        var pos = if (restartable) boundaries.filter { it <= offset }.maxOrNull() ?: bomLength else bomLength
+        var pos = resume ?: if (restartable) boundaries.filter { it <= offset }.maxOrNull() ?: bomLength else bomLength
         val scratch = CharBuffer.allocate(8192)
         while (pos < target) {
             val bytes = read(pos, minOf(256 * 1024L, target - pos).toInt())
@@ -56,25 +70,37 @@ class TextPager(
             do { scratch.clear() } while (decoder.decode(input, scratch, false).isOverflow)
             if (input.position() == 0) break
             pos += input.position()
+            if (restartable) rememberBoundary(pos)
         }
         return pos
+    }
+
+    private fun rememberBoundary(offset: Long) {
+        boundaries.add(offset)
+        while (boundaries.size > 128) boundaries.remove(boundaries.first())
     }
 
     /** Decode one scalar at a time, retaining the actual byte boundary for each character.
      * A little lookahead keeps CRLF and surrogate pairs together at either page edge. */
     @Synchronized
     private fun page(offset: Long, before: Long?, align: Boolean): TextPage {
-        val decoder = charset.newDecoder()
+        val saved = forward?.takeIf { offset >= it.start && before == null }
+        forward = null
+        val carry = saved?.takeIf { it.eof || offset <= it.offset }
+        val decoder = saved?.decoder ?: charset.newDecoder()
             .onMalformedInput(CodingErrorAction.REPLACE)
             .onUnmappableCharacter(CodingErrorAction.REPLACE)
-        val base = seek(decoder, offset)
-        val want = pageBytes + 32
-        val bytes = read(base, want)
-        val eof = bytes.size < want || fileSize != null && base + bytes.size >= fileSize
+        val readAt = carry?.offset ?: seek(decoder, offset, saved?.offset)
+        val base = carry?.start ?: readAt
+        val prefix = (readAt - base).toInt()
+        val want = pageBytes + 32 - prefix.coerceAtMost(pageBytes)
+        val bytes = if (saved?.eof == true) ByteArray(0) else read(readAt, want)
+        val eof = bytes.size < want || fileSize != null && readAt + bytes.size >= fileSize
         val input = ByteBuffer.wrap(bytes)
         val output = CharBuffer.allocate(2)
-        val text = StringBuilder()
-        val ends = IntArray(bytes.size * 2 + 1)
+        val text = StringBuilder(carry?.tail.orEmpty())
+        val ends = IntArray(text.length + bytes.size * 2 + 1)
+        carry?.ends?.copyInto(ends)
         while (input.hasRemaining()) {
             output.clear().limit(1)
             val result = decoder.decode(input, output, eof)
@@ -86,9 +112,11 @@ class TextPager(
             output.flip()
             while (output.hasRemaining()) {
                 text.append(output.get())
-                ends[text.length] = input.position()
+                ends[text.length] = prefix + input.position()
             }
         }
+        // A stateful stream can end with a shift sequence which emits no character.
+        if (eof && !input.hasRemaining()) ends[text.length] = prefix + input.position()
         fun position(i: Int) = base + ends[i]
         fun next(i: Int): Int = if (i + 1 < text.length &&
             ((text[i] == '\r' && text[i + 1] == '\n') || ends[i + 1] == ends[i + 2])) i + 2 else i + 1
@@ -107,8 +135,6 @@ class TextPager(
                 i = e
             }
         }
-        // An aligned jump may have consumed most of the window. Start a fresh page there.
-        if (before == null && align && position(start) > offset) return pageAt(position(start))
         val first = position(start)
         var end = start
         var lastBreak = start
@@ -136,10 +162,14 @@ class TextPager(
             } while (part < i)
             if (i < end) i = next(i)
         }
-        if (restartable) {
-            boundaries.add(first)
-            boundaries.add(position(end))
-            while (boundaries.size > 128) boundaries.remove(boundaries.first())
+        if (!singleByte && !encoding.isUnicode) {
+            if (restartable) {
+                rememberBoundary(first)
+                rememberBoundary(position(end))
+            } else if (before == null) {
+                forward = Forward(decoder, position(end), readAt + input.position(), text.substring(end),
+                    IntArray(text.length - end + 1) { ends[end + it] - ends[end] }, eof)
+            }
         }
         return TextPage(first, position(end), rows)
     }
