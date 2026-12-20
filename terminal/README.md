@@ -38,9 +38,10 @@ Directory changes never inject keystrokes. The app copies the shipped zshrc to
   atomic Linux pipe write (4,096 bytes). Failed writes report an error.
 * `zle -F -w` reads `cd <id> <path>` and drains superseded records. Only the
   idle primary prompt with empty `BUFFER` and `PREBUFFER`, no key prefix in
-  progress, zero tty `PENDING`
-  and zero `KEYS_QUEUED_COUNT` can apply `builtin cd`. Line-init and pre-redraw
-  recheck deferred requests. Results are `cdok`, `cderr` or `cdskip` (superseded
+  progress, zero tty `PENDING` and zero `KEYS_QUEUED_COUNT` can apply `builtin cd`.
+  The outer reader uses `_fx_primary`, an alias for the user's `main` bindings.
+  Nested readers such as the named-command prompt use `main` and defer requests
+  until the next line-init or pre-redraw hook. Results are `cdok`, `cderr` or `cdskip` (superseded
   or cancelled by the user's own directory change).
 
 On Linux, `PtyHostTest` builds the production JNI bridge with the host C compiler

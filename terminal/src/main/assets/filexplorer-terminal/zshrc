@@ -127,11 +127,34 @@ if [[ ${FILEXPLORER_SYNC-} == 1 && -o interactive ]]; then
     # The fd watcher can interrupt getkeycmd or a bracketed-paste widget.
     # KEYS retains the consumed prefix until the next key read, even when
     # the tty and unget queue are empty. Defer to the post-widget hook.
-    [[ -z $KEYS ]] && _fx_apply
+    [[ $KEYMAP == _fx_primary && -z $KEYS ]] && _fx_apply
     return 0
   }
 
-  _fx_line_hook() { _fx_apply }
+  _fx_line_hook() {
+    # Stock named-command and search minibuffers select "main" again
+    # and clear KEYS. Give the outer reader a distinct name for the same
+    # bindings so a nested read cannot look like an idle primary prompt.
+    if [[ $WIDGET == zle-line-init && $CONTEXT == start && $KEYMAP == main ]]; then
+      bindkey -A main _fx_primary && zle -K _fx_primary
+    fi
+    _fx_apply
+  }
+  # These two builtin widgets start another key reader without selecting
+  # a new map. Use the same bindings under the nested reader's "main"
+  # name for the duration of the call. Preserve custom keymaps.
+  _fx_nested_reader() {
+    local widget=$1
+    shift
+    if [[ $KEYMAP == _fx_primary ]]; then
+      zle "$widget" -K main -- "$@"
+    else
+      zle "$widget" -- "$@"
+    fi
+  }
+  _fx_describe_key() { _fx_nested_reader .describe-key-briefly "$@" }
+  _fx_read_command() { _fx_nested_reader .read-command "$@" }
+
   _fx_precmd() { _fx_report_cwd; _fx_send idle }
   _fx_preexec() { _fx_send busy }
 
@@ -141,6 +164,8 @@ if [[ ${FILEXPLORER_SYNC-} == 1 && -o interactive ]]; then
     chpwd_functions+=(_fx_report_cwd)
     precmd_functions+=(_fx_precmd)
     preexec_functions+=(_fx_preexec)
+    zle -N describe-key-briefly _fx_describe_key
+    zle -N read-command _fx_read_command
     zle -N zle-line-init _fx_line_hook
     zle -N zle-line-pre-redraw _fx_line_hook
     _fx_send ready 1
