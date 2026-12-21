@@ -59,17 +59,17 @@ object CreateJob : JobKind {
             .apply { if (passwordRef != null) put("passwordRef", passwordRef) }
     }
 
-    fun submit(spec: JSONObject): String = JobManager.submit(kind, "Create ${spec.getString("name")}", spec)
+    suspend fun submit(spec: JSONObject): String = JobManager.submit(kind, "Create ${spec.getString("name")}", spec)
 
     private class Item(val location: Location, val path: String, val entry: Entry)
 
     override suspend fun run(spec: JSONObject, ctx: JobContext) {
         val ref = spec.optString("passwordRef").takeIf { it.isNotEmpty() }
-        try {
-            create(spec, ctx, ref)
-        } finally {
-            if (ref != null) ArchivePasswords.forgetRef(ref)
-        }
+        create(spec, ctx, ref)
+    }
+
+    override fun onTerminal(spec: JSONObject) {
+        spec.optString("passwordRef").takeIf { it.isNotEmpty() }?.let(ArchivePasswords::forgetRef)
     }
 
     private suspend fun create(spec: JSONObject, ctx: JobContext, ref: String?) {
