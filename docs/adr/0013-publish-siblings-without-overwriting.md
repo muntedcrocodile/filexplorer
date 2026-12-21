@@ -139,15 +139,30 @@ the replacement completes. Backup cleanup follows the same rule in either case.
 
 Two SFTP profiles with the same trusted host-key fingerprint, username
 and normalised path identify an alias even when their host or port differs.
+WebDAV compares the normalised URL including the profile's base folder,
+so two different roots can still identify one resource.
 SMB and WebDAV profiles can reach the same server through different DNS
 names or IP addresses. The alias check cannot reliably detect those cases.
 
+B-16 covers the remaining local pathname race. Before descending, listing,
+publishing or removing an item, the job checks the relevant directory
+ancestors and the current item against its saved observations. Those checks
+do not pin every ancestor by descriptor. A writer can substitute a symlink
+between the last check and the subsequent pathname operation, redirecting
+that operation. Shared storage is not a privilege boundary.
+
 SAF and SFTP delete by path or document ID. A concurrent writer can replace
-an entry between the final observation and deletion. SFTP can also miss
+an entry between the final observation and deletion. For explicit deletes
+through ExternalStorageProvider, the confirmation records the local device
+and inode when accessible. On resume the job requires a fresh confirmation
+if that evidence is unavailable. Other SAF providers supply opaque IDs.
+SFTP can also miss
 a replacement made during suspension if its metadata matches. On SMB, the
-job checks the file index, type, size, timestamps and link count on the
+job checks the file index, type, size, full-resolution last-write and
+change timestamps, and link count on the
 opened deletion handle before setting delete disposition. A missing file
-index or a changed version keeps the source.
+index or a changed version keeps the source. Failed SMB stage cleanup uses
+the same handle check. A share connection failure cannot establish absence.
 
 ADR 0012 removed ADR 0009's separate observed-path mode. SFTP checks the path
 before opening and checks the resulting handle before payload I/O or truncation.
@@ -184,7 +199,10 @@ a missing lookup. Keep and report its recorded stage name without retrying.
 Each WebDAV backup name embeds a fresh random UUID recorded for that job
 and item before MOVE. The exact journalled name provides ownership evidence
 across a MOVE that changes the ETag. Recovery checks the original's type
-and size and the backup's current validator before an exclusive restore.
+and size and binds the exclusive restore to the checked backup validator.
+The publisher and recovery worker persist rollback intent before restoring.
+An interrupted rollback is reported with both names. A later lookup cannot
+prove a pending MOVE failed, so recovery never retries that rollback.
 If confirmation fails the job reports both names. A writer that knows and
 reuses the private name can still interfere with recovery.
 When the original is confirmed at its backup name and the destination is
@@ -192,11 +210,16 @@ empty, an exclusive move restores it. An ambiguous stage is left recorded for
 inspection. A legacy result without source observations never authorizes
 deletion.
 
-Before mutation the worker checks that indexed DONE outcomes have durable
-results and that delete results agree with the confirmed plan in reverse
+Before mutation the worker checks every indexed terminal outcome against
+the durable results, validates live destination folders across all roots,
+and checks that delete results agree with the confirmed plan in reverse
 order. An inconsistent checkpoint pauses the job as recovery uncertain.
 For SAF it verifies planned child membership against a complete parent
-listing. A tree grant alone cannot confirm membership in a specific folder.
+listing. After an interrupted child deletion, absence requires a complete
+listing of the surviving parent and a check of its ancestor chain.
+A tree grant alone cannot confirm membership in a specific folder.
+A resumed directory move processes the saved plan item by item so it
+cannot move a newly added subtree by renaming a live directory.
 
 For SAF the worker indexes one complete listing per parent and adds its own
 creations. A miss still requires createDocument to return a distinct ID and
@@ -209,6 +232,11 @@ this guarantee. The job reports “Source folder kept” even if a complete
 listing appears empty.
 
 For an explicit WebDAV folder delete the job journals the public path and
-exact random isolation name before MOVE. Recovery restores that sibling with
+exact random isolation name before MOVE. The last public PROPFIND must
+still match the checked modification time and ETag, including a weak ETag.
+Only a strong ETag can condition MOVE. Without one a concurrent writer
+can still replace the empty folder after that check and before isolation.
+If both paths appear absent on recovery, the MOVE may still be in flight.
+The worker reports both paths as uncertain. Recovery restores that sibling with
 Overwrite: F when the public name is free. If restoration is uncertain the
 job reports both paths. A matching prefix alone never establishes ownership.

@@ -28,11 +28,15 @@ internal open class TransferTestFs(private val root: Path) : FileSystem by JavaI
     private fun publisher(staged: Location) = SiblingPublisher(capabilities(requireNotNull(parent(staged))), ::stat,
         move = { e, name -> rename(e.location, name) }, remove = { delete(it.location) }, open = { openInput(it) })
     override fun publishNoReplace(staged: Location, newName: String) = publisher(staged).publish(staged, newName)
+    override fun restoreBackupExclusive(backup: Entry, name: String) {
+        publisher(backup.location).publish(backup.location, name, expected = backup)
+    }
     override fun replaceRecoverably(
         staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
-        verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
+        verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?,
+        beforeRollback: (() -> Unit)?, onCommitted: ((Entry) -> Unit)?,
     ) =
-        publisher(staged).replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, onCommitted)
+        publisher(staged).replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, beforeRollback, onCommitted)
     override fun writeWithReceipt(location: Location, write: (java.io.OutputStream) -> Unit) =
         super<FileSystem>.writeWithReceipt(location, write)
 }

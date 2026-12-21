@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.ops
 
+import com.hierynomus.mserref.NtStatus
+import com.hierynomus.mssmb2.SMB2MessageCommandCode
+import com.hierynomus.mssmb2.SMBApiException
 import dev.muntedcrocodile.filexplorer.archive.FakeJobContext
 import dev.muntedcrocodile.filexplorer.archive.JavaIoFileSystem
 import dev.muntedcrocodile.filexplorer.archive.TestEnv
@@ -23,6 +26,7 @@ import dev.muntedcrocodile.filexplorer.remote.Connection
 import dev.muntedcrocodile.filexplorer.remote.HttpAuth
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.RemoteStat
+import dev.muntedcrocodile.filexplorer.remote.SmbSession
 import dev.muntedcrocodile.filexplorer.remote.TrustedHostKey
 import dev.muntedcrocodile.filexplorer.remote.checkedSmbDeleteType
 import dev.muntedcrocodile.filexplorer.remote.deleteSmbEntry
@@ -76,6 +80,15 @@ class BackendTransferTest {
             assertFalse(remoteAliases(a, b) { if (it == "a") profile else other })
     }
 
+    @Test fun webDavAliasesCompareTheEffectiveResourceUrl() {
+        val first = Connection("a", Protocol.WEBDAV, "one", "server", username = "user", basePath = "/dav")
+        val other = first.copy(id = "b", basePath = "/dav/team")
+        val a = Location.Remote("a", "/team/report #1.txt")
+        val b = Location.Remote("b", "/dir/../report #1.txt")
+        assertTrue(remoteAliases(a, b) { if (it == "a") first else other })
+        assertFalse(remoteAliases(a, b.copy(path = a.path)) { if (it == "a") first else other })
+    }
+
     @Test fun trustedSftpKeyIdentifiesAnAliasAcrossHostAndPortChanges() {
         val a = Location.Remote("a", "/dir/../same")
         val b = Location.Remote("b", "/same")
@@ -89,12 +102,27 @@ class BackendTransferTest {
         assertFalse(alias(other.copy(hostKey = key.copy(fingerprint = "SHA256:other"))))
     }
 
+    @Test fun smbOnlyReportsMissingPathsOnAConnectedShare() {
+        fun error(status: NtStatus, connected: Boolean) = SmbSession.smbError("/file",
+            SMBApiException(status.value, SMB2MessageCommandCode.SMB2_CREATE, "fixture", null), connected).error
+        for (connected in listOf(true, false)) {
+            assertEquals(FsError.DISCONNECTED, error(NtStatus.STATUS_BAD_NETWORK_NAME, connected))
+            assertNotEquals(FsError.NOT_FOUND, error(NtStatus.STATUS_NOT_FOUND, connected))
+        }
+        val treeError = SMBApiException(NtStatus.STATUS_OBJECT_PATH_NOT_FOUND.value,
+            SMB2MessageCommandCode.SMB2_TREE_CONNECT, "fixture", null)
+        assertEquals(FsError.DISCONNECTED, SmbSession.smbError("/file", treeError).error)
+        assertEquals(FsError.DISCONNECTED, error(NtStatus.STATUS_OBJECT_PATH_NOT_FOUND, false))
+        assertEquals(FsError.NOT_FOUND, error(NtStatus.STATUS_OBJECT_PATH_NOT_FOUND, true))
+    }
+
     @Test fun smbHandleMustMatchIndexAndVersionBeforeDisposition() {
         val expected = Entry(Location.Remote("share", "/file"), "file", EntryType.FILE,
-            size = 5, modified = 10, changed = 20, inode = 30, links = 1)
+            size = 5, modified = 10, changed = 20, inode = 30, links = 1, smbWriteTime = 100001, smbChangeTime = 200001)
         val same = RemoteStat("/file", "file", EntryType.FILE, size = 5, modified = 10,
-            changed = 20, inode = 30, links = 1)
+            changed = 20, inode = 30, links = 1, smbWriteTime = 100001, smbChangeTime = 200001)
         for (actual in listOf(same, same.copy(inode = null), same.copy(inode = 31), same.copy(modified = 11),
+                same.copy(smbWriteTime = 100002), same.copy(smbChangeTime = 200002),
                 same.copy(changed = 21), same.copy(size = 4), same.copy(type = EntryType.DIRECTORY))) {
             var closed = false
             var deleted = false
@@ -108,6 +136,40 @@ class BackendTransferTest {
             if (actual != same) assertEquals(FsError.INVALID, (failure as FsException).error)
         }
         assertThrows(FsException::class.java) { checkedSmbDeleteType(expected.copy(inode = null), same.copy(inode = null)) }
+    }
+
+    @Test fun failedRemoteStageCleanupUsesTheObservedFileIndex() {
+        val dir = Location.Remote(root.fileName.toString(), "/dest")
+        val source = Files.writeString(root.resolve("source"), "abc")
+        var staged: Entry? = null
+        var observed: Entry? = null
+        var unchecked = false
+        FileSystems.register(object : FileSystem by JavaIoFileSystem {
+            override fun handles(location: Location) = location is Location.Remote && location.connectionId == dir.connectionId
+            override fun capabilities(location: Location) = Capabilities(write = true, publishNoReplace = true)
+            override fun child(dir: Location, name: String) = (dir as Location.Remote).copy(path = "/dest/$name")
+            override fun createFile(dir: Location, name: String): Location = child(dir, name).also {
+                staged = Entry(it, name, EntryType.FILE, size = 0, modified = 1, inode = 123, smbWriteTime = 10001)
+            }
+            override fun stat(location: Location) = when (location) {
+                dir -> Entry(dir, dir.name, EntryType.DIRECTORY)
+                staged?.location -> requireNotNull(staged)
+                else -> throw FsException(FsError.NOT_FOUND, "missing")
+            }
+            override fun writeWithReceipt(location: Location, write: (OutputStream) -> Unit): String? =
+                throw FsException(FsError.IO, "write failed")
+            override fun deleteObserved(expected: Entry) { observed = expected }
+            override fun delete(location: Location) { unchecked = true }
+        })
+        val spec = JSONObject().put("sources", JSONArray().put(source.loc().toJson())).put("dest", dir.toJson())
+            .put("move", true)
+        val job = FakeJobContext()
+        runBlocking { TransferJob.run(spec, job) }
+        assertEquals(ItemOutcome.FAILED, job.results.single().outcome)
+        assertFalse(unchecked)
+        assertEquals(123L, observed?.inode)
+        assertEquals(10001L, observed?.smbWriteTime)
+        assertTrue(Files.exists(source))
     }
 
     @Test fun localSyncIncludesTheFileAndParentAndPropagatesFailure() {
@@ -139,6 +201,8 @@ class BackendTransferTest {
 
     private inner class Provider : FileSystem by JavaIoFileSystem {
         var listings = 0
+        var complete = true
+        var forbiddenLookup: Location? = null
         var folderDeletes = 0
         var excluded: Location? = null
         val bytes = mutableMapOf<Location, ByteArray>()
@@ -146,10 +210,11 @@ class BackendTransferTest {
         override fun parent(location: Location) = if (location == dir) null else dir
         override fun list(dir: Location): Listing {
             listings++
-            return Listing(bytes.keys.filter { it != excluded }.map { stat(it) })
+            return Listing(bytes.keys.filter { it != excluded }.map { stat(it) }, complete = complete)
         }
         override fun child(dir: Location, name: String): Location = error("Unindexed provider lookup")
         override fun stat(location: Location): Entry {
+            check(location != forbiddenLookup) { "Queried missing document" }
             if (location == dir) return Entry(dir, "folder", EntryType.DIRECTORY)
             val data = bytes[location] ?: throw FsException(FsError.NOT_FOUND, "missing")
             return Entry(location, location.name, EntryType.FILE, data.size.toLong(), synthetic = setOf("deletable"))
@@ -172,6 +237,49 @@ class BackendTransferTest {
             bytes.remove(location)
         }
         override fun deleteObserved(expected: Entry) = super<FileSystem>.deleteObserved(expected)
+    }
+
+    @Test fun interruptedSafChildDeletionRequiresACompleteSurvivingParentListing() {
+        val provider = Provider()
+        val child = doc("child")
+        provider.bytes[child] = byteArrayOf(1)
+        FileSystems.register(provider)
+        val spec = runBlocking { Operations.prepareDelete(listOf(provider.stat(dir))) }
+        assertEquals(listOf("folder/", "folder/child"), Operations.deletePaths(spec))
+        provider.bytes.clear()
+        provider.forbiddenLookup = child
+        for (complete in listOf(false, true)) {
+            provider.complete = complete
+            val state = JSONObject().put("deleting", "1")
+            val job = FakeJobContext(recovered = true, state = state)
+            runBlocking { DeleteJob.run(spec, job) }
+            assertEquals(if (complete) ItemOutcome.DONE else ItemOutcome.FAILED, job.results.first().outcome)
+            assertEquals(if (complete) 1 else 0, provider.folderDeletes)
+        }
+    }
+
+    @Test fun externalDocumentDeleteUsesTheConfirmedLocalInodeOrRequiresReconfirmation() {
+        val id = root.fileName.toString()
+        val location = Location.Document("content://com.android.externalstorage.documents/tree/$id", "primary:$id")
+        val local = Location.Local("/storage/emulated/0/$id")
+        var inode: Long? = 1
+        val provider = object : FileSystem by JavaIoFileSystem {
+            override fun handles(location: Location) = location == local || location == Location.Document(
+                "content://com.android.externalstorage.documents/tree/$id", "primary:$id")
+            override fun stat(location: Location) = Entry(location, id, EntryType.FILE, 1, 2,
+                inode = if (location == local) inode else null, device = if (location == local) 42 else null)
+            override fun deleteObserved(expected: Entry) = error("Deleted an unconfirmed document")
+        }
+        FileSystems.register(provider)
+        for (original in listOf(1L, null)) {
+            inode = original
+            val spec = runBlocking { Operations.prepareDelete(listOf(provider.stat(location))) }
+            if (original != null) assertEquals(original, spec.getJSONArray("plan").getJSONObject(0).getLong("inode"))
+            inode = 2
+            val job = FakeJobContext(recovered = true)
+            runBlocking { DeleteJob.run(spec, job) }
+            assertEquals(ItemOutcome.FAILED, job.results.single().outcome)
+        }
     }
 
     @Test fun sameGrantDoesNotAuthorizeDeletingAChildOutsideThePlannedParent() {
@@ -261,7 +369,12 @@ class BackendTransferTest {
     @Test fun explicitWebDavCollectionDeleteWorksWithoutAnEtag() = collectionDelete(null)
     @Test fun explicitWebDavCollectionDeleteOmitsWeakValidators() = collectionDelete("W/\"weak\"")
 
-    private fun collectionDelete(tag: String?) {
+    @Test fun weakCollectionVersionChangeStopsBeforeIsolation() {
+        collectionDelete("W/\"current\"", expectedTag = "W/\"old\"")
+        collectionDelete("W/\"current\"", expectedModified = 123)
+    }
+
+    private fun collectionDelete(tag: String?, expectedTag: String? = tag, expectedModified: Long? = null) {
         val hidden = webDavIsolationName("folder")
         val profile = Connection("dav", Protocol.WEBDAV, "Test", "example.invalid")
         val moves = mutableListOf<okhttp3.Request>()
@@ -283,6 +396,13 @@ class BackendTransferTest {
                 .code(code).body((if (code == 207) resource else "").toResponseBody()).build()
         }.build()
         WebDavSession(profile, client, WebDavSession.baseUrl(profile), HttpAuth("", "", profile.host, 443)).use {
+            if (expectedTag != tag || expectedModified != null) {
+                assertThrows(FsException::class.java) {
+                    it.deleteObserved("/folder", EntryType.DIRECTORY, expectedTag, hidden, expectedModified)
+                }
+                assertEquals(listOf("PROPFIND"), methods)
+                return
+            }
             it.deleteObserved("/folder", EntryType.DIRECTORY, tag, hidden)
             it.restoreBackup("/$hidden", "/folder", EntryType.DIRECTORY)
         }

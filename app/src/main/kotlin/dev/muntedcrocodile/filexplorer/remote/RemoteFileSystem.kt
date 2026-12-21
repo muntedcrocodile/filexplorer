@@ -37,6 +37,7 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
         size = s.size, modified = s.modified, mode = s.mode, links = s.links, uid = s.uid, gid = s.gid,
         linkTarget = s.linkTarget, targetType = s.targetType, accessed = s.accessed, changed = s.changed,
         mimeType = s.mimeType, etag = s.etag, inode = s.inode,
+        smbWriteTime = s.smbWriteTime, smbChangeTime = s.smbChangeTime,
     )
 
     override fun list(dir: Location): Listing {
@@ -114,14 +115,21 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
         publisher(staged) { it.publish(staged, newName) }
 
     override fun publishNoReplace(staged: Location, newName: String, onCreated: (Entry) -> Unit) =
-        publisher(staged) { it.publish(staged, newName, onCreated) }
+        publisher(staged) { it.publish(staged, newName, onCreated = onCreated) }
+
+    override fun restoreBackupExclusive(backup: Entry, name: String) {
+        publisher(backup.location) { it.publish(backup.location, name, expected = backup) }
+    }
 
     override fun replaceRecoverably(
         staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
-        verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
+        verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?,
+        beforeRollback: (() -> Unit)?, onCommitted: ((Entry) -> Unit)?,
     ): Location {
         if (parent(expected.location) != parent(staged)) throw FsException(FsError.INVALID, "Replacement must be a sibling")
-        return publisher(staged) { it.replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, onCommitted) }
+        return publisher(staged) {
+            it.replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, beforeRollback, onCommitted)
+        }
     }
 
     override fun openAppend(location: Location): OutputStream {
@@ -152,7 +160,7 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
         val r = remote(location)
         if (expected.location != r || expected.type != EntryType.DIRECTORY)
             throw FsException(FsError.INVALID, "Expected the observed collection")
-        withWebDav(r) { it.deleteObserved(path(r), expected.type, expected.etag, isolationName) }
+        withWebDav(r) { it.deleteObserved(path(r), expected.type, expected.etag, isolationName, expected.modified) }
     }
 
     override fun isWebDav(location: Location.Remote) = pool.connection(location.connectionId).protocol == Protocol.WEBDAV

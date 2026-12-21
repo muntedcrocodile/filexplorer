@@ -85,6 +85,13 @@ class WebDavSession internal constructor(
             return b.build()
         }
 
+        internal fun resourceUrl(base: HttpUrl, path: String, collection: Boolean = false): HttpUrl {
+            val b = base.newBuilder()
+            RemotePaths.normalize(path).split('/').filter { it.isNotEmpty() }.forEach { b.addPathSegment(it) }
+            if (collection) b.addPathSegment("")
+            return b.build()
+        }
+
         /** The platform trust store, plus [caPem] (if given) trusted for this connection only. */
         fun trustManager(caPem: String): X509TrustManager {
             val system = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
@@ -152,12 +159,7 @@ class WebDavSession internal constructor(
 
     // ---- URLs and errors ----
 
-    fun url(path: String, collection: Boolean = false): HttpUrl {
-        val b = base.newBuilder()
-        RemotePaths.normalize(path).split('/').filter { it.isNotEmpty() }.forEach { b.addPathSegment(it) }
-        if (collection) b.addPathSegment("")
-        return b.build()
-    }
+    fun url(path: String, collection: Boolean = false): HttpUrl = resourceUrl(base, path, collection)
 
     private val basePath = RemotePaths.normalize(conn.basePath)
 
@@ -494,7 +496,9 @@ class WebDavSession internal constructor(
         else deleteFile(st, st.etag)
     }
 
-    internal fun deleteObserved(path: String, type: EntryType, etag: String?, isolationName: String? = null) {
+    internal fun deleteObserved(
+        path: String, type: EntryType, etag: String?, isolationName: String? = null, modified: Long? = null,
+    ) {
         if (type == EntryType.FILE) {
             // deleteBackup verifies the observation and binds it to DELETE with If-Match.
             deleteBackup(path, etag)
@@ -504,7 +508,7 @@ class WebDavSession internal constructor(
         // Explicit folder deletion relies on the two complete listings and exclusive MOVE.
         // Send the verified validator as an additional condition when it is strong.
         if (isolationName == null) throw FsException(FsError.INVALID, "Missing journalled isolation name")
-        deleteCollection(RemoteStat(path, RemotePaths.name(path), type, etag = etag), isolationName)
+        deleteCollection(RemoteStat(path, RemotePaths.name(path), type, etag = etag, modified = modified), isolationName)
     }
 
     override fun deleteBackup(path: String, etag: String?) {
@@ -546,7 +550,9 @@ class WebDavSession internal constructor(
         if (!isolationName.startsWith(prefix) || runCatching { UUID.fromString(suffix).toString() }.getOrNull() != suffix) {
             throw FsException(FsError.INVALID, "Invalid isolation name for $path")
         }
-        requireEmptyCollection(path, path)
+        val current = requireEmptyCollection(path, path)
+        if (original.etag != current.etag || original.modified != current.modified)
+            throw FsException(FsError.INVALID, "Folder changed before deletion: $path")
         val hidden = RemotePaths.join(parent, isolationName)
         try {
             transfer("MOVE", original, hidden)

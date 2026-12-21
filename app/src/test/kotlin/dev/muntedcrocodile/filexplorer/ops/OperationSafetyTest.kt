@@ -282,10 +282,11 @@ class OperationSafetyTest {
         FileSystems.register(object : TransferTestFs(root) {
             override fun replaceRecoverably(
                 staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
-                verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
+                verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?,
+                beforeRollback: (() -> Unit)?, onCommitted: ((Entry) -> Unit)?,
             ): Location {
                 assertEquals(backupName, job.state.getJSONObject("item0").getString("backup"))
-                super.replaceRecoverably(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, onCommitted)
+                super.replaceRecoverably(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, beforeRollback, onCommitted)
                 throw CancellationException()
             }
         })

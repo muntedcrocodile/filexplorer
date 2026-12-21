@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.jobs
 
+import dev.muntedcrocodile.filexplorer.archive.loc
 import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.FileSystems
+import dev.muntedcrocodile.filexplorer.ops.TransferJob
+import dev.muntedcrocodile.filexplorer.ops.TransferTestFs
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.FsError
@@ -177,6 +181,46 @@ class JobQueueTest {
             replacement.promoted()
             q.await(id, JobStatus.COMPLETED)
             assertEquals(replacement, stops.receive())
+        }
+    }
+
+    @Test fun foregroundTimeoutAfterCopyKeepsAnEditedSourceOnResume() = runBlocking {
+        withTimeout(30000) {
+            val root = temp.newFolder().toPath()
+            FileSystems.register(TransferTestFs(root))
+            val source = root.resolve("source").toFile().apply { writeText("before") }
+            val originalTime = source.lastModified()
+            val dest = java.nio.file.Files.createDirectory(root.resolve("dest"))
+            val spec = JSONObject().put("move", true).put("dest", dest.loc().toJson())
+                .put("sources", JSONArray().put(source.toPath().loc().toJson()))
+            val copied = CompletableDeferred<Unit>()
+            val q = queue(name = TransferJob.kind) { ctx ->
+                if (ctx.recovered) TransferJob.run(spec, ctx)
+                else TransferJob.run(spec, object : JobContext by ctx {
+                    override suspend fun checkpoint() {
+                        ctx.checkpoint()
+                        if (state.optJSONObject("outcomes")?.optString("0") == "DONE") {
+                            copied.complete(Unit)
+                            awaitCancellation()
+                        }
+                    }
+                })
+            }
+            val id = q.submit(TransferJob.kind, "Move", spec)
+            val session = starts.receive()
+            session.promoted()
+            copied.await()
+            session.unavailable("Timeout")
+            assertEquals("Timeout", q.await(id, JobStatus.PAUSED).current)
+            assertEquals(ItemOutcome.DONE, disk(id).snapshot.results.single().outcome)
+            source.writeText("edited")
+            assertTrue(source.setLastModified(originalTime))
+            q.resume(id)
+            starts.receive().promoted()
+            val result = q.await(id, JobStatus.COMPLETED_WITH_ISSUES)
+            assertEquals(ItemOutcome.FAILED, result.results.last().outcome)
+            assertEquals("edited", source.readText())
+            assertEquals("before", dest.resolve("source").toFile().readText())
         }
     }
 

@@ -30,6 +30,9 @@ data class RemoteStat(
     val mimeType: String? = null,
     /** SMB file index, scoped to the connected volume. */
     val inode: Long? = null,
+    /** Raw SMB FILETIME values (100 ns ticks). Epoch milliseconds lose version changes. */
+    val smbWriteTime: Long? = null,
+    val smbChangeTime: Long? = null,
 )
 
 /**
