@@ -5,6 +5,7 @@ import com.hierynomus.msdtyp.AccessMask
 import com.hierynomus.msdtyp.FileTime
 import com.hierynomus.mserref.NtStatus
 import com.hierynomus.msfscc.FileAttributes
+import com.hierynomus.msfscc.fileinformation.FileAllInformation
 import com.hierynomus.msfscc.fileinformation.FileBasicInformation
 import com.hierynomus.mssmb2.SMB2CreateDisposition
 import com.hierynomus.mssmb2.SMB2CreateOptions
@@ -20,6 +21,7 @@ import com.hierynomus.smbj.session.Session
 import com.hierynomus.smbj.share.DiskShare
 import com.hierynomus.smbj.share.File as SmbFile
 import dev.muntedcrocodile.filexplorer.fs.Capabilities
+import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
@@ -159,6 +161,7 @@ class SmbSession private constructor(
                 type = smbType(it.fileAttributes, dir),
                 size = if (dir) null else it.endOfFile,
                 modified = millis(it.lastWriteTime), accessed = millis(it.lastAccessTime), changed = millis(it.changeTime),
+                fileIndex = it.fileId.takeUnless { id -> id == 0L },
             )
         }
     }
@@ -167,13 +170,18 @@ class SmbSession private constructor(
         val info = share.open(smbPath(path), EnumSet.of(AccessMask.FILE_READ_ATTRIBUTES), null,
             SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN, EnumSet.of(SMB2CreateOptions.FILE_OPEN_REPARSE_POINT))
             .use { it.fileInformation }
+        fileStat(path, info)
+    }
+
+    private fun fileStat(path: String, info: FileAllInformation): RemoteStat {
         val dir = info.standardInformation.isDirectory
-        RemoteStat(
+        return RemoteStat(
             path = path, name = if (path == "/") "/" else RemotePaths.name(path),
             type = smbType(info.basicInformation.fileAttributes, dir),
             size = if (dir) null else info.standardInformation.endOfFile,
             modified = millis(info.basicInformation.lastWriteTime), accessed = millis(info.basicInformation.lastAccessTime),
             changed = millis(info.basicInformation.changeTime), links = info.standardInformation.numberOfLinks,
+            fileIndex = info.internalInformation?.indexNumber?.takeUnless { it == 0L },
         )
     }
 
@@ -259,13 +267,25 @@ class SmbSession private constructor(
 
     override fun validateComponent(name: String) = validateSmbName(name)
 
-    override fun deleteBackup(path: String, etag: String?) = run(path) {
-        openFile(path, EnumSet.of(AccessMask.DELETE, AccessMask.FILE_READ_ATTRIBUTES), SMB2CreateDisposition.FILE_OPEN)
-            .use { file ->
-                val info = file.fileInformation
-                requireSmbRegular(smbType(info.basicInformation.fileAttributes, info.standardInformation.isDirectory))
-                file.deleteOnClose()
-            }
+    override fun deleteBackup(path: String, expected: Entry) {
+        deleteFileVersion(path, RemoteStat(path, expected.name, expected.type, size = expected.size,
+            modified = expected.modified, changed = expected.changed, fileIndex = expected.inode))
+    }
+
+    /**
+     * SMB reports no validator, so [etag] adds nothing. The regular-file check still runs on
+     * a handle that denies competing writers, renames and deletes until delete-on-close.
+     */
+    override fun deleteBackup(path: String, etag: String?) = deleteFileVersion(path, null)
+
+    private fun deleteFileVersion(path: String, expected: RemoteStat?) = run(path) {
+        deleteSmbBackup(path, expected,
+            open = { access, sharing, options ->
+                share.openFile(smbPath(path), access, null, sharing, SMB2CreateDisposition.FILE_OPEN, options)
+            },
+            stat = { fileStat(path, it.fileInformation) },
+            markDeleted = { it.deleteOnClose() },
+        )
     }
 
     override fun rename(from: String, to: String) = run(from) {
@@ -293,7 +313,7 @@ class SmbSession private constructor(
             openOutput(temp, append = false).use(write)
             if (original != null && original != stat(path)) throw FsException(FsError.IO, "File changed during save")
         } catch (e: Throwable) {
-            runCatching { deleteBackup(temp, null) }.onFailure { e.addSuppressed(it) }
+            runCatching { deleteFileVersion(temp, stat(temp)) }.onFailure { e.addSuppressed(it) }
             throw e
         }
         run(path) { renameEntry(temp, path, replace = original != null) }
@@ -338,6 +358,32 @@ internal fun validateSmbName(name: String) {
     if (name.length > 255 || name.any { it.isISOControl() || it in "\\:\"<>|?*" } || name.last() in ". " ||
         reservedDevice.matches(name.substringBefore('.').trimEnd(' '))) {
         throw FsException(FsError.INVALID, "Invalid Windows file name")
+    }
+}
+
+/**
+ * Deny competing writes and renames from the final version check through delete-on-close.
+ * A null [expected] skips only the version comparison, for callers that recorded no version.
+ */
+internal fun <T : AutoCloseable> deleteSmbBackup(
+    path: String,
+    expected: RemoteStat?,
+    open: (Set<AccessMask>, Set<SMB2ShareAccess>, Set<SMB2CreateOptions>) -> T,
+    stat: (T) -> RemoteStat,
+    markDeleted: (T) -> Unit,
+) {
+    expected?.let { requireSmbRegular(it.type) }
+    open(EnumSet.of(AccessMask.DELETE, AccessMask.FILE_READ_ATTRIBUTES),
+        EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ),
+        EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE, SMB2CreateOptions.FILE_OPEN_REPARSE_POINT)).use { handle ->
+        val actual = stat(handle)
+        requireSmbRegular(actual.type)
+        if (expected != null && (expected.size == null || expected.modified == null || expected.size != actual.size ||
+            expected.modified != actual.modified || expected.changed != actual.changed ||
+            expected.fileIndex != actual.fileIndex)) {
+            throw FsException(FsError.IO, "SMB backup changed or could not be verified: $path")
+        }
+        markDeleted(handle)
     }
 }
 
