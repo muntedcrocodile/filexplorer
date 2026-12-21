@@ -38,6 +38,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import dev.muntedcrocodile.filexplorer.NotificationPermission
 import kotlinx.coroutines.flow.filterNotNull
 
 private val Bg = Color(TerminalTheme.BG)
@@ -120,10 +124,13 @@ private fun Banner(text: String, color: Color, action: String? = null, onAction:
 private fun RequestNotificationPermissionOnce() {
     val context = LocalContext.current
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
-    LaunchedEffect(Unit) {
-        if (context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            if (!dev.muntedcrocodile.filexplorer.NotificationPermission.claim(context)) return@LaunchedEffect
-            try { launcher.launch(Manifest.permission.POST_NOTIFICATIONS) } catch (_: IllegalStateException) {}
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            val permission = Manifest.permission.POST_NOTIFICATIONS
+            if (context.checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
+                NotificationPermission.request(context) { launcher.launch(permission) }
+            }
         }
     }
 }

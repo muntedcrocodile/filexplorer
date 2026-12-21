@@ -2,7 +2,14 @@
 package dev.muntedcrocodile.filexplorer.jobs
 
 import android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-import dev.muntedcrocodile.filexplorer.NotificationPermission
+import dev.muntedcrocodile.filexplorer.NotificationPrompt
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
@@ -54,12 +61,66 @@ class JobServiceAdapterTest {
         assertEquals(null, adapter.running)
     }
 
-    @Test fun jobsAndTerminalShareOnePersistedPromptInEitherOrder() {
+    @Test fun cancellingReservationLetsTheOtherSurfaceDispatchAndPersist() = runBlocking {
+        withTimeout(30000) {
+            val prompt = NotificationPrompt()
+            val reserved = CompletableDeferred<Unit>()
+            val events = mutableListOf<String>()
+            val first = launch {
+                prompt.request(read = {
+                    reserved.complete(Unit)
+                    awaitCancellation()
+                }, persist = { events.add("lost prompt") }) { events.add("ineligible") }
+            }
+            reserved.await()
+            val second = launch(start = CoroutineStart.UNDISPATCHED) {
+                prompt.request({ false }, { events.add("persisted") }) { events.add("launched") }
+            }
+            assertTrue(events.isEmpty())
+            first.cancelAndJoin()
+            second.join()
+            assertEquals(listOf("launched", "persisted"), events)
+        }
+    }
+
+    @Test fun failedDispatchIsRetryableAndSuccessSurvivesRestart() = runBlocking {
+        val prompt = NotificationPrompt()
         var persisted = false
-        fun claim() = NotificationPermission.claim({ persisted }, { persisted = true; true })
-        assertFalse(NotificationPermission.claim({ false }, { false }))
-        assertTrue(claim())
-        assertFalse(claim())
-        assertFalse(NotificationPermission.claim({ persisted }, { error("Already asked") }))
+        var launches = 0
+        prompt.request({ false }, { persisted = true }) { throw IllegalStateException("unregistered") }
+        assertFalse(persisted)
+        prompt.request({ false }, { persisted = true }) {
+            assertFalse(persisted)
+            launches++
+        }
+        assertTrue(persisted)
+        prompt.request({ false }, { throw AssertionError("duplicate") }) { launches++ }
+        var guidance = false
+        NotificationPrompt().request({ persisted }, { throw AssertionError("duplicate") }, { guidance = true }) {
+            launches++
+        }
+        assertTrue(guidance)
+        assertEquals(1, launches)
+    }
+
+    @Test fun losingLifecycleAfterDispatchStillPersistsCompletion() = runBlocking {
+        withTimeout(30000) {
+            val prompt = NotificationPrompt()
+            val saving = CompletableDeferred<Unit>()
+            val allowSave = CompletableDeferred<Unit>()
+            var persisted = false
+            val first = launch {
+                prompt.request({ false }, {
+                    saving.complete(Unit)
+                    allowSave.await()
+                    persisted = true
+                }) {}
+            }
+            saving.await()
+            first.cancel()
+            allowSave.complete(Unit)
+            first.join()
+            assertTrue(persisted)
+        }
     }
 }
