@@ -204,23 +204,25 @@ class RemoteLifetimeTest {
     }
 
     @Test fun invalidateAndIdleReaperRespectExclusiveBorrowers() {
-        val pool = SessionPool({ conn }, creds, idleMillis = 0, opener = { session() })
-        lateinit var first: ProtocolSession
-        val stream = pool.input(root, false) { first = it; "data".byteInputStream() }
-        pool.invalidate(conn.id)
-        val second = pool.use(root) { it }
-        assertNotSame(first, second)
-        assertTrue(first.alive)
-        stream.close()
-        assertFalse(first.alive)
-        pool.use(root) {
-            assertSame(second, it)
+        val pool = SessionPool({ conn }, creds, idleMillis = 0, scheduleReaper = false, opener = { session() })
+        try {
+            lateinit var first: ProtocolSession
+            lateinit var second: ProtocolSession
+            pool.input(root, false) { first = it; "data".byteInputStream() }.use {
+                pool.invalidate(conn.id)
+                second = pool.use(root) { it }
+                assertNotSame(first, second)
+                assertTrue(first.alive)
+            }
+            assertFalse(first.alive)
+            pool.use(root) {
+                assertSame(second, it)
+                pool.closeIdle()
+                assertTrue(it.alive)
+            }
             pool.closeIdle()
-            assertTrue(it.alive)
-        }
-        pool.closeIdle()
-        assertFalse(second.alive)
-        pool.shutdown()
+            assertFalse(second.alive)
+        } finally { pool.shutdown() }
     }
 
     @Test fun connectionInvalidatedDuringOpenIsDisposedAndNeverPublished() {

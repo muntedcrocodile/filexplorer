@@ -22,6 +22,7 @@ class SessionPool(
     private val lookup: (String) -> Connection?,
     private val credentials: RemoteCredentials,
     private val idleMillis: Long = 3 * 60_000L,
+    scheduleReaper: Boolean = true,
     private val opener: ((Connection) -> ProtocolSession)? = null,
 ) {
     private class Slot(val connection: Connection, val session: ProtocolSession) {
@@ -37,7 +38,7 @@ class SessionPool(
 
     init {
         val period = (idleMillis / 4).coerceIn(1_000, 30_000)
-        reaper.scheduleWithFixedDelay({ closeIdle() }, period, period, TimeUnit.MILLISECONDS)
+        if (scheduleReaper) reaper.scheduleWithFixedDelay({ closeIdle() }, period, period, TimeUnit.MILLISECONDS)
     }
 
     fun connection(id: String): Connection =
