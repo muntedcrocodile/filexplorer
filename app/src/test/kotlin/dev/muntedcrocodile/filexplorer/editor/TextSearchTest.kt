@@ -70,6 +70,23 @@ class TextSearchTest {
         assertEquals(0, r.count)
     }
 
+    @Test fun optionalGroupsWithNoOutputStillObserveTemplateLimitsAndCancellation() {
+        val query = SearchQuery("(x)?a", regex = true)
+        val optional = "$1".repeat(30_000)
+        org.junit.Assert.assertThrows(SearchPatternException::class.java) {
+            TextSearch.replaceAll("a", query, optional + optional)
+        }
+        org.junit.Assert.assertThrows(SearchTimeoutException::class.java) {
+            TextSearch.replaceAll("a", query, optional, timeoutMs = 0)
+        }
+        var checks = 0
+        org.junit.Assert.assertThrows(java.util.concurrent.CancellationException::class.java) {
+            TextSearch.replaceAll("a", query, optional) {
+                if (++checks == 2) throw java.util.concurrent.CancellationException()
+            }
+        }
+    }
+
     @Test fun matchNavigationHelpers() {
         val r = TextSearch.findAll("ab ab ab", SearchQuery("ab"))
         assertEquals(3, r.count)

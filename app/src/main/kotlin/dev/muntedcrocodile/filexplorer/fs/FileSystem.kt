@@ -3,7 +3,11 @@ package dev.muntedcrocodile.filexplorer.fs
 
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+
+/** Readers exist only during the callback, on the session performing the moves. */
+typealias PublicationVerifier = (location: Location, open: () -> InputStream) -> Unit
 
 enum class EntryType(val glyph: Char) {
     DIRECTORY('d'), FILE('-'), SYMLINK('l'), FIFO('p'), SOCKET('s'), CHAR_DEVICE('c'), BLOCK_DEVICE('b'), OTHER('?')
@@ -39,6 +43,8 @@ data class Entry(
     val changed: Long? = null,
     val mimeType: String? = null,
     val synthetic: Set<String> = emptySet(),
+    /** Opaque server validator, including quotes and any weak prefix. */
+    val etag: String? = null,
 ) {
     val isDirectory get() = type == EntryType.DIRECTORY || (type == EntryType.SYMLINK && targetType == EntryType.DIRECTORY)
     val isHidden get() = name.startsWith(".")
@@ -70,6 +76,14 @@ data class Capabilities(
     val localShell: Boolean = false,
     /** Why a capability is limited, shown to the user. */
     val note: String? = null,
+    /** Can publish a staged regular file without overwriting another entry. */
+    val publishNoReplace: Boolean = false,
+    /** Can retain a recoverable backup during replacement. Does not imply atomicity. */
+    val recoverableReplace: Boolean = false,
+    /** A new destination may be visible before all staged bytes have been copied. */
+    val publishByCopy: Boolean = false,
+    /** The backend itself refuses to delete a directory containing any children. */
+    val emptyOnlyDelete: Boolean = false,
 )
 
 enum class FsError { NOT_FOUND, ACCESS_DENIED, EXISTS, NOT_EMPTY, NOT_DIRECTORY, IS_DIRECTORY, UNSUPPORTED, INVALID, DISCONNECTED, CANCELLED, AUTH, IO }
@@ -96,16 +110,81 @@ interface FileSystem {
     fun openInput(location: Location, offset: Long = 0): InputStream
     /** Creates or truncates the file and returns a stream writing it. */
     fun openOutput(location: Location): OutputStream
+    /**
+     * Writes only to an exclusive, job-owned staging name. Never pass a final destination.
+     * WebDAV requires an unused address and creates it conditionally. For other backends
+     * supply the stage already created with [createFile]. A failed writer can leave partial
+     * staging data. Verify the stage before [publishNoReplace] or [replaceRecoverably].
+     * Returns the successful write response ETag when available.
+     */
+    fun writeWithReceipt(location: Location, write: (OutputStream) -> Unit): String? {
+        openOutput(location).use(write)
+        return null
+    }
     /** Opens an existing file for appending (resume support); default unsupported. */
     fun openAppend(location: Location): OutputStream = throw FsException(FsError.UNSUPPORTED, "Append not supported")
 
     fun createDirectory(dir: Location, name: String): Location
     fun createFile(dir: Location, name: String): Location
-    /** Deletes a file, link, or EMPTY directory. Never recursive. */
+    /**
+     * Requests deletion of a file, link or empty directory. When [Capabilities.emptyOnlyDelete]
+     * is false, SAF and WebDAV rely on listings. A recursive delete removes members
+     * hidden from those listings. SAF can also delete a child created after the last
+     * listing. Keep source folders during copy-move on these backends.
+     */
     fun delete(location: Location)
+    /** WebDAV callers can journal the exact sibling name before isolating a collection. */
+    fun delete(location: Location, isolationName: String?) = delete(location)
+    /**
+     * Ordinary local rename and native move on FUSE may reserve a destination before
+     * renaming. A writer replacing the reservation after the last check is overwritten.
+     * Use [publishNoReplace] to install a stage.
+     */
     fun rename(location: Location, newName: String): Location
     /** Same-backend move; returns null when this backend cannot move directly (caller copies). */
     fun move(location: Location, newParent: Location, newName: String): Location? = null
+
+    /**
+     * Publishes a closed, verified, caller-owned sibling under [newName], consuming [staged]
+     * on success. Never replaces an occupied name. Check [Capabilities.publishNoReplace]
+     * on the parent first. A provider may have to copy into a newly created document, so
+     * publication need not be atomic. Journal the final name before calling, especially when
+     * [Capabilities.publishByCopy] is true. On ambiguous failure reconcile both names before retry.
+     */
+    fun publishNoReplace(staged: Location, newName: String): Location =
+        throw FsException(FsError.UNSUPPORTED, "Exclusive publication unavailable")
+
+    /** For a visible copy, record the new identity before writing. Other modes report the completed entry. */
+    fun publishNoReplace(staged: Location, newName: String, onCreated: (Entry) -> Unit): Location =
+        publishNoReplace(staged, newName).also { onCreated(stat(it)) }
+
+    /**
+     * Publishes a verified sibling in place of the exact [expected] entry approved for
+     * replacement. Persist a unique [backupName] before calling for crash recovery. The
+     * original moves there first and is restored without overwrite if publication fails.
+     * A failure can leave the backup or a committed destination. Reconcile all three names,
+     * never blindly retry, delete or truncate. This is neither atomic nor proof of durability.
+     *
+     * [verifyOriginal] runs against the moved backup before publication. Throwing
+     * rejects the replacement and attempts the same no-overwrite rollback.
+     * Pass [expectedStage] from verification to reject drift before either move.
+     * [verifyPublished] and [onCommitted] must succeed before backup cleanup.
+     * Use only the supplied openers for verification. Do not retain them.
+     *
+     * On remote backends this checks all reported metadata at the chosen address
+     * (ADR 0012). Use unique random, job-owned staging and backup names. Path-based
+     * cleanup can race another writer to those names. This is not a privilege
+     * boundary because that writer could already remove entries in this directory.
+     */
+    fun replaceRecoverably(
+        staged: Location,
+        expected: Entry,
+        backupName: String = ".fx-backup-${UUID.randomUUID()}",
+        expectedStage: Entry? = null,
+        verifyOriginal: PublicationVerifier? = null,
+        verifyPublished: PublicationVerifier? = null,
+        onCommitted: ((Entry) -> Unit)? = null,
+    ): Location = throw FsException(FsError.UNSUPPORTED, "Recoverable replacement unavailable")
 
     fun setModified(location: Location, millis: Long): Boolean = false
     fun setMode(location: Location, mode: Int): Unit = throw FsException(FsError.UNSUPPORTED, "chmod is not supported here")
@@ -143,4 +222,148 @@ object FileSystems {
 
     fun of(location: Location): FileSystem = backends.firstOrNull { it.handles(location) }
         ?: throw FsException(FsError.UNSUPPORTED, "No backend for ${location.display}")
+}
+
+/** All moves, including restoration, must use a backend no-overwrite operation. */
+internal class SiblingPublisher(
+    private val caps: Capabilities,
+    private val stat: (Location) -> Entry,
+    private val move: (Entry, String) -> Location,
+    private val remove: (Entry) -> Unit,
+    private val preflight: (Entry) -> Unit = {},
+    private val validateComponent: (String) -> Unit = ::validateName,
+    private val moveChangesValidators: Boolean = false,
+    private val install: ((Entry, String) -> Installed)? = null,
+    open: (Location) -> InputStream = { error("No verification reader") },
+    private val openExpected: (Entry) -> InputStream = { open(it.location) },
+    private val restore: (Location, String, EntryType) -> Unit = { backup, name, _ -> move(stat(backup), name) },
+) {
+    /** A verified exclusive copy has a new identity. A rename preserves the stage identity. */
+    data class Installed(val location: Location, val copyReceipt: Entry? = null)
+
+    private fun installStage(stage: Entry, name: String) =
+        install?.invoke(stage, name) ?: Installed(move(stage, name))
+
+    private fun supported(e: Entry) {
+        validateComponent(e.name)
+        if (e.type != EntryType.FILE && !(e.type == EntryType.SYMLINK && caps.symlink)) {
+            throw FsException(FsError.UNSUPPORTED, "Cannot publish this type of entry here")
+        }
+        preflight(e)
+    }
+
+    private fun requireVersion(expected: Entry, actual: Entry, moved: Boolean = false) {
+        // Rename can change ctime and the name. Reads can change atime.
+        val checkValidators = !moved || !moveChangesValidators
+        if ((!moved && (expected.location != actual.location || expected.name != actual.name ||
+                expected.changed != actual.changed)) ||
+            expected.type != actual.type || expected.device != actual.device || expected.inode != actual.inode ||
+            expected.size != actual.size ||
+            (checkValidators && (expected.modified != actual.modified || expected.etag != actual.etag)) ||
+            expected.mode != actual.mode || expected.uid != actual.uid || expected.gid != actual.gid ||
+            (expected.links != null && expected.links != actual.links) || expected.linkTarget != actual.linkTarget) {
+            throw FsException(FsError.EXISTS, "Entry changed: ${expected.name}")
+        }
+    }
+
+    fun publish(staged: Location, name: String, onCreated: ((Entry) -> Unit)? = null): Location {
+        validateComponent(name)
+        validateComponent(staged.name)
+        if (!caps.publishNoReplace) throw FsException(FsError.UNSUPPORTED, "Safe publication is unavailable here")
+        val incoming = stat(staged)
+        supported(incoming)
+        if (incoming.name == name) throw FsException(FsError.EXISTS, "Already exists: $name")
+        val installed = installStage(incoming, name)
+        if (onCreated != null) {
+            try {
+                val receipt = stat(installed.location)
+                if (receipt.location != installed.location || receipt.name != name) {
+                    throw FsException(FsError.IO, "Unexpected receipt for $name")
+                }
+                if (installed.copyReceipt != null) requireVersion(installed.copyReceipt, receipt)
+                else requireVersion(incoming, receipt, moved = true)
+                onCreated(receipt)
+            } catch (failure: Exception) {
+                throw FsException(FsError.IO, "Ambiguous publication. Check $name and stage ${incoming.name}", failure)
+            }
+        }
+        return installed.location
+    }
+
+    fun replace(
+        staged: Location, expected: Entry, backupName: String, expectedStage: Entry? = null,
+        verifyOriginal: PublicationVerifier? = null, verifyPublished: PublicationVerifier? = null,
+        onCommitted: ((Entry) -> Unit)? = null,
+    ): Location {
+        validateComponent(staged.name)
+        validateComponent(backupName)
+        if (!caps.publishNoReplace || !caps.recoverableReplace) {
+            throw FsException(FsError.UNSUPPORTED, "Cannot preserve the original here")
+        }
+        supported(expected)
+        val incoming = stat(staged)
+        expectedStage?.let { requireVersion(it, incoming) }
+        supported(incoming)
+        if (moveChangesValidators && (incoming.size == null || expected.size == null)) {
+            throw FsException(FsError.UNSUPPORTED, "Cannot verify moved files without their sizes")
+        }
+        if (incoming.location == expected.location || setOf(incoming.name, expected.name, backupName).size != 3) {
+            throw FsException(FsError.INVALID, "Staging, destination and backup must be distinct")
+        }
+        val approved = stat(expected.location)
+        requireVersion(expected, approved)
+        val backup = try {
+            move(approved, backupName)
+        } catch (failure: FsException) {
+            throw FsException(failure.error, "Backup not confirmed. Check ${expected.name} and $backupName", failure)
+        }
+        val original: Entry
+        val installed: Installed
+        try {
+            original = stat(backup)
+            requireVersion(approved, original, moved = true)
+            supported(original)
+            verifyOriginal?.invoke(backup) { openExpected(original) }
+            requireVersion(expectedStage ?: incoming, stat(staged))
+            installed = installStage(incoming, expected.name)
+        } catch (failure: Throwable) {
+            try {
+                // The successful exclusive move is the namespace receipt. In particular,
+                // never demand the pre-MOVE validator again to put a WebDAV backup back.
+                restore(backup, expected.name, approved.type)
+            } catch (restore: Throwable) {
+                failure.addSuppressed(restore)
+                throw FsException(FsError.IO, "Restoration incomplete. Check ${expected.name} and backup $backupName", failure)
+            }
+            throw failure
+        }
+        val result = installed.location
+        val published: Entry
+        try {
+            published = stat(result)
+            if (installed.copyReceipt != null) requireVersion(installed.copyReceipt, published)
+            else requireVersion(incoming, published, moved = true)
+            verifyPublished?.invoke(result) { openExpected(published) }
+            if (verifyPublished != null) requireVersion(published, stat(result))
+        } catch (failure: Throwable) {
+            throw FsException(FsError.IO, "Could not verify ${expected.name}. Check backup $backupName", failure)
+        }
+        try {
+            onCommitted?.invoke(published)
+        } catch (failure: Throwable) {
+            throw FsException(FsError.IO, "Verified ${expected.name}, but completion could not be recorded. Check backup $backupName", failure)
+        }
+        try {
+            requireVersion(published, stat(result))
+        } catch (failure: Throwable) {
+            throw FsException(FsError.IO, "Ambiguous replacement. Check ${expected.name} and backup $backupName", failure)
+        }
+        try {
+            requireVersion(original, stat(backup))
+            remove(original)
+        } catch (failure: Throwable) {
+            throw FsException(FsError.IO, "Verified ${expected.name}, but cleanup failed. Check backup $backupName", failure)
+        }
+        return result
+    }
 }

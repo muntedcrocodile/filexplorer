@@ -3,6 +3,8 @@ package dev.muntedcrocodile.filexplorer.editor
 
 import android.content.Context
 import android.widget.Toast
+import android.os.Environment
+import java.util.UUID
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -23,8 +25,11 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -49,14 +54,36 @@ private sealed interface Loading {
  * Android back and the close button both go through the unsaved-changes prompt.
  */
 @Composable
-fun EditorScreen(location: Location, onClose: () -> Unit) {
+fun EditorScreen(location: Location, onClose: () -> Unit) = EditorHost(location, null, onClose)
+
+@Composable
+private fun EditorHost(location: Location, selected: Draft?, onClose: () -> Unit) {
     val context = LocalContext.current
     val editLimit = remember { EditorSettings.editLimit(context) }
     var state by remember(location) { mutableStateOf<Loading>(Loading.Busy) }
-    LaunchedEffect(location) {
-        state = openLocation(context, location, editLimit)
+    var recovery by remember(location) { mutableStateOf(selected) }
+    var recoveryNotice by remember(location) { mutableStateOf<String?>(null) }
+    LaunchedEffect(location, recovery) {
+        recoveryNotice = withContext(Dispatchers.IO) {
+            val journal = SaveJournal.of(context)
+            if (recovery != null || !journal.pending(location)) null else try {
+                journal.reconcile(FileSystems.of(location), location)
+            } catch (e: Exception) {
+                "Could not resolve an interrupted save. ${e.message}"
+            }
+        }
+        val draft = recovery
+        state = if (draft == null) openLocation(context, location, editLimit) else withContext(Dispatchers.IO) {
+            DraftStore.of(context).recover(draft.key)?.let { Loading.Ready(it) }
+                ?: Loading.Failed("The unsaved changes are missing, damaged or too large to edit safely.", null)
+        }
     }
     Column(Modifier.fillMaxSize().background(Fx.bg).windowInsetsPadding(WindowInsets.safeDrawing)) {
+        recoveryNotice?.let {
+            // Show the recovery result before the editor can present its draft prompt.
+            MessageDialog("Save recovery", it) { recoveryNotice = null }
+            return@Column
+        }
         when (val s = state) {
             Loading.Busy -> {
                 BackHandler(onBack = onClose)
@@ -68,33 +95,90 @@ fun EditorScreen(location: Location, onClose: () -> Unit) {
                 BackHandler(onBack = onClose)
                 EditorTopBar(location.name, location.display, onClose)
                 CenterNote(s.message, Fx.danger) {
-                    if (s.draft != null) {
+                    if (recovery != null) {
+                        ExportDraft(recovery!!)
+                    } else if (s.draft != null) {
                         Text(
                             "Unsaved changes from ${formatTime(s.draft.savedAt)} are kept for this file.",
                             color = Fx.muted, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 12.dp),
                         )
                         TextButton(onClick = {
-                            val text = DraftStore.of(context).text(s.draft)
-                            state = if (text == null) Loading.Failed("The unsaved changes are damaged and can't be opened.", null)
-                            else Loading.Ready(Opened.Text(location, text, s.draft.encoding, TextCodec.newlines(text), s.draft.baseline ?: Baseline(-1, null, ""), recovered = true))
+                            state = Loading.Busy
+                            recovery = s.draft
                         }) { Text("Open unsaved changes", color = Fx.focus) }
                     }
                 }
             }
             is Loading.Ready -> when (val o = s.opened) {
-                is Opened.Binary -> HexViewer(location, o.size, onClose)
-                is Opened.LargeText -> LargeTextViewer(location, o.size, o.encoding, editLimit, onClose)
-                is Opened.Text, is Opened.UnknownEncoding -> TextEditor(o, editLimit, onClose, onReplaced = { state = Loading.Ready(it) })
+                is Opened.Binary -> HexViewer(o.location, o.size, onClose)
+                is Opened.LargeText -> LargeTextViewer(o.location, o.size, o.encoding, editLimit, onClose)
+                is Opened.Text, is Opened.UnknownEncoding -> key(o.location) {
+                    TextEditor(o, editLimit, onClose, onReplaced = { state = Loading.Ready(it) })
+                }
             }
         }
     }
+}
+
+/** Prefer a sibling wherever exclusive publication is available. The user sees the
+ * actual directory before accepting a copy, including the offline Downloads fallback. */
+internal fun copyDirectory(location: Location): Location {
+    try {
+        val fs = FileSystems.of(location)
+        val parent = fs.parent(location)
+        if (parent != null && fs.capabilities(parent).publishNoReplace) return parent
+    } catch (_: FsException) {
+        // Recovery must remain available when the original provider is disconnected.
+    }
+    return Location.Local(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).absolutePath)
+}
+
+@Composable
+private fun ExportDraft(draft: Draft) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val name = remember(draft) { "Recovered-${UUID.randomUUID()}.txt" }
+    var parent by remember(draft) { mutableStateOf<Location?>(null) }
+    var running by remember { mutableStateOf(false) }
+    var result by remember { mutableStateOf<String?>(null) }
+    TextButton(enabled = !running, onClick = {
+        running = true
+        scope.launch {
+            try {
+                parent = withContext(Dispatchers.IO) { copyDirectory(draft.location) }
+            } catch (e: Exception) {
+                result = "Couldn’t choose a destination. ${e.message}"
+            } finally { running = false }
+        }
+    }) { Text("Save draft as file…", color = Fx.focus) }
+    parent?.let { directory ->
+        ChoiceDialog("Save draft as file?", "Save a new UTF-8 copy named $name in ${directory.display}? The draft and original stay unchanged.",
+            listOf("Cancel", "Save"), onChoice = { choice ->
+                parent = null
+                if (choice == 1) {
+                    running = true
+                    scope.launch {
+                        try {
+                            val path = withContext(Dispatchers.IO) {
+                                val store = DraftStore.of(context)
+                                store.exportSibling(draft, FileSystems.of(directory), directory, name).display
+                            }
+                            result = "Saved $path"
+                        } catch (e: Exception) {
+                            result = "Couldn’t export draft. ${e.message}"
+                        } finally { running = false }
+                    }
+                }
+            }, onDismiss = { parent = null })
+    }
+    result?.let { MessageDialog("Draft export", it) { result = null } }
 }
 
 private suspend fun openLocation(context: Context, location: Location, editLimit: Long): Loading = withContext(Dispatchers.IO) {
     try {
         Loading.Ready(Documents.open(FileSystems.of(location), location, editLimit))
     } catch (e: FsException) {
-        val draft = runCatching { DraftStore.of(context).find(location) }.getOrNull()
+        val draft = runCatching { SaveJournal.of(context).unsavedDraft(location) }.getOrNull()
         Loading.Failed(
             when (e.error) {
                 FsError.NOT_FOUND -> "${location.name} no longer exists."
@@ -103,29 +187,98 @@ private suspend fun openLocation(context: Context, location: Location, editLimit
             }, draft,
         )
     } catch (e: Exception) {
-        Loading.Failed("Couldn't open ${location.name}: ${e.message ?: e.javaClass.simpleName}", null)
+        Loading.Failed("Couldn't open ${location.name}: ${e.message ?: e.javaClass.simpleName}", SaveJournal.of(context).unsavedDraft(location))
     }
+}
+
+@Composable
+private fun PendingSaveRow(
+    row: SaveJournal.Pending, journal: SaveJournal, retry: () -> Unit, recover: (Draft) -> Unit, refresh: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var restore by remember(row) { mutableStateOf<Boolean?>(null) }
+    var running by remember(row) { mutableStateOf(false) }
+    var message by remember(row) { mutableStateOf<String?>(null) }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
+        Text("Interrupted save · ${row.location.name}", style = MaterialTheme.typography.bodyLarge, color = Fx.fg)
+        Text(row.location.display, style = MaterialTheme.typography.bodySmall, color = Fx.muted, maxLines = 2)
+        Row {
+            TextButton(enabled = !running, onClick = retry) { Text("Retry", color = Fx.focus) }
+            TextButton(enabled = !running, onClick = { restore = true }) { Text("Restore backup…", color = Fx.focus) }
+            TextButton(enabled = !running, onClick = { restore = false }) { Text("Discard", color = Fx.danger) }
+        }
+        row.draft?.let { draft ->
+            TextButton(enabled = !running, onClick = { recover(draft) }) { Text("Open unsaved changes", color = Fx.focus) }
+            ExportDraft(draft)
+        }
+    }
+    restore?.let { restoring ->
+        ChoiceDialog(
+            if (restoring) "Restore backup?" else "Discard interrupted save?",
+            if (restoring) "Restore ${row.backup} to ${row.location.display} only if the backup verifies and the destination is vacant? The draft and any staged copy at ${row.stage} will be kept."
+            else "Remove the recovery record and its unsaved draft for ${row.location.display}? Files on the backend, including ${row.backup} and ${row.stage}, will be left alone.",
+            listOf("Cancel", if (restoring) "Restore" else "Discard"), destructive = if (restoring) emptySet() else setOf(1),
+            onChoice = { choice ->
+                restore = null
+                if (choice == 1) {
+                    running = true
+                    scope.launch {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                if (restoring) journal.restoreBackup(FileSystems.of(row.location), row) else journal.discard(row)
+                            }
+                            refresh()
+                        } catch (e: Exception) { message = e.message ?: "Could not update recovery" }
+                        finally { running = false }
+                    }
+                }
+            }, onDismiss = { restore = null },
+        )
+    }
+    message?.let { MessageDialog("Save recovery", it) { message = null } }
 }
 
 /** Lists recovery drafts (unsaved editor changes) by file name and address. */
 @Composable
-fun DraftsScreen(onOpen: (Location) -> Unit, onClose: () -> Unit) {
+fun DraftsScreen(@Suppress("UNUSED_PARAMETER") onOpen: (Location) -> Unit, onClose: () -> Unit) {
     val context = LocalContext.current
+    // Stay inside the drafts overlay. Its historical onOpen callback can only route a location.
+    var pendingSave by remember { mutableStateOf<Location?>(null) }
+    pendingSave?.let { EditorHost(it, null, onClose); return }
+    var selected by remember { mutableStateOf<Draft?>(null) }
+    selected?.let { EditorHost(it.location, it, onClose); return }
     val store = remember { DraftStore.of(context) }
     var drafts by remember { mutableStateOf<List<Draft>?>(null) }
     var confirmDelete by remember { mutableStateOf<Draft?>(null) }
-    LaunchedEffect(Unit) { drafts = withContext(Dispatchers.IO) { store.list() } }
+    val journal = remember { SaveJournal.of(context) }
+    var revision by remember { mutableStateOf(0) }
+    var pending by remember { mutableStateOf(emptyList<SaveJournal.Pending>()) }
+    LaunchedEffect(revision) {
+        pending = withContext(Dispatchers.IO) {
+            journal.pendingLocations().mapNotNull { location ->
+                try { journal.pendingRow(location) } catch (_: Exception) { null }
+            }
+        }
+        val locations = pending.mapTo(hashSetOf()) { it.location }
+        drafts = withContext(Dispatchers.IO) { store.list().filterNot { it.location in locations } }
+    }
     BackHandler(onBack = onClose)
     Column(Modifier.fillMaxSize().background(Fx.bg).windowInsetsPadding(WindowInsets.safeDrawing)) {
         EditorTopBar("Unsaved changes", "Recovered editor drafts", onClose)
         val list = drafts
         when {
             list == null -> CircularProgressIndicator(Modifier.padding(24.dp), color = Fx.accent)
-            list.isEmpty() -> CenterNote("No unsaved changes are waiting.")
+            list.isEmpty() && pending.isEmpty() -> CenterNote("No unsaved changes are waiting.")
             else -> androidx.compose.foundation.lazy.LazyColumn(Modifier.fillMaxSize()) {
+                items(pending.size) { i ->
+                    val row = pending[i]
+                    PendingSaveRow(row, journal, retry = { pendingSave = row.location },
+                        recover = { selected = it }, refresh = { revision++ })
+                    HorizontalDivider(color = Fx.rowLine)
+                }
                 items(list.size, key = { list[it].key }) { i ->
                     val d = list[i]
-                    Row(Modifier.fillMaxWidth().clickable { onOpen(d.location) }.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    Row(Modifier.fillMaxWidth().clickable { selected = d }.padding(horizontal = 12.dp, vertical = 8.dp)) {
                         Column(Modifier.weight(1f)) {
                             Text(d.fileName, style = MaterialTheme.typography.bodyLarge, color = Fx.fg, maxLines = 1)
                             Text(d.address, style = MaterialTheme.typography.bodySmall, color = Fx.muted, maxLines = 2)
