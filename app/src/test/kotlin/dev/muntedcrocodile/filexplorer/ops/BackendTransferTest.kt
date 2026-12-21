@@ -386,7 +386,7 @@ class BackendTransferTest {
 
     @Test fun webDavCollectionUsesTheJournalledNameAndConditionalExclusiveMove() = collectionDelete("\"current\"")
     @Test fun explicitWebDavCollectionDeleteWorksWithoutAnEtag() = collectionDelete(null)
-    @Test fun explicitWebDavCollectionDeleteOmitsWeakValidators() = collectionDelete("W/\"weak\"")
+    @Test fun explicitWebDavCollectionDeleteRefusesWeakValidators() = collectionDelete("W/\"weak\"")
 
     @Test fun missingSelfAndCappedWebDavListingsNeverAuthorizeCollectionDeletion() {
         val profile = Connection("dav", Protocol.WEBDAV, "Test", "example.invalid")
@@ -447,8 +447,20 @@ class BackendTransferTest {
                 assertEquals(listOf("PROPFIND"), methods)
                 return
             }
-            it.deleteObserved("/folder", EntryType.DIRECTORY, tag, hidden)
-            it.restoreBackup("/$hidden", "/folder", EntryType.DIRECTORY)
+            if (tag?.startsWith("W/") == true) {
+                // A weak validator cannot condition the recursive DELETE. Restore instead.
+                val error = assertThrows(FsException::class.java) { it.deleteObserved("/folder", EntryType.DIRECTORY, tag, hidden) }
+                assertEquals(FsError.UNSUPPORTED, error.error)
+            } else {
+                it.deleteObserved("/folder", EntryType.DIRECTORY, tag, hidden)
+                it.restoreBackup("/$hidden", "/folder", EntryType.DIRECTORY)
+            }
+        }
+        if (tag?.startsWith("W/") == true) {
+            assertEquals(listOf("PROPFIND", "MOVE", "PROPFIND", "MOVE"), methods)
+            assertTrue(moves.last().header("Destination")!!.endsWith("/folder/"))
+            assertTrue(moves.all { it.header("Overwrite") == "F" })
+            return
         }
         assertEquals(2, moves.size)
         assertTrue(moves.first().header("Destination")!!.endsWith("/$hidden/"))
