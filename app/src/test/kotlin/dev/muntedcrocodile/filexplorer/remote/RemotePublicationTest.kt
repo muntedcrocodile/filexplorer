@@ -212,7 +212,10 @@ class RemotePublicationTest {
     }
 
     /** Real HTTP calls exercise OkHttp's follow-up and streaming behavior. Bound to loopback only. */
-    private fun withServer(reply: (Request) -> Reply, tls: Boolean = false, block: (WebDavSession) -> Unit) {
+    private fun withServer(
+        reply: (Request) -> Reply, tls: Boolean = false, onAuthenticated: (() -> Unit)? = null,
+        block: (WebDavSession) -> Unit,
+    ) {
         val address = InetSocketAddress("127.0.0.1", 0)
         val server = if (tls) HttpsServer.create(address, 0) else HttpServer.create(address, 0)
         val client = if (server is HttpsServer) tlsClient(server) else OkHttpClient()
@@ -242,7 +245,7 @@ class RemotePublicationTest {
             val port = server.address.port
             val conn = Connection("dav", Protocol.WEBDAV, "Test", "127.0.0.1", port)
             WebDavSession(conn, client, "$scheme://127.0.0.1:$port/".toHttpUrl(),
-                HttpAuth("", "", conn.host, port)).use(block)
+                HttpAuth("", "", conn.host, port, onAuthenticated)).use(block)
         } finally {
             server.stop(0)
         }
@@ -360,6 +363,25 @@ class RemotePublicationTest {
         }) { session ->
             assertEquals(FsError.IO, assertThrows(FsException::class.java) { session.stat("/deep") }.error)
             assertEquals(FsError.IO, assertThrows(FsException::class.java) { session.delete("/file") }.error)
+        }
+    }
+
+    @Test fun firstAuthenticatedChildCommitsOnceAfterAnonymousRoot() {
+        var count = 0
+        withServer({ req ->
+            when {
+                req.path == "/" -> Reply(207, resource("/", collection = true))
+                req.headers.getFirst("Authorization") == null ->
+                    Reply(401, headers = mapOf("WWW-Authenticate" to """Basic realm="fixture""""))
+                else -> Reply(207, resource(req.path))
+            }
+        }, tls = true, onAuthenticated = { count++ }) { session ->
+            session.stat("/")
+            assertEquals(0, count)
+            session.stat("/protected")
+            assertEquals(1, count)
+            session.stat("/next")
+            assertEquals(1, count)
         }
     }
 
@@ -545,6 +567,24 @@ class RemotePublicationTest {
         assertEquals("/.backup", restore.path)
         assertEquals("F", restore.headers.getFirst("Overwrite"))
         assertTrue(restore.headers.getFirst("Destination").endsWith("/original"))
+    }
+
+    @Test fun conflictingSuccessfulPropertiesCannotAuthorizeAFileDelete() {
+        val file = resource("/item")
+        val collection = "<resourcetype><collection/></resourcetype>"
+        fun extra(prop: String) = file.replace("</response>",
+            "<propstat><prop>$prop</prop><status>HTTP/1.1 200 OK</status></propstat></response>")
+        for (xml in listOf(file.replace("<prop>", "<prop>$collection"), extra(collection),
+            extra("<getetag>other</getetag>"), extra("<getcontentlength>6</getcontentlength>"))) {
+            val listing = WebDavXml.listing(xml.byteInputStream(), "https://example.org/")
+            assertFalse(listing.complete)
+            assertTrue(listing.resources.isEmpty())
+            withServer({ Reply(207, xml) }) { session ->
+                assertEquals(FsError.IO, assertThrows(FsException::class.java) { session.delete("/item") }.error)
+            }
+        }
+        assertTrue(requests.all { it.method == "PROPFIND" })
+        assertTrue(WebDavXml.listing(extra("<resourcetype/>").byteInputStream(), "https://example.org/").complete)
     }
 
     @Test fun unvalidatedFileDeletesAreNeverSent() {

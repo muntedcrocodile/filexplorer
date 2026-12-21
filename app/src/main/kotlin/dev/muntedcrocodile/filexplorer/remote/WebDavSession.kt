@@ -140,7 +140,7 @@ class WebDavSession internal constructor(
             var attempt = 0
             while (true) {
                 val pw = login.password(conn, retry = attempt > 0)
-                val auth = HttpAuth(conn.username, pw, base.host, base.port)
+                val auth = HttpAuth(conn.username, pw, base.host, base.port) { login.authenticated(conn) }
                 val http = OkHttpClient.Builder()
                     .sslSocketFactory(ssl.socketFactory, tm)
                     .connectTimeout(15, TimeUnit.SECONDS)
@@ -151,7 +151,6 @@ class WebDavSession internal constructor(
                 val hook = RemoteCancellation.current?.onCancel(s::abort)
                 try {
                     s.stat("/").also { if (it.type != EntryType.DIRECTORY) throw FsException(FsError.NOT_DIRECTORY, "The server folder ${conn.basePath} is not a WebDAV folder") }
-                    if (auth.acceptedPassword) login.authenticated(conn)
                     return s
                 } catch (e: FsException) {
                     s.close()
@@ -445,9 +444,13 @@ class WebDavSession internal constructor(
         }
         val req = Request.Builder().url(url(path)).put(body).build()
         val result = CompletableFuture<Unit>()
+        // A streamed PUT may be the first authenticated call. Keep the borrower's
+        // cancellation fence around any resulting credential commit on this worker.
+        val cancellation = RemoteCancellation.current
         val worker = Thread({
             try {
-                execute(req, path).use {
+                val response = cancellation?.run { execute(req, path) } ?: execute(req, path)
+                response.use {
                     checkMutation(it, path)
                     result.complete(Unit)
                 }

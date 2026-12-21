@@ -11,6 +11,7 @@ import okhttp3.Route
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * HTTP Basic and Digest (RFC 7616, qop=auth) for one WebDAV session. The scheme is learned from the
@@ -23,6 +24,7 @@ class HttpAuth(
     /** Credentials are only ever sent to this HTTPS origin (never to a redirect target elsewhere). */
     private val host: String,
     private val port: Int,
+    onAuthenticated: (() -> Unit)? = null,
 ) : Authenticator, Interceptor {
     private class DigestState(val realm: String, val nonce: String, val opaque: String?, val algorithm: String, val qop: String?, val userhash: Boolean) {
         val nc = AtomicInteger()
@@ -33,8 +35,8 @@ class HttpAuth(
     private val random = SecureRandom()
     @Volatile internal var rejectedPassword = false
         private set
-    @Volatile internal var acceptedPassword = false
-        private set
+    // The root may be anonymous. A later authenticated request can be the first success.
+    private val firstSuccess = AtomicReference(onAuthenticated)
 
     val scheme: String? get() = when { digest != null -> "Digest"; basic -> "Basic"; else -> null }
 
@@ -45,7 +47,14 @@ class HttpAuth(
         val sent = req.newBuilder().header("Authorization", header).build()
         return chain.proceed(sent).also { response ->
             rejectedPassword = passwordRejected(sent, response)
-            acceptedPassword = response.isSuccessful
+            if (response.isSuccessful) {
+                try {
+                    firstSuccess.getAndSet(null)?.invoke()
+                } catch (failure: Throwable) {
+                    response.close()
+                    throw failure
+                }
+            }
         }
     }
 
