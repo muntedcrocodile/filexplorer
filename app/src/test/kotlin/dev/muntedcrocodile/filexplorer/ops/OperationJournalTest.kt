@@ -67,19 +67,18 @@ class OperationJournalTest {
         journal.write(record)
         val first = object : JobContext by worker {
             override fun saveState() {
-                record.stageState(state)
+                record.stage(state)
                 journal.write(record)
             }
             override fun saveState(vararg paths: List<String>) {
                 val cut = phase != null && phase == state.optJSONObject("item0")?.optString("phase")
                 if (cut && before) throw CancellationException()
-                record.stageState(state, paths)
+                record.stage(state, paths)
                 journal.write(record)
                 if (cut) throw CancellationException()
             }
             override fun commit(result: ItemResult, vararg paths: List<String>) {
-                record.stageState(state, paths)
-                record.append(result)
+                record.stage(state, paths, result)
                 journal.write(record)
                 throw CancellationException()
             }
@@ -223,7 +222,7 @@ class OperationJournalTest {
         val record = journal.load().single()
         assertTrue(record.state.has("plan"))
         assertFalse(record.state.getJSONObject("outcomes").has("0"))
-        record.append(ItemResult("file", ItemOutcome.DONE))
+        record.stage(item = ItemResult("file", ItemOutcome.DONE))
         journal.write(record)
         val loaded = journal.load().single()
         val next = FakeJobContext(recovered = true, state = loaded.state)
@@ -238,7 +237,7 @@ class OperationJournalTest {
         val spec = move(file)
         val record = JobRecord(JobSnapshot(UUID.randomUUID().toString(), TransferJob.kind, "Legacy", JobStatus.RUNNING), spec)
         journal.write(record)
-        record.append(ItemResult("file", ItemOutcome.DONE))
+        record.stage(item = ItemResult("file", ItemOutcome.DONE))
         journal.write(record)
         val loaded = journal.load().single()
         val next = FakeJobContext(recovered = true, state = loaded.state)
@@ -253,7 +252,7 @@ class OperationJournalTest {
         val spec = move(source)
         val record = JobRecord(JobSnapshot(UUID.randomUUID().toString(), TransferJob.kind, "Legacy", JobStatus.RUNNING), spec)
         journal.write(record)
-        record.append(ItemResult("source", ItemOutcome.DONE))
+        record.stage(item = ItemResult("source", ItemOutcome.DONE))
         journal.write(record)
         Files.createDirectory(dest.resolve("source"))
         val loaded = journal.load().single()
