@@ -31,11 +31,12 @@ Directory changes never inject keystrokes. The app copies the shipped zshrc to
   `idle` and `busy` around commands. Subshells cannot report directory changes.
 * A single writer orders accepted typing and requests. The input queue holds
   up to 256 KiB and 2,048 input entries, plus one reserved directory-request
-  slot of up to 4,096 bytes. A bracketed paste is one input entry. A full
-  queue rejects the new submission
-  with a visible warning. One queued directory request can be replaced, with
-  the replacement placed after preceding input. A request must fit a single
-  atomic Linux pipe write (4,096 bytes). Failed writes report an error.
+  slot of up to 4,096 bytes. A bracketed paste is one input entry. A strip key,
+  hardware Enter or editor action and the IME word it finishes share one
+  entry. Ctrl/Alt apply only to the key, never to that word. A full queue
+  rejects the new submission with a visible warning. One queued directory
+  request can be replaced, with the replacement placed after preceding input.
+  A request must fit a single atomic Linux pipe write (4,096 bytes). Failed writes report an error.
 * `zle -F -w` reads `cd <id> <path>` and drains superseded records. Only the
   idle primary prompt with empty `BUFFER` and `PREBUFFER`, no key prefix in
   progress, zero tty `PENDING` and zero `KEYS_QUEUED_COUNT` can apply `builtin cd`.
