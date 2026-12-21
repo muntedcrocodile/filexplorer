@@ -55,7 +55,7 @@ internal class SshTransport(
 }
 
 /** An SSH terminal session owned by a tab (one per tab and connection). */
-class SshSession internal constructor(val connectionId: String, val startPath: String?) {
+class SshSession internal constructor(val connectionId: String, val fingerprint: String?, val startPath: String?) {
     val terminal = TerminalSession()
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error
@@ -72,7 +72,7 @@ class SshSession internal constructor(val connectionId: String, val startPath: S
     private fun start() {
         _error.value = null
         _exit.value = null
-        terminal.attach(SshTransport(SshShellTransport(connectionId, startPath), _error))
+        terminal.attach(SshTransport(SshShellTransport(connectionId, startPath, fingerprint), _error))
     }
 
     fun restart() { if (!terminal.isRunning) start() }
@@ -84,8 +84,10 @@ object SshSessions {
     private val sessions = HashMap<String, SshSession>()
 
     fun getOrStart(tabId: String, location: Location.Remote): SshSession {
-        sessions[tabId]?.let { if (it.connectionId == location.connectionId) return it else it.close() }
-        return SshSession(location.connectionId, location.path).also { sessions[tabId] = it }
+        sessions[tabId]?.let {
+            if (it.connectionId == location.connectionId && it.fingerprint == location.fingerprint) return it else it.close()
+        }
+        return SshSession(location.connectionId, location.fingerprint, location.path).also { sessions[tabId] = it }
     }
 
     fun get(tabId: String): SshSession? = sessions[tabId]
@@ -95,7 +97,7 @@ object SshSessions {
 /** Terminal pane for an SFTP tab: a real remote PTY shell over SSH. */
 @Composable
 fun SshTerminalPane(tabId: String, location: Location.Remote, modifier: Modifier = Modifier) {
-    val session = remember(tabId, location.connectionId) { SshSessions.getOrStart(tabId, location) }
+    val session = remember(tabId, location.connectionId, location.fingerprint) { SshSessions.getOrStart(tabId, location) }
     val error by session.error.collectAsState()
     val exit by session.exitCode.collectAsState()
     Column(modifier.background(Fx.bg).imePadding()) {

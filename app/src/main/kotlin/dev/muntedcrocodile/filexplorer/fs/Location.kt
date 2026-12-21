@@ -39,7 +39,13 @@ sealed interface Location {
     }
 
     /** A path on a saved remote connection (SFTP, SMB share, WebDAV collection). [path] is absolute ("/" = connection root). */
-    data class Remote(val connectionId: String, val path: String, val label: String = connectionId) : Location {
+    data class Remote(
+        val connectionId: String,
+        val path: String,
+        val label: String = connectionId,
+        /** Null for legacy records. These require explicit re-binding before use. */
+        val fingerprint: String? = null,
+    ) : Location {
         override val display get() = label.trimEnd('/') + path
         override val name get() = if (path == "/") label else path.trimEnd('/').substringAfterLast('/')
     }
@@ -48,7 +54,7 @@ sealed interface Location {
         is Local -> JSONObject().put("k", "local").put("path", path)
         is Document -> JSONObject().put("k", "doc").put("tree", treeUri).put("id", documentId)
         is Archive -> JSONObject().put("k", "archive").put("container", container.toJson()).put("path", path)
-        is Remote -> JSONObject().put("k", "remote").put("conn", connectionId).put("path", path).put("label", label)
+        is Remote -> JSONObject().put("k", "remote").put("conn", connectionId).put("path", path).put("label", label).put("fingerprint", fingerprint)
     }
 
     companion object {
@@ -56,7 +62,8 @@ sealed interface Location {
             "local" -> Local(o.getString("path"))
             "doc" -> Document(o.getString("tree"), o.getString("id"))
             "archive" -> Archive(fromJson(o.getJSONObject("container")), o.getString("path"))
-            "remote" -> Remote(o.getString("conn"), o.getString("path"), o.optString("label", o.getString("conn")))
+            "remote" -> Remote(o.getString("conn"), o.getString("path"), o.optString("label", o.getString("conn")),
+                o.optString("fingerprint", "").ifEmpty { null })
             else -> throw IllegalArgumentException("Unknown location kind")
         }
     }

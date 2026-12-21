@@ -109,6 +109,8 @@ internal open class TerminalSocket(private val checkOpen: () -> Unit) : Socket()
 class SshShellTransport internal constructor(
     private val connectionId: String,
     private val startPath: String?,
+    /** The opening location's profile fingerprint. A null or different one is refused. */
+    private val expectedFingerprint: String?,
     private val lookup: (String) -> Connection? = { Remote.store.get(it) },
     private val credentials: () -> RemoteCredentials = { Remote.credentials },
     private val newSocket: (() -> Unit) -> TerminalSocket = ::TerminalSocket,
@@ -127,6 +129,8 @@ class SshShellTransport internal constructor(
     @Volatile internal var ioFailure: String? = null
         private set
     private val prompts = mutableSetOf<Thread>()
+    private var worker: Thread? = null
+    private val setup = RemoteCancellation()
 
     companion object {
         const val TERM = "xterm-256color"
@@ -194,11 +198,14 @@ class SshShellTransport internal constructor(
     }
 
     // Host-key verification may wait on SSHJ's reader, independently of the login worker.
+    // Interrupt only the worker. SSHJ's reader stops silently when interrupted, without
+    // failing the key exchange, which leaves connect blocked. The tab's cancellation scope
+    // dismisses a reader-thread prompt instead, and the reader then fails the exchange.
     private fun <T> prompt(block: () -> T): T {
         val caller = Thread.currentThread()
         synchronized(lock) {
             checkOpen()
-            prompts.add(caller)
+            if (caller === worker) prompts.add(caller)
         }
         try {
             return block().also { checkOpen() }
@@ -207,7 +214,13 @@ class SshShellTransport internal constructor(
         }
     }
 
-    private fun cancellable(source: RemoteCredentials) = object : RemoteCredentials by source {
+    private fun cancellable(source: RemoteCredentials): RemoteCredentials = object : RemoteCredentials by source {
+        // Each login attempt gets its own state. Keep that state behind the same gates.
+        override fun forAttempt() = cancellable(source.forAttempt())
+        override fun authenticated(c: Connection) {
+            checkOpen()
+            source.authenticated(c)
+        }
         override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) {
             checkOpen()
             source.rejected(c, password, privateKey, passphrase)
@@ -224,6 +237,7 @@ class SshShellTransport internal constructor(
         synchronized(lock) {
             check(!started) { "Already started" }
             started = true
+            worker = Thread.currentThread()
         }
         var client: SSHClient? = null
         var session: Session? = null
@@ -231,10 +245,14 @@ class SshShellTransport internal constructor(
         try {
             checkOpen()
             val conn = lookup(connectionId) ?: throw FsException(FsError.NOT_FOUND, "This saved connection no longer exists")
+            if (expectedFingerprint == null || conn.fingerprint != expectedFingerprint) {
+                throw FsException(FsError.INVALID, "This connection changed. Reopen the folder to confirm the new server.")
+            }
             if (!conn.terminalCapable) throw FsException(FsError.UNSUPPORTED, "A terminal is only available for SSH (SFTP) connections")
             val cmd = command(conn, startPath)
             checkOpen()
-            val c = connect(conn, cancellable(credentials()), sockets)
+            // Prompts, host-key checks and credential commits observe the tab's cancellation.
+            val c = setup.run { connect(conn, cancellable(credentials()), sockets) }
             client = c
             checkOpen()
             val s = try {
@@ -247,14 +265,14 @@ class SshShellTransport internal constructor(
             try {
                 s.allocatePTY(TERM, cols.coerceAtLeast(1), rows.coerceAtLeast(1), 0, 0, emptyMap())
             } catch (e: ConnectionException) {
-                if (!closed) Remote.recordShell(connectionId, false)
+                recordRefusal(e, c.isConnected && c.transport.isRunning)
                 throw FsException(FsError.UNSUPPORTED, "The server refused the interactive terminal request.", e)
             }
             checkOpen()
             val ch = try {
                 if (cmd == null) s.startShell() else s.exec(cmd)
             } catch (e: ConnectionException) {
-                if (!closed) Remote.recordShell(connectionId, false)
+                recordRefusal(e, c.isConnected && c.transport.isRunning)
                 throw FsException(FsError.UNSUPPORTED, "The server refused to start a shell for this account.", e)
             }
             channel = ch
@@ -356,6 +374,14 @@ class SshShellTransport internal constructor(
             prompts.forEach { it.interrupt() }
             abortSocket()
         }
+        setup.cancel()
+    }
+
+    /** Only a live server's bare channel-request failure records that shells are refused. */
+    internal fun recordRefusal(error: ConnectionException, connected: Boolean) = synchronized(lock) {
+        if (closed) throw FsException(FsError.DISCONNECTED, "Terminal closed during setup")
+        Ssh.checkShellRefusal(error, connected)
+        Remote.recordShell(connectionId, false)
     }
 
     private fun release(client: SSHClient?, session: Session?, channel: Channel?) {

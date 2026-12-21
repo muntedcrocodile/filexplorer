@@ -82,6 +82,23 @@ If that session cannot confirm the result, reconcile both names.
   LSTAT confirms the destination exists. Only an explicitly replacing save
   uses the POSIX extension.
 - WebDAV file publication uses MOVE with Overwrite F and a strong source ETag.
+  File deletion and the isolated folder DELETE also require a strong ETag.
+  Apache serves a weak `W/` ETag for a resource modified less than one second
+  before the request. When the observed ETag is weak and the modification time
+  is within about two seconds of the server's `Date` (or of the local clock,
+  with a skew tolerance, when there is no `Date`), wait and look again, within
+  a few attempts and a few seconds, cancellably. The re-stat becomes the
+  observation the operation binds to. It is the same version only when type,
+  size, modification time and the validator value are unchanged apart from
+  the `W/` prefix; anything else is a change and the operation stops. A strong
+  ETag is still required afterwards, so weak-only servers remain unsupported.
+  A caller's weak validator matches the strong form only with the same known
+  size and modification time. The publisher's own version checks (expected
+  original and staged file) and the editor's save checks use the same rule.
+  Remaining limit: server modification times are coarse (one second, or two
+  on FAT), so a same-size rewrite made between the first weak look and the
+  re-stat, within that granularity, can be accepted as the same version. A
+  `W/` validator is exactly Apache's signal that it cannot rule this out.
   Use `writeWithReceipt` only on a fresh staging name with If-None-Match star.
   A server may truncate when PUT starts, so cancellation alone cannot protect
   an existing destination. Verify and publish the stage separately.
@@ -94,8 +111,16 @@ If that session cannot confirm the result, reconcile both names.
   server refuses to return metadata for its temporary name.
   Mutations reject redirects and immediate 503 retries. Allow at most one
   authentication follow-up for an unauthenticated request or a stale Digest
-  nonce. Inspect each result in a 207 response. Before DOM parsing enforce
-  a 4 MiB byte limit and 64 element levels and reject DTDs and entities. Compare encoded paths, normalising only
+  nonce. Inspect each result in a 207 response. Stream multistatus responses
+  through SAX with a 4 MiB input limit, at most 48 nested elements, 10,000
+  responses, 10,000 hrefs and 16,384 UTF-16 code units per text field. Reject
+  DTDs and entity declarations before SAX sees them. Conflicting property
+  values or child elements inside scalar fields invalidate that response.
+  Browsing and search may show partial listings. Archive creation may use
+  the returned entries and reports the incomplete directory as a failure.
+  Transfer planning, deletion and emptiness checks require complete listings.
+  A partial mutation result never confirms success.
+  Compare encoded paths, normalising only
   unreserved escapes and allowing an optional final slash for collections.
   PROPFIND can follow one same-origin 301 or 308 adding a trailing slash.
   To delete an empty collection, require a complete Depth 1 listing showing
@@ -109,7 +134,9 @@ If that session cannot confirm the result, reconcile both names.
 ## Consequences
 
 These operations do not establish durability. A crash can leave a backup or a
-staged entry. A metadata recheck on a remote path cannot exclude every change
+staged entry. A crash after moving a WebDAV collection can leave it under its
+hidden sibling name before the client can attempt recovery or report that name.
+A metadata recheck on a remote path cannot exclude every change
 between requests. Use unique random names owned by the job for staging and backup.
 The link fallback's unlink and backup cleanup by path can race another writer
 after the final check. An ordinary FUSE rename or move overwrites a writer
