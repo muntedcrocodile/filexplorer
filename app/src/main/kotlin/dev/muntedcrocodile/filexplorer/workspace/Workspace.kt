@@ -11,6 +11,8 @@ import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.Location
 import java.io.File
 import java.util.UUID
+import dev.muntedcrocodile.filexplorer.remote.Remote
+import dev.muntedcrocodile.filexplorer.remote.withRemoteCancellation
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -83,7 +85,13 @@ object Workspace : WorkspaceStore()
 
 open class WorkspaceStore internal constructor(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
-    private val list: (String, Location) -> Listing = { _, location -> FileSystems.of(location).list(location) },
+    private val list: (String, Location) -> Listing = { _, location ->
+        location.remoteOrigin()?.let {
+            if (!Remote.store.matches(it)) throw FsException(dev.muntedcrocodile.filexplorer.fs.FsError.INVALID,
+                "Remote location unavailable. Check the connection and rebind.")
+        }
+        FileSystems.of(location).list(location)
+    },
 ) {
     private val _state = MutableStateFlow(WorkspaceState())
     val state = _state.asStateFlow()
@@ -257,7 +265,7 @@ open class WorkspaceStore internal constructor(
         _dirs.value = dirs.value + (tabId to (previous?.copy(loading = true, error = null) ?: DirState(location)))
         val load = scope.launch(start = CoroutineStart.LAZY) {
             val result = try {
-                val listing = list(tabId, location)
+                val listing = withRemoteCancellation { list(tabId, location) }
                 DirState(location, false, listing.entries, listing.totalBlocks, listing.complete, listing.note, null, System.currentTimeMillis())
             } catch (e: FsException) {
                 DirState(location, false, error = e, loadedAt = System.currentTimeMillis())
@@ -350,6 +358,9 @@ open class WorkspaceStore internal constructor(
     // --- bookmarks & settings -------------------------------------------------
 
     fun addBookmark(name: String, location: Location) = mutate { s -> s.copy(bookmarks = s.bookmarks.filter { it.location != location } + Bookmark(name, location)) }
+    fun rebindBookmark(bookmark: Bookmark, next: Location) = mutate { s ->
+        s.copy(bookmarks = s.bookmarks.map { if (it == bookmark) it.copy(location = next) else it })
+    }
     fun removeBookmark(location: Location) = mutate { s -> s.copy(bookmarks = s.bookmarks.filter { it.location != location }) }
 
     fun setDefaults(settings: ViewSettings) = mutate { it.copy(defaults = settings) }

@@ -2,7 +2,9 @@
 package dev.muntedcrocodile.filexplorer.workspace
 
 import java.io.File
+import java.nio.channels.FileChannel
 import java.nio.file.Files
+import java.nio.file.StandardOpenOption.READ
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import kotlinx.coroutines.CoroutineScope
@@ -54,4 +56,5 @@ internal fun writeWorkspace(file: File, s: WorkspaceState) {
         it.fd.sync()
     }
     Files.move(tmp.toPath(), file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+    FileChannel.open(requireNotNull(file.parentFile).toPath(), READ).use { it.force(true) }
 }

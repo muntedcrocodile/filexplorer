@@ -90,6 +90,19 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
     val ws by Workspace.state.collectAsState()
     val dirs by Workspace.dirs.collectAsState()
     val tab = ws.tab(tabId) ?: return
+    if (unavailable(tab.location)) {
+        LaunchedEffect(tabId, tab.location) {
+            AppState.clearSelection(tabId)
+            Integration.cancelAdmission(tabId)
+        }
+        Column(modifier.padding(8.dp)) {
+            Text(tab.location.display, color = Fx.muted, fontSize = 11.sp)
+            RebindLocation(tab.location) { Workspace.navigate(tabId, it) }
+            if (tab.back.isNotEmpty()) BarButton("Back") { Workspace.back(tabId) }
+            BarButton("Locations…") { AppState.push(Overlay.Locations(tabId)) }
+        }
+        return
+    }
     val settings = ws.settingsFor(tab)
     val dir = dirs[tabId]?.takeIf { it.location == tab.location }
     val context = LocalContext.current
@@ -183,7 +196,7 @@ private data class PathInfo(
 private fun pathInfo(location: Location): PathInfo = key(location) {
     val initial = listOf(location to location.name)
     val path by produceState(PathInfo(initial, status = "Resolving parent…"), location) {
-        value = withContext(Dispatchers.IO) {
+        value = fileIo {
             try {
                 val fs = FileSystems.of(location)
                 val chain = fs.breadcrumbs(location)

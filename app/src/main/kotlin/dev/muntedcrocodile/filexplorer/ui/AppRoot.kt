@@ -157,7 +157,7 @@ private fun BottomBar(onTabs: () -> Unit) {
     val waiting = jobs.any { it.question != null }
     val tab = ws.activeTab
     val (shellDir, reason) = tab?.let { Integration.shellDirectory(it.location) } ?: (null to "No tab open")
-    val terminalAvailable = shellDir != null || FeatureScreens.terminalAvailable(tab?.location)
+    val terminalAvailable = shellDir != null || (tab != null && !unavailable(tab.location) && FeatureScreens.terminalAvailable(tab.location))
     Row(Modifier.fillMaxWidth().background(Fx.panel).padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
         NavItem("☰", "Tabs (${ws.tabs.size})", false, true, Modifier.weight(1f), onClick = onTabs)
         NavItem("▤", "Explore", AppState.page == Page.EXPLORE, true, Modifier.weight(1f)) { AppState.page = Page.EXPLORE }
@@ -217,6 +217,7 @@ private fun TabsDrawer(onDone: () -> Unit) {
                         Text("${i + 1}. ${t.location.name}" + if (isActive) "  ●" else if (isSplit) "  ◐" else "",
                             color = if (isActive) Fx.accent else Fx.fg, fontSize = 12.sp, fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal)
                         Text(t.location.display, color = Fx.muted, fontSize = 9.sp, maxLines = 2)
+                        if (unavailable(t.location)) Text("Unavailable", color = Fx.warn, fontSize = 10.sp)
                         if (term != null) Text(term, color = Fx.muted, fontSize = 9.sp)
                     }
                     Box(Modifier.size(32.dp).clickable { Workspace.closeTab(t.id) }.semantics { contentDescription = "Close tab ${t.location.name}" },

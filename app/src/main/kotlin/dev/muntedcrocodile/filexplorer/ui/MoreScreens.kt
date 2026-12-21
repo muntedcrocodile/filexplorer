@@ -47,6 +47,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import dev.muntedcrocodile.filexplorer.fs.DocumentFileSystem
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.visibleName
+import dev.muntedcrocodile.filexplorer.remote.withRemoteCancellation
 import dev.muntedcrocodile.filexplorer.search.MatchMode
 import dev.muntedcrocodile.filexplorer.search.Search
 import dev.muntedcrocodile.filexplorer.search.SearchEvent
@@ -114,16 +115,18 @@ internal class SearchSession(
         status = "Searching…"
         job = scope.launch {
             try {
-                events(q).flowOn(Dispatchers.IO).collect { ev ->
-                    if (generation != current) return@collect
-                    when (ev) {
-                        is SearchEvent.Match -> if (results.size < 5000) results.add(ev)
-                        is SearchEvent.Progress -> status = "Searching… ${ev.visited} checked · ${ev.current}"
-                        is SearchEvent.Problem -> problems++
-                        is SearchEvent.Finished -> status = "Finished: ${ev.visited} checked, ${ev.matches} found" +
-                            (if (ev.bytesRead > 0) ", ${Format.size(ev.bytesRead, s.sizeFormat)} of content read" else "") +
-                            (if (problems > 0) ", $problems folder(s) unreadable" else "") +
-                            (if (results.size >= 5000) " (showing first 5000)" else "")
+                withRemoteCancellation {
+                    events(q).flowOn(Dispatchers.IO).collect { ev ->
+                        if (generation != current) return@collect
+                        when (ev) {
+                            is SearchEvent.Match -> if (results.size < 5000) results.add(ev)
+                            is SearchEvent.Progress -> status = "Searching… ${ev.visited} checked · ${ev.current}"
+                            is SearchEvent.Problem -> problems++
+                            is SearchEvent.Finished -> status = "Finished: ${ev.visited} checked, ${ev.matches} found" +
+                                (if (ev.bytesRead > 0) ", ${Format.size(ev.bytesRead, s.sizeFormat)} of content read" else "") +
+                                (if (problems > 0) ", $problems folder(s) unreadable" else "") +
+                                (if (results.size >= 5000) " (showing first 5000)" else "")
+                        }
                     }
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -264,7 +267,13 @@ fun LocationsScreen(tabId: String, pickTree: (String) -> Unit, onClose: () -> Un
             if (ws.bookmarks.isEmpty()) Text("No bookmarks. Use ☆ in the path bar.", color = Fx.muted, fontSize = 10.sp)
             ws.bookmarks.forEach { b ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) { LocationRow(b.name, b.location.display) { go(b.location) } }
+                    Column(Modifier.weight(1f)) {
+                        if (unavailable(b.location)) {
+                            Text(b.name, color = Fx.fg, fontSize = 11.sp)
+                            Text(b.location.display, color = Fx.muted, fontSize = 9.sp)
+                            RebindLocation(b.location) { Workspace.rebindBookmark(b, it) }
+                        } else LocationRow(b.name, b.location.display) { go(b.location) }
+                    }
                     BarButton("Remove", Fx.danger) { Workspace.removeBookmark(b.location) }
                 }
             }

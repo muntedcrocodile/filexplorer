@@ -52,6 +52,7 @@ import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.jobs.JobStatus
+import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.workspace.Field
 import dev.muntedcrocodile.filexplorer.workspace.Format
 import dev.muntedcrocodile.filexplorer.workspace.Grouping
@@ -95,6 +96,12 @@ fun JobsScreen(modifier: Modifier = Modifier) {
 private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
     val s = Workspace.state.collectAsState().value.defaults
     val cancelling = AppState.cancellations[j.id]?.collectAsState()?.value == CancelStatus.CANCELLING
+    val stale = if (j.status == JobStatus.PAUSED) {
+        val profiles by Remote.store.connections.collectAsState()
+        remember(profiles, j.remoteBindings) {
+            j.remoteBindings.filterNot(Remote.store::matches)
+        }
+    } else emptyList()
     val color = when (j.status) {
         JobStatus.FAILED -> Fx.danger
         JobStatus.COMPLETED_WITH_ISSUES, JobStatus.WAITING, JobStatus.PAUSED -> Fx.warn
@@ -125,8 +132,11 @@ private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
                 ?: j.itemsTotal?.takeIf { it > 0 }?.let { j.itemsDone.toFloat() / it }
             if (frac != null) LinearProgressIndicator(progress = { frac.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp), color = Fx.accent, trackColor = Fx.panel2)
             else LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 3.dp), color = Fx.accent, trackColor = Fx.panel2)
+            stale.forEach { binding ->
+                RebindLocation(binding, freshPlan = true) { Workspace.openTab(it); AppState.page = Page.EXPLORE }
+            }
             if (!cancelling) Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (j.status == JobStatus.PAUSED) BarButton("Resume") { JobManager.resume(j.id) } else BarButton("Pause") { JobManager.pause(j.id) }
+                if (j.status == JobStatus.PAUSED) BarButton("Resume", enabled = stale.isEmpty()) { JobManager.resume(j.id) } else BarButton("Pause") { JobManager.pause(j.id) }
                 BarButton("Cancel", Fx.danger) { AppState.cancelJob(j.id) }
             }
         } else {

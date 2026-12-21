@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.workspace
+
+import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.remote.Connection
+
+internal tailrec fun Location.remoteOrigin(): Location.Remote? = when (this) {
+    is Location.Remote -> this
+    is Location.Archive -> container.remoteOrigin()
+    else -> null
+}
+
+/** Only after explicit confirmation. Preserve member paths but replace the endpoint label and identity. */
+internal fun Location.rebound(profile: Connection): Location = when (this) {
+    is Location.Archive -> copy(container = container.rebound(profile))
+    is Location.Remote -> {
+        require(profile.id == connectionId)
+        copy(label = profile.address, fingerprint = profile.fingerprint)
+    }
+    else -> error("Not a remote location")
+}

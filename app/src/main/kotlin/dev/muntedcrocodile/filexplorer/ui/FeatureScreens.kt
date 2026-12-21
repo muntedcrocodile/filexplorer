@@ -12,10 +12,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.terminal.ShellSession
+import dev.muntedcrocodile.filexplorer.terminal.SshSessions
 import dev.muntedcrocodile.filexplorer.terminal.TerminalPane
 import dev.muntedcrocodile.filexplorer.terminal.TerminalRegistry
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
+import dev.muntedcrocodile.filexplorer.workspace.remoteOrigin
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -46,7 +49,8 @@ object FeatureScreens {
 
     /** Remote (SSH) terminals; local ones are handled by [Integration.shellDirectory]. */
     fun terminalAvailable(location: Location?): Boolean =
-        location is Location.Remote && dev.muntedcrocodile.filexplorer.remote.Remote.shellAvailability(location.connectionId) != false
+        location is Location.Remote && Remote.store.matches(location) &&
+            Remote.shellAvailability(location.connectionId) != false
 
     /** One-line shell status for the tabs drawer. */
     fun terminalState(tabId: String): String? {
@@ -56,12 +60,16 @@ object FeatureScreens {
 
     @Composable
     fun Terminal(tabId: String, location: Location) {
+        if (unavailable(location)) {
+            RebindLocation(location) { Workspace.navigate(tabId, it); AppState.page = Page.EXPLORE }
+            return
+        }
         if (location is Location.Remote && terminalAvailable(location)) {
             dev.muntedcrocodile.filexplorer.terminal.SshTerminalPane(tabId, location, Modifier.fillMaxSize())
             return
         }
         val (dir, reason) = if (location is Location.Remote)
-            null to (dev.muntedcrocodile.filexplorer.remote.Remote.shellUnavailableReason(location.connectionId) ?: "No terminal for this connection")
+            null to (Remote.shellUnavailableReason(location.connectionId) ?: "No terminal for this connection")
             else Integration.shellDirectory(location)
         if (dir == null) {
             // Never show another location's interpreter here; a shell started earlier keeps running.
@@ -99,6 +107,28 @@ object FeatureScreens {
     }
 
     fun wireTerminal() {
+        // Start on the next Main dispatch, after feature registration. SSH sessions
+        // outlive their pane and are keyed by tab, even after a tab changes folders.
+        scope.launch {
+            var previous = Remote.store.connections.value.associate { it.id to it.fingerprint }
+            Remote.store.connections.collect { profiles ->
+                val current = profiles.associate { it.id to it.fingerprint }
+                if (current != previous) {
+                    for (tab in Workspace.state.value.tabs) {
+                        val ssh = SshSessions.get(tab.id)
+                        if (ssh != null && previous[ssh.connectionId] != current[ssh.connectionId]) SshSessions.close(tab.id)
+                        val origin = tab.location.remoteOrigin() ?: continue
+                        if (previous[origin.connectionId] != current[origin.connectionId]) {
+                            AppState.clearSelection(tab.id)
+                            Integration.cancelAdmission(tab.id)
+                            Workspace.refresh(tab.id)
+                        }
+                    }
+                    previous = current
+                }
+            }
+        }
+
         Workspace.requestShell = { id, path ->
             val session = TerminalRegistry.get(id)
             if (session == null || session.exitCode.value != null || !session.syncAvailable.value) false
@@ -117,7 +147,7 @@ object FeatureScreens {
             Integration.cancelAdmission(id)
             AppState.closed(id)
             TerminalRegistry.close(id)
-            dev.muntedcrocodile.filexplorer.terminal.SshSessions.close(id)
+            SshSessions.close(id)
         }
     }
 

@@ -6,10 +6,14 @@ import android.webkit.MimeTypeMap
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.remote.withRemoteCancellation
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.launch
+
+internal suspend fun <T> fileIo(block: suspend () -> T): T =
+    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { withRemoteCancellation(block) }
 
 /** Glue between the explorer and the feature packages (editor, archives, remote, terminal). */
 object Integration {
@@ -53,7 +57,7 @@ object Integration {
         cancelAdmission(tabId)
         admissions[tabId] = scope.launch {
             try {
-                val probe = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val probe = fileIo {
                     runCatching { dev.muntedcrocodile.filexplorer.archive.ArchiveStaging.needed(root) }
                 }
                 if (!Workspace.current(ticket) || AppState.dialog != null || AppState.overlays.isNotEmpty() ||
@@ -76,13 +80,13 @@ object Integration {
     fun openExternally(context: Context, entry: Entry) {
         val app = context.applicationContext
         scope.launch {
-            report(dev.muntedcrocodile.filexplorer.editor.Opener.openExternally(app, entry.location, entry.mimeType ?: mimeOf(entry.name), consent))
+            report(withRemoteCancellation { dev.muntedcrocodile.filexplorer.editor.Opener.openExternally(app, entry.location, entry.mimeType ?: mimeOf(entry.name), consent) })
         }
     }
 
     fun share(context: Context, entries: List<Entry>) {
         val app = context.applicationContext
-        scope.launch { report(dev.muntedcrocodile.filexplorer.editor.Opener.share(app, entries.map { it.location }, consent)) }
+        scope.launch { report(withRemoteCancellation { dev.muntedcrocodile.filexplorer.editor.Opener.share(app, entries.map { it.location }, consent) }) }
     }
 
     private val consent = dev.muntedcrocodile.filexplorer.editor.Opener.StageConsent { name, bytes -> Consent.ask(name, bytes) }
