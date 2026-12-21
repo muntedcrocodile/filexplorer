@@ -10,16 +10,20 @@ metadata and a real shell, built for unrooted GrapheneOS / Android 15+ on ARM64.
   remote locations, the address appears below the breadcrumbs.
 - **Dense listings.** File type and mode, link count, owner/group (names and ids),
   size, modification time, symlink targets and block totals, wrapping to fit a phone
-  without horizontal scrolling. Sort by any field on raw values; directories first,
-  files first or mixed. Size, timezone and strftime time formats, per-tab overrides
-  and named presets.
+  without horizontal scrolling. Sort by supported fields using raw values.
+  Show directories first, files first or both together. Size, timezone and
+  strftime time formats, per-tab overrides and named presets.
 - **Storage.** Local and shared storage (with all-files access), Android document
   providers (SAF), SFTP, SMB 3 and HTTPS WebDAV, archives (ZIP, 7z, TAR, TAR.GZ,
   TAR.XZ) browsed as folders.
 - **Operations as jobs.** Copy, move, delete, checksums, extract and compress run as
   inspectable jobs with progress, pause/resume/cancel, explicit replace / skip /
   keep-both conflict choices, per-item results and recovery after restarts.
-  Cross-storage moves are verified by SHA-256 read-back before the source is deleted.
+  When moving a regular file by copying and deleting it, FileXplorer checks
+  the copy by SHA-256 read-back before deleting the source if the two locations
+  use different `FileSystem` instances or the job explicitly requests verification.
+  Moves between local mounts or between document providers can skip this check
+  because each pair shares an instance.
 - **Real terminal.** Each local tab can start zsh on a real PTY in its
   directory, typed into directly, with a two-row extra-key strip (ESC, /, -, HOME,
   ↑, END, PGUP / TAB, CTRL, ALT, ←, ↓, →, PGDN). Local zsh and the explorer follow
@@ -67,7 +71,7 @@ See [docs/development.md](docs/development.md).
 - [Specification](docs/specifications/filexplorer-v1.md) and [agreed functionality](docs/functionality.md)
 - [Design interview](docs/design.md), [UI examples](docs/ui-examples/index.html) and the selected [Wrap terminal prototype](docs/ui-examples/wrap-terminal/index.html)
 - [Architecture decisions](docs/adr/) and [glossary](GLOSSARY.md)
-- Historical device reports and [remaining acceptance requirements](AGENTS.md)
+- [Reviewed device reports](docs/acceptance/) and [remaining acceptance requirements](AGENTS.md)
 
 ## Licence
 

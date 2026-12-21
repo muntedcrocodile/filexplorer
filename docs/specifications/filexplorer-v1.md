@@ -105,6 +105,12 @@ Known differences from the agreement include the following.
   [ADR-0010 helper](../adr/0010-use-an-explicit-ssh-helper-with-a-real-inner-pty.md)
   remains outstanding. Local shell history is in memory. Encrypted, opt-in
   history and transcripts remain requirements.
+- Cross-storage move verification is not yet met (see issue #3,
+  B-8). For regular files, [TransferJob.copyFile](../../app/src/main/kotlin/dev/muntedcrocodile/filexplorer/ops/Operations.kt)
+  checks the SHA-256 digest of the written bytes by read-back when verification
+  is requested or a move crosses `FileSystem` instances. Different local mounts,
+  document providers or remote connections can share an instance. In those
+  cases a copy-and-delete move can delete the source without read-back.
 - The rebuild removed the separate observed-path choices described below.
   Backend capabilities and a job journal alone cannot establish that an object
   is unchanged or that a write survived a crash. The recovery and data safety
