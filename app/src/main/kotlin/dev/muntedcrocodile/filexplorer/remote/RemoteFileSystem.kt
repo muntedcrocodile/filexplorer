@@ -96,7 +96,7 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
         val r = remote(stage.location)
         pool.use(r.connectionId, retry = false) {
             beforeMutation(it, parent(r) as Location.Remote)
-            it.deleteBackup(path(r), stage.etag)
+            it.deleteBackup(path(r), stage)
         }
     }
 
