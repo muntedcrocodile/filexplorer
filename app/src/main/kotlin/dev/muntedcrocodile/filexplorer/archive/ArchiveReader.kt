@@ -40,6 +40,8 @@ internal data class RawMember(
     val linkTarget: String? = null,
     val hardLink: Boolean = false,
     val encrypted: Boolean = false,
+    /** Original ZIP spelling, preserved one byte per character for alias detection. */
+    val encodedName: String? = null,
 )
 
 internal class MemberList(val members: List<RawMember>, val truncated: Boolean)
@@ -142,7 +144,7 @@ private class ZipReader(file: File, container: Location, password: CharArray?, p
         zip.close()
         throw e
     }
-    private var zip4j: net.lingala.zip4j.ZipFile? = null
+    private var zip4j: net.lingala.zip4j.model.ZipModel? = null
     private var headers: Map<Long, net.lingala.zip4j.model.FileHeader>? = null
 
     /** The ZIP default is CP437. It is not one of Android's guaranteed charsets. Commons
@@ -170,6 +172,7 @@ private class ZipReader(file: File, container: Location, password: CharArray?, p
         val modified = runCatching { e.lastModifiedTime?.toMillis() }.getOrNull() ?: e.time.takeIf { it > 0 }
         return RawMember(
             ordinal = i, rawName = name(e), type = type,
+            encodedName = String(e.rawName, Charsets.ISO_8859_1),
             size = if (type == EntryType.DIRECTORY) null else e.size.takeIf { it >= 0 },
             modified = modified, mode = unixMode?.and(0xfff), linkTarget = target, encrypted = encrypted(e),
         )
@@ -220,9 +223,16 @@ private class ZipReader(file: File, container: Location, password: CharArray?, p
     private fun openEncrypted(e: ZipArchiveEntry): InputStream {
         val pw = password ?: throw ArchiveErrors.needPassword(container, wrong = false)
         budget.beforeOpen()
-        val z = zip4j ?: budget.decode { net.lingala.zip4j.ZipFile(file, pw) }.also { zip4j = it }
         try {
-            val byOffset = headers ?: budget.decode { z.fileHeaders.associateBy { it.offsetLocalHeader } }.also {
+            // ZipFile.getInputStream retains closed decoders. Keep only one directory
+            // and let each caller own the lifetime of its entry stream.
+            val z = zip4j ?: budget.decode {
+                java.io.RandomAccessFile(file, "r").use { input ->
+                    val config = net.lingala.zip4j.model.Zip4jConfig(null, 4096, true)
+                    net.lingala.zip4j.headers.HeaderReader().readAllHeaders(input, config).apply { zipFile = file }
+                }
+            }.also { zip4j = it }
+            val byOffset = headers ?: budget.decode { z.centralDirectory.fileHeaders.associateBy { it.offsetLocalHeader } }.also {
                 budget.requireLimit(it.size == entries.size, "distinct ZIP member offsets")
                 headers = it
             }
@@ -231,7 +241,7 @@ private class ZipReader(file: File, container: Location, password: CharArray?, p
             budget.requireLimit(header.compressedSize == e.compressedSize && header.uncompressedSize == e.size,
                 "matching encrypted ZIP member sizes")
             budget.beforeOpen()
-            val raw = budget.decode { z.getInputStream(header) }
+            val raw = budget.decode { net.lingala.zip4j.util.UnzipUtil.createZipInputStream(z, header, pw) }
             return GuardedStream(raw, { mapZip4j(it) })
         } catch (x: IOException) {
             throw mapZip4j(x)
@@ -252,7 +262,6 @@ private class ZipReader(file: File, container: Location, password: CharArray?, p
     }
 
     override fun close() {
-        runCatching { zip4j?.close() }
         zip.close()
     }
 }
@@ -427,7 +436,7 @@ private class TarStreamReader(file: File, format: ArchiveFormat, container: Loca
         budget.beforeOpen()
         val raw = file.inputStream()
         return try {
-            val decoded = budget.decode { ArchiveFormat.decompressor(format, raw) }
+            val decoded = budget.decode { ArchiveFormat.decompressor(format, raw, budget) }
             val stats = decoded as? InputStreamStatistics
             val counted = budget.stream(decoded, stats?.let { { it.compressedCount } })
             val headers = object : FilterInputStream(counted) {
@@ -471,12 +480,14 @@ private class TarStreamReader(file: File, format: ArchiveFormat, container: Loca
                         val size = TarUtils.parseOctalOrBinary(record, 124, 12)
                         budget.requireLimit(size in 0..65536, "TAR extension size")
                         budget.metadata(512 + 4 * size)
-                        if (record[156].toInt().toChar() in "xgX") {
-                            // Commons can consume a GNU sparse map as part of nextEntry.
-                            // Reject the PAX marker before it starts building the map.
+                        if (record[156].toInt().toChar() in "xgXL") {
+                            // Commons strips leading slashes from extension names and may
+                            // parse a sparse map before it returns the corresponding member.
                             val payload = peek.readNBytes(size.toInt())
                             if (payload.size != size.toInt()) malformedPax()
-                            rejectSparsePax(payload)
+                            if (record[156].toInt().toChar() == 'L') {
+                                checkExtensionPath(String(payload, Charsets.UTF_8).trimEnd('\u0000'))
+                            } else validatePax(payload)
                             peek.unread(payload)
                         }
                     } else {
@@ -504,7 +515,11 @@ private class TarStreamReader(file: File, format: ArchiveFormat, container: Loca
 
     private fun malformedPax(): Nothing = throw FsException(FsError.INVALID, "Malformed PAX record in TAR archive")
 
-    private fun rejectSparsePax(payload: ByteArray) {
+    private fun checkExtensionPath(path: String) {
+        if (path.startsWith('/')) throw FsException(FsError.INVALID, "Absolute TAR extension path")
+    }
+
+    private fun validatePax(payload: ByteArray) {
         val text = String(payload, Charsets.ISO_8859_1) // PAX lengths are in bytes.
         var start = 0
         while (start < text.length) {
@@ -519,6 +534,7 @@ private class TarStreamReader(file: File, format: ArchiveFormat, container: Loca
             val field = text.substring(space + 1, end - 1)
             val equals = field.indexOf('=')
             if (equals <= 0 || field.take(equals).any { it == '\n' || it == '\u0000' }) malformedPax()
+            if (field.startsWith("path=")) checkExtensionPath(field.substring(5))
             if (field.startsWith("GNU.sparse.") || field.startsWith("SCHILY.realsize=") ||
                 field.startsWith("SCHILY.filetype=sparse")) {
                 throw FsException(FsError.UNSUPPORTED, "PAX sparse TAR files are not supported")

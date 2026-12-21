@@ -164,10 +164,11 @@ class ArchiveRecoveryDeltaTest {
         FileSystems.register(fs)
         val ctx = FakeJobContext()
         val publication = ArchivePublication(ArchiveDestination(out.loc(), ctx), ctx)
-        ctx.state.put("pending", JSONObject().put("destination", remote.toJson()).put("name", "file")
-            .put("created", fs.stat(remote).receipt()))
+        ctx.state.put("pending", JSONObject().put("destination", remote.toJson()).put("name", "file"))
         val sealed = JSONObject().put("length", 7)
             .put("sha256", Transfer.hex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(file))))
+        assertFalse(publication.proves(sealed, fs.stat(remote), moved = true))
+        ctx.state.getJSONObject("pending").put("created", fs.stat(remote).receipt())
         assertTrue(publication.proves(sealed, fs.stat(remote), moved = true))
         tag = "\"changed\""
         assertFalse(publication.proves(sealed, fs.stat(remote), moved = true))

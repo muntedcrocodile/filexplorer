@@ -36,8 +36,9 @@ internal class ArchiveIndex(
     val memberCount: Int get() = members.size
 
     companion object {
-        fun build(format: ArchiveFormat, list: MemberList, headersEncrypted: Boolean, containerModified: Long?): ArchiveIndex {
-            val budget = ArchiveBudget()
+        fun build(format: ArchiveFormat, list: MemberList, headersEncrypted: Boolean, containerModified: Long?,
+                  budget: ArchiveBudget): ArchiveIndex {
+            val names = ArchiveNames(budget)
             val nodes = HashMap<String, Node>()
             nodes[""] = Node("", null, true)
             val unsafe = ArrayList<Pair<String, String>>()
@@ -55,6 +56,7 @@ internal class ArchiveIndex(
                     is MemberPath.Unsafe -> unsafe.add(m.rawName to p.reason)
                     MemberPath.Root -> Unit
                     is MemberPath.Safe -> {
+                        names.check(p.path, m.encodedName)
                         if (m.type == EntryType.DIRECTORY) {
                             dir(p.path).member = m
                         } else {
@@ -135,7 +137,7 @@ object ArchiveFileSystem : FileSystem {
         val key = Key(container, resolved.identity)
         if (budget == null) synchronized(cache) { cache[key] }?.let { return Opened(resolved, it) }
         val meter = (budget ?: ArchiveBudget()).apply { beforeOpen = resolved.check }
-        val format = meter.decode { ArchiveFormat.detect(resolved.file, container.name) }
+        val format = meter.decode { ArchiveFormat.detect(resolved.file, container.name, meter) }
         val list: MemberList
         var headersEncrypted = false
         ArchiveReader.open(resolved.file, format, container, password, meter).use { reader ->
@@ -146,7 +148,7 @@ object ArchiveFileSystem : FileSystem {
             // Only browsing needs this distinction. Extraction retries share a decoder budget.
             headersEncrypted = runCatching { ArchiveReader.open(resolved.file, format, container, null, ArchiveBudget().apply { beforeOpen = resolved.check }).close() }.isFailure
         }
-        val index = ArchiveIndex.build(format, list, headersEncrypted, resolved.identity.modified)
+        val index = ArchiveIndex.build(format, list, headersEncrypted, resolved.identity.modified, meter)
         synchronized(cache) {
             cache.keys.removeAll { it.container == container }
             if (!index.anyEncrypted && password == null) cache[key] = index

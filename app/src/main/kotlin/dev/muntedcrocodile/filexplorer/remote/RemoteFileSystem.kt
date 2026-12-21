@@ -68,6 +68,14 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
         return pool.input(r.connectionId, retry = true) { it.openInput(path(r), offset) }
     }
 
+    internal fun openInput(location: Location, expectedEtag: String): InputStream {
+        val r = remote(location)
+        return pool.input(r.connectionId, retry = true) { session ->
+            if (session !is WebDavSession) throw FsException(FsError.IO, "Cannot verify WebDAV revision")
+            session.openInput(path(r), 0, expectedEtag)
+        }
+    }
+
     override fun openOutput(location: Location): OutputStream {
         val r = remote(location)
         return pool.output(r.connectionId) { it.openOutput(path(r), append = false) }

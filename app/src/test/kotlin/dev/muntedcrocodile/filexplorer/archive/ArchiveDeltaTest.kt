@@ -332,6 +332,14 @@ class ArchiveDeltaTest {
         }
     }
 
+    @Test fun excessiveAesWorkAndMalformedPropertiesRejectedBeforeEitherDecoder() {
+        for (prefix in listOf(byteArrayOf(1, 4), byteArrayOf(23))) {
+            val streams = byteArrayOf(6, 0, 1, 9, 1, 0, 7, 11, 1, 0, 1, 36, 6, -15, 7, 1, 2)
+            reject7z(prefix + streams + byteArrayOf(30, 0, 12, 1, 0, 0), 1, "AES work factor")
+            reject7z(prefix + streams + byteArrayOf(19, 16, 12, 1, 0, 0), 1, "layout")
+        }
+    }
+
     @Test fun unrelatedPackedBytesCannotHideAnOverExpandedFolderOrHeader() {
         val expanded = byteArrayOf(-1, 0, 0, 32, 0, 0, 0, 0, 0) // 2 MiB
         // Two COPY folders with 1 and 8192 packed bytes.
@@ -401,6 +409,26 @@ class ArchiveDeltaTest {
         val temp = ctx.state.getJSONObject("pending").getString("temp")
         assertTrue(Files.exists(out.resolve(temp)))
         assertTrue(ctx.results.any { it.name == temp && it.outcome == ItemOutcome.FAILED })
+    }
+
+    @Test fun renamedSafDestinationRetainsBothArtifactsAndNeverRepublishes() = runBlocking {
+        zip()
+        val fs = Documents().also { it.interrupt = true }
+        FileSystems.register(fs)
+        val ctx = FakeJobContext()
+        val spec = ExtractJob.spec(archive.loc(), null, fs.dir, null, null)
+        assertTrue(runCatching { ExtractJob.run(spec, ctx) }.isFailure)
+        val pending = ctx.state.getJSONObject("pending")
+        val stage = pending.getString("temp")
+        Files.move(out.resolve("file"), out.resolve("renamed"))
+        pending.put("destination", fs.doc("renamed").toJson())
+        fs.interrupt = false
+        val resumed = FakeJobContext(recovered = true, state = JSONObject(ctx.state.toString()))
+        val failure = runCatching { ExtractJob.run(spec, resumed) }.exceptionOrNull()
+        assertEquals(FsError.EXISTS, (failure as FsException).error)
+        assertTrue(failure.message.orEmpty().contains("renamed"))
+        assertTrue(resumed.results.any { it.name == stage && it.outcome == ItemOutcome.FAILED })
+        assertEquals(setOf("renamed", stage), out.toFile().list()!!.toSet())
     }
 
     @Test fun unjournalledProviderRenameReportsActualLeftover() = runBlocking {

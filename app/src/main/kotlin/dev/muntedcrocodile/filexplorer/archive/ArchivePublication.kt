@@ -151,10 +151,14 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
 
     fun link(
         parent: String, name: String, approved: Entry?, ordinal: Int,
-        verify: () -> Unit, validateStage: (Entry) -> Boolean, create: (Location, String) -> Unit,
+        verify: () -> Unit, validateStage: (Entry) -> Boolean, hardTarget: JSONObject? = null,
+        create: (Location, String) -> Unit,
     ): Entry {
         val intent = begin(parent, name, approved, ordinal, link = true)
         try {
+            if (hardTarget != null) {
+                intent.put("sha256", hardTarget.getString("sha256")).put("length", hardTarget.getLong("length"))
+            }
             verify()
             dest.mutate(parent) { create(it, intent.getString("temp")) }
             val stage = dest.existing(parent, intent.getString("temp")) ?: conflict("Missing staged link")
@@ -253,7 +257,7 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
                     }
                     journalled.publishDocument(dir, from, name)
                 }
-                dir is Location.Local && intent.has("sha256") && fs.capabilities(dir).publishByCopy ->
+                dir is Location.Local && !intent.optBoolean("link") && fs.capabilities(dir).publishByCopy ->
                     fs.publishNoReplace(from, name) { created ->
                         // Exclusive copy creates a different inode before it writes any bytes.
                         val target = Location.fromJson(intent.getJSONObject("destination"))
@@ -294,6 +298,7 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
      */
     fun proves(proof: JSONObject, entry: Entry, moved: Boolean = false): Boolean {
         val created = if (moved) pending?.optJSONObject("created") else null
+        if (moved && entry.location is Location.Remote && created == null) return false
         if (entry.location is Location.Local) {
             if (created != null) {
                 if (!created.identifies(entry) || !proof.has("sha256")) return false
@@ -350,6 +355,14 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
         val sealed = intent.optJSONObject("sealed")
         if (sealed != null) {
             val result = dest.existing(parent, name)
+            val destination = intent.optJSONObject("destination")?.let(Location::fromJson)
+            if (destination is Location.Document && result?.location != destination) {
+                // A provider can rename the new document before the post-create stat.
+                // Resolve its ID within the pinned parent. Even an absent ID is ambiguous.
+                val actual = fs.list(dest.directory(parent)).entries.singleOrNull { it.location == destination }
+                conflict("Cannot confirm document " + (actual?.name ?: destination.documentId) +
+                    " as " + name + ". Retained stage " + temp)
+            }
             val published = intent.optJSONObject("published")
             val staged = dest.existing(parent, temp)
             if (result != null && (if (published != null) proves(published, result) else proves(sealed, result, moved = true))) {

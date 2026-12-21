@@ -89,6 +89,7 @@ object ExtractJob : JobKind {
         val receipts = state.optJSONObject("receipts") ?: JSONObject().also { state.put("receipts", it) }
         val dirMeta = state.optJSONObject("dirMeta") ?: JSONObject().also { state.put("dirMeta", it) }
         val hardTargets = state.optJSONObject("hardTargets") ?: JSONObject().also { state.put("hardTargets", it) }
+        private val linkTargets = HashSet<String>()
         lateinit var root: String
         var bytes = state.optLong("bytes", 0)
         var entries = state.optInt("entries", 0)
@@ -271,8 +272,13 @@ object ExtractJob : JobKind {
         private fun precheck(idx: ArchiveIndex) {
             var count = 0
             var total = 0L
+            // Selecting members from different parents can bring previously disjoint
+            // names into one directory. Apply the same check before creating the root.
+            val projected = if ((selection?.size ?: 0) > 1) ArchiveNames(ArchiveBudget()) else null
             for (n in idx.nodes.values) {
-                if (n.path.isEmpty() || selected(n.path) == null) continue
+                if (n.path.isEmpty()) continue
+                val output = selected(n.path) ?: continue
+                projected?.check(output, null)
                 count++
                 val m = n.member ?: continue
                 if (!n.isDir && m.type == EntryType.FILE && !m.hardLink) total += m.size ?: 0
@@ -300,9 +306,16 @@ object ExtractJob : JobKind {
             return path
         }
 
+        private fun rememberLinkTarget(receipt: JSONObject) {
+            val target = receipt.opt("target") as? String ?: return
+            val path = childPath(receipt.getString("parent"), receipt.getString("name"))
+            ArchivePaths.resolveInside(path, target)?.let { linkTargets.add(ArchivePaths.folded(it)) }
+        }
+
         private fun record(ordinal: Int, entry: Entry, parent: String) {
             val receipt = publication.receipt(entry).put("parent", parent)
             receipts.put(ordinal.toString(), receipt)
+            rememberLinkTarget(receipt)
             publication.pending?.optString("hardPath")?.takeIf { it.isNotEmpty() }?.let { hardTargets.put(it, ordinal) }
             state.remove("pending")
         }
@@ -315,6 +328,7 @@ object ExtractJob : JobKind {
                 val parent = receipt.getString("parent")
                 val name = receipt.getString("name")
                 if (!checked.add(childPath(parent, name))) continue
+                rememberLinkTarget(receipt)
                 val actual = dest.existing(parent, name)
                 if (actual == null || !publication.proves(receipt, actual)) conflict("Cannot verify earlier output: " + name)
             }
@@ -454,16 +468,15 @@ object ExtractJob : JobKind {
             val targetName = receipt.getString("name")
             fun verify() {
                 val current = dest.existing(targetParent, targetName)
-                if (current == null || current.type != EntryType.FILE || !receipt.matches(current)) {
+                if (current == null || current.type != EntryType.FILE || !receipt.has("sha256") || !publication.proves(receipt, current)) {
                     throw Skip(ItemOutcome.SKIPPED, "Hard link target changed")
                 }
             }
             val parent = parent(rel)
             if (!fs.capabilities(dest.directory(parent)).hardlink) noLinks()
             val (name, replace) = placement(parent, ArchivePaths.nameOf(rel), m)
-            verify()
             val entry = publication.link(parent, name, replace, m.ordinal, ::verify,
-                { receipt.matches(it, moved = true) }) { dir, temp ->
+                { receipt.matches(it, moved = true) }, hardTarget = receipt) { dir, temp ->
                 dest.mutate(targetParent) { from -> fs.createHardLink(dir, temp, fs.child(from, targetName)) }
             }
             record(m.ordinal, entry, parent)
@@ -477,6 +490,9 @@ object ExtractJob : JobKind {
             val parent = parent(rel)
             if (!fs.capabilities(dest.directory(parent)).symlink) noLinks()
             val (name, replace) = placement(parent, ArchivePaths.nameOf(rel), m)
+            if (ArchivePaths.folded(childPath(parent, name)) in linkTargets) {
+                throw Skip(ItemOutcome.SKIPPED, "A published link already points to this path")
+            }
             // Inspect the original sequence, including components cancelled by a later '..'.
             // A lexical reduction alone would hide an intervening symlink.
             fun targetEntry(): Entry {
@@ -501,7 +517,7 @@ object ExtractJob : JobKind {
                         }
                     }
                 }
-                if (at == childPath(parent, name)) throw Skip(ItemOutcome.SKIPPED, "Self-referential link")
+                if (ArchivePaths.folded(at) == ArchivePaths.folded(childPath(parent, name))) throw Skip(ItemOutcome.SKIPPED, "Self-referential link")
                 return current
             }
             val pinned = targetEntry().receipt()

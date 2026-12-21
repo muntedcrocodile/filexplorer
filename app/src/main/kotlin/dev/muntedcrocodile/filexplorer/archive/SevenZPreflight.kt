@@ -110,6 +110,7 @@ internal class SevenZPreflight(private val budget: ArchiveBudget) {
         valid(byte() == 9)
         valid(packOffset <= packedLimit)
         var remaining = packedLimit - packOffset
+        budget.metadata(8L * packs)
         val packedSizes = LongArray(packs) {
             number().also { valid(it <= remaining); remaining -= it }
         }
@@ -127,6 +128,7 @@ internal class SevenZPreflight(private val budget: ArchiveBudget) {
         val folders = List(n) { index ->
             val methods = count(16)
             valid(methods > 0)
+            budget.metadata(192L * methods)
             methodCounts[index] = methods
             var encrypted = false
             var memory = 0L
@@ -138,7 +140,19 @@ internal class SevenZPreflight(private val budget: ArchiveBudget) {
                 val properties = if (flags and 32 != 0) bytes(count(65536)) else byteArrayOf()
                 memory += memoryKiB(id, properties)
                 budget.requireLimit(memory <= MEMORY_KIB, "7z decoder memory")
-                if (id.contentEquals(byteArrayOf(6, -15, 7, 1))) encrypted = true
+                if (id.contentEquals(byteArrayOf(6, -15, 7, 1))) {
+                    // Commons initializes AES synchronously before a timed stream can intervene.
+                    valid(properties.size >= 2)
+                    val flagsAndPower = properties[0].toInt() and 255
+                    val sizes = properties[1].toInt() and 255
+                    val salt = ((flagsAndPower shr 7) and 1) + (sizes shr 4)
+                    val iv = ((flagsAndPower shr 6) and 1) + (sizes and 15)
+                    valid(properties.size == 2 + salt + iv)
+                    val power = flagsAndPower and 63
+                    // 63 is the format's direct-key mode with no iteration loop.
+                    budget.requireLimit(power <= 20 || power == 63, "7z AES work factor")
+                    encrypted = true
+                }
                 if (encoded) headerMethods.add(Method(id, properties))
             }
             repeat(methods - 1) { i ->
@@ -154,7 +168,7 @@ internal class SevenZPreflight(private val budget: ArchiveBudget) {
             val size = number()
             budget.ratio(size, packedSizes[folder])
             if (encoded) {
-                budget.metadata(size)
+                budget.header(size)
                 headerMethods[i].size = size
             } else if (i == methods - 1) {
                 budget.requireLimit(size <= budget.maxBytes - total, "7z expanded size")
@@ -196,7 +210,7 @@ internal class SevenZPreflight(private val budget: ArchiveBudget) {
         val header = streams(true)
         valid(header.size == 1 && headerMethods.isNotEmpty())
         encryptedHeader = header.single().encrypted
-        budget.metadata(packSize)
+        budget.header(packSize)
         valid(packOffset <= source.length() - 32 - packSize)
         source.seek(32 + packOffset)
         var input: InputStream = ByteArray(packSize.toInt()).also(source::readFully).inputStream()
@@ -210,7 +224,7 @@ internal class SevenZPreflight(private val budget: ArchiveBudget) {
                 input = decodeHeaderStream(input, method.id, method.properties, method.size, key, MEMORY_KIB)
             }
             val expected = headerMethods.last().size.toInt()
-            return input.readNBytes(expected).also { valid(it.size == expected) }
+            return ByteArray(expected).also { java.io.DataInputStream(input).readFully(it) }
         } finally {
             key?.fill(0)
             input.close()
@@ -225,7 +239,7 @@ internal class SevenZPreflight(private val budget: ArchiveBudget) {
         valid(start[6].toInt() == 0 && CRC32().apply { update(start, 12, 20) }.value.toInt() == header.getInt(8))
         val offset = header.getLong(12)
         val size = header.getLong(20)
-        budget.metadata(size)
+        budget.header(size)
         valid(offset in 0..(source.length() - size - 32))
         packedLimit = offset
         source.seek(32 + offset)

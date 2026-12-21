@@ -16,14 +16,23 @@ import java.nio.ByteOrder
 internal class ArchiveBudget(
     val maxBytes: Long = ExtractJob.DEFAULT_MAX_BYTES,
     val maxEntries: Int = ExtractJob.DEFAULT_MAX_ENTRIES,
-    private val indexBytes: Long = 32L shl 20,
+    indexBytes: Long = MAX_METADATA,
     private val payloadBytes: Long = maxBytes,
     private val work: Work = Work(),
     private val nanoTime: () -> Long = System::nanoTime,
 ) {
-    /** Failed password attempts still cost CPU and decompression work. */
+    private companion object {
+        const val MAX_METADATA = 16L shl 20
+        const val MAX_HEADER = 4L shl 20
+        const val MAX_INPUT_PER_CALL = 8L shl 20
+        const val DECODER_NANOS = 300_000_000_000L
+    }
+
+    private val indexBytes = minOf(indexBytes, MAX_METADATA)
+    // Byte ceilings apply to one complete scan, including replay of receipted members.
+    // Only active time accumulates across failed password attempts.
+    private var expanded = 0L
     class Work {
-        var expanded = 0L
         var activeNanos = 0L
     }
     var beforeOpen: () -> Unit = {}
@@ -32,6 +41,8 @@ internal class ArchiveBudget(
     private var packed = 0L
     private var count = 0
     private var decoding = false
+    private var started = 0L
+    private var inputBytes = 0L
 
     fun requireLimit(ok: Boolean, what: String) {
         if (!ok) throw FsException(FsError.INVALID, "Stopped: archive exceeds the $what limit")
@@ -40,17 +51,48 @@ internal class ArchiveBudget(
     /** Charge only synchronous decoder calls. Visitors may pause or wait for a user indefinitely. */
     fun <T> decode(block: () -> T): T {
         if (decoding) return block()
-        val started = nanoTime()
+        started = nanoTime()
+        inputBytes = 0
         decoding = true
         var resource: java.io.Closeable? = null
         return try { block().also { resource = it as? java.io.Closeable } } finally {
             decoding = false
             work.activeNanos += nanoTime() - started
-            if (work.activeNanos >= 300_000_000_000L) {
+            if (work.activeNanos >= DECODER_NANOS) {
                 runCatching { resource?.close() }
                 requireLimit(false, "decoder time")
             }
         }
+    }
+
+    /** Check inside constructors and reads that can scan padding or empty streams without
+     * returning a single byte to the expanded-output meter. Never delegate an unbounded skip.
+     */
+    fun compressed(raw: InputStream): InputStream = object : FilterInputStream(raw.buffered()) {
+        private fun checkWork() {
+            requireLimit(!decoding || nanoTime() - started < DECODER_NANOS - work.activeNanos, "decoder time")
+            requireLimit(inputBytes < MAX_INPUT_PER_CALL, "compressed input work")
+        }
+        override fun read(): Int {
+            checkWork()
+            return super.read().also { if (it >= 0) inputBytes++ }
+        }
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            checkWork()
+            return super.read(b, off, minOf(len, (MAX_INPUT_PER_CALL - inputBytes).toInt())).also {
+                if (it > 0) inputBytes += it
+            }
+        }
+        override fun skip(n: Long): Long {
+            checkWork()
+            return super.skip(minOf(n, MAX_INPUT_PER_CALL - inputBytes)).also { if (it > 0) inputBytes += it }
+        }
+    }
+
+    /** Bound each contiguous allocation independently of the total retained metadata. */
+    fun header(bytes: Long) {
+        requireLimit(bytes in 0..MAX_HEADER, "index memory")
+        metadata(bytes)
     }
 
     fun metadata(bytes: Long) {
@@ -89,8 +131,8 @@ internal class ArchiveBudget(
             override fun read(b: ByteArray, off: Int, len: Int): Int {
                 val n = decode { input.read(b, off, minOf(len, 64 * 1024)) }
                 if (n > 0) {
-                    requireLimit(n <= maxBytes - work.expanded, "expanded size")
-                    work.expanded += n
+                    requireLimit(n <= maxBytes - expanded, "expanded size")
+                    expanded += n
                     total += n
                     if (memberSize != null) requireLimit(total <= memberSize, "declared size")
                     if (compressed != null) ratio(total, compressed())
@@ -123,24 +165,36 @@ internal class ArchiveBudget(
         val base = maxOf(0, length - 65557)
         val tail = read(base, (length - base).toInt())
         val end = (tail.limit() - 22 downTo 0).firstOrNull {
-            tail.getInt(it) == 0x06054b50 && it + 22 + tail.u16(it + 20) == tail.limit()
+            tail.getInt(it) == 0x06054b50
         } ?: throw FsException(FsError.INVALID, "Missing ZIP end record")
+        requireLimit(end + 22 + tail.u16(end + 20) == tail.limit(), "ZIP end record")
+        requireLimit(tail.u16(end + 4) == 0 && tail.u16(end + 6) == 0, "single-disk ZIP")
+        val diskRecords = tail.u16(end + 8).toLong()
         var boundary = base + end
         var records = tail.u16(end + 10).toLong()
         var size = tail.u32(end + 12)
         var offset = tail.u32(end + 16)
         if (boundary >= 20 && read(boundary - 20, 4).getInt(0) == 0x07064b50) {
-            boundary = read(boundary - 20, 20).getLong(8)
+            val locator = read(boundary - 20, 20)
+            requireLimit(locator.u32(4) == 0L && locator.u32(16) == 1L &&
+                locator.getLong(8) == boundary - 20 - 56, "ZIP64 locator")
+            boundary = locator.getLong(8)
             val zip64 = read(boundary, 56)
-            requireLimit(zip64.getInt(0) == 0x06064b50 && zip64.getLong(4) == 44L, "ZIP64 header")
+            requireLimit(zip64.getInt(0) == 0x06064b50 && zip64.getLong(4) == 44L &&
+                zip64.getLong(16) == 0L && zip64.getLong(24) == zip64.getLong(32), "ZIP64 header")
+            requireLimit((diskRecords == 65535L || diskRecords == zip64.getLong(32)) &&
+                (records == 65535L || records == zip64.getLong(32)) &&
+                (size == 0xffffffffL || size == zip64.getLong(40)) &&
+                (offset == 0xffffffffL || offset == zip64.getLong(48)), "consistent ZIP64 directory")
             records = zip64.getLong(32)
             size = zip64.getLong(40)
             offset = zip64.getLong(48)
-        }
+        } else requireLimit(diskRecords == records, "ZIP record count")
         requireLimit(records in 0..maxEntries.toLong(), "number of items")
-        requireLimit(size in 0..minOf(indexBytes, boundary) && offset in 0..boundary - size, "ZIP directory")
-        val stub = boundary - size - offset
-        var pos = boundary - size
+        // Both readers must start at the verified first record. Do not infer a stub
+        // length from conflicting coordinates or let a decoder walk a second table.
+        requireLimit(size in 0..minOf(indexBytes, boundary) && offset == boundary - size, "ZIP directory")
+        var pos = offset
         repeat(records.toInt()) {
             entry()
             val header = read(pos, 46)
@@ -149,7 +203,7 @@ internal class ArchiveBudget(
             val extra = header.u16(30)
             val comment = header.u16(32)
             requireLimit(name <= 4096, "path length")
-            metadata(1536L + 4L * (name + extra + comment))
+            metadata(2048L + 8L * (name + extra + comment))
             path(String(read(pos + 46, name).array(), Charsets.ISO_8859_1))
             var local = header.u32(42)
             if (local == 0xffffffffL) {
@@ -166,7 +220,7 @@ internal class ArchiveBudget(
                 }
             }
             requireLimit(local in 0 until offset, "ZIP local offset")
-            val localHeader = read(local + stub, 30)
+            val localHeader = read(local, 30)
             requireLimit(localHeader.getInt(0) == 0x04034b50, "ZIP local header")
             metadata(4L * (localHeader.u16(26) + localHeader.u16(28)))
             pos += 46 + name + extra + comment

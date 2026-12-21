@@ -11,6 +11,7 @@ import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.LocalFileSystem
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
+import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
 import java.io.Closeable
 import java.io.File
 import java.io.InputStream
@@ -47,7 +48,7 @@ object ArchiveStaging {
         }
     }
 
-    internal data class Identity(val size: Long?, val modified: Long?, val version: String, val strong: Boolean) {
+    internal data class Identity(val size: Long?, val modified: Long?, val version: String, val strong: Boolean, val etag: String? = null) {
         fun request(container: Location) = Request(container, size, version,
             if (strong) null else UUID.randomUUID().toString(), ArchivePasswords.owner)
     }
@@ -140,7 +141,7 @@ object ArchiveStaging {
             .put(e.changed).put(e.etag).put(parent).toString()
         val strong = parent != null || (e.inode != null && e.device != null && e.modified != null) ||
             (e.etag?.let { it.startsWith('"') && it.endsWith('"') } == true)
-        return Identity(e.size, e.modified, version, strong)
+        return Identity(e.size, e.modified, version, strong, e.etag?.takeIf { strong })
     }
 
     @Synchronized private fun current(key: Key, identity: Identity): Generation? {
@@ -236,7 +237,11 @@ object ArchiveStaging {
             val data = File(part, "data")
             try {
                 val digest = MessageDigest.getInstance("SHA-256")
-                val count = DigestInputStream(FileSystems.of(container).openInput(container), digest).use { input ->
+                val fs = FileSystems.of(container)
+                val raw = if (fs is RemoteFileSystem && identity.etag != null) {
+                    fs.openInput(container, identity.etag)
+                } else fs.openInput(container)
+                val count = DigestInputStream(raw, digest).use { input ->
                     copy(input, data, identity.size) { onProgress(it, identity.size) }
                 }
                 val sha256 = Transfer.hex(digest.digest())

@@ -51,16 +51,18 @@ enum class ArchiveFormat(val label: String, val extension: String, val canCreate
          * Detects the format from the first bytes of [file], falling back to the name for
          * formats without a reliable signature. Throws UNSUPPORTED for anything else.
          */
-        fun detect(file: File, name: String): ArchiveFormat {
+        fun detect(file: File, name: String): ArchiveFormat = detect(file, name, ArchiveBudget())
+
+        internal fun detect(file: File, name: String, budget: ArchiveBudget): ArchiveFormat {
             val head = ByteArray(512)
             val n = file.inputStream().use { readFully(it, head) }
             fun at(offset: Int, vararg bytes: Int) = n >= offset + bytes.size && bytes.indices.all { head[offset + it].toInt() and 0xff == bytes[it] }
             when {
                 at(0, 0x50, 0x4b, 0x03, 0x04) || at(0, 0x50, 0x4b, 0x05, 0x06) || at(0, 0x50, 0x4b, 0x07, 0x08) -> return ZIP
                 at(0, 0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c) -> return SEVEN_Z
-                at(0, 0x1f, 0x8b) -> return requireTar(file, TAR_GZ, name)
-                at(0, 0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00) -> return requireTar(file, TAR_XZ, name)
-                at(0, 0x42, 0x5a, 0x68) -> return requireTar(file, TAR_BZ2, name)
+                at(0, 0x1f, 0x8b) -> return requireTar(file, TAR_GZ, name, budget)
+                at(0, 0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00) -> return requireTar(file, TAR_XZ, name, budget)
+                at(0, 0x42, 0x5a, 0x68) -> return requireTar(file, TAR_BZ2, name, budget)
                 n == 512 && looksLikeTar(head) -> return TAR
             }
             // A PK signature can follow a self-extractor stub; trust the name only for ZIP.
@@ -69,10 +71,12 @@ enum class ArchiveFormat(val label: String, val extension: String, val canCreate
             throw FsException(FsError.UNSUPPORTED, "Not a supported archive (ZIP, 7z, TAR, TAR.GZ, TAR.XZ)")
         }
 
-        private fun requireTar(file: File, format: ArchiveFormat, name: String): ArchiveFormat {
+        private fun requireTar(file: File, format: ArchiveFormat, name: String, budget: ArchiveBudget): ArchiveFormat {
             val head = ByteArray(512)
             val n = try {
-                file.inputStream().use { raw -> decompressor(format, raw).use { readFully(it, head) } }
+                file.inputStream().use { raw ->
+                    budget.decode { decompressor(format, raw, budget).use { readFully(it, head) } }
+                }
             } catch (e: FsException) {
                 throw e
             } catch (e: Exception) {
@@ -83,11 +87,11 @@ enum class ArchiveFormat(val label: String, val extension: String, val canCreate
         }
 
         /** Wraps a raw container stream with the decompressor a TAR variant needs. */
-        fun decompressor(format: ArchiveFormat, raw: InputStream): InputStream = when (format) {
+        internal fun decompressor(format: ArchiveFormat, raw: InputStream, budget: ArchiveBudget): InputStream = when (format) {
             TAR -> raw
             TAR_GZ -> gzip(raw)
-            TAR_XZ -> XZCompressorInputStream(raw.buffered(), true, DECODER_MEMORY_KIB)
-            TAR_BZ2 -> BZip2CompressorInputStream(raw.buffered(), true)
+            TAR_XZ -> XZCompressorInputStream(budget.compressed(raw), true, DECODER_MEMORY_KIB)
+            TAR_BZ2 -> BZip2CompressorInputStream(budget.compressed(raw), true)
             else -> throw IllegalArgumentException("Not a TAR variant")
         }
 

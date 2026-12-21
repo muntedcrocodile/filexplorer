@@ -61,6 +61,11 @@ android {
     testOptions { unitTests.isReturnDefaultValues = true }
 }
 
+// JDK 17 chooses its native filesystem encoding at JVM startup.
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    environment("LC_ALL", "C.UTF-8")
+}
+
 val requireReleaseSigning by tasks.registering {
     doLast {
         check(releaseSigningReady && file(checkNotNull(releaseStore)).isFile) {

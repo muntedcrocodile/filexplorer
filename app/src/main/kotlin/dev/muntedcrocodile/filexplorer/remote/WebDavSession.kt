@@ -276,16 +276,22 @@ class WebDavSession internal constructor(
     private fun strongEtag(value: String?): String? =
         value?.takeIf { it.matches(Regex(""""[!#-~]*"""")) && ']' !in it }
 
-    override fun openInput(path: String, offset: Long): InputStream {
+    override fun openInput(path: String, offset: Long): InputStream = openInput(path, offset, null)
+
+    internal fun openInput(path: String, offset: Long, expectedEtag: String?): InputStream {
         if (offset < 0) throw FsException(FsError.INVALID, "Negative file offset")
         val st = stat(path)
         if (st.type == EntryType.DIRECTORY) throw FsException(FsError.IS_DIRECTORY, "Is a folder: $path")
         val b = Request.Builder().url(url(path)).get().header("Accept-Encoding", "identity")
         if (offset > 0) b.header("Range", "bytes=$offset-")
-        strongEtag(st.etag)?.let { b.header("If-Match", it) }
+        if (expectedEtag != null && strongEtag(st.etag) != expectedEtag) {
+            throw FsException(FsError.IO, "WebDAV representation changed")
+        }
+        (expectedEtag ?: strongEtag(st.etag))?.let { b.header("If-Match", it) }
         val r = execute(b.build(), path)
         try {
             if (r.header("Content-Encoding")?.equals("identity", true) == false ||
+                (expectedEtag != null && r.header("ETag") != expectedEtag) ||
                 (st.etag != null && r.header("ETag")?.let { it != st.etag } == true)) {
                 throw FsException(FsError.IO, "WebDAV representation changed")
             }
