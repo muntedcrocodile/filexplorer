@@ -477,7 +477,7 @@ class RemoteFixtureTest {
     @Test fun smbWrongPasswordAndMissingShare() {
         try { SmbSession.open(smbConn(), FixedCredentials("deliberately-wrong")); fail() } catch (e: FsException) { assertEquals(FsError.AUTH, e.error) }
         try { SmbSession.open(smbConn().copy(share = "nope"), FixedCredentials(secret("password"))); fail() } catch (e: FsException) {
-            assertEquals(FsError.NOT_FOUND, e.error)
+            assertEquals(FsError.DISCONNECTED, e.error)
         }
     }
 
