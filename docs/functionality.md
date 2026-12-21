@@ -45,7 +45,9 @@ The agreed layout below still calls for the path first and no Back button.
 ## Operations and search
 
 The [ADR-0012 rebuild](adr/0012-rebuild-the-application-layer.md) retired the
-separate observed-path, SFTP path-resolution and WebDAV parent-time modes. The direct backends must still
+separate observed-path, SFTP path-resolution and WebDAV parent-time modes
+(ADRs 0008, 0009 and 0011). The owner accepted ADR-0012 on 2026-12-21
+(issue #1), so those modes are not required. The direct backends must still
 meet the agreed safety requirements below, including strong identity binding
 and the SFTP no-follow default. See [outstanding gaps](specifications/filexplorer-v1.md#implementation-status).
 
@@ -57,7 +59,7 @@ and the SFTP no-follow default. See [outstanding gaps](specifications/filexplore
 - Jobs have durable per-item checkpoints and phase journals, pause/resume controls, and automatic recovery of previously running work after restart, reboot, or network loss when Android permits execution and credentials are available.
 - Revalidate the source, destination, and retained bytes before recovering; resume at verified offsets where supported, otherwise restart only the unfinished item. Completed items remain complete and paused jobs remain paused.
 - Reconcile verification, publication, and source-deletion phases after crashes. Stop for changed files, new conflicts, or ambiguous outcomes; automatic move-source deletion retains its required identity, verification and durability gates. Trash and rollback of already completed items remain outside the accepted scope.
-- Keep strong identity-bound operations as the default. Offer an explicit observed-path mode for copy/edit/rename/delete when a backend lacks stable identity evidence, as selected by the user in ADR-0008. Persist the exact choice, paths and available observations; disclose that a replacement at the same path may be affected despite rechecks. Use every available check, never invent identity/durability or silently downgrade after a failed strong check. Moves retain their sources when required durability proof is missing; unknown outcomes are not replayed.
+- Keep strong identity-bound operations as the default. Use every available check, never invent identity/durability or silently downgrade after a failed strong check. Moves retain their sources when required durability proof is missing; unknown outcomes are not replayed.
 - Preserve symbolic links as links during recursive copies rather than following them; fail explicitly when the destination cannot represent them. Normally copy hard-linked files independently unless explicitly creating a hard link.
 - Search recursively by filename with literal/glob/regex matching, metadata filters, optional text-content search, cancellation, streamed results, and complete location addresses. Do not follow links or recursively search archive contents by default; disclose remote-content download costs.
 
