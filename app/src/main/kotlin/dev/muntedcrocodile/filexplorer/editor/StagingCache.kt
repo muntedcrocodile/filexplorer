@@ -18,6 +18,7 @@ import kotlin.coroutines.coroutineContext
 internal class StagingCache(
     private val root: File,
     private val quota: Long = 512L shl 20,
+    private val maxFiles: Int = 1024,
     private val now: () -> Long = System::currentTimeMillis,
 ) {
     private class Copy(val dir: File) {
@@ -47,6 +48,9 @@ internal class StagingCache(
                 leader = current == null
                 copy = current ?: run {
                     sweep()
+                    // Include retained generations from previous processes. Even
+                    // an empty payload reserves a directory and a file inode.
+                    if ((root.list()?.size ?: 0) >= maxFiles) throw full()
                     if (expected != null && (expected < 0 || expected > available())) throw full()
                     val dir = File(root, UUID.randomUUID().toString())
                     if (!dir.mkdirs()) throw IOException("Could not create staging directory")

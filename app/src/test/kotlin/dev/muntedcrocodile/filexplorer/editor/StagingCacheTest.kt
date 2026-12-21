@@ -104,6 +104,72 @@ class StagingCacheTest {
         }
     }
 
+    @Test fun emptyCopiesCountAgainstActiveAndRetainedLimits() = runBlocking {
+        val root = tmp.newFolder()
+        val cache = StagingCache(root, maxFiles = 1)
+        val first = cache.Batch()
+        first.stage(null, "empty", 0) { "".byteInputStream() }
+        suspend fun expectFull(cache: StagingCache) {
+            val next = cache.Batch()
+            try {
+                next.stage(null, "more", null) { error("Quota must be checked before opening") }
+                fail("Expected quota refusal")
+            } catch (_: IOException) { /* expected */ }
+            finally { next.finish(false) }
+        }
+        expectFull(cache)
+        first.finish(true)
+        expectFull(StagingCache(root, maxFiles = 1))
+        assertEquals(1, root.list()!!.size)
+        assertTrue(Opener.STAGING_NOTICE.contains("one hour"))
+    }
+
+    @Test fun strongRemoteValidatorsCoalesceOnlyTheSameRepresentation() = runBlocking {
+        val version = Opener.Version(Location.Remote("server", "/file"), 4, null, null, null, null, etag = "\"a\"")
+        assertNull(version.copy(etag = "W/\"a\"").key)
+        assertNull(version.copy(etag = "\"a]\"").key)
+        val batch = StagingCache(tmp.newFolder()).Batch()
+        val first = batch.stage(version.key, "file", 4) { "data".byteInputStream() }
+        assertEquals(first, batch.stage(version.key, "file", 4) { error("duplicate") })
+        assertNotEquals(first, batch.stage(version.copy(etag = "\"b\"").key, "file", 4) { "next".byteInputStream() })
+        batch.finish(false)
+    }
+
+    @Test fun nestedStageIsInvalidatedWhenTheOuterGenerationChanges() = runBlocking {
+        val root = TestEnv.init()
+        val staging = dev.muntedcrocodile.filexplorer.archive.ArchiveStaging
+        val outer = root.resolve("outer.zip")
+        val inner = Location.Archive(outer.loc(), "inner.tar")
+        val member = Location.Archive(inner, "note.txt")
+        fun write(value: String) {
+            val nested = root.resolve("nested.tar")
+            TarFixtures.write(nested) { it.file("note.txt", value.toByteArray()) }
+            val fresh = root.resolve("new.zip")
+            java.util.zip.ZipOutputStream(java.nio.file.Files.newOutputStream(fresh)).use {
+                it.putNextEntry(java.util.zip.ZipEntry("inner.tar").apply { time = 1_700_000_000_000L })
+                it.write(java.nio.file.Files.readAllBytes(nested))
+                it.closeEntry()
+            }
+            java.nio.file.Files.move(fresh, outer, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        }
+        try {
+            write("first")
+            staging.stage(staging.needed(member)!!)
+            val before = staging.resolve(inner).generation
+            staging.init(root.resolve("staging").toFile())
+            assertNull(staging.needed(member))
+            write("other")
+            assertNotNull(staging.needed(member))
+            assertThrows(dev.muntedcrocodile.filexplorer.fs.FsException::class.java) { staging.requireGeneration(inner, before) }
+            staging.stage(staging.needed(member)!!)
+            val after = staging.resolve(inner).generation
+            assertEquals(before.source.copy(containing = after.source.containing), after.source)
+            assertNotEquals(before.source.containing, after.source.containing)
+            val archive = dev.muntedcrocodile.filexplorer.archive.ArchiveFileSystem
+            assertEquals("other", archive.openInput(member).bufferedReader().use { it.readText() })
+        } finally { root.toFile().deleteRecursively() }
+    }
+
     @Test fun weakVersionsGetIndependentCopies() = runBlocking {
         val weak = Opener.Version(Location.Remote("server", "/file"), 4, 1234, null, null, null)
         assertNull(weak.key)
@@ -139,6 +205,7 @@ class StagingCacheTest {
             assertTrue(asked)
             assertEquals("target.txt", file!!.name)
             assertEquals("payload", file.readText())
+            assertEquals(file, Opener.stage(link.copy(path = "target.txt"), 10, Opener.StageConsent { _, _ -> true }, batch))
             assertThrows(dev.muntedcrocodile.filexplorer.fs.FsException::class.java) {
                 Opener.sourceVersion(link.copy(path = "unsafe"))
             }

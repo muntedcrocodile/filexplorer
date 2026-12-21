@@ -34,6 +34,7 @@ import java.io.IOException
  * `cacheDir/staged`, asking before copies larger than the configured threshold.
  */
 object Opener {
+    internal const val STAGING_NOTICE = "Staged links expire one hour after the chooser opens."
     private const val KEY_STAGE_THRESHOLD = "stage_consent_bytes"
     const val DEFAULT_STAGE_THRESHOLD: Long = 20L * 1000 * 1000
 
@@ -71,7 +72,7 @@ object Opener {
 
     fun stagingCacheSize(context: Context): Long = cache(context).size()
 
-    /** Active choosers and recent read grants keep their generations. */
+    /** Staged URIs can expire one hour after chooser launch, even with the chooser still open. */
     fun clearStagingCache(context: Context): Long = cache(context).sweep()
 
     private suspend fun handoff(
@@ -90,6 +91,11 @@ object Opener {
                 val (uri, name) = uriFor(context, location, consent, batch) ?: return Outcome.Declined
                 uris.add(uri)
                 names.add(name)
+            }
+            if (locations.any { it !is Location.Document }) {
+                withContext(Dispatchers.Main.immediate) {
+                    android.widget.Toast.makeText(context, STAGING_NOTICE, android.widget.Toast.LENGTH_LONG).show()
+                }
             }
             return launch(uris, names).also { started = it == Outcome.Started }
         } catch (e: CancellationException) {
@@ -156,15 +162,25 @@ object Opener {
 
     private fun containerVersion(container: Location) = ArchiveStaging.resolve(container).generation
 
-    /** Only a complete descriptor identity can name a coalescible generation. */
+    /** Coalesce pinned local and archive generations and strong WebDAV representations. */
     internal data class Version(
         val location: Location, val size: Long?, val modified: Long?, val changed: Long?,
         val device: Long?, val inode: Long?, val mtimeNanos: Long? = null, val ctimeNanos: Long? = null,
         val etag: String? = null, val container: ArchiveStaging.Generation? = null,
     ) {
-        val key: String? get() = if (location is Location.Local && size != null && modified != null &&
-            changed != null && device != null && inode != null && mtimeNanos != null && ctimeNanos != null)
-            "${location.toJson()}|$size|$modified|$changed|$device|$inode|$mtimeNanos|$ctimeNanos" else null
+        val key: String? get() {
+            val bound = when (location) {
+                is Location.Local -> size != null && modified != null && changed != null && device != null &&
+                    inode != null && mtimeNanos != null && ctimeNanos != null
+                is Location.Archive -> container != null
+                // Match the validators WebDavSession.openInput enforces with If-Match.
+                is Location.Remote -> etag != null && etag.matches(Regex(""""[!#-~]*"""")) && ']' !in etag
+                else -> false
+            }
+            if (!bound) return null
+            return org.json.JSONArray().put(location.toJson()).put(size).put(modified).put(changed)
+                .put(device).put(inode).put(mtimeNanos).put(ctimeNanos).put(etag).put(container?.fingerprint()).toString()
+        }
 
         fun verify(actual: Version) {
             if (this != actual) throw IOException("The source changed. Try again.")
