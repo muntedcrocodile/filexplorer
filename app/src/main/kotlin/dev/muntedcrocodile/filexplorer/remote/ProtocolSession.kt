@@ -10,6 +10,8 @@ import java.io.Closeable
 import java.io.InputStream
 import java.io.OutputStream
 
+data class RemoteListing(val entries: List<RemoteStat>, val complete: Boolean = true)
+
 /** Metadata as one protocol reported it. Null = not reported. */
 data class RemoteStat(
     /** Connection-relative absolute path. */
@@ -30,6 +32,9 @@ data class RemoteStat(
     val mimeType: String? = null,
     /** SMB file index, scoped to the connected volume. */
     val inode: Long? = null,
+    /** Raw SMB FILETIME values (100 ns ticks). Epoch milliseconds lose version changes. */
+    val smbWriteTime: Long? = null,
+    val smbChangeTime: Long? = null,
 )
 
 /**
@@ -37,6 +42,9 @@ data class RemoteStat(
  * absolute paths ("/" = connection root). Methods block and throw [FsException].
  */
 interface ProtocolSession : Closeable {
+    fun listing(path: String): RemoteListing = RemoteListing(list(path))
+    /** Interrupt blocking I/O without waiting for a graceful protocol shutdown. */
+    fun abort() = close()
     val alive: Boolean
     fun list(path: String): List<RemoteStat>
     fun stat(path: String): RemoteStat

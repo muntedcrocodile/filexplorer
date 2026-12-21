@@ -218,10 +218,16 @@ private fun RenameDialog(req: DialogRequest.Rename, close: () -> Unit) {
 @Composable
 private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
     var plan by remember(req) { mutableStateOf<org.json.JSONObject?>(null) }
+    var paths by remember(req) { mutableStateOf(emptyList<String>()) }
     var error by remember(req) { mutableStateOf<String?>(null) }
     LaunchedEffect(req) {
         try {
-            plan = withContext(Dispatchers.IO) { Operations.prepareDelete(req.items) }
+            val (confirmed, names) = withContext(Dispatchers.IO) {
+                val confirmed = Operations.prepareDelete(req.items)
+                confirmed to Operations.deletePaths(confirmed)
+            }
+            paths = names
+            plan = confirmed
         } catch (e: FsException) {
             error = e.userMessage
         }
@@ -232,12 +238,13 @@ private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
         text = {
             Column {
                 Text("This cannot be undone: there is no trash." +
-                    (if (dirs > 0) " Only items included in this confirmation will be deleted." else "") +
+                    (if (dirs > 0) " SAF and WebDAV folder deletion can also remove hidden or newly added children." else "") +
                     " Symbolic links are removed, not followed.", fontSize = 12.sp)
                 Text(error ?: plan?.let { "Checked ${it.getJSONArray("plan").length()} item(s)" }
                     ?: "Checking items…", fontSize = 11.sp, color = if (error != null) Fx.danger else Fx.muted)
-                req.items.take(8).forEach { Text("• " + visibleName(it.name) + if (it.isDirectory) "/" else "", fontSize = 11.sp, color = Fx.muted) }
-                if (req.items.size > 8) Text("… and ${req.items.size - 8} more", fontSize = 11.sp, color = Fx.muted)
+                LazyColumn(Modifier.heightIn(max = 240.dp)) {
+                    items(paths) { Text("• " + visibleName(it), fontSize = 11.sp, color = Fx.muted) }
+                }
             }
         },
         confirmButton = {

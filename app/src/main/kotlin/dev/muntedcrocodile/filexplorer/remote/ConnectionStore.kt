@@ -1,168 +1,293 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.remote
 
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Location
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.Base64
-import java.util.concurrent.ConcurrentHashMap
+import java.util.UUID
 
-/** Encrypts saved credentials. The Android implementation uses a non-exportable AndroidKeyStore AES-GCM key. */
 interface SecretCipher {
-    fun encrypt(plain: ByteArray): ByteArray
-    fun decrypt(blob: ByteArray): ByteArray
+    fun encrypt(plain: ByteArray, aad: ByteArray): ByteArray
+    /** Null AAD only for a v1 record being migrated. */
+    fun decrypt(blob: ByteArray, aad: ByteArray?): ByteArray
 }
 
 /**
- * Saved connections as JSON in [dir] (no secrets), plus credentials:
- *  - always kept in memory for this app session once entered;
- *  - written to [secretDir] (noBackupFilesDir) encrypted with [cipher] only for connections
- *    whose [Connection.saveSecrets] is on.
+ * A single atomically replaced snapshot in noBackupFilesDir commits profiles and
+ * encrypted records together. Only publish memory changes after the rename.
  */
-class ConnectionStore(private val dir: File, private val secretDir: File, private val cipher: SecretCipher?) {
-    private val file get() = File(dir, "connections.json")
-    private val secretFile get() = File(secretDir, "remote-secrets.json")
-    private val lock = Any()
-    private val memory = ConcurrentHashMap<String, Secrets>()
-    private val _connections = MutableStateFlow(load())
+class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCipher?) {
+    private val file = File(secretDir, "remote-connections-v2.json")
+    private val legacyProfiles = File(dir, "connections.json")
+    private val legacySecrets = File(secretDir, "remote-secrets.json")
+    internal data class CredentialSnapshot(val secrets: Secrets, val revision: Long, val memoryOnly: Secrets)
+    private val memory = mutableMapOf<String, CredentialSnapshot>()
+    private var nextRevision = 0L
+    private var blobs = emptyMap<String, String>()
+    private val _connections = MutableStateFlow<List<Connection>>(emptyList())
     val connections: StateFlow<List<Connection>> = _connections
+    private val _problem = MutableStateFlow<String?>(null)
+    val problem: StateFlow<String?> = _problem
+    private var writable = false
 
-    /** Called after a connection changes (old, new) or is removed (old, null) so open sessions can be dropped. */
-    @Volatile var onChanged: (Connection?, Connection?) -> Unit = { _, _ -> }
-
-    fun get(id: String): Connection? = _connections.value.firstOrNull { it.id == id }
-
-    fun newId(): String = java.util.UUID.randomUUID().toString().replace("-", "").take(16)
-
-    /**
-     * Inserts or replaces [connection]. [secrets] (if given) replaces the stored credentials.
-     * Turning [Connection.saveSecrets] off erases any saved copy from the device.
-     */
-    fun save(connection: Connection, secrets: Secrets? = null) {
-        val errors = connection.validate()
-        require(errors.isEmpty()) { errors.joinToString("; ") }
-        val old = get(connection.id)
-        synchronized(lock) {
-            val list = _connections.value.filter { it.id != connection.id } + connection
-            persist(list)
-            _connections.value = list
-            if (secrets != null) memory[connection.id] = secrets
-            val current = secrets ?: secrets(connection.id)
-            writeSaved(connection.id, if (connection.saveSecrets && cipher != null) current else null)
+    init {
+        try {
+            load()
+            writable = true
+        } catch (_: Exception) {
+            _problem.value = "Could not read saved connections. Storage is unchanged. Check device storage and restart."
         }
-        onChanged(old, connection)
     }
 
-    fun delete(id: String) {
-        val old = get(id)
-        synchronized(lock) {
-            val list = _connections.value.filter { it.id != id }
-            persist(list)
-            _connections.value = list
-            memory.remove(id)
-            writeSaved(id, null)
+    @Volatile var onChanged: (Connection?, Connection?) -> Unit = { _, _ -> }
+    fun get(id: String): Connection? = connections.value.firstOrNull { it.id == id }
+    fun newId(): String = UUID.randomUUID().toString().replace("-", "").take(16)
+    fun fingerprint(id: String): String? = get(id)?.fingerprint
+    fun matches(location: Location.Remote): Boolean =
+        location.fingerprint != null && fingerprint(location.connectionId) == location.fingerprint
+
+    private fun current(c: Connection): Connection = get(c.id)?.takeIf { it.sharesCredentialsWith(c) }
+        ?: throw FsException(FsError.AUTH, "The connection changed. Open it again.")
+
+    /** Explicitly supplied secrets are new input. A copied profile cannot carry old trust to a new address. */
+    @Synchronized fun save(connection: Connection, secrets: Secrets? = null) {
+        val old = get(connection.id)
+        val changed = old != null && old.fingerprint != connection.fingerprint
+        val safe = if (changed) connection.copy(hostKey = null, caCertificatePem = "") else connection
+        saveProfile(old, safe, secrets)
+    }
+
+    internal suspend fun saveFromEditor(initial: Connection?, edited: Connection, typed: Secrets) =
+        withContext(Dispatchers.IO) {
+            withRemoteCancellation { saveEdit(initial, edited, typed) }
         }
+
+    /** The editor's cached values are hints only. Read a fresh snapshot for each Test. */
+    @Synchronized internal fun secretsForTest(initial: Connection?, edited: Connection, typed: Secrets): Secrets {
+        if (initial == null || !initial.sharesCredentialsWith(edited)) return typed
+        return snapshot(initial).secrets.merge(typed)
+    }
+
+    /** Editor has already cleared trust on address edits. Accept only the exact original profile. */
+    @Synchronized internal fun saveEdit(initial: Connection?, edited: Connection, typed: Secrets) {
+        require(get(edited.id) === initial) { "The saved connection changed. Reopen the editor." }
+        saveProfile(initial, edited, typed)
+    }
+
+    private fun saveProfile(old: Connection?, input: Connection, typed: Secrets?) {
+        val errors = input.validate()
+        require(errors.isEmpty()) { errors.joinToString(". ") }
+        // Give each edit a fresh snapshot for outstanding trust prompts, even if the
+        // caller supplies a previously saved Connection instance again.
+        val conn = input.copy(caCertificatePem = input.normalizedCa)
+        if (old != null && !Remote.needsReconnect(old, conn)) conn.inheritSessions(old)
+        val id = conn.id
+        val same = old != null && old.sharesCredentialsWith(conn)
+        val entered = typed ?: Secrets()
+        val saved = when {
+            !conn.saveSecrets -> Secrets()
+            same && old.saveSecrets -> readSaved(old).merge(entered)
+            else -> entered
+        }
+        val previous = memory[id]?.takeIf { same }
+        val session = (previous?.secrets ?: saved).merge(entered)
+        val memoryOnly = if (conn.saveSecrets) previous?.memoryOnly?.without(entered) ?: Secrets() else session
+        commit(conn, saved, session, memoryOnly)
+        onChanged(old, conn)
+    }
+
+    @Synchronized fun delete(id: String) {
+        val old = get(id) ?: return
+        persist(connections.value - old, blobs - id)
+        memory.remove(id)
         onChanged(old, null)
     }
 
-    /** Credentials known for [id]: entered this session, else saved on the device. */
-    fun secrets(id: String): Secrets {
-        memory[id]?.let { return it }
-        val saved = readSaved(id) ?: return Secrets()
-        memory[id] = saved
-        return saved
+    @Synchronized fun secrets(id: String): Secrets = get(id)?.let { snapshot(it).secrets } ?: Secrets()
+
+    @Synchronized internal fun snapshot(c: Connection): CredentialSnapshot {
+        val conn = current(c)
+        return memory.getOrPut(c.id) { CredentialSnapshot(readSaved(conn), ++nextRevision, Secrets()) }
     }
 
-    /** Adds credentials entered at a prompt; persists them when the connection opted in. */
-    fun remember(id: String, update: Secrets) {
-        synchronized(lock) {
-            val merged = secrets(id).merge(update)
-            memory[id] = merged
-            val conn = get(id)
-            if (conn?.saveSecrets == true && cipher != null) writeSaved(id, merged)
+    internal fun secrets(c: Connection): Secrets = snapshot(c).secrets
+
+    @Synchronized fun remember(id: String, update: Secrets) {
+        val c = get(id) ?: return
+        remember(c, update, c.saveSecrets)
+    }
+
+    @Synchronized internal fun remember(c: Connection, update: Secrets, save: Boolean) {
+        accept(c, snapshot(c).revision, update, if (save) update else Secrets())
+    }
+
+    /** Commit only the authenticated attempt and only the fields individually opted in. */
+    @Synchronized internal fun accept(c: Connection, revision: Long, entered: Secrets, optedIn: Secrets) {
+        RemoteCancellation.current?.check()
+        val conn = current(c)
+        val old = snapshot(conn)
+        if (old.revision != revision) throw FsException(FsError.AUTH, "Credentials changed. Sign in again.")
+        if (entered.isEmpty) return
+        val session = old.secrets.merge(entered)
+        val memoryOnly = old.memoryOnly.merge(entered).without(optedIn)
+        if (optedIn.isEmpty) {
+            RemoteCancellation.commit { memory[c.id] = CredentialSnapshot(session, ++nextRevision, memoryOnly) }
+        } else {
+            commit(conn.copy(saveSecrets = true).inheritSessions(conn), readSaved(conn).merge(optedIn), session, memoryOnly)
         }
     }
 
-    /** Drops a rejected credential everywhere so the next attempt asks again. */
-    fun forget(id: String, password: Boolean = false, privateKey: Boolean = false, passphrase: Boolean = false) {
-        synchronized(lock) {
-            val s = secrets(id)
-            val updated = Secrets(
-                password = if (password) null else s.password,
-                privateKey = if (privateKey) null else s.privateKey,
-                passphrase = if (passphrase) null else s.passphrase,
-            )
-            memory[id] = updated
-            val conn = get(id)
-            if (conn?.saveSecrets == true && cipher != null) writeSaved(id, updated)
+    @Synchronized fun forget(id: String, password: Boolean = false, privateKey: Boolean = false, passphrase: Boolean = false) {
+        val c = get(id) ?: return
+        forget(c, snapshot(c).revision, Secrets("".takeIf { password }, "".takeIf { privateKey }, "".takeIf { passphrase }))
+    }
+
+    /** An old failure must never erase a newer replacement or an independent saved field. */
+    @Synchronized internal fun forget(c: Connection, revision: Long, mask: Secrets): CredentialSnapshot? {
+        RemoteCancellation.current?.check()
+        val conn = current(c)
+        val old = snapshot(conn)
+        if (old.revision != revision) return null
+        if (mask.isEmpty) return old
+        val session = old.secrets.without(mask)
+        val memoryOnly = old.memoryOnly.without(mask)
+        val saved = readSaved(conn)
+        val remaining = saved.without(mask.without(old.memoryOnly))
+        if (saved == remaining) {
+            RemoteCancellation.commit { memory[c.id] = CredentialSnapshot(session, ++nextRevision, memoryOnly) }
+        } else commit(conn, remaining, session, memoryOnly)
+        return memory.getValue(c.id)
+    }
+
+    /** Reference comparison also rejects an edit away and back while the question was visible. */
+    @Synchronized internal fun trust(expected: Connection, key: TrustedHostKey): Boolean {
+        RemoteCancellation.current?.check()
+        if (expected.hostKey != null || get(expected.id) !== expected) return false
+        val updated = expected.copy(hostKey = key).inheritSessions(expected)
+        persist(connections.value.map { if (it.id == expected.id) updated else it }, blobs)
+        onChanged(expected, updated)
+        return true
+    }
+
+    @Synchronized fun hasSavedSecrets(id: String): Boolean =
+        get(id)?.let { runCatching { !readSaved(it).isEmpty }.getOrDefault(false) } ?: false
+
+    private fun aad(c: Connection) = "filexplorer:2:${c.id.length}:${c.id}:${c.fingerprint}".toByteArray()
+
+    private fun encode(c: Connection, secrets: Secrets): String = try {
+        val bytes = checkNotNull(cipher).encrypt(secrets.toJson().toString().toByteArray(), aad(c))
+        Base64.getEncoder().encodeToString(bytes)
+    } catch (e: Exception) {
+        throw FsException(FsError.IO, "Could not encrypt credentials. Retry or turn off Remember.", e)
+    }
+
+    private fun readSaved(c: Connection): Secrets {
+        if (!c.saveSecrets) return Secrets()
+        val record = blobs[c.id] ?: return Secrets()
+        if (record.startsWith("v1:")) throw FsException(FsError.AUTH,
+            "Cannot upgrade saved credentials. Unlock the device and restart or turn off Remember and save.")
+        return decode(c, record)
+    }
+
+    private fun decode(c: Connection, record: String): Secrets {
+        val legacy = record.startsWith("v1:")
+        return try {
+            val bytes = Base64.getDecoder().decode(record.removePrefix("v1:"))
+            val plain = checkNotNull(cipher).decrypt(bytes, if (legacy) null else aad(c))
+            Secrets.fromJson(JSONObject(plain.decodeToString()))
+        } catch (e: Exception) {
+            throw FsException(FsError.AUTH, "Cannot unlock saved credentials. Turn off Remember, save, then enter them again.", e)
         }
     }
 
-    fun setHostKey(id: String, key: TrustedHostKey?) {
-        val conn = get(id) ?: return
-        synchronized(lock) {
-            val list = _connections.value.map { if (it.id == id) conn.copy(hostKey = key) else it }
-            persist(list)
+    private fun commit(c: Connection, saved: Secrets, session: Secrets, memoryOnly: Secrets) {
+        val records = if (saved.isEmpty) blobs - c.id else blobs + (c.id to encode(c, saved))
+        persist(connections.value.filter { it.id != c.id } + c, records)
+        memory[c.id] = CredentialSnapshot(session, ++nextRevision, memoryOnly)
+    }
+
+    private fun load() {
+        val legacy = !file.exists()
+        if (legacy && !legacyProfiles.exists()) return
+        val data = JSONObject((if (legacy) legacyProfiles else file).readText())
+        if (!legacy) require(data.getInt("version") == 2)
+        val array = data.getJSONArray("connections")
+        val list = (0 until array.length()).map { Connection.fromJson(array.getJSONObject(it)) }
+        require(list.distinctBy { it.id }.size == list.size)
+        val records = when {
+            !legacy -> data.getJSONObject("secrets")
+            legacySecrets.exists() -> JSONObject(legacySecrets.readText())
+            else -> JSONObject()
+        }
+        val encrypted = list.filter { it.saveSecrets && records.has(it.id) }.associate {
+            it.id to (if (legacy) "v1:" else "") + records.getString(it.id)
+        }
+        // Rewrap every readable v1 entry before publishing a v2 snapshot. A
+        // temporarily unavailable key must not erase credentials or other profiles.
+        val migrated = encrypted.toMutableMap()
+        for (c in list) {
+            val record = encrypted[c.id] ?: continue
+            if (!record.startsWith("v1:")) continue
+            try {
+                migrated[c.id] = encode(c, decode(c, record))
+            } catch (_: FsException) {
+                _problem.value = "Some saved credentials could not be upgraded. Unlock the device and restart or re-enter them."
+            }
+        }
+        if (legacy) {
+            val sanitized = list.map { c ->
+                val pem = runCatching { normalizeCa(c.caCertificatePem) }.getOrElse {
+                    _problem.value = "Removed invalid private CA data. Check the certificate before reconnecting."
+                    ""
+                }
+                c.copy(caCertificatePem = pem)
+            }
+            write(sanitized, migrated)
+            _connections.value = sanitized
+        } else {
+            if (migrated != encrypted) write(list, migrated)
             _connections.value = list
         }
-        onChanged(conn, get(id))
-    }
-
-    fun hasSavedSecrets(id: String): Boolean = synchronized(lock) { readSecretMap().has(id) }
-
-    // ---- persistence ----
-
-    private fun load(): List<Connection> {
-        val f = file
-        if (!f.isFile) return emptyList()
-        return runCatching {
-            val arr = JSONObject(f.readText()).optJSONArray("connections") ?: JSONArray()
-            (0 until arr.length()).mapNotNull { i -> runCatching { Connection.fromJson(arr.getJSONObject(i)) }.getOrNull() }
-        }.getOrDefault(emptyList())
-    }
-
-    private fun persist(list: List<Connection>) {
-        val arr = JSONArray()
-        list.forEach { arr.put(it.toJson()) }
-        atomicWrite(file, JSONObject().put("version", 1).put("connections", arr).toString(2))
-    }
-
-    private fun readSecretMap(): JSONObject {
-        val f = secretFile
-        if (!f.isFile) return JSONObject()
-        return runCatching { JSONObject(f.readText()) }.getOrDefault(JSONObject())
-    }
-
-    private fun readSaved(id: String): Secrets? {
-        val c = cipher ?: return null
-        val blob = synchronized(lock) { readSecretMap().optString(id, "") }
-        if (blob.isEmpty()) return null
-        return runCatching {
-            Secrets.fromJson(JSONObject(String(c.decrypt(Base64.getDecoder().decode(blob)), Charsets.UTF_8)))
-        }.getOrNull() // Key lost (e.g. device reset): behave as if nothing was saved.
-    }
-
-    private fun writeSaved(id: String, secrets: Secrets?) {
-        val map = readSecretMap()
-        if (secrets == null || secrets.isEmpty || cipher == null) {
-            if (!map.has(id)) return
-            map.remove(id)
-        } else {
-            val blob = cipher.encrypt(secrets.toJson().toString().toByteArray(Charsets.UTF_8))
-            map.put(id, Base64.getEncoder().encodeToString(blob))
+        blobs = migrated
+        // A crash after the snapshot rename can leave these behind. Never import them twice.
+        for (old in listOf(legacySecrets, legacyProfiles)) {
+            if (old.exists() && !old.delete()) _problem.value = "Could not remove old connection storage. Check device storage and restart."
         }
-        atomicWrite(secretFile, map.toString())
     }
 
-    private fun atomicWrite(target: File, text: String) {
-        target.parentFile?.mkdirs()
-        val tmp = File(target.parentFile, target.name + ".tmp")
-        tmp.writeText(text)
-        if (!tmp.renameTo(target)) {
-            target.delete()
-            check(tmp.renameTo(target)) { "Could not save ${target.name}" }
+    private fun persist(list: List<Connection>, records: Map<String, String>) {
+        check(writable) { problem.value ?: "Storage unavailable" }
+        write(list, records)
+        blobs = records
+        _connections.value = list
+    }
+
+    private fun write(list: List<Connection>, records: Map<String, String>) {
+        val profiles = JSONArray()
+        list.forEach { profiles.put(it.toJson()) }
+        val snapshot = JSONObject().put("version", 2).put("connections", profiles).put("secrets", JSONObject(records))
+        file.parentFile?.mkdirs()
+        val tmp = File(file.parentFile, file.name + ".tmp")
+        try {
+            tmp.outputStream().use {
+                it.write(snapshot.toString().toByteArray())
+                it.fd.sync()
+            }
+            // The store lock still protects the checked revision. Only the rename commits
+            // the decision. Cancellation during encryption or sync leaves both snapshots intact.
+            RemoteCancellation.commit {
+                check(tmp.renameTo(file)) { "Could not save connections" }
+            }
+        } finally {
+            tmp.delete()
         }
     }
 }

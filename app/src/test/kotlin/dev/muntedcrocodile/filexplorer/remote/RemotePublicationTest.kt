@@ -8,6 +8,15 @@ import com.sun.net.httpserver.HttpsServer
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Location
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import java.util.concurrent.CompletableFuture
 import net.schmizz.sshj.sftp.FileAttributes
 import net.schmizz.sshj.sftp.FileMode
 import net.schmizz.sshj.sftp.Response.StatusCode
@@ -203,7 +212,10 @@ class RemotePublicationTest {
     }
 
     /** Real HTTP calls exercise OkHttp's follow-up and streaming behavior. Bound to loopback only. */
-    private fun withServer(reply: (Request) -> Reply, tls: Boolean = false, block: (WebDavSession) -> Unit) {
+    private fun withServer(
+        reply: (Request) -> Reply, tls: Boolean = false, onAuthenticated: (() -> Unit)? = null,
+        block: (WebDavSession) -> Unit,
+    ) {
         val address = InetSocketAddress("127.0.0.1", 0)
         val server = if (tls) HttpsServer.create(address, 0) else HttpServer.create(address, 0)
         val client = if (server is HttpsServer) tlsClient(server) else OkHttpClient()
@@ -233,9 +245,81 @@ class RemotePublicationTest {
             val port = server.address.port
             val conn = Connection("dav", Protocol.WEBDAV, "Test", "127.0.0.1", port)
             WebDavSession(conn, client, "$scheme://127.0.0.1:$port/".toHttpUrl(),
-                HttpAuth("", "", conn.host, port)).use(block)
+                HttpAuth("", "", conn.host, port, onAuthenticated)).use(block)
         } finally {
             server.stop(0)
+        }
+    }
+
+    @Test fun overLimitEnumerationIsVisibleAsPartialAtTheFileSystemBoundary() {
+        val xml = resource("/folder/", collection = true).replace("</multistatus>",
+            "<x>" + "a".repeat(20_000) + "</x></multistatus>")
+        withServer({ Reply(207, xml) }) { session ->
+            val profile = Connection("id", Protocol.WEBDAV, "Example", "localhost")
+            val dir = java.nio.file.Files.createTempDirectory("fx-dav-limit").toFile()
+            val pool = SessionPool({ profile }, InteractiveCredentials(ConnectionStore(dir, dir, null)), opener = { session })
+            try {
+                val location = Location.Remote(profile.id, "/folder", profile.address, profile.fingerprint)
+                val listing = RemoteFileSystem(pool).list(location)
+                assertFalse(listing.complete)
+                assertTrue(listing.note.orEmpty().contains("Partial"))
+                assertThrows(FsException::class.java) { session.stat("/folder") }
+            } finally {
+                pool.shutdown()
+                dir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test fun cancelledCollectionCheckUsesFreshSessionAndPreservesUncertainRecoveryPath() {
+        for (restoreStatus in listOf(201, 412)) {
+            requests.clear()
+            val operation = CompletableFuture<Job>()
+            val isolationName = webDavIsolationName("folder")
+            withServer({ request ->
+                when {
+                    request.method == "MOVE" -> Reply(if (request.path == "/folder/") 201 else restoreStatus)
+                    request.path != "/folder/" && request.headers.getFirst("Depth") == "1" -> {
+                        operation.get().cancel()
+                        Reply(503)
+                    }
+                    else -> Reply(207, resource(request.path, collection = true))
+                }
+            }) { session ->
+                val profile = Connection("id", Protocol.WEBDAV, "Example", "localhost")
+                val dir = java.nio.file.Files.createTempDirectory("fx-dav-rollback").toFile()
+                val pool = SessionPool({ profile }, InteractiveCredentials(ConnectionStore(dir, dir, null)), opener = { session })
+                try {
+                    val location = Location.Remote(profile.id, "/folder", profile.address, profile.fingerprint)
+                    val error = runBlocking {
+                        val failure = CompletableDeferred<Throwable?>()
+                        val job = launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+                            failure.complete(runCatching {
+                                withRemoteCancellation { RemoteFileSystem(pool).delete(location, isolationName) }
+                            }.exceptionOrNull())
+                        }
+                        operation.complete(job)
+                        job.start()
+                        withTimeout(10000) { failure.await() }
+                    }
+                    assertFalse(session.alive)
+                    assertEquals(listOf("PROPFIND", "PROPFIND", "MOVE", "PROPFIND", "MOVE"), requests.map { it.method })
+                    val hidden = requests[3].path.trimEnd('/')
+                    assertEquals("/$isolationName", hidden)
+                    val restore = requests.last()
+                    assertEquals(hidden, restore.path.trimEnd('/'))
+                    assertTrue(restore.headers.getFirst("Destination").endsWith("/folder/"))
+                    assertEquals("F", restore.headers.getFirst("Overwrite"))
+                    if (restoreStatus == 201) assertTrue(error is java.util.concurrent.CancellationException)
+                    else {
+                        assertEquals(FsError.IO, (error as FsException).error)
+                        assertTrue(error.userMessage.contains(hidden))
+                    }
+                } finally {
+                    pool.shutdown()
+                    dir.deleteRecursively()
+                }
+            }
         }
     }
 
@@ -265,20 +349,39 @@ class RemotePublicationTest {
         assertEquals("/$requested/", requests.single { it.method == "DELETE" }.path)
     }
 
-    @Test fun depthBoundAppliesBeforeBothDomParses() {
+    @Test fun depthBoundAppliesToBothStreamingParsers() {
         val url = "https://example.org/"
         fun nested(levels: Int) = mixed.replace("</multistatus>",
             "<x a='>'>".repeat(levels) + "</x>".repeat(levels) + "</multistatus>")
-        val deep = nested(64)
+        val deep = nested(WebDavXml.MAX_DEPTH)
         assertThrows(IllegalArgumentException::class.java) { WebDavXml.parseMultistatus(deep.byteInputStream(), url) }
         assertThrows(IllegalArgumentException::class.java) { WebDavXml.parseMutationStatus(deep.byteInputStream(), url) }
-        val valid = nested(63).replace("</multistatus>", "<!-- <x> --><?test <y>?><![CDATA[<tag>]]></multistatus>")
+        val valid = nested(WebDavXml.MAX_DEPTH - 1).replace("</multistatus>", "<!-- <x> --><?test <y>?><![CDATA[<tag>]]></multistatus>")
         assertEquals(2, WebDavXml.parseMutationStatus(valid.byteInputStream(), url).size)
         withServer({ req ->
             if (req.path == "/file" && req.method == "PROPFIND") Reply(207, resource("/file")) else Reply(207, deep)
         }) { session ->
             assertEquals(FsError.IO, assertThrows(FsException::class.java) { session.stat("/deep") }.error)
             assertEquals(FsError.IO, assertThrows(FsException::class.java) { session.delete("/file") }.error)
+        }
+    }
+
+    @Test fun firstAuthenticatedChildCommitsOnceAfterAnonymousRoot() {
+        var count = 0
+        withServer({ req ->
+            when {
+                req.path == "/" -> Reply(207, resource("/", collection = true))
+                req.headers.getFirst("Authorization") == null ->
+                    Reply(401, headers = mapOf("WWW-Authenticate" to """Basic realm="fixture""""))
+                else -> Reply(207, resource(req.path))
+            }
+        }, tls = true, onAuthenticated = { count++ }) { session ->
+            session.stat("/")
+            assertEquals(0, count)
+            session.stat("/protected")
+            assertEquals(1, count)
+            session.stat("/next")
+            assertEquals(1, count)
         }
     }
 
@@ -346,6 +449,7 @@ class RemotePublicationTest {
             when (req.path) {
                 "/permanent" -> Reply(301, headers = mapOf("Location" to "/permanent/"))
                 "/canonical" -> Reply(308, headers = mapOf("Location" to "/canonical/"))
+                "/missing" -> Reply(308)
                 "/other" -> Reply(301, headers = mapOf("Location" to "/elsewhere/"))
                 "/foreign" -> Reply(301, headers = mapOf("Location" to "http://127.0.0.1:1/foreign/"))
                 "/loop", "/loop/" -> Reply(308, headers = mapOf("Location" to "/loop/"))
@@ -355,13 +459,13 @@ class RemotePublicationTest {
             for (path in listOf("/permanent", "/canonical")) {
                 assertEquals(EntryType.DIRECTORY, session.stat(path).type)
             }
-            for (path in listOf("/other", "/foreign", "/loop")) {
+            for (path in listOf("/other", "/foreign", "/loop", "/missing")) {
                 assertThrows(FsException::class.java) { session.stat(path) }
             }
         }
         assertTrue(requests.all { it.method == "PROPFIND" && it.headers.getFirst("Depth") == "0" })
         assertEquals(listOf("/permanent", "/permanent/", "/canonical", "/canonical/", "/other", "/foreign",
-            "/loop", "/loop/"), requests.map { it.path })
+            "/loop", "/loop/", "/missing"), requests.map { it.path })
     }
 
     @Test fun statRequiresExactlyOneMatchingEncodedHref() {
@@ -392,7 +496,7 @@ class RemotePublicationTest {
         }
     }
 
-    @Test fun bothMultiStatusParsersRejectLargeBodiesAndDeclarationsBeforeDom() {
+    @Test fun bothMultiStatusParsersRejectLargeBodiesAndDeclarations() {
         val base = "https://example.org/"
         fun reject(bytes: ByteArray) {
             assertThrows(IllegalArgumentException::class.java) { WebDavXml.parseMultistatus(bytes.inputStream(), base) }
@@ -417,7 +521,7 @@ class RemotePublicationTest {
         val headers = requests.single { it.method == "DELETE" }.headers
         assertEquals("0", headers.getFirst("Depth"))
         assertEquals(tag, headers.getFirst("If-Match"))
-        assertEquals("([$tag])", headers.getFirst("If"))
+        assertEquals("<http://${headers.getFirst("Host")}/one> ([$tag])", headers.getFirst("If"))
     }
 
     @Test fun member404IsNeverReportedAsMissingRoot() {
@@ -465,6 +569,24 @@ class RemotePublicationTest {
         assertTrue(restore.headers.getFirst("Destination").endsWith("/original"))
     }
 
+    @Test fun conflictingSuccessfulPropertiesCannotAuthorizeAFileDelete() {
+        val file = resource("/item")
+        val collection = "<resourcetype><collection/></resourcetype>"
+        fun extra(prop: String) = file.replace("</response>",
+            "<propstat><prop>$prop</prop><status>HTTP/1.1 200 OK</status></propstat></response>")
+        for (xml in listOf(file.replace("<prop>", "<prop>$collection"), extra(collection),
+            extra("<getetag>other</getetag>"), extra("<getcontentlength>6</getcontentlength>"))) {
+            val listing = WebDavXml.listing(xml.byteInputStream(), "https://example.org/")
+            assertFalse(listing.complete)
+            assertTrue(listing.resources.isEmpty())
+            withServer({ Reply(207, xml) }) { session ->
+                assertEquals(FsError.IO, assertThrows(FsException::class.java) { session.delete("/item") }.error)
+            }
+        }
+        assertTrue(requests.all { it.method == "PROPFIND" })
+        assertTrue(WebDavXml.listing(extra("<resourcetype/>").byteInputStream(), "https://example.org/").complete)
+    }
+
     @Test fun unvalidatedFileDeletesAreNeverSent() {
         withServer({ Reply(207, when (it.path) {
             "/wrong" -> resource("/other")
@@ -504,7 +626,8 @@ class RemotePublicationTest {
         assertEquals("F", requests[2].headers.getFirst("Overwrite"))
         assertEquals(privatePath, requests[3].path)
         assertEquals(privatePath, requests[4].path)
-        assertEquals("([$tag])", requests[4].headers.getFirst("If"))
+        val headers = requests[4].headers
+        assertEquals("<http://${headers.getFirst("Host")}$privatePath> ([$tag])", headers.getFirst("If"))
         assertTrue(childPresent)
     }
 

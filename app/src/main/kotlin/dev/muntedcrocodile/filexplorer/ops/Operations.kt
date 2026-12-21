@@ -29,6 +29,7 @@ import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.remote.RemotePaths
 import dev.muntedcrocodile.filexplorer.remote.WebDavCollections
+import dev.muntedcrocodile.filexplorer.remote.WebDavSession
 import dev.muntedcrocodile.filexplorer.remote.webDavDeletePrefix
 import dev.muntedcrocodile.filexplorer.remote.webDavIsolationName
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
@@ -72,6 +73,10 @@ object Operations {
         val spec = JSONObject().put("targets", JSONArray(targets.map { it.toJson() }))
         val plan = plan(targets, items) { currentCoroutineContext().ensureActive() }
         return spec.put("plan", plan)
+    }
+
+    internal fun deletePaths(confirmed: JSONObject) = confirmed.getJSONArray("plan").items().map {
+        it.rel + if (it.source.type == EntryType.DIRECTORY) "/" else ""
     }
 
     fun delete(confirmed: JSONObject) = JobManager.submit(DeleteJob.kind,
@@ -121,9 +126,29 @@ private fun destinationFs(dest: Location, check: () -> Unit = {}): FileSystem {
     return if (dest is Location.Document) DocumentTransfer(fs, check) else fs
 }
 
+private fun Location.Document.isExternalStorage() =
+    treeUri.substringBefore("/tree/") == "content://com.android.externalstorage.documents"
+
+// ExternalStorageProvider IDs are paths. Keep stronger local evidence in
+// the confirmation when scoped-storage permissions permit a local stat.
+private fun Entry.bindExternalIdentity(): Entry {
+    val doc = location as? Location.Document ?: return this
+    val local = try {
+        val file = doc.externalPath() ?: return this
+        val path = Location.Local(file.path)
+        FileSystems.of(path).stat(path)
+    } catch (_: FsException) {
+        return this
+    } catch (_: SecurityException) {
+        return this
+    }
+    if (type != local.type || local.device == null || local.inode == null) return this
+    return copy(device = local.device, inode = local.inode)
+}
+
 // Resolve only Android's external storage provider. Other document IDs are opaque.
 private fun Location.Document.externalPath(): File? {
-    if (treeUri.substringBefore("/tree/") != "content://com.android.externalstorage.documents") return null
+    if (!isExternalStorage()) return null
     val volume = documentId.substringBefore(':')
     val relative = documentId.substringAfter(':', "/")
     if (relative.startsWith('/') || relative.split('/').any { it == ".." }) return null
@@ -142,19 +167,20 @@ private fun canonical(file: File): File = try {
 }
 
 internal fun remoteAliases(a: Location.Remote, b: Location.Remote, profile: (String) -> Connection?): Boolean {
-    if (RemotePaths.normalize(a.path) != RemotePaths.normalize(b.path)) return false
-    if (a.connectionId == b.connectionId) return true
+    val samePath = RemotePaths.normalize(a.path) == RemotePaths.normalize(b.path)
+    if (a.connectionId == b.connectionId) return samePath
     val x = profile(a.connectionId) ?: return false
     val y = profile(b.connectionId) ?: return false
-    if (x.protocol != y.protocol || x.username != y.username) return false
+    if (x.protocol != y.protocol) return false
+    if (x.protocol == Protocol.WEBDAV) {
+        return WebDavSession.resourceUrl(WebDavSession.baseUrl(x), a.path) ==
+            WebDavSession.resourceUrl(WebDavSession.baseUrl(y), b.path)
+    }
+    if (!samePath || x.username != y.username) return false
     if (x.protocol == Protocol.SFTP && !x.hostKey?.fingerprint.isNullOrBlank() &&
         x.hostKey?.fingerprint == y.hostKey?.fingerprint) return true
     if (x.host != y.host || x.port != y.port) return false
-    return when (x.protocol) {
-        Protocol.SMB -> x.share == y.share && x.domain == y.domain
-        Protocol.WEBDAV -> RemotePaths.normalize(x.basePath) == RemotePaths.normalize(y.basePath)
-        Protocol.SFTP -> true
-    }
+    return x.protocol == Protocol.SFTP || (x.share == y.share && x.domain == y.domain)
 }
 
 internal fun indistinguishable(a: Entry, b: Entry): Boolean {
@@ -164,13 +190,16 @@ internal fun indistinguishable(a: Entry, b: Entry): Boolean {
         a.name == b.name && a.size == b.size && a.modified == b.modified
 }
 
+private fun Entry.sameLocalIdentity(other: Entry) =
+    inode != null && device != null && device == other.device && inode == other.inode
+
 internal fun aliases(a: Entry, b: Entry): Boolean {
     val x = a.location
     val y = b.location
     if (x is Location.Document && y is Location.Local) return x.externalPath() == canonical(File(y.path))
     if (y is Location.Document && x is Location.Local) return y.externalPath() == canonical(File(x.path))
     return x == y ||
-        (a.inode != null && a.device != null && a.device == b.device && a.inode == b.inode) ||
+        a.sameLocalIdentity(b) ||
         (x is Location.Document && y is Location.Document && x.documentId == y.documentId &&
             x.treeUri.substringBefore("/tree/") == y.treeUri.substringBefore("/tree/")) ||
         (x is Location.Remote && y is Location.Remote && remoteAliases(x, y) { Remote.store.get(it) })
@@ -188,6 +217,7 @@ private fun child(fs: FileSystem, dir: Location, name: String): Entry? {
 
 private fun Entry.snapshot() = JSONObject().put("location", location.toJson()).put("name", name)
     .put("type", type.name).put("size", size).put("modified", modified).put("mode", mode)
+    .put("smbWriteTime", smbWriteTime).put("smbChangeTime", smbChangeTime)
     .put("device", device).put("inode", inode).put("changed", changed).put("etag", etag)
     .put("target", linkTarget).put("links", links).put("uid", uid).put("gid", gid)
 
@@ -196,14 +226,17 @@ private fun JSONObject.entry(): Entry {
     return Entry(Location.fromJson(getJSONObject("location")), getString("name"), EntryType.valueOf(getString("type")),
         number("size"), number("modified"), number("mode")?.toInt(), links = number("links"),
         uid = number("uid")?.toInt(), gid = number("gid")?.toInt(), linkTarget = opt("target") as? String,
+        smbWriteTime = number("smbWriteTime"), smbChangeTime = number("smbChangeTime"),
         device = number("device"), inode = number("inode"), changed = number("changed"), etag = opt("etag") as? String)
 }
 
-private fun Entry.matches(now: Entry, childrenChanged: Boolean = false): Boolean {
+private fun Entry.matches(observed: Entry, childrenChanged: Boolean = false): Boolean {
+    val now = if (location is Location.Document && inode != null) observed.bindExternalIdentity() else observed
     if (type != now.type || location != now.location || name != now.name ||
         device != now.device || inode != now.inode) return false
     if (childrenChanged && type == EntryType.DIRECTORY) return true
     return size == now.size && modified == now.modified && changed == now.changed &&
+        smbWriteTime == now.smbWriteTime && smbChangeTime == now.smbChangeTime &&
         etag == now.etag && linkTarget == now.linkTarget && mode == now.mode
 }
 
@@ -233,11 +266,12 @@ private suspend fun plan(roots: List<Location>, selected: List<Entry>? = null, c
         val entry = FileSystems.of(location).stat(location)
         if (observed != null && !observed.matches(entry)) invalid("Item changed. Kept ${observed.name}")
         val index = result.length()
-        result.put(entry.snapshot().put("parent", parent))
+        val planned = if (selected != null) entry.bindExternalIdentity() else entry
+        result.put(planned.snapshot().put("parent", parent))
         if (entry.type == EntryType.DIRECTORY) {
             check()
             if (active.values.any { aliases(it, entry) }) invalid("Folder cycle")
-            active[location] = entry
+            active[location] = planned
             for (ancestor in active.values) ancestor.recheck()
             for (child in entry.contents()) visit(child.location, child, index, depth + 1)
         }
@@ -287,6 +321,18 @@ private fun Item.checkRemoval(): Entry {
     return observed
 }
 
+// A deleted SAF ID need no longer pass isChildDocument. Verify every
+// surviving ancestor and require a complete listing of the direct parent.
+private fun Item.confirmedAbsent(): Boolean {
+    if (source.location is Location.Document && parent != null) {
+        parent.checkParents()
+        parent.source.recheck(childrenChanged = true)
+        return parent.source.contents().none { it.location == source.location || it.name == source.name }
+    }
+    checkParents()
+    return orMissing { fs.stat(source.location) } == null
+}
+
 private fun Item.webDavFolder(): WebDavCollections? {
     if (source.type != EntryType.DIRECTORY) return null
     val location = source.location as? Location.Remote ?: return null
@@ -298,7 +344,7 @@ private fun Item.webDavFolder(): WebDavCollections? {
 private fun Item.reconcileDelete(isolation: JSONObject?): ItemResult {
     val original = source.location
     if (isolation == null) {
-        checkParents()
+        if (!confirmedAbsent()) invalid("Deletion was interrupted. Confirm again to delete this item.")
         if (original is Location.Remote && webDavFolder() != null) {
             // Older journals recorded no random suffix. Never take ownership by prefix.
             val parent = fs.parent(original) ?: invalid("Cannot reconcile the server root")
@@ -308,8 +354,6 @@ private fun Item.reconcileDelete(isolation: JSONObject?): ItemResult {
             if (!siblings.complete || candidates.isNotEmpty())
                 invalid("Check ${original.path} and its hidden siblings: ${candidates.joinToString { it.name }}")
         }
-        if (orMissing { fs.stat(original) } != null)
-            invalid("Deletion was interrupted. Confirm again to delete this item.")
         return ItemResult(rel, ItemOutcome.DONE)
     }
     original as Location.Remote
@@ -321,7 +365,7 @@ private fun Item.reconcileDelete(isolation: JSONObject?): ItemResult {
         val dav = webDavFolder() ?: invalid("WebDAV connection unavailable")
         val sibling = orMissing { fs.stat(hidden) }
         val current = orMissing { fs.stat(original) }
-        if (sibling == null && current == null) return ItemResult(rel, ItemOutcome.DONE)
+        if (sibling == null && current == null) invalid("Deletion uncertain. The isolation move may still be pending")
         if (sibling?.type != EntryType.DIRECTORY || current != null) invalid("Deletion was interrupted")
         dav.restoreCollection(original, name)
         return ItemResult(rel, ItemOutcome.FAILED, "Deletion interrupted. Restored ${original.path} from ${hidden.path}")
@@ -334,7 +378,13 @@ private fun Item.reconcileDelete(isolation: JSONObject?): ItemResult {
 object DeleteJob : JobKind {
     override val kind = "ops.delete"
 
-    override suspend fun run(spec: JSONObject, ctx: JobContext) {
+    override suspend fun run(spec: JSONObject, ctx: JobContext) = try {
+        execute(spec, ctx)
+    } finally {
+        Workspace.refreshShowing(null)
+    }
+
+    private suspend fun execute(spec: JSONObject, ctx: JobContext) {
         val items = (spec.optJSONArray("plan") ?: invalid("Confirm deletion again. No saved plan."))
             .checkedPlan(Operations.locations(spec.getJSONArray("targets")))
         ctx.state.validateDelete(items, ctx.previousResults)
@@ -356,6 +406,10 @@ object DeleteJob : JobKind {
                         ctx.state.optString("deleting") == key -> item.reconcileDelete(ctx.state.optJSONObject("isolation"))
                         else -> {
                             ctx.checkpoint()
+                            val location = item.source.location
+                            if (ctx.recovered && location is Location.Document && location.isExternalStorage() &&
+                                (item.source.inode == null || item.source.device == null))
+                                invalid("Cannot confirm this document after interruption. Select it and confirm deletion again.")
                             val expected = item.checkRemoval()
                             val dav = item.webDavFolder()
                             val hidden = dav?.let {
@@ -390,7 +444,6 @@ object DeleteJob : JobKind {
             done++
         }
         ctx.progress(0, null, done, items.size, null)
-        Workspace.refreshShowing(null)
     }
 }
 
@@ -458,8 +511,10 @@ object ChecksumJob : JobKind {
 object TransferJob : JobKind {
     override val kind = "ops.transfer"
 
-    override suspend fun run(spec: JSONObject, ctx: JobContext) = runWithSync(spec, ctx) { target, parent ->
-        syncLocalDestination(target, parent)
+    override suspend fun run(spec: JSONObject, ctx: JobContext) = try {
+        runWithSync(spec, ctx) { target, parent -> syncLocalDestination(target, parent) }
+    } finally {
+        Workspace.refreshShowing(null)
     }
 
     internal suspend fun runWithSync(spec: JSONObject, ctx: JobContext, sync: (Entry, Location) -> Unit) {
@@ -471,7 +526,8 @@ object TransferJob : JobKind {
             runBlocking(worker ?: kotlin.coroutines.EmptyCoroutineContext) { ctx.checkpoint() }
         }
         state.validateLegacy()
-        if (!state.has("plan")) {
+        val replay = state.has("plan")
+        if (!replay) {
             val done = state.optJSONArray("done") ?: JSONArray()
             val oldKeys = (0 until done.length()).mapTo(HashSet()) { done.getString(it) }
             val oldOutcomes = state.optJSONObject("outcomes") ?: JSONObject()
@@ -496,10 +552,10 @@ object TransferJob : JobKind {
         }
         val items = (state.optJSONArray("plan") ?: damaged()).checkedPlan(sources)
         val destination = state.validateTransfer(items, dest, spec.getBoolean("move"), ctx.previousResults)
+        if (replay) items.validateLiveFolders(ctx, destination, targetFs)
         items.checkDocumentSources(ctx, deleting = false)
         items.checkDocumentDestinations(ctx, dest, targetFs)
-        TransferRun(spec, ctx, destination, targetFs, items, sync).run()
-        Workspace.refreshShowing(null)
+        TransferRun(spec, ctx, destination, targetFs, items, sync, replay).run()
     }
 }
 
@@ -590,6 +646,24 @@ private suspend fun List<Item>.checkDocumentSources(ctx: JobContext, deleting: B
             parent.contents().mapTo(HashSet()) { it.location to it.name }
         }
         valid((item.source.location to item.source.name) in children)
+    }
+}
+
+private fun Entry.checkSavedFolder(fs: FileSystem) {
+    val actual = try { fs.stat(location) } catch (_: FsException) { damaged() }
+    valid(matches(actual, childrenChanged = true))
+}
+
+// A saved folder choice anchors an entire branch. Resolve all such choices
+// before any root can mutate storage, including roots earlier in plan order.
+private suspend fun List<Item>.validateLiveFolders(ctx: JobContext, destination: Entry, fs: FileSystem) {
+    destination.checkSavedFolder(fs)
+    for (item in this) {
+        if (item.source.type != EntryType.DIRECTORY) continue
+        val receipt = ctx.state.optJSONObject("item${item.key}") ?: continue
+        ctx.checkpoint()
+        val folder = receipt.optJSONObject("final") ?: receipt.optJSONObject("replace") ?: continue
+        if (folder.optString("type") == EntryType.DIRECTORY.name) folder.entry().checkSavedFolder(fs)
     }
 }
 
@@ -698,7 +772,7 @@ private fun JSONObject.validateTransfer(
     // including when two plan entries share a relative name. A copied item may
     // have both DONE and a later removal failure, so count each outcome separately.
     if (results.isNotEmpty() || outcomes.length() != 0) {
-        val required = HashMap<String, Int>()
+        val required = HashMap<Pair<String, ItemOutcome>, Int>()
         val decided = HashMap<Pair<String, ItemOutcome>, Int>()
         fun account(item: Item, outcome: ItemOutcome) {
             val key = item.rel to outcome
@@ -706,21 +780,21 @@ private fun JSONObject.validateTransfer(
         }
         for (item in items) {
             val outcome = outcomes.opt(item.key) as? String ?: continue
-            account(item, Outcome.valueOf(outcome).result)
-            if (outcome == "DONE") required[item.rel] = (required[item.rel] ?: 0) + 1
+            val terminal = Outcome.valueOf(outcome).result
+            account(item, terminal)
+            val key = item.rel to terminal
+            required[key] = (required[key] ?: 0) + 1
             val phase = optJSONObject("item${item.key}")?.optString("phase")
             if (outcome == "FAILED" && phase in setOf("published", "deleting")) account(item, ItemOutcome.DONE)
             if (phase == "retained") account(item, ItemOutcome.DONE) // pre-retention DONE on upgrade
         }
         for (result in results) {
-            if (result.name in legacy) continue
             val key = result.name to result.outcome
-            val remaining = decided[key] ?: damaged()
+            val remaining = decided[key] ?: 0
+            if (remaining == 0 && result.name in legacy) continue
             valid(remaining > 0)
             decided[key] = remaining - 1
-            if (result.outcome == ItemOutcome.DONE) {
-                required[result.name]?.let { required[result.name] = it - 1 }
-            }
+            required[key]?.let { required[key] = it - 1 }
         }
         valid(required.values.none { it > 0 })
     }
@@ -767,6 +841,8 @@ private fun JSONObject.validateReceipt(item: Item, dir: Location?, outcome: Any?
     if (has("created")) {
         valid(!folder && has("stage") && phase in setOf("publishing", "published", "deleting", "deleted"))
         if (has("final")) valid(getJSONObject("created").entry().samePublication(getJSONObject("final").entry()))
+    } else if (dir is Location.Local && !folder && has("final")) {
+        valid(getJSONObject("stage").entry().sameLocalIdentity(getJSONObject("final").entry()))
     }
     if (has("backup")) valid(has("replace") && ownedName("backup", ".fx-backup-"))
     if (has("stageName")) {
@@ -780,6 +856,7 @@ private fun JSONObject.validateReceipt(item: Item, dir: Location?, outcome: Any?
         "creating" -> valid(folder && !has("replace"))
         "writing" -> valid(has("stageName") && !has("stage"))
         "copied", "verified", "publishing" -> valid(has("stage"))
+        "restoring" -> valid(has("stage") && has("backup") && !has("created"))
         "published" -> valid(has("final"))
         "retained" -> valid(move && folder && has("final") && outcome == "DONE")
         "deleting", "deleted" -> valid(move && (native || has("final")))
@@ -805,6 +882,7 @@ private class TransferRun(
     private val fs: FileSystem,
     private val plan: List<Item>,
     private val sync: (Entry, Location) -> Unit,
+    private val replay: Boolean,
 ) {
     private val move = spec.getBoolean("move")
     private val verify = move || spec.optBoolean("verify")
@@ -846,13 +924,18 @@ private class TransferRun(
         job.saveState(listOf("item$key"))
     }
 
+    private fun Entry.checkDestinationFolder() {
+        if (replay && type == EntryType.DIRECTORY) checkSavedFolder(fs)
+        else recheck(childrenChanged = true)
+    }
+
     private fun targetParent(item: Item): Entry {
         val parent = item.parent
         val entry = if (parent == null) destination else {
             targetParent(parent)
             directories[parent] ?: invalid("Destination folder is unavailable")
         }
-        entry.recheck(childrenChanged = true)
+        entry.checkDestinationFolder()
         return entry
     }
 
@@ -865,6 +948,7 @@ private class TransferRun(
                 else if (item.rel in legacy) restoreLegacy(item)
                 else if (!outcomes.has(item.key)) transfer(item)
             } catch (e: FsException) {
+                if (e.cause is InvalidCheckpoint) throw e
                 item.record(Outcome.FAILED, e.userMessage)
             } catch (e: IOException) {
                 item.record(Outcome.FAILED, e.message)
@@ -887,7 +971,7 @@ private class TransferRun(
                 try {
                     targetParent(item)
                     val dir = directories.getValue(item)
-                    dir.recheck(childrenChanged = true)
+                    dir.checkDestinationFolder()
                     val note = when {
                         item.receipt().has("replace") -> "Merged into existing folder. Its metadata was kept."
                         item in issues -> "Folder metadata left unchanged because some children were not copied"
@@ -895,6 +979,7 @@ private class TransferRun(
                     }
                     if (retain) item.retainFolder(note) else item.record(Outcome.DONE, note)
                 } catch (e: FsException) {
+                    if (e.cause is InvalidCheckpoint) throw e
                     item.record(Outcome.FAILED, e.userMessage)
                 }
             }
@@ -947,6 +1032,12 @@ private class TransferRun(
         invalid("No free name for $name")
     }
 
+    private fun checkAlias(src: Location, dir: Location, name: String) {
+        if (src is Location.Remote && dir is Location.Remote &&
+            remoteAliases(src, dir.copy(path = RemotePaths.join(dir.path, name))) { Remote.store.get(it) })
+            invalid(ALIAS)
+    }
+
     private suspend fun transfer(item: Item) {
         val src = item.source
         val receipt = item.receipt()
@@ -958,6 +1049,7 @@ private class TransferRun(
             if (!src.matches(item.fs.stat(src.location)))
                 return item.record(Outcome.CHANGED, "Source changed before copying. Source kept.")
             var name = src.name
+            checkAlias(src.location, dir, name)
             val existing = child(fs, dir, name)
             if (existing != null) {
                 if (aliases(src, existing)) invalid(ALIAS)
@@ -975,6 +1067,7 @@ private class TransferRun(
         val name = receipt.getString("name")
         val replace = receipt.optJSONObject("replace")?.entry()
         val phase = receipt.optString("phase")
+        checkAlias(src.location, dir, name)
         if (replace != null && (aliases(src, replace) || indistinguishable(src, replace))) invalid(ALIAS)
         if (phase == "moving") {
             val moved = child(fs, dir, name)
@@ -985,6 +1078,8 @@ private class TransferRun(
                 return item.record(Outcome.DONE, "Moved")
             }
         }
+        if (phase == "restoring")
+            invalid("Restoration uncertain. Check $name and ${receipt.getString("backup")}. Source kept.")
         if (phase == "publishing") {
             val final = child(fs, dir, name)
             val stage = child(fs, dir, receipt.getString("stageName"))
@@ -998,7 +1093,9 @@ private class TransferRun(
                     (dir is Location.Remote && !created.matches(final))))
                 invalid("Destination changed during publication. Check $name and ${before.name}. Source kept.")
             if (stage == null && backup == null && final != null) {
-                if (created == null && before.inode != null && (before.inode != final.inode || before.device != final.device))
+                if (created == null && (fs.capabilities(dir).publishByCopy ||
+                        (dir is Location.Local && !before.sameLocalIdentity(final)) ||
+                        (before.inode != null && before.inode != final.inode)))
                     invalid("Destination changed. Source kept.")
                 return finish(item, final, recovering = true)
             }
@@ -1012,7 +1109,7 @@ private class TransferRun(
         if (phase == "published") {
             val final = receipt.getJSONObject("final").entry()
             if (src.type == EntryType.DIRECTORY) {
-                final.recheck(childrenChanged = true)
+                final.checkDestinationFolder()
                 registerFolder(item, dir, final)
             } else finish(item, final, recovering = true)
             return
@@ -1024,7 +1121,9 @@ private class TransferRun(
         if (!src.matches(item.fs.stat(src.location)))
             return item.record(Outcome.CHANGED, "Source changed before copying. Source kept.")
         // Only the local backend offers exclusive native moves with a reconcilable inode.
-        if (legacy.isEmpty() && (phase.isEmpty() || phase == "moving") && move && item.parent == null && replace == null &&
+        // A recovered folder may now contain descendants outside the frozen plan.
+        if (!(replay && src.type == EntryType.DIRECTORY) && legacy.isEmpty() &&
+            (phase.isEmpty() || phase == "moving") && move && item.parent == null && replace == null &&
             src.location is Location.Local && dir is Location.Local && src.inode != null && src.device != null &&
             fs === item.fs && fs.capabilities(dir).nativeMove) {
             item.phase("moving")
@@ -1072,15 +1171,18 @@ private class TransferRun(
         val dav = expected.etag != null
         if (backup.name != savedName || backup.type != expected.type || backup.size != expected.size ||
             backup.linkTarget != expected.linkTarget || backup.device != expected.device || backup.inode != expected.inode ||
-            (!dav && (backup.modified != expected.modified || backup.mode != expected.mode))) {
+            (!dav && (backup.modified != expected.modified || backup.smbWriteTime != expected.smbWriteTime ||
+                backup.mode != expected.mode))) {
             invalid("Cannot confirm the original. Check ${expected.name} and $savedName. Source kept.")
         }
         job.checkpoint()
         try {
+            item.phase("restoring")
             targetParent(item)
             backup.recheck()
-            fs.publishNoReplace(backup.location, expected.name)
+            fs.restoreBackupExclusive(backup, expected.name)
         } catch (e: FsException) {
+            if (e.cause is InvalidCheckpoint) throw e
             invalid("Restore unconfirmed. Check ${expected.name} and $savedName. ${e.userMessage}")
         }
         invalid("Restored ${expected.name} after interrupted publication. Source kept.")
@@ -1121,7 +1223,7 @@ private class TransferRun(
                 val staged = if (src.type == EntryType.SYMLINK) {
                     fs.stat(fs.createSymlink(dir, temp, requireNotNull(src.linkTarget)))
                 } else {
-                    val dav = dir is Location.Remote && Remote.store.get(dir.connectionId)?.protocol == Protocol.WEBDAV
+                    val dav = dir is Location.Remote && (fs as? WebDavCollections)?.isWebDav(dir) == true
                     val path = if (dav) fs.child(dir, temp) else fs.createFile(dir, temp).also { owned = fs.stat(it) }
                     val digest = MessageDigest.getInstance("SHA-256")
                     var copied = 0L
@@ -1165,6 +1267,7 @@ private class TransferRun(
             job.checkpoint()
             targetParent(item)
             stage.recheck()
+            checkAlias(src.location, dir, name)
             // Persist all names before the backend can expose a partial file. A crash or
             // cancellation during a publication callback requires reconciliation.
             item.phase("publishing")
@@ -1180,6 +1283,7 @@ private class TransferRun(
                     val worker = currentCoroutineContext()[kotlinx.coroutines.Job]
                     fs.replaceRecoverably(stage.location, replace, receipt.getString("backup"),
                         expectedStage = stage,
+                        beforeRollback = { item.phase("restoring") },
                         verifyPublished = { _, open ->
                             if (src.type == EntryType.FILE) {
                                 val actual = runBlocking(worker ?: kotlin.coroutines.EmptyCoroutineContext) {
@@ -1199,16 +1303,20 @@ private class TransferRun(
             }
             val final = fs.stat(location)
             val created = receipt.optJSONObject("created")?.entry()
+            if (created == null && (caps.publishByCopy || (dir is Location.Local && !stage.sameLocalIdentity(final))))
+                invalid("Publication identity unavailable or changed. Source kept.")
             if (created != null && (!created.samePublication(final) || (dir is Location.Remote && !created.matches(final))))
                 invalid("Destination changed during publication. Source kept.")
             receipt.put("final", final.snapshot())
             item.phase("published")
             finish(item, final)
         } catch (failure: FsException) {
+            if (failure.cause is InvalidCheckpoint) throw failure
             (failure.cause as? CancellationException)?.let { throw it }
-            if (publishing && replace != null && receipt.optString("phase") == "publishing") {
-                val backup = child(fs, dir, receipt.getString("backup"))
-                if (backup != null && child(fs, dir, name) == null) restoreBackup(item, replace, backup)
+            if (publishing && replace != null && receipt.optString("phase") in setOf("publishing", "restoring")) {
+                // The publisher may have a rollback MOVE in flight. A lookup
+                // cannot determine its outcome. Never issue a second rollback.
+                invalid("${failure.userMessage}. Check $name and ${receipt.getString("backup")}. Source kept.")
             }
             throw failure
         } finally {
@@ -1218,10 +1326,8 @@ private class TransferRun(
                 runCatching {
                     targetParent(item)
                     val now = fs.stat(stage.location)
-                    val sameInode = stage.inode != null && stage.device != null && stage.inode == now.inode &&
-                        stage.device == now.device && stage.type == now.type
-                    if (stage.matches(now) || sameInode) {
-                        if (now.etag != null) fs.deleteObserved(now) else fs.delete(stage.location)
+                    if (stage.matches(now) || (stage.sameLocalIdentity(now) && stage.type == now.type)) {
+                        if (now.location is Location.Remote || now.etag != null) fs.deleteObserved(now) else fs.delete(stage.location)
                     }
                 }
             }
@@ -1291,14 +1397,13 @@ private class TransferRun(
         if (phase == "deleted") return
         try {
             if (phase == "deleting") {
-                item.checkParents()
-                if (orMissing { item.fs.stat(item.source.location) } != null)
+                if (!item.confirmedAbsent())
                     invalid("Interrupted deletion. The current source was kept.")
             } else {
                 val src = item.source
                 val final = receipt.getJSONObject("final").entry()
                 targetParent(item)
-                final.recheck(childrenChanged = true)
+                final.checkDestinationFolder()
                 if (src.type == EntryType.FILE) {
                     verifyBytes(item, final)
                     // Some backends expose only coarse timestamps or no validators at all.
@@ -1308,11 +1413,11 @@ private class TransferRun(
                     if (Transfer.hex(current) != receipt.getString("hash")) invalid("Source changed. Original kept.")
                 }
                 job.checkpoint()
-                final.recheck(childrenChanged = true)
+                final.checkDestinationFolder()
                 sync(final, targetParent(item).location)
                 job.checkpoint()
                 targetParent(item)
-                final.recheck(childrenChanged = true)
+                final.checkDestinationFolder()
                 val expected = item.checkRemoval()
                 item.phase("deleting")
                 item.checkParents()
@@ -1320,6 +1425,7 @@ private class TransferRun(
             }
             item.phase("deleted")
         } catch (e: FsException) {
+            if (e.cause is InvalidCheckpoint) throw e
             issues.add(item)
             item.record(Outcome.FAILED, "Copied but could not remove the source. ${e.userMessage}")
         } catch (e: IOException) {

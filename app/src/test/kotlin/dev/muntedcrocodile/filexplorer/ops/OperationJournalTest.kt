@@ -101,6 +101,29 @@ class OperationJournalTest {
         assertEquals("verified", Files.readString(dest.resolve("source/file")))
     }
 
+    @Test fun subMillisecondSourceVersionSurvivesTheJournal() {
+        val raw = 133_700_000_000_000_001L
+        var write = raw
+        var change = raw
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun stat(location: Location): Entry {
+                val current = super.stat(location)
+                return if (location == file.loc()) current.copy(smbWriteTime = write, smbChangeTime = change)
+                else current
+            }
+        })
+        val spec = move(file)
+        val recovered = interrupt(TransferJob.kind, spec) { TransferJob.run(spec, it) }
+        val observed = recovered.state.getJSONArray("plan").getJSONObject(0)
+        assertEquals(raw, observed.getLong("smbWriteTime"))
+        assertEquals(raw, observed.getLong("smbChangeTime"))
+        write++
+        change++
+        runBlocking { TransferJob.run(spec, recovered) }
+        assertEquals(ItemOutcome.FAILED, recovered.results.last().outcome)
+        assertTrue(Files.exists(file))
+    }
+
     @Test fun deleteClearsPendingIntentAndKeepsRecreatedFile() {
         val spec = runBlocking { Operations.prepareDelete(listOf(fs.stat(source.loc()))) }
         val next = interrupt(DeleteJob.kind, spec) { DeleteJob.run(spec, it) }
@@ -180,14 +203,16 @@ class OperationJournalTest {
         assertTrue(result.message!!.contains(dav.original.path) && result.message.contains(dav.isolated))
     }
 
-    @Test fun confirmedWebDavDeleteDoesNotAdoptUnrelatedPrefixMatches() {
+    @Test fun twoMissingWebDavNamesCannotProveTheDeleteCommitted() {
         val dav = Collections()
         val (spec, next) = interruptedCollection(dav)
         dav.folders.remove(dav.isolated)
         runBlocking { DeleteJob.run(spec, next) }
         assertEquals(0, dav.restores)
         assertEquals(setOf(dav.unrelated), dav.folders)
-        assertEquals(ItemOutcome.DONE, next.results.single().outcome)
+        assertEquals(ItemOutcome.FAILED, next.results.single().outcome)
+        assertTrue(next.results.single().message!!.contains(dav.original.path))
+        assertTrue(next.results.single().message!!.contains(dav.isolated))
     }
 
     @Test fun corruptWebDavIntentNeverMovesAnotherFolder() {
@@ -223,6 +248,52 @@ class OperationJournalTest {
         val failure = assertThrows(FsException::class.java) { runBlocking { TransferJob.run(spec, recovered) } }
         assertEquals(FsError.INVALID, failure.error)
         assertTrue(Files.exists(file))
+    }
+
+    @Test fun missingFailureOrSkipResultInvalidatesTheCheckpoint() {
+        val spec = move(file)
+        val recovered = interrupt(TransferJob.kind, spec, "writing") { TransferJob.run(spec, it) }
+        recovered.state.remove("item0")
+        for (outcome in listOf("FAILED", "CHANGED", "SKIPPED")) {
+            recovered.state.getJSONObject("outcomes").put("0", outcome)
+            val failure = assertThrows(FsException::class.java) { runBlocking { TransferJob.run(spec, recovered) } }
+            assertTrue(failure.cause is dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint)
+            assertTrue(Files.exists(file))
+            assertFalse(Files.exists(dest.resolve("file")))
+        }
+    }
+
+    @Test fun changedKeepBothFolderStopsBeforeUnrelatedRoot() {
+        Files.createDirectory(dest.resolve("source"))
+        val other = Files.writeString(root.resolve("other"), "later")
+        val spec = move(source, other)
+        val worker = FakeJobContext { _, _ -> ConflictDecision(ConflictChoice.KEEP_BOTH) }
+        val next = interrupt(TransferJob.kind, spec, worker = worker) { TransferJob.run(spec, it) }
+        val chosen = dest.resolve("source (1)")
+        assertEquals("verified", Files.readString(chosen.resolve("file")))
+        Files.move(chosen, dest.resolve("old"))
+        Files.createDirectory(chosen)
+        val failure = assertThrows(FsException::class.java) { runBlocking { TransferJob.run(spec, next) } }
+        assertTrue(failure.cause is dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint)
+        assertTrue(Files.exists(file))
+        assertTrue(Files.exists(other))
+        assertFalse(Files.exists(dest.resolve("other")))
+        assertEquals(1, next.results.size)
+    }
+
+    @Test fun interruptedNativeDirectoryMoveCannotCarryNewDescendants() {
+        val nested = Files.createDirectory(source.resolve("nested"))
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun capabilities(location: Location) = super.capabilities(location).copy(nativeMove = true)
+            override fun move(location: Location, newParent: Location, newName: String): Location =
+                error("Replayed a whole directory move")
+        })
+        val spec = move(source)
+        val recovered = interrupt(TransferJob.kind, spec, "moving") { TransferJob.run(spec, it) }
+        val late = Files.writeString(nested.resolve("late"), "new")
+        runBlocking { TransferJob.run(spec, recovered) }
+        assertEquals("new", Files.readString(late))
+        assertFalse(Files.exists(dest.resolve("source/nested/late")))
     }
 
     @Test fun deleteResultAndOutcomeMustAgreeBeforeTheNextRemoval() {
@@ -410,6 +481,74 @@ class OperationJournalTest {
         assertEquals("verified", Files.readString(target))
     }
 
+    @Test fun ambiguousPublisherRollbackNeverSendsASecondMove() {
+        val target = Files.writeString(dest.resolve("file"), "old")
+        val spec = move(file)
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun replaceRecoverably(
+                staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
+                verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?,
+                beforeRollback: (() -> Unit)?, onCommitted: ((Entry) -> Unit)?,
+            ): Location {
+                Files.move(target, dest.resolve(backupName))
+                requireNotNull(beforeRollback).invoke()
+                throw FsException(FsError.IO, "Rollback timed out")
+            }
+            override fun restoreBackupExclusive(backup: Entry, name: String) = error("Second rollback")
+        })
+        val next = interrupt(TransferJob.kind, spec) { TransferJob.run(spec, it) }
+        runBlocking { TransferJob.run(spec, next) }
+        val backup = next.state.getJSONObject("item0").getString("backup")
+        assertEquals("old", Files.readString(dest.resolve(backup)))
+        assertFalse(Files.exists(target))
+        assertTrue(Files.exists(file))
+        assertEquals(ItemOutcome.FAILED, next.results.single().outcome)
+        assertTrue(next.results.single().message!!.contains(backup))
+        assertTrue(next.results.single().message!!.contains("file"))
+    }
+
+    @Test fun rollbackIntentSurvivesDeathBeforeThePublisherReturns() {
+        val target = Files.writeString(dest.resolve("file"), "old")
+        val spec = move(file)
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun replaceRecoverably(
+                staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
+                verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?,
+                beforeRollback: (() -> Unit)?, onCommitted: ((Entry) -> Unit)?,
+            ): Location {
+                Files.move(target, dest.resolve(backupName))
+                requireNotNull(beforeRollback).invoke()
+                throw CancellationException()
+            }
+            override fun restoreBackupExclusive(backup: Entry, name: String) = error("Second rollback")
+        })
+        val recovered = interrupt(TransferJob.kind, spec) { TransferJob.run(spec, it) }
+        val backup = recovered.state.getJSONObject("item0").getString("backup")
+        runBlocking { TransferJob.run(spec, recovered) }
+        assertTrue(recovered.results.single().message!!.contains(backup))
+        assertEquals("old", Files.readString(dest.resolve(backup)))
+        assertTrue(Files.exists(file))
+    }
+
+    @Test fun renameReceiptRejectsASameSizeSubstituteBeforeMetadata() {
+        val target = dest.resolve("file")
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun publishNoReplace(staged: Location, newName: String): Location {
+                val result = super.publishNoReplace(staged, newName)
+                Files.move(target, dest.resolve("published"))
+                Files.writeString(target, "switched")
+                return result
+            }
+            override fun setModified(location: Location, millis: Long): Boolean = error("Changed unrelated metadata")
+        })
+        val spec = move(file).put("move", false)
+        val job = FakeJobContext()
+        runBlocking { TransferJob.run(spec, job) }
+        assertEquals(ItemOutcome.FAILED, job.results.single().outcome)
+        assertEquals("switched", Files.readString(target))
+        assertEquals("verified", Files.readString(file))
+    }
+
     @Test fun interruptedReplacementRestoresTheBackupExclusively() {
         val target = Files.writeString(dest.resolve("file"), "old")
         val spec = move(file)
@@ -417,7 +556,8 @@ class OperationJournalTest {
         FileSystems.register(object : TransferTestFs(root) {
             override fun replaceRecoverably(
                 staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
-                verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
+                verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?,
+                beforeRollback: (() -> Unit)?, onCommitted: ((Entry) -> Unit)?,
             ): Location {
                 Files.move(target, dest.resolve(backupName))
                 throw CancellationException()
@@ -437,7 +577,8 @@ class OperationJournalTest {
         FileSystems.register(object : TransferTestFs(root) {
             override fun replaceRecoverably(
                 staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
-                verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
+                verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?,
+                beforeRollback: (() -> Unit)?, onCommitted: ((Entry) -> Unit)?,
             ): Location {
                 Files.move(target, dest.resolve(backupName))
                 throw CancellationException()
