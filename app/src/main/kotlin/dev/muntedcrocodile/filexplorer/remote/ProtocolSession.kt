@@ -72,11 +72,17 @@ interface ProtocolSession : Closeable {
     val moveChangesValidators: Boolean get() = false
     /** Check protocol requirements for both entries before moving either one. */
     fun checkPublish(type: EntryType, etag: String?) {}
+    /** As [checkPublish], for the version of [expected] at [path]. WebDAV may wait for a fresh weak validator. */
+    fun checkPublish(path: String, expected: Entry) = checkPublish(expected.type, expected.etag)
+    /** A [stat] for publication. WebDAV briefly waits for a fresh weak validator to become strong. */
+    fun statForPublication(path: String): RemoteStat = stat(path)
     /** Only used for an admitted sibling publish. Bind server validators where available. */
     fun publishNoReplace(from: String, to: String, etag: String?) {
         if (!capabilities().publishNoReplace) throw FsException(FsError.UNSUPPORTED, "Safe publication is unavailable here")
         rename(from, to)
     }
+    /** As [publishNoReplace], bound to the full [expected] version where the protocol uses it. */
+    fun publishNoReplace(from: String, to: String, expected: Entry) = publishNoReplace(from, to, expected.etag)
     /** Restore a confirmed backup without overwriting a competing entry. */
     fun restoreBackup(from: String, to: String, type: EntryType) = rename(from, to)
     /** Delete a backup when only its validator is known. */

@@ -877,4 +877,134 @@ class RemotePublicationTest {
         }
         assertTrue(requests.filter { it.method == "GET" }.all { it.headers.getFirst("If-Match") == tag })
     }
+
+    // ---- fresh weak validators (Apache serves W/ within a second of a change) ----
+
+    private fun httpDate(ms: Long) = java.text.SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss 'GMT'", java.util.Locale.US)
+        .apply { timeZone = java.util.TimeZone.getTimeZone("GMT") }.format(java.util.Date(ms))
+
+    private fun dated(path: String, etag: String, modified: Long, size: Int = 5, collection: Boolean = false) =
+        """<multistatus xmlns="DAV:"><response><href>$path</href><propstat><prop>
+            <resourcetype>${if (collection) "<collection/>" else ""}</resourcetype><getetag>$etag</getetag>
+            ${if (collection) "" else "<getcontentlength>$size</getcontentlength>"}
+            <getlastmodified>${httpDate(modified)}</getlastmodified></prop>
+            <status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"""
+
+    private fun weakEntry(path: String, modified: Long) = dev.muntedcrocodile.filexplorer.fs.Entry(
+        Location.Remote("dav", path), path.removePrefix("/"), EntryType.FILE, size = 5,
+        modified = modified / 1000 * 1000, etag = "W/$tag")
+
+    @Test fun freshWeakValidatorIsAwaitedAndTheStrongFormBindsTheOperation() {
+        val now = System.currentTimeMillis()
+        val operations = listOf<Pair<String, (WebDavSession) -> Unit>>(
+            "delete" to { it.delete("/item") },
+            "backup" to { it.deleteBackup("/item", weakEntry("/item", now)) },
+            "publish" to { it.publishNoReplace("/item", "/target", "W/$tag") },
+            "publishEntry" to { it.publishNoReplace("/item", "/target", weakEntry("/item", now)) },
+            "check" to { it.checkPublish("/item", weakEntry("/item", now)) },
+        )
+        for ((name, operation) in operations) {
+            requests.clear()
+            var looks = 0
+            withServer({ request ->
+                when (request.method) {
+                    "PROPFIND" -> Reply(207, dated(request.path, if (++looks < 3) "W/$tag" else tag, now))
+                    "DELETE" -> Reply(204)
+                    "MOVE" -> Reply(201)
+                    else -> Reply(400)
+                }
+            }) { session ->
+                session.weakWait = WebDavSession.WeakValidatorWait(stepMs = 100)
+                operation(session)
+            }
+            assertEquals(name, 3, requests.count { it.method == "PROPFIND" })
+            val mutation = requests.filter { it.method != "PROPFIND" }
+            if (name == "check") assertTrue(name, mutation.isEmpty())
+            else assertEquals(name, tag, mutation.single().headers.getFirst("If-Match"))
+        }
+
+        // A folder emptied just before its isolated DELETE.
+        requests.clear()
+        var hiddenLooks = 0
+        withServer({ request ->
+            when {
+                request.method == "MOVE" -> Reply(201)
+                request.method == "DELETE" -> Reply(204)
+                request.path.trimEnd('/') == "/folder" -> Reply(207, dated(request.path, tag, now - 60_000, collection = true))
+                else -> Reply(207, dated(request.path, if (++hiddenLooks < 2) "W/$tag" else tag, now, collection = true))
+            }
+        }) { session ->
+            session.weakWait = WebDavSession.WeakValidatorWait(stepMs = 100)
+            session.delete("/folder")
+        }
+        assertEquals(tag, requests.single { it.method == "DELETE" }.headers.getFirst("If-Match"))
+    }
+
+    @Test fun oldWeakValidatorIsRefusedWithoutWaiting() {
+        val old = System.currentTimeMillis() - 60_000
+        withServer({ Reply(207, dated(it.path, "W/$tag", old)) }) { session ->
+            session.weakWait = WebDavSession.WeakValidatorWait(stepMs = 10_000, totalMs = 10_000)
+            val started = System.nanoTime()
+            val delete = assertThrows(FsException::class.java) { session.delete("/item") }
+            assertEquals(FsError.UNSUPPORTED, delete.error)
+            assertEquals("WebDAV deletion requires a strong ETag", delete.message)
+            val publish = assertThrows(FsException::class.java) { session.publishNoReplace("/item", "/target", "W/$tag") }
+            assertEquals(FsError.UNSUPPORTED, publish.error)
+            assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) < 5_000)
+        }
+        assertEquals(listOf("PROPFIND", "PROPFIND"), requests.map { it.method })
+    }
+
+    @Test fun weakValidatorThatNeverTurnsStrongIsRefusedAfterTheBound() {
+        val now = System.currentTimeMillis()
+        withServer({ Reply(207, dated(it.path, "W/$tag", now)) }) { session ->
+            // A wide window keeps the file "fresh" so only the attempt bound ends the wait.
+            session.weakWait = WebDavSession.WeakValidatorWait(windowMs = 600_000, stepMs = 50, attempts = 3, totalMs = 5_000)
+            val error = assertThrows(FsException::class.java) { session.delete("/item") }
+            assertEquals(FsError.UNSUPPORTED, error.error)
+            assertEquals("WebDAV deletion requires a strong ETag", error.message)
+        }
+        assertEquals(List(4) { "PROPFIND" }, requests.map { it.method })
+
+        // Anything beyond the W/ prefix changing while waiting is a change, not the same version.
+        for (changed in listOf(
+            dated("/item", tag, now, size = 6),
+            dated("/item", tag, now + 1_000),
+            dated("/item", "\"two\"", now),
+        )) {
+            requests.clear()
+            var looks = 0
+            withServer({ Reply(207, if (++looks == 1) dated(it.path, "W/$tag", now) else changed) }) { session ->
+                session.weakWait = WebDavSession.WeakValidatorWait(stepMs = 50)
+                val error = assertThrows(FsException::class.java) { session.delete("/item") }
+                assertEquals(FsError.IO, error.error)
+                assertEquals("File changed before deletion", error.message)
+                val publish = assertThrows(FsException::class.java) { session.publishNoReplace("/item", "/target", weakEntry("/item", now)) }
+                assertEquals(FsError.IO, publish.error)
+            }
+            assertTrue(requests.all { it.method == "PROPFIND" })
+        }
+    }
+
+    @Test fun cancellationInterruptsTheWeakValidatorWait() {
+        val now = System.currentTimeMillis()
+        val firstLook = CountDownLatch(1)
+        withServer({ firstLook.countDown(); Reply(207, dated(it.path, "W/$tag", now)) }) { session ->
+            session.weakWait = WebDavSession.WeakValidatorWait(windowMs = 600_000, stepMs = 30_000, totalMs = 30_000)
+            val scope = RemoteCancellation()
+            val result = CompletableFuture<Throwable?>()
+            val worker = Thread {
+                result.complete(runCatching { scope.run { session.delete("/item") } }.exceptionOrNull())
+            }
+            worker.start()
+            assertTrue(firstLook.await(10, TimeUnit.SECONDS))
+            Thread.sleep(200)
+            val started = System.nanoTime()
+            scope.cancel()
+            val failure = result.get(10, TimeUnit.SECONDS)
+            assertTrue("$failure", failure is java.util.concurrent.CancellationException)
+            assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) < 5_000)
+        }
+        assertEquals(listOf("PROPFIND"), requests.map { it.method })
+    }
 }

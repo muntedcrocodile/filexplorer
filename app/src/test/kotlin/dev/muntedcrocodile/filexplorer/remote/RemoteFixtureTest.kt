@@ -112,7 +112,6 @@ class RemoteFixtureTest {
             val f = RemotePaths.join(base, "data.bin")
             val bytes = ByteArray(3 * 1024 * 1024 + 17) { (it * 31 + 7).toByte() }
             s.openOutput(f, append = false).use { it.write(bytes, 0, 1000); it.write(bytes, 1000, bytes.size - 1000) }
-            awaitStrongEtag(s, f)
             assertEquals(bytes.size.toLong(), s.stat(f).size)
             assertArrayEquals(bytes, read(s.openInput(f, 0)))
             val off = 2_500_001L
@@ -140,13 +139,11 @@ class RemoteFixtureTest {
 
             // Replace contents.
             s.replaceContents(empty) { it.write("replaced\n".toByteArray()) }
-            awaitStrongEtag(s, empty)
             assertEquals("replaced\n", String(read(s.openInput(empty, 0))))
 
             // Non-recursive delete.
             expect(FsError.NOT_EMPTY) { s.delete(sub) }
             s.delete(RemotePaths.join(sub, "moved.bin"))
-            awaitStrongEtag(s, sub)
             s.delete(sub)
             expect(FsError.NOT_FOUND) { s.stat(sub) }
             expect(FsError.NOT_FOUND) { s.list(RemotePaths.join(base, "nope")) }
@@ -156,18 +153,6 @@ class RemoteFixtureTest {
             runCatching { s.list(base).forEach { e -> runCatching { s.delete(e.path) } } }
             runCatching { s.delete(base) }
         }
-    }
-
-    // Apache initially serves W/ validators for recently modified fixture files.
-    // Wait only in the fixture. The client must still refuse an unvalidated delete.
-    private fun awaitStrongEtag(session: ProtocolSession, path: String) {
-        if (session !is WebDavSession) return
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
-        do {
-            if (session.stat(path).etag?.startsWith('"') == true) return
-            Thread.sleep(100)
-        } while (System.nanoTime() < deadline)
-        fail("Fixture did not issue a strong ETag for $path")
     }
 
     private fun expect(err: FsError, block: () -> Unit) {
@@ -504,17 +489,24 @@ class RemoteFixtureTest {
             s.openOutput(f, false).use { it.write("hello dav".toByteArray()) }
             // Cleanup needs its own current validator and must not hide a test failure.
             AutoCloseable {
-                awaitStrongEtag(s, f)
                 s.delete(f)
             }.use {
-                awaitStrongEtag(s, f)
                 assertEquals("dav", String(read(s.openInput(f, 6))))
                 val copy = "$f.copy"
                 assertTrue(s.copy(f, copy))
                 expect(FsError.EXISTS) { s.copy(f, copy) }
-                awaitStrongEtag(s, copy)
                 s.delete(copy)
                 expect(FsError.UNSUPPORTED) { s.openOutput(f, append = true) }
+
+                // Apache serves W/ validators for a second after a write. Publication and
+                // deletion straight after writing must wait for the strong form, not fail.
+                val stage = "$f.stage"
+                val published = "$f.published"
+                s.writeWithReceipt(stage) { it.write("fresh".toByteArray()) }
+                s.publishNoReplace(stage, published, s.stat(stage).etag)
+                expect(FsError.NOT_FOUND) { s.stat(stage) }
+                s.delete(published)
+                expect(FsError.NOT_FOUND) { s.stat(published) }
             }
         }
     }
