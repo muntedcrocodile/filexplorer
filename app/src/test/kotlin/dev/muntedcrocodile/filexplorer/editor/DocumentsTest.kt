@@ -385,25 +385,60 @@ class DocumentsTest {
         assertEquals("mine", fresh.drafts.recover(row.draft.key)!!.text)
     }
 
-    @Test fun conflictProbeSkipsKnownSizeChangeAndBoundsUnknownStreams() {
+    @Test fun conflictProbeSkipsOversizedFilesAndBoundsUnknownStreams() {
         val fs = fsWith("old".toByteArray())
-        var known = true
+        var known: Long? = 4096L
         var reads = 0
         val source = object : FileSystem by fs {
-            override fun stat(location: Location) = fs.stat(location).copy(size = if (known) 4L else null)
+            override fun stat(location: Location) = fs.stat(location).copy(size = known)
             override fun openInput(location: Location, offset: Long) = object : InputStream() {
                 override fun read(): Int { reads++; return 1 }
             }
         }
-        assertEquals(FsError.UNSUPPORTED, assertThrows(FsException::class.java) {
+        assertEquals(4096L, assertThrows(Documents.BeyondCheckLimit::class.java) {
             Documents.observe(source, loc, 3, 1024)
-        }.error)
+        }.size)
         assertEquals(0, reads)
-        known = false
-        assertEquals(FsError.UNSUPPORTED, assertThrows(FsException::class.java) {
-            Documents.observe(source, loc, limit = 1024)
-        }.error)
+        // Even a huge expected size never lifts the bound past the hard cap.
+        known = Documents.checkCap + 1
+        assertThrows(Documents.BeyondCheckLimit::class.java) { Documents.observe(source, loc, Long.MAX_VALUE, 16) }
+        assertEquals(0, reads)
+        known = null
+        assertThrows(Documents.BeyondCheckLimit::class.java) { Documents.observe(source, loc, limit = 1024) }
         assertEquals(1025, reads)
+    }
+
+    @Test fun sizeChangeWithinTheBoundIsAConflictNotSaveAs() {
+        val fs = fsWith("old".toByteArray())
+        val opened = Documents.open(fs, loc, limit) as Opened.Text
+        fs.files[loc.path] = "changed elsewhere".toByteArray()
+        val observed = Documents.observe(fs, loc, opened.baseline.size, 1024)!!
+        assertFalse(Documents.sameVersion(opened.baseline, observed))
+        assertEquals(17L, observed.size)
+        // The user chose Overwrite: the observed version is the approved one.
+        val out = save(fs, "mine".toByteArray(), observed, SaveJournal(tmp.newFolder()))
+        assertEquals("mine", String(fs.files.getValue(loc.path)))
+        assertEquals(4L, out.baseline.size)
+    }
+
+    @Test fun fileSavedBeyondTheCharacterLimitStillSavesInPlace() {
+        val charLimit = 1024L
+        for (grown in listOf("x".repeat(3000), "é🦀".repeat(400))) {
+            val fs = fsWith("small".toByteArray())
+            val journal = SaveJournal(tmp.newFolder())
+            val opened = Documents.open(fs, loc, charLimit) as Opened.Text
+            var approved: Baseline = Documents.observe(fs, loc, opened.baseline.size, charLimit)!!
+            assertTrue(Documents.sameVersion(opened.baseline, approved))
+            val first = grown.toByteArray()
+            assertTrue(first.size > charLimit)
+            var baseline = save(fs, first, approved, journal).baseline
+            for (text in listOf(grown + "more", grown + "é".repeat(600))) {
+                approved = Documents.observe(fs, loc, baseline.size, charLimit)!!
+                assertTrue(Documents.sameVersion(baseline, approved))
+                baseline = save(fs, text.toByteArray(), approved, journal).baseline
+                assertArrayEquals(text.toByteArray(), fs.files.getValue(loc.path))
+            }
+        }
     }
 
     @Test fun missingDraftOrUnwritableSaveRecordNeverMovesTheOriginal() {

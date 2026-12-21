@@ -114,20 +114,28 @@ object Documents {
         return reinterpret(location, bytes, Baseline(bytes.size.toLong(), entry.modified, TextCodec.sha256(bytes), entry), encoding)
     }
 
+    /** The file at the location changed beyond the bytes the editor may read to check it. */
+    class BeyondCheckLimit(val size: Long?, val modified: Long?) :
+        Exception("The file changed elsewhere and is too large to check")
+
+    /** Encoded text holds at most four bytes per character plus a byte-order mark. */
+    internal val checkCap: Long get() = 4L * budget.maxChars + 16
+
     /** Capture the precise version a conflict prompt refers to. Coarse timestamps,
-     * inode reuse and missing validators all require comparing the actual bytes. */
+     * inode reuse and missing validators all require comparing the actual bytes.
+     * [limit] budgets characters, so the version the editor opened or saved
+     * ([expectedSize] bytes) stays checkable up to [checkCap]. A size mismatch is
+     * hashed within that bound so the caller can offer the conflict prompt. */
     internal fun observe(
         fs: FileSystem, location: Location, expectedSize: Long? = null,
         limit: Long = budget.maxChars.toLong(), checkActive: () -> Unit = {},
     ): Baseline? {
         val entry = fs.statIfPresent(location) ?: return null
         if (entry.type != EntryType.FILE) throw FsException(FsError.UNSUPPORTED, "Only regular files can be replaced")
-        val bound = minOf(limit, expectedSize?.takeIf { it >= 0 } ?: limit)
-        if (entry.size != null && (entry.size > bound || expectedSize != null && entry.size != expectedSize)) {
-            throw FsException(FsError.UNSUPPORTED, "File size changed. Use Save as…")
-        }
+        val bound = maxOf(limit, expectedSize?.takeIf { it >= 0 } ?: 0L).coerceAtMost(checkCap)
+        if (entry.size != null && entry.size > bound) throw BeyondCheckLimit(entry.size, entry.modified)
         val (size, hash) = fs.openInput(location).use { TextCodec.sha256(it, bound, checkActive) }
-        if (size > bound) throw FsException(FsError.UNSUPPORTED, "File grew beyond the check limit. Use Save as…")
+        if (size > bound) throw BeyondCheckLimit(entry.size, entry.modified)
         if (entry.size != null && size != entry.size || entry.version() != fs.statIfPresent(location)?.version()) {
             throw FsException(FsError.EXISTS, "File changed while checking it")
         }
@@ -140,11 +148,15 @@ object Documents {
             (expected.entry == null || expected.entry.version() == current.entry?.version())
 
     fun checkExternal(fs: FileSystem, location: Location, baseline: Baseline): ExternalState {
+        val entry = fs.statIfPresent(location) ?: return ExternalState.Missing
+        // A differing size is a change without re-reading.
+        if (entry.size != null && entry.size != baseline.size) return ExternalState.Changed(entry.size, entry.modified)
         val observed = try {
             observe(fs, location, baseline.size)
+        } catch (e: BeyondCheckLimit) {
+            return ExternalState.Changed(e.size, e.modified)
         } catch (e: FsException) {
             if (e.error != FsError.UNSUPPORTED) throw e
-            val entry = fs.statIfPresent(location) ?: return ExternalState.Missing
             return ExternalState.Changed(entry.size, entry.modified)
         } ?: return ExternalState.Missing
         return if (sameVersion(baseline, observed)) ExternalState.Unchanged

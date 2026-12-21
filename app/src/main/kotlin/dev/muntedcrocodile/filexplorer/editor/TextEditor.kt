@@ -392,6 +392,19 @@ private class EditSession(val context: Context, val location: Location, val edit
                     } finally {
                         if (checking === job) checking = null
                     }
+                } catch (e: Documents.BeyondCheckLimit) {
+                    coroutineContext.ensureActive()
+                    // Never read an unbounded file to prove a conflict. Offer the conflict
+                    // choices that need no check: reload it, or keep the edits in a new file.
+                    when (choose("File changed elsewhere",
+                        "${location.name} changed since it was opened and is too large to check before replacing it. " +
+                            "Reload it and lose your edits, or save your edits as a new file?",
+                        listOf("Cancel", "Reload", "Save as…"), destructive = setOf(1))) {
+                        2 -> return saveAs(snapshot, text, enc, bytes, recovery,
+                            "${location.name} changed elsewhere, so it stays unchanged. Save your edits as a new file in")
+                        1 -> { reload(); return false }
+                        else -> return false
+                    }
                 } catch (e: FsException) {
                     coroutineContext.ensureActive()
                     if (e.error == FsError.UNSUPPORTED) return saveAs(snapshot, text, enc, bytes, recovery)
@@ -463,12 +476,14 @@ private class EditSession(val context: Context, val location: Location, val edit
         return current
     }
 
-    private suspend fun saveAs(snapshot: Long, text: String, enc: TextEncoding, bytes: ByteArray, recovery: Draft): Boolean {
+    private suspend fun saveAs(
+        snapshot: Long, text: String, enc: TextEncoding, bytes: ByteArray, recovery: Draft,
+        reason: String = "Safe replacement is unavailable. The original stays unchanged. Save a new file in",
+    ): Boolean {
         val parent = withContext(Dispatchers.IO) { copyDirectory(location) }
         val answer = CompletableDeferred<String?>()
         dialog = {
-            NumberDialog("Save as…", "New file name",
-                "Safe replacement is unavailable. Save a new file in ${parent.display}. The original stays unchanged.",
+            NumberDialog("Save as…", "New file name", "$reason ${parent.display}.",
                 onValue = { name ->
                     try { validateName(name); answer.complete(name); null }
                     catch (e: FsException) { e.userMessage }
