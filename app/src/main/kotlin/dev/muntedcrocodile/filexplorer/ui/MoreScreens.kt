@@ -293,7 +293,7 @@ fun AboutScreen(onClose: () -> Unit) {
                 Text("Could not read the licence list.", color = Fx.warn, fontSize = 11.sp)
             } else {
                 licences.forEach { licence ->
-                    LocationRow(licence.name, licence.summary) { selected = licence }
+                    LicenceRow(licence) { selected = licence }
                 }
             }
         }

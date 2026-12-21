@@ -83,13 +83,10 @@ if (emulatorSmoke) {
 // Keep this in the module script. Lint crashes on applied Kotlin scripts (b/430991549).
 // About reads this same index. Keep the text under assets/ so Java resource
 // exclusions and collisions between identically named META-INF files cannot drop it.
-val verifyRuntimeLicences by tasks.registering {
-    group = "verification"
-    description = "Check release runtime artifacts and bundled licence texts against the About list."
-    // The emulator-only CI build disables every variant except smoke.
-    val classpath = configurations.findByName("releaseRuntimeClasspath")
-        ?: configurations.getByName("smokeRuntimeClasspath")
-    val runtime = classpath.incoming.artifactView {
+// All enabled APK variants share the same index. An entry used only in debug is still current.
+val apkRuntimeModules = objects.setProperty(String::class.java)
+androidComponents.onVariants { variant ->
+    val modules = variant.runtimeConfiguration.incoming.artifactView {
         componentFilter { it !is ProjectComponentIdentifier }
     }.artifacts.resolvedArtifacts.map { artifacts ->
         artifacts.map {
@@ -97,8 +94,14 @@ val verifyRuntimeLicences by tasks.registering {
                 is ModuleComponentIdentifier -> "${id.group}:${id.module}"
                 else -> id.displayName
             }
-        }.toSortedSet()
+        }
     }
+    apkRuntimeModules.addAll(modules)
+}
+
+val verifyRuntimeLicences by tasks.registering {
+    group = "verification"
+    description = "Check runtime artifacts and bundled licence texts against the About list."
     val index = file("src/main/assets/notices/index.json")
     val roots = listOf(
         file("src/main/assets"),
@@ -106,7 +109,7 @@ val verifyRuntimeLicences by tasks.registering {
         project(":shell-runtime").layout.buildDirectory.dir("zsh/assets").get().asFile,
     )
     dependsOn(":shell-runtime:buildPackagedShell")
-    inputs.property("runtime", runtime)
+    inputs.property("runtime", apkRuntimeModules)
     inputs.files(roots)
     doLast {
         val modules = mutableSetOf<String>()
@@ -120,16 +123,19 @@ val verifyRuntimeLicences by tasks.registering {
                 check(modules.add(module as String)) { "Duplicate licence entry for $module" }
             }
         }
-        val resolved = runtime.get()
-        check(resolved == modules) {
+        val resolved = apkRuntimeModules.get().toSortedSet()
+        val missing = resolved - modules
+        // The smoke-only build cannot see entries used by the disabled debug and release variants.
+        val stale = if (emulatorSmoke) emptySet() else modules - resolved
+        check(missing.isEmpty() && stale.isEmpty()) {
             "Update app/src/main/assets/notices/index.json and its licence texts. " +
-                "Missing: ${resolved - modules}. Stale: ${modules - resolved}."
+                "Missing: $missing. Stale: $stale."
         }
         for (path in paths) {
             val asset = roots.map { it.resolve(path) }.singleOrNull { it.isFile }
             check(asset != null && asset.readText().isNotBlank()) { "Missing, duplicate or empty licence asset: $path" }
         }
-        logger.lifecycle("Verified ${modules.size} runtime modules and ${paths.size} licence assets")
+        logger.lifecycle("Verified ${resolved.size} runtime modules and ${paths.size} licence assets")
     }
 }
 

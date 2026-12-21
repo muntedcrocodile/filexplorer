@@ -17,7 +17,7 @@ def verify(apk):
                 raise ValueError('Expected a non-empty notice file list')
             for path in files:
                 member = 'assets/' + path
-                if not archive.read(member):
+                if not archive.read(member).decode('utf-8').strip():
                     raise ValueError('Empty packaged notice: ' + member)
         print(f'Verified packaged notices for {len(index)} entries')
 

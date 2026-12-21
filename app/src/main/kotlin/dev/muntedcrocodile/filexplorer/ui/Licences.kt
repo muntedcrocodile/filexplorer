@@ -3,8 +3,12 @@ package dev.muntedcrocodile.filexplorer.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -55,6 +59,17 @@ internal fun rememberLicences(): List<Licence>? {
             }
         }
     }.value
+}
+
+@Composable
+internal fun LicenceRow(licence: Licence, onClick: () -> Unit) {
+    Column(
+        Modifier.fillMaxWidth().clickable(onClick = onClick).heightIn(min = 48.dp).padding(vertical = 4.dp),
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Text(licence.name, fontSize = 12.sp, color = Fx.accent)
+        Text(licence.summary, fontSize = 9.sp, color = Fx.muted)
+    }
 }
 
 @Composable
