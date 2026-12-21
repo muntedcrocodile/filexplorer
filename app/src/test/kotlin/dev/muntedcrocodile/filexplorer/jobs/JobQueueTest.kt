@@ -631,6 +631,7 @@ class JobQueueTest {
             val journal = object : JobJournal(temp.root, minLogBytes = 1) {
                 var syncs = 0
                 override fun sync(directory: File) {
+                    if (directory != temp.root) return super.sync(directory)
                     syncs++
                     if (syncs == 2 || (persistent && syncs > 2)) throw IOException("Directory sync failed after compaction")
                     super.sync(directory)
@@ -793,6 +794,73 @@ class JobQueueTest {
             val saved = disk(id)
             assertEquals(JobStatus.FAILED, saved.snapshot.status)
             assertFalse(saved.state.has("huge"))
+        }
+    }
+
+    @Test fun retriedCancelPreservesTornTailUntilAtomicReplacement() = runBlocking {
+        withTimeout(30000) {
+            val id = UUID.randomUUID().toString()
+            val record = JobRecord(JobSnapshot(id, "ops.transfer", "Move", JobStatus.RUNNING))
+            JobJournal(temp.root).write(record)
+            val file = File(temp.root, "$id.json")
+            record.snapshot = record.snapshot.copy(status = JobStatus.CANCELLED)
+            file.appendBytes(record.entry().dropLast(4).toByteArray())
+            val torn = file.readBytes()
+            val interrupted = temp.newFolder()
+            val journal = object : JobJournal(temp.root) {
+                override fun stageSnapshot(tmp: File, bytes: ByteArray) {
+                    super.stageSnapshot(tmp, bytes)
+                    // Crash image after staging the new frame, immediately before publication.
+                    file.copyTo(File(interrupted, file.name))
+                    tmp.copyTo(File(interrupted, tmp.name))
+                }
+            }
+            val q = queue(journal, "ops.transfer") { error("Must never run") }
+            q.await(id, JobStatus.PAUSED)
+            val cancel = q.cancel(id)
+            assertEquals(CancelStatus.CANCELLED, cancel.first { it != CancelStatus.CANCELLING })
+            assertEquals(JobStatus.CANCELLED, disk(id).snapshot.status)
+            assertFalse(disk(id).recoveryUncertain)
+            assertTrue(torn.contentEquals(File(interrupted, file.name).readBytes()))
+            val restarted = queue(JobJournal(interrupted), "ops.transfer") { error("Must never run") }
+            restarted.loaded.first { it }
+            assertEquals(JobStatus.PAUSED, restarted.jobs.value.single().status)
+            assertTrue(restarted.jobs.value.single().current!!.contains("uncertain"))
+            assertTrue(starts.tryReceive().isFailure)
+        }
+    }
+
+    @Test fun oversizedEnvelopeKeepsPriorStateAndResults() = oversizedEnvelope(largeResult = false)
+
+    @Test fun oversizedResultKeepsPriorStateAndResults() = oversizedEnvelope(largeResult = true)
+
+    private fun oversizedEnvelope(largeResult: Boolean) = runBlocking {
+        withTimeout(120000) {
+            val q = queue { ctx ->
+                ctx.state.put("n", 1)
+                ctx.commit(ItemResult("kept", ItemOutcome.DONE))
+                // The value fits alone, as does its edit or result. Adding metadata exceeds the cap.
+                val value = "x".repeat(JobRecord.MAX_PAYLOAD_BYTES - 64)
+                ctx.state.put("n", 2)
+                if (largeResult) {
+                    ctx.commit(ItemResult(value, ItemOutcome.DONE))
+                } else {
+                    ctx.state.put("large", value)
+                    ctx.commit(ItemResult("rejected", ItemOutcome.DONE))
+                }
+                error("Oversized frame was accepted")
+            }
+            val id = q.submit()
+            starts.receive().promoted()
+            val failed = q.await(id, JobStatus.FAILED)
+            assertTrue(failed.error!!.contains("journal limit"))
+            assertEquals(listOf("kept"), failed.results.map { it.name })
+            val saved = disk(id)
+            assertEquals(JobStatus.FAILED, saved.snapshot.status)
+            assertEquals(1, saved.state.getInt("n"))
+            assertFalse(saved.state.has("large"))
+            assertEquals(failed.results, saved.snapshot.results)
+            assertTrue(temp.root.listFiles()!!.none { it.extension == "bad" })
         }
     }
 }
