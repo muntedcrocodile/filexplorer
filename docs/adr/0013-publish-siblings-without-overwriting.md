@@ -16,24 +16,40 @@ Callers close and verify a staged sibling, then check the destination parent's
 consumes the stage without overwriting an existing destination. For an approved
 replacement, record the staging, destination and unique backup names before
 calling `replaceRecoverably`. The backend rechecks the approved entry, moves it
-to the backup, verifies the moved entry and rechecks the verified stage before
-publication. The editor checks both digests through the publishing session and
-persists completion, including a journal directory sync, before backup deletion.
-Each move refuses an occupied target, including rollback.
+to the backup, verifies the moved entry, publishes the stage, verifies the result
+and removes the backup. Publication and rollback refuse occupied public names.
 A failed or ambiguous operation requires reconciliation of all three names.
 
+Pass the verified stage as `expectedStage` to reject drift before moving either
+file. The caller can verify the moved backup with `verifyOriginal` and the new
+file with `verifyPublished`. Both receive readers bound to the session doing the
+replacement. The caller records the verified new identity in `onCommitted`.
+A failed original check triggers rollback. A failed destination check or commit
+callback leaves the backup for recovery.
+
 - Backends must explicitly implement publication and replacement. The defaults
-  refuse both. Local storage probes a move of a disposable sibling and caches
-  support per device (`st_dev`). Each move tries `renameat2(RENAME_NOREPLACE)`.
-  On EINVAL or ENOSYS, a regular file at a job-owned staging or backup name
-  can use link, identity checks and file-only unlink. This can leave two names.
-  If link reports EPERM, ENOSYS, EXDEV or EOPNOTSUPP, or the source is public
-  or a symlink, reserve the file destination with O_CREAT, O_EXCL and O_NOFOLLOW.
-  Record device and inode on the open descriptor, close it, then check the empty
-  reservation by path immediately before renaming over it. For directories,
-  reserve with mkdir. Rename refuses to replace a populated directory.
-  On failure remove only a matching empty reservation, using rmdir semantics
-  for directories and unlink for files.
+  refuse both. Local storage probes publication of a disposable sibling and
+  caches the mode per device (`st_dev`). First try `renameat2(RENAME_NOREPLACE)`.
+  On EINVAL or ENOSYS a job-owned regular file can use link, identity checks and
+  file-only unlink. This can leave two names. Directory stages are unsupported.
+  Callers create directories in place with mkdir.
+- On FUSE and other filesystems where link returns EPERM, ENOSYS, EXDEV or
+  EOPNOTSUPP, publication and rollback open the final file with O_CREAT,
+  O_EXCL, O_NOFOLLOW and O_WRONLY. Copy the staged bytes, fsync, verify the
+  identity and SHA-256 digest, then unlink the job-owned source. Replacement
+  can use ordinary rename only to move the approved original to an unused,
+  random private backup. Verify the moved identity before installing the stage.
+  The new public file has its own identity. It can be visible and partial
+  during copying, and can remain partial after interruption. `publishByCopy`
+  advertises this mode. Journal the final name before calling. The
+  `publishNoReplace` overload with `onCreated` reports the exclusive copy's
+  identity before the first write. Reconcile a partial destination with the
+  stage and any backup before retrying.
+- Only user rename and native move of existing public entries retain the FUSE
+  reservation fallback. Reserve a file with O_CREAT, O_EXCL and O_NOFOLLOW,
+  or a directory with mkdir. Record device and inode and recheck the empty
+  reservation before rename. Remove only a matching empty reservation on
+  failure. Report the ambiguous destination when cleanup cannot be confirmed.
 - SAF creates a distinct document and checks its name, identity and contents
   before consuming the stage. The document can be visible during copying.
   On verification failure keep both names for reconciliation. Even matching
@@ -58,13 +74,16 @@ A failed or ambiguous operation requires reconciliation of all three names.
   type, size and available identity across the move, then use the new validator.
   Restore a confirmed backup directly with an exclusive MOVE even if the
   server refuses to return metadata for its temporary name.
-  Mutations reject redirects and immediate 503 retries and inspect each
-  result in a bounded 207 response. Compare encoded paths, normalising only
+  Mutations reject redirects and immediate 503 retries. Allow at most one
+  authentication follow-up for an unauthenticated request or a stale Digest
+  nonce. Inspect each result in a 207 response. Before DOM parsing enforce
+  a 4 MiB byte limit and 64 element levels and reject DTDs and entities. Compare encoded paths, normalising only
   unreserved escapes and allowing an optional final slash for collections.
   PROPFIND can follow one same-origin 301 or 308 adding a trailing slash.
   To delete an empty collection, require a complete Depth 1 listing showing
   only that collection. MOVE it with Overwrite F to a sibling named
-  `.<original>.filexplorer-delete-<random>`. Repeat the complete emptiness
+  `.<truncated-original>.<short-hash>.filexplorer-delete-<UUID>` within
+  255 encoded bytes. Repeat the complete emptiness
   check at that name. DELETE only that sibling, conditioned on the
   returned ETag when available. On failure try to MOVE it back with Overwrite F.
   Report the hidden name if restoration fails or the first move is ambiguous.
@@ -75,15 +94,23 @@ These operations do not establish durability. A crash can leave a backup or a
 staged entry. A metadata recheck on a remote path cannot exclude every change
 between requests. Use unique random names owned by the job for staging and backup.
 The link fallback's unlink and backup cleanup by path can race another writer
-after the final check. On filesystems requiring destination reservation, a
-writer can also replace a file placeholder between the last identity check
-and rename. These races cross no privilege boundary because a writer with
-that directory access could already delete entries directly.
+after the final check. An ordinary FUSE rename or move overwrites a writer
+that fills or replaces the placeholder between the final identity check and
+rename. A crash in this window can leave an empty placeholder. An empty
+directory substituted before the first lstat can also be replaced without
+losing contents. The kernel refuses to replace a nonempty directory. FUSE
+lacks a conditional rename and refusing this fallback would disable ordinary
+rename and move on shared storage. These races cross no privilege boundary
+because a writer with that directory access could already delete entries.
 
-SAF refuses to delete a directory after an incomplete or nonempty final
-listing. A provider may recursively delete a child added between that listing
-and `deleteDocument`. Generic SAF has no empty-only delete. We retain folder
-deletion with this concurrent-writer limitation.
+Local, SFTP and SMB enforce empty-directory deletion at the backend and
+advertise `emptyOnlyDelete`. SAF and WebDAV leave it false. Both refuse an
+incomplete or nonempty final listing, but recursive deletion removes members
+that the backend hides from listings, including non-WebDAV members omitted
+from PROPFIND. SAF may also delete a child created between the final listing
+and `deleteDocument`. Generic SAF has no empty-only delete. Keep user-initiated
+folder deletion available. Copy-move jobs must retain and report source folders
+when `emptyOnlyDelete` is false.
 
 A third party can write same-length data to a WebDAV destination between MOVE
 and verification. The move can change its validators, so this write can go
@@ -95,11 +122,11 @@ before opening and checks the resulting handle before payload I/O or truncation.
 A raced FIFO can block OPEN before the handle check. The user can cancel the job,
 though local cancellation does not guarantee server-side termination.
 
-WebDAV empty-folder deletion assumes a conforming server that reports all
-members in PROPFIND. Servers that silently omit members are unsupported for
-this guarantee. The filesystem layer keeps no crash journal mapping a hidden
-collection to its public name. The hidden name includes the original name to
-aid recovery. A writer using the original WebDAV path after the MOVE cannot add a child to the
+The filesystem layer keeps no crash journal for WebDAV isolation. The caller
+can persist the exact result of `webDavIsolationName` before delete and supply
+it to the backend. The deterministic `webDavDeletePrefix` aids recognition.
+Only the exact journalled sibling identifies a recovery candidate. A writer
+using the original WebDAV path after the MOVE cannot add a child to the
 moved collection through that path. A writer already holding the private name
 can still race the final check when the server lacks a membership-sensitive ETag.
 A hidden name is not an access control mechanism.

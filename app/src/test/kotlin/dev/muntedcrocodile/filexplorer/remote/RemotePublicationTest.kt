@@ -4,6 +4,7 @@ package dev.muntedcrocodile.filexplorer.remote
 import com.hierynomus.msdtyp.AccessMask
 import com.hierynomus.mssmb2.SMB2CreateOptions
 import com.sun.net.httpserver.HttpServer
+import com.sun.net.httpserver.HttpsServer
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
@@ -174,9 +175,39 @@ class RemotePublicationTest {
     private val bodyStarted = CountDownLatch(1)
     private val bodyAborted = CountDownLatch(1)
 
+    /** Ephemeral loopback TLS certificate so the real HTTPS-only authenticator runs. */
+    private fun tlsClient(server: HttpsServer): OkHttpClient {
+        val keys = java.security.KeyPairGenerator.getInstance("EC").apply { initialize(256) }.generateKeyPair()
+        val subject = org.bouncycastle.asn1.x500.X500Name("CN=127.0.0.1")
+        val now = System.currentTimeMillis()
+        val builder = org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder(
+            subject, java.math.BigInteger.ONE, java.util.Date(now - 60000), java.util.Date(now + 3600000), subject, keys.public)
+        builder.addExtension(org.bouncycastle.asn1.x509.Extension.subjectAlternativeName, false,
+            org.bouncycastle.asn1.x509.GeneralNames(org.bouncycastle.asn1.x509.GeneralName(
+                org.bouncycastle.asn1.x509.GeneralName.iPAddress, "127.0.0.1")))
+        val signed = builder.build(org.bouncycastle.operator.jcajce.JcaContentSignerBuilder("SHA256withECDSA").build(keys.private))
+        val cert = org.bouncycastle.cert.jcajce.JcaX509CertificateConverter().getCertificate(signed)
+        val store = java.security.KeyStore.getInstance("PKCS12").apply {
+            load(null, null)
+            setKeyEntry("server", keys.private, charArrayOf(), arrayOf(cert))
+            setCertificateEntry("trusted", cert)
+        }
+        val km = javax.net.ssl.KeyManagerFactory.getInstance(javax.net.ssl.KeyManagerFactory.getDefaultAlgorithm())
+        km.init(store, charArrayOf())
+        val tm = javax.net.ssl.TrustManagerFactory.getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm())
+        tm.init(store)
+        val context = javax.net.ssl.SSLContext.getInstance("TLS").apply { init(km.keyManagers, tm.trustManagers, null) }
+        server.httpsConfigurator = com.sun.net.httpserver.HttpsConfigurator(context)
+        return OkHttpClient.Builder().sslSocketFactory(context.socketFactory,
+            tm.trustManagers.filterIsInstance<javax.net.ssl.X509TrustManager>().single()).build()
+    }
+
     /** Real HTTP calls exercise OkHttp's follow-up and streaming behavior. Bound to loopback only. */
-    private fun withServer(reply: (Request) -> Reply, block: (WebDavSession) -> Unit) {
-        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+    private fun withServer(reply: (Request) -> Reply, tls: Boolean = false, block: (WebDavSession) -> Unit) {
+        val address = InetSocketAddress("127.0.0.1", 0)
+        val server = if (tls) HttpsServer.create(address, 0) else HttpServer.create(address, 0)
+        val client = if (server is HttpsServer) tlsClient(server) else OkHttpClient()
+        val scheme = if (tls) "https" else "http"
         server.createContext("/") { exchange ->
             exchange.use {
                 val request = Request(it.requestMethod, it.requestURI.path, it.requestHeaders)
@@ -201,11 +232,96 @@ class RemotePublicationTest {
         try {
             val port = server.address.port
             val conn = Connection("dav", Protocol.WEBDAV, "Test", "127.0.0.1", port)
-            WebDavSession(conn, OkHttpClient(), "http://127.0.0.1:$port/".toHttpUrl(),
+            WebDavSession(conn, client, "$scheme://127.0.0.1:$port/".toHttpUrl(),
                 HttpAuth("", "", conn.host, port)).use(block)
         } finally {
             server.stop(0)
         }
+    }
+
+    @Test fun isolationNameIsBoundedDeterministicAndPassedToTheServerExactly() {
+        for (name in listOf("x".repeat(255), "📁".repeat(63), " ".repeat(230) + "end")) {
+            val prefix = webDavDeletePrefix(name)
+            val hidden = webDavIsolationName(name)
+            assertTrue(hidden.startsWith(prefix))
+            assertNotEquals(hidden, webDavIsolationName(name))
+            assertNotEquals(prefix, webDavDeletePrefix(name + "z"))
+            assertTrue("https://a/".toHttpUrl().newBuilder().addPathSegment(hidden).build().encodedPath.length <= 256)
+            assertFalse(hidden.contains('\uFFFD'))
+        }
+        val folder = "x".repeat(255)
+        val requested = webDavIsolationName(folder)
+        withServer({ request ->
+            when (request.method) {
+                "MOVE" -> Reply(201)
+                "DELETE" -> Reply(204)
+                else -> Reply(207, resource(request.path, true))
+            }
+        }) { session ->
+            assertThrows(FsException::class.java) { session.delete("/$folder", "../wrong") }
+            session.delete("/$folder", requested)
+        }
+        assertTrue(requests.single { it.method == "MOVE" }.headers.getFirst("Destination").endsWith("/$requested/"))
+        assertEquals("/$requested/", requests.single { it.method == "DELETE" }.path)
+    }
+
+    @Test fun depthBoundAppliesBeforeBothDomParses() {
+        val url = "https://example.org/"
+        fun nested(levels: Int) = mixed.replace("</multistatus>",
+            "<x a='>'>".repeat(levels) + "</x>".repeat(levels) + "</multistatus>")
+        val deep = nested(64)
+        assertThrows(IllegalArgumentException::class.java) { WebDavXml.parseMultistatus(deep.byteInputStream(), url) }
+        assertThrows(IllegalArgumentException::class.java) { WebDavXml.parseMutationStatus(deep.byteInputStream(), url) }
+        val valid = nested(63).replace("</multistatus>", "<!-- <x> --><?test <y>?><![CDATA[<tag>]]></multistatus>")
+        assertEquals(2, WebDavXml.parseMutationStatus(valid.byteInputStream(), url).size)
+        withServer({ req ->
+            if (req.path == "/file" && req.method == "PROPFIND") Reply(207, resource("/file")) else Reply(207, deep)
+        }) { session ->
+            assertEquals(FsError.IO, assertThrows(FsException::class.java) { session.stat("/deep") }.error)
+            assertEquals(FsError.IO, assertThrows(FsException::class.java) { session.delete("/file") }.error)
+        }
+    }
+
+    @Test fun authenticatedMutationsOnlyRetryOnceForStaleDigest() {
+        val digest = """Digest realm="fixture", nonce="first", qop="auth", algorithm=SHA-256"""
+        for (stale in listOf(false, true)) {
+            requests.clear()
+            val challenge = if (stale) digest.replace("first", "next") + ", stale=true" else digest
+            withServer({ req ->
+                when {
+                    req.method == "PROPFIND" && req.headers.getFirst("Authorization") == null ->
+                        Reply(401, headers = mapOf("WWW-Authenticate" to digest))
+                    req.method == "PROPFIND" -> Reply(207, resource(req.path))
+                    else -> Reply(401, headers = mapOf("WWW-Authenticate" to challenge))
+                }
+            }, tls = true) { session ->
+                session.stat("/one")
+                assertEquals("Digest", session.auth.scheme)
+                fun refused(action: () -> Unit) {
+                    assertEquals(FsError.AUTH, assertThrows(FsException::class.java) { action() }.error)
+                }
+                refused { session.rename("/one", "/two") }
+                refused { session.copy("/one", "/two") }
+                refused { session.delete("/one") }
+                refused { session.mkdir("/dir") }
+                refused { session.createFile("/new") }
+            }
+            val mutations = requests.filter { it.method != "PROPFIND" }
+            val methods = listOf("MOVE", "COPY", "DELETE", "MKCOL", "PUT")
+            assertEquals(methods.flatMap { method -> List(if (stale) 2 else 1) { method } }, mutations.map { it.method })
+            assertTrue(mutations.all { it.headers.getFirst("Authorization").startsWith("Digest ") })
+        }
+    }
+
+    @Test fun unauthenticatedCreateCanAnswerOneChallenge() {
+        withServer({ req ->
+            if (req.headers.getFirst("Authorization") == null)
+                Reply(401, headers = mapOf("WWW-Authenticate" to """Basic realm="fixture""""))
+            else Reply(201)
+        }, tls = true) { it.createFile("/new") }
+        assertEquals(listOf("PUT", "PUT"), requests.map { it.method })
+        assertNull(requests.first().headers.getFirst("Authorization"))
+        assertTrue(requests.last().headers.getFirst("Authorization").startsWith("Basic "))
     }
 
     @Test fun mutationsNeverFollowRedirectsOrRetry503() {
@@ -381,7 +497,7 @@ class RemotePublicationTest {
                 else -> Reply(400)
             }
         }) { it.delete("/folder") }
-        assertTrue(privatePath.startsWith("/.folder.filexplorer-delete-"))
+        assertTrue(privatePath.startsWith("/" + webDavDeletePrefix("folder")))
         assertEquals(listOf("PROPFIND", "PROPFIND", "MOVE", "PROPFIND", "DELETE"), requests.map { it.method })
         assertEquals("1", requests[1].headers.getFirst("Depth"))
         assertEquals("/folder/", requests[1].path)
