@@ -189,14 +189,18 @@ object LocalFileSystem : FileSystem {
         return SiblingPublisher(capabilities(dir), ::stat,
             move = { e, name -> moveSibling(e.location, name, e.location == staged) },
             remove = { localOps.unlink(path(it.location), false) },
+            open = { openInput(it) },
             restore = { backup, name, _ -> moveSibling(backup, name, true) })
     }
 
     override fun publishNoReplace(staged: Location, newName: String) = publisher(staged).publish(staged, newName)
 
-    override fun replaceRecoverably(staged: Location, expected: Entry, backupName: String): Location {
+    override fun replaceRecoverably(
+        staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
+        verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
+    ): Location {
         if (parent(expected.location) != parent(staged)) throw FsException(FsError.INVALID, "Replacement must be a sibling")
-        return publisher(staged).replace(staged, expected, backupName)
+        return publisher(staged).replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, onCommitted)
     }
 
     private fun moveExclusive(from: String, to: String, ownedSource: Boolean = false) =
