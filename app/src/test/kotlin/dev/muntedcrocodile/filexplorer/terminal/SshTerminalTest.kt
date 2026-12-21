@@ -19,6 +19,7 @@ import net.schmizz.sshj.connection.channel.direct.Session
 import net.schmizz.sshj.transport.Transport
 import net.schmizz.sshj.transport.TransportException
 import net.schmizz.sshj.userauth.UserAuthException
+import net.schmizz.sshj.userauth.method.AuthMethod
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -37,6 +38,7 @@ import java.lang.reflect.Proxy
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.net.Socket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -105,6 +107,52 @@ class SshTerminalTest {
                     else -> error("Unexpected ${method.name}")
                 }
             } as Session
+        }
+    }
+
+    private class SignInClient(private val changeRequired: Boolean) : SSHClient() {
+        val attempts = mutableListOf<String>()
+        private val connectionSocket = Socket()
+        override fun isConnected() = !connectionSocket.isClosed
+        override fun getSocket() = connectionSocket
+        override fun disconnect() = connectionSocket.close()
+
+        override fun auth(username: String, methods: Iterable<AuthMethod>) {
+            // Like SSHJ, continue through the supplied methods even after a method error.
+            var failure: UserAuthException? = null
+            for (method in methods) {
+                attempts.add(method.name)
+                when (method.name) {
+                    "keyboard-interactive" -> return
+                    "password" -> if (changeRequired) {
+                        try {
+                            method.handle(Message.USERAUTH_60, SSHPacket().putString("Password expired").putString("en"))
+                        } catch (e: UserAuthException) {
+                            failure = e
+                        }
+                    }
+                    else -> error("Unexpected method")
+                }
+            }
+            throw UserAuthException("Exhausted available authentication methods", failure)
+        }
+    }
+
+    @Test fun passwordChangeStopsSignInBeforeKeyboardInteractive() {
+        SignInClient(changeRequired = true).use { client ->
+            val failure = assertThrows(FsException::class.java) {
+                Ssh.authenticatePassword(client, "test", "saved")
+            }
+            assertEquals(FsError.AUTH, failure.error)
+            assertTrue(failure.message.orEmpty().contains("Password change required"))
+            assertEquals(listOf("password"), client.attempts)
+        }
+    }
+
+    @Test fun ordinaryPasswordRejectionStillTriesKeyboardInteractive() {
+        SignInClient(changeRequired = false).use { client ->
+            Ssh.authenticatePassword(client, "test", "saved")
+            assertEquals(listOf("password", "keyboard-interactive"), client.attempts)
         }
     }
 
