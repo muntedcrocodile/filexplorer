@@ -31,7 +31,7 @@ class ThumbnailPipelineTest {
 
     private val codec = FakeCodec()
     private val memory = MemoryThumbCache(1_000_000, codec::byteCount)
-    private val disk by lazy { DiskThumbCache(File(tmp.root, "thumbs"), 1_000_000, codec) }
+    private val disk by lazy { DiskThumbCache(File(tmp.root, "thumbs"), 1_000_000, codec, blockBytes = 1) }
 
     private fun TestScope.pipeline(
         vararg sources: ThumbnailSource,
@@ -303,6 +303,22 @@ class ThumbnailPipelineTest {
         assertEquals(listOf("a", "d", "b"), source.started)
         assertTrue(source.cancelled.isEmpty())
         assertEquals(0, p.loading.value)
+    }
+
+    @Test fun keysWithoutModifiedOrVersionStayInMemoryOnly() = runTest {
+        val bitmap = codec.bitmap()
+        val unversioned = FakeSource(loader = { _, _ -> bitmap })
+        val p = pipeline(unversioned)
+        val noMtime = localFile("a.jpg", modified = null)
+        p.request(noMtime, 96).also { advanceUntilIdle() }.release()
+        assertSame(bitmap, ready(p.request(noMtime, 96).state.value))
+        assertTrue(disk.paths().isEmpty())
+
+        val versioned = FakeSource(version = "etag-1", loader = { _, _ -> bitmap })
+        pipeline(versioned).request(localFile("b.jpg", modified = null), 96).also { advanceUntilIdle() }.release()
+        assertEquals(1, disk.paths().size)
+        pipeline(unversioned).request(localFile("c.jpg"), 96).also { advanceUntilIdle() }.release()
+        assertEquals(2, disk.paths().size)
     }
 
     @Test fun selfLimitingSourcesBypassTheLocalLimiter() = runTest {

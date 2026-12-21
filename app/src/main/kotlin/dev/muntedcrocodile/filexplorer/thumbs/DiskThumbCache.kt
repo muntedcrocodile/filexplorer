@@ -25,6 +25,8 @@ class DiskThumbCache(
     val capBytes: Long,
     private val codec: ThumbCodec,
     private val now: () -> Long = System::currentTimeMillis,
+    /** Allocation unit: the cap counts whole blocks, so small files cost what they take on disk. */
+    private val blockBytes: Long = BLOCK_BYTES,
 ) {
     /** Relative path ("scopeHash/keyHash.ext") -> size, in access order (eldest first). */
     private val index = LinkedHashMap<String, Long>(256, 0.75f, true)
@@ -65,8 +67,9 @@ class DiskThumbCache(
         val temp = File(dir, "${target.name}.tmp${tempCounter.incrementAndGet()}")
         try {
             val encoded = BufferedOutputStream(FileOutputStream(temp)).use { codec.encode(bitmap, ext, it) }
-            val size = temp.length()
-            if (!encoded || size <= 0 || size > capBytes) return false
+            val length = temp.length()
+            val size = allocated(length)
+            if (!encoded || length <= 0 || size > capBytes) return false
             synchronized(this) {
                 ensureLoaded()
                 if (!stillValid()) return false
@@ -86,6 +89,7 @@ class DiskThumbCache(
         }
     }
 
+    /** Bytes the cache occupies on disk, counted in whole blocks. */
     @Synchronized fun usedBytes(): Long {
         ensureLoaded()
         return total
@@ -112,6 +116,8 @@ class DiskThumbCache(
         ensureLoaded()
         return index.keys.toList()
     }
+
+    private fun allocated(length: Long): Long = (length + blockBytes - 1) / blockBytes * blockBytes
 
     private fun drop(rel: String) {
         total -= index.remove(rel) ?: 0
@@ -145,7 +151,7 @@ class DiskThumbCache(
             dir.listFiles().orEmpty().forEach { file ->
                 val ext = file.name.substringAfter('.', "")
                 if (file.isFile && HASH.matches(file.name.substringBefore('.')) && ext in codec.extensions) {
-                    found += Triple("${dir.name}/${file.name}", file.length(), file.lastModified())
+                    found += Triple("${dir.name}/${file.name}", allocated(file.length()), file.lastModified())
                 } else file.deleteRecursively()
             }
         }
@@ -157,6 +163,9 @@ class DiskThumbCache(
     companion object {
         /** Total disk budget for thumbnails (PM default; the owner may override this one constant). */
         const val CAP_BYTES = 64L * 1024 * 1024
+
+        /** Filesystem block size assumed for accounting (ext4/f2fs default). */
+        const val BLOCK_BYTES = 4096L
 
         private val HASH = Regex("[0-9a-f]{64}")
 

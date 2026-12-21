@@ -18,7 +18,8 @@ class ThumbCachesTest {
     private val codec = FakeCodec()
     private var clock = 1_000_000L
 
-    private fun disk(root: File = File(tmp.root, "thumbs"), cap: Long = 3_000) = DiskThumbCache(root, cap, codec) { clock }
+    private fun disk(root: File = File(tmp.root, "thumbs"), cap: Long = 3_000, block: Long = 1) =
+        DiskThumbCache(root, cap, codec, now = { clock }, blockBytes = block)
 
     // Memory LRU
 
@@ -103,6 +104,38 @@ class ThumbCachesTest {
         assertNull(second.get(b))
         assertNotNull(second.get(a))
         assertNotNull(second.get(c))
+    }
+
+    @Test fun capCountsWholeFilesystemBlocks() {
+        val root = File(tmp.root, "thumbs")
+        val cache = disk(root, cap = 3 * 4096L, block = 4096)
+        cache.put(key("a"), codec.bitmap(diskBytes = 100))
+        assertEquals(4096, cache.usedBytes())
+        cache.put(key("b"), codec.bitmap(diskBytes = 4097))
+        assertEquals(3 * 4096L, cache.usedBytes())
+        cache.put(key("c"), codec.bitmap(diskBytes = 10)) // evicts a, the oldest
+        assertEquals(listOf(key("b"), key("c")).map { DiskThumbCache.relPath(it, "webp") }, cache.paths())
+        assertEquals(3 * 4096L, disk(root, cap = 3 * 4096L, block = 4096).usedBytes())
+        assertEquals(4096L, DiskThumbCache.BLOCK_BYTES)
+    }
+
+    @Test fun truncatedEncodedImagesAreDetected() {
+        fun file(bytes: ByteArray) = tmp.newFile().apply { writeBytes(bytes) }
+        fun riff(payload: Int, actual: Int): ByteArray {
+            val size = 4 + payload
+            return "RIFF".toByteArray() + byteArrayOf(size.toByte(), (size shr 8).toByte(), (size shr 16).toByte(), (size shr 24).toByte()) +
+                "WEBP".toByteArray() + ByteArray(actual)
+        }
+        assertTrue(EncodedImages.isComplete(file(riff(payload = 300, actual = 300)), "webp"))
+        assertFalse(EncodedImages.isComplete(file(riff(payload = 300, actual = 120)), "webp"))
+        assertFalse(EncodedImages.isComplete(file("RIFX".toByteArray() + ByteArray(20)), "webp"))
+
+        val iend = byteArrayOf(0, 0, 0, 0, 'I'.code.toByte(), 'E'.code.toByte(), 'N'.code.toByte(), 'D'.code.toByte(), 0xAE.toByte(), 0x42, 0x60, 0x82.toByte())
+        val png = byteArrayOf(0x89.toByte(), 'P'.code.toByte(), 'N'.code.toByte(), 'G'.code.toByte()) + ByteArray(200) + iend
+        assertTrue(EncodedImages.isComplete(file(png), "png"))
+        assertFalse(EncodedImages.isComplete(file(png.copyOf(150)), "png"))
+        assertFalse(EncodedImages.isComplete(file(ByteArray(0)), "png"))
+        assertFalse(EncodedImages.isComplete(File(tmp.root, "missing.png"), "png"))
     }
 
     @Test fun capIsASingleSixtyFourMiBConstant() {
