@@ -697,7 +697,7 @@ private fun JSONObject.validateReceipt(item: Item, dir: Location?, outcome: Any?
         if (key != "replace") valid(type == e.type)
     }
     if (has("created")) {
-        valid(!has("replace") && !folder && has("stage") && phase in setOf("publishing", "published", "deleting", "deleted"))
+        valid(!folder && has("stage") && phase in setOf("publishing", "published", "deleting", "deleted"))
         if (has("final")) valid(getJSONObject("created").entry().samePublication(getJSONObject("final").entry()))
     }
     if (has("backup")) valid(has("replace") && ownedName("backup", ".fx-backup-"))
@@ -919,7 +919,8 @@ private class TransferRun(
             }
             val before = receipt.getJSONObject("stage").entry()
             val created = receipt.optJSONObject("created")?.entry()
-            if (created != null && (final == null || !created.samePublication(final)))
+            if (created != null && (final == null || !created.samePublication(final) ||
+                    (dir is Location.Remote && !created.matches(final))))
                 invalid("Destination changed during publication. Check $name and ${before.name}. Source kept.")
             if (stage == null && backup == null && final != null) {
                 if (created == null && before.inode != null && !aliases(before, final)) invalid("Destination changed. Source kept.")
@@ -1077,10 +1078,16 @@ private class TransferRun(
             job.checkpoint()
             targetParent(item)
             stage.recheck()
-            // All cooperative cancellation points precede this durable intent. From this
-            // boundary onward a crash requires reconciliation of all three names.
+            // Persist all names before the backend can expose a partial file. A crash or
+            // cancellation during a publication callback requires reconciliation.
             item.phase("publishing")
             publishing = true
+            fun recordCreation(created: Entry) {
+                if (created.name != name || created.type != stage.type || !below(dir, created) ||
+                    created.location == stage.location) invalid("Unexpected publication target. Source kept.")
+                receipt.put("created", created.snapshot())
+                job.saveState(listOf("item${item.key}"))
+            }
             val location = when {
                 replace != null -> {
                     val worker = currentCoroutineContext()[kotlinx.coroutines.Job]
@@ -1094,18 +1101,18 @@ private class TransferRun(
                                 if (Transfer.hex(actual) != receipt.getString("hash")) invalid("Replacement read-back failed")
                             }
                         },
-                        onCommitted = { published -> sync(published, dir) })
+                        onCommitted = { published ->
+                            sync(published, dir)
+                            recordCreation(published)
+                        })
                 }
-                caps.publishByCopy || fs is DocumentTransfer -> fs.publishNoReplace(stage.location, name) { created ->
-                    if (created.name != name || created.type != stage.type || !below(dir, created) ||
-                        created.location == stage.location) invalid("Unexpected publication target. Source kept.")
-                    receipt.put("created", created.snapshot())
-                    job.saveState(listOf("item${item.key}"))
-                }
+                caps.publishByCopy || dir is Location.Remote || fs is DocumentTransfer ->
+                    fs.publishNoReplace(stage.location, name, ::recordCreation)
                 else -> fs.publishNoReplace(stage.location, name)
             }
             val final = fs.stat(location)
-            if (receipt.optJSONObject("created")?.entry()?.samePublication(final) == false)
+            val created = receipt.optJSONObject("created")?.entry()
+            if (created != null && (!created.samePublication(final) || (dir is Location.Remote && !created.matches(final))))
                 invalid("Destination changed during publication. Source kept.")
             receipt.put("final", final.snapshot())
             item.phase("published")

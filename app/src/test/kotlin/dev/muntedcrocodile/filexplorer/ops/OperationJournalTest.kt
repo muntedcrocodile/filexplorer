@@ -342,6 +342,29 @@ class OperationJournalTest {
     @Test fun incompleteVisibleCopyKeepsAllNames() = interruptedVisibleCopy(false)
     @Test fun completeVisibleCopyRecoversWithItsNewInode() = interruptedVisibleCopy(true)
 
+    @Test fun replacementIdentityIsDurableBeforeBackupRemoval() {
+        val target = Files.writeString(dest.resolve("file"), "original")
+        var checked = false
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun delete(location: Location) {
+                if (location.name.startsWith(".fx-backup-")) {
+                    val receipt = journal.load().single().state.getJSONObject("item0")
+                    assertEquals("publishing", receipt.getString("phase"))
+                    assertEquals(location.name, receipt.getString("backup"))
+                    assertEquals(stat(target.loc()).inode, receipt.getJSONObject("created").getLong("inode"))
+                    checked = true
+                }
+                super.delete(location)
+            }
+        })
+        val spec = move(file)
+        val next = interrupt(TransferJob.kind, spec) { TransferJob.run(spec, it) }
+        assertTrue(checked)
+        runBlocking { TransferJob.run(spec, next) }
+        assertFalse(Files.exists(file))
+        assertEquals("verified", Files.readString(target))
+    }
+
     @Test fun interruptedReplacementRestoresTheBackupExclusively() {
         val target = Files.writeString(dest.resolve("file"), "old")
         val spec = move(file)

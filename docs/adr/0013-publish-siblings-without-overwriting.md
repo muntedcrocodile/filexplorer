@@ -11,12 +11,12 @@ also removes children that arrive after the last listing.
 
 ## Application integration
 
-TD-1 provides the filesystem operations described below. At this revision
-`Operations.copyFile` still publishes a stage through `destFs.rename`, which
-uses `movePublic` on local storage and can enter the FUSE reservation fallback.
-`CopyJob` still removes source folders after an empty listing without checking
-`emptyOnlyDelete`. The publication and source-folder safeguards take effect
-in these application paths only when TD-2 switches the callers.
+Transfer jobs publish a staged file with `publishNoReplace` or
+`replaceRecoverably`. They journal the final name before calling either
+operation. For a visible copy they record the new identity before the first
+write. Remote creation receipts come from the session that performed the
+move. After a copy-based move the worker removes a source directory only
+when the backend advertises `emptyOnlyDelete` and a complete listing is empty.
 
 ## Decision
 
@@ -63,7 +63,6 @@ If that session cannot confirm the result, reconcile both names.
   identity before the first write. Reconcile a partial destination with the
   stage and any backup before retrying.
 - The FUSE reservation fallback belongs to ordinary rename and native move.
-  The legacy copy caller above still reaches it until TD-2.
   Reserve a file with O_CREAT, O_EXCL and O_NOFOLLOW,
   or a directory with mkdir. Record device and inode and recheck the empty
   reservation before rename. Remove only a matching empty reservation on
