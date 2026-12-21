@@ -2,9 +2,11 @@
 package dev.muntedcrocodile.filexplorer.remote
 
 import dev.muntedcrocodile.filexplorer.fs.Capabilities
+import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import okhttp3.Call
 import okhttp3.ConnectionPool
@@ -563,20 +565,26 @@ class WebDavSession internal constructor(
         else deleteFile(st, st.etag)
     }
 
-    internal fun deleteObserved(
-        path: String, type: EntryType, etag: String?, isolationName: String? = null, modified: Long? = null,
-    ) {
+    internal fun deleteObserved(path: String, expected: Entry, isolationName: String? = null) {
+        val type = expected.type
         if (type == EntryType.FILE) {
-            // deleteBackup verifies the observation and binds it to DELETE with If-Match.
-            deleteBackup(path, etag)
+            // deleteBackup verifies the recorded observation and binds it to DELETE with If-Match.
+            deleteBackup(path, expected)
             return
         }
         if (type != EntryType.DIRECTORY) throw FsException(FsError.UNSUPPORTED, "Expected a collection")
         // Explicit folder deletion relies on the two complete listings and exclusive MOVE.
         // Send the verified validator as an additional condition when it is strong.
         if (isolationName == null) throw FsException(FsError.INVALID, "Missing journalled isolation name")
-        deleteCollection(RemoteStat(path, RemotePaths.name(path), type, etag = etag, modified = modified), isolationName)
+        deleteCollection(RemoteStat(path, RemotePaths.name(path), type, etag = expected.etag, modified = expected.modified),
+            isolationName)
     }
+
+    /** An observation recorded as separate fields. */
+    internal fun deleteObserved(
+        path: String, type: EntryType, etag: String?, isolationName: String? = null, modified: Long? = null,
+    ) = deleteObserved(path, Entry(Location.Remote(conn.id, path), RemotePaths.name(path), type,
+        modified = modified, etag = etag), isolationName)
 
     override fun deleteBackup(path: String, etag: String?) {
         if (RemotePaths.normalize(path) == "/") throw FsException(FsError.INVALID, "The server folder itself cannot be deleted")

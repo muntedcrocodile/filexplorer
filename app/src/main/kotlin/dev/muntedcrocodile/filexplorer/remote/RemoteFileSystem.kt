@@ -161,7 +161,7 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
         val r = remote(location)
         if (expected.location != r || expected.type != EntryType.DIRECTORY)
             throw FsException(FsError.INVALID, "Expected the observed collection")
-        withWebDav(r) { it.deleteObserved(path(r), expected.type, expected.etag, isolationName, expected.modified) }
+        withWebDav(r) { it.deleteObserved(path(r), expected, isolationName) }
     }
 
     override fun isWebDav(location: Location.Remote) = pool.connection(location.connectionId).protocol == Protocol.WEBDAV
@@ -181,7 +181,7 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
         pool.use(r, retry = false) { session ->
             val path = path(r)
             if (session is WebDavSession) {
-                session.deleteObserved(path, expected.type, expected.etag)
+                session.deleteObserved(path, expected)
             } else if (session is SmbSession) {
                 session.deleteObserved(path, expected)
             } else {
