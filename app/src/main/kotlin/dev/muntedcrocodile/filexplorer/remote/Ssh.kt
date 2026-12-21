@@ -152,28 +152,64 @@ object Ssh {
     private fun anotherFactor(): Nothing = throw FsException(FsError.AUTH,
         "The server needs another sign-in factor that FileXplorer does not support")
 
-    // Only a hidden, unambiguous password question may receive the saved secret.
-    // In particular, "one-time password" and password-change prompts are different steps.
     private val passwordPrompt = Regex(
-        """(?:(?:\([^()\s]+\)|\S+'s)\s+)?password(?:\s+for\s+[^\s:]+)?\s*:?""", RegexOption.IGNORE_CASE)
+        """(?:(?:\(([^()\s]+)\)|(\S+)'s)\s+)?password(?:\s+for\s+([^\s:]+))?\s*:?""", RegexOption.IGNORE_CASE)
 
-    /** One method attempt. SSHJ calls init again for every round on its reader thread. */
-    internal class PasswordExchange(private val value: String? = null) : ChallengeResponseProvider {
+    /** SSHJ calls the provider separately for each prompt. Inspect the entire challenge first. */
+    internal class PasswordExchange(private val username: String, private val value: String? = null) : ChallengeResponseProvider {
         @Volatile var submitted = false
             private set
         @Volatile var unanswered = false
             private set
+        private var approvedPrompt: String? = null
 
         fun password(): String = checkNotNull(value).also { submitted = true }
+
+        private fun matchesPassword(text: String): Boolean {
+            val match = passwordPrompt.matchEntire(text.trim()) ?: return false
+            return match.groupValues.drop(1).all { it.isEmpty() || it == username }
+        }
+
+        private fun decline(): Nothing {
+            unanswered = true
+            throw UserAuthException("Unsupported keyboard-interactive challenge")
+        }
+
+        fun checkChallenge(packet: SSHPacket) {
+            if (submitted || unanswered || approvedPrompt != null) decline()
+            val start = packet.rpos()
+            try {
+                val name = packet.readString()
+                val instruction = packet.readString()
+                packet.readString() // language tag
+                if ((name.isNotBlank() && !matchesPassword(name)) ||
+                    (instruction.isNotBlank() && !matchesPassword(instruction)) ||
+                    packet.readUInt32() != 1L) decline()
+                val prompt = packet.readString()
+                if (packet.readBoolean() || packet.available() != 0 || !matchesPassword(prompt)) decline()
+                approvedPrompt = prompt
+            } catch (_: Buffer.BufferException) {
+                decline()
+            } finally {
+                packet.rpos(start)
+            }
+        }
+
+        fun keyboardMethod() = object : AuthKeyboardInteractive(this) {
+            override fun handle(message: Message, packet: SSHPacket) {
+                if (message == Message.USERAUTH_60) checkChallenge(packet)
+                super.handle(message, packet)
+            }
+        }
 
         override fun getSubmethods() = emptyList<String>()
         override fun init(resource: Resource<*>?, name: String, instruction: String) = Unit
         override fun shouldRetry() = false
 
         override fun getResponse(prompt: String, echo: Boolean): CharArray {
-            if (!echo && passwordPrompt.matches(prompt.trim())) return password().toCharArray()
-            unanswered = true
-            return CharArray(0)
+            if (submitted || unanswered || echo || approvedPrompt != prompt) decline()
+            approvedPrompt = null
+            return password().toCharArray()
         }
     }
 
@@ -207,7 +243,7 @@ object Ssh {
 
         // Discover supported methods without sending a password. This distinguishes
         // keyboard-only servers from a change of methods after accepting a factor.
-        if (attempt("none", PasswordExchange())) {
+        if (attempt("none", PasswordExchange(conn.username))) {
             throw FsException(FsError.AUTH, "The server did not require a password for this account.")
         }
         val methods = listOf("password", "keyboard-interactive")
@@ -217,7 +253,7 @@ object Ssh {
             var rejected = false
             for (method in methods) {
                 if (method !in auth.allowed) continue
-                val exchange = PasswordExchange(pw)
+                val exchange = PasswordExchange(conn.username, pw)
                 if (attempt(method, exchange)) return
                 if (exchange.submitted) {
                     if (method !in auth.allowed) anotherFactor()
@@ -239,6 +275,7 @@ object Ssh {
             val client = SSHClient(config())
             if (socketFactory != null) client.socketFactory = socketFactory
             client.addHostKeyVerifier(verifier)
+            client.connection.keepAlive.keepAliveInterval = 20
             client.connectTimeout = 15_000
             client.timeout = 90_000
             try {
@@ -255,7 +292,6 @@ object Ssh {
                 if (verifier.declined) throw FsException(FsError.AUTH, "You did not trust the server's identity, so the connection was not made.", e)
                 throw networkError(conn, e)
             }
-            client.connection.keepAlive.keepAliveInterval = 20
             return client
         }
 
@@ -270,7 +306,7 @@ object Ssh {
                         val request = when (method) {
                             "none" -> AuthNone()
                             "password" -> passwordMethod(exchange::password)
-                            "keyboard-interactive" -> AuthKeyboardInteractive(exchange)
+                            "keyboard-interactive" -> exchange.keyboardMethod()
                             else -> error("Unknown SSH method")
                         }
                         client.auth(conn.username, request)

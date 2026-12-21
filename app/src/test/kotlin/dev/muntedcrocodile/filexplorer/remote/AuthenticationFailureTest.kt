@@ -105,37 +105,72 @@ class AuthenticationFailureTest {
         }
     }
 
-    @Test fun mixedKeyboardPromptsNeverInvalidateThePasswordEvenAfterAnEarlierRejection() {
-        for (extra in listOf("Verification code:", "One-time password:", "New password:", "Password:")) {
+    private fun challenge(vararg questions: String, name: String = "", instruction: String = "", echo: Boolean = false) =
+        SSHPacket().apply {
+            putString(name)
+            putString(instruction)
+            putString("")
+            putUInt32(questions.size.toLong())
+            for (question in questions) {
+                putString(question)
+                putBoolean(echo)
+            }
+        }
+
+    @Test fun ambiguousKeyboardChallengeNeverReleasesOrInvalidatesThePassword() {
+        for (packet in listOf(
+            challenge("Password:", "Verification code:"), challenge("OTP:", "Password:"),
+            challenge("Password:", "Password:"), challenge("One-time password:"), challenge("New password:"),
+            challenge("Password:", echo = true), challenge("Password for another:"),
+            challenge("User's password:"), challenge("(another) Password:"),
+            challenge("Password:", name = "Second factor"), challenge("Password:", instruction = "Enter OTP"),
+        )) {
             val auth = Methods { method, exchange ->
                 if (method == "password") {
                     exchange.password()
                     throw UserAuthException("try keyboard-interactive")
                 }
-                assertArrayEquals("saved".toCharArray(), exchange.getResponse("Password: ", false))
-                assertTrue(exchange.getResponse(extra, extra == "Password:").isEmpty())
-                // The next challenge must not erase the unanswered prompt from the previous round.
-                exchange.init(null, "", "")
-                assertTrue(exchange.unanswered)
-                throw UserAuthException("rejected")
+                try {
+                    exchange.keyboardMethod().handle(Message.USERAUTH_60, packet)
+                    fail("Ambiguous challenge accepted")
+                } finally {
+                    assertFalse(exchange.submitted)
+                    assertTrue(exchange.unanswered)
+                }
             }
             val failure = assertThrows(FsException::class.java) { signIn(auth) }
             assertEquals(FsError.AUTH, failure.error)
             assertEquals("The server needs another sign-in factor that FileXplorer does not support", failure.message)
-            assertEquals(listOf("password", "keyboard-interactive"), auth.tried)
             assertEquals("saved", store.secrets(conn.id).password)
         }
     }
 
+    @Test fun repeatedPasswordChallengeDoesNotReceiveAnotherAnswerOrInvalidateTheFirst() {
+        val auth = Methods(listOf("keyboard-interactive")) { _, exchange ->
+            exchange.checkChallenge(challenge("Password:"))
+            assertArrayEquals("saved".toCharArray(), exchange.getResponse("Password:", false))
+            exchange.keyboardMethod().handle(Message.USERAUTH_60, challenge("Password:"))
+            fail("Repeated challenge accepted")
+        }
+        val failure = assertThrows(FsException::class.java) { signIn(auth) }
+        assertEquals("The server needs another sign-in factor that FileXplorer does not support", failure.message)
+        assertEquals("saved", store.secrets(conn.id).password)
+    }
+
     @Test fun keyboardOnlyRejectionRequiresAnActualPasswordChallenge() {
-        for (challenge in listOf(false, true)) {
+        for (prompt in listOf(null, "Password for user: ", "user's password:", "(user) Password:")) {
             val auth = Methods(listOf("keyboard-interactive")) { _, exchange ->
-                if (challenge) assertArrayEquals("saved".toCharArray(), exchange.getResponse("Password for user: ", false))
+                if (prompt != null) {
+                    val packet = challenge(prompt)
+                    exchange.checkChallenge(packet)
+                    assertEquals(0, packet.rpos())
+                    assertArrayEquals("saved".toCharArray(), exchange.getResponse(prompt, false))
+                }
                 throw UserAuthException("rejected")
             }
             assertEquals(FsError.AUTH, assertThrows(FsException::class.java) { signIn(auth) }.error)
             assertEquals(listOf("keyboard-interactive"), auth.tried)
-            assertEquals(if (challenge) null else "saved", store.secrets(conn.id).password)
+            assertEquals(if (prompt != null) null else "saved", store.secrets(conn.id).password)
         }
     }
 
