@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.thumbs.sources
+
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.graphics.pdf.PdfRenderer
+import android.media.MediaMetadataRetriever
+import android.os.ParcelFileDescriptor
+import androidx.compose.ui.graphics.toArgb
+import dev.muntedcrocodile.filexplorer.ui.Fx
+import java.io.FileDescriptor
+import java.nio.ByteBuffer
+import kotlin.math.max
+
+/**
+ * Platform decoders behind one seam so the sources' selection and bounds logic is JVM-testable.
+ * Every decoder takes an already-opened, already-verified descriptor and never re-opens by path.
+ * Return null for "no preview after all"; throw for a failed decode.
+ */
+interface ThumbDecoders {
+    fun image(fd: FileDescriptor, px: Int): Bitmap?
+    fun video(fd: FileDescriptor, px: Int): Bitmap?
+    fun audioArt(fd: FileDescriptor, px: Int): Bitmap?
+    fun pdf(fd: FileDescriptor, px: Int): Bitmap?
+    fun apkIcon(fd: FileDescriptor, px: Int): Bitmap?
+
+    /** Renders text-head lines as a [px] × [px] tile. */
+    fun textTile(lines: List<String>, px: Int): Bitmap
+
+    /** Bounds an already-decoded bitmap (e.g. a provider thumbnail) per [Sampling.plan]. */
+    fun fit(bitmap: Bitmap, px: Int): Bitmap
+
+    /** Dispatches a media / document kind (everything but [ThumbKind.TEXT]) to its decoder. */
+    fun decode(kind: ThumbKind, fd: FileDescriptor, px: Int): Bitmap? = when (kind) {
+        ThumbKind.IMAGE -> image(fd, px)
+        ThumbKind.VIDEO -> video(fd, px)
+        ThumbKind.AUDIO -> audioArt(fd, px)
+        ThumbKind.PDF -> pdf(fd, px)
+        ThumbKind.APK -> apkIcon(fd, px)
+        ThumbKind.TEXT -> throw IllegalArgumentException("Text heads are read, not decoded")
+    }
+}
+
+/** Android implementation of [ThumbDecoders]. */
+class AndroidThumbDecoders(context: Context) : ThumbDecoders {
+    private val pm: PackageManager = context.applicationContext.packageManager
+
+    override fun image(fd: FileDescriptor, px: Int): Bitmap = Sampling.decode(fd, px)
+
+    override fun video(fd: FileDescriptor, px: Int): Bitmap? = withRetriever(fd) { r ->
+        val w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
+        val h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
+        // A square box of the planned longer edge fits the frame whichever way it is rotated.
+        val box = if (w != null && h != null && w > 0 && h > 0) {
+            Sampling.plan(w, h, px).let { max(it.scaledWidth, it.scaledHeight) }
+        } else {
+            px * 2
+        }
+        val params = MediaMetadataRetriever.BitmapParams().apply { preferredConfig = Bitmap.Config.RGB_565 }
+        r.getScaledFrameAtTime(-1, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, box, box, params)?.let { fit(it, px) }
+    }
+
+    override fun audioArt(fd: FileDescriptor, px: Int): Bitmap? = withRetriever(fd) { r ->
+        r.embeddedPicture?.let { Sampling.decode(ByteBuffer.wrap(it), px) }
+    }
+
+    override fun pdf(fd: FileDescriptor, px: Int): Bitmap? {
+        // PdfRenderer owns and closes its descriptor: hand it a dup.
+        PdfRenderer(ParcelFileDescriptor.dup(fd)).use { renderer ->
+            if (renderer.pageCount < 1) return null
+            renderer.openPage(0).use { page ->
+                if (page.width <= 0 || page.height <= 0) return null
+                val p = Sampling.plan(page.width, page.height, px, allowUpscale = true)
+                val out = Bitmap.createBitmap(p.cropWidth, p.cropHeight, Bitmap.Config.ARGB_8888)
+                out.eraseColor(Color.WHITE) // pages are transparent where nothing is drawn
+                val m = Matrix().apply {
+                    postScale(p.scaledWidth / page.width.toFloat(), p.scaledHeight / page.height.toFloat())
+                    postTranslate(-p.cropLeft.toFloat(), -p.cropTop.toFloat())
+                }
+                page.render(out, null, m, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                return toOpaque565(out)
+            }
+        }
+    }
+
+    /**
+     * Package-manager parsing needs a path, so it gets this process's magic link to the already
+     * verified descriptor (`/proc/self/fd/N`): the file cannot be swapped for a FIFO, device or
+     * symlink between the check and the parse. Icons keep alpha.
+     */
+    override fun apkIcon(fd: FileDescriptor, px: Int): Bitmap? {
+        ParcelFileDescriptor.dup(fd).use { pfd ->
+            val path = "/proc/self/fd/${pfd.fd}"
+            val info = pm.getPackageArchiveInfo(path, PackageManager.PackageInfoFlags.of(0)) ?: return null
+            val app = info.applicationInfo ?: return null
+            app.sourceDir = path
+            app.publicSourceDir = path
+            val icon = app.loadIcon(pm) ?: return null
+            val out = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
+            icon.setBounds(0, 0, px, px)
+            icon.draw(Canvas(out))
+            return out
+        }
+    }
+
+    override fun textTile(lines: List<String>, px: Int): Bitmap = renderTextTile(lines, px)
+
+    override fun fit(bitmap: Bitmap, px: Int): Bitmap = Sampling.fit(bitmap, px)
+
+    private inline fun <T> withRetriever(fd: FileDescriptor, block: (MediaMetadataRetriever) -> T): T {
+        val r = MediaMetadataRetriever()
+        try {
+            r.setDataSource(fd)
+            return block(r)
+        } finally {
+            r.release()
+        }
+    }
+
+    private fun toOpaque565(argb: Bitmap): Bitmap {
+        val small = argb.copy(Bitmap.Config.RGB_565, false) ?: return argb
+        argb.recycle()
+        return small
+    }
+
+    companion object {
+        /** Monospace text tile on the Ledger panel, as in the mock's text tile. */
+        fun renderTextTile(lines: List<String>, px: Int): Bitmap {
+            val out = Bitmap.createBitmap(px, px, Bitmap.Config.RGB_565)
+            val canvas = Canvas(out)
+            canvas.drawColor(Fx.bg.toArgb())
+            val margin = px * 0.06f
+            val lineHeight = px * 0.076f
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                typeface = Typeface.MONOSPACE
+                textSize = px * 0.062f
+                color = Fx.fg.toArgb()
+                alpha = 0xD9
+            }
+            canvas.clipRect(margin, 0f, px - margin, px.toFloat())
+            var baseline = margin - paint.ascent()
+            for (line in lines) {
+                if (baseline > px) break
+                canvas.drawText(line, margin, baseline, paint)
+                baseline += lineHeight
+            }
+            return out
+        }
+    }
+}
