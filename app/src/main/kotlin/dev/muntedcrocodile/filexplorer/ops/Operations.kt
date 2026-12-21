@@ -62,7 +62,9 @@ object Operations {
         fun rec(loc: Location, e: Entry, rel: String, depth: Int) {
             visit(loc, e, rel)
             if (e.type == EntryType.DIRECTORY && depth < 512) {
-                for (child in fs.list(loc).entries) rec(child.location, child, "$rel/${child.name}", depth + 1)
+                val listing = fs.list(loc)
+                if (!listing.complete) throw FsException(FsError.IO, "Incomplete listing. Kept ${e.name}")
+                for (child in listing.entries) rec(child.location, child, "$rel/${child.name}", depth + 1)
             }
         }
         rec(root, rootEntry, rootEntry.name, 0)
