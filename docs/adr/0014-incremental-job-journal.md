@@ -17,6 +17,13 @@ Every record, including the initial snapshot, has these fields in order.
    the payload bytes, then another ASCII space.
 3. A compact JSON object encoded in UTF-8 and an LF terminator.
 
+Each UTF-8 payload is limited to 32 MiB, including initial and compacted
+snapshots. The writer rejects an oversized frame before touching the log.
+Both ordinary recovery and the search for later frames validate the declared
+length before allocating a payload buffer. The same limit applies per legacy
+object or line. If a record still exhausts memory during decoding, recovery
+quarantines that job and continues with the remaining files.
+
 The checksum detects accidental damage. The length and CRC exclude the prefix
 and LF. The first payload is a version 1 snapshot with job ID, kind, title,
 specification, creation time, status, progress, state and results. Further
@@ -34,18 +41,31 @@ appends a fourth name to `done`.
 
 Existing unversioned and version 1 objects and version 2 unframed JSON Lines
 journals remain readable. The next required write migrates the complete
-current record. Loading alone leaves the file unchanged, including queued
-deletes that require explicit confirmation after a restart.
+current record. Loading a valid record alone leaves the file unchanged.
 
 ## Durability and recovery
 
 A worker's `commit(result)` records state changes and result in the same frame.
 `saveState()` records state changes alone and `result(item)` adds only the
 result. Each call waits for the owner to write and sync the file. Status and
-progress checkpoints use the same log. A failed write stops the worker.
-The owner attempts a terminal failure checkpoint and, if that also fails,
-tries to retire the stale record. A fully unwritable directory can prevent
-both actions.
+progress checkpoints use the same log. After creating the jobs directory,
+the owner must sync its parent before accepting any checkpoint. A failed
+parent sync remains pending and is retried on the next attempt.
+
+A failed write stops the worker. The owner attempts a terminal failure
+checkpoint. If this also fails, the owner tries to retire the old record.
+Successful retirement preserves the bytes in quarantine and makes the job
+unavailable for ordinary resume. If retirement also fails, an older active
+checkpoint may remain eligible for replay. Neither outcome guarantees a
+durable FAILED checkpoint. A pending directory sync after atomic replacement
+has separate handling below.
+
+Cancellation registers an in-memory intent synchronously. The scheduler
+checks it before writing RUNNING and again when granting the worker a slot.
+The returned state flow reports CANCELLING until the owner resolves the
+request. CANCELLED acknowledges a synced terminal frame. A failed or
+inapplicable request returns NOT_CANCELLED. If the process dies before any
+cancellation bytes reach disk, recovery sees only the prior checkpoint.
 
 Recovery reads the fixed prefix and exactly the declared number of payload
 bytes, then verifies the LF at the expected position. It checks the checksum,
@@ -58,8 +78,18 @@ frame counts only if its length, terminator and CRC are valid and the payload
 records its actual starting byte offset. Finding one means interior damage.
 The entire file is preserved in quarantine, as it is for a malformed initial
 snapshot or unsupported format. Without a later verified frame, recovery
-logs and ignores the invalid tail. The next append replaces that tail at
-the last verified offset. A read IO error leaves the file in place for retry.
+logs the invalid tail and marks the verified prefix uncertain. The next
+append replaces the tail at the last verified offset. A read IO error
+leaves the file in place for retry.
+
+An unfinished job with an uncertain prefix, and every unfinished delete,
+comes back PAUSED in memory with a confirmation message. This includes a
+RUNNING admission checkpoint whose worker may never have started. The file
+stays untouched until explicit Resume or Cancel. Finished jobs stay finished.
+Other unambiguous interrupted jobs recover automatically per ADR-0004,
+while persisted pauses remain paused. A foreground refusal, missing data
+sync service type or timeout persists PAUSED. Resuming after a timeout uses
+the worker's checkpoints without displaying a process restart in the UI.
 
 ## Bounded work and compaction
 

@@ -386,4 +386,64 @@ class JobJournalTest {
         assertEquals("saved", recovered.snapshot.results.single().name)
         assertEquals(job.offset, recovered.offset)
     }
+
+    @Test fun oversizedLengthIsRejectedEvenWhenItFitsInFile() {
+        val job = running()
+        val file = File(temp.root, "${job.snapshot.id}.json")
+        RandomAccessFile(file, "rw").use {
+            it.writeBytes("[\"FXJ\",3]\n02000001 00000000 ")
+            it.setLength(it.filePointer + JobRecord.MAX_PAYLOAD_BYTES + 2)
+        }
+        val failure = assertThrows(IllegalArgumentException::class.java) { JobRecord.decode(file) }
+        assertEquals("Invalid job payload length", failure.message)
+        assertEquals(JobStatus.FAILED, JobJournal(temp.root).load().single().snapshot.status)
+    }
+
+    @Test fun decodeMemoryFailureIsIsolatedToOneRecord() {
+        val bad = running()
+        val good = running()
+        val journal = object : JobJournal(temp.root) {
+            override fun decode(file: File): JobRecord {
+                if (file.nameWithoutExtension == bad.snapshot.id) throw OutOfMemoryError("decode")
+                return super.decode(file)
+            }
+        }
+        journal.write(bad)
+        journal.write(good)
+        val jobs = journal.load()
+        assertEquals(good.snapshot, jobs.single { it.snapshot.status == JobStatus.RUNNING }.snapshot)
+        assertEquals(1, jobs.count { it.snapshot.status == JobStatus.FAILED })
+        assertEquals(1, temp.root.listFiles()!!.count { it.extension == "bad" })
+    }
+
+    @Test fun parentSyncMustSucceedBeforeAcknowledgingAnyCheckpoint() {
+        val dir = File(temp.root, "jobs")
+        val synced = mutableListOf<File>()
+        val journal = object : JobJournal(dir) {
+            override fun sync(directory: File) {
+                synced.add(directory)
+                if (synced.size == 1) throw IOException("Parent sync failed")
+                super.sync(directory)
+            }
+        }
+        val job = running()
+        assertThrows(IOException::class.java) { journal.write(job) }
+        assertEquals(0L, job.offset)
+        assertTrue(dir.listFiles()!!.isEmpty())
+        journal.write(job)
+        assertEquals(listOf(temp.root, temp.root, dir), synced)
+        assertEquals(job.snapshot, journal.load().single().snapshot)
+    }
+
+    @Test fun newScopedAncestorsDoNotDuplicateTheirDescendantsOnDisk() {
+        val journal = JobJournal(temp.root)
+        val job = running()
+        journal.write(job)
+        val state = JSONObject().put("nested", JSONArray().put(JSONObject().put("name", "unique-value")))
+        job.stageState(state, arrayOf(listOf("nested", "0", "name")))
+        val wire = job.entry().decodeToString()
+        assertEquals(1, Regex("unique-value").findAll(wire).count())
+        journal.write(job)
+        assertEquals(state.toString(), journal.load().single().state.toString())
+    }
 }

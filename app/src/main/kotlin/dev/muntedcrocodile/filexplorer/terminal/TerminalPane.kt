@@ -115,21 +115,18 @@ private fun Banner(text: String, color: Color, action: String? = null, onAction:
     }
 }
 
-/** Asks once per process for POST_NOTIFICATIONS (the running-shell notification); denial is fine. */
+/** Shares the app-wide request for POST_NOTIFICATIONS (the running-shell notification); denial is fine. */
 @Composable
 private fun RequestNotificationPermissionOnce() {
     val context = LocalContext.current
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     LaunchedEffect(Unit) {
-        if (NotificationAsk.asked) return@LaunchedEffect
-        NotificationAsk.asked = true
         if (context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            if (!dev.muntedcrocodile.filexplorer.NotificationPermission.claim(context)) return@LaunchedEffect
             try { launcher.launch(Manifest.permission.POST_NOTIFICATIONS) } catch (_: IllegalStateException) {}
         }
     }
 }
-
-private object NotificationAsk { var asked = false }
 
 /** TerminalView above the extra-key strip, wired together. */
 internal class TerminalWorkspace(context: Context) : LinearLayout(context) {
