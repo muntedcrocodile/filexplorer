@@ -113,6 +113,9 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
     override fun publishNoReplace(staged: Location, newName: String) =
         publisher(staged) { it.publish(staged, newName) }
 
+    override fun publishNoReplace(staged: Location, newName: String, onCreated: (Entry) -> Unit) =
+        publisher(staged) { it.publish(staged, newName, onCreated) }
+
     override fun replaceRecoverably(
         staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
         verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,

@@ -241,21 +241,34 @@ object LocalFileSystem : FileSystem {
             }
         }
 
-        override fun writeExclusive(name: String, write: (Reservation, OutputStream) -> Unit) {
+        override fun writeExclusive(
+            name: String, restore: RollbackMetadata?, write: (Reservation, OutputStream) -> Unit,
+        ) {
             createExclusive(name) { identity, fd ->
                 FileOutputStream(fd).use { out ->
                     write(identity, out)
                     out.flush()
+                    if (restore != null) {
+                        // Android exposes fchmod but no public futimens. Address the pinned
+                        // descriptor so a swapped public name cannot redirect the timestamp.
+                        android.os.ParcelFileDescriptor.dup(fd).use { pinned ->
+                            if (!File("/proc/self/fd/${pinned.fd}").setLastModified(restore.modified)) {
+                                throw FsException(FsError.IO, "Could not restore modification time for $name")
+                            }
+                        }
+                        restore.mode?.let { Os.fchmod(fd, it) }
+                    }
                     Os.fsync(fd)
                 }
             }
         }
 
-        override fun open(name: String): InputStream = errno(name) {
+        override fun open(name: String, expected: Entry?): InputStream = errno(name) {
             val fd = Os.open(name, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC or
                 OsConstants.O_NONBLOCK, 0)
             try {
-                if (!OsConstants.S_ISREG(Os.fstat(fd).st_mode)) throw FsException(FsError.IO, "File changed: $name")
+                val st = Os.fstat(fd)
+                requireBoundFile(name, expected, OsConstants.S_ISREG(st.st_mode), st.st_dev, st.st_ino, st.st_size)
                 android.os.ParcelFileDescriptor.AutoCloseInputStream(android.os.ParcelFileDescriptor.dup(fd))
             } finally {
                 Os.close(fd)
@@ -429,14 +442,26 @@ internal data class Reservation(val device: Long, val inode: Long, val directory
         e.type == (if (directory) EntryType.DIRECTORY else EntryType.FILE) && (directory || e.size == 0L)
 }
 
+internal data class RollbackMetadata(val modified: Long, val mode: Int?)
+
+/** Compare the open file description with the approved entry before reading a single byte. */
+internal fun requireBoundFile(
+    name: String, expected: Entry?, regular: Boolean, device: Long, inode: Long, size: Long,
+) {
+    if (!regular || (expected != null && (expected.type != EntryType.FILE || expected.device != device ||
+            expected.inode != inode || expected.size != size))) {
+        throw FsException(FsError.IO, "File changed during open: $name")
+    }
+}
+
 internal interface LocalMoveOps {
     fun stat(name: String): Entry
     fun noReplace(from: String, to: String): Int
     fun fail(path: String, code: Int): Nothing
     fun link(from: String, to: String): Int
     fun reserve(name: String, directory: Boolean): Reservation
-    fun writeExclusive(name: String, write: (Reservation, OutputStream) -> Unit)
-    fun open(name: String): InputStream
+    fun writeExclusive(name: String, restore: RollbackMetadata?, write: (Reservation, OutputStream) -> Unit)
+    fun open(name: String, expected: Entry? = null): InputStream
     fun rename(from: String, to: String)
     fun unlink(name: String, directory: Boolean)
 }
@@ -502,7 +527,7 @@ internal fun LocalMoveOps.publisher(
     caps: Capabilities, dir: String, onCreated: ((Entry) -> Unit)? = null,
 ): SiblingPublisher {
     fun path(location: Location) = (location as Location.Local).path
-    return SiblingPublisher(caps, stat = { stat(path(it)) }, open = { open(path(it)) },
+    return SiblingPublisher(caps, stat = { stat(path(it)) }, openExpected = { open(path(it.location), it) },
         move = { original, name ->
             val from = path(original.location)
             val backup = joinPath(dir, name)
@@ -516,14 +541,14 @@ internal fun LocalMoveOps.publisher(
             }
             Location.Local(backup)
         },
-        install = { stage, name -> installExclusive(stage, joinPath(dir, name), onCreated) },
+        install = { stage, name -> installExclusive(stage, joinPath(dir, name), onCreated = onCreated) },
         remove = { unlink(path(it.location), false) },
-        restore = { backup, name, _ -> installExclusive(stat(path(backup)), joinPath(dir, name)) })
+        restore = { backup, name, _ -> installExclusive(stat(path(backup)), joinPath(dir, name), rollback = caps) })
 }
 
 /** The final name and any rollback target must be acquired exclusively at commit time. */
 internal fun LocalMoveOps.installExclusive(
-    stage: Entry, to: String, onCreated: ((Entry) -> Unit)? = null,
+    stage: Entry, to: String, rollback: Capabilities? = null, onCreated: ((Entry) -> Unit)? = null,
 ): SiblingPublisher.Installed {
     val from = (stage.location as Location.Local).path
     val target = Location.Local(to)
@@ -537,8 +562,14 @@ internal fun LocalMoveOps.installExclusive(
                 checkLinked(from, to, stage, ::stat)
                 unlink(from, false)
             }
-            EPERM, ENOSYS, EXDEV, EOPNOTSUPP ->
-                return SiblingPublisher.Installed(target, copyExclusive(stage, from, to, onCreated))
+            EPERM, ENOSYS, EXDEV, EOPNOTSUPP -> {
+                val restore = rollback?.let {
+                    val modified = stage.modified ?: throw FsException(FsError.IO, "Missing backup modification time")
+                    val mode = if (it.chmod) stage.mode ?: throw FsException(FsError.IO, "Missing backup mode") else null
+                    RollbackMetadata(modified, mode)
+                }
+                return SiblingPublisher.Installed(target, copyExclusive(stage, from, to, restore, onCreated))
+            }
             else -> fail(to, code)
         }
     }
@@ -546,14 +577,16 @@ internal fun LocalMoveOps.installExclusive(
     return SiblingPublisher.Installed(target)
 }
 
-private fun LocalMoveOps.copyExclusive(stage: Entry, from: String, to: String, onCreated: ((Entry) -> Unit)?): Entry {
+private fun LocalMoveOps.copyExclusive(
+    stage: Entry, from: String, to: String, restore: RollbackMetadata?, onCreated: ((Entry) -> Unit)?,
+): Entry {
     val digest = MessageDigest.getInstance("SHA-256")
     lateinit var created: Entry
-    writeExclusive(to) { identity, out ->
+    writeExclusive(to, restore) { identity, out ->
         created = stat(to)
         if (!identity.matches(created)) throw FsException(FsError.IO, "Destination changed: $to")
         onCreated?.invoke(created)
-        val count = DigestInputStream(open(from), digest).use { it.copyTo(out) }
+        val count = DigestInputStream(open(from, stage), digest).use { it.copyTo(out) }
         if (count != stage.size) throw FsException(FsError.IO, "Stage length changed: $from")
     }
     // Keep both names on any failure. Never delete an unverified public file.
@@ -562,8 +595,12 @@ private fun LocalMoveOps.copyExclusive(stage: Entry, from: String, to: String, o
         written.type != EntryType.FILE || written.size != stage.size) {
         throw FsException(FsError.IO, "Destination changed: $to")
     }
+    if (restore != null && (written.modified != restore.modified ||
+            (restore.mode != null && written.mode != restore.mode))) {
+        throw FsException(FsError.IO, "Restored metadata could not be verified: $to")
+    }
     val expected = digest.digest()
-    open(to).use { input ->
+    open(to, written).use { input ->
         val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
         while (true) {
             val n = input.read(buffer)
