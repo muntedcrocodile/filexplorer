@@ -29,7 +29,7 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
         location = at(base, s.path), name = if (s.path == "/") base.name else s.name, type = s.type,
         size = s.size, modified = s.modified, mode = s.mode, links = s.links, uid = s.uid, gid = s.gid,
         linkTarget = s.linkTarget, targetType = s.targetType, accessed = s.accessed, changed = s.changed,
-        mimeType = s.mimeType, etag = s.etag,
+        mimeType = s.mimeType, etag = s.etag, inode = s.fileIndex,
     )
 
     override fun list(dir: Location): Listing {
@@ -132,7 +132,7 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
             },
             remove = {
                 beforeMutation?.invoke(session, dir)
-                session.deleteBackup(path(it.location), it.etag)
+                session.deleteBackup(path(it.location), it)
             },
             preflight = { session.checkPublish(it.type, it.etag) },
             validateComponent = session::validateComponent,

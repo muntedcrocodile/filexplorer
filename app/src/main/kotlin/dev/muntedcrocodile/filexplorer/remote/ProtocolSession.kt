@@ -2,6 +2,7 @@
 package dev.muntedcrocodile.filexplorer.remote
 
 import dev.muntedcrocodile.filexplorer.fs.Capabilities
+import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
@@ -28,6 +29,8 @@ data class RemoteStat(
     val targetType: EntryType? = null,
     val etag: String? = null,
     val mimeType: String? = null,
+    /** SMB file index on the connected volume, when reported. */
+    val fileIndex: Long? = null,
 )
 
 /**
@@ -74,7 +77,13 @@ interface ProtocolSession : Closeable {
     }
     /** Restore a confirmed backup without overwriting a competing entry. */
     fun restoreBackup(from: String, to: String, type: EntryType) = rename(from, to)
+    /** Delete a backup when only its validator is known. */
     fun deleteBackup(path: String, etag: String?) = delete(path)
+    /**
+     * [expected] is the version recorded immediately after moving the original to the backup.
+     * Sessions that only check validators inherit their `(path, etag)` behaviour.
+     */
+    fun deleteBackup(path: String, expected: Entry) = deleteBackup(path, expected.etag)
     fun capabilities(): Capabilities
 
     fun setModified(path: String, millis: Long): Boolean = false
