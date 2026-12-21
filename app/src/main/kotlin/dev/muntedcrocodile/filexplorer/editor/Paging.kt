@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.editor
 
+import java.io.InputStream
+import java.io.PushbackInputStream
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CharsetDecoder
@@ -18,8 +20,8 @@ class TextPage(val start: Long, val end: Long, val rows: List<PageRow>)
  * chunks of at most [chunkChars] characters.
  */
 class TextPager(
-    /** Reads up to `length` bytes at `offset` (fewer only at end of file). */
-    private val read: (offset: Long, length: Int) -> ByteArray,
+    /** Opens once per page, including any prefix needed to establish decoder state. */
+    private val open: (offset: Long) -> InputStream,
     private val fileSize: Long?,
     private val encoding: TextEncoding,
     private val pageBytes: Int = 256 * 1024,
@@ -49,30 +51,57 @@ class TextPager(
         require(pageBytes > 0 && chunkChars > 0)
     }
 
-    fun pageAt(offset: Long, align: Boolean = false): TextPage =
-        page(offset.coerceAtLeast(bomLength), null, align)
+    fun pageAt(offset: Long, align: Boolean = false, checkActive: () -> Unit = {}): TextPage =
+        page(offset.coerceAtLeast(bomLength), null, align, checkActive)
 
-    fun pageBefore(end: Long): TextPage =
-        if (end <= bomLength) pageAt(0) else page(maxOf(bomLength, end - pageBytes), end, true)
+    fun pageBefore(end: Long, checkActive: () -> Unit = {}): TextPage =
+        if (end <= bomLength) pageAt(0, checkActive = checkActive)
+        else page(maxOf(bomLength, end - pageBytes), end, true, checkActive)
 
-    /** Unicode can resynchronize within a few bytes. Legacy encodings may have ambiguous
-     * trail bytes or shift states. Replay from a proven boundary, discarding decoded prefix
-     * in bounded blocks. For stateful encodings only the beginning is a safe restart. */
-    private fun seek(decoder: CharsetDecoder, offset: Long, resume: Long?): Long {
-        if (singleByte) return offset
+    /** Keep replay and lookahead on one stream. Reopening at each block can
+     * download the entire prefix repeatedly when a server ignores Range. */
+    private fun window(
+        decoder: CharsetDecoder, offset: Long, saved: Forward?, carry: Forward?, checkActive: () -> Unit,
+    ): Pair<Long, ByteArray> {
+        if (carry?.eof == true) return carry.offset to ByteArray(0)
         val target = maxOf(bomLength, offset - 8)
-        if (encoding.isUnicode) return target - (target - bomLength) % 4
-        var pos = resume ?: if (restartable) boundaries.filter { it <= offset }.maxOrNull() ?: bomLength else bomLength
-        val scratch = CharBuffer.allocate(8192)
-        while (pos < target) {
-            val bytes = read(pos, minOf(256 * 1024L, target - pos).toInt())
-            val input = ByteBuffer.wrap(bytes)
-            do { scratch.clear() } while (decoder.decode(input, scratch, false).isOverflow)
-            if (input.position() == 0) break
-            pos += input.position()
-            if (restartable) rememberBoundary(pos)
+        var pos = when {
+            carry != null -> carry.offset
+            singleByte -> offset
+            encoding.isUnicode -> target - (target - bomLength) % 4
+            saved != null -> saved.offset
+            restartable -> boundaries.filter { it <= offset }.maxOrNull() ?: bomLength
+            else -> bomLength
         }
-        return pos
+        checkActive()
+        PushbackInputStream(open(pos), 32).use { stream ->
+            fun read(length: Int): ByteArray {
+                val bytes = ByteArray(length)
+                var n = 0
+                while (n < length) {
+                    checkActive()
+                    val count = stream.read(bytes, n, minOf(length - n, 64 * 1024))
+                    if (count < 0) return bytes.copyOf(n)
+                    n += count
+                }
+                return bytes
+            }
+            if (pos < target && !encoding.isUnicode) {
+                val scratch = CharBuffer.allocate(8192)
+                while (pos < target) {
+                    val bytes = read(minOf(256 * 1024L, target - pos).toInt())
+                    val input = ByteBuffer.wrap(bytes)
+                    do { scratch.clear() } while (decoder.decode(input, scratch, false).isOverflow)
+                    // A multibyte sequence can straddle the replay boundary.
+                    if (input.hasRemaining()) stream.unread(bytes, input.position(), input.remaining())
+                    if (input.position() == 0) break
+                    pos += input.position()
+                    if (restartable) rememberBoundary(pos)
+                }
+            }
+            val prefix = carry?.let { (pos - it.start).toInt() } ?: 0
+            return pos to read(pageBytes + 32 - prefix.coerceAtMost(pageBytes))
+        }
     }
 
     private fun rememberBoundary(offset: Long) {
@@ -83,18 +112,17 @@ class TextPager(
     /** Decode one scalar at a time, retaining the actual byte boundary for each character.
      * A little lookahead keeps CRLF and surrogate pairs together at either page edge. */
     @Synchronized
-    private fun page(offset: Long, before: Long?, align: Boolean): TextPage {
+    private fun page(offset: Long, before: Long?, align: Boolean, checkActive: () -> Unit): TextPage {
         val saved = forward?.takeIf { offset >= it.start && before == null }
         forward = null
         val carry = saved?.takeIf { it.eof || offset <= it.offset }
         val decoder = saved?.decoder ?: charset.newDecoder()
             .onMalformedInput(CodingErrorAction.REPLACE)
             .onUnmappableCharacter(CodingErrorAction.REPLACE)
-        val readAt = carry?.offset ?: seek(decoder, offset, saved?.offset)
+        val (readAt, bytes) = window(decoder, offset, saved, carry, checkActive)
         val base = carry?.start ?: readAt
         val prefix = (readAt - base).toInt()
         val want = pageBytes + 32 - prefix.coerceAtMost(pageBytes)
-        val bytes = if (saved?.eof == true) ByteArray(0) else read(readAt, want)
         val eof = bytes.size < want || fileSize != null && readAt + bytes.size >= fileSize
         val input = ByteBuffer.wrap(bytes)
         val output = CharBuffer.allocate(2)

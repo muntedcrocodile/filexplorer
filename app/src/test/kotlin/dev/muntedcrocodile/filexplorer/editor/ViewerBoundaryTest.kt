@@ -14,6 +14,24 @@ class ViewerBoundaryTest {
         bytes.copyOfRange(off.toInt().coerceAtMost(bytes.size), (off + length).toInt().coerceAtMost(bytes.size))
     }
 
+    private fun stream(data: ByteArray): (Long) -> java.io.InputStream =
+        { offset -> data.inputStream().apply { skip(offset) } }
+
+    @Test fun statefulJumpUsesOneStreamAndChecksCancellationDuringReplay() {
+        val bytes = ByteArray(2_000_000) { 65 }
+        var opens = 0
+        val pager = TextPager({ off -> opens++; stream(bytes)(off) }, null, TextEncoding("ISO-2022-JP"))
+        assertEquals(1_500_000L, pager.pageAt(1_500_000).start)
+        assertEquals(1, opens)
+        var checks = 0
+        assertThrows(java.util.concurrent.CancellationException::class.java) {
+            pager.pageAt(1_000_000) {
+                if (++checks == 6) throw java.util.concurrent.CancellationException()
+            }
+        }
+        assertEquals(2, opens)
+    }
+
     @Test fun unknownBinaryProbesUntilEofAndAllowsDistantOffsets() {
         val bytes = ByteArray(3 * HexPage.BLOCK) { it.toByte() }
         val location = Location.Local("/binary")
@@ -35,7 +53,7 @@ class ViewerBoundaryTest {
 
     @Test fun crAndSplitCrLfKeepByteOffsets() {
         val data = "aa\rbb\r\ncc\rdd\n".toByteArray()
-        val pager = TextPager(reader(data), null, TextEncoding.UTF8, pageBytes = 6)
+        val pager = TextPager(stream(data), null, TextEncoding.UTF8, pageBytes = 6)
         val rows = mutableListOf<PageRow>()
         var at = 0L
         while (at < data.size) {
@@ -51,9 +69,9 @@ class ViewerBoundaryTest {
     @Test fun singleByteCodecsSeekDirectly() {
         for (name in listOf("windows-1252", "ISO-8859-1", "KOI8-R", "IBM437")) {
             val offsets = mutableListOf<Long>()
-            val pager = TextPager({ start, length ->
+            val pager = TextPager({ start ->
                 offsets.add(start)
-                ByteArray(length) { 65 }
+                ByteArray(1056) { 65 }.inputStream()
             }, null, TextEncoding(name), pageBytes = 1024)
             val far = 1L shl 33
             val page = pager.pageAt(far)
@@ -68,10 +86,12 @@ class ViewerBoundaryTest {
             val data = "漢".repeat(20000).toByteArray(encoding.charset())
             val offsets = mutableListOf<Long>()
             var total = 0L
-            val read = reader(data)
-            val pager = TextPager({ off, len ->
+            val pager = TextPager({ off ->
                 offsets.add(off)
-                read(off, len).also { total += it.size }
+                object : java.io.FilterInputStream(stream(data)(off)) {
+                    override fun read(b: ByteArray, off: Int, len: Int): Int =
+                        super.read(b, off, len).also { if (it > 0) total += it }
+                }
             }, data.size.toLong(), encoding, pageBytes = 512)
             var at = 0L
             repeat(30) {
@@ -93,7 +113,7 @@ class ViewerBoundaryTest {
             val text = sample.repeat(60)
             val encoding = TextEncoding(name)
             val bytes = text.toByteArray(encoding.charset())
-            val pager = TextPager(reader(bytes), null, encoding, pageBytes = 17, chunkChars = 3)
+            val pager = TextPager(stream(bytes), null, encoding, pageBytes = 17, chunkChars = 3)
             val result = StringBuilder()
             var at = 0L
             while (at < bytes.size) {
@@ -113,7 +133,7 @@ class ViewerBoundaryTest {
                 at = page.start
             }
             assertEquals(text, backward.toString())
-            val jump = TextPager(reader(bytes), null, encoding, pageBytes = 17).pageAt(101, align = true)
+            val jump = TextPager(stream(bytes), null, encoding, pageBytes = 17).pageAt(101, align = true)
             val value = jump.rows.joinToString("") { it.text }
             assertTrue(value.isNotEmpty())
             assertArrayEquals(bytes.copyOfRange(jump.start.toInt(), jump.end.toInt()), value.toByteArray(encoding.charset()))
