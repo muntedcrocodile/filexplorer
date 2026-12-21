@@ -3,6 +3,8 @@ package dev.muntedcrocodile.filexplorer.remote
 
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import net.schmizz.sshj.common.Message
+import net.schmizz.sshj.common.SSHPacket
 import net.schmizz.sshj.connection.ConnectionException
 import net.schmizz.sshj.transport.TransportException
 import net.schmizz.sshj.userauth.UserAuthException
@@ -46,6 +48,20 @@ class AuthenticationFailureTest {
             }
         }
         Ssh.passwordLogin(conn, login, auth)
+    }
+
+    @Test fun changeRequestStopsSignInWithoutSendingAnUpdateOrForgettingThePassword() {
+        val auth = Methods { _, secret ->
+            val method = Ssh.passwordMethod(secret())
+            val change = assertThrows(UserAuthException::class.java) {
+                method.handle(Message.USERAUTH_60, SSHPacket().putString("Password expired").putString("en"))
+            }
+            throw UserAuthException("Exhausted available authentication methods", change)
+        }
+        val failure = assertThrows(FsException::class.java) { signIn(auth) }
+        assertEquals(FsError.AUTH, failure.error)
+        assertEquals(listOf("password"), auth.tried)
+        assertEquals("saved", store.secrets(conn.id).password)
     }
 
     @Test fun troubleOnEitherMethodPreservesThePasswordAndStopsFallback() {

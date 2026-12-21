@@ -10,6 +10,8 @@ import net.schmizz.sshj.SecurityProfile
 import net.schmizz.sshj.connection.ConnectionException
 import net.schmizz.sshj.common.Buffer
 import net.schmizz.sshj.common.KeyType
+import net.schmizz.sshj.common.Message
+import net.schmizz.sshj.common.SSHPacket
 import net.schmizz.sshj.common.SecurityUtils
 import net.schmizz.sshj.sftp.Response
 import net.schmizz.sshj.sftp.SFTPException
@@ -99,6 +101,28 @@ object Ssh {
         override fun shouldRetry(resource: Resource<*>?) = false
     }
 
+    // SSHJ's default change-password provider can send an empty replacement.
+    // Decline before it can build the update, even when a method runs on the reader thread.
+    internal fun passwordMethod(password: String): AuthPassword = passwordMethod { password }
+
+    private fun passwordMethod(secret: () -> String): AuthPassword = object : AuthPassword(finder(secret)) {
+        override fun handle(message: Message, packet: SSHPacket) {
+            if (message == Message.USERAUTH_60) throw UserAuthException("Password change required")
+            super.handle(message, packet)
+        }
+    }
+
+    /** A method error on a live connection is not a rejection of the password. */
+    internal fun checkPasswordRejection(error: UserAuthException, connected: Boolean) {
+        if (connected && !Thread.currentThread().isInterrupted) {
+            val method = error.cause ?: return
+            if (method is UserAuthException && method.cause == null) {
+                throw FsException(FsError.AUTH, "The server requested an unsupported password sign-in step.", error)
+            }
+        }
+        throw FsException(FsError.DISCONNECTED, "The SSH connection was interrupted during sign-in.", error)
+    }
+
     // No legacy fallback, including for previously saved profiles.
     internal fun config() = DefaultConfig(SecurityProfile.DEFAULT).apply {
         keepAliveProvider = KeepAliveProvider.KEEP_ALIVE
@@ -149,9 +173,10 @@ object Ssh {
                 if (auth.partial) anotherFactor()
                 // SSHJ wraps method errors as the cause. Only a plain failure reply
                 // (authenticate returned false) is evidence of server rejection.
-                if (e !is UserAuthException || e.cause != null) {
+                if (e !is UserAuthException) {
                     throw FsException(FsError.IO, "The connection failed during sign-in. Try again.", e)
                 }
+                checkPasswordRejection(e, auth.connected)
                 return false
             }
         }
@@ -214,13 +239,13 @@ object Ssh {
         try {
             when (conn.sftpAuth) {
                 SftpAuth.PASSWORD -> passwordLogin(conn, login, object : PasswordAuth {
-                    override val connected get() = client.isConnected && client.transport.isRunning
+                    override val connected get() = client.isConnected && client.socket?.isClosed == false && client.transport.isRunning
                     override val partial get() = client.userAuth.hadPartialSuccess()
                     override val allowed get() = client.userAuth.allowedMethods
                     override fun authenticate(method: String, secret: () -> String) {
                         val request = when (method) {
                             "none" -> AuthNone()
-                            "password" -> AuthPassword(finder(secret))
+                            "password" -> passwordMethod(secret)
                             "keyboard-interactive" -> AuthKeyboardInteractive(PasswordResponseProvider(finder(secret)))
                             else -> error("Unknown SSH method")
                         }
