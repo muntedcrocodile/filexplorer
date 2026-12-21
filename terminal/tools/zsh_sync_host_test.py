@@ -53,7 +53,12 @@ if 'FILEXPLORER_SYNC' in os.environ:
     os.dup2(100, 3)
     os.dup2(101, 4)
 os.closerange(5 if 'FILEXPLORER_SYNC' in os.environ else 3, max(slave, requests, reports, 101) + 1)
-os.execve(os.environ['SHELL'], ['-zsh', '-i'], os.environ)
+# -d (NO_GLOBAL_RCS) makes a distro zsh match the packaged build, which has no
+# global rc directory (--enable-etcdir=/nonexistent), so system startup files
+# such as Ubuntu's global compinit can't change the protocol run. The global
+# zshenv (/etc/zshenv, /etc/zsh/zshenv on Debian) is still read by design; -d
+# is a no-op for the pinned host build.
+os.execve(os.environ['SHELL'], ['-zsh', '-i', '-d'], os.environ)
 """
         self.child = subprocess.Popen(
             [sys.executable, '-I', '-c', setup, str(slave), str(req_r), str(evt_w)],

@@ -62,7 +62,10 @@ Directory changes never inject keystrokes. The app copies the shipped zshrc to
 On Linux, `PtyHostTest` builds the production JNI bridge with the host C compiler
 and runs it in a bounded JVM. `ZshIntegrationAssetTest` runs the PTY protocol
 suite with `FX_HOST_ZSH` or an installed `/usr/bin/zsh`. For the packaged module
-selection, build host zsh 5.9.2 with the same static modules as shell-runtime.
+selection, build host zsh 5.9.2 with the same static modules as shell-runtime. The
+harness starts zsh with `-d` (NO_GLOBAL_RCS) so a distro zsh, like the packaged
+build, skips global startup files such as `/etc/zsh/zshrc`; the global `zshenv` is
+still read.
 
 ```bash
 python3 terminal/tools/zsh_sync_host_test.py --zsh /path/to/host/zsh
