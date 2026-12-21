@@ -62,7 +62,10 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         set(value) {
             if (field == value) return
             field = value
-            resetInput()
+            val current = inputConnection
+            // The pending word belongs to no key, so it leaves the latch for the next one.
+            current?.let { sendAfterComposition(it.composition, null, { _, _ -> null }, ::sendInput) {} }
+            if (inputConnection === current) resetInput()
         }
 
     private val inputMethodManager get() = context.getSystemService(InputMethodManager::class.java)
@@ -501,33 +504,27 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         s.write(text)
     }
 
-    /** Sends an extra-strip key, applying and clearing the latched modifiers. */
+    /** Sends an extra-strip key after any pending word; the latched modifiers apply only to the key. */
     fun sendExtraKey(key: TerminalKeys.Extra) {
+        if (key.isModifier) return
         val emu = emulator ?: return
-        if (inputConnection?.hasComposition() == true) resetInput()
-        val (ctrl, alt) = modifiers?.consume() ?: (false to false)
-        TerminalKeys.encodeExtra(key, ctrl, alt, emu.isCursorKeysApplicationMode, emu.isKeypadApplicationMode)
-            ?.let { sendInput(it) }
+        val current = inputConnection
+        sendAfterComposition(
+            composing = current?.takeIf { it.hasComposition() }?.composition,
+            modifiers = modifiers,
+            encodeKey = { ctrl, alt ->
+                TerminalKeys.encodeExtra(key, ctrl, alt, emu.isCursorKeysApplicationMode, emu.isKeypadApplicationMode)
+            },
+            send = { if (emulator === emu) sendInput(it) },
+            restart = { if (inputConnection === current) resetInput() },
+        )
     }
 
-    /** Sends committed text from the IME; the latched modifiers apply to its first character. */
+    /** Only ordinary IME commits use the latch on the first character. */
     private fun sendCommittedText(text: CharSequence) {
         if (text.isEmpty()) return
-        val out = StringBuilder()
-        var i = 0
-        var first = true
-        while (i < text.length) {
-            val cp = Character.codePointAt(text, i)
-            i += Character.charCount(cp)
-            if (first) {
-                val (ctrl, alt) = modifiers?.consume() ?: (false to false)
-                out.append(TerminalKeys.encodeCodePoint(cp, ctrl, alt))
-                first = false
-            } else {
-                out.append(TerminalKeys.encodeCodePoint(cp, ctrl = false, alt = false))
-            }
-        }
-        sendInput(out.toString())
+        val (ctrl, alt) = modifiers?.consume() ?: (false to false)
+        sendInput(TerminalKeys.encodeText(text, ctrl, alt))
     }
 
     private fun sendDelete(count: Int) {
@@ -562,7 +559,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         private fun active() = inputConnection === this && generation === emulator &&
             isAttachedToWindow && hasFocus() && hasWindowFocus() && session?.isRunning == true
 
-        private val composition = TerminalComposition(
+        val composition = TerminalComposition(
             active = ::active,
             text = { editable },
             clear = {
@@ -613,11 +610,8 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
             return true
         }
 
-        override fun performEditorAction(actionCode: Int): Boolean {
-            if (!finishComposingText()) return false
-            sendInput("\r")
-            return true
-        }
+        override fun performEditorAction(actionCode: Int): Boolean =
+            sendAfterComposition(composition, null, { _, _ -> "\r" }, this@TerminalView::sendInput) {}
 
         override fun closeConnection() {
             cancel()
@@ -648,17 +642,20 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         }
         if (event.isShiftPressed && keyCode == KeyEvent.KEYCODE_INSERT) { pasteFromClipboard(); return true }
 
-        if (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) {
-            inputConnection?.finishComposingText()
-        }
-        val latchCtrl = modifiers?.ctrlActive == true
-        val latchAlt = modifiers?.altActive == true
         val meta = event.metaState
         // Right Alt is AltGr (produces characters on many layouts); left Alt is Meta.
         val leftAlt = meta and KeyEvent.META_ALT_LEFT_ON != 0
-        val ctrl = event.isCtrlPressed || latchCtrl
-        val alt = leftAlt || latchAlt
         val shift = event.isShiftPressed
+        val composing = inputConnection?.takeIf { it.hasComposition() }?.composition
+        if (composing != null && (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER)) {
+            val sent = sendAfterComposition(composing, modifiers, { latchCtrl, latchAlt ->
+                TerminalKeys.encodeKey(keyCode, event.isCtrlPressed || latchCtrl, leftAlt || latchAlt, shift,
+                    emu.isCursorKeysApplicationMode, emu.isKeypadApplicationMode)
+            }, ::sendInput) {}
+            if (sent) return true
+        }
+        val ctrl = event.isCtrlPressed || modifiers?.ctrlActive == true
+        val alt = leftAlt || modifiers?.altActive == true
 
         TerminalKeys.encodeKey(keyCode, ctrl, alt, shift, emu.isCursorKeysApplicationMode, emu.isKeypadApplicationMode)?.let {
             modifiers?.consume()
@@ -719,6 +716,27 @@ internal abstract class TerminalViewListener(private val running: () -> Boolean)
     abstract fun onStopped()
 }
 
+/**
+ * Sends the pending word and the key that ends it as one write, so the input queue admits
+ * both or neither. The word bypasses [modifiers]; Ctrl/Alt apply only to the key. The word
+ * is committed before [restart] resynchronises the IME. A stale composition sends nothing,
+ * keeps the latch and returns false.
+ */
+internal inline fun sendAfterComposition(
+    composing: TerminalComposition?,
+    modifiers: ModifierLatch?,
+    encodeKey: (ctrl: Boolean, alt: Boolean) -> String?,
+    send: (String) -> Unit,
+    restart: () -> Unit,
+): Boolean {
+    val word = if (composing == null) "" else composing.finish() ?: return false
+    val (ctrl, alt) = modifiers?.consume() ?: (false to false)
+    val out = TerminalKeys.encodeText(word) + encodeKey(ctrl, alt).orEmpty()
+    if (out.isNotEmpty()) send(out)
+    if (word.isNotEmpty()) restart()
+    return true
+}
+
 /** One connection's editable. A lifecycle cancellation must never flush pending text. */
 internal class TerminalComposition(
     private val active: () -> Boolean,
@@ -728,11 +746,16 @@ internal class TerminalComposition(
 ) {
     fun cancel() = clear()
 
-    fun commit(replacement: CharSequence? = null): Boolean {
-        if (!active()) return false
+    fun finish(replacement: CharSequence? = null): String? {
+        if (!active()) return null
         // Snapshot before clearing, including when the IME passes the editable itself.
         val value = (replacement ?: text())?.toString().orEmpty()
         clear()
+        return value
+    }
+
+    fun commit(replacement: CharSequence? = null): Boolean {
+        val value = finish(replacement) ?: return false
         if (value.isNotEmpty()) send(value)
         return true
     }

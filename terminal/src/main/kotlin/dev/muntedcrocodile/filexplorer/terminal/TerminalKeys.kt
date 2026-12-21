@@ -22,6 +22,16 @@ object TerminalKeys {
         return if (alt) ESC + text else text
     }
 
+    /** Encode committed text, applying any requested modifiers only to the first code point. */
+    internal fun encodeText(text: CharSequence, ctrl: Boolean = false, alt: Boolean = false): String = buildString {
+        var i = 0
+        while (i < text.length) {
+            val cp = Character.codePointAt(text, i)
+            append(encodeCodePoint(cp, ctrl && i == 0, alt && i == 0))
+            i += Character.charCount(cp)
+        }
+    }
+
     /** The C0 control character for Ctrl+[codePoint], or null if none. */
     fun controlCode(codePoint: Int): Int? = when (codePoint) {
         in 'a'.code..'z'.code -> codePoint - 'a'.code + 1
