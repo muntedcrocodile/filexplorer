@@ -47,7 +47,7 @@ The agreed layout below still calls for the path first and no Back button.
 The [ADR-0012 rebuild](adr/0012-rebuild-the-application-layer.md) retired the
 separate observed-path, SFTP path-resolution and WebDAV parent-time modes
 (ADRs 0008, 0009 and 0011). The owner accepted ADR-0012 on 2026-12-21
-(issue #1), so those modes are not required. The direct backends must still
+(issue #1 record), so those modes are not required. The direct backends must still
 meet the agreed safety requirements below, with identity binding and re-checks
 as refined by [ADR-0018](adr/0018-bind-identity-where-available-and-recheck-the-chosen-address.md). See [outstanding gaps](specifications/filexplorer-v1.md#implementation-status).
 

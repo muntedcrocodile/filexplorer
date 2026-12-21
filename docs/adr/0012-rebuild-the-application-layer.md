@@ -2,7 +2,7 @@
 
 Date: 2026-11-14
 
-Status: accepted by the owner on 2026-12-21 (issue #1). Supersedes
+Status: accepted by the owner on 2026-12-21 (issue #1 record). Supersedes
 [ADR-0008](0008-offer-explicit-observed-path-operations.md),
 [ADR-0009](0009-permit-explicit-sftp-path-resolution-risk.md) and
 [ADR-0011](0011-confirm-operation-scoped-webdav-parent-creation-time-risk.md).
