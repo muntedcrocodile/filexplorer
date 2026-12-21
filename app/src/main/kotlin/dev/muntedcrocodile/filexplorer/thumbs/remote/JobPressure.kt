@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.thumbs.remote
 
+import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.jobs.JobStatus
 import kotlinx.coroutines.flow.Flow
@@ -21,10 +22,11 @@ interface JobPressure {
 }
 
 /**
- * [JobPressure] from the job queue's snapshots (`JobManager.jobs`). A [JobSnapshot] does not
- * name its locations, so [connectionsOf] supplies them; null means unknown and counts as
- * touching every connection (never starve a job). Until the lead adds a read-only accessor
- * for a job's spec, every active job pressures every connection.
+ * [JobPressure] from the job queue's snapshots (`JobManager.jobs`). [connectionsOf] names the
+ * remote connections a job touches; null means unknown and counts as touching every connection
+ * (never starve a job). The default is unknown: any queued or running job pauses all remote
+ * thumbnails. After TD-9 adds `JobSnapshot.remoteBindings`, plug in
+ * `connectionsOf = JobConnections.fromBindings { it.remoteBindings }`.
  */
 class SnapshotJobPressure(
     private val jobs: StateFlow<List<JobSnapshot>>,
@@ -38,14 +40,21 @@ class SnapshotJobPressure(
         jobs.map { isPressured(connectionId, it) }.distinctUntilChanged()
 
     companion object {
-        /** Queued, running, or running and waiting on a conflict question. Paused jobs hold nothing. */
-        val ACTIVE = setOf(JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.WAITING)
+        /**
+         * Queued or running. Paused jobs hold nothing; a job waiting on a conflict question waits
+         * for the user, and pressure returns (cancelling fetches) the moment it runs again.
+         */
+        val ACTIVE = setOf(JobStatus.QUEUED, JobStatus.RUNNING)
     }
 }
 
 /** Remote connection ids named anywhere in a job spec (Location JSON `{"k":"remote","conn":…}`, nested too). */
 object JobConnections {
     private const val MAX_DEPTH = 32
+
+    /** A [SnapshotJobPressure.connectionsOf] from a job's remote bindings (TD-9's `JobSnapshot.remoteBindings`). */
+    fun fromBindings(bindings: (JobSnapshot) -> List<Location.Remote>): (JobSnapshot) -> Set<String>? =
+        { job -> bindings(job).mapTo(HashSet()) { it.connectionId } }
 
     fun inSpec(spec: JSONObject): Set<String> = HashSet<String>().also { collect(spec, it, 0) }
 

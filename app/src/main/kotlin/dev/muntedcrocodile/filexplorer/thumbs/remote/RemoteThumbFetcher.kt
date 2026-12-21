@@ -7,6 +7,8 @@ import dev.muntedcrocodile.filexplorer.thumbs.SourcePlan
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -40,7 +42,17 @@ class RemoteThumbFetcher<B : Any>(
     /** Holds a possibly-null decode result so null from the borrower means "no session". */
     private class Box<B>(val value: B?)
 
-    suspend fun fetch(entry: Entry, px: Int): B? {
+    suspend fun fetch(entry: Entry, px: Int): B? = try {
+        fetchOnce(entry, px)
+    } catch (e: Throwable) {
+        // A cancelled caller never sees a failure (it would be recorded as Failed).
+        if (e !is CancellationException && !currentCoroutineContext().isActive) {
+            throw CancellationException("Thumbnail fetch cancelled").apply { initCause(e) }
+        }
+        throw e
+    }
+
+    private suspend fun fetchOnce(entry: Entry, px: Int): B? {
         require(px > 0)
         if (policy.plan(entry) != SourcePlan.Try) return null
         val target = entry.location as? Location.Remote ?: return null

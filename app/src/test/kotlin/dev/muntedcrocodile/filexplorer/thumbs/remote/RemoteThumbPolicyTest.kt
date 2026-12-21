@@ -6,6 +6,8 @@ import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.thumbs.SourcePlan
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class RemoteThumbPolicyTest {
@@ -55,14 +57,18 @@ class RemoteThumbPolicyTest {
     @Test fun keyUsesConnectionScopeAndVersionSeam() {
         val source = RemoteThumbnailSource(
             RemoteThumbFetcher(policy, NoSession, RemoteThumbLimiter(), NoPressure, NoDecoders, PrivateTempFiles(java.io.File("unused"))),
-            versionOf = { "etag-1" },
         )
-        val e = Entry(Location.Remote("c9", "/x/a.jpg", "Box"), "a.jpg", EntryType.FILE, size = 5, modified = 7)
+        val e = Entry(Location.Remote("c9", "/x/a.jpg", "Box", "fp-1"), "a.jpg", EntryType.FILE, size = 5, modified = 7, etag = "\"e1\"")
         val key = source.keyOf(e, 96)
         assertEquals("c9", key.scope)
-        assertEquals(5L, key.size); assertEquals(7L, key.modified); assertEquals("etag-1", key.version); assertEquals(96, key.px)
+        assertEquals(5L, key.size); assertEquals(7L, key.modified); assertEquals("\"e1\"", key.version); assertEquals(96, key.px)
         // The label is display-only and must not change identity.
-        assertEquals(key, source.keyOf(e.copy(location = Location.Remote("c9", "/x/a.jpg", "Renamed")), 96))
+        assertEquals(key, source.keyOf(e.copy(location = Location.Remote("c9", "/x/a.jpg", "Renamed", "fp-1")), 96))
+        // A changed endpoint (D-1) never hits the old endpoint's thumbnails.
+        val moved = source.keyOf(e.copy(location = Location.Remote("c9", "/x/a.jpg", "Box", "fp-2")), 96)
+        assertEquals("c9", moved.scope)
+        assertNotEquals(key.identity, moved.identity)
+        assertNull(source.keyOf(e.copy(etag = null), 96).version)
     }
 }
 

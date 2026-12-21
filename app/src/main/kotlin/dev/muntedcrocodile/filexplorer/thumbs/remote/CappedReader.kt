@@ -5,6 +5,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
 import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
@@ -147,25 +149,31 @@ class CappedReader(
      * Runs blocking [block] on the IO dispatcher. Coroutine cancellation aborts the reader
      * (closing its stream), and the reader is closed afterwards in every case.
      */
-    suspend fun <T> cancellable(block: (CappedReader) -> T): T = try {
-        coroutineScope {
-            val work = async(Dispatchers.IO) {
+    suspend fun <T> cancellable(block: (CappedReader) -> T): T {
+        val caller = currentCoroutineContext().job
+        try {
+            return coroutineScope {
+                val work = async(Dispatchers.IO) {
+                    try {
+                        block(this@CappedReader)
+                    } catch (e: Throwable) {
+                        // Errors from a stream or session torn down by cancellation are not failures.
+                        if (e !is CancellationException && (aborted || !caller.isActive)) {
+                            throw CancellationException(CANCELLED).apply { initCause(e) }
+                        }
+                        throw e
+                    }
+                }
                 try {
-                    block(this@CappedReader)
-                } catch (e: Throwable) {
-                    if (aborted && e !is CancellationException) throw CancellationException(CANCELLED).apply { initCause(e) }
+                    work.await()
+                } catch (e: CancellationException) {
+                    abort()
                     throw e
                 }
             }
-            try {
-                work.await()
-            } catch (e: CancellationException) {
-                abort()
-                throw e
-            }
+        } finally {
+            close()
         }
-    } finally {
-        close()
     }
 
     companion object {

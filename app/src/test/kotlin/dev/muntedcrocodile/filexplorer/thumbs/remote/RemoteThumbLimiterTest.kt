@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.thumbs.remote
 
+import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.jobs.JobStatus
 import kotlinx.coroutines.CoroutineStart
@@ -84,12 +85,12 @@ class JobPressureTest {
         val jobs = MutableStateFlow<List<JobSnapshot>>(emptyList())
         val pressure = SnapshotJobPressure(jobs) { setOf(it.title) }
         assertFalse(pressure.pressure("c1").first())
-        for (status in listOf(JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.WAITING)) {
+        for (status in listOf(JobStatus.QUEUED, JobStatus.RUNNING)) {
             jobs.value = listOf(job("c1", status))
             assertTrue(status.name, pressure.isPressured("c1"))
             assertFalse(pressure.isPressured("c2"))
         }
-        for (status in listOf(JobStatus.PAUSED, JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED, JobStatus.COMPLETED_WITH_ISSUES)) {
+        for (status in listOf(JobStatus.WAITING, JobStatus.PAUSED, JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED, JobStatus.COMPLETED_WITH_ISSUES)) {
             jobs.value = listOf(job("c1", status))
             assertFalse(status.name, pressure.isPressured("c1"))
         }
@@ -110,5 +111,15 @@ class JobPressureTest {
             .put("move", true)
         assertEquals(setOf("a", "b"), JobConnections.inSpec(spec))
         assertEquals(emptySet<String>(), JobConnections.inSpec(JSONObject().put("targets", JSONArray())))
+    }
+
+    @Test fun bindingsNameTheConnectionsAJobTouches() {
+        val bound = mapOf("j1" to listOf(Location.Remote("a", "/x", "A", "fa"), Location.Remote("a", "/y", "A", "fa")),
+            "j2" to listOf(Location.Remote("b", "/", "B", "fb")))
+        val jobs = MutableStateFlow(listOf(job("j1", JobStatus.RUNNING), job("j2", JobStatus.PAUSED), job("j3", JobStatus.QUEUED)))
+        val pressure = SnapshotJobPressure(jobs, JobConnections.fromBindings { bound[it.id].orEmpty() })
+        assertTrue(pressure.isPressured("a"))
+        assertFalse(pressure.isPressured("b")) // paused
+        assertFalse(pressure.isPressured("c")) // j3 is local-only
     }
 }
