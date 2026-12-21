@@ -10,6 +10,11 @@ import org.junit.Test
 class TerminalKeysTest {
     private fun cp(c: Char) = c.code
 
+    @Test fun ordinaryImeCommitStillAppliesModifiersToOnlyTheFirstCodePoint() {
+        assertEquals("\u0003at\r", TerminalKeys.encodeText("cat\n", ctrl = true))
+        assertEquals("\u001b🙂cat", TerminalKeys.encodeText("🙂cat", alt = true))
+    }
+
     @Test fun plainTextPassesThroughAndEnterIsCarriageReturn() {
         assertEquals("a", TerminalKeys.encodeCodePoint(cp('a'), false, false))
         assertEquals("😀", TerminalKeys.encodeCodePoint(0x1F600, false, false))
