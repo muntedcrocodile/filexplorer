@@ -191,7 +191,10 @@ class RemoteLifetimeTest {
         val t = SshShellTransport("id", null, "fingerprint", { error("Unexpected lookup") }, { creds })
         t.close()
         t.close()
-        assertThrows(FsException::class.java) { t.start(80, 24, { _, _ -> }, {}) }
+        // A cancelled start reports a single exit without connecting.
+        val exits = mutableListOf<Int>()
+        t.start(80, 24, { _, _ -> }, { exits += it })
+        assertEquals(listOf(-1), exits)
     }
 
     @Test fun terminalRefusesAnEditedOrUnboundConnectionBeforeConnecting() {

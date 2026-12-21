@@ -357,7 +357,7 @@ class RemoteFixtureTest {
             s.save(c)
             val closing = CountDownLatch(1)
             val answered = CountDownLatch(1)
-            val t = SshShellTransport(c.id, null, c.fingerprint, s::get) {
+            val t = SshShellTransport(c.id, null, c.fingerprint, s::get, credentials = {
                 // Pause close before the prompt's own cancellation callback. The real
                 // answer can win the future while the terminal is being torn down.
                 checkNotNull(RemoteCancellation.current).onCancel {
@@ -365,9 +365,10 @@ class RemoteFixtureTest {
                     answered.await(5, TimeUnit.SECONDS)
                 }
                 InteractiveCredentials(s)
-            }
+            })
             try {
-                val worker = async(Dispatchers.IO) { runCatching { t.start(80, 24, { _, _ -> }, {}) } }
+                val exits = java.util.concurrent.CopyOnWriteArrayList<Int>()
+                val worker = async(Dispatchers.IO) { runCatching { t.start(80, 24, { _, _ -> }, { exits += it }) } }
                 val prompt = withTimeout(15000) { RemotePrompts.pending.first { it.isNotEmpty() }.single() }
                 assertEquals(trust, prompt is RemotePrompt.TrustHostKey)
                 val closer = async(Dispatchers.IO) { t.close() }
@@ -379,7 +380,9 @@ class RemoteFixtureTest {
                 }
                 withTimeout(5000) {
                     closer.await()
-                    assertTrue(worker.await().isFailure)
+                    // A closed terminal reports one exit and never completes setup.
+                    assertTrue(worker.await().isSuccess)
+                    assertEquals(listOf(-1), exits.toList())
                     RemotePrompts.pending.first { it.isEmpty() }
                 }
                 assertEquals(c.hostKey, s.get(c.id)?.hostKey)

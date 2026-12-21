@@ -7,6 +7,7 @@ import android.os.SystemClock
 import com.termux.terminal.TerminalEmulator
 import com.termux.terminal.TerminalOutput
 import com.termux.terminal.TerminalSessionClient
+import com.termux.terminal.restoreScrollback
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -22,7 +23,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * The same session can be re-attached to a new transport after the previous one exited
  * (shell restart) so the screen, scrollback and any views stay in place.
  */
-class TerminalSession(columns: Int = 80, rows: Int = 24, transcriptRows: Int = DEFAULT_TRANSCRIPT_ROWS) {
+class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptRows: Int = DEFAULT_TRANSCRIPT_ROWS) {
 
     interface Listener {
         /** Emulator content changed; redraw. */
@@ -59,7 +60,10 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, transcriptRows: Int = D
 
     init { TerminalTheme.install() }
 
-    val emulator: TerminalEmulator = TerminalEmulator(
+    var emulator = newEmulator(columns, rows)
+        private set
+
+    private fun newEmulator(columns: Int, rows: Int) = TerminalEmulator(
         terminalOutput, columns.coerceAtLeast(MIN_COLUMNS), rows.coerceAtLeast(MIN_ROWS), transcriptRows,
         object : TerminalSessionClient {},
     )
@@ -72,6 +76,11 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, transcriptRows: Int = D
     /** Starts [newTransport] behind this screen. The previous transport must have exited. */
     fun attach(newTransport: TerminalTransport) {
         check(transport == null) { "a transport is still attached" }
+        if (exitCode != null) {
+            val old = emulator
+            emulator = newEmulator(old.mColumns, old.mRows).also { it.restoreScrollback(old) }
+            if (old.title != null) listeners.forEach { it.onTitleChanged(null) }
+        }
         val queue = OutputQueue()
         transport = newTransport
         output = queue
@@ -161,6 +170,7 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, transcriptRows: Int = D
 
     /** Hangs up the running program, if any. Its exit is still reported to listeners. */
     fun close() {
+        output?.finish() // release any reader blocked on main-thread back-pressure
         transport?.close()
     }
 

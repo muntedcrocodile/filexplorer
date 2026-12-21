@@ -4,6 +4,13 @@ package dev.muntedcrocodile.filexplorer.editor
 import android.content.Context
 import android.graphics.Typeface
 import android.os.Bundle
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import io.github.rosemoe.sora.widget.compositionBounds
+import io.github.rosemoe.sora.widget.pasteConnection
+import java.util.concurrent.CancellationException
+import java.util.concurrent.atomic.AtomicBoolean
 import io.github.rosemoe.sora.lang.EmptyLanguage
 import io.github.rosemoe.sora.lang.Language
 import io.github.rosemoe.sora.lang.analysis.AnalyzeManager
@@ -24,6 +31,33 @@ import io.github.rosemoe.sora.widget.SymbolPairMatch
 import io.github.rosemoe.sora.widget.component.EditorAutoCompletion
 import io.github.rosemoe.sora.widget.schemes.EditorColorScheme
 
+/** Disable a broken grammar for this editor. Cancellation and VM failures must propagate. */
+internal class HighlightSession(
+    private val tokenize: (CharSequence, Int) -> LineTokens,
+    private val warn: (Throwable) -> Unit,
+) {
+    private val failed = AtomicBoolean()
+    private val plain = LineTokens(emptyList(), 0)
+
+    fun line(text: CharSequence, state: Int): LineTokens {
+        if (failed.get()) return plain
+        return try {
+            tokenize(text, state)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: RuntimeException) {
+            disable(e)
+        } catch (e: LinkageError) {
+            disable(e)
+        }
+    }
+
+    private fun disable(e: Throwable): LineTokens {
+        if (failed.compareAndSet(false, true)) warn(e)
+        return plain
+    }
+}
+
 /** Connects the line lexer in [Syntax] to sora-editor's incremental, background highlighter. */
 internal class SyntaxLanguage(private val syntax: Syntax) : Language {
     private val manager = Analyzer(syntax)
@@ -39,14 +73,14 @@ internal class SyntaxLanguage(private val syntax: Syntax) : Language {
     override fun destroy() = manager.destroy()
 
     private class Analyzer(private val syntax: Syntax) : AsyncIncrementalAnalyzeManager<Int, Token>() {
+        private val highlighter = HighlightSession(syntax::tokenize) {
+            android.util.Log.w("FXEditor", "Highlighter disabled: ${it.javaClass.simpleName}")
+        }
+
         override fun getInitialState() = 0
         override fun stateEquals(state: Int?, another: Int?) = state == another
         override fun tokenizeLine(line: CharSequence, state: Int, lineIndex: Int): LineTokenizeResult<Int, Token> {
-            // Highlighting is cosmetic: any failure shows the line unhighlighted instead of crashing.
-            val r = try { syntax.tokenize(line, state) } catch (e: Throwable) {
-                android.util.Log.w("FXEditor", "Highlighter failed: ${e.javaClass.simpleName}")
-                return LineTokenizeResult(state, emptyList())
-            }
+            val r = highlighter.line(line, state)
             return LineTokenizeResult(r.endState, r.tokens)
         }
 
@@ -124,7 +158,34 @@ internal class LedgerScheme : EditorColorScheme(true) {
     }
 }
 
-internal fun createCodeEditor(context: Context): CodeEditor = CodeEditor(context).apply {
+internal open class BudgetCodeEditor(context: Context?) : CodeEditor(context) {
+    private fun budgetConnection(target: InputConnection): BudgetInputConnection? {
+        val content = text as? BoundedContent ?: return null
+        return BudgetInputConnection(target, content, { isEditable && text === content },
+            { cursor.left to cursor.right }, { compositionBounds() })
+    }
+
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? =
+        super.onCreateInputConnection(outAttrs)?.let { budgetConnection(it) }
+
+    // Sora's clipboard action commits through its private connection directly.
+    override fun pasteText(value: CharSequence?) {
+        if (value != null && budgetConnection(pasteConnection() ?: return)?.permitsPaste(value) == true) super.pasteText(value)
+    }
+
+    // Sora's default accessibility action replaces the Content object, bypassing both
+    // the memory budget and the normal unsaved-change event.
+    override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean {
+        if (action != AccessibilityNodeInfo.ACTION_SET_TEXT) return super.performAccessibilityAction(action, arguments)
+        val content = text as? BoundedContent ?: return false
+        if (!isEditable) return false
+        val value = arguments?.getCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE) ?: ""
+        return content.replaceDocument(value)
+    }
+}
+
+internal fun createCodeEditor(context: Context): CodeEditor = BudgetCodeEditor(context).apply {
+    isEditable = false
     colorScheme = LedgerScheme()
     typefaceText = Typeface.MONOSPACE
     typefaceLineNumber = Typeface.MONOSPACE

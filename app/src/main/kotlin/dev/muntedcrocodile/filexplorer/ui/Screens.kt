@@ -242,7 +242,7 @@ fun ViewScreen(modifier: Modifier = Modifier) {
         }
         Text("Larger text files open in a read-only streaming viewer.", color = Fx.muted, fontSize = 10.sp)
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
-            Text("Copies made for other apps: ${Format.size(cacheBytes, current.sizeFormat)}", fontSize = 11.sp, modifier = Modifier.weight(1f))
+            Text("Copies made for other apps: ${Format.size(cacheBytes, current.sizeFormat)}. Copies are protected from clearing for one hour from launch.", fontSize = 11.sp, modifier = Modifier.weight(1f))
             BarButton("Clear") { dev.muntedcrocodile.filexplorer.editor.Opener.clearStagingCache(context); cacheBytes = dev.muntedcrocodile.filexplorer.editor.Opener.stagingCacheSize(context) }
         }
         SectionTitle("About")
