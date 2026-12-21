@@ -267,7 +267,7 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
 internal fun sftpCapabilities(posixRename: Boolean, hardlink: Boolean) = Capabilities(
     write = true, rename = true, chmod = true, chown = true, symlink = true,
     hardlink = hardlink, setModified = true, atomicReplace = posixRename, nativeMove = true,
-    publishNoReplace = posixRename, recoverableReplace = posixRename,
+    emptyOnlyDelete = true, publishNoReplace = posixRename, recoverableReplace = posixRename,
     note = buildList {
         add("SFTP cannot prevent a path changing during open")
         if (posixRename) add("safe publication requires standard RENAME to refuse occupied names")

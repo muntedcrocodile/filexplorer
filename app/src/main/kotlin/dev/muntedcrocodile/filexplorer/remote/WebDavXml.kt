@@ -41,7 +41,7 @@ object WebDavXml {
 
     internal const val MAX_BYTES = 4 * 1024 * 1024
     internal const val MAX_ENTRIES = 10_000
-    private const val MAX_DEPTH = 48
+    internal const val MAX_DEPTH = 48
     private const val MAX_TEXT = 16_384
     private class Limit : IOException("WebDAV listing limit exceeded")
 

@@ -56,6 +56,7 @@ interface ProtocolSession : Closeable {
     fun createFile(path: String)
     /** Deletes a file, link or empty folder. Never recursive. */
     fun delete(path: String)
+    fun delete(path: String, isolationName: String?) = delete(path)
     /** Renames/moves within this connection; refuses to replace an existing target. */
     fun rename(from: String, to: String)
     fun validateComponent(name: String) = validateName(name)

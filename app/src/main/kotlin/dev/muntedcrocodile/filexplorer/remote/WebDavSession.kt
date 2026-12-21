@@ -5,6 +5,7 @@ import dev.muntedcrocodile.filexplorer.fs.Capabilities
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.validateName
 import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
@@ -27,6 +28,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.URI
 import java.security.KeyStore
+import java.security.MessageDigest
 import java.security.cert.CertPathValidatorException
 import java.security.cert.CertificateException
 import java.security.cert.CertificateFactory
@@ -46,7 +48,7 @@ import javax.net.ssl.X509TrustManager
 /** WebDAV over HTTPS. Paths are relative to the connection's server folder ("/" = that folder). */
 class WebDavSession internal constructor(
     private val conn: Connection,
-    client: OkHttpClient,
+    private val client: OkHttpClient,
     private val base: HttpUrl,
     val auth: HttpAuth,
 ) : ProtocolSession {
@@ -66,13 +68,29 @@ class WebDavSession internal constructor(
     // WebDAV methods must never turn into a GET or move to another resource.
     private val http = client.newBuilder().followRedirects(false).followSslRedirects(false)
         .retryOnConnectionFailure(false).eventListener(listener)
+        .authenticator { route, response ->
+            // After a challenge, no second automatic follow-up is safe for a mutation.
+            if (response.request.method.isMutation() && response.priorResponse != null) null
+            else auth.authenticate(route, response)
+        }
+        .addNetworkInterceptor(auth)
         .addNetworkInterceptor { chain ->
             val request = chain.request()
             val response = chain.proceed(request)
-            // OkHttp also retries HTTP 503 with Retry-After: 0 independently of connection retries.
-            if (response.code == 503 && request.method != "GET" && request.method != "PROPFIND") {
-                response.newBuilder().removeHeader("Retry-After").build()
-            } else response
+            if (!request.method.isMutation()) return@addNetworkInterceptor response
+            // Inspect the actual wire request here, after preemptive authentication. OkHttp
+            // can restore the original request (without Authorization) before authenticate().
+            val sent = request.header("Authorization")
+            when {
+                response.code == 503 -> response.newBuilder().removeHeader("Retry-After").build()
+                response.code == 401 && sent != null -> {
+                    val stale = sent.startsWith("Digest ", true) && response.challenges().any {
+                        it.scheme.equals("Digest", true) && it.authParams["stale"].equals("true", true)
+                    }
+                    if (stale) response else response.newBuilder().removeHeader("WWW-Authenticate").build()
+                }
+                else -> response
+            }
         }.build()
     @Volatile private var closed = false
 
@@ -125,8 +143,6 @@ class WebDavSession internal constructor(
                 val auth = HttpAuth(conn.username, pw, base.host, base.port)
                 val http = OkHttpClient.Builder()
                     .sslSocketFactory(ssl.socketFactory, tm)
-                    .authenticator(auth)
-                    .addNetworkInterceptor(auth)
                     .connectTimeout(15, TimeUnit.SECONDS)
                     .readTimeout(60, TimeUnit.SECONDS)
                     .writeTimeout(60, TimeUnit.SECONDS)
@@ -533,10 +549,13 @@ class WebDavSession internal constructor(
     private fun Request.Builder.condition(source: HttpUrl, etag: String) =
         header("If-Match", etag).header("If", "<$source> ([$etag])")
 
-    override fun delete(path: String) {
+    override fun delete(path: String) = delete(path, null)
+
+    override fun delete(path: String, isolationName: String?) {
         if (RemotePaths.normalize(path) == "/") throw FsException(FsError.INVALID, "The server folder itself cannot be deleted")
         val st = stat(path)
-        if (st.type == EntryType.DIRECTORY) deleteCollection(st) else deleteFile(st, st.etag)
+        if (st.type == EntryType.DIRECTORY) deleteCollection(st, isolationName ?: webDavIsolationName(st.name))
+        else deleteFile(st, st.etag)
     }
 
     override fun deleteBackup(path: String, etag: String?) {
@@ -559,7 +578,7 @@ class WebDavSession internal constructor(
     private fun restoreCollection(hidden: String, path: String) {
         // The original session may be aborting. Reuse only its fixed origin, TLS
         // policy and accepted authentication, never its calls or connection pool.
-        val fresh = http.newBuilder().connectionPool(ConnectionPool()).dispatcher(Dispatcher())
+        val fresh = client.newBuilder().connectionPool(ConnectionPool()).dispatcher(Dispatcher())
             .callTimeout(20, TimeUnit.SECONDS).build()
         WebDavSession(conn, fresh, base, auth).use {
             it.restoreBackup(hidden, path, EntryType.DIRECTORY)
@@ -582,11 +601,17 @@ class WebDavSession internal constructor(
      * WebDAV offers no non-recursive collection DELETE, and a private name is not
      * an access control mechanism.
      */
-    private fun deleteCollection(original: RemoteStat) {
+    private fun deleteCollection(original: RemoteStat, isolationName: String) {
         val path = original.path
         val parent = RemotePaths.parent(path) ?: throw FsException(FsError.INVALID, "Cannot delete the server root")
+        validateName(isolationName)
+        val prefix = webDavDeletePrefix(original.name)
+        val suffix = isolationName.removePrefix(prefix)
+        if (!isolationName.startsWith(prefix) || runCatching { UUID.fromString(suffix).toString() }.getOrNull() != suffix) {
+            throw FsException(FsError.INVALID, "Invalid isolation name for $path")
+        }
         requireEmptyCollection(path, path)
-        val hidden = RemotePaths.join(parent, ".${original.name}.filexplorer-delete-${UUID.randomUUID()}")
+        val hidden = RemotePaths.join(parent, isolationName)
         try {
             transfer("MOVE", original, hidden)
         } catch (failure: FsException) {
@@ -672,6 +697,36 @@ class WebDavSession internal constructor(
     /** For tests: hrefs resolve against this. */
     internal fun baseUri(): URI = base.toUri()
 }
+
+private fun String.isMutation() = this != "GET" && this != "PROPFIND" && this != "HEAD" && this != "OPTIONS"
+
+/** Deterministic recovery prefix. Leave space for the UUID within 255 encoded ASCII bytes. */
+internal fun webDavDeletePrefix(original: String): String {
+    validateName(original)
+    val hash = MessageDigest.getInstance("SHA-256").digest(original.toByteArray())
+        .take(6).joinToString("") { "%02x".format(it) }
+    val suffix = ".$hash.filexplorer-delete-"
+    val prefix = StringBuilder(".")
+    var remaining = 255 - 36 - suffix.length - 1
+    var i = 0
+    while (i < original.length) {
+        val cp = original.codePointAt(i)
+        val width = when {
+            cp < 128 && (cp.toChar().isLetterOrDigit() || cp.toChar() in "-._~") -> 1
+            cp < 128 -> 3
+            cp < 2048 -> 6
+            cp < 65536 -> 9
+            else -> 12
+        }
+        if (width > remaining) break
+        remaining -= width
+        prefix.appendCodePoint(cp)
+        i += Character.charCount(cp)
+    }
+    return prefix.toString() + suffix
+}
+
+internal fun webDavIsolationName(original: String) = webDavDeletePrefix(original) + UUID.randomUUID()
 
 internal fun webDavCapabilities() = Capabilities(
     write = true, rename = true, chmod = false, chown = false, symlink = false, hardlink = false,

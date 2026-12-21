@@ -6,6 +6,9 @@ import java.io.OutputStream
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 
+/** Readers exist only during the callback, on the session performing the moves. */
+typealias PublicationVerifier = (location: Location, open: () -> InputStream) -> Unit
+
 enum class EntryType(val glyph: Char) {
     DIRECTORY('d'), FILE('-'), SYMLINK('l'), FIFO('p'), SOCKET('s'), CHAR_DEVICE('c'), BLOCK_DEVICE('b'), OTHER('?')
 }
@@ -77,6 +80,10 @@ data class Capabilities(
     val publishNoReplace: Boolean = false,
     /** Can retain a recoverable backup during replacement. Does not imply atomicity. */
     val recoverableReplace: Boolean = false,
+    /** A new destination may be visible before all staged bytes have been copied. */
+    val publishByCopy: Boolean = false,
+    /** The backend itself refuses to delete a directory containing any children. */
+    val emptyOnlyDelete: Boolean = false,
 )
 
 enum class FsError { NOT_FOUND, ACCESS_DENIED, EXISTS, NOT_EMPTY, NOT_DIRECTORY, IS_DIRECTORY, UNSUPPORTED, INVALID, DISCONNECTED, CANCELLED, AUTH, IO }
@@ -120,11 +127,19 @@ interface FileSystem {
     fun createDirectory(dir: Location, name: String): Location
     fun createFile(dir: Location, name: String): Location
     /**
-     * Requests deletion of a file, link or empty directory only. SAF cannot enforce
-     * emptiness atomically. A provider may recursively delete a child created between
-     * our final complete listing and deleteDocument.
+     * Requests deletion of a file, link or empty directory. When [Capabilities.emptyOnlyDelete]
+     * is false, SAF and WebDAV rely on listings. A recursive delete removes members
+     * hidden from those listings. SAF can also delete a child created after the last
+     * listing. Keep source folders during copy-move on these backends.
      */
     fun delete(location: Location)
+    /** WebDAV callers can journal the exact sibling name before isolating a collection. */
+    fun delete(location: Location, isolationName: String?) = delete(location)
+    /**
+     * Ordinary local rename and native move on FUSE may reserve a destination before
+     * renaming. A writer replacing the reservation after the last check is overwritten.
+     * Use [publishNoReplace] to install a stage.
+     */
     fun rename(location: Location, newName: String): Location
     /** Same-backend move; returns null when this backend cannot move directly (caller copies). */
     fun move(location: Location, newParent: Location, newName: String): Location? = null
@@ -133,10 +148,15 @@ interface FileSystem {
      * Publishes a closed, verified, caller-owned sibling under [newName], consuming [staged]
      * on success. Never replaces an occupied name. Check [Capabilities.publishNoReplace]
      * on the parent first. A provider may have to copy into a newly created document, so
-     * publication need not be atomic. On ambiguous failure reconcile both names before retry.
+     * publication need not be atomic. Journal the final name before calling, especially when
+     * [Capabilities.publishByCopy] is true. On ambiguous failure reconcile both names before retry.
      */
     fun publishNoReplace(staged: Location, newName: String): Location =
         throw FsException(FsError.UNSUPPORTED, "Exclusive publication unavailable")
+
+    /** For a visible copy, record the new identity before writing. Other modes report the completed entry. */
+    fun publishNoReplace(staged: Location, newName: String, onCreated: (Entry) -> Unit): Location =
+        publishNoReplace(staged, newName).also { onCreated(stat(it)) }
 
     /**
      * Publishes a verified sibling in place of the exact [expected] entry approved for
@@ -144,6 +164,12 @@ interface FileSystem {
      * original moves there first and is restored without overwrite if publication fails.
      * A failure can leave the backup or a committed destination. Reconcile all three names,
      * never blindly retry, delete or truncate. This is neither atomic nor proof of durability.
+     *
+     * [verifyOriginal] runs against the moved backup before publication. Throwing
+     * rejects the replacement and attempts the same no-overwrite rollback.
+     * Pass [expectedStage] from verification to reject drift before either move.
+     * [verifyPublished] and [onCommitted] must succeed before backup cleanup.
+     * Use only the supplied openers for verification. Do not retain them.
      *
      * On remote backends this checks all reported metadata at the chosen address
      * (ADR 0012). Use unique random, job-owned staging and backup names. Path-based
@@ -154,6 +180,10 @@ interface FileSystem {
         staged: Location,
         expected: Entry,
         backupName: String = ".fx-backup-${UUID.randomUUID()}",
+        expectedStage: Entry? = null,
+        verifyOriginal: PublicationVerifier? = null,
+        verifyPublished: PublicationVerifier? = null,
+        onCommitted: ((Entry) -> Unit)? = null,
     ): Location = throw FsException(FsError.UNSUPPORTED, "Recoverable replacement unavailable")
 
     fun setModified(location: Location, millis: Long): Boolean = false
@@ -203,8 +233,16 @@ internal class SiblingPublisher(
     private val preflight: (Entry) -> Unit = {},
     private val validateComponent: (String) -> Unit = ::validateName,
     private val moveChangesValidators: Boolean = false,
+    private val install: ((Entry, String) -> Installed)? = null,
+    private val open: (Location) -> InputStream = { error("No verification reader") },
     private val restore: (Location, String, EntryType) -> Unit = { backup, name, _ -> move(stat(backup), name) },
 ) {
+    /** A verified exclusive copy has a new identity. A rename preserves the stage identity. */
+    data class Installed(val location: Location, val copyReceipt: Entry? = null)
+
+    private fun installStage(stage: Entry, name: String) =
+        install?.invoke(stage, name) ?: Installed(move(stage, name))
+
     private fun supported(e: Entry) {
         validateComponent(e.name)
         if (e.type != EntryType.FILE && !(e.type == EntryType.SYMLINK && caps.symlink)) {
@@ -234,10 +272,14 @@ internal class SiblingPublisher(
         val incoming = stat(staged)
         supported(incoming)
         if (incoming.name == name) throw FsException(FsError.EXISTS, "Already exists: $name")
-        return move(incoming, name)
+        return installStage(incoming, name).location
     }
 
-    fun replace(staged: Location, expected: Entry, backupName: String): Location {
+    fun replace(
+        staged: Location, expected: Entry, backupName: String, expectedStage: Entry? = null,
+        verifyOriginal: PublicationVerifier? = null, verifyPublished: PublicationVerifier? = null,
+        onCommitted: ((Entry) -> Unit)? = null,
+    ): Location {
         validateComponent(staged.name)
         validateComponent(backupName)
         if (!caps.publishNoReplace || !caps.recoverableReplace) {
@@ -245,6 +287,7 @@ internal class SiblingPublisher(
         }
         supported(expected)
         val incoming = stat(staged)
+        expectedStage?.let { requireVersion(it, incoming) }
         supported(incoming)
         if (moveChangesValidators && (incoming.size == null || expected.size == null)) {
             throw FsException(FsError.UNSUPPORTED, "Cannot verify moved files without their sizes")
@@ -260,13 +303,14 @@ internal class SiblingPublisher(
             throw FsException(failure.error, "Backup not confirmed. Check ${expected.name} and $backupName", failure)
         }
         val original: Entry
-        val result: Location
+        val installed: Installed
         try {
             original = stat(backup)
             requireVersion(approved, original, moved = true)
             supported(original)
-            requireVersion(incoming, stat(staged))
-            result = move(incoming, expected.name)
+            verifyOriginal?.invoke(backup) { open(backup) }
+            requireVersion(expectedStage ?: incoming, stat(staged))
+            installed = installStage(incoming, expected.name)
         } catch (failure: Throwable) {
             try {
                 // The successful exclusive move is the namespace receipt. In particular,
@@ -278,10 +322,21 @@ internal class SiblingPublisher(
             }
             throw failure
         }
+        val result = installed.location
+        val published: Entry
         try {
-            requireVersion(incoming, stat(result), moved = true)
+            published = stat(result)
+            if (installed.copyReceipt != null) requireVersion(installed.copyReceipt, published)
+            else requireVersion(incoming, published, moved = true)
+            verifyPublished?.invoke(result) { open(result) }
+            if (verifyPublished != null) requireVersion(published, stat(result))
         } catch (failure: Throwable) {
             throw FsException(FsError.IO, "Could not verify ${expected.name}. Check backup $backupName", failure)
+        }
+        try {
+            onCommitted?.invoke(published)
+        } catch (failure: Throwable) {
+            throw FsException(FsError.IO, "Verified ${expected.name}, but completion could not be recorded. Check backup $backupName", failure)
         }
         try {
             requireVersion(original, stat(backup))

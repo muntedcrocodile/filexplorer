@@ -8,6 +8,7 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.PublicationVerifier
 import dev.muntedcrocodile.filexplorer.fs.SiblingPublisher
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import java.io.InputStream
@@ -80,30 +81,38 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
     // a saved connection and a replay could repeat a committed mutation.
     private fun publisher(staged: Location, block: (SiblingPublisher) -> Location): Location {
         val base = remote(staged)
-        val dir = parent(base) ?: throw FsException(FsError.INVALID, "Cannot publish a root")
         return pool.use(base, retry = false) { session ->
-            block(SiblingPublisher(session.capabilities(),
-                stat = { entry(base, session.stat(path(it))) },
-                move = { from, name ->
-                    val target = child(dir, name)
-                    session.publishNoReplace(path(from.location), path(target), from.etag)
-                    target
-                },
-                remove = { session.deleteBackup(path(it.location), it.etag) },
-                preflight = { session.checkPublish(it.type, it.etag) },
-                validateComponent = session::validateComponent,
-                moveChangesValidators = session.moveChangesValidators,
-                restore = { backup, name, type -> session.restoreBackup(path(backup), path(child(dir, name)), type) },
-            ))
+            block(sessionPublisher(base, session))
         }
+    }
+
+    internal fun sessionPublisher(base: Location.Remote, session: ProtocolSession): SiblingPublisher {
+        val dir = parent(base) ?: throw FsException(FsError.INVALID, "Cannot publish a root")
+        return SiblingPublisher(session.capabilities(),
+            stat = { entry(base, session.stat(path(it))) },
+            open = { session.openInput(path(it), 0) },
+            move = { from, name ->
+                val target = child(dir, name)
+                session.publishNoReplace(path(from.location), path(target), from.etag)
+                target
+            },
+            remove = { session.deleteBackup(path(it.location), it.etag) },
+            preflight = { session.checkPublish(it.type, it.etag) },
+            validateComponent = session::validateComponent,
+            moveChangesValidators = session.moveChangesValidators,
+            restore = { backup, name, type -> session.restoreBackup(path(backup), path(child(dir, name)), type) },
+        )
     }
 
     override fun publishNoReplace(staged: Location, newName: String) =
         publisher(staged) { it.publish(staged, newName) }
 
-    override fun replaceRecoverably(staged: Location, expected: Entry, backupName: String): Location {
+    override fun replaceRecoverably(
+        staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
+        verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
+    ): Location {
         if (parent(expected.location) != parent(staged)) throw FsException(FsError.INVALID, "Replacement must be a sibling")
-        return publisher(staged) { it.replace(staged, expected, backupName) }
+        return publisher(staged) { it.replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, onCommitted) }
     }
 
     override fun openAppend(location: Location): OutputStream {
@@ -123,9 +132,11 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
         return target
     }
 
-    override fun delete(location: Location) {
+    override fun delete(location: Location) = delete(location, null)
+
+    override fun delete(location: Location, isolationName: String?) {
         val r = remote(location)
-        pool.use(r, retry = false) { it.delete(path(r)) }
+        pool.use(r, retry = false) { it.delete(path(r), isolationName) }
     }
 
     override fun rename(location: Location, newName: String): Location {
