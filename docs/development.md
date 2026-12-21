@@ -57,7 +57,7 @@ Release builds require the signing variables used by CI (`FILEXPLORER_SIGNING_ST
 manual dispatches. Branch pushes without a PR do not trigger it. A PR update
 cancels the previous PR check. Manual runs have their own group per ref.
 Each push has an independent check run. The publish job uses a shared
-[release queue](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency#queueing-multiple-pending-runs)
+[release queue](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idconcurrency)
 so version checks and releases run one at a time. GitHub allows up to 100
 pending releases in this queue.
 
@@ -97,10 +97,22 @@ See [Install](../README.md#install) for private-repository access.
 ### Gradle dependency verification
 
 Gradle checks artifact and metadata SHA-256 values against
-`gradle/verification-metadata.xml`. Investigate unexpected mismatches before
-changing any pin. After an intentional dependency or plugin change, run
-`./gradlew --write-verification-metadata sha256 help` and repeat for the
-affected tasks with `./gradlew --write-verification-metadata sha256 <tasks>`.
-Include `-PfilexplorerSmoke=true` when resolving the smoke variant. Review
-the diff against the publishers' checksums, remove obsolete entries, commit
-the XML and rerun the affected tasks without the write flag.
+`gradle/verification-metadata.xml`. Each CI job uses strict verification and
+prints the detailed failure in its log. Investigate unexpected mismatches
+before changing a pin.
+
+For an intentional plugin or dependency change, refresh dependencies so
+a warm cache cannot hide parent POMs and imported BOMs needed on a fresh
+runner. Resolve both app configurations.
+
+```bash
+./gradlew --refresh-dependencies --write-verification-metadata sha256 help
+./gradlew --refresh-dependencies --write-verification-metadata sha256 -PfilexplorerSmoke=true help
+```
+
+Some tools resolve dependencies only when specific tasks run. Repeat with
+`./gradlew --refresh-dependencies --write-verification-metadata sha256 <tasks>`
+for the affected tasks, including `-PfilexplorerSmoke=true` for smoke tasks.
+Check new hashes against the publishers' checksums, remove obsolete entries
+and commit the XML. Rerun the affected tasks with
+`--dependency-verification strict` and no write flag.
