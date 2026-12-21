@@ -141,8 +141,9 @@ object ArchiveFileSystem : FileSystem {
         ArchiveReader.open(resolved.file, format, container, password, meter).use { reader ->
             list = reader.members(budget?.maxEntries ?: browseLimit)
         }
-        if (format == ArchiveFormat.SEVEN_Z && password != null) {
+        if (budget == null && format == ArchiveFormat.SEVEN_Z && password != null) {
             // Distinguish "listing needed the password" from "only contents are encrypted".
+            // Only browsing needs this distinction. Extraction retries share a decoder budget.
             headersEncrypted = runCatching { ArchiveReader.open(resolved.file, format, container, null, ArchiveBudget().apply { beforeOpen = resolved.check }).close() }.isFailure
         }
         val index = ArchiveIndex.build(format, list, headersEncrypted, resolved.identity.modified)

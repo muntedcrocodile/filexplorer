@@ -475,6 +475,7 @@ private class TarStreamReader(file: File, format: ArchiveFormat, container: Loca
                             // Commons can consume a GNU sparse map as part of nextEntry.
                             // Reject the PAX marker before it starts building the map.
                             val payload = peek.readNBytes(size.toInt())
+                            if (payload.size != size.toInt()) malformedPax()
                             rejectSparsePax(payload)
                             peek.unread(payload)
                         }
@@ -501,15 +502,23 @@ private class TarStreamReader(file: File, format: ArchiveFormat, container: Loca
         budget.declare(if (e.isSparse) e.realSize else e.size)
     }
 
+    private fun malformedPax(): Nothing = throw FsException(FsError.INVALID, "Malformed PAX record in TAR archive")
+
     private fun rejectSparsePax(payload: ByteArray) {
         val text = String(payload, Charsets.ISO_8859_1) // PAX lengths are in bytes.
         var start = 0
         while (start < text.length) {
             val space = text.indexOf(' ', start)
-            if (space < 0) break
-            val length = text.substring(start, space).toIntOrNull() ?: break
-            if (length <= space - start + 1 || length > text.length - start) break
-            val field = text.substring(space + 1, start + length)
+            if (space <= start) malformedPax()
+            val digits = text.substring(start, space)
+            if (digits.any { it !in '0'..'9' }) malformedPax()
+            val length = digits.toIntOrNull() ?: malformedPax()
+            if (length > text.length - start || length < space - start + 4) malformedPax()
+            val end = start + length
+            if (text[end - 1] != '\n') malformedPax()
+            val field = text.substring(space + 1, end - 1)
+            val equals = field.indexOf('=')
+            if (equals <= 0 || field.take(equals).any { it == '\n' || it == '\u0000' }) malformedPax()
             if (field.startsWith("GNU.sparse.") || field.startsWith("SCHILY.realsize=") ||
                 field.startsWith("SCHILY.filetype=sparse")) {
                 throw FsException(FsError.UNSUPPORTED, "PAX sparse TAR files are not supported")
