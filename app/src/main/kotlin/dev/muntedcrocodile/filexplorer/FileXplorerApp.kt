@@ -36,9 +36,11 @@ class FileXplorerApp : Application() {
     }
 }
 
-/** Register before STARTED, but ask only on a visible Jobs page, once per process. */
+/** Register before STARTED, and check the shared permission gate when Jobs becomes visible. */
 private class JobNotificationPermission : Application.ActivityLifecycleCallbacks {
-    private var asked = false
+    private var checked = false
+
+    private fun guidance() = AppState.show("Notifications are off. Follow progress in Jobs or enable notifications in Settings.")
 
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
         if (activity !is MainActivity) return
@@ -46,14 +48,14 @@ private class JobNotificationPermission : Application.ActivityLifecycleCallbacks
         val launcher = activity.activityResultRegistry.register(
             "file-job-notifications", activity, ActivityResultContracts.RequestPermission()
         ) { granted ->
-            if (!granted) AppState.show("Notifications are off. Follow progress in Jobs or enable notifications in Settings.")
+            if (!granted) guidance()
         }
         activity.lifecycleScope.launch {
             activity.repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 snapshotFlow { AppState.page == Page.JOBS && AppState.overlays.isEmpty() }.collect { visible ->
-                    if (visible && !asked && activity.checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
-                        asked = true
-                        launcher.launch(permission)
+                    if (visible && !checked && activity.checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
+                        checked = true
+                        if (NotificationPermission.claim(activity)) launcher.launch(permission) else guidance()
                     }
                 }
             }

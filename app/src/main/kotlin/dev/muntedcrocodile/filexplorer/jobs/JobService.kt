@@ -22,6 +22,63 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.sample
 import kotlinx.coroutines.launch
 
+/** Main-thread session transitions shared by lifecycle callbacks and the queue controller. */
+internal class JobServiceAdapter<T : Any>(private val teardown: (T) -> Unit) {
+    private var requested: ForegroundSession? = null
+    var running: T? = null
+        private set
+
+    fun start(session: ForegroundSession, launch: () -> Unit) {
+        requested = session
+        try {
+            launch()
+        } catch (e: Exception) {
+            requested = null
+            session.unavailable(REFUSED)
+            throw e
+        }
+    }
+
+    fun promoted(service: T, type: Int) {
+        val session = requested
+        when {
+            session == null -> stop(service) // cancelled while Android was starting the service
+            type and ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC == 0 ->
+                stop(service, "Android did not start the transfer service. Resume to retry.")
+            else -> {
+                running = service
+                session.promoted()
+            }
+        }
+    }
+
+    fun idle(session: ForegroundSession) {
+        if (requested !== session) return
+        requested = null
+        running?.let { stop(it) }
+    }
+
+    fun timeout(service: T) = stop(service, "Android's background transfer limit was reached. Open the app and resume.")
+
+    fun stop(service: T, reason: String? = null) {
+        if (reason != null) requested?.unavailable(reason)
+        requested = null
+        running = null
+        teardown(service)
+    }
+
+    fun destroyed(service: T) {
+        if (running !== service) return
+        running = null
+        requested?.unavailable("Foreground service stopped. Open the app and resume.")
+        requested = null
+    }
+
+    companion object {
+        const val REFUSED = "Android refused foreground work. Open the app and resume."
+    }
+}
+
 /** Keeps the process in the foreground while file jobs run, with a progress notification. */
 class JobService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -35,7 +92,7 @@ class JobService : Service() {
             // Android rate-limits notification updates. The queue handles idle shutdown separately.
             @OptIn(kotlinx.coroutines.FlowPreview::class)
             JobManager.jobs.sample(1000).collectLatest { jobs ->
-                if (running !== this@JobService) return@collectLatest
+                if (adapter.running !== this@JobService) return@collectLatest
                 val active = jobs.filter { it.status == JobStatus.RUNNING || it.status == JobStatus.QUEUED }
                 val first = active.firstOrNull() ?: return@collectLatest
                 val pct = first.bytesTotal?.takeIf { it > 0 }?.let { (first.bytesDone * 100 / it).toInt() }
@@ -52,40 +109,18 @@ class JobService : Service() {
                 NotificationChannel(CHANNEL, "File jobs", NotificationManager.IMPORTANCE_LOW)
             )
             startForeground(ID, build("Preparing file jobs", null), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-            if (!confirmDataSync(requested, foregroundServiceType)) {
-                stopJobs()
-                return START_NOT_STICKY
-            }
+            adapter.promoted(this, foregroundServiceType)
         } catch (e: Exception) {
             Log.w("FXJobs", "Foreground promotion refused: ${e.javaClass.simpleName}")
-            stopJobs("Android refused foreground work. Open the app and resume.")
-            return START_NOT_STICKY
+            adapter.stop(this, JobServiceAdapter.REFUSED)
         }
-        // Even if all jobs were cancelled during start, satisfy Android's promotion contract first.
-        running = this
-        val session = requested
-        if (session == null) stopJobs() else session.promoted()
         return START_NOT_STICKY
     }
 
-    override fun onTimeout(startId: Int, fgsType: Int) {
-        stopJobs("Android's background transfer limit was reached. Open the app and resume.")
-    }
-
-    private fun stopJobs(reason: String? = null) {
-        if (reason != null) requested?.unavailable(reason)
-        requested = null
-        running = null
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
-    }
+    override fun onTimeout(startId: Int, fgsType: Int) = adapter.timeout(this)
 
     override fun onDestroy() {
-        if (running === this) {
-            running = null
-            requested?.unavailable("Foreground service stopped. Open the app and resume.")
-            requested = null
-        }
+        adapter.destroyed(this)
         scope.cancel()
         super.onDestroy()
     }
@@ -107,14 +142,9 @@ class JobService : Service() {
         private const val CHANNEL = "jobs"
         private const val ID = 1001
 
-        // Keep all session transitions on Main alongside Service lifecycle callbacks.
-        private var requested: ForegroundSession? = null
-        private var running: JobService? = null
-
-        internal fun confirmDataSync(session: ForegroundSession?, type: Int): Boolean {
-            if (type and ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC != 0) return true
-            session?.unavailable("Android did not start the transfer service. Pause and resume to retry.", keepQueued = true)
-            return false
+        private val adapter = JobServiceAdapter<JobService> { service ->
+            service.stopForeground(STOP_FOREGROUND_REMOVE)
+            service.stopSelf()
         }
 
         internal fun controller(app: Context) = object : JobForeground {
@@ -122,24 +152,18 @@ class JobService : Service() {
 
             override fun start(session: ForegroundSession) {
                 main.post {
-                    requested = session
                     try {
-                        checkNotNull(app.startForegroundService(Intent(app, JobService::class.java)))
+                        adapter.start(session) {
+                            checkNotNull(app.startForegroundService(Intent(app, JobService::class.java)))
+                        }
                     } catch (e: Exception) {
-                        requested = null
                         Log.w("FXJobs", "Foreground start refused: ${e.javaClass.simpleName}")
-                        session.unavailable("Android refused foreground work. Open the app and resume.")
                     }
                 }
             }
 
             override fun stop(session: ForegroundSession) {
-                main.post {
-                    if (requested === session) {
-                        requested = null
-                        running?.stopJobs()
-                    }
-                }
+                main.post { adapter.idle(session) }
             }
         }
     }
