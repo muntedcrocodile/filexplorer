@@ -104,7 +104,7 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
                 session.publishNoReplace(path(from.location), path(target), from.etag)
                 target
             },
-            remove = { session.deleteBackup(path(it.location), it.etag) },
+            remove = { session.deleteBackup(path(it.location), it) },
             preflight = { session.checkPublish(it.type, it.etag) },
             validateComponent = session::validateComponent,
             moveChangesValidators = session.moveChangesValidators,

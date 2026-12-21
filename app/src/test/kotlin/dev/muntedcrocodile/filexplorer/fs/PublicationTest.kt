@@ -90,6 +90,7 @@ class PublicationTest {
         var afterReserve: () -> Unit = {}
         var beforeRename: () -> Unit = {}
         var afterLink: () -> Unit = {}
+        var beforeStat: (String) -> Unit = {}
         var corrupt = false
         var failCleanup = false
         var openedEntry: (String, Entry) -> Entry = { _, e -> e }
@@ -110,7 +111,10 @@ class PublicationTest {
             }
             return code
         }
-        override fun stat(name: String) = entries[key(name)] ?: throw FsException(FsError.NOT_FOUND, name)
+        override fun stat(name: String): Entry {
+            beforeStat(key(name))
+            return entries[key(name)] ?: throw FsException(FsError.NOT_FOUND, name)
+        }
         override fun fail(path: String, code: Int): Nothing =
             throw FsException(if (code == 17) FsError.EXISTS else FsError.IO, path)
         override fun link(from: String, to: String): Int {
@@ -162,6 +166,36 @@ class PublicationTest {
             if (failCleanup) throw FsException(FsError.IO, "cleanup failed")
             entries.remove(key(name))
             bytes.remove(key(name))
+        }
+    }
+
+    @Test fun localRenameNeverJournalsASubstitutedDestination() {
+        val stage = file("a", 1).copy(size = 3)
+        for (case in listOf("inode", "device", "missing", "unchanged")) {
+            val fs = Moves(stage, code = 0)
+            val replacement = file("b", if (case == "inode") 99 else 1).copy(
+                device = if (case == "device") 88 else 7, size = 3)
+            fs.beforeStat = { name ->
+                if (name == "b") {
+                    assertFalse("a" in fs.entries)
+                    if (case == "missing") fs.entries.remove("b") else fs.entries["b"] = replacement
+                    fs.entries["a"] = file("a", 77)
+                }
+            }
+            var receipt: Entry? = null
+            val publisher = fs.publisher(local, "/dir") { receipt = it }
+            if (case == "unchanged") {
+                assertEquals(at("b"), publisher.publish(stage.location, "b"))
+                assertEquals(replacement, receipt)
+            } else {
+                val error = assertThrows(FsException::class.java) { publisher.publish(stage.location, "b") }
+                assertEquals(FsError.IO, error.error)
+                assertTrue(listOf("Ambiguous publication", "/dir/a", "/dir/b").all { it in error.message!! })
+                assertNull(receipt)
+            }
+            assertEquals(77L, fs.entries["a"]?.inode)
+            assertEquals(if (case == "missing") null else replacement, fs.entries["b"])
+            assertTrue(fs.calls.isEmpty())
         }
     }
 

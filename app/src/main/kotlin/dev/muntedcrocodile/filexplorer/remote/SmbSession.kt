@@ -290,13 +290,26 @@ class SmbSession private constructor(
 
     override fun validateComponent(name: String) = validateSmbName(name)
 
-    override fun deleteBackup(path: String, etag: String?) = run(path) {
-        openFile(path, EnumSet.of(AccessMask.DELETE, AccessMask.FILE_READ_ATTRIBUTES), SMB2CreateDisposition.FILE_OPEN)
-            .use { file ->
-                val info = file.fileInformation
-                requireSmbRegular(smbType(info.basicInformation.fileAttributes, info.standardInformation.isDirectory))
-                file.deleteOnClose()
-            }
+    override fun deleteBackup(path: String, expected: Entry) {
+        deleteFileVersion(path, RemoteStat(path, expected.name, expected.type, size = expected.size,
+            modified = expected.modified, changed = expected.changed, inode = expected.inode,
+            smbWriteTime = expected.smbWriteTime, smbChangeTime = expected.smbChangeTime))
+    }
+
+    /**
+     * SMB reports no validator, so [etag] adds nothing. The regular-file check still runs on
+     * a handle that denies competing writers, renames and deletes until delete-on-close.
+     */
+    override fun deleteBackup(path: String, etag: String?) = deleteFileVersion(path, null)
+
+    private fun deleteFileVersion(path: String, expected: RemoteStat?) = run(path) {
+        deleteSmbBackup(path, expected,
+            open = { access, sharing, options ->
+                share.openFile(smbPath(path), access, null, sharing, SMB2CreateDisposition.FILE_OPEN, options)
+            },
+            stat = { observation(path, it.fileInformation) },
+            markDeleted = { it.deleteOnClose() },
+        )
     }
 
     override fun rename(from: String, to: String) = run(from) {
@@ -324,7 +337,7 @@ class SmbSession private constructor(
             openOutput(temp, append = false).use(write)
             if (original != null && original != stat(path)) throw FsException(FsError.IO, "File changed during save")
         } catch (e: Throwable) {
-            runCatching { deleteBackup(temp, null) }.onFailure { e.addSuppressed(it) }
+            runCatching { deleteFileVersion(temp, stat(temp)) }.onFailure { e.addSuppressed(it) }
             throw e
         }
         run(path) { renameEntry(temp, path, replace = original != null) }
@@ -388,6 +401,35 @@ internal fun checkedSmbDeleteType(expected: Entry?, actual: RemoteStat): EntryTy
         throw FsException(FsError.INVALID, "Cannot confirm the SMB version of ${expected.name}. Source kept.")
     }
     return actual.type
+}
+
+/**
+ * Deny competing writes and renames from the final version check through delete-on-close.
+ * A null [expected] skips only the version comparison, for callers that recorded no version.
+ */
+internal fun <T : AutoCloseable> deleteSmbBackup(
+    path: String,
+    expected: RemoteStat?,
+    open: (Set<AccessMask>, Set<SMB2ShareAccess>, Set<SMB2CreateOptions>) -> T,
+    stat: (T) -> RemoteStat,
+    markDeleted: (T) -> Unit,
+) {
+    expected?.let { requireSmbRegular(it.type) }
+    open(EnumSet.of(AccessMask.DELETE, AccessMask.FILE_READ_ATTRIBUTES),
+        EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ),
+        EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE, SMB2CreateOptions.FILE_OPEN_REPARSE_POINT)).use { handle ->
+        val actual = stat(handle)
+        requireSmbRegular(actual.type)
+        if (expected != null && (expected.size == null || expected.modified == null || expected.size != actual.size ||
+            expected.modified != actual.modified || expected.changed != actual.changed ||
+            expected.inode != actual.inode ||
+            // Compare raw FILETIME ticks when recorded. Milliseconds can hide a rewrite.
+            (expected.smbWriteTime != null && expected.smbWriteTime != actual.smbWriteTime) ||
+            (expected.smbChangeTime != null && expected.smbChangeTime != actual.smbChangeTime))) {
+            throw FsException(FsError.IO, "SMB backup changed or could not be verified: $path")
+        }
+        markDeleted(handle)
+    }
 }
 
 internal fun <T : AutoCloseable> deleteSmbEntry(
