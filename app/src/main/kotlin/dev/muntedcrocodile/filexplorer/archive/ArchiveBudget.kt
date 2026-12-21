@@ -174,7 +174,8 @@ internal class ArchiveBudget(
         var records = tail.u16(end + 10).toLong()
         var size = tail.u32(end + 12)
         var offset = tail.u32(end + 16)
-        if (boundary >= 20 && read(boundary - 20, 4).getInt(0) == 0x07064b50) {
+        val hasZip64 = boundary >= 20 && read(boundary - 20, 4).getInt(0) == 0x07064b50
+        if (hasZip64) {
             val locator = read(boundary - 20, 20)
             requireLimit(locator.u32(4) == 0L && locator.u32(16) == 1L &&
                 locator.getLong(8) == boundary - 20 - 56, "ZIP64 locator")
@@ -191,14 +192,17 @@ internal class ArchiveBudget(
             offset = zip64.getLong(48)
         } else requireLimit(diskRecords == records, "ZIP record count")
         requireLimit(records in 0..maxEntries.toLong(), "number of items")
-        // Both readers must start at the verified first record. Do not infer a stub
-        // length from conflicting coordinates or let a decoder walk a second table.
-        requireLimit(size in 0..minOf(indexBytes, boundary) && offset == boundary - size, "ZIP directory")
-        var pos = offset
+        // Commons adjusts both ZIP32 offsets for a prepended executable. ZIP64 and
+        // zip4j use absolute offsets, so a nonzero adjustment is Commons-only.
+        requireLimit(size in 0..minOf(indexBytes, boundary) && offset in 0..boundary - size, "ZIP directory")
+        val stub = boundary - size - offset
+        requireLimit(!hasZip64 || stub == 0L, "ZIP directory")
+        var pos = offset + stub
         repeat(records.toInt()) {
             entry()
             val header = read(pos, 46)
             requireLimit(header.getInt(0) == 0x02014b50, "ZIP records")
+            requireLimit(stub == 0L || header.u16(8) and 1 == 0, "encrypted ZIP directory")
             val name = header.u16(28)
             val extra = header.u16(30)
             val comment = header.u16(32)
@@ -206,6 +210,8 @@ internal class ArchiveBudget(
             metadata(2048L + 8L * (name + extra + comment))
             path(String(read(pos + 46, name).array(), Charsets.ISO_8859_1))
             var local = header.u32(42)
+            // Only plain ZIP32 offsets are known to take the Commons stub adjustment.
+            requireLimit(stub == 0L || local != 0xffffffffL, "ZIP64 offset")
             if (local == 0xffffffffL) {
                 val extras = read(pos + 46 + name, extra)
                 var i = 0
@@ -220,7 +226,7 @@ internal class ArchiveBudget(
                 }
             }
             requireLimit(local in 0 until offset, "ZIP local offset")
-            val localHeader = read(local, 30)
+            val localHeader = read(local + stub, 30)
             requireLimit(localHeader.getInt(0) == 0x04034b50, "ZIP local header")
             metadata(4L * (localHeader.u16(26) + localHeader.u16(28)))
             pos += 46 + name + extra + comment

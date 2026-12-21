@@ -85,7 +85,7 @@ object ExtractJob : JobKind {
         val fs: FileSystem = FileSystems.of(destination)
         val state = ctx.state
         val dest = ArchiveDestination(destination, ctx)
-        val publication = ArchivePublication(dest, ctx)
+        val publication = ArchivePublication(dest, ctx, maxBytes)
         val receipts = state.optJSONObject("receipts") ?: JSONObject().also { state.put("receipts", it) }
         val dirMeta = state.optJSONObject("dirMeta") ?: JSONObject().also { state.put("dirMeta", it) }
         val hardTargets = state.optJSONObject("hardTargets") ?: JSONObject().also { state.put("hardTargets", it) }
@@ -464,11 +464,15 @@ object ExtractJob : JobKind {
             val targetPath = m.linkTarget?.let { ArchivePaths.safeOrNull(it) }
                 ?: throw Skip(ItemOutcome.SKIPPED, "Unsafe hard link")
             val receipt = receipts.optJSONObject(hardTargets.optString(targetPath)) ?: throw Skip(ItemOutcome.SKIPPED, "Target was not extracted")
+            if (!receipt.has("sha256") || !receipt.has("length")) throw Skip(ItemOutcome.SKIPPED, "Unverified hard link target")
+            if (!publication.canVerifyHardLink(receipt.getLong("length"))) {
+                throw Skip(ItemOutcome.FAILED, "Hard link verification byte limit reached")
+            }
             val targetParent = receipt.getString("parent")
             val targetName = receipt.getString("name")
             fun verify() {
                 val current = dest.existing(targetParent, targetName)
-                if (current == null || current.type != EntryType.FILE || !receipt.has("sha256") || !publication.proves(receipt, current)) {
+                if (current == null || current.type != EntryType.FILE || !publication.proves(receipt, current)) {
                     throw Skip(ItemOutcome.SKIPPED, "Hard link target changed")
                 }
             }

@@ -33,10 +33,36 @@ import org.json.JSONObject
 /** One in-flight sibling per job. A sealed intent and its exact name survive the move until
  * the caller checkpoints the output receipt together with its ordinal or creation result.
  */
-internal class ArchivePublication(private val dest: ArchiveDestination, private val ctx: JobContext) {
+internal class ArchivePublication(
+    private val dest: ArchiveDestination,
+    private val ctx: JobContext,
+    extractionLimit: Long? = null,
+) {
     private val fs = dest.fs
     private val state = ctx.state
     val pending get() = state.optJSONObject("pending")
+
+    // One full output read plus three checks per hard link (target before staging,
+    // target before publication, published bytes). Leave a second pass for recovery.
+    // Creation has a single output and cannot amplify work via archive hard links.
+    private val verificationLimit = extractionLimit?.let { minOf(it, Long.MAX_VALUE / 8) * 8 }
+
+    fun canVerifyHardLink(length: Long): Boolean {
+        val limit = verificationLimit ?: return true
+        val used = state.optLong("verificationBytes")
+        return used in 0..limit / 2 && length in 0..(limit / 2 - used) / 3
+    }
+
+    private fun chargeVerification(length: Long) {
+        val limit = verificationLimit ?: return
+        val used = state.optLong("verificationBytes")
+        if (used !in 0..limit || length !in 0..limit - used) {
+            throw FsException(FsError.INVALID, "Archive verification byte limit reached")
+        }
+        // Reserve before opening, including interrupted reads and receipt checks on restart.
+        state.put("verificationBytes", used + length)
+        ctx.saveState()
+    }
 
     private fun begin(parent: String, name: String, approved: Entry?, ordinal: Int, link: Boolean = false): JSONObject {
         check(pending == null)
@@ -320,10 +346,12 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
     }
 
     private fun matchesBytes(proof: JSONObject, open: () -> InputStream): Boolean {
+        val length = proof.getLong("length")
+        chargeVerification(length)
         val digest = MessageDigest.getInstance("SHA-256")
         open().use { input ->
-            val buf = ByteArray(Transfer.BUFFER)
-            var left = proof.getLong("length")
+            val buf = ByteArray(minOf(length, Transfer.BUFFER.toLong()).toInt())
+            var left = length
             while (left > 0) {
                 val n = input.read(buf, 0, minOf(left, buf.size.toLong()).toInt())
                 if (n <= 0) return false

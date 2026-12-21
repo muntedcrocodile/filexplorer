@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.archive
 
+import android.icu.lang.UCharacter
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import java.text.Normalizer
 
 /** One spelling per component, including implicit parents. Identically spelled duplicate
  * records keep their ordinals. A different wire spelling of the same ZIP name is ambiguous.
@@ -44,10 +46,12 @@ sealed interface MemberPath {
 /** Path rules shared by browsing and extraction, so both treat the same members as unsafe. */
 object ArchivePaths {
     /** Use the same conservative key on case-sensitive and case-insensitive destinations. */
-    internal fun folded(path: String): String = java.text.Normalizer.normalize(
-        java.text.Normalizer.normalize(path, java.text.Normalizer.Form.NFC).uppercase().lowercase(),
-        java.text.Normalizer.Form.NFC,
-    )
+    internal fun folded(path: String): String {
+        val normalized = Normalizer.normalize(path, Normalizer.Form.NFC)
+        // Host unit tests use android.jar stubs. Expand multi-letter folds there too.
+        val key = UCharacter.foldCase(normalized, true) ?: normalized.lowercase().uppercase().lowercase()
+        return Normalizer.normalize(key, Normalizer.Form.NFC)
+    }
 
     fun normalize(raw: String): MemberPath {
         if (raw.contains('\u0000')) return MemberPath.Unsafe("name contains a NUL character")

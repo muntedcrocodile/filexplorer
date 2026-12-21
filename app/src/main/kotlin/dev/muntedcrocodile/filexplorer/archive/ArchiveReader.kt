@@ -170,9 +170,12 @@ private class ZipReader(file: File, container: Location, password: CharArray?, p
             if (encrypted(e) && password == null) null else open(e).use { readSmall(it, MAX_LINK_TARGET) }
         } else null
         val modified = runCatching { e.lastModifiedTime?.toMillis() }.getOrNull() ?: e.time.takeIf { it > 0 }
+        // Mirror ZipArchiveEntry.setName so each decoded component is paired with
+        // its own original bytes, even for DOS archives with backslash separators.
+        val wire = String(e.rawName, Charsets.ISO_8859_1)
         return RawMember(
             ordinal = i, rawName = name(e), type = type,
-            encodedName = String(e.rawName, Charsets.ISO_8859_1),
+            encodedName = if (e.platform == ZipArchiveEntry.PLATFORM_FAT && '/' !in wire) wire.replace('\\', '/') else wire,
             size = if (type == EntryType.DIRECTORY) null else e.size.takeIf { it >= 0 },
             modified = modified, mode = unixMode?.and(0xfff), linkTarget = target, encrypted = encrypted(e),
         )

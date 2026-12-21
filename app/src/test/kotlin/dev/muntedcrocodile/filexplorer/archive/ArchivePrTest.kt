@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.archive
 
+import dev.muntedcrocodile.filexplorer.fs.FileSystem
+import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
@@ -30,6 +33,8 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 class ArchivePrTest {
     private val root = TestEnv.init()
@@ -71,13 +76,53 @@ class ArchivePrTest {
     }
 
     @Test fun ambiguousParentComponentsAreNeverMerged() {
-        for ((a, b) in listOf("Docs" to "docs", "résumé" to "re\u0301sume\u0301")) {
+        for ((a, b) in listOf("Docs" to "docs", "résumé" to "re\u0301sume\u0301", "ß" to "ẞ", "ẞ" to "ss")) {
             TarFixtures.write(tar) {
                 it.file("prefix/$a/one", byteArrayOf(1))
                 it.file("prefix/$b/two", byteArrayOf(2))
             }
             rejectBeforeWriting(tar, "Ambiguous")
         }
+    }
+
+    @Test fun fatBackslashNamesKeepMatchingWireComponents() = runBlocking {
+        // java.util.zip preserves the DOS separators in both stored names.
+        ZipOutputStream(Files.newOutputStream(zip)).use { stream ->
+            for (name in listOf("one", "two")) {
+                stream.putNextEntry(ZipEntry("docs\\$name.txt"))
+                stream.write(name.toByteArray())
+                stream.closeEntry()
+            }
+        }
+        val docs = ArchiveFileSystem.list(archiveRootOf(zip.loc())).entries.single()
+        assertEquals("docs", docs.name)
+        assertEquals(setOf("one.txt", "two.txt"), ArchiveFileSystem.list(docs.location).entries.map { it.name }.toSet())
+        ExtractJob.run(ExtractJob.spec(zip.loc(), null, out.loc(), null, null), FakeJobContext())
+        assertEquals("one", Files.readString(out.resolve("docs/one.txt")))
+        assertEquals("two", Files.readString(out.resolve("docs/two.txt")))
+    }
+
+    @Test fun zip32PrependedStubUsesAdjustedDirectoryAndLocalOffsets() = runBlocking {
+        ZipOutputStream(Files.newOutputStream(zip)).use { stream ->
+            stream.putNextEntry(ZipEntry("file"))
+            stream.write("data".toByteArray())
+            stream.closeEntry()
+        }
+        val stub = "MZ".toByteArray() + ByteArray(126)
+        val bytes = stub + Files.readAllBytes(zip)
+        Files.write(zip, bytes)
+        val file = ArchiveFileSystem.list(archiveRootOf(zip.loc())).entries.single()
+        assertEquals("data", ArchiveFileSystem.openInput(file.location).use { String(it.readBytes()) })
+        ExtractJob.run(ExtractJob.spec(zip.loc(), null, out.loc(), null, null), FakeJobContext())
+        assertEquals("data", Files.readString(out.resolve("file")))
+
+        // A directory that needs zip4j cannot use the Commons-only offset correction.
+        val data = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        val central = stub.size + data.getInt(bytes.size - 6)
+        bytes[central + 8] = (bytes[central + 8].toInt() or 1).toByte()
+        Files.write(zip, bytes)
+        val error = assertThrows(FsException::class.java) { ArchiveBudget().zip(zip.toFile()) }
+        assertTrue(error.message, "encrypted ZIP directory" in error.message.orEmpty())
     }
 
     @Test fun absoluteNamesRejectedBeforeCommonsAppliesExtensions() {
@@ -258,5 +303,40 @@ class ArchivePrTest {
         ExtractJob.run(spec, resumed)
         assertFalse(Files.isSymbolicLink(out.resolve("target")))
         assertTrue(resumed.results.any { it.name == "target" && it.outcome == ItemOutcome.SKIPPED })
+    }
+
+    @Test fun hardLinkReadbacksShareOneBoundAcrossPublicationAndRecovery() = runBlocking {
+        val payload = ByteArray(64 * 1024) { 42 }
+        TarArchiveOutputStream(Files.newOutputStream(tar)).use { stream ->
+            TarFixtures.Builder(stream).file("source", payload)
+            repeat(20) { i ->
+                stream.putArchiveEntry(TarArchiveEntry("link$i", TarConstants.LF_LINK).apply { linkName = "source" })
+                stream.closeArchiveEntry()
+            }
+        }
+        var reads = 0
+        FileSystems.register(object : FileSystem by JavaIoFileSystem {
+            override fun handles(location: Location) = location == out.loc()
+            override fun openInput(location: Location, offset: Long) =
+                JavaIoFileSystem.openInput(location, offset).also { reads++ }
+        })
+        val spec = ExtractJob.spec(tar.loc(), null, out.loc(), null, null, maxBytes = payload.size.toLong())
+        val ctx = FakeJobContext()
+        ExtractJob.run(spec, ctx)
+        assertEquals(4, reads)
+        assertTrue(Files.isSameFile(out.resolve("source"), out.resolve("link0")))
+        assertEquals(setOf("source", "link0"), out.toFile().list()!!.toSet())
+        assertTrue(ctx.results.any { it.name == "link1" && it.outcome == ItemOutcome.FAILED })
+        var journal = ctx.state
+        repeat(2) {
+            val resumed = FakeJobContext(recovered = true, state = JSONObject(journal.toString()))
+            ExtractJob.run(spec, resumed)
+            journal = resumed.state
+        }
+        assertEquals(8, reads)
+        val exhausted = FakeJobContext(recovered = true, state = JSONObject(journal.toString()))
+        val failure = runCatching { ExtractJob.run(spec, exhausted) }.exceptionOrNull()
+        assertEquals(FsError.INVALID, (failure as FsException).error)
+        assertEquals(8, reads)
     }
 }
