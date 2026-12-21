@@ -18,8 +18,18 @@ class PublicationAdapterTest {
         override fun validateComponent(name: String) {
             if (protocol == Protocol.SMB) validateSmbName(name) else super.validateComponent(name)
         }
-        override fun stat(path: String) = RemoteStat(path, path.substringAfterLast('/'), EntryType.FILE,
-            size = files.getValue(path).length.toLong(), modified = if (files[path] == "old") 1L else 2L)
+        override fun stat(path: String): RemoteStat {
+            val entry = RemoteStat(path, path.substringAfterLast('/'), EntryType.FILE,
+                size = files.getValue(path).length.toLong(), modified = if (files[path] == "old") 1L else 2L)
+            if (path != "/published") return entry
+            events += "stat"
+            return when (failAt) {
+                "lost" -> throw FsException(FsError.DISCONNECTED, "connection closed")
+                "wrong" -> entry.copy(path = "/other")
+                "changed" -> entry.copy(size = 99)
+                else -> entry
+            }
+        }
 
         override fun openInput(path: String, offset: Long) = files.getValue(path).byteInputStream()
         override fun rename(from: String, to: String) {
@@ -62,6 +72,39 @@ class PublicationAdapterTest {
         override fun passphrase(c: Connection, retry: Boolean) = error("unexpected reconnect")
         override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) = error("rejected")
         override fun trustNewHostKey(c: Connection, key: TrustedHostKey) = error("unexpected reconnect")
+    }
+
+    @Test fun creationReceiptUsesThePinnedSessionAndFailsClosedOnAmbiguity() {
+        val pool = SessionPool({ error("must use the pinned session") }, noCredentials)
+        try {
+            val fs = RemoteFileSystem(pool)
+            val stage = Location.Remote("sftp", "/stage")
+            val target = stage.copy(path = "/published")
+            for (case in listOf("lost", "wrong", "changed", "ok")) {
+                val session = FakeSession(Protocol.SFTP, case)
+                val publisher = fs.sessionPublisher(stage, session)
+                val result = runCatching {
+                    publisher.publish(stage, "published") { receipt ->
+                        session.events += "receipt"
+                        assertEquals(target, receipt.location)
+                        assertEquals(3L, receipt.size)
+                    }
+                }
+                assertEquals("new", session.files["/published"])
+                assertFalse("/stage" in session.files)
+                if (case == "ok") {
+                    assertEquals(target, result.getOrThrow())
+                    assertEquals(listOf("publish", "stat", "receipt"), session.events)
+                } else {
+                    val error = result.exceptionOrNull() as FsException
+                    assertEquals(FsError.IO, error.error)
+                    assertTrue(listOf("Ambiguous", "stage", "published").all { it in error.message!! })
+                    assertEquals(listOf("publish", "stat"), session.events)
+                }
+            }
+        } finally {
+            pool.shutdown()
+        }
     }
 
     @Test fun sftpAndSmbKeepRecoverableVersionsAcrossEveryPublicationBoundary() {
