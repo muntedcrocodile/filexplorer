@@ -92,7 +92,9 @@ class ArchiveCredentialTest {
         val password = "päss密".toCharArray()
         val ref = ArchivePasswords.remember(password)
         val ctx = FakeJobContext()
-        CreateJob.run(CreateJob.spec(listOf(source.loc()), root.loc(), "created.zip", ArchiveFormat.ZIP, ref), ctx)
+        val spec = CreateJob.spec(listOf(source.loc()), root.loc(), "created.zip", ArchiveFormat.ZIP, ref)
+        CreateJob.run(spec, ctx)
+        CreateJob.onTerminal(spec)
         assertNull(ArchivePasswords.byRef(ref))
         assertFalse(ctx.state.toString().contains(String(password)))
         net.lingala.zip4j.ZipFile(root.resolve("created.zip").toFile(), password).use { zip ->

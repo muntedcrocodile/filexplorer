@@ -53,7 +53,7 @@ object ArchivePasswords {
                 if (!ready.isActive) return
                 tabs.put(key to container, it!!, key)
             }
-            JobManager.resume(id)
+            jobControl.resume(id)
             ready.complete(Unit)
         }
         @Synchronized fun cancel() = ready.cancel()
@@ -61,9 +61,14 @@ object ArchivePasswords {
 
     internal val prompts = MutableStateFlow<List<Prompt>>(emptyList())
 
+    internal class JobControl(val pause: (String) -> Unit, val resume: (String) -> Unit)
+
+    /** Host tests run jobs without the app's queue. */
+    @Volatile internal var jobControl = JobControl({ JobManager.pause(it) }, { JobManager.resume(it) })
+
     internal suspend fun await(ctx: JobContext, container: Location, wrong: Boolean): CharArray {
         val prompt = Prompt(ctx.id, container, wrong)
-        JobManager.pause(ctx.id)
+        jobControl.pause(ctx.id)
         prompts.update { it + prompt }
         try {
             prompt.ready.await()
@@ -83,7 +88,10 @@ object ArchivePasswords {
         return ref
     }
 
-    internal fun byRef(ref: String) = jobs.take(ref)
+    /** Each run borrows a copy. [JobKind.onTerminal] releases the reference, so a job
+     * interrupted by a foreground timeout can still resume within the expiry.
+     */
+    internal fun byRef(ref: String) = jobs.borrow(ref)
     fun forgetRef(ref: String) = jobs.remove(ref)
     fun clearAll() { tabs.clear(); jobs.clear() }
 }
@@ -112,9 +120,6 @@ internal class PasswordCache<K>(private val lifetimeMs: Long = 300_000) {
         remove(key)
         return null
     }
-
-    /** A queued reference transfers ownership to the first running job only. */
-    @Synchronized fun take(key: K) = borrow(key).also { remove(key) }
 
     @Synchronized fun remove(key: K) {
         val value = values.remove(key) ?: return

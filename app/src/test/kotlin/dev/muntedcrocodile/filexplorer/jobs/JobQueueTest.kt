@@ -934,7 +934,8 @@ class JobQueueTest {
             input.toFile().writeText("test content")
             val password = "fixture password".toCharArray()
             val ref = ArchivePasswords.remember(password)
-            val secret = requireNotNull(ArchivePasswords.byRef(ref))
+            // Each lookup is a copy. Release proves the stored reference is gone.
+            assertTrue(password.contentEquals(ArchivePasswords.byRef(ref)))
             val spec = CreateJob.spec(listOf(input.loc()), root.loc(), "encrypted.zip", ArchiveFormat.ZIP, ref)
             val entered = CompletableDeferred<Unit>()
             val unwound = CompletableDeferred<Unit>()
@@ -985,7 +986,6 @@ class JobQueueTest {
                 }
                 released.await()
                 assertEquals(null, ArchivePasswords.byRef(ref))
-                assertTrue(secret.all { it.code == 0 })
             } finally {
                 ArchivePasswords.forgetRef(ref)
                 root.toFile().deleteRecursively()

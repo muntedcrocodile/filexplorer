@@ -157,6 +157,8 @@ object TestEnv {
             FileSystems.register(JavaIoFileSystem)
             FileSystems.register(FakeProviderFileSystem)
             FileSystems.register(ArchiveFileSystem)
+            // No JobQueue runs here. Password prompts pause and resume nothing.
+            ArchivePasswords.jobControl = ArchivePasswords.JobControl({}, {})
         }
         ArchiveStaging.init(root.resolve("staging").toFile())
         return root
