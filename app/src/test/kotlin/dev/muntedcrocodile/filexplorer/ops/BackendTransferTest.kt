@@ -31,6 +31,7 @@ import dev.muntedcrocodile.filexplorer.remote.TrustedHostKey
 import dev.muntedcrocodile.filexplorer.remote.checkedSmbDeleteType
 import dev.muntedcrocodile.filexplorer.remote.deleteSmbEntry
 import dev.muntedcrocodile.filexplorer.remote.WebDavSession
+import dev.muntedcrocodile.filexplorer.remote.WebDavXml
 import dev.muntedcrocodile.filexplorer.remote.webDavIsolationName
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
@@ -368,6 +369,31 @@ class BackendTransferTest {
     @Test fun webDavCollectionUsesTheJournalledNameAndConditionalExclusiveMove() = collectionDelete("\"current\"")
     @Test fun explicitWebDavCollectionDeleteWorksWithoutAnEtag() = collectionDelete(null)
     @Test fun explicitWebDavCollectionDeleteOmitsWeakValidators() = collectionDelete("W/\"weak\"")
+
+    @Test fun missingSelfAndCappedWebDavListingsNeverAuthorizeCollectionDeletion() {
+        val profile = Connection("dav", Protocol.WEBDAV, "Test", "example.invalid")
+        val self = """<response><href>/folder/</href><propstat><prop><resourcetype><collection/></resourcetype>
+            </prop><status>HTTP/1.1 200 OK</status></propstat></response>"""
+        val hidden = webDavIsolationName("folder")
+        val methods = mutableListOf<String>()
+        var body = ""
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            methods.add(request.method)
+            Response.Builder().request(request).protocol(okhttp3.Protocol.HTTP_1_1).message("fixture")
+                .code(207).body(body.toResponseBody()).build()
+        }.build()
+        WebDavSession(profile, client, WebDavSession.baseUrl(profile), HttpAuth("", "", profile.host, 443)).use { dav ->
+            for (response in listOf("", self + "<!--" + "x".repeat(WebDavXml.MAX_BYTES) + "-->")) {
+                body = """<multistatus xmlns="DAV:">$response</multistatus>"""
+                assertFalse(dav.listing("/folder").complete)
+                assertThrows(FsException::class.java) {
+                    dav.deleteObserved("/folder", EntryType.DIRECTORY, null, hidden)
+                }
+            }
+        }
+        assertEquals(List(4) { "PROPFIND" }, methods)
+    }
 
     @Test fun weakCollectionVersionChangeStopsBeforeIsolation() {
         collectionDelete("W/\"current\"", expectedTag = "W/\"old\"")
