@@ -172,6 +172,10 @@ open class WorkspaceStore internal constructor(
     private val tickets = mutableMapOf<String, Ticket>()
     private val lastCwd = mutableMapOf<String, String?>()
     private val pending = mutableMapOf<String, Tab>()
+    private val _pendingTargets = MutableStateFlow<Map<String, Location>>(emptyMap())
+    /** Per tab, the location a navigation is waiting on the shell to confirm. */
+    val pendingTargets = _pendingTargets.asStateFlow()
+    private fun publishPending() { _pendingTargets.value = pending.mapValues { it.value.location } }
     class Reveal(val directory: Location, val target: Location)
     private val _reveals = MutableStateFlow<Map<String, Reveal>>(emptyMap())
     val reveals = _reveals.asStateFlow()
@@ -214,11 +218,27 @@ open class WorkspaceStore internal constructor(
         val id = next.id
         tickets.remove(id)
         pending[id] = next
+        publishPending()
         targets.remove(id)
         if (reveal != null) targets[id] = reveal
         val location = next.location
         if (location is Location.Local && requestShell(id, location.path)) return
         commit(next)
+    }
+
+    /** Stops waiting for the shell; the tab keeps its last confirmed location and history. */
+    @Synchronized
+    fun cancelPending(tabId: String) {
+        if (pending.remove(tabId) == null) return
+        publishPending()
+        targets.remove(tabId)
+    }
+
+    /** Replaces a tab's (unavailable) location with its rebound equivalent without adding history. */
+    @Synchronized
+    fun rebind(tabId: String, location: Location) {
+        val tab = state.value.tab(tabId) ?: return
+        request(tab.copy(location = location))
     }
 
     /** Called on Main with a fresh snapshot, including immediately after requesting cd. */
@@ -229,12 +249,13 @@ open class WorkspaceStore internal constructor(
         val changed = lastCwd.put(id, cwd) != cwd
         val next = pending.remove(id)
         if (next != null) {
-            if (connected && cwd != null && next.location == Location.Local(cwd)) commit(next)
-            else {
-                targets.remove(id)
-                onRejected(id)
-            }
-        } else if (changed && connected && cwd != null && tab.location is Location.Local && tab.location.path != cwd) {
+            publishPending()
+            if (connected && cwd != null && next.location == Location.Local(cwd)) return commit(next)
+            targets.remove(id)
+            onRejected(id)
+        }
+        // The shell may have moved elsewhere while a request was pending (for example a typed cd).
+        if (changed && connected && cwd != null && tab.location is Location.Local && tab.location.path != cwd) {
             commit(tab.copy(location = Location.Local(cwd), back = (tab.back + tab.location).takeLast(50), forward = emptyList()))
         }
     }
@@ -242,7 +263,7 @@ open class WorkspaceStore internal constructor(
     private fun commit(next: Tab) {
         val id = next.id
         tickets.remove(id)
-        pending.remove(id)
+        if (pending.remove(id) != null) publishPending()
         val reveal = targets.remove(id)
         _reveals.value = if (reveal == null) reveals.value - id else reveals.value + (id to Reveal(next.location, reveal))
         onNavigate(id)
@@ -327,7 +348,7 @@ open class WorkspaceStore internal constructor(
             }
         }
         tickets.remove(id)
-        pending.remove(id)
+        if (pending.remove(id) != null) publishPending()
         lastCwd.remove(id)
         targets.remove(id)
         _reveals.value = reveals.value - id

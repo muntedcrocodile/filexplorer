@@ -511,8 +511,9 @@ private fun GoToPathDialog(req: DialogRequest.GoToPath, close: () -> Unit) {
     AlertDialog(onDismissRequest = close, title = { Text("Go to local path", fontSize = 14.sp) },
         text = { OutlinedTextField(path, { path = it }, singleLine = true, label = { Text("Absolute path") }) },
         confirmButton = {
-            TextButton(onClick = { close(); Workspace.navigate(req.tabId, Location.Local(path.trimEnd('/').ifEmpty { "/" })) },
-                enabled = path.startsWith("/")) { Text("Go") }
+            val target = normalizeLocalPath(path)
+            TextButton(onClick = { if (target != null) { close(); Workspace.navigate(req.tabId, Location.Local(target)) } },
+                enabled = target != null) { Text("Go") }
         },
         dismissButton = { TextButton(close) { Text("Cancel") } })
 }

@@ -59,6 +59,33 @@ class RemoteJobBindingTest {
         }
     }
 
+    @Test fun staleRestartKeepsItsConfirmation() = runBlocking {
+        val owner = Executors.newSingleThreadExecutor()
+        val journal = JobJournal(temp.root)
+        val foreground = object : JobForeground {
+            override fun start(session: ForegroundSession) {}
+            override fun stop(session: ForegroundSession) {}
+        }
+        try {
+            val id = java.util.UUID.randomUUID().toString()
+            journal.write(JobRecord(JobSnapshot(id, "ops.delete", "Delete", JobStatus.RUNNING), spec))
+            val queue = JobQueue({ journal }, emptyMap(), foreground, { error("No Android context") }, owner) { false }
+            queue.start()
+            withTimeout(5000) { queue.loaded.first { it } }
+            val note = queue.jobs.value.single().current!!
+            assertTrue(note.startsWith(UNAVAILABLE_REMOTE))
+            assertTrue(note.contains("confirm deletion"))
+            queue.resume(id)
+            owner.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(note, queue.jobs.value.single().current)
+            assertEquals("Choose Resume to confirm deletion after restart.", withoutRemoteNote(note))
+            assertNull(withoutRemoteNote(withRemoteNote(null)))
+        } finally {
+            owner.shutdown()
+            assertTrue(owner.awaitTermination(5, TimeUnit.SECONDS))
+        }
+    }
+
     @Test fun cancelReleasesBlockedRemoteCall() = runBlocking {
         val owner = Executors.newSingleThreadExecutor()
         val entered = CountDownLatch(1)

@@ -52,6 +52,7 @@ import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.jobs.JobStatus
+import dev.muntedcrocodile.filexplorer.jobs.withoutRemoteNote
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.workspace.Field
 import dev.muntedcrocodile.filexplorer.workspace.Format
@@ -126,7 +127,10 @@ private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
             if (j.recovered) add("resumed after restart")
         }
         Text(progress.joinToString(" · "), color = color, fontSize = 10.sp)
-        j.current?.let { Text(it, color = Fx.muted, fontSize = 10.sp, maxLines = 1) }
+        // The unavailable note is dropped once the connection matches again; confirmations stay.
+        (if (stale.isEmpty()) withoutRemoteNote(j.current) else j.current)?.let {
+            Text(it, color = Fx.muted, fontSize = 10.sp, maxLines = if (j.status == JobStatus.PAUSED) 3 else 1)
+        }
         if (!j.status.finished) {
             val frac = j.bytesTotal?.takeIf { it > 0 }?.let { j.bytesDone.toFloat() / it }
                 ?: j.itemsTotal?.takeIf { it > 0 }?.let { j.itemsDone.toFloat() / it }

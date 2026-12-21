@@ -65,6 +65,14 @@ class ShellFlowsTest {
         assertEquals(listOf(shown), effectiveSelection(listOf(shown), setOf(hidden, shown.location)))
     }
 
+    @Test fun goToPathIsNormalisedLogically() {
+        assertEquals("/a/c", normalizeLocalPath("//a/./b/../c/"))
+        assertEquals("/", normalizeLocalPath("/../.."))
+        assertEquals("/", normalizeLocalPath("/"))
+        assertNull(normalizeLocalPath("a/b"))
+        assertNull(normalizeLocalPath("/a\u0000b"))
+    }
+
     @Test fun grantsReleaseOnlyFlagsActuallyHeld() {
         assertEquals(1, grantFlags(true, false))
         assertEquals(3, grantFlags(true, true))

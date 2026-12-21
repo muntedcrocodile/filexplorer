@@ -53,3 +53,15 @@ internal fun backAction(drawer: Boolean, dialog: Boolean, overlay: Boolean, page
     history -> BackAction.HISTORY
     else -> BackAction.EXIT
 }
+
+/** Logical form of an absolute local path ("//", "." and ".." resolved without following links), or null. */
+internal fun normalizeLocalPath(path: String): String? {
+    if (!path.startsWith("/") || '\u0000' in path) return null
+    val parts = ArrayDeque<String>()
+    for (part in path.split('/')) when (part) {
+        "", "." -> Unit
+        ".." -> parts.removeLastOrNull()
+        else -> parts.addLast(part)
+    }
+    return parts.joinToString("/", prefix = "/")
+}

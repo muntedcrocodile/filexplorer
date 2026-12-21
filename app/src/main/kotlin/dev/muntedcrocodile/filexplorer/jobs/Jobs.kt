@@ -84,7 +84,14 @@ data class JobSnapshot(
     val remoteBindings: List<Location.Remote> = emptyList(),
 )
 
-private const val UNAVAILABLE_REMOTE = "Remote location unavailable. Check the connection and create a new plan."
+internal const val UNAVAILABLE_REMOTE = "Remote location unavailable. Check the connection and create a new plan."
+
+/** Puts the unavailable-remote note in front of [current] without losing a restart confirmation. */
+internal fun withRemoteNote(current: String?): String =
+    if (current?.startsWith(UNAVAILABLE_REMOTE) == true) current else listOfNotNull(UNAVAILABLE_REMOTE, current).joinToString(" ")
+
+/** [current] without the unavailable-remote note, for a job whose bindings match again. */
+fun withoutRemoteNote(current: String?): String? = current?.removePrefix(UNAVAILABLE_REMOTE)?.trim()?.ifEmpty { null }
 
 // Include nested archive containers and frozen delete plans. Keep one root per
 // endpoint/account regardless of how many files the job names.
@@ -255,12 +262,12 @@ internal class JobQueue(
             tasks[s.id] = task
             if (s.status.finished) continue
             // Do not rewrite the verified prefix until an explicit Resume or Cancel.
-            val confirmation = when {
-                !task.bindings.all(matches) -> UNAVAILABLE_REMOTE
+            val restart = when {
                 record.recoveryUncertain -> "Recovery uncertain. Check completed work before choosing Resume."
                 s.kind == "ops.delete" -> "Choose Resume to confirm deletion after restart."
                 else -> null
             }
+            val confirmation = if (task.bindings.all(matches)) restart else withRemoteNote(restart)
             val paused = confirmation != null || s.status == JobStatus.PAUSED
             record.snapshot = s.copy(status = if (paused) JobStatus.PAUSED else JobStatus.QUEUED,
                 recovered = false, current = confirmation ?: s.current)
@@ -294,7 +301,7 @@ internal class JobQueue(
         if (task.snapshot.status != JobStatus.PAUSED) return@command
         if (!task.bindings.all(matches)) {
             // No resume acknowledgement and no rewrite of an uncertain recovery prefix.
-            task.record.snapshot = task.snapshot.copy(current = UNAVAILABLE_REMOTE)
+            task.record.snapshot = task.snapshot.copy(current = withRemoteNote(task.snapshot.current))
             return@command
         }
         val status = when {
@@ -399,7 +406,7 @@ internal class JobQueue(
             if (request.revoked) return
             if (slots >= 2) break
             if (!task.bindings.all(matches)) {
-                commit(task, task.snapshot.copy(status = JobStatus.PAUSED, current = UNAVAILABLE_REMOTE))
+                commit(task, task.snapshot.copy(status = JobStatus.PAUSED, current = withRemoteNote(task.snapshot.current)))
                 continue
             }
             val kind = kinds[task.snapshot.kind]

@@ -80,14 +80,17 @@ class WorkspaceStoreTest {
             store.requestShell = { _, _ -> true }
             val id = store.openTab(a)
             fun tab() = store.state.value.tab(id)!!
+            store.shellReport(id, false, "/a", true)
             store.navigate(id, b)
             store.navigate(id, c)
-            store.shellReport(id, true, "/b", true)
+            assertEquals(mapOf(id to c), store.pendingTargets.value)
+            store.shellReport(id, true, "/a", true)
             assertEquals(a, tab().location)
-            store.shellReport(id, false, "/b", true)
-            store.shellReport(id, false, "/b", true)
+            store.shellReport(id, false, "/a", true)
+            store.shellReport(id, false, "/a", true)
             assertEquals(a, tab().location)
             assertTrue(tab().back.isEmpty())
+            assertTrue(store.pendingTargets.value.isEmpty())
             store.navigate(id, c)
             store.shellReport(id, false, "/c", true)
             assertEquals(listOf(a), tab().back)
@@ -100,6 +103,61 @@ class WorkspaceStoreTest {
             assertEquals(listOf(c), tab().forward)
             store.shellReport(id, false, "/b", true)
             assertEquals(b, tab().location)
+        } finally { scope.cancel() }
+    }
+
+    @Test fun cancelKeepsConfirmedLocationAndDropsReveal() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val store = WorkspaceStore(scope) { _, _ -> Listing(emptyList()) }
+            store.requestShell = { _, _ -> true }
+            var rejected = 0
+            store.onRejected = { rejected++ }
+            val id = store.openTab(a)
+            store.shellReport(id, false, "/a", true)
+            store.navigate(id, b, Location.Local("/b/x"))
+            assertNull(store.ticket(id))
+            store.cancelPending(id)
+            assertTrue(store.pendingTargets.value.isEmpty())
+            assertNotNull(store.ticket(id))
+            // A late report for the abandoned request is neither a rejection nor a reveal.
+            store.shellReport(id, false, "/a", true)
+            val tab = store.state.value.tab(id)!!
+            assertEquals(a, tab.location)
+            assertTrue(tab.back.isEmpty())
+            assertEquals(0, rejected)
+            assertTrue(store.reveals.value.isEmpty())
+        } finally { scope.cancel() }
+    }
+
+    @Test fun shellThatMovedElsewhereWhilePendingIsFollowed() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val store = WorkspaceStore(scope) { _, _ -> Listing(emptyList()) }
+            store.requestShell = { _, _ -> true }
+            val id = store.openTab(a)
+            store.navigate(id, b)
+            store.shellReport(id, true, "/c", true)
+            store.shellReport(id, false, "/c", true)
+            val tab = store.state.value.tab(id)!!
+            assertEquals(c, tab.location)
+            assertEquals(listOf(a), tab.back)
+            assertTrue(store.pendingTargets.value.isEmpty())
+        } finally { scope.cancel() }
+    }
+
+    @Test fun rebindReplacesLocationWithoutHistory() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val store = WorkspaceStore(scope) { _, _ -> Listing(emptyList()) }
+            val stale = Location.Remote("old", "/docs", "Server")
+            val fresh = Location.Remote("new", "/docs", "Server")
+            val id = store.openTab(a)
+            store.navigate(id, stale)
+            store.rebind(id, fresh)
+            val tab = store.state.value.tab(id)!!
+            assertEquals(fresh, tab.location)
+            assertEquals(listOf(a), tab.back)
         } finally { scope.cancel() }
     }
 

@@ -6,8 +6,10 @@ import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
-import java.io.FilterInputStream
 import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
+import java.nio.charset.CodingErrorAction
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -84,6 +86,8 @@ object Search {
             if (q.contentRegex) Regex(text, if (q.caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE)).let { r -> { s: String -> r.containsMatchIn(s) } }
             else { s: String -> s.contains(text, ignoreCase = !q.caseSensitive) }
         }
+        // A literal can straddle two windows of a long line; a regex is only tested on whole lines.
+        val overlap = q.content?.takeUnless { q.contentRegex }?.let { it.length - 1 }
         val fs = FileSystems.of(q.root)
         var visited = 0
         var matches = 0
@@ -106,7 +110,7 @@ object Search {
                 if (!match(e.name) || !passesFilters(e, q)) continue
                 if (contentMatcher != null) {
                     if (e.type != EntryType.FILE) continue
-                    val (hit, read) = try { grep(fs.openInput(e.location), contentMatcher, q.contentByteLimit) } catch (x: FsException) {
+                    val (hit, read) = try { grep(fs.openInput(e.location), contentMatcher, q.contentByteLimit, overlap) } catch (x: FsException) {
                         emit(SearchEvent.Problem(e.location, x.userMessage)); continue
                     }
                     bytesRead += read
@@ -136,39 +140,76 @@ object Search {
         return true
     }
 
-    /** Returns the first matching line (trimmed to 200 chars) and bytes read. Binary files (NUL bytes) never match. */
-    internal fun grep(input: InputStream, matcher: (String) -> Boolean, limit: Long): Pair<String?, Long> {
-        var read = 0L
-        var binary = false
-        // Limit bytes before decoding. InputStreamReader owns incomplete UTF-8 sequences,
-        // including the final truncated sequence when the byte budget runs out.
-        val bounded = object : FilterInputStream(input) {
-            override fun read(): Int {
-                if (read >= limit) return -1
-                return super.read().also {
-                    if (it >= 0) read++
-                    if (it == 0) binary = true
-                }
+    /** Longest line or window held in memory while matching content. */
+    internal const val LINE_CAP = 16_384
+
+    /**
+     * Returns the first matching line (trimmed to 200 chars) and bytes read. Binary files (a NUL byte
+     * in a chunk before any match) never match. Lines longer than [LINE_CAP] are tested in windows
+     * that share [overlap] chars when [overlap] is set (literal text); otherwise (regex) only whole
+     * lines within the cap are tested, so anchors keep their meaning.
+     */
+    internal fun grep(input: InputStream, matcher: (String) -> Boolean, limit: Long, overlap: Int? = null): Pair<String?, Long> {
+        input.use { stream ->
+            val decoder = Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPLACE).onUnmappableCharacter(CodingErrorAction.REPLACE)
+            // Undecoded bytes (an incomplete UTF-8 sequence) stay in [bytes] for the next read.
+            val bytes = ByteBuffer.allocate(64 * 1024)
+            val chars = CharBuffer.allocate(64 * 1024)
+            val line = StringBuilder()
+            val keep = overlap?.coerceIn(0, LINE_CAP - 1)
+            var skipping = false
+            var read = 0L
+
+            fun test(text: CharSequence): String? {
+                val s = text.toString().removeSuffix("\r")
+                return if (matcher(s)) s.trim().take(200) else null
             }
 
-            override fun read(b: ByteArray, off: Int, len: Int): Int {
-                if (read >= limit) return -1
-                return super.read(b, off, minOf(len.toLong(), limit - read).toInt()).also { count ->
-                    if (count > 0) {
-                        read += count
-                        for (i in off until off + count) if (b[i] == 0.toByte()) binary = true
+            fun feed(): String? {
+                chars.flip()
+                while (chars.hasRemaining()) {
+                    val c = chars.get()
+                    if (c == '\n') {
+                        if (!skipping) test(line)?.let { return it }
+                        line.setLength(0)
+                        skipping = false
+                        continue
+                    }
+                    if (skipping) continue
+                    line.append(c)
+                    if (line.length >= LINE_CAP) {
+                        if (keep == null) {
+                            line.setLength(0)
+                            skipping = true
+                        } else {
+                            test(line)?.let { return it }
+                            line.delete(0, line.length - keep)
+                        }
                     }
                 }
+                chars.clear()
+                return null
             }
-        }
-        bounded.reader(Charsets.UTF_8).buffered().use { reader ->
-            // Match complete logical lines, bounded by the per-file budget (8 MiB).
-            // Arbitrary regexes, including anchors, cannot use a fixed overlap window.
-            while (true) {
-                val line = reader.readLine() ?: return null to read
-                if (binary) return null to read
-                if (matcher(line)) return line.trim().take(200) to read
+
+            while (read < limit) {
+                val start = bytes.position()
+                val n = stream.read(bytes.array(), start, minOf(bytes.remaining().toLong(), limit - read).toInt())
+                if (n < 0) break
+                for (k in start until start + n) if (bytes.array()[k] == 0.toByte()) return null to read + n
+                read += n
+                bytes.position(start + n)
+                bytes.flip()
+                decoder.decode(bytes, chars, false)
+                bytes.compact()
+                feed()?.let { return it to read }
             }
+            bytes.flip()
+            decoder.decode(bytes, chars, true)
+            decoder.flush(chars)
+            feed()?.let { return it to read }
+            if (!skipping && line.isNotEmpty()) test(line)?.let { return it to read }
+            return null to read
         }
     }
 }

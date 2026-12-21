@@ -97,7 +97,7 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
         }
         Column(modifier.padding(8.dp)) {
             Text(tab.location.display, color = Fx.muted, fontSize = 11.sp)
-            RebindLocation(tab.location) { Workspace.navigate(tabId, it) }
+            RebindLocation(tab.location) { Workspace.rebind(tabId, it) }
             if (tab.back.isNotEmpty()) BarButton("Back") { Workspace.back(tabId) }
             BarButton("Locations…") { AppState.push(Overlay.Locations(tabId)) }
         }
@@ -108,21 +108,27 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
     val context = LocalContext.current
     val path = pathInfo(tab.location)
     val reveals by Workspace.reveals.collectAsState()
+    val pendingTargets by Workspace.pendingTargets.collectAsState()
     val reveal = reveals[tabId]?.takeIf { it.directory == tab.location }
     val entries = dir?.entries
-    val sorted by key(tabId, tab.location, dir?.contentId, settings.showHidden) {
-        produceState<List<Entry>?>(null, settings.sortKey, settings.ascending, settings.grouping) {
-            if (entries != null && (entries.isNotEmpty() || dir?.loading == false)) {
-                value = withContext(Dispatchers.Default) { Sorting.sort(entries, settings) }
-            }
+    // Keep the previous sorted list on screen while a refresh or re-sort runs; only another
+    // tab or location starts from an empty list.
+    val owner = tabId to tab.location
+    val sortedFor by produceState<Pair<Pair<String, Location>, List<Entry>>?>(null, owner, dir?.contentId,
+        settings.showHidden, settings.sortKey, settings.ascending, settings.grouping) {
+        if (value?.first != owner) value = null
+        if (entries != null && (entries.isNotEmpty() || dir?.loading == false)) {
+            value = owner to withContext(Dispatchers.Default) { Sorting.sort(entries, settings) }
         }
     }
+    val sorted = sortedFor?.takeIf { it.first == owner }?.second
     val visible = sorted.orEmpty()
     val raw = AppState.selected(tabId)
     val selected = remember(visible, raw) { effectiveSelection(visible, raw) }
     val selection = remember(selected) { selected.mapTo(mutableSetOf()) { it.location } }
     LaunchedEffect(selection, raw, sorted, dir?.loading) {
-        if (sorted != null && dir?.loading == false && raw != selection && AppState.selected(tabId) == raw) {
+        // An error listing proves nothing about which entries exist; keep the selection.
+        if (sorted != null && dir?.loading == false && dir.error == null && raw != selection && AppState.selected(tabId) == raw) {
             AppState.selection[tabId] = selection
         }
     }
@@ -130,6 +136,10 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
 
     Column(modifier.background(Fx.bg)) {
         PathBar(tabId, tab.location, ws.bookmarks.any { it.location == tab.location }, tab.back.isNotEmpty(), tab.forward.isNotEmpty(), path.crumbs, ::selectAll)
+        val waiting = pendingTargets[tabId]
+        if (waiting != null) Banner("Waiting for the shell prompt to open ${visibleName(waiting.name.ifEmpty { waiting.display })}", "Cancel") {
+            Workspace.cancelPending(tabId)
+        }
         if (tab.location is Location.Local && !Environment.isExternalStorageManager() &&
             (tab.location.path.startsWith("/storage/") || tab.location.path.startsWith("/sdcard"))) {
             Banner("All-files access is off: shared storage listings may be incomplete.", "Grant") { Permissions.requestAllFiles(context) }
@@ -143,7 +153,10 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
             onDispose { AppState.saveScroll(tabId, tab.location, listState) }
         }
         LaunchedEffect(tabId, tab.location, reveal, visible, dir?.loading) {
-            if (reveal != null && dir?.loading == false && dir.error == null) {
+            if (reveal != null && dir?.loading == false && dir.error != null) {
+                // The listing failed; the match cannot be shown, so do not reveal it later.
+                Workspace.consumedReveal(tabId, reveal)
+            } else if (reveal != null && dir?.loading == false) {
                 val index = visible.indexOfFirst { it.location == reveal.target }
                 if (index >= 0) {
                     listState.scrollToItem(index + 1) // parent row
@@ -329,7 +342,11 @@ private fun SortHeader(tabId: String, s: ViewSettings) {
 private fun ParentRow(tabId: String, location: Location, path: PathInfo) {
     val parent = path.crumbs.getOrNull(path.crumbs.lastIndex - 1)?.first
     if (path.status != null) {
-        Text(path.status, color = Fx.muted, fontSize = 10.sp, modifier = Modifier.padding(6.dp))
+        // Same height as the parent row it stands in for, so the list does not jump.
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            Text(path.status, color = Fx.muted, fontSize = 10.sp)
+        }
         return
     }
     if (parent != null) {
