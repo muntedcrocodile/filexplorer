@@ -13,11 +13,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
@@ -27,17 +30,24 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.muntedcrocodile.filexplorer.editor.EditorSettings
+import dev.muntedcrocodile.filexplorer.editor.Opener
+import dev.muntedcrocodile.filexplorer.jobs.CancelStatus
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
@@ -50,6 +60,9 @@ import dev.muntedcrocodile.filexplorer.workspace.SortKey
 import dev.muntedcrocodile.filexplorer.workspace.Strftime
 import dev.muntedcrocodile.filexplorer.workspace.ViewSettings
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun SectionTitle(text: String) {
@@ -61,14 +74,16 @@ fun SectionTitle(text: String) {
 
 @Composable
 fun JobsScreen(modifier: Modifier = Modifier) {
+    val loaded by JobManager.loaded.collectAsState()
     val jobs by JobManager.jobs.collectAsState()
-    var expanded by remember { mutableStateOf<String?>(null) }
+    var expanded by rememberSaveable { mutableStateOf<String?>(null) }
     Column(modifier.fillMaxSize().background(Fx.bg)) {
         Row(Modifier.fillMaxWidth().background(Fx.panel).padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("Jobs", color = Fx.fg, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
             BarButton("Clear finished", enabled = jobs.any { it.status.finished }) { JobManager.clearFinished() }
         }
-        if (jobs.isEmpty()) Text("No jobs yet. Copy, move, delete, checksum and archive operations appear here with their results.",
+        if (!loaded) Text("Loading jobs…", color = Fx.muted, fontSize = 11.sp, modifier = Modifier.padding(12.dp))
+        else if (jobs.isEmpty()) Text("No jobs yet. Copy, move, delete, checksum and archive operations appear here with their results.",
             color = Fx.muted, fontSize = 11.sp, modifier = Modifier.padding(12.dp))
         LazyColumn(Modifier.weight(1f)) {
             items(jobs, key = { it.id }) { j -> JobRow(j, expanded == j.id) { expanded = if (expanded == j.id) null else j.id } }
@@ -78,7 +93,8 @@ fun JobsScreen(modifier: Modifier = Modifier) {
 
 @Composable
 private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
-    val s = Workspace.state.value.defaults
+    val s = Workspace.state.collectAsState().value.defaults
+    val cancelling = AppState.cancellations[j.id]?.collectAsState()?.value == CancelStatus.CANCELLING
     val color = when (j.status) {
         JobStatus.FAILED -> Fx.danger
         JobStatus.COMPLETED_WITH_ISSUES, JobStatus.WAITING, JobStatus.PAUSED -> Fx.warn
@@ -89,7 +105,7 @@ private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
     val skipped = j.results.count { it.outcome == ItemOutcome.SKIPPED }
     Column(Modifier.fillMaxWidth().clickable(onClick = toggle).padding(horizontal = 8.dp, vertical = 6.dp)) {
         Text(j.title, color = Fx.fg, fontSize = 12.sp)
-        val statusText = when (j.status) {
+        val statusText = if (cancelling) "Cancelling…" else when (j.status) {
             JobStatus.QUEUED -> "Queued"; JobStatus.RUNNING -> "Running"; JobStatus.PAUSED -> "Paused"
             JobStatus.WAITING -> "Waiting for your choice"; JobStatus.COMPLETED -> "Completed"
             JobStatus.COMPLETED_WITH_ISSUES -> "Completed with problems"; JobStatus.FAILED -> "Failed"; JobStatus.CANCELLED -> "Cancelled"
@@ -109,9 +125,9 @@ private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
                 ?: j.itemsTotal?.takeIf { it > 0 }?.let { j.itemsDone.toFloat() / it }
             if (frac != null) LinearProgressIndicator(progress = { frac.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp), color = Fx.accent, trackColor = Fx.panel2)
             else LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 3.dp), color = Fx.accent, trackColor = Fx.panel2)
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (!cancelling) Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (j.status == JobStatus.PAUSED) BarButton("Resume") { JobManager.resume(j.id) } else BarButton("Pause") { JobManager.pause(j.id) }
-                BarButton("Cancel", Fx.danger) { JobManager.cancel(j.id) }
+                BarButton("Cancel", Fx.danger) { AppState.cancelJob(j.id) }
             }
         } else {
             j.error?.let { Text(it, color = Fx.danger, fontSize = 10.sp) }
@@ -142,37 +158,31 @@ private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
 fun ViewScreen(modifier: Modifier = Modifier) {
     val ws by Workspace.state.collectAsState()
     val tab = ws.activeTab
-    var tabOnly by remember { mutableStateOf(tab?.overrides?.isEmpty == false) }
+    var tabOnly by rememberSaveable(tab?.id) { mutableStateOf(tab?.overrides?.isEmpty == false) }
     val current: ViewSettings = if (tabOnly && tab != null) ws.settingsFor(tab) else ws.defaults
     fun apply(next: ViewSettings) { if (tabOnly && tab != null) Workspace.setTabSettings(tab.id, next) else Workspace.setDefaults(next) }
-    var format by remember(current.timeFormat) { mutableStateOf(current.timeFormat) }
+    var format by rememberSaveable(tab?.id, tabOnly, current.timeFormat) { mutableStateOf(current.timeFormat) }
     val formatError = Strftime.validate(format)
-    var presetName by remember { mutableStateOf("") }
+    var presetName by rememberSaveable { mutableStateOf("") }
     val context = LocalContext.current
     Column(modifier.fillMaxSize().background(Fx.bg).verticalScroll(rememberScrollState()).padding(10.dp)) {
         Text("View", color = Fx.fg, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Switch(tabOnly, { tabOnly = it }, colors = SwitchDefaults.colors(checkedTrackColor = Fx.accent))
+        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(tabOnly, role = Role.Switch) { tabOnly = it },
+            verticalAlignment = Alignment.CenterVertically) {
+            Switch(tabOnly, null, colors = SwitchDefaults.colors(checkedTrackColor = Fx.accent))
             Spacer(Modifier.width(8.dp))
-            Text(if (tabOnly) "Editing this tab only (${tab?.location?.name ?: ""})" else "Editing defaults for all tabs", fontSize = 11.sp)
-        }
-        if (tab != null && !tab.overrides.isEmpty) Row(Modifier.padding(vertical = 2.dp)) {
-            Text("This tab overrides the defaults.", color = Fx.warn, fontSize = 10.sp, modifier = Modifier.weight(1f))
-            BarButton("Reset tab to defaults") { Workspace.resetOverrides(tab.id); tabOnly = false }
+            Text(if (tabOnly) "Editing this tab only (${tab?.location?.name ?: ""})" else "Editing defaults for all tabs", fontSize = 11.sp, maxLines = 1)
         }
 
         SectionTitle("Sizes")
         SizeFormat.entries.forEach { f ->
-            Row(Modifier.clickable { apply(current.copy(sizeFormat = f)) }, verticalAlignment = Alignment.CenterVertically) {
-                RadioButton(current.sizeFormat == f, { apply(current.copy(sizeFormat = f)) })
-                Text("${f.label} — e.g. ${Format.size(1_500_000, f)}", fontSize = 11.sp)
-            }
+            ViewChoice("${f.label} — e.g. ${Format.size(1_500_000, f)}", current.sizeFormat == f) { apply(current.copy(sizeFormat = f)) }
         }
 
         SectionTitle("Time")
         Row(verticalAlignment = Alignment.CenterVertically) {
-            RadioButton(!current.utc, { apply(current.copy(utc = false)) }); Text("Local time", fontSize = 11.sp)
-            RadioButton(current.utc, { apply(current.copy(utc = true)) }); Text("UTC", fontSize = 11.sp)
+            ViewChoice("Local time", !current.utc) { apply(current.copy(utc = false)) }
+            ViewChoice("UTC", current.utc) { apply(current.copy(utc = true)) }
         }
         OutlinedTextField(format, { format = it }, singleLine = true, label = { Text("strftime format") }, isError = formatError != null,
             supportingText = { Text(formatError ?: "Sample: " + Strftime.format(System.currentTimeMillis(), format, current.utc), fontSize = 10.sp) },
@@ -198,21 +208,16 @@ fun ViewScreen(modifier: Modifier = Modifier) {
             }
         }
         Grouping.entries.forEach { g ->
-            Row(Modifier.clickable { apply(current.copy(grouping = g)) }, verticalAlignment = Alignment.CenterVertically) {
-                RadioButton(current.grouping == g, { apply(current.copy(grouping = g)) }); Text(g.label, fontSize = 11.sp)
-            }
+            ViewChoice(g.label, current.grouping == g) { apply(current.copy(grouping = g)) }
         }
 
         SectionTitle("Listing")
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Checkbox(current.showHidden, { apply(current.copy(showHidden = it)) }); Text("Show hidden entries (names starting with .)", fontSize = 11.sp)
-        }
+        ViewCheck("Show hidden entries (names starting with .)", current.showHidden) { apply(current.copy(showHidden = it)) }
         Text("Fields on each row (name and address are always shown)", color = Fx.muted, fontSize = 10.sp)
         FlowRow {
             Field.entries.forEach { f ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(f in current.fields, { on -> apply(current.copy(fields = if (on) current.fields + f else current.fields - f)) })
-                    Text(f.label, fontSize = 11.sp)
+                ViewCheck(f.label, f in current.fields) { on ->
+                    apply(current.copy(fields = if (on) current.fields + f else current.fields - f))
                 }
             }
         }
@@ -230,23 +235,62 @@ fun ViewScreen(modifier: Modifier = Modifier) {
             OutlinedTextField(presetName, { presetName = it }, singleLine = true, label = { Text("New preset name") }, modifier = Modifier.weight(1f))
             BarButton("Save current", enabled = presetName.isNotBlank()) { Workspace.savePreset(presetName.trim(), current); presetName = "" }
         }
+        if (tab != null && !tab.overrides.isEmpty) Row(Modifier.padding(vertical = 2.dp)) {
+            Text("This tab overrides the defaults.", color = Fx.warn, fontSize = 10.sp, modifier = Modifier.weight(1f))
+            BarButton("Reset tab to defaults") { Workspace.resetOverrides(tab.id); tabOnly = false }
+        }
         SectionTitle("Editor & cache")
-        var cacheBytes by remember { mutableStateOf(dev.muntedcrocodile.filexplorer.editor.Opener.stagingCacheSize(context)) }
-        var limitMiB by remember { mutableStateOf((dev.muntedcrocodile.filexplorer.editor.EditorSettings.editLimit(context) shr 20).toString()) }
+        val scope = rememberCoroutineScope()
+        var cacheBytes by remember { mutableStateOf<Long?>(null) }
+        suspend fun refreshCache(clear: Boolean) {
+            cacheBytes = null
+            cacheBytes = withContext(Dispatchers.IO) {
+                if (clear) Opener.clearStagingCache(context)
+                Opener.stagingCacheSize(context)
+            }
+        }
+        LaunchedEffect(Unit) { refreshCache(false) }
+        var limitMiB by rememberSaveable { mutableStateOf<String?>(null) }
+        LaunchedEffect(Unit) {
+            if (limitMiB == null) limitMiB = withContext(Dispatchers.IO) { (EditorSettings.editLimit(context) shr 20).toString() }
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(limitMiB, { limitMiB = it.filter(Char::isDigit) }, singleLine = true, label = { Text("Edit limit (MiB)") }, modifier = Modifier.weight(1f))
-            BarButton("Apply", enabled = limitMiB.toLongOrNull() != null) {
-                dev.muntedcrocodile.filexplorer.editor.EditorSettings.setEditLimit(context, limitMiB.toLong() shl 20)
-                limitMiB = (dev.muntedcrocodile.filexplorer.editor.EditorSettings.editLimit(context) shr 20).toString()
+            OutlinedTextField(limitMiB.orEmpty(), { limitMiB = it.filter(Char::isDigit) }, enabled = limitMiB != null, singleLine = true, label = { Text("Edit limit (MiB)") }, modifier = Modifier.weight(1f))
+            val limit = limitMiB?.toLongOrNull()
+            BarButton("Apply", enabled = limit != null) {
+                if (limit != null) scope.launch {
+                    limitMiB = withContext(Dispatchers.IO) {
+                        EditorSettings.setEditLimit(context, limit.coerceAtMost(EditorSettings.MAX_EDIT_LIMIT shr 20) shl 20)
+                        (EditorSettings.editLimit(context) shr 20).toString()
+                    }
+                }
             }
         }
         Text("Larger text files open in a read-only streaming viewer.", color = Fx.muted, fontSize = 10.sp)
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
-            Text("Copies made for other apps: ${Format.size(cacheBytes, current.sizeFormat)}", fontSize = 11.sp, modifier = Modifier.weight(1f))
-            BarButton("Clear") { dev.muntedcrocodile.filexplorer.editor.Opener.clearStagingCache(context); cacheBytes = dev.muntedcrocodile.filexplorer.editor.Opener.stagingCacheSize(context) }
+            Text("Copies made for other apps: " + (cacheBytes?.let { Format.size(it, current.sizeFormat) } ?: "Checking…"), fontSize = 11.sp, modifier = Modifier.weight(1f))
+            BarButton("Clear", enabled = cacheBytes != null) { scope.launch { refreshCache(true) } }
         }
         SectionTitle("About")
         BarButton("About & licences") { AppState.push(Overlay.About) }
         Spacer(Modifier.padding(20.dp))
+    }
+}
+
+@Composable
+private fun ViewCheck(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(Modifier.heightIn(min = 48.dp).toggleable(checked, role = Role.Checkbox, onValueChange = onChange),
+        verticalAlignment = Alignment.CenterVertically) {
+        Checkbox(checked, null, modifier = Modifier.padding(horizontal = 12.dp))
+        Text(label, fontSize = 11.sp)
+    }
+}
+
+@Composable
+private fun ViewChoice(label: String, selected: Boolean, onClick: () -> Unit) {
+    Row(Modifier.heightIn(min = 48.dp).selectable(selected, role = Role.RadioButton, onClick = onClick),
+        verticalAlignment = Alignment.CenterVertically) {
+        RadioButton(selected, null, modifier = Modifier.padding(horizontal = 12.dp))
+        Text(label, fontSize = 11.sp)
     }
 }

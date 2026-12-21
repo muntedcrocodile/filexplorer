@@ -26,10 +26,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -52,6 +55,7 @@ import dev.muntedcrocodile.filexplorer.workspace.Format
 import dev.muntedcrocodile.filexplorer.workspace.SizeFormat
 import dev.muntedcrocodile.filexplorer.workspace.Strftime
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
+import dev.muntedcrocodile.filexplorer.workspace.WorkspaceState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -75,7 +79,7 @@ fun quick(scope: kotlinx.coroutines.CoroutineScope, refresh: Location?, success:
 @Composable
 fun DialogHost() {
     val req = AppState.dialog ?: return
-    val close = { AppState.dialog = null }
+    val close = { if (AppState.dialog === req) AppState.dialog = null }
     when (req) {
         is DialogRequest.Details -> DetailsDialog(req, close)
         is DialogRequest.Create -> CreateDialog(req, close)
@@ -100,7 +104,7 @@ fun DialogHost() {
 private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
     val context = LocalContext.current
     val e by produceState(req.entry, req.entry) { value = withContext(Dispatchers.IO) { runCatching { FileSystems.of(req.entry.location).stat(req.entry.location) }.getOrDefault(req.entry) } }
-    val s = Workspace.state.value.let { it.tab(req.tabId)?.let { t -> it.settingsFor(t) } ?: it.defaults }
+    val s = Workspace.state.collectAsState().value.let { it.tab(req.tabId)?.let { t -> it.settingsFor(t) } ?: it.defaults }
     fun t(v: Long?) = if (v == null) "not reported" else Strftime.format(v, s.timeFormat, s.utc) + if (s.utc) " UTC" else ""
     val rows = buildList {
         add("Name" to visibleName(e.name))
@@ -121,12 +125,17 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
         e.mimeType?.let { add("MIME type" to it) }
         if (e.synthetic.isNotEmpty()) add("Provider flags" to e.synthetic.sorted().joinToString(", "))
     }
+    val entryParent = if (Integration.looksLikeArchive(e)) rememberParent(e.location) else null
     val actions = buildList<Pair<String, () -> Unit>> {
         if (!e.isDirectory) add("Open" to { close(); Integration.open(context, req.tabId, e) })
         if (!e.isDirectory) add("Edit as text" to { close(); AppState.push(Overlay.Editor(e.location)) })
         if (!e.isDirectory) add("Open with…" to { close(); Integration.openExternally(context, e) })
-        if (Integration.looksLikeArchive(e)) add("Browse archive" to { close(); Integration.openArchive(context, req.tabId, e) })
-        if (Integration.looksLikeArchive(e)) add("Extract…" to { AppState.dialog = DialogRequest.Extract(e.location, Integration.parentOrNull(e.location) ?: e.location) })
+        if (Integration.looksLikeArchive(e)) add("Browse archive" to { close(); Integration.openArchive(req.tabId, e) })
+        if (Integration.looksLikeArchive(e)) add("Extract…" to {
+            val parent = entryParent?.location
+            if (parent != null) AppState.dialog = DialogRequest.Extract(e.location, parent)
+            else AppState.show(if (entryParent == null) "Resolving parent folder…" else "Parent folder unavailable")
+        })
         if (e.isDirectory) add("Open in new tab" to { close(); Workspace.openTab(e.location) })
         add("Rename" to { AppState.dialog = DialogRequest.Rename(e, req.tabId) })
         add("Copy to…" to { AppState.dialog = DialogRequest.Transfer(listOf(e), false, req.tabId) })
@@ -164,8 +173,8 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
 @Composable
 private fun CreateDialog(req: DialogRequest.Create, close: () -> Unit) {
     val scope = rememberCoroutineScope()
-    var name by remember { mutableStateOf("") }
-    var folder by remember { mutableStateOf(true) }
+    var name by rememberSaveable { mutableStateOf("") }
+    var folder by rememberSaveable { mutableStateOf(true) }
     AlertDialog(onDismissRequest = close,
         title = { Text("New in ${req.dir.name}", fontSize = 14.sp) },
         text = {
@@ -192,8 +201,8 @@ private fun CreateDialog(req: DialogRequest.Create, close: () -> Unit) {
 @Composable
 private fun RenameDialog(req: DialogRequest.Rename, close: () -> Unit) {
     val scope = rememberCoroutineScope()
-    var name by remember { mutableStateOf(req.entry.name) }
-    val parent = remember { Integration.parentOrNull(req.entry.location) }
+    var name by rememberSaveable { mutableStateOf(req.entry.name) }
+    val parent = rememberParent(req.entry.location)?.location
     AlertDialog(onDismissRequest = close, title = { Text("Rename", fontSize = 14.sp) },
         text = { OutlinedTextField(name, { name = it }, singleLine = true, label = { Text("New name") }) },
         confirmButton = {
@@ -241,27 +250,50 @@ private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
         dismissButton = { TextButton(close) { Text("Cancel") } })
 }
 
+private data class ParentLookup(val location: Location?)
+
+@Composable
+private fun rememberParent(location: Location): ParentLookup? = key(location) {
+    produceState<ParentLookup?>(null, location) {
+        value = withContext(Dispatchers.IO) { ParentLookup(Integration.parentOrNull(location)) }
+    }.value
+}
+
+internal fun transferDestinations(ws: WorkspaceState, owner: String): List<Pair<String, Location>> {
+    val peer = when (owner) {
+        ws.active -> ws.split
+        ws.split -> ws.active
+        else -> null
+    }
+    return buildList {
+        ws.tab(peer)?.let { add("Other pane" to it.location) }
+        ws.tabs.filter { it.id != owner }.forEach { add("Tab" to it.location) }
+        ws.bookmarks.forEach { add("Bookmark ${it.name}" to it.location) }
+    }.distinctBy { it.second }.filter { it.second != ws.tab(owner)?.location }
+}
+
+private val locationSaver = Saver<Location, String>(
+    save = { it.toJson().toString() },
+    restore = { Location.fromJson(org.json.JSONObject(it)) },
+)
+
 @Composable
 private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
-    val ws = Workspace.state.value
+    val ws by Workspace.state.collectAsState()
     val source = ws.tab(req.tabId)?.location
-    val candidates = remember {
-        buildList {
-            ws.split?.let { id -> ws.tab(id)?.location?.let { add("Other pane" to it) } }
-            ws.tabs.filter { it.id != req.tabId }.forEach { add("Tab" to it.location) }
-            ws.bookmarks.forEach { add("Bookmark ${it.name}" to it.location) }
-        }.distinctBy { it.second }.filter { it.second != source }
+    val candidates = remember(ws, req.tabId) { transferDestinations(ws, req.tabId) }
+    var dest by rememberSaveable(stateSaver = locationSaver) {
+        mutableStateOf(candidates.firstOrNull()?.second ?: source ?: Workspace.home)
     }
-    var dest by remember { mutableStateOf(candidates.firstOrNull()?.second ?: source) }
-    var picking by remember { mutableStateOf(false) }
-    var verify by remember { mutableStateOf(false) }
-    var keepTime by remember { mutableStateOf(true) }
-    var keepMode by remember { mutableStateOf(true) }
+    var picking by rememberSaveable { mutableStateOf(false) }
+    var verify by rememberSaveable { mutableStateOf(false) }
+    var keepTime by rememberSaveable { mutableStateOf(true) }
+    var keepMode by rememberSaveable { mutableStateOf(true) }
     var checked by remember(req, dest) { mutableStateOf(false) }
     var error by remember(req, dest) { mutableStateOf<String?>(null) }
     var supportsTime by remember(req, dest) { mutableStateOf(false) }
     LaunchedEffect(req, dest) {
-        val target = dest ?: return@LaunchedEffect
+        val target = dest
         try {
             supportsTime = withContext(Dispatchers.IO) {
                 Operations.checkDestination(req.items, target)
@@ -273,7 +305,7 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
         }
     }
     if (picking) {
-        FolderPicker(dest ?: Workspace.home, onPick = { dest = it; picking = false }, onCancel = { picking = false })
+        FolderPicker(dest, onPick = { dest = it; picking = false }, onCancel = { picking = false })
         return
     }
     AlertDialog(onDismissRequest = close,
@@ -288,8 +320,8 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
                     }
                 }
                 Row(Modifier.fillMaxWidth().clickable { picking = true }, verticalAlignment = Alignment.CenterVertically) {
-                    RadioButton(dest != null && candidates.none { it.second == dest }, { picking = true })
-                    Column { Text("Browse…", fontSize = 11.sp, color = Fx.accent); if (candidates.none { it.second == dest }) dest?.let { Text(it.display, fontSize = 11.sp) } }
+                    RadioButton(candidates.none { it.second == dest }, { picking = true })
+                    Column { Text("Browse…", fontSize = 11.sp, color = Fx.accent); if (candidates.none { it.second == dest }) Text(dest.display, fontSize = 11.sp) }
                 }
                 error?.let { Text(it, fontSize = 11.sp, color = Fx.danger) }
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -305,12 +337,12 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
         },
         confirmButton = {
             TextButton(onClick = {
-                val d = dest ?: return@TextButton
+                val d = dest
                 close(); AppState.clearSelection(req.tabId)
                 val o = Operations.TransferOptions(verify, keepTime && supportsTime, keepMode)
                 if (req.move) Operations.move(req.items.map { it.location }, d, o) else Operations.copy(req.items.map { it.location }, d, o)
                 AppState.show("${if (req.move) "Move" else "Copy"} started (see Jobs)")
-            }, enabled = checked && dest != null && dest != source) { Text(if (req.move) "Move" else "Copy") }
+            }, enabled = checked && dest != source) { Text(if (req.move) "Move" else "Copy") }
         },
         dismissButton = { TextButton(close) { Text("Cancel") } })
 }
@@ -318,14 +350,17 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
 /** Minimal folder browser used to pick destinations. */
 @Composable
 fun FolderPicker(start: Location, onPick: (Location) -> Unit, onCancel: () -> Unit) {
-    var current by remember { mutableStateOf(start) }
-    val listing by produceState<Pair<List<Entry>, String?>>(emptyList<Entry>() to null, current) {
-        value = withContext(Dispatchers.IO) {
-            try { FileSystems.of(current).list(current).entries.filter { it.isDirectory }.sortedBy { it.name.lowercase() } to null }
-            catch (e: FsException) { emptyList<Entry>() to e.userMessage }
+    var current by rememberSaveable(stateSaver = locationSaver) { mutableStateOf(start) }
+    val folder = current
+    val listing by key(folder) {
+        produceState<Pair<List<Entry>, String?>>(emptyList<Entry>() to null, folder) {
+            value = withContext(Dispatchers.IO) {
+                try { FileSystems.of(folder).list(folder).entries.filter { it.isDirectory }.sortedBy { it.name.lowercase() } to null }
+                catch (e: FsException) { emptyList<Entry>() to e.userMessage }
+            }
         }
     }
-    val parent = remember(current) { Integration.parentOrNull(current) }
+    val parent = rememberParent(current)?.location
     AlertDialog(onDismissRequest = onCancel, title = { Text("Choose folder", fontSize = 14.sp) },
         text = {
             Column {
@@ -347,8 +382,8 @@ fun FolderPicker(start: Location, onPick: (Location) -> Unit, onCancel: () -> Un
 private fun ChmodDialog(req: DialogRequest.Chmod, close: () -> Unit) {
     val scope = rememberCoroutineScope()
     val first = req.items.first()
-    var mode by remember { mutableStateOf(first.mode ?: 0) }
-    var text by remember { mutableStateOf(Format.octal(first.mode).takeIf { it != "?" } ?: "0644") }
+    var mode by rememberSaveable { mutableStateOf(first.mode ?: 0) }
+    var text by rememberSaveable { mutableStateOf(Format.octal(first.mode).takeIf { it != "?" } ?: "0644") }
     val caps by produceState<dev.muntedcrocodile.filexplorer.fs.Capabilities?>(null) {
         value = withContext(Dispatchers.IO) { runCatching { FileSystems.of(first.location).capabilities(first.location) }.getOrNull() }
     }
@@ -378,7 +413,7 @@ private fun ChmodDialog(req: DialogRequest.Chmod, close: () -> Unit) {
         confirmButton = {
             TextButton(onClick = {
                 close()
-                quick(scope, Integration.parentOrNull(first.location), "Permissions changed") {
+                quick(scope, null, "Permissions changed") {
                     req.items.forEach { FileSystems.of(it.location).setMode(it.location, mode) }
                 }
             }, enabled = caps?.chmod != false) { Text("Apply") }
@@ -390,8 +425,8 @@ private fun ChmodDialog(req: DialogRequest.Chmod, close: () -> Unit) {
 private fun ChownDialog(req: DialogRequest.Chown, close: () -> Unit) {
     val scope = rememberCoroutineScope()
     val first = req.items.first()
-    var uid by remember { mutableStateOf(first.uid?.toString() ?: "") }
-    var gid by remember { mutableStateOf(first.gid?.toString() ?: "") }
+    var uid by rememberSaveable { mutableStateOf(first.uid?.toString() ?: "") }
+    var gid by rememberSaveable { mutableStateOf(first.gid?.toString() ?: "") }
     val caps by produceState<dev.muntedcrocodile.filexplorer.fs.Capabilities?>(null) {
         value = withContext(Dispatchers.IO) { runCatching { FileSystems.of(first.location).capabilities(first.location) }.getOrNull() }
     }
@@ -407,7 +442,7 @@ private fun ChownDialog(req: DialogRequest.Chown, close: () -> Unit) {
         confirmButton = {
             TextButton(onClick = {
                 close()
-                quick(scope, Integration.parentOrNull(first.location), "Ownership changed") {
+                quick(scope, null, "Ownership changed") {
                     req.items.forEach { FileSystems.of(it.location).setOwner(it.location, uid.toIntOrNull(), gid.toIntOrNull()) }
                 }
             }, enabled = caps?.chown == true) { Text("Apply") }
@@ -418,9 +453,15 @@ private fun ChownDialog(req: DialogRequest.Chown, close: () -> Unit) {
 @Composable
 private fun LinkDialog(req: DialogRequest.Link, close: () -> Unit) {
     val scope = rememberCoroutineScope()
-    val dir = Integration.parentOrNull(req.target.location) ?: req.target.location
-    var name by remember { mutableStateOf(req.target.name + if (req.hard) ".link" else ".symlink") }
-    var target by remember { mutableStateOf((req.target.location as? Location.Local)?.path ?: req.target.name) }
+    val lookup = rememberParent(req.target.location)
+    val dir = lookup?.location
+    if (dir == null) {
+        AlertDialog(onDismissRequest = close, text = { Text(if (lookup == null) "Resolving parent folder…" else "Parent folder unavailable") },
+            confirmButton = { TextButton(close) { Text("Cancel") } })
+        return
+    }
+    var name by rememberSaveable { mutableStateOf(req.target.name + if (req.hard) ".link" else ".symlink") }
+    var target by rememberSaveable { mutableStateOf((req.target.location as? Location.Local)?.path ?: req.target.name) }
     val caps by produceState<dev.muntedcrocodile.filexplorer.fs.Capabilities?>(null) {
         value = withContext(Dispatchers.IO) { runCatching { FileSystems.of(dir).capabilities(dir) }.getOrNull() }
     }
@@ -448,8 +489,8 @@ private fun LinkDialog(req: DialogRequest.Link, close: () -> Unit) {
 
 @Composable
 private fun GoToPathDialog(req: DialogRequest.GoToPath, close: () -> Unit) {
-    val current = Workspace.state.value.tab(req.tabId)?.location
-    var path by remember { mutableStateOf((current as? Location.Local)?.path ?: "/") }
+    val current = Workspace.state.collectAsState().value.tab(req.tabId)?.location
+    var path by rememberSaveable { mutableStateOf((current as? Location.Local)?.path ?: "/") }
     AlertDialog(onDismissRequest = close, title = { Text("Go to local path", fontSize = 14.sp) },
         text = { OutlinedTextField(path, { path = it }, singleLine = true, label = { Text("Absolute path") }) },
         confirmButton = {
@@ -461,7 +502,7 @@ private fun GoToPathDialog(req: DialogRequest.GoToPath, close: () -> Unit) {
 
 @Composable
 private fun BookmarkDialog(req: DialogRequest.Bookmark, close: () -> Unit) {
-    var name by remember { mutableStateOf(req.location.name) }
+    var name by rememberSaveable { mutableStateOf(req.location.name) }
     AlertDialog(onDismissRequest = close, title = { Text("Bookmark", fontSize = 14.sp) },
         text = { Column { Text(req.location.display, fontSize = 10.sp, color = Fx.muted); OutlinedTextField(name, { name = it }, singleLine = true, label = { Text("Name") }) } },
         confirmButton = { TextButton({ close(); Workspace.addBookmark(name, req.location) }, enabled = name.isNotBlank()) { Text("Save") } },
@@ -474,7 +515,7 @@ fun ConflictHost() {
     val jobs by JobManager.jobs.collectAsState()
     val q = jobs.firstNotNullOfOrNull { it.question } ?: return
     var all by remember(q) { mutableStateOf(false) }
-    val s = Workspace.state.value.defaults
+    val s = Workspace.state.collectAsState().value.defaults
     fun describe(e: Entry?) = if (e == null) "unknown" else
         "${if (e.isDirectory) "folder" else Format.size(e.size, s.sizeFormat)} · modified ${Strftime.format(e.modified, s.timeFormat, s.utc)}"
     AlertDialog(onDismissRequest = {},

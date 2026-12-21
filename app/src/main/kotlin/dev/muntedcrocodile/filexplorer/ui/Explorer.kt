@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
@@ -42,9 +41,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -90,26 +91,57 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
     val dirs by Workspace.dirs.collectAsState()
     val tab = ws.tab(tabId) ?: return
     val settings = ws.settingsFor(tab)
-    val dir = dirs[tabId]
-    val selection = AppState.selected(tabId)
+    val dir = dirs[tabId]?.takeIf { it.location == tab.location }
     val context = LocalContext.current
-
-    val sorted = remember(dir?.entries, settings) { dir?.entries?.let { Sorting.sort(it, settings) } ?: emptyList() }
-    val parent = remember(tab.location) { Integration.parentOrNull(tab.location) }
+    val path = pathInfo(tab.location)
+    val reveals by Workspace.reveals.collectAsState()
+    val reveal = reveals[tabId]?.takeIf { it.directory == tab.location }
+    val entries = dir?.entries
+    val sorted by key(tabId, tab.location, dir?.contentId, settings.showHidden) {
+        produceState<List<Entry>?>(null, settings.sortKey, settings.ascending, settings.grouping) {
+            if (entries != null && (entries.isNotEmpty() || dir?.loading == false)) {
+                value = withContext(Dispatchers.Default) { Sorting.sort(entries, settings) }
+            }
+        }
+    }
+    val visible = sorted.orEmpty()
+    val raw = AppState.selected(tabId)
+    val selected = remember(visible, raw) { effectiveSelection(visible, raw) }
+    val selection = remember(selected) { selected.mapTo(mutableSetOf()) { it.location } }
+    LaunchedEffect(selection, raw, sorted, dir?.loading) {
+        if (sorted != null && dir?.loading == false && raw != selection && AppState.selected(tabId) == raw) {
+            AppState.selection[tabId] = selection
+        }
+    }
+    fun selectAll() { AppState.selection[tabId] = visible.mapTo(mutableSetOf()) { it.location } }
 
     Column(modifier.background(Fx.bg)) {
-        PathBar(tabId, tab.location, ws.bookmarks.any { it.location == tab.location }, tab.back.isNotEmpty(), tab.forward.isNotEmpty())
+        PathBar(tabId, tab.location, ws.bookmarks.any { it.location == tab.location }, tab.back.isNotEmpty(), tab.forward.isNotEmpty(), path.crumbs, ::selectAll)
         if (tab.location is Location.Local && !Environment.isExternalStorageManager() &&
             (tab.location.path.startsWith("/storage/") || tab.location.path.startsWith("/sdcard"))) {
             Banner("All-files access is off: shared storage listings may be incomplete.", "Grant") { Permissions.requestAllFiles(context) }
         }
-        StatusLine(dir, sorted.size, settings)
+        StatusLine(dir, visible.size, settings)
         SortHeader(tabId, settings)
-        if (dir?.loading == true) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Fx.accent, trackColor = Fx.panel2)
-        val listState = rememberLazyListState()
-        LaunchedEffect(tab.location) { listState.scrollToItem(0) }
+        if (dir?.loading == true || sorted == null) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Fx.accent, trackColor = Fx.panel2)
+        if (sorted == null) return@Column
+        val listState = remember(tabId, tab.location) { AppState.restoreScroll(tabId, tab.location) }
+        DisposableEffect(listState) {
+            onDispose { AppState.saveScroll(tabId, tab.location, listState) }
+        }
+        LaunchedEffect(tabId, tab.location, reveal, visible, dir?.loading) {
+            if (reveal != null && dir?.loading == false && dir.error == null) {
+                val index = visible.indexOfFirst { it.location == reveal.target }
+                if (index >= 0) {
+                    listState.scrollToItem(index + 1) // parent row
+                    AppState.selection[tabId] = setOf(reveal.target)
+                } else AppState.show(if (dir.entries.any { it.location == reveal.target && it.isHidden })
+                    "This match is hidden. Enable Show hidden entries in View." else "Match no longer listed")
+                Workspace.consumedReveal(tabId, reveal)
+            }
+        }
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState) {
-            item(key = "..") { ParentRow(tabId, tab.location, parent) }
+            item(key = "..") { ParentRow(tabId, tab.location, path) }
             if (dir?.error != null) {
                 item(key = "error") {
                     val password = dev.muntedcrocodile.filexplorer.archive.ArchiveErrors.passwordNeeded(dir.error)
@@ -121,41 +153,62 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
                             else -> dir.error.userMessage
                         }, color = if (password != null || copy != null) Fx.warn else Fx.danger, fontSize = 12.sp)
                         if (password != null) BarButton("Enter password") { AppState.dialog = DialogRequest.ArchivePassword(password.container, password.wrongPassword, tabId) }
-                        if (copy != null) BarButton("Copy and open…") { AppState.dialog = DialogRequest.ArchiveCopy(copy, tabId, tab.location) }
+                        if (copy != null) BarButton("Copy and open…") { Workspace.ticket(tabId)?.let { AppState.dialog = DialogRequest.ArchiveCopy(copy, tabId, tab.location, it) } }
                     }
                 }
-            } else if (dir != null && !dir.loading && sorted.isEmpty()) {
+            } else if (dir != null && !dir.loading && visible.isEmpty()) {
                 item(key = "empty") {
                     Text(if (dir.entries.isEmpty()) "Empty folder" else "Only hidden entries (hidden entries are turned off in View)",
                         color = Fx.muted, fontSize = 11.sp, modifier = Modifier.padding(10.dp))
                 }
             }
-            items(sorted, key = { it.location.toJson().toString() }) { e ->
+            items(visible, key = { it.location.toJson().toString() }) { e ->
                 EntryRow(tabId, e, settings, e.location in selection, selection.isNotEmpty())
             }
         }
-        if (selection.isNotEmpty()) SelectionBar(tabId, sorted.filter { it.location in selection }, tab.location)
+        if (selection.isNotEmpty()) SelectionBar(tabId, selected, tab.location, path.containerParent, ::selectAll)
     }
+}
+
+internal fun effectiveSelection(entries: List<Entry>, selected: Set<Location>) =
+    if (selected.isEmpty()) emptyList() else entries.filter { it.location in selected }
+
+private data class PathInfo(
+    val crumbs: List<Pair<Location, String>>,
+    val containerParent: Location? = null,
+    val status: String? = null,
+)
+
+@Composable
+private fun pathInfo(location: Location): PathInfo = key(location) {
+    val initial = listOf(location to location.name)
+    val path by produceState(PathInfo(initial, status = "Resolving parent…"), location) {
+        value = withContext(Dispatchers.IO) {
+            try {
+                val fs = FileSystems.of(location)
+                val chain = fs.breadcrumbs(location)
+                val unresolved = location is Location.Document && chain.size == 1 &&
+                    DocumentFileSystem.rootOf(location.tree()) != location
+                PathInfo(chain.map { l ->
+                    l to when (l) {
+                        is Location.Local -> l.name
+                        is Location.Document -> (fs as? DocumentFileSystem)?.displayName(l) ?: l.name
+                        is Location.Archive -> if (l.path.isEmpty()) l.container.name + "!" else l.name
+                        is Location.Remote -> if (l.path == "/") l.label else l.name
+                    }
+                }, (location as? Location.Archive)?.let { Integration.parentOrNull(it.container) },
+                    if (unresolved) "Provider could not resolve the parent folder" else null)
+            } catch (_: Exception) { PathInfo(initial, status = "Parent folder unavailable") }
+        }
+    }
+    path
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PathBar(tabId: String, location: Location, bookmarked: Boolean, canBack: Boolean, canForward: Boolean) {
+private fun PathBar(tabId: String, location: Location, bookmarked: Boolean, canBack: Boolean, canForward: Boolean,
+                    crumbs: List<Pair<Location, String>>, selectAll: () -> Unit) {
     val context = LocalContext.current
-    val crumbs by produceState(initialValue = listOf(location to location.name), location) {
-        value = withContext(Dispatchers.IO) {
-            val fs = runCatching { FileSystems.of(location) }.getOrNull()
-            val chain = fs?.let { runCatching { it.breadcrumbs(location) }.getOrNull() } ?: listOf(location)
-            chain.map { l ->
-                l to when (l) {
-                    is Location.Local -> if (l.path == "/") "/" else l.name
-                    is Location.Document -> (fs as? DocumentFileSystem)?.displayName(l) ?: l.name
-                    is Location.Archive -> if (l.path.isEmpty()) l.container.name + "!" else l.name
-                    is Location.Remote -> if (l.path == "/") l.label else l.name
-                }
-            }
-        }
-    }
     var menu by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().background(Fx.panel).padding(horizontal = 6.dp, vertical = 3.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -174,7 +227,7 @@ private fun PathBar(tabId: String, location: Location, bookmarked: Boolean, canB
                 ToolIcon(Icons.Default.MoreVert, "More") { menu = true }
                 DropdownMenu(menu, onDismissRequest = { menu = false }) {
                     DropdownMenuItem(text = { Text("Go to path…") }, onClick = { menu = false; AppState.dialog = DialogRequest.GoToPath(tabId) })
-                    DropdownMenuItem(text = { Text("Locations & access…") }, onClick = { menu = false; AppState.push(Overlay.Locations) })
+                    DropdownMenuItem(text = { Text("Locations & access…") }, onClick = { menu = false; AppState.push(Overlay.Locations(tabId)) })
                     DropdownMenuItem(text = { Text("Open in new tab") }, onClick = { menu = false; Workspace.openTab(location) })
                     DropdownMenuItem(text = { Text("Copy address") }, onClick = {
                         menu = false
@@ -183,8 +236,7 @@ private fun PathBar(tabId: String, location: Location, bookmarked: Boolean, canB
                     })
                     DropdownMenuItem(text = { Text("Select all") }, onClick = {
                         menu = false
-                        val entries = Workspace.dirs.value[tabId]?.entries.orEmpty()
-                        AppState.selection[tabId] = entries.map { it.location }.toSet()
+                        selectAll()
                     })
                 }
             }
@@ -261,7 +313,12 @@ private fun SortHeader(tabId: String, s: ViewSettings) {
 }
 
 @Composable
-private fun ParentRow(tabId: String, location: Location, parent: Location?) {
+private fun ParentRow(tabId: String, location: Location, path: PathInfo) {
+    val parent = path.crumbs.getOrNull(path.crumbs.lastIndex - 1)?.first
+    if (path.status != null) {
+        Text(path.status, color = Fx.muted, fontSize = 10.sp, modifier = Modifier.padding(6.dp))
+        return
+    }
     if (parent != null) {
         Row(Modifier.fillMaxWidth().background(Color(0x12059669)).clickable { Workspace.navigate(tabId, parent) }
             .semantics { contentDescription = "Parent folder ${parent.display}" }.padding(horizontal = 8.dp, vertical = 5.dp)) {
@@ -276,7 +333,7 @@ private fun ParentRow(tabId: String, location: Location, parent: Location?) {
             is Location.Archive -> "Top of the archive · tap to show it in its folder" to location.container
             is Location.Remote -> "Top of this connection" to null
         }
-        val target = action?.let { Integration.parentOrNull(it) }
+        val target = action?.let { path.containerParent }
         Text(text, color = Fx.muted, fontSize = 9.sp,
             modifier = Modifier.fillMaxWidth().background(Fx.panel).let { m -> if (target != null) m.clickable { Workspace.navigate(tabId, target) } else m }
                 .padding(horizontal = 8.dp, vertical = 5.dp))
@@ -337,14 +394,14 @@ private fun EntryRow(tabId: String, e: Entry, s: ViewSettings, selected: Boolean
 }
 
 @Composable
-private fun SelectionBar(tabId: String, items: List<Entry>, dir: Location) {
+private fun SelectionBar(tabId: String, items: List<Entry>, dir: Location, containerParent: Location?, selectAll: () -> Unit) {
     val context = LocalContext.current
     var more by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth().background(Fx.panel2).padding(horizontal = 6.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
         Text("${items.size} selected", color = Fx.fg, fontSize = 11.sp, modifier = Modifier.weight(1f))
         if (dir is Location.Archive) {
             BarButton("Extract…") {
-                AppState.dialog = DialogRequest.Extract(Location.Archive(dir.container, ""), Integration.parentOrNull(dir.container) ?: Workspace.home,
+                AppState.dialog = DialogRequest.Extract(Location.Archive(dir.container, ""), containerParent ?: Workspace.home,
                     items.map { (it.location as Location.Archive).path })
                 AppState.clearSelection(tabId)
             }
@@ -367,7 +424,7 @@ private fun SelectionBar(tabId: String, items: List<Entry>, dir: Location) {
                 if (items.size == 1 && !items[0].isDirectory) item("Create hard link to this…") { AppState.dialog = DialogRequest.Link(items[0], true, tabId) }()
                 item("Compress…") { AppState.dialog = DialogRequest.Compress(items, dir, tabId); AppState.clearSelection(tabId) }()
                 item("Share…") { Integration.share(context, items) }()
-                item("Select all") { AppState.selection[tabId] = Workspace.dirs.value[tabId]?.entries.orEmpty().map { it.location }.toSet() }()
+                item("Select all", selectAll)()
             }
         }
         Box(Modifier.size(28.dp).clickable { AppState.clearSelection(tabId) }.semantics { contentDescription = "Clear selection" }, contentAlignment = Alignment.Center) {
@@ -378,7 +435,7 @@ private fun SelectionBar(tabId: String, items: List<Entry>, dir: Location) {
 
 @Composable
 fun BarButton(label: String, color: Color = Fx.accent, enabled: Boolean = true, onClick: () -> Unit) {
-    Text(label, color = if (enabled) color else Fx.border, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
+    Text(label, color = if (enabled) color else Fx.muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
         modifier = Modifier.padding(horizontal = 2.dp)
             .border(1.dp, if (enabled) color.copy(alpha = 0.6f) else Fx.border, androidx.compose.foundation.shape.RoundedCornerShape(5.dp))
             .clickable(enabled = enabled, onClick = onClick).padding(horizontal = 8.dp, vertical = 4.dp))

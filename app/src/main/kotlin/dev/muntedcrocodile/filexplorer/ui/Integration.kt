@@ -2,15 +2,14 @@
 package dev.muntedcrocodile.filexplorer.ui
 
 import android.content.Context
-import android.content.Intent
 import android.webkit.MimeTypeMap
-import androidx.core.content.FileProvider
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.launch
-import java.io.File
 
 /** Glue between the explorer and the feature packages (editor, archives, remote, terminal). */
 object Integration {
@@ -28,33 +27,62 @@ object Integration {
     fun open(context: Context, tabId: String, entry: Entry) {
         val mime = entry.mimeType ?: mimeOf(entry.name)
         when {
-            looksLikeArchive(entry) -> openArchive(context, tabId, entry)
+            looksLikeArchive(entry) -> openArchive(tabId, entry)
             isMedia(mime) -> openExternally(context, entry)
             else -> AppState.push(Overlay.Editor(entry.location))
         }
     }
 
-    /** Browses an archive as a folder; non-local archives need an explicit, consented local copy first. */
-    fun openArchive(context: Context, tabId: String, entry: Entry) {
+    private val admissions = mutableMapOf<String, Job>()
+
+    fun cancelAdmission(tabId: String) {
+        admissions.remove(tabId)?.cancel()
+        if ((AppState.dialog as? DialogRequest.ArchiveCopy)?.tabId == tabId) AppState.dialog = null
+    }
+
+    fun close() {
+        scope.coroutineContext.cancelChildren()
+        admissions.clear()
+        Consent.dismissAll()
+    }
+
+    /** Browses an archive only while its initiating tab and navigation are current. */
+    fun openArchive(tabId: String, entry: Entry) {
+        val ticket = Workspace.ticket(tabId) ?: return
         val root = dev.muntedcrocodile.filexplorer.archive.archiveRootOf(entry.location)
-        scope.launch {
-            val request = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                runCatching { dev.muntedcrocodile.filexplorer.archive.ArchiveStaging.needed(root) }.getOrNull()
+        cancelAdmission(tabId)
+        admissions[tabId] = scope.launch {
+            try {
+                val probe = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    runCatching { dev.muntedcrocodile.filexplorer.archive.ArchiveStaging.needed(root) }
+                }
+                if (!Workspace.current(ticket) || AppState.dialog != null || AppState.overlays.isNotEmpty() ||
+                    AppState.page != Page.EXPLORE) return@launch
+                val ws = Workspace.state.value
+                if (tabId != ws.active && tabId != ws.split) return@launch
+                val request = probe.getOrElse {
+                    AppState.show(it.message ?: "Could not check archive")
+                    return@launch
+                }
+                if (request != null) AppState.dialog = DialogRequest.ArchiveCopy(request, tabId, root, ticket)
+                else Workspace.navigate(tabId, root)
+            } finally {
+                if (admissions[tabId] === coroutineContext[Job]) admissions.remove(tabId)
             }
-            if (request != null) AppState.dialog = DialogRequest.ArchiveCopy(request, tabId, root)
-            else Workspace.navigate(tabId, root)
         }
     }
 
     /** Opens a file in another app via a temporary URI grant; remote/archive files are staged first (with consent when large). */
     fun openExternally(context: Context, entry: Entry) {
+        val app = context.applicationContext
         scope.launch {
-            report(dev.muntedcrocodile.filexplorer.editor.Opener.openExternally(context, entry.location, entry.mimeType ?: mimeOf(entry.name), consent))
+            report(dev.muntedcrocodile.filexplorer.editor.Opener.openExternally(app, entry.location, entry.mimeType ?: mimeOf(entry.name), consent))
         }
     }
 
     fun share(context: Context, entries: List<Entry>) {
-        scope.launch { report(dev.muntedcrocodile.filexplorer.editor.Opener.share(context, entries.map { it.location }, consent)) }
+        val app = context.applicationContext
+        scope.launch { report(dev.muntedcrocodile.filexplorer.editor.Opener.share(app, entries.map { it.location }, consent)) }
     }
 
     private val consent = dev.muntedcrocodile.filexplorer.editor.Opener.StageConsent { name, bytes -> Consent.ask(name, bytes) }

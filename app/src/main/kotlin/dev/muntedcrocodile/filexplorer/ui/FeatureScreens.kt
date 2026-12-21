@@ -7,13 +7,21 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.terminal.ShellSession
 import dev.muntedcrocodile.filexplorer.terminal.TerminalPane
 import dev.muntedcrocodile.filexplorer.terminal.TerminalRegistry
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
 
 /** Entry points into feature packages (editor, remote, terminal). */
 object FeatureScreens {
@@ -65,22 +73,52 @@ object FeatureScreens {
             }
             return
         }
-        TerminalPane(tabId, dir, onCwdChanged = { cwd ->
-            // While an explorer request is pending the shell has not reached it yet; don't snap back.
-            if (TerminalRegistry.get(tabId)?.pendingCd?.value == null) {
-                val current = Workspace.state.value.tab(tabId)?.location
-                if (current !is Location.Local || current.path != cwd) Workspace.navigate(tabId, Location.Local(cwd), fromShell = true)
-            }
-        }, modifier = Modifier.fillMaxSize())
+        TerminalPane(tabId, dir, onCwdChanged = {}, modifier = Modifier.fillMaxSize())
+        SideEffect { TerminalRegistry.get(tabId)?.let { observe(it, tabId) } }
     }
 
-    /** Explorer navigation and tab lifecycle drive the tab's shell. */
-    fun wireTerminal() {
-        val main = android.os.Handler(android.os.Looper.getMainLooper())
-        Workspace.navigationListeners += { tabId, location ->
-            if (location is Location.Local) main.post { TerminalRegistry.get(tabId)?.requestCd(location.path) }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val observers = mutableMapOf<String, Pair<ShellSession, Job>>()
+
+    private fun observe(session: ShellSession, id: String) {
+        if (observers[id]?.first === session) return
+        observers.remove(id)?.second?.cancel()
+        val job = scope.launch {
+            combine(session.cwd, session.pendingCd, session.syncAvailable) { _, _, _ -> Unit }.collect {
+                if (TerminalRegistry.get(id) === session) report(id, session)
+            }
         }
-        Workspace.closeListeners += { tabId -> main.post { TerminalRegistry.close(tabId); dev.muntedcrocodile.filexplorer.terminal.SshSessions.close(tabId) } }
+        observers[id] = session to job
+    }
+
+    // Re-read the latest snapshot on Main. A queued emission may predate another request.
+    private fun report(id: String, session: ShellSession) {
+        val waiting = session.pendingCd.value != null
+        val connected = session.syncAvailable.value && session.exitCode.value == null
+        Workspace.shellReport(id, waiting, session.cwd.value, connected)
+    }
+
+    fun wireTerminal() {
+        Workspace.requestShell = { id, path ->
+            val session = TerminalRegistry.get(id)
+            if (session == null || session.exitCode.value != null || !session.syncAvailable.value) false
+            else {
+                observe(session, id)
+                session.requestCd(path)
+                // An immediate rejection or an already-confirmed cwd may emit nothing.
+                report(id, session)
+                true
+            }
+        }
+        Workspace.onRejected = { AppState.show("Shell did not confirm the directory change") }
+        Workspace.onNavigate = { Integration.cancelAdmission(it); AppState.clearSelection(it) }
+        Workspace.closeListeners += { id ->
+            observers.remove(id)?.second?.cancel()
+            Integration.cancelAdmission(id)
+            AppState.closed(id)
+            TerminalRegistry.close(id)
+            dev.muntedcrocodile.filexplorer.terminal.SshSessions.close(id)
+        }
     }
 
     @Composable

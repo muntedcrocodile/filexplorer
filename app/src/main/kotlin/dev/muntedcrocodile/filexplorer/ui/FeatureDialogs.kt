@@ -5,6 +5,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import dev.muntedcrocodile.filexplorer.workspace.Workspace
 
 /** Entry points into feature packages that are wired after their integration. */
 object FeatureDialogs {
@@ -25,7 +26,10 @@ object FeatureDialogs {
     @Composable
     fun ArchiveCopyDialog(req: DialogRequest.ArchiveCopy, close: () -> Unit) {
         dev.muntedcrocodile.filexplorer.archive.StagingConsentDialog(req.request, onReady = {
-            close(); dev.muntedcrocodile.filexplorer.workspace.Workspace.navigate(req.tabId, req.target)
+            if (AppState.dialog === req && Workspace.current(req.ticket)) {
+                close()
+                Workspace.navigate(req.tabId, req.target)
+            } else close()
         }, onDismiss = close)
     }
 
