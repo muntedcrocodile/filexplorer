@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.archive
 
+import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
@@ -23,7 +24,9 @@ import kotlinx.coroutines.withContext
 object ArchivePasswords {
     private val scope = ThreadLocal<String?>()
     private val tabs = PasswordCache<Pair<String, Location>>()
-    private val jobs = PasswordCache<String>()
+    // TD-3 releases job references only in JobKind.onTerminal. A queued or paused job may
+    // wait longer than any fixed lifetime, so job references never expire on a timer.
+    private val jobs = PasswordCache<String>(lifetimeMs = null)
     internal val owner get() = scope.get()
 
     /** Wrap each tab's listing, staging, navigation and viewer calls here. The scope
@@ -31,6 +34,21 @@ object ArchivePasswords {
      */
     suspend fun <T> withTab(tabId: String, block: suspend () -> T): T =
         withContext(scope.asContextElement("tab:$tabId")) { block() }
+
+    /** [fs] with each call made in the tab's scope, for viewers that read on their own
+     * threads. Opened streams keep the password and source lease they started with.
+     */
+    fun scoped(fs: FileSystem, tabId: String): FileSystem = object : FileSystem by fs {
+        private fun <T> inTab(block: () -> T): T {
+            val previous = scope.get()
+            scope.set("tab:$tabId")
+            try { return block() } finally { scope.set(previous) }
+        }
+        override fun list(dir: Location) = inTab { fs.list(dir) }
+        override fun stat(location: Location) = inTab { fs.stat(location) }
+        override fun capabilities(location: Location) = inTab { fs.capabilities(location) }
+        override fun openInput(location: Location, offset: Long) = inTab { fs.openInput(location, offset) }
+    }
 
     internal suspend fun <T> withJob(id: String, block: suspend () -> T): T =
         withContext(scope.asContextElement("job:$id")) { block() }
@@ -88,49 +106,55 @@ object ArchivePasswords {
         return ref
     }
 
-    /** Each run borrows a copy. [JobKind.onTerminal] releases the reference, so a job
-     * interrupted by a foreground timeout can still resume within the expiry.
+    /** Each run borrows a copy. Only [JobKind.onTerminal] releases the reference, so a job
+     * admitted late or resumed after a foreground timeout still finds its password.
      */
     internal fun byRef(ref: String) = jobs.borrow(ref)
     fun forgetRef(ref: String) = jobs.remove(ref)
     fun clearAll() { tabs.clear(); jobs.clear() }
 }
 
-/** One credential per container or queued job, with a hard five-minute expiry.
- * A running reader/job owns a private copy until its finally block.
+/** One credential per container or queued job. Tab entries have a hard five-minute
+ * expiry; a null [lifetimeMs] keeps entries until removed. A running reader/job owns a
+ * private copy until its finally block.
  */
-internal class PasswordCache<K>(private val lifetimeMs: Long = 300_000) {
-    private class Secret(val chars: CharArray, val owner: String?, val expiry: TimerTask, val start: Long)
+internal class PasswordCache<K>(private val lifetimeMs: Long? = 300_000) {
+    private class Secret(val chars: CharArray, val owner: String?, val expiry: TimerTask?, val start: Long)
     private val values = HashMap<K, Secret>()
 
     @Synchronized fun put(key: K, password: CharArray, owner: String? = null) {
         remove(key)
-        val expiry = object : TimerTask() {
-            override fun run() = synchronized(this@PasswordCache) {
-                if (values[key]?.expiry === this) remove(key)
-            }
+        val expiry = lifetimeMs?.let { lifetime ->
+            object : TimerTask() {
+                override fun run() = synchronized(this@PasswordCache) {
+                    if (values[key]?.expiry === this) remove(key)
+                }
+            }.also { timer.schedule(it, lifetime) }
         }
-        values[key] = Secret(password.copyOf(), owner, expiry, System.nanoTime())
-        timer.schedule(expiry, lifetimeMs)
+        values[key] = Secret(password.copyOf(), owner, expiry, clock())
     }
 
     @Synchronized fun borrow(key: K): CharArray? {
         val value = values[key] ?: return null
-        if ((System.nanoTime() - value.start) / 1_000_000 < lifetimeMs) return value.chars.copyOf()
+        if (lifetimeMs == null || clock() - value.start < lifetimeMs) return value.chars.copyOf()
         remove(key)
         return null
     }
 
     @Synchronized fun remove(key: K) {
         val value = values.remove(key) ?: return
-        value.expiry.cancel()
+        value.expiry?.cancel()
         value.chars.fill('\u0000')
     }
 
     @Synchronized fun release(owner: String) = values.filterValues { it.owner == owner }.keys.forEach(::remove)
     @Synchronized fun clear() = values.keys.toList().forEach(::remove)
 
-    companion object { private val timer = Timer("Archive credential expiry", true) }
+    companion object {
+        private val timer = Timer("Archive credential expiry", true)
+        /** Milliseconds on a monotonic clock. Tests advance it instead of sleeping. */
+        @Volatile internal var clock: () -> Long = { System.nanoTime() / 1_000_000 }
+    }
 }
 
 internal inline fun <T> CharArray?.usePassword(block: (CharArray?) -> T): T =

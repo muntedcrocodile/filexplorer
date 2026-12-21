@@ -136,8 +136,8 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
     }
     val actions = buildList<Pair<String, () -> Unit>> {
         if (!e.isDirectory) add("Open" to { close(); Integration.open(context, req.tabId, e) })
-        if (!e.isDirectory) add("Edit as text" to { close(); AppState.push(Overlay.Editor(e.location)) })
-        if (!e.isDirectory) add("Open with…" to { close(); Integration.openExternally(context, e) })
+        if (!e.isDirectory) add("Edit as text" to { close(); AppState.push(Overlay.Editor(e.location, req.tabId)) })
+        if (!e.isDirectory) add("Open with…" to { close(); Integration.openExternally(context, e, req.tabId) })
         if (Integration.looksLikeArchive(e)) add("Browse archive" to { close(); Integration.openArchive(context, req.tabId, e) })
         if (Integration.looksLikeArchive(e)) add("Extract…" to { AppState.dialog = DialogRequest.Extract(e.location, Integration.parentOrNull(e.location) ?: e.location) })
         if (e.isDirectory) add("Open in new tab" to { close(); Workspace.openTab(e.location) })
@@ -151,7 +151,7 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
         add("Owner…" to { AppState.dialog = DialogRequest.Chown(listOf(e), req.tabId) })
         add("Symbolic link to this…" to { AppState.dialog = DialogRequest.Link(e, false, req.tabId) })
         if (!e.isDirectory) add("Hard link to this…" to { AppState.dialog = DialogRequest.Link(e, true, req.tabId) })
-        add("Share" to { close(); Integration.share(context, listOf(e)) })
+        add("Share" to { close(); Integration.share(context, listOf(e), req.tabId) })
         add("Copy address" to {
             context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("address", e.location.display)); AppState.show("Address copied")
         })

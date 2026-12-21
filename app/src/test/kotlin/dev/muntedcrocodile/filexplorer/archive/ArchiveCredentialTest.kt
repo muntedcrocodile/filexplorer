@@ -103,4 +103,60 @@ class ArchiveCredentialTest {
             assertEquals("content", zip.getInputStream(header).use { String(it.readBytes()) })
         }
     }
+
+    private fun <T> afterTabExpiry(block: (advance: () -> Unit) -> T): T {
+        val previous = PasswordCache.clock
+        var offset = 0L
+        PasswordCache.clock = { previous() + offset }
+        try {
+            return block { offset += 10 * 60_000L }
+        } finally {
+            PasswordCache.clock = previous
+        }
+    }
+
+    private fun readable(zip: java.nio.file.Path, password: CharArray) =
+        net.lingala.zip4j.ZipFile(zip.toFile(), password).use { z ->
+            z.getInputStream(z.fileHeaders.single()).use { String(it.readBytes()) }
+        }
+
+    @Test fun queuedJobAdmittedAfterTabExpiryStillHasItsPassword() = runBlocking {
+        val root = TestEnv.init()
+        val source = Files.writeString(root.resolve("file"), "content")
+        val ref = ArchivePasswords.remember("pw".toCharArray())
+        val spec = CreateJob.spec(listOf(source.loc()), root.loc(), "late.zip", ArchiveFormat.ZIP, ref)
+        afterTabExpiry { advance ->
+            ArchivePasswords.set(source.loc(), "tab".toCharArray(), "expiring")
+            advance()
+            // The same clock expires tab entries.
+            assertNull(runBlocking { ArchivePasswords.withTab("expiring") { ArchivePasswords.get(source.loc()) } })
+            runBlocking { CreateJob.run(spec, FakeJobContext()) }
+        }
+        CreateJob.onTerminal(spec)
+        assertNull(ArchivePasswords.byRef(ref))
+        assertEquals("content", readable(root.resolve("late.zip"), "pw".toCharArray()))
+    }
+
+    @Test fun jobResumedAfterTabExpiryStillHasItsPassword() = runBlocking {
+        val root = TestEnv.init()
+        val source = Files.writeString(root.resolve("file"), "content")
+        val ref = ArchivePasswords.remember("pw".toCharArray())
+        val spec = CreateJob.spec(listOf(source.loc()), root.loc(), "resumed.zip", ArchiveFormat.ZIP, ref)
+        val first = FakeJobContext()
+        // A foreground-service timeout interrupts the worker after its password lookup.
+        val interrupted = runCatching {
+            CreateJob.run(spec, object : dev.muntedcrocodile.filexplorer.jobs.JobContext by first {
+                override suspend fun checkpoint() = throw kotlinx.coroutines.CancellationException("Timeout")
+            })
+        }.exceptionOrNull()
+        assertTrue(interrupted is kotlinx.coroutines.CancellationException)
+        afterTabExpiry { advance ->
+            advance()
+            runBlocking {
+                CreateJob.run(spec, FakeJobContext(recovered = true, state = org.json.JSONObject(first.state.toString())))
+            }
+        }
+        CreateJob.onTerminal(spec)
+        assertEquals("content", readable(root.resolve("resumed.zip"), "pw".toCharArray()))
+    }
 }

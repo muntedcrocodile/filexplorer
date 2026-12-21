@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.editor
+
+import dev.muntedcrocodile.filexplorer.archive.ArchiveErrors
+import dev.muntedcrocodile.filexplorer.archive.ArchivePasswords
+import dev.muntedcrocodile.filexplorer.archive.ArchiveStaging
+import dev.muntedcrocodile.filexplorer.archive.FakeProviderFileSystem
+import dev.muntedcrocodile.filexplorer.archive.TestEnv
+import dev.muntedcrocodile.filexplorer.archive.loc
+import dev.muntedcrocodile.filexplorer.fs.FileSystem
+import dev.muntedcrocodile.filexplorer.fs.FileSystems
+import dev.muntedcrocodile.filexplorer.fs.Location
+import kotlinx.coroutines.runBlocking
+import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry
+import org.apache.commons.compress.archivers.sevenz.SevenZOutputFile
+import org.junit.Assert.*
+import org.junit.Test
+import java.nio.file.Files
+import java.util.UUID
+
+/** Viewers and the editor read on their own threads, outside the tab's coroutine scope. */
+class TabScopedReadTest {
+    private fun text(location: Location, tabId: String?) =
+        (Documents.open(if (tabId == null) FileSystems.of(location) else sourceFs(location, tabId), location, 1000) as Opened.Text).text
+
+    @Test fun memberOfAStagedWeakRemoteArchiveOpensInItsTab() = runBlocking {
+        val root = TestEnv.init()
+        val zip = root.resolve("weak.zip")
+        java.util.zip.ZipOutputStream(Files.newOutputStream(zip)).use {
+            it.putNextEntry(java.util.zip.ZipEntry("note.txt"))
+            it.write("staged".toByteArray())
+            it.closeEntry()
+        }
+        // Like SFTP or SMB: no inode, device or strong validator, so the copy belongs to the tab.
+        val remote = Location.Remote(UUID.randomUUID().toString(), zip.toString())
+        FileSystems.register(object : FileSystem by FakeProviderFileSystem {
+            override fun handles(location: Location) = location == remote
+            override fun stat(location: Location) = FakeProviderFileSystem.stat(location).copy(inode = null, device = null)
+        })
+        ArchivePasswords.withTab("weak-tab") { ArchiveStaging.stage(ArchiveStaging.needed(remote)!!) }
+        val member = Location.Archive(remote, "note.txt")
+        assertNotNull(ArchiveErrors.stagingNeeded(runCatching { text(member, null) }.exceptionOrNull()!!))
+        assertEquals("staged", text(member, "weak-tab"))
+        ArchiveStaging.clear()
+        ArchivePasswords.closeTab("weak-tab")
+    }
+
+    @Test fun memberOfAPasswordProtected7zOpensAfterTheTabEntersThePassword() {
+        val root = TestEnv.init()
+        val file = root.resolve("secret.7z")
+        SevenZOutputFile(file.toFile(), "pw".toCharArray()).use { z ->
+            z.putArchiveEntry(SevenZArchiveEntry().apply { name = "note.txt" })
+            z.write("hidden".toByteArray())
+            z.closeArchiveEntry()
+        }
+        val member = Location.Archive(file.loc(), "note.txt")
+        assertNotNull(ArchiveErrors.passwordNeeded(runCatching { text(member, "seven-tab") }.exceptionOrNull()!!))
+        ArchivePasswords.set(file.loc(), "pw".toCharArray(), "seven-tab")
+        assertNotNull(ArchiveErrors.passwordNeeded(runCatching { text(member, null) }.exceptionOrNull()!!))
+        assertEquals("hidden", text(member, "seven-tab"))
+        ArchivePasswords.closeTab("seven-tab")
+    }
+}

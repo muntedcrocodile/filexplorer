@@ -83,7 +83,8 @@ private class BlockCache(private val fs: FileSystem, private val location: Locat
 internal fun HexViewer(location: Location, size: Long?, onClose: () -> Unit) {
     BackHandler(onBack = onClose)
     val scope = rememberCoroutineScope()
-    val fs = remember(location) { FileSystems.of(location) }
+    val tabId = LocalArchiveTab.current
+    val fs = remember(location, tabId) { sourceFs(location, tabId) }
     if (size == null) {
         UnknownHexViewer(location, fs, onClose)
         return
@@ -244,7 +245,8 @@ private fun parseOffset(s: String): Long? = when {
 internal fun LargeTextViewer(location: Location, size: Long?, initialEncoding: TextEncoding, editLimit: Long, onClose: () -> Unit) {
     BackHandler(onBack = onClose)
     val scope = rememberCoroutineScope()
-    val fs = remember(location) { FileSystems.of(location) }
+    val tabId = LocalArchiveTab.current
+    val fs = remember(location, tabId) { sourceFs(location, tabId) }
     var encoding by remember { mutableStateOf(initialEncoding) }
     val pager = remember(encoding) {
         TextPager({ off -> fs.openInput(location, off) }, size, encoding)
