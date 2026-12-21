@@ -647,6 +647,37 @@ class RemotePublicationTest {
         assertTrue(requests.last().headers.getFirst("Destination").endsWith("/folder/"))
     }
 
+    @Test fun weakEtagOnMovedCollectionIsRestoredWithoutDelete() {
+        withServer({ request ->
+            when (request.method) {
+                "MOVE" -> Reply(201)
+                else -> Reply(207, resource(request.path, collection = true,
+                    etag = if (request.path.startsWith("/.folder.")) "W/$tag" else tag))
+            }
+        }) { session ->
+            val error = assertThrows(FsException::class.java) { session.delete("/folder") }
+            assertEquals(FsError.UNSUPPORTED, error.error)
+            assertTrue(error.message!!.contains("Can't confirm the folder"))
+        }
+        assertEquals(listOf("PROPFIND", "PROPFIND", "MOVE", "PROPFIND", "MOVE"), requests.map { it.method })
+        assertTrue(requests.last().headers.getFirst("Destination").endsWith("/folder/"))
+        assertEquals("F", requests.last().headers.getFirst("Overwrite"))
+    }
+
+    @Test fun collectionWithoutEtagTakesTheExplicitUnconditionalPath() {
+        withServer({ request ->
+            when (request.method) {
+                "MOVE" -> Reply(201)
+                "DELETE" -> Reply(204)
+                else -> Reply(207, resource(request.path, collection = true).replace("<getetag>$tag</getetag>", ""))
+            }
+        }) { it.delete("/folder") }
+        assertEquals(listOf("PROPFIND", "PROPFIND", "MOVE", "PROPFIND", "DELETE"), requests.map { it.method })
+        val delete = requests.last().headers
+        assertNull(delete.getFirst("If-Match"))
+        assertNull(delete.getFirst("If"))
+    }
+
     @Test fun nonEmptyPublicFolderIsNeverMoved() {
         withServer({ request ->
             val listing = resource(request.path, true)

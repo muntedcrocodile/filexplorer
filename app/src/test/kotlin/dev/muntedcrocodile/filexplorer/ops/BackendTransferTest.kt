@@ -204,6 +204,7 @@ class BackendTransferTest {
         var listings = 0
         var complete = true
         var forbiddenLookup: Location? = null
+        var movedAway: Location? = null
         var folderDeletes = 0
         var excluded: Location? = null
         val bytes = mutableMapOf<Location, ByteArray>()
@@ -215,8 +216,10 @@ class BackendTransferTest {
         }
         override fun child(dir: Location, name: String): Location = error("Unindexed provider lookup")
         override fun stat(location: Location): Entry {
-            check(location != forbiddenLookup) { "Queried missing document" }
+            // A deleted ID can fail the provider's isChildDocument check.
+            if (location == forbiddenLookup) throw FsException(FsError.ACCESS_DENIED, "not in tree")
             if (location == dir) return Entry(dir, "folder", EntryType.DIRECTORY)
+            if (location == movedAway) return Entry(location, location.name, EntryType.FILE, 1)
             val data = bytes[location] ?: throw FsException(FsError.NOT_FOUND, "missing")
             return Entry(location, location.name, EntryType.FILE, data.size.toLong(), synthetic = setOf("deletable"))
         }
@@ -257,6 +260,21 @@ class BackendTransferTest {
             assertEquals(if (complete) ItemOutcome.DONE else ItemOutcome.FAILED, job.results.first().outcome)
             assertEquals(if (complete) 1 else 0, provider.folderDeletes)
         }
+    }
+
+    @Test fun interruptedSafChildMovedToASiblingFolderStaysUncertain() {
+        val provider = Provider()
+        val child = doc("child")
+        provider.bytes[child] = byteArrayOf(1)
+        FileSystems.register(provider)
+        val spec = runBlocking { Operations.prepareDelete(listOf(provider.stat(dir))) }
+        // The parent no longer lists the child, but its stable ID still resolves elsewhere in the grant.
+        provider.bytes.clear()
+        provider.movedAway = child
+        val job = FakeJobContext(recovered = true, state = JSONObject().put("deleting", "1"))
+        runBlocking { DeleteJob.run(spec, job) }
+        assertEquals(ItemOutcome.FAILED, job.results.first().outcome)
+        assertEquals(0, provider.folderDeletes)
     }
 
     @Test fun externalDocumentDeleteUsesTheConfirmedLocalInodeOrRequiresReconfirmation() {

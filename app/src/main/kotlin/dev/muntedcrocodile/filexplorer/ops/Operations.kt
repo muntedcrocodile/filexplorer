@@ -323,11 +323,15 @@ private fun Item.checkRemoval(): Entry {
 
 // A deleted SAF ID need no longer pass isChildDocument. Verify every
 // surviving ancestor and require a complete listing of the direct parent.
+// A provider with stable IDs still resolves a child moved to a sibling folder,
+// so a live saved ID keeps the outcome uncertain. A deleted ID can fail the
+// provider's tree check instead of reporting NOT_FOUND, so any failure counts as gone.
 private fun Item.confirmedAbsent(): Boolean {
     if (source.location is Location.Document && parent != null) {
         parent.checkParents()
         parent.source.recheck(childrenChanged = true)
-        return parent.source.contents().none { it.location == source.location || it.name == source.name }
+        if (parent.source.contents().any { it.location == source.location || it.name == source.name }) return false
+        return try { fs.stat(source.location); false } catch (_: FsException) { true }
     }
     checkParents()
     return orMissing { fs.stat(source.location) } == null
@@ -552,7 +556,7 @@ object TransferJob : JobKind {
         }
         val items = (state.optJSONArray("plan") ?: damaged()).checkedPlan(sources)
         val destination = state.validateTransfer(items, dest, spec.getBoolean("move"), ctx.previousResults)
-        if (replay) items.validateLiveFolders(ctx, destination, targetFs)
+        if (replay) items.validateLiveFolders(ctx, destination, targetFs, spec.getBoolean("move"))
         items.checkDocumentSources(ctx, deleting = false)
         items.checkDocumentDestinations(ctx, dest, targetFs)
         TransferRun(spec, ctx, destination, targetFs, items, sync, replay).run()
@@ -654,16 +658,35 @@ private fun Entry.checkSavedFolder(fs: FileSystem) {
     valid(matches(actual, childrenChanged = true))
 }
 
+// Adding a child changes a folder's own size, timestamps and ETag, so after the
+// first commit only an identity independent of its contents can confirm it.
+// Local storage has a device and inode, SMB a file index and SAF a document ID.
+// WebDAV and SFTP address folders by path alone and cannot tell a folder
+// replaced at the same path from the one this job created or merged into.
+private fun Entry.hasFolderIdentity() = inode != null || location is Location.Document
+
+private fun uncertainFolder(name: String): Nothing = throw FsException(FsError.INVALID,
+    "Can't confirm that $name is the folder this job used. Nothing more was copied.", InvalidCheckpoint())
+
 // A saved folder choice anchors an entire branch. Resolve all such choices
 // before any root can mutate storage, including roots earlier in plan order.
-private suspend fun List<Item>.validateLiveFolders(ctx: JobContext, destination: Entry, fs: FileSystem) {
+// The destination root is the path the user chose and publication into it never
+// overwrites. A folder chosen during the job that still anchors work needs a
+// positive identity, or the job pauses as recovery uncertain.
+private suspend fun List<Item>.validateLiveFolders(ctx: JobContext, destination: Entry, fs: FileSystem, move: Boolean) {
     destination.checkSavedFolder(fs)
+    val outcomes = ctx.state.optJSONObject("outcomes")
     for (item in this) {
         if (item.source.type != EntryType.DIRECTORY) continue
         val receipt = ctx.state.optJSONObject("item${item.key}") ?: continue
         ctx.checkpoint()
         val folder = receipt.optJSONObject("final") ?: receipt.optJSONObject("replace") ?: continue
-        if (folder.optString("type") == EntryType.DIRECTORY.name) folder.entry().checkSavedFolder(fs)
+        if (folder.optString("type") != EntryType.DIRECTORY.name) continue
+        val saved = folder.entry()
+        saved.checkSavedFolder(fs)
+        val pending = outcomes?.has(item.key) != true ||
+            (move && receipt.optString("phase") !in setOf("deleted", "retained"))
+        if (pending && !saved.hasFolderIdentity()) uncertainFolder(saved.name)
     }
 }
 

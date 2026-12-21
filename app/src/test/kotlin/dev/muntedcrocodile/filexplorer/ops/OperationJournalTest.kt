@@ -281,6 +281,27 @@ class OperationJournalTest {
         assertEquals(1, next.results.size)
     }
 
+    @Test fun replacedPathAddressedKeepBothFolderPausesAsRecoveryUncertain() {
+        val dav = PathAddressedFs().also { FileSystems.register(it) }
+        Files.createDirectory(dest.resolve("source"))
+        val other = Files.writeString(root.resolve("other"), "later")
+        val spec = move(source, other).put("move", false).put("dest", dav.at(dest).toJson())
+        val worker = FakeJobContext { _, _ -> ConflictDecision(ConflictChoice.KEEP_BOTH) }
+        val next = interrupt(TransferJob.kind, spec, worker = worker) { TransferJob.run(spec, it) }
+        val chosen = dest.resolve("source (1)")
+        assertEquals("verified", Files.readString(chosen.resolve("file")))
+        // Same path, new collection: only its ETag and modification time differ.
+        Files.move(chosen, dest.resolve("old"))
+        Files.createDirectory(chosen)
+        Files.setLastModifiedTime(chosen, java.nio.file.attribute.FileTime.fromMillis(1_000))
+        val failure = assertThrows(FsException::class.java) { runBlocking { TransferJob.run(spec, next) } }
+        assertTrue(failure.cause is dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint)
+        assertTrue(Files.exists(other))
+        assertFalse(Files.exists(dest.resolve("other")))
+        assertEquals(emptyList<String>(), Files.list(chosen).use { it.toList() }.map { it.fileName.toString() })
+        assertEquals(1, next.results.size)
+    }
+
     @Test fun interruptedNativeDirectoryMoveCannotCarryNewDescendants() {
         val nested = Files.createDirectory(source.resolve("nested"))
         FileSystems.register(object : TransferTestFs(root) {

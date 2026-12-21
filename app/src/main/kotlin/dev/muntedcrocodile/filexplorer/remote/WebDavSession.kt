@@ -644,7 +644,14 @@ class WebDavSession internal constructor(
         try {
             val self = requireEmptyCollection(hidden, path)
             val req = Request.Builder().url(url(hidden, collection = true)).header("Depth", "infinity")
-            strongEtag(self.etag)?.let { req.condition(url(hidden, collection = true), it) }
+            // A weak validator cannot condition the recursive DELETE. Refuse and restore
+            // rather than deleting unconditionally. A server with no ETag at all takes the
+            // documented explicit path after both complete listings and the exclusive MOVE.
+            self.etag?.let { value ->
+                val tag = strongEtag(value)
+                    ?: throw FsException(FsError.UNSUPPORTED, "Can't confirm the folder. Try again.")
+                req.condition(url(hidden, collection = true), tag)
+            }
             call(req.delete().build(), hidden) { checkMutation(it, hidden) }
         } catch (failure: Throwable) {
             try {

@@ -110,8 +110,10 @@ If that session cannot confirm the result, reconcile both names.
   `.<truncated-original>.<short-hash>.filexplorer-delete-<UUID>` within
   255 encoded bytes. Repeat the complete emptiness
   check at that name. DELETE only that sibling, conditioned on the
-  returned ETag when it is strong. An explicit collection delete can proceed
-  without a strong ETag after both checks and an exclusive isolation MOVE.
+  returned ETag when it is strong. A weak ETag cannot condition the DELETE,
+  so the backend restores the folder and reports that it cannot confirm it.
+  An explicit collection delete can proceed without any ETag after both
+  checks and an exclusive isolation MOVE.
   File deletion still requires a strong ETag. On failure try to MOVE the
   collection back with Overwrite F.
   Report the hidden name if restoration fails or the first move is ambiguous.
@@ -224,9 +226,18 @@ Before mutation the worker checks every indexed terminal outcome against
 the durable results, validates live destination folders across all roots,
 and checks that delete results agree with the confirmed plan in reverse
 order. An inconsistent checkpoint pauses the job as recovery uncertain.
+Adding a child changes a folder's size, timestamps and ETag, so after the
+first commit only an identity independent of contents can confirm a saved
+folder: a device and inode, an SMB file index or a SAF document ID. WebDAV
+and SFTP address folders by path alone. If a folder created or merged into
+during the job still anchors work, recovery on those backends pauses as
+recovery uncertain because a folder replaced at the same path looks the same.
+The destination root is the path the user chose and is checked by path.
 For SAF it verifies planned child membership against a complete parent
 listing. After an interrupted child deletion, absence requires a complete
 listing of the surviving parent and a check of its ancestor chain.
+If the saved document ID still resolves, the child may have moved to
+another folder in the grant, so the outcome stays uncertain.
 A tree grant alone cannot confirm membership in a specific folder.
 A resumed directory move processes the saved plan item by item so it
 cannot move a newly added subtree by renaming a live directory.
