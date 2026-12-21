@@ -2,31 +2,49 @@
 package dev.muntedcrocodile.filexplorer.jobs
 
 import android.content.Context
-import android.util.Log
 import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.FsException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.DataInput
+import java.io.DataInputStream
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.io.RandomAccessFile
+import java.nio.channels.FileChannel
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.nio.file.StandardOpenOption.READ
+import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.logging.Logger
+import java.util.zip.CRC32
 
 enum class JobStatus { QUEUED, RUNNING, PAUSED, WAITING, COMPLETED, COMPLETED_WITH_ISSUES, FAILED, CANCELLED;
     val finished get() = this == COMPLETED || this == COMPLETED_WITH_ISSUES || this == FAILED || this == CANCELLED
 }
+
+enum class CancelStatus { CANCELLING, CANCELLED, NOT_CANCELLED }
 
 enum class ItemOutcome { DONE, SKIPPED, FAILED }
 
@@ -69,6 +87,10 @@ interface JobContext {
     suspend fun checkpoint()
     fun progress(bytesDone: Long, bytesTotal: Long?, itemsDone: Int, itemsTotal: Int?, current: String?)
     fun result(item: ItemResult)
+    /** Append [result] and commit the current [state] together. In-memory contexts already own state. */
+    fun commit(result: ItemResult) = this.result(result)
+    /** As [commit], comparing only the changed subtrees specified by [paths]. */
+    fun commit(result: ItemResult, vararg paths: List<String>) = commit(result)
     /** Previous results (after recovery) so completed items are not repeated. */
     val previousResults: List<ItemResult>
     /** Asks the user (or applies an earlier "apply to all" choice). */
@@ -76,6 +98,8 @@ interface JobContext {
     /** Durable per-job state; call [saveState] after each completed item/phase. */
     val state: JSONObject
     fun saveState()
+    /** Each path names literal keys (decimal indices inside arrays). No paths selects all state. */
+    fun saveState(vararg paths: List<String>) = saveState()
     /** True when this run resumes a job interrupted by process death. */
     val recovered: Boolean
 }
@@ -84,258 +108,1076 @@ interface JobContext {
 interface JobKind {
     val kind: String
     suspend fun run(spec: JSONObject, ctx: JobContext)
+    /** Release job-scoped resources after the final worker exits, including cancellation before launch. */
+    fun onTerminal(spec: JSONObject) = Unit
 }
 
-/**
- * Durable job queue. Each job is a JSON record under filesDir/jobs; running jobs are
- * resumed after process death, paused jobs stay paused, finished jobs keep their results.
- */
+/** The journal directory and its contents are first touched on the queue thread. */
 object JobManager {
-    private const val TAG = "FXJobs"
     private val kinds = ConcurrentHashMap<String, JobKind>()
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val running = ConcurrentHashMap<String, Job>()
-    private val records = ConcurrentHashMap<String, JSONObject>()
-    private val controls = ConcurrentHashMap<String, MutableStateFlow<Boolean>>() // paused flag
-    private val conflictDefaults = ConcurrentHashMap<String, ConflictDecision>()
-    private val parallel = Semaphore(2)
-    private val _jobs = MutableStateFlow<List<JobSnapshot>>(emptyList())
-    val jobs: StateFlow<List<JobSnapshot>> = _jobs.asStateFlow()
-    private lateinit var dir: File
-    private lateinit var app: Context
-    @Volatile private var started = false
+    private lateinit var queue: JobQueue
+    val jobs get() = queue.jobs
+    val loaded: StateFlow<Boolean> get() = queue.loaded
 
     fun register(kind: JobKind) { kinds[kind.kind] = kind }
 
     @Synchronized
     fun start(context: Context) {
-        if (started) return
-        started = true
-        app = context.applicationContext
-        dir = File(app.filesDir, "jobs").apply { mkdirs() }
-        val loaded = dir.listFiles { f -> f.name.endsWith(".json") }.orEmpty().mapNotNull { f ->
-            runCatching { JSONObject(f.readText()) }.onFailure { Log.w(TAG, "Unreadable job record ${f.name}") }.getOrNull()
-        }
-        for (rec in loaded) {
-            val id = rec.getString("id")
-            records[id] = rec
-            val status = JobStatus.valueOf(rec.getString("status"))
-            if (status == JobStatus.RUNNING || status == JobStatus.WAITING || status == JobStatus.QUEUED) {
-                rec.put("recovered", true)
-                launch(id, recovered = true)
-            } else if (status == JobStatus.PAUSED) {
-                controls[id] = MutableStateFlow(true)
-            }
-        }
+        if (::queue.isInitialized) return
+        val app = context.applicationContext
+        queue = JobQueue({ JobJournal(File(app.filesDir, "jobs")) }, kinds, JobService.controller(app), { app })
+        queue.start()
+    }
+
+    suspend fun submit(kind: String, title: String, spec: JSONObject) = queue.submit(kind, title, spec)
+    fun pause(id: String) = queue.pause(id)
+    fun resume(id: String) = queue.resume(id)
+    fun cancel(id: String) = queue.cancel(id)
+    fun clearFinished() = queue.clearFinished()
+    fun remove(id: String) = queue.remove(id)
+    fun hasActiveJobs() = jobs.value.any { !it.status.finished }
+}
+
+internal interface JobForeground {
+    fun start(session: ForegroundSession)
+    fun stop(session: ForegroundSession)
+}
+
+internal class ForegroundSession(
+    val promoted: () -> Unit,
+    private val onUnavailable: (String) -> Unit,
+) {
+    @Volatile var revoked = false
+        private set
+
+    // Revoke on the service thread, before stopSelf. Never wait here for journal IO.
+    @Synchronized
+    fun unavailable(reason: String) {
+        if (revoked) return
+        revoked = true
+        onUnavailable(reason)
+    }
+
+    // Observe revocation only after the owner has been sent the interruption command.
+    @Synchronized
+    fun checkActive() {
+        if (revoked) throw CancellationException("Foreground service stopped")
+    }
+}
+
+/**
+ * One serial IO owner orders recovery, UI commands and every journal mutation.
+ * Workers can block on a required commit. The owner never waits on a worker.
+ * A queued job has no worker to cancel until both promotion and a slot are available.
+ */
+internal class JobQueue(
+    journalFactory: () -> JobJournal,
+    private val kinds: Map<String, JobKind>,
+    private val foreground: JobForeground,
+    private val app: () -> Context,
+    private val owner: ExecutorService = Executors.newSingleThreadExecutor(),
+) {
+    private val journal by lazy(journalFactory)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // The UI can register intent while the owner is blocked in an unrelated fsync.
+    // Only registration and final admission share a lock, never journal IO.
+    private val cancelling = ConcurrentHashMap<String, MutableStateFlow<CancelStatus>>()
+    private val tasks = linkedMapOf<String, Task>()
+    private val snapshots = MutableStateFlow<List<JobSnapshot>>(emptyList())
+    val jobs: StateFlow<List<JobSnapshot>> = snapshots.asStateFlow()
+    private val ready = MutableStateFlow(false)
+    val loaded: StateFlow<Boolean> = ready.asStateFlow()
+    private var session: ForegroundSession? = null
+    private var promoted = false
+
+    private class Task(val record: JobRecord, val restored: Boolean = false) {
+        val snapshot get() = record.snapshot
+        val runnable = MutableStateFlow(false)
+        @Volatile var admission: ForegroundSession? = null
+        var resumeFromCheckpoint = restored
+        var worker: Job? = null
+        var slot = false
+        var interrupted = false
+        var removed = false
+    }
+
+    private fun command(action: () -> Unit) = owner.execute {
+        action()
+        schedule()
         publish()
     }
 
-    fun submit(kind: String, title: String, spec: JSONObject): String {
-        require(kinds.containsKey(kind)) { "Unknown job kind $kind" }
+    private fun publish() {
+        snapshots.value = tasks.values.filterNot { it.removed }.map { it.snapshot }.sortedByDescending { it.created }
+    }
+
+    fun start() = owner.execute {
+        val records = try {
+            journal.load()
+        } catch (e: Exception) {
+            listOf(journal.failure("Cannot read the job journal"))
+        }
+        for (record in records.sortedBy { it.snapshot.created }) {
+            val s = record.snapshot
+            tasks[s.id] = Task(record, restored = true)
+            if (s.status.finished) continue
+            // Do not rewrite the verified prefix until an explicit Resume or Cancel.
+            val confirmation = when {
+                record.recoveryUncertain -> "Recovery uncertain. Check completed work before choosing Resume."
+                s.kind == "ops.delete" -> "Choose Resume to confirm deletion after restart."
+                else -> null
+            }
+            val paused = confirmation != null || s.status == JobStatus.PAUSED
+            record.snapshot = s.copy(status = if (paused) JobStatus.PAUSED else JobStatus.QUEUED,
+                recovered = false, current = confirmation ?: s.current)
+        }
+        schedule()
+        publish()
+        ready.value = true
+    }
+
+    suspend fun submit(kind: String, title: String, spec: JSONObject): String {
+        require(kind in kinds) { "Unknown job kind $kind" }
         val id = UUID.randomUUID().toString()
-        val rec = JSONObject().put("id", id).put("kind", kind).put("title", title).put("spec", spec)
-            .put("status", JobStatus.QUEUED.name).put("state", JSONObject()).put("results", JSONArray())
-            .put("created", System.currentTimeMillis())
-        records[id] = rec
-        persist(id)
-        launch(id, recovered = false)
-        publish()
-        return id
-    }
-
-    fun pause(id: String) {
-        val rec = records[id] ?: return
-        if (JobStatus.valueOf(rec.getString("status")).finished) return
-        controls.getOrPut(id) { MutableStateFlow(false) }.value = true
-        setStatus(id, JobStatus.PAUSED)
-    }
-
-    fun resume(id: String) {
-        val rec = records[id] ?: return
-        val status = JobStatus.valueOf(rec.getString("status"))
-        if (status.finished) return
-        controls.getOrPut(id) { MutableStateFlow(false) }.value = false
-        if (running[id]?.isActive == true) setStatus(id, JobStatus.RUNNING) else launch(id, recovered = true)
-    }
-
-    fun cancel(id: String) {
-        val rec = records[id] ?: return
-        if (JobStatus.valueOf(rec.getString("status")).finished) return
-        val job = running[id]
-        if (job != null && job.isActive) {
-            controls[id]?.value = false
-            job.cancel(CancellationException("Cancelled by user"))
-        } else {
-            finish(id, JobStatus.CANCELLED, "Cancelled")
-        }
-    }
-
-    /** Removes finished job records. */
-    fun clearFinished() {
-        for ((id, rec) in records) {
-            if (JobStatus.valueOf(rec.getString("status")).finished) {
-                records.remove(id)
-                File(dir, "$id.json").delete()
+        val snapshot = JobSnapshot(id, kind, title, JobStatus.QUEUED)
+        val accepted = CompletableDeferred<String>()
+        command {
+            try {
+                val task = Task(JobRecord(snapshot, spec))
+                tasks[id] = task
+                if (commit(task, snapshot)) accepted.complete(id)
+                else accepted.completeExceptionally(IOException(task.snapshot.error))
+            } catch (e: Throwable) {
+                // Never leave the caller suspended without an answer.
+                accepted.completeExceptionally(e)
+                throw e
             }
         }
-        publish()
+        // The caller can suspend on Main. Only the journal owner writes and syncs the file.
+        return accepted.await()
     }
 
-    fun remove(id: String) {
-        val rec = records[id] ?: return
-        if (!JobStatus.valueOf(rec.getString("status")).finished) return
-        records.remove(id)
-        File(dir, "$id.json").delete()
-        publish()
+    fun pause(id: String) = command {
+        val task = tasks[id] ?: return@command
+        if (task.snapshot.status.finished || task.snapshot.status == JobStatus.PAUSED) return@command
+        task.runnable.value = false
+        commit(task, task.snapshot.copy(status = JobStatus.PAUSED))
     }
 
-    private val questions = ConcurrentHashMap<String, ConflictQuestion>()
+    fun resume(id: String) = command {
+        val task = tasks[id] ?: return@command
+        if (task.snapshot.status != JobStatus.PAUSED) return@command
+        val status = when {
+            task.snapshot.question != null -> JobStatus.WAITING
+            task.slot && !task.interrupted -> JobStatus.RUNNING
+            else -> JobStatus.QUEUED
+        }
+        if (commit(task, task.snapshot.copy(status = status, current = null)) && status == JobStatus.RUNNING) {
+            task.runnable.value = true
+        }
+    }
 
-    private fun launch(id: String, recovered: Boolean) {
-        val rec = records[id] ?: return
-        val kind = kinds[rec.getString("kind")]
-        if (kind == null) { finish(id, JobStatus.FAILED, "This job type is not available in this version"); return }
-        val paused = controls.getOrPut(id) { MutableStateFlow(false) }
-        JobService.ensureRunning(app)
-        running[id] = scope.launch {
-            parallel.withPermit {
-                setStatus(id, if (paused.value) JobStatus.PAUSED else JobStatus.RUNNING)
-                val ctx = ContextImpl(id, rec, paused, recovered)
-                try {
-                    ctx.checkpoint()
-                    kind.run(rec.getJSONObject("spec"), ctx)
-                    val results = ctx.previousResults
-                    val issues = results.any { it.outcome == ItemOutcome.FAILED }
-                    finish(id, if (issues) JobStatus.COMPLETED_WITH_ISSUES else JobStatus.COMPLETED, null)
-                } catch (e: CancellationException) {
-                    finish(id, JobStatus.CANCELLED, "Cancelled; completed items were kept")
-                } catch (e: Throwable) {
-                    Log.w(TAG, "Job $id failed: ${e.javaClass.simpleName}")
-                    finish(id, JobStatus.FAILED, (e as? dev.muntedcrocodile.filexplorer.fs.FsException)?.userMessage ?: e.message ?: e.javaClass.simpleName)
-                } finally {
-                    running.remove(id)
-                    questions.remove(id)
-                    conflictDefaults.remove(id)
-                    publish()
-                    if (running.isEmpty()) JobService.stopIfIdle(app)
+    /** CANCELLED acknowledges a durable terminal frame. The in-memory intent alone cannot survive a crash. */
+    fun cancel(id: String): StateFlow<CancelStatus> {
+        val result = MutableStateFlow(CancelStatus.CANCELLING)
+        synchronized(cancelling) {
+            cancelling.putIfAbsent(id, result)?.let { return it.asStateFlow() }
+        }
+        command {
+            val task = tasks[id]
+            if (task != null && !task.snapshot.status.finished) {
+                task.worker?.cancel()
+                finish(task, JobStatus.CANCELLED, "Cancelled. Completed items were kept.")
+            }
+            result.value = if (task?.snapshot?.status == JobStatus.CANCELLED) CancelStatus.CANCELLED
+                else CancelStatus.NOT_CANCELLED
+            cancelling.remove(id)
+        }
+        return result.asStateFlow()
+    }
+
+    fun clearFinished() = command { tasks.keys.toList().forEach(::removeFinished) }
+    fun remove(id: String) = command { removeFinished(id) }
+
+    private fun removeFinished(id: String) {
+        val task = tasks[id] ?: return
+        if (!task.snapshot.status.finished) return
+        try {
+            journal.remove(id)
+            // A cancelled worker may still be unwinding a blocking operation.
+            // Keep counting its slot until its completion callback.
+            if (task.worker == null) tasks.remove(id) else task.removed = true
+        } catch (e: Exception) {
+            task.record.snapshot = task.snapshot.copy(error = "Could not remove this job from the journal")
+        }
+    }
+
+    private fun commit(task: Task, next: JobSnapshot): Boolean {
+        task.record.snapshot = next
+        return try {
+            journal.write(task.record)
+            true
+        } catch (e: Exception) {
+            task.worker?.cancel()
+            task.record.snapshot = next.copy(status = JobStatus.FAILED, finished = System.currentTimeMillis(),
+                question = null, current = null, error = "Could not save the job checkpoint")
+            try {
+                journal.write(task.record)
+            } catch (terminal: Exception) {
+                if (task.record.directorySyncPending) {
+                    task.record.snapshot = task.snapshot.copy(error = "Could not sync the replacement journal. Recovery is uncertain.")
+                    return false
+                }
+                if (task.record.recoveryUncertain) {
+                    task.record.snapshot = task.snapshot.copy(error = "Could not replace the damaged journal. Recovery still requires confirmation.")
+                    return false
+                }
+                runCatching { journal.retire(next.id) }.onFailure {
+                    task.record.snapshot = task.snapshot.copy(error = "Journal unavailable. An older checkpoint may remain on disk.")
+                }
+            }
+            false
+        } finally {
+            // Cancellation and failed writes can finish a job while its worker still uses resources.
+            if (task.snapshot.status.finished && task.worker == null) release(task)
+        }
+    }
+
+    private fun release(task: Task) {
+        try {
+            kinds[task.snapshot.kind]?.onTerminal(task.record.spec)
+        } catch (e: Exception) {
+            Logger.getLogger("FXJobs").warning("Job cleanup failed for ${task.snapshot.id}: ${e.javaClass.simpleName}")
+        }
+    }
+
+    private fun finish(task: Task, status: JobStatus, message: String?) {
+        commit(task, task.snapshot.copy(status = status, finished = System.currentTimeMillis(),
+            current = null, question = null, error = message))
+    }
+
+    private fun schedule() {
+        if (session?.revoked == true) return
+        var slots = tasks.values.count { it.slot }
+        val queued = tasks.values.filter {
+            it.snapshot.status == JobStatus.QUEUED && !it.interrupted && !cancelling.containsKey(it.snapshot.id)
+        }
+        if (queued.isEmpty() && slots == 0) return stopForeground()
+        if (session == null && queued.isNotEmpty()) {
+            lateinit var request: ForegroundSession
+            request = ForegroundSession(
+                promoted = { command { if (session === request) promoted = true } },
+                onUnavailable = { reason ->
+                    command { if (session === request) interrupt(reason) }
+                },
+            )
+            session = request
+            foreground.start(request)
+        }
+        val request = session ?: return
+        if (!promoted || request.revoked) return
+        for (task in queued) {
+            if (request.revoked) return
+            if (slots >= 2) break
+            val kind = kinds[task.snapshot.kind]
+            if (kind == null) {
+                finish(task, JobStatus.FAILED, "This job type is not available in this version")
+                continue
+            }
+            val id = task.snapshot.id
+            if (cancelling.containsKey(id)) continue
+            if (!commit(task, task.snapshot.copy(status = JobStatus.RUNNING, recovered = task.restored))) continue
+            // Both cancellation and timeout can arrive while the owner is syncing admission.
+            val admitted = synchronized(cancelling) {
+                if (request.revoked || cancelling.containsKey(id)) false else {
+                    task.admission = request
+                    task.slot = true
+                    slots++
+                    task.runnable.value = true
+                    true
+                }
+            }
+            if (!admitted) {
+                if (request.revoked) return
+                continue
+            }
+            if (task.worker == null) launch(task, kind)
+        }
+        if (slots == 0) stopForeground()
+    }
+
+    private fun stopForeground() {
+        session?.let(foreground::stop)
+        session = null
+        promoted = false
+    }
+
+    private fun interrupt(reason: String) {
+        session = null
+        promoted = false
+        for (task in tasks.values) {
+            val s = task.snapshot
+            if (s.status.finished || (!task.slot && s.status != JobStatus.QUEUED && s.status != JobStatus.RUNNING)) continue
+            task.runnable.value = false
+            task.interrupted = task.worker != null
+            if (task.interrupted) task.resumeFromCheckpoint = true
+            task.worker?.cancel()
+            commit(task, s.copy(status = JobStatus.PAUSED, current = reason, recovered = false))
+        }
+    }
+
+    private fun launch(task: Task, kind: JobKind) {
+        val ctx = ContextImpl(task)
+        val worker = scope.async(start = CoroutineStart.LAZY) {
+            ctx.checkpoint()
+            kind.run(JSONObject(task.record.spec.toString()), ctx)
+            ctx.flushProgress()
+        }
+        task.worker = worker
+        worker.invokeOnCompletion { cause ->
+            command {
+                task.worker = null
+                task.slot = false
+                if (task.removed) tasks.remove(task.snapshot.id)
+                if (task.snapshot.status.finished) {
+                    release(task)
+                } else if (task.interrupted) {
+                    task.interrupted = false
+                } else if (cause is CancellationException) {
+                    finish(task, JobStatus.CANCELLED, "Cancelled. Completed items were kept.")
+                } else if (cause != null) {
+                    finish(task, JobStatus.FAILED, (cause as? FsException)?.userMessage ?: cause.message ?: cause.javaClass.simpleName)
+                } else {
+                    val issues = task.snapshot.results.any { it.outcome == ItemOutcome.FAILED }
+                    finish(task, if (issues) JobStatus.COMPLETED_WITH_ISSUES else JobStatus.COMPLETED, null)
                 }
             }
         }
+        worker.start()
     }
 
-    fun hasActiveJobs() = running.values.any { it.isActive }
-
-    private class ContextImpl(
-        override val id: String, private val rec: JSONObject,
-        private val paused: MutableStateFlow<Boolean>, override val recovered: Boolean,
-    ) : JobContext {
-        override val appContext: Context get() = app
-        override val state: JSONObject get() = rec.getJSONObject("state")
+    private inner class ContextImpl(private val task: Task) : JobContext {
+        override val id = task.snapshot.id
+        override val recovered = task.resumeFromCheckpoint
+        override val appContext get() = app()
+        override val state = JSONObject(task.record.state.toString())
+        private var defaultDecision: ConflictDecision? = null
         private var lastPersist = 0L
+        private var lastPublish = 0L
+
+        /** Synchronous JobContext methods must return only after the owner commits. */
+        private fun <T> onOwner(action: () -> T): T = try {
+            owner.submit<T> {
+                if (task.snapshot.status.finished || task.interrupted) throw CancellationException()
+                // A completed operation may have enqueued its checkpoint before timeout.
+                // Let the owner's FIFO order decide whether interruption precedes this write.
+                action()
+            }.get()
+        } catch (e: ExecutionException) {
+            throw requireNotNull(e.cause)
+        }
+
+        private fun save(next: JobSnapshot) {
+            if (!this@JobQueue.commit(task, next)) {
+                publish()
+                throw CancellationException("Job checkpoint failed")
+            }
+        }
 
         override suspend fun checkpoint() {
             kotlinx.coroutines.yield()
-            if (paused.value) {
-                setStatus(id, JobStatus.PAUSED)
-                paused.first { !it }
-                setStatus(id, JobStatus.RUNNING)
+            if (!task.runnable.value) {
+                onOwner {
+                    if (!task.runnable.value) {
+                        task.slot = false
+                        task.admission = null
+                        schedule()
+                        publish()
+                    }
+                }
+                task.runnable.first { it }
             }
+            task.admission?.checkActive()
+            if (cancelling.containsKey(id)) throw CancellationException("Cancellation requested")
         }
+
+        private var pendingProgress: ((JobSnapshot) -> JobSnapshot)? = null
 
         override fun progress(bytesDone: Long, bytesTotal: Long?, itemsDone: Int, itemsTotal: Int?, current: String?) {
-            synchronized(rec) {
-                rec.put("bytesDone", bytesDone).put("bytesTotal", bytesTotal ?: JSONObject.NULL)
-                    .put("itemsDone", itemsDone).put("itemsTotal", itemsTotal ?: JSONObject.NULL)
-                    .put("current", current ?: JSONObject.NULL)
-            }
+            pendingProgress = { it.copy(bytesDone = bytesDone, bytesTotal = bytesTotal,
+                itemsDone = itemsDone, itemsTotal = itemsTotal, current = current) }
+            if (System.currentTimeMillis() - lastPublish >= 200) flushProgress()
+        }
+
+        fun flushProgress() {
+            val update = pendingProgress ?: return
+            pendingProgress = null
             val now = System.currentTimeMillis()
-            if (now - lastPersist > 1000) { lastPersist = now; persist(id) }
-            publishThrottled()
-        }
-
-        override fun result(item: ItemResult) {
-            synchronized(rec) { rec.getJSONArray("results").put(item.toJson()) }
-            persist(id)
-            publish()
-        }
-
-        override val previousResults: List<ItemResult>
-            get() = synchronized(rec) {
-                val a = rec.getJSONArray("results")
-                (0 until a.length()).map { ItemResult.fromJson(a.getJSONObject(it)) }
+            lastPublish = now
+            onOwner {
+                val next = update(task.snapshot)
+                if (now - lastPersist >= 1000) {
+                    lastPersist = now
+                    save(next)
+                } else task.record.snapshot = next
+                publish()
             }
+        }
+
+        override fun result(item: ItemResult) = appendResult(item, null)
+
+        override fun commit(result: ItemResult) = appendResult(result, emptyArray())
+
+        override fun commit(result: ItemResult, vararg paths: List<String>) = appendResult(result, paths)
+
+        private fun appendResult(item: ItemResult, paths: Array<out List<String>>?) = onOwner {
+            if (paths == null) task.record.stage(item = item)
+            else task.record.stage(state, paths, item)
+            save(task.snapshot)
+            val now = System.currentTimeMillis()
+            if (now - lastPublish >= 200) {
+                lastPublish = now
+                publish()
+            }
+        }
+
+        override val previousResults get() = onOwner { task.snapshot.results }
 
         override suspend fun resolveConflict(existing: Entry, incomingName: String, incoming: Entry?): ConflictDecision {
-            conflictDefaults[id]?.let { return it }
+            checkpoint()
+            defaultDecision?.let { return it }
             val answer = CompletableDeferred<ConflictDecision>()
-            questions[id] = ConflictQuestion(existing, incomingName, incoming, answer)
-            setStatus(id, JobStatus.WAITING)
-            val decision = try { answer.await() } finally { questions.remove(id) }
-            setStatus(id, JobStatus.RUNNING)
-            if (decision.applyToAll) conflictDefaults[id] = decision
+            onOwner {
+                task.runnable.value = false
+                task.slot = false
+                task.admission = null
+                val paused = task.snapshot.status == JobStatus.PAUSED
+                save(task.snapshot.copy(status = if (paused) JobStatus.PAUSED else JobStatus.WAITING,
+                    question = ConflictQuestion(existing, incomingName, incoming, answer)))
+                schedule()
+                publish()
+            }
+            val decision = answer.await()
             if (decision.choice == ConflictChoice.CANCEL) throw CancellationException("Cancelled at conflict")
+            onOwner {
+                val paused = task.snapshot.status == JobStatus.PAUSED
+                save(task.snapshot.copy(status = if (paused) JobStatus.PAUSED else JobStatus.QUEUED, question = null))
+                schedule()
+                publish()
+            }
+            checkpoint()
+            if (decision.applyToAll) defaultDecision = decision
             return decision
         }
 
-        override fun saveState() = persist(id)
-    }
+        override fun saveState() { saveState(*emptyArray()) }
 
-    private fun setStatus(id: String, status: JobStatus) {
-        val rec = records[id] ?: return
-        synchronized(rec) { rec.put("status", status.name) }
-        persist(id)
-        publish()
-    }
-
-    private fun finish(id: String, status: JobStatus, error: String?) {
-        val rec = records[id] ?: return
-        synchronized(rec) {
-            rec.put("status", status.name).put("finished", System.currentTimeMillis()).put("current", JSONObject.NULL)
-            if (error != null) rec.put("error", error)
-        }
-        persist(id)
-        publish()
-    }
-
-    private fun persist(id: String) {
-        val rec = records[id] ?: return
-        val text = synchronized(rec) { rec.toString() }
-        val tmp = File(dir, "$id.json.tmp")
-        tmp.writeText(text)
-        if (!tmp.renameTo(File(dir, "$id.json"))) Log.w(TAG, "Could not persist job $id")
-    }
-
-    @Volatile private var lastPublish = 0L
-    private fun publishThrottled() {
-        val now = System.currentTimeMillis()
-        if (now - lastPublish > 200) publish()
-    }
-
-    @Synchronized
-    private fun publish() {
-        lastPublish = System.currentTimeMillis()
-        _jobs.update {
-            records.values.map { snapshot(it) }.sortedByDescending { it.created }
+        override fun saveState(vararg paths: List<String>) = onOwner {
+            task.record.stage(state, paths)
+            save(task.snapshot)
         }
     }
+}
 
-    private fun snapshot(rec: JSONObject): JobSnapshot = synchronized(rec) {
-        val results = rec.getJSONArray("results")
-        val id = rec.getString("id")
-        JobSnapshot(
-            id = id, kind = rec.getString("kind"), title = rec.getString("title"),
-            status = JobStatus.valueOf(rec.getString("status")),
-            bytesDone = rec.optLong("bytesDone", 0),
-            bytesTotal = if (rec.isNull("bytesTotal") || !rec.has("bytesTotal")) null else rec.getLong("bytesTotal"),
-            itemsDone = rec.optInt("itemsDone", 0),
-            itemsTotal = if (rec.isNull("itemsTotal") || !rec.has("itemsTotal")) null else rec.getInt("itemsTotal"),
-            current = if (rec.isNull("current")) null else rec.optString("current").takeIf { it.isNotEmpty() },
-            results = (0 until results.length()).map { ItemResult.fromJson(results.getJSONObject(it)) },
-            error = rec.optString("error").takeIf { it.isNotEmpty() },
-            created = rec.optLong("created"),
-            finished = if (rec.has("finished")) rec.getLong("finished") else null,
-            question = questions[id],
-            recovered = rec.optBoolean("recovered"),
-        )
+/** Frozen-size views let old UI snapshots share the append-only history safely. */
+private class ResultView(private val history: List<ItemResult>) : AbstractList<ItemResult>() {
+    override val size = history.size
+    override fun get(index: Int): ItemResult {
+        if (index !in indices) throw IndexOutOfBoundsException()
+        return history[index]
     }
+}
+
+/** Each edit is [path, value] for a set or [path] for a removal. Paths preserve literal keys. */
+private object StateChanges {
+    // Android pads a sparse JSONArray with Java nulls. Missing slots mean deletion only
+    // outside the array, while in-bounds nulls must be represented by a JSON null value.
+    private fun JSONArray.item(i: Int): Any? = if (i in 0 until length()) opt(i) ?: JSONObject.NULL else null
+
+    fun diff(before: JSONObject, after: JSONObject, paths: Array<out List<String>>): JSONArray {
+        val edits = JSONArray()
+        val path = ArrayList<Any>()
+
+        fun compare(old: Any?, new: Any?) {
+            if (old === new || (old != null && new != null && old == new)) return
+            if (old is JSONObject && new is JSONObject) {
+                old.keys().forEach { key ->
+                    path.add(key)
+                    compare(old.get(key), if (new.has(key)) new.get(key) else null)
+                    path.removeAt(path.lastIndex)
+                }
+                new.keys().forEach { key ->
+                    if (!old.has(key)) {
+                        path.add(key)
+                        compare(null, new.get(key))
+                        path.removeAt(path.lastIndex)
+                    }
+                }
+            } else if (old is JSONArray && new is JSONArray) {
+                for (i in 0 until new.length()) {
+                    path.add(i)
+                    compare(old.item(i), new.item(i))
+                    path.removeAt(path.lastIndex)
+                }
+                for (i in old.length() - 1 downTo new.length()) {
+                    path.add(i)
+                    compare(old.item(i), null)
+                    path.removeAt(path.lastIndex)
+                }
+            } else {
+                if (new is String) require(new.length <= JobRecord.MAX_PAYLOAD_BYTES) { "Job state exceeds journal limit" }
+                val edit = JSONArray().put(JSONArray(path))
+                if (new != null) edit.put(new)
+                edits.put(edit)
+            }
+        }
+
+        // Group only the requested paths. Never enumerate siblings on the way to a scope.
+        // An ancestor scope subsumes descendants, and a missing parent is created only once.
+        fun scoped(old: Any?, new: Any?, selected: List<List<String>>) {
+            val depth = path.size
+            if (selected.any { it.size == depth }) {
+                compare(old, new)
+                return
+            }
+            if (new == null) {
+                // Deleting an ancestor requires naming it. Preserve unselected siblings.
+                when (old) {
+                    is JSONObject -> scoped(old, JSONObject(), selected)
+                    is JSONArray -> scoped(old, JSONArray(), selected)
+                }
+                return
+            }
+            val children = selected.groupBy { it[depth] }
+            when (new) {
+                is JSONObject -> {
+                    require(old == null || old is JSONObject) { "Select the ancestor whose type changed" }
+                    val prior = old
+                    if (prior == null) compare(old, JSONObject())
+                    for ((key, scopes) in children) {
+                        path.add(key)
+                        scoped(prior?.opt(key), new.opt(key), scopes)
+                        path.removeAt(path.lastIndex)
+                    }
+                }
+                is JSONArray -> {
+                    require(old == null || old is JSONArray) { "Select the ancestor whose type changed" }
+                    val prior = old
+                    if (prior == null) compare(old, JSONArray())
+                    val shrinking = (prior?.length() ?: 0) > new.length()
+                    // Apply appends in ascending order and tail removals in descending order.
+                    val indices = children.keys.map { key ->
+                        key.toInt().also { require(it >= 0 && it.toString() == key) }
+                    }.sorted()
+                    for (i in if (shrinking) indices.asReversed() else indices) {
+                        path.add(i)
+                        scoped(prior?.item(i), new.item(i), children.getValue(i.toString()))
+                        path.removeAt(path.lastIndex)
+                    }
+                }
+                else -> throw IllegalArgumentException("Select the ancestor whose type changed")
+            }
+        }
+
+        if (paths.isEmpty()) compare(before, after) else scoped(before, after, paths.asList())
+        return edits
+    }
+
+    // Only empty containers can be followed by descendant edits in a generated delta.
+    // Give the state its own container so those edits never fill in the ancestor on the wire.
+    private fun assignment(edit: JSONArray): Any = when (val value = edit.get(1)) {
+        is JSONObject -> if (value.length() == 0) JSONObject() else value
+        is JSONArray -> if (value.length() == 0) JSONArray() else value
+        else -> value
+    }
+
+    /** Roll back the touched slots in reverse order if any later edit is rejected. */
+    fun apply(state: JSONObject, edits: JSONArray) {
+        val undo = ArrayList<() -> Unit>(edits.length())
+        try {
+            for (i in 0 until edits.length()) {
+                val edit = edits.getJSONArray(i)
+                require(edit.length() in 1..2)
+                val path = edit.getJSONArray(0)
+                require(path.length() > 0)
+                var node: Any = state
+                for (j in 0 until path.length() - 1) {
+                    val key = path.get(j)
+                    node = when (node) {
+                        is JSONObject -> node.get(key as String)
+                        is JSONArray -> node.get(key as Int)
+                        else -> error("Invalid job state path")
+                    }
+                }
+                val key = path.get(path.length() - 1)
+                when (val parent = node) {
+                    is JSONObject -> {
+                        require(key is String)
+                        val old = parent.opt(key)
+                        if (edit.length() == 2) parent.put(key, assignment(edit))
+                        else {
+                            require(old != null)
+                            parent.remove(key)
+                        }
+                        undo.add { if (old == null) parent.remove(key) else parent.put(key, old) }
+                    }
+                    is JSONArray -> {
+                        require(key is Int && key in 0..parent.length())
+                        val old = parent.item(key)
+                        if (edit.length() == 2) parent.put(key, assignment(edit))
+                        else {
+                            require(key == parent.length() - 1)
+                            parent.remove(key)
+                        }
+                        undo.add { if (old == null) parent.remove(key) else parent.put(key, old) }
+                    }
+                    else -> error("Invalid job state path")
+                }
+            }
+        } catch (e: Exception) {
+            for (i in undo.indices.reversed()) undo[i]()
+            throw e
+        }
+    }
+}
+
+/** Only the queue owner can modify a record. Workers get their own mutable state. */
+internal class JobRecord(
+    var snapshot: JobSnapshot,
+    val spec: JSONObject = JSONObject(),
+    val state: JSONObject = JSONObject(),
+) {
+    private val history = Collections.synchronizedList(ArrayList(snapshot.results))
+    private var pendingResult: ItemResult? = null
+    private var changes: JSONArray? = null
+    var recoveryUncertain = false
+        private set
+    var offset = 0L
+        private set
+
+    /** Validate the actual wire envelope before changing either state or result history. */
+    fun stage(
+        updated: JSONObject? = null,
+        paths: Array<out List<String>> = emptyArray(),
+        item: ItemResult? = null,
+    ) {
+        val edits = updated?.let { StateChanges.diff(state, it, paths) }?.takeIf { it.length() > 0 }
+        val encoded = delta(edits, item).toString()
+        // Each UTF-16 code unit uses at most three UTF-8 bytes.
+        require(encoded.length <= MAX_PAYLOAD_BYTES &&
+            (encoded.length <= MAX_PAYLOAD_BYTES / 3 || encoded.toByteArray().size <= MAX_PAYLOAD_BYTES)
+        ) { "Job payload exceeds journal limit" }
+        if (edits != null) {
+            val detached = JSONObject(encoded).getJSONArray("changes")
+            StateChanges.apply(state, detached)
+            changes = detached
+        }
+        if (item != null) {
+            addToHistory(item)
+            pendingResult = item
+        }
+    }
+
+    private fun addToHistory(item: ItemResult) {
+        history.add(item)
+        snapshot = snapshot.copy(results = ResultView(history))
+    }
+
+    private fun delta(edits: JSONArray?, item: ItemResult?) = metadata()
+        .put("offset", offset).put("changes", edits).put("result", item?.toJson())
+
+    private fun metadata() = with(snapshot) {
+        JSONObject().put("status", status.name).put("finished", finished).put("recovered", recovered)
+            .put("bytesDone", bytesDone).put("bytesTotal", bytesTotal)
+            .put("itemsDone", itemsDone).put("itemsTotal", itemsTotal)
+            .put("current", current).put("error", error)
+    }
+
+    fun encode(): JSONObject = with(snapshot) {
+        metadata().put("version", 1).put("id", id).put("kind", kind).put("title", title)
+            .put("spec", spec).put("state", state).put("created", created)
+            .put("results", JSONArray().apply { results.forEach { put(it.toJson()) } })
+    }
+
+    fun entry(full: Boolean = offset == 0L): ByteArray {
+        val body = if (full) encode() else delta(changes, pendingResult)
+        val encoded = body.toString()
+        require(encoded.length <= MAX_PAYLOAD_BYTES) { "Job payload exceeds journal limit" }
+        val frame = frame(encoded.toByteArray())
+        return if (full) HEADER.toByteArray() + frame else frame
+    }
+
+    private var baseBytes = 0L
+    private var retryAt = 0L
+    var directorySyncPending = false
+        private set
+
+    fun replacementSynced() {
+        directorySyncPending = false
+        recoveryUncertain = false
+    }
+
+    fun replaced(bytes: Int) {
+        advance(bytes, full = true)
+        directorySyncPending = true
+    }
+
+    fun deferCompaction(minLogBytes: Long) {
+        retryAt = offset + maxOf(minLogBytes, baseBytes)
+    }
+
+    // Keep replay bounded without rewriting a large, growing snapshot every fixed N items.
+    fun needsSnapshot(minLogBytes: Long) =
+        offset == 0L || (offset >= retryAt && offset - baseBytes >= maxOf(minLogBytes, baseBytes))
+
+    fun advance(bytes: Int, full: Boolean = false) {
+        if (full) {
+            retryAt = 0L
+            baseBytes = bytes.toLong()
+            offset = baseBytes
+        } else offset += bytes
+        pendingResult = null
+        changes = null
+    }
+
+    companion object {
+        const val MAX_PAYLOAD_BYTES = 32 * 1024 * 1024
+        private const val HEADER = "[\"FXJ\",3]\n"
+        private const val OLD_HEADER = "[\"FXJ\",2]\n"
+        private const val PREFIX = 18
+
+        private fun hex(value: Long) = value.toString(16).padStart(8, '0')
+
+        private fun frame(body: ByteArray): ByteArray {
+            require(body.size in 1..MAX_PAYLOAD_BYTES) { "Job payload exceeds journal limit" }
+            val crc = CRC32().apply { update(body) }.value
+            val prefix = "${hex(body.size.toLong())} ${hex(crc)} ".toByteArray()
+            return prefix + body + '\n'.code.toByte()
+        }
+
+        private fun readFrame(input: DataInput, remaining: Long): ByteArray {
+            require(remaining > PREFIX + 1)
+            val prefix = ByteArray(PREFIX).also { input.readFully(it) }
+            require(prefix[8] == 32.toByte() && prefix[17] == 32.toByte())
+            val length = prefix.decodeToString(0, 8)
+            val size = length.toInt(16)
+            require(size in 1..MAX_PAYLOAD_BYTES) { "Invalid job payload length" }
+            require(hex(size.toLong()) == length && size <= remaining - PREFIX - 1)
+            val body = ByteArray(size).also { input.readFully(it) }
+            require(input.readUnsignedByte() == 10)
+            require(prefix.decodeToString(9, 17) == hex(CRC32().apply { update(body) }.value))
+            return body
+        }
+
+        // A bad length can swallow the next prefix, and a bad separator can join frames.
+        // Rescan from inside the failed frame, independently of either field.
+        private fun hasLaterFrame(file: File, start: Long, end: Long): Boolean {
+            file.inputStream().use { raw ->
+                raw.channel.position(start)
+                val scan = raw.buffered()
+                RandomAccessFile(file, "r").use { probe ->
+                    var hexDigits = 0
+                    var pos = start
+                    while (pos < end) {
+                        val b = scan.read()
+                        if (b < 0) throw IOException("Job journal changed during recovery")
+                        if (b == 32 && hexDigits >= 8) {
+                            val candidate = pos - 8
+                            probe.seek(candidate)
+                            try {
+                                val entry = parse(readFrame(probe, end - candidate))
+                                if (number(entry, "offset") == candidate) return true
+                            } catch (io: IOException) {
+                                throw io
+                            } catch (_: Exception) {
+                                // This run of hexadecimal digits was not a valid frame.
+                            }
+                        }
+                        hexDigits = if (b in 48..57 || b in 97..102) hexDigits + 1 else 0
+                        pos++
+                    }
+                }
+            }
+            return false
+        }
+
+        /** Only the legacy version 2 format uses line boundaries to locate payloads. */
+        private fun line(input: InputStream): ByteArray? {
+            val buffer = ByteArrayOutputStream()
+            while (true) {
+                when (val b = input.read()) {
+                    -1 -> return null
+                    10 -> return buffer.toByteArray()
+                    else -> {
+                        require(buffer.size() < MAX_PAYLOAD_BYTES)
+                        buffer.write(b)
+                    }
+                }
+            }
+        }
+
+        private fun header(input: InputStream, value: String): Boolean {
+            input.mark(value.length)
+            if (value.all { input.read() == it.code }) return true
+            input.reset()
+            return false
+        }
+
+        fun decode(file: File): JobRecord = file.inputStream().use { raw ->
+            val size = raw.channel.size()
+            val input = DataInputStream(raw.buffered())
+            val framed = header(input, HEADER)
+            if (!framed && !header(input, OLD_HEADER)) {
+                require(size <= MAX_PAYLOAD_BYTES)
+                return base(file, parse(ByteArray(size.toInt()).also { input.readFully(it) }))
+            }
+            val overhead = if (framed) PREFIX + 1 else 1
+            fun payload(offset: Long) = if (framed) readFrame(input, size - offset) else requireNotNull(line(input))
+            val initial = payload(HEADER.length.toLong())
+            val record = base(file, parse(initial))
+            record.advance(HEADER.length + initial.size + overhead, full = true)
+            while (record.offset < size) {
+                try {
+                    val bytes = payload(record.offset)
+                    val entry = parse(bytes)
+                    require(number(entry, "offset") == record.offset)
+                    val next = metadata(entry, record.snapshot)
+                    val item = if (entry.has("result")) result(entry.getJSONObject("result")) else null
+                    if (entry.has("changes")) StateChanges.apply(record.state, entry.getJSONArray("changes"))
+                    record.snapshot = next
+                    if (item != null) record.addToHistory(item)
+                    record.advance(bytes.size + overhead)
+                } catch (io: IOException) {
+                    throw io
+                } catch (e: Exception) {
+                    val interior = if (framed) hasLaterFrame(file, record.offset + 1, size) else line(input) != null
+                    if (interior) throw e
+                    record.recoveryUncertain = true
+                    Logger.getLogger("FXJobs").warning("Ignoring invalid journal tail at byte ${record.offset} in ${file.name}")
+                    break
+                }
+            }
+            if (!framed) record.offset = 0L // migrate a v2 log on the first required write
+            record
+        }
+
+        private fun parse(bytes: ByteArray): JSONObject {
+            val text = try {
+                bytes.decodeToString(throwOnInvalidSequence = true)
+            } catch (e: java.nio.charset.CharacterCodingException) {
+                throw IllegalArgumentException("Invalid job record encoding", e)
+            }
+            val input = org.json.JSONTokener(text)
+            val rec = try {
+                JSONObject(input)
+            } catch (e: StackOverflowError) {
+                throw IllegalArgumentException("Job record is too deeply nested", e)
+            }
+            require(input.nextClean() == '\u0000')
+            return rec
+        }
+
+        private fun result(item: JSONObject): ItemResult {
+            require(item.get("name") is String && item.get("outcome") is String)
+            require(item.isNull("message") || item.get("message") is String)
+            return ItemResult.fromJson(item)
+        }
+
+        private fun number(rec: JSONObject, key: String): Long? {
+            if (rec.isNull(key)) return null
+            val n = rec.get(key)
+            require(n is Long || n is Int)
+            return (n as Number).toLong()
+        }
+
+        private fun metadata(rec: JSONObject, base: JobSnapshot): JobSnapshot {
+            fun count(key: String) = number(rec, key)?.let { Math.toIntExact(it) }
+            fun string(key: String) = if (rec.isNull(key)) null else rec.get(key) as String
+            return base.copy(
+                status = JobStatus.valueOf(rec.get("status") as String),
+                finished = number(rec, "finished"),
+                bytesDone = number(rec, "bytesDone") ?: 0L, bytesTotal = number(rec, "bytesTotal"),
+                itemsDone = count("itemsDone") ?: 0, itemsTotal = count("itemsTotal"),
+                current = string("current"), error = string("error"),
+                recovered = if (rec.has("recovered")) rec.get("recovered") as Boolean else false,
+            )
+        }
+
+        private fun base(file: File, rec: JSONObject): JobRecord {
+            require(!rec.has("version") || rec.get("version") == 1)
+            val id = rec.get("id") as String
+            require(UUID.fromString(id).toString() == id && file.name == "$id.json")
+            val results = rec.getJSONArray("results")
+            val snapshot = JobSnapshot(
+                id, (rec.get("kind") as String).also { require(it.isNotBlank()) },
+                rec.get("title") as String, JobStatus.QUEUED,
+                created = requireNotNull(number(rec, "created")),
+                results = List(results.length()) { i -> result(results.getJSONObject(i)) },
+            )
+            return JobRecord(metadata(rec, snapshot), rec.getJSONObject("spec"), rec.getJSONObject("state"))
+        }
+    }
+}
+
+/** All access, including removal and recovery, runs on the queue's serial IO thread. */
+internal open class JobJournal(
+    private val dir: File,
+    private val minLogBytes: Long = 1024L * 1024L,
+) {
+    protected open fun sync(directory: File) = FileChannel.open(directory.toPath(), READ).use { it.force(true) }
+
+    private var parentSyncPending = true
+
+    private fun prepare() {
+        if (!dir.isDirectory) {
+            Files.createDirectory(dir.toPath())
+            parentSyncPending = true
+        }
+    }
+
+    open fun write(record: JobRecord) {
+        prepare()
+        // A prior process may have died between mkdir and syncing the parent.
+        if (parentSyncPending) {
+            sync(requireNotNull(dir.parentFile))
+            parentSyncPending = false
+        }
+        val file = File(dir, "${record.snapshot.id}.json")
+        if (record.recoveryUncertain) {
+            // Truncating the torn tail would temporarily expose an auto-runnable prefix.
+            // Never fall back to append, even when staging the replacement fails.
+            replaceWithSnapshot(record, file)
+        } else if (record.needsSnapshot(minLogBytes)) {
+            try {
+                replaceWithSnapshot(record, file)
+            } catch (e: Exception) {
+                if (record.offset == 0L) throw e // creation and migration have no appendable base
+                // Release staging space before attempting the smaller write. Back off even
+                // if that fails so a terminal checkpoint also gets an append attempt.
+                record.deferCompaction(minLogBytes)
+                Logger.getLogger("FXJobs").warning("Deferring compaction of ${file.name}: ${e.javaClass.simpleName}")
+                append(record, file)
+            }
+        } else append(record, file)
+
+        // This is outside the fallback boundary. The new file is already visible.
+        if (record.directorySyncPending) {
+            sync(dir)
+            record.replacementSynced()
+        }
+    }
+
+    private fun append(record: JobRecord, file: File) {
+        val bytes = record.entry(full = false)
+        RandomAccessFile(file, "rw").use { log ->
+            check(log.length() >= record.offset) { "Truncated job journal" }
+            if (log.length() > record.offset) log.setLength(record.offset)
+            log.seek(record.offset)
+            log.write(bytes)
+            log.fd.sync()
+        }
+        record.advance(bytes.size)
+    }
+
+    protected open fun stageSnapshot(tmp: File, bytes: ByteArray) {
+        tmp.outputStream().use {
+            it.write(bytes)
+            it.fd.sync()
+        }
+    }
+
+    private fun replaceWithSnapshot(record: JobRecord, file: File) {
+        val bytes = record.entry(full = true)
+        val tmp = File.createTempFile("${record.snapshot.id}-", ".tmp", dir)
+        try {
+            stageSnapshot(tmp, bytes)
+            Files.move(tmp.toPath(), file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+        } catch (e: Exception) {
+            tmp.delete()
+            throw e
+        }
+        record.replaced(bytes.size)
+    }
+
+    // File.createTempFile uses a decimal suffix after our canonical UUID and dash.
+    private val stagingName = Regex("[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}-[0-9]+[.]tmp")
+
+    private fun reapSnapshots(files: Array<File>) {
+        var removed = false
+        for (file in files) {
+            if (!stagingName.matches(file.name) || !Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) continue
+            if (file.delete()) removed = true
+            else Logger.getLogger("FXJobs").warning("Could not remove stale snapshot ${file.name}")
+        }
+        if (removed) {
+            try {
+                sync(dir)
+            } catch (e: IOException) {
+                Logger.getLogger("FXJobs").warning("Could not sync journal cleanup. Will retry on next launch.")
+            }
+        }
+    }
+
+    fun remove(id: String) {
+        val removed = Files.deleteIfExists(File(dir, "$id.json").toPath())
+        if (Files.deleteIfExists(File(dir, "$id.bad").toPath()) || removed) sync(dir)
+    }
+
+    private fun quarantine(file: File, id: String) {
+        Files.move(file.toPath(), File(dir, "$id.bad").toPath(), ATOMIC_MOVE)
+        sync(dir)
+    }
+
+    /** If even a terminal write fails, retire any old replayable checkpoint. */
+    open fun retire(id: String) {
+        val file = File(dir, "$id.json")
+        if (file.exists()) quarantine(file, id)
+    }
+
+    protected open fun decode(file: File) = JobRecord.decode(file)
+
+    private fun damaged(file: File): JobRecord? {
+        val id = UUID.randomUUID().toString()
+        return try {
+            quarantine(file, id)
+            quarantined(File(dir, "$id.bad"))
+        } catch (move: Exception) {
+            failure("Cannot read or move job record")
+        }
+    }
+
+    fun load(): List<JobRecord> {
+        prepare()
+        val files = dir.listFiles() ?: throw IOException("Cannot read job directory")
+        reapSnapshots(files)
+        return files.mapNotNull { file ->
+            // The quarantine file itself is the durable failure marker, even on a full disk.
+            if (file.extension == "bad") return@mapNotNull quarantined(file)
+            if (file.extension != "json") return@mapNotNull null
+            try {
+                decode(file)
+            } catch (e: IOException) {
+                Logger.getLogger("FXJobs").warning("Cannot read ${file.name}. Will retry on next launch.")
+                null
+            } catch (e: Exception) {
+                damaged(file)
+            } catch (e: OutOfMemoryError) {
+                // Even bounded JSON can expand substantially while decoding.
+                damaged(file)
+            }
+        }
+    }
+
+    private fun quarantined(file: File): JobRecord? {
+        val id = file.nameWithoutExtension
+        if (runCatching { UUID.fromString(id).toString() }.getOrNull() != id) return null
+        val time = file.lastModified()
+        return JobRecord(JobSnapshot(id, "journal", "Job recovery", JobStatus.FAILED,
+            error = "Damaged or unsupported job record moved aside", created = time, finished = time))
+    }
+
+    fun failure(message: String) = JobRecord(JobSnapshot(
+        UUID.randomUUID().toString(), "journal", "Job recovery", JobStatus.FAILED,
+        error = message, finished = System.currentTimeMillis(),
+    ))
 }
