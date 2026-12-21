@@ -170,4 +170,27 @@ class PublicationAdapterTest {
             pool.shutdown()
         }
     }
+
+    @Test fun recordedVersionCleanupFallsBackToValidatorOnlyOverrides() {
+        // Sessions written against the (path, etag) form keep their own checks when
+        // publication passes the recorded backup entry.
+        val calls = mutableListOf<String>()
+        val legacy = object : ProtocolSession {
+            override val alive = true
+            override fun capabilities() = sftpCapabilities(true, false)
+            override fun stat(path: String) = error("unexpected stat")
+            override fun openInput(path: String, offset: Long) = error("unexpected read")
+            override fun rename(from: String, to: String) = error("unexpected rename")
+            override fun deleteBackup(path: String, etag: String?) { calls += "$path $etag" }
+            override fun delete(path: String) = error("unexpected ordinary delete")
+            override fun openOutput(path: String, append: Boolean) = error("unexpected write")
+            override fun list(path: String) = error("unexpected listing")
+            override fun mkdir(path: String) = error("unexpected mkdir")
+            override fun createFile(path: String) = error("unexpected create")
+            override fun close() {}
+        }
+        legacy.deleteBackup("/saved", Entry(Location.Remote("dav", "/saved"), "saved", EntryType.FILE, etag = "\"v1\""))
+        legacy.deleteBackup("/other", null)
+        assertEquals(listOf("/saved \"v1\"", "/other null"), calls)
+    }
 }

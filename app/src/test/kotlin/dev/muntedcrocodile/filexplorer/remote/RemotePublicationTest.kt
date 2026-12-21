@@ -61,7 +61,7 @@ class RemotePublicationTest {
             val events = mutableListOf<String>()
             val handle = AutoCloseable { events += "close" }
             val failure = runCatching {
-                deleteSmbBackup(backup, open = { access, sharing, options ->
+                deleteSmbBackup(backup.path, backup, open = { access, sharing, options ->
                     assertEquals(setOf(AccessMask.DELETE, AccessMask.FILE_READ_ATTRIBUTES), access)
                     assertEquals(setOf(SMB2ShareAccess.FILE_SHARE_READ), sharing)
                     assertTrue(SMB2CreateOptions.FILE_OPEN_REPARSE_POINT in options)
@@ -87,10 +87,36 @@ class RemotePublicationTest {
         }
     }
 
+    @Test fun smbValidatorOnlyBackupCleanupStillLocksAndRefusesNonFiles() {
+        val backup = RemoteStat("/saved", "saved", EntryType.FILE, size = 3, modified = 10)
+        for (actual in listOf(backup, backup.copy(size = 4, fileIndex = 5), backup.copy(type = EntryType.OTHER),
+            backup.copy(type = EntryType.DIRECTORY), backup.copy(type = EntryType.SYMLINK))) {
+            val events = mutableListOf<String>()
+            val handle = AutoCloseable { events += "close" }
+            val failure = runCatching {
+                deleteSmbBackup(backup.path, null, open = { access, sharing, options ->
+                    assertEquals(setOf(AccessMask.DELETE, AccessMask.FILE_READ_ATTRIBUTES), access)
+                    assertEquals(setOf(SMB2ShareAccess.FILE_SHARE_READ), sharing)
+                    assertTrue(SMB2CreateOptions.FILE_OPEN_REPARSE_POINT in options)
+                    assertTrue(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE in options)
+                    events += "open"
+                    handle
+                }, stat = { events += "stat"; actual }, markDeleted = { events += "delete" })
+            }.exceptionOrNull()
+            if (actual.type == EntryType.FILE) {
+                assertNull(failure)
+                assertEquals(listOf("open", "stat", "delete", "close"), events)
+            } else {
+                assertTrue(failure is FsException)
+                assertEquals(listOf("open", "stat", "close"), events)
+            }
+        }
+    }
+
     @Test fun smbBackupSharingViolationIsReportedWithoutDeleting() {
         val backup = RemoteStat("/saved", "saved", EntryType.FILE, size = 3, modified = 10)
         val failure = assertThrows(SMBApiException::class.java) {
-            deleteSmbBackup<AutoCloseable>(backup, open = { _, sharing, _ ->
+            deleteSmbBackup<AutoCloseable>(backup.path, backup, open = { _, sharing, _ ->
                 assertEquals(setOf(SMB2ShareAccess.FILE_SHARE_READ), sharing)
                 throw SMBApiException(NtStatus.STATUS_SHARING_VIOLATION.value, SMB2MessageCommandCode.SMB2_CREATE, null)
             }, stat = { error("no handle") }, markDeleted = { fail("backup must survive") })

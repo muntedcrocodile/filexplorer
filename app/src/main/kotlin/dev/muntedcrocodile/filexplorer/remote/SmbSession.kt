@@ -268,16 +268,22 @@ class SmbSession private constructor(
     override fun validateComponent(name: String) = validateSmbName(name)
 
     override fun deleteBackup(path: String, expected: Entry) {
-        deleteFileVersion(RemoteStat(path, expected.name, expected.type, size = expected.size,
+        deleteFileVersion(path, RemoteStat(path, expected.name, expected.type, size = expected.size,
             modified = expected.modified, changed = expected.changed, fileIndex = expected.inode))
     }
 
-    private fun deleteFileVersion(expected: RemoteStat) = run(expected.path) {
-        deleteSmbBackup(expected,
+    /**
+     * SMB reports no validator, so [etag] adds nothing. The regular-file check still runs on
+     * a handle that denies competing writers, renames and deletes until delete-on-close.
+     */
+    override fun deleteBackup(path: String, etag: String?) = deleteFileVersion(path, null)
+
+    private fun deleteFileVersion(path: String, expected: RemoteStat?) = run(path) {
+        deleteSmbBackup(path, expected,
             open = { access, sharing, options ->
-                share.openFile(smbPath(expected.path), access, null, sharing, SMB2CreateDisposition.FILE_OPEN, options)
+                share.openFile(smbPath(path), access, null, sharing, SMB2CreateDisposition.FILE_OPEN, options)
             },
-            stat = { fileStat(expected.path, it.fileInformation) },
+            stat = { fileStat(path, it.fileInformation) },
             markDeleted = { it.deleteOnClose() },
         )
     }
@@ -307,7 +313,7 @@ class SmbSession private constructor(
             openOutput(temp, append = false).use(write)
             if (original != null && original != stat(path)) throw FsException(FsError.IO, "File changed during save")
         } catch (e: Throwable) {
-            runCatching { deleteFileVersion(stat(temp)) }.onFailure { e.addSuppressed(it) }
+            runCatching { deleteFileVersion(temp, stat(temp)) }.onFailure { e.addSuppressed(it) }
             throw e
         }
         run(path) { renameEntry(temp, path, replace = original != null) }
@@ -355,23 +361,27 @@ internal fun validateSmbName(name: String) {
     }
 }
 
-/** Deny competing writes and renames from the final version check through delete-on-close. */
+/**
+ * Deny competing writes and renames from the final version check through delete-on-close.
+ * A null [expected] skips only the version comparison, for callers that recorded no version.
+ */
 internal fun <T : AutoCloseable> deleteSmbBackup(
-    expected: RemoteStat,
+    path: String,
+    expected: RemoteStat?,
     open: (Set<AccessMask>, Set<SMB2ShareAccess>, Set<SMB2CreateOptions>) -> T,
     stat: (T) -> RemoteStat,
     markDeleted: (T) -> Unit,
 ) {
-    requireSmbRegular(expected.type)
+    expected?.let { requireSmbRegular(it.type) }
     open(EnumSet.of(AccessMask.DELETE, AccessMask.FILE_READ_ATTRIBUTES),
         EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ),
         EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE, SMB2CreateOptions.FILE_OPEN_REPARSE_POINT)).use { handle ->
         val actual = stat(handle)
         requireSmbRegular(actual.type)
-        if (expected.size == null || expected.modified == null || expected.size != actual.size ||
+        if (expected != null && (expected.size == null || expected.modified == null || expected.size != actual.size ||
             expected.modified != actual.modified || expected.changed != actual.changed ||
-            expected.fileIndex != actual.fileIndex) {
-            throw FsException(FsError.IO, "SMB backup changed or could not be verified: ${expected.path}")
+            expected.fileIndex != actual.fileIndex)) {
+            throw FsException(FsError.IO, "SMB backup changed or could not be verified: $path")
         }
         markDeleted(handle)
     }

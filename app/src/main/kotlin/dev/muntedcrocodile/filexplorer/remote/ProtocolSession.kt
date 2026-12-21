@@ -74,8 +74,13 @@ interface ProtocolSession : Closeable {
     }
     /** Restore a confirmed backup without overwriting a competing entry. */
     fun restoreBackup(from: String, to: String, type: EntryType) = rename(from, to)
-    /** [expected] is the version recorded immediately after moving the original to the backup. */
-    fun deleteBackup(path: String, expected: Entry) = delete(path)
+    /** Delete a backup when only its validator is known. */
+    fun deleteBackup(path: String, etag: String?) = delete(path)
+    /**
+     * [expected] is the version recorded immediately after moving the original to the backup.
+     * Sessions that only check validators inherit their `(path, etag)` behaviour.
+     */
+    fun deleteBackup(path: String, expected: Entry) = deleteBackup(path, expected.etag)
     fun capabilities(): Capabilities
 
     fun setModified(path: String, millis: Long): Boolean = false
