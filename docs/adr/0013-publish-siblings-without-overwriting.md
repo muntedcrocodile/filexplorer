@@ -9,6 +9,15 @@ between those operations. Deleting the old entry before publishing its replaceme
 can lose both versions. WebDAV has a related risk because a collection DELETE
 also removes children that arrive after the last listing.
 
+## Application integration
+
+TD-1 provides the filesystem operations described below. At this revision
+`Operations.copyFile` still publishes a stage through `destFs.rename`, which
+uses `movePublic` on local storage and can enter the FUSE reservation fallback.
+`CopyJob` still removes source folders after an empty listing without checking
+`emptyOnlyDelete`. The publication and source-folder safeguards take effect
+in these application paths only when TD-2 switches the callers.
+
 ## Decision
 
 Callers close and verify a staged sibling, then check the destination parent's
@@ -24,8 +33,11 @@ Pass the verified stage as `expectedStage` to reject drift before moving either
 file. The caller can verify the moved backup with `verifyOriginal` and the new
 file with `verifyPublished`. Both receive readers bound to the session doing the
 replacement. The caller records the verified new identity in `onCommitted`.
-A failed original check triggers rollback. A failed destination check or commit
-callback leaves the backup for recovery.
+Recheck that version after the callback and before deleting the backup. A
+failed original check triggers rollback. A failed destination check or commit
+callback leaves the backup for recovery. For remote publication, confirm and
+deliver the creation receipt on the same session that performed the move.
+If that session cannot confirm the result, reconcile both names.
 
 - Backends must explicitly implement publication and replacement. The defaults
   refuse both. Local storage probes publication of a disposable sibling and
@@ -36,7 +48,12 @@ callback leaves the backup for recovery.
 - On FUSE and other filesystems where link returns EPERM, ENOSYS, EXDEV or
   EOPNOTSUPP, publication and rollback open the final file with O_CREAT,
   O_EXCL, O_NOFOLLOW and O_WRONLY. Copy the staged bytes, fsync, verify the
-  identity and SHA-256 digest, then unlink the job-owned source. Replacement
+  identity and SHA-256 digest, then unlink the job-owned source. Before any
+  read, compare the open regular file's device, inode and size with the
+  expected entry. This applies to the source, read-back and verification
+  callbacks. During copy rollback restore the backup's modification time
+  and, where supported, mode on the newly created file. Keep the backup
+  if applying or verifying that metadata fails. Replacement
   can use ordinary rename only to move the approved original to an unused,
   random private backup. Verify the moved identity before installing the stage.
   The new public file has its own identity. It can be visible and partial
@@ -45,8 +62,9 @@ callback leaves the backup for recovery.
   `publishNoReplace` overload with `onCreated` reports the exclusive copy's
   identity before the first write. Reconcile a partial destination with the
   stage and any backup before retrying.
-- Only user rename and native move of existing public entries retain the FUSE
-  reservation fallback. Reserve a file with O_CREAT, O_EXCL and O_NOFOLLOW,
+- The FUSE reservation fallback belongs to ordinary rename and native move.
+  The legacy copy caller above still reaches it until TD-2.
+  Reserve a file with O_CREAT, O_EXCL and O_NOFOLLOW,
   or a directory with mkdir. Record device and inode and recheck the empty
   reservation before rename. Remove only a matching empty reservation on
   failure. Report the ambiguous destination when cleanup cannot be confirmed.

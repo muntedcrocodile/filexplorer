@@ -52,8 +52,13 @@ interface ProtocolSession : Closeable {
     fun mkdir(path: String)
     /** Creates an empty file; fails with EXISTS when something is already there. */
     fun createFile(path: String)
-    /** Deletes a file, link or empty folder. Never recursive. */
+    /**
+     * Requests deletion of a file, link or empty folder. Only [Capabilities.emptyOnlyDelete]
+     * guarantees backend enforcement. WebDAV checks listings before and after isolation,
+     * then sends recursive DELETE. Hidden or late members can be removed.
+     */
     fun delete(path: String)
+    /** Supply the journalled WebDAV isolation sibling. Other protocols ignore it. */
     fun delete(path: String, isolationName: String?) = delete(path)
     /** Renames/moves within this connection; refuses to replace an existing target. */
     fun rename(from: String, to: String)

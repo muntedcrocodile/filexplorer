@@ -81,6 +81,11 @@ class PublicationTest {
         var afterLink: () -> Unit = {}
         var corrupt = false
         var failCleanup = false
+        var openedEntry: (String, Entry) -> Entry = { _, e -> e }
+        val opens = mutableListOf<Pair<String, Entry?>>()
+        var applyMetadata: (Entry, RollbackMetadata) -> Entry = { e, metadata ->
+            e.copy(modified = metadata.modified, mode = metadata.mode ?: e.mode)
+        }
         var nextId = 42L
         val bytes = mutableMapOf("a" to "new", "b" to "old")
         fun key(path: String) = path.substringAfterLast('/')
@@ -112,8 +117,15 @@ class PublicationTest {
             afterReserve()
             return Reservation(7, 42, directory)
         }
-        override fun open(name: String) = bytes.getValue(key(name)).byteInputStream()
-        override fun writeExclusive(name: String, write: (Reservation, java.io.OutputStream) -> Unit) {
+        override fun open(name: String, expected: Entry?): java.io.InputStream {
+            val opened = openedEntry(key(name), stat(name))
+            opens += key(name) to expected
+            requireBoundFile(name, expected, opened.type == EntryType.FILE, opened.device!!, opened.inode!!, opened.size!!)
+            return bytes.getValue(key(name)).byteInputStream()
+        }
+        override fun writeExclusive(
+            name: String, restore: RollbackMetadata?, write: (Reservation, java.io.OutputStream) -> Unit,
+        ) {
             val to = key(name)
             calls += "create:$to"
             val id = nextId++
@@ -123,7 +135,8 @@ class PublicationTest {
             val buffer = ByteArrayOutputStream()
             write(Reservation(7, id, false), buffer)
             bytes[to] = if (corrupt) "bad" else buffer.toString()
-            entries[to] = created.copy(size = buffer.size().toLong())
+            val written = created.copy(size = buffer.size().toLong(), mode = 0x180)
+            entries[to] = if (restore == null) written else applyMetadata(written, restore)
             calls += "sync:$to"
         }
         override fun rename(from: String, to: String) {
@@ -243,9 +256,91 @@ class PublicationTest {
         assertTrue(dir.calls.isEmpty())
     }
 
+    @Test fun copyRefusesSwappedDescriptorsEvenWhenThePathsStillMatch() {
+        val stage = file("a", 1).copy(size = 3)
+        for (swapped in listOf("a", "b")) {
+            for (change in listOf("device", "inode", "size", "type")) {
+                val fs = Moves(stage).apply { linkError = 1 }
+                fs.openedEntry = { name, entry ->
+                    if (name != swapped) entry else when (change) {
+                        "device" -> entry.copy(device = 88)
+                        "inode" -> entry.copy(inode = 99)
+                        "size" -> entry.copy(size = 4)
+                        else -> entry.copy(type = EntryType.FIFO)
+                    }
+                }
+                val error = assertThrows(FsException::class.java) { fs.move(true) }
+                assertEquals(FsError.IO, error.error)
+                assertEquals(swapped, fs.opens.last().first)
+                assertEquals(stage, fs.entries["a"])
+                assertEquals("new", fs.bytes["a"])
+                assertFalse("unlink:a" in fs.calls)
+            }
+        }
+    }
+
+    @Test fun copyRollbackVerifiesMetadataBeforeConsumingTheBackup() {
+        val stage = file("a", 1).copy(size = 3)
+        val old = file("b", 2).copy(size = 3, modified = 1234567L, mode = 0x1a0)
+        for (case in listOf("shared", "posix", "ignoredTime", "ignoredMode", "failed")) {
+            val fs = Moves(stage).apply { linkError = 1; entries["b"] = old }
+            val supportsMode = case != "shared"
+            val publisher = fs.publisher(local.copy(chmod = supportsMode), "/dir")
+            val apply = fs.applyMetadata
+            fs.applyMetadata = { entry, metadata ->
+                assertEquals(old.modified, metadata.modified)
+                assertEquals(if (supportsMode) old.mode else null, metadata.mode)
+                assertEquals("old", fs.bytes["backup"])
+                when (case) {
+                    "ignoredTime" -> apply(entry, metadata).copy(modified = 9)
+                    "ignoredMode" -> apply(entry, metadata).copy(mode = 0x180)
+                    "failed" -> throw FsException(FsError.IO, "metadata failed")
+                    else -> apply(entry, metadata)
+                }
+            }
+            val failure = assertThrows(FsException::class.java) {
+                publisher.replace(stage.location, old, "backup",
+                    verifyOriginal = { _, _ -> throw FsException(FsError.IO, "injected failure") })
+            }
+            assertEquals("new", fs.bytes["a"])
+            if (case == "shared" || case == "posix") {
+                assertEquals("injected failure", failure.message)
+                assertEquals("old", fs.bytes["b"])
+                assertEquals(old.modified, fs.entries.getValue("b").modified)
+                assertEquals(if (supportsMode) old.mode else 0x180, fs.entries.getValue("b").mode)
+                assertFalse("backup" in fs.entries)
+            } else {
+                assertTrue(failure.message!!.contains("Restoration incomplete"))
+                assertTrue(failure.message!!.contains("backup"))
+                assertEquals("old", fs.bytes["backup"])
+                assertFalse("unlink:backup" in fs.calls)
+            }
+        }
+    }
+
+    @Test fun commitHookCannotRemoveOrChangeDestinationAndStillDiscardBackup() {
+        for (remove in listOf(false, true)) {
+            val fs = Namespace(local)
+            val stage = file("stage", 1)
+            val old = file("target", 2)
+            fs.items[stage.location] = stage
+            fs.items[old.location] = old
+            val failure = assertThrows(FsException::class.java) {
+                fs.backend.replace(stage.location, old, "saved", onCommitted = { verified ->
+                    if (remove) fs.items.remove(verified.location)
+                    else fs.items[verified.location] = verified.copy(inode = 99)
+                })
+            }
+            assertEquals(FsError.IO, failure.error)
+            assertTrue(listOf("Ambiguous", "target", "saved").all { it in failure.message!! })
+            assertEquals(2L, fs.items[at("saved")]?.inode)
+            assertEquals(if (remove) null else 99L, fs.items[old.location]?.inode)
+        }
+    }
+
     @Test fun copyReplacementUsesNewIdentityAndRetainsRecoveryUntilCommit() {
         val stage = file("a", 1).copy(size = 3)
-        val old = file("b", 2).copy(size = 3)
+        val old = file("b", 2).copy(size = 3, modified = 100)
         for (case in listOf("stage", "original", "race", "verify", "commit", "ok")) {
             val fs = Moves(stage).apply { linkError = 1; entries["b"] = old }
             val events = mutableListOf<String>()
@@ -278,6 +373,10 @@ class PublicationTest {
             }
             if (case == "ok") assertEquals(at("b"), result.getOrThrow())
             else assertTrue(case, result.exceptionOrNull() is FsException)
+            if (case == "ok") {
+                assertEquals(listOf("backup", "a", "b", "b"), fs.opens.map { it.first })
+                assertEquals(listOf(2L, 1L, 42L, 42L), fs.opens.map { it.second?.inode })
+            }
             assertEquals(if (case == "stage") 0 else 1, fs.calls.count { it == "rename" })
             assertEquals(when (case) {
                 "stage" -> emptyList()
