@@ -166,9 +166,20 @@ class DraftStore(
         }
     }
 
-    internal fun requirePersisted(draft: Draft) {
+    /** A newer generation published while saving (by autosave) only replaces
+     * the draft when it holds the same content. */
+    class Changed : IOException("The recovery draft changed while saving. Save again.")
+
+    /** Returns the verified generation now holding [draft]'s content. */
+    internal fun requirePersisted(draft: Draft): Draft {
         if (draft.generation == null) throw IOException("Missing draft generation")
-        verifiedPayload(draft) { _, _ -> Unit }
+        return withRecord(draft.key) { current, input ->
+            if (current.generation == null) throw IOException("Missing draft generation")
+            if (current != draft && current.copy(generation = draft.generation, savedAt = draft.savedAt) != draft) throw Changed()
+            val (_, hash) = TextCodec.sha256(input)
+            if (hash != current.textSha256) throw IOException("Draft checksum mismatch")
+            current
+        }
     }
 
     /** Verify before creating the output. Seek the same descriptor back to the payload,
