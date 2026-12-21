@@ -147,10 +147,11 @@ interface FileSystem {
         delete(expected.location)
     }
 
-    /** WebDAV callers journal the exact sibling and bind the isolation MOVE to [expected]. */
-    fun delete(location: Location, isolationName: String?, expected: Entry? = null) {
-        if (expected != null) throw FsException(FsError.UNSUPPORTED, "Cannot condition collection deletion")
-        delete(location)
+    /** WebDAV callers can journal the exact sibling name before isolating a collection. */
+    fun delete(location: Location, isolationName: String?) = delete(location)
+    /** Jobs must also bind the isolation MOVE to the validator from [expected]. */
+    fun delete(location: Location, isolationName: String, expected: Entry) {
+        throw FsException(FsError.UNSUPPORTED, "Cannot condition collection deletion")
     }
     /**
      * Ordinary local rename and native move on FUSE may reserve a destination before

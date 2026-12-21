@@ -128,10 +128,9 @@ class OperationJournalTest {
         }
         override fun parent(location: Location): Location? = null
         override fun list(dir: Location) = Listing(emptyList())
-        override fun delete(location: Location, isolationName: String?, expected: Entry?) {
+        override fun delete(location: Location, isolationName: String, expected: Entry) {
             deletes++
             assertEquals(original, location)
-            requireNotNull(isolationName)
             assertEquals(stat(original), expected)
             assertTrue(folders.add(isolationName))
             assertTrue(folders.remove(original.name))
