@@ -66,25 +66,31 @@ internal class BoundedContent(text: String, private val budget: EditBudget, priv
         if (start !in 0..length || end !in start..length) return false
         val s = indexer.getCharPosition(start)
         val e = indexer.getCharPosition(end)
-        return permits(s.line, s.column, e.line, e.column, value, end - start)
+        return checkEdit(s.line, s.column, e.line, e.column, value, charge = false)
     }
 
-    private fun permits(sl: Int, sc: Int, el: Int, ec: Int, value: CharSequence, removed: Int): Boolean {
-        val ok = budget.permits(value, length - removed, lineCount - (el - sl), sc, getColumnCount(el) - ec)
-        if (!ok) refused()
-        return ok
-    }
-
-    private fun allow(sl: Int, sc: Int, el: Int, ec: Int, value: CharSequence): Boolean {
-        if (isUndoManagerWorking) return true
-        val removed = getCharIndex(el, ec) - getCharIndex(sl, sc)
-        if (!permits(sl, sc, el, ec, value, removed)) return false
-        if (history.needsReset(removed, value.length)) {
+    private fun checkEdit(sl: Int, sc: Int, el: Int, ec: Int, value: CharSequence, charge: Boolean): Boolean {
+        // Content.deleteInternal expands a nonempty range touching the middle
+        // of CRLF to include the entire separator. Account for both code units for undo.
+        val deleting = sl != el || sc != ec
+        val start = minOf(sc, getColumnCount(sl))
+        val extend = deleting && ec > getColumnCount(el) && el + 1 < lineCount
+        val last = if (extend) el + 1 else el
+        val end = if (extend) 0 else minOf(ec, getColumnCount(el))
+        val removed = getCharIndex(last, end) - getCharIndex(sl, start)
+        if (!budget.permits(value, length - removed, lineCount - (last - sl), start, getColumnCount(last) - end)) {
+            refused()
+            return false
+        }
+        if (charge && history.needsReset(removed, value.length)) {
             isUndoEnabled = false
             isUndoEnabled = true
         }
         return true
     }
+
+    private fun allow(sl: Int, sc: Int, el: Int, ec: Int, value: CharSequence): Boolean =
+        isUndoManagerWorking || checkEdit(sl, sc, el, ec, value, charge = true)
 
     fun replaceDocument(value: CharSequence): Boolean {
         val last = lineCount - 1

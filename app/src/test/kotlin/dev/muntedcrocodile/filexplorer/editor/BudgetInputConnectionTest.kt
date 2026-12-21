@@ -44,6 +44,29 @@ class BudgetInputConnectionTest {
         assertNull(editor.compositionBounds())
     }
 
+    @Test fun pasteDuringCompositionChecksTheWholeEditBeforeCallingSora() {
+        val content = BoundedContent(full, budget) {}
+        val editor = SoraConnectionFixture.create()
+        val ime = editor.connect(content)
+        assertTrue(ime.setSelection(1, 1))
+        assertTrue(ime.setComposingRegion(0, 1))
+        editor.pasteText("yz")
+        assertEquals(full, content.toString())
+        assertEquals(0 to 1, editor.compositionBounds())
+        editor.pasteText("z")
+        assertEquals("z" + full.drop(1), content.toString())
+    }
+
+    @Test fun deletingEitherHalfOfCrLfCannotJoinTwoFullLines() {
+        val original = "$full\r\n$full"
+        val content = BoundedContent(original, budget) {}
+        val ime = SoraConnectionFixture.create().connect(content)
+        assertTrue(ime.setSelection(full.length, full.length))
+        assertFalse(ime.deleteSurroundingText(0, 1))
+        content.delete(full.length + 1, full.length + 2)
+        assertEquals(original, content.toString())
+    }
+
     @Test fun backspaceDeletesTheSelectionThroughSora() {
         val content = BoundedContent("aX", budget) {}
         val editor = SoraConnectionFixture.create()

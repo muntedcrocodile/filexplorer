@@ -30,6 +30,8 @@ internal class BudgetInputConnection(
         return content.permitsRange(start, end, "")
     }
 
+    fun permitsPaste(text: CharSequence) = permits(text, composing = false)
+
     override fun setComposingText(text: CharSequence, newCursorPosition: Int): Boolean =
         permits(text, true) && target.setComposingText(text, newCursorPosition)
 

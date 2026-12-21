@@ -8,6 +8,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import io.github.rosemoe.sora.widget.compositionBounds
+import io.github.rosemoe.sora.widget.pasteConnection
 import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicBoolean
 import io.github.rosemoe.sora.lang.EmptyLanguage
@@ -157,12 +158,19 @@ internal class LedgerScheme : EditorColorScheme(true) {
     }
 }
 
-internal fun createCodeEditor(context: Context): CodeEditor = object : CodeEditor(context) {
-    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
-        val target = super.onCreateInputConnection(outAttrs) ?: return null
+internal open class BudgetCodeEditor(context: Context?) : CodeEditor(context) {
+    private fun budgetConnection(target: InputConnection): BudgetInputConnection? {
         val content = text as? BoundedContent ?: return null
         return BudgetInputConnection(target, content, { isEditable && text === content },
             { cursor.left to cursor.right }, { compositionBounds() })
+    }
+
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? =
+        super.onCreateInputConnection(outAttrs)?.let { budgetConnection(it) }
+
+    // Sora's clipboard action commits through its private connection directly.
+    override fun pasteText(value: CharSequence?) {
+        if (value != null && budgetConnection(pasteConnection() ?: return)?.permitsPaste(value) == true) super.pasteText(value)
     }
 
     // Sora's default accessibility action replaces the Content object, bypassing both
@@ -174,7 +182,9 @@ internal fun createCodeEditor(context: Context): CodeEditor = object : CodeEdito
         val value = arguments?.getCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE) ?: ""
         return content.replaceDocument(value)
     }
-}.apply {
+}
+
+internal fun createCodeEditor(context: Context): CodeEditor = BudgetCodeEditor(context).apply {
     isEditable = false
     colorScheme = LedgerScheme()
     typefaceText = Typeface.MONOSPACE

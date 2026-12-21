@@ -4,15 +4,17 @@ package io.github.rosemoe.sora.widget
 import android.view.inputmethod.InputConnection
 import dev.muntedcrocodile.filexplorer.editor.BoundedContent
 import dev.muntedcrocodile.filexplorer.editor.BudgetInputConnection
+import dev.muntedcrocodile.filexplorer.editor.BudgetCodeEditor
 import io.github.rosemoe.sora.event.EventManager
 import io.github.rosemoe.sora.lang.EmptyLanguage
 import sun.misc.Unsafe
 
 /** Skip Android view construction on the host JVM. Keep Sora's actual connection,
  * Content, cursor and commit implementation. Only viewport/IME notifications are inert. */
-internal class SoraConnectionFixture private constructor() : CodeEditor(null) {
+internal class SoraConnectionFixture private constructor() : BudgetCodeEditor(null) {
     override fun isEditable() = true
     override fun acceptsComposingText() = true
+    override fun notifyIMEExternalCursorChange() = Unit
     override fun updateSelection() = Unit
     override fun updateCursor() = Unit
     override fun setSelectionRegion(sl: Int, sc: Int, el: Int, ec: Int, visible: Boolean, cause: Int) {
