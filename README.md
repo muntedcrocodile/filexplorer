@@ -44,8 +44,13 @@ Implementation and device acceptance are still in progress. See the
 Releases are built and signed automatically from `main`:
 <https://github.com/muntedcrocodile/filexplorer/releases>.
 
-The repository is private. For a manual download, sign in to GitHub with an
-account that has access and open the releases link above.
+Until the corresponding source is public, the project distributes APKs only
+to private repository collaborators. This applies to manual downloads and
+Obtainium updates. See [ADR-0017](docs/adr/0017-distribute-sora-editor-with-corresponding-source.md)
+for the Sora Editor source and rebuild instructions.
+
+For a manual download, sign in to GitHub with an account that has access
+and open the releases link above.
 
 To track updates in [Obtainium](https://wiki.obtainium.imranr.dev/sources/#github), configure GitHub access first.
 
@@ -79,4 +84,5 @@ FileXplorer is free software: you can redistribute it and/or modify it under the
 terms of the GNU Affero General Public License as published by the Free Software
 Foundation, either version 3 of the License, or (at your option) any later version.
 See [LICENSE](LICENSE). Bundled third-party components keep their own licences
-(see the app's About screen and [terminal/THIRD_PARTY.md](terminal/THIRD_PARTY.md)).
+(see the app's About screen, [editor notices](app/THIRD_PARTY.md) and
+[terminal notices](terminal/THIRD_PARTY.md)).
