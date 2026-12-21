@@ -76,8 +76,7 @@ class JobJournalTest {
             val name = "item-${i.toString().padStart(4, '0')}"
             done.put(name)
             state.getJSONObject("names").put(name, "copied")
-            record.stageState(state)
-            record.append(ItemResult(name, ItemOutcome.DONE))
+            record.stage(state, item = ItemResult(name, ItemOutcome.DONE))
             val bytes = record.entry().size
             journal.write(record)
             val growth = file.length() - before
@@ -103,12 +102,10 @@ class JobJournalTest {
         val job = running()
         journal.write(job)
         val file = File(dir, "${job.snapshot.id}.json")
-        job.stageState(JSONObject().put("done", 1))
-        job.append(ItemResult("kept", ItemOutcome.DONE))
+        job.stage(JSONObject().put("done", 1), item = ItemResult("kept", ItemOutcome.DONE))
         journal.write(job)
         val goodLength = file.length()
-        job.stageState(JSONObject().put("done", 2))
-        job.append(ItemResult("torn", ItemOutcome.DONE))
+        job.stage(JSONObject().put("done", 2), item = ItemResult("torn", ItemOutcome.DONE))
         val entry = job.entry()
         file.appendBytes(entry.copyOf(entry.size - 1)) // valid JSON without the commit delimiter
         val recovered = journal.load().single()
@@ -117,8 +114,7 @@ class JobJournalTest {
         assertEquals(listOf("kept"), recovered.snapshot.results.map { it.name })
         file.appendBytes(byteArrayOf(0xe2.toByte())) // incomplete UTF-8 also belongs to the torn tail
         val retry = journal.load().single()
-        retry.stageState(JSONObject().put("done", 3))
-        retry.append(ItemResult("retry", ItemOutcome.DONE))
+        retry.stage(JSONObject().put("done", 3), item = ItemResult("retry", ItemOutcome.DONE))
         journal.write(retry)
         val saved = journal.load().single()
         assertEquals(listOf("kept", "retry"), saved.snapshot.results.map { it.name })
@@ -134,10 +130,10 @@ class JobJournalTest {
         val bad = running()
         journal.write(bad)
         val file = File(dir, "${bad.snapshot.id}.json")
-        bad.append(ItemResult("first", ItemOutcome.DONE))
+        bad.stage(item = ItemResult("first", ItemOutcome.DONE))
         journal.write(bad)
         val boundary = file.length()
-        bad.append(ItemResult("last", ItemOutcome.DONE))
+        bad.stage(item = ItemResult("last", ItemOutcome.DONE))
         journal.write(bad)
         RandomAccessFile(file, "rw").use {
             it.seek(boundary - 1)
@@ -158,7 +154,7 @@ class JobJournalTest {
         journal.write(job)
         val start = job.offset
         repeat(2) {
-            job.stageState(JSONObject().put("n", it))
+            job.stage(JSONObject().put("n", it))
             journal.write(job)
         }
         val file = File(dir, "${job.snapshot.id}.json")
@@ -188,7 +184,7 @@ class JobJournalTest {
         val dir = temp.newFolder()
         val journal = JobJournal(dir)
         val old = running()
-        old.append(ItemResult("legacy", ItemOutcome.DONE))
+        old.stage(item = ItemResult("legacy", ItemOutcome.DONE))
         old.state.put("items", JSONArray().put("old").put(2).put(3))
             .put("nested", JSONObject().put("key/with.dot", true).put("remove", JSONObject.NULL))
         val file = File(dir, "${old.snapshot.id}.json")
@@ -199,7 +195,7 @@ class JobJournalTest {
         journal.write(current)
         val update = JSONObject().put("items", JSONArray().put("new"))
             .put("nested", JSONObject().put("key/with.dot", JSONObject.NULL))
-        current.stageState(update)
+        current.stage(update)
         journal.write(current)
         update.getJSONArray("items").put("later")
         val recovered = journal.load().single()
@@ -216,12 +212,10 @@ class JobJournalTest {
         val job = running()
         journal.write(job)
         val file = File(dir, "${job.snapshot.id}.json")
-        job.stageState(JSONObject().put("n", 1))
-        job.append(ItemResult("one", ItemOutcome.DONE))
+        job.stage(JSONObject().put("n", 1), item = ItemResult("one", ItemOutcome.DONE))
         journal.write(job)
         val prefix = file.length()
-        job.stageState(JSONObject().put("n", 2))
-        job.append(ItemResult("two", ItemOutcome.DONE))
+        job.stage(JSONObject().put("n", 2), item = ItemResult("two", ItemOutcome.DONE))
         val damaged = job.entry().decodeToString().replace("two", "six")
         assertTrue(damaged.endsWith("\n") && "six" in damaged)
         file.appendText(damaged)
@@ -230,7 +224,7 @@ class JobJournalTest {
         assertEquals(1, restored.state.getInt("n"))
         assertEquals(listOf("one"), restored.snapshot.results.map { it.name })
         assertTrue(dir.listFiles()!!.none { it.extension == "bad" })
-        restored.append(ItemResult("new", ItemOutcome.DONE))
+        restored.stage(item = ItemResult("new", ItemOutcome.DONE))
         journal.write(restored)
         assertEquals(listOf("one", "new"), journal.load().single().snapshot.results.map { it.name })
     }
@@ -243,12 +237,11 @@ class JobJournalTest {
         journal.write(job)
         val updated = JSONObject().put("n", 2).put("items", JSONArray().put("a").put("b"))
         assertThrows(IllegalArgumentException::class.java) {
-            job.stageState(updated, arrayOf(listOf("n"), listOf("items", "1")))
+            job.stage(updated, arrayOf(listOf("n"), listOf("items", "1")))
         }
         assertEquals(0, job.state.getInt("n"))
         assertEquals(0, job.state.getJSONArray("items").length())
-        job.stageState(updated, arrayOf(listOf("n"), listOf("items")))
-        job.append(ItemResult("both", ItemOutcome.DONE))
+        job.stage(updated, arrayOf(listOf("n"), listOf("items")), item = ItemResult("both", ItemOutcome.DONE))
         journal.write(job)
         val recovered = journal.load().single()
         assertEquals(2, recovered.state.getInt("n"))
@@ -264,11 +257,11 @@ class JobJournalTest {
             job.state.put("parent", old).put("other", 1)
             val updated = JSONObject().put("parent", new).put("other", 2)
             assertThrows(IllegalArgumentException::class.java) {
-                job.stageState(updated, arrayOf(listOf("other"), listOf("parent", "0")))
+                job.stage(updated, arrayOf(listOf("other"), listOf("parent", "0")))
             }
             assertEquals(1, job.state.getInt("other"))
             assertEquals(old, job.state.get("parent"))
-            job.stageState(updated, arrayOf(listOf("parent")))
+            job.stage(updated, arrayOf(listOf("parent")))
             assertEquals(new.toString(), job.state.get("parent").toString())
             assertEquals(1, job.state.getInt("other"))
         }
@@ -290,7 +283,7 @@ class JobJournalTest {
             job.state.put("items", JSONArray().put("replace"))
             journal.write(job)
             val paths = if (scoped) Array(3) { listOf("items", it.toString()) } else emptyArray()
-            job.stageState(updated, paths)
+            job.stage(updated, paths)
             journal.write(job)
             val items = journal.load().single().state.getJSONArray("items")
             assertEquals(3, items.length())
@@ -303,18 +296,17 @@ class JobJournalTest {
         val dir = temp.newFolder()
         val journal = JobJournal(dir, minLogBytes = 256)
         val job = running()
-        job.append(ItemResult("retained", ItemOutcome.DONE))
+        job.stage(item = ItemResult("retained", ItemOutcome.DONE))
         journal.write(job)
         val file = File(dir, "${job.snapshot.id}.json")
         var n = 0
         while (!job.needsSnapshot(256)) {
-            job.stageState(JSONObject().put("n", ++n))
+            job.stage(JSONObject().put("n", ++n))
             journal.write(job)
             assertTrue(n < 10)
         }
         val oldLength = file.length()
-        job.stageState(JSONObject().put("n", n + 1))
-        job.append(ItemResult("at-compaction", ItemOutcome.DONE))
+        job.stage(JSONObject().put("n", n + 1), item = ItemResult("at-compaction", ItemOutcome.DONE))
         // Simulate death with a fully synced sibling still awaiting atomic rename.
         val staged = File.createTempFile("${job.snapshot.id}-", ".tmp", dir)
         val unrelated = File(dir, "${job.snapshot.id}-other.tmp").apply { writeText("keep") }
@@ -330,7 +322,7 @@ class JobJournalTest {
         assertEquals(n + 1, after.state.getInt("n"))
         assertEquals(2, after.snapshot.results.size)
         assertEquals(file.length(), after.offset)
-        job.stageState(JSONObject().put("n", n + 2))
+        job.stage(JSONObject().put("n", n + 2))
         journal.write(job)
         assertTrue(file.length() > after.offset)
         val last = journal.load().single()
@@ -350,7 +342,7 @@ class JobJournalTest {
         val legacy = journal.load().single()
         assertEquals("old", legacy.snapshot.results.single().name)
         assertTrue(file.readText().startsWith("[\"FXJ\",2]"))
-        legacy.append(ItemResult("new", ItemOutcome.DONE))
+        legacy.stage(item = ItemResult("new", ItemOutcome.DONE))
         journal.write(legacy)
         assertTrue(file.readText().startsWith("[\"FXJ\",3]"))
         assertEquals(listOf("old", "new"), journal.load().single().snapshot.results.map { it.name })
@@ -371,13 +363,12 @@ class JobJournalTest {
         journal.write(job)
         while (!job.needsSnapshot(256)) journal.write(job)
         val previous = job.offset
-        job.stageState(JSONObject().put("n", 1))
-        job.append(ItemResult("saved", ItemOutcome.DONE))
+        job.stage(JSONObject().put("n", 1), item = ItemResult("saved", ItemOutcome.DONE))
         val expected = previous + job.entry().size
         journal.write(job)
         assertEquals(expected, job.offset)
         assertFalse(job.needsSnapshot(256))
-        job.stageState(JSONObject().put("n", 2))
+        job.stage(JSONObject().put("n", 2))
         journal.write(job)
         assertEquals(2, journal.attempts)
         assertTrue(dir.listFiles()!!.none { it.extension == "bad" || it.extension == "tmp" })
@@ -419,20 +410,23 @@ class JobJournalTest {
     @Test fun parentSyncMustSucceedBeforeAcknowledgingAnyCheckpoint() {
         val dir = File(temp.root, "jobs")
         val synced = mutableListOf<File>()
-        val journal = object : JobJournal(dir) {
+        fun openJournal() = object : JobJournal(dir) {
             override fun sync(directory: File) {
                 synced.add(directory)
-                if (synced.size == 1) throw IOException("Parent sync failed")
+                if (synced.size <= 2) throw IOException("Parent sync failed")
                 super.sync(directory)
             }
         }
         val job = running()
-        assertThrows(IOException::class.java) { journal.write(job) }
+        assertThrows(IOException::class.java) { openJournal().write(job) }
+        val restarted = openJournal()
+        assertThrows(IOException::class.java) { restarted.write(job) }
         assertEquals(0L, job.offset)
         assertTrue(dir.listFiles()!!.isEmpty())
-        journal.write(job)
-        assertEquals(listOf(temp.root, temp.root, dir), synced)
-        assertEquals(job.snapshot, journal.load().single().snapshot)
+        restarted.write(job)
+        restarted.write(job)
+        assertEquals(listOf(temp.root, temp.root, temp.root, dir), synced)
+        assertEquals(job.snapshot, restarted.load().single().snapshot)
     }
 
     @Test fun newScopedAncestorsDoNotDuplicateTheirDescendantsOnDisk() {
@@ -440,10 +434,28 @@ class JobJournalTest {
         val job = running()
         journal.write(job)
         val state = JSONObject().put("nested", JSONArray().put(JSONObject().put("name", "unique-value")))
-        job.stageState(state, arrayOf(listOf("nested", "0", "name")))
+        job.stage(state, arrayOf(listOf("nested", "0", "name")))
         val wire = job.entry().decodeToString()
         assertEquals(1, Regex("unique-value").findAll(wire).count())
         journal.write(job)
         assertEquals(state.toString(), journal.load().single().state.toString())
+    }
+
+    @Test fun failedSnapshotOfUncertainJobCannotFallBackToTruncation() {
+        val job = running()
+        JobJournal(temp.root).write(job)
+        val file = File(temp.root, "${job.snapshot.id}.json")
+        file.appendText("torn")
+        val torn = file.readBytes()
+        val journal = object : JobJournal(temp.root) {
+            override fun stageSnapshot(tmp: File, bytes: ByteArray) {
+                throw IOException("No space for replacement")
+            }
+        }
+        val restored = journal.load().single()
+        restored.snapshot = restored.snapshot.copy(status = JobStatus.CANCELLED)
+        assertThrows(IOException::class.java) { journal.write(restored) }
+        assertArrayEquals(torn, file.readBytes())
+        assertTrue(JobJournal(temp.root).load().single().recoveryUncertain)
     }
 }

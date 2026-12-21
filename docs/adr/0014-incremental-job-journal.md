@@ -18,7 +18,10 @@ Every record, including the initial snapshot, has these fields in order.
 3. A compact JSON object encoded in UTF-8 and an LF terminator.
 
 Each UTF-8 payload is limited to 32 MiB, including initial and compacted
-snapshots. The writer rejects an oversized frame before touching the log.
+snapshots. Before installing edits or adding a result to history, the owner
+checks the complete encoded delta including its metadata, offset, edits
+and result. An oversized delta fails the job. The FAILED checkpoint can
+still be written with the previous state and results intact.
 Both ordinary recovery and the search for later frames validate the declared
 length before allocating a payload buffer. The same limit applies per legacy
 object or line. If a record still exhausts memory during decoding, recovery
@@ -48,9 +51,11 @@ current record. Loading a valid record alone leaves the file unchanged.
 A worker's `commit(result)` records state changes and result in the same frame.
 `saveState()` records state changes alone and `result(item)` adds only the
 result. Each call waits for the owner to write and sync the file. Status and
-progress checkpoints use the same log. After creating the jobs directory,
-the owner must sync its parent before accepting any checkpoint. A failed
-parent sync remains pending and is retried on the next attempt.
+progress checkpoints use the same log. Each journal instance must sync the
+parent of the jobs directory once before accepting a checkpoint, even if
+the directory already exists. A prior process may have died between creating
+the directory and syncing its parent. A failed sync is retried on the next
+write.
 
 A failed write stops the worker. The owner attempts a terminal failure
 checkpoint. If this also fails, the owner tries to retire the old record.
@@ -62,10 +67,15 @@ has separate handling below.
 
 Cancellation registers an in-memory intent synchronously. The scheduler
 checks it before writing RUNNING and again when granting the worker a slot.
-The returned state flow reports CANCELLING until the owner resolves the
-request. CANCELLED acknowledges a synced terminal frame. A failed or
-inapplicable request returns NOT_CANCELLED. If the process dies before any
-cancellation bytes reach disk, recovery sees only the prior checkpoint.
+The returned `StateFlow<CancelStatus>` lets the UI show “Cancelling…” while
+the request is CANCELLING. CANCELLED acknowledges a synced terminal frame.
+A failed or inapplicable request returns NOT_CANCELLED.
+
+There is a crash window between tapping Cancel and the cancellation becoming
+durable. If the process dies in that window and leaves the previous active
+checkpoint intact, an otherwise auto-recoverable job replays on restart.
+A torn cancellation instead triggers the confirmation rule below. TD-9 tracks
+the Jobs UI acknowledgement under `td9-cancel-status-ui`.
 
 Recovery reads the fixed prefix and exactly the declared number of payload
 bytes, then verifies the LF at the expected position. It checks the checksum,
@@ -78,9 +88,16 @@ frame counts only if its length, terminator and CRC are valid and the payload
 records its actual starting byte offset. Finding one means interior damage.
 The entire file is preserved in quarantine, as it is for a malformed initial
 snapshot or unsupported format. Without a later verified frame, recovery
-logs the invalid tail and marks the verified prefix uncertain. The next
-append replaces the tail at the last verified offset. A read IO error
-leaves the file in place for retry.
+logs the invalid tail and marks the verified prefix uncertain. A read IO
+error leaves the file in place for retry.
+
+The first write after uncertain recovery always stages and syncs a complete
+snapshot, atomically renames it over the damaged file, then syncs the jobs
+directory. In particular, retrying Cancel leaves the damaged file intact
+until the terminal snapshot replaces it. A crash sees either the torn tail
+requiring confirmation or the replacement. A staging failure cannot fall
+back to truncation or append. If even the FAILED replacement cannot be
+staged, the uncertain file stays in place for confirmation on restart.
 
 An unfinished job with an uncertain prefix, and every unfinished delete,
 comes back PAUSED in memory with a confirmation message. This includes a
@@ -118,7 +135,8 @@ Before rename the old log is authoritative. If a compaction fails at this
 stage, the owner frees the staging space, appends and syncs the pending delta
 in the existing log, and defers another compaction attempt for one more
 threshold of log growth. An append failure follows normal checkpoint failure
-handling. Creation and migration have no appendable base for this fallback.
+handling. This fallback applies only to ordinary compaction. Creation,
+migration and uncertain recovery always require a replacement.
 
 After rename the replacement is authoritative. The owner resets the offset
 to the new snapshot length and clears the staged delta before directory

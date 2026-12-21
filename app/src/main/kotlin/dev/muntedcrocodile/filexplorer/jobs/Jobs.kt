@@ -317,6 +317,10 @@ internal class JobQueue(
                     task.record.snapshot = task.snapshot.copy(error = "Could not sync the replacement journal. Recovery is uncertain.")
                     return false
                 }
+                if (task.record.recoveryUncertain) {
+                    task.record.snapshot = task.snapshot.copy(error = "Could not replace the damaged journal. Recovery still requires confirmation.")
+                    return false
+                }
                 runCatching { journal.retire(next.id) }.onFailure {
                     task.record.snapshot = task.snapshot.copy(error = "Journal unavailable. An older checkpoint may remain on disk.")
                 }
@@ -503,8 +507,8 @@ internal class JobQueue(
         override fun commit(result: ItemResult, vararg paths: List<String>) = appendResult(result, paths)
 
         private fun appendResult(item: ItemResult, paths: Array<out List<String>>?) = onOwner {
-            if (paths != null) task.record.stageState(state, paths)
-            task.record.append(item)
+            if (paths == null) task.record.stage(item = item)
+            else task.record.stage(state, paths, item)
             save(task.snapshot)
             val now = System.currentTimeMillis()
             if (now - lastPublish >= 200) {
@@ -545,7 +549,7 @@ internal class JobQueue(
         override fun saveState() { saveState(*emptyArray()) }
 
         override fun saveState(vararg paths: List<String>) = onOwner {
-            task.record.stageState(state, paths)
+            task.record.stage(state, paths)
             save(task.snapshot)
         }
     }
@@ -727,25 +731,36 @@ internal class JobRecord(
     var offset = 0L
         private set
 
-    fun stageState(updated: JSONObject, paths: Array<out List<String>> = emptyArray()) {
-        val edits = StateChanges.diff(state, updated, paths)
-        if (edits.length() > 0) {
-            // Detach changed values from the worker before installing them.
-            val encoded = edits.toString()
-            require(encoded.length <= MAX_PAYLOAD_BYTES &&
-                (encoded.length <= MAX_PAYLOAD_BYTES / 3 || encoded.toByteArray().size <= MAX_PAYLOAD_BYTES)
-            ) { "Job state exceeds journal limit" }
-            val detached = JSONArray(encoded)
+    /** Validate the actual wire envelope before changing either state or result history. */
+    fun stage(
+        updated: JSONObject? = null,
+        paths: Array<out List<String>> = emptyArray(),
+        item: ItemResult? = null,
+    ) {
+        val edits = updated?.let { StateChanges.diff(state, it, paths) }?.takeIf { it.length() > 0 }
+        val encoded = delta(edits, item).toString()
+        // Each UTF-16 code unit uses at most three UTF-8 bytes.
+        require(encoded.length <= MAX_PAYLOAD_BYTES &&
+            (encoded.length <= MAX_PAYLOAD_BYTES / 3 || encoded.toByteArray().size <= MAX_PAYLOAD_BYTES)
+        ) { "Job payload exceeds journal limit" }
+        if (edits != null) {
+            val detached = JSONObject(encoded).getJSONArray("changes")
             StateChanges.apply(state, detached)
             changes = detached
         }
+        if (item != null) {
+            addToHistory(item)
+            pendingResult = item
+        }
     }
 
-    fun append(item: ItemResult) {
+    private fun addToHistory(item: ItemResult) {
         history.add(item)
         snapshot = snapshot.copy(results = ResultView(history))
-        pendingResult = item
     }
+
+    private fun delta(edits: JSONArray?, item: ItemResult?) = metadata()
+        .put("offset", offset).put("changes", edits).put("result", item?.toJson())
 
     private fun metadata() = with(snapshot) {
         JSONObject().put("status", status.name).put("finished", finished).put("recovered", recovered)
@@ -761,8 +776,7 @@ internal class JobRecord(
     }
 
     fun entry(full: Boolean = offset == 0L): ByteArray {
-        val body = if (full) encode() else metadata()
-            .put("offset", offset).put("changes", changes).put("result", pendingResult?.toJson())
+        val body = if (full) encode() else delta(changes, pendingResult)
         val encoded = body.toString()
         require(encoded.length <= MAX_PAYLOAD_BYTES) { "Job payload exceeds journal limit" }
         val frame = frame(encoded.toByteArray())
@@ -772,6 +786,17 @@ internal class JobRecord(
     private var baseBytes = 0L
     private var retryAt = 0L
     var directorySyncPending = false
+        private set
+
+    fun replacementSynced() {
+        directorySyncPending = false
+        recoveryUncertain = false
+    }
+
+    fun replaced(bytes: Int) {
+        advance(bytes, full = true)
+        directorySyncPending = true
+    }
 
     fun deferCompaction(minLogBytes: Long) {
         retryAt = offset + maxOf(minLogBytes, baseBytes)
@@ -896,7 +921,7 @@ internal class JobRecord(
                     val item = if (entry.has("result")) result(entry.getJSONObject("result")) else null
                     if (entry.has("changes")) StateChanges.apply(record.state, entry.getJSONArray("changes"))
                     record.snapshot = next
-                    if (item != null) record.append(item)
+                    if (item != null) record.addToHistory(item)
                     record.advance(bytes.size + overhead)
                 } catch (io: IOException) {
                     throw io
@@ -977,23 +1002,28 @@ internal open class JobJournal(
 ) {
     protected open fun sync(directory: File) = FileChannel.open(directory.toPath(), READ).use { it.force(true) }
 
-    private var parentSyncPending = false
+    private var parentSyncPending = true
 
     private fun prepare() {
         if (!dir.isDirectory) {
             Files.createDirectory(dir.toPath())
             parentSyncPending = true
         }
-        if (parentSyncPending) {
-            sync(requireNotNull(dir.parentFile))
-            parentSyncPending = false
-        }
     }
 
     open fun write(record: JobRecord) {
         prepare()
+        // A prior process may have died between mkdir and syncing the parent.
+        if (parentSyncPending) {
+            sync(requireNotNull(dir.parentFile))
+            parentSyncPending = false
+        }
         val file = File(dir, "${record.snapshot.id}.json")
-        if (record.needsSnapshot(minLogBytes)) {
+        if (record.recoveryUncertain) {
+            // Truncating the torn tail would temporarily expose an auto-runnable prefix.
+            // Never fall back to append, even when staging the replacement fails.
+            replaceWithSnapshot(record, file)
+        } else if (record.needsSnapshot(minLogBytes)) {
             try {
                 replaceWithSnapshot(record, file)
             } catch (e: Exception) {
@@ -1009,7 +1039,7 @@ internal open class JobJournal(
         // This is outside the fallback boundary. The new file is already visible.
         if (record.directorySyncPending) {
             sync(dir)
-            record.directorySyncPending = false
+            record.replacementSynced()
         }
     }
 
@@ -1042,8 +1072,7 @@ internal open class JobJournal(
             tmp.delete()
             throw e
         }
-        record.advance(bytes.size, full = true)
-        record.directorySyncPending = true
+        record.replaced(bytes.size)
     }
 
     // File.createTempFile uses a decimal suffix after our canonical UUID and dash.

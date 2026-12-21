@@ -17,6 +17,7 @@ import dev.muntedcrocodile.filexplorer.fs.LocalFileSystem
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.ui.AppState
 import dev.muntedcrocodile.filexplorer.ui.Page
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 class FileXplorerApp : Application() {
@@ -52,10 +53,15 @@ private class JobNotificationPermission : Application.ActivityLifecycleCallbacks
         }
         activity.lifecycleScope.launch {
             activity.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                snapshotFlow { AppState.page == Page.JOBS && AppState.overlays.isEmpty() }.collect { visible ->
+                snapshotFlow { AppState.page == Page.JOBS && AppState.overlays.isEmpty() }.collectLatest { visible ->
                     if (visible && !checked && activity.checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
-                        checked = true
-                        if (NotificationPermission.claim(activity)) launcher.launch(permission) else guidance()
+                        NotificationPermission.request(activity, alreadyAsked = {
+                            checked = true
+                            guidance()
+                        }) {
+                            launcher.launch(permission)
+                            checked = true
+                        }
                     }
                 }
             }
