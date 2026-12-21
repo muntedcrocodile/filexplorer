@@ -506,7 +506,12 @@ class RemoteFixtureTest {
                 val stage = "$f.stage"
                 val published = "$f.published"
                 s.writeWithReceipt(stage) { it.write("fresh".toByteArray()) }
-                s.publishNoReplace(stage, published, s.stat(stage).etag)
+                // Bind the full version, as the publisher does. A bare validator observed weak
+                // must not be compared exactly once the window closes before the MOVE.
+                val staged = s.stat(stage)
+                s.publishNoReplace(stage, published, dev.muntedcrocodile.filexplorer.fs.Entry(
+                    Location.Remote(davConn().id, stage), staged.name, staged.type,
+                    size = staged.size, modified = staged.modified, etag = staged.etag))
                 expect(FsError.NOT_FOUND) { s.stat(stage) }
                 s.delete(published)
                 expect(FsError.NOT_FOUND) { s.stat(published) }

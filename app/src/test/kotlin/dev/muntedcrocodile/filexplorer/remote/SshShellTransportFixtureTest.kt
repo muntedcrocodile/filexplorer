@@ -100,6 +100,8 @@ class SshShellTransportFixtureTest {
     @Test fun closeWhileWaitingForServerAuthReplyKeepsCredentials() {
         val provided = AtomicBoolean()
         val rejected = AtomicInteger()
+        val requests = AtomicInteger()
+        val released = AtomicBoolean()
         val reply = CountDownLatch(1)
         val disposed = CountDownLatch(1)
         val source = object : RemoteCredentials by credentials {
@@ -113,21 +115,25 @@ class SshShellTransportFixtureTest {
         }
         val ssh = SshShellTransport(conn.id, "/data", conn.fingerprint, { conn }, { source }, newSocket = { check ->
             object : TerminalSocket(check) {
-                private val requests = AtomicInteger()
                 override fun getOutputStream() = object : FilterOutputStream(super.getOutputStream()) {
                     override fun write(b: ByteArray, off: Int, len: Int) {
-                        if (provided.get()) requests.incrementAndGet()
                         out.write(b, off, len)
+                        // Count only packets that reached the wire after the password was supplied.
+                        if (provided.get()) requests.incrementAndGet()
                     }
                 }
                 override fun getInputStream() = object : FilterInputStream(super.getInputStream()) {
                     override fun read(b: ByteArray, off: Int, len: Int): Int {
                         val n = super.read(b, off, len)
-                        // Hold the server response after the SSH userauth service acceptance.
-                        if (n > 0 && requests.get() >= 2) {
+                        // The userauth service was accepted during the "none" probe, before the
+                        // password. Hold the server's reply to the password request itself.
+                        if (n > 0 && requests.get() >= 1 && released.compareAndSet(false, true)) {
                             reply.countDown()
-                            disposed.await(10, TimeUnit.SECONDS)
-                            throw SocketException("Cancelled while waiting for authentication")
+                            // Only close may end the wait. Otherwise deliver the reply late, so a
+                            // close that does not interrupt lets authentication complete and fails.
+                            if (disposed.await(30, TimeUnit.SECONDS)) {
+                                throw SocketException("Cancelled while waiting for authentication")
+                            }
                         }
                         return n
                     }
@@ -141,6 +147,8 @@ class SshShellTransportFixtureTest {
             assertTrue(reply.await(15, TimeUnit.SECONDS))
             tab.close()
             assertTrue(exited.await(10, TimeUnit.SECONDS))
+            // Authentication never completed: nothing followed the password request.
+            assertEquals(1, requests.get())
             assertEquals(0, rejected.get())
             assertEquals(-1, code)
             assertNull(error.value)

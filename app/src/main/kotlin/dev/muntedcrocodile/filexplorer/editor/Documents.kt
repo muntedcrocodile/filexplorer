@@ -185,7 +185,7 @@ object Documents {
         if (approved != null && (expected == null || expected.location != location || expected.type != EntryType.FILE)) {
             throw FsException(FsError.UNSUPPORTED, "Cannot safely replace this entry")
         }
-        if (fs.statIfPresent(location)?.version() != expected?.version()) {
+        if (!sameVersion(fs.statIfPresent(location), expected)) {
             throw FsException(FsError.EXISTS, "File changed before save")
         }
         val staged = fs.stage(parent, size, hash, expected?.mode) { it.write(bytes) }

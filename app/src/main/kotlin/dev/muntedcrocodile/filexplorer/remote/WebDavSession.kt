@@ -6,7 +6,11 @@ import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.opaqueEntityTag
+import dev.muntedcrocodile.filexplorer.fs.sameValidator
+import dev.muntedcrocodile.filexplorer.fs.strongEntityTag
 import dev.muntedcrocodile.filexplorer.fs.validateName
+import dev.muntedcrocodile.filexplorer.fs.weakEntityTag
 import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
@@ -326,31 +330,23 @@ class WebDavSession internal constructor(
 
     // ---- content ----
 
-    private fun strongEtag(value: String?): String? =
-        value?.takeIf { it.matches(Regex(""""[!#-~]*"""")) && ']' !in it }
+    private fun strongEtag(value: String?): String? = strongEntityTag(value)
 
     // ---- weak validators ----
 
-    /** The strong form of a W/ validator, or null when [value] is not a usable weak validator. */
-    private fun weakEtag(value: String?): String? =
-        value?.takeIf { it.startsWith("W/") }?.let { strongEtag(it.substring(2)) }
+    private fun weakEtag(value: String?): String? = weakEntityTag(value)
 
-    private fun opaque(value: String?): String? = weakEtag(value) ?: strongEtag(value)
+    private fun opaque(value: String?): String? = opaqueEntityTag(value)
 
-    /** Two looks differ at most in the W/ prefix of the same validator. */
+    /** Two looks differ at most in the W/ prefix of the same validator (folders have no size). */
     private fun sameVersion(a: RemoteStat, b: RemoteStat) =
         a.type == b.type && a.size == b.size && a.modified == b.modified &&
             opaque(a.etag) != null && opaque(a.etag) == opaque(b.etag)
 
-    /**
-     * The caller's [expected] version. The exact validator matches as before. The W/ and strong
-     * forms of one validator match only for the same type, known size and known time.
-     */
+    /** The caller's [expected] version, under the shared ADR-0013 equivalence. */
     private fun matches(expected: Entry, actual: RemoteStat) =
         expected.type == actual.type && expected.size == actual.size && expected.modified == actual.modified &&
-            (expected.etag == actual.etag ||
-                (actual.size != null && actual.modified != null &&
-                    opaque(expected.etag) != null && opaque(expected.etag) == opaque(actual.etag)))
+            sameValidator(expected.etag, expected.size, expected.modified, actual.etag, actual.size, actual.modified)
 
     /** A weak validator for a change within [WeakValidatorWait.windowMs] of the server's (else our) clock. */
     private fun recentlyWeak(look: Observation): Boolean {
