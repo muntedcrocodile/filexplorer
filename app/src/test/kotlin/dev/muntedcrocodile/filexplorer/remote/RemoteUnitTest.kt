@@ -13,8 +13,8 @@ import java.io.File
 
 /** Reversible stand-in for the AndroidKeyStore cipher: proves plaintext never reaches disk. */
 private class XorCipher : SecretCipher {
-    override fun encrypt(plain: ByteArray) = byteArrayOf(7) + plain.map { (it.toInt() xor 0x5a).toByte() }
-    override fun decrypt(blob: ByteArray) = blob.drop(1).map { (it.toInt() xor 0x5a).toByte() }.toByteArray()
+    override fun encrypt(plain: ByteArray, aad: ByteArray) = byteArrayOf(7) + plain.map { (it.toInt() xor 0x5a).toByte() }
+    override fun decrypt(blob: ByteArray, aad: ByteArray?) = blob.drop(1).map { (it.toInt() xor 0x5a).toByte() }.toByteArray()
 }
 
 class ConnectionStoreTest {
@@ -119,9 +119,13 @@ class RemotePathTest {
         assertEquals("'it'\\''s'", RemotePaths.shellQuote("it's"))
         val c = Connection("c", Protocol.SFTP, "L", "h", username = "u")
         assertNull(SshShellTransport.command(c, null))
-        assertEquals("cd -- '/srv/my dir' && exec \"\${SHELL:-/bin/sh}\" -l", SshShellTransport.command(c, "/srv/my dir"))
-        assertEquals("exec tmux new-session -A -s 'work'", SshShellTransport.command(c.copy(tmuxSession = "work"), null))
-        assertEquals("exec tmux new-session -A -s 'work' -c '/a'\\''b'", SshShellTransport.command(c.copy(tmuxSession = "work"), "/a'b"))
+        val dir = "d=\$(printf \"%b.\" \"\$1\") && cd -- \"\${d%.}\" && shift && "
+        val tmux = "exec tmux new-session -A -s \"\$1\""
+        assertEquals("/bin/sh -c '${dir}exec \"\${SHELL:-/bin/sh}\" -l' filexplorer '\\0057\\0141'",
+            SshShellTransport.command(c, "/a"))
+        assertEquals("/bin/sh -c '$tmux' filexplorer 'work'", SshShellTransport.command(c.copy(tmuxSession = "work"), null))
+        assertEquals("/bin/sh -c '$dir$tmux' filexplorer '\\0057\\0141\\0047\\0142' 'work'",
+            SshShellTransport.command(c.copy(tmuxSession = "work"), "/a'b"))
     }
 
     @Test fun smbPaths() {

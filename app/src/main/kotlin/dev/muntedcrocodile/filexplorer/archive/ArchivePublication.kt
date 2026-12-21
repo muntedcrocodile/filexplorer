@@ -13,6 +13,8 @@ import dev.muntedcrocodile.filexplorer.fs.LocalFileSystem
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.PublicationVerifier
 import dev.muntedcrocodile.filexplorer.fs.publishDocument
+import dev.muntedcrocodile.filexplorer.fs.sameValidator
+import dev.muntedcrocodile.filexplorer.fs.strongEntityTag
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
@@ -132,7 +134,7 @@ internal class ArchivePublication(
                     fs.writeWithReceipt(fs.child(checked, temp)) { out -> runBlocking(job) { counted(out) } }
                 }
                 val stage = dest.existing(parent, temp) ?: conflict("Missing staged upload")
-                if (tag == null || tag != stage.etag || tag.startsWith("W/")) conflict("Cannot verify staged upload " + temp)
+                if (strongEntityTag(tag) == null || !sameValidator(tag, length, stage.modified, stage.etag, stage.size, stage.modified)) conflict("Cannot verify staged upload " + temp)
                 own(intent, stage)
             } else {
                 val created = dest.mutate(parent) { create(intent, it, temp, "stageUrl") }
@@ -168,7 +170,7 @@ internal class ArchivePublication(
                 val checked = dest.existing(parent, temp) ?: conflict("Staging file disappeared")
                 if (checked.type != EntryType.FILE || checked.size != written.size ||
                     (dir !is Location.Remote && !written.receipt().identifies(checked)) ||
-                    (written.etag != null && checked.etag != written.etag)) conflict("Staging file changed")
+                    (written.etag != null && !sameValidator(written, checked))) conflict("Staging file changed")
             }
         } catch (failure: Throwable) {
             failed(intent, failure)
@@ -338,9 +340,9 @@ internal class ArchivePublication(
         val length = proof.getLong("length")
         if (entry.size != null && length != entry.size) return false
         if (entry.location is Location.Remote && created?.has("etag") == true &&
-            !created.getString("etag").startsWith("W/") && !created.matches(entry)) return false
+            strongEntityTag(created.getString("etag")) != null && !created.matches(entry)) return false
         if (!moved && entry.location is Location.Remote && proof.has("etag") &&
-            !proof.getString("etag").startsWith("W/")) return proof.matches(entry)
+            strongEntityTag(proof.getString("etag")) != null) return proof.matches(entry)
         return matchesBytes(proof) { dest.readBack(entry) } &&
             fs.stat(entry.location).receipt().toString() == entry.receipt().toString()
     }
@@ -446,7 +448,7 @@ internal class ArchivePublication(
                 runCatching { UUID.fromString(temp.removePrefix(".fxpart-")).toString() == temp.removePrefix(".fxpart-") }.getOrDefault(false)
             val proven = when {
                 sealed != null -> proves(sealed, stage)
-                owner?.has("etag") == true -> owner.getString("etag") == stage.etag
+                owner?.has("etag") == true -> owner.sameValidatorAs(stage)
                 owner != null && stage.location !is Location.Remote -> owner.identifies(stage, writing = true)
                 validateLink != null -> privateName && validateLink(stage)
                 else -> privateName && stage.name == temp &&

@@ -247,7 +247,7 @@ class ArchivePrTest {
             reply.build()
         }.build()
         WebDavSession(conn, client, "https://storage.invalid/".toHttpUrl(), HttpAuth("", "", conn.host, 443)).use { fs ->
-            fun read() = fs.openInput("/file", 0, expected).use { String(it.readBytes()) }
+            fun read() = fs.openInput("/file", 0, expected, 3L, null).use { String(it.readBytes()) }
             assertEquals("one", read())
             responseTag = "\"other\""
             assertThrows(FsException::class.java) { read() }

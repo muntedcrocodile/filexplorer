@@ -12,6 +12,8 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.LocalFileSystem
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.sameValidator
+import dev.muntedcrocodile.filexplorer.fs.strongEntityTag
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.remote.ProtocolSession
@@ -25,6 +27,12 @@ internal fun Entry.receipt(): JSONObject = JSONObject().put("location", location
 
 internal fun JSONObject.location() = Location.fromJson(getJSONObject("location"))
 
+private fun JSONObject.number(key: String) = (opt(key) as? Number)?.toLong()
+
+/** ADR-0013 validator equivalence between a receipt and a later look. */
+internal fun JSONObject.sameValidatorAs(e: Entry): Boolean =
+    sameValidator(optString("etag").takeIf { has("etag") }, number("size"), number("modified"), e.etag, e.size, e.modified)
+
 internal fun JSONObject.identifies(e: Entry, moved: Boolean = false, writing: Boolean = false): Boolean {
     if (getString("type") != e.type.name) return false
     if (!moved && (location() != e.location || getString("name") != e.name)) return false
@@ -32,14 +40,13 @@ internal fun JSONObject.identifies(e: Entry, moved: Boolean = false, writing: Bo
         has("inode") && has("device") -> e.inode == getLong("inode") && e.device == getLong("device")
         e.location is Location.Document -> !moved
         writing -> false
-        else -> has("etag") && !getString("etag").startsWith("W/") && e.etag == getString("etag")
+        else -> strongEntityTag(optString("etag")) != null && sameValidatorAs(e)
     }
 }
 
 internal fun JSONObject.matches(e: Entry, moved: Boolean = false): Boolean =
-    identifies(e, moved) && (opt("size") as? Number)?.toLong() == e.size &&
-        (opt("modified") as? Number)?.toLong() == e.modified &&
-        opt("etag") == e.etag && opt("target") == e.linkTarget
+    identifies(e, moved) && number("size") == e.size && number("modified") == e.modified &&
+        sameValidatorAs(e) && opt("target") == e.linkTarget
 
 internal fun conflict(message: String): Nothing = throw FsException(FsError.EXISTS, message)
 

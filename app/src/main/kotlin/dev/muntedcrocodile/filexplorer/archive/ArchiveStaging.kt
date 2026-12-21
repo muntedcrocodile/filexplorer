@@ -10,6 +10,8 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.LocalFileSystem
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.opaqueEntityTag
+import dev.muntedcrocodile.filexplorer.fs.strongEntityTag
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
 import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
 import java.io.Closeable
@@ -175,6 +177,12 @@ object ArchiveStaging {
     private fun localFile(container: Location): File? =
         if (container is Location.Local) FileSystems.of(container).localPath(container)?.let(::File) else null
 
+    /** ADR-0013: the W/ and strong forms of one tag are the same version when the size and
+     * modification time are known and equal, which the identity's version also records.
+     */
+    private fun validator(e: dev.muntedcrocodile.filexplorer.fs.Entry): String? =
+        if (e.size != null && e.modified != null) opaqueEntityTag(e.etag) ?: e.etag else e.etag
+
     internal fun identityOf(container: Location): Identity {
         val fs = FileSystems.of(container)
         val observed = fs.stat(container)
@@ -184,9 +192,9 @@ object ArchiveStaging {
         if (e.type != EntryType.FILE) throw FsException(FsError.INVALID, "Choose a regular archive file")
         val parent = if (container is Location.Archive) resolve(container.container).use { it.generation.fingerprint() } else null
         val version = JSONArray().put(e.size).put(e.modified).put(e.device).put(e.inode)
-            .put(e.changed).put(e.etag).toString()
+            .put(e.changed).put(validator(e)).toString()
         val strong = parent != null || (e.inode != null && e.device != null && e.modified != null) ||
-            (e.etag?.let { it.startsWith('"') && it.endsWith('"') } == true)
+            strongEntityTag(e.etag) != null
         return Identity(e.size, e.modified, version, strong, e.etag?.takeIf { strong }, parent)
     }
 
@@ -300,7 +308,7 @@ object ArchiveStaging {
                 val digest = MessageDigest.getInstance("SHA-256")
                 val fs = FileSystems.of(container)
                 val raw = if (fs is RemoteFileSystem && identity.etag != null) {
-                    fs.openInput(container, identity.etag)
+                    fs.openInput(container, identity.etag, identity.size, identity.modified)
                 } else fs.openInput(container)
                 val count = DigestInputStream(raw, digest).use { input ->
                     copy(input, data, identity.size) { onProgress(it, identity.size) }

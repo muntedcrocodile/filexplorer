@@ -27,6 +27,35 @@ class BudgetInputConnectionTest {
         assertEquals("ok\n$full", content.toString())
     }
 
+    @Test fun suggestionCommitWithCaretInsideCompositionReplacesTheWord() {
+        val content = BoundedContent("hello wrld", budget) {}
+        val editor = SoraConnectionFixture.create()
+        val ime = editor.connect(content)
+        assertTrue(ime.setSelection(8, 8))
+        assertTrue(ime.setComposingRegion(6, 10))
+        assertTrue(ime.commitText("world", 1))
+        assertEquals("hello world", content.toString())
+        assertNull(editor.compositionBounds())
+        assertEquals(11 to 11, editor.cursor.left to editor.cursor.right)
+    }
+
+    @Test fun overBudgetSuggestionCommitInsideCompositionLeavesTextIntact() {
+        val original = full.dropLast(4) + "wrld"
+        val content = BoundedContent(original, budget) {}
+        val editor = SoraConnectionFixture.create()
+        val ime = editor.connect(content)
+        val word = original.length - 4
+        assertTrue(ime.setSelection(word + 2, word + 2))
+        assertTrue(ime.setComposingRegion(word, original.length))
+        assertFalse(ime.commitText("world", 1))
+        assertFalse(ime.commitText("world", 1, null))
+        assertEquals(original, content.toString())
+        assertEquals(word to original.length, editor.compositionBounds())
+        assertEquals(word + 2, editor.cursor.left)
+        assertTrue(ime.commitText("word", 1))
+        assertEquals(full.dropLast(4) + "word", content.toString())
+    }
+
     @Test fun selectedOrComposingTextStaysIntactAtBudgetLimit() {
         val content = BoundedContent(full, budget) {}
         val editor = SoraConnectionFixture.create()
