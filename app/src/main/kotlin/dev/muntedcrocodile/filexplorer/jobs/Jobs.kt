@@ -111,6 +111,8 @@ internal class InvalidCheckpoint : Exception()
 interface JobKind {
     val kind: String
     suspend fun run(spec: JSONObject, ctx: JobContext)
+    /** Release job-scoped resources after the final worker exits, including cancellation before launch. */
+    fun onTerminal(spec: JSONObject) = Unit
 }
 
 /** The journal directory and its contents are first touched on the queue thread. */
@@ -130,7 +132,7 @@ object JobManager {
         queue.start()
     }
 
-    fun submit(kind: String, title: String, spec: JSONObject) = queue.submit(kind, title, spec)
+    suspend fun submit(kind: String, title: String, spec: JSONObject) = queue.submit(kind, title, spec)
     fun pause(id: String) = queue.pause(id)
     fun resume(id: String) = queue.resume(id)
     fun cancel(id: String) = queue.cancel(id)
@@ -237,16 +239,25 @@ internal class JobQueue(
         ready.value = true
     }
 
-    fun submit(kind: String, title: String, spec: JSONObject): String {
+    suspend fun submit(kind: String, title: String, spec: JSONObject): String {
         require(kind in kinds) { "Unknown job kind $kind" }
         val id = UUID.randomUUID().toString()
         val snapshot = JobSnapshot(id, kind, title, JobStatus.QUEUED)
+        val accepted = CompletableDeferred<String>()
         command {
-            val task = Task(JobRecord(snapshot, spec))
-            tasks[id] = task
-            commit(task, snapshot)
+            try {
+                val task = Task(JobRecord(snapshot, spec))
+                tasks[id] = task
+                if (commit(task, snapshot)) accepted.complete(id)
+                else accepted.completeExceptionally(IOException(task.snapshot.error))
+            } catch (e: Throwable) {
+                // Never leave the caller suspended without an answer.
+                accepted.completeExceptionally(e)
+                throw e
+            }
         }
-        return id
+        // The caller can suspend on Main. Only the journal owner writes and syncs the file.
+        return accepted.await()
     }
 
     fun pause(id: String) = command {
@@ -329,6 +340,17 @@ internal class JobQueue(
                 }
             }
             false
+        } finally {
+            // Cancellation and failed writes can finish a job while its worker still uses resources.
+            if (task.snapshot.status.finished && task.worker == null) release(task)
+        }
+    }
+
+    private fun release(task: Task) {
+        try {
+            kinds[task.snapshot.kind]?.onTerminal(task.record.spec)
+        } catch (e: Exception) {
+            Logger.getLogger("FXJobs").warning("Job cleanup failed for ${task.snapshot.id}: ${e.javaClass.simpleName}")
         }
     }
 
@@ -420,7 +442,9 @@ internal class JobQueue(
                 task.worker = null
                 task.slot = false
                 if (task.removed) tasks.remove(task.snapshot.id)
-                if (task.interrupted || task.snapshot.status.finished) {
+                if (task.snapshot.status.finished) {
+                    release(task)
+                } else if (task.interrupted) {
                     task.interrupted = false
                 } else if (cause is FsException && cause.cause is InvalidCheckpoint) {
                     task.runnable.value = false

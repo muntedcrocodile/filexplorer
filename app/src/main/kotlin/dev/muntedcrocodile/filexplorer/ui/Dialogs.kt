@@ -55,9 +55,22 @@ import dev.muntedcrocodile.filexplorer.workspace.Workspace
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.IOException
 
 /** Runs a quick filesystem action on IO, then refreshes and reports errors as a toast. */
 private val actionScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Main)
+
+/** The submitting dialog can close while the journal owner saves the job. */
+internal fun startFileJob(label: String, submit: suspend () -> String) {
+    actionScope.launch {
+        try {
+            submit()
+            AppState.show("$label started (see Jobs)")
+        } catch (e: IOException) {
+            AppState.show(e.message ?: "Could not save the job")
+        }
+    }
+}
 
 /**
  * Runs a quick filesystem action on IO, then refreshes and reports the result. Uses an app-level
@@ -132,8 +145,8 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
         add("Copy to…" to { AppState.dialog = DialogRequest.Transfer(listOf(e), false, req.tabId) })
         add("Move to…" to { AppState.dialog = DialogRequest.Transfer(listOf(e), true, req.tabId) })
         add("Delete" to { AppState.dialog = DialogRequest.Delete(listOf(e), req.tabId) })
-        if (!e.isDirectory) add("SHA-256" to { close(); Operations.checksum(listOf(e.location), "SHA-256"); AppState.show("Checksum job started (see Jobs)") })
-        if (!e.isDirectory) add("SHA-512" to { close(); Operations.checksum(listOf(e.location), "SHA-512"); AppState.show("Checksum job started (see Jobs)") })
+        if (!e.isDirectory) add("SHA-256" to { close(); startFileJob("Checksum job") { Operations.checksum(listOf(e.location), "SHA-256") } })
+        if (!e.isDirectory) add("SHA-512" to { close(); startFileJob("Checksum job") { Operations.checksum(listOf(e.location), "SHA-512") } })
         add("Permissions…" to { AppState.dialog = DialogRequest.Chmod(listOf(e), req.tabId) })
         add("Owner…" to { AppState.dialog = DialogRequest.Chown(listOf(e), req.tabId) })
         add("Symbolic link to this…" to { AppState.dialog = DialogRequest.Link(e, false, req.tabId) })
@@ -242,7 +255,7 @@ private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
             TextButton(enabled = plan != null, onClick = {
                 val confirmed = plan ?: return@TextButton
                 close(); AppState.clearSelection(req.tabId)
-                Operations.delete(confirmed); AppState.show("Delete started (see Jobs)")
+                startFileJob("Delete") { Operations.delete(confirmed) }
             }) { Text("Delete permanently", color = Fx.danger) }
         },
         dismissButton = { TextButton(close) { Text("Cancel") } })
@@ -315,8 +328,10 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
                 val d = dest ?: return@TextButton
                 close(); AppState.clearSelection(req.tabId)
                 val o = Operations.TransferOptions(verify, keepTime && supportsTime, keepMode)
-                if (req.move) Operations.move(req.items.map { it.location }, d, o) else Operations.copy(req.items.map { it.location }, d, o)
-                AppState.show("${if (req.move) "Move" else "Copy"} started (see Jobs)")
+                startFileJob(if (req.move) "Move" else "Copy") {
+                    val sources = req.items.map { it.location }
+                    if (req.move) Operations.move(sources, d, o) else Operations.copy(sources, d, o)
+                }
             }, enabled = checked && dest != null && dest != source) { Text(if (req.move) "Move" else "Copy") }
         },
         dismissButton = { TextButton(close) { Text("Cancel") } })

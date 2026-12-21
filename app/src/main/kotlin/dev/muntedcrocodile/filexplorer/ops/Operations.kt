@@ -54,13 +54,13 @@ object Operations {
 
     data class TransferOptions(val verify: Boolean = false, val preserveTime: Boolean = true, val preserveMode: Boolean = true)
 
-    fun copy(sources: List<Location>, dest: Location, options: TransferOptions = TransferOptions()) =
+    suspend fun copy(sources: List<Location>, dest: Location, options: TransferOptions = TransferOptions()) =
         submitTransfer(sources, dest, false, options)
 
-    fun move(sources: List<Location>, dest: Location, options: TransferOptions = TransferOptions()) =
+    suspend fun move(sources: List<Location>, dest: Location, options: TransferOptions = TransferOptions()) =
         submitTransfer(sources, dest, true, options)
 
-    private fun submitTransfer(sources: List<Location>, dest: Location, move: Boolean, o: TransferOptions): String {
+    private suspend fun submitTransfer(sources: List<Location>, dest: Location, move: Boolean, o: TransferOptions): String {
         val title = (if (move) "Move " else "Copy ") + describe(sources) + " → " + dest.display
         return JobManager.submit(TransferJob.kind, title, JSONObject()
             .put("sources", JSONArray(sources.map { it.toJson() })).put("dest", dest.toJson()).put("move", move)
@@ -79,10 +79,10 @@ object Operations {
         it.rel + if (it.source.type == EntryType.DIRECTORY) "/" else ""
     }
 
-    fun delete(confirmed: JSONObject) = JobManager.submit(DeleteJob.kind,
+    suspend fun delete(confirmed: JSONObject) = JobManager.submit(DeleteJob.kind,
         "Delete " + describe(locations(confirmed.getJSONArray("targets"))), confirmed)
 
-    fun checksum(targets: List<Location>, algorithm: String) = JobManager.submit(ChecksumJob.kind,
+    suspend fun checksum(targets: List<Location>, algorithm: String) = JobManager.submit(ChecksumJob.kind,
         "$algorithm of " + describe(targets),
         JSONObject().put("targets", JSONArray(targets.map { it.toJson() })).put("algorithm", algorithm))
 
