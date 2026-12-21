@@ -2,6 +2,7 @@
 package dev.muntedcrocodile.filexplorer.remote
 
 import dev.muntedcrocodile.filexplorer.fs.Capabilities
+import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
@@ -494,9 +495,9 @@ class WebDavSession internal constructor(
         else deleteFile(st, st.etag)
     }
 
-    override fun deleteBackup(path: String, etag: String?) {
+    override fun deleteBackup(path: String, expected: Entry) {
         if (RemotePaths.normalize(path) == "/") throw FsException(FsError.INVALID, "The server folder itself cannot be deleted")
-        deleteFile(stat(path), etag)
+        deleteFile(stat(path), expected.etag)
     }
 
     private fun deleteFile(st: RemoteStat, etag: String?) {

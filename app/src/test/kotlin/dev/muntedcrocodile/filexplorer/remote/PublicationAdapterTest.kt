@@ -19,8 +19,10 @@ class PublicationAdapterTest {
             if (protocol == Protocol.SMB) validateSmbName(name) else super.validateComponent(name)
         }
         override fun stat(path: String): RemoteStat {
+            val old = files.getValue(path) == "old"
             val entry = RemoteStat(path, path.substringAfterLast('/'), EntryType.FILE,
-                size = files.getValue(path).length.toLong(), modified = if (files[path] == "old") 1L else 2L)
+                size = files.getValue(path).length.toLong(), modified = if (old) 1L else 2L,
+                fileIndex = if (protocol != Protocol.SMB) null else if (old) 11L else 22L)
             if (path != "/published") return entry
             events += "stat"
             return when (failAt) {
@@ -51,9 +53,13 @@ class PublicationAdapterTest {
             } else move()
         }
 
-        override fun deleteBackup(path: String, etag: String?) {
+        override fun deleteBackup(path: String, expected: Entry) {
             events += "cleanup"
             assertEquals("/saved", path)
+            assertEquals("saved", expected.name)
+            assertEquals(3L, expected.size)
+            assertEquals(1L, expected.modified)
+            assertEquals(if (protocol == Protocol.SMB) 11L else null, expected.inode)
             if (failAt == "cleanup") throw FsException(FsError.IO, "cleanup")
             assertEquals("old", files.remove(path))
         }
@@ -113,8 +119,10 @@ class PublicationAdapterTest {
             val fs = RemoteFileSystem(pool)
             for (protocol in listOf(Protocol.SFTP, Protocol.SMB)) {
                 fun at(name: String) = Location.Remote(protocol.name, "/$name")
-                val original = Entry(at("target"), "target", EntryType.FILE, size = 3, modified = 1)
-                val stage = Entry(at("stage"), "stage", EntryType.FILE, size = 3, modified = 2)
+                val original = Entry(at("target"), "target", EntryType.FILE, size = 3, modified = 1,
+                    inode = if (protocol == Protocol.SMB) 11L else null)
+                val stage = Entry(at("stage"), "stage", EntryType.FILE, size = 3, modified = 2,
+                    inode = if (protocol == Protocol.SMB) 22L else null)
                 for (step in listOf("stage", "backup", "original", "publish", "rollback", "verify", "commit", "cleanup", "ok")) {
                     val session = FakeSession(protocol, step)
                     val publisher = fs.sessionPublisher(at("stage"), session)
