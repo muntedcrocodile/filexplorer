@@ -14,7 +14,6 @@ import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
-import dev.muntedcrocodile.filexplorer.fs.publishDocument
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
@@ -115,9 +114,9 @@ object Operations {
 private const val ALIAS = "Source and destination refer to the same item. Choose a different folder."
 private fun invalid(message: String): Nothing = throw FsException(FsError.INVALID, message)
 
-private fun destinationFs(dest: Location): FileSystem {
+private fun destinationFs(dest: Location, check: () -> Unit = {}): FileSystem {
     val fs = FileSystems.of(dest)
-    return if (dest is Location.Document) DocumentTransfer(fs) else fs
+    return if (dest is Location.Document) DocumentTransfer(fs, check) else fs
 }
 
 // Resolve only Android's external storage provider. Other document IDs are opaque.
@@ -202,6 +201,10 @@ private fun Entry.matches(now: Entry, childrenChanged: Boolean = false): Boolean
     return size == now.size && modified == now.modified && changed == now.changed &&
         etag == now.etag && linkTarget == now.linkTarget && mode == now.mode
 }
+
+// A visible copy changes size and timestamps while the backend writes it.
+private fun Entry.samePublication(final: Entry) = location == final.location && name == final.name &&
+    type == final.type && device == final.device && inode == final.inode
 
 private fun Entry.recheck(childrenChanged: Boolean = false) {
     if (!matches(FileSystems.of(location).stat(location), childrenChanged)) invalid("Item changed. Kept $name")
@@ -359,7 +362,7 @@ object DeleteJob : JobKind {
                                 .put("prefix", webDavDeletePrefix(expected.name)).put("hidden", hidden))
                             ctx.saveState(listOf("deleting"), listOf("isolation"))
                             item.checkParents()
-                            if (dav != null) dav.deleteObserved(expected, requireNotNull(hidden))
+                            if (hidden != null) item.fs.delete(expected.location, hidden, expected)
                             else item.fs.deleteObserved(expected)
                             ItemResult(item.rel, ItemOutcome.DONE)
                         }
@@ -452,7 +455,10 @@ object TransferJob : JobKind {
         val sources = Operations.locations(spec.getJSONArray("sources"))
         val dest = Location.fromJson(spec.getJSONObject("dest"))
         val state = ctx.state
-        val targetFs = destinationFs(dest)
+        val worker = currentCoroutineContext()[kotlinx.coroutines.Job]
+        val targetFs = destinationFs(dest) {
+            runBlocking(worker ?: kotlin.coroutines.EmptyCoroutineContext) { ctx.checkpoint() }
+        }
         state.validateLegacy()
         if (!state.has("plan")) {
             val done = state.optJSONArray("done") ?: JSONArray()
@@ -674,7 +680,7 @@ private fun JSONObject.ownedName(key: String, prefix: String): Boolean {
 }
 
 private fun JSONObject.validateReceipt(item: Item, dir: Location?, outcome: Any?, move: Boolean) {
-    keys().forEach { valid(it in setOf("name", "replace", "phase", "stageName", "backup", "stage", "hash", "final")) }
+    keys().forEach { valid(it in setOf("name", "replace", "phase", "stageName", "backup", "stage", "hash", "created", "final")) }
     for (key in listOf("phase", "name", "stageName", "backup", "hash")) if (has(key)) valid(opt(key) is String)
     for (key in listOf("name", "stageName", "backup")) if (has(key)) validateName(getString(key))
     val phase = optString("phase")
@@ -684,11 +690,15 @@ private fun JSONObject.validateReceipt(item: Item, dir: Location?, outcome: Any?
     val native = phase == "moving" || (phase == "deleted" && !has("final"))
     if (has("phase")) valid(phase.isNotEmpty() && name.isNotEmpty())
     else valid(!has("stage") && !has("stageName") && !has("backup") && !has("hash") && !has("final"))
-    for (key in listOf("replace", "stage", "final")) if (has(key)) {
+    for (key in listOf("replace", "stage", "created", "final")) if (has(key)) {
         val e = getJSONObject(key).checkedEntry()
         valid(e.name == if (key == "stage") getString("stageName") else name)
         valid(dir == null || below(dir, e))
         if (key != "replace") valid(type == e.type)
+    }
+    if (has("created")) {
+        valid(!has("replace") && !folder && has("stage") && phase in setOf("publishing", "published", "deleting", "deleted"))
+        if (has("final")) valid(getJSONObject("created").entry().samePublication(getJSONObject("final").entry()))
     }
     if (has("backup")) valid(has("replace") && ownedName("backup", ".fx-backup-"))
     if (has("stageName")) {
@@ -799,7 +809,7 @@ private class TransferRun(
             job.checkpoint()
             val retain = move && item.source.type == EntryType.DIRECTORY && item.rel !in legacy &&
                 state.optJSONObject("item${item.key}")?.optString("phase") == "published" &&
-                (item.source.location is Location.Document || item.webDavFolder() != null)
+                !item.fs.capabilities(item.source.location).emptyOnlyDelete
             if (item in directories && item.rel !in legacy && !outcomes.has(item.key)) {
                 try {
                     targetParent(item)
@@ -908,8 +918,11 @@ private class TransferRun(
                 restoreBackup(item, replace, backup)
             }
             val before = receipt.getJSONObject("stage").entry()
+            val created = receipt.optJSONObject("created")?.entry()
+            if (created != null && (final == null || !created.samePublication(final)))
+                invalid("Destination changed during publication. Check $name and ${before.name}. Source kept.")
             if (stage == null && backup == null && final != null) {
-                if (before.inode != null && !aliases(before, final)) invalid("Destination changed. Source kept.")
+                if (created == null && before.inode != null && !aliases(before, final)) invalid("Destination changed. Source kept.")
                 return finish(item, final, recovering = true)
             }
             // Retry only when the complete pre-publication state is still present.
@@ -1069,20 +1082,36 @@ private class TransferRun(
             item.phase("publishing")
             publishing = true
             val location = when {
-                replace != null -> fs.replaceRecoverably(stage.location, replace, receipt.getString("backup"))
-                fs is DocumentTransfer -> {
+                replace != null -> {
                     val worker = currentCoroutineContext()[kotlinx.coroutines.Job]
-                    fs.publishDocument(dir, stage.location, name) {
-                        runBlocking(worker ?: kotlin.coroutines.EmptyCoroutineContext) { job.checkpoint() }
-                    }
+                    fs.replaceRecoverably(stage.location, replace, receipt.getString("backup"),
+                        expectedStage = stage,
+                        verifyPublished = { _, open ->
+                            if (src.type == EntryType.FILE) {
+                                val actual = runBlocking(worker ?: kotlin.coroutines.EmptyCoroutineContext) {
+                                    open().use { Transfer.hash(it, "SHA-256", job) }
+                                }
+                                if (Transfer.hex(actual) != receipt.getString("hash")) invalid("Replacement read-back failed")
+                            }
+                        },
+                        onCommitted = { published -> sync(published, dir) })
+                }
+                caps.publishByCopy || fs is DocumentTransfer -> fs.publishNoReplace(stage.location, name) { created ->
+                    if (created.name != name || created.type != stage.type || !below(dir, created) ||
+                        created.location == stage.location) invalid("Unexpected publication target. Source kept.")
+                    receipt.put("created", created.snapshot())
+                    job.saveState(listOf("item${item.key}"))
                 }
                 else -> fs.publishNoReplace(stage.location, name)
             }
             val final = fs.stat(location)
+            if (receipt.optJSONObject("created")?.entry()?.samePublication(final) == false)
+                invalid("Destination changed during publication. Source kept.")
             receipt.put("final", final.snapshot())
             item.phase("published")
             finish(item, final)
         } catch (failure: FsException) {
+            (failure.cause as? CancellationException)?.let { throw it }
             if (publishing && replace != null && receipt.optString("phase") == "publishing") {
                 val backup = child(fs, dir, receipt.getString("backup"))
                 if (backup != null && child(fs, dir, name) == null) restoreBackup(item, replace, backup)

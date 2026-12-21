@@ -181,14 +181,16 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
         if (created == d || occupied(created)) {
             throw FsException(FsError.IO, "Provider returned an existing document")
         }
-        requireDocumentName(name, stat(created))
+        verifyCreatedDocument(name, created.documentId) { stat(created) }
         parents[d.treeUri to created.documentId] = d.documentId
         return created
     }
 
-    override fun publishNoReplace(staged: Location, newName: String): Location {
+    override fun publishNoReplace(staged: Location, newName: String) = publishNoReplace(staged, newName) {}
+
+    override fun publishNoReplace(staged: Location, newName: String, onCreated: (Entry) -> Unit): Location {
         val dir = parent(staged) ?: throw FsException(FsError.INVALID, "Unknown document parent")
-        return publishDocument(dir, staged, newName)
+        return publishDocument(dir, staged, newName, onCreated)
     }
 
     override fun delete(location: Location) {
@@ -259,7 +261,7 @@ internal fun documentCapabilities(e: Entry?): Capabilities {
     return Capabilities(
         write = "writable" in flags, rename = "renamable" in flags, nativeMove = "movable" in flags,
         publishNoReplace = e?.type == EntryType.DIRECTORY && "writable" in flags,
-        recoverableReplace = false,
+        recoverableReplace = false, publishByCopy = true,
         note = "Document provider: new documents may be visible during publication. Safe replacement is unavailable.",
     )
 }
@@ -270,7 +272,7 @@ internal fun documentCapabilities(e: Entry?): Capabilities {
  * consuming the staged document. A provider cannot guarantee an atomic replacement.
  */
 internal fun FileSystem.publishDocument(
-    dir: Location, staged: Location, name: String, check: () -> Unit = {},
+    dir: Location, staged: Location, name: String, onCreated: (Entry) -> Unit = {}, check: () -> Unit = {},
 ): Location {
     validateName(name)
     val source = stat(staged)
@@ -282,8 +284,10 @@ internal fun FileSystem.publishDocument(
     try {
         val target = createFile(dir, name)
         if (target == staged) throw FsException(FsError.IO, "Provider reused the staging document")
-        requireDocumentName(name, stat(target))
+        val created = stat(target)
+        requireDocumentName(name, created)
         if (child(dir, name) != target) throw FsException(FsError.EXISTS, "Document name conflict: $name")
+        onCreated(created)
         val digest = MessageDigest.getInstance("SHA-256")
         val count = java.security.DigestInputStream(openInput(staged), digest).use { data ->
             openOutput(target).use { output ->
@@ -331,6 +335,13 @@ internal fun FileSystem.publishDocument(
     }
 }
 
+internal fun verifyCreatedDocument(name: String, id: String, stat: () -> Entry) {
+    val created = try { stat() } catch (failure: Exception) {
+        throw FsException(FsError.IO, "Could not confirm creation of $name. Check document ID $id", failure)
+    }
+    requireDocumentName(name, created)
+}
+
 internal fun requireDocumentName(name: String, created: Entry) {
     if (created.name != name) {
         throw FsException(FsError.EXISTS, "Provider created ${created.name} instead of $name")
@@ -338,7 +349,15 @@ internal fun requireDocumentName(name: String, created: Entry) {
 }
 
 /** One transfer owns this view. createDocument is authoritative on misses. */
-internal class DocumentTransfer(private val backend: FileSystem) : FileSystem by backend {
+internal class DocumentTransfer(
+    private val backend: FileSystem,
+    private val check: () -> Unit = {},
+) : FileSystem by backend {
+    override fun publishNoReplace(staged: Location, newName: String, onCreated: (Entry) -> Unit): Location {
+        val dir = parent(staged) ?: throw FsException(FsError.INVALID, "Unknown document parent")
+        return publishDocument(dir, staged, newName, onCreated, check)
+    }
+
     private class Index(entries: List<Entry>) {
         val names = HashMap<String, Location>()
         val ids = HashSet<Location>()

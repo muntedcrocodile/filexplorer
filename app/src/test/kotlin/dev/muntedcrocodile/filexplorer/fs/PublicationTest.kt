@@ -79,15 +79,28 @@ class PublicationTest {
         var afterReserve: () -> Unit = {}
         var beforeRename: () -> Unit = {}
         var afterLink: () -> Unit = {}
-        fun move(owned: Boolean = false) = moveExclusive("a", "b", owned)
-        override fun noReplace(from: String, to: String) = code
-        override fun stat(name: String) = entries.getValue(name)
+        var corrupt = false
+        var failCleanup = false
+        var nextId = 42L
+        val bytes = mutableMapOf("a" to "new", "b" to "old")
+        fun key(path: String) = path.substringAfterLast('/')
+        fun move(owned: Boolean = false) {
+            if (owned) installExclusive(source, "/dir/b") else movePublic("a", "b")
+        }
+        override fun noReplace(from: String, to: String): Int {
+            if (code == 0) {
+                if (key(to) in entries) return 17
+                entries[key(to)] = entries.remove(key(from))!!
+            }
+            return code
+        }
+        override fun stat(name: String) = entries[key(name)] ?: throw FsException(FsError.NOT_FOUND, name)
         override fun fail(path: String, code: Int): Nothing =
             throw FsException(if (code == 17) FsError.EXISTS else FsError.IO, path)
         override fun link(from: String, to: String): Int {
             calls.add("link")
             if (linkError == 0) {
-                if (entries.putIfAbsent(to, stat(from)) != null) return 17
+                if (entries.putIfAbsent(key(to), stat(from)) != null) return 17
                 afterLink()
             }
             return linkError
@@ -99,19 +112,37 @@ class PublicationTest {
             afterReserve()
             return Reservation(7, 42, directory)
         }
+        override fun open(name: String) = bytes.getValue(key(name)).byteInputStream()
+        override fun writeExclusive(name: String, write: (Reservation, java.io.OutputStream) -> Unit) {
+            val to = key(name)
+            calls += "create:$to"
+            val id = nextId++
+            val created = file(to, id).copy(size = 0)
+            if (entries.putIfAbsent(to, created) != null) fail(name, 17)
+            bytes[to] = ""
+            val buffer = ByteArrayOutputStream()
+            write(Reservation(7, id, false), buffer)
+            bytes[to] = if (corrupt) "bad" else buffer.toString()
+            entries[to] = created.copy(size = buffer.size().toLong())
+            calls += "sync:$to"
+        }
         override fun rename(from: String, to: String) {
             calls.add("rename")
             beforeRename()
-            entries[to] = entries.remove(from)!!
+            val prior = entries.remove(key(from))!!
+            entries[key(to)] = if (to.startsWith('/')) prior.copy(location = at(key(to)), name = key(to)) else prior
+            bytes[key(to)] = bytes.remove(key(from))!!
         }
         override fun unlink(name: String, directory: Boolean) {
-            calls.add(if (directory) "rmdir:$name" else "unlink:$name")
-            entries.remove(name)
+            calls.add(if (directory) "rmdir:${key(name)}" else "unlink:${key(name)}")
+            if (failCleanup) throw FsException(FsError.IO, "cleanup failed")
+            entries.remove(key(name))
+            bytes.remove(key(name))
         }
     }
 
     @Test fun exclusiveErrnoDispatchAndFileReservation() {
-        val file = file("a", 1)
+        val file = file("a", 1).copy(size = 3)
         val collision = Moves(file, 17)
         assertEquals(FsError.EXISTS, assertThrows(FsException::class.java) { collision.move(true) }.error)
         assertTrue(collision.calls.isEmpty())
@@ -124,7 +155,7 @@ class PublicationTest {
         for (linkFailure in listOf(1, 18, 38, 95)) {
             val stage = Moves(file).apply { linkError = linkFailure }
             stage.move(true)
-            assertEquals(listOf("link", "open", "rename"), stage.calls)
+            assertEquals(listOf("link", "create:b", "sync:b", "unlink:a"), stage.calls)
         }
         val linked = Moves(file)
         linked.move(true)
@@ -159,10 +190,135 @@ class PublicationTest {
 
     @Test fun symlinkIsPublishedAsALink() {
         val link = file("a", 1).copy(type = EntryType.SYMLINK, linkTarget = "original")
-        val fs = Moves(link)
+        val fs = Moves(link, code = 0)
         fs.move(true)
         assertEquals(link, fs.entries["b"])
-        assertEquals(listOf("open", "rename"), fs.calls)
+        assertTrue(fs.calls.isEmpty())
+        val fallback = Moves(link)
+        assertEquals(FsError.UNSUPPORTED, assertThrows(FsException::class.java) { fallback.move(true) }.error)
+        assertTrue(fallback.calls.isEmpty())
+    }
+
+    @Test fun publicMoveReportsAmbiguousNameWhenReservationIdentityIsUnavailable() {
+        val fs = Moves(file("a", 1))
+        fs.afterReserve = { throw FsException(FsError.IO, "fstat failed") }
+        val failure = assertThrows(FsException::class.java) { fs.move() }
+        assertTrue(failure.message!!.contains("Ambiguous destination") && failure.message!!.contains("b"))
+        assertEquals(listOf("open"), fs.calls)
+        assertEquals(setOf("a", "b"), fs.entries.keys)
+    }
+
+    @Test fun publicMoveWarnsWhenReservationCleanupFails() {
+        val fs = Moves(file("a", 1))
+        fs.beforeRename = { throw FsException(FsError.IO, "rename failed") }
+        fs.failCleanup = true
+        val failure = assertThrows(FsException::class.java) { fs.move() }
+        assertTrue(failure.message!!.contains("Ambiguous destination") && failure.message!!.contains("b"))
+        assertEquals(setOf("a", "b"), fs.entries.keys)
+    }
+
+    @Test fun copyModePublishesOnlyToFreshFilesAndKeepsStagesOnFailure() {
+        val stage = file("a", 1).copy(size = 3)
+        val caps = LocalFileSystem.localCapabilities(true, true, true, true)
+        assertTrue(caps.publishByCopy)
+        for (case in listOf("occupied", "corrupt", "receipt", "ok")) {
+            val fs = Moves(stage).apply { linkError = 1; corrupt = case == "corrupt" }
+            if (case == "occupied") fs.entries["b"] = file("b", 2)
+            var recorded = false
+            val publisher = fs.publisher(caps, "/dir") { created ->
+                assertEquals(42L, created.inode)
+                assertEquals("", fs.bytes["b"])
+                recorded = true
+                if (case == "receipt") throw FsException(FsError.IO, "journal failed")
+            }
+            if (case == "ok") publisher.publish(stage.location, "b")
+            else assertThrows(FsException::class.java) { publisher.publish(stage.location, "b") }
+            assertEquals(case != "occupied", recorded)
+            assertEquals(case != "ok", "a" in fs.entries)
+            assertFalse("rename" in fs.calls)
+            assertEquals(mapOf("occupied" to "old", "corrupt" to "bad", "receipt" to "", "ok" to "new")[case], fs.bytes["b"])
+        }
+        val dir = Moves(stage.copy(type = EntryType.DIRECTORY))
+        assertEquals(FsError.UNSUPPORTED, assertThrows(FsException::class.java) { dir.move(true) }.error)
+        assertTrue(dir.calls.isEmpty())
+    }
+
+    @Test fun copyReplacementUsesNewIdentityAndRetainsRecoveryUntilCommit() {
+        val stage = file("a", 1).copy(size = 3)
+        val old = file("b", 2).copy(size = 3)
+        for (case in listOf("stage", "original", "race", "verify", "commit", "ok")) {
+            val fs = Moves(stage).apply { linkError = 1; entries["b"] = old }
+            val events = mutableListOf<String>()
+            val publisher = fs.publisher(local, "/dir")
+            val result = runCatching {
+                publisher.replace(stage.location, old, "backup",
+                    expectedStage = if (case == "stage") stage.copy(size = 4) else stage,
+                    verifyOriginal = { loc, open ->
+                        assertEquals(at("backup"), loc)
+                        assertEquals("old", open().use { String(it.readBytes()) })
+                        events += "original"
+                        if (case == "original") throw FsException(FsError.IO, "original failed")
+                        if (case == "race") {
+                            fs.entries["b"] = file("b", 92)
+                            fs.bytes["b"] = "theirs"
+                        }
+                    },
+                    verifyPublished = { loc, open ->
+                        assertEquals(at("b"), loc)
+                        assertEquals("new", open().use { String(it.readBytes()) })
+                        events += "verified"
+                        if (case == "verify") throw FsException(FsError.IO, "verification failed")
+                    },
+                    onCommitted = {
+                        assertEquals(42L, it.inode)
+                        assertEquals("old", fs.bytes["backup"])
+                        events += "committed"
+                        if (case == "commit") throw FsException(FsError.IO, "commit failed")
+                    })
+            }
+            if (case == "ok") assertEquals(at("b"), result.getOrThrow())
+            else assertTrue(case, result.exceptionOrNull() is FsException)
+            assertEquals(if (case == "stage") 0 else 1, fs.calls.count { it == "rename" })
+            assertEquals(when (case) {
+                "stage" -> emptyList()
+                "original", "race" -> listOf("original")
+                "verify" -> listOf("original", "verified")
+                else -> listOf("original", "verified", "committed")
+            }, events)
+            assertEquals(when (case) {
+                "stage", "original" -> mapOf("a" to "new", "b" to "old")
+                "race" -> mapOf("a" to "new", "b" to "theirs", "backup" to "old")
+                "ok" -> mapOf("b" to "new")
+                else -> mapOf("b" to "new", "backup" to "old")
+            }, fs.bytes)
+        }
+    }
+
+    @Test fun deletionCapabilitiesDistinguishServerEnforcement() {
+        for (caps in listOf(local, sftp, smb)) assertTrue(caps.emptyOnlyDelete)
+        assertFalse(dav.emptyOnlyDelete)
+        assertFalse(Documents().capabilities(dir).emptyOnlyDelete)
+    }
+
+    @Test fun documentStatAndReceiptFailuresPreserveCreatedIdentity() {
+        val error = assertThrows(FsException::class.java) {
+            verifyCreatedDocument("requested", "provider-id") { error("cursor unavailable") }
+        }
+        assertTrue(error.message!!.contains("requested") && error.message!!.contains("provider-id"))
+        val fs = Documents()
+        assertThrows(FsException::class.java) {
+            fs.publishDocument(dir, at("stage"), "new") { created ->
+                assertEquals(at("new"), created.location)
+                throw FsException(FsError.IO, "journal failure")
+            }
+        }
+        assertTrue(at("stage") in fs.bytes)
+        assertArrayEquals(byteArrayOf(), fs.bytes[at("new")])
+        val failure = assertThrows(FsException::class.java) {
+            fs.replaceRecoverably(at("stage"), fs.stat(at("new")), verifyOriginal = { _, _ -> fail() },
+                verifyPublished = { _, _ -> fail() }, onCommitted = { fail() })
+        }
+        assertEquals(FsError.UNSUPPORTED, failure.error)
     }
 
     @Test fun unavailableProbeAndUnimplementedHookDeclinePublication() {

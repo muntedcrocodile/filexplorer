@@ -9,6 +9,7 @@ import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.PublicationVerifier
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
@@ -224,12 +225,29 @@ class OperationSafetyTest {
         assertTrue(lookups in 21..100)
     }
 
+    @Test fun replacementReadBackFailureKeepsTheBackupAndSource() {
+        val target = Files.writeString(dest.resolve("file"), "original")
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun openInput(location: Location, offset: Long): InputStream =
+                if (location == target.loc()) "broken".byteInputStream() else super.openInput(location, offset)
+        })
+        runBlocking { TransferJob.run(transfer(file), job) }
+        val backup = job.state.getJSONObject("item0").getString("backup")
+        assertEquals("original", Files.readString(dest.resolve(backup)))
+        assertEquals("source", Files.readString(file))
+        assertEquals(ItemOutcome.FAILED, job.results.single().outcome)
+        assertTrue(job.results.single().message!!.contains(backup))
+    }
+
     @Test fun committedPublicationIsReconciledWithoutRepeatingConflict() {
         Files.writeString(dest.resolve("file"), "old")
         FileSystems.register(object : TransferTestFs(root) {
-            override fun replaceRecoverably(staged: Location, expected: Entry, backupName: String): Location {
+            override fun replaceRecoverably(
+                staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
+                verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
+            ): Location {
                 assertEquals(backupName, job.state.getJSONObject("item0").getString("backup"))
-                super.replaceRecoverably(staged, expected, backupName)
+                super.replaceRecoverably(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, onCommitted)
                 throw CancellationException()
             }
         })

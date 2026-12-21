@@ -115,7 +115,7 @@ class BackendTransferTest {
             val data = bytes[location] ?: throw FsException(FsError.NOT_FOUND, "missing")
             return Entry(location, location.name, EntryType.FILE, data.size.toLong(), synthetic = setOf("deletable"))
         }
-        override fun capabilities(location: Location) = Capabilities(write = true, publishNoReplace = true)
+        override fun capabilities(location: Location) = Capabilities(write = true, publishNoReplace = true, publishByCopy = true)
         override fun createFile(dir: Location, name: String): Location {
             val location = doc(name)
             if (location in bytes) throw FsException(FsError.EXISTS, "conflict")

@@ -14,6 +14,7 @@ import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.PublicationVerifier
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
@@ -127,8 +128,10 @@ class OperationJournalTest {
         }
         override fun parent(location: Location): Location? = null
         override fun list(dir: Location) = Listing(emptyList())
-        override fun deleteObserved(expected: Entry, isolationName: String) {
+        override fun delete(location: Location, isolationName: String?, expected: Entry?) {
             deletes++
+            assertEquals(original, location)
+            requireNotNull(isolationName)
             assertEquals(stat(original), expected)
             assertTrue(folders.add(isolationName))
             assertTrue(folders.remove(original.name))
@@ -176,7 +179,7 @@ class OperationJournalTest {
         assertEquals(setOf(dav.original.name, dav.unrelated, dav.isolated), dav.folders)
         val result = next.results.single()
         assertEquals(ItemOutcome.FAILED, result.outcome)
-        assertTrue(result.message!!.contains(dav.original.path) && result.message!!.contains(dav.isolated))
+        assertTrue(result.message!!.contains(dav.original.path) && result.message.contains(dav.isolated))
     }
 
     @Test fun confirmedWebDavDeleteDoesNotAdoptUnrelatedPrefixMatches() {
@@ -310,13 +313,46 @@ class OperationJournalTest {
         assertTrue(Files.exists(file))
     }
 
+    private fun interruptedVisibleCopy(complete: Boolean) {
+        val spec = move(file)
+        val target = dest.resolve("file")
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun capabilities(location: Location) = super.capabilities(location).copy(publishByCopy = true)
+            override fun publishNoReplace(staged: Location, newName: String, onCreated: (Entry) -> Unit): Location {
+                val before = journal.load().single().state.getJSONObject("item0")
+                assertEquals("publishing", before.getString("phase"))
+                assertEquals(newName, before.getString("name"))
+                Files.createFile(target)
+                onCreated(stat(target.loc()))
+                val created = journal.load().single().state.getJSONObject("item0").getJSONObject("created")
+                assertEquals(stat(target.loc()).inode, created.getLong("inode"))
+                if (complete) {
+                    Files.writeString(target, Files.readString(file))
+                    delete(staged)
+                }
+                throw CancellationException()
+            }
+        })
+        val next = interrupt(TransferJob.kind, spec) { TransferJob.run(spec, it) }
+        assertTrue(Files.exists(file))
+        runBlocking { TransferJob.run(spec, next) }
+        assertEquals(!complete, Files.exists(file))
+        assertEquals(if (complete) "verified" else "", Files.readString(target))
+        assertEquals(if (complete) ItemOutcome.DONE else ItemOutcome.FAILED, next.results.single().outcome)
+    }
+
+    @Test fun incompleteVisibleCopyKeepsAllNames() = interruptedVisibleCopy(false)
+    @Test fun completeVisibleCopyRecoversWithItsNewInode() = interruptedVisibleCopy(true)
+
     @Test fun interruptedReplacementRestoresTheBackupExclusively() {
         val target = Files.writeString(dest.resolve("file"), "old")
         val spec = move(file)
         // Preserve the stage as a process death would, bypassing worker cleanup.
         FileSystems.register(object : TransferTestFs(root) {
-            override fun replaceRecoverably(staged: Location, expected: dev.muntedcrocodile.filexplorer.fs.Entry,
-                backupName: String): Location {
+            override fun replaceRecoverably(
+                staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
+                verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
+            ): Location {
                 Files.move(target, dest.resolve(backupName))
                 throw CancellationException()
             }
