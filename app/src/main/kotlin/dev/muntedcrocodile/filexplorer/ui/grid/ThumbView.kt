@@ -136,6 +136,7 @@ internal fun TypeIcon(entry: Entry, maxSize: Dp, fraction: Float, showLabel: Boo
     }
 }
 
+// Hues copied from the owner-approved mock v1 Thumb.tsx kindColor (the approved design), not new colours.
 /** Mock v1 kindColor: Fx tokens for folder, link, APK and other; the mock's approved hues for media and documents. */
 internal fun kindColor(kind: FileKind): Color = when (kind) {
     FileKind.DIRECTORY -> Fx.accent

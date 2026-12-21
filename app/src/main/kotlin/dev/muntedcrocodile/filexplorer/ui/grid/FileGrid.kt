@@ -278,18 +278,26 @@ private fun FileTile(
             )
         }
         if (selecting) TileCheck(selected, entry, onToggle, Modifier.align(Alignment.TopStart).padding(4.dp))
+        // Invisible 32 dp hit area in the tile's top-right corner around the mock's 16x20 dp chip.
         Box(
-            Modifier.align(Alignment.TopEnd).padding(4.dp).size(width = 16.dp, height = 20.dp)
+            Modifier.align(Alignment.TopEnd).size(DETAILS_HIT_AREA)
                 .consumeDown()
-                .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(2.dp))
-                .clickable(onClick = onDetails)
+                .clickable(interactionSource = null, indication = null, onClick = onDetails)
                 .semantics { contentDescription = "Details and actions for ${entry.name}"; role = Role.Button },
-            contentAlignment = Alignment.Center,
         ) {
-            Text("⋮", color = Fx.fg, fontSize = 13.sp, lineHeight = 13.sp)
+            Box(
+                Modifier.align(Alignment.TopEnd).padding(4.dp).size(width = 16.dp, height = 20.dp)
+                    .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(2.dp)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("⋮", color = Fx.fg, fontSize = 13.sp, lineHeight = 13.sp)
+            }
         }
     }
 }
+
+/** Touch target of the tile's ⋮ button; the visible chip stays 16x20 dp as in mock v1. */
+private val DETAILS_HIT_AREA = 32.dp
 
 /** Mock v1 `Check`: shown only while selecting. */
 @Composable
