@@ -59,8 +59,9 @@ private class JobNotificationPermission : Application.ActivityLifecycleCallbacks
                             checked = true
                             guidance()
                         }) {
+                            // Leave `checked` unset: a later visit lets the shared helper retry a failed flag save,
+                            // while its dispatch guard suppresses a second prompt.
                             launcher.launch(permission)
-                            checked = true
                         }
                     }
                 }

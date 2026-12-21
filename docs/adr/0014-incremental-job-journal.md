@@ -157,12 +157,16 @@ checkpoint does next depends on the path that renamed:
 Persistent sync failure is reported as uncertain durability and leaves the
 replacement in place.
 
-Uncertain recovery always writes a full snapshot, which must fit the 32 MiB
-payload cap. A v3 log can legitimately hold more than that in appended
-deltas, because ordinary compaction falls back to appending. If such a log
-later has a torn tail, Resume and Cancel both need an oversized snapshot and
-fail even on healthy storage. The verified prefix is kept on disk, and the
-job stays paused with its error. This is an accepted residual.
+Uncertain recovery always writes a full snapshot, and that snapshot must fit
+the 32 MiB payload cap. Each appended delta is capped on its own, so a v3 log
+can hold state whose full snapshot is larger than the cap: ordinary compaction
+falls back to appending when the snapshot can't be written. If such a log
+later has a torn tail, Resume or Cancel needs a full snapshot larger than the
+cap, and both writes fail, even on healthy storage. In that process the job
+then shows FAILED with "Could not replace the damaged journal. Recovery still
+requires confirmation." The verified prefix stays on disk untouched, so on
+the next launch the record is recovered as uncertain again and paused for
+confirmation. This is an accepted residual.
 
 At startup, before any writer runs, the owner removes stale regular files
 named `<canonical-job-uuid>-<decimal-suffix>.tmp` and syncs the directory.
