@@ -35,7 +35,7 @@ internal fun Entry.version() = copy(accessed = null, blocks = null, owner = null
 internal fun FileSystem.matches(entry: Entry, size: Long, hash: String): Boolean {
     if (entry.type != EntryType.FILE || entry.size != null && entry.size != size) return false
     if (statIfPresent(entry.location)?.version() != entry.version()) return false
-    val digest = openInput(entry.location).use { TextCodec.sha256(it) }
+    val digest = openInput(entry.location).use { TextCodec.sha256(it, size) }
     return digest.first == size && digest.second == hash && statIfPresent(entry.location)?.version() == entry.version()
 }
 
@@ -88,8 +88,23 @@ internal fun FileSystem.publishCopy(
     }
 }
 
+// Sync even on retry. A failed parent sync can leave the directory visible.
+internal fun establishRecoveryDirectory(dir: File, syncParent: (File) -> Unit = ::syncRecoveryDirectory) {
+    if (!dir.mkdirs() && !dir.isDirectory) throw IOException("Could not create recovery folder")
+    syncParent(dir.absoluteFile.parentFile ?: throw IOException("Missing recovery parent"))
+}
+
+internal fun syncDestination(location: Location, sync: (File) -> Unit = ::syncRecoveryDirectory) {
+    if (location !is Location.Local) return
+    try {
+        sync(File(location.path).parentFile ?: throw IOException("Missing save parent"))
+    } catch (e: Exception) {
+        throw DestinationSyncException(e)
+    }
+}
+
 internal class DestinationSyncException(cause: Exception) :
-    IOException("Could not sync the destination folder. The recovery draft and save record were kept.", cause)
+    IOException("Could not sync the destination folder. Recovery data was kept", cause)
 
 internal fun syncRecoveryDirectory(directory: File) {
     if (android.os.Build.VERSION.SDK_INT == 0) {
@@ -112,18 +127,8 @@ internal class SaveJournal(
 
     fun pending(location: Location) = record(location).exists()
 
-    /** A failed unlink must not turn a confirmed save into a restore prompt. */
-    fun unsavedDraft(location: Location): Draft? {
-        val draft = drafts.find(location) ?: return null
-        if (!pending(location) || draft.generation == null) return draft
-        val json = try {
-            JSONObject(record(location).readText())
-        } catch (_: Exception) {
-            // A missing or unreadable journal is not evidence that the draft was saved.
-            return drafts.find(location)
-        }
-        return draft.takeUnless { json.optBoolean("complete") && json.optString("generation") == it.generation }
-    }
+    // A callback marker alone cannot prove TD-1's final destination check passed.
+    fun unsavedDraft(location: Location): Draft? = drafts.find(location)
 
     fun pendingLocations(): List<Location> = directory.listFiles { f -> f.name.endsWith(".json") }.orEmpty()
         .mapNotNull { file ->
@@ -168,6 +173,7 @@ internal class SaveJournal(
         if (restored != location || !fs.matches(fs.stat(restored), original.size, original.sha256)) {
             throw IOException("Could not confirm restoration of ${location.name}")
         }
+        syncDestination(location, sync)
         finish(location)
     }
 
@@ -190,7 +196,7 @@ internal class SaveJournal(
     }
 
     private fun persist(file: File, json: JSONObject) {
-        directory.mkdirs()
+        establishRecoveryDirectory(directory)
         val part = File.createTempFile("save-", ".tmp", directory)
         try {
             FileOutputStream(part).use {
@@ -210,19 +216,18 @@ internal class SaveJournal(
         if (json.optBoolean("complete")) return
         // The published name must be durable before its completion marker can
         // authorize backup cleanup or draft retirement, including on replay.
-        if (location is Location.Local) {
-            try {
-                sync(File(location.path).parentFile ?: throw IOException("Missing save parent"))
-            } catch (e: Exception) {
-                throw DestinationSyncException(e)
-            }
-        }
+        syncDestination(location, sync)
         persist(file, json.put("complete", true))
     }
 
-    fun retireCompleted(location: Location) {
+    fun retireCompleted(fs: FileSystem, location: Location) {
         val json = JSONObject(record(location).readText())
         check(json.optBoolean("complete"))
+        val incoming = Baseline.fromJson(json.getJSONObject("incoming"))
+        val current = fs.statIfPresent(location)
+        if (current == null || !fs.matches(current, incoming.size, incoming.sha256)) {
+            throw IOException("The saved file changed. The recovery draft was kept.")
+        }
         drafts.retire(location, json.getString("generation"))
         finish(location)
     }
@@ -236,10 +241,9 @@ internal class SaveJournal(
         if (!pending(location)) return@exclusive null
         val json = JSONObject(record(location).readText())
         require(Location.fromJson(json.getJSONObject("destination")) == location)
-        // A completed record was persisted only after verifying the destination digest.
-        // Retiring its exact draft requires no network connection or new mutation.
+        // A crash may have occurred before the publisher's post-callback check.
         if (json.optBoolean("complete")) {
-            retireCompleted(location)
+            retireCompleted(fs, location)
             return@exclusive "The interrupted save completed. If cleanup was interrupted, check ${json.getString("backup")}."
         }
         val parent = fs.parent(location) ?: throw IOException("Missing save parent")
@@ -274,8 +278,10 @@ internal class SaveJournal(
         }
         if (committed && json.has("generation")) {
             recordCompletion(location)
-            retireCompleted(location)
+            retireCompleted(fs, location)
         } else if (backup == null) {
+            // Replay a restore interrupted between its rename and directory sync.
+            if (original != null && destination != null) syncDestination(location, sync)
             finish(location)
         }
         // An occupied destination can prevent restoration. Retain the recovery

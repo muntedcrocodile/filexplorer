@@ -70,7 +70,7 @@ class DraftStore(
     fun keyFor(location: Location): String = TextCodec.sha256(location.toJson().toString().toByteArray()).take(32)
 
     fun save(location: Location, baseline: Baseline?, encoding: TextEncoding, newline: NewlineStyle, text: String, now: Long = System.currentTimeMillis()): Draft {
-        dir.mkdirs()
+        establishRecoveryDirectory(dir)
         val key = keyFor(location)
         val bytes = when (val encoded = TextCodec.encode(text, TextEncoding.UTF8)) {
             is EncodeResult.Ok -> encoded.bytes

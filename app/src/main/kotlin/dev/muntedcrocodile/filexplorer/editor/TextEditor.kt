@@ -68,13 +68,18 @@ import io.github.rosemoe.sora.event.ContentChangeEvent
 import io.github.rosemoe.sora.event.SelectionChangeEvent
 import io.github.rosemoe.sora.text.LineSeparator
 import io.github.rosemoe.sora.widget.CodeEditor
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 
 private fun NewlineStyle.sora() = when (this) { NewlineStyle.LF -> LineSeparator.LF; NewlineStyle.CRLF -> LineSeparator.CRLF; NewlineStyle.CR -> LineSeparator.CR }
 
@@ -135,6 +140,7 @@ private class EditSession(val context: Context, val location: Location, val edit
     var dirty by mutableStateOf(false)
     var changes = 0L
     var drafted = 0L
+    private var checking: Job? = null
     var busy by mutableStateOf<String?>(null)
     var line by mutableIntStateOf(1)
     var column by mutableIntStateOf(1)
@@ -317,7 +323,11 @@ private class EditSession(val context: Context, val location: Location, val edit
         val v = view ?: return false
         if (busy != null || dialog != null) return false
         busy = "Preparing to save…"
-        return try { saveSnapshot(v) } finally { busy = null }
+        val job = coroutineContext.job
+        return try { saveSnapshot(v) } finally {
+            if (checking === job) checking = null
+            if (job.isActive) busy = null
+        }
     }
 
     private suspend fun saveSnapshot(v: CodeEditor): Boolean {
@@ -349,24 +359,41 @@ private class EditSession(val context: Context, val location: Location, val edit
             tell("Can't save", "Could not persist a recovery draft. The original is unchanged. ${errorText(e)}")
             return false
         }
-        busy = "Checking for changes made elsewhere…"
+        busy = "Checking for changes made elsewhere… Back cancels the check."
         try {
             // An unresolved save still protects its backup. Allow recovery into a
             // separate file without starting another replacement at that location.
             if (withContext(Dispatchers.IO) { journal.pending(location) }) {
                 return saveAs(snapshot, text, enc, bytes, recovery)
             }
-            val parent = withContext(Dispatchers.IO) { fs.parent(location) }
-            val options = withContext(Dispatchers.IO) { parent?.let { fs.capabilities(it) } }
-            if (parent == null || options?.recoverableReplace != true || !options.publishNoReplace ||
+            val probe = coroutineContext.job
+            checking = probe
+            val options = try {
+                withContext(Dispatchers.IO) { fs.parent(location)?.let { fs.capabilities(it) } }
+            } finally {
+                if (checking === probe) checking = null
+            }
+            if (options?.recoverableReplace != true || !options.publishNoReplace ||
                 baseline?.entry?.type?.let { it != EntryType.FILE } == true) {
                 return saveAs(snapshot, text, enc, bytes, recovery)
             }
             var conflict = false
             while (true) {
                 val observed = try {
-                    withContext(Dispatchers.IO) { Documents.observe(fs, location) }
+                    val job = coroutineContext.job
+                    checking = job
+                    try {
+                        val loadedSize = baseline?.size?.takeIf { it >= 0 }
+                        withContext(Dispatchers.IO) {
+                            Documents.observe(fs, location, loadedSize, minOf(editLimit, budget.maxChars.toLong())) {
+                                job.ensureActive()
+                            }
+                        }
+                    } finally {
+                        if (checking === job) checking = null
+                    }
                 } catch (e: FsException) {
+                    coroutineContext.ensureActive()
                     if (e.error == FsError.UNSUPPORTED) return saveAs(snapshot, text, enc, bytes, recovery)
                     if (e.error != FsError.EXISTS && e.error != FsError.NOT_FOUND) throw e
                     if (choose("File changed elsewhere", "The file changed while checking it.", listOf("Cancel", "Check again")) != 1) return false
@@ -414,7 +441,10 @@ private class EditSession(val context: Context, val location: Location, val edit
                 toast(context, if (current) "Saved ${location.name}" else "Newer changes are still unsaved")
                 return current
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            coroutineContext.ensureActive()
             writeDraft()
             tell("Couldn't save", "Saving ${location.name} failed. ${errorText(e)}. Your edits remain here. Reopen to check for an interrupted save.")
             return false
@@ -446,13 +476,7 @@ private class EditSession(val context: Context, val location: Location, val edit
         }
         val name = try { answer.await() } finally { dialog = null } ?: return false
         val (target, saved) = withContext(Dispatchers.IO) {
-            val destination = FileSystems.of(parent)
-            val hash = TextCodec.sha256(bytes)
-            val target = destination.publishCopy(parent, name, bytes.size.toLong(), hash) { it.write(bytes) }
-            val saved = Documents.observe(destination, target)
-            if (saved == null || saved.sha256 != hash) throw FsException(FsError.IO, "Could not verify the new file")
-            drafts.retire(location, requireNotNull(recovery.generation))
-            target to saved
+            Documents.saveCopy(FileSystems.of(parent), parent, name, bytes, drafts, recovery)
         }
         val current = markSaved(snapshot)
         if (current) {
@@ -486,6 +510,14 @@ private class EditSession(val context: Context, val location: Location, val edit
         !dirty || choose("Discard changes?", "$action discards your unsaved changes.", listOf("Cancel", "Discard"), destructive = setOf(1)) == 1
 
     suspend fun requestClose(onClose: () -> Unit) {
+        // The read-only conflict probe can be abandoned even if the transport
+        // is still blocked. A cancelled probe cannot proceed to publication.
+        checking?.let {
+            checking = null
+            it.cancel()
+            busy = null
+            return
+        }
         if (busy != null || dialog != null) return
         if (!dirty) { onClose(); return }
         when (choose("Save changes?", "Your changes to ${location.name} haven't been saved.", listOf("Cancel", "Discard", "Save"), destructive = setOf(1))) {
@@ -619,7 +651,12 @@ private class EditSession(val context: Context, val location: Location, val edit
         val text = v.text.toString()
         val q = searchQuery
         val repl = replacement
-        val out = try { withContext(Dispatchers.Default) { TextSearch.replacementAt(text, q, start, end, repl) } } catch (e: SearchPatternException) {
+        val out = try {
+            withContext(Dispatchers.Default) {
+                val job = coroutineContext.job
+                TextSearch.replacementAt(text, q, start, end, repl) { job.ensureActive() }
+            }
+        } catch (e: SearchPatternException) {
             findError = e.message; return
         } catch (e: SearchTimeoutException) { findError = e.message; return }
         if (revision != changes) return
@@ -643,7 +680,10 @@ private class EditSession(val context: Context, val location: Location, val edit
         val revision = changes
         busy = "Replacing…"
         try {
-            val r = withContext(Dispatchers.Default) { TextSearch.replaceAll(text, q, repl) }
+            val r = withContext(Dispatchers.Default) {
+                val job = coroutineContext.job
+                TextSearch.replaceAll(text, q, repl) { job.ensureActive() }
+            }
             if (revision != changes) {
                 findError = "The text changed. Try replacing again."
                 return

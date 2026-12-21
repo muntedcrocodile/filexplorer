@@ -43,6 +43,7 @@ object TextSearch {
     const val MAX_MATCHES = 100_000
     const val DEFAULT_TIMEOUT_MS = 3_000L
 
+    private const val MAX_TEMPLATE = 64 * 1024
     private val limit = EditBudget().maxChars
 
     private fun checkRoom(length: Int, adding: Int, max: Int) {
@@ -78,17 +79,21 @@ object TextSearch {
     }
 
     /** Replacement text for the match [start, end), or null if the pattern no longer matches there. */
-    fun replacementAt(text: CharSequence, q: SearchQuery, start: Int, end: Int, replacement: String): String? {
-        val m = compile(q).matcher(Deadline(text, DEFAULT_TIMEOUT_MS))
+    fun replacementAt(text: CharSequence, q: SearchQuery, start: Int, end: Int, replacement: String,
+                      checkActive: () -> Unit = {}): String? {
+        val deadline = Deadline(text, DEFAULT_TIMEOUT_MS, checkActive)
+        val m = compile(q).matcher(deadline)
         if (!m.find(start) || m.start() != start || m.end() != end) return null
         val room = limit - (text.length - (end - start))
-        return if (q.regex) expand(m, replacement, room) else replacement.also { checkRoom(0, it.length, room) }
+        return if (q.regex) expand(m, replacement, room, deadline) else replacement.also { checkRoom(0, it.length, room) }
     }
 
     class Replaced(val text: String, val count: Int)
 
-    fun replaceAll(text: CharSequence, q: SearchQuery, replacement: String, timeoutMs: Long = DEFAULT_TIMEOUT_MS, maxChars: Int = limit): Replaced {
-        val m = compile(q).matcher(Deadline(text, timeoutMs))
+    fun replaceAll(text: CharSequence, q: SearchQuery, replacement: String, timeoutMs: Long = DEFAULT_TIMEOUT_MS,
+                   maxChars: Int = limit, checkActive: () -> Unit = {}): Replaced {
+        val deadline = Deadline(text, timeoutMs, checkActive)
+        val m = compile(q).matcher(deadline)
         val sb = StringBuilder(minOf(text.length, maxChars))
         var last = 0
         var count = 0
@@ -96,7 +101,7 @@ object TextSearch {
         while (from <= text.length && m.find(from)) {
             checkRoom(sb.length, m.start() - last, maxChars)
             sb.append(text, last, m.start())
-            val value = if (q.regex) expand(m, replacement, maxChars - sb.length) else replacement
+            val value = if (q.regex) expand(m, replacement, maxChars - sb.length, deadline) else replacement
             checkRoom(sb.length, value.length, maxChars)
             sb.append(value)
             last = m.end()
@@ -121,10 +126,16 @@ object TextSearch {
      * Expands a regex replacement template: `$0`–`$9…` and `${name}` insert groups,
      * `\n` `\t` `\r` insert control characters, and `\x` inserts x literally (so `\$` and `\\`).
      */
-    fun expand(m: Matcher, template: String, maxChars: Int = limit): String {
+    fun expand(m: Matcher, template: String, maxChars: Int = limit): String =
+        expand(m, template, maxChars, Deadline("", DEFAULT_TIMEOUT_MS))
+
+    private fun expand(m: Matcher, template: String, maxChars: Int, deadline: Deadline): String {
+        if (template.length > MAX_TEMPLATE) throw SearchPatternException("Replacement template is too long")
+        deadline.check()
         val sb = StringBuilder()
         var i = 0
         while (i < template.length) {
+            deadline.tick()
             val c = template[i]
             if (c != '$') checkRoom(sb.length, 1, maxChars)
             when {
@@ -150,6 +161,7 @@ object TextSearch {
                     var idx = template[i + 1] - '0'
                     if (idx > m.groupCount()) throw SearchPatternException("The pattern has no group $idx")
                     while (j < template.length && template[j].isDigit()) {
+                        deadline.tick()
                         val next = idx * 10 + (template[j] - '0')
                         if (next > m.groupCount()) break
                         idx = next; j++
@@ -166,12 +178,17 @@ object TextSearch {
     }
 
     /** Throws [SearchTimeoutException] from inside the matcher once the deadline passes. */
-    private class Deadline(private val inner: CharSequence, timeoutMs: Long) : CharSequence {
+    private class Deadline(private val inner: CharSequence, timeoutMs: Long, private val checkActive: () -> Unit = {}) : CharSequence {
         private val deadline = System.nanoTime() + timeoutMs * 1_000_000
         private var calls = 0
+        fun check() {
+            checkActive()
+            if (System.nanoTime() >= deadline || Thread.currentThread().isInterrupted) throw SearchTimeoutException()
+        }
+        fun tick() { if (++calls and 0xFFF == 0) check() }
         override val length get() = inner.length
         override fun get(index: Int): Char {
-            if (++calls and 0xFFFF == 0 && (System.nanoTime() > deadline || Thread.currentThread().isInterrupted)) throw SearchTimeoutException()
+            tick()
             return inner[index]
         }
         override fun subSequence(startIndex: Int, endIndex: Int) = inner.subSequence(startIndex, endIndex)

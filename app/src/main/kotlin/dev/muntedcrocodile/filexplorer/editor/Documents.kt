@@ -116,10 +116,18 @@ object Documents {
 
     /** Capture the precise version a conflict prompt refers to. Coarse timestamps,
      * inode reuse and missing validators all require comparing the actual bytes. */
-    internal fun observe(fs: FileSystem, location: Location): Baseline? {
+    internal fun observe(
+        fs: FileSystem, location: Location, expectedSize: Long? = null,
+        limit: Long = budget.maxChars.toLong(), checkActive: () -> Unit = {},
+    ): Baseline? {
         val entry = fs.statIfPresent(location) ?: return null
         if (entry.type != EntryType.FILE) throw FsException(FsError.UNSUPPORTED, "Only regular files can be replaced")
-        val (size, hash) = fs.openInput(location).use { TextCodec.sha256(it) }
+        val bound = minOf(limit, expectedSize?.takeIf { it >= 0 } ?: limit)
+        if (entry.size != null && (entry.size > bound || expectedSize != null && entry.size != expectedSize)) {
+            throw FsException(FsError.UNSUPPORTED, "File size changed. Use Save as…")
+        }
+        val (size, hash) = fs.openInput(location).use { TextCodec.sha256(it, bound, checkActive) }
+        if (size > bound) throw FsException(FsError.UNSUPPORTED, "File grew beyond the check limit. Use Save as…")
         if (entry.size != null && size != entry.size || entry.version() != fs.statIfPresent(location)?.version()) {
             throw FsException(FsError.EXISTS, "File changed while checking it")
         }
@@ -132,7 +140,13 @@ object Documents {
             (expected.entry == null || expected.entry.version() == current.entry?.version())
 
     fun checkExternal(fs: FileSystem, location: Location, baseline: Baseline): ExternalState {
-        val observed = observe(fs, location) ?: return ExternalState.Missing
+        val observed = try {
+            observe(fs, location, baseline.size)
+        } catch (e: FsException) {
+            if (e.error != FsError.UNSUPPORTED) throw e
+            val entry = fs.statIfPresent(location) ?: return ExternalState.Missing
+            return ExternalState.Changed(entry.size, entry.modified)
+        } ?: return ExternalState.Missing
         return if (sameVersion(baseline, observed)) ExternalState.Unchanged
         else ExternalState.Changed(observed.size, observed.modified)
     }
@@ -183,12 +197,12 @@ object Documents {
             lateinit var verified: Entry
             fs.replaceRecoverably(staged.location, expected, backup, expectedStage = staged,
                 verifyOriginal = { _, open ->
-                    if (open().use { TextCodec.sha256(it) } != (approved.size to approved.sha256)) {
+                    if (open().use { TextCodec.sha256(it, approved.size) } != (approved.size to approved.sha256)) {
                         throw FsException(FsError.EXISTS, "Original changed before backup")
                     }
                 },
                 verifyPublished = { saved, open ->
-                    if (saved != location || open().use { TextCodec.sha256(it) } != (size to hash)) {
+                    if (saved != location || open().use { TextCodec.sha256(it, size) } != (size to hash)) {
                         throw FsException(FsError.IO, "Could not verify the saved file")
                     }
                 },
@@ -199,8 +213,22 @@ object Documents {
             )
             verified
         }
-        journal.retireCompleted(location)
+        journal.retireCompleted(fs, location)
         SaveOutcome(Baseline(size, result.modified, hash, result), atomic = false)
+    }
+
+    internal fun saveCopy(
+        destination: FileSystem, parent: Location, name: String, bytes: ByteArray, drafts: DraftStore, recovery: Draft,
+        sync: (java.io.File) -> Unit = ::syncRecoveryDirectory,
+    ): Pair<Location, Baseline> {
+        val hash = TextCodec.sha256(bytes)
+        val size = bytes.size.toLong()
+        val target = destination.publishCopy(parent, name, size, hash) { it.write(bytes) }
+        val saved = observe(destination, target, size, size)
+        if (saved == null || saved.sha256 != hash) throw FsException(FsError.IO, "Could not verify the new file")
+        syncDestination(target, sync)
+        drafts.retire(recovery.location, requireNotNull(recovery.generation))
+        return target to saved
     }
 
     /** Reads at most [limit] bytes. */

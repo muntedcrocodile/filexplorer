@@ -184,7 +184,7 @@ class DocumentsTest {
             fs.beforeCleanup = {
                 cleanup = true
                 assertEquals(2, syncs)
-                assertNull(journal.unsavedDraft(loc))
+                assertNotNull(journal.unsavedDraft(loc))
                 throw InterruptedException("death after committed marker")
             }
             val error = assertThrows(FsException::class.java) { save(fs, "mine".toByteArray(), base, journal) }
@@ -356,15 +356,54 @@ class DocumentsTest {
         assertThrows(java.io.IOException::class.java) { journal.reconcile(fs, loc) }
         assertTrue(journal.pending(loc))
         payload.writeBytes(bytes)
-        // A later writer cannot turn a confirmed commit back into an unsaved draft.
         fs.files[loc.path] = "later".toByteArray()
-        assertNull(journal.unsavedDraft(loc))
-        val offline = object : FileSystem by fs {
-            override fun parent(location: Location): Location = error("Cannot contact server")
-        }
-        SaveJournal(dir).reconcile(offline, loc)
-        assertNull(journal.drafts.find(loc))
+        assertEquals(draft, journal.unsavedDraft(loc))
+        val fresh = SaveJournal(dir)
+        assertThrows(java.io.IOException::class.java) { fresh.reconcile(fs, loc) }
+        assertEquals(draft, fresh.pendingRow(loc).draft)
         assertEquals("later", String(fs.files.getValue(loc.path)))
+    }
+
+    @Test fun postCallbackDriftLeavesTheGenerationActionableAcrossRestart() {
+        val fs = fsWith("old".toByteArray())
+        val dir = tmp.newFolder()
+        var syncs = 0
+        val journal = SaveJournal(dir, sync = {
+            if (++syncs == 2) {
+                fs.files[loc.path] = "else".toByteArray()
+                fs.times[loc.path] = 9090L
+            }
+        })
+        val base = Documents.observe(fs, loc)!!
+        val error = assertThrows(FsException::class.java) { save(fs, "mine".toByteArray(), base, journal) }
+        assertTrue(error.userMessage.contains("Ambiguous"))
+        val row = journal.pendingRow(loc)
+        assertEquals("mine", journal.drafts.text(row.draft!!))
+        val fresh = SaveJournal(dir)
+        assertThrows(java.io.IOException::class.java) { fresh.reconcile(fs, loc) }
+        assertEquals(row, fresh.pendingRow(loc))
+        assertEquals("mine", fresh.drafts.recover(row.draft.key)!!.text)
+    }
+
+    @Test fun conflictProbeSkipsKnownSizeChangeAndBoundsUnknownStreams() {
+        val fs = fsWith("old".toByteArray())
+        var known = true
+        var reads = 0
+        val source = object : FileSystem by fs {
+            override fun stat(location: Location) = fs.stat(location).copy(size = if (known) 4L else null)
+            override fun openInput(location: Location, offset: Long) = object : InputStream() {
+                override fun read(): Int { reads++; return 1 }
+            }
+        }
+        assertEquals(FsError.UNSUPPORTED, assertThrows(FsException::class.java) {
+            Documents.observe(source, loc, 3, 1024)
+        }.error)
+        assertEquals(0, reads)
+        known = false
+        assertEquals(FsError.UNSUPPORTED, assertThrows(FsException::class.java) {
+            Documents.observe(source, loc, limit = 1024)
+        }.error)
+        assertEquals(1025, reads)
     }
 
     @Test fun missingDraftOrUnwritableSaveRecordNeverMovesTheOriginal() {

@@ -19,6 +19,70 @@ import java.io.IOException
 class RecoveryTest {
     @get:Rule val temp = TemporaryFolder()
 
+    private val local = object : FileSystem by JavaIoFileSystem {
+        override fun capabilities(location: Location) = JavaIoFileSystem.capabilities(location).copy(publishNoReplace = true)
+        override fun publishNoReplace(staged: Location, newName: String) = rename(staged, newName)
+    }
+
+    @Test fun saveAsRetiresDraftOnlyAfterTheDestinationDirectoryIsSynced() {
+        val dir = temp.newFolder()
+        val parent = Location.Local(dir.path)
+        val store = DraftStore(temp.newFolder())
+        val source = Location.Remote("offline", "/note")
+        val draft = store.save(source, null, TextEncoding.UTF8, NewlineStyle.LF, "draft")
+        assertThrows(DestinationSyncException::class.java) {
+            Documents.saveCopy(local, parent, "first", "draft".toByteArray(), store, draft) {
+                assertEquals(dir, it)
+                assertEquals("draft", dir.resolve("first").readText())
+                throw IOException("sync failed")
+            }
+        }
+        assertEquals(draft, store.find(source))
+        Documents.saveCopy(local, parent, "second", "draft".toByteArray(), store, draft) {
+            assertEquals(draft, store.find(source))
+            syncRecoveryDirectory(it)
+        }
+        assertNull(store.find(source))
+    }
+
+    @Test fun restoreKeepsJournalUntilDestinationSyncCanBeReplayed() {
+        val dir = temp.newFolder()
+        val target = dir.resolve("note").apply { writeText("old") }
+        val location = Location.Local(target.path)
+        val base = Documents.observe(local, location)!!
+        val records = temp.newFolder()
+        val journal = SaveJournal(records, sync = {
+            if (it == dir) throw IOException("sync failed")
+            syncRecoveryDirectory(it)
+        })
+        val draft = journal.drafts.save(location, base, TextEncoding.UTF8, NewlineStyle.LF, "new")
+        val hash = TextCodec.sha256("new".toByteArray())
+        val stage = local.stage(Location.Local(dir.path), 3, hash) { it.write("new".toByteArray()) }
+        val backup = journal.begin(location, base, stage, hash, 3, draft)
+        local.rename(location, backup)
+        assertThrows(DestinationSyncException::class.java) { journal.restoreBackup(local, journal.pendingRow(location)) }
+        assertEquals("old", target.readText())
+        assertThrows(DestinationSyncException::class.java) { journal.reconcile(local, location) }
+        assertEquals(draft, journal.pendingRow(location).draft)
+        SaveJournal(records).reconcile(local, location)
+        assertFalse(journal.pending(location))
+        assertEquals(draft, journal.drafts.find(location))
+    }
+
+    @Test fun establishingRecoveryFoldersRetriesParentSyncEvenWhenAlreadyVisible() {
+        val parent = temp.newFolder()
+        for (name in listOf("drafts", "editor-saves")) {
+            val child = parent.resolve(name)
+            assertThrows(IOException::class.java) {
+                establishRecoveryDirectory(child) { assertEquals(parent, it); throw IOException("sync failed") }
+            }
+            assertTrue(child.isDirectory)
+            var retried = false
+            establishRecoveryDirectory(child) { assertEquals(parent, it); retried = true }
+            assertTrue(retried)
+        }
+    }
+
     @Test fun interruptedPublicationLeavesOneRecoverableGeneration() {
         val dir = temp.newFolder()
         val file = temp.newFile()
