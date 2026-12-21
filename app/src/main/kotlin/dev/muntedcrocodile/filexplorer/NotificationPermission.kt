@@ -10,6 +10,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.IOException
 
 /** Jobs and Terminal share one automatic prompt, including across process restarts. */
 internal object NotificationPermission {
@@ -21,7 +22,11 @@ internal object NotificationPermission {
         fun prefs() = app.getSharedPreferences("notification-permission", Context.MODE_PRIVATE)
         prompt.request(
             read = { withContext(Dispatchers.IO) { prefs().getBoolean(ASKED, false) } },
-            persist = { withContext(Dispatchers.IO) { prefs().edit().putBoolean(ASKED, true).commit() } },
+            persist = {
+                withContext(Dispatchers.IO) {
+                    if (!prefs().edit().putBoolean(ASKED, true).commit()) throw IOException("Could not save the notification prompt flag")
+                }
+            },
             alreadyAsked = alreadyAsked,
             launch = launch,
         )
@@ -31,6 +36,12 @@ internal object NotificationPermission {
 internal class NotificationPrompt {
     private val reservation = Mutex()
     private var dispatched = false
+    private var persisted = false
+
+    /** A failed save is retried on the next request; the in-process guard still prevents a second prompt. */
+    private suspend fun save(persist: suspend () -> Unit) {
+        persisted = withContext(NonCancellable) { runCatching { persist() }.isSuccess }
+    }
 
     suspend fun request(
         read: suspend () -> Boolean,
@@ -39,6 +50,7 @@ internal class NotificationPrompt {
         launch: () -> Unit,
     ) = reservation.withLock {
         if (dispatched || read()) {
+            if (dispatched && !persisted) save(persist)
             alreadyAsked()
             return@withLock
         }
@@ -53,6 +65,6 @@ internal class NotificationPrompt {
         }
         dispatched = true
         // Showing the permission dialog can immediately pause the Activity.
-        withContext(NonCancellable) { persist() }
+        save(persist)
     }
 }

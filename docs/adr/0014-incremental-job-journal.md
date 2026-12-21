@@ -140,9 +140,29 @@ migration and uncertain recovery always require a replacement.
 
 After rename the replacement is authoritative. The owner resets the offset
 to the new snapshot length and clears the staged delta before directory
-sync. If that sync fails, the worker stops and the terminal failure checkpoint
-uses the new offset and retries directory sync. Persistent sync failure is
-reported as uncertain durability and leaves the replacement in place.
+sync. If that sync fails, the worker stops. What the terminal failure
+checkpoint does next depends on the path that renamed:
+
+- After ordinary compaction, it appends at the new offset and retries the
+  directory sync.
+- After uncertain recovery, `recoveryUncertain` stays set until a directory
+  sync succeeds, so it stages and renames a second full snapshot, then
+  retries the sync. If staging that second snapshot fails, the first
+  replacement stays visible and no directory sync is reached. That
+  replacement holds the checkpoint the user confirmed (Resume or Cancel),
+  so a restart never runs unconfirmed work. A power loss can still undo
+  the unsynced rename. The damaged log then reappears and is again
+  recovered as uncertain, paused for confirmation.
+
+Persistent sync failure is reported as uncertain durability and leaves the
+replacement in place.
+
+Uncertain recovery always writes a full snapshot, which must fit the 32 MiB
+payload cap. A v3 log can legitimately hold more than that in appended
+deltas, because ordinary compaction falls back to appending. If such a log
+later has a torn tail, Resume and Cancel both need an oversized snapshot and
+fail even on healthy storage. The verified prefix is kept on disk, and the
+job stays paused with its error. This is an accepted residual.
 
 At startup, before any writer runs, the owner removes stale regular files
 named `<canonical-job-uuid>-<decimal-suffix>.tmp` and syncs the directory.
