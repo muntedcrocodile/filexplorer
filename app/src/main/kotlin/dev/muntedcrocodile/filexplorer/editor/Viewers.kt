@@ -52,6 +52,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -83,11 +84,15 @@ internal fun HexViewer(location: Location, size: Long?, onClose: () -> Unit) {
     BackHandler(onBack = onClose)
     val scope = rememberCoroutineScope()
     val fs = remember(location) { FileSystems.of(location) }
+    if (size == null) {
+        UnknownHexViewer(location, fs, onClose)
+        return
+    }
     val cache = remember(location) { BlockCache(fs, location, scope) }
     val listState = rememberLazyListState()
     var menu by remember { mutableStateOf(false) }
     var goTo by remember { mutableStateOf(false) }
-    val knownSize = size ?: 0L
+    val knownSize = size
     val digits = HexFormat.offsetDigits(knownSize)
 
     Column(Modifier.fillMaxSize().background(Fx.bg)) {
@@ -97,7 +102,6 @@ internal fun HexViewer(location: Location, size: Long?, onClose: () -> Unit) {
                 DropdownMenuItem(text = { Text("Go to offset…") }, onClick = { menu = false; goTo = true })
             }
         }
-        if (size == null) Banner("This location doesn't report the file size; the dump may stop early.")
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val fontSize = 12.sp
             val charWidth = with(LocalDensity.current) { (fontSize.toPx() * 0.6f).toDp() }
@@ -148,6 +152,88 @@ internal fun HexViewer(location: Location, size: Long?, onClose: () -> Unit) {
     }
 }
 
+/** Probe one extra byte, including for an exact multiple of the block size. */
+internal class HexPage(val start: Long, val bytes: ByteArray) {
+    val count = minOf(bytes.size, BLOCK)
+    val hasNext = bytes.size > BLOCK
+    val end = start + count
+
+    companion object {
+        const val BLOCK = 64 * 1024
+
+        fun load(target: Long, read: (Long, Int) -> ByteArray): HexPage? {
+            if (target !in 0..Long.MAX_VALUE - BLOCK) return null
+            val start = target / BLOCK * BLOCK
+            val page = HexPage(start, read(start, BLOCK + 1))
+            return page.takeIf { target == 0L || target < it.end }
+        }
+    }
+}
+
+@Composable
+private fun UnknownHexViewer(location: Location, fs: FileSystem, onClose: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val list = rememberLazyListState()
+    var page by remember(location) { mutableStateOf<HexPage?>(null) }
+    var loading by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var goTo by remember { mutableStateOf(false) }
+    val perRow = 8
+
+    fun load(target: Long) {
+        if (loading) return
+        loading = true
+        scope.launch {
+            try {
+                val next = withContext(Dispatchers.IO) {
+                    HexPage.load(target) { offset, length ->
+                        fs.openInput(location, offset).use { Documents.readUpTo(it, length.toLong()) }
+                    }
+                }
+                if (next == null) error = "Offset outside the file"
+                else {
+                    page = next
+                    error = null
+                    list.scrollToItem(((target - next.start) / perRow).toInt())
+                }
+            } catch (e: Exception) {
+                error = "Couldn't read the file: ${describe(e)}"
+            } finally { loading = false }
+        }
+    }
+    LaunchedEffect(location) { load(0) }
+    val p = page
+    Column(Modifier.fillMaxSize().background(Fx.bg)) {
+        EditorTopBar(location.name, "Binary file · read-only", onClose) {
+            TextButton(onClick = { goTo = true }, enabled = !loading) { Text("Go to offset…") }
+        }
+        if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+        error?.let { Banner(it, Fx.danger) }
+        LazyColumn(state = list, modifier = Modifier.weight(1f).fillMaxWidth()) {
+            if (p != null) items((p.count + perRow - 1) / perRow) { row ->
+                val from = row * perRow
+                Text(HexFormat.row(p.start + from, p.bytes, from, minOf(perRow, p.count - from),
+                    HexFormat.offsetDigits(p.end), perRow), fontFamily = Fx.mono, fontSize = 12.sp, color = Fx.fg)
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = { if (p != null) load(p.start - HexPage.BLOCK) }, enabled = !loading && p != null && p.start > 0) {
+                Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = "Previous page")
+            }
+            Text(if (p == null) "" else "Bytes ${p.start}–${p.end}" + if (p.hasNext) "" else " · End of file",
+                modifier = Modifier.weight(1f), color = Fx.muted)
+            IconButton(onClick = { if (p != null) load(p.end) }, enabled = !loading && p?.hasNext == true) {
+                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "Next page")
+            }
+        }
+    }
+    if (goTo) NumberDialog("Go to offset", "Offset (decimal or 0x hex)", null, onValue = {
+        val target = parseOffset(it)
+        if (target == null || target < 0) "Enter a non-negative offset"
+        else { goTo = false; load(target); null }
+    }, onDismiss = { goTo = false })
+}
+
 private fun parseOffset(s: String): Long? = when {
     s.startsWith("0x", ignoreCase = true) -> s.substring(2).toLongOrNull(16)
     else -> s.replace(",", "").replace("_", "").toLongOrNull()
@@ -161,7 +247,7 @@ internal fun LargeTextViewer(location: Location, size: Long?, initialEncoding: T
     val fs = remember(location) { FileSystems.of(location) }
     var encoding by remember { mutableStateOf(initialEncoding) }
     val pager = remember(encoding) {
-        TextPager({ off, len -> fs.openInput(location, off).use { Documents.readUpTo(it, len.toLong()) } }, size, encoding)
+        TextPager({ off -> fs.openInput(location, off) }, size, encoding)
     }
     var page by remember { mutableStateOf<TextPage?>(null) }
     var loading by remember { mutableStateOf(false) }
@@ -171,20 +257,20 @@ internal fun LargeTextViewer(location: Location, size: Long?, initialEncoding: T
     var pickEncoding by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
-    fun load(block: () -> TextPage) {
+    fun load(block: (() -> Unit) -> TextPage) {
         loading = true
         scope.launch {
             try {
-                page = withContext(Dispatchers.IO) { block() }
+                page = withContext(Dispatchers.IO) { block { ensureActive() } }
                 error = null
                 listState.scrollToItem(0)
             } catch (e: Exception) { error = "Couldn't read the file: ${describe(e)}" } finally { loading = false }
         }
     }
-    LaunchedEffect(pager) { load { pager.pageAt(page?.start ?: 0) } }
+    LaunchedEffect(pager) { load { pager.pageAt(page?.start ?: 0, checkActive = it) } }
 
     Column(Modifier.fillMaxSize().background(Fx.bg)) {
-        EditorTopBar(location.name, "${formatBytes(size)} · read-only (larger than the ${formatBytes(editLimit)} edit limit)", onClose) {
+        EditorTopBar(location.name, "${formatBytes(size)} · read-only (edit limit ${formatBytes(editLimit)} or memory safety limit reached)", onClose) {
             IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, contentDescription = "More", tint = Fx.fg) }
             DropdownMenu(menu, { menu = false }, containerColor = Fx.panel) {
                 DropdownMenuItem(text = { Text("Go to position…") }, onClick = { menu = false; goTo = true })
@@ -212,7 +298,7 @@ internal fun LargeTextViewer(location: Location, size: Long?, initialEncoding: T
         Row(Modifier.fillMaxWidth().background(Fx.panel).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             val atStart = p == null || p.start <= encoding.bomBytes().size
             val atEnd = p == null || (size != null && p.end >= size) || (size == null && p.rows.isEmpty())
-            IconButton(onClick = { p?.let { cur -> load { pager.pageBefore(cur.start) } } }, enabled = !atStart && !loading) {
+            IconButton(onClick = { p?.let { cur -> load { pager.pageBefore(cur.start, checkActive = it) } } }, enabled = !atStart && !loading) {
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = "Previous page", tint = if (atStart) Fx.muted else Fx.fg)
             }
             Text(
@@ -220,7 +306,7 @@ internal fun LargeTextViewer(location: Location, size: Long?, initialEncoding: T
                 style = MaterialTheme.typography.labelMedium, color = Fx.muted, modifier = Modifier.weight(1f),
             )
             Text(encoding.label, style = MaterialTheme.typography.labelMedium, color = Fx.fg, modifier = Modifier.clickable { pickEncoding = true }.padding(8.dp))
-            IconButton(onClick = { p?.let { cur -> load { pager.pageAt(cur.end) } } }, enabled = !atEnd && !loading) {
+            IconButton(onClick = { p?.let { cur -> load { pager.pageAt(cur.end, checkActive = it) } } }, enabled = !atEnd && !loading) {
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "Next page", tint = if (atEnd) Fx.muted else Fx.fg)
             }
         }
@@ -233,7 +319,7 @@ internal fun LargeTextViewer(location: Location, size: Long?, initialEncoding: T
             when {
                 target == null -> if (input.endsWith("%") && size == null) "The file size is unknown; enter a byte offset" else "Enter a percentage or a byte offset"
                 target < 0 || (size != null && target > size) -> "Outside the file"
-                else -> { goTo = false; load { pager.pageAt(target, align = true) }; null }
+                else -> { goTo = false; load { pager.pageAt(target, align = true, checkActive = it) }; null }
             }
         }, onDismiss = { goTo = false })
     }
