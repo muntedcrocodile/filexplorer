@@ -54,9 +54,12 @@ Release builds require the signing variables used by CI (`FILEXPLORER_SIGNING_ST
 ## CI and releases
 
 `.github/workflows/main-apk.yml` runs on pushes to `main`, pull requests and
-manual dispatches. Branch pushes without a PR do not trigger it. Runs share
-a concurrency group per ref. A newer pending run can replace a pending run,
-and a PR update cancels the running PR check.
+manual dispatches. Branch pushes without a PR do not trigger it. A PR update
+cancels the previous PR check. Manual runs have their own group per ref.
+Each push has an independent check run. The publish job uses a shared
+[release queue](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency#queueing-multiple-pending-runs)
+so version checks and releases run one at a time. GitHub allows up to 100
+pending releases in this queue.
 
 Three checks run in parallel on standard GitHub-hosted Ubuntu runners.
 One runs the host unit and packaging checks. A second runs the Docker protocol

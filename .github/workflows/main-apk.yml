@@ -10,7 +10,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: apk-${{ github.ref }}
+  # Each push must reach the release queue even if another push is pending.
+  group: apk-${{ github.event_name }}-${{ github.event_name == 'push' && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -145,6 +146,10 @@ jobs:
         run: echo '::error::Review the failing artifact. For intentional changes run ./gradlew --write-verification-metadata sha256 help and the affected tasks, verify new hashes and commit gradle/verification-metadata.xml. See docs/development.md.'
 
   publish:
+    # Serialize the counter check and release together, retaining pending pushes.
+    concurrency:
+      group: apk-publish-main
+      queue: max
     needs: [build, integration, smoke]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
