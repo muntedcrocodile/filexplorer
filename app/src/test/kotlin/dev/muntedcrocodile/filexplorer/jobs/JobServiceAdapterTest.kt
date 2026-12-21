@@ -123,4 +123,25 @@ class JobServiceAdapterTest {
             assertTrue(persisted)
         }
     }
+
+    @Test fun failedFlagWriteIsRetriedWithoutPromptingAgain() = runBlocking {
+        val prompt = NotificationPrompt()
+        var stored = false
+        var writes = 0
+        var launches = 0
+        val persist: suspend () -> Unit = {
+            writes++
+            if (writes == 1) throw java.io.IOException("disk full")
+            stored = true
+        }
+        prompt.request({ stored }, persist) { launches++ }
+        assertFalse(stored)
+        prompt.request({ stored }, persist) { launches++ }
+        assertTrue(stored)
+        assertEquals(2, writes)
+        var guidance = false
+        NotificationPrompt().request({ stored }, { throw AssertionError("duplicate") }, { guidance = true }) { launches++ }
+        assertTrue(guidance)
+        assertEquals(1, launches)
+    }
 }
