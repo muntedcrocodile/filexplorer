@@ -272,13 +272,13 @@ class RemoteFixtureTest {
             exercise(s, "/data", unixy = true)
             assertFalse(Remote.probeShell(s.client).first)
         }
-        val t = SshShellTransport(conn.id, null, { conn }, { creds })
+        val t = SshShellTransport(conn.id, null, conn.fingerprint, { conn }, { creds })
         try { t.start(80, 24, { _, _ -> }, {}); fail() } catch (e: FsException) { assertEquals(FsError.UNSUPPORTED, e.error) }
     }
 
     @Test fun ptyDeniedAccountRefusesTerminal() {
         val conn = sftpConn(user = "nopty")
-        val t = SshShellTransport(conn.id, null, { conn }, { FixedCredentials(secret("password")) })
+        val t = SshShellTransport(conn.id, null, conn.fingerprint, { conn }, { FixedCredentials(secret("password")) })
         try { t.start(80, 24, { _, _ -> }, {}); fail() } catch (e: FsException) {
             assertEquals(FsError.UNSUPPORTED, e.error); assertTrue(e.message!!.contains("terminal"))
         }
@@ -304,7 +304,7 @@ class RemoteFixtureTest {
         val creds = FixedCredentials(secret("password"))
         SftpSession(conn, Ssh.connect(conn, creds)).use { assertTrue(Remote.probeShell(it.client).first) }
         val term = Term()
-        val t = SshShellTransport(conn.id, null, { conn }, { creds })
+        val t = SshShellTransport(conn.id, null, conn.fingerprint, { conn }, { creds })
         t.start(80, 24, term::onOutput, term::onExit)
         try {
             t.write("tty; echo TERM=\$TERM; stty size; echo M\$((40+2))K\n".toByteArray())
@@ -330,7 +330,7 @@ class RemoteFixtureTest {
         val conn = sftpConn()
         val creds = FixedCredentials(secret("password"))
         val term = Term()
-        val t = SshShellTransport(conn.id, "/data/space dir", { conn }, { creds })
+        val t = SshShellTransport(conn.id, "/data/space dir", conn.fingerprint, { conn }, { creds })
         t.start(80, 24, term::onOutput, term::onExit)
         try {
             t.write("pwd; echo D\$((2+3))D\n".toByteArray())
@@ -340,7 +340,7 @@ class RemoteFixtureTest {
         } finally { t.close() }
         // tmux is not installed in the fixture: the PTY command runs and reports that honestly.
         val tm = Term()
-        val t2 = SshShellTransport(conn.id, null, { conn.copy(tmuxSession = "fx") }, { creds })
+        val t2 = SshShellTransport(conn.id, null, conn.fingerprint, { conn.copy(tmuxSession = "fx") }, { creds })
         t2.start(80, 24, tm::onOutput, tm::onExit)
         try {
             assertTrue(tm.exit.await(10, TimeUnit.SECONDS))
@@ -357,7 +357,7 @@ class RemoteFixtureTest {
             s.save(c)
             val closing = CountDownLatch(1)
             val answered = CountDownLatch(1)
-            val t = SshShellTransport(c.id, null, s::get) {
+            val t = SshShellTransport(c.id, null, c.fingerprint, s::get) {
                 // Pause close before the prompt's own cancellation callback. The real
                 // answer can win the future while the terminal is being torn down.
                 checkNotNull(RemoteCancellation.current).onCancel {

@@ -20,6 +20,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 class SshShellTransport(
     private val connectionId: String,
     private val startPath: String?,
+    /** The opening location's profile fingerprint. A null or different one is refused. */
+    private val expectedFingerprint: String?,
     private val lookup: (String) -> Connection? = { Remote.store.get(it) },
     private val credentials: () -> RemoteCredentials = { Remote.credentials },
 ) {
@@ -65,6 +67,9 @@ class SshShellTransport(
             ensureOpen()
         }
         val conn = lookup(connectionId) ?: throw FsException(FsError.NOT_FOUND, "This saved connection no longer exists")
+        if (expectedFingerprint == null || conn.fingerprint != expectedFingerprint) {
+            throw FsException(FsError.INVALID, "This connection changed. Reopen the folder to confirm the new server.")
+        }
         if (!conn.terminalCapable) throw FsException(FsError.UNSUPPORTED, "A terminal is only available for SSH (SFTP) connections")
         try {
             val c = setup.run { Ssh.connect(conn, credentials(), sockets) }

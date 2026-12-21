@@ -241,7 +241,7 @@ class AuthenticationFailureTest {
         Remote.init(store)
         store.save(conn)
         Remote.recordShell(conn.id, true)
-        val terminal = SshShellTransport(conn.id, null)
+        val terminal = SshShellTransport(conn.id, null, conn.fingerprint)
         fun lost(error: ConnectionException, connected: Boolean) {
             val result = assertThrows(FsException::class.java) { terminal.recordRefusal(error, connected) }
             assertEquals(FsError.DISCONNECTED, result.error)
@@ -253,7 +253,7 @@ class AuthenticationFailureTest {
         lost(ConnectionException(SocketTimeoutException()), true)
         terminal.close()
         lost(refusal, true)
-        SshShellTransport(conn.id, null).recordRefusal(refusal, true)
+        SshShellTransport(conn.id, null, conn.fingerprint).recordRefusal(refusal, true)
         assertEquals(false, Remote.shellAvailability(conn.id))
     }
 
