@@ -26,6 +26,10 @@ whether and when to make the repository public.
 - [Manual downloads and Obtainium updates](../../README.md#install) remain
   collaborator-only. Obtainium uses a private GitHub token. Do not distribute
   project APKs beyond collaborators before the source is public.
+- The owner has also held new releases until the repository is public. CI
+  publishes only when the owner sets the `PUBLISH_RELEASES` repository
+  variable, so no new releases appear in the meantime. See the
+  [release hold](../development.md#release-hold).
 - For each APK, recipients must be able to obtain the exact source and rebuild
   with a modified editor. Start with the FileXplorer commit identified in the
   release notes and the Sora revision linked above. Publish the modified

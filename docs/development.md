@@ -79,9 +79,10 @@ test or block an otherwise successful release. Manual runs use the repository
 retention default for test reports and fail if a report upload fails.
 
 Only a push to `main` can start the signed release job, after all three
-checks pass. That job builds, verifies and publishes the ARM64 APK on one
-runner. The keystore and credentials come from encrypted repository secrets
-during preparation and signing. A private local backup is recorded in
+checks pass, and only while the [release hold](#release-hold) is lifted.
+That job builds, verifies and publishes the ARM64 APK on one runner. The
+keystore and credentials come from encrypted repository secrets during
+preparation and signing. A private local backup is recorded in
 `distribution-signing.json`. CI verifies the package ID, version code,
 certificate fingerprint, ABI, shell and notice assets, ZIP alignment and
 each native library's 16 KiB ELF load segments.
@@ -93,6 +94,23 @@ job uploads `filexplorer-arm64-v8a.apk`, `SHA256SUMS` and verification reports
 directly from its local `distribution/` directory to the GitHub release
 `main-<versionCode>`. The signed APK never uses Actions artifact storage.
 See [Install](../README.md#install) for private-repository access.
+
+### Release hold
+
+Releases are held until the repository is public. The signed release job
+also requires the repository variable `PUBLISH_RELEASES` to be `true`. The
+variable is unset, so pushes to `main` still run all three checks but skip
+the release job. Existing releases stay available to collaborators; the
+latest is `main-103801`. Test APKs are shared privately with collaborators
+in the meantime.
+
+Only the owner sets the variable, after making the repository public. Under
+**Settings → Secrets and variables → Actions → Variables**, add a repository
+variable named `PUBLISH_RELEASES` with the value `true`, or run
+`gh variable set PUBLISH_RELEASES --body true --repo muntedcrocodile/filexplorer`.
+The next push to `main` then publishes. Delete the variable to hold releases
+again. The version code comes from the run number, so releases published
+after the hold still have a higher version code.
 
 ### Gradle dependency verification
 

@@ -41,8 +41,12 @@ Implementation and device acceptance are still in progress. See the
 
 ## Install
 
-Releases are built and signed automatically from `main`:
-<https://github.com/muntedcrocodile/filexplorer/releases>.
+New releases are on hold until the repository is public. `main` is still
+built and tested on every push, but CI does not publish it. The latest
+release, `main-103801`, remains available to collaborators:
+<https://github.com/muntedcrocodile/filexplorer/releases>. Obtainium stays
+on that release until publishing resumes. See the
+[release hold](docs/development.md#release-hold).
 
 Until the corresponding source is public, the project distributes APKs only
 to private repository collaborators. This applies to manual downloads and

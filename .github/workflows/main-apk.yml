@@ -151,7 +151,8 @@ jobs:
       group: apk-publish-main
       queue: max
     needs: [build, integration, smoke]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Releases are held until the repository is public; see docs/development.md.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PUBLISH_RELEASES == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
