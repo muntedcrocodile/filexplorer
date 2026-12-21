@@ -191,9 +191,9 @@ class BackendTransferTest {
             val fs = DocumentTransfer(provider)
             var calls = 0
             assertThrows(CancellationException::class.java) {
-                fs.publishDocument(dir, doc("stage"), "target") {
+                fs.publishDocument(dir, doc("stage"), "target", check = {
                     if (++calls == cut) throw CancellationException()
-                }
+                })
             }
             assertEquals(setOf(doc("stage"), doc("target")), provider.bytes.keys)
         }

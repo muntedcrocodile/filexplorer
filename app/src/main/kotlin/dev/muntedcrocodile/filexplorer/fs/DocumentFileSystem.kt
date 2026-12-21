@@ -190,7 +190,7 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
 
     override fun publishNoReplace(staged: Location, newName: String, onCreated: (Entry) -> Unit): Location {
         val dir = parent(staged) ?: throw FsException(FsError.INVALID, "Unknown document parent")
-        return publishDocument(dir, staged, newName, onCreated)
+        return publishDocument(dir, staged, newName, onCreated = onCreated)
     }
 
     override fun delete(location: Location) {
@@ -272,7 +272,7 @@ internal fun documentCapabilities(e: Entry?): Capabilities {
  * consuming the staged document. A provider cannot guarantee an atomic replacement.
  */
 internal fun FileSystem.publishDocument(
-    dir: Location, staged: Location, name: String, onCreated: (Entry) -> Unit = {}, check: () -> Unit = {},
+    dir: Location, staged: Location, name: String, check: () -> Unit = {}, onCreated: (Entry) -> Unit = {},
 ): Location {
     validateName(name)
     val source = stat(staged)
@@ -355,7 +355,7 @@ internal class DocumentTransfer(
 ) : FileSystem by backend {
     override fun publishNoReplace(staged: Location, newName: String, onCreated: (Entry) -> Unit): Location {
         val dir = parent(staged) ?: throw FsException(FsError.INVALID, "Unknown document parent")
-        return publishDocument(dir, staged, newName, onCreated, check)
+        return publishDocument(dir, staged, newName, check, onCreated)
     }
 
     private class Index(entries: List<Entry>) {
