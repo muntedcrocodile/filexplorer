@@ -62,7 +62,9 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         set(value) {
             if (field == value) return
             field = value
-            resetInput()
+            val current = inputConnection
+            current?.finishComposingText()
+            if (inputConnection === current) resetInput()
         }
 
     private val inputMethodManager get() = context.getSystemService(InputMethodManager::class.java)
@@ -504,10 +506,17 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     /** Sends an extra-strip key, applying and clearing the latched modifiers. */
     fun sendExtraKey(key: TerminalKeys.Extra) {
         val emu = emulator ?: return
-        if (inputConnection?.hasComposition() == true) resetInput()
-        val (ctrl, alt) = modifiers?.consume() ?: (false to false)
-        TerminalKeys.encodeExtra(key, ctrl, alt, emu.isCursorKeysApplicationMode, emu.isKeypadApplicationMode)
-            ?.let { sendInput(it) }
+        val current = inputConnection
+        sendAfterComposition(
+            composing = current?.takeIf { it.hasComposition() },
+            restart = { if (inputConnection === current) resetInput() },
+        ) {
+            // Finishing and restarting may have synchronously replaced the terminal.
+            if (emulator !== emu) return
+            val (ctrl, alt) = modifiers?.consume() ?: (false to false)
+            TerminalKeys.encodeExtra(key, ctrl, alt, emu.isCursorKeysApplicationMode, emu.isKeypadApplicationMode)
+                ?.let { sendInput(it) }
+        }
     }
 
     /** Sends committed text from the IME; the latched modifiers apply to its first character. */
@@ -717,6 +726,15 @@ internal abstract class TerminalViewListener(private val running: () -> Boolean)
     }
 
     abstract fun onStopped()
+}
+
+/** A strip key completes the current word before resynchronising the IME. */
+internal inline fun sendAfterComposition(composing: InputConnection?, restart: () -> Unit, send: () -> Unit) {
+    if (composing != null) {
+        if (!composing.finishComposingText()) return
+        restart()
+    }
+    send()
 }
 
 /** One connection's editable. A lifecycle cancellation must never flush pending text. */

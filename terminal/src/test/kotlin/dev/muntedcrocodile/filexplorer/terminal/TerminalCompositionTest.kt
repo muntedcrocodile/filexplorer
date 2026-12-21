@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.terminal
 
+import android.view.inputmethod.InputConnectionWrapper
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -15,6 +16,40 @@ class TerminalCompositionTest {
         clear = { editable.clear() },
         send = { sent += it },
     )
+
+    private fun editor(current: TerminalComposition) = object : InputConnectionWrapper(null, false) {
+        override fun finishComposingText() = current.commit()
+    }
+
+    @Test fun extraSlashCommitsWordBeforeRestartAndKey() {
+        val current = connection(generation)
+        val composing = editor(current)
+        sendAfterComposition(composing, restart = {
+            assertEquals(listOf("候補"), sent)
+            assertTrue(editable.isEmpty())
+            current.cancel()
+            generation++
+            editable.append("next")
+        }) {
+            assertEquals(2, generation)
+            sent += checkNotNull(TerminalKeys.encodeExtra(TerminalKeys.Extra.SLASH, false, false, false, false))
+        }
+        assertFalse(composing.finishComposingText())
+        assertEquals("next", editable.toString())
+        assertEquals(listOf("候補", "/"), sent)
+    }
+
+    @Test fun staleCompositionCannotRestartOrSendAnExtraKeyToTheNewBinding() {
+        val stale = editor(connection(generation))
+        generation++
+        sendAfterComposition(stale, restart = { fail("restarted replacement") }) { fail("sent stale key") }
+        assertTrue(sent.isEmpty())
+    }
+
+    @Test fun extraKeyWithoutCompositionDoesNotRestartInput() {
+        sendAfterComposition(null, restart = { fail("unnecessary restart") }) { sent += "/" }
+        assertEquals(listOf("/"), sent)
+    }
 
     @Test fun finishSendsOnceAndFocusLossDoesNotResend() {
         val current = connection(1)
