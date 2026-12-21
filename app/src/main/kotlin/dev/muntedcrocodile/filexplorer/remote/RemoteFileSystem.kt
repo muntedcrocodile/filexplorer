@@ -103,30 +103,37 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
         block: (SiblingPublisher) -> Location,
     ): Location {
         val base = remote(staged)
-        val dir = parent(base) ?: throw FsException(FsError.INVALID, "Cannot publish a root")
         return pool.use(base.connectionId, retry = false) { session ->
-            block(SiblingPublisher(session.capabilities(),
-                stat = { entry(base, session.stat(path(it))) },
-                open = { session.openInput(path(it), 0) },
-                move = { from, name ->
-                    val target = child(dir, name)
-                    beforeMutation?.invoke(session, dir as Location.Remote)
-                    session.publishNoReplace(path(from.location), path(target), from.etag)
-                    target
-                },
-                remove = {
-                    beforeMutation?.invoke(session, dir as Location.Remote)
-                    session.deleteBackup(path(it.location), it.etag)
-                },
-                preflight = { session.checkPublish(it.type, it.etag) },
-                validateComponent = session::validateComponent,
-                moveChangesValidators = session.moveChangesValidators,
-                restore = { backup, name, type ->
-                    beforeMutation?.invoke(session, dir as Location.Remote)
-                    session.restoreBackup(path(backup), path(child(dir, name)), type)
-                },
-            ))
+            block(sessionPublisher(base, session, beforeMutation))
         }
+    }
+
+    internal fun sessionPublisher(
+        base: Location.Remote, session: ProtocolSession,
+        beforeMutation: ((ProtocolSession, Location.Remote) -> Unit)? = null,
+    ): SiblingPublisher {
+        val dir = parent(base) as? Location.Remote ?: throw FsException(FsError.INVALID, "Cannot publish a root")
+        return SiblingPublisher(session.capabilities(),
+            stat = { entry(base, session.stat(path(it))) },
+            open = { session.openInput(path(it), 0) },
+            move = { from, name ->
+                val target = child(dir, name)
+                beforeMutation?.invoke(session, dir)
+                session.publishNoReplace(path(from.location), path(target), from.etag)
+                target
+            },
+            remove = {
+                beforeMutation?.invoke(session, dir)
+                session.deleteBackup(path(it.location), it.etag)
+            },
+            preflight = { session.checkPublish(it.type, it.etag) },
+            validateComponent = session::validateComponent,
+            moveChangesValidators = session.moveChangesValidators,
+            restore = { backup, name, type ->
+                beforeMutation?.invoke(session, dir)
+                session.restoreBackup(path(backup), path(child(dir, name)), type)
+            },
+        )
     }
 
     override fun publishNoReplace(staged: Location, newName: String) =
@@ -157,9 +164,11 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
         return target
     }
 
-    override fun delete(location: Location) {
+    override fun delete(location: Location) = delete(location, null)
+
+    override fun delete(location: Location, isolationName: String?) {
         val r = remote(location)
-        pool.use(r.connectionId, retry = false) { it.delete(path(r)) }
+        pool.use(r.connectionId, retry = false) { it.delete(path(r), isolationName) }
     }
 
     override fun rename(location: Location, newName: String): Location {
