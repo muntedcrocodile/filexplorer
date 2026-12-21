@@ -53,6 +53,10 @@ jobs:
           name: debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           retention-days: 1
+      - name: Print failed test details
+        # Artifact storage may be unavailable; keep failure messages in the log.
+        if: failure()
+        run: python3 tools/ci/print_test_failures.py app/build terminal/build shell-runtime/build
       - name: Preserve test results
         if: always()
         continue-on-error: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
@@ -100,6 +104,10 @@ jobs:
             :terminal:testDebugUnitTest --tests '*.ZshIntegrationAssetTest'
           python3 tools/ci/require_tests.py app/build/test-results/testDebugUnitTest RemoteFixtureTest
           python3 tools/ci/require_tests.py terminal/build/test-results/testDebugUnitTest ZshIntegrationAssetTest
+      - name: Print failed test details
+        # Artifact storage may be unavailable; keep failure messages in the log.
+        if: failure()
+        run: python3 tools/ci/print_test_failures.py app/build terminal/build shell-runtime/build
       - name: Remove disposable protocol state
         if: always()
         run: |
@@ -133,6 +141,10 @@ jobs:
           script: ./gradlew --no-daemon --dependency-verification strict -Porg.gradle.dependency.verification.console=verbose -PfilexplorerSmoke=true :app:connectedSmokeAndroidTest
       - name: Require executed smoke test
         run: python3 tools/ci/require_tests.py app/build/outputs/androidTest-results/connected MinifiedSmokeTest
+      - name: Print failed test details
+        # Artifact storage may be unavailable; keep failure messages in the log.
+        if: failure()
+        run: python3 tools/ci/print_test_failures.py app/build terminal/build shell-runtime/build
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         continue-on-error: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
