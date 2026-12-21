@@ -81,6 +81,23 @@ If that session cannot confirm the result, reconcile both names.
   LSTAT confirms the destination exists. Only an explicitly replacing save
   uses the POSIX extension.
 - WebDAV file publication uses MOVE with Overwrite F and a strong source ETag.
+  File deletion and the isolated folder DELETE also require a strong ETag.
+  Apache serves a weak `W/` ETag for a resource modified less than one second
+  before the request. When the observed ETag is weak and the modification time
+  is within about two seconds of the server's `Date` (or of the local clock,
+  with a skew tolerance, when there is no `Date`), wait and look again, within
+  a few attempts and a few seconds, cancellably. The re-stat becomes the
+  observation the operation binds to. It is the same version only when type,
+  size, modification time and the validator value are unchanged apart from
+  the `W/` prefix; anything else is a change and the operation stops. A strong
+  ETag is still required afterwards, so weak-only servers remain unsupported.
+  A caller's weak validator matches the strong form only with the same known
+  size and modification time. The publisher's own version checks (expected
+  original and staged file) and the editor's save checks use the same rule.
+  Remaining limit: server modification times are coarse (one second, or two
+  on FAT), so a same-size rewrite made between the first weak look and the
+  re-stat, within that granularity, can be accepted as the same version. A
+  `W/` validator is exactly Apache's signal that it cannot rule this out.
   Use `writeWithReceipt` only on a fresh staging name with If-None-Match star.
   A server may truncate when PUT starts, so cancellation alone cannot protect
   an existing destination. Verify and publish the stage separately.

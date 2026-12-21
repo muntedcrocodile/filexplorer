@@ -97,15 +97,15 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
     internal fun sessionPublisher(base: Location.Remote, session: ProtocolSession): SiblingPublisher {
         val dir = parent(base) ?: throw FsException(FsError.INVALID, "Cannot publish a root")
         return SiblingPublisher(session.capabilities(),
-            stat = { entry(base, session.stat(path(it))) },
+            stat = { entry(base, session.statForPublication(path(it))) },
             open = { session.openInput(path(it), 0) },
             move = { from, name ->
                 val target = child(dir, name)
-                session.publishNoReplace(path(from.location), path(target), from.etag)
+                session.publishNoReplace(path(from.location), path(target), from)
                 target
             },
             remove = { session.deleteBackup(path(it.location), it) },
-            preflight = { session.checkPublish(it.type, it.etag) },
+            preflight = { session.checkPublish(path(it.location), it) },
             validateComponent = session::validateComponent,
             moveChangesValidators = session.moveChangesValidators,
             restore = { backup, name, type -> session.restoreBackup(path(backup), path(child(dir, name)), type) },

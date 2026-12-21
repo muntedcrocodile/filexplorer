@@ -175,9 +175,11 @@ object Documents {
         }
         val size = bytes.size.toLong()
         val hash = TextCodec.sha256(bytes)
-        try {
+        val persisted = try {
             require(draft.location == location)
             journal.drafts.requirePersisted(draft)
+        } catch (e: DraftStore.Changed) {
+            throw FsException(FsError.IO, e.message!!, e)
         } catch (e: Exception) {
             throw FsException(FsError.IO, "Cannot verify the recovery draft. The original is unchanged.", e)
         }
@@ -185,12 +187,12 @@ object Documents {
         if (approved != null && (expected == null || expected.location != location || expected.type != EntryType.FILE)) {
             throw FsException(FsError.UNSUPPORTED, "Cannot safely replace this entry")
         }
-        if (fs.statIfPresent(location)?.version() != expected?.version()) {
+        if (!sameVersion(fs.statIfPresent(location), expected)) {
             throw FsException(FsError.EXISTS, "File changed before save")
         }
         val staged = fs.stage(parent, size, hash, expected?.mode) { it.write(bytes) }
         val backup = try {
-            journal.begin(location, approved, staged, hash, size, draft)
+            journal.begin(location, approved, staged, hash, size, persisted)
         } catch (e: Exception) {
             throw FsException(FsError.IO, "Could not persist the save record. The original is unchanged. Check ${staged.name}.", e)
         }

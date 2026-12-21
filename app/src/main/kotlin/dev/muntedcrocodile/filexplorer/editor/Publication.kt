@@ -7,6 +7,7 @@ import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.sameValidator
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.Remote
@@ -32,11 +33,16 @@ internal fun FileSystem.statIfPresent(location: Location): Entry? = try {
 internal fun Entry.version() = copy(accessed = null, blocks = null, owner = null, group = null,
     synthetic = emptySet(), mimeType = null, targetType = null)
 
+/** Same [version], with ADR-0013's equivalence for a validator that only lost its W/ prefix. */
+internal fun sameVersion(a: Entry?, b: Entry?): Boolean =
+    if (a == null || b == null) a == b
+    else a.version().copy(etag = null) == b.version().copy(etag = null) && sameValidator(a, b)
+
 internal fun FileSystem.matches(entry: Entry, size: Long, hash: String): Boolean {
     if (entry.type != EntryType.FILE || entry.size != null && entry.size != size) return false
-    if (statIfPresent(entry.location)?.version() != entry.version()) return false
+    if (!sameVersion(statIfPresent(entry.location), entry)) return false
     val digest = openInput(entry.location).use { TextCodec.sha256(it, size) }
-    return digest.first == size && digest.second == hash && statIfPresent(entry.location)?.version() == entry.version()
+    return digest.first == size && digest.second == hash && sameVersion(statIfPresent(entry.location), entry)
 }
 
 internal fun FileSystem.stage(

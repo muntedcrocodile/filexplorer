@@ -15,6 +15,7 @@ import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.sameValidator
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ConfirmableCheckpoint
@@ -239,7 +240,7 @@ private fun Entry.matches(observed: Entry, childrenChanged: Boolean = false): Bo
     if (childrenChanged && type == EntryType.DIRECTORY) return true
     return size == now.size && modified == now.modified && changed == now.changed &&
         smbWriteTime == now.smbWriteTime && smbChangeTime == now.smbChangeTime &&
-        etag == now.etag && linkTarget == now.linkTarget && mode == now.mode
+        sameValidator(this, now) && linkTarget == now.linkTarget && mode == now.mode
 }
 
 // A visible copy changes size and timestamps while the backend writes it.
@@ -1325,7 +1326,9 @@ private class TransferRun(
                         }
                     }
                     val result = fs.stat(path)
-                    if (etag != null && result.etag != etag) invalid("Staged file changed")
+                    // A fresh write can list its own validator as W/ for about a second.
+                    if (etag != null && !sameValidator(etag, result.size, result.modified, result.etag, result.size, result.modified))
+                        invalid("Staged file changed")
                     if (result.type != EntryType.FILE || result.name != temp) invalid("Unexpected staging entry")
                     owned = result
                     if ((src.size != null && src.size != copied) || (result.size != null && result.size != copied))

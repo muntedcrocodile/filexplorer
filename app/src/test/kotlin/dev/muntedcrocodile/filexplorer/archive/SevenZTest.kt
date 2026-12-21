@@ -25,8 +25,11 @@ import java.util.Date
 /** Builds hostile or unusual TAR fixtures. */
 object TarFixtures {
     class Builder(private val out: TarArchiveOutputStream) {
-        fun file(name: String, data: ByteArray) {
-            out.putArchiveEntry(TarArchiveEntry(name, true).apply { size = data.size.toLong(); mode = 0x81a4 })
+        fun file(name: String, data: ByteArray, modified: Date? = null) {
+            out.putArchiveEntry(TarArchiveEntry(name, true).apply {
+                size = data.size.toLong(); mode = 0x81a4
+                if (modified != null) modTime = modified
+            })
             out.write(data)
             out.closeArchiveEntry()
         }

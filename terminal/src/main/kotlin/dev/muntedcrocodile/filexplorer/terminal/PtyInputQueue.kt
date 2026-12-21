@@ -5,7 +5,7 @@ package dev.muntedcrocodile.filexplorer.terminal
  * One order for PTY input and managed requests. A replacement goes at the tail,
  * after intervening keystrokes. Refuse a whole new submission on overload.
  */
-internal class PtyInputQueue(private val capacity: Int = 256 * 1024) {
+class PtyInputQueue(private val capacity: Int = 256 * 1024) {
     class Entry(val data: ByteArray, val requestId: Long? = null)
 
     private val lock = Object()
