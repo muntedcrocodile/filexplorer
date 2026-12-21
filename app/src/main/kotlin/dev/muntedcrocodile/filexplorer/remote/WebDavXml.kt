@@ -142,6 +142,7 @@ object WebDavXml {
         private var status: Int? = null
         private var propStatus: Int? = null
         private var hasPropstat = false
+        private var malformedScalar = false
         private var responses = 0
         private var links = 0
         private var collection = false
@@ -151,8 +152,24 @@ object WebDavXml {
             throw SAXException("External entities are forbidden")
         override fun skippedEntity(name: String) = throw SAXException("Unresolved entity")
 
+        private fun insideScalar(): Boolean {
+            if (path.getOrNull(1) != "response") return false
+            return when (path.size) {
+                3 -> path[2] == "href" || path[2] == "status"
+                4 -> path[2] == "propstat" && path[3] == "status"
+                5 -> path[2] == "propstat" && path[3] == "prop" && path[4] in fields && path[4] != "resourcetype"
+                else -> false
+            }
+        }
+
         override fun startElement(uri: String, local: String, q: String, attributes: Attributes) {
             if (path.size >= MAX_DEPTH) throw Limit()
+            // A child would reset the text buffer, leaving a misleading suffix as the value.
+            if (insideScalar()) {
+                require(!mutation) { "Nested element in a WebDAV scalar" }
+                malformedScalar = true
+                complete = false
+            }
             path.add(if (uri == DAV) local else "")
             text.setLength(0)
             when (path.size) {
@@ -163,6 +180,7 @@ object WebDavXml {
                     props.clear()
                     status = null
                     hasPropstat = false
+                    malformedScalar = false
                 }
                 3 -> if (path[2] == "propstat") {
                     group.clear()
@@ -183,6 +201,7 @@ object WebDavXml {
             val name = path.removeAt(path.lastIndex)
             val value = text.toString().trim()
             text.setLength(0)
+            if (malformedScalar) return
             if (path.size == 1 && name == "response") finishResponse()
             if (path.getOrNull(1) != "response") return
             when (path.size) {

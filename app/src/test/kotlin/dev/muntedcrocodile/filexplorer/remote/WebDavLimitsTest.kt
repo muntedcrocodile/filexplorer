@@ -42,6 +42,36 @@ class WebDavLimitsTest {
         }
     }
 
+    @Test fun childElementsInScalarFieldsExcludeMalformedResourcesAndMarkTheListingPartial() {
+        val child = "<x xmlns='urn:other'/>"
+        val bad = listOf(
+            response.replace("<href>", "<href>/wrong$child"),
+            response.replace("<status>", "<status>HTTP/1.1 403 Forbidden$child"),
+        ) + listOf("getetag", "getcontentlength", "getlastmodified", "getcontenttype").map { field ->
+            response.replace("</prop>", "<$field>wrong${child}123</$field></prop>")
+        }
+        for (entry in bad) {
+            val xml = header + entry + response.replace("/x", "/valid") + footer
+            val listing = WebDavXml.listing(xml.byteInputStream(), url)
+            assertFalse(listing.complete)
+            assertEquals("/valid", listing.resources.single().serverPath)
+            assertThrows(IllegalArgumentException::class.java) {
+                WebDavXml.parseMultistatus(xml.byteInputStream(), url, requireComplete = true)
+            }
+        }
+    }
+
+    @Test fun nestedHrefOrStatusCannotConfirmAMutationEvenAfterAValidResult() {
+        val ok = "<response><href>/x</href><status>HTTP/1.1 204 OK</status></response>"
+        for (entry in listOf(ok.replace("<href>", "<href>/wrong<child/>"),
+            ok.replace("<status>", "<status>HTTP/1.1 423 Locked<child/>"))) {
+            val xml = header + ok + entry + footer
+            assertThrows(IllegalArgumentException::class.java) {
+                WebDavXml.parseMutationStatus(xml.byteInputStream(), url)
+            }
+        }
+    }
+
     @Test fun boundedEnumerationReturnsPartialAndStrictConsumersFailClosed() {
         val xml = header + response.repeat(WebDavXml.MAX_ENTRIES + 1) + footer
         val result = WebDavXml.listing(xml.byteInputStream(), url)

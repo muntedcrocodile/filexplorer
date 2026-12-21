@@ -21,7 +21,7 @@ import net.schmizz.sshj.userauth.UserAuthException
 import net.schmizz.sshj.userauth.method.AuthKeyboardInteractive
 import net.schmizz.sshj.userauth.method.AuthNone
 import net.schmizz.sshj.userauth.method.AuthPassword
-import net.schmizz.sshj.userauth.method.PasswordResponseProvider
+import net.schmizz.sshj.userauth.method.ChallengeResponseProvider
 import net.schmizz.sshj.userauth.password.PasswordFinder
 import net.schmizz.sshj.userauth.password.Resource
 import org.bouncycastle.jce.provider.BouncyCastleProvider
@@ -36,7 +36,6 @@ import java.security.PublicKey
 import java.security.Security
 import java.util.Base64
 import java.util.concurrent.TimeoutException
-import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.SocketFactory
 
 /** SSH connection set-up shared by the SFTP backend and the SSH terminal. */
@@ -153,24 +152,49 @@ object Ssh {
     private fun anotherFactor(): Nothing = throw FsException(FsError.AUTH,
         "The server needs another sign-in factor that FileXplorer does not support")
 
+    // Only a hidden, unambiguous password question may receive the saved secret.
+    // In particular, "one-time password" and password-change prompts are different steps.
+    private val passwordPrompt = Regex(
+        """(?:(?:\([^()\s]+\)|\S+'s)\s+)?password(?:\s+for\s+[^\s:]+)?\s*:?""", RegexOption.IGNORE_CASE)
+
+    /** One method attempt. SSHJ calls init again for every round on its reader thread. */
+    internal class PasswordExchange(private val value: String? = null) : ChallengeResponseProvider {
+        @Volatile var submitted = false
+            private set
+        @Volatile var unanswered = false
+            private set
+
+        fun password(): String = checkNotNull(value).also { submitted = true }
+
+        override fun getSubmethods() = emptyList<String>()
+        override fun init(resource: Resource<*>?, name: String, instruction: String) = Unit
+        override fun shouldRetry() = false
+
+        override fun getResponse(prompt: String, echo: Boolean): CharArray {
+            if (!echo && passwordPrompt.matches(prompt.trim())) return password().toCharArray()
+            unanswered = true
+            return CharArray(0)
+        }
+    }
+
     internal interface PasswordAuth {
         val connected: Boolean
         val partial: Boolean
         val allowed: Collection<String>
-        fun authenticate(method: String, secret: () -> String)
+        fun authenticate(method: String, exchange: PasswordExchange)
     }
 
     // SSHJ retains only the last exception in a multi-method auth call. Inspect the
     // reply to each method before trying the next, including the initial method list.
     internal fun passwordLogin(conn: Connection, login: RemoteCredentials, auth: PasswordAuth) {
-        fun attempt(method: String, secret: () -> String): Boolean {
+        fun attempt(method: String, exchange: PasswordExchange): Boolean {
             RemoteCancellation.current?.check()
             try {
-                auth.authenticate(method, secret)
+                auth.authenticate(method, exchange)
                 return true
             } catch (e: IOException) {
                 checkAuthTransport(e, auth.connected)
-                if (auth.partial) anotherFactor()
+                if (auth.partial || exchange.unanswered) anotherFactor()
                 // SSHJ wraps method errors as the cause. Only a plain failure reply
                 // (authenticate returned false) is evidence of server rejection.
                 if (e !is UserAuthException) {
@@ -183,7 +207,7 @@ object Ssh {
 
         // Discover supported methods without sending a password. This distinguishes
         // keyboard-only servers from a change of methods after accepting a factor.
-        if (attempt("none") { error("No password for method discovery") }) {
+        if (attempt("none", PasswordExchange())) {
             throw FsException(FsError.AUTH, "The server did not require a password for this account.")
         }
         val methods = listOf("password", "keyboard-interactive")
@@ -193,9 +217,9 @@ object Ssh {
             var rejected = false
             for (method in methods) {
                 if (method !in auth.allowed) continue
-                val submitted = AtomicBoolean()
-                if (attempt(method) { submitted.set(true); pw }) return
-                if (submitted.get()) {
+                val exchange = PasswordExchange(pw)
+                if (attempt(method, exchange)) return
+                if (exchange.submitted) {
                     if (method !in auth.allowed) anotherFactor()
                     rejected = true
                 }
@@ -242,11 +266,11 @@ object Ssh {
                     override val connected get() = client.isConnected && client.socket?.isClosed == false && client.transport.isRunning
                     override val partial get() = client.userAuth.hadPartialSuccess()
                     override val allowed get() = client.userAuth.allowedMethods
-                    override fun authenticate(method: String, secret: () -> String) {
+                    override fun authenticate(method: String, exchange: PasswordExchange) {
                         val request = when (method) {
                             "none" -> AuthNone()
-                            "password" -> passwordMethod(secret)
-                            "keyboard-interactive" -> AuthKeyboardInteractive(PasswordResponseProvider(finder(secret)))
+                            "password" -> passwordMethod(exchange::password)
+                            "keyboard-interactive" -> AuthKeyboardInteractive(exchange)
                             else -> error("Unknown SSH method")
                         }
                         client.auth(conn.username, request)

@@ -26,15 +26,15 @@ class AuthenticationFailureTest {
 
     private class Methods(
         override var allowed: List<String> = listOf("password", "keyboard-interactive"),
-        val reply: Methods.(String, () -> String) -> Unit,
+        val reply: Methods.(String, Ssh.PasswordExchange) -> Unit,
     ) : Ssh.PasswordAuth {
         override var connected = true
         override var partial = false
         val tried = mutableListOf<String>()
-        override fun authenticate(method: String, secret: () -> String) {
+        override fun authenticate(method: String, exchange: Ssh.PasswordExchange) {
             if (method == "none") throw UserAuthException("methods")
             tried += method
-            reply(method, secret)
+            reply(method, exchange)
         }
     }
 
@@ -51,8 +51,8 @@ class AuthenticationFailureTest {
     }
 
     @Test fun changeRequestStopsSignInWithoutSendingAnUpdateOrForgettingThePassword() {
-        val auth = Methods { _, secret ->
-            val method = Ssh.passwordMethod(secret())
+        val auth = Methods { _, exchange ->
+            val method = Ssh.passwordMethod(exchange.password())
             val change = assertThrows(UserAuthException::class.java) {
                 method.handle(Message.USERAUTH_60, SSHPacket().putString("Password expired").putString("en"))
             }
@@ -66,8 +66,8 @@ class AuthenticationFailureTest {
 
     @Test fun troubleOnEitherMethodPreservesThePasswordAndStopsFallback() {
         for (broken in listOf("password", "keyboard-interactive")) {
-            val auth = Methods { method, secret ->
-                assertEquals("saved", secret())
+            val auth = Methods { method, exchange ->
+                assertEquals("saved", exchange.password())
                 if (method != broken) throw UserAuthException("rejected")
                 throw UserAuthException("failure", SocketTimeoutException())
             }
@@ -80,8 +80,8 @@ class AuthenticationFailureTest {
 
     @Test fun cancellationWhileWaitingForFallbackKeepsThePassword() {
         val scope = RemoteCancellation()
-        val auth = Methods { method, secret ->
-            secret()
+        val auth = Methods { method, exchange ->
+            exchange.password()
             if (method == "keyboard-interactive") scope.cancel()
             throw UserAuthException("interrupted")
         }
@@ -92,8 +92,8 @@ class AuthenticationFailureTest {
 
     @Test fun partialSuccessOrNewlyRequiredFactorStopsBeforeReusingOrForgettingPassword() {
         for (explicit in listOf(true, false)) {
-            val auth = Methods { _, secret ->
-                secret()
+            val auth = Methods { _, exchange ->
+                exchange.password()
                 if (explicit) partial = true else allowed = listOf("keyboard-interactive")
                 throw UserAuthException("additional factor")
             }
@@ -105,10 +105,32 @@ class AuthenticationFailureTest {
         }
     }
 
+    @Test fun mixedKeyboardPromptsNeverInvalidateThePasswordEvenAfterAnEarlierRejection() {
+        for (extra in listOf("Verification code:", "One-time password:", "New password:", "Password:")) {
+            val auth = Methods { method, exchange ->
+                if (method == "password") {
+                    exchange.password()
+                    throw UserAuthException("try keyboard-interactive")
+                }
+                assertArrayEquals("saved".toCharArray(), exchange.getResponse("Password: ", false))
+                assertTrue(exchange.getResponse(extra, extra == "Password:").isEmpty())
+                // The next challenge must not erase the unanswered prompt from the previous round.
+                exchange.init(null, "", "")
+                assertTrue(exchange.unanswered)
+                throw UserAuthException("rejected")
+            }
+            val failure = assertThrows(FsException::class.java) { signIn(auth) }
+            assertEquals(FsError.AUTH, failure.error)
+            assertEquals("The server needs another sign-in factor that FileXplorer does not support", failure.message)
+            assertEquals(listOf("password", "keyboard-interactive"), auth.tried)
+            assertEquals("saved", store.secrets(conn.id).password)
+        }
+    }
+
     @Test fun keyboardOnlyRejectionRequiresAnActualPasswordChallenge() {
         for (challenge in listOf(false, true)) {
-            val auth = Methods(listOf("keyboard-interactive")) { _, secret ->
-                if (challenge) secret()
+            val auth = Methods(listOf("keyboard-interactive")) { _, exchange ->
+                if (challenge) assertArrayEquals("saved".toCharArray(), exchange.getResponse("Password for user: ", false))
                 throw UserAuthException("rejected")
             }
             assertEquals(FsError.AUTH, assertThrows(FsException::class.java) { signIn(auth) }.error)
@@ -118,8 +140,8 @@ class AuthenticationFailureTest {
     }
 
     @Test fun successfulFallbackKeepsThePassword() {
-        val auth = Methods { method, secret ->
-            assertEquals("saved", secret())
+        val auth = Methods { method, exchange ->
+            assertEquals("saved", exchange.password())
             if (method == "password") throw UserAuthException("rejected")
         }
         signIn(auth)
