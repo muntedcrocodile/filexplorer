@@ -124,29 +124,42 @@ class JobQueueTest {
 
     @Test fun confirmablePauseNeedsAnExplicitResumeEvenAfterRestart() = runBlocking {
         withTimeout(30000) {
-            val prompt = "Folder f can't be confirmed on this server. Resume uses the folder now at this path."
+            fun prompt(name: String) = "Folder $name can't be confirmed on this server. Resume uses the folder now at this path."
             val seen = ConcurrentLinkedQueue<String>()
+            // Needs "a" and "b" confirmed, but each pause names only one of them.
             val worker: suspend (JobContext) -> Unit = { ctx ->
-                val flag = ctx.state.opt(RESUME_CONFIRMATION)
-                seen.add(flag?.toString() ?: "none")
-                if (flag != "given") throw FsException(FsError.INVALID, prompt, ConfirmableCheckpoint(prompt))
+                val given = ctx.state.optJSONObject(RESUME_CONFIRMATION)?.optJSONArray("given")
+                val confirmed = (0 until (given?.length() ?: 0)).map { given!!.getString(it) }
+                seen.add(confirmed.joinToString(",").ifEmpty { "none" })
+                val missing = listOf("a", "b").firstOrNull { it !in confirmed }
+                if (missing != null) throw FsException(FsError.INVALID, prompt(missing),
+                    ConfirmableCheckpoint(prompt(missing), requested = listOf(missing), given = confirmed))
                 ctx.state.remove(RESUME_CONFIRMATION)
                 ctx.saveState(listOf(RESUME_CONFIRMATION))
             }
             val q = queue(runJob = worker)
             val id = q.submit()
             starts.receive().promoted()
-            assertEquals(prompt, q.await(id, JobStatus.PAUSED).current)
+            assertEquals(prompt("a"), q.await(id, JobStatus.PAUSED).current)
             stops.receive()
-            assertEquals("requested", disk(id).state.opt(RESUME_CONFIRMATION))
+            val record = disk(id).state.getJSONObject(RESUME_CONFIRMATION)
+            assertEquals("[\"a\"]", record.getJSONArray("requested").toString())
+            assertEquals("[]", record.getJSONArray("given").toString())
             // Without a Resume nothing runs, including after a restart.
             val restarted = queue(runJob = worker)
-            assertEquals(prompt, restarted.await(id, JobStatus.PAUSED).current)
+            assertEquals(prompt("a"), restarted.await(id, JobStatus.PAUSED).current)
             assertEquals(listOf("none"), seen.toList())
             restarted.resume(id)
             starts.receive().promoted()
+            assertEquals(prompt("b"), restarted.jobs.first { list ->
+                list.any { it.id == id && it.status == JobStatus.PAUSED && it.current == prompt("b") }
+            }.single { it.id == id }.current)
+            stops.receive()
+            assertEquals(listOf("none", "a"), seen.toList())
+            restarted.resume(id)
+            starts.receive().promoted()
             restarted.await(id, JobStatus.COMPLETED)
-            assertEquals(listOf("none", "given"), seen.toList())
+            assertEquals(listOf("none", "a", "a,b"), seen.toList())
             assertFalse(disk(id).state.has(RESUME_CONFIRMATION))
         }
     }

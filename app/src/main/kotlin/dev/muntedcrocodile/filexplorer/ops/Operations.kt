@@ -556,10 +556,11 @@ object TransferJob : JobKind {
             state.put("outcomes", JSONObject())
             ctx.saveState()
         }
-        // One-shot: "given" is set only by the user's Resume after a confirmable pause.
+        // One-shot: folders are "given" only by the user's Resume after a confirmable pause.
         val flagged = state.has(RESUME_CONFIRMATION)
-        val confirmed = state.remove(RESUME_CONFIRMATION) == "given"
+        val confirmation = state.remove(RESUME_CONFIRMATION)
         val items = (state.optJSONArray("plan") ?: damaged()).checkedPlan(sources)
+        val confirmed = (confirmation as? JSONObject)?.confirmedFolders(items.size).orEmpty()
         val destination = state.validateTransfer(items, dest, spec.getBoolean("move"), ctx.previousResults)
         val rebound = if (replay) items.validateLiveFolders(ctx, destination, targetFs, spec.getBoolean("move"), confirmed)
             else emptyList()
@@ -672,26 +673,50 @@ private fun Entry.checkSavedFolder(fs: FileSystem) {
 // replaced at the same path from the one this job created or merged into.
 private fun Entry.hasFolderIdentity() = inode != null || location is Location.Document
 
-private fun uncertainFolder(name: String): Nothing {
-    val prompt = "Folder $name can't be confirmed on this server. Resume uses the folder now at this path."
-    throw FsException(FsError.INVALID, prompt, ConfirmableCheckpoint(prompt))
+private const val NAMED_FOLDERS = 5
+
+// Name exactly what Resume will accept. Unnamed folders pause again with their own prompt.
+private fun uncertainFolders(names: List<String>): String {
+    val shown = names.take(NAMED_FOLDERS)
+    if (names.size == 1) return "Folder ${shown[0]} can't be confirmed on this server. Resume uses the folder now at this path."
+    val more = names.size - shown.size
+    val list = if (more > 0) shown.joinToString(", ") + " and $more more"
+        else shown.dropLast(1).joinToString(", ") + " and " + shown.last()
+    val scope = if (more > 0) "the ${shown.size} named folders" else "these folders"
+    return "Folders $list can't be confirmed on this server. Resume uses $scope as they are now at these paths."
+}
+
+/** Destination path of a planned folder relative to the destination root, as the user sees it. */
+private fun Item.destinationPath(state: JSONObject): String {
+    val name = state.optJSONObject("item$key")?.optString("name")?.ifEmpty { null } ?: source.name
+    return parent?.let { it.destinationPath(state) + "/" + name } ?: name
+}
+
+/** Plan keys the user confirmed by Resume. Only the queue moves keys from "requested" to "given". */
+private fun JSONObject.confirmedFolders(size: Int): Set<String> = decode {
+    val given = optJSONArray("given") ?: return@decode emptySet()
+    (0 until given.length()).mapTo(LinkedHashSet()) { i ->
+        (given.opt(i) as? String ?: damaged()).also { it.planIndex(size) }
+    }
 }
 
 // A saved folder choice anchors an entire branch. Resolve all such choices
 // before any root can mutate storage, including roots earlier in plan order.
 // The destination root is the path the user chose and publication into it never
 // overwrites. A folder chosen during the job that still anchors work needs a
-// positive identity, or the job pauses as recovery uncertain. The user's Resume
-// after that pause ([confirmed]) re-binds each such folder to its current
+// positive identity, or the job pauses as recovery uncertain and names those
+// folders. The user's Resume confirms exactly the named folders ([confirmed]).
+// Only when every such folder is confirmed are they re-bound to their current
 // observation for this run. Publication still refuses occupied names, and source
 // removal still requires verified publication, so a replaced folder can at worst
 // receive new uniquely named entries. Returns the receipts that were re-bound.
 private suspend fun List<Item>.validateLiveFolders(
-    ctx: JobContext, destination: Entry, fs: FileSystem, move: Boolean, confirmed: Boolean,
+    ctx: JobContext, destination: Entry, fs: FileSystem, move: Boolean, confirmed: Set<String>,
 ): List<List<String>> {
-    val rebound = ArrayList<List<String>>()
     destination.checkSavedFolder(fs)
     val outcomes = ctx.state.optJSONObject("outcomes")
+    val accepted = ArrayList<Pair<Item, Entry>>()
+    val unconfirmed = ArrayList<Item>()
     for (item in this) {
         if (item.source.type != EntryType.DIRECTORY) continue
         val receipt = ctx.state.optJSONObject("item${item.key}") ?: continue
@@ -703,7 +728,18 @@ private suspend fun List<Item>.validateLiveFolders(
         val pending = outcomes?.has(item.key) != true ||
             (move && receipt.optString("phase") !in setOf("deleted", "retained"))
         if (!pending || saved.hasFolderIdentity()) continue
-        if (!confirmed) uncertainFolder(saved.name)
+        if (item.key in confirmed) accepted.add(item to saved) else unconfirmed.add(item)
+    }
+    if (unconfirmed.isNotEmpty()) {
+        val prompt = uncertainFolders(unconfirmed.map { it.destinationPath(ctx.state) })
+        // Keep earlier confirmations so prompts capped at NAMED_FOLDERS still make progress.
+        throw FsException(FsError.INVALID, prompt, ConfirmableCheckpoint(prompt,
+            requested = unconfirmed.take(NAMED_FOLDERS).map { it.key },
+            given = accepted.map { it.first.key }))
+    }
+    val rebound = ArrayList<List<String>>()
+    for ((item, saved) in accepted) {
+        val receipt = ctx.state.getJSONObject("item${item.key}")
         val current = fs.stat(saved.location)
         if (current.type != EntryType.DIRECTORY) damaged()
         for (key in listOf("final", "replace")) {

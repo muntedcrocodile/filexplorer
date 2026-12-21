@@ -62,10 +62,11 @@ class OperationJournalTest {
 
     private fun interrupt(
         kind: String, spec: JSONObject, phase: String? = null, before: Boolean = false,
-        worker: FakeJobContext = FakeJobContext(), execute: suspend (JobContext) -> Unit,
+        worker: FakeJobContext = FakeJobContext(), commits: Int = 1, execute: suspend (JobContext) -> Unit,
     ): FakeJobContext {
         val record = JobRecord(JobSnapshot(UUID.randomUUID().toString(), kind, "Test", JobStatus.RUNNING), spec)
         journal.write(record)
+        var committed = 0
         val first = object : JobContext by worker {
             override fun saveState() {
                 record.stage(state)
@@ -81,7 +82,7 @@ class OperationJournalTest {
             override fun commit(result: ItemResult, vararg paths: List<String>) {
                 record.stage(state, paths, result)
                 journal.write(record)
-                throw CancellationException()
+                if (++committed >= commits) throw CancellationException()
             }
         }
         assertThrows(CancellationException::class.java) { runBlocking { execute(first) } }
@@ -301,13 +302,14 @@ class OperationJournalTest {
             val cause = failure.cause as dev.muntedcrocodile.filexplorer.jobs.ConfirmableCheckpoint
             assertEquals("Folder source (1) can't be confirmed on this server. Resume uses the folder now at this path.",
                 cause.prompt)
+            assertEquals(listOf("0"), cause.requested)
             assertTrue(Files.exists(other))
             assertFalse(Files.exists(dest.resolve("other")))
             assertEquals(emptyList<String>(), Files.list(chosen).use { it.toList() }.map { it.fileName.toString() })
             assertEquals(1, next.results.size)
         }
         // Resume confirms once: the job continues with the folder now at that path.
-        next.state.put(RESUME_CONFIRMATION, "given")
+        next.state.put(RESUME_CONFIRMATION, given("0"))
         runBlocking { TransferJob.run(spec, next) }
         assertFalse(next.state.has(RESUME_CONFIRMATION))
         assertEquals("later", Files.readString(dest.resolve("other")))
@@ -316,6 +318,47 @@ class OperationJournalTest {
         assertTrue(next.results.none { it.outcome == ItemOutcome.FAILED })
         val rebound = next.state.getJSONObject("item0").getJSONObject("final")
         assertEquals(dav.stat(dav.at(chosen)).etag, rebound.getString("etag"))
+    }
+
+    private fun given(vararg keys: String) = JSONObject().put("given", JSONArray(keys.toList()))
+
+    @Test fun confirmingOneNamedFolderNeverAcceptsAnotherRootsSwappedFolder() {
+        val dav = PathAddressedFs().also { FileSystems.register(it) }
+        val second = Files.createDirectory(root.resolve("second"))
+        Files.writeString(second.resolve("file"), "second")
+        Files.createDirectory(dest.resolve("source"))
+        Files.createDirectory(dest.resolve("second"))
+        val other = Files.writeString(root.resolve("other"), "later")
+        // Plan keys: 0 source, 1 source/file, 2 second, 3 second/file, 4 other.
+        val spec = move(source, second, other).put("move", false).put("dest", dav.at(dest).toJson())
+        val worker = FakeJobContext { _, _ -> ConflictDecision(ConflictChoice.KEEP_BOTH) }
+        val next = interrupt(TransferJob.kind, spec, worker = worker, commits = 2) { TransferJob.run(spec, it) }
+        for (name in listOf("source (1)", "second (1)")) {
+            val chosen = dest.resolve(name)
+            Files.move(chosen, dest.resolve("old $name"))
+            Files.createDirectory(chosen)
+        }
+        fun pause(): dev.muntedcrocodile.filexplorer.jobs.ConfirmableCheckpoint {
+            val failure = assertThrows(FsException::class.java) { runBlocking { TransferJob.run(spec, next) } }
+            assertFalse(Files.exists(dest.resolve("other")))
+            return failure.cause as dev.muntedcrocodile.filexplorer.jobs.ConfirmableCheckpoint
+        }
+        val both = pause()
+        assertEquals("Folders source (1) and second (1) can't be confirmed on this server. " +
+            "Resume uses these folders as they are now at these paths.", both.prompt)
+        assertEquals(listOf("0", "2"), both.requested)
+        // A confirmation that named only the first root's folder leaves the second unconfirmed.
+        next.state.put(RESUME_CONFIRMATION, given("0"))
+        val rest = pause()
+        assertEquals("Folder second (1) can't be confirmed on this server. Resume uses the folder now at this path.",
+            rest.prompt)
+        assertEquals(listOf("2"), rest.requested)
+        assertEquals(listOf("0"), rest.given)
+        assertEquals(emptyList<String>(), Files.list(dest.resolve("second (1)")).use { it.toList() })
+        next.state.put(RESUME_CONFIRMATION, given("0", "2"))
+        runBlocking { TransferJob.run(spec, next) }
+        assertEquals("later", Files.readString(dest.resolve("other")))
+        assertEquals("second", Files.readString(dest.resolve("old second (1)/file")))
     }
 
     @Test fun interruptedNativeDirectoryMoveCannotCarryNewDescendants() {

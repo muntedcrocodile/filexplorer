@@ -232,10 +232,13 @@ folder: a device and inode, an SMB file index or a SAF document ID. WebDAV
 and SFTP address folders by path alone. If a folder created or merged into
 during the job still anchors work, recovery on those backends pauses as
 recovery uncertain because a folder replaced at the same path looks the same.
-The pause says “Folder <name> can't be confirmed on this server. Resume uses
-the folder now at this path.” The queue journals the request with the pause.
-Only the user's Resume turns it into a one-shot confirmation. The worker then
-re-binds each such folder to its current observation and continues.
+The pause names every such folder by its path below the destination, up to
+five and then “and N more”, for example “Folder <name> can't be confirmed on
+this server. Resume uses the folder now at this path.” The queue journals the
+named folders with the pause. Only the user's Resume confirms them, and only
+those. An unnamed folder pauses again with its own prompt, and earlier
+confirmations carry over until the job proceeds. When every such folder is
+confirmed the worker re-binds each to its current observation and continues.
 Publication still refuses occupied names and source removal still requires
 verified publication, so a replaced folder can at worst receive new, uniquely
 named entries and no data is lost. The confirmation is consumed by that run.
