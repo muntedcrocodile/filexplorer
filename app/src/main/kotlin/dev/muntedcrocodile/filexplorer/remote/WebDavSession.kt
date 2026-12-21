@@ -500,9 +500,9 @@ class WebDavSession internal constructor(
             deleteBackup(path, etag)
             return
         }
-        if (type != EntryType.DIRECTORY || strongEtag(etag) == null)
-            throw FsException(FsError.UNSUPPORTED, "Cannot protect deletion without a strong ETag")
-        // The exclusive MOVE which isolates this collection uses the verified validator.
+        if (type != EntryType.DIRECTORY) throw FsException(FsError.UNSUPPORTED, "Expected a collection")
+        // Explicit folder deletion relies on the two complete listings and exclusive MOVE.
+        // Send the verified validator as an additional condition when it is strong.
         if (isolationName == null) throw FsException(FsError.INVALID, "Missing journalled isolation name")
         deleteCollection(RemoteStat(path, RemotePaths.name(path), type, etag = etag), isolationName)
     }
@@ -558,10 +558,7 @@ class WebDavSession internal constructor(
         try {
             val self = requireEmptyCollection(hidden, path)
             val req = Request.Builder().url(url(hidden, collection = true)).header("Depth", "infinity")
-            self.etag?.let { value ->
-                val tag = strongEtag(value) ?: throw FsException(FsError.UNSUPPORTED, "Cannot validate the moved folder")
-                req.condition(tag)
-            }
+            strongEtag(self.etag)?.let { req.condition(it) }
             call(req.delete().build(), hidden) { checkMutation(it, hidden) }
         } catch (failure: Throwable) {
             try {

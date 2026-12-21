@@ -102,7 +102,10 @@ If that session cannot confirm the result, reconcile both names.
   `.<truncated-original>.<short-hash>.filexplorer-delete-<UUID>` within
   255 encoded bytes. Repeat the complete emptiness
   check at that name. DELETE only that sibling, conditioned on the
-  returned ETag when available. On failure try to MOVE it back with Overwrite F.
+  returned ETag when it is strong. An explicit collection delete can proceed
+  without a strong ETag after both checks and an exclusive isolation MOVE.
+  File deletion still requires a strong ETag. On failure try to MOVE the
+  collection back with Overwrite F.
   Report the hidden name if restoration fails or the first move is ambiguous.
 
 ## Consequences
@@ -134,6 +137,18 @@ and verification. The move can change its validators, so this write can go
 undetected. The later writer supersedes both versions just as it would after
 the replacement completes. Backup cleanup follows the same rule in either case.
 
+Two SFTP profiles with the same trusted host-key fingerprint, username
+and normalised path identify an alias even when their host or port differs.
+SMB and WebDAV profiles can reach the same server through different DNS
+names or IP addresses. The alias check cannot reliably detect those cases.
+
+SAF and SFTP delete by path or document ID. A concurrent writer can replace
+an entry between the final observation and deletion. SFTP can also miss
+a replacement made during suspension if its metadata matches. On SMB, the
+job checks the file index, type, size, timestamps and link count on the
+opened deletion handle before setting delete disposition. A missing file
+index or a changed version keeps the source.
+
 ADR 0012 removed ADR 0009's separate observed-path mode. SFTP checks the path
 before opening and checks the resulting handle before payload I/O or truncation.
 A raced FIFO can block OPEN before the handle check. The user can cancel the job,
@@ -152,8 +167,10 @@ A hidden name is not an access control mechanism.
 
 A copy-based move reads back the published file and checks the source against
 the saved plan before removal. On local destinations, including moves across
-volumes, the worker also syncs the file and its containing directory. Sync
-failure keeps the source. On SAF and remote destinations the provider or
+volumes, the worker also syncs the file and its containing directory. It
+syncs the parent of each newly created directory in order from the existing
+destination down, before processing children. Recovery repeats that check.
+A sync failure keeps the affected sources. On SAF and remote destinations the provider or
 server acknowledgement is the available evidence. It does not guarantee that
 the other device has flushed its storage. WebDAV file deletion carries the
 verified source ETag through to the conditional request. A later observation
@@ -161,10 +178,25 @@ cannot authorize removal of a newer version.
 
 Each transfer records a fresh stage name before creation or conditional PUT,
 and the backup name before replacement. Recovery checks all three names.
+A remote write without a confirmed outcome can still become visible after
+a missing lookup. Keep and report its recorded stage name without retrying.
+
+Each WebDAV backup name embeds a fresh random UUID recorded for that job
+and item before MOVE. The exact journalled name provides ownership evidence
+across a MOVE that changes the ETag. Recovery checks the original's type
+and size and the backup's current validator before an exclusive restore.
+If confirmation fails the job reports both names. A writer that knows and
+reuses the private name can still interfere with recovery.
 When the original is confirmed at its backup name and the destination is
 empty, an exclusive move restores it. An ambiguous stage is left recorded for
 inspection. A legacy result without source observations never authorizes
 deletion.
+
+Before mutation the worker checks that indexed DONE outcomes have durable
+results and that delete results agree with the confirmed plan in reverse
+order. An inconsistent checkpoint pauses the job as recovery uncertain.
+For SAF it verifies planned child membership against a complete parent
+listing. A tree grant alone cannot confirm membership in a specific folder.
 
 For SAF the worker indexes one complete listing per parent and adds its own
 creations. A miss still requires createDocument to return a distinct ID and

@@ -5,6 +5,7 @@ import com.hierynomus.msdtyp.AccessMask
 import com.hierynomus.msdtyp.FileTime
 import com.hierynomus.mserref.NtStatus
 import com.hierynomus.msfscc.FileAttributes
+import com.hierynomus.msfscc.fileinformation.FileAllInformation
 import com.hierynomus.msfscc.fileinformation.FileBasicInformation
 import com.hierynomus.mssmb2.SMB2CreateDisposition
 import com.hierynomus.mssmb2.SMB2CreateOptions
@@ -20,6 +21,7 @@ import com.hierynomus.smbj.session.Session
 import com.hierynomus.smbj.share.DiskShare
 import com.hierynomus.smbj.share.File as SmbFile
 import dev.muntedcrocodile.filexplorer.fs.Capabilities
+import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
@@ -156,7 +158,7 @@ class SmbSession private constructor(
             val dir = isDir(it.fileAttributes)
             RemoteStat(
                 path = RemotePaths.join(path, it.fileName), name = it.fileName,
-                type = smbType(it.fileAttributes, dir),
+                type = smbType(it.fileAttributes, dir), inode = smbIndex(it.fileId),
                 size = if (dir) null else it.endOfFile,
                 modified = millis(it.lastWriteTime), accessed = millis(it.lastAccessTime), changed = millis(it.changeTime),
             )
@@ -167,10 +169,15 @@ class SmbSession private constructor(
         val info = share.open(smbPath(path), EnumSet.of(AccessMask.FILE_READ_ATTRIBUTES), null,
             SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN, EnumSet.of(SMB2CreateOptions.FILE_OPEN_REPARSE_POINT))
             .use { it.fileInformation }
+        observation(path, info)
+    }
+
+    private fun observation(path: String, info: FileAllInformation): RemoteStat {
         val dir = info.standardInformation.isDirectory
-        RemoteStat(
+        return RemoteStat(
             path = path, name = if (path == "/") "/" else RemotePaths.name(path),
             type = smbType(info.basicInformation.fileAttributes, dir),
+            inode = smbIndex(info.internalInformation.indexNumber),
             size = if (dir) null else info.standardInformation.endOfFile,
             modified = millis(info.basicInformation.lastWriteTime), accessed = millis(info.basicInformation.lastAccessTime),
             changed = millis(info.basicInformation.changeTime), links = info.standardInformation.numberOfLinks,
@@ -236,16 +243,16 @@ class SmbSession private constructor(
         openFile(path, EnumSet.of(AccessMask.GENERIC_WRITE), SMB2CreateDisposition.FILE_CREATE).close()
     }
 
-    override fun delete(path: String) = run(path) {
+    override fun delete(path: String) = deleteObserved(path, null)
+
+    internal fun deleteObserved(path: String, expected: Entry?) = run(path) {
         if (path == "/") throw FsException(FsError.INVALID, "The share's root folder cannot be deleted")
         deleteSmbEntry(
             open = { access, options ->
-                share.open(smbPath(path), access, null, SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN, options)
+                val sharing = if (expected == null) SMB2ShareAccess.ALL else EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ)
+                share.open(smbPath(path), access, null, sharing, SMB2CreateDisposition.FILE_OPEN, options)
             },
-            type = { handle ->
-                val info = handle.fileInformation
-                smbType(info.basicInformation.fileAttributes, info.standardInformation.isDirectory)
-            },
+            type = { handle -> checkedSmbDeleteType(expected, observation(path, handle.fileInformation)) },
             markDeleted = { it.deleteOnClose() },
         )
     }
@@ -339,6 +346,20 @@ internal fun validateSmbName(name: String) {
         reservedDevice.matches(name.substringBefore('.').trimEnd(' '))) {
         throw FsException(FsError.INVALID, "Invalid Windows file name")
     }
+}
+
+private fun smbIndex(value: Long) = value.takeUnless { it == 0L || it == -1L }
+
+/** Compare the observation with the opened handle before setting delete disposition.
+ * Access time can change from the job's own reads. */
+internal fun checkedSmbDeleteType(expected: Entry?, actual: RemoteStat): EntryType {
+    if (expected != null && (expected.inode == null || expected.inode != actual.inode ||
+            expected.name != actual.name || expected.type != actual.type || expected.size != actual.size ||
+            expected.modified != actual.modified || expected.changed != actual.changed || expected.links != actual.links ||
+            (actual.type == EntryType.FILE && (actual.size == null || actual.modified == null)))) {
+        throw FsException(FsError.INVALID, "Cannot confirm the SMB version of ${expected.name}. Source kept.")
+    }
+    return actual.type
 }
 
 internal fun <T : AutoCloseable> deleteSmbEntry(

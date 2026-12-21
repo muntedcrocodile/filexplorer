@@ -63,6 +63,44 @@ class OperationSafetyTest {
         assertEquals("source", Files.readString(file))
     }
 
+    @Test fun failedNestedDirectorySyncKeepsEveryDescendantSource() {
+        val nested = Files.createDirectories(source.resolve("nested"))
+        val deep = Files.createDirectory(nested.resolve("deep"))
+        val first = Files.writeString(nested.resolve("first"), "a")
+        val second = Files.writeString(deep.resolve("second"), "b")
+        val synced = mutableListOf<Location>()
+        runBlocking {
+            TransferJob.runWithSync(transfer(source), job) { target, parent ->
+                if (target.isDirectory) synced.add(parent)
+                if (target.name == "nested") throw FsException(FsError.IO, "directory sync failed")
+            }
+        }
+        assertEquals(listOf(dest.loc(), dest.resolve("source").loc()), synced)
+        assertEquals("a", Files.readString(first))
+        assertEquals("b", Files.readString(second))
+        assertTrue(job.results.any { it.name == "source/nested" && it.outcome == ItemOutcome.FAILED })
+    }
+
+    @Test fun destinationLinkSwapAtFinalReceiptKeepsTheSource() {
+        val link = Files.createSymbolicLink(source.resolve("link"), Path.of("file"))
+        val published = dest.resolve("link")
+        var reads = 0
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun stat(location: Location): Entry {
+                if (location == published.loc() && job.state.optJSONObject("item0")?.optString("phase") == "published" &&
+                    ++reads == 2) {
+                    Files.move(published, dest.resolve("verified"))
+                    Files.createSymbolicLink(published, Path.of("other"))
+                }
+                return super.stat(location)
+            }
+        })
+        runBlocking { TransferJob.run(transfer(link), job) }
+        assertEquals(Path.of("other"), Files.readSymbolicLink(published))
+        assertEquals(Path.of("file"), Files.readSymbolicLink(link))
+        assertEquals(ItemOutcome.FAILED, job.results.single().outcome)
+    }
+
     @Test fun sourceEditedAfterCopyWithSameSizeAndMtimeIsKept() {
         val spec = transfer(file)
         val original = Files.getLastModifiedTime(file)

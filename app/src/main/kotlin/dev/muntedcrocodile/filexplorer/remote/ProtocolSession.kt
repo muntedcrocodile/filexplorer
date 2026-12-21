@@ -28,6 +28,8 @@ data class RemoteStat(
     val targetType: EntryType? = null,
     val etag: String? = null,
     val mimeType: String? = null,
+    /** SMB file index, scoped to the connected volume. */
+    val inode: Long? = null,
 )
 
 /**

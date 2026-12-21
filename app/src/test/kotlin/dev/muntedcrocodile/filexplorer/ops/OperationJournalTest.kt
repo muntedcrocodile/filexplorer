@@ -216,6 +216,51 @@ class OperationJournalTest {
     private fun move(vararg inputs: java.nio.file.Path) = JSONObject().put("sources", JSONArray(inputs.map { it.loc().toJson() }))
         .put("dest", dest.loc().toJson()).put("move", true)
 
+    @Test fun doneOutcomeWithoutItsDurableResultStopsSourceDeletion() {
+        val spec = move(file)
+        val recovered = interrupt(TransferJob.kind, spec) { TransferJob.run(spec, it) }
+        recovered.results.clear()
+        val failure = assertThrows(FsException::class.java) { runBlocking { TransferJob.run(spec, recovered) } }
+        assertEquals(FsError.INVALID, failure.error)
+        assertTrue(Files.exists(file))
+    }
+
+    @Test fun deleteResultAndOutcomeMustAgreeBeforeTheNextRemoval() {
+        val spec = runBlocking { Operations.prepareDelete(listOf(fs.stat(source.loc()))) }
+        val recovered = interrupt(DeleteJob.kind, spec) { DeleteJob.run(spec, it) }
+        for (history in listOf(emptyList(), listOf(ItemResult("source/file", ItemOutcome.SKIPPED)),
+                listOf(ItemResult("different", ItemOutcome.DONE)))) {
+            recovered.results.clear()
+            recovered.results.addAll(history)
+            val failure = assertThrows(FsException::class.java) { runBlocking { DeleteJob.run(spec, recovered) } }
+            assertEquals(FsError.INVALID, failure.error)
+            assertTrue(Files.isDirectory(source))
+        }
+    }
+
+    @Test fun unacknowledgedRemoteWriteKeepsItsRecordedNameEvenWhenMissing() {
+        val remote = Location.Remote(UUID.randomUUID().toString(), "/target")
+        FileSystems.register(object : FileSystem by JavaIoFileSystem {
+            override fun handles(location: Location) =
+                location is Location.Remote && location.connectionId == remote.connectionId
+            override fun capabilities(location: Location) = Capabilities(write = true, publishNoReplace = true)
+            override fun child(dir: Location, name: String) = remote.copy(path = "/target/$name")
+            override fun stat(location: Location): Entry {
+                if (location == remote) return Entry(remote, "target", EntryType.DIRECTORY)
+                throw FsException(FsError.NOT_FOUND, "not visible")
+            }
+            override fun createFile(dir: Location, name: String): Location = error("Replayed a remote write")
+        })
+        val spec = move(file).put("dest", remote.toJson())
+        val next = interrupt(TransferJob.kind, spec, phase = "writing") { TransferJob.run(spec, it) }
+        val original = next.state.getJSONObject("item0").getString("stageName")
+        runBlocking { TransferJob.run(spec, next) }
+        assertTrue(Files.exists(file))
+        assertEquals(original, next.state.getJSONObject("item0").getString("stageName"))
+        assertEquals(ItemOutcome.FAILED, next.results.single().outcome)
+        assertTrue(next.results.single().message!!.contains(original))
+    }
+
     @Test fun plannedDoneResultWithoutAnOutcomeVetoesReplayBeforeAnyWrite() {
         val spec = move(file)
         interrupt(TransferJob.kind, spec, phase = "writing", before = true) { TransferJob.run(spec, it) }
@@ -384,6 +429,31 @@ class OperationJournalTest {
         assertEquals("old", Files.readString(target))
         assertTrue(Files.exists(file))
         assertTrue(next.results.single().message!!.contains("Restored"))
+    }
+
+    @Test fun replacedBackupIsKeptAndBothNamesAreReported() {
+        val target = Files.writeString(dest.resolve("file"), "old")
+        val spec = move(file)
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun replaceRecoverably(
+                staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
+                verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
+            ): Location {
+                Files.move(target, dest.resolve(backupName))
+                throw CancellationException()
+            }
+        })
+        val next = interrupt(TransferJob.kind, spec) { TransferJob.run(spec, it) }
+        val name = next.state.getJSONObject("item0").getString("backup")
+        val backup = dest.resolve(name)
+        Files.move(backup, dest.resolve("original"))
+        Files.writeString(backup, "new")
+        runBlocking { TransferJob.run(spec, next) }
+        assertEquals("new", Files.readString(backup))
+        assertFalse(Files.exists(target))
+        assertTrue(Files.exists(file))
+        val message = next.results.single().message!!
+        assertTrue(message.contains(name) && message.contains("file"))
     }
 
     private fun keepBoth(before: Boolean) {

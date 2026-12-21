@@ -104,6 +104,9 @@ interface JobContext {
     val recovered: Boolean
 }
 
+/** Cause of an INVALID filesystem error when a worker cannot trust a saved checkpoint. */
+internal class InvalidCheckpoint : Exception()
+
 /** A kind of job. [run] must be restartable from [JobContext.state]. */
 interface JobKind {
     val kind: String
@@ -419,6 +422,11 @@ internal class JobQueue(
                 if (task.removed) tasks.remove(task.snapshot.id)
                 if (task.interrupted || task.snapshot.status.finished) {
                     task.interrupted = false
+                } else if (cause is FsException && cause.cause is InvalidCheckpoint) {
+                    task.runnable.value = false
+                    task.resumeFromCheckpoint = true
+                    commit(task, task.snapshot.copy(status = JobStatus.PAUSED, recovered = false,
+                        current = "Recovery uncertain. Check completed work before choosing Resume."))
                 } else if (cause is CancellationException) {
                     finish(task, JobStatus.CANCELLED, "Cancelled. Completed items were kept.")
                 } else if (cause != null) {

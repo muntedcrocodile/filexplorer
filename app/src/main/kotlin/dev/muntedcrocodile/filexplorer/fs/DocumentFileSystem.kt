@@ -26,6 +26,11 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
 
     private fun doc(location: Location) = location as Location.Document
 
+    internal fun contains(parent: Location.Document, child: Location.Document): Boolean =
+        parent.treeUri == child.treeUri && guard(parent) {
+            DocumentsContract.isChildDocument(resolver, parent.documentUri(), child.documentUri())
+        }
+
     private val columns = arrayOf(
         Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
         Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED, Document.COLUMN_FLAGS,

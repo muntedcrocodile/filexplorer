@@ -36,7 +36,7 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
         location = at(base, s.path), name = if (s.path == "/") base.name else s.name, type = s.type,
         size = s.size, modified = s.modified, mode = s.mode, links = s.links, uid = s.uid, gid = s.gid,
         linkTarget = s.linkTarget, targetType = s.targetType, accessed = s.accessed, changed = s.changed,
-        mimeType = s.mimeType, etag = s.etag,
+        mimeType = s.mimeType, etag = s.etag, inode = s.inode,
     )
 
     override fun list(dir: Location): Listing {
@@ -173,6 +173,8 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
             val path = path(r)
             if (session is WebDavSession) {
                 session.deleteObserved(path, expected.type, expected.etag)
+            } else if (session is SmbSession) {
+                session.deleteObserved(path, expected)
             } else {
                 val now = entry(r, session.stat(path))
                 if (now.copy(accessed = expected.accessed) != expected || expected.etag != null ||

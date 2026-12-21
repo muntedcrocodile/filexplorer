@@ -4,6 +4,8 @@ package dev.muntedcrocodile.filexplorer.jobs
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
@@ -88,6 +90,22 @@ class JobQueueTest {
         jobs.first { list -> list.any { it.id == id && it.status == status } }.single { it.id == id }
 
     private fun disk(id: String) = JobRecord.decode(File(temp.root, "$id.json"))
+
+    @Test fun workerRejectingCheckpointPausesWithRecoveryUncertain() = runBlocking {
+        withTimeout(30000) {
+            val q = queue { throw FsException(FsError.INVALID, "damaged", InvalidCheckpoint()) }
+            val id = q.submit()
+            starts.receive().promoted()
+            val paused = q.await(id, JobStatus.PAUSED)
+            assertTrue(paused.current!!.startsWith("Recovery uncertain."))
+            stops.receive()
+            assertEquals(JobStatus.PAUSED, disk(id).snapshot.status)
+            assertEquals(paused.current, disk(id).snapshot.current)
+            q.cancel(id)
+            q.await(id, JobStatus.CANCELLED)
+            Unit
+        }
+    }
 
     @Test fun cancelQueuedJobIsDurableAndNeverRunsAfterRestart() = runBlocking {
         withTimeout(30000) {
