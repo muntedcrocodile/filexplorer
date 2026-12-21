@@ -37,4 +37,18 @@ class TerminalRestartTest {
         assertEquals("entire normal row", fresh.getSelectedText(0, -1, 29, -1))
         assertFalse(fresh.screen.transcriptText.contains("private"))
     }
+
+    @Test fun restartReflowsTextToTheRightOfTheSavedCursor() {
+        fun emulator(cols: Int) = TerminalEmulator(MockTerminalOutput(), cols, 8, 200, object : TerminalSessionClient {})
+        for (width in listOf(12, 48)) {
+            val old = emulator(40)
+            val data = "first\r\ncomplete saved row\r\u001b[?1049hprivate".toByteArray()
+            old.append(data, data.size)
+            old.resize(width, 8)
+            val fresh = emulator(width)
+            fresh.restoreScrollback(old)
+            assertEquals("first\ncomplete saved row", fresh.screen.transcriptText.trim())
+            assertFalse(fresh.isAlternateBufferActive)
+        }
+    }
 }

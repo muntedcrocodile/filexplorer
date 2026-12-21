@@ -75,11 +75,12 @@ class PtyInputQueueTest {
     @Test fun closingWakesAnEmptyConsumer() {
         val q = PtyInputQueue()
         val stopped = CountDownLatch(1)
-        val worker = thread(isDaemon = true) { if (q.take() == null) stopped.countDown() }
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
-        while (worker.state != Thread.State.WAITING && System.nanoTime() < deadline) Thread.sleep(1)
+        val waiting = CountDownLatch(1)
+        thread(isDaemon = true) {
+            if (q.take { waiting.countDown() } == null) stopped.countDown()
+        }
         try {
-            assertEquals(Thread.State.WAITING, worker.state)
+            assertTrue(waiting.await(3, TimeUnit.SECONDS))
         } finally {
             q.close()
         }

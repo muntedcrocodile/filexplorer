@@ -107,21 +107,22 @@ class LocalPtyTransport(
                     if (!cancel.woken) onSyncLost()
                 }
             }
-            writer = thread(name = "FXTerminal-pty-write", isDaemon = true) {
-                writeLoop { next ->
-                    val data = next.data
-                    if (next.requestId == null) {
-                        pollWriteFully(pty.fileDescriptor, data, 0, data.size, cancel)
-                    } else {
-                        val sent = try {
-                            requests != null && Os.write(requests.fileDescriptor, data, 0, data.size) == data.size
-                        } catch (_: ErrnoException) { false }
-                        if (!sent) onRequestFailed(next.requestId)
-                        true
+            resizeLoop(cols, rows, onReady = {
+                writer = thread(name = "FXTerminal-pty-write", isDaemon = true) {
+                    writeLoop { next ->
+                        val data = next.data
+                        if (next.requestId == null) {
+                            pollWriteFully(pty.fileDescriptor, data, 0, data.size, cancel)
+                        } else {
+                            val sent = try {
+                                requests != null && Os.write(requests.fileDescriptor, data, 0, data.size) == data.size
+                            } catch (_: ErrnoException) { false }
+                            if (!sent) onRequestFailed(next.requestId)
+                            true
+                        }
                     }
                 }
-            }
-            resizeLoop(cols, rows) { w, h -> Pty.resize(pty.fd, h, w) }
+            }) { w, h -> Pty.resize(pty.fd, h, w) }
             if (!cancel.woken) reader.join(1000) // drain final output on natural exit
         } finally {
             close()
@@ -151,14 +152,24 @@ class LocalPtyTransport(
         }
     }
 
-    internal fun resizeLoop(cols: Int, rows: Int, applySize: (Int, Int) -> Unit) {
+    internal fun resizeLoop(
+        cols: Int, rows: Int, onReady: () -> Unit = {}, applySize: (Int, Int) -> Unit,
+    ) {
         // The lifecycle worker owns the fd and coalesces layout changes.
         // Never hold the cancellation lock across the ioctl.
         var appliedWidth = cols
         var appliedHeight = rows
+        var ready = false
         while (true) {
             val size = synchronized(lock) {
-                while (!stopped && width == appliedWidth && height == appliedHeight) lock.wait()
+                while (!stopped && width == appliedWidth && height == appliedHeight) {
+                    // Hand off to the writer only after every startup resize,
+                    // including ones requested during an earlier ioctl.
+                    if (!ready) {
+                        ready = true
+                        onReady()
+                    } else lock.wait()
+                }
                 if (stopped) null else width to height
             } ?: break
             appliedWidth = size.first
