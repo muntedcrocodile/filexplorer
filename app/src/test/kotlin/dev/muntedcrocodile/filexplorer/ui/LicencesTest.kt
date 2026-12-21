@@ -38,6 +38,13 @@ class LicencesTest {
         assertTrue(row.files.any { it.startsWith("notices/") && assets.resolve(it).readText().contains("Apache Commons Compress") })
     }
 
+    @Test fun okHttpIncludesTheMatchingPublicSuffixListSource() {
+        val row = licences.single { "com.squareup.okhttp3:okhttp-android" in it.modules }
+        val notice = assets.resolve(row.files.single { it.endsWith("PublicSuffixList-MPL-2.0.txt") }).readText()
+        assertTrue(notice.contains("https://raw.githubusercontent.com/square/okhttp/be5151ac3b63d3db405b9dbb62632c36cc6a657e/"))
+        assertTrue(notice.contains("/publicsuffix/public_suffix_list.dat"))
+    }
+
     @Test(expected = JSONException::class)
     fun malformedEntriesAreNotSilentlySkipped() {
         parseLicences("""[{"name":"Incomplete","summary":"MIT","modules":[]}]""")

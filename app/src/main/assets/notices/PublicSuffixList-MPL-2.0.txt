@@ -1,5 +1,5 @@
-Public Suffix List (included with OkHttp)
-https://publicsuffix.org/list/public_suffix_list.dat
+Public Suffix List (included with OkHttp 5.5.1)
+https://raw.githubusercontent.com/square/okhttp/be5151ac3b63d3db405b9dbb62632c36cc6a657e/okhttp/src/jvmTest/resources/okhttp3/internal/publicsuffix/public_suffix_list.dat
 
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
