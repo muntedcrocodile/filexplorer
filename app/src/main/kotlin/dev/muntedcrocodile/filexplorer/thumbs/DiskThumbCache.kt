@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.thumbs
+
+import android.graphics.Bitmap
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Capped LRU of encoded thumbnails in app-private cache storage:
+ * `<root>/<sha256(scope)>/<sha256(key)>.<ext>`. No plaintext names or paths reach the disk.
+ *
+ * Recency is kept in memory during the session and mirrored to each file's modification time
+ * (touched on every hit), which orders eviction after a restart. Writes go to a temp file that
+ * is renamed into place. Corrupt or unreadable files are deleted and count as a miss.
+ * Every method does blocking I/O; call off the main thread.
+ */
+class DiskThumbCache(
+    private val root: File,
+    val capBytes: Long,
+    private val codec: ThumbCodec,
+    private val now: () -> Long = System::currentTimeMillis,
+    /** Allocation unit: the cap counts whole blocks, so small files cost what they take on disk. */
+    private val blockBytes: Long = BLOCK_BYTES,
+) {
+    /** Relative path ("scopeHash/keyHash.ext") -> size, in access order (eldest first). */
+    private val index = LinkedHashMap<String, Long>(256, 0.75f, true)
+    private var total = 0L
+    private var loaded = false
+    private val tempCounter = AtomicLong()
+
+    fun get(key: ThumbKey): Bitmap? {
+        val (rel, ext) = synchronized(this) {
+            ensureLoaded()
+            codec.extensions.firstNotNullOfOrNull { ext -> relPath(key, ext).takeIf { index.containsKey(it) }?.let { it to ext } }
+        } ?: return null
+        val file = File(root, rel)
+        val bitmap = runCatching { codec.decode(file, ext) }.getOrNull()
+        synchronized(this) {
+            if (bitmap == null) {
+                drop(rel)
+                return null
+            }
+            if (index[rel] == null) return null // cleared while decoding
+            file.setLastModified(now())
+        }
+        return bitmap
+    }
+
+    /**
+     * Encodes and stores [bitmap] for [key], then evicts least recently used files over the cap.
+     * [stillValid] is checked under the cache lock just before the rename, so a concurrent clear
+     * wins over an in-flight write. Returns true when the file was stored.
+     */
+    fun put(key: ThumbKey, bitmap: Bitmap, stillValid: () -> Boolean = { true }): Boolean {
+        synchronized(this) { ensureLoaded() } // the first load deletes stray temp files
+        val ext = codec.extensionFor(bitmap)
+        val rel = relPath(key, ext)
+        val target = File(root, rel)
+        val dir = target.parentFile ?: return false
+        if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) return false
+        val temp = File(dir, "${target.name}.tmp${tempCounter.incrementAndGet()}")
+        try {
+            val encoded = BufferedOutputStream(FileOutputStream(temp)).use { codec.encode(bitmap, ext, it) }
+            val length = temp.length()
+            val size = allocated(length)
+            if (!encoded || length <= 0 || size > capBytes) return false
+            synchronized(this) {
+                ensureLoaded()
+                if (!stillValid()) return false
+                codec.extensions.forEach { other -> drop(relPath(key, other)) }
+                if (!dir.isDirectory) return false // scope cleared while encoding
+                if (!moveIntoPlace(temp, target)) return false
+                target.setLastModified(now())
+                index[rel] = size
+                total += size
+                evict()
+                return true
+            }
+        } catch (_: Exception) {
+            return false
+        } finally {
+            temp.delete()
+        }
+    }
+
+    /** Bytes the cache occupies on disk, counted in whole blocks. */
+    @Synchronized fun usedBytes(): Long {
+        ensureLoaded()
+        return total
+    }
+
+    /** Deletes every cached thumbnail. */
+    @Synchronized fun clearAll() {
+        root.listFiles().orEmpty().forEach { it.deleteRecursively() }
+        index.clear()
+        total = 0
+        loaded = true
+    }
+
+    /** Deletes the thumbnails of one scope (one remote connection, or local/document). */
+    @Synchronized fun clearScope(scope: String) {
+        ensureLoaded()
+        val prefix = sha256(scope) + "/"
+        index.keys.filter { it.startsWith(prefix) }.forEach { total -= index.remove(it) ?: 0 }
+        File(root, sha256(scope)).deleteRecursively()
+    }
+
+    /** Relative paths in eviction order (least recently used first); for tests and diagnostics. */
+    @Synchronized fun paths(): List<String> {
+        ensureLoaded()
+        return index.keys.toList()
+    }
+
+    private fun allocated(length: Long): Long = (length + blockBytes - 1) / blockBytes * blockBytes
+
+    private fun drop(rel: String) {
+        total -= index.remove(rel) ?: 0
+        File(root, rel).delete()
+    }
+
+    private fun evict() {
+        val it = index.entries.iterator()
+        while (total > capBytes && it.hasNext()) {
+            val eldest = it.next()
+            it.remove()
+            total -= eldest.value
+            File(root, eldest.key).delete()
+        }
+    }
+
+    private fun moveIntoPlace(temp: File, target: File): Boolean = try {
+        Files.move(temp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        true
+    } catch (_: AtomicMoveNotSupportedException) {
+        temp.renameTo(target)
+    }
+
+    /** Builds the index from disk once, oldest file first; deletes temp leftovers and strangers. */
+    private fun ensureLoaded() {
+        if (loaded) return
+        loaded = true
+        val found = ArrayList<Triple<String, Long, Long>>()
+        root.listFiles().orEmpty().forEach { dir ->
+            if (!dir.isDirectory || !HASH.matches(dir.name)) { dir.deleteRecursively(); return@forEach }
+            dir.listFiles().orEmpty().forEach { file ->
+                val ext = file.name.substringAfter('.', "")
+                if (file.isFile && HASH.matches(file.name.substringBefore('.')) && ext in codec.extensions) {
+                    found += Triple("${dir.name}/${file.name}", allocated(file.length()), file.lastModified())
+                } else file.deleteRecursively()
+            }
+        }
+        found.sortWith(compareBy<Triple<String, Long, Long>> { it.third }.thenBy { it.first })
+        found.forEach { (rel, size, _) -> index[rel] = size; total += size }
+        evict()
+    }
+
+    companion object {
+        /** Total disk budget for thumbnails (PM default; the owner may override this one constant). */
+        const val CAP_BYTES = 64L * 1024 * 1024
+
+        /** Filesystem block size assumed for accounting (ext4/f2fs default). */
+        const val BLOCK_BYTES = 4096L
+
+        private val HASH = Regex("[0-9a-f]{64}")
+
+        fun relPath(key: ThumbKey, ext: String): String = "${sha256(key.scope)}/${sha256(cacheName(key))}.$ext"
+
+        /** Unambiguous text form of every key field; only ever stored hashed. */
+        fun cacheName(key: ThumbKey): String = buildString {
+            fun field(value: String?) { if (value == null) append("-|") else append(value.length).append(':').append(value).append('|') }
+            field(key.scope)
+            field(key.identity)
+            field(key.size?.toString())
+            field(key.modified?.toString())
+            field(key.version)
+            field(key.px.toString())
+        }
+
+        fun sha256(text: String): String =
+            MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    }
+}

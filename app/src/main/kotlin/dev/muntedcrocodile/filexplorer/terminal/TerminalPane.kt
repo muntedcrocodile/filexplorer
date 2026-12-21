@@ -24,6 +24,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.core.view.doOnLayout
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,7 +67,7 @@ private val Danger = Color(TerminalTheme.DANGER)
 @Composable
 fun TerminalPane(tabId: String, startDir: String, onCwdChanged: (String) -> Unit, modifier: Modifier = Modifier) {
     val context = LocalContext.current
-    val session = remember(tabId) { TerminalRegistry.getOrStart(context, tabId, startDir) }
+    var session by remember(tabId) { mutableStateOf(TerminalRegistry.getOrStart(context, tabId, startDir)) }
     val cwd by session.cwd.collectAsState()
     val pending by session.pendingCd.collectAsState()
     val exitCode by session.exitCode.collectAsState()
@@ -79,7 +82,7 @@ fun TerminalPane(tabId: String, startDir: String, onCwdChanged: (String) -> Unit
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                cwd ?: "starting shell…", color = Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace,
+                cwd ?: if (exitCode != null) "Shell stopped" else if (cdError != null) startDir else "starting shell…", color = Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace,
                 maxLines = 1, overflow = TextOverflow.StartEllipsis, modifier = Modifier.weight(1f),
             )
         }
@@ -87,13 +90,27 @@ fun TerminalPane(tabId: String, startDir: String, onCwdChanged: (String) -> Unit
         cdError?.let { Banner("Directory sync failed: $it", Danger) }
         exitCode?.let { code ->
             Banner(
-                if (code < 0) "The shell could not be started" else "Shell exited with status $code",
-                Warn, action = "Restart", onAction = { session.restart() },
+                when (code) {
+                    LocalShellSession.CLOSED -> "Shell closed"
+                    -1 -> "The shell could not be started"
+                    else -> "Shell exited with status $code"
+                },
+                Warn, action = "Restart", onAction = {
+                    if (code == LocalShellSession.CLOSED) {
+                        session = TerminalRegistry.restartClosed(context, tabId, startDir)
+                    } else session.restart()
+                },
             )
         }
         AndroidView(
-            factory = { ctx -> TerminalWorkspace(ctx).also { it.bind(session.terminal) } },
-            update = { it.bind(session.terminal) },
+            factory = { ctx -> TerminalWorkspace(ctx) },
+            update = { workspace ->
+                val bound = session
+                workspace.bind(bound.terminal)
+                workspace.terminal.doOnLayout {
+                    if (workspace.terminal.session === bound.terminal) bound.startIfNeeded()
+                }
+            },
             modifier = Modifier.weight(1f).fillMaxWidth(),
         )
     }

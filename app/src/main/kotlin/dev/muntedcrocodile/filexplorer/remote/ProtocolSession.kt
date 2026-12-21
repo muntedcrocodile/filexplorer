@@ -2,12 +2,16 @@
 package dev.muntedcrocodile.filexplorer.remote
 
 import dev.muntedcrocodile.filexplorer.fs.Capabilities
+import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.validateName
 import java.io.Closeable
 import java.io.InputStream
 import java.io.OutputStream
+
+data class RemoteListing(val entries: List<RemoteStat>, val complete: Boolean = true)
 
 /** Metadata as one protocol reported it. Null = not reported. */
 data class RemoteStat(
@@ -27,6 +31,8 @@ data class RemoteStat(
     val targetType: EntryType? = null,
     val etag: String? = null,
     val mimeType: String? = null,
+    /** SMB file index on the connected volume, when reported. */
+    val fileIndex: Long? = null,
 )
 
 /**
@@ -34,19 +40,58 @@ data class RemoteStat(
  * absolute paths ("/" = connection root). Methods block and throw [FsException].
  */
 interface ProtocolSession : Closeable {
+    fun listing(path: String): RemoteListing = RemoteListing(list(path))
+    /** Interrupt blocking I/O without waiting for a graceful protocol shutdown. */
+    fun abort() = close()
     val alive: Boolean
     fun list(path: String): List<RemoteStat>
     fun stat(path: String): RemoteStat
     fun openInput(path: String, offset: Long): InputStream
     /** [append] = continue an existing file at its current end (resume). */
     fun openOutput(path: String, append: Boolean): OutputStream
+    /** Exclusive staging only. WebDAV requires a fresh path and may leave a partial stage on failure. */
+    fun writeWithReceipt(path: String, write: (OutputStream) -> Unit): String? {
+        openOutput(path, append = false).use(write)
+        return null
+    }
     fun mkdir(path: String)
     /** Creates an empty file; fails with EXISTS when something is already there. */
     fun createFile(path: String)
-    /** Deletes a file, link or empty folder. Never recursive. */
+    /**
+     * Requests deletion of a file, link or empty folder. Only [Capabilities.emptyOnlyDelete]
+     * guarantees backend enforcement. WebDAV checks listings before and after isolation,
+     * then sends recursive DELETE. Hidden or late members can be removed.
+     */
     fun delete(path: String)
+    /** Supply the journalled WebDAV isolation sibling. Other protocols ignore it. */
+    fun delete(path: String, isolationName: String?) = delete(path)
     /** Renames/moves within this connection; refuses to replace an existing target. */
     fun rename(from: String, to: String)
+    fun validateComponent(name: String) = validateName(name)
+    /** A successful MOVE can reissue both the validator and the modification timestamp. */
+    val moveChangesValidators: Boolean get() = false
+    /** Check protocol requirements for both entries before moving either one. */
+    fun checkPublish(type: EntryType, etag: String?) {}
+    /** As [checkPublish], for the version of [expected] at [path]. WebDAV may wait for a fresh weak validator. */
+    fun checkPublish(path: String, expected: Entry) = checkPublish(expected.type, expected.etag)
+    /** A [stat] for publication. WebDAV briefly waits for a fresh weak validator to become strong. */
+    fun statForPublication(path: String): RemoteStat = stat(path)
+    /** Only used for an admitted sibling publish. Bind server validators where available. */
+    fun publishNoReplace(from: String, to: String, etag: String?) {
+        if (!capabilities().publishNoReplace) throw FsException(FsError.UNSUPPORTED, "Safe publication is unavailable here")
+        rename(from, to)
+    }
+    /** As [publishNoReplace], bound to the full [expected] version where the protocol uses it. */
+    fun publishNoReplace(from: String, to: String, expected: Entry) = publishNoReplace(from, to, expected.etag)
+    /** Restore a confirmed backup without overwriting a competing entry. */
+    fun restoreBackup(from: String, to: String, type: EntryType) = rename(from, to)
+    /** Delete a backup when only its validator is known. */
+    fun deleteBackup(path: String, etag: String?) = delete(path)
+    /**
+     * [expected] is the version recorded immediately after moving the original to the backup.
+     * Sessions that only check validators inherit their `(path, etag)` behaviour.
+     */
+    fun deleteBackup(path: String, expected: Entry) = deleteBackup(path, expected.etag)
     fun capabilities(): Capabilities
 
     fun setModified(path: String, millis: Long): Boolean = false

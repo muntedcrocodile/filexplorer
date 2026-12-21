@@ -42,7 +42,7 @@ object Remote {
         store.onChanged = { old, new ->
             val id = (old ?: new)?.id
             if (id != null && (new == null || old == null || needsReconnect(old, new))) {
-                pool.invalidate(id)
+                if (old != null) pool.invalidate(old)
                 shell.remove(id)
             }
         }
@@ -76,7 +76,7 @@ object Remote {
 
     fun rootOf(connectionId: String): Location.Remote {
         val conn = store.get(connectionId) ?: throw FsException(FsError.NOT_FOUND, "This saved connection no longer exists")
-        return Location.Remote(conn.id, "/", conn.address)
+        return Location.Remote(conn.id, "/", conn.address, conn.fingerprint)
     }
 
     /**
@@ -84,11 +84,12 @@ object Remote {
      * root. Blocks (it may connect and ask for a password); call off the main thread.
      */
     fun startLocation(connectionId: String): Location.Remote {
-        val root = rootOf(connectionId)
-        val conn = store.get(connectionId)!!
+        val conn = pool.connection(connectionId)
+        val root = Location.Remote(conn.id, "/", conn.address, conn.fingerprint)
+        if (conn.protocol == Protocol.SMB) SmbSession.smbPath(conn.startPath)
         val path = when {
             conn.startPath.isNotBlank() -> RemotePaths.normalize(conn.startPath)
-            conn.protocol == Protocol.SFTP -> pool.use(connectionId) { (it as SftpSession).home() }
+            conn.protocol == Protocol.SFTP -> pool.use(root) { (it as SftpSession).home() }
             else -> "/"
         }
         return root.copy(path = path)
@@ -130,12 +131,14 @@ object Remote {
             if (privateKey) this.key = null
             if (passphrase) this.passphrase = null
         }
-        override fun trustNewHostKey(c: Connection, key: TrustedHostKey): Boolean {
-            val a = RemotePrompts.ask(RemotePrompt.TrustHostKey(RemotePrompts.nextId(), c.label, c.address, key.algorithm, key.fingerprint))
-            if (a != PromptAnswer.Accept) return false
-            accepted = key
-            return true
-        }
+        override fun trustNewHostKey(c: Connection, key: TrustedHostKey): Boolean =
+            RemotePrompts.withTrustLock(c) {
+                val a = RemotePrompts.ask(RemotePrompt.TrustHostKey(RemotePrompts.nextId(),
+                    c.label, c.address, key.algorithm, key.fingerprint))
+                if (a != PromptAnswer.Accept) return@withTrustLock false
+                accepted = key
+                true
+            }
     }
 
     /**
@@ -148,26 +151,28 @@ object Remote {
         var shellOk: Boolean? = null
         return try {
             pool.openSession(conn, creds).use { s ->
-                lines += "Signed in to ${conn.address}"
-                val start = when {
-                    conn.startPath.isNotBlank() -> RemotePaths.normalize(conn.startPath)
-                    s is SftpSession -> s.home()
-                    else -> "/"
-                }
-                val st = s.stat(start)
-                if (st.type != EntryType.DIRECTORY && st.targetType != EntryType.DIRECTORY) throw FsException(FsError.NOT_DIRECTORY, "The start folder $start is not a folder")
-                val n = s.list(start).size
-                lines += "Opened $start ($n item${if (n == 1) "" else "s"})"
-                if (s is SftpSession) {
-                    val (ok, why) = probeShell(s.client)
-                    shellOk = ok
-                    lines += if (ok) "Terminal: available" else "Terminal: not available ($why)"
-                    if (conn.tmuxSession.isNotBlank() && ok) lines += "tmux is not checked; if it is missing, the terminal will say so"
-                } else {
-                    lines += "Terminal: not available for this kind of connection"
+                RemoteCancellation.current?.onCancel(s::abort).use {
+                    lines += "Signed in to ${conn.address}"
+                    val start = when {
+                        conn.startPath.isNotBlank() -> RemotePaths.normalize(conn.startPath)
+                        s is SftpSession -> s.home()
+                        else -> "/"
+                    }
+                    val st = s.stat(start)
+                    if (st.type != EntryType.DIRECTORY && st.targetType != EntryType.DIRECTORY) throw FsException(FsError.NOT_DIRECTORY, "The start folder $start is not a folder")
+                    val n = s.list(start).size
+                    lines += "Opened $start ($n item${if (n == 1) "" else "s"})"
+                    if (s is SftpSession) {
+                        val (ok, why) = probeShell(s.client)
+                        shellOk = ok
+                        lines += if (ok) "Terminal: available" else "Terminal: not available ($why)"
+                        if (conn.tmuxSession.isNotBlank() && ok) lines += "tmux is not checked; if it is missing, the terminal will say so"
+                    } else {
+                        lines += "Terminal: not available for this kind of connection"
+                    }
                 }
             }
-            if (shellOk != null && store.get(conn.id) != null) recordShell(conn.id, shellOk!!)
+            if (shellOk != null && store.get(conn.id) == conn) recordShell(conn.id, shellOk)
             TestReport(true, lines, creds.accepted, shellOk)
         } catch (e: FsException) {
             lines += e.userMessage
@@ -185,11 +190,13 @@ object Remote {
             try {
                 s.allocatePTY(SshShellTransport.TERM, 80, 24, 0, 0, emptyMap())
             } catch (e: ConnectionException) {
+                Ssh.checkShellRefusal(e, client.isConnected && client.transport.isRunning)
                 return false to "the server refused the terminal request"
             }
             try {
                 s.startShell()
             } catch (e: ConnectionException) {
+                Ssh.checkShellRefusal(e, client.isConnected && client.transport.isRunning)
                 return false to "the server refused to start a shell"
             }
             return true to ""
