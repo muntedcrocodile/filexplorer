@@ -207,6 +207,7 @@ class BackendTransferTest {
         var movedAway: Location? = null
         var folderDeletes = 0
         var excluded: Location? = null
+        var failWriteAt: Int? = null
         val bytes = mutableMapOf<Location, ByteArray>()
         override fun handles(location: Location) = location is Location.Document && location.treeUri == dir.treeUri
         override fun parent(location: Location) = if (location == dir) null else dir
@@ -232,6 +233,15 @@ class BackendTransferTest {
         }
         override fun openInput(location: Location, offset: Long) = bytes.getValue(location).inputStream()
         override fun openOutput(location: Location) = object : ByteArrayOutputStream() {
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                val limit = failWriteAt
+                if (limit != null && size() + len > limit) {
+                    super.write(b, off, limit - size())
+                    bytes[location] = toByteArray()
+                    throw java.io.IOException("Provider write failed")
+                }
+                super.write(b, off, len)
+            }
             override fun close() { bytes[location] = toByteArray() }
         }
         override fun writeWithReceipt(location: Location, write: (OutputStream) -> Unit) =
@@ -299,6 +309,84 @@ class BackendTransferTest {
             runBlocking { DeleteJob.run(spec, job) }
             assertEquals(ItemOutcome.FAILED, job.results.single().outcome)
         }
+    }
+
+    @Test fun failedSafWriteReportsItsUnprovenStage() {
+        val provider = Provider()
+        provider.failWriteAt = 3
+        FileSystems.register(provider)
+        val source = Files.writeString(root.resolve("file"), "verified")
+        val spec = JSONObject().put("sources", JSONArray().put(source.loc().toJson())).put("dest", dir.toJson())
+            .put("move", true)
+        val job = FakeJobContext()
+        runBlocking { TransferJob.run(spec, job) }
+        // A partly written document has no inode and a new size, so it is never deleted.
+        val stage = provider.bytes.keys.single()
+        assertTrue(stage.name.startsWith(".fx-stage-"))
+        assertEquals("ver", provider.bytes.getValue(stage).decodeToString())
+        val result = job.results.single()
+        assertEquals(ItemOutcome.FAILED, result.outcome)
+        assertTrue(result.message!!, result.message!!.contains(stage.name))
+        assertEquals("verified", Files.readString(source))
+    }
+
+    @Test fun safStageWithItsCreationObservationIsRemovedOnFailure() {
+        val provider = Provider()
+        // Empty source: the stage still matches its creation observation, so it is provably ours.
+        provider.failWriteAt = 0
+        FileSystems.register(provider)
+        val source = Files.writeString(root.resolve("file"), "verified")
+        val spec = JSONObject().put("sources", JSONArray().put(source.loc().toJson())).put("dest", dir.toJson())
+            .put("move", true)
+        val job = FakeJobContext()
+        runBlocking { TransferJob.run(spec, job) }
+        assertTrue(provider.bytes.isEmpty())
+        assertEquals(ItemOutcome.FAILED, job.results.single().outcome)
+        assertFalse(job.results.single().message!!.contains(".fx-stage-"))
+    }
+
+    private fun interruptedSafCopy(provider: Provider): Pair<JSONObject, FakeJobContext> {
+        provider.bytes[doc("a")] = "first".toByteArray()
+        provider.bytes[doc("b")] = "second".toByteArray()
+        FileSystems.register(provider)
+        FileSystems.register(TransferTestFs(root))
+        val spec = JSONObject().put("sources", JSONArray().put(dir.toJson())).put("dest", root.loc().toJson())
+            .put("move", false)
+        val first = FakeJobContext()
+        val cut = object : JobContext by first {
+            override fun commit(result: ItemResult, vararg paths: List<String>) {
+                first.commit(result, *paths)
+                throw CancellationException()
+            }
+        }
+        assertThrows(CancellationException::class.java) { runBlocking { TransferJob.run(spec, cut) } }
+        assertEquals("first", Files.readString(root.resolve("folder/a")))
+        val next = FakeJobContext(recovered = true, state = first.state)
+        next.results.addAll(first.results)
+        return spec to next
+    }
+
+    @Test fun safSourceDeletedWhilePausedFailsOnlyThatItem() {
+        val provider = Provider()
+        val (spec, next) = interruptedSafCopy(provider)
+        provider.bytes.remove(doc("b"))
+        runBlocking { TransferJob.run(spec, next) }
+        val gone = next.results.single { it.name == "folder/b" }
+        assertEquals(ItemOutcome.FAILED, gone.outcome)
+        assertEquals("Source no longer exists", gone.message)
+        assertFalse(Files.exists(root.resolve("folder/b")))
+        assertEquals("first", Files.readString(root.resolve("folder/a")))
+        assertTrue(next.results.any { it.name == "folder" })
+    }
+
+    @Test fun safSourceStillResolvingOutsideItsParentStillPauses() {
+        val provider = Provider()
+        val (spec, next) = interruptedSafCopy(provider)
+        // The ID still resolves but its parent no longer lists it: not a plain absence.
+        provider.excluded = doc("b")
+        val failure = assertThrows(FsException::class.java) { runBlocking { TransferJob.run(spec, next) } }
+        assertTrue(failure.cause is dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint)
+        assertFalse(Files.exists(root.resolve("folder/b")))
     }
 
     @Test fun sameGrantDoesNotAuthorizeDeletingAChildOutsideThePlannedParent() {

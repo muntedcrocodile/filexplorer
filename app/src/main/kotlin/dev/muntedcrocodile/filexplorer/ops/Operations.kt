@@ -395,7 +395,7 @@ object DeleteJob : JobKind {
         val items = (spec.optJSONArray("plan") ?: invalid("Confirm deletion again. No saved plan."))
             .checkedPlan(Operations.locations(spec.getJSONArray("targets")))
         ctx.state.validateDelete(items, ctx.previousResults)
-        items.checkDocumentSources(ctx, deleting = true)
+        val missing = items.checkDocumentSources(ctx, deleting = true)
         val outcomes = ctx.state.optJSONObject("outcomes") ?: JSONObject().also {
             ctx.state.put("outcomes", it)
             ctx.saveState(listOf("outcomes"))
@@ -409,6 +409,8 @@ object DeleteJob : JobKind {
                 ctx.progress(0, null, done, items.size, item.rel)
                 val result = try {
                     when {
+                        item in missing && ctx.state.optString("deleting") != key ->
+                            ItemResult(item.rel, ItemOutcome.FAILED, SOURCE_GONE)
                         item in blocked -> ItemResult(item.rel, ItemOutcome.SKIPPED, "Kept because a child could not be deleted")
                         ctx.state.optString("deleting") == key -> item.reconcileDelete(ctx.state.optJSONObject("isolation"))
                         else -> {
@@ -566,9 +568,9 @@ object TransferJob : JobKind {
         val rebound = if (replay) items.validateLiveFolders(ctx, destination, targetFs, spec.getBoolean("move"), confirmed)
             else emptyList()
         if (flagged) ctx.saveState(listOf(RESUME_CONFIRMATION), *rebound.toTypedArray())
-        items.checkDocumentSources(ctx, deleting = false)
+        val missing = items.checkDocumentSources(ctx, deleting = false)
         items.checkDocumentDestinations(ctx, dest, targetFs)
-        TransferRun(spec, ctx, destination, targetFs, items, sync, replay).run()
+        TransferRun(spec, ctx, destination, targetFs, items, sync, replay, missing).run()
     }
 }
 
@@ -643,11 +645,19 @@ private fun JSONArray.checkedPlan(roots: List<Location>): List<Item> = decode {
 
 /** A persisted document ID identifies an object in a grant, not its parent.
  * Check all active edges against fresh, complete provider listings before any mutation.
- * Entries already removed by this job need not still be listed. */
-private suspend fun List<Item>.checkDocumentSources(ctx: JobContext, deleting: Boolean) {
+ * Entries already removed by this job need not still be listed. Returns the items whose
+ * source is plainly gone, with their descendants: neither the saved ID nor the name is
+ * listed and the provider no longer resolves the ID. Callers fail only those items.
+ * Any other disagreement with the listing is inconsistent and pauses the job. */
+private suspend fun List<Item>.checkDocumentSources(ctx: JobContext, deleting: Boolean): Set<Item> {
     val members = HashMap<Location, Set<Pair<Location, String>>>()
     val outcomes = ctx.state.optJSONObject("outcomes")
+    val missing = HashSet<Item>()
     for (item in this) {
+        if (item.parent != null && item.parent in missing) {
+            missing.add(item)
+            continue
+        }
         val parent = item.parent?.source ?: continue
         if (parent.location !is Location.Document) continue
         val outcome = outcomes?.opt(item.key)
@@ -658,9 +668,25 @@ private suspend fun List<Item>.checkDocumentSources(ctx: JobContext, deleting: B
         val children = members.getOrPut(parent.location) {
             parent.contents().mapTo(HashSet()) { it.location to it.name }
         }
-        valid((item.source.location to item.source.name) in children)
+        if ((item.source.location to item.source.name) in children) continue
+        // Renamed, replaced or moved elsewhere in the grant is not a plain absence.
+        valid(children.none { it.first == item.source.location || it.second == item.source.name })
+        valid(!item.resolves())
+        missing.add(item)
     }
+    return missing
 }
+
+/** A deleted document ID can fail the provider's tree check instead of reporting NOT_FOUND. */
+private fun Item.resolves(): Boolean = try {
+    fs.stat(source.location)
+    true
+} catch (e: FsException) {
+    if (e.error != FsError.NOT_FOUND && e.error != FsError.ACCESS_DENIED) throw e
+    false
+}
+
+private const val SOURCE_GONE = "Source no longer exists"
 
 private fun Entry.checkSavedFolder(fs: FileSystem) {
     val actual = try { fs.stat(location) } catch (_: FsException) { damaged() }
@@ -967,6 +993,8 @@ private class TransferRun(
     private val plan: List<Item>,
     private val sync: (Entry, Location) -> Unit,
     private val replay: Boolean,
+    /** Items whose SAF source was plainly deleted outside the app. Each fails alone. */
+    private val missing: Set<Item> = emptySet(),
 ) {
     private val move = spec.getBoolean("move")
     private val verify = move || spec.optBoolean("verify")
@@ -989,6 +1017,17 @@ private class TransferRun(
     private var count = 0
     private fun progress(item: Item? = null, copied: Long = 0) =
         job.progress(bytes + copied, if (itemOnly) null else total, count, plan.size, item?.rel)
+
+    /** Names an earlier attempt may have left, so the user can reconcile them. */
+    private fun Item.goneMessage(): String {
+        val receipt = state.optJSONObject("item$key") ?: return SOURCE_GONE
+        val phase = receipt.optString("phase")
+        val names = listOfNotNull(
+            (receipt.opt("name") as? String)?.takeIf { phase in setOf("creating", "publishing", "restoring") },
+            receipt.opt("stageName") as? String, receipt.opt("backup") as? String,
+        )
+        return if (names.isEmpty()) SOURCE_GONE else "$SOURCE_GONE. Check ${names.joinToString()}"
+    }
 
     private fun Item.record(outcome: Outcome, message: String? = null) {
         val saved = state.optJSONObject("item$key")
@@ -1030,7 +1069,9 @@ private class TransferRun(
             try {
                 if (item.parent in skipped) skipped.add(item)
                 else if (item.rel in legacy) restoreLegacy(item)
-                else if (!outcomes.has(item.key)) transfer(item)
+                else if (!outcomes.has(item.key)) {
+                    if (item in missing) item.record(Outcome.FAILED, item.goneMessage()) else transfer(item)
+                }
             } catch (e: FsException) {
                 if (e.cause is InvalidCheckpoint) throw e
                 item.record(Outcome.FAILED, e.userMessage)
@@ -1283,6 +1324,14 @@ private class TransferRun(
             invalid("Cannot preserve this symbolic link")
         var owned: Entry? = null
         var publishing = false
+        var cleaned = false
+        // Once publication starts, the backend may have consumed the stage or retained a backup.
+        // Leave ambiguous names for reconciliation. Never unlink a replacement at the staging path.
+        fun cleanup(): String? {
+            if (publishing || cleaned) return null
+            cleaned = true
+            return owned?.let { removeStage(item, it) }
+        }
         try {
             val saved = receipt.optJSONObject("stage")?.entry()
             val stage = if (saved != null && orMissing { fs.stat(saved.location) } != null) {
@@ -1349,7 +1398,10 @@ private class TransferRun(
             item.phase("verified")
             job.checkpoint()
             item.checkParents()
-            if (!src.matches(item.fs.stat(src.location))) return item.record(Outcome.CHANGED, "Source changed while copying. Source kept.")
+            if (!src.matches(item.fs.stat(src.location))) {
+                val note = "Source changed while copying. Source kept."
+                return item.record(Outcome.CHANGED, cleanup()?.let { withStage(note, it) } ?: note)
+            }
             job.checkpoint()
             targetParent(item)
             stage.recheck()
@@ -1404,20 +1456,37 @@ private class TransferRun(
                 // cannot determine its outcome. Never issue a second rollback.
                 invalid("${failure.userMessage}. Check $name and ${receipt.getString("backup")}. Source kept.")
             }
+            cleanup()?.let { throw FsException(failure.error, withStage(failure.userMessage, it), failure) }
+            throw failure
+        } catch (failure: IOException) {
+            cleanup()?.let { throw IOException(withStage(failure.message, it), failure) }
             throw failure
         } finally {
-            // Once publication starts, the backend may have consumed the stage or retained a backup.
-            // Leave ambiguous names for reconciliation. Never unlink a replacement at the staging path.
-            if (!publishing) owned?.let { stage ->
-                runCatching {
-                    targetParent(item)
-                    val now = fs.stat(stage.location)
-                    if (stage.matches(now) || (stage.sameLocalIdentity(now) && stage.type == now.type)) {
-                        if (now.location is Location.Remote || now.etag != null) fs.deleteObserved(now) else fs.delete(stage.location)
-                    }
-                }
-            }
+            cleanup()
         }
+    }
+
+    private fun withStage(message: String?, stage: String) =
+        "${(message ?: "Copy failed").trimEnd('.')}. Check $stage."
+
+    /**
+     * Removes this attempt's stage only when its version or local identity proves ownership.
+     * Returns the stage name when it may remain, so the item's result can report it.
+     * A partly written SAF document has no inode and a changed size, so it is reported, not deleted.
+     */
+    private fun removeStage(item: Item, stage: Entry): String? = try {
+        targetParent(item)
+        val now = orMissing { fs.stat(stage.location) }
+        when {
+            now == null -> null
+            stage.matches(now) || (stage.sameLocalIdentity(now) && stage.type == now.type) -> {
+                if (now.location is Location.Remote || now.etag != null) fs.deleteObserved(now) else fs.delete(stage.location)
+                null
+            }
+            else -> stage.name
+        }
+    } catch (_: Exception) {
+        stage.name
     }
 
     private suspend fun verifyBytes(item: Item, entry: Entry) {
@@ -1481,6 +1550,11 @@ private class TransferRun(
         val receipt = item.receipt()
         val phase = receipt.getString("phase")
         if (phase == "deleted") return
+        if (item in missing) {
+            issues.add(item)
+            item.record(Outcome.FAILED, "Copied. $SOURCE_GONE")
+            return
+        }
         try {
             if (phase == "deleting") {
                 if (!item.confirmedAbsent())
