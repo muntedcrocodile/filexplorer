@@ -52,7 +52,7 @@ object TextHead {
                 ch == '\r' -> { flush(); if (i + 1 < text.length && text[i + 1] == '\n') i++ }
                 line.length >= maxColumns -> Unit
                 ch == '\t' -> repeat(TAB_WIDTH - line.length % TAB_WIDTH) { if (line.length < maxColumns) line.append(' ') }
-                ch == '﻿' && i == 0 -> Unit // byte-order mark
+                ch == '\uFEFF' && i == 0 -> Unit // byte-order mark
                 ch.isISOControl() -> line.append('·')
                 else -> line.append(ch)
             }
