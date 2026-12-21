@@ -162,7 +162,7 @@ class RemoteFixtureTest {
     // Wait only in the fixture. The client must still refuse an unvalidated delete.
     private fun awaitStrongEtag(session: ProtocolSession, path: String) {
         if (session !is WebDavSession) return
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
         do {
             if (session.stat(path).etag?.startsWith('"') == true) return
             Thread.sleep(100)
@@ -502,7 +502,11 @@ class RemoteFixtureTest {
             assertNotNull(s.stat("/hello.txt").etag)
             val f = "/fx-dav-${System.nanoTime()}.txt"
             s.openOutput(f, false).use { it.write("hello dav".toByteArray()) }
-            try {
+            // Cleanup needs its own current validator and must not hide a test failure.
+            AutoCloseable {
+                awaitStrongEtag(s, f)
+                s.delete(f)
+            }.use {
                 awaitStrongEtag(s, f)
                 assertEquals("dav", String(read(s.openInput(f, 6))))
                 val copy = "$f.copy"
@@ -511,7 +515,7 @@ class RemoteFixtureTest {
                 awaitStrongEtag(s, copy)
                 s.delete(copy)
                 expect(FsError.UNSUPPORTED) { s.openOutput(f, append = true) }
-            } finally { s.delete(f) }
+            }
         }
     }
 
