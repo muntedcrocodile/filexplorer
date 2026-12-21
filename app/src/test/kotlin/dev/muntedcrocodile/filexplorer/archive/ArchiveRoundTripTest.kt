@@ -50,7 +50,8 @@ class ArchiveRoundTripTest {
         val out = Files.createDirectories(root.resolve("out"))
         val ref = password?.let { ArchivePasswords.remember(it.toCharArray()) }
         val ctx = FakeJobContext()
-        CreateJob.run(CreateJob.spec(listOf(src.loc()), out.loc(), name, format, ref), ctx)
+        val spec = CreateJob.spec(listOf(src.loc()), out.loc(), name, format, ref)
+        try { CreateJob.run(spec, ctx) } finally { CreateJob.onTerminal(spec) }
         assertTrue(ctx.results.toString(), ctx.results.any { it.outcome == ItemOutcome.DONE })
         assertFalse("temporary file left behind", Files.list(out).anyMatch { it.fileName.toString().startsWith(".fxpart") })
         out.resolve(name).loc()
@@ -63,7 +64,8 @@ class ArchiveRoundTripTest {
     ): FakeJobContext = runBlocking {
         Files.createDirectories(dest)
         val ref = password?.let { ArchivePasswords.remember(it.toCharArray()) }
-        ExtractJob.run(ExtractJob.spec(archiveRootOf(archive), members, dest.loc(), newDir, ref, maxBytes, maxEntries), ctx)
+        val spec = ExtractJob.spec(archiveRootOf(archive), members, dest.loc(), newDir, ref, maxBytes, maxEntries)
+        try { ExtractJob.run(spec, ctx) } finally { ExtractJob.onTerminal(spec) }
         ctx
     }
 

@@ -338,6 +338,8 @@ fun CreateArchiveDialog(sources: List<Location>, destinationDir: Location, onDis
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
 
+    val scope = rememberCoroutineScope()
+
     fun choose(f: ArchiveFormat) {
         val base = if (ArchiveFormat.byName(name) != null) ArchiveFormat.baseName(name) else name
         name = base + f.extension
@@ -352,12 +354,15 @@ fun CreateArchiveDialog(sources: List<Location>, destinationDir: Location, onDis
         if (encrypt && password.isEmpty()) { error = "Enter a password"; return }
         if (encrypt && password != confirm) { error = "The passwords do not match"; return }
         busy = true
-        try {
-            val ref = if (encrypt) ArchivePasswords.remember(password.toCharArray()) else null
-            onStarted(CreateJob.submit(CreateJob.spec(sources, destinationDir, finalName, format, ref)))
-        } catch (e: Throwable) {
-            error = messageOf(e)
-            busy = false
+        scope.launch {
+            try {
+                val ref = if (encrypt) ArchivePasswords.remember(password.toCharArray()) else null
+                onStarted(CreateJob.submit(CreateJob.spec(sources, destinationDir, finalName, format, ref)))
+            } catch (e: Throwable) {
+                if (e is CancellationException) throw e
+                error = messageOf(e)
+                busy = false
+            }
         }
     }
 
