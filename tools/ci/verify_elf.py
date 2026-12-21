@@ -18,6 +18,11 @@ def verify(apk, readelf):
         library = Path(temp) / 'library.so'
         for member in members:
             with archive.open(member) as src, library.open('wb') as dest:
+                # ELF magic followed by EI_CLASS (ELFCLASS64) and EI_DATA (ELFDATA2LSB).
+                ident = src.read(6)
+                if ident != b'\x7fELF\x02\x01':
+                    raise ValueError(f'{member.filename}: expected 64-bit little-endian ELF')
+                dest.write(ident)
                 shutil.copyfileobj(src, dest)
             headers = subprocess.check_output([readelf, '-h', '-lW', library], text=True)
             if not any(line.split() == ['Machine:', 'AArch64'] for line in headers.splitlines()):
