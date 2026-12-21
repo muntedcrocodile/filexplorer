@@ -24,6 +24,7 @@ import dev.muntedcrocodile.filexplorer.jobs.JobJournal
 import dev.muntedcrocodile.filexplorer.jobs.JobRecord
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.jobs.JobStatus
+import dev.muntedcrocodile.filexplorer.jobs.RESUME_CONFIRMATION
 import dev.muntedcrocodile.filexplorer.remote.WebDavCollections
 import dev.muntedcrocodile.filexplorer.remote.webDavDeletePrefix
 import dev.muntedcrocodile.filexplorer.remote.webDavIsolationName
@@ -294,12 +295,27 @@ class OperationJournalTest {
         Files.move(chosen, dest.resolve("old"))
         Files.createDirectory(chosen)
         Files.setLastModifiedTime(chosen, java.nio.file.attribute.FileTime.fromMillis(1_000))
-        val failure = assertThrows(FsException::class.java) { runBlocking { TransferJob.run(spec, next) } }
-        assertTrue(failure.cause is dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint)
-        assertTrue(Files.exists(other))
-        assertFalse(Files.exists(dest.resolve("other")))
-        assertEquals(emptyList<String>(), Files.list(chosen).use { it.toList() }.map { it.fileName.toString() })
-        assertEquals(1, next.results.size)
+        // Without the user's Resume every replay pauses again and changes nothing.
+        repeat(2) {
+            val failure = assertThrows(FsException::class.java) { runBlocking { TransferJob.run(spec, next) } }
+            val cause = failure.cause as dev.muntedcrocodile.filexplorer.jobs.ConfirmableCheckpoint
+            assertEquals("Folder source (1) can't be confirmed on this server. Resume uses the folder now at this path.",
+                cause.prompt)
+            assertTrue(Files.exists(other))
+            assertFalse(Files.exists(dest.resolve("other")))
+            assertEquals(emptyList<String>(), Files.list(chosen).use { it.toList() }.map { it.fileName.toString() })
+            assertEquals(1, next.results.size)
+        }
+        // Resume confirms once: the job continues with the folder now at that path.
+        next.state.put(RESUME_CONFIRMATION, "given")
+        runBlocking { TransferJob.run(spec, next) }
+        assertFalse(next.state.has(RESUME_CONFIRMATION))
+        assertEquals("later", Files.readString(dest.resolve("other")))
+        assertEquals("verified", Files.readString(dest.resolve("old/file")))
+        assertEquals("verified", Files.readString(file))
+        assertTrue(next.results.none { it.outcome == ItemOutcome.FAILED })
+        val rebound = next.state.getJSONObject("item0").getJSONObject("final")
+        assertEquals(dav.stat(dav.at(chosen)).etag, rebound.getString("etag"))
     }
 
     @Test fun interruptedNativeDirectoryMoveCannotCarryNewDescendants() {

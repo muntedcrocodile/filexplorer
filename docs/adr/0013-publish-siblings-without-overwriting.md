@@ -232,6 +232,14 @@ folder: a device and inode, an SMB file index or a SAF document ID. WebDAV
 and SFTP address folders by path alone. If a folder created or merged into
 during the job still anchors work, recovery on those backends pauses as
 recovery uncertain because a folder replaced at the same path looks the same.
+The pause says “Folder <name> can't be confirmed on this server. Resume uses
+the folder now at this path.” The queue journals the request with the pause.
+Only the user's Resume turns it into a one-shot confirmation. The worker then
+re-binds each such folder to its current observation and continues.
+Publication still refuses occupied names and source removal still requires
+verified publication, so a replaced folder can at worst receive new, uniquely
+named entries and no data is lost. The confirmation is consumed by that run.
+Any later recovery checks against the re-bound observation and pauses again.
 The destination root is the path the user chose and is checked by path.
 For SAF it verifies planned child membership against a complete parent
 listing. After an interrupted child deletion, absence requires a complete

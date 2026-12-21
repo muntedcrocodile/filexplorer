@@ -17,7 +17,9 @@ import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
+import dev.muntedcrocodile.filexplorer.jobs.ConfirmableCheckpoint
 import dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint
+import dev.muntedcrocodile.filexplorer.jobs.RESUME_CONFIRMATION
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
@@ -554,9 +556,14 @@ object TransferJob : JobKind {
             state.put("outcomes", JSONObject())
             ctx.saveState()
         }
+        // One-shot: "given" is set only by the user's Resume after a confirmable pause.
+        val flagged = state.has(RESUME_CONFIRMATION)
+        val confirmed = state.remove(RESUME_CONFIRMATION) == "given"
         val items = (state.optJSONArray("plan") ?: damaged()).checkedPlan(sources)
         val destination = state.validateTransfer(items, dest, spec.getBoolean("move"), ctx.previousResults)
-        if (replay) items.validateLiveFolders(ctx, destination, targetFs, spec.getBoolean("move"))
+        val rebound = if (replay) items.validateLiveFolders(ctx, destination, targetFs, spec.getBoolean("move"), confirmed)
+            else emptyList()
+        if (flagged) ctx.saveState(listOf(RESUME_CONFIRMATION), *rebound.toTypedArray())
         items.checkDocumentSources(ctx, deleting = false)
         items.checkDocumentDestinations(ctx, dest, targetFs)
         TransferRun(spec, ctx, destination, targetFs, items, sync, replay).run()
@@ -665,15 +672,24 @@ private fun Entry.checkSavedFolder(fs: FileSystem) {
 // replaced at the same path from the one this job created or merged into.
 private fun Entry.hasFolderIdentity() = inode != null || location is Location.Document
 
-private fun uncertainFolder(name: String): Nothing = throw FsException(FsError.INVALID,
-    "Can't confirm that $name is the folder this job used. Nothing more was copied.", InvalidCheckpoint())
+private fun uncertainFolder(name: String): Nothing {
+    val prompt = "Folder $name can't be confirmed on this server. Resume uses the folder now at this path."
+    throw FsException(FsError.INVALID, prompt, ConfirmableCheckpoint(prompt))
+}
 
 // A saved folder choice anchors an entire branch. Resolve all such choices
 // before any root can mutate storage, including roots earlier in plan order.
 // The destination root is the path the user chose and publication into it never
 // overwrites. A folder chosen during the job that still anchors work needs a
-// positive identity, or the job pauses as recovery uncertain.
-private suspend fun List<Item>.validateLiveFolders(ctx: JobContext, destination: Entry, fs: FileSystem, move: Boolean) {
+// positive identity, or the job pauses as recovery uncertain. The user's Resume
+// after that pause ([confirmed]) re-binds each such folder to its current
+// observation for this run. Publication still refuses occupied names, and source
+// removal still requires verified publication, so a replaced folder can at worst
+// receive new uniquely named entries. Returns the receipts that were re-bound.
+private suspend fun List<Item>.validateLiveFolders(
+    ctx: JobContext, destination: Entry, fs: FileSystem, move: Boolean, confirmed: Boolean,
+): List<List<String>> {
+    val rebound = ArrayList<List<String>>()
     destination.checkSavedFolder(fs)
     val outcomes = ctx.state.optJSONObject("outcomes")
     for (item in this) {
@@ -686,8 +702,16 @@ private suspend fun List<Item>.validateLiveFolders(ctx: JobContext, destination:
         saved.checkSavedFolder(fs)
         val pending = outcomes?.has(item.key) != true ||
             (move && receipt.optString("phase") !in setOf("deleted", "retained"))
-        if (pending && !saved.hasFolderIdentity()) uncertainFolder(saved.name)
+        if (!pending || saved.hasFolderIdentity()) continue
+        if (!confirmed) uncertainFolder(saved.name)
+        val current = fs.stat(saved.location)
+        if (current.type != EntryType.DIRECTORY) damaged()
+        for (key in listOf("final", "replace")) {
+            if (receipt.optJSONObject(key)?.entry()?.location == saved.location) receipt.put(key, current.snapshot())
+        }
+        rebound.add(listOf("item${item.key}"))
     }
+    return rebound
 }
 
 private suspend fun List<Item>.checkDocumentDestinations(ctx: JobContext, dest: Location, fs: FileSystem) {

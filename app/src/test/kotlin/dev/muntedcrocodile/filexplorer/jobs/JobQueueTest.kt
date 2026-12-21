@@ -122,6 +122,58 @@ class JobQueueTest {
         }
     }
 
+    @Test fun confirmablePauseNeedsAnExplicitResumeEvenAfterRestart() = runBlocking {
+        withTimeout(30000) {
+            val prompt = "Folder f can't be confirmed on this server. Resume uses the folder now at this path."
+            val seen = ConcurrentLinkedQueue<String>()
+            val worker: suspend (JobContext) -> Unit = { ctx ->
+                val flag = ctx.state.opt(RESUME_CONFIRMATION)
+                seen.add(flag?.toString() ?: "none")
+                if (flag != "given") throw FsException(FsError.INVALID, prompt, ConfirmableCheckpoint(prompt))
+                ctx.state.remove(RESUME_CONFIRMATION)
+                ctx.saveState(listOf(RESUME_CONFIRMATION))
+            }
+            val q = queue(runJob = worker)
+            val id = q.submit()
+            starts.receive().promoted()
+            assertEquals(prompt, q.await(id, JobStatus.PAUSED).current)
+            stops.receive()
+            assertEquals("requested", disk(id).state.opt(RESUME_CONFIRMATION))
+            // Without a Resume nothing runs, including after a restart.
+            val restarted = queue(runJob = worker)
+            assertEquals(prompt, restarted.await(id, JobStatus.PAUSED).current)
+            assertEquals(listOf("none"), seen.toList())
+            restarted.resume(id)
+            starts.receive().promoted()
+            restarted.await(id, JobStatus.COMPLETED)
+            assertEquals(listOf("none", "given"), seen.toList())
+            assertFalse(disk(id).state.has(RESUME_CONFIRMATION))
+        }
+    }
+
+    @Test fun resumeAfterAnOrdinaryUncertainPauseGivesNoConfirmation() = runBlocking {
+        withTimeout(30000) {
+            val seen = ConcurrentLinkedQueue<String>()
+            val q = queue { ctx ->
+                seen.add(ctx.state.opt(RESUME_CONFIRMATION)?.toString() ?: "none")
+                throw FsException(FsError.INVALID, "damaged", InvalidCheckpoint())
+            }
+            val id = q.submit()
+            starts.receive().promoted()
+            q.await(id, JobStatus.PAUSED)
+            stops.receive()
+            q.resume(id)
+            starts.receive().promoted()
+            q.jobs.first { list -> list.any { it.id == id && it.status == JobStatus.PAUSED } && seen.size == 2 }
+            stops.receive()
+            assertEquals(listOf("none", "none"), seen.toList())
+            assertFalse(disk(id).state.has(RESUME_CONFIRMATION))
+            q.cancel(id)
+            q.await(id, JobStatus.CANCELLED)
+            Unit
+        }
+    }
+
     @Test fun cancelQueuedJobIsDurableAndNeverRunsAfterRestart() = runBlocking {
         withTimeout(30000) {
             val ran = AtomicInteger()
