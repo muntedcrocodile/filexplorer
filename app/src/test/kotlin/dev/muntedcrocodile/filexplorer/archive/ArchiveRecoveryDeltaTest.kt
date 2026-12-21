@@ -205,7 +205,8 @@ class ArchiveRecoveryDeltaTest {
         }
         fun checks(password: CharArray?): Int {
             var count = 0
-            val resolved = ArchiveStaging.Resolved(file.toFile(), ArchiveStaging.identityOf(file.loc()), { count++ }) {}
+            val bound = ArchiveStaging.resolve(file.loc()).use { it.generation }
+            val resolved = ArchiveStaging.Resolved(file.toFile(), bound.source, bound, { count++ }) {}
             resolved.use { ArchiveFileSystem.index(file.loc(), password, ArchiveBudget(), it) }
             return count
         }

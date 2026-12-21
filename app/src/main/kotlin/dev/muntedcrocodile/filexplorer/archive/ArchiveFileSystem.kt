@@ -99,7 +99,8 @@ object ArchiveFileSystem : FileSystem {
     /** Members indexed for browsing; larger archives are listed partially. */
     var browseLimit = 500_000
 
-    private data class Key(val container: Location, val identity: ArchiveStaging.Identity)
+    // Indexes are keyed by the generation bound to the pinned source (TD-5 over TD-4).
+    private data class Key(val container: Location, val generation: ArchiveStaging.Generation)
     private const val CACHE_SIZE = 2
     private val cache = object : LinkedHashMap<Key, ArchiveIndex>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, ArchiveIndex>) = size > CACHE_SIZE
@@ -111,6 +112,7 @@ object ArchiveFileSystem : FileSystem {
 
     internal class Opened(val source: ArchiveStaging.Resolved, val index: ArchiveIndex) : java.io.Closeable by source {
         val identity get() = source.identity
+        val generation get() = source.generation
         fun reader(container: Location, password: CharArray?, budget: ArchiveBudget = ArchiveBudget()): ArchiveReader =
             ArchiveReader.open(source.file, index.format, container, password, budget.apply { beforeOpen = source.check })
     }
@@ -134,7 +136,7 @@ object ArchiveFileSystem : FileSystem {
         container: Location, password: CharArray?, budget: ArchiveBudget?, resolved: ArchiveStaging.Resolved,
     ): Opened {
         resolved.check()
-        val key = Key(container, resolved.identity)
+        val key = Key(container, resolved.generation)
         if (budget == null) synchronized(cache) { cache[key] }?.let { return Opened(resolved, it) }
         val meter = (budget ?: ArchiveBudget()).apply { beforeOpen = resolved.check }
         val format = meter.decode { ArchiveFormat.detect(resolved.file, container.name, meter) }
@@ -148,6 +150,8 @@ object ArchiveFileSystem : FileSystem {
             // Only browsing needs this distinction. Extraction retries share a decoder budget.
             headersEncrypted = runCatching { ArchiveReader.open(resolved.file, format, container, null, ArchiveBudget().apply { beforeOpen = resolved.check }).close() }.isFailure
         }
+        // The listing must come from the bound generation before it is cached or used.
+        resolved.check()
         val index = ArchiveIndex.build(format, list, headersEncrypted, resolved.identity.modified, meter)
         synchronized(cache) {
             cache.keys.removeAll { it.container == container }
@@ -223,6 +227,14 @@ object ArchiveFileSystem : FileSystem {
         val a = arc(location)
         val (index, node) = node(location)
         return entryOf(a.container, node, index)
+    }
+
+    /** The member whose bytes openInput would return, including safe in-archive links. */
+    internal fun resolvedEntry(location: Location.Archive): Entry {
+        val (index, start) = node(location)
+        val target = resolveLink(start, index, location.container)
+            ?: throw FsException(FsError.NOT_FOUND, "The archive link is unsafe, cyclic or missing")
+        return entryOf(location.container, target, index)
     }
 
     private fun entryOf(container: Location, node: Node, idx: ArchiveIndex): Entry {
@@ -318,7 +330,13 @@ object ArchiveFileSystem : FileSystem {
             try { reader.close() } finally { opened.close(); password?.fill('\u0000') }
         }
         try {
-            val stream = GuardedStream(reader.open(m), { it }, { release() })
+            val stream = GuardedStream(reader.open(m), { it }) {
+                try {
+                    reader.close()
+                    opened.source.check()
+                } finally { opened.close(); password?.fill('\u0000') }
+            }
+            opened.source.check()
             var left = offset
             while (left > 0) {
                 val n = stream.skip(left)

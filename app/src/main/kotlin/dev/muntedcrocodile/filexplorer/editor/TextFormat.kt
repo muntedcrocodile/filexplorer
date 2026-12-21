@@ -296,13 +296,16 @@ object TextCodec {
     fun sha256(bytes: ByteArray, length: Int = bytes.size): String =
         MessageDigest.getInstance("SHA-256").apply { update(bytes, 0, length) }.digest().toHex()
 
-    fun sha256(input: java.io.InputStream): Pair<Long, String> {
+    fun sha256(input: java.io.InputStream, limit: Long = Long.MAX_VALUE, checkActive: () -> Unit = {}): Pair<Long, String> {
         val md = MessageDigest.getInstance("SHA-256")
         val buf = ByteArray(64 * 1024)
         var total = 0L
         while (true) {
-            val r = input.read(buf)
+            checkActive()
+            val remaining = limit - total
+            val r = input.read(buf, 0, if (remaining >= buf.size) buf.size else remaining.toInt() + 1)
             if (r < 0) break
+            if (r > remaining) return (total + r) to "" // probe byte, never a complete digest
             md.update(buf, 0, r)
             total += r
         }

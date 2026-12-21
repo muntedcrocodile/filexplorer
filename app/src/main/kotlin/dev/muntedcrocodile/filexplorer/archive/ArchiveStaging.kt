@@ -17,9 +17,11 @@ import java.io.File
 import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.FileTime
 import java.security.DigestInputStream
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
@@ -48,15 +50,59 @@ object ArchiveStaging {
         }
     }
 
-    internal data class Identity(val size: Long?, val modified: Long?, val version: String, val strong: Boolean, val etag: String? = null) {
-        fun request(container: Location) = Request(container, size, version,
+    /** [version] is the container's own stat. [containing] is the parent generation's
+     * fingerprint for nested containers, so a change anywhere up the chain is significant.
+     */
+    internal data class Identity(
+        val size: Long?, val modified: Long?, val version: String, val strong: Boolean, val etag: String? = null,
+        val containing: String? = null,
+    ) {
+        val revision: String get() = if (containing == null) version else JSONArray().put(version).put(containing).toString()
+        fun request(container: Location) = Request(container, size, revision,
             if (strong) null else UUID.randomUUID().toString(), ArchivePasswords.owner)
     }
 
+    /** The bytes a parser actually reads: the source validator plus the stat of the pinned
+     * descriptor or immutable staged copy. Staged copies also carry their content digest.
+     */
+    internal data class Generation(
+        val source: Identity, val device: Long, val inode: Long, val size: Long,
+        val modifiedNanos: Long, val changedNanos: Long, val content: String? = null,
+    ) {
+        fun fingerprint(): String {
+            val fields = JSONArray().put(source.revision).put(source.size).put(source.modified).put(source.etag)
+                .put(device).put(inode).put(size).put(modifiedNanos).put(changedNanos).put(content)
+            return Transfer.hex(MessageDigest.getInstance("SHA-256").digest(fields.toString().toByteArray()))
+        }
+    }
+
+    private fun generation(stat: android.system.StructStat, source: Identity) = Generation(source, stat.st_dev, stat.st_ino,
+        stat.st_size, stat.st_mtime * 1_000_000_000 + (stat.st_mtim?.tv_nsec ?: 0L),
+        stat.st_ctime * 1_000_000_000 + (stat.st_ctim?.tv_nsec ?: 0L))
+
+    /** Only for files nobody else can replace (staged copies) and host-test backends. */
+    private fun generation(file: File, source: Identity, content: String? = null): Generation {
+        if (android.os.Build.VERSION.SDK_INT != 0) return generation(Os.stat(file.path), source).copy(content = content)
+        val attrs = Files.readAttributes(file.toPath(), "unix:dev,ino,size,lastModifiedTime,ctime")
+        fun nanos(key: String) = (attrs.getValue(key) as FileTime).to(TimeUnit.NANOSECONDS)
+        return Generation(source, attrs.getValue("dev") as Long, attrs.getValue("ino") as Long,
+            attrs.getValue("size") as Long, nanos("lastModifiedTime"), nanos("ctime"), content)
+    }
+
+    /** Resolves again and compares the bound generation, e.g. before trusting a cached result. */
+    internal fun requireGeneration(container: Location, expected: Generation) {
+        val same = resolve(container).use { it.generation == expected }
+        if (!same) throw FsException(FsError.IO, "Archive changed while reading")
+    }
+
+    /** [check] re-reads the same pinned descriptor or copy that [generation] came from. */
     internal class Resolved(
-        val file: File, val identity: Identity, val check: () -> Unit, val consent: String? = null,
-        private val release: () -> Unit,
+        val file: File, val identity: Identity, val generation: Generation, val check: () -> Unit,
+        val consent: String? = null, private val release: () -> Unit,
     ) : Closeable {
+        /** Persisted by extraction jobs. A staged copy is pinned to its digest. */
+        val version: String get() = generation.content?.let { identity.revision + ":" + it } ?: identity.revision
+
         private var closed = false
         @Synchronized override fun close() {
             if (!closed) {
@@ -67,7 +113,7 @@ object ArchiveStaging {
     }
 
     private data class Key(val container: Location, val owner: String?)
-    private class Generation(val file: File, val version: String, val length: Long, val sha256: String, val ticket: String?) {
+    private class Copy(val file: File, val version: String, val length: Long, val sha256: String, val ticket: String?) {
         var leases = 0
         var verified = true
 
@@ -89,8 +135,8 @@ object ArchiveStaging {
     }
 
     @Volatile private var dir: File? = null
-    private val staged = HashMap<Key, Generation>()
-    private val retired = HashSet<Generation>()
+    private val staged = HashMap<Key, Copy>()
+    private val retired = HashSet<Copy>()
     private val locks = Array(64) { Mutex() }
     private val active = HashMap<File, Long>()
     private var epoch = 0L
@@ -114,7 +160,7 @@ object ArchiveStaging {
                 val owner = meta.optString("owner").takeIf { it.isNotEmpty() }
                 require(ticket == null || owner?.startsWith("job:") == true)
                 val sha256 = meta.getString("sha256")
-                val value = Generation(file, meta.getString("version"), length, sha256, ticket)
+                val value = Copy(file, meta.getString("version"), length, sha256, ticket)
                 value.verified = false
                 staged.put(Key(loc, owner), value)?.file?.parentFile?.deleteRecursively()
             } catch (_: Exception) {
@@ -136,17 +182,17 @@ object ArchiveStaging {
             fs.stat(Location.Local(File(container.path).canonicalPath))
         } else observed
         if (e.type != EntryType.FILE) throw FsException(FsError.INVALID, "Choose a regular archive file")
-        val parent = if (container is Location.Archive) resolve(container.container).use { it.identity.version } else null
+        val parent = if (container is Location.Archive) resolve(container.container).use { it.generation.fingerprint() } else null
         val version = JSONArray().put(e.size).put(e.modified).put(e.device).put(e.inode)
-            .put(e.changed).put(e.etag).put(parent).toString()
+            .put(e.changed).put(e.etag).toString()
         val strong = parent != null || (e.inode != null && e.device != null && e.modified != null) ||
             (e.etag?.let { it.startsWith('"') && it.endsWith('"') } == true)
-        return Identity(e.size, e.modified, version, strong, e.etag?.takeIf { strong })
+        return Identity(e.size, e.modified, version, strong, e.etag?.takeIf { strong }, parent)
     }
 
-    @Synchronized private fun current(key: Key, identity: Identity): Generation? {
+    @Synchronized private fun current(key: Key, identity: Identity): Copy? {
         val generation = staged[key] ?: return null
-        return generation.takeIf { it.file.isFile && it.file.length() == it.length && identity.version == it.version }
+        return generation.takeIf { it.file.isFile && it.file.length() == it.length && identity.revision == it.version }
     }
 
     /** New navigation or extraction requests never reuse a weak source's earlier consent. */
@@ -169,8 +215,14 @@ object ArchiveStaging {
     internal fun resolve(container: Location): Resolved {
         val identity = identityOf(container)
         localFile(container)?.let { file ->
-            val check = { if (identityOf(container) != identity) changed() }
-            if (FileSystems.of(container) !== LocalFileSystem) return Resolved(file, identity, check) {}
+            val path = { if (identityOf(container) != identity) changed() }
+            if (FileSystems.of(container) !== LocalFileSystem) {
+                val bound = generation(file, identity)
+                return Resolved(file, identity, bound, {
+                    path()
+                    if (generation(file, identity) != bound) changed()
+                }) {}
+            }
             // Resolve a user-selected link first, then refuse a replacement link at the leaf.
             val raw = Os.open(file.canonicalPath, OsConstants.O_RDONLY or OsConstants.O_CLOEXEC or
                 OsConstants.O_NONBLOCK or OsConstants.O_NOFOLLOW, 0)
@@ -181,15 +233,23 @@ object ArchiveStaging {
                     stat.st_ino != version.getLong(3) || stat.st_size != identity.size ||
                     stat.st_mtime * 1000 + (stat.st_mtim?.tv_nsec ?: 0L) / 1_000_000 != identity.modified ||
                     stat.st_ctime * 1000 + (stat.st_ctim?.tv_nsec ?: 0L) / 1_000_000 != version.getLong(4)) changed()
-                check()
+                path()
                 val flags = Os.fcntlInt(raw, OsConstants.F_GETFL, 0)
                 Os.fcntlInt(raw, OsConstants.F_SETFL, flags and OsConstants.O_NONBLOCK.inv())
                 ParcelFileDescriptor.dup(raw)
             } finally { Os.close(raw) }
-            return Resolved(File("/proc/self/fd/" + fd.fd), identity, check) { fd.close() }
+            // The generation and every later check come from this one pinned descriptor.
+            val bound = try { generation(Os.fstat(fd.fileDescriptor), identity) } catch (e: Throwable) {
+                fd.close()
+                throw e
+            }
+            return Resolved(File("/proc/self/fd/" + fd.fd), identity, bound, {
+                path()
+                if (generation(Os.fstat(fd.fileDescriptor), identity) != bound) changed()
+            }) { fd.close() }
         }
         val key = Key(container, if (identity.strong) null else ArchivePasswords.owner)
-        val generation = synchronized(this) {
+        val copy = synchronized(this) {
             val value = current(key, identity)
                 ?: throw FsException(FsError.UNSUPPORTED, "Copy " + container.name + " to app storage before opening it",
                     StagingNeeded(identity.request(container)))
@@ -197,22 +257,23 @@ object ArchiveStaging {
             value
         }
         try {
-            generation.verify()
-            val pinned = identity.copy(version = identity.version + ":" + generation.sha256)
-            val consent = generation.ticket?.let { Request(container, identity.size, identity.version, it, key.owner).consent() }
-            return Resolved(generation.file, pinned, {
-                if (!generation.file.isFile || generation.file.length() != generation.length) changed()
-            }, consent) { release(generation) }
+            copy.verify()
+            val bound = generation(copy.file, identity, copy.sha256)
+            val consent = copy.ticket?.let { Request(container, identity.size, identity.revision, it, key.owner).consent() }
+            return Resolved(copy.file, identity, bound, {
+                if (!copy.file.isFile || copy.file.length() != copy.length ||
+                    generation(copy.file, identity, copy.sha256) != bound) changed()
+            }, consent) { release(copy) }
         } catch (failure: Throwable) {
             synchronized(this) {
-                if (staged[key] === generation) remove(key)
-                release(generation)
+                if (staged[key] === copy) remove(key)
+                release(copy)
             }
             throw failure
         }
     }
 
-    @Synchronized private fun release(generation: Generation) {
+    @Synchronized private fun release(generation: Copy) {
         generation.leases--
         if (generation.leases == 0 && generation in retired) retire(generation)
     }
@@ -222,7 +283,7 @@ object ArchiveStaging {
         return locks[container.hashCode() and (locks.size - 1)].withLock {
             val start = synchronized(this) { epoch }
             val identity = identityOf(container)
-            if (request.consumed || request.version != identity.version || request.sizeBytes != identity.size ||
+            if (request.consumed || request.version != identity.revision || request.sizeBytes != identity.size ||
                 identity.strong != (request.ticket == null)) changed()
             val key = Key(container, if (identity.strong) null else request.owner ?: request.ticket)
             current(key, identity)?.let {
@@ -247,7 +308,7 @@ object ArchiveStaging {
                 val sha256 = Transfer.hex(digest.digest())
                 if (identityOf(container) != identity || data.length() != count) changed()
                 File(part, "meta").writeText(JSONObject().put("container", container.toJson())
-                    .put("version", identity.version).put("length", count).put("sha256", sha256)
+                    .put("version", identity.revision).put("length", count).put("sha256", sha256)
                     .put("ticket", request.ticket).put("owner", key.owner).toString())
                 currentCoroutineContext().ensureActive()
                 synchronized(this) {
@@ -255,7 +316,7 @@ object ArchiveStaging {
                     Files.move(part.toPath(), final.toPath(), StandardCopyOption.ATOMIC_MOVE)
                     val file = File(final, "data")
                     active.remove(data)
-                    staged.put(key, Generation(file, identity.version, count, sha256, request.ticket))?.let(::retire)
+                    staged.put(key, Copy(file, identity.revision, count, sha256, request.ticket))?.let(::retire)
                     request.consume()
                     ArchiveFileSystem.invalidate(container)
                     file
@@ -328,7 +389,7 @@ object ArchiveStaging {
         return retire(generation)
     }
 
-    private fun retire(generation: Generation): Boolean {
+    private fun retire(generation: Copy): Boolean {
         val directory = generation.file.parentFile!!
         File(directory, "meta").delete()
         if (generation.leases == 0 && directory.deleteRecursively()) {

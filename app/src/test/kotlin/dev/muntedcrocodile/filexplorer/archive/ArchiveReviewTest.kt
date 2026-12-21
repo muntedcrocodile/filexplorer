@@ -180,12 +180,12 @@ class ArchiveReviewTest {
             val first = ArchiveStaging.needed(remote)!!
             ArchiveStaging.stage(first)
             assertTrue(runCatching { ArchiveStaging.stage(first) }.exceptionOrNull() is FsException)
-            val version = ArchiveStaging.resolve(remote).use { it.identity.version }
+            val version = ArchiveStaging.resolve(remote).use { it.version }
             zip("two")
             val next = ArchiveStaging.needed(remote)!!
             assertNotEquals(first.consent(), next.consent())
             ArchiveStaging.stage(next)
-            assertNotEquals(version, ArchiveStaging.resolve(remote).use { it.identity.version })
+            assertNotEquals(version, ArchiveStaging.resolve(remote).use { it.version })
             assertEquals("two", ArchiveFileSystem.openInput(Location.Archive(remote, "file")).use { String(it.readBytes()) })
             ArchiveStaging.clear()
             assertTrue(runCatching { ArchiveStaging.stage(first) }.exceptionOrNull() is FsException)

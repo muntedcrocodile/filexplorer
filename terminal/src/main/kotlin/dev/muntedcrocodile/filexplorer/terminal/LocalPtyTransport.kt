@@ -2,177 +2,213 @@
 package dev.muntedcrocodile.filexplorer.terminal
 
 import android.os.ParcelFileDescriptor
-import android.util.Log
+import android.system.ErrnoException
+import android.system.Os
 import java.io.IOException
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
 
-/**
- * Runs a local program on a real PTY (see [Pty]).
- *
- * Threads: one reader (PTY output), one writer (queued input, so the UI never blocks on a
- * full PTY buffer), one waiter (process exit). The PTY master is closed only after the
- * reader and writer have stopped, so a descriptor number can never be reused under them.
- *
- * When [withSideChannel] is set, [sideChannel] becomes available after [start]: a pair of
- * pipes connected to fds 3 (app->shell) and 4 (shell->app) of the child.
- */
+/** The lifecycle worker owns every fd until its last user has stopped. */
 class LocalPtyTransport(
     private val executable: String,
     private val argv: List<String>,
     private val environment: List<String>,
     private val cwd: String,
     private val withSideChannel: Boolean = false,
+    private val onReport: (ShellProtocol.Message) -> Unit = {},
+    private val onSyncLost: () -> Unit = {},
+    private val onRequestFailed: (Long) -> Unit = {},
+    private val onInputRejected: () -> Unit = {},
 ) : TerminalTransport {
-
-    @Volatile var pid: Int = -1
-        private set
-    @Volatile var sideChannel: SideChannel? = null
-        private set
-
-    private var master: ParcelFileDescriptor? = null
-    private val wakeup = Wakeup()
-    private val queue = LinkedBlockingQueue<ByteArray>()
+    private val lock = Object()
+    private val queue = PtyInputQueue()
     private val started = AtomicBoolean()
-    private val closing = AtomicBoolean()
-    @Volatile private var exited = false
-    private var reader: Thread? = null
-    private var writer: Thread? = null
+    private var stopped = false
+    private var wake: Wakeup? = null
+    private var width = 0
+    private var height = 0
 
-    override fun start(cols: Int, rows: Int, onOutput: (ByteArray, Int) -> Unit, onExit: (Int) -> Unit) {
-        check(started.compareAndSet(false, true)) { "already started" }
-        val fds = try {
-            Pty.spawn(executable, argv.toTypedArray(), environment.toTypedArray(), cwd, rows, cols, withSideChannel)
-        } catch (e: IOException) {
-            Log.e(TAG, "PTY spawn failed: ${e.message}")
-            exited = true
-            wakeup.close()
-            onExit(-1)
-            return
+    @Volatile var startupFailure: String? = null
+        private set
+
+    @Volatile var ioFailure: IOException? = null
+        private set
+
+    private fun fail(error: IOException) = synchronized(lock) {
+        if (!stopped) {
+            ioFailure = error
+            close()
         }
-        val masterPfd = adoptFd(fds[0])
-        master = masterPfd
-        pid = fds[1]
-        if (fds[2] >= 0 && fds[3] >= 0) sideChannel = SideChannel(adoptFd(fds[2]), adoptFd(fds[3]))
-        val fd = masterPfd.fileDescriptor
-
-        reader = Thread({
-            val buffer = ByteArray(8192)
-            while (true) {
-                val n = pollRead(fd, buffer, wakeup)
-                if (n < 0) break
-                onOutput(buffer, n)
-            }
-        }, "FXTerminal-pty-read").apply { isDaemon = true; start() }
-
-        writer = Thread({
-            while (true) {
-                val chunk = try { queue.take() } catch (_: InterruptedException) { break }
-                if (chunk === POISON || wakeup.woken) break
-                if (!pollWriteFully(fd, chunk, 0, chunk.size, wakeup)) {
-                    if (!wakeup.woken) Log.w(TAG, "PTY input dropped: peer gone")
-                    break
-                }
-            }
-            queue.clear()
-        }, "FXTerminal-pty-write").apply { isDaemon = true; start() }
-
-        Thread({
-            val code = Pty.waitFor(pid)
-            exited = true
-            // Let the reader drain what the shell wrote before exiting. Background jobs that
-            // still hold the terminal open must not delay the exit report indefinitely.
-            reader?.join(READER_DRAIN_MS)
-            wakeup.wake()
-            queue.offer(POISON)
-            reader?.join()
-            writer?.join()
-            closeQuietly(master)
-            sideChannel?.close()
-            wakeup.close()
-            onExit(code)
-        }, "FXTerminal-pty-wait").apply { isDaemon = true; start() }
     }
 
+    override fun start(cols: Int, rows: Int, onOutput: (ByteArray, Int) -> Unit, onExit: (Int) -> Unit) {
+        startWorker(cols, rows, onExit) { runShell(cols, rows, onOutput) }
+    }
+
+    internal fun startWorker(cols: Int, rows: Int, onExit: (Int) -> Unit, run: () -> Int) {
+        check(started.compareAndSet(false, true))
+        resize(cols, rows)
+        thread(name = "FXTerminal-pty", isDaemon = true) {
+            var code = -1
+            try {
+                code = run()
+            } catch (e: IOException) {
+                startupFailure = e.message
+            } finally {
+                close()
+                synchronized(lock) {
+                    wake?.close()
+                    wake = null
+                }
+                onExit(code)
+            }
+        }
+    }
+
+    private fun runShell(cols: Int, rows: Int, output: (ByteArray, Int) -> Unit): Int {
+        val cancel = synchronized(lock) {
+            if (stopped) return -1
+            Wakeup().also { wake = it }
+        }
+        val fds = Pty.spawn(executable, argv.toTypedArray(), environment.toTypedArray(), cwd,
+            rows, cols, withSideChannel, cancel.number)
+        val pty = ParcelFileDescriptor.adoptFd(fds[0])
+        val requests = if (withSideChannel) ParcelFileDescriptor.adoptFd(fds[2]) else null
+        val reports = if (withSideChannel) ParcelFileDescriptor.adoptFd(fds[3]) else null
+        var code = -1
+        var reader: Thread? = null
+        var writer: Thread? = null
+        var sync: Thread? = null
+        var reaper: Thread? = null
+        try {
+            try {
+                // No other thread may reap the guardian during the handshake.
+                Pty.awaitExec(fds[4], cancel.number, 5000, fds[1])
+            } finally {
+                Pty.close(fds[4])
+            }
+            reaper = thread(name = "FXTerminal-pty-wait", isDaemon = true) {
+                code = Pty.waitFor(fds[1])
+                synchronized(lock) {
+                    stopped = true
+                    lock.notifyAll()
+                }
+            }
+            reader = thread(name = "FXTerminal-pty-read", isDaemon = true) {
+                runIo { readLoop(pty, cancel, output) }
+            }
+            if (reports != null) sync = thread(name = "FXTerminal-sync-read", isDaemon = true) {
+                val decoder = ShellProtocol.Decoder()
+                try {
+                    readLoop(reports, cancel) { data, n -> decoder.feed(data, 0, n).forEach(onReport) }
+                } catch (_: IOException) {
+                    // Losing the optional report pipe only disables sync.
+                } finally {
+                    if (!cancel.woken) onSyncLost()
+                }
+            }
+            resizeLoop(cols, rows, onReady = {
+                writer = thread(name = "FXTerminal-pty-write", isDaemon = true) {
+                    writeLoop { next ->
+                        val data = next.data
+                        if (next.requestId == null) {
+                            pollWriteFully(pty.fileDescriptor, data, 0, data.size, cancel)
+                        } else {
+                            val sent = try {
+                                requests != null && Os.write(requests.fileDescriptor, data, 0, data.size) == data.size
+                            } catch (_: ErrnoException) { false }
+                            if (!sent) onRequestFailed(next.requestId)
+                            true
+                        }
+                    }
+                }
+            }) { w, h -> Pty.resize(pty.fd, h, w) }
+            if (!cancel.woken) reader.join(1000) // drain final output on natural exit
+        } finally {
+            close()
+            reader?.join()
+            writer?.join()
+            sync?.join()
+            closeQuietly(pty)
+            closeQuietly(requests)
+            closeQuietly(reports)
+            if (reaper == null) Pty.waitFor(fds[1]) else reaper.join()
+        }
+        return code
+    }
+
+    internal fun runIo(operation: () -> Unit) {
+        try { operation() } catch (e: IOException) { fail(e) }
+    }
+
+    internal fun writeLoop(send: (PtyInputQueue.Entry) -> Boolean) = runIo {
+        try {
+            while (true) {
+                val next = queue.take() ?: break
+                if (!send(next)) break
+            }
+        } finally {
+            queue.close()
+        }
+    }
+
+    internal fun resizeLoop(
+        cols: Int, rows: Int, onReady: () -> Unit = {}, applySize: (Int, Int) -> Unit,
+    ) {
+        // The lifecycle worker owns the fd and coalesces layout changes.
+        // Never hold the cancellation lock across the ioctl.
+        var appliedWidth = cols
+        var appliedHeight = rows
+        var ready = false
+        while (true) {
+            val size = synchronized(lock) {
+                while (!stopped && width == appliedWidth && height == appliedHeight) {
+                    // Hand off to the writer only after every startup resize,
+                    // including ones requested during an earlier ioctl.
+                    if (!ready) {
+                        ready = true
+                        onReady()
+                    } else lock.wait()
+                }
+                if (stopped) null else width to height
+            } ?: break
+            appliedWidth = size.first
+            appliedHeight = size.second
+            applySize(appliedWidth, appliedHeight)
+        }
+    }
+
+    private fun readLoop(fd: ParcelFileDescriptor, cancel: Wakeup, consume: (ByteArray, Int) -> Unit) {
+        val data = ByteArray(8192)
+        while (!cancel.woken) {
+            val n = pollRead(fd.fileDescriptor, data, cancel)
+            if (n < 0) return
+            consume(data, n)
+        }
+    }
+
+    fun requestCd(id: Long, path: String): Boolean =
+        withSideChannel && queue.request(id, ShellProtocol.encodeCd(id, path))
+
     override fun write(bytes: ByteArray, offset: Int, length: Int) {
-        if (length <= 0 || exited || closing.get() || !started.get()) return
-        queue.offer(bytes.copyOfRange(offset, offset + length))
+        if (length > 0 && started.get() && !queue.input(bytes, offset, length)) onInputRejected()
     }
 
     override fun resize(cols: Int, rows: Int) {
-        val fd = master ?: return
-        if (exited || cols <= 0 || rows <= 0) return
-        try { Pty.resize(fd.fd, rows, cols) } catch (_: IllegalStateException) { /* closed */ }
+        synchronized(lock) {
+            if (cols <= 0 || rows <= 0 || stopped) return
+            width = cols
+            height = rows
+            lock.notifyAll()
+        }
     }
 
     override fun close() {
-        if (!started.get() || !closing.compareAndSet(false, true)) return
-        val p = pid
-        if (p <= 0 || exited) return
-        queue.offer(POISON)
-        Pty.hangup(p)
-        // Escalate if the shell ignores SIGHUP; the waiter reports the exit either way.
-        Thread({
-            try { TimeUnit.MILLISECONDS.sleep(KILL_GRACE_MS) } catch (_: InterruptedException) {}
-            if (!exited) {
-                Log.w(TAG, "shell ignored SIGHUP; sending SIGKILL")
-                Pty.signalGroup(p, Pty.SIGKILL)
-            }
-        }, "FXTerminal-pty-kill").apply { isDaemon = true; start() }
-    }
-
-    /**
-     * The shell-integration side channel. [read] is for a single reader thread, [write]
-     * may be called from any thread. Both end once [close] is called or the peer is gone.
-     */
-    class SideChannel internal constructor(
-        private val toShell: ParcelFileDescriptor,
-        private val fromShell: ParcelFileDescriptor,
-    ) {
-        private val wake = Wakeup()
-        private val lock = Any()
-        private val writeLock = Any()
-        private var users = 0
-        @Volatile private var closed = false
-
-        private fun <T> using(closedValue: T, block: () -> T): T {
-            synchronized(lock) { if (closed) return closedValue; users++ }
-            try {
-                return block()
-            } finally {
-                synchronized(lock) { users--; if (closed && users == 0) release() }
-            }
+        synchronized(lock) {
+            stopped = true
+            lock.notifyAll()
+            queue.close()
+            wake?.wake()
         }
-
-        /** Blocking read; -1 at EOF or after [close]. */
-        fun read(buffer: ByteArray): Int = using(-1) { pollRead(fromShell.fileDescriptor, buffer, wake) }
-
-        /** Writes a whole record; false if the channel is closed or the shell stopped reading. */
-        fun write(bytes: ByteArray): Boolean = using(false) {
-            synchronized(writeLock) { pollWriteFully(toShell.fileDescriptor, bytes, 0, bytes.size, wake) }
-        }
-
-        fun close() {
-            wake.wake() // first, so blocked users return and can release
-            synchronized(lock) {
-                if (closed) return
-                closed = true
-                if (users == 0) release()
-            }
-        }
-
-        private fun release() {
-            closeQuietly(toShell)
-            closeQuietly(fromShell)
-            wake.close()
-        }
-    }
-
-    private companion object {
-        const val TAG = "FXTerminal"
-        const val READER_DRAIN_MS = 1000L
-        const val KILL_GRACE_MS = 3000L
-        val POISON = ByteArray(0)
     }
 }

@@ -117,7 +117,7 @@ object ExtractJob : JobKind {
             }
             resolveArchive().use { source ->
                 leased = source
-                val version = source.identity.version
+                val version = source.version
                 if (state.has("containerVersion") && state.getString("containerVersion") != version) {
                     throw FsException(FsError.INVALID, "Archive changed. Start a new extraction into a separate directory.")
                 }
