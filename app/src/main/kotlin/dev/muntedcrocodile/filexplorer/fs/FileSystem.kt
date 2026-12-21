@@ -234,7 +234,8 @@ internal class SiblingPublisher(
     private val validateComponent: (String) -> Unit = ::validateName,
     private val moveChangesValidators: Boolean = false,
     private val install: ((Entry, String) -> Installed)? = null,
-    private val open: (Location) -> InputStream = { error("No verification reader") },
+    open: (Location) -> InputStream = { error("No verification reader") },
+    private val openExpected: (Entry) -> InputStream = { open(it.location) },
     private val restore: (Location, String, EntryType) -> Unit = { backup, name, _ -> move(stat(backup), name) },
 ) {
     /** A verified exclusive copy has a new identity. A rename preserves the stage identity. */
@@ -265,14 +266,28 @@ internal class SiblingPublisher(
         }
     }
 
-    fun publish(staged: Location, name: String): Location {
+    fun publish(staged: Location, name: String, onCreated: ((Entry) -> Unit)? = null): Location {
         validateComponent(name)
         validateComponent(staged.name)
         if (!caps.publishNoReplace) throw FsException(FsError.UNSUPPORTED, "Safe publication is unavailable here")
         val incoming = stat(staged)
         supported(incoming)
         if (incoming.name == name) throw FsException(FsError.EXISTS, "Already exists: $name")
-        return installStage(incoming, name).location
+        val installed = installStage(incoming, name)
+        if (onCreated != null) {
+            try {
+                val receipt = stat(installed.location)
+                if (receipt.location != installed.location || receipt.name != name) {
+                    throw FsException(FsError.IO, "Unexpected receipt for $name")
+                }
+                if (installed.copyReceipt != null) requireVersion(installed.copyReceipt, receipt)
+                else requireVersion(incoming, receipt, moved = true)
+                onCreated(receipt)
+            } catch (failure: Exception) {
+                throw FsException(FsError.IO, "Ambiguous publication. Check $name and stage ${incoming.name}", failure)
+            }
+        }
+        return installed.location
     }
 
     fun replace(
@@ -308,7 +323,7 @@ internal class SiblingPublisher(
             original = stat(backup)
             requireVersion(approved, original, moved = true)
             supported(original)
-            verifyOriginal?.invoke(backup) { open(backup) }
+            verifyOriginal?.invoke(backup) { openExpected(original) }
             requireVersion(expectedStage ?: incoming, stat(staged))
             installed = installStage(incoming, expected.name)
         } catch (failure: Throwable) {
@@ -318,7 +333,7 @@ internal class SiblingPublisher(
                 restore(backup, expected.name, approved.type)
             } catch (restore: Throwable) {
                 failure.addSuppressed(restore)
-                throw FsException(FsError.IO, "Could not restore ${expected.name}. Check backup $backupName", failure)
+                throw FsException(FsError.IO, "Restoration incomplete. Check ${expected.name} and backup $backupName", failure)
             }
             throw failure
         }
@@ -328,7 +343,7 @@ internal class SiblingPublisher(
             published = stat(result)
             if (installed.copyReceipt != null) requireVersion(installed.copyReceipt, published)
             else requireVersion(incoming, published, moved = true)
-            verifyPublished?.invoke(result) { open(result) }
+            verifyPublished?.invoke(result) { openExpected(published) }
             if (verifyPublished != null) requireVersion(published, stat(result))
         } catch (failure: Throwable) {
             throw FsException(FsError.IO, "Could not verify ${expected.name}. Check backup $backupName", failure)
@@ -337,6 +352,11 @@ internal class SiblingPublisher(
             onCommitted?.invoke(published)
         } catch (failure: Throwable) {
             throw FsException(FsError.IO, "Verified ${expected.name}, but completion could not be recorded. Check backup $backupName", failure)
+        }
+        try {
+            requireVersion(published, stat(result))
+        } catch (failure: Throwable) {
+            throw FsException(FsError.IO, "Ambiguous replacement. Check ${expected.name} and backup $backupName", failure)
         }
         try {
             requireVersion(original, stat(backup))
