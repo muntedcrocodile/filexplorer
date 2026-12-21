@@ -7,8 +7,12 @@ import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.attribute.FileTime
+import java.util.concurrent.TimeUnit
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
@@ -18,7 +22,8 @@ import java.util.concurrent.ConcurrentHashMap
  * which the UI calls after the user agreed to the disclosed size; nothing here copies silently.
  *
  * Copies live in cacheDir/archive-staging and are reused while the source still reports the
- * same size and modification time.
+ * same size, modification time and strong ETag if available. Without a validator a
+ * remote same-size rewrite preserving the timestamp cannot be detected.
  */
 object ArchiveStaging {
     /** A copy the user has to agree to. [sizeBytes] is null when the source does not report a size. */
@@ -29,10 +34,45 @@ object ArchiveStaging {
     }
 
     /** Identity of a container as last observed. */
-    internal data class Identity(val size: Long?, val modified: Long?)
+    internal data class Identity(
+        val size: Long?, val modified: Long?, val etag: String? = null, val containing: String? = null,
+    )
+
+    // TD-5 generation binding: init, identityOf, stage, resolve and Resolved.
+    // The source validator and the actual file read by the parser are both significant.
+    internal data class Generation(
+        val source: Identity, val device: Long, val inode: Long, val size: Long,
+        val modifiedNanos: Long, val changedNanos: Long,
+    ) {
+        fun fingerprint(): String {
+            val fields = JSONArray().put(source.size).put(source.modified).put(source.etag).put(source.containing)
+                .put(device).put(inode).put(size).put(modifiedNanos).put(changedNanos)
+            return MessageDigest.getInstance("SHA-256").digest(fields.toString().toByteArray())
+                .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        }
+    }
+
+    private fun generation(file: File, source: Identity): Generation {
+        if (android.os.Build.VERSION.SDK_INT != 0) {
+            val st = android.system.Os.stat(file.path)
+            return Generation(source, st.st_dev, st.st_ino, st.st_size,
+                st.st_mtime * 1_000_000_000 + requireNotNull(st.st_mtim).tv_nsec,
+                st.st_ctime * 1_000_000_000 + requireNotNull(st.st_ctim).tv_nsec)
+        }
+        val attrs = Files.readAttributes(file.toPath(), "unix:dev,ino,size,lastModifiedTime,ctime")
+        fun nanos(key: String) = (attrs.getValue(key) as FileTime).to(TimeUnit.NANOSECONDS)
+        return Generation(source, attrs.getValue("dev") as Long, attrs.getValue("ino") as Long,
+            attrs.getValue("size") as Long, nanos("lastModifiedTime"), nanos("ctime"))
+    }
+
+    internal fun requireGeneration(container: Location, expected: Generation) {
+        if (resolve(container).generation != expected) throw FsException(FsError.IO, "Archive changed while reading")
+    }
 
     /** A readable local file for a container, with the identity the index cache is keyed by. */
-    internal data class Resolved(val file: File, val identity: Identity)
+    internal data class Resolved(val file: File, val identity: Identity) {
+        val generation = ArchiveStaging.generation(file, identity)
+    }
 
     private data class Staged(val file: File, val identity: Identity)
 
@@ -51,7 +91,8 @@ object ArchiveStaging {
                 val data = File(directory, meta.name.removeSuffix(".json") + ".bin")
                 if (!data.isFile) { meta.delete(); return@forEach }
                 val loc = Location.fromJson(o.getJSONObject("container"))
-                staged[loc] = Staged(data, Identity(o.optLong("size", -1).takeIf { it >= 0 }, o.optLong("modified", -1).takeIf { it >= 0 }))
+                staged[loc] = Staged(data, Identity(o.optLong("size", -1).takeIf { it >= 0 }, o.optLong("modified", -1).takeIf { it >= 0 },
+                    o.optString("etag").takeIf { it.isNotEmpty() }, o.optString("containing").takeIf { it.isNotEmpty() }))
             }.onFailure { meta.delete() }
         }
         // Remove interrupted copies.
@@ -67,10 +108,24 @@ object ArchiveStaging {
         return File(path)
     }
 
+    // TD-5 nested identity: init, identityOf, stage and resolve. A staged
+    // parent's own fingerprint carries the chain through arbitrary nesting.
+    private fun containingGeneration(container: Location): String? {
+        if (container !is Location.Archive) return null
+        // stat already resolved the parent chain. Read the backing file directly
+        // to avoid recursively re-indexing every ancestor a second time.
+        val parent = container.container
+        val gen = localFile(parent)?.let { generation(it, identityOf(parent)) }
+            ?: current(parent, null)?.let { generation(it.file, it.identity) }
+            ?: throw FsException(FsError.IO, "Containing archive is no longer available")
+        return gen.fingerprint()
+    }
+
     private fun identityOf(container: Location): Identity {
         val e = FileSystems.of(container).stat(container)
         if (e.isDirectory) throw FsException(FsError.IS_DIRECTORY, "${container.name} is a directory, not an archive")
-        return Identity(e.size, e.modified)
+        val validator = e.etag?.takeIf { it.length >= 2 && it.first() == '"' && it.last() == '"' }
+        return Identity(e.size, e.modified, validator, containingGeneration(container))
     }
 
     private fun current(container: Location, identity: Identity?): Staged? {
@@ -127,13 +182,17 @@ object ArchiveStaging {
                     }
                 }
             }
+            if (identityOf(container) != identity || identity.size?.let { it != part.length() } == true) {
+                throw FsException(FsError.IO, "Archive changed while copying")
+            }
             if (!part.renameTo(data)) throw FsException(FsError.IO, "Could not keep the local copy of ${container.name}")
         } catch (e: Throwable) {
             part.delete()
             throw e
         }
         File(directory, "$key.json").writeText(
-            JSONObject().put("container", container.toJson()).put("size", identity.size ?: -1).put("modified", identity.modified ?: -1).toString()
+            JSONObject().put("container", container.toJson()).put("size", identity.size ?: -1).put("modified", identity.modified ?: -1)
+                .put("etag", identity.etag).put("containing", identity.containing).toString()
         )
         staged[container] = Staged(data, identity)
         ArchiveFileSystem.invalidate(container)
@@ -151,8 +210,8 @@ object ArchiveStaging {
             identityOf(container)
         } catch (e: FsException) {
             // Source unreachable (disconnected, revoked): an existing copy is still browsable.
-            if (e.error == FsError.DISCONNECTED || e.error == FsError.IO) {
-                staged[container]?.takeIf { it.file.isFile }?.let { return Resolved(it.file, it.identity) }
+            if (container !is Location.Archive && (e.error == FsError.DISCONNECTED || e.error == FsError.IO)) {
+                staged[container]?.takeIf { it.file.isFile && it.identity.etag == null }?.let { return Resolved(it.file, it.identity) }
             }
             throw e
         }
