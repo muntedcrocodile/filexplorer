@@ -117,6 +117,9 @@ class ThumbnailPipeline(
         }
         disk?.clearAll()
         synchronized(lock) {
+            // A load that read a pre-wipe disk file while the wipe ran must not stay cached.
+            clearEpoch++
+            memory.clear()
             slots.values.forEach(::startLoad)
             updateCounts()
         }
@@ -132,6 +135,9 @@ class ThumbnailPipeline(
         }
         disk?.clearScope(scope)
         synchronized(lock) {
+            // A load that read a pre-wipe disk file while the wipe ran must not stay cached.
+            scopeEpochs[scope] = (scopeEpochs[scope] ?: 0) + 1
+            memory.removeScope(scope)
             slots.values.filter { it.key.scope == scope }.forEach(::startLoad)
             updateCounts()
         }
@@ -188,7 +194,7 @@ class ThumbnailPipeline(
     private suspend fun load(slot: Slot, generation: Int, epoch: Pair<Long, Long>) {
         var fromDisk = false
         val outcome: ThumbState = try {
-            val cached = disk?.let { cache -> diskLimiter.withPermit { cache.get(slot.key) } }
+            val cached = disk?.takeIf { persistable(slot.key) }?.let { cache -> diskLimiter.withPermit { cache.get(slot.key) } }
             currentCoroutineContext().ensureActive()
             if (cached != null) {
                 fromDisk = true
@@ -220,7 +226,7 @@ class ThumbnailPipeline(
             slot.job = null
             slot.state.value = outcome
             updateCounts()
-            current && !fromDisk && outcome is ThumbState.Ready
+            current && !fromDisk && outcome is ThumbState.Ready && persistable(slot.key)
         }
         if (cacheable && disk != null) withContext(NonCancellable) {
             val bitmap = (outcome as ThumbState.Ready).bitmap
@@ -280,6 +286,13 @@ class ThumbnailPipeline(
             EntryType.SYMLINK -> LINK
             EntryType.FIFO, EntryType.SOCKET, EntryType.CHAR_DEVICE, EntryType.BLOCK_DEVICE, EntryType.OTHER -> SPECIAL_FILE
         }
+
+        /**
+         * Whether a thumbnail may outlive the session on disk. Without a modification time or a
+         * version, a file replaced in place (same or unknown size) would keep its old thumbnail
+         * across restarts, so such keys stay in memory only.
+         */
+        fun persistable(key: ThumbKey): Boolean = key.modified != null || key.version != null
 
         /** The source's scope and identity (and version, when it supplies one) plus the entry's size, mtime and [px]. */
         fun keyFor(source: ThumbnailSource, entry: Entry, px: Int): ThumbKey =

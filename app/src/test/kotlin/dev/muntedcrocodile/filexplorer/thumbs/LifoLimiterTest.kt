@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.thumbs
 
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
@@ -33,6 +34,20 @@ class LifoLimiterTest {
         advanceUntilIdle()
         assertEquals(listOf(0, 1, 4, 3, 2), order)
         assertEquals(2, peak)
+        assertEquals(0, limiter.running)
+    }
+
+    @Test fun callersCancelledWhileAcquiringDoNotLeakPermits() = runTest {
+        val limiter = LifoLimiter(2)
+        repeat(10) {
+            launch { coroutineContext.job.cancel(); limiter.withPermit { } }
+            advanceUntilIdle()
+        }
+        assertEquals(0, limiter.running)
+        var ran = 0
+        repeat(2) { launch { limiter.withPermit { ran++ } } }
+        advanceUntilIdle()
+        assertEquals(2, ran)
         assertEquals(0, limiter.running)
     }
 

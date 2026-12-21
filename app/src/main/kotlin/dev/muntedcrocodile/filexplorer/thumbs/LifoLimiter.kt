@@ -3,7 +3,6 @@ package dev.muntedcrocodile.filexplorer.thumbs
 
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlin.coroutines.resume
 
 /**
  * Admits at most [permits] blocks at once. Waiters are served newest first (LIFO), so while
@@ -37,7 +36,8 @@ class LifoLimiter(private val permits: Int) {
         synchronized(lock) {
             if (active < permits) {
                 active++
-                cont.resume(Unit)
+                // If the caller is cancelled before acquire() returns, the permit comes back.
+                cont.resume(Unit) { _, _, _ -> release() }
             } else {
                 waiters.addLast(cont)
                 cont.invokeOnCancellation { synchronized(lock) { waiters.remove(cont) } }
