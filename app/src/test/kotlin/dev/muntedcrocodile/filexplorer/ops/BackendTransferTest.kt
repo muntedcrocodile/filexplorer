@@ -486,10 +486,12 @@ class BackendTransferTest {
                 .code(if (delete) 204 else 207).body((if (delete) "" else resource).toResponseBody()).build()
         }.build()
         WebDavSession(profile, client, WebDavSession.baseUrl(profile), HttpAuth("", "", profile.host, 443)).use {
-            assertThrows(FsException::class.java) { it.deleteObserved("/file", EntryType.FILE, "\"verified\"") }
+            // The recorded observation, as RemoteFileSystem passes it.
+            fun seen(etag: String) = Entry(Location.Remote("dav", "/file"), "file", EntryType.FILE, size = 4, etag = etag)
+            assertThrows(FsException::class.java) { it.deleteObserved("/file", seen("\"verified\"")) }
             assertTrue(deleted.isEmpty())
             tag = "\"verified\""
-            it.deleteObserved("/file", EntryType.FILE, tag)
+            it.deleteObserved("/file", seen(tag))
             assertEquals(listOf(tag), deleted)
         }
     }
