@@ -6,7 +6,9 @@ import dev.muntedcrocodile.filexplorer.fs.FsException
 import net.schmizz.sshj.common.Message
 import net.schmizz.sshj.common.SSHPacket
 import net.schmizz.sshj.connection.ConnectionException
+import net.schmizz.sshj.transport.Transport
 import net.schmizz.sshj.transport.TransportException
+import net.schmizz.sshj.userauth.AuthParams
 import net.schmizz.sshj.userauth.UserAuthException
 import okhttp3.Protocol as HttpProtocol
 import okhttp3.Request
@@ -15,6 +17,7 @@ import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.lang.reflect.Proxy
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.util.concurrent.TimeoutException
@@ -117,12 +120,62 @@ class AuthenticationFailureTest {
             }
         }
 
+    /** Let SSHJ encode the replies so the test checks what actually goes out on the wire. */
+    private fun pamReplies(vararg rounds: SSHPacket): List<List<String>> {
+        val replies = mutableListOf<List<String>>()
+        val wire = Proxy.newProxyInstance(Transport::class.java.classLoader, arrayOf(Transport::class.java)) { _, method, args ->
+            when (method.name) {
+                "getRemoteHost" -> conn.host
+                "write" -> {
+                    val packet = args!![0] as SSHPacket
+                    assertEquals(Message.USERAUTH_INFO_RESPONSE, packet.readMessageID())
+                    replies.add(List(packet.readUInt32AsInt()) { packet.readString() })
+                    assertEquals(0, packet.available())
+                    0L
+                }
+                else -> error("Unexpected transport call $method")
+            }
+        } as Transport
+        signIn(Methods(listOf("keyboard-interactive")) { _, exchange ->
+            val method = exchange.keyboardMethod()
+            method.init(object : AuthParams {
+                override fun getUsername() = conn.username
+                override fun getTransport() = wire
+                override fun getNextServiceName() = "ssh-connection"
+            })
+            for (round in rounds) method.handle(Message.USERAUTH_60, round)
+            assertTrue(exchange.submitted)
+            assertFalse(exchange.unanswered)
+        })
+        assertEquals("saved", store.secrets(conn.id).password)
+        return replies
+    }
+
+    @Test fun pamMayFinishWithAnInformationalRoundAfterThePassword() {
+        val replies = pamReplies(
+            challenge("Password:"),
+            challenge(name = "PAM", instruction = "Password for another: no action required"),
+        )
+        assertEquals(listOf(listOf("saved"), emptyList()), replies)
+    }
+
+    @Test fun pamMayStartWithAnInformationalRoundBeforeThePassword() {
+        val replies = pamReplies(
+            challenge(name = "Second factor", instruction = "No OTP required"),
+            challenge("Password:", name = "Password for user"),
+        )
+        assertEquals(listOf(emptyList(), listOf("saved")), replies)
+    }
+
     @Test fun ambiguousKeyboardChallengeNeverReleasesOrInvalidatesThePassword() {
         for (packet in listOf(
             challenge("Password:", "Verification code:"), challenge("OTP:", "Password:"),
             challenge("Password:", "Password:"), challenge("One-time password:"), challenge("New password:"),
             challenge("Password:", echo = true), challenge("Password for another:"),
             challenge("User's password:"), challenge("(another) Password:"),
+            challenge("Password:", name = "Authentication for another"),
+            challenge("Password:", instruction = "Please enter another's password:"),
+            challenge("Password:", instruction = "User: another"),
             challenge("Password:", name = "Second factor"), challenge("Password:", instruction = "Enter OTP"),
         )) {
             val auth = Methods { method, exchange ->

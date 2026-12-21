@@ -176,15 +176,18 @@ object Ssh {
         }
 
         fun checkChallenge(packet: SSHPacket) {
-            if (submitted || unanswered || approvedPrompt != null) decline()
             val start = packet.rpos()
             try {
                 val name = packet.readString()
                 val instruction = packet.readString()
                 packet.readString() // language tag
-                if ((name.isNotBlank() && !matchesPassword(name)) ||
-                    (instruction.isNotBlank() && !matchesPassword(instruction)) ||
-                    packet.readUInt32() != 1L) decline()
+                val count = packet.readUInt32()
+                // PAM may send informational rounds with no prompts, before or after the
+                // password. SSHJ answers them with zero responses; nothing is released.
+                if (count == 0L) return
+                if (count != 1L || submitted || unanswered || approvedPrompt != null ||
+                    (name.isNotBlank() && !matchesPassword(name)) ||
+                    (instruction.isNotBlank() && !matchesPassword(instruction))) decline()
                 val prompt = packet.readString()
                 if (packet.readBoolean() || packet.available() != 0 || !matchesPassword(prompt)) decline()
                 approvedPrompt = prompt
