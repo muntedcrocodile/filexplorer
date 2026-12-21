@@ -12,7 +12,18 @@ import java.io.FileDescriptor
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import dev.muntedcrocodile.filexplorer.thumbs.MemoryThumbCache
+import dev.muntedcrocodile.filexplorer.thumbs.SelfLimitingThumbnailSource
+import dev.muntedcrocodile.filexplorer.thumbs.ThumbState
+import dev.muntedcrocodile.filexplorer.thumbs.ThumbnailPipeline
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
@@ -210,6 +221,44 @@ class SourcesTest {
         val access = FakeAccess()
         assertNull(DocumentThumbnailSource(access, FakeDecoders(), Dispatchers.Unconfined).load(entry(doc, "x.apk"), 64))
         assertEquals(emptyList<String>(), access.calls)
+    }
+
+    @Test fun documentSourceLimitsItself() {
+        assertTrue(DocumentThumbnailSource(FakeAccess(), FakeDecoders()) is SelfLimitingThumbnailSource)
+    }
+
+    @Test fun stalledDocumentLoadsDoNotDelayLocalLoads() = runBlocking {
+        val release = CountDownLatch(1)
+        val providerCalls = AtomicInteger()
+        // A provider whose thumbnail read blocks and ignores interruption (an appfuse-style fd).
+        val stalled = object : DocumentAccess {
+            override fun providerThumbnail(doc: Location.Document, px: Int, signal: CancellationSignal): Bitmap? {
+                providerCalls.incrementAndGet()
+                while (true) {
+                    try { if (release.await(10, TimeUnit.SECONDS)) return null } catch (_: InterruptedException) { }
+                }
+            }
+            override fun openRegular(doc: Location.Document, signal: CancellationSignal): OpenedFile? = null
+            override fun readHead(doc: Location.Document, max: Int, signal: CancellationSignal) = ByteArray(0)
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val pipeline = ThumbnailPipeline(MemoryThumbCache(1_000_000) { 1 }, null, scope, loadParallelism = 3)
+            pipeline.register(LocalThumbnailSource(FakeDecoders(), { FakeFile(ByteArray(0)) }))
+            pipeline.register(DocumentThumbnailSource(stalled, FakeDecoders()))
+            val docs = (1..5).map { pipeline.request(entry(Location.Document(doc.treeUri, "primary:d$it.jpg"), "d$it.jpg"), 96) }
+            withTimeout(5_000) { while (providerCalls.get() < DocumentThumbnailSource.PARALLELISM) delay(10) }
+            val locals = (1..6).map { pipeline.request(entry(Location.Local("/d/l$it.jpg"), "l$it.jpg"), 96) }
+            withTimeout(5_000) { locals.forEach { r -> r.state.first { it !is ThumbState.Loading } } }
+            assertTrue(locals.all { it.state.value is ThumbState.Icon })
+            assertTrue(docs.all { it.state.value is ThumbState.Loading })
+            assertEquals(DocumentThumbnailSource.PARALLELISM, providerCalls.get())
+            docs.forEach { it.release() }
+            locals.forEach { it.release() }
+        } finally {
+            release.countDown()
+            scope.cancel()
+        }
     }
 
     // ---------------------------------------------------------------- cancellation wiring
