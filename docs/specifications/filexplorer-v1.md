@@ -112,11 +112,11 @@ Known differences from the agreement include the following.
   is requested or a move crosses `FileSystem` instances. Different local mounts,
   document providers or remote connections can share an instance. In those
   cases a copy-and-delete move can delete the source without read-back.
-- Strong identity binding and SFTP no-follow defaults are not yet met across
-  the direct backends. A path can name a replacement object. The
+- The direct backends are not yet verified against the [ADR-0018](../adr/0018-bind-identity-where-available-and-recheck-the-chosen-address.md)
+  identity and re-check rules. The
   [SFTP backend](../../app/src/main/kotlin/dev/muntedcrocodile/filexplorer/remote/SftpSession.kt)
-  opens files by path without binding the open to every original observation.
-  A path component can become a symlink between a check and the open.
+  follows symlinks when it opens a file for reading instead of refusing known
+  symlinks at the pre-check.
 - [ADR-0012](../adr/0012-rebuild-the-application-layer.md) retired the separate
   [observed-path](../adr/0008-offer-explicit-observed-path-operations.md),
   [SFTP path-resolution](../adr/0009-permit-explicit-sftp-path-resolution-risk.md)
@@ -124,7 +124,8 @@ Known differences from the agreement include the following.
   modes in the rebuild. The owner accepted ADR-0012 on 2026-12-21 (see
   issue #1), so this specification no longer requires those modes.
   The direct backends must still enforce the same safety requirements, including
-  [directory identity binding](../adr/0006-bind-output-to-chosen-directory-identity.md).
+  [directory identity binding](../adr/0006-bind-output-to-chosen-directory-identity.md)
+  where the backend supplies directory identity ([ADR-0018](../adr/0018-bind-identity-where-available-and-recheck-the-chosen-address.md)).
   A selected address grants no additional consent. See issue #3
   for safety fixes and the feature-completion milestone for unmet requirements.
 
@@ -140,8 +141,8 @@ Known differences from the agreement include the following.
 - **Size/time formatting:** default to decimal kB/MB/GB at two significant figures and local time using `%d/%m/%Y - %H:%M:%S`. Offer exact bytes, binary units, UTC, validated documented strftime directives, presets that set the format, one real preview formatter, and the requested generator link. Unsupported or malformed strings produce an error and retain the last valid actual format. Compact prototype representations are not permission to silently override selected settings.
 - **Remote access:** SFTP, SMB 3, HTTPS WebDAV. Implement protocol-specific capability discovery, cancellation, errors, and object/version evidence. Support SFTP password and passphrase-protected key authentication with host-key verification, SMB username/password/domain with signing/encryption where supported, and WebDAV credentials with normal TLS validation plus explicit private-CA trust. Store credentials only through opt-in encrypted storage; redact secrets from addresses and diagnostics.
 - **Operation contract:** multiple selection, copy/move/rename/create/delete/checksums/open/share. Queue inspectable jobs with progress, pause/resume, cancellation, per-item outcomes, and retained failures. Existing destinations require explicit replace/skip/keep-both decisions. Permanent deletion is clearly confirmed; completed items need not roll back. Cancellation is not successful completion.
-- **Identity binding:** strong identity-bound operations remain the default. Never invent identity/durability, bypass permissions/capabilities, or silently fall back after a strong check fails. Automatic move-source deletion keeps its required proof gates, including source retention without destination durability; ambiguous mutations are not blindly replayed.
-- **SFTP path resolution:** retain every available original expectation; strong no-follow remains the default.
+- **Identity binding:** backends do the safest thing they can ([ADR-0018](../adr/0018-bind-identity-where-available-and-recheck-the-chosen-address.md)). Bind to identity wherever the backend gives evidence (inode or file ID, ETag, endpoint identity). Otherwise act on the chosen address with the strongest re-check available (type, size, modification time or ETag) immediately before the effect. Never silently overwrite. Never invent identity/durability, bypass permissions/capabilities, or silently fall back after a strong check fails. Automatic move-source deletion keeps its required proof gates, including source retention without destination durability; ambiguous mutations are not blindly replayed.
+- **SFTP path resolution:** retain every available original expectation. Refuse known symlinks and non-regular files at the pre-check. SFTP cannot guarantee no-follow, so disclose that a path component can change between the re-check and the open ([ADR-0018](../adr/0018-bind-identity-where-available-and-recheck-the-chosen-address.md)).
 - **Superseded consent modes:** the owner accepted [ADR-0012](../adr/0012-rebuild-the-application-layer.md) on 2026-12-21 (issue #1). The explicit observed-path ([ADR-0008](../adr/0008-offer-explicit-observed-path-operations.md)), SFTP path-resolution ([ADR-0009](../adr/0009-permit-explicit-sftp-path-resolution-risk.md)) and WebDAV parent creation-time ([ADR-0011](../adr/0011-confirm-operation-scoped-webdav-parent-creation-time-risk.md)) consent modes are superseded and not required. Their removal grants no additional consent.
 - **Transfers and links:** cross-backend moves read back destination bytes and compare SHA-256 before deleting the source. Recheck source identity/version and retain changed originals. Ordinary copies check completion/byte count with optional hashing. Attempt supported mode/mtime preservation and report losses; do not change ownership by default. Preserve symlinks as links without recursive traversal; fail explicitly if a destination cannot represent them. Normally copy hard-linked files independently. Expose explicit capability-aware chmod/chown and link creation.
 - **Durable recovery:** persist per-item identities, validated partial progress, conflict decisions, pause state, and copy/verify/publish/delete phases. Resume verified offsets where supported; otherwise restart only unfinished items. Recover previously running jobs when Android execution and credentials permit, retaining completed work. Stop for changed objects, conflicts, or ambiguous crash outcomes. Reconcile publication and source deletion instead of blindly replaying a pathname operation. Remote durable handles or acknowledged writes do not replace the app journal.

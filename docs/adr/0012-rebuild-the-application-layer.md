@@ -38,6 +38,8 @@ the separate modes for [observed-path operations](0008-offer-explicit-observed-p
 [SFTP path resolution](0009-permit-explicit-sftp-path-resolution-risk.md)
 and [WebDAV parent creation-time changes](0011-confirm-operation-scoped-webdav-parent-creation-time-risk.md).
 Backends report what they can do and operations act on the address the user chose.
+[ADR-0018](0018-bind-identity-where-available-and-recheck-the-chosen-address.md)
+refines these identity semantics.
 
 ## Consequences
 
