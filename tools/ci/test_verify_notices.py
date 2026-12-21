@@ -29,3 +29,11 @@ class NoticesTest(unittest.TestCase):
     def test_empty_nested_member(self):
         with self.assertRaisesRegex(ValueError, 'assets/other/b'):
             verify(self.apk(''))
+
+    def test_whitespace_only_nested_member(self):
+        with self.assertRaisesRegex(ValueError, 'assets/other/b'):
+            verify(self.apk(' \t\n\u2003'))
+
+    def test_invalid_utf8_nested_member(self):
+        with self.assertRaises(UnicodeDecodeError):
+            verify(self.apk(b'\xff'))
