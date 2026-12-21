@@ -21,15 +21,7 @@ object TextHead {
      */
     fun readBounded(max: Int = MAX_BYTES, read: (buf: ByteArray, off: Int, len: Int) -> Int): ByteArray {
         require(max in 0..MAX_BYTES) { "Head reads are capped at $MAX_BYTES bytes" }
-        val buf = ByteArray(max)
-        var total = 0
-        while (total < max) {
-            val n = read(buf, total, max - total)
-            if (n < 0) break
-            check(n <= max - total) { "Reader returned more than requested" }
-            total += n
-        }
-        return if (total == max) buf else buf.copyOf(total)
+        return Bounded.readUpTo(max, read)
     }
 
     /**

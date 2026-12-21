@@ -67,12 +67,20 @@ class AndroidThumbDecoders(context: Context) : ThumbDecoders {
     }
 
     override fun audioArt(fd: FileDescriptor, px: Int): Bitmap? = withRetriever(fd) { r ->
-        r.embeddedPicture?.let { Sampling.decode(ByteBuffer.wrap(it), px) }
+        // The retriever extracts the picture whole; refuse to decode an absurd one.
+        r.embeddedPicture?.takeIf { it.size <= MAX_EMBEDDED_PICTURE_BYTES }?.let { Sampling.decode(ByteBuffer.wrap(it), px) }
     }
 
     override fun pdf(fd: FileDescriptor, px: Int): Bitmap? {
-        // PdfRenderer owns and closes its descriptor: hand it a dup.
-        PdfRenderer(ParcelFileDescriptor.dup(fd)).use { renderer ->
+        // PdfRenderer owns and closes its descriptor once constructed: hand it a dup, and close
+        // the dup ourselves if construction fails (encrypted or corrupt PDF).
+        val dup = ParcelFileDescriptor.dup(fd)
+        val opened = try {
+            closingOnFailure(dup) { PdfRenderer(dup) }
+        } catch (_: SecurityException) {
+            return null // password-protected: no preview, not a failure
+        }
+        opened.use { renderer ->
             if (renderer.pageCount < 1) return null
             renderer.openPage(0).use { page ->
                 if (page.width <= 0 || page.height <= 0) return null
@@ -130,6 +138,9 @@ class AndroidThumbDecoders(context: Context) : ThumbDecoders {
     }
 
     companion object {
+        /** Embedded cover art larger than this is not decoded. */
+        const val MAX_EMBEDDED_PICTURE_BYTES = 16 * 1024 * 1024
+
         /** Monospace text tile on the Ledger panel, as in the mock's text tile. */
         fun renderTextTile(lines: List<String>, px: Int): Bitmap {
             val out = Bitmap.createBitmap(px, px, Bitmap.Config.RGB_565)
@@ -153,4 +164,12 @@ class AndroidThumbDecoders(context: Context) : ThumbDecoders {
             return out
         }
     }
+}
+
+/** Runs [make], which takes ownership of [resource] on success; closes [resource] if [make] throws. */
+internal inline fun <T> closingOnFailure(resource: java.io.Closeable, make: () -> T): T = try {
+    make()
+} catch (t: Throwable) {
+    try { resource.close() } catch (suppressed: Exception) { t.addSuppressed(suppressed) }
+    throw t
 }
