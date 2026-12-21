@@ -44,6 +44,29 @@ class BudgetInputConnectionTest {
         assertNull(editor.compositionBounds())
     }
 
+    @Test fun backspaceDeletesTheSelectionThroughSora() {
+        val content = BoundedContent("aX", budget) {}
+        val editor = SoraConnectionFixture.create()
+        val ime = editor.connect(content)
+        assertTrue(ime.setSelection(1, 2))
+        assertTrue(ime.deleteSurroundingText(1, 0))
+        assertEquals("a", content.toString())
+        assertEquals(1 to 1, editor.cursor.left to editor.cursor.right)
+    }
+
+    @Test fun backspaceRefusesSelectedNewlineThatWouldOverflowTheJoinedLine() {
+        val original = "a\n$full"
+        val content = BoundedContent(original, budget) {}
+        val editor = SoraConnectionFixture.create()
+        val ime = editor.connect(content)
+        assertTrue(ime.setSelection(1, 2))
+        assertFalse(ime.deleteSurroundingText(1, 0))
+        assertFalse(ime.deleteSurroundingTextInCodePoints(1, 0))
+        assertFalse(ime.deleteSurroundingText(2, 0))
+        assertEquals(original, content.toString())
+        assertEquals(1 to 2, editor.cursor.left to editor.cursor.right)
+    }
+
     @Test fun neitherSurroundingDeletionLandsWhenSecondJoinExceedsLimit() {
         for (points in listOf(false, true)) {
             val original = "ab\n$full"

@@ -30,6 +30,9 @@ internal class SoraConnectionFixture private constructor() : CodeEditor(null) {
         field("editorLanguage", EmptyLanguage())
         eventManager = EventManager()
         inputConnection = EditorInputConnection(this)
+        // CodeEditor.onCreateInputConnection resets the initial (0, 0)
+        // composition before exposing the connection to the IME.
+        inputConnection.reset()
         return BudgetInputConnection(inputConnection, content, { isEditable && text === content },
             { cursor.left to cursor.right }, { compositionBounds() })
     }

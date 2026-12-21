@@ -54,6 +54,12 @@ internal class BudgetInputConnection(
         if (left !in 0..content.length || right !in left..content.length) return false
         val start = if (codePoints) boundary(left, before, -1) ?: return false else left - minOf(left, before)
         val end = if (codePoints) boundary(right, after, 1) ?: return false else right + minOf(content.length - right, after)
+        // Outside composition Sora dispatches (1, 0) as Backspace, including
+        // requests clipped to that pair. It deletes the selection itself.
+        val backspace = before == 1 && after == 0 || left - start == 1 && end == right
+        if (left != right && backspace && composition() == null) {
+            return content.permitsRange(left, right, "") && target.deleteSurroundingText(1, 0)
+        }
         // Sora deletes the left side first, preserving the selection. The second
         // join can now have a longer prefix, so check both intermediate and final text.
         if (!content.permitsRange(start, left, "")) return false
