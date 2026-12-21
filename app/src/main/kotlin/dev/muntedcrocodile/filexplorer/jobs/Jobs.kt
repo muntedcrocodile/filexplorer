@@ -4,6 +4,9 @@ package dev.muntedcrocodile.filexplorer.jobs
 import android.content.Context
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.remote.Remote
+import dev.muntedcrocodile.filexplorer.remote.withRemoteCancellation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -77,7 +80,31 @@ data class JobSnapshot(
     val finished: Long? = null,
     val question: ConflictQuestion? = null,
     val recovered: Boolean = false,
+    /** Derived once from the immutable spec. Not part of the journal format. */
+    val remoteBindings: List<Location.Remote> = emptyList(),
 )
+
+private const val UNAVAILABLE_REMOTE = "Remote location unavailable. Check the connection and create a new plan."
+
+// Include nested archive containers and frozen delete plans. Keep one root per
+// endpoint/account regardless of how many files the job names.
+internal fun remoteBindings(spec: JSONObject): List<Location.Remote> {
+    val bindings = linkedMapOf<Pair<String, String?>, Location.Remote>()
+    fun collect(value: Any?) {
+        when (value) {
+            is JSONObject -> if (value.optString("k") == "remote") {
+                val id = value.optString("conn")
+                val fingerprint = value.optString("fingerprint", "").ifEmpty { null }
+                bindings.getOrPut(id to fingerprint) {
+                    Location.Remote(id, "/", value.optString("label", id), fingerprint)
+                }
+            } else value.keys().forEach { collect(value.opt(it)) }
+            is JSONArray -> for (index in 0 until value.length()) collect(value.opt(index))
+        }
+    }
+    collect(spec)
+    return bindings.values.toList()
+}
 
 /** What a running job may do. All long loops must call [checkpoint] regularly. */
 interface JobContext {
@@ -177,6 +204,7 @@ internal class JobQueue(
     private val foreground: JobForeground,
     private val app: () -> Context,
     private val owner: ExecutorService = Executors.newSingleThreadExecutor(),
+    private val matches: (Location.Remote) -> Boolean = { Remote.store.matches(it) },
 ) {
     private val journal by lazy(journalFactory)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -192,6 +220,7 @@ internal class JobQueue(
     private var promoted = false
 
     private class Task(val record: JobRecord, val restored: Boolean = false) {
+        val bindings = remoteBindings(record.spec)
         val snapshot get() = record.snapshot
         val runnable = MutableStateFlow(false)
         @Volatile var admission: ForegroundSession? = null
@@ -209,7 +238,9 @@ internal class JobQueue(
     }
 
     private fun publish() {
-        snapshots.value = tasks.values.filterNot { it.removed }.map { it.snapshot }.sortedByDescending { it.created }
+        snapshots.value = tasks.values.filterNot { it.removed }.map {
+            if (it.bindings.isEmpty()) it.snapshot else it.snapshot.copy(remoteBindings = it.bindings)
+        }.sortedByDescending { it.created }
     }
 
     fun start() = owner.execute {
@@ -220,10 +251,12 @@ internal class JobQueue(
         }
         for (record in records.sortedBy { it.snapshot.created }) {
             val s = record.snapshot
-            tasks[s.id] = Task(record, restored = true)
+            val task = Task(record, restored = true)
+            tasks[s.id] = task
             if (s.status.finished) continue
             // Do not rewrite the verified prefix until an explicit Resume or Cancel.
             val confirmation = when {
+                !task.bindings.all(matches) -> UNAVAILABLE_REMOTE
                 record.recoveryUncertain -> "Recovery uncertain. Check completed work before choosing Resume."
                 s.kind == "ops.delete" -> "Choose Resume to confirm deletion after restart."
                 else -> null
@@ -259,6 +292,11 @@ internal class JobQueue(
     fun resume(id: String) = command {
         val task = tasks[id] ?: return@command
         if (task.snapshot.status != JobStatus.PAUSED) return@command
+        if (!task.bindings.all(matches)) {
+            // No resume acknowledgement and no rewrite of an uncertain recovery prefix.
+            task.record.snapshot = task.snapshot.copy(current = UNAVAILABLE_REMOTE)
+            return@command
+        }
         val status = when {
             task.snapshot.question != null -> JobStatus.WAITING
             task.slot && !task.interrupted -> JobStatus.RUNNING
@@ -360,6 +398,10 @@ internal class JobQueue(
         for (task in queued) {
             if (request.revoked) return
             if (slots >= 2) break
+            if (!task.bindings.all(matches)) {
+                commit(task, task.snapshot.copy(status = JobStatus.PAUSED, current = UNAVAILABLE_REMOTE))
+                continue
+            }
             val kind = kinds[task.snapshot.kind]
             if (kind == null) {
                 finish(task, JobStatus.FAILED, "This job type is not available in this version")
@@ -411,7 +453,7 @@ internal class JobQueue(
         val ctx = ContextImpl(task)
         val worker = scope.async(start = CoroutineStart.LAZY) {
             ctx.checkpoint()
-            kind.run(JSONObject(task.record.spec.toString()), ctx)
+            withRemoteCancellation { kind.run(JSONObject(task.record.spec.toString()), ctx) }
             ctx.flushProgress()
         }
         task.worker = worker
