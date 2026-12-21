@@ -93,7 +93,8 @@ private class MemoryFs(var atomic: Boolean = false) : FileSystem {
 
     override fun replaceRecoverably(
         staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
-        verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
+        verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?,
+        beforeRollback: (() -> Unit)?, onCommitted: ((Entry) -> Unit)?,
     ): Location {
         approved = expected
         beforePublisher(staged)
@@ -103,7 +104,7 @@ private class MemoryFs(var atomic: Boolean = false) : FileSystem {
             throw InterruptedException("simulated process death")
         }
         return publisher(staged).replace(staged, expected, backupName, expectedStage, verifyOriginal,
-            verifyPublished, onCommitted)
+            verifyPublished, beforeRollback, onCommitted)
     }
 }
 
@@ -233,11 +234,12 @@ class DocumentsTest {
 
                 override fun replaceRecoverably(
                     staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
-                    verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
+                    verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?,
+        beforeRollback: (() -> Unit)?, onCommitted: ((Entry) -> Unit)?,
                 ) = dev.muntedcrocodile.filexplorer.fs.SiblingPublisher(
                     capabilities(parent(staged)!!), ::stat, move = { e, name -> rename(e.location, name) },
                     remove = { events.add("cleanup"); delete(it.location) }, open = { openInput(it) },
-                ).replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, onCommitted)
+                ).replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, beforeRollback, onCommitted)
             }
             val base = Documents.observe(fs, location)!!
             val draft = journal.drafts.save(location, base, TextEncoding.UTF8, NewlineStyle.LF, "mine")
