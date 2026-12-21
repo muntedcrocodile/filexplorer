@@ -54,6 +54,34 @@ class ArchiveStagingTest {
         }
     }
 
+    @Test fun restagingAnUnchangedOuterCopyKeepsNestedCopies() = runBlocking {
+        val root = TestEnv.init()
+        val nested = root.resolve("inner.tar")
+        TarFixtures.write(nested) { it.file("note.txt", "inner".toByteArray()) }
+        val zip = root.resolve("outer.zip")
+        java.util.zip.ZipOutputStream(Files.newOutputStream(zip)).use {
+            it.putNextEntry(java.util.zip.ZipEntry("inner.tar"))
+            it.write(Files.readAllBytes(nested))
+            it.closeEntry()
+        }
+        val outer = Location.Remote("conn", zip.toString())
+        val inner = Location.Archive(outer, "inner.tar")
+        val member = Location.Archive(inner, "note.txt")
+        ArchiveStaging.stage(ArchiveStaging.needed(outer)!!)
+        ArchiveStaging.stage(ArchiveStaging.needed(member)!!)
+        assertNull(ArchiveStaging.needed(member))
+        // Drop only the outer copy, as eviction would, then copy the same bytes again.
+        val staging = root.resolve("staging").toFile()
+        staging.listFiles()!!.single {
+            org.json.JSONObject(java.io.File(it, "meta").readText()).getJSONObject("container").toString() == outer.toJson().toString()
+        }.deleteRecursively()
+        ArchiveStaging.init(staging)
+        ArchiveStaging.stage(ArchiveStaging.needed(outer)!!)
+        assertNull(ArchiveStaging.needed(member))
+        assertEquals("inner", ArchiveFileSystem.openInput(member).use { String(it.readBytes()) })
+        ArchiveStaging.clear()
+    }
+
     @Test fun jobConsentDoesNotAuthorizeAnotherContainer() = runBlocking {
         val root = TestEnv.init()
         val first = Location.Remote("conn", Files.write(root.resolve("first"), ByteArray(1)).toString())

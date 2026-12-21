@@ -91,11 +91,6 @@ object ArchiveStaging {
             attrs.getValue("size") as Long, nanos("lastModifiedTime"), nanos("ctime"), content)
     }
 
-    /** Resolves again and compares the bound generation, e.g. before trusting a cached result. */
-    internal fun requireGeneration(container: Location, expected: Generation) {
-        val same = resolve(container).use { it.generation == expected }
-        if (!same) throw FsException(FsError.IO, "Archive changed while reading")
-    }
 
     /** [check] re-reads the same pinned descriptor or copy that [generation] came from. */
     internal class Resolved(
@@ -190,7 +185,11 @@ object ArchiveStaging {
             fs.stat(Location.Local(File(container.path).canonicalPath))
         } else observed
         if (e.type != EntryType.FILE) throw FsException(FsError.INVALID, "Choose a regular archive file")
-        val parent = if (container is Location.Archive) resolve(container.container).use { it.generation.fingerprint() } else null
+        // A staged parent is pinned by its content, so re-staging identical bytes keeps
+        // nested copies valid. A local parent is pinned by its descriptor's stat.
+        val parent = if (container is Location.Archive) resolve(container.container).use {
+            if (it.generation.content != null) it.version else it.generation.fingerprint()
+        } else null
         val version = JSONArray().put(e.size).put(e.modified).put(e.device).put(e.inode)
             .put(e.changed).put(validator(e)).toString()
         val strong = parent != null || (e.inode != null && e.device != null && e.modified != null) ||

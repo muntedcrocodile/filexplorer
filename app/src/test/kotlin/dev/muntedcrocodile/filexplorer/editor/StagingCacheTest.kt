@@ -160,7 +160,8 @@ class StagingCacheTest {
             assertNull(staging.needed(member))
             write("other")
             assertNotNull(staging.needed(member))
-            assertThrows(dev.muntedcrocodile.filexplorer.fs.FsException::class.java) { staging.requireGeneration(inner, before) }
+            val stale = assertThrows(dev.muntedcrocodile.filexplorer.fs.FsException::class.java) { staging.resolve(inner).close() }
+            assertNotNull(dev.muntedcrocodile.filexplorer.archive.ArchiveErrors.stagingNeeded(stale))
             staging.stage(staging.needed(member)!!)
             val after = staging.resolve(inner).use { it.generation }
             assertEquals(before.source.copy(containing = after.source.containing), after.source)
