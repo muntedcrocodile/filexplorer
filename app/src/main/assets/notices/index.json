@@ -292,6 +292,7 @@
     "name": "Sora Editor",
     "summary": "LGPL 2.1 • unmodified",
     "files": [
+      "notices/sora-editor-NOTICE.txt",
       "notices/sora-editor-LGPL-2.1.txt"
     ],
     "modules": [

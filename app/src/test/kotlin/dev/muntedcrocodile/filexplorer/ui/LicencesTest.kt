@@ -45,6 +45,14 @@ class LicencesTest {
         assertTrue(notice.contains("/publicsuffix/public_suffix_list.dat"))
     }
 
+    @Test fun soraShowsCopyrightAndSourceBeforeTheLicence() {
+        val row = licences.single { "io.github.Rosemoe.sora-editor:editor" in it.modules }
+        val attribution = assets.resolve(row.files.first()).readText()
+        assertTrue(attribution.contains("Copyright (C) 2020-2024  Rosemoe"))
+        assertTrue(attribution.contains("https://github.com/Rosemoe/sora-editor/tree/b1777d0d465b42515739ffe529b4ec1634ac2175"))
+        assertTrue("notices/sora-editor-LGPL-2.1.txt" in row.files)
+    }
+
     @Test(expected = JSONException::class)
     fun malformedEntriesAreNotSilentlySkipped() {
         parseLicences("""[{"name":"Incomplete","summary":"MIT","modules":[]}]""")
