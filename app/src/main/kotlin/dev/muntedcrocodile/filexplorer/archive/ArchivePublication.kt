@@ -227,7 +227,14 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
                     } else fs.replaceRecoverably(from, original, backup, expectedStage = expectedStage,
                         verifyPublished = checkBytes, onCommitted = record)
                 }
-                fs is RemoteFileSystem -> fs.publisher(from, dest::rewalk) { it.publish(from, name) }
+                fs is RemoteFileSystem -> fs.publisher(from, dest::rewalk) { publisher ->
+                    publisher.publish(from, name) { created ->
+                        // TD-1 confirms this receipt on the session that performed the MOVE.
+                        // It still needs a digest check before it becomes a completed output.
+                        intent.put("created", created.receipt())
+                        ctx.saveState()
+                    }
+                }
                 dir is Location.Document -> {
                     val journalled = object : FileSystem by fs {
                         override fun createFile(dir: Location, name: String): Location =
@@ -286,8 +293,8 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
      * validator on an already recorded publication can stand in for a bounded re-read.
      */
     fun proves(proof: JSONObject, entry: Entry, moved: Boolean = false): Boolean {
+        val created = if (moved) pending?.optJSONObject("created") else null
         if (entry.location is Location.Local) {
-            val created = if (moved) pending?.optJSONObject("created") else null
             if (created != null) {
                 if (!created.identifies(entry) || !proof.has("sha256")) return false
             } else if (!proof.matches(entry, moved)) return false
@@ -299,6 +306,8 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
         if (entry.location != expected || entry.name != name) return false
         val length = proof.getLong("length")
         if (entry.size != null && length != entry.size) return false
+        if (entry.location is Location.Remote && created?.has("etag") == true &&
+            !created.getString("etag").startsWith("W/") && !created.matches(entry)) return false
         if (!moved && entry.location is Location.Remote && proof.has("etag") &&
             !proof.getString("etag").startsWith("W/")) return proof.matches(entry)
         return matchesBytes(proof) { dest.readBack(entry) } &&

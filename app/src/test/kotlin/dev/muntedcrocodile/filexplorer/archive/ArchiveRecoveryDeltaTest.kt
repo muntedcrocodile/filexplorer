@@ -9,9 +9,11 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
+import dev.muntedcrocodile.filexplorer.jobs.Transfer
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.security.MessageDigest
 import kotlinx.coroutines.runBlocking
 import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry
 import org.apache.commons.compress.archivers.sevenz.SevenZOutputFile
@@ -146,6 +148,32 @@ class ArchiveRecoveryDeltaTest {
         assertEquals(ItemOutcome.DONE, resumed.results.single().outcome)
         assertEquals("content", Files.readString(out.resolve("file")))
         assertTrue(resumed.conflicts.isEmpty())
+    }
+
+    @Test fun remoteMoveRequiresPinnedReceiptAndDigest() {
+        val file = Files.writeString(out.resolve("file"), "content")
+        val remote = Location.Remote("server", file.toString())
+        var tag = "\"published\""
+        val fs = object : FileSystem by JavaIoFileSystem {
+            override fun handles(location: Location) = location == out.loc()
+            override fun stat(location: Location) = if (location == remote) {
+                JavaIoFileSystem.stat(file.loc()).copy(location = remote, inode = null, device = null, etag = tag)
+            } else JavaIoFileSystem.stat(location)
+            override fun openInput(location: Location, offset: Long) = JavaIoFileSystem.openInput(file.loc(), offset)
+        }
+        FileSystems.register(fs)
+        val ctx = FakeJobContext()
+        val publication = ArchivePublication(ArchiveDestination(out.loc(), ctx), ctx)
+        ctx.state.put("pending", JSONObject().put("destination", remote.toJson()).put("name", "file")
+            .put("created", fs.stat(remote).receipt()))
+        val sealed = JSONObject().put("length", 7)
+            .put("sha256", Transfer.hex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(file))))
+        assertTrue(publication.proves(sealed, fs.stat(remote), moved = true))
+        tag = "\"changed\""
+        assertFalse(publication.proves(sealed, fs.stat(remote), moved = true))
+        tag = "\"published\""
+        changeBytesOnly(file)
+        assertFalse(publication.proves(sealed, fs.stat(remote), moved = true))
     }
 
     @Test fun malformedPaxFailsBeforeSparseMapParsing() {
