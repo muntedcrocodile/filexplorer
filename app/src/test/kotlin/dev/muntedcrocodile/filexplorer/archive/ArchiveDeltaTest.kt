@@ -2,6 +2,7 @@
 package dev.muntedcrocodile.filexplorer.archive
 
 import dev.muntedcrocodile.filexplorer.fs.Capabilities
+import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
@@ -9,6 +10,8 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.PublicationVerifier
+import dev.muntedcrocodile.filexplorer.fs.SiblingPublisher
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.remote.RemoteStat
@@ -241,6 +244,55 @@ class ArchiveDeltaTest {
         assertTrue(failure.toString(), failure?.message.orEmpty().contains("Published bytes"))
         assertFalse(ctx.state.getJSONObject("pending").has("published"))
         assertTrue(ctx.results.none { it.outcome == ItemOutcome.DONE })
+    }
+
+    @Test fun replacementUsesPublishingReaderAndCheckpointsBeforeDeletingBackup() = runBlocking {
+        zip()
+        for (corrupt in listOf(false, true)) {
+            val dir = Files.createDirectory(root.resolve("replace-" + corrupt))
+            val target = Files.writeString(dir.resolve("file"), "original")
+            val ctx = FakeJobContext()
+            val events = ArrayList<String>()
+            FileSystems.register(object : FileSystem by JavaIoFileSystem {
+                override fun handles(location: Location) = location == dir.loc()
+                override fun openInput(location: Location, offset: Long) = error("Reopened outside the publisher")
+                override fun replaceRecoverably(
+                    staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
+                    verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
+                ): Location {
+                    assertEquals(stat(staged), expectedStage)
+                    val publisher = SiblingPublisher(capabilities(staged), ::stat,
+                        move = { e, name -> rename(e.location, name) },
+                        open = {
+                            assertEquals(target.loc(), it)
+                            assertTrue(Files.exists(dir.resolve(backupName)))
+                            events.add("read")
+                            if (corrupt) "corruption".byteInputStream() else Files.newInputStream(target)
+                        },
+                        remove = {
+                            val proof = ctx.state.getJSONObject("pending").getJSONObject("published")
+                            assertTrue(proof.has("sha256"))
+                            assertEquals(target.loc(), proof.location())
+                            events.add("delete")
+                            delete(it.location)
+                        })
+                    return publisher.replace(staged, expected, backupName, expectedStage,
+                        verifyOriginal, verifyPublished, onCommitted)
+                }
+            })
+            val result = runCatching { ExtractJob.run(ExtractJob.spec(archive.loc(), null, dir.loc(), null, null), ctx) }
+            if (corrupt) {
+                assertEquals(FsError.IO, (result.exceptionOrNull() as FsException).error)
+                val intent = ctx.state.getJSONObject("pending")
+                assertFalse(intent.has("published"))
+                assertEquals("original", Files.readString(dir.resolve(intent.getString("backup"))))
+                assertEquals(listOf("read"), events)
+            } else {
+                result.getOrThrow()
+                assertEquals("substitute", Files.readString(target))
+                assertEquals(listOf("read", "delete"), events)
+            }
+        }
     }
 
     @Test fun sparsePaxRejectedBeforeReadingMap() {

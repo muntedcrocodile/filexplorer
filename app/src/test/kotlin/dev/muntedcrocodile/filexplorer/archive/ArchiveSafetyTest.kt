@@ -7,6 +7,7 @@ import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.PublicationVerifier
 import dev.muntedcrocodile.filexplorer.fs.SiblingPublisher
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
@@ -64,11 +65,14 @@ class ArchiveSafetyTest {
         val ctx = FakeJobContext()
         FileSystems.register(object : FileSystem by JavaIoFileSystem {
             override fun handles(location: Location) = location == out.loc()
-            override fun replaceRecoverably(staged: Location, expected: Entry, backupName: String): Location {
+            override fun replaceRecoverably(
+                staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
+                verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
+            ): Location {
                 assertEquals(backupName, ctx.state.getJSONObject("pending").getString("backup"))
                 return SiblingPublisher(capabilities(staged), ::stat,
                     move = { entry, name -> rename(entry.location, name) }, remove = { delete(it.location) })
-                    .replace(staged, expected, backupName)
+                    .replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, onCommitted)
             }
             override fun rename(location: Location, newName: String): Location {
                 if (location.name.startsWith(".fxpart-")) throw FsException(FsError.IO, "publish refused")

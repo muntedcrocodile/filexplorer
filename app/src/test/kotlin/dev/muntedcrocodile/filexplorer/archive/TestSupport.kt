@@ -11,6 +11,7 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.PublicationVerifier
 import dev.muntedcrocodile.filexplorer.fs.SiblingPublisher
 import dev.muntedcrocodile.filexplorer.fs.joinPath
 import dev.muntedcrocodile.filexplorer.fs.parentPath
@@ -87,10 +88,12 @@ object JavaIoFileSystem : FileSystem {
     }
     override fun delete(location: Location) = io(location) { Files.delete(p(location)) }
     private fun publisher(stage: Location) = SiblingPublisher(capabilities(stage), ::stat,
-        move = { entry, name -> rename(entry.location, name) }, remove = { delete(it.location) })
+        move = { entry, name -> rename(entry.location, name) }, remove = { delete(it.location) }, open = { openInput(it) })
     override fun publishNoReplace(staged: Location, newName: String) = publisher(staged).publish(staged, newName)
-    override fun replaceRecoverably(staged: Location, expected: Entry, backupName: String) =
-        publisher(staged).replace(staged, expected, backupName)
+    override fun replaceRecoverably(
+        staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
+        verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
+    ) = publisher(staged).replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, onCommitted)
     override fun rename(location: Location, newName: String): Location {
         validateName(newName)
         val target = child(parent(location)!!, newName)

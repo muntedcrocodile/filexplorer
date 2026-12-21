@@ -11,6 +11,7 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.LocalFileSystem
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.PublicationVerifier
 import dev.muntedcrocodile.filexplorer.fs.publishDocument
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.ItemResult
@@ -20,6 +21,7 @@ import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.UUID
@@ -180,14 +182,34 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
         verify()
         val current = dest.existing(parent, temp) ?: conflict("Staging entry disappeared")
         if (current.receipt().toString() != stage.receipt().toString()) conflict("Staging entry changed")
+        var committed: Entry? = null
         dest.mutate(parent) { dir ->
             val from = fs.child(dir, temp)
             when {
-                fs is RemoteFileSystem -> fs.publisher(from, dest::rewalk) { publisher ->
-                    if (approved == null) publisher.publish(from, name)
-                    else publisher.replace(from, approved, intent.getString("backup"))
+                approved != null -> {
+                    val target = fs.child(dir, name)
+                    val original = approved.copy(location = target)
+                    val expectedStage = stage.copy(location = from)
+                    val backup = intent.getString("backup")
+                    val checkBytes: PublicationVerifier? = if (!intent.has("sha256")) null else { path, open ->
+                        if (path != target || !matchesBytes(intent, open)) conflict("Published bytes do not match " + name)
+                    }
+                    val record: (Entry) -> Unit = { published ->
+                        if (published.location != target || published.name != name) conflict("Published path changed")
+                        // Android local moves use a descriptor-relative path only inside mutate.
+                        val durable = published.copy(location = approved.location)
+                        intent.put("published", receipt(durable))
+                        ctx.saveState()
+                        committed = durable
+                    }
+                    if (fs is RemoteFileSystem) fs.publisher(from, dest::rewalk) { publisher ->
+                        publisher.replace(from, original, backup, expectedStage = expectedStage,
+                            verifyPublished = checkBytes, onCommitted = record)
+                    } else fs.replaceRecoverably(from, original, backup, expectedStage = expectedStage,
+                        verifyPublished = checkBytes, onCommitted = record)
                 }
-                dir is Location.Document && approved == null -> {
+                fs is RemoteFileSystem -> fs.publisher(from, dest::rewalk) { it.publish(from, name) }
+                dir is Location.Document -> {
                     val journalled = object : FileSystem by fs {
                         override fun createFile(dir: Location, name: String): Location =
                             create(intent, dir, name, "destination")
@@ -205,16 +227,16 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
                     }
                     journalled.publishDocument(dir, from, name)
                 }
-                approved == null -> fs.publishNoReplace(from, name)
-                else -> fs.replaceRecoverably(from, approved.copy(location = fs.child(dir, name)), intent.getString("backup"))
+                else -> fs.publishNoReplace(from, name)
             }
         }
+        if (approved != null) return committed ?: conflict("Missing replacement receipt for " + name)
         val result = dest.existing(parent, name) ?: conflict("Cannot confirm publication of " + name)
         if (result.type != stage.type || (stage.size != null && stage.size != result.size) ||
             (stage.location is Location.Local && !stage.receipt().matches(result, moved = true))) {
             conflict("Published entry changed: " + name)
         }
-        if (intent.has("sha256") && (approved == null || result.location !is Location.Local)) verifyFinal(intent, result)
+        if (intent.has("sha256")) verifyFinal(intent, result)
         intent.put("published", receipt(result))
         ctx.saveState()
         return result
@@ -246,10 +268,15 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
         val length = proof.getLong("length")
         if (entry.size != null && length != entry.size) return false
         if (!moved && proof.has("etag") && !proof.getString("etag").startsWith("W/")) return proof.matches(entry)
+        return matchesBytes(proof) { dest.readBack(entry) } &&
+            fs.stat(entry.location).receipt().toString() == entry.receipt().toString()
+    }
+
+    private fun matchesBytes(proof: JSONObject, open: () -> InputStream): Boolean {
         val digest = MessageDigest.getInstance("SHA-256")
-        dest.readBack(entry).use { input ->
+        open().use { input ->
             val buf = ByteArray(Transfer.BUFFER)
-            var left = length
+            var left = proof.getLong("length")
             while (left > 0) {
                 val n = input.read(buf, 0, minOf(left, buf.size.toLong()).toInt())
                 if (n <= 0) return false
@@ -258,8 +285,7 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
             }
             if (input.read() >= 0) return false
         }
-        return Transfer.hex(digest.digest()) == proof.getString("sha256") &&
-            fs.stat(entry.location).receipt().toString() == entry.receipt().toString()
+        return Transfer.hex(digest.digest()) == proof.getString("sha256")
     }
 
     /** Before any password lookup. Never delete an unproven stage or an ambiguous backup. */
