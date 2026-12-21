@@ -84,6 +84,24 @@ class ArchiveSafetyTest {
         assertFalse(out.toFile().list()!!.any { it.startsWith(".fx-backup-") })
     }
 
+    @Test fun failedCommitSaveKeepsReplacementBackup() {
+        archive()
+        Files.writeString(out.resolve("file"), "original")
+        val base = FakeJobContext()
+        // JobQueue's saveState throws when the journal commit fails.
+        val ctx = object : JobContext by base {
+            override fun saveState() {
+                if (state.optJSONObject("pending")?.has("published") == true) {
+                    throw java.util.concurrent.CancellationException("Job checkpoint failed")
+                }
+            }
+        }
+        assertThrows(FsException::class.java) { extract(ctx) }
+        val backup = ctx.state.getJSONObject("pending").getString("backup")
+        assertEquals("original", Files.readString(out.resolve(backup)))
+        assertEquals("new", Files.readString(out.resolve("file")))
+    }
+
     @Test fun extractedKeepBothMoveRecoveredWithoutAnotherConflict() {
         archive()
         Files.writeString(out.resolve("file"), "original")

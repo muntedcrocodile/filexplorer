@@ -59,32 +59,32 @@ object CreateJob : JobKind {
             .apply { if (passwordRef != null) put("passwordRef", passwordRef) }
     }
 
-    fun submit(spec: JSONObject): String = JobManager.submit(kind, "Create ${spec.getString("name")}", spec)
+    suspend fun submit(spec: JSONObject): String = JobManager.submit(kind, "Create ${spec.getString("name")}", spec)
 
     private class Item(val location: Location, val path: String, val entry: Entry)
 
     override suspend fun run(spec: JSONObject, ctx: JobContext) {
         val ref = spec.optString("passwordRef").takeIf { it.isNotEmpty() }
-        try {
-            val dest = ArchiveDestination(Location.fromJson(spec.getJSONObject("destination")), ctx)
-            val publication = ArchivePublication(dest, ctx)
-            val receipt = ctx.state.optJSONObject("output")
-            if (receipt != null) {
-                val entry = dest.existing("", receipt.getString("name"))
-                if (entry == null || !publication.proves(receipt, entry)) conflict("Cannot verify the previously created archive")
-                finish(entry, ctx, publication)
-                return
-            }
-            publication.recover()?.let { finish(it, ctx, publication); return }
-            (ref?.let { ArchivePasswords.byRef(it) }).usePassword { password ->
-                if (ref != null && password == null) throw FsException(
-                    FsError.AUTH, "Archive password expired or the app restarted. Create the archive again.",
-                )
-                create(spec, ctx, password, dest, publication)
-            }
-        } finally {
-            if (ref != null) ArchivePasswords.forgetRef(ref)
+        val dest = ArchiveDestination(Location.fromJson(spec.getJSONObject("destination")), ctx)
+        val publication = ArchivePublication(dest, ctx)
+        val receipt = ctx.state.optJSONObject("output")
+        if (receipt != null) {
+            val entry = dest.existing("", receipt.getString("name"))
+            if (entry == null || !publication.proves(receipt, entry)) conflict("Cannot verify the previously created archive")
+            finish(entry, ctx, publication)
+            return
         }
+        publication.recover()?.let { finish(it, ctx, publication); return }
+        (ref?.let { ArchivePasswords.byRef(it) }).usePassword { password ->
+            if (ref != null && password == null) throw FsException(
+                FsError.AUTH, "Archive password expired or the app restarted. Create the archive again.",
+            )
+            create(spec, ctx, password, dest, publication)
+        }
+    }
+
+    override fun onTerminal(spec: JSONObject) {
+        spec.optString("passwordRef").takeIf { it.isNotEmpty() }?.let(ArchivePasswords::forgetRef)
     }
 
     private fun finish(entry: Entry, ctx: JobContext, publication: ArchivePublication) {

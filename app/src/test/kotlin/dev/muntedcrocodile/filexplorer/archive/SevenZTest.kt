@@ -124,7 +124,8 @@ class SevenZTest {
 
             val ctx = FakeJobContext()
             val ref = ArchivePasswords.remember("pw-7z".toCharArray())
-            runBlocking { ExtractJob.run(ExtractJob.spec(rootLoc, listOf("docs/readme.txt"), Files.createDirectories(root.resolve("e")).loc(), null, ref), ctx) }
+            val spec = ExtractJob.spec(rootLoc, listOf("docs/readme.txt"), Files.createDirectories(root.resolve("e")).loc(), null, ref)
+            try { ExtractJob.run(spec, ctx) } finally { ExtractJob.onTerminal(spec) }
             assertEquals("seven", Files.readString(root.resolve("e/readme.txt")))
         }
     }

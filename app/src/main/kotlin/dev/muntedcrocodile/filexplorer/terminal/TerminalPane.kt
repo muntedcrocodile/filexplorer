@@ -38,6 +38,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import dev.muntedcrocodile.filexplorer.NotificationPermission
 import kotlinx.coroutines.flow.filterNotNull
 
 private val Bg = Color(TerminalTheme.BG)
@@ -115,21 +119,21 @@ private fun Banner(text: String, color: Color, action: String? = null, onAction:
     }
 }
 
-/** Asks once per process for POST_NOTIFICATIONS (the running-shell notification); denial is fine. */
+/** Shares the app-wide request for POST_NOTIFICATIONS (the running-shell notification); denial is fine. */
 @Composable
 private fun RequestNotificationPermissionOnce() {
     val context = LocalContext.current
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
-    LaunchedEffect(Unit) {
-        if (NotificationAsk.asked) return@LaunchedEffect
-        NotificationAsk.asked = true
-        if (context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            try { launcher.launch(Manifest.permission.POST_NOTIFICATIONS) } catch (_: IllegalStateException) {}
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            val permission = Manifest.permission.POST_NOTIFICATIONS
+            if (context.checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
+                NotificationPermission.request(context) { launcher.launch(permission) }
+            }
         }
     }
 }
-
-private object NotificationAsk { var asked = false }
 
 /** TerminalView above the extra-key strip, wired together. */
 internal class TerminalWorkspace(context: Context) : LinearLayout(context) {
