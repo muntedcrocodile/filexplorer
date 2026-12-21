@@ -2,8 +2,7 @@
 package dev.muntedcrocodile.filexplorer.terminal
 
 import java.io.File
-import java.util.concurrent.TimeUnit
-import org.junit.Assert.assertEquals
+import java.nio.file.Files
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -11,7 +10,7 @@ import org.junit.Test
 
 /**
  * Static checks of the shipped zshrc. The end-to-end behaviour is exercised against a
- * real zsh by terminal/tools/zsh_sync_host_test.py; set FX_HOST_ZSH to also syntax-check here.
+ * real zsh by terminal/tools/zsh_sync_host_test.py; FX_HOST_ZSH selects a specific host binary.
  */
 class ZshIntegrationAssetTest {
     private val asset = File("src/main/assets/" + ZshIntegration.ZSHRC_ASSET)
@@ -35,11 +34,16 @@ class ZshIntegrationAssetTest {
         assertTrue(text.contains("SAVEHIST=0"))
     }
 
-    @Test fun hostZshSyntaxCheck() {
-        val zsh = System.getenv("FX_HOST_ZSH")
-        assumeTrue("FX_HOST_ZSH not set", !zsh.isNullOrEmpty())
-        val p = ProcessBuilder(zsh, "-n", asset.absolutePath).redirectErrorStream(true).start()
-        assertTrue(p.waitFor(30, TimeUnit.SECONDS))
-        assertEquals(p.inputStream.bufferedReader().readText(), 0, p.exitValue())
+    @Test fun hostZshProtocol() {
+        val override = System.getenv("FX_HOST_ZSH")
+        val zsh = File(override ?: "/usr/bin/zsh")
+        if (override == null) assumeTrue("host zsh unavailable", zsh.canExecute())
+        assertTrue("Invalid FX_HOST_ZSH: $zsh", zsh.isAbsolute && zsh.isFile && zsh.canExecute())
+        val dir = Files.createTempDirectory("fx-zsh").toFile()
+        try {
+            runProbe(dir, 150, "python3", "tools/zsh_sync_host_test.py", "--zsh", zsh.path)
+        } finally {
+            check(dir.deleteRecursively())
+        }
     }
 }
