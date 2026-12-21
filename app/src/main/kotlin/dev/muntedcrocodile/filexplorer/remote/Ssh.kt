@@ -90,18 +90,34 @@ object Ssh {
         override fun shouldRetry(resource: Resource<*>?) = false
     }
 
+    private class PasswordChangeRequired : UserAuthException("Password change required")
+
     // SSHJ's default password update provider returns null, serialized as an empty new
     // password. FileXplorer has no password-change flow, so decline before any reply.
     internal fun passwordMethod(password: String): AuthPassword = object : AuthPassword(finder { password }) {
         override fun handle(message: Message, packet: SSHPacket) {
-            if (message == Message.USERAUTH_60) throw UserAuthException("Password change required")
+            if (message == Message.USERAUTH_60) throw PasswordChangeRequired()
             super.handle(message, packet)
+        }
+    }
+
+    // SSHJ tries every method in one auth call even after a method throws. Only offer
+    // keyboard-interactive after we have ruled out a password change or transport error.
+    internal fun authenticatePassword(client: SSHClient, username: String, password: String) {
+        try {
+            client.auth(username, passwordMethod(password))
+        } catch (e: UserAuthException) {
+            checkPasswordRejection(e, client.isConnected && !client.socket.isClosed)
+            client.auth(username, AuthKeyboardInteractive(PasswordResponseProvider(finder { password })))
         }
     }
 
     /** Only an ordinary server rejection (no nested method failure) may invalidate the password. */
     internal fun checkPasswordRejection(error: UserAuthException, connected: Boolean) {
         if (connected && !Thread.currentThread().isInterrupted) {
+            if (error is PasswordChangeRequired || error.cause is PasswordChangeRequired) {
+                throw FsException(FsError.AUTH, "Password change required. Change it on the server before signing in again.", error)
+            }
             val method = error.cause ?: return
             if (method is UserAuthException && method.cause == null) {
                 throw FsException(FsError.AUTH, "The server requested an unsupported password sign-in step.", error)
@@ -147,7 +163,7 @@ object Ssh {
                     while (true) {
                         val pw = creds.password(conn, retry = attempt > 0)
                         try {
-                            client.auth(conn.username, passwordMethod(pw), AuthKeyboardInteractive(PasswordResponseProvider(finder { pw })))
+                            authenticatePassword(client, conn.username, pw)
                             break
                         } catch (e: UserAuthException) {
                             checkPasswordRejection(e, client.isConnected && !client.socket.isClosed)
