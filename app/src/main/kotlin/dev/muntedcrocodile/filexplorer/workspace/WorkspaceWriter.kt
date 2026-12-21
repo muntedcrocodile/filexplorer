@@ -56,5 +56,7 @@ internal fun writeWorkspace(file: File, s: WorkspaceState) {
         it.fd.sync()
     }
     Files.move(tmp.toPath(), file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
-    FileChannel.open(requireNotNull(file.parentFile).toPath(), READ).use { it.force(true) }
+    // The rename is already published. A platform that cannot fsync a directory must not
+    // turn a completed save into a reported failure.
+    runCatching { FileChannel.open(requireNotNull(file.parentFile).toPath(), READ).use { it.force(true) } }
 }
