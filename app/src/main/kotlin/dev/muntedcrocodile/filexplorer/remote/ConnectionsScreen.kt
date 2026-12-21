@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.ui.Fx
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -222,7 +223,8 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
     var report by remember(initial.id) { mutableStateOf<Remote.TestReport?>(null) }
     var stored by remember(initial.id) { mutableStateOf(Secrets()) }
     var revision by remember(initial.id) { mutableStateOf(0L) }
-    var saving by remember(initial.id) { mutableStateOf(false) }
+    var saveJob by remember(initial.id) { mutableStateOf<Job?>(null) }
+    val saving = saveJob != null
     LaunchedEffect(initial.id) {
         if (!isNew) runCatching { withContext(Dispatchers.IO) { Remote.store.secrets(initial) } }
             .onSuccess { stored = it }
@@ -230,11 +232,25 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
     }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    BackHandler(onBack = onDone)
+    fun cancelEditor() {
+        saveJob?.cancel()
+        testJob?.cancel()
+        onDone()
+    }
+    BackHandler(onBack = ::cancelEditor)
 
     fun current(): Connection = c.copy(port = portText.trim().toIntOrNull() ?: c.protocol.defaultPort, label = c.label.ifBlank { c.host }.trim(), host = c.host.trim())
-    fun retained(conn: Connection) = if (conn.fingerprint == initial.fingerprint) stored else Secrets()
-    val known = retained(current())
+    // Hints use raw equality so recomposition never parses a certificate on the UI thread.
+    val known = if (current().fingerprint == initial.fingerprint && c.caCertificatePem == initial.caCertificatePem)
+        stored else Secrets()
+    fun changeCa(pem: String) {
+        if (pem == c.caCertificatePem) return
+        revision++
+        testJob?.cancel()
+        password = ""
+        report = null
+        c = c.copy(caCertificatePem = pem)
+    }
     fun changeEndpoint(next: Connection, port: String = portText) {
         revision++
         testJob?.cancel()
@@ -258,7 +274,7 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
             }
             if (start != revision) return@launch
             result.onSuccess {
-                if (certificate) c = c.copy(caCertificatePem = it) else privateKey = it
+                if (certificate) changeCa(it) else privateKey = it
             }.onFailure {
                 problems = listOf(if (certificate) "Cannot read this certificate. Select only PEM certificates up to 256 KiB."
                     else "Cannot read this private key. Select a UTF-8 file up to 256 KiB.")
@@ -276,20 +292,22 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
 
     Column(Modifier.fillMaxSize().background(Fx.bg)) {
         Row(Modifier.fillMaxWidth().background(Fx.panel).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onDone) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Cancel", tint = Fx.fg) }
+            IconButton(onClick = ::cancelEditor) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Cancel", tint = Fx.fg) }
             Text(if (isNew) "New connection" else "Edit ${initial.label}", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
             TextButton(enabled = !saving && !testing, onClick = {
                 val conn = current()
-                val errs = conn.validate()
-                problems = errs
-                if (errs.isEmpty()) {
-                    val input = typedSecrets()
-                    saving = true
-                    scope.launch {
-                        runCatching {
-                            withContext(Dispatchers.IO) { Remote.store.saveEdit(initial.takeUnless { isNew }, conn, input) }
-                        }.onSuccess { onDone() }.onFailure { problems = listOf(it.message ?: "Could not save") }
-                        saving = false
+                val input = typedSecrets()
+                problems = emptyList()
+                saveJob = scope.launch {
+                    try {
+                        Remote.store.saveFromEditor(initial.takeUnless { isNew }, conn, input)
+                        onDone()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        problems = listOf(e.message ?: "Could not save")
+                    } finally {
+                        saveJob = null
                     }
                 }
             }) { Text("Save") }
@@ -360,7 +378,7 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
                     Field("Start folder (optional)", c.startPath, { c = c.copy(startPath = it) }, hint = "inside the folder above")
                     Text("Always uses HTTPS. Certificates are checked against the device's trusted authorities.",
                         style = MaterialTheme.typography.bodySmall, color = Fx.muted)
-                    Field("Private certificate authority (optional)", c.caCertificatePem, { c = c.copy(caCertificatePem = it) }, multiline = true,
+                    Field("Private certificate authority (optional)", c.caCertificatePem, ::changeCa, multiline = true,
                         hint = "-----BEGIN CERTIFICATE----- … only if your server uses its own certificate authority")
                     OutlinedButton(onClick = { pickCa.launch(arrayOf("*/*")) }) { Text("Load certificate from a file") }
                     Text("WebDAV folders have no terminal.", style = MaterialTheme.typography.bodySmall, color = Fx.muted)
@@ -377,20 +395,29 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
             Row(verticalAlignment = Alignment.CenterVertically) {
                 OutlinedButton(enabled = !testing && !saving, onClick = {
                     val conn = current()
-                    val errs = conn.validate()
-                    problems = errs
-                    if (errs.isNotEmpty()) return@OutlinedButton
                     val start = revision
-                    val input = retained(conn).merge(typedSecrets())
+                    val input = typedSecrets()
+                    problems = emptyList()
                     testing = true
                     report = null
                     testJob = scope.launch {
                         try {
-                            val r = withContext(Dispatchers.IO) { withRemoteCancellation { Remote.test(conn, input) } }
+                            val r = withContext(Dispatchers.IO) {
+                                withRemoteCancellation {
+                                    val errors = conn.validate()
+                                    require(errors.isEmpty()) { errors.joinToString(". ") }
+                                    val secrets = Remote.store.secretsForTest(initial.takeUnless { isNew }, conn, input)
+                                    Remote.test(conn, secrets)
+                                }
+                            }
                             if (revision == start && current() == conn) {
                                 r.acceptedHostKey?.let { c = c.copy(hostKey = it) }
                                 report = r
                             }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            if (revision == start && current() == conn) problems = listOf(e.message ?: "Could not test connection")
                         } finally {
                             testing = false
                         }

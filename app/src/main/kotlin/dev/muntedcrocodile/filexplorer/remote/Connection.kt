@@ -71,6 +71,13 @@ data class Connection(
         Base64.getUrlEncoder().withoutPadding().encodeToString(MessageDigest.getInstance("SHA-256").digest(bytes))
     }
 
+    internal val normalizedCa by lazy { if (caCertificatePem.isEmpty()) "" else normalizeCa(caCertificatePem) }
+
+    /** Locations identify a remote path. Password reuse also requires the same TLS trust roots. */
+    internal fun sharesCredentialsWith(other: Connection): Boolean =
+        id == other.id && fingerprint == other.fingerprint &&
+            (protocol != Protocol.WEBDAV || normalizedCa == other.normalizedCa)
+
     /** Exact, secret-free address, e.g. "sftp://me@host:2222", "smb://host/share", "https://host/dav". */
     val address: String get() {
         val user = if (username.isNotBlank() && protocol != Protocol.WEBDAV) "${username}@" else ""
@@ -110,7 +117,7 @@ data class Connection(
         }
         if (tmuxSession.isNotEmpty() && !tmuxSession.all { it.isLetterOrDigit() || it in "-_." }) add("The tmux session name may only use letters, digits, '-', '_' and '.'")
         if (startPath.isNotBlank() && !startPath.startsWith("/")) add("The start folder must begin with /")
-        if (caCertificatePem.isNotEmpty() && runCatching { normalizeCa(caCertificatePem) }.isFailure) {
+        if (caCertificatePem.isNotEmpty() && runCatching { normalizedCa }.isFailure) {
             add("Use only PEM certificates up to 256 KiB. Do not include private keys.")
         }
         if (protocol == Protocol.WEBDAV && !basePath.startsWith("/")) add("The server folder must begin with /")

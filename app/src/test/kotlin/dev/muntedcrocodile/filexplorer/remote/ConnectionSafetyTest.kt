@@ -295,6 +295,74 @@ class ConnectionSafetyTest {
         assertTrue(store().secrets("a").isEmpty)
     }
 
+    private fun certificate(index: Int = 0): String {
+        val managers = javax.net.ssl.TrustManagerFactory.getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm())
+        managers.init(null as java.security.KeyStore?)
+        val cert = managers.trustManagers.filterIsInstance<javax.net.ssl.X509TrustManager>().first().acceptedIssuers[index]
+        return "-----BEGIN CERTIFICATE-----\n" + Base64.getEncoder().encodeToString(cert.encoded) +
+            "\n-----END CERTIFICATE-----"
+    }
+
+    @Test fun trustChangesDropCredentialsWithoutRebindingLocations() {
+        val s = store()
+        val dav = profile.copy(protocol = Protocol.WEBDAV)
+        s.save(dav, Secrets("original"))
+        val old = s.get(dav.id)!!
+        val changed = dav.copy(caCertificatePem = certificate())
+        val root = Location.Remote(dav.id, "/", dav.address, dav.fingerprint)
+        assertTrue(s.secretsForTest(old, changed, Secrets()).isEmpty)
+        s.saveEdit(old, changed, Secrets())
+        assertTrue(s.matches(root))
+        assertTrue(s.secrets(dav.id).isEmpty)
+        assertTrue(store().secrets(dav.id).isEmpty)
+        assertThrows(FsException::class.java) { s.secrets(old) }
+        s.save(changed, Secrets("new"))
+        val normalized = s.get(dav.id)!!
+        assertEquals("new", s.secretsForTest(normalized, changed, Secrets()).password)
+        s.saveEdit(normalized, changed, Secrets())
+        assertEquals("new", store().secrets(dav.id).password)
+        val replacement = changed.copy(caCertificatePem = certificate(1))
+        assertTrue(s.secretsForTest(normalized, replacement, Secrets()).isEmpty)
+        assertEquals("typed", s.secretsForTest(normalized, replacement, Secrets("typed")).password)
+        s.save(replacement)
+        assertTrue(store().secrets(dav.id).isEmpty)
+    }
+
+    @Test fun testUsesCurrentCredentialInsteadOfEditorHint() {
+        val s = store()
+        s.save(profile, Secrets("old"))
+        val initial = s.get(profile.id)!!
+        assertEquals("old", s.secretsForTest(initial, initial, Secrets()).password)
+        s.forget(profile.id, password = true)
+        assertTrue(s.secretsForTest(initial, initial, Secrets()).isEmpty)
+        s.remember(profile.id, Secrets("replacement"))
+        assertEquals("replacement", s.secretsForTest(initial, initial, Secrets()).password)
+        assertEquals("typed", s.secretsForTest(initial, initial, Secrets("typed")).password)
+    }
+
+    @Test fun cancellingEditorDuringSavePreventsPublication() = runBlocking {
+        val preparing = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val paused = object : SecretCipher by cipher {
+            override fun encrypt(plain: ByteArray, aad: ByteArray): ByteArray {
+                preparing.countDown()
+                check(resume.await(10, TimeUnit.SECONDS))
+                return cipher.encrypt(plain, aad)
+            }
+        }
+        val s = ConnectionStore(folder.root, folder.root, paused)
+        val job = async(Dispatchers.Default) { s.saveFromEditor(null, profile, Secrets("typed")) }
+        try {
+            assertTrue(preparing.await(10, TimeUnit.SECONDS))
+            job.cancel()
+        } finally {
+            resume.countDown()
+        }
+        job.join()
+        assertNull(s.get(profile.id))
+        assertFalse(file.exists())
+    }
+
     @Test fun pickerStopsAtLimitAndCaRejectsNonCertificateData() {
         var read = 0
         val source = object : InputStream() {
@@ -302,11 +370,7 @@ class ConnectionSafetyTest {
         }
         assertThrows(IllegalArgumentException::class.java) { readCredential(source) }
         assertEquals(256 * 1024 + 1, read)
-        val managers = javax.net.ssl.TrustManagerFactory.getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm())
-        managers.init(null as java.security.KeyStore?)
-        val cert = managers.trustManagers.filterIsInstance<javax.net.ssl.X509TrustManager>().first().acceptedIssuers.first()
-        val pem = "-----BEGIN CERTIFICATE-----\n" + Base64.getEncoder().encodeToString(cert.encoded) +
-            "\n-----END CERTIFICATE-----"
+        val pem = certificate()
         val normalized = normalizeCa(pem)
         assertEquals(normalized, normalizeCa(normalized))
         val bad = pem + "\n-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----"

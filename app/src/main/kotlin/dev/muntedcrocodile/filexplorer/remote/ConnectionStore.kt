@@ -4,6 +4,8 @@ package dev.muntedcrocodile.filexplorer.remote
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONArray
@@ -52,7 +54,7 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
     fun matches(location: Location.Remote): Boolean =
         location.fingerprint != null && fingerprint(location.connectionId) == location.fingerprint
 
-    private fun current(c: Connection): Connection = get(c.id)?.takeIf { it.fingerprint == c.fingerprint }
+    private fun current(c: Connection): Connection = get(c.id)?.takeIf { it.sharesCredentialsWith(c) }
         ?: throw FsException(FsError.AUTH, "The connection changed. Open it again.")
 
     /** Explicitly supplied secrets are new input. A copied profile cannot carry old trust to a new address. */
@@ -61,6 +63,17 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
         val changed = old != null && old.fingerprint != connection.fingerprint
         val safe = if (changed) connection.copy(hostKey = null, caCertificatePem = "") else connection
         saveProfile(old, safe, secrets)
+    }
+
+    internal suspend fun saveFromEditor(initial: Connection?, edited: Connection, typed: Secrets) =
+        withContext(Dispatchers.IO) {
+            withRemoteCancellation { saveEdit(initial, edited, typed) }
+        }
+
+    /** The editor's cached values are hints only. Read a fresh snapshot for each Test. */
+    @Synchronized internal fun secretsForTest(initial: Connection?, edited: Connection, typed: Secrets): Secrets {
+        if (initial == null || !initial.sharesCredentialsWith(edited)) return typed
+        return snapshot(initial).secrets.merge(typed)
     }
 
     /** Editor has already cleared trust on address edits. Accept only the exact original profile. */
@@ -74,10 +87,10 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
         require(errors.isEmpty()) { errors.joinToString(". ") }
         // Give each edit a fresh snapshot for outstanding trust prompts, even if the
         // caller supplies a previously saved Connection instance again.
-        val conn = input.copy(caCertificatePem = normalizeCa(input.caCertificatePem))
+        val conn = input.copy(caCertificatePem = input.normalizedCa)
         if (old != null && !Remote.needsReconnect(old, conn)) conn.inheritSessions(old)
         val id = conn.id
-        val same = old != null && old.fingerprint == conn.fingerprint
+        val same = old != null && old.sharesCredentialsWith(conn)
         val entered = typed ?: Secrets()
         val saved = when {
             !conn.saveSecrets -> Secrets()
