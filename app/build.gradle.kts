@@ -52,6 +52,7 @@ android {
     if (emulatorSmoke) {
         buildTypes.create("smoke") {
             initWith(buildTypes.getByName("release"))
+            testProguardFiles("src/androidTest/smoke-rules.pro")
             signingConfig = signingConfigs.getByName("debug")
             matchingFallbacks += "release"
         }
