@@ -7,13 +7,11 @@ import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.SiblingPublisher
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
@@ -68,7 +66,9 @@ class ArchiveSafetyTest {
             override fun handles(location: Location) = location == out.loc()
             override fun replaceRecoverably(staged: Location, expected: Entry, backupName: String): Location {
                 assertEquals(backupName, ctx.state.getJSONObject("pending").getString("backup"))
-                return super<FileSystem>.replaceRecoverably(staged, expected, backupName)
+                return SiblingPublisher(capabilities(staged), ::stat,
+                    move = { entry, name -> rename(entry.location, name) }, remove = { delete(it.location) })
+                    .replace(staged, expected, backupName)
             }
             override fun rename(location: Location, newName: String): Location {
                 if (location.name.startsWith(".fxpart-")) throw FsException(FsError.IO, "publish refused")
@@ -201,10 +201,9 @@ class ArchiveSafetyTest {
             if (create) {
                 assertEquals(FsError.AUTH, assertThrows(FsException::class.java) { recover() }.error)
             } else runBlocking {
-                val job = launch { ExtractJob.run(spec.put("passwordRef", ref), ctx) }
-                withTimeout(5000) { ArchivePasswords.prompts.first { it.any { prompt -> prompt.id == ctx.id } } }
+                withTimeout(5000) { ExtractJob.run(spec.put("passwordRef", ref), ctx) }
                 assertFalse(Files.exists(stage))
-                job.cancelAndJoin()
+                assertEquals("new", Files.readString(out.resolve("file")))
             }
             assertFalse(Files.exists(stage))
         }

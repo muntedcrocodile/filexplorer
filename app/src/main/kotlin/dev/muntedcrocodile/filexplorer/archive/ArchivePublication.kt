@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.archive
 
 import android.system.Os
 import android.system.OsConstants
+import dev.muntedcrocodile.filexplorer.fs.DocumentFileSystem
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
@@ -11,6 +12,8 @@ import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.LocalFileSystem
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.publishDocument
+import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
+import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
 import dev.muntedcrocodile.filexplorer.remote.Protocol
@@ -60,6 +63,23 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
         ctx.saveState()
     }
 
+    private fun create(intent: JSONObject, dir: Location, name: String, key: String): Location {
+        fun record(location: Location) {
+            intent.put(key, location.toJson())
+            ctx.saveState()
+        }
+        if (fs is DocumentFileSystem) return fs.createFile(dir, name, ::record)
+        return fs.createFile(dir, name).also { if (it is Location.Document) record(it) }
+    }
+
+    private fun reportLeftover(intent: JSONObject, cause: Throwable) {
+        val temp = intent.getString("temp")
+        val artifact = intent.optString("stageName", temp)
+        val result = ItemResult(artifact, ItemOutcome.FAILED,
+            "Check stage " + artifact + " and destination " + intent.getString("name") + ". " + cause.message.orEmpty())
+        if (result !in ctx.previousResults) ctx.result(result)
+    }
+
     suspend fun file(
         parent: String, name: String, approved: Entry?, ordinal: Int,
         modified: Long? = null, mode: Int? = null,
@@ -87,7 +107,7 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
                 if (tag == null || tag != stage.etag || tag.startsWith("W/")) conflict("Cannot verify staged upload " + temp)
                 own(intent, stage)
             } else {
-                val created = dest.mutate(parent) { fs.createFile(it, temp) }
+                val created = dest.mutate(parent) { create(intent, it, temp, "stageUrl") }
                 val stage = dest.existing(parent, temp) ?: conflict("Missing staging file")
                 if (created is Location.Document && created != stage.location) conflict("Provider changed the staging document")
                 own(intent, stage)
@@ -105,7 +125,9 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
                         }
                         counted(FileOutputStream(fd))
                     } finally { Os.close(fd) }
-                } else dest.mutate(parent) { fs.openOutput(current.location) }.use { counted(it) }
+                } else dest.mutate(parent) {
+                    if (fs is RemoteFileSystem) fs.openStage(stage, dest::rewalk) else fs.openOutput(current.location)
+                }.use { counted(it) }
             }
             val written = dest.existing(parent, temp) ?: conflict("Staging file disappeared")
             if (written.type != EntryType.FILE || (written.size != null && written.size != length) ||
@@ -122,8 +144,11 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
             }
         } catch (failure: Throwable) {
             if (!intent.has("sealed")) {
-                try { cleanup(intent) } catch (cleanup: Exception) { failure.addSuppressed(cleanup) }
-            }
+                try { cleanup(intent) } catch (cleanup: Exception) {
+                    failure.addSuppressed(cleanup)
+                    reportLeftover(intent, cleanup)
+                }
+            } else reportLeftover(intent, failure)
             throw failure
         }
     }
@@ -164,11 +189,18 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
                 }
                 dir is Location.Document && approved == null -> {
                     val journalled = object : FileSystem by fs {
-                        override fun createFile(dir: Location, name: String): Location {
-                            val target = fs.createFile(dir, name)
-                            intent.put("destination", target.toJson())
-                            ctx.saveState()
-                            return target
+                        override fun createFile(dir: Location, name: String): Location =
+                            create(intent, dir, name, "destination")
+
+                        override fun delete(location: Location) {
+                            // TD-1 has checked its own copy. Check against the decoder's
+                            // digest too, while both documents still exist.
+                            val result = dest.existing(parent, name) ?: conflict("Missing published document")
+                            verifyFinal(intent, result)
+                            if (location != from || dest.existing(parent, temp)?.location != from) {
+                                conflict("Staging document changed")
+                            }
+                            fs.delete(from)
                         }
                     }
                     journalled.publishDocument(dir, from, name)
@@ -182,12 +214,16 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
             (stage.location is Location.Local && !stage.receipt().matches(result, moved = true))) {
             conflict("Published entry changed: " + name)
         }
-        if (result.location is Location.Document && result.location != Location.fromJson(intent.getJSONObject("destination"))) {
-            conflict("Published document changed")
-        }
+        if (intent.has("sha256") && (approved == null || result.location !is Location.Local)) verifyFinal(intent, result)
         intent.put("published", receipt(result))
         ctx.saveState()
         return result
+    }
+
+    private fun verifyFinal(intent: JSONObject, result: Entry) {
+        if (!proves(intent.getJSONObject("sealed"), result, moved = true)) {
+            conflict("Published bytes do not match " + intent.getString("name"))
+        }
     }
 
     fun receipt(entry: Entry): JSONObject {
@@ -199,7 +235,10 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
      * providers without an immutable version. A MOVE may change WebDAV validators.
      */
     fun proves(proof: JSONObject, entry: Entry, moved: Boolean = false): Boolean {
-        if (entry.location is Location.Local) return proof.matches(entry, moved)
+        if (entry.location is Location.Local) {
+            if (!proof.matches(entry, moved)) return false
+            if (!moved || !proof.has("sha256")) return true
+        }
         if (entry.type != EntryType.FILE || !proof.has("sha256")) return false
         val expected = if (moved) pending?.optJSONObject("destination")?.let(Location::fromJson) else proof.location()
         val name = if (moved) pending?.getString("name") else proof.getString("name")
@@ -208,7 +247,7 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
         if (entry.size != null && length != entry.size) return false
         if (!moved && proof.has("etag") && !proof.getString("etag").startsWith("W/")) return proof.matches(entry)
         val digest = MessageDigest.getInstance("SHA-256")
-        fs.openInput(entry.location).use { input ->
+        dest.readBack(entry).use { input ->
             val buf = ByteArray(Transfer.BUFFER)
             var left = length
             while (left > 0) {
@@ -226,6 +265,13 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
     /** Before any password lookup. Never delete an unproven stage or an ambiguous backup. */
     fun recover(): Entry? {
         val intent = pending ?: return null
+        return try { reconcile(intent) } catch (failure: Exception) {
+            reportLeftover(intent, failure)
+            throw failure
+        }
+    }
+
+    private fun reconcile(intent: JSONObject): Entry? {
         val parent = intent.getString("parent")
         val name = intent.getString("name")
         val temp = intent.getString("temp")
@@ -243,7 +289,7 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
                 if (result.location is Location.Remote) conflict("Both remote names exist. Check " + name + " and " + temp)
                 // The local link/unlink fallback can be interrupted with both names visible.
                 if (proves(sealed, staged)) {
-                    dest.mutate(parent) { fs.delete(fs.child(it, temp)) }
+                    deleteStage(parent, staged)
                     return result
                 }
             }
@@ -255,10 +301,35 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
         return null
     }
 
+    private fun deleteStage(parent: String, stage: Entry) {
+        dest.mutate(parent) { dir ->
+            val target = fs.child(dir, stage.name)
+            if (dir is Location.Document && target != stage.location) conflict("Stage document ID changed")
+            if (fs is RemoteFileSystem) fs.deleteStage(stage, dest::rewalk) else fs.delete(target)
+        }
+    }
+
     private fun cleanup(intent: JSONObject) {
         val parent = intent.getString("parent")
         val temp = intent.getString("temp")
         val stage = dest.existing(parent, temp)
+        val directory = dest.directory(parent)
+        if (directory is Location.Document) {
+            val id = intent.optJSONObject("stageUrl")?.let(Location::fromJson)
+                ?: intent.optJSONObject("owner")?.location()
+            if (id == null || stage?.location != id) {
+                // A provider can change the requested name. Never infer ownership from
+                // a similar display name or remove a document outside the pinned parent.
+                val children = fs.list(directory)
+                val candidates = children.entries.filter {
+                    if (id != null) it.location == id else it.name.contains(temp.removePrefix(".fxpart-"))
+                }
+                if (candidates.isNotEmpty()) intent.put("stageName", candidates.joinToString { it.name })
+                if (id == null || stage != null || candidates.isNotEmpty() || !children.complete) {
+                    conflict("Cannot reconcile staging document " + temp)
+                }
+            }
+        }
         if (stage != null) {
             val sealed = intent.optJSONObject("sealed")
             val owner = intent.optJSONObject("owner")
@@ -266,13 +337,14 @@ internal class ArchivePublication(private val dest: ArchiveDestination, private 
                 runCatching { UUID.fromString(temp.removePrefix(".fxpart-")).toString() == temp.removePrefix(".fxpart-") }.getOrDefault(false)
             val proven = when {
                 sealed != null -> proves(sealed, stage)
+                owner?.has("etag") == true -> owner.getString("etag") == stage.etag
                 owner != null && stage.location !is Location.Remote -> owner.identifies(stage, writing = true)
                 else -> privateName && stage.name == temp &&
                     (stage.type == EntryType.FILE || (intent.optBoolean("link") && stage.type == EntryType.SYMLINK)) &&
                     intent.optJSONObject("directory")?.let(Location::fromJson) == dest.directory(parent)
             }
             if (!proven) conflict("Cannot verify ownership of " + temp + ". Check the partial file.")
-            dest.mutate(parent) { fs.delete(fs.child(it, temp)) }
+            deleteStage(parent, stage)
         }
         state.remove("pending")
         ctx.saveState()

@@ -72,6 +72,25 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
         return pool.output(r.connectionId) { it.openOutput(path(r), append = false) }
     }
 
+    internal fun openStage(expected: Entry, beforeMutation: (ProtocolSession, Location.Remote) -> Unit): OutputStream {
+        val r = remote(expected.location)
+        val identity = RemoteStat(path(r), expected.name, expected.type, expected.size, expected.modified,
+            changed = expected.changed, mode = expected.mode, uid = expected.uid, gid = expected.gid, links = expected.links,
+            etag = expected.etag)
+        return pool.output(r.connectionId) {
+            beforeMutation(it, parent(r) as Location.Remote)
+            it.openStage(identity)
+        }
+    }
+
+    internal fun deleteStage(stage: Entry, beforeMutation: (ProtocolSession, Location.Remote) -> Unit) {
+        val r = remote(stage.location)
+        pool.use(r.connectionId, retry = false) {
+            beforeMutation(it, parent(r) as Location.Remote)
+            it.deleteBackup(path(r), stage.etag)
+        }
+    }
+
     override fun writeWithReceipt(location: Location, write: (OutputStream) -> Unit): String? =
         pool.use(remote(location).connectionId, retry = false) { it.writeWithReceipt(path(location), write) }
 

@@ -18,15 +18,19 @@ internal class ArchiveBudget(
     val maxEntries: Int = ExtractJob.DEFAULT_MAX_ENTRIES,
     private val indexBytes: Long = 32L shl 20,
     private val payloadBytes: Long = maxBytes,
+    private val work: Work = Work(),
     private val nanoTime: () -> Long = System::nanoTime,
 ) {
+    /** Failed password attempts still cost CPU and decompression work. */
+    class Work {
+        var expanded = 0L
+        var activeNanos = 0L
+    }
     var beforeOpen: () -> Unit = {}
     private var metadata = 0L
     private var declared = 0L
     private var packed = 0L
-    private var expanded = 0L
     private var count = 0
-    private var activeNanos = 0L
     private var decoding = false
 
     fun requireLimit(ok: Boolean, what: String) {
@@ -38,10 +42,14 @@ internal class ArchiveBudget(
         if (decoding) return block()
         val started = nanoTime()
         decoding = true
-        return try { block() } finally {
+        var resource: java.io.Closeable? = null
+        return try { block().also { resource = it as? java.io.Closeable } } finally {
             decoding = false
-            activeNanos += nanoTime() - started
-            requireLimit(activeNanos < 300_000_000_000L, "decoder time")
+            work.activeNanos += nanoTime() - started
+            if (work.activeNanos >= 300_000_000_000L) {
+                runCatching { resource?.close() }
+                requireLimit(false, "decoder time")
+            }
         }
     }
 
@@ -81,8 +89,8 @@ internal class ArchiveBudget(
             override fun read(b: ByteArray, off: Int, len: Int): Int {
                 val n = decode { input.read(b, off, minOf(len, 64 * 1024)) }
                 if (n > 0) {
-                    requireLimit(n <= maxBytes - expanded, "expanded size")
-                    expanded += n
+                    requireLimit(n <= maxBytes - work.expanded, "expanded size")
+                    work.expanded += n
                     total += n
                     if (memberSize != null) requireLimit(total <= memberSize, "declared size")
                     if (compressed != null) ratio(total, compressed())

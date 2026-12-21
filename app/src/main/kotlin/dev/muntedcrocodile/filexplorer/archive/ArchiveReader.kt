@@ -10,6 +10,7 @@ import java.io.File
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.PushbackInputStream
 import org.apache.commons.compress.MemoryLimitException
 import org.apache.commons.compress.PasswordRequiredException
 import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry
@@ -194,7 +195,7 @@ private class ZipReader(file: File, container: Location, password: CharArray?, p
 
     private fun openPlain(e: ZipArchiveEntry): InputStream {
         return try {
-            val raw = GuardedStream(zip.getInputStream(e), { damaged(container, it) })
+            val raw = GuardedStream(budget.decode { zip.getInputStream(e) }, { damaged(container, it) })
             object : FilterInputStream(raw) {
                 private val crc = java.util.zip.CRC32()
                 private var bytes = 0L
@@ -219,7 +220,7 @@ private class ZipReader(file: File, container: Location, password: CharArray?, p
     private fun openEncrypted(e: ZipArchiveEntry): InputStream {
         val pw = password ?: throw ArchiveErrors.needPassword(container, wrong = false)
         budget.beforeOpen()
-        val z = zip4j ?: net.lingala.zip4j.ZipFile(file, pw).also { zip4j = it }
+        val z = zip4j ?: budget.decode { net.lingala.zip4j.ZipFile(file, pw) }.also { zip4j = it }
         try {
             val byOffset = headers ?: budget.decode { z.fileHeaders.associateBy { it.offsetLocalHeader } }.also {
                 budget.requireLimit(it.size == entries.size, "distinct ZIP member offsets")
@@ -264,8 +265,8 @@ private class SevenZReader(file: File, container: Location, password: CharArray?
     private val sz: SevenZFile = try {
         budget.beforeOpen()
         folders = budget.decode { SevenZPreflight(budget).inspect(file, password) }
+        budget.beforeOpen()
         budget.decode {
-            budget.beforeOpen()
             SevenZFile.builder().setFile(file).setMaxMemoryLimitKiB(SevenZPreflight.MEMORY_KIB)
                 .apply { if (password != null) setPassword(password) }.get()
         }
@@ -348,13 +349,14 @@ private class SevenZReader(file: File, container: Location, password: CharArray?
             val counted = next()
             if (!e.isAntiItem) {
                 val member = convert(i, e, readLink = false)
-                val linked = if (member.type == EntryType.SYMLINK && e.size in 0..MAX_LINK_TARGET.toLong()) {
+                val linked = if (member.type == EntryType.SYMLINK && e.size in 0..MAX_LINK_TARGET.toLong() &&
+                    (!member.encrypted || password != null)) {
                     member.copy(linkTarget = readSmall(counted, MAX_LINK_TARGET))
                 } else member
                 visitor(linked) { counted }
             }
             // Never let Commons silently drain a skipped solid member on the next read.
-            if (e.hasStream()) drain(counted)
+            if (e.hasStream() && (folderByEntry[i]?.encrypted != true || password != null)) drain(counted)
         }
     }
 
@@ -425,7 +427,7 @@ private class TarStreamReader(file: File, format: ArchiveFormat, container: Loca
         budget.beforeOpen()
         val raw = file.inputStream()
         return try {
-            val decoded = ArchiveFormat.decompressor(format, raw)
+            val decoded = budget.decode { ArchiveFormat.decompressor(format, raw) }
             val stats = decoded as? InputStreamStatistics
             val counted = budget.stream(decoded, stats?.let { { it.compressedCount } })
             val headers = object : FilterInputStream(counted) {
@@ -439,7 +441,8 @@ private class TarStreamReader(file: File, format: ArchiveFormat, container: Loca
                     super.read(b, off, len).also { charge(it.toLong()) }
                 override fun skip(n: Long) = super.skip(minOf(n, remaining.coerceAtMost(1L shl 20) + 1)).also(::charge)
             }
-            object : TarArchiveInputStream(headers) {
+            val peek = PushbackInputStream(headers, 65536)
+            object : TarArchiveInputStream(peek) {
                 private var extensions = 0
                 private var depth = 0
                 override fun getNextEntry(): TarArchiveEntry? {
@@ -450,7 +453,11 @@ private class TarStreamReader(file: File, format: ArchiveFormat, container: Loca
                         headers.remaining = 1L shl 20
                     }
                     depth++
-                    return try { budget.decode { super.getNextEntry() } } finally {
+                    return try {
+                        budget.decode { super.getNextEntry() }.also {
+                            if (it?.isSparse == true) throw FsException(FsError.UNSUPPORTED, "PAX sparse TAR files are not supported")
+                        }
+                    } finally {
                         if (--depth == 0) headers.remaining = Long.MAX_VALUE
                     }
                 }
@@ -464,6 +471,13 @@ private class TarStreamReader(file: File, format: ArchiveFormat, container: Loca
                         val size = TarUtils.parseOctalOrBinary(record, 124, 12)
                         budget.requireLimit(size in 0..65536, "TAR extension size")
                         budget.metadata(512 + 4 * size)
+                        if (record[156].toInt().toChar() in "xgX") {
+                            // Commons can consume a GNU sparse map as part of nextEntry.
+                            // Reject the PAX marker before it starts building the map.
+                            val payload = peek.readNBytes(size.toInt())
+                            rejectSparsePax(payload)
+                            peek.unread(payload)
+                        }
                     } else {
                         extensions = 0
                         budget.entry()
@@ -485,6 +499,23 @@ private class TarStreamReader(file: File, format: ArchiveFormat, container: Loca
         budget.path(e.name)
         budget.path(e.linkName.orEmpty())
         budget.declare(if (e.isSparse) e.realSize else e.size)
+    }
+
+    private fun rejectSparsePax(payload: ByteArray) {
+        val text = String(payload, Charsets.ISO_8859_1) // PAX lengths are in bytes.
+        var start = 0
+        while (start < text.length) {
+            val space = text.indexOf(' ', start)
+            if (space < 0) break
+            val length = text.substring(start, space).toIntOrNull() ?: break
+            if (length <= space - start + 1 || length > text.length - start) break
+            val field = text.substring(space + 1, start + length)
+            if (field.startsWith("GNU.sparse.") || field.startsWith("SCHILY.realsize=") ||
+                field.startsWith("SCHILY.filetype=sparse")) {
+                throw FsException(FsError.UNSUPPORTED, "PAX sparse TAR files are not supported")
+            }
+            start += length
+        }
     }
 
     private inline fun walk(tar: TarArchiveInputStream, action: (Int, TarArchiveEntry) -> Boolean) {

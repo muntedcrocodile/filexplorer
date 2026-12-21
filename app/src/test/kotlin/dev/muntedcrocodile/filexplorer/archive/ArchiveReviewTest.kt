@@ -122,17 +122,19 @@ class ArchiveReviewTest {
 
     @Test fun encryptedMoveIsReceiptedBeforeWaitingAndResumesSameJob() = runBlocking {
         val file = Files.writeString(root.resolve("file"), "value")
+        val second = Files.writeString(root.resolve("second"), "more")
         val pw = "password".toCharArray()
-        CreateJob.run(CreateJob.spec(listOf(file.loc()), root.loc(), source.fileName.toString(),
+        CreateJob.run(CreateJob.spec(listOf(file.loc(), second.loc()), root.loc(), source.fileName.toString(),
             ArchiveFormat.ZIP, ArchivePasswords.remember(pw)), FakeJobContext())
         val spec = ExtractJob.spec(source.loc(), null, out.loc(), null, ArchivePasswords.remember(pw))
         val first = FakeJobContext()
         var snapshot: JSONObject? = null
         ExtractJob.run(spec, object : JobContext by first {
             override fun saveState() {
-                if (state.optJSONObject("pending")?.has("published") == true) snapshot = JSONObject(state.toString())
+                if (snapshot == null && state.optJSONObject("pending")?.has("published") == true) snapshot = JSONObject(state.toString())
             }
         })
+        Files.delete(out.resolve("second"))
         val again = FakeJobContext(recovered = true, state = snapshot!!)
         val job = async { ExtractJob.run(spec, again) }
         val prompt = withTimeout(5000) { ArchivePasswords.prompts.first { it.isNotEmpty() }.single() }
@@ -144,6 +146,7 @@ class ArchiveReviewTest {
         assertTrue(again.conflicts.isEmpty())
         assertTrue(pw.all { it.code == 0 })
         assertEquals("value", Files.readString(out.resolve("file")))
+        assertEquals("more", Files.readString(out.resolve("second")))
     }
 
     @Test fun cacheClearRetiresOnlyAfterLastReader() = runBlocking {
@@ -200,7 +203,9 @@ class ArchiveReviewTest {
     }
 
     @Test fun interruptedWeakCopyRetainsLeaseAcrossPasswordWait() = runBlocking {
-        zip()
+        val file = Files.writeString(root.resolve("file"), "new")
+        CreateJob.run(CreateJob.spec(listOf(file.loc()), root.loc(), source.fileName.toString(),
+            ArchiveFormat.ZIP, ArchivePasswords.remember("pw".toCharArray())), FakeJobContext())
         val remote = Location.Remote(UUID.randomUUID().toString(), source.toString())
         FileSystems.register(object : FileSystem by FakeProviderFileSystem {
             override fun handles(location: Location) = location == remote

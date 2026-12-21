@@ -16,6 +16,7 @@ import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.remote.ProtocolSession
 import dev.muntedcrocodile.filexplorer.remote.RemotePaths
+import java.io.InputStream
 import org.json.JSONObject
 
 internal fun Entry.receipt(): JSONObject = JSONObject().put("location", location.toJson()).put("name", name)
@@ -164,12 +165,21 @@ internal class ArchiveDestination(private val root: Location, private val ctx: J
         return pinned(dir, pins.getJSONObject(parent), directory = true, block = block)
     }
 
+    /** Open the already identified regular file for publication verification. */
+    fun readBack(entry: Entry): InputStream {
+        val location = entry.location
+        return if (fs === LocalFileSystem && location is Location.Local) {
+            pinned(location, entry.receipt(), directory = false) { fs.openInput(it) }
+        } else fs.openInput(location)
+    }
+
     private fun <T> pinned(loc: Location.Local, expected: JSONObject, directory: Boolean, block: (Location) -> T): T {
         val flags = OsConstants.O_RDONLY or OsConstants.O_CLOEXEC or OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK
         val fd = Os.open(loc.path, flags, 0)
         try {
             val stat = Os.fstat(fd)
             if (directory && !OsConstants.S_ISDIR(stat.st_mode)) conflict("Expected a directory")
+            if (!directory && !OsConstants.S_ISREG(stat.st_mode)) conflict("Expected a regular file")
             if (stat.st_dev != expected.getLong("device") || stat.st_ino != expected.getLong("inode")) {
                 conflict("Destination changed: " + loc.name)
             }

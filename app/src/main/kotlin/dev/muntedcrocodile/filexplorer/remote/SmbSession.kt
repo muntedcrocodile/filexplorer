@@ -181,12 +181,13 @@ class SmbSession private constructor(
         share.openFile(smbPath(path), access, null, SMB2ShareAccess.ALL, disposition,
             EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE, SMB2CreateOptions.FILE_OPEN_REPARSE_POINT))
 
-    private fun regularFile(path: String, writing: Boolean, create: Boolean): Pair<SmbFile, Long> {
+    private fun regularFile(path: String, writing: Boolean, create: Boolean, stage: RemoteStat? = null): Pair<SmbFile, Long> {
         val before = try { stat(path) } catch (e: FsException) {
             if (!create || e.error != FsError.NOT_FOUND) throw e
             null
         }
         if (before != null) requireSmbRegular(before.type)
+        if (stage != null) before!!.requireStage(stage)
         val access = EnumSet.of(AccessMask.GENERIC_READ)
         if (writing) access.add(AccessMask.GENERIC_WRITE)
         val file = openFile(path, access, if (before == null) SMB2CreateDisposition.FILE_CREATE else SMB2CreateDisposition.FILE_OPEN)
@@ -194,6 +195,11 @@ class SmbSession private constructor(
             val info = file.fileInformation
             requireSmbRegular(smbType(info.basicInformation.fileAttributes, info.standardInformation.isDirectory))
             val size = info.standardInformation.endOfFile
+            if (stage != null) {
+                RemoteStat(path, RemotePaths.name(path), EntryType.FILE, size = size,
+                    modified = millis(info.basicInformation.lastWriteTime), changed = millis(info.basicInformation.changeTime),
+                    links = info.standardInformation.numberOfLinks).requireStage(stage)
+            }
             if (before != null && (before.size != size || before.modified != millis(info.basicInformation.lastWriteTime) ||
                     before.changed != millis(info.basicInformation.changeTime))) {
                 throw FsException(FsError.IO, "SMB file changed during open")
@@ -226,6 +232,11 @@ class SmbSession private constructor(
     override fun openOutput(path: String, append: Boolean): OutputStream = run(path) {
         val (f, size) = regularFile(path, writing = true, create = !append)
         smbOutput(path, if (append) size else 0L, CHUNK, f::write, f::flush, f::close)
+    }
+
+    override fun openStage(expected: RemoteStat): OutputStream = run(expected.path) {
+        val (file) = regularFile(expected.path, writing = true, create = false, stage = expected)
+        smbOutput(expected.path, 0L, CHUNK, file::write, file::flush, file::close)
     }
 
     override fun mkdir(path: String) = run(path) {

@@ -158,13 +158,15 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
 
     override fun createDirectory(dir: Location, name: String) = create(dir, name, Document.MIME_TYPE_DIR)
 
-    override fun createFile(dir: Location, name: String): Location {
+    override fun createFile(dir: Location, name: String): Location = createFile(dir, name, null)
+
+    internal fun createFile(dir: Location, name: String, onCreated: ((Location.Document) -> Unit)?): Location {
         val ext = name.substringAfterLast('.', "").lowercase()
         val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
-        return create(dir, name, mime)
+        return create(dir, name, mime, onCreated)
     }
 
-    private fun create(dir: Location, name: String, mime: String): Location {
+    private fun create(dir: Location, name: String, mime: String, onCreated: ((Location.Document) -> Unit)? = null): Location {
         validateName(name)
         val d = doc(dir)
         val before = list(dir)
@@ -176,6 +178,7 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
         if (created == d || before.entries.any { it.location == created }) {
             throw FsException(FsError.IO, "Provider returned an existing document")
         }
+        onCreated?.invoke(created)
         requireDocumentName(name, stat(created))
         parents[d.treeUri to created.documentId] = d.documentId
         return created

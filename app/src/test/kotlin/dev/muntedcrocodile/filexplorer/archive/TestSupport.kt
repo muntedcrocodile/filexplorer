@@ -11,6 +11,7 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.SiblingPublisher
 import dev.muntedcrocodile.filexplorer.fs.joinPath
 import dev.muntedcrocodile.filexplorer.fs.parentPath
 import dev.muntedcrocodile.filexplorer.fs.validateName
@@ -85,6 +86,11 @@ object JavaIoFileSystem : FileSystem {
         validateName(name); val c = child(dir, name); io(c) { Files.createFile(p(c)) }; return c
     }
     override fun delete(location: Location) = io(location) { Files.delete(p(location)) }
+    private fun publisher(stage: Location) = SiblingPublisher(capabilities(stage), ::stat,
+        move = { entry, name -> rename(entry.location, name) }, remove = { delete(it.location) })
+    override fun publishNoReplace(staged: Location, newName: String) = publisher(staged).publish(staged, newName)
+    override fun replaceRecoverably(staged: Location, expected: Entry, backupName: String) =
+        publisher(staged).replace(staged, expected, backupName)
     override fun rename(location: Location, newName: String): Location {
         validateName(newName)
         val target = child(parent(location)!!, newName)

@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.archive
 
 import android.os.ParcelFileDescriptor
 import android.system.Os
+import android.system.OsConstants
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
@@ -169,17 +170,22 @@ object ArchiveStaging {
         localFile(container)?.let { file ->
             val check = { if (identityOf(container) != identity) changed() }
             if (FileSystems.of(container) !== LocalFileSystem) return Resolved(file, identity, check) {}
-            val fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-            try {
-                val stat = Os.fstat(fd.fileDescriptor)
+            // Resolve a user-selected link first, then refuse a replacement link at the leaf.
+            val raw = Os.open(file.canonicalPath, OsConstants.O_RDONLY or OsConstants.O_CLOEXEC or
+                OsConstants.O_NONBLOCK or OsConstants.O_NOFOLLOW, 0)
+            val fd = try {
+                val stat = Os.fstat(raw)
                 val version = JSONArray(identity.version)
-                if (stat.st_dev != version.getLong(2) || stat.st_ino != version.getLong(3)) changed()
+                if (!OsConstants.S_ISREG(stat.st_mode) || stat.st_dev != version.getLong(2) ||
+                    stat.st_ino != version.getLong(3) || stat.st_size != identity.size ||
+                    stat.st_mtime * 1000 + (stat.st_mtim?.tv_nsec ?: 0L) / 1_000_000 != identity.modified ||
+                    stat.st_ctime * 1000 + (stat.st_ctim?.tv_nsec ?: 0L) / 1_000_000 != version.getLong(4)) changed()
                 check()
-                return Resolved(File("/proc/self/fd/" + fd.fd), identity, check) { fd.close() }
-            } catch (failure: Throwable) {
-                fd.close()
-                throw failure
-            }
+                val flags = Os.fcntlInt(raw, OsConstants.F_GETFL, 0)
+                Os.fcntlInt(raw, OsConstants.F_SETFL, flags and OsConstants.O_NONBLOCK.inv())
+                ParcelFileDescriptor.dup(raw)
+            } finally { Os.close(raw) }
+            return Resolved(File("/proc/self/fd/" + fd.fd), identity, check) { fd.close() }
         }
         val key = Key(container, if (identity.strong) null else ArchivePasswords.owner)
         val generation = synchronized(this) {

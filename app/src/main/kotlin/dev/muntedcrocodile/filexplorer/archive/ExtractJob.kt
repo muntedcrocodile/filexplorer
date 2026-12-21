@@ -128,15 +128,20 @@ object ExtractJob : JobKind {
                 }
                 state.put("containerVersion", version)
                 ctx.saveState()
-                withCredentials()
+                if (state.has("rootPath")) verifyReceipts()
+                val plan = state.optJSONArray("planned")
+                if (plan != null && state.has("rootPath") &&
+                    (0 until plan.length()).all { receipts.has(plan.getInt(it).toString()) }) {
+                    root = prepareRoot()
+                    finish()
+                } else withCredentials()
             }
         }
 
         private suspend fun withCredentials() {
             var secret = passwordRef?.let(ArchivePasswords::byRef)
-            if (secret == null && passwordRef != null) {
-                if (!ctx.recovered) throw FsException(FsError.AUTH, "Archive password expired or the app restarted.")
-                secret = ArchivePasswords.await(ctx, container, false)
+            if (secret == null && passwordRef != null && !ctx.recovered) {
+                throw FsException(FsError.AUTH, "Archive password expired or the app restarted.")
             }
             while (true) {
                 try {
@@ -144,7 +149,7 @@ object ExtractJob : JobKind {
                     return
                 } catch (failure: FsException) {
                     val request = ArchiveErrors.passwordNeeded(failure)
-                    if (!ctx.recovered || request?.container != container) throw failure
+                    if (!ctx.recovered || request?.container != container || publication.pending != null) throw failure
                     secret = ArchivePasswords.await(ctx, container, request.wrongPassword)
                 }
             }
@@ -154,32 +159,62 @@ object ExtractJob : JobKind {
 
         private fun checkContainer() = leased.check()
 
-        private fun budget(): ArchiveBudget {
+        private val indexing = ArchiveBudget.Work()
+        private val decoding = ArchiveBudget.Work()
+
+        private fun budget(work: ArchiveBudget.Work): ArchiveBudget {
             // TAR scans also read headers, padding and end markers. Charge selected reads for
             // every skipped payload. Full extraction independently charges every output byte.
             val scan = minOf(Long.MAX_VALUE - (1L shl 20), maxBytes) + (1L shl 20)
-            return ArchiveBudget(scan, maxEntries, payloadBytes = if (selection == null) scan else maxBytes)
+            return ArchiveBudget(scan, maxEntries, payloadBytes = if (selection == null) scan else maxBytes, work = work)
+        }
+
+        private fun planned(m: RawMember): Boolean = when (val path = ArchivePaths.normalize(m.rawName)) {
+            is MemberPath.Unsafe -> selection == null
+            MemberPath.Root -> false
+            is MemberPath.Safe -> selected(path.path) != null
+        }
+
+        private fun requiresDecryption(m: RawMember): Boolean {
+            if (!m.encrypted || m.hardLink || ArchivePaths.safeOrNull(m.rawName) == null) return false
+            return m.type == EntryType.FILE || (m.type == EntryType.SYMLINK && destination is Location.Local)
         }
 
         private suspend fun extract(password: CharArray?) {
-            val opened = ArchiveFileSystem.index(container, password, budget(), leased)
+            val opened = ArchiveFileSystem.index(container, password, budget(indexing), leased)
             checkContainer()
             val idx = opened.index
-            if (idx.anyEncrypted && password == null) {
+            val plan = idx.members.filter(::planned)
+            if (password == null && plan.any { !receipts.has(it.ordinal.toString()) && requiresDecryption(it) }) {
                 throw ArchiveErrors.needPassword(container, false)
             }
             selection?.forEach { if (idx.nodes[it] == null) throw FsException(FsError.NOT_FOUND, "$it is not in ${container.name}") }
             precheck(idx)
             root = prepareRoot()
-            verifyReceipts()
-            opened.reader(container, password, budget()).use { reader ->
+            if (!idx.truncated) {
+                state.put("planned", JSONArray().apply { plan.forEach { put(it.ordinal) } })
+                ctx.saveState()
+            }
+            opened.reader(container, password, budget(decoding)).use { reader ->
                 reader.forEach { m, open ->
                     val key = m.ordinal.toString()
                     if (receipts.has(key)) return@forEach
                     if (m.ordinal < next) conflict("Missing extraction receipt for " + m.rawName)
                     ctx.checkpoint()
                     checkContainer()
-                    handle(m, open)
+                    if (password == null && requiresDecryption(m) && planned(m)) throw ArchiveErrors.needPassword(container, false)
+                    val before = bytes
+                    val count = entries
+                    try {
+                        handle(m, open)
+                    } catch (failure: FsException) {
+                        if (publication.pending == null && ArchiveErrors.passwordNeeded(failure) != null) {
+                            entries = count
+                            bytes = before
+                            progress(null)
+                        }
+                        throw failure
+                    }
                     // Directories have separate identity pins. Skips and unselected members
                     // also advance the decoder, but have no published file to reconcile.
                     if (!receipts.has(key)) receipts.put(key, false)
@@ -187,6 +222,10 @@ object ExtractJob : JobKind {
                     save()
                 }
             }
+            finish()
+        }
+
+        private fun finish() {
             checkContainer()
             finishDirectories()
             save()

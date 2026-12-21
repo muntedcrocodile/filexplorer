@@ -28,11 +28,12 @@ internal class ArchiveIndex(
     val truncated: Boolean,
     val anyEncrypted: Boolean,
     val headersEncrypted: Boolean,
-    val memberCount: Int,
+    val members: List<RawMember>,
     val totalSize: Long,
     val containerModified: Long?,
 ) {
     val root: Node get() = nodes.getValue("")
+    val memberCount: Int get() = members.size
 
     companion object {
         fun build(format: ArchiveFormat, list: MemberList, headersEncrypted: Boolean, containerModified: Long?): ArchiveIndex {
@@ -70,7 +71,7 @@ internal class ArchiveIndex(
             }
             return ArchiveIndex(
                 format, nodes, unsafe, list.truncated, list.members.any { it.encrypted } || headersEncrypted,
-                headersEncrypted, list.members.size, total, containerModified,
+                headersEncrypted, list.members, total, containerModified,
             )
         }
     }
@@ -133,11 +134,12 @@ object ArchiveFileSystem : FileSystem {
         resolved.check()
         val key = Key(container, resolved.identity)
         if (budget == null) synchronized(cache) { cache[key] }?.let { return Opened(resolved, it) }
-        val format = ArchiveFormat.detect(resolved.file, container.name)
+        val meter = (budget ?: ArchiveBudget()).apply { beforeOpen = resolved.check }
+        val format = meter.decode { ArchiveFormat.detect(resolved.file, container.name) }
         val list: MemberList
         var headersEncrypted = false
-        ArchiveReader.open(resolved.file, format, container, password, (budget ?: ArchiveBudget()).apply { beforeOpen = resolved.check }).use { reader ->
-            list = reader.members(browseLimit)
+        ArchiveReader.open(resolved.file, format, container, password, meter).use { reader ->
+            list = reader.members(budget?.maxEntries ?: browseLimit)
         }
         if (format == ArchiveFormat.SEVEN_Z && password != null) {
             // Distinguish "listing needed the password" from "only contents are encrypted".
