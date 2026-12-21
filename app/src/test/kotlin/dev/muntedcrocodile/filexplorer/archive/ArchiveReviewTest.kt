@@ -126,7 +126,8 @@ class ArchiveReviewTest {
         val pw = "password".toCharArray()
         CreateJob.run(CreateJob.spec(listOf(file.loc(), second.loc()), root.loc(), source.fileName.toString(),
             ArchiveFormat.ZIP, ArchivePasswords.remember(pw)), FakeJobContext())
-        val spec = ExtractJob.spec(source.loc(), null, out.loc(), null, ArchivePasswords.remember(pw))
+        val ref = ArchivePasswords.remember(pw)
+        val spec = ExtractJob.spec(source.loc(), null, out.loc(), null, ref)
         val first = FakeJobContext()
         var snapshot: JSONObject? = null
         ExtractJob.run(spec, object : JobContext by first {
@@ -135,6 +136,8 @@ class ArchiveReviewTest {
             }
         })
         Files.delete(out.resolve("second"))
+        // Process death loses the in-memory reference.
+        ArchivePasswords.forgetRef(ref)
         val again = FakeJobContext(recovered = true, state = snapshot!!)
         val job = async { ExtractJob.run(spec, again) }
         val prompt = withTimeout(5000) { ArchivePasswords.prompts.first { it.isNotEmpty() }.single() }
