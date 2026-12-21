@@ -8,6 +8,7 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.PublicationVerifier
 import dev.muntedcrocodile.filexplorer.fs.SiblingPublisher
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import java.io.InputStream
@@ -83,6 +84,7 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
         return pool.use(base.connectionId, retry = false) { session ->
             block(SiblingPublisher(session.capabilities(),
                 stat = { entry(base, session.stat(path(it))) },
+                open = { session.openInput(path(it), 0) },
                 move = { from, name ->
                     val target = child(dir, name)
                     session.publishNoReplace(path(from.location), path(target), from.etag)
@@ -100,9 +102,12 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
     override fun publishNoReplace(staged: Location, newName: String) =
         publisher(staged) { it.publish(staged, newName) }
 
-    override fun replaceRecoverably(staged: Location, expected: Entry, backupName: String): Location {
+    override fun replaceRecoverably(
+        staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
+        verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
+    ): Location {
         if (parent(expected.location) != parent(staged)) throw FsException(FsError.INVALID, "Replacement must be a sibling")
-        return publisher(staged) { it.replace(staged, expected, backupName) }
+        return publisher(staged) { it.replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, onCommitted) }
     }
 
     override fun openAppend(location: Location): OutputStream {

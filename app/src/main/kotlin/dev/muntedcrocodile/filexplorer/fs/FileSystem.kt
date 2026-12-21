@@ -6,6 +6,9 @@ import java.io.OutputStream
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 
+/** Readers exist only during the callback, on the session performing the moves. */
+typealias PublicationVerifier = (location: Location, open: () -> InputStream) -> Unit
+
 enum class EntryType(val glyph: Char) {
     DIRECTORY('d'), FILE('-'), SYMLINK('l'), FIFO('p'), SOCKET('s'), CHAR_DEVICE('c'), BLOCK_DEVICE('b'), OTHER('?')
 }
@@ -145,6 +148,12 @@ interface FileSystem {
      * A failure can leave the backup or a committed destination. Reconcile all three names,
      * never blindly retry, delete or truncate. This is neither atomic nor proof of durability.
      *
+     * [verifyOriginal] runs against the moved backup before publication. Throwing
+     * rejects the replacement and attempts the same no-overwrite rollback.
+     * Pass [expectedStage] from verification to reject drift before either move.
+     * [verifyPublished] and [onCommitted] must succeed before backup cleanup.
+     * Use only the supplied openers for verification. Do not retain them.
+     *
      * On remote backends this checks all reported metadata at the chosen address
      * (ADR 0012). Use unique random, job-owned staging and backup names. Path-based
      * cleanup can race another writer to those names. This is not a privilege
@@ -154,6 +163,10 @@ interface FileSystem {
         staged: Location,
         expected: Entry,
         backupName: String = ".fx-backup-${UUID.randomUUID()}",
+        expectedStage: Entry? = null,
+        verifyOriginal: PublicationVerifier? = null,
+        verifyPublished: PublicationVerifier? = null,
+        onCommitted: ((Entry) -> Unit)? = null,
     ): Location = throw FsException(FsError.UNSUPPORTED, "Recoverable replacement unavailable")
 
     fun setModified(location: Location, millis: Long): Boolean = false
@@ -203,6 +216,7 @@ internal class SiblingPublisher(
     private val preflight: (Entry) -> Unit = {},
     private val validateComponent: (String) -> Unit = ::validateName,
     private val moveChangesValidators: Boolean = false,
+    private val open: (Location) -> InputStream = { error("No verification reader") },
     private val restore: (Location, String, EntryType) -> Unit = { backup, name, _ -> move(stat(backup), name) },
 ) {
     private fun supported(e: Entry) {
@@ -237,7 +251,11 @@ internal class SiblingPublisher(
         return move(incoming, name)
     }
 
-    fun replace(staged: Location, expected: Entry, backupName: String): Location {
+    fun replace(
+        staged: Location, expected: Entry, backupName: String, expectedStage: Entry? = null,
+        verifyOriginal: PublicationVerifier? = null, verifyPublished: PublicationVerifier? = null,
+        onCommitted: ((Entry) -> Unit)? = null,
+    ): Location {
         validateComponent(staged.name)
         validateComponent(backupName)
         if (!caps.publishNoReplace || !caps.recoverableReplace) {
@@ -245,6 +263,7 @@ internal class SiblingPublisher(
         }
         supported(expected)
         val incoming = stat(staged)
+        expectedStage?.let { requireVersion(it, incoming) }
         supported(incoming)
         if (moveChangesValidators && (incoming.size == null || expected.size == null)) {
             throw FsException(FsError.UNSUPPORTED, "Cannot verify moved files without their sizes")
@@ -265,7 +284,8 @@ internal class SiblingPublisher(
             original = stat(backup)
             requireVersion(approved, original, moved = true)
             supported(original)
-            requireVersion(incoming, stat(staged))
+            verifyOriginal?.invoke(backup) { open(backup) }
+            requireVersion(expectedStage ?: incoming, stat(staged))
             result = move(incoming, expected.name)
         } catch (failure: Throwable) {
             try {
@@ -278,10 +298,19 @@ internal class SiblingPublisher(
             }
             throw failure
         }
+        val published: Entry
         try {
-            requireVersion(incoming, stat(result), moved = true)
+            published = stat(result)
+            requireVersion(incoming, published, moved = true)
+            verifyPublished?.invoke(result) { open(result) }
+            if (verifyPublished != null) requireVersion(published, stat(result))
         } catch (failure: Throwable) {
             throw FsException(FsError.IO, "Could not verify ${expected.name}. Check backup $backupName", failure)
+        }
+        try {
+            onCommitted?.invoke(published)
+        } catch (failure: Throwable) {
+            throw FsException(FsError.IO, "Verified ${expected.name}, but completion could not be recorded. Check backup $backupName", failure)
         }
         try {
             requireVersion(original, stat(backup))
