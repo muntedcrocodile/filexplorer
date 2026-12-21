@@ -44,6 +44,11 @@ The agreed layout below still calls for the path first and no Back button.
 
 ## Operations and search
 
+The [ADR-0012 rebuild](adr/0012-rebuild-the-application-layer.md) retired the
+separate observed-path, SFTP path-resolution and WebDAV parent-time modes. The direct backends must still
+meet the agreed safety requirements below, including strong identity binding
+and the SFTP no-follow default. See [outstanding gaps](specifications/filexplorer-v1.md#implementation-status).
+
 - Multiple selection, copy, move, rename, confirmed permanent deletion, file/directory creation, checksums, opening, and sharing.
 - Queue inspectable jobs with progress, cancellation, recorded failures, and exact reporting of completed/partial work.
 - Resolve conflicts explicitly with replace, skip, or keep both. Never silently replace an existing file.
@@ -52,7 +57,7 @@ The agreed layout below still calls for the path first and no Back button.
 - Jobs have durable per-item checkpoints and phase journals, pause/resume controls, and automatic recovery of previously running work after restart, reboot, or network loss when Android permits execution and credentials are available.
 - Revalidate the source, destination, and retained bytes before recovering; resume at verified offsets where supported, otherwise restart only the unfinished item. Completed items remain complete and paused jobs remain paused.
 - Reconcile verification, publication, and source-deletion phases after crashes. Stop for changed files, new conflicts, or ambiguous outcomes; automatic move-source deletion retains its required identity, verification and durability gates. Trash and rollback of already completed items remain outside the accepted scope.
-- [ADR-0012](adr/0012-rebuild-the-application-layer.md) replaced the separate observed-path, SFTP path-resolution and WebDAV parent-time modes (ADRs 0008, 0009 and 0011). Rebuilt backends operate on the selected address according to their capabilities. A reused path can identify a different object. Never assume identity or durability, silently downgrade a failed check, infer additional consent or replay a mutation whose outcome is unknown. Retain move sources when destination durability is unproved.
+- Keep strong identity-bound operations as the default. Offer an explicit observed-path mode for copy/edit/rename/delete when a backend lacks stable identity evidence, as selected by the user in ADR-0008. Persist the exact choice, paths and available observations; disclose that a replacement at the same path may be affected despite rechecks. Use every available check, never invent identity/durability or silently downgrade after a failed strong check. Moves retain their sources when required durability proof is missing; unknown outcomes are not replayed.
 - Preserve symbolic links as links during recursive copies rather than following them; fail explicitly when the destination cannot represent them. Normally copy hard-linked files independently unless explicitly creating a hard link.
 - Search recursively by filename with literal/glob/regex matching, metadata filters, optional text-content search, cancellation, streamed results, and complete location addresses. Do not follow links or recursively search archive contents by default; disclose remote-content download costs.
 
@@ -78,7 +83,7 @@ The [current terminal](../terminal/README.md) supports local directory synchroni
 and SSH PTY sessions. The [synchronized SSH helper](adr/0010-use-an-explicit-ssh-helper-with-a-real-inner-pty.md)
 and encrypted history/transcripts remain outstanding.
 
-- A real interactive packaged FOSS zsh shell with directory synchronization via standard zsh hooks and a private channel, connected to a PTY and terminal emulator, plus PTY-backed interactive SSH shell sessions. Each tab retains its own session; do not implement the terminal as repeated one-command execution or a command-and-send form.
+- A real interactive packaged FOSS zsh shell with native synchronization integration, connected to a PTY and terminal emulator, plus PTY-backed interactive SSH shell sessions. Each tab retains its own session; do not implement the terminal as repeated one-command execution or a command-and-send form.
 - Deliver keystrokes, input-method composition, paste, control characters, cursor/navigation keys, and resize events to the live terminal session. Support terminal output/escape sequences, scrollback, password entry without forced echo, and interaction with foreground terminal programs.
 - Match the user's Termux reference with a compact two-row extra-key strip above the software keyboard: first row ESC, /, -, HOME, Up, END, PGUP; second row TAB, CTRL, ALT, Left, Down, Right, PGDN. Keep it inside the terminal workspace and usable while foreground programs run. Ctrl/Alt are stateful modifiers with visible active state and next-key behavior; all keys use the terminal's mode-aware input encoding rather than textual command substitution.
 - User input continues to reach running foreground programs. Only explorer-originated automatic directory requests wait for a safe shell boundary; do not freeze ordinary terminal input while a command runs.
