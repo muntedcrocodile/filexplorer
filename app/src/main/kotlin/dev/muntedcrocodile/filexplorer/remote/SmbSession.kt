@@ -312,7 +312,7 @@ class SmbSession private constructor(
 
 internal fun smbCapabilities(dialect: String) = Capabilities(
     write = true, rename = true, setModified = true, atomicReplace = true, nativeMove = true,
-    publishNoReplace = true, recoverableReplace = true,
+    emptyOnlyDelete = true, publishNoReplace = true, recoverableReplace = true,
     note = "Windows file share (SMB $dialect): no Unix permissions, ownership or links; no terminal",
 )
 
