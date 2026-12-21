@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.editor
 
+import dev.muntedcrocodile.filexplorer.archive.JavaIoFileSystem
 import dev.muntedcrocodile.filexplorer.fs.Capabilities
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
@@ -203,6 +204,63 @@ class DocumentsTest {
                 assertNull(fresh.drafts.find(loc))
                 assertEquals("mine", String(fs.files.getValue(loc.path)))
             }
+        }
+    }
+
+    @Test fun localDestinationSyncPrecedesCompletionAndFailureKeepsAllRecoveryData() {
+        for (failFirst in listOf(false, true)) {
+            val parent = tmp.newFolder()
+            val file = parent.resolve("note.txt").apply { writeText("old") }
+            val location = Location.Local(file.path)
+            val records = tmp.newFolder()
+            val events = mutableListOf<String>()
+            var fail = failFirst
+            val journal = SaveJournal(records, sync = { directory ->
+                when (directory) {
+                    records -> events.add("journal")
+                    parent -> {
+                        events.add("destination")
+                        assertEquals("mine", file.readText())
+                        if (fail) throw java.io.IOException("injected destination sync failure")
+                    }
+                    else -> error("Unexpected directory $directory")
+                }
+                syncRecoveryDirectory(directory)
+            })
+            val fs = object : FileSystem by JavaIoFileSystem {
+                override fun capabilities(location: Location) = JavaIoFileSystem.capabilities(location)
+                    .copy(publishNoReplace = true, recoverableReplace = true)
+
+                override fun replaceRecoverably(
+                    staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
+                    verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
+                ) = dev.muntedcrocodile.filexplorer.fs.SiblingPublisher(
+                    capabilities(parent(staged)!!), ::stat, move = { e, name -> rename(e.location, name) },
+                    remove = { events.add("cleanup"); delete(it.location) }, open = { openInput(it) },
+                ).replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, onCommitted)
+            }
+            val base = Documents.observe(fs, location)!!
+            val draft = journal.drafts.save(location, base, TextEncoding.UTF8, NewlineStyle.LF, "mine")
+            fun publish() = Documents.save(fs, location, "mine".toByteArray(), base, journal, draft)
+            if (failFirst) {
+                val failure = assertThrows(FsException::class.java) { publish() }
+                assertTrue(failure.cause is DestinationSyncException)
+                assertEquals(listOf("journal", "destination"), events)
+                val row = journal.pendingRow(location)
+                assertEquals(draft, row.draft)
+                assertEquals("old", parent.resolve(row.backup).readText())
+                assertThrows(DestinationSyncException::class.java) { journal.reconcile(fs, location) }
+                assertEquals(row, journal.pendingRow(location))
+                fail = false
+                journal.reconcile(fs, location)
+                assertEquals(listOf("journal", "destination", "destination", "destination", "journal", "journal"), events)
+            } else {
+                publish()
+                assertEquals(listOf("journal", "destination", "journal", "cleanup", "journal"), events)
+            }
+            assertFalse(journal.pending(location))
+            assertNull(journal.drafts.find(location))
+            assertEquals("mine", file.readText())
         }
     }
 

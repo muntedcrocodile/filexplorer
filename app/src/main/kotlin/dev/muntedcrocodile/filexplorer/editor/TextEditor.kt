@@ -78,7 +78,11 @@ import kotlinx.coroutines.withContext
 
 private fun NewlineStyle.sora() = when (this) { NewlineStyle.LF -> LineSeparator.LF; NewlineStyle.CRLF -> LineSeparator.CRLF; NewlineStyle.CR -> LineSeparator.CR }
 
-private fun errorText(e: Throwable) = (e as? FsException)?.userMessage ?: e.message ?: e.javaClass.simpleName
+private fun errorText(e: Throwable): String {
+    val detail = (e as? FsException)?.userMessage ?: e.message ?: e.javaClass.simpleName
+    val syncFailure = e.cause as? DestinationSyncException ?: return detail
+    return "$detail. ${syncFailure.message}"
+}
 
 /** Draft deletion suspends too. Only the final check on Main may authorize closing. */
 internal suspend fun finishSave(

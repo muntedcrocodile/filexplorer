@@ -88,6 +88,9 @@ internal fun FileSystem.publishCopy(
     }
 }
 
+internal class DestinationSyncException(cause: Exception) :
+    IOException("Could not sync the destination folder. The recovery draft and save record were kept.", cause)
+
 internal fun syncRecoveryDirectory(directory: File) {
     if (android.os.Build.VERSION.SDK_INT == 0) {
         FileChannel.open(directory.toPath()).use { it.force(true) }
@@ -204,7 +207,17 @@ internal class SaveJournal(
     fun recordCompletion(location: Location) {
         val file = record(location)
         val json = JSONObject(file.readText())
-        if (!json.optBoolean("complete")) persist(file, json.put("complete", true))
+        if (json.optBoolean("complete")) return
+        // The published name must be durable before its completion marker can
+        // authorize backup cleanup or draft retirement, including on replay.
+        if (location is Location.Local) {
+            try {
+                sync(File(location.path).parentFile ?: throw IOException("Missing save parent"))
+            } catch (e: Exception) {
+                throw DestinationSyncException(e)
+            }
+        }
+        persist(file, json.put("complete", true))
     }
 
     fun retireCompleted(location: Location) {
