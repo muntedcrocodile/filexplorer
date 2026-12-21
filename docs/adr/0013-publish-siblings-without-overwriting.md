@@ -93,8 +93,16 @@ If that session cannot confirm the result, reconcile both names.
   server refuses to return metadata for its temporary name.
   Mutations reject redirects and immediate 503 retries. Allow at most one
   authentication follow-up for an unauthenticated request or a stale Digest
-  nonce. Inspect each result in a 207 response. Before DOM parsing enforce
-  a 4 MiB byte limit and 64 element levels and reject DTDs and entities. Compare encoded paths, normalising only
+  nonce. Inspect each result in a 207 response. Stream multistatus responses
+  through SAX with a 4 MiB input limit, at most 48 nested elements, 10,000
+  responses, 10,000 hrefs and 16,384 UTF-16 code units per text field. Reject
+  DTDs and entity declarations before SAX sees them. Conflicting property
+  values or child elements inside scalar fields invalidate that response.
+  Browsing and search may show partial listings. Archive creation may use
+  the returned entries and reports the incomplete directory as a failure.
+  Transfer planning, deletion and emptiness checks require complete listings.
+  A partial mutation result never confirms success.
+  Compare encoded paths, normalising only
   unreserved escapes and allowing an optional final slash for collections.
   PROPFIND can follow one same-origin 301 or 308 adding a trailing slash.
   To delete an empty collection, require a complete Depth 1 listing showing
@@ -111,7 +119,9 @@ If that session cannot confirm the result, reconcile both names.
 ## Consequences
 
 These operations do not establish durability. A crash can leave a backup or a
-staged entry. A metadata recheck on a remote path cannot exclude every change
+staged entry. A crash after moving a WebDAV collection can leave it under its
+hidden sibling name before the client can attempt recovery or report that name.
+A metadata recheck on a remote path cannot exclude every change
 between requests. Use unique random names owned by the job for staging and backup.
 The link fallback's unlink and backup cleanup by path can race another writer
 after the final check. An ordinary FUSE rename or move overwrites a writer

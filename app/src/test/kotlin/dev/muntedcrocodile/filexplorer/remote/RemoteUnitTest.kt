@@ -13,8 +13,8 @@ import java.io.File
 
 /** Reversible stand-in for the AndroidKeyStore cipher: proves plaintext never reaches disk. */
 private class XorCipher : SecretCipher {
-    override fun encrypt(plain: ByteArray) = byteArrayOf(7) + plain.map { (it.toInt() xor 0x5a).toByte() }
-    override fun decrypt(blob: ByteArray) = blob.drop(1).map { (it.toInt() xor 0x5a).toByte() }.toByteArray()
+    override fun encrypt(plain: ByteArray, aad: ByteArray) = byteArrayOf(7) + plain.map { (it.toInt() xor 0x5a).toByte() }
+    override fun decrypt(blob: ByteArray, aad: ByteArray?) = blob.drop(1).map { (it.toInt() xor 0x5a).toByte() }.toByteArray()
 }
 
 class ConnectionStoreTest {

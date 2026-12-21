@@ -5,6 +5,13 @@ import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -105,6 +112,7 @@ class RemoteFixtureTest {
             val f = RemotePaths.join(base, "data.bin")
             val bytes = ByteArray(3 * 1024 * 1024 + 17) { (it * 31 + 7).toByte() }
             s.openOutput(f, append = false).use { it.write(bytes, 0, 1000); it.write(bytes, 1000, bytes.size - 1000) }
+            awaitStrongEtag(s, f)
             assertEquals(bytes.size.toLong(), s.stat(f).size)
             assertArrayEquals(bytes, read(s.openInput(f, 0)))
             val off = 2_500_001L
@@ -132,11 +140,13 @@ class RemoteFixtureTest {
 
             // Replace contents.
             s.replaceContents(empty) { it.write("replaced\n".toByteArray()) }
+            awaitStrongEtag(s, empty)
             assertEquals("replaced\n", String(read(s.openInput(empty, 0))))
 
             // Non-recursive delete.
             expect(FsError.NOT_EMPTY) { s.delete(sub) }
             s.delete(RemotePaths.join(sub, "moved.bin"))
+            awaitStrongEtag(s, sub)
             s.delete(sub)
             expect(FsError.NOT_FOUND) { s.stat(sub) }
             expect(FsError.NOT_FOUND) { s.list(RemotePaths.join(base, "nope")) }
@@ -146,6 +156,18 @@ class RemoteFixtureTest {
             runCatching { s.list(base).forEach { e -> runCatching { s.delete(e.path) } } }
             runCatching { s.delete(base) }
         }
+    }
+
+    // Apache initially serves W/ validators for recently modified fixture files.
+    // Wait only in the fixture. The client must still refuse an unvalidated delete.
+    private fun awaitStrongEtag(session: ProtocolSession, path: String) {
+        if (session !is WebDavSession) return
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
+        do {
+            if (session.stat(path).etag?.startsWith('"') == true) return
+            Thread.sleep(100)
+        } while (System.nanoTime() < deadline)
+        fail("Fixture did not issue a strong ETag for $path")
     }
 
     private fun expect(err: FsError, block: () -> Unit) {
@@ -342,17 +364,88 @@ class RemoteFixtureTest {
         } finally { t2.close() }
     }
 
+    @Test fun terminalCloseDismissesSetupPromptsAndRejectsLateAnswers() = runBlocking {
+        for (trust in listOf(true, false)) {
+            val dir = java.nio.file.Files.createTempDirectory("fx-term-close").toFile()
+            val s = ConnectionStore(dir, dir, null)
+            val c = sftpConn(key = if (trust) null else sshHost)
+            s.save(c)
+            val closing = CountDownLatch(1)
+            val answered = CountDownLatch(1)
+            val t = SshShellTransport(c.id, null, s::get) {
+                // Pause close before the prompt's own cancellation callback. The real
+                // answer can win the future while the terminal is being torn down.
+                checkNotNull(RemoteCancellation.current).onCancel {
+                    closing.countDown()
+                    answered.await(5, TimeUnit.SECONDS)
+                }
+                InteractiveCredentials(s)
+            }
+            try {
+                val worker = async(Dispatchers.IO) { runCatching { t.start(80, 24, { _, _ -> }, {}) } }
+                val prompt = withTimeout(15000) { RemotePrompts.pending.first { it.isNotEmpty() }.single() }
+                assertEquals(trust, prompt is RemotePrompt.TrustHostKey)
+                val closer = async(Dispatchers.IO) { t.close() }
+                try {
+                    assertTrue(closing.await(5, TimeUnit.SECONDS))
+                    RemotePrompts.answer(prompt.id, if (trust) PromptAnswer.Accept else PromptAnswer.Text("late", true))
+                } finally {
+                    answered.countDown()
+                }
+                withTimeout(5000) {
+                    closer.await()
+                    assertTrue(worker.await().isFailure)
+                    RemotePrompts.pending.first { it.isEmpty() }
+                }
+                assertEquals(c.hostKey, s.get(c.id)?.hostKey)
+                assertTrue(s.secrets(c.id).isEmpty)
+            } finally {
+                t.close()
+                dir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test fun cancellingUnknownHostDuringRealHandshakeDismissesVerifierPrompt() = runBlocking {
+        val dir = java.nio.file.Files.createTempDirectory("fx-fixture-trust").toFile()
+        val store = ConnectionStore(dir, dir, null)
+        val conn = sftpConn(key = null)
+        store.save(conn)
+        val p = SessionPool(store::get, InteractiveCredentials(store))
+        try {
+            val worker = launch(Dispatchers.IO) {
+                withRemoteCancellation {
+                    runCatching { p.use(Location.Remote(conn.id, "/", conn.address, conn.fingerprint)) { fail() } }
+                }
+            }
+            val prompt = withTimeout(15_000) {
+                RemotePrompts.pending.first { it.isNotEmpty() }.single() as RemotePrompt.TrustHostKey
+            }
+            assertEquals(sshHost.fingerprint, prompt.fingerprint)
+            withTimeout(5000) {
+                worker.cancelAndJoin()
+                RemotePrompts.pending.first { it.isEmpty() }
+            }
+            RemotePrompts.answer(prompt.id, PromptAnswer.Accept)
+            assertNull(store.get(conn.id)?.hostKey)
+            assertNull(p.current(conn.id))
+        } finally {
+            p.shutdown()
+            dir.deleteRecursively()
+        }
+    }
+
     @Test fun remoteFileSystemThroughPool() {
         val conn = sftpConn()
         val p = pool(conn, FixedCredentials(secret("password")))
         val fs = RemoteFileSystem(p)
-        val root = Location.Remote(conn.id, "/data", conn.address)
+        val root = Location.Remote(conn.id, "/data", conn.address, conn.fingerprint)
         val entries = fs.list(root).entries
         val hello = entries.single { it.name == "hello.txt" }
-        assertEquals(Location.Remote(conn.id, "/data/hello.txt", conn.address), hello.location)
+        assertEquals(root.copy(path = "/data/hello.txt"), hello.location)
         assertEquals("sftp://fixture@127.0.0.1:22222/data/hello.txt", hello.location.display)
         assertEquals("BEGIN fixture v1\n", fs.openInput(fs.child(root, "transfers").let { fs.child(it, "payload.bin") }).use { String(it.readNBytes(17)) })
-        assertEquals("END fixture v1\n", fs.openInput(Location.Remote(conn.id, "/data/transfers/payload.bin"), 16777201).use { String(it.readBytes()) })
+        assertEquals("END fixture v1\n", fs.openInput(root.copy(path = "/data/transfers/payload.bin"), 16777201).use { String(it.readBytes()) })
         assertNull(fs.parent(Location.Remote(conn.id, "/")))
         // A dropped connection is reopened transparently for reads.
         p.current(conn.id)!!.close()
@@ -409,14 +502,20 @@ class RemoteFixtureTest {
             assertNotNull(s.stat("/hello.txt").etag)
             val f = "/fx-dav-${System.nanoTime()}.txt"
             s.openOutput(f, false).use { it.write("hello dav".toByteArray()) }
-            try {
+            // Cleanup needs its own current validator and must not hide a test failure.
+            AutoCloseable {
+                awaitStrongEtag(s, f)
+                s.delete(f)
+            }.use {
+                awaitStrongEtag(s, f)
                 assertEquals("dav", String(read(s.openInput(f, 6))))
                 val copy = "$f.copy"
                 assertTrue(s.copy(f, copy))
                 expect(FsError.EXISTS) { s.copy(f, copy) }
+                awaitStrongEtag(s, copy)
                 s.delete(copy)
                 expect(FsError.UNSUPPORTED) { s.openOutput(f, append = true) }
-            } finally { s.delete(f) }
+            }
         }
     }
 
