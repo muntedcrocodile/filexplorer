@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.editor
 
+import dev.muntedcrocodile.filexplorer.archive.JavaIoFileSystem
 import dev.muntedcrocodile.filexplorer.fs.Capabilities
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
@@ -9,12 +10,14 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.PublicationVerifier
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -23,35 +26,84 @@ import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 
-/** In-memory remote-like backend; [reportedModified] lets a test simulate coarse or missing timestamps. */
+/** In-memory remote-like backend with coarse or missing timestamps. */
 private class MemoryFs(var atomic: Boolean = false) : FileSystem {
     val files = HashMap<String, ByteArray>()
     val times = HashMap<String, Long?>()
     var writes = 0
+    var replace = true
+    var afterWrite: () -> Unit = {}
+    var failPublish = false
+    var crashAfterBackup = false
+    var crashAfterPublish = false
+    var beforePublisher: (Location) -> Unit = {}
+    var beforeBackup: () -> Unit = {}
+    var beforeCleanup: () -> Unit = {}
+    var corruptPublication = false
+    var approved: Entry? = null
+    var expectUnused = false
+    var receipt: String? = null
+    var etag: String? = null
 
     private fun key(l: Location) = (l as Location.Remote).path
     override fun handles(location: Location) = location is Location.Remote
     override fun list(dir: Location) = Listing(emptyList())
     override fun stat(location: Location): Entry {
         val b = files[key(location)] ?: throw FsException(FsError.NOT_FOUND, "missing")
-        return Entry(location, location.name, EntryType.FILE, size = b.size.toLong(), modified = times[key(location)])
+        return Entry(location, location.name, EntryType.FILE, size = b.size.toLong(), modified = times[key(location)], etag = etag)
     }
-    override fun parent(location: Location): Location? = null
-    override fun child(dir: Location, name: String) = Location.Remote("c", "/$name")
-    override fun capabilities(location: Location) = Capabilities(write = true, atomicReplace = atomic)
+    override fun parent(location: Location) = (location as Location.Remote).copy(path = location.path.substringBeforeLast('/'))
+    override fun child(dir: Location, name: String) = (dir as Location.Remote).copy(path = "${dir.path}/$name")
+    override fun capabilities(location: Location) =
+        Capabilities(write = true, atomicReplace = atomic, publishNoReplace = true, recoverableReplace = replace)
     override fun openInput(location: Location, offset: Long): InputStream {
         val b = files[key(location)] ?: throw FsException(FsError.NOT_FOUND, "missing")
         return ByteArrayInputStream(b, offset.toInt().coerceAtMost(b.size), (b.size - offset).toInt().coerceAtLeast(0))
     }
     override fun openOutput(location: Location): OutputStream = object : ByteArrayOutputStream() {
-        override fun close() { files[key(location)] = toByteArray(); times[key(location)] = 2000L + writes++ }
+        override fun close() { files[key(location)] = toByteArray(); times[key(location)] = 2000L + writes++; afterWrite() }
+    }
+    override fun writeWithReceipt(location: Location, write: (OutputStream) -> Unit): String? {
+        assertEquals(expectUnused, key(location) !in files)
+        openOutput(location).use(write)
+        return receipt
     }
     override fun createDirectory(dir: Location, name: String) = throw UnsupportedOperationException()
-    override fun createFile(dir: Location, name: String) = throw UnsupportedOperationException()
-    override fun delete(location: Location) { files.remove(key(location)) }
-    override fun rename(location: Location, newName: String) = throw UnsupportedOperationException()
-    override fun replaceContents(location: Location, write: (OutputStream) -> Unit): Boolean {
-        openOutput(location).use(write); return atomic
+    override fun createFile(dir: Location, name: String) = child(dir, name).also {
+        if (files.putIfAbsent(it.path, byteArrayOf()) != null) throw FsException(FsError.EXISTS, name)
+    }
+    override fun delete(location: Location) { beforeCleanup(); files.remove(key(location)) }
+    override fun rename(location: Location, newName: String): Location {
+        val to = child(parent(location), newName)
+        if (to.path in files) throw FsException(FsError.EXISTS, newName)
+        if (failPublish && location.name.startsWith(".fx-edit-")) throw FsException(FsError.IO, "injected")
+        if (newName.startsWith(".fx-backup-")) beforeBackup()
+        files[to.path] = files.remove(key(location))!!
+        times[to.path] = times.remove(key(location))
+        if (corruptPublication && location.name.startsWith(".fx-edit-")) files[to.path] = "oops".toByteArray()
+        return to
+    }
+
+    private fun publisher(staged: Location) = dev.muntedcrocodile.filexplorer.fs.SiblingPublisher(
+        capabilities(parent(staged)), ::stat, move = { e, name -> rename(e.location, name) },
+        remove = { delete(it.location) }, open = { openInput(it) },
+    )
+
+    override fun publishNoReplace(staged: Location, newName: String) = publisher(staged).publish(staged, newName)
+
+    override fun replaceRecoverably(
+        staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
+        verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
+    ): Location {
+        approved = expected
+        beforePublisher(staged)
+        if (crashAfterBackup || crashAfterPublish) {
+            rename(expected.location, backupName)
+            if (crashAfterPublish) rename(staged, expected.name)
+            throw InterruptedException("simulated process death")
+        }
+        return publisher(staged).replace(staged, expected, backupName, expectedStage, verifyOriginal,
+            verifyPublished, onCommitted)
     }
 }
 
@@ -62,6 +114,362 @@ class DocumentsTest {
 
     private fun fsWith(bytes: ByteArray, modified: Long? = 1000L) = MemoryFs().apply { files[loc.path] = bytes; times[loc.path] = modified }
 
+    private fun save(fs: MemoryFs, bytes: ByteArray, base: Baseline?, journal: SaveJournal): SaveOutcome {
+        val draft = journal.drafts.save(loc, base, TextEncoding.UTF8, NewlineStyle.LF, String(bytes))
+        return Documents.save(fs, loc, bytes, base, journal, draft)
+    }
+
+    @Test fun publisherRefusesStageChangedSinceTheCallerVerifiedIt() {
+        val fs = fsWith("old".toByteArray())
+        val base = Documents.observe(fs, loc)!!
+        val journal = SaveJournal(tmp.newFolder())
+        fs.beforePublisher = { stage -> fs.times[(stage as Location.Remote).path] = 9000L }
+        fs.beforeBackup = { org.junit.Assert.fail("Original moved before stage identity check") }
+        val failure = assertThrows(FsException::class.java) { save(fs, "mine".toByteArray(), base, journal) }
+        assertEquals(FsError.EXISTS, failure.error)
+        assertEquals("old", String(fs.files.getValue(loc.path)))
+    }
+
+    @Test fun verificationUsesOnlyThePublishersReaderAndCommitsBeforeCleanup() {
+        val events = mutableListOf<String>()
+        fun at(name: String) = Location.Local("/docs/$name")
+        val entries = listOf("stage", "original").associateWith { name ->
+            Entry(at(name), name, EntryType.FILE, size = 4)
+        }.toMutableMap()
+        val publisher = dev.muntedcrocodile.filexplorer.fs.SiblingPublisher(
+            Capabilities(publishNoReplace = true, recoverableReplace = true),
+            stat = { entries.getValue(it.name) },
+            move = { from, name ->
+                events.add("move $name")
+                entries[name] = entries.remove(from.name)!!.copy(name = name, location = at(name))
+                at(name)
+            },
+            remove = { events.add("delete ${it.name}") },
+            open = { events.add("read ${it.name}"); it.name.byteInputStream() },
+        )
+        val verify: PublicationVerifier = { file, open ->
+            assertEquals(file.name, open().bufferedReader().use { it.readText() })
+        }
+        publisher.replace(at("stage"), entries.getValue("original"), "backup", entries.getValue("stage"),
+            verify, verify) { events.add("commit") }
+        assertEquals(listOf("move backup", "read backup", "move original", "read original", "commit", "delete backup"), events)
+    }
+
+    @Test fun changedStageIsRejectedBeforePublication() {
+        val fs = fsWith("old".toByteArray())
+        val base = Documents.observe(fs, loc)!!
+        val journal = SaveJournal(tmp.newFolder())
+        fs.beforeBackup = {
+            val stage = fs.files.keys.single { it.contains(".fx-edit-") }
+            fs.times[stage] = 9000L
+        }
+        val failure = assertThrows(FsException::class.java) { save(fs, "mine".toByteArray(), base, journal) }
+        assertEquals(FsError.EXISTS, failure.error)
+        assertEquals("old", String(fs.files.getValue(loc.path)))
+        assertNotNull(journal.unsavedDraft(loc))
+    }
+
+    @Test fun publishedDigestAndDirectorySyncMustSucceedBeforeCleanup() {
+        for (scenario in listOf("digest", "sync", "cleanup")) {
+            val fs = fsWith("old".toByteArray())
+            val base = Documents.observe(fs, loc)!!
+            var syncs = 0
+            val dir = tmp.newFolder()
+            val journal = SaveJournal(dir, sync = {
+                syncs++
+                if (syncs == 2 && scenario == "sync") throw java.io.IOException("sync failure")
+            })
+            fs.corruptPublication = scenario == "digest"
+            var cleanup = false
+            fs.beforeCleanup = {
+                cleanup = true
+                assertEquals(2, syncs)
+                assertNotNull(journal.unsavedDraft(loc))
+                throw InterruptedException("death after committed marker")
+            }
+            val error = assertThrows(FsException::class.java) { save(fs, "mine".toByteArray(), base, journal) }
+            val detail = when (scenario) {
+                "digest" -> "Could not verify"
+                "sync" -> "completion could not be recorded"
+                else -> "cleanup failed"
+            }
+            assertTrue(error.userMessage, error.userMessage.contains(detail))
+            assertEquals(scenario == "cleanup", cleanup)
+            assertEquals(if (scenario == "digest") 1 else 2, syncs)
+            assertEquals("old", String(fs.files.getValue(fs.files.keys.single { it.contains(".fx-backup-") })))
+            val fresh = SaveJournal(dir)
+            assertTrue(fresh.pending(loc))
+            if (scenario == "cleanup") {
+                fresh.reconcile(fs, loc)
+                assertNull(fresh.drafts.find(loc))
+                assertEquals("mine", String(fs.files.getValue(loc.path)))
+            }
+        }
+    }
+
+    @Test fun localDestinationSyncPrecedesCompletionAndFailureKeepsAllRecoveryData() {
+        for (failFirst in listOf(false, true)) {
+            val parent = tmp.newFolder()
+            val file = parent.resolve("note.txt").apply { writeText("old") }
+            val location = Location.Local(file.path)
+            val records = tmp.newFolder()
+            val events = mutableListOf<String>()
+            var fail = failFirst
+            val journal = SaveJournal(records, sync = { directory ->
+                when (directory) {
+                    records -> events.add("journal")
+                    parent -> {
+                        events.add("destination")
+                        assertEquals("mine", file.readText())
+                        if (fail) throw java.io.IOException("injected destination sync failure")
+                    }
+                    else -> error("Unexpected directory $directory")
+                }
+                syncRecoveryDirectory(directory)
+            })
+            val fs = object : FileSystem by JavaIoFileSystem {
+                override fun capabilities(location: Location) = JavaIoFileSystem.capabilities(location)
+                    .copy(publishNoReplace = true, recoverableReplace = true)
+
+                override fun replaceRecoverably(
+                    staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
+                    verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
+                ) = dev.muntedcrocodile.filexplorer.fs.SiblingPublisher(
+                    capabilities(parent(staged)!!), ::stat, move = { e, name -> rename(e.location, name) },
+                    remove = { events.add("cleanup"); delete(it.location) }, open = { openInput(it) },
+                ).replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, onCommitted)
+            }
+            val base = Documents.observe(fs, location)!!
+            val draft = journal.drafts.save(location, base, TextEncoding.UTF8, NewlineStyle.LF, "mine")
+            fun publish() = Documents.save(fs, location, "mine".toByteArray(), base, journal, draft)
+            if (failFirst) {
+                val failure = assertThrows(FsException::class.java) { publish() }
+                assertTrue(failure.cause is DestinationSyncException)
+                assertEquals(listOf("journal", "destination"), events)
+                val row = journal.pendingRow(location)
+                assertEquals(draft, row.draft)
+                assertEquals("old", parent.resolve(row.backup).readText())
+                assertThrows(DestinationSyncException::class.java) { journal.reconcile(fs, location) }
+                assertEquals(row, journal.pendingRow(location))
+                fail = false
+                journal.reconcile(fs, location)
+                assertEquals(listOf("journal", "destination", "destination", "destination", "journal", "journal"), events)
+            } else {
+                publish()
+                assertEquals(listOf("journal", "destination", "journal", "cleanup", "journal"), events)
+            }
+            assertFalse(journal.pending(location))
+            assertNull(journal.drafts.find(location))
+            assertEquals("mine", file.readText())
+        }
+    }
+
+    @Test fun unresolvedSaveKeepsItsDraftAccessibleAndDiscardIsBoundToConfirmation() {
+        val fs = fsWith("old".toByteArray()).apply { crashAfterBackup = true }
+        val base = Documents.observe(fs, loc)!!
+        val journal = SaveJournal(tmp.newFolder())
+        assertThrows(InterruptedException::class.java) { save(fs, "mine".toByteArray(), base, journal) }
+        val offline = object : FileSystem by fs {
+            override fun stat(location: Location): Entry = throw FsException(FsError.DISCONNECTED, "offline")
+        }
+        assertThrows(FsException::class.java) { journal.reconcile(offline, loc) }
+        val row = journal.pendingRow(loc)
+        assertEquals("mine", journal.drafts.recover(row.draft!!.key)!!.text)
+        journal.drafts.exportSibling(row.draft, fs, fs.parent(loc), "export.txt")
+        assertEquals("mine", String(fs.files.getValue("/etc/export.txt")))
+        journal.drafts.save(loc, base, TextEncoding.UTF8, NewlineStyle.LF, "newer")
+        assertThrows(java.io.IOException::class.java) { journal.discard(row) }
+        assertNotNull(journal.pendingRow(loc).draft)
+        journal.discard(journal.pendingRow(loc))
+        assertNull(journal.drafts.find(loc))
+        assertFalse(journal.pending(loc))
+        assertTrue(fs.files.keys.any { it.contains(".fx-backup-") })
+    }
+
+    @Test fun remoteArchiveRechecksStrongValidatorDuringCopyAndAfterRestart() = kotlinx.coroutines.runBlocking {
+        val root = dev.muntedcrocodile.filexplorer.archive.TestEnv.init()
+        val staging = dev.muntedcrocodile.filexplorer.archive.ArchiveStaging
+        val remote = loc.copy(connectionId = "test-archive-etag")
+        val fs = fsWith("1234".toByteArray()).apply { etag = "\"v1\"" }
+        dev.muntedcrocodile.filexplorer.fs.FileSystems.register(object : FileSystem by fs {
+            override fun handles(location: Location) = location == remote
+        })
+        try {
+            val request = staging.needed(remote)!!
+            try {
+                staging.stage(request) { _, _ -> fs.etag = "\"v2\"" }
+                org.junit.Assert.fail("Changed ETag")
+            } catch (e: FsException) { assertEquals(FsError.IO, e.error) }
+            assertNotNull(staging.needed(remote))
+            staging.stage(staging.needed(remote)!!)
+            staging.init(root.resolve("staging").toFile())
+            assertEquals(fs.etag, staging.resolve(remote).identity.etag)
+            fs.etag = "\"v3\""
+            assertNotNull(staging.needed(remote))
+            assertThrows(FsException::class.java) { staging.resolve(remote) }
+            Unit
+        } finally { root.toFile().deleteRecursively() }
+    }
+
+    @Test fun sameLengthWriteBetweenFinalHashAndMoveIsRestored() {
+        val fs = fsWith("old".toByteArray(), modified = null)
+        val base = Documents.observe(fs, loc)!!
+        val journal = SaveJournal(tmp.newFolder())
+        fs.beforeBackup = { fs.files[loc.path] = "new".toByteArray() }
+        val conflict = assertThrows(FsException::class.java) { save(fs, "mine".toByteArray(), base, journal) }
+        assertEquals(FsError.EXISTS, conflict.error)
+        assertEquals("new", String(fs.files.getValue(loc.path)))
+        assertTrue(fs.files.keys.none { it.contains(".fx-backup-") })
+        assertNotNull(journal.drafts.find(loc))
+    }
+
+    @Test fun interruptedCommitRetiresOnlyItsDraftAndOnlyWhenTheDigestMatches() {
+        for (scenario in listOf("committed", "newer", "unverified")) {
+            val fs = fsWith("old".toByteArray()).apply { crashAfterPublish = true }
+            val base = Documents.observe(fs, loc)!!
+            val dir = tmp.newFolder()
+            val journal = SaveJournal(dir)
+            assertThrows(InterruptedException::class.java) { save(fs, "mine".toByteArray(), base, journal) }
+            val draft = journal.drafts.find(loc)!!
+            assertEquals("mine", String(fs.files.getValue(loc.path)))
+            val newer = if (scenario == "newer") journal.drafts.save(loc, base, TextEncoding.UTF8, NewlineStyle.LF,
+                "newer", now = draft.savedAt) else null
+            if (scenario == "unverified") fs.files[loc.path] = "else".toByteArray()
+            val fresh = SaveJournal(dir)
+            assertEquals(listOf(loc), fresh.pendingLocations())
+            fresh.reconcile(fs, loc)
+            assertEquals(if (scenario == "unverified") draft else newer, fresh.drafts.find(loc))
+            assertEquals(scenario == "unverified", fresh.pending(loc))
+        }
+    }
+
+    @Test fun persistedCompletionSurvivesDeathBeforeDraftRetirement() {
+        val fs = fsWith("old".toByteArray()).apply { crashAfterPublish = true }
+        val base = Documents.observe(fs, loc)!!
+        val dir = tmp.newFolder()
+        val journal = SaveJournal(dir)
+        assertThrows(InterruptedException::class.java) { save(fs, "mine".toByteArray(), base, journal) }
+        val draft = journal.drafts.find(loc)!!
+        val payload = dir.resolve("drafts/${draft.key}.txt")
+        val bytes = payload.readBytes()
+        payload.writeBytes(byteArrayOf())
+        assertThrows(java.io.IOException::class.java) { journal.reconcile(fs, loc) }
+        assertTrue(journal.pending(loc))
+        payload.writeBytes(bytes)
+        fs.files[loc.path] = "later".toByteArray()
+        assertEquals(draft, journal.unsavedDraft(loc))
+        val fresh = SaveJournal(dir)
+        assertThrows(java.io.IOException::class.java) { fresh.reconcile(fs, loc) }
+        assertEquals(draft, fresh.pendingRow(loc).draft)
+        assertEquals("later", String(fs.files.getValue(loc.path)))
+    }
+
+    @Test fun postCallbackDriftLeavesTheGenerationActionableAcrossRestart() {
+        val fs = fsWith("old".toByteArray())
+        val dir = tmp.newFolder()
+        var syncs = 0
+        val journal = SaveJournal(dir, sync = {
+            if (++syncs == 2) {
+                fs.files[loc.path] = "else".toByteArray()
+                fs.times[loc.path] = 9090L
+            }
+        })
+        val base = Documents.observe(fs, loc)!!
+        val error = assertThrows(FsException::class.java) { save(fs, "mine".toByteArray(), base, journal) }
+        assertTrue(error.userMessage.contains("Ambiguous"))
+        val row = journal.pendingRow(loc)
+        assertEquals("mine", journal.drafts.text(row.draft!!))
+        val fresh = SaveJournal(dir)
+        assertThrows(java.io.IOException::class.java) { fresh.reconcile(fs, loc) }
+        assertEquals(row, fresh.pendingRow(loc))
+        assertEquals("mine", fresh.drafts.recover(row.draft.key)!!.text)
+    }
+
+    @Test fun conflictProbeSkipsOversizedFilesAndBoundsUnknownStreams() {
+        val fs = fsWith("old".toByteArray())
+        var known: Long? = 4096L
+        var reads = 0
+        val source = object : FileSystem by fs {
+            override fun stat(location: Location) = fs.stat(location).copy(size = known)
+            override fun openInput(location: Location, offset: Long) = object : InputStream() {
+                override fun read(): Int { reads++; return 1 }
+            }
+        }
+        assertEquals(4096L, assertThrows(Documents.BeyondCheckLimit::class.java) {
+            Documents.observe(source, loc, 3, 1024)
+        }.size)
+        assertEquals(0, reads)
+        // Even a huge expected size never lifts the bound past the hard cap.
+        known = Documents.checkCap + 1
+        assertThrows(Documents.BeyondCheckLimit::class.java) { Documents.observe(source, loc, Long.MAX_VALUE, 16) }
+        assertEquals(0, reads)
+        known = null
+        assertThrows(Documents.BeyondCheckLimit::class.java) { Documents.observe(source, loc, limit = 1024) }
+        assertEquals(1025, reads)
+    }
+
+    @Test fun sizeChangeWithinTheBoundIsAConflictNotSaveAs() {
+        val fs = fsWith("old".toByteArray())
+        val opened = Documents.open(fs, loc, limit) as Opened.Text
+        fs.files[loc.path] = "changed elsewhere".toByteArray()
+        val observed = Documents.observe(fs, loc, opened.baseline.size, 1024)!!
+        assertFalse(Documents.sameVersion(opened.baseline, observed))
+        assertEquals(17L, observed.size)
+        // The user chose Overwrite: the observed version is the approved one.
+        val out = save(fs, "mine".toByteArray(), observed, SaveJournal(tmp.newFolder()))
+        assertEquals("mine", String(fs.files.getValue(loc.path)))
+        assertEquals(4L, out.baseline.size)
+    }
+
+    @Test fun fileSavedBeyondTheCharacterLimitStillSavesInPlace() {
+        val charLimit = 1024L
+        for (grown in listOf("x".repeat(3000), "é🦀".repeat(400))) {
+            val fs = fsWith("small".toByteArray())
+            val journal = SaveJournal(tmp.newFolder())
+            val opened = Documents.open(fs, loc, charLimit) as Opened.Text
+            var approved: Baseline = Documents.observe(fs, loc, opened.baseline.size, charLimit)!!
+            assertTrue(Documents.sameVersion(opened.baseline, approved))
+            val first = grown.toByteArray()
+            assertTrue(first.size > charLimit)
+            var baseline = save(fs, first, approved, journal).baseline
+            for (text in listOf(grown + "more", grown + "é".repeat(600))) {
+                approved = Documents.observe(fs, loc, baseline.size, charLimit)!!
+                assertTrue(Documents.sameVersion(baseline, approved))
+                baseline = save(fs, text.toByteArray(), approved, journal).baseline
+                assertArrayEquals(text.toByteArray(), fs.files.getValue(loc.path))
+            }
+        }
+    }
+
+    @Test fun missingDraftOrUnwritableSaveRecordNeverMovesTheOriginal() {
+        val fs = fsWith("old".toByteArray())
+        val base = Documents.observe(fs, loc)!!
+        val store = DraftStore(tmp.newFolder())
+        val draft = store.save(loc, base, TextEncoding.UTF8, NewlineStyle.LF, "mine")
+        for (journal in listOf(SaveJournal(tmp.newFile(), store), SaveJournal(tmp.newFolder()))) {
+            val error = assertThrows(FsException::class.java) {
+                Documents.save(fs, loc, "mine".toByteArray(), base, journal, draft)
+            }
+            assertEquals(FsError.IO, error.error)
+            assertTrue(error.userMessage.contains("unchanged"))
+            assertNull(fs.approved)
+            assertEquals("old", String(fs.files.getValue(loc.path)))
+        }
+    }
+
+    @Test fun pendingSaveCanBeFoundEvenWhenTheDraftAndOriginalAreMissing() {
+        val fs = fsWith("old".toByteArray()).apply { crashAfterBackup = true }
+        val base = Documents.observe(fs, loc)!!
+        val dir = tmp.newFolder()
+        val journal = SaveJournal(dir)
+        assertThrows(InterruptedException::class.java) { save(fs, "mine".toByteArray(), base, journal) }
+        journal.drafts.delete(loc)
+        val fresh = SaveJournal(dir)
+        assertTrue(fresh.drafts.list().isEmpty())
+        fresh.restoreBackup(fs, fresh.pendingRow(fresh.pendingLocations().single()))
+        assertEquals("old", String(fs.files.getValue(loc.path)))
+    }
+
     @Test fun opensTextAndSavesUnchangedBytesIdentically() {
         val original = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) + "key = välue\r\nother = 1\r\n".toByteArray()
         val fs = fsWith(original)
@@ -69,10 +477,146 @@ class DocumentsTest {
         assertEquals(TextEncoding("UTF-8", bom = true), opened.encoding)
         assertEquals(NewlineStyle.CRLF, opened.newlines.dominant)
         val bytes = (TextCodec.encode(opened.text, opened.encoding) as EncodeResult.Ok).bytes
-        val out = Documents.save(fs, loc, bytes)
+        val out = save(fs, bytes, opened.baseline, SaveJournal(tmp.newFolder()))
+        assertTrue(fs.approved === opened.baseline.entry)
         assertArrayEquals(original, fs.files[loc.path])
         assertFalse(out.atomic)
         assertEquals(TextCodec.sha256(original), out.baseline.sha256)
+    }
+
+    @Test fun weakMetadataCannotHideEditsDuringStaging() {
+        val fs = fsWith("old".toByteArray(), modified = null)
+        val base = (Documents.open(fs, loc, limit) as Opened.Text).baseline
+        val journal = SaveJournal(tmp.newFolder())
+        fs.afterWrite = { fs.files[loc.path] = "new".toByteArray() }
+        val error = assertThrows(FsException::class.java) { save(fs, "mine".toByteArray(), base, journal) }
+        assertEquals(FsError.EXISTS, error.error)
+        assertNull(fs.approved)
+        assertEquals("new", String(fs.files.getValue(loc.path)))
+    }
+
+    @Test fun rejectsChangedVersionAndUnavailableReplacement() {
+        val fs = fsWith("old".toByteArray())
+        val base = (Documents.open(fs, loc, limit) as Opened.Text).baseline
+        val journal = SaveJournal(tmp.newFolder())
+        fs.replace = false
+        assertEquals(FsError.UNSUPPORTED, assertThrows(FsException::class.java) {
+            save(fs, "mine".toByteArray(), base, journal)
+        }.error)
+        assertEquals(0, fs.writes)
+        fs.replace = true
+        fs.times[loc.path] = 6000L
+        assertEquals(FsError.EXISTS, assertThrows(FsException::class.java) {
+            save(fs, "mine".toByteArray(), base, journal)
+        }.error)
+        assertEquals("old", String(fs.files.getValue(loc.path)))
+    }
+
+    @Test fun failedPublishLeavesOriginalAndRecoveryRecord() {
+        val fs = fsWith("old".toByteArray()).apply { failPublish = true }
+        val base = (Documents.open(fs, loc, limit) as Opened.Text).baseline
+        val journal = SaveJournal(tmp.newFolder())
+        assertThrows(FsException::class.java) { save(fs, "mine".toByteArray(), base, journal) }
+        assertEquals("old", String(fs.files.getValue(loc.path)))
+        assertTrue(journal.pending(loc))
+        assertTrue(journal.reconcile(fs, loc)!!.contains(".fx-edit-"))
+        assertFalse(journal.pending(loc))
+    }
+
+    @Test fun restartRestoresVerifiedBackupWithoutOverwritingANewArrival() {
+        for (race in listOf(false, true)) {
+            val fs = fsWith("old".toByteArray()).apply { crashAfterBackup = true }
+            val base = (Documents.open(fs, loc, limit) as Opened.Text).baseline
+            val directory = tmp.newFolder()
+            assertThrows(InterruptedException::class.java) {
+                save(fs, "mine".toByteArray(), base, SaveJournal(directory))
+            }
+            assertNull(fs.files[loc.path])
+            if (race) fs.files[loc.path] = "other".toByteArray()
+            val fresh = SaveJournal(directory)
+            val row = fresh.pendingRow(loc)
+            if (race) {
+                assertThrows(java.io.IOException::class.java) { fresh.restoreBackup(fs, row) }
+                assertNotNull(fresh.reconcile(fs, loc))
+            } else {
+                assertThrows(java.io.IOException::class.java) { fresh.reconcile(fs, loc) }
+                assertNull(fs.files[loc.path])
+                fresh.restoreBackup(fs, row)
+            }
+            assertEquals(if (race) "other" else "old", String(fs.files.getValue(loc.path)))
+            assertEquals(race, fs.files.keys.any { it.contains(".fx-backup-") })
+            if (race) {
+                assertTrue(fresh.pending(loc))
+                fs.files.remove(loc.path)
+                fresh.restoreBackup(fs, fresh.pendingRow(loc))
+                assertEquals("old", String(fs.files.getValue(loc.path)))
+            }
+            assertNull(fresh.reconcile(fs, loc))
+        }
+    }
+
+    @Test fun webDavStageUsesUnusedNameAndChecksConditionalWriteReceipt() {
+        val fs = MemoryFs().apply { expectUnused = true; receipt = "v1"; etag = "v1" }
+        val bytes = "mine".toByteArray()
+        fun stage() = fs.stage(fs.parent(loc), bytes.size.toLong(), TextCodec.sha256(bytes), createOnWrite = true) {
+            it.write(bytes)
+        }
+        assertEquals("v1", stage().etag)
+        fs.etag = "v2"
+        assertThrows(java.io.IOException::class.java) { stage() }
+    }
+
+    @Test fun restartRefusesAnUnrelatedBackupEvenWithTheSameSize() {
+        val fs = fsWith("old".toByteArray()).apply { crashAfterBackup = true }
+        val base = (Documents.open(fs, loc, limit) as Opened.Text).baseline
+        val journal = SaveJournal(tmp.newFolder())
+        assertThrows(InterruptedException::class.java) { save(fs, "mine".toByteArray(), base, journal) }
+        val backup = fs.files.keys.single { it.contains(".fx-backup-") }
+        fs.files[backup] = "bad".toByteArray()
+        assertThrows(java.io.IOException::class.java) { journal.restoreBackup(fs, journal.pendingRow(loc)) }
+        assertThrows(java.io.IOException::class.java) { journal.reconcile(fs, loc) }
+        assertTrue(journal.pending(loc))
+        assertNull(fs.files[loc.path])
+        assertEquals("bad", String(fs.files.getValue(backup)))
+    }
+
+    @Test fun recreationCannotOverwriteAnArrivalDuringUpload() {
+        val fs = MemoryFs()
+        fs.afterWrite = { fs.files[loc.path] = "new".toByteArray() }
+        val journal = SaveJournal(tmp.newFolder())
+        val error = assertThrows(FsException::class.java) { save(fs, "mine".toByteArray(), null, journal) }
+        assertEquals(FsError.EXISTS, error.error)
+        assertEquals("new", String(fs.files.getValue(loc.path)))
+        assertNull(fs.approved)
+    }
+
+    @Test fun changedValidatorRequiresNewApprovalEvenForIdenticalBytes() {
+        val fs = fsWith("old".toByteArray()).apply { etag = "first" }
+        val base = (Documents.open(fs, loc, limit) as Opened.Text).baseline
+        fs.etag = "second"
+        val observed = Documents.observe(fs, loc)!!
+        assertFalse(Documents.sameVersion(base, observed))
+        val journal = SaveJournal(tmp.newFolder())
+        assertEquals(FsError.EXISTS, assertThrows(FsException::class.java) {
+            save(fs, "mine".toByteArray(), base, journal)
+        }.error)
+        assertEquals(0, fs.writes)
+        save(fs, "mine".toByteArray(), observed, journal)
+        assertTrue(fs.approved === observed.entry)
+    }
+
+    @Test fun exportsVerifiedDraftNextToRemoteOriginalWithoutReplacing() {
+        val fs = fsWith("old".toByteArray())
+        val store = DraftStore(tmp.newFolder())
+        val base = (Documents.open(fs, loc, limit) as Opened.Text).baseline
+        val draft = store.save(loc, base, TextEncoding.UTF8, NewlineStyle.LF, "mine")
+        val parent = fs.parent(loc)
+        val target = store.exportSibling(draft, fs, parent, "recovered.txt")
+        assertEquals("/etc/recovered.txt", (target as Location.Remote).path)
+        assertEquals("mine", String(fs.files.getValue(target.path)))
+        assertThrows(FsException::class.java) { store.exportSibling(draft, fs, parent, loc.name) }
+        assertEquals("old", String(fs.files.getValue(loc.path)))
+        assertEquals(base, store.recover(draft.key)!!.baseline)
     }
 
     @Test fun classifiesBinaryLargeAndUndecodableFiles() {

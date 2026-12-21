@@ -12,19 +12,25 @@ exact startup file shipped in terminal/src/main/assets/filexplorer-terminal/zshr
 The Android binary cannot run here; this proves the shell-side protocol and the safe
 boundary behaviour, not Android execution.
 """
-import argparse, fcntl, os, queue, re, select, shutil, signal, sys, tempfile, termios, threading, time
+import argparse, fcntl, os, queue, re, select, shutil, signal, subprocess, sys, tempfile, termios, threading, time
 from pathlib import Path
 
 ZSHRC = Path(__file__).resolve().parents[1] / 'src/main/assets/filexplorer-terminal/zshrc'
 
 
 class Shell:
-    def __init__(self, zsh, root, sync=True):
+    def __init__(self, zsh, root, sync=True, deny=None, personal=None):
         self.root = root
         home, zdot, self.start = root / 'home', root / 'zsh', root / 'start dir'
         for d in (home, zdot, self.start):
             d.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ZSHRC, zdot / '.zshrc')
+        if personal:
+            (home / '.zshrc').write_text(personal)
+        if deny:
+            (zdot / '.zshenv').write_text(
+                'sysopen() { [[ ${@[-1]} != /proc/self/fd/' + str(deny) +
+                ' ]] && builtin sysopen "$@" }\n')
         env = {'HOME': str(home), 'ZDOTDIR': str(zdot), 'TERM': 'xterm-256color',
                'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'SHELL': zsh}
         if sync:
@@ -33,28 +39,43 @@ class Shell:
         self.evt_r, evt_w = os.pipe()
         self.master, slave = os.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, b'\x18\x00\x50\x00\x00\x00\x00\x00')
-        pid = os.fork()
-        if pid == 0:
-            os.setsid()
-            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
-            for fd in (0, 1, 2):
-                os.dup2(slave, fd)
-            os.dup2(req_r, 100); os.dup2(evt_w, 101)
-            if sync:
-                os.dup2(100, 3, inheritable=True); os.dup2(101, 4, inheritable=True)
-            os.closerange(5 if sync else 3, 4096)
-            os.chdir(self.start)
-            os.execve(zsh, ['-zsh', '-i'], env)
+        # Use a fresh interpreter for the fd mapping, never Python code
+        # running after fork with locks inherited from reader threads.
+        setup = """
+import fcntl, os, sys, termios
+slave, requests, reports = map(int, sys.argv[1:])
+fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+for fd in (0, 1, 2):
+    os.dup2(slave, fd)
+if 'FILEXPLORER_SYNC' in os.environ:
+    os.dup2(requests, 100)
+    os.dup2(reports, 101)
+    os.dup2(100, 3)
+    os.dup2(101, 4)
+os.closerange(5 if 'FILEXPLORER_SYNC' in os.environ else 3, max(slave, requests, reports, 101) + 1)
+os.execve(os.environ['SHELL'], ['-zsh', '-i'], os.environ)
+"""
+        self.child = subprocess.Popen(
+            [sys.executable, '-I', '-c', setup, str(slave), str(req_r), str(evt_w)],
+            start_new_session=True, cwd=self.start, env=env, pass_fds=(slave, req_r, evt_w))
         os.close(slave); os.close(req_r); os.close(evt_w)
-        self.pid = pid
         self.output = b''
         self.lock = threading.Lock()
         self.events = queue.Queue()
-        threading.Thread(target=self._read_pty, daemon=True).start()
-        threading.Thread(target=self._read_events, daemon=True).start()
+        self.stop = threading.Event()
+        self.readers = [threading.Thread(target=fn, daemon=True)
+                        for fn in (self._read_pty, self._read_events)]
+        for thread in self.readers:
+            thread.start()
+
+    def readable(self, fd):
+        while not self.stop.is_set():
+            if select.select([fd], [], [], 0.1)[0]:
+                return True
+        return False
 
     def _read_pty(self):
-        while True:
+        while self.readable(self.master):
             try:
                 data = os.read(self.master, 4096)
             except OSError:
@@ -66,7 +87,7 @@ class Shell:
 
     def _read_events(self):
         field, fields = b'', []
-        while True:
+        while self.readable(self.evt_r):
             try:
                 data = os.read(self.evt_r, 4096)
             except OSError:
@@ -89,10 +110,10 @@ class Shell:
         os.write(self.req_w, b'cd\0' + str(rid).encode() + b'\0' + os.fsencode(path) + b'\0\0')
 
     def event(self, kinds, timeout=5):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             try:
-                ev = self.events.get(timeout=max(0.01, deadline - time.time()))
+                ev = self.events.get(timeout=max(0.01, deadline - time.monotonic()))
             except queue.Empty:
                 break
             if ev[0] in kinds:
@@ -100,8 +121,8 @@ class Shell:
         raise AssertionError(f'no {kinds} event within {timeout}s; output tail: {self.tail()!r}')
 
     def no_event(self, kinds, wait=1.0):
-        deadline = time.time() + wait
-        while time.time() < deadline:
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
             try:
                 ev = self.events.get(timeout=0.05)
             except queue.Empty:
@@ -114,9 +135,9 @@ class Shell:
             return len(self.output)
 
     def wait_output(self, pattern, since=0, timeout=5):
-        deadline = time.time() + timeout
+        deadline = time.monotonic() + timeout
         rx = re.compile(pattern)
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             with self.lock:
                 m = rx.search(self.output, since)
             if m:
@@ -128,12 +149,25 @@ class Shell:
         with self.lock:
             return self.output[-n:]
 
+    def close_requests(self):
+        if self.req_w is not None:
+            os.close(self.req_w)
+            self.req_w = None
+
     def close(self):
+        self.stop.set()
+        self.close_requests()
+        for thread in self.readers:
+            thread.join(1)
+        os.close(self.master)
+        os.close(self.evt_r)
+        self.child.send_signal(signal.SIGHUP)
         try:
-            os.kill(self.pid, signal.SIGHUP)
-        except ProcessLookupError:
-            pass
-        _, status = os.waitpid(self.pid, 0)
+            status = self.child.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            self.child.kill()
+            status = self.child.wait(timeout=2)
+        assert not any(t.is_alive() for t in self.readers), 'reader failed to stop'
         return status
 
 
@@ -149,9 +183,9 @@ def main():
     zsh = os.path.abspath(args.zsh)
     results = []
 
-    def case(name):
+    def case(name, **options):
         def wrap(fn):
-            results.append((name, fn))
+            results.append((name, fn, options))
             return fn
         return wrap
 
@@ -164,6 +198,174 @@ def main():
         with sh.lock:
             out = sh.output
         assert b'zsh:' not in out and b'\x1b[31m' not in out, f'startup error or failure status: {out!r}'
+
+        # Count actual prompt colour prefixes, excluding the OSC title.
+        assert out.count(b'\x1b[32m') == 1 and b'\x1b[7m%' not in out, out
+
+    @case('partial startup line survives', personal="print -rn -- partial-startup\n")
+    def _(sh, root):
+        prompt_ready(sh)
+        sh.wait_output(rb'partial-startup {70,80}\r.*\x1b\[32m')
+
+    @case('personal prompt_sp choice survives first command', personal="unsetopt prompt_sp\n")
+    def _(sh, root):
+        prompt_ready(sh)
+        sh.type('[[ ! -o prompt_sp ]] && print personal-$((2+3))\r')
+        sh.wait_output(rb'personal-5')
+
+    for denied in (3, 4):
+        @case(f'denied reopen of fd {denied} disables sync and closes both pipes', deny=denied)
+        def _(sh, root):
+            assert sh.event({'ready', 'cwd', '<eof>'}) == ('<eof>',)
+            try:
+                sh.cd(1, root)
+                raise AssertionError('request reader leaked')
+            except BrokenPipeError:
+                pass
+            sh.type('echo usable-$((1+2))\r')
+            sh.wait_output(rb'usable-3')
+
+    @case('subshell, command substitution and background function cannot publish cwd')
+    def _(sh, root):
+        prompt_ready(sh)
+        sh.type('f() { cd /; }; (cd /); x=$(cd /); f & wait\r')
+        assert sh.event({'cwd', 'idle'}) == ('idle',)
+        sh.no_event({'cwd'}, 0.2)
+
+    @case('deferred cd waits for typeahead at line-init')
+    def _(sh, root):
+        prompt_ready(sh)
+        sh.type('sleep 1')
+        sh.wait_output(rb'sleep 1')
+        sh.cd(20, root)
+        sh.cd(21, root)
+        sh.event({'cdskip'})
+        sh.type('\r')
+        sh.event({'busy'})
+        sh.type('print -r -- here=$PWD\r')
+        sh.wait_output(rb'here=' + re.escape(os.fsencode(sh.start)))
+        assert sh.event({'cdok'}) == ('cdok', '21', str(root))
+
+    @case('immediate request after bracketed paste waits for the pasted command')
+    def _(sh, root):
+        prompt_ready(sh)
+        sh.type(b'\x1b[200~print -r -- paste=$PWD\x1b[201~')
+        sh.cd(22, root)
+        sh.no_event({'cwd', 'cdok'}, 0.3)
+        sh.type('\r')
+        sh.wait_output(rb'paste=' + re.escape(os.fsencode(sh.start)))
+        assert sh.event({'cdok'}) == ('cdok', '22', str(root))
+
+    # ZLE ends an incomplete paste after KEYTIMEOUT (normally 400 ms).
+    # Keep it active across the deliberate pause even on a busy host.
+    @case('request during a paused bracketed paste waits for the command',
+          personal="KEYTIMEOUT=500\n")
+    def _(sh, root):
+        prompt_ready(sh)
+        sh.type(b'\x1b[200~')
+        time.sleep(0.15)
+        sh.cd(23, root)
+        sh.cd(24, root)
+        assert sh.event({'cdok', 'cdskip'}) == ('cdskip', '23')
+        sh.no_event({'cwd', 'cdok'}, 0.2)
+        sh.type(b'print -r -- paused=$PWD\x1b[201~\r')
+        sh.wait_output(rb'paused=' + re.escape(os.fsencode(sh.start)))
+        assert sh.event({'cdok'}) == ('cdok', '24', str(root))
+
+    @case('request after a key prefix waits for the binding to complete',
+          personal="KEYTIMEOUT=500\nbindkey -s '^Xq' 'print -r -- binding=$PWD'\n")
+    def _(sh, root):
+        prompt_ready(sh)
+        sh.type(b'\x18')
+        time.sleep(0.15)
+        sh.cd(25, root)
+        sh.cd(26, root)
+        assert sh.event({'cdok', 'cdskip'}) == ('cdskip', '25')
+        sh.no_event({'cwd', 'cdok'}, 0.2)
+        sh.type(b'q\r')
+        sh.wait_output(rb'binding=' + re.escape(os.fsencode(sh.start)))
+        assert sh.event({'cdok'}) == ('cdok', '26', str(root))
+
+    for insert in (False, True):
+        @case('idle vi prompt drains requests after ' + ('Esc i' if insert else 'Esc'),
+              personal='bindkey -v\nKEYTIMEOUT=10\n'
+                       'mark-map() { print -r -- "map-$KEYMAP"; }\nzle -N zle-keymap-select mark-map\n')
+        def _(sh, root, insert=insert):
+            prompt_ready(sh)
+            sh.type(b'\x1b')
+            sh.wait_output(rb'map-vicmd')
+            if insert:
+                mark = sh.mark()
+                sh.type(b'i')
+                sh.wait_output(rb'map-main', mark)
+            sh.cd(33, root)
+            assert sh.event({'cwd'}) == ('cwd', str(root))
+            assert sh.event({'cdok'}) == ('cdok', '33', str(root))
+
+    @case('empty incremental search defers cd across a clear-screen redraw')
+    def _(sh, root):
+        prompt_ready(sh)
+        sh.type(b'\x12')  # Ctrl+R
+        sh.wait_output(rb'bck-i-search:')
+        sh.cd(34, root)
+        sh.cd(35, root)
+        assert sh.event({'cwd', 'cdok', 'cdskip'}) == ('cdskip', '34')
+        mark = sh.mark()
+        sh.type(b'\x0c')  # Ctrl+L
+        sh.wait_output(rb'bck-i-search:', mark)
+        sh.no_event({'cwd', 'cdok'}, 0.2)
+        sh.type(b'\x07')  # Ctrl+G leaves the search
+        assert sh.event({'cwd'}) == ('cwd', str(root))
+        assert sh.event({'cdok'}) == ('cdok', '35', str(root))
+
+    @case('named-command minibuffer keeps the original cwd until the widget returns',
+          personal='observe-dir() { print -r -- "$PWD" > "$HOME/observed"; }\nzle -N observe-dir\n')
+    def _(sh, root):
+        prompt_ready(sh)
+        sh.type(b'\x1bx')
+        sh.wait_output(rb'execute: ')
+        sh.cd(27, root)
+        sh.cd(28, root)
+        assert sh.event({'cdok', 'cdskip'}) == ('cdskip', '27')
+        sh.no_event({'cwd', 'cdok'}, 0.2)
+        sh.type(b'observe-dir\r')
+        assert sh.event({'cdok'}) == ('cdok', '28', str(root))
+        assert (root / 'home' / 'observed').read_text().strip() == str(sh.start)
+
+    @case('describe-key waits for the requested key before applying cd',
+          personal='bindkey "^Xt" describe-key-briefly\n')
+    def _(sh, root):
+        prompt_ready(sh)
+        sh.type(b'\x18t')
+        sh.wait_output(rb'Describe key briefly:')
+        sh.cd(29, root)
+        sh.cd(30, root)
+        assert sh.event({'cdok', 'cdskip'}) == ('cdskip', '29')
+        sh.no_event({'cwd', 'cdok'}, 0.2)
+        sh.type(b'a')
+        assert sh.event({'cdok'}) == ('cdok', '30', str(root))
+
+    @case('read-command invoked by a widget keeps its key and original cwd',
+          personal='observe-key() { print -r -- waiting-for-key; zle read-command && '
+                   'print -r -- "$REPLY $PWD" > "$HOME/key"; }\n'
+                   'zle -N observe-key\nbindkey "^Xr" observe-key\n')
+    def _(sh, root):
+        prompt_ready(sh)
+        sh.type(b'\x18r')
+        sh.wait_output(rb'waiting-for-key')
+        sh.cd(31, root)
+        sh.cd(32, root)
+        assert sh.event({'cdok', 'cdskip'}) == ('cdskip', '31')
+        sh.no_event({'cwd', 'cdok'}, 0.2)
+        sh.type(b'a')
+        assert sh.event({'cdok'}) == ('cdok', '32', str(root))
+        assert (root / 'home' / 'key').read_text().strip() == 'self-insert ' + str(sh.start)
+
+    @case('cleanup escalates when the shell ignores HUP')
+    def _(sh, root):
+        prompt_ready(sh)
+        sh.type("trap '' HUP; print armed-$((4+5))\r")
+        sh.wait_output(rb'armed-9')
 
     @case('idle prompt: cd request applied, odd path bytes preserved, prompt redrawn')
     def _(sh, root):
@@ -274,19 +476,24 @@ def main():
         sh.type("/bin/sh -c 'ls /proc/$$/fd | tr \"\\n\" \" \"; echo; test -t 0 && test -t 1 && test -t 2 && echo TTY-OK'\r")
         line = sh.wait_output(rb'\r\n([0-9 ]+)\r\n', m).group(1).split()
         sh.wait_output(rb'TTY-OK', m)
-        assert {b'0', b'1', b'2'} <= set(line) and not {b'3', b'4'} & set(line), line
+        assert set(line) == {b'0', b'1', b'2'}, line
 
     @case('job control: Ctrl+Z suspends, fg resumes')
     def _(sh, root):
         prompt_ready(sh)
-        sh.type('sleep 30\r')
+        sh.type('cat\r')
         sh.event({'busy'})
         time.sleep(0.3)
         m = sh.mark()
         sh.type(b'\x1a')
         sh.wait_output(rb'suspended', m)
         sh.event({'idle'})
-        sh.type('kill %1\r')
+        sh.type('fg\r')
+        sh.event({'busy'})
+        sh.wait_output(rb'\[1\].*continued', m)
+        sh.type('resumed-cat\r')
+        sh.wait_output(rb'resumed-cat\r\nresumed-cat', m)
+        sh.type(b'\x04')
         sh.event({'idle'})
 
     @case('basic completion completes a filename without compinit')
@@ -305,17 +512,17 @@ def main():
     @case('closing the request pipe leaves the shell usable')
     def _(sh, root):
         prompt_ready(sh)
-        os.close(sh.req_w)
+        sh.close_requests()
         time.sleep(0.3)
         m = sh.mark()
         sh.type('echo still-$((6*7))\r')
         sh.wait_output(rb'still-42', m)
 
     failures = 0
-    for name, fn in results:
+    for name, fn, options in results:
         with tempfile.TemporaryDirectory(prefix='fxzsh-') as tmp:
             root = Path(tmp)
-            sh = Shell(zsh, root)
+            sh = Shell(zsh, root, **options)
             try:
                 fn(sh, root)
                 print(f'PASS  {name}')
@@ -330,7 +537,8 @@ def main():
         sh = Shell(zsh, Path(tmp), sync=False)
         try:
             m = sh.mark()
-            sh.type('echo plain-$((1+1))\r')
+            assert sh.events.get(timeout=5) == ('<eof>',)
+            sh.type("/bin/sh -c 'test ! -e /proc/$$/fd/3 && test ! -e /proc/$$/fd/4 && echo plain-$((1+1))'\r")
             sh.wait_output(rb'plain-2', m)
             print('PASS  no side channel: plain interactive shell works')
         except AssertionError as e:

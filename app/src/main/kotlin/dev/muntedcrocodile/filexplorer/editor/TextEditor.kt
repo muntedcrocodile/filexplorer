@@ -58,30 +58,72 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.muntedcrocodile.filexplorer.fs.Capabilities
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.ui.Fx
 import io.github.rosemoe.sora.event.ContentChangeEvent
 import io.github.rosemoe.sora.event.SelectionChangeEvent
-import io.github.rosemoe.sora.text.Content
 import io.github.rosemoe.sora.text.LineSeparator
 import io.github.rosemoe.sora.widget.CodeEditor
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 
 private fun NewlineStyle.sora() = when (this) { NewlineStyle.LF -> LineSeparator.LF; NewlineStyle.CRLF -> LineSeparator.CRLF; NewlineStyle.CR -> LineSeparator.CR }
 
-private fun errorText(e: Throwable) = (e as? FsException)?.userMessage ?: e.message ?: e.javaClass.simpleName
+private fun errorText(e: Throwable): String {
+    val detail = (e as? FsException)?.userMessage ?: e.message ?: e.javaClass.simpleName
+    val syncFailure = e.cause as? DestinationSyncException ?: return detail
+    return "$detail. ${syncFailure.message}"
+}
+
+/** Draft deletion suspends too. Only the final check on Main may authorize closing. */
+internal suspend fun finishSave(
+    saved: Long,
+    revision: () -> Long,
+    clearDraft: suspend () -> Unit,
+    keepDraft: suspend () -> Unit,
+): Boolean {
+    if (revision() == saved) clearDraft()
+    if (revision() == saved) return true
+    keepDraft()
+    return false
+}
+
+/** Exclude overlapping draft actions and freeze all input before the first suspension. */
+internal class DraftTransition(private val freeze: (Boolean) -> Unit) {
+    var active = false
+        private set
+
+    suspend fun run(block: suspend () -> Unit) {
+        if (active) return
+        active = true
+        freeze(true)
+        try { block() } finally {
+            active = false
+            freeze(false)
+        }
+    }
+}
 
 /** Editing state for one open file. Everything here runs on the main thread; file work hops to IO. */
 private class EditSession(val context: Context, val location: Location, val editLimit: Long, val onReplaced: (Opened) -> Unit) {
-    val fs = FileSystems.of(location)
+    val fs by lazy { FileSystems.of(location) }
     val drafts = DraftStore.of(context)
+    private val journal = SaveJournal.of(context)
+    private val budget = EditBudget()
     private val draftLock = Mutex()
 
     var view by mutableStateOf<CodeEditor?>(null)
@@ -98,6 +140,7 @@ private class EditSession(val context: Context, val location: Location, val edit
     var dirty by mutableStateOf(false)
     var changes = 0L
     var drafted = 0L
+    private var checking: Job? = null
     var busy by mutableStateOf<String?>(null)
     var line by mutableIntStateOf(1)
     var column by mutableIntStateOf(1)
@@ -127,6 +170,10 @@ private class EditSession(val context: Context, val location: Location, val edit
     fun attach(v: CodeEditor) {
         v.subscribeAlways(ContentChangeEvent::class.java) { e ->
             if (e.action != ContentChangeEvent.ACTION_SET_NEW_TEXT) { changes++; dirty = true }
+            if (syntax != Syntax.PLAIN && v.text.length > budget.highlightLimit) {
+                syntax = Syntax.PLAIN
+                v.setEditorLanguage(SyntaxLanguage(syntax))
+            }
             canUndo = v.canUndo(); canRedo = v.canRedo(); lineCount = v.lineCount
             textVersion++
         }
@@ -153,13 +200,20 @@ private class EditSession(val context: Context, val location: Location, val edit
         return try { answer.await() } finally { dialog = null }
     }
 
+    private val draftTransition = DraftTransition { frozen ->
+        busy = if (frozen) "Updating draft…" else null
+        view?.isEditable = !frozen && readOnly == null
+    }
+
     // ---- loading ----
 
     private fun writeBlocker(): String? = caps?.let { if (!it.write) "This file is read-only for FileXplorer." else null }
 
     /** Builds the editor's line structure off the main thread, then swaps it in. */
     private suspend fun setWholeText(v: CodeEditor, text: String) {
-        val content = withContext(Dispatchers.Default) { Content(text) }
+        val content = withContext(Dispatchers.Default) {
+            BoundedContent(text, budget) { notice = "Edit exceeds the safe document or line size limit." }
+        }
         v.setText(content, true, null)
         canUndo = false; canRedo = false; lineCount = v.lineCount
         results = SearchResult.EMPTY; current = -1
@@ -169,16 +223,16 @@ private class EditSession(val context: Context, val location: Location, val edit
         val v = view ?: return
         when (o) {
             is Opened.Text -> {
-                syntax = Syntax.detect(location.name, o.text.take(256).substringBefore('\n'))
+                syntax = if (o.text.length > budget.highlightLimit) Syntax.PLAIN else Syntax.detect(location.name, o.text.take(256).substringBefore('\n'))
                 v.setEditorLanguage(SyntaxLanguage(syntax))
                 encoding = o.encoding; encodingKnown = true; undecodable = null; baseline = o.baseline
                 newlines = o.newlines
-                newlineForNew = o.newlines.dominant ?: NewlineStyle.LF
+                newlineForNew = o.draftNewline ?: o.newlines.dominant ?: NewlineStyle.LF
                 v.lineSeparator = newlineForNew.sora()
                 setWholeText(v, o.text)
                 readOnly = writeBlocker()
                 notice = when {
-                    o.recovered -> "These are recovered unsaved changes; the original file couldn't be read."
+                    o.recovered -> "These are recovered unsaved changes."
                     o.newlines.mixed -> "This file mixes line endings (${o.newlines.label}). They are kept exactly as they are; new lines use ${newlineForNew.label}."
                     else -> null
                 }
@@ -201,16 +255,23 @@ private class EditSession(val context: Context, val location: Location, val edit
     }
 
     suspend fun start(initial: Opened) {
+        if (initial is Opened.Text && initial.recovered) {
+            show(initial)
+            return
+        }
         caps = withContext(Dispatchers.IO) { runCatching { fs.capabilities(location) }.getOrNull() }
         show(initial)
-        if (initial is Opened.Text && initial.recovered) return
-        val draft = withContext(Dispatchers.IO) { runCatching { drafts.find(location) }.getOrNull() } ?: return
+        draftTransition.run { offerDraft() }
+    }
+
+    private suspend fun offerDraft() {
+        val draft = withContext(Dispatchers.IO) { journal.unsavedDraft(location) } ?: return
         if (writeBlocker() != null) return
-        val changedSince = draft.baseline != null && baseline != null && draft.baseline.sha256 != baseline!!.sha256
+        val changedSince = draft.baseline == null || baseline?.let { !Documents.sameVersion(draft.baseline, it) } == true
         val text = "Changes to ${location.name} from ${formatTime(draft.savedAt)} were not saved before the editor closed." +
             if (changedSince) "\n\nThe file has changed since then. If you restore and save, you'll be asked before it is overwritten." else ""
         when (choose("Restore unsaved changes?", text, listOf("Discard", "Not now", "Restore"), destructive = setOf(0))) {
-            0 -> withContext(Dispatchers.IO) { drafts.delete(location) }
+            0 -> deleteDraft()
             2 -> restore(draft)
         }
     }
@@ -223,11 +284,11 @@ private class EditSession(val context: Context, val location: Location, val edit
         newlines = TextCodec.newlines(text)
         newlineForNew = draft.newline
         v.lineSeparator = newlineForNew.sora()
-        if (syntax == Syntax.PLAIN) { syntax = Syntax.detect(location.name, text.take(256).substringBefore('\n')); v.setEditorLanguage(SyntaxLanguage(syntax)) }
+        syntax = if (text.length > budget.highlightLimit) Syntax.PLAIN else Syntax.detect(location.name, text.take(256).substringBefore('\n'))
+        v.setEditorLanguage(SyntaxLanguage(syntax))
         setWholeText(v, text)
-        draft.baseline?.let { baseline = it }
+        baseline = draft.baseline
         readOnly = writeBlocker()
-        v.isEditable = readOnly == null
         notice = "Restored unsaved changes from ${formatTime(draft.savedAt)}."
         changes++; drafted = changes; dirty = true
     }
@@ -236,13 +297,14 @@ private class EditSession(val context: Context, val location: Location, val edit
 
     suspend fun writeDraft() {
         val v = view ?: return
-        if (!dirty || readOnly != null || changes == drafted) return
-        val count = changes
-        val text = v.text.toString()
-        val enc = encoding
-        val nl = newlineForNew
-        val base = baseline
+        if (draftTransition.active || !dirty || readOnly != null || changes == drafted) return
         draftLock.withLock {
+            if (draftTransition.active || !dirty || changes == drafted) return
+            val count = changes
+            val text = v.text.toString()
+            val enc = encoding
+            val nl = newlineForNew
+            val base = baseline
             try {
                 withContext(Dispatchers.IO) { drafts.save(location, base, enc, nl, text) }
                 drafted = count
@@ -259,7 +321,16 @@ private class EditSession(val context: Context, val location: Location, val edit
     /** Returns true when the file now holds the editor's text. */
     suspend fun save(): Boolean {
         val v = view ?: return false
-        if (busy != null) return false
+        if (busy != null || dialog != null) return false
+        busy = "Preparing to save…"
+        val job = coroutineContext.job
+        return try { saveSnapshot(v) } finally {
+            if (checking === job) checking = null
+            if (job.isActive) busy = null
+        }
+    }
+
+    private suspend fun saveSnapshot(v: CodeEditor): Boolean {
         readOnly?.let { tell("Can't save", it); return false }
         val snapshot = changes
         val text = v.text.toString()
@@ -272,101 +343,237 @@ private class EditSession(val context: Context, val location: Location, val edit
                 return false
             }
         }
-        busy = "Checking for changes made elsewhere…"
-        val external = try {
-            baseline?.let { b -> withContext(Dispatchers.IO) { Documents.checkExternal(fs, location, b) } } ?: ExternalState.Unchanged
+        val recovery = try {
+            draftLock.withLock {
+                if (changes != snapshot) {
+                    notice = "Newer edits are still unsaved. Save again to include them."
+                    return false
+                }
+                val base = baseline
+                val newline = newlineForNew
+                withContext(Dispatchers.IO) {
+                    drafts.save(location, base, enc, newline, text)
+                }.also { drafted = snapshot }
+            }
         } catch (e: Exception) {
-            busy = null
-            tell("Can't save", "Couldn't check whether ${location.name} changed: ${errorText(e)}. Nothing was written.")
+            tell("Can't save", "Could not persist a recovery draft. The original is unchanged. ${errorText(e)}")
             return false
         }
-        busy = null
-        when (external) {
-            is ExternalState.Changed -> when (choose(
-                "File changed elsewhere",
-                "${location.name} was changed by something else since you opened it. Overwrite it with your version, or reload it and lose your changes?",
-                listOf("Cancel", "Reload", "Overwrite"), destructive = setOf(1, 2),
-            )) {
-                2 -> Unit
-                1 -> { reload(); return false }
-                else -> return false
-            }
-            ExternalState.Missing -> if (choose(
-                    "File no longer exists",
-                    "${location.name} was deleted or moved since you opened it. Saving will create it again at ${location.display}.",
-                    listOf("Cancel", "Save"),
-                ) != 1) return false
-            ExternalState.Unchanged -> Unit
-        }
-        if (caps?.atomicReplace == false && !nonAtomicAccepted) {
-            if (choose("Save ${location.name}?", "This location can't save atomically; an interruption could leave a partial file.", listOf("Cancel", "Save")) != 1) return false
-            nonAtomicAccepted = true
-        }
-        busy = "Saving…"
+        busy = "Checking for changes made elsewhere… Back cancels the check."
         try {
-            val out = withContext(Dispatchers.IO) { Documents.save(fs, location, bytes) }
-            baseline = out.baseline
-            newlines = withContext(Dispatchers.Default) { TextCodec.newlines(text) }
-            if (changes == snapshot) {
-                dirty = false
-                drafted = changes
-                deleteDraft()
+            // An unresolved save still protects its backup. Allow recovery into a
+            // separate file without starting another replacement at that location.
+            if (withContext(Dispatchers.IO) { journal.pending(location) }) {
+                return saveAs(snapshot, text, enc, bytes, recovery)
             }
-            if (notice?.startsWith("Restored") == true || notice?.startsWith("These are recovered") == true) notice = null
-            toast(context, "Saved ${location.name}")
-            return true
+            val probe = coroutineContext.job
+            checking = probe
+            val options = try {
+                withContext(Dispatchers.IO) { fs.parent(location)?.let { fs.capabilities(it) } }
+            } finally {
+                if (checking === probe) checking = null
+            }
+            if (options?.recoverableReplace != true || !options.publishNoReplace ||
+                baseline?.entry?.type?.let { it != EntryType.FILE } == true) {
+                return saveAs(snapshot, text, enc, bytes, recovery)
+            }
+            var conflict = false
+            while (true) {
+                val observed = try {
+                    val job = coroutineContext.job
+                    checking = job
+                    try {
+                        val loadedSize = baseline?.size?.takeIf { it >= 0 }
+                        withContext(Dispatchers.IO) {
+                            Documents.observe(fs, location, loadedSize, minOf(editLimit, budget.maxChars.toLong())) {
+                                job.ensureActive()
+                            }
+                        }
+                    } finally {
+                        if (checking === job) checking = null
+                    }
+                } catch (e: Documents.BeyondCheckLimit) {
+                    coroutineContext.ensureActive()
+                    // Never read an unbounded file to prove a conflict. Offer the conflict
+                    // choices that need no check: reload it, or keep the edits in a new file.
+                    when (choose("File changed elsewhere",
+                        "${location.name} changed since it was opened and is too large to check before replacing it. " +
+                            "Reload it and lose your edits, or save your edits as a new file?",
+                        listOf("Cancel", "Reload", "Save as…"), destructive = setOf(1))) {
+                        2 -> return saveAs(snapshot, text, enc, bytes, recovery,
+                            "${location.name} changed elsewhere, so it stays unchanged. Save your edits as a new file in")
+                        1 -> { reload(); return false }
+                        else -> return false
+                    }
+                } catch (e: FsException) {
+                    coroutineContext.ensureActive()
+                    if (e.error == FsError.UNSUPPORTED) return saveAs(snapshot, text, enc, bytes, recovery)
+                    if (e.error != FsError.EXISTS && e.error != FsError.NOT_FOUND) throw e
+                    if (choose("File changed elsewhere", "The file changed while checking it.", listOf("Cancel", "Check again")) != 1) return false
+                    conflict = true
+                    continue
+                }
+                val loaded = baseline
+                val approved = when {
+                    observed == null -> {
+                        if (choose("File no longer exists",
+                                "${location.name} was deleted or moved. Create a new file at ${location.display}?",
+                                listOf("Cancel", "Save")) != 1) return false
+                        null
+                    }
+                    !conflict && loaded != null && Documents.sameVersion(loaded, observed) ->
+                        if (loaded.entry != null) loaded else observed
+                    else -> {
+                        when (choose("File changed elsewhere",
+                            "${location.name} changed since it was opened. Overwrite this version, or reload it and lose your edits?",
+                            listOf("Cancel", "Reload", "Overwrite"), destructive = setOf(1, 2))) {
+                            2 -> observed
+                            1 -> { reload(); return false }
+                            else -> return false
+                        }
+                    }
+                }
+                if (approved != null && !nonAtomicAccepted) {
+                    if (choose("Save ${location.name}?", "The original will move to a backup before the new file takes its place. A concurrent change may escape the final check. An interruption can leave both files for recovery.",
+                            listOf("Cancel", "Save")) != 1) return false
+                    nonAtomicAccepted = true
+                }
+                busy = "Saving…"
+                val out = try {
+                    withContext(Dispatchers.IO) { Documents.save(fs, location, bytes, approved, journal, recovery) }
+                } catch (e: FsException) {
+                    if (e.error != FsError.EXISTS && e.error != FsError.NOT_FOUND && e.error != FsError.UNSUPPORTED) throw e
+                    notice = withContext(Dispatchers.IO) { journal.reconcile(fs, location) } ?: e.userMessage
+                    if (e.error == FsError.UNSUPPORTED) return saveAs(snapshot, text, enc, bytes, recovery)
+                    conflict = true
+                    continue
+                }
+                baseline = out.baseline
+                newlines = withContext(Dispatchers.Default) { TextCodec.newlines(text) }
+                val current = markSaved(snapshot)
+                toast(context, if (current) "Saved ${location.name}" else "Newer changes are still unsaved")
+                return current
+            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            tell("Couldn't save", "Saving ${location.name} failed: ${errorText(e)}." +
-                if (!(caps?.atomicReplace ?: false)) " The file may now be incomplete; your text is still here and kept as unsaved changes." else " The file was not changed.")
+            coroutineContext.ensureActive()
             writeDraft()
+            tell("Couldn't save", "Saving ${location.name} failed. ${errorText(e)}. Your edits remain here. Reopen to check for an interrupted save.")
             return false
-        } finally { busy = null }
+        }
     }
 
-    suspend fun reload() {
-        busy = "Reloading…"
-        val o = try { withContext(Dispatchers.IO) { Documents.open(fs, location, editLimit) } } catch (e: Exception) {
-            busy = null; tell("Couldn't reload", errorText(e)); return
+    private suspend fun markSaved(snapshot: Long): Boolean {
+        val current = finishSave(snapshot, { changes }, {
+            dirty = false
+            drafted = changes
+        }, {
+            drafted = -1
+            writeDraft()
+        })
+        if (notice?.startsWith("Restored") == true || notice?.startsWith("These are recovered") == true) notice = null
+        return current
+    }
+
+    private suspend fun saveAs(
+        snapshot: Long, text: String, enc: TextEncoding, bytes: ByteArray, recovery: Draft,
+        reason: String = "Safe replacement is unavailable. The original stays unchanged. Save a new file in",
+    ): Boolean {
+        val parent = withContext(Dispatchers.IO) { copyDirectory(location) }
+        val answer = CompletableDeferred<String?>()
+        dialog = {
+            NumberDialog("Save as…", "New file name", "$reason ${parent.display}.",
+                onValue = { name ->
+                    try { validateName(name); answer.complete(name); null }
+                    catch (e: FsException) { e.userMessage }
+                }, onDismiss = { answer.complete(null) }, confirmText = "Save")
         }
-        busy = null
-        deleteDraft()
-        show(o)
+        val name = try { answer.await() } finally { dialog = null } ?: return false
+        val (target, saved) = withContext(Dispatchers.IO) {
+            Documents.saveCopy(FileSystems.of(parent), parent, name, bytes, drafts, recovery)
+        }
+        val current = markSaved(snapshot)
+        if (current) {
+            onReplaced(Opened.Text(target, text, enc, TextCodec.newlines(text), saved))
+            toast(context, "Saved ${target.display}")
+        } else tell("Copy saved", "Saved ${target.display}. Newer changes are still open here.")
+        return current
+    }
+
+    private suspend fun replaceFromFile(action: String, load: suspend () -> Opened) {
+        val v = view ?: return
+        busy = action
+        v.isEditable = false
+        try {
+            val opened = load()
+            deleteDraft()
+            show(opened)
+        } catch (e: Exception) {
+            tell("Couldn't open file", errorText(e))
+        } finally {
+            v.isEditable = readOnly == null
+            busy = null
+        }
+    }
+
+    suspend fun reload() = replaceFromFile("Reloading…") {
+        withContext(Dispatchers.IO) { Documents.open(fs, location, editLimit) }
     }
 
     suspend fun confirmDiscard(action: String): Boolean =
         !dirty || choose("Discard changes?", "$action discards your unsaved changes.", listOf("Cancel", "Discard"), destructive = setOf(1)) == 1
 
     suspend fun requestClose(onClose: () -> Unit) {
-        if (busy != null) return
+        // The read-only conflict probe can be abandoned even if the transport
+        // is still blocked. A cancelled probe cannot proceed to publication.
+        checking?.let {
+            checking = null
+            it.cancel()
+            busy = null
+            return
+        }
+        if (busy != null || dialog != null) return
         if (!dirty) { onClose(); return }
         when (choose("Save changes?", "Your changes to ${location.name} haven't been saved.", listOf("Cancel", "Discard", "Save"), destructive = setOf(1))) {
             2 -> if (save()) onClose()
-            1 -> { deleteDraft(); onClose() }
+            1 -> draftTransition.run {
+                val revision = changes
+                deleteDraft()
+                if (changes == revision) {
+                    dirty = false
+                    onClose()
+                } else drafted = -1
+            }
         }
     }
 
     // ---- encoding & line endings ----
 
     suspend fun reopenWithEncoding() {
+        if (busy != null) return
         val note = if (encodingKnown) "Reads the file's bytes again using the encoding you pick." else readOnly
         val enc = pickEncoding("Reopen with encoding", note) ?: return
         if (!confirmDiscard("Reopening")) return
         val bytes = undecodable
         val base = baseline
-        val o = try {
+        replaceFromFile("Reopening…") {
             if (bytes != null && base != null) withContext(Dispatchers.Default) { Documents.reinterpret(location, bytes, base, enc) }
             else withContext(Dispatchers.IO) { Documents.reopen(fs, location, editLimit, enc) }
-        } catch (e: Exception) { tell("Couldn't reopen", errorText(e)); return }
-        deleteDraft()
-        show(o)
+        }
     }
 
     suspend fun saveWithEncoding() {
+        if (busy != null) return
         val v = view ?: return
         if (readOnly != null) return
         val enc = pickEncoding("Save with encoding", "The text stays the same; the next save writes it as the encoding you pick.") ?: return
         if (enc == encoding) return
-        val r = withContext(Dispatchers.Default) { TextCodec.encode(v.text.toString(), enc) }
+        val text = v.text.toString()
+        busy = "Checking encoding…"
+        val r = try {
+            withContext(Dispatchers.Default) { TextCodec.encode(text, enc) }
+        } finally { busy = null }
         if (r is EncodeResult.Unrepresentable) {
             tell("Can't use ${enc.label}", "Line ${r.line}, column ${r.column} contains ${r.display}, which ${enc.label} can't represent. The encoding was not changed.")
             return
@@ -377,10 +584,15 @@ private class EditSession(val context: Context, val location: Location, val edit
     }
 
     fun convertNewlines(style: NewlineStyle) {
+        if (busy != null) return
         val v = view ?: return
         if (readOnly != null) return
         val text = v.text.toString()
         val converted = TextCodec.convertNewlines(text, style)
+        if (!budget.permits(converted)) {
+            notice = "Conversion exceeds the editor memory limit."
+            return
+        }
         newlineForNew = style
         v.lineSeparator = style.sora()
         if (converted != text) replaceWhole(v, converted)
@@ -390,9 +602,7 @@ private class EditSession(val context: Context, val location: Location, val edit
 
     /** Replaces the whole content as one undoable edit. */
     private fun replaceWhole(v: CodeEditor, text: String) {
-        val c = v.text
-        val last = c.lineCount - 1
-        c.replace(0, 0, last, c.getColumnCount(last), text)
+        (v.text as BoundedContent).replaceDocument(text)
     }
 
     // ---- find & replace ----
@@ -446,22 +656,31 @@ private class EditSession(val context: Context, val location: Location, val edit
     }
 
     suspend fun replaceCurrent() {
+        if (busy != null) return
         val v = view ?: return
         if (readOnly != null) return
         if (!selectionIs(current)) { goTo(forward = true); return }
+        val revision = changes
         val start = results.start(current)
         val end = results.end(current)
         val text = v.text.toString()
         val q = searchQuery
         val repl = replacement
-        val out = try { withContext(Dispatchers.Default) { TextSearch.replacementAt(text, q, start, end, repl) } } catch (e: SearchPatternException) {
+        val out = try {
+            withContext(Dispatchers.Default) {
+                val job = coroutineContext.job
+                TextSearch.replacementAt(text, q, start, end, repl) { job.ensureActive() }
+            }
+        } catch (e: SearchPatternException) {
             findError = e.message; return
         } catch (e: SearchTimeoutException) { findError = e.message; return }
+        if (revision != changes) return
         if (out == null) { runSearch(); return }
         val ix = v.text.indexer
         val s = ix.getCharPosition(start)
         val e = ix.getCharPosition(end)
         v.text.replace(s.line, s.column, e.line, e.column, out)
+        if (revision == changes) return
         val after = v.text.indexer.getCharPosition(start + out.length)
         v.setSelection(after.line, after.column)
         advanceAfterSearch = true
@@ -469,13 +688,22 @@ private class EditSession(val context: Context, val location: Location, val edit
 
     suspend fun replaceAll() {
         val v = view ?: return
-        if (readOnly != null || query.isEmpty()) return
+        if (busy != null || readOnly != null || query.isEmpty()) return
         val text = v.text.toString()
         val q = searchQuery
         val repl = replacement
+        val revision = changes
         busy = "Replacing…"
         try {
-            val r = withContext(Dispatchers.Default) { TextSearch.replaceAll(text, q, repl) }
+            val r = withContext(Dispatchers.Default) {
+                val job = coroutineContext.job
+                TextSearch.replaceAll(text, q, repl) { job.ensureActive() }
+            }
+            if (revision != changes) {
+                findError = "The text changed. Try replacing again."
+                return
+            }
+            if (!budget.permits(r.text)) throw SearchPatternException("Replacement exceeds the safe document or line size limit")
             if (r.count > 0) replaceWhole(v, r.text)
             toast(context, if (r.count == 1) "Replaced 1 match" else "Replaced ${r.count} matches")
         } catch (e: SearchPatternException) { findError = e.message } catch (e: SearchTimeoutException) { findError = e.message } finally { busy = null }
@@ -514,7 +742,7 @@ internal fun TextEditor(initial: Opened, editLimit: Long, onClose: () -> Unit, o
     Column(Modifier.fillMaxSize().background(Fx.bg).imePadding()) {
         val subtitle = (if (session.dirty) "Unsaved · " else "") + session.location.display
         EditorTopBar(session.location.name, subtitle, onBack = { scope.launch { session.requestClose(onClose) } }) {
-            val editable = session.readOnly == null
+            val editable = session.readOnly == null && session.busy == null
             IconButton(onClick = { view?.undo() }, enabled = editable && session.canUndo) {
                 Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo", tint = if (editable && session.canUndo) Fx.fg else Fx.border)
             }
@@ -546,7 +774,7 @@ internal fun TextEditor(initial: Opened, editLimit: Long, onClose: () -> Unit, o
                     DropdownMenuItem(text = { Text("Save with encoding…") }, enabled = editable, onClick = { menu = false; scope.launch { session.saveWithEncoding() } })
                     DropdownMenuItem(text = { Text("Reload from file") }, onClick = {
                         menu = false
-                        scope.launch { if (session.confirmDiscard("Reloading")) session.reload() }
+                        scope.launch { if (session.busy == null && session.confirmDiscard("Reloading")) session.reload() }
                     })
                 }
             }

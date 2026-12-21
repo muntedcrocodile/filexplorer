@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.editor
 
+/** Keep the complete grammar pattern set enumerable for ICU compatibility tests. */
+internal enum class SyntaxPattern(val source: String) {
+    SHELL("""\b(ba|z|k|mk|da|a|fi)?sh\b"""),
+    CHAR_LITERAL("""'(\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\}|.)|[^'\\])'""");
+
+    val regex by lazy { Regex(source) }
+}
+
 /** Highlight classes; the editor maps each to a theme colour. */
 enum class Tok { PLAIN, KEYWORD, TYPE, LITERAL, NUMBER, STRING, COMMENT, META, FUNCTION, TAG, ATTR, KEY, HEADING, VARIABLE }
 
@@ -130,7 +138,7 @@ class Syntax(
             byExtension[ext]?.let { if (lower.contains('.')) return it }
             val shebang = firstLine?.takeIf { it.startsWith("#!") }?.lowercase() ?: return PLAIN
             return when {
-                Regex("""\b(ba|z|k|mk|da|a|fi)?sh\b""").containsMatchIn(shebang) -> SHELL
+                SyntaxPattern.SHELL.regex.containsMatchIn(shebang) -> SHELL
                 "python" in shebang -> PYTHON
                 "node" in shebang || "deno" in shebang || "bun" in shebang -> JS
                 "make" in shebang -> MAKEFILE
@@ -254,7 +262,7 @@ private class Lexer(val s: Syntax, val line: CharSequence, startState: Int) {
 
     private fun string(q: Char) {
         if (q == '\'' && s.strictCharQuote) {
-            val m = CHAR_LITERAL.matchAt(line, i)
+            val m = SyntaxPattern.CHAR_LITERAL.regex.matchAt(line, i)
             if (m == null) {
                 emit(i, Tok.META); i++
                 while (i < n && identPart(line[i])) i++
@@ -521,6 +529,5 @@ private class Lexer(val s: Syntax, val line: CharSequence, startState: Int) {
         const val ST_FENCE = 7
         /** ST_MULTI + index into [Syntax.multiline]. */
         const val ST_MULTI = 16
-        private val CHAR_LITERAL = Regex("""'(\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\}|.)|[^'\\])'""")
     }
 }
