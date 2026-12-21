@@ -59,7 +59,7 @@ object ExtractJob : JobKind {
         .apply { if (passwordRef != null) put("passwordRef", passwordRef) }
         .put("maxBytes", maxBytes).put("maxEntries", maxEntries).put("allowCopy", allowCopy)
 
-    fun submit(archive: Location, spec: JSONObject): String =
+    suspend fun submit(archive: Location, spec: JSONObject): String =
         JobManager.submit(kind, "Extract ${containerOf(archive).name}", spec)
 
     internal fun containerOf(archive: Location) = if (archive is Location.Archive) archive.container else archive
@@ -68,11 +68,11 @@ object ExtractJob : JobKind {
 
     override suspend fun run(spec: JSONObject, ctx: JobContext) {
         val passwordRef = spec.optString("passwordRef").takeIf { it.isNotEmpty() }
-        try {
-            Run(spec, ctx, passwordRef).execute()
-        } finally {
-            if (passwordRef != null) ArchivePasswords.forgetRef(passwordRef)
-        }
+        Run(spec, ctx, passwordRef).execute()
+    }
+
+    override fun onTerminal(spec: JSONObject) {
+        spec.optString("passwordRef").takeIf { it.isNotEmpty() }?.let(ArchivePasswords::forgetRef)
     }
 
     private class Run(val spec: JSONObject, val ctx: JobContext, passwordRef: String?) {

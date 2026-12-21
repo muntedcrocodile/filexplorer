@@ -8,6 +8,8 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.PublicationVerifier
+import dev.muntedcrocodile.filexplorer.fs.SiblingPublisher
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import java.io.InputStream
 import java.io.OutputStream
@@ -27,7 +29,7 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
         location = at(base, s.path), name = if (s.path == "/") base.name else s.name, type = s.type,
         size = s.size, modified = s.modified, mode = s.mode, links = s.links, uid = s.uid, gid = s.gid,
         linkTarget = s.linkTarget, targetType = s.targetType, accessed = s.accessed, changed = s.changed,
-        mimeType = s.mimeType,
+        mimeType = s.mimeType, etag = s.etag, inode = s.fileIndex,
     )
 
     override fun list(dir: Location): Listing {
@@ -71,6 +73,50 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
         return pool.output(r.connectionId) { it.openOutput(path(r), append = false) }
     }
 
+    override fun writeWithReceipt(location: Location, write: (OutputStream) -> Unit): String? =
+        pool.use(remote(location).connectionId, retry = false) { it.writeWithReceipt(path(location), write) }
+
+    // Pin every phase, including rollback, to the same session. A reconnect could rebind
+    // a saved connection and a replay could repeat a committed mutation.
+    private fun publisher(staged: Location, block: (SiblingPublisher) -> Location): Location {
+        val base = remote(staged)
+        return pool.use(base.connectionId, retry = false) { session ->
+            block(sessionPublisher(base, session))
+        }
+    }
+
+    internal fun sessionPublisher(base: Location.Remote, session: ProtocolSession): SiblingPublisher {
+        val dir = parent(base) ?: throw FsException(FsError.INVALID, "Cannot publish a root")
+        return SiblingPublisher(session.capabilities(),
+            stat = { entry(base, session.stat(path(it))) },
+            open = { session.openInput(path(it), 0) },
+            move = { from, name ->
+                val target = child(dir, name)
+                session.publishNoReplace(path(from.location), path(target), from.etag)
+                target
+            },
+            remove = { session.deleteBackup(path(it.location), it) },
+            preflight = { session.checkPublish(it.type, it.etag) },
+            validateComponent = session::validateComponent,
+            moveChangesValidators = session.moveChangesValidators,
+            restore = { backup, name, type -> session.restoreBackup(path(backup), path(child(dir, name)), type) },
+        )
+    }
+
+    override fun publishNoReplace(staged: Location, newName: String) =
+        publisher(staged) { it.publish(staged, newName) }
+
+    override fun publishNoReplace(staged: Location, newName: String, onCreated: (Entry) -> Unit) =
+        publisher(staged) { it.publish(staged, newName, onCreated) }
+
+    override fun replaceRecoverably(
+        staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
+        verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
+    ): Location {
+        if (parent(expected.location) != parent(staged)) throw FsException(FsError.INVALID, "Replacement must be a sibling")
+        return publisher(staged) { it.replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, onCommitted) }
+    }
+
     override fun openAppend(location: Location): OutputStream {
         val r = remote(location)
         return pool.output(r.connectionId) { it.openOutput(path(r), append = true) }
@@ -88,9 +134,11 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
         return target
     }
 
-    override fun delete(location: Location) {
+    override fun delete(location: Location) = delete(location, null)
+
+    override fun delete(location: Location, isolationName: String?) {
         val r = remote(location)
-        pool.use(r.connectionId, retry = false) { it.delete(path(r)) }
+        pool.use(r.connectionId, retry = false) { it.delete(path(r), isolationName) }
     }
 
     override fun rename(location: Location, newName: String): Location {

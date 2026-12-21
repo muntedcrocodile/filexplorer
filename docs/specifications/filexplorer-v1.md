@@ -113,10 +113,10 @@ Known differences from the agreement include the following.
   document providers or remote connections can share an instance. In those
   cases a copy-and-delete move can delete the source without read-back.
 - The direct backends are not yet verified against the [ADR-0018](../adr/0018-bind-identity-where-available-and-recheck-the-chosen-address.md)
-  identity and re-check rules. The
+  identity and re-check rules. For example, the
   [SFTP backend](../../app/src/main/kotlin/dev/muntedcrocodile/filexplorer/remote/SftpSession.kt)
-  follows symlinks when it opens a file for reading instead of refusing known
-  symlinks at the pre-check.
+  now refuses known symlinks before opening a file and re-checks the opened
+  handle, but this has not been audited across every backend operation.
 - [ADR-0012](../adr/0012-rebuild-the-application-layer.md) retired the separate
   [observed-path](../adr/0008-offer-explicit-observed-path-operations.md),
   [SFTP path-resolution](../adr/0009-permit-explicit-sftp-path-resolution-risk.md)
