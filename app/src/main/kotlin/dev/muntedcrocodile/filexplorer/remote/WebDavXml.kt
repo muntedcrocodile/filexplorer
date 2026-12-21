@@ -47,7 +47,55 @@ object WebDavXml {
         }
         val xml = encoding.newDecoder().decode(ByteBuffer.wrap(bytes)).toString().removePrefix("\uFEFF")
         require('\u0000' !in xml && !xml.contains("<!DOCTYPE", true) && !xml.contains("<!ENTITY", true))
-        return factory().newDocumentBuilder().parse(InputSource(xml.reader())).documentElement
+        checkDepth(xml)
+        return try {
+            factory().newDocumentBuilder().parse(InputSource(xml.reader())).documentElement
+        } catch (overflow: StackOverflowError) {
+            throw java.io.IOException("WebDAV XML exceeded parser stack", overflow)
+        }
+    }
+
+    /** Bound recursion before entering the Android DOM builder. Skip only complete XML constructs. */
+    private fun checkDepth(xml: String) {
+        var i = 0
+        var depth = 0
+        while (i < xml.length) {
+            val start = xml.indexOf('<', i)
+            if (start < 0) break
+            val terminator = when {
+                xml.startsWith("<!--", start) -> "-->"
+                xml.startsWith("<![CDATA[", start) -> "]]>"
+                xml.startsWith("<?", start) -> "?>"
+                else -> null
+            }
+            if (terminator != null) {
+                val end = xml.indexOf(terminator, start + 2)
+                require(end >= 0)
+                i = end + terminator.length
+                continue
+            }
+            val closing = xml.startsWith("</", start)
+            require(!xml.startsWith("<!", start))
+            var quote: Char? = null
+            i = start + 1
+            while (i < xml.length) {
+                val c = xml[i]
+                require(c != '<')
+                if (quote != null) {
+                    if (quote == c) quote = null
+                } else if (c == '>') break
+                else if (c == '"' || c == '\'') quote = c
+                i++
+            }
+            require(i < xml.length)
+            if (closing) require(--depth >= 0)
+            else {
+                require(++depth <= 64) { "WebDAV XML nesting exceeds 64 elements" }
+                if (xml[i - 1] == '/') depth--
+            }
+            i++
+        }
+        require(depth == 0)
     }
 
     private fun factory(): DocumentBuilderFactory = DocumentBuilderFactory.newInstance().apply {
