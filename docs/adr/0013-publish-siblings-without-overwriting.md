@@ -306,9 +306,23 @@ a directory cache: LSTAT reported a file made on the server as missing, and both
 RENAME and an exclusive OPEN then destroyed that file. So neither LSTAT nor an
 advertised extension shows that a name can be claimed.
 
-The first time a connection needs a new name, the app creates two empty files
-with random `.fx-probe-` names in that folder, tries both requests on them and
-removes them. A lost connection can leave them behind, always empty. Then:
+The first time a connection needs a new name, the app tries the requests on its
+own empty files, which get random `.fx-probe-` names in that folder. The result
+depends only on what the server did, never on its name or version:
+
+- A request counts as refused only if it failed on a taken name with FAILURE or
+  FILE_ALREADY_EXISTS and then worked on a free name. FAILURE alone can also mean
+  a full disk.
+- Any other failure, such as no permission, no space or a lost connection, is
+  reported as itself. It decides nothing and the next operation tries again.
+- The files are removed whatever the result. Cancel closes an SFTP connection
+  only once such a check has ended, or after 3 seconds. The same applies to the
+  placeholder below. Without this, cancelling could leave a file behind.
+- If a file may remain, because the server refused its removal or the connection
+  was lost, the error names it. The pool passes that error on even after Cancel.
+- Publication checks both requests before it moves an original.
+
+The results decide how the app names files:
 
 - Publication links the stage to its final name, checks the result and removes
   the stage name. Status codes do not say why a link failed. If LSTAT shows the
@@ -319,7 +333,9 @@ removes them. A lost connection can leave them behind, always empty. Then:
   it is still empty and unchanged.
 - If the server did not refuse the exclusive OPEN, the app does not create or
   publish files there, and fails before it uploads anything. If it refused
-  neither request, the app does not rename files there either. Folders can still
+  neither request, the app does not rename files there either. The error says
+  that no file was changed. If the app's own stage or backup already exists, for
+  example in a resumed job, the error names that file instead. Folders can still
   be created and renamed, because every server tried refuses to replace a file or
   a folder with contents by a folder.
 - Moving an original to its backup name uses RENAME everywhere. The name is

@@ -2,6 +2,7 @@
 package dev.muntedcrocodile.filexplorer.remote
 
 import dev.muntedcrocodile.filexplorer.archive.FakeJobContext
+import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
@@ -616,6 +617,8 @@ class RemoteFixtureTest {
             File(folder, "late").writeText("theirs")
             expect(FsError.NOT_FOUND) { s.stat("$base/late") }
             expect(FsError.UNSUPPORTED) { s.createFile("$base/late") }
+            val late = Entry(Location.Remote("rclone", "$base/late"), "late", EntryType.FILE)
+            expect(FsError.UNSUPPORTED) { s.checkPublish("$base/late", late, "$base/mine") }
             expect(FsError.UNSUPPORTED) { s.rename("$base/mine", "$base/late") }
             expect(FsError.UNSUPPORTED) { s.publishNoReplace("$base/mine", "$base/late", null) }
             assertEquals("theirs", File(folder, "late").readText())
