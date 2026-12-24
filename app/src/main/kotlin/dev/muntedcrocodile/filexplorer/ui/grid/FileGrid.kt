@@ -73,7 +73,6 @@ import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -175,7 +174,6 @@ fun FileGrid(
         val tileWidth = (maxWidth - GridSpec.outerPadding * 2 - GridSpec.gap * (GridSpec.COLUMNS - 1)) / GridSpec.COLUMNS
         val textWidthPx = with(density) { (tileWidth - GridSpec.tilePadding * 2 - GridSpec.captionPadding * 2).roundToPx() }.coerceAtLeast(1)
         val measurer = rememberTextMeasurer()
-        val captions = remember(textWidthPx, measurer) { captionFitter(measurer, textWidthPx) }
         val rows = ceil(entries.size / GridSpec.COLUMNS.toDouble()).toInt()
         LazyVerticalGrid(
             columns = GridCells.Fixed(GridSpec.COLUMNS),
@@ -189,11 +187,17 @@ fun FileGrid(
         ) {
             header()
             itemsIndexed(entries, key = { _, e -> stableKey(e.location) }, contentType = { _, _ -> GridSpec.ENTRY_CONTENT_TYPE }) { i, e ->
+                val name = remember(e.name, e.isDirectory, textWidthPx, measurer) {
+                    val style = GridSpec.nameStyle(e.isDirectory)
+                    NameTruncation.truncate(visibleName(e.name), e.isDirectory) { text ->
+                        !measurer.measure(text, style = style, overflow = TextOverflow.Clip, softWrap = true, maxLines = GridSpec.NAME_LINES,
+                            constraints = Constraints(maxWidth = textWidthPx)).hasVisualOverflow
+                    }
+                }
                 val current = latestSettings.value
                 val selected = latestSelection.value
                 FileTile(
-                    entry = e, name = remember(e.name, e.isDirectory, captions) { captions.caption(e.name, e.isDirectory) },
-                    meta = remember(e, current) { metaLine(e, current) },
+                    entry = e, name = name, meta = remember(e, current) { metaLine(e, current) },
                     index = i, selected = e.location in selected, selecting = selected.isNotEmpty(),
                     onTap = { input.tap(e.location) }, onOpen = { latestOpen.value(e) },
                     onToggle = { latestToggle.value(e.location) }, onDetails = { latestDetails.value(e) },
@@ -202,26 +206,6 @@ fun FileGrid(
             }
         }
     }
-}
-
-/** Captions of [GridSpec.NAME_LINES] lines in [widthPx], decided by [measurer]. */
-private fun captionFitter(measurer: TextMeasurer, widthPx: Int): CaptionFitter {
-    val file by lazy(LazyThreadSafetyMode.NONE) { captionColumns(measurer, GridSpec.nameStyle(false), widthPx) }
-    val folder by lazy(LazyThreadSafetyMode.NONE) { captionColumns(measurer, GridSpec.nameStyle(true), widthPx) }
-    return CaptionFitter(GridSpec.NAME_LINES, { isDirectory -> if (isDirectory) folder else file }) { text, isDirectory ->
-        !measurer.measure(
-            text, style = GridSpec.nameStyle(isDirectory), overflow = TextOverflow.Clip, softWrap = true,
-            maxLines = GridSpec.NAME_LINES, constraints = Constraints(maxWidth = widthPx),
-        ).hasVisualOverflow
-    }
-}
-
-/** Characters per line in [style], rounded down; 0 when the device's font is not monospaced. */
-private fun captionColumns(measurer: TextMeasurer, style: TextStyle, widthPx: Int): Int {
-    val probe = 40
-    fun width(c: Char) = measurer.measure(c.toString().repeat(probe), style = style, softWrap = false, maxLines = 1).size.width
-    val wide = width('W')
-    return if (wide <= 0 || width('i') != wide) 0 else widthPx * probe / wide
 }
 
 /** Caption's muted line: files "size · date", folders "date", symlinks "→ target". */

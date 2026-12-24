@@ -49,22 +49,21 @@ class GridScalePerfTest {
         }
         PerfProbe.measure("caption meta line, per tile", per = window.size, runs = 25, warmup = 40) { window.map { metaLine(it, settings) } }
         var calls = 0
-        PerfProbe.measure("before: caption search without layout, per tile", per = window.size, runs = 25, warmup = 40) {
+        PerfProbe.measure("name truncation without layout, per tile", per = window.size, runs = 25, warmup = 40) {
             calls = 0
             window.map { e -> NameTruncation.truncate(e.name, e.isDirectory) { calls++; it.length <= 26 } }
         }
-        PerfProbe.note("text layouts per new tile, plain search: %.2f".format(calls / window.size.toDouble()))
+        PerfProbe.note("text layouts per new tile: %.2f".format(calls / window.size.toDouble()))
+        // A caption is laid out once per try, which only a device can time; count the tries here.
+        for ((kind, e) in listOf("camera name" to window[0], "long name" to sorted.first { it.name.startsWith("Quarterly") })) {
+            var layouts = 0
+            NameTruncation.truncate(e.name, e.isDirectory) { layouts++; it.length <= 26 }
+            PerfProbe.note("text layouts for a $kind of ${e.name.length} characters: $layouts")
+        }
         val direct = PerfProbe.measure("item keys now, one $LAZY_WINDOW-key lazy window", runs = 25, warmup = 40) {
             window.map { stableKey(it.location) }
         }
         assertTrue("local keys copy no strings: ${direct.bytes} bytes", direct.bytes < 20_000)
-        PerfProbe.measure("captions now, first time, per tile", per = window.size, runs = 25, warmup = 40) {
-            calls = 0
-            val fitter = CaptionFitter(2, { 13 }) { text, _ -> calls++; text.length <= 26 }
-            window.map { e -> fitter.caption(e.name, e.isDirectory) }
-        }
-        PerfProbe.note("text layouts per new tile now: %.2f".format(calls / window.size.toDouble()))
-        assertTrue("$calls layouts", calls <= 3 * window.size)
         val memory = ScrollMemory()
         PerfProbe.measure("ScrollMemory put+get", per = 1000) {
             repeat(1000) { memory.put("t", sorted[it].location, it, 0); memory.get("t", sorted[it].location) }
