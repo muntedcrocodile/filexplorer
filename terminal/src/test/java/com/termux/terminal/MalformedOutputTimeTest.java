@@ -28,4 +28,12 @@ public class MalformedOutputTimeTest {
 		enter("X\033[2147483647S");
 	}
 
+	/** Each mark made the next one slower to add, until the row's length overflowed. */
+	@Test(timeout = 5000)
+	public void manyCombiningCharactersEnd() {
+		StringBuilder marks = new StringBuilder("a");
+		for (int i = 0; i < 40000; i++) marks.append('\u0301');
+		enter(marks.toString());
+	}
+
 }

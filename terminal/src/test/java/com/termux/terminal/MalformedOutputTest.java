@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package com.termux.terminal;
 
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.Random;
+import java.util.concurrent.TimeUnit;
+
 /** FileXplorer: output that no well-behaved program sends must neither throw nor disturb what follows it. */
 public class MalformedOutputTest extends TerminalTestCase {
 
@@ -89,6 +94,127 @@ public class MalformedOutputTest extends TerminalTestCase {
 		// Rows outside the region stay.
 		withTerminalSized(3, 4).enterString("1\r\n2\r\n3\r\nhi\033[2;3r\033[9999S").assertLinesAre("1  ", "   ", "   ", "hi ");
 		assertEquals(2, mTerminal.getScreen().getActiveTranscriptRows());
+	}
+
+	/** With left and right margins on, the cursor can stand left of the left margin. */
+	public void testBackspaceStopsAtTheScreenEdgeOutsideTheMargins() {
+		withTerminalSized(10, 2).enterString("\033[?69h\033[5;8s").assertCursorAt(0, 0);
+		enterString("\b").assertCursorAt(0, 0);
+		enterString("X").assertLinesAre("X         ", "          ");
+	}
+
+	public void testWideCharacterInTheLastColumnBeyondTheRightMargin() {
+		withTerminalSized(6, 3).enterString("\033[?69h\033[1;3s\033[1;6H枝");
+		assertLinesAre("      ", "枝    ", "      ");
+		// Without autowrap it is dropped, as at the right margin.
+		withTerminalSized(6, 3).enterString("\033[?7l\033[?69h\033[1;3s\033[1;6H枝");
+		assertLinesAre("      ", "      ", "      ");
+	}
+
+	/** DECDC cleared from the cursor row's number instead of its column. */
+	public void testDeleteColumnsOnALowerRow() {
+		withTerminalSized(5, 3).enterString("ABCDEFGHIJKLMNO\033[3;1H\033['~").assertLinesAre("BCDE ", "GHIJ ", "LMNO ");
+		withTerminalSized(5, 3).enterString("ABCDEFGHIJKLMNO\033[1;3H\033[2'~").assertLinesAre("ABE  ", "FGJ  ", "KLO  ");
+	}
+
+	public void testChangeAttributesStaysInsideTheMargins() {
+		final int bold = TextStyle.CHARACTER_ATTRIBUTE_BOLD;
+		for (char command : new char[]{'r', 't'}) {
+			withTerminalSized(5, 6).enterString("\033[2*x\033[?6h\033[?69h\033[3;5s\033[3;6r\033[1;1;99;99;1$" + command);
+			for (int row = 0; row < 6; row++)
+				for (int column = 0; column < 5; column++)
+					assertEquals("row=" + row + ", column=" + column, row >= 2 && column >= 2 ? bold : 0,
+						TextStyle.decodeEffect(getStyleAt(row, column)) & bold);
+		}
+	}
+
+	/** Unlimited, they overflow the row's length and make every write to the row slower. */
+	public void testCombiningCharactersPerCellAreLimited() {
+		StringBuilder marks = new StringBuilder();
+		for (int i = 0; i < 100; i++) marks.append('\u0301');
+		withTerminalSized(4, 2).enterString("a" + marks + "b");
+		TerminalRow row = mTerminal.getScreen().allocateFullLineIfNecessary(mTerminal.getScreen().externalToInternalRow(0));
+		assertEquals("four cells and 15 marks", 4 + 15, row.getSpaceUsed());
+		// Already worked: a few marks on one cell, more than any script needs.
+		withTerminalSized(4, 2).enterString("a" + marks.substring(0, 10) + "b").assertLineIs(0, "a" + marks.substring(0, 10) + "b  ");
+	}
+
+	/** 2^32 + 2 is not "set title", and 2^32 + 5 is not color 5. */
+	public void testOperatingSystemCommandNumbersDoNotWrapAround() {
+		withTerminalSized(4, 2).enterString("\033]4294967298;title\007");
+		assertNull(mTerminal.getTitle());
+		enterString("\033]4;4294967301;#123456\007").assertColor(5, TerminalColors.COLOR_SCHEME.mDefaultColors[5]);
+		enterString("ok").assertLinesAre("ok  ", "    ");
+	}
+
+	/** Already worked: four-byte sequences beyond the last code point become a replacement character. */
+	public void testCodePointsBeyondUnicode() {
+		withTerminalSized(4, 2);
+		mTerminal.append(new byte[]{(byte) 0xF7, (byte) 0xBF, (byte) 0xBF, (byte) 0xBF, 'o', 'k'}, 6);
+		assertLinesAre("\uFFFDok ", "    ");
+	}
+
+	/** Mostly valid pieces in random order and states. The fixed seed makes a failure repeatable. */
+	public void testRandomSequences() {
+		final long seed = 20261225L;
+		final Random random = new Random(seed);
+		final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+		withClientAndSize(12, 6);
+		for (int step = 0; step < 20000; step++) {
+			byte[] output = randomOutput(random);
+			String context = "seed=" + seed + ", step=" + step + ", terminal=" + mTerminal + ", output=" + Arrays.toString(output);
+			try {
+				if (random.nextInt(50) == 0) mTerminal.resize(4 + random.nextInt(17), 2 + random.nextInt(9));
+				mTerminal.append(output, output.length);
+				if (step % 10 == 0) assertInvariants();
+			} catch (RuntimeException | AssertionError e) {
+				throw new AssertionError(context, e);
+			}
+			int row = mTerminal.getCursorRow(), column = mTerminal.getCursorCol();
+			assertTrue(context, row >= 0 && row < mTerminal.mRows && column >= 0 && column < mTerminal.mColumns);
+			assertTrue("Too slow. " + context, System.nanoTime() < deadline);
+		}
+	}
+
+	private static String pick(Random random, String... choices) {
+		return choices[random.nextInt(choices.length)];
+	}
+
+	private static byte[] randomOutput(Random random) {
+		StringBuilder s = new StringBuilder();
+		switch (random.nextInt(10)) {
+			case 0:
+			case 1: // Text, with wide, combining and supplementary characters.
+				for (int i = random.nextInt(20); i >= 0; i--)
+					s.append(pick(random, "a", "b", "q", " ", "枝", "\u0301", "\uD83D\uDE00", "é", "\u200B"));
+				break;
+			case 2: // Controls and two character escapes.
+				s.append(pick(random, "\b", "\t", "\r", "\n", "\r\n", "\016", "\017", "\030", "\007", "\0336", "\0337", "\0338",
+					"\0339", "\033D", "\033E", "\033F", "\033H", "\033M", "\033c", "\033(0", "\033(B", "\033)0", "\033#8", "\033"));
+				break;
+			case 3: // Modes, including margins, origin mode, autowrap and the alternate screen.
+				s.append("\033[").append(pick(random, "?1", "?3", "?6", "?7", "?47", "?69", "?1048", "?1049", "4"))
+					.append(pick(random, "h", "h", "l", "r", "s"));
+				break;
+			case 4: // Operating system commands and device control strings.
+				s.append(pick(random, "\033]", "\033P+q", "\033P$q"));
+				for (int i = random.nextInt(8); i >= 0; i--)
+					s.append(pick(random, "0", "4", "10", "52", "104", "255", "999", ";", ";", ";", "?", "#123456", "#", "x", "436f", "\"p"));
+				s.append(pick(random, "\007", "\033\\", "\033\\", ""));
+				break;
+			case 5: // Bytes, often not valid UTF-8.
+				byte[] bytes = new byte[1 + random.nextInt(12)];
+				random.nextBytes(bytes);
+				return bytes;
+			default: // Any control sequence with any arguments.
+				s.append("\033[").append(pick(random, "", "", "", "", "?", ">"));
+				for (int i = random.nextInt(6); i > 0; i--)
+					s.append(pick(random, "", "0", "1", "2", "3", "4", "5", "7", "10", "38", "88", "9999")).append(i > 1 ? ";" : "");
+				s.append(pick(random, "", "", "", "", "", "$", "$", "'", "\"", "*", " ", "!"));
+				String finals = "@ABCDEFGHIJKLMPSTXZ`abcdefghlmnpqrstuvxz{}~";
+				s.append(finals.charAt(random.nextInt(finals.length())));
+		}
+		return s.toString().getBytes(StandardCharsets.UTF_8);
 	}
 
 }
