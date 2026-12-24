@@ -68,26 +68,19 @@ object Ssh {
 
     fun algorithm(key: PublicKey): String = KeyType.fromKey(key).toString()
 
-    private class Verifier(val conn: Connection, val creds: RemoteCredentials) : HostKeyVerifier {
-        private val cancellation = RemoteCancellation.current
-        private var pinned = conn.hostKey
-        var changed: TrustedHostKey? = null
-        var declined = false
+    /** Decides at once, on sshj's reader thread: the key exchange has 30 seconds in all. */
+    private class Verifier(val conn: Connection) : HostKeyVerifier {
+        /** The server's key when none is pinned. [connect] asks the user about it. */
+        @Volatile var unknown: TrustedHostKey? = null
+        @Volatile var changed: TrustedHostKey? = null
 
         override fun verify(hostname: String, port: Int, key: PublicKey): Boolean {
             val seen = TrustedHostKey(algorithm(key), fingerprint(key))
-            val trusted = pinned
-            if (trusted != null) {
-                if (trusted == seen) return true
-                changed = seen
-                return false
+            when (conn.hostKey) {
+                seen -> return true
+                null -> unknown = seen
+                else -> changed = seen
             }
-            val trust = { creds.trustNewHostKey(conn, seen) }
-            if (cancellation?.run(trust) ?: trust()) {
-                pinned = seen
-                return true
-            }
-            declined = true
             return false
         }
 
@@ -275,12 +268,21 @@ object Ssh {
         throw FsException(FsError.AUTH, "The server did not accept the user name or password.")
     }
 
-    /** Opens, verifies and authenticates an SSH connection. Throws [FsException] with a plain-language reason. */
+    /**
+     * Opens, verifies and authenticates an SSH connection. Throws [FsException] with a plain-language reason.
+     *
+     * No connection is open while the user checks an unknown key. sshj would fail the key exchange
+     * after 30 s, and a server drops a client that has not signed in (OpenSSH after 120 s). The first
+     * connection only learns the key. After the answer a second one must present that same key.
+     *
+     * Each connection fails if the server stops answering: 15 s to connect, 90 s of silence before its
+     * identification, 30 s for the key exchange and 30 s for each sign-in reply.
+     */
     fun connect(conn: Connection, creds: RemoteCredentials, socketFactory: SocketFactory? = null): SSHClient {
         ensureCrypto()
         val login = creds.forAttempt()
-        val verifier = Verifier(conn, login)
-        fun open(): SSHClient {
+        @Suppress("NAME_SHADOWING") // The second connection pins the accepted key.
+        fun open(conn: Connection, verifier: Verifier = Verifier(conn)): SSHClient {
             val client = SSHClient(config())
             if (socketFactory != null) client.socketFactory = socketFactory
             client.addHostKeyVerifier(verifier)
@@ -298,13 +300,23 @@ object Ssh {
                             "but it presented ${c.algorithm} ${c.fingerprint}. This can mean someone is intercepting the connection. " +
                             "If you know the server was reinstalled, remove the saved server key in the connection settings and connect again.", e)
                 }
-                if (verifier.declined) throw FsException(FsError.AUTH, "You did not trust the server's identity, so the connection was not made.", e)
                 throw networkError(conn, e)
             }
             return client
         }
 
-        val client = open()
+        val first = Verifier(conn)
+        val client = try { open(conn, first) } catch (e: FsException) {
+            val seen = first.unknown ?: throw e
+            val trusted = try {
+                RemoteCancellation.current?.check()
+                login.trustNewHostKey(conn, seen)
+            } catch (failure: Exception) {
+                throw networkError(conn, failure)
+            }
+            if (!trusted) throw FsException(FsError.AUTH, "You did not trust the server's identity, so the connection was not made.", e)
+            open(conn.copy(hostKey = seen))
+        }
         try {
             when (conn.sftpAuth) {
                 SftpAuth.PASSWORD -> passwordLogin(conn, login, object : PasswordAuth {
