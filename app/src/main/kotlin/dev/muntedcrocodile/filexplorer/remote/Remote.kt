@@ -182,10 +182,13 @@ object Remote {
         }
     }
 
-    /** Lists the start folder and says how that went. */
-    internal fun openStart(s: ProtocolSession, start: String): String {
+    /** Lists the start folder and says how that went. One over the listing limit is no fault of the connection. */
+    internal fun openStart(s: ProtocolSession, start: String): String = try {
         val n = s.list(start).size
-        return "Opened $start ($n item${if (n == 1) "" else "s"})"
+        "Opened $start ($n item${if (n == 1) "" else "s"})"
+    } catch (e: FsException) {
+        if (e.cause !is ListingCollector.LimitReached) throw e
+        "The start folder cannot be shown. ${e.userMessage}"
     }
 
     /** Asks the server for a PTY and an interactive shell, then closes them again. */

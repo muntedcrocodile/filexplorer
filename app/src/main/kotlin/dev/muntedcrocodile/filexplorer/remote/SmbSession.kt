@@ -380,7 +380,10 @@ private fun millis(t: FileTime?): Long? = t?.takeIf { it.windowsTimeStamp > 0 }?
 internal fun smbListing(path: String, found: Iterator<FileIdBothDirectoryInformation>): List<RemoteStat> {
     val collected = ListingCollector(path)
     for (info in found) {
-        if (info.fileName == "." || info.fileName == "..") continue
+        if (info.fileName == "." || info.fileName == "..") {
+            collected.skip()
+            continue
+        }
         validateSmbName(info.fileName)
         val dir = info.fileAttributes and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value != 0L
         collected.add(RemoteStat(
