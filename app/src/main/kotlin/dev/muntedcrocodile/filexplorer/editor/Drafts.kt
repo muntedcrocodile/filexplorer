@@ -25,7 +25,8 @@ data class Baseline(val size: Long, val modified: Long?, val sha256: String, val
                 .put("type", e.type.name).put("size", e.size).put("modified", e.modified)
                 .put("mode", e.mode).put("links", e.links).put("uid", e.uid).put("gid", e.gid)
                 .put("link", e.linkTarget).put("inode", e.inode).put("device", e.device)
-                .put("changed", e.changed).put("etag", e.etag))
+                .put("changed", e.changed).put("etag", e.etag)
+                .put("smbWriteTime", e.smbWriteTime).put("smbChangeTime", e.smbChangeTime))
         }
     }
 
@@ -39,7 +40,8 @@ data class Baseline(val size: Long, val modified: Long?, val sha256: String, val
                     links = long("links"), uid = long("uid")?.toInt(), gid = long("gid")?.toInt(),
                     linkTarget = if (has("link")) getString("link") else null,
                     inode = long("inode"), device = long("device"), changed = long("changed"),
-                    etag = if (has("etag")) getString("etag") else null)
+                    etag = if (has("etag")) getString("etag") else null,
+                    smbWriteTime = long("smbWriteTime"), smbChangeTime = long("smbChangeTime"))
             }
             return Baseline(o.getLong("size"), o.long("modified"), o.getString("sha256"), entry)
         }

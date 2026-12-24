@@ -2,6 +2,8 @@
 package dev.muntedcrocodile.filexplorer.editor
 
 import dev.muntedcrocodile.filexplorer.archive.JavaIoFileSystem
+import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.Location
 import org.json.JSONObject
@@ -189,5 +191,19 @@ class DraftClaimTest {
         assertEquals(listOf("B"), texts(dir))
         val kept = dir.listFiles()!!.single { it != current }
         assertEquals("no metadata", kept.readText())
+    }
+
+    @Test fun smbBaselineStaysTheSameVersionThroughADraft() {
+        val location = Location.Remote("nas", "/share/note.txt")
+        val entry = Entry(location, "note.txt", EntryType.FILE, size = 3, modified = 1000, inode = 7,
+            smbWriteTime = 133_000_000_000_000_001, smbChangeTime = 133_000_000_000_000_002)
+        val base = Baseline(3, 1000, "abc", entry)
+        val restored = Baseline.fromJson(JSONObject(base.toJson().toString()))
+        assertTrue(Documents.sameVersion(restored, base))
+        assertFalse(Documents.sameVersion(restored, base.copy(entry = entry.copy(smbWriteTime = 1))))
+        assertFalse(Documents.sameVersion(restored, base.copy(entry = entry.copy(smbChangeTime = 1))))
+
+        val older = base.toJson().apply { getJSONObject("entry").run { remove("smbWriteTime"); remove("smbChangeTime") } }
+        assertEquals(entry.copy(smbWriteTime = null, smbChangeTime = null), Baseline.fromJson(older).entry)
     }
 }
