@@ -66,7 +66,8 @@ Java_dev_muntedcrocodile_filexplorer_fs_LocalDirectory_read(
         errno = 0; // Only errno tells a failure from the end.
         entry = readdir((DIR *)(intptr_t)handle);
     } while (entry != NULL && (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0));
-    jint code = entry == NULL ? errno : 0;
+    // readdir retries an interrupted read but can leave EINTR behind after the retry succeeds.
+    jint code = entry == NULL && errno != EINTR ? errno : 0;
     (*env)->SetIntArrayRegion(env, error, 0, 1, &code);
     return entry == NULL ? NULL : (*env)->NewStringUTF(env, entry->d_name);
 }
