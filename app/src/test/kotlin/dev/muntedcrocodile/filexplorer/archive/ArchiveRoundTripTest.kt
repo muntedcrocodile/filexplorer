@@ -157,39 +157,41 @@ class ArchiveRoundTripTest {
         checkExtracted(dest2)
     }
 
-    @Test fun encryptedZipRoundTrip() {
-        val archive = create(ArchiveFormat.ZIP, "e.zip", password = "s3cret")
-        // Names are visible without the password.
-        assertTrue(ArchiveFileSystem.info(archive).encrypted)
-        assertEquals(listOf("src"), ArchiveFileSystem.list(archiveRootOf(archive)).entries.map { it.name })
-        val a = Location.Archive(archive, "src/a.txt")
-        val missing = runCatching { ArchiveFileSystem.openInput(a).use { it.readBytes() } }.exceptionOrNull()
-        assertEquals(FsError.AUTH, (missing as FsException).error)
-        assertFalse(ArchiveErrors.passwordNeeded(missing)!!.wrongPassword)
+    @Test fun encryptedZipRoundTrip() = runBlocking {
+        ArchivePasswords.withTab("test") {
+            val archive = create(ArchiveFormat.ZIP, "e.zip", password = "s3cret")
+            // Names are visible without the password.
+            assertTrue(ArchiveFileSystem.info(archive).encrypted)
+            assertEquals(listOf("src"), ArchiveFileSystem.list(archiveRootOf(archive)).entries.map { it.name })
+            val a = Location.Archive(archive, "src/a.txt")
+            val missing = runCatching { ArchiveFileSystem.openInput(a).use { it.readBytes() } }.exceptionOrNull()
+            assertEquals(FsError.AUTH, (missing as FsException).error)
+            assertFalse(ArchiveErrors.passwordNeeded(missing)!!.wrongPassword)
 
-        ArchivePasswords.set(archive, "wrong".toCharArray())
-        val wrong = runCatching { ArchiveFileSystem.openInput(a).use { it.readBytes() } }.exceptionOrNull()
-        assertTrue(ArchiveErrors.passwordNeeded(wrong!!)!!.wrongPassword)
-        assertFalse(ArchiveFileSystem.checkPassword(archive, "wrong".toCharArray()))
-        assertTrue(ArchiveFileSystem.checkPassword(archive, "s3cret".toCharArray()))
+            ArchivePasswords.set(archive, "wrong".toCharArray())
+            val wrong = runCatching { ArchiveFileSystem.openInput(a).use { it.readBytes() } }.exceptionOrNull()
+            assertTrue(ArchiveErrors.passwordNeeded(wrong!!)!!.wrongPassword)
+            assertFalse(ArchiveFileSystem.checkPassword(archive, "wrong".toCharArray()))
+            assertTrue(ArchiveFileSystem.checkPassword(archive, "s3cret".toCharArray()))
 
-        ArchivePasswords.set(archive, "s3cret".toCharArray())
-        ArchiveFileSystem.invalidate(archive)
-        // Encrypted ZIP has only the 2-second DOS time.
-        checkListing(archive, timeSlack = 2000)
-        ArchivePasswords.forget(archive)
+            ArchivePasswords.set(archive, "s3cret".toCharArray())
+            ArchiveFileSystem.invalidate(archive)
+            // Encrypted ZIP has only the 2-second DOS time.
+            checkListing(archive, timeSlack = 2000)
+            ArchivePasswords.forget(archive)
 
-        // Extraction without a password fails clearly; with one it works.
-        val noPw = runCatching { extract(archive, root.resolve("enc0")) }.exceptionOrNull()
-        assertEquals(FsError.AUTH, (noPw as FsException).error)
-        val ctx = extract(archive, root.resolve("enc"), password = "s3cret")
-        assertTrue(ctx.results.toString(), ctx.results.all { it.outcome == ItemOutcome.DONE })
-        checkExtracted(root.resolve("enc"), timeSlack = 2000)
-        // A job whose password reference is gone (app restarted) fails with a clear message.
-        val lost = runCatching {
-            runBlocking { ExtractJob.run(ExtractJob.spec(archiveRootOf(archive), null, root.resolve("enc").loc(), "y", "missing-ref"), FakeJobContext()) }
-        }.exceptionOrNull()
-        assertTrue(lost!!.message!!.contains("restarted"))
+            // Extraction without a password fails clearly; with one it works.
+            val noPw = runCatching { extract(archive, root.resolve("enc0")) }.exceptionOrNull()
+            assertEquals(FsError.AUTH, (noPw as FsException).error)
+            val ctx = extract(archive, root.resolve("enc"), password = "s3cret")
+            assertTrue(ctx.results.toString(), ctx.results.all { it.outcome == ItemOutcome.DONE })
+            checkExtracted(root.resolve("enc"), timeSlack = 2000)
+            // A job whose password reference is gone (app restarted) fails with a clear message.
+            val lost = runCatching {
+                runBlocking { ExtractJob.run(ExtractJob.spec(archiveRootOf(archive), null, root.resolve("enc").loc(), "y", "missing-ref"), FakeJobContext()) }
+            }.exceptionOrNull()
+            assertTrue(lost!!.message!!.contains("restarted"))
+        }
     }
 
     @Test fun limitsAreEnforced() {

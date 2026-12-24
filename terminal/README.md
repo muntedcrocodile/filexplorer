@@ -18,7 +18,18 @@ Android views. Typing goes straight to the program; there is no command field.
 | `ShellProtocol`, `ZshIntegration`, `assets/filexplorer-terminal/zshrc` | `:terminal` | Directory sync, below. |
 | `ShellSession`, `TerminalRegistry`, `TerminalService`, `TerminalPane` | `:app`, package `dev.muntedcrocodile.filexplorer.terminal` | Process-level session ownership, foreground service, Compose entry point. |
 
-## Directory synchronisation
+## SSH sessions
+
+The app's [SSH transport](../app/src/main/kotlin/dev/muntedcrocodile/filexplorer/remote/SshShellTransport.kt)
+requests a remote PTY and starts a shell or a single startup command for a
+directory or tmux session. Subsequent directory changes are independent.
+The synchronized [ADR-0010 helper](../docs/adr/0010-use-an-explicit-ssh-helper-with-a-real-inner-pty.md)
+with an inner PTY remains outstanding.
+
+## Local directory synchronisation
+
+[ADR-0012](../docs/adr/0012-rebuild-the-application-layer.md) retains packaged
+zsh and uses standard hooks in unmodified upstream zsh.
 
 Directory changes never inject keystrokes. The app copies the shipped zshrc to
 `$ZDOTDIR/.zshrc` at launch. The two pipes use NUL-framed records (`ShellProtocol`).
@@ -51,7 +62,10 @@ Directory changes never inject keystrokes. The app copies the shipped zshrc to
 On Linux, `PtyHostTest` builds the production JNI bridge with the host C compiler
 and runs it in a bounded JVM. `ZshIntegrationAssetTest` runs the PTY protocol
 suite with `FX_HOST_ZSH` or an installed `/usr/bin/zsh`. For the packaged module
-selection, build host zsh 5.9.2 with the same static modules as shell-runtime.
+selection, build host zsh 5.9.2 with the same static modules as shell-runtime. The
+harness starts zsh with `-d` (NO_GLOBAL_RCS) so a distro zsh, like the packaged
+build, skips global startup files such as `/etc/zsh/zshrc`; the global `zshenv` is
+still read.
 
 ```bash
 python3 terminal/tools/zsh_sync_host_test.py --zsh /path/to/host/zsh
@@ -82,3 +96,9 @@ confirmed zsh startup and command execution, with no runaway process observed
 after exit or force-stop. It also exposed a duplicate prompt. The TD-7 APK
 still needs device checks for prompt layout, IME and restart behavior, directory
 sync, and guardian cleanup under Android procfs and process policies.
+
+The host harness exercises the shell protocol. Use the [v1 testing decisions](../docs/specifications/filexplorer-v1.md#testing-decisions)
+and [device testing rules](../AGENTS.md) to verify the Android
+PTY, keyboard and IME input, job control, resize, session lifetime and navigation
+while a foreground program runs. Record SSH results separately. Full application
+acceptance remains open.

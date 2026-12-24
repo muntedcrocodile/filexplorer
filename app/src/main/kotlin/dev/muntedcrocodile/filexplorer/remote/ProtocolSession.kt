@@ -52,6 +52,9 @@ interface ProtocolSession : Closeable {
     fun openInput(path: String, offset: Long): InputStream
     /** [append] = continue an existing file at its current end (resume). */
     fun openOutput(path: String, append: Boolean): OutputStream
+    /** Reopen an exclusively created empty stage without creating or truncating a replacement. */
+    fun openStage(expected: RemoteStat): OutputStream =
+        throw FsException(FsError.UNSUPPORTED, "Cannot verify a staging handle on this server")
     /** Exclusive staging only. WebDAV requires a fresh path and may leave a partial stage on failure. */
     fun writeWithReceipt(path: String, write: (OutputStream) -> Unit): String? {
         openOutput(path, append = false).use(write)
@@ -109,6 +112,13 @@ interface ProtocolSession : Closeable {
     fun replaceContents(path: String, write: (OutputStream) -> Unit): Boolean {
         openOutput(path, append = false).use(write)
         return false
+    }
+}
+
+internal fun RemoteStat.requireStage(expected: RemoteStat) {
+    if (type != EntryType.FILE || size != 0L || (links != null && links != 1L) ||
+        copy(accessed = null) != expected.copy(accessed = null)) {
+        throw FsException(FsError.EXISTS, "Staging file changed before writing " + expected.path)
     }
 }
 

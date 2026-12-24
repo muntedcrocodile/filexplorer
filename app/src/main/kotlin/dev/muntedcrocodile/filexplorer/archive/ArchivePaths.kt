@@ -1,6 +1,38 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.archive
 
+import android.icu.lang.UCharacter
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
+import java.text.Normalizer
+
+/** One spelling per component, including implicit parents. Identically spelled duplicate
+ * records keep their ordinals. A different wire spelling of the same ZIP name is ambiguous.
+ */
+internal class ArchiveNames(private val budget: ArchiveBudget) {
+    private data class Spelling(val decoded: String, val encoded: String?)
+    private val names = HashMap<String, Spelling>()
+
+    fun check(path: String, encodedName: String?) {
+        val parts = path.split('/')
+        val encoded = encodedName?.split('/')?.filter { it.isNotEmpty() && it != "." }
+        var parent = ""
+        for ((i, part) in parts.withIndex()) {
+            val key = childPath(parent, ArchivePaths.folded(part))
+            val wire = if (encoded?.size == parts.size) encoded[i] else encodedName
+            val spelling = Spelling(part, wire)
+            val previous = names[key]
+            if (previous == null) {
+                budget.metadata(192L + 2L * (key.length + part.length + (wire?.length ?: 0)))
+                names[key] = spelling
+            } else if (previous != spelling) {
+                throw FsException(FsError.INVALID, "Ambiguous archive name: " + path)
+            }
+            parent = key
+        }
+    }
+}
+
 /** Result of checking a member name stored in an archive. */
 sealed interface MemberPath {
     /** Safe relative path: "/"-separated, no empty, "." or ".." segments, no leading slash. */
@@ -13,6 +45,14 @@ sealed interface MemberPath {
 
 /** Path rules shared by browsing and extraction, so both treat the same members as unsafe. */
 object ArchivePaths {
+    /** Use the same conservative key on case-sensitive and case-insensitive destinations. */
+    internal fun folded(path: String): String {
+        val normalized = Normalizer.normalize(path, Normalizer.Form.NFC)
+        // Host unit tests use android.jar stubs. Expand multi-letter folds there too.
+        val key = UCharacter.foldCase(normalized, true) ?: normalized.lowercase().uppercase().lowercase()
+        return Normalizer.normalize(key, Normalizer.Form.NFC)
+    }
+
     fun normalize(raw: String): MemberPath {
         if (raw.contains('\u0000')) return MemberPath.Unsafe("name contains a NUL character")
         if (raw.startsWith("/")) {

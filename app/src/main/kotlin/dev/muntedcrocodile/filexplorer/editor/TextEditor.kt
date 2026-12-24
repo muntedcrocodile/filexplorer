@@ -119,8 +119,10 @@ internal class DraftTransition(private val freeze: (Boolean) -> Unit) {
 }
 
 /** Editing state for one open file. Everything here runs on the main thread; file work hops to IO. */
-private class EditSession(val context: Context, val location: Location, val editLimit: Long, val onReplaced: (Opened) -> Unit) {
-    val fs by lazy { FileSystems.of(location) }
+private class EditSession(
+    val context: Context, val location: Location, val editLimit: Long, val tabId: String?, val onReplaced: (Opened) -> Unit,
+) {
+    val fs by lazy { sourceFs(location, tabId) }
     val drafts = DraftStore.of(context)
     private val journal = SaveJournal.of(context)
     private val budget = EditBudget()
@@ -714,7 +716,8 @@ private class EditSession(val context: Context, val location: Location, val edit
 internal fun TextEditor(initial: Opened, editLimit: Long, onClose: () -> Unit, onReplaced: (Opened) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val session = remember(initial) { EditSession(context, initial.location, editLimit, onReplaced) }
+    val tabId = LocalArchiveTab.current
+    val session = remember(initial) { EditSession(context, initial.location, editLimit, tabId, onReplaced) }
     var menu by remember { mutableStateOf(false) }
     var goToLine by remember { mutableStateOf(false) }
     var encodingMenu by remember { mutableStateOf(false) }

@@ -32,8 +32,8 @@ object Integration {
         val mime = entry.mimeType ?: mimeOf(entry.name)
         when {
             looksLikeArchive(entry) -> openArchive(tabId, entry)
-            isMedia(mime) -> openExternally(context, entry)
-            else -> AppState.push(Overlay.Editor(entry.location))
+            isMedia(mime) -> openExternally(context, entry, tabId)
+            else -> AppState.push(Overlay.Editor(entry.location, tabId))
         }
     }
 
@@ -57,8 +57,9 @@ object Integration {
         cancelAdmission(tabId)
         admissions[tabId] = scope.launch {
             try {
-                val probe = fileIo {
-                    runCatching { dev.muntedcrocodile.filexplorer.archive.ArchiveStaging.needed(root) }
+                // In the tab's scope, so the consented copy is the one the tab's listing resolves.
+                val probe = inTab(tabId) {
+                    fileIo { runCatching { dev.muntedcrocodile.filexplorer.archive.ArchiveStaging.needed(root) } }
                 }
                 if (!Workspace.current(ticket) || AppState.dialog != null || AppState.overlays.isNotEmpty() ||
                     AppState.page != Page.EXPLORE) return@launch
@@ -77,17 +78,25 @@ object Integration {
     }
 
     /** Opens a file in another app via a temporary URI grant; remote/archive files are staged first (with consent when large). */
-    fun openExternally(context: Context, entry: Entry) {
+    fun openExternally(context: Context, entry: Entry, tabId: String?) {
         val app = context.applicationContext
         scope.launch {
-            report(withRemoteCancellation { dev.muntedcrocodile.filexplorer.editor.Opener.openExternally(app, entry.location, entry.mimeType ?: mimeOf(entry.name), consent) })
+            report(withRemoteCancellation {
+                inTab(tabId) { dev.muntedcrocodile.filexplorer.editor.Opener.openExternally(app, entry.location, entry.mimeType ?: mimeOf(entry.name), consent) }
+            })
         }
     }
 
-    fun share(context: Context, entries: List<Entry>) {
+    fun share(context: Context, entries: List<Entry>, tabId: String?) {
         val app = context.applicationContext
-        scope.launch { report(withRemoteCancellation { dev.muntedcrocodile.filexplorer.editor.Opener.share(app, entries.map { it.location }, consent) }) }
+        scope.launch {
+            report(withRemoteCancellation { inTab(tabId) { dev.muntedcrocodile.filexplorer.editor.Opener.share(app, entries.map { it.location }, consent) } })
+        }
     }
+
+    /** Archive members use the passwords and staged copies of the tab they were opened from. */
+    private suspend fun <T> inTab(tabId: String?, block: suspend () -> T): T =
+        if (tabId == null) block() else dev.muntedcrocodile.filexplorer.archive.ArchivePasswords.withTab(tabId, block)
 
     private val consent = dev.muntedcrocodile.filexplorer.editor.Opener.StageConsent { name, bytes -> Consent.ask(name, bytes) }
 

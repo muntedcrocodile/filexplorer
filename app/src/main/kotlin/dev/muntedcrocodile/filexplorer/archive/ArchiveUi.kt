@@ -23,6 +23,7 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -129,15 +130,18 @@ private fun messageOf(e: Throwable): String = (e as? FsException)?.userMessage ?
  * browsing. Call [onSubmitted] to retry the failed listing or open.
  */
 @Composable
-fun ArchivePasswordDialog(container: Location, wrongPassword: Boolean, onDismiss: () -> Unit, onSubmitted: () -> Unit) {
+fun ArchivePasswordDialog(
+    container: Location, wrongPassword: Boolean, onDismiss: () -> Unit,
+    tabId: String? = dev.muntedcrocodile.filexplorer.workspace.Workspace.state.value.active, onSubmitted: () -> Unit,
+) {
     var password by remember { mutableStateOf("") }
     FxDialog(
         title = "Password for ${container.name}",
         onDismiss = onDismiss,
         confirm = {
             Action("Open", enabled = password.isNotEmpty()) {
-                ArchivePasswords.set(container, password.toCharArray())
-                ArchiveFileSystem.invalidate(container)
+                password.toCharArray().usePassword { ArchivePasswords.set(container, it!!, tabId) }
+                password = ""
                 onSubmitted()
             }
         },
@@ -145,7 +149,35 @@ fun ArchivePasswordDialog(container: Location, wrongPassword: Boolean, onDismiss
     ) {
         if (wrongPassword) Error("That password is wrong. Try again.")
         Field(password, { password = it }, "Password", password = true)
-        Muted("Kept in memory until the app closes; never saved.")
+        Muted("Kept in memory for up to five minutes.")
+    }
+}
+
+/** Mount once alongside existing dialogs. Answers resume only the interrupted
+ * extraction identified by the prompt. No secret enters saved UI state.
+ */
+@Composable
+fun ArchiveJobPasswordHost() {
+    val waiting by ArchivePasswords.prompts.collectAsState()
+    val prompt = waiting.firstOrNull() ?: return
+    var password by remember(prompt) { mutableStateOf("") }
+    fun cancel() {
+        password = ""
+        prompt.cancel()
+    }
+    FxDialog(
+        title = "Resume extraction of " + prompt.container.name,
+        onDismiss = ::cancel,
+        confirm = {
+            Action("Resume", enabled = password.isNotEmpty()) {
+                prompt.submit(password.toCharArray())
+                password = ""
+            }
+        },
+        dismiss = { Action("Cancel extraction", onClick = ::cancel) },
+    ) {
+        if (prompt.wrong) Error("That password is wrong. Try again.")
+        Field(password, { password = it }, "Password", password = true)
     }
 }
 
@@ -171,10 +203,18 @@ fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, o
         copied = 0
         job = scope.launch {
             try {
-                withContext(Dispatchers.IO) { ArchiveStaging.stage(current) { c, _ -> copied = c } }
-                // Re-check the archive originally asked for: an inner archive may need its own copy next.
-                val next = withContext(Dispatchers.IO) { ArchiveStaging.needed(Location.Archive(request.container, "")) }
-                    ?.takeIf { it.container != current.container }
+                suspend fun copyAndCheck(): ArchiveStaging.Request? {
+                    ArchiveStaging.stage(current) { c, _ -> copied = c }
+                    // An inner archive may need its own copy next.
+                    return ArchiveStaging.needed(Location.Archive(request.container, ""))
+                        ?.takeIf { it.container != current.container }
+                }
+                val next = withContext(Dispatchers.IO) {
+                    val owner = request.owner
+                    if (owner != null && owner.startsWith("tab:")) {
+                        ArchivePasswords.withTab(owner.removePrefix("tab:")) { copyAndCheck() }
+                    } else copyAndCheck()
+                }
                 copying = false
                 if (next == null) onReady() else current = next
             } catch (e: CancellationException) {
@@ -197,7 +237,8 @@ fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, o
         Line("This archive can't be read where it is. FileXplorer needs to copy it into its own storage first.")
         Line("Size: ${current.sizeBytes?.let { formatBytes(it) } ?: "unknown"}")
         Muted("From: ${current.source}")
-        Muted("The copy is kept in the app cache and reused while the original is unchanged.")
+        Muted(if (current.ticket == null) "The copy is cached while the original is unchanged."
+            else "This storage cannot confirm changes. A new request will require a fresh copy.")
         if (copying) {
             val total = current.sizeBytes
             if (total != null && total > 0) {
@@ -232,7 +273,7 @@ fun ExtractDialog(
     var loading by remember { mutableStateOf(true) }
     var newDir by remember { mutableStateOf(true) }
     var dirName by remember { mutableStateOf(ArchiveFormat.baseName(container.name)) }
-    var password by remember { mutableStateOf(ArchivePasswords.get(container)?.let { String(it) } ?: "") }
+    var password by remember { mutableStateOf("") }
     var maxGiB by remember { mutableStateOf((ExtractJob.DEFAULT_MAX_BYTES shr 30).toString()) }
     var maxItems by remember { mutableStateOf(ExtractJob.DEFAULT_MAX_ENTRIES.toString()) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -258,7 +299,7 @@ fun ExtractDialog(
         error = null
         val gib = maxGiB.trim().toLongOrNull()
         val items = maxItems.trim().toIntOrNull()
-        if (gib == null || gib <= 0 || items == null || items <= 0) { error = "Limits must be positive whole numbers"; return }
+        if (gib == null || gib !in 1..(Long.MAX_VALUE shr 30) || items == null || items <= 0) { error = "Limits must be positive whole numbers"; return }
         if (newDir) {
             try { validateName(dirName.trim()) } catch (e: FsException) { error = e.userMessage; return }
         }
@@ -266,16 +307,18 @@ fun ExtractDialog(
         busy = true
         scope.launch {
             try {
-                val pw = password.takeIf { it.isNotEmpty() }?.toCharArray()
-                if (pw != null && staging == null) {
-                    val ok = withContext(Dispatchers.IO) { ArchiveFileSystem.checkPassword(archive, pw) }
-                    if (!ok) { error = "That password is wrong"; busy = false; return@launch }
+                val ref = password.takeIf { it.isNotEmpty() }?.toCharArray().usePassword { pw ->
+                    if (pw != null && staging == null) {
+                        val ok = withContext(Dispatchers.IO) { ArchiveFileSystem.checkPassword(archive, pw) }
+                        if (!ok) { error = "That password is wrong"; busy = false; return@launch }
+                    }
+                    pw?.let { ArchivePasswords.remember(it) }
                 }
-                val ref = pw?.let { ArchivePasswords.remember(it) }
+                password = ""
                 val spec = ExtractJob.spec(
                     archive = archive, members = members, destination = defaultDestination,
                     newDirectory = if (newDir) dirName.trim() else null, passwordRef = ref,
-                    maxBytes = gib shl 30, maxEntries = items, allowCopy = staging != null,
+                    maxBytes = gib shl 30, maxEntries = items, copyRequest = staging,
                 )
                 onStarted(ExtractJob.submit(archive, spec))
             } catch (e: Throwable) {
@@ -304,7 +347,7 @@ fun ExtractDialog(
                 Line("${info?.format?.label ?: ""} $what".trim())
                 info?.unsafeMembers?.takeIf { it > 0 }?.let { Muted("$it item(s) with unsafe names will be skipped.") }
                 staging?.let {
-                    Line("The archive will first be copied into app storage (${it.sizeBytes?.let(::formatBytes) ?: "size unknown"}).", Fx.warn)
+                    Line("${it.source} will first be copied into app storage (${it.sizeBytes?.let(::formatBytes) ?: "size unknown"}).", Fx.warn)
                 }
             }
         }
@@ -356,7 +399,9 @@ fun CreateArchiveDialog(sources: List<Location>, destinationDir: Location, onDis
         busy = true
         scope.launch {
             try {
-                val ref = if (encrypt) ArchivePasswords.remember(password.toCharArray()) else null
+                val ref = if (encrypt) password.toCharArray().usePassword { ArchivePasswords.remember(it!!) } else null
+                password = ""
+                confirm = ""
                 onStarted(CreateJob.submit(CreateJob.spec(sources, destinationDir, finalName, format, ref)))
             } catch (e: Throwable) {
                 if (e is CancellationException) throw e

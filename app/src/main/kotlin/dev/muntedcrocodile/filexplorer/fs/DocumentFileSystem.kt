@@ -163,21 +163,26 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
 
     override fun createDirectory(dir: Location, name: String) = create(dir, name, Document.MIME_TYPE_DIR)
 
-    override fun createFile(dir: Location, name: String): Location {
+    override fun createFile(dir: Location, name: String): Location = createFile(dir, name, null)
+
+    internal fun createFile(dir: Location, name: String, onCreated: ((Location.Document) -> Unit)?): Location {
         val ext = name.substringAfterLast('.', "").lowercase()
         val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
-        return create(dir, name, mime)
+        return create(dir, name, mime, onCreated)
     }
 
-    private fun create(dir: Location, name: String, mime: String): Location {
+    private fun create(dir: Location, name: String, mime: String, onCreated: ((Location.Document) -> Unit)? = null): Location {
         validateName(name)
         val before = list(dir)
         if (!before.complete) throw FsException(FsError.IO, "Incomplete document listing")
         if (before.entries.any { it.name == name }) throw FsException(FsError.EXISTS, "Already exists: $name")
-        return createChecked(dir, name, mime) { id -> before.entries.any { it.location == id } }
+        return createChecked(dir, name, mime, onCreated) { id -> before.entries.any { it.location == id } }
     }
 
-    internal fun createChecked(dir: Location, name: String, mime: String, occupied: (Location) -> Boolean): Location {
+    internal fun createChecked(
+        dir: Location, name: String, mime: String,
+        onCreated: ((Location.Document) -> Unit)? = null, occupied: (Location) -> Boolean,
+    ): Location {
         validateName(name)
         val d = doc(dir)
         val uri = guard(d) { DocumentsContract.createDocument(resolver, d.documentUri(), mime, name) }
@@ -186,6 +191,7 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
         if (created == d || occupied(created)) {
             throw FsException(FsError.IO, "Provider returned an existing document")
         }
+        onCreated?.invoke(created)
         verifyCreatedDocument(name, created.documentId) { stat(created) }
         parents[d.treeUri to created.documentId] = d.documentId
         return created
@@ -401,7 +407,7 @@ internal class DocumentTransfer(
                 val mime = if (folder) Document.MIME_TYPE_DIR else
                     MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
                         ?: "application/octet-stream"
-                backend.createChecked(dir, name, mime, index.ids::contains)
+                backend.createChecked(dir, name, mime, occupied = index.ids::contains)
             } else if (folder) backend.createDirectory(dir, name) else backend.createFile(dir, name)
             if (created == dir || backend.stat(created).name != name)
                 throw FsException(FsError.EXISTS, "Document name conflict: $name")

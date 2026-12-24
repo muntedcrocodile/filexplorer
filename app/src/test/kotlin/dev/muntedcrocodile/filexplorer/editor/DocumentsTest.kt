@@ -301,11 +301,11 @@ class DocumentsTest {
             try {
                 staging.stage(request) { _, _ -> fs.etag = "\"v2\"" }
                 org.junit.Assert.fail("Changed ETag")
-            } catch (e: FsException) { assertEquals(FsError.IO, e.error) }
+            } catch (e: FsException) { assertEquals(FsError.INVALID, e.error) }
             assertNotNull(staging.needed(remote))
             staging.stage(staging.needed(remote)!!)
             staging.init(root.resolve("staging").toFile())
-            assertEquals(fs.etag, staging.resolve(remote).identity.etag)
+            assertEquals(fs.etag, staging.resolve(remote).use { it.identity.etag })
             fs.etag = "\"v3\""
             assertNotNull(staging.needed(remote))
             assertThrows(FsException::class.java) { staging.resolve(remote) }

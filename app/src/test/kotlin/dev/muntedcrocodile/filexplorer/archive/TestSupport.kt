@@ -11,6 +11,8 @@ import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.PublicationVerifier
+import dev.muntedcrocodile.filexplorer.fs.SiblingPublisher
 import dev.muntedcrocodile.filexplorer.fs.joinPath
 import dev.muntedcrocodile.filexplorer.fs.parentPath
 import dev.muntedcrocodile.filexplorer.fs.validateName
@@ -63,6 +65,7 @@ object JavaIoFileSystem : FileSystem {
         Entry(
             location = location, name = location.name, type = type, size = a.size(),
             modified = a.lastModifiedTime().toMillis(), mode = mode,
+            inode = Files.getAttribute(path, "unix:ino", NF) as Long, device = Files.getAttribute(path, "unix:dev", NF) as Long,
             linkTarget = if (type == EntryType.SYMLINK) Files.readSymbolicLink(path).toString() else null,
             targetType = if (type == EntryType.SYMLINK) runCatching { if (Files.isDirectory(path)) EntryType.DIRECTORY else EntryType.FILE }.getOrNull() else null,
         )
@@ -71,7 +74,7 @@ object JavaIoFileSystem : FileSystem {
     override fun parent(location: Location) = parentPath((location as Location.Local).path)?.let { Location.Local(it) }
     override fun child(dir: Location, name: String) = Location.Local(joinPath((dir as Location.Local).path, name))
     override fun capabilities(location: Location) =
-        Capabilities(write = true, rename = true, chmod = true, symlink = true, hardlink = true, setModified = true)
+        Capabilities(write = true, rename = true, publishNoReplace = true, recoverableReplace = true, chmod = true, symlink = true, hardlink = true, setModified = true)
 
     override fun openInput(location: Location, offset: Long): InputStream = io(location) {
         Files.newInputStream(p(location)).also { it.skip(offset) }
@@ -84,6 +87,14 @@ object JavaIoFileSystem : FileSystem {
         validateName(name); val c = child(dir, name); io(c) { Files.createFile(p(c)) }; return c
     }
     override fun delete(location: Location) = io(location) { Files.delete(p(location)) }
+    private fun publisher(stage: Location) = SiblingPublisher(capabilities(stage), ::stat,
+        move = { entry, name -> rename(entry.location, name) }, remove = { delete(it.location) }, open = { openInput(it) })
+    override fun publishNoReplace(staged: Location, newName: String) = publisher(staged).publish(staged, newName)
+    override fun replaceRecoverably(
+        staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
+        verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?,
+        beforeRollback: (() -> Unit)?, onCommitted: ((Entry) -> Unit)?,
+    ) = publisher(staged).replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, beforeRollback, onCommitted)
     override fun rename(location: Location, newName: String): Location {
         validateName(newName)
         val target = child(parent(location)!!, newName)
@@ -147,6 +158,8 @@ object TestEnv {
             FileSystems.register(JavaIoFileSystem)
             FileSystems.register(FakeProviderFileSystem)
             FileSystems.register(ArchiveFileSystem)
+            // No JobQueue runs here. Password prompts pause and resume nothing.
+            ArchivePasswords.jobControl = ArchivePasswords.JobControl({}, {})
         }
         ArchiveStaging.init(root.resolve("staging").toFile())
         return root

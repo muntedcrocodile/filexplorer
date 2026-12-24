@@ -4,6 +4,7 @@ package dev.muntedcrocodile.filexplorer.workspace
 import android.content.Context
 import android.os.Environment
 import android.util.Log
+import dev.muntedcrocodile.filexplorer.archive.ArchivePasswords
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsException
@@ -338,7 +339,7 @@ open class WorkspaceStore internal constructor(
         _dirs.value = dirs.value + (tabId to (previous?.copy(loading = true, error = null) ?: DirState(location)))
         val load = scope.launch(start = CoroutineStart.LAZY) {
             val result = try {
-                val listing = withRemoteCancellation { list(tabId, location) }
+                val listing = withRemoteCancellation { ArchivePasswords.withTab(tabId) { list(tabId, location) } }
                 DirState(location, false, listing.entries, listing.totalBlocks, listing.complete, listing.note, null, System.currentTimeMillis())
             } catch (e: FsException) {
                 DirState(location, false, error = e, loadedAt = System.currentTimeMillis())

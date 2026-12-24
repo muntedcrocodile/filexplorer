@@ -169,8 +169,6 @@ class SmbSession private constructor(
 
     private fun isDir(attrs: Long) = attrs and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value != 0L
 
-    private fun millis(t: FileTime?): Long? = t?.takeIf { it.windowsTimeStamp > 0 }?.toEpochMillis()
-
     override fun list(path: String): List<RemoteStat> = run(path) {
         share.list(smbPath(path)).filter { it.fileName != "." && it.fileName != ".." }.map {
             validateSmbName(it.fileName)
@@ -189,33 +187,20 @@ class SmbSession private constructor(
         val info = share.open(smbPath(path), EnumSet.of(AccessMask.FILE_READ_ATTRIBUTES), null,
             SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN, EnumSet.of(SMB2CreateOptions.FILE_OPEN_REPARSE_POINT))
             .use { it.fileInformation }
-        observation(path, info)
-    }
-
-    private fun observation(path: String, info: FileAllInformation): RemoteStat {
-        val dir = info.standardInformation.isDirectory
-        return RemoteStat(
-            path = path, name = if (path == "/") "/" else RemotePaths.name(path),
-            type = smbType(info.basicInformation.fileAttributes, dir),
-            inode = smbIndex(info.internalInformation.indexNumber),
-            size = if (dir) null else info.standardInformation.endOfFile,
-            smbWriteTime = info.basicInformation.lastWriteTime?.windowsTimeStamp,
-            smbChangeTime = info.basicInformation.changeTime?.windowsTimeStamp,
-            modified = millis(info.basicInformation.lastWriteTime), accessed = millis(info.basicInformation.lastAccessTime),
-            changed = millis(info.basicInformation.changeTime), links = info.standardInformation.numberOfLinks,
-        )
+        smbObservation(path, info)
     }
 
     private fun openFile(path: String, access: Set<AccessMask>, disposition: SMB2CreateDisposition): SmbFile =
         share.openFile(smbPath(path), access, null, SMB2ShareAccess.ALL, disposition,
             EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE, SMB2CreateOptions.FILE_OPEN_REPARSE_POINT))
 
-    private fun regularFile(path: String, writing: Boolean, create: Boolean): Pair<SmbFile, Long> {
+    private fun regularFile(path: String, writing: Boolean, create: Boolean, stage: RemoteStat? = null): Pair<SmbFile, Long> {
         val before = try { stat(path) } catch (e: FsException) {
             if (!create || e.error != FsError.NOT_FOUND) throw e
             null
         }
         if (before != null) requireSmbRegular(before.type)
+        if (stage != null) before!!.requireStage(stage)
         val access = EnumSet.of(AccessMask.GENERIC_READ)
         if (writing) access.add(AccessMask.GENERIC_WRITE)
         val file = openFile(path, access, if (before == null) SMB2CreateDisposition.FILE_CREATE else SMB2CreateDisposition.FILE_OPEN)
@@ -223,6 +208,8 @@ class SmbSession private constructor(
             val info = file.fileInformation
             requireSmbRegular(smbType(info.basicInformation.fileAttributes, info.standardInformation.isDirectory))
             val size = info.standardInformation.endOfFile
+            // The handle's observation carries the file index and raw FILETIMEs that stat reports.
+            if (stage != null) requireSmbStage(path, info, stage)
             if (before != null && (before.size != size || before.modified != millis(info.basicInformation.lastWriteTime) ||
                     before.changed != millis(info.basicInformation.changeTime) ||
                     before.smbWriteTime != info.basicInformation.lastWriteTime?.windowsTimeStamp ||
@@ -259,6 +246,11 @@ class SmbSession private constructor(
         smbOutput(path, if (append) size else 0L, CHUNK, f::write, f::flush, f::close)
     }
 
+    override fun openStage(expected: RemoteStat): OutputStream = run(expected.path) {
+        val (file) = regularFile(expected.path, writing = true, create = false, stage = expected)
+        smbOutput(expected.path, 0L, CHUNK, file::write, file::flush, file::close)
+    }
+
     override fun mkdir(path: String) = run(path) {
         share.mkdir(smbPath(path))
     }
@@ -276,7 +268,7 @@ class SmbSession private constructor(
                 val sharing = if (expected == null) SMB2ShareAccess.ALL else EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ)
                 share.open(smbPath(path), access, null, sharing, SMB2CreateDisposition.FILE_OPEN, options)
             },
-            type = { handle -> checkedSmbDeleteType(expected, observation(path, handle.fileInformation)) },
+            type = { handle -> checkedSmbDeleteType(expected, smbObservation(path, handle.fileInformation)) },
             markDeleted = { it.deleteOnClose() },
         )
     }
@@ -307,7 +299,7 @@ class SmbSession private constructor(
             open = { access, sharing, options ->
                 share.openFile(smbPath(path), access, null, sharing, SMB2CreateDisposition.FILE_OPEN, options)
             },
-            stat = { observation(path, it.fileInformation) },
+            stat = { smbObservation(path, it.fileInformation) },
             markDeleted = { it.deleteOnClose() },
         )
     }
@@ -389,6 +381,27 @@ internal fun validateSmbName(name: String) {
 }
 
 private fun smbIndex(value: Long) = value.takeUnless { it == 0L || it == -1L }
+
+private fun millis(t: FileTime?): Long? = t?.takeIf { it.windowsTimeStamp > 0 }?.toEpochMillis()
+
+/** What stat reports for an open handle, including the file index and raw FILETIMEs. */
+internal fun smbObservation(path: String, info: FileAllInformation): RemoteStat {
+    val dir = info.standardInformation.isDirectory
+    return RemoteStat(
+        path = path, name = if (path == "/") "/" else RemotePaths.name(path),
+        type = smbType(info.basicInformation.fileAttributes, dir),
+        inode = smbIndex(info.internalInformation.indexNumber),
+        size = if (dir) null else info.standardInformation.endOfFile,
+        smbWriteTime = info.basicInformation.lastWriteTime?.windowsTimeStamp,
+        smbChangeTime = info.basicInformation.changeTime?.windowsTimeStamp,
+        modified = millis(info.basicInformation.lastWriteTime), accessed = millis(info.basicInformation.lastAccessTime),
+        changed = millis(info.basicInformation.changeTime), links = info.standardInformation.numberOfLinks,
+    )
+}
+
+/** The opened stage handle must still be the empty stage recorded by [RemoteFileSystem.stageIdentity]. */
+internal fun requireSmbStage(path: String, info: FileAllInformation, stage: RemoteStat) =
+    smbObservation(path, info).requireStage(stage)
 
 /** Compare the observation with the opened handle before setting delete disposition.
  * Access time can change from the job's own reads. */

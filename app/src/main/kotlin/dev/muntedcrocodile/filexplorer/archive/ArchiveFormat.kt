@@ -6,7 +6,9 @@ import dev.muntedcrocodile.filexplorer.fs.FsException
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
 import org.apache.commons.compress.compressors.xz.XZCompressorInputStream
+import org.apache.commons.compress.utils.InputStreamStatistics
 import java.io.File
+import java.io.FilterInputStream
 import java.io.InputStream
 
 enum class ArchiveFormat(val label: String, val extension: String, val canCreate: Boolean) {
@@ -49,16 +51,18 @@ enum class ArchiveFormat(val label: String, val extension: String, val canCreate
          * Detects the format from the first bytes of [file], falling back to the name for
          * formats without a reliable signature. Throws UNSUPPORTED for anything else.
          */
-        fun detect(file: File, name: String): ArchiveFormat {
+        fun detect(file: File, name: String): ArchiveFormat = detect(file, name, ArchiveBudget())
+
+        internal fun detect(file: File, name: String, budget: ArchiveBudget): ArchiveFormat {
             val head = ByteArray(512)
             val n = file.inputStream().use { readFully(it, head) }
             fun at(offset: Int, vararg bytes: Int) = n >= offset + bytes.size && bytes.indices.all { head[offset + it].toInt() and 0xff == bytes[it] }
             when {
                 at(0, 0x50, 0x4b, 0x03, 0x04) || at(0, 0x50, 0x4b, 0x05, 0x06) || at(0, 0x50, 0x4b, 0x07, 0x08) -> return ZIP
                 at(0, 0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c) -> return SEVEN_Z
-                at(0, 0x1f, 0x8b) -> return requireTar(file, TAR_GZ, name)
-                at(0, 0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00) -> return requireTar(file, TAR_XZ, name)
-                at(0, 0x42, 0x5a, 0x68) -> return requireTar(file, TAR_BZ2, name)
+                at(0, 0x1f, 0x8b) -> return requireTar(file, TAR_GZ, name, budget)
+                at(0, 0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00) -> return requireTar(file, TAR_XZ, name, budget)
+                at(0, 0x42, 0x5a, 0x68) -> return requireTar(file, TAR_BZ2, name, budget)
                 n == 512 && looksLikeTar(head) -> return TAR
             }
             // A PK signature can follow a self-extractor stub; trust the name only for ZIP.
@@ -67,10 +71,14 @@ enum class ArchiveFormat(val label: String, val extension: String, val canCreate
             throw FsException(FsError.UNSUPPORTED, "Not a supported archive (ZIP, 7z, TAR, TAR.GZ, TAR.XZ)")
         }
 
-        private fun requireTar(file: File, format: ArchiveFormat, name: String): ArchiveFormat {
+        private fun requireTar(file: File, format: ArchiveFormat, name: String, budget: ArchiveBudget): ArchiveFormat {
             val head = ByteArray(512)
             val n = try {
-                decompressor(format, file.inputStream()).use { readFully(it, head) }
+                file.inputStream().use { raw ->
+                    budget.decode { decompressor(format, raw, budget).use { readFully(it, head) } }
+                }
+            } catch (e: FsException) {
+                throw e
             } catch (e: Exception) {
                 throw FsException(FsError.IO, "The compressed data is damaged: ${e.message}", e)
             }
@@ -79,12 +87,33 @@ enum class ArchiveFormat(val label: String, val extension: String, val canCreate
         }
 
         /** Wraps a raw container stream with the decompressor a TAR variant needs. */
-        fun decompressor(format: ArchiveFormat, raw: InputStream): InputStream = when (format) {
+        internal fun decompressor(format: ArchiveFormat, raw: InputStream, budget: ArchiveBudget): InputStream = when (format) {
             TAR -> raw
-            TAR_GZ -> GzipCompressorInputStream(raw.buffered(), true)
-            TAR_XZ -> XZCompressorInputStream(raw.buffered(), true, DECODER_MEMORY_KIB)
-            TAR_BZ2 -> BZip2CompressorInputStream(raw.buffered(), true)
+            TAR_GZ -> gzip(raw)
+            TAR_XZ -> XZCompressorInputStream(budget.compressed(raw), true, DECODER_MEMORY_KIB)
+            TAR_BZ2 -> BZip2CompressorInputStream(budget.compressed(raw), true)
             else -> throw IllegalArgumentException("Not a TAR variant")
+        }
+
+        /** GZIP names/comments are zero terminated. Bound the bytes the decoder can consume
+         * without returning data, including its constructor and concatenated member headers.
+         */
+        private fun gzip(raw: InputStream): InputStream {
+            val source = object : FilterInputStream(raw) {
+                var consumed = 0
+                private fun count(n: Int) {
+                    if (n > 0) consumed += n
+                    if (consumed > 1 shl 20) throw FsException(FsError.INVALID, "GZIP header or padding exceeds the limit")
+                }
+                override fun read(): Int = super.read().also { if (it >= 0) count(1) }
+                override fun read(b: ByteArray, off: Int, len: Int): Int = super.read(b, off, len).also(::count)
+            }
+            val decoded = GzipCompressorInputStream(source.buffered(), true)
+            return object : FilterInputStream(decoded), InputStreamStatistics by decoded {
+                override fun read(): Int = super.read().also { source.consumed = 0 }
+                override fun read(b: ByteArray, off: Int, len: Int): Int =
+                    super.read(b, off, len).also { source.consumed = 0 }
+            }
         }
 
         /** A TAR header has "ustar" at 257 or at least a valid header checksum. */

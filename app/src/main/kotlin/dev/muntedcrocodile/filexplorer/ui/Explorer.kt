@@ -486,7 +486,7 @@ private fun SelectionBar(tabId: String, items: List<Entry>, dir: Location, conta
                 if (items.size == 1) item("Create symbolic link to this…") { AppState.dialog = DialogRequest.Link(items[0], false, tabId) }()
                 if (items.size == 1 && !items[0].isDirectory) item("Create hard link to this…") { AppState.dialog = DialogRequest.Link(items[0], true, tabId) }()
                 item("Compress…") { AppState.dialog = DialogRequest.Compress(items, dir, tabId); AppState.clearSelection(tabId) }()
-                item("Share…") { Integration.share(context, items) }()
+                item("Share…") { Integration.share(context, items, tabId) }()
                 item("Select all", selectAll)()
             }
         }

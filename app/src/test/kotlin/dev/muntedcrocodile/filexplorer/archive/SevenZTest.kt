@@ -93,41 +93,43 @@ class SevenZTest {
         assertEquals(mtime, Files.getLastModifiedTime(root.resolve("o/docs/readme.txt")).toMillis())
     }
 
-    @Test fun readsEncrypted7z() {
-        val archive = make("secret.7z", "pw-7z")
-        val rootLoc = archiveRootOf(archive)
-        val readme = Location.Archive(archive, "docs/readme.txt")
-        // Depending on whether names are encrypted, the listing or the content needs the password.
-        val first = runCatching {
-            ArchiveFileSystem.list(rootLoc)
-            ArchiveFileSystem.openInput(readme).use { it.readBytes() }
-        }.exceptionOrNull()
-        assertEquals(FsError.AUTH, (first as FsException).error)
-        assertFalse(ArchiveErrors.passwordNeeded(first)!!.wrongPassword)
+    @Test fun readsEncrypted7z() = runBlocking {
+        ArchivePasswords.withTab("test") {
+            val archive = make("secret.7z", "pw-7z")
+            val rootLoc = archiveRootOf(archive)
+            val readme = Location.Archive(archive, "docs/readme.txt")
+            // Depending on whether names are encrypted, the listing or the content needs the password.
+            val first = runCatching {
+                ArchiveFileSystem.list(rootLoc)
+                ArchiveFileSystem.openInput(readme).use { it.readBytes() }
+            }.exceptionOrNull()
+            assertEquals(FsError.AUTH, (first as FsException).error)
+            assertFalse(ArchiveErrors.passwordNeeded(first)!!.wrongPassword)
 
-        ArchivePasswords.set(archive, "nope".toCharArray())
-        ArchiveFileSystem.invalidate(archive)
-        val wrong = runCatching {
-            ArchiveFileSystem.list(rootLoc)
-            ArchiveFileSystem.openInput(readme).use { it.readBytes() }
-        }.exceptionOrNull()
-        assertNotNull(wrong)
-        assertTrue(wrong.toString(), ArchiveErrors.passwordNeeded(wrong!!)!!.wrongPassword)
-        assertFalse(ArchiveFileSystem.checkPassword(archive, "nope".toCharArray()))
-        assertTrue(ArchiveFileSystem.checkPassword(archive, "pw-7z".toCharArray()))
+            ArchivePasswords.set(archive, "nope".toCharArray())
+            ArchiveFileSystem.invalidate(archive)
+            val wrong = runCatching {
+                ArchiveFileSystem.list(rootLoc)
+                ArchiveFileSystem.openInput(readme).use { it.readBytes() }
+            }.exceptionOrNull()
+            assertNotNull(wrong)
+            assertTrue(wrong.toString(), ArchiveErrors.passwordNeeded(wrong!!)!!.wrongPassword)
+            assertFalse(ArchiveFileSystem.checkPassword(archive, "nope".toCharArray()))
+            assertTrue(ArchiveFileSystem.checkPassword(archive, "pw-7z".toCharArray()))
 
-        ArchivePasswords.set(archive, "pw-7z".toCharArray())
-        ArchiveFileSystem.invalidate(archive)
-        assertEquals(setOf("docs", "loose"), ArchiveFileSystem.list(rootLoc).entries.map { it.name }.toSet())
-        assertTrue(ArchiveFileSystem.info(archive).encrypted)
-        assertEquals("seven", ArchiveFileSystem.openInput(readme).use { String(it.readBytes()) })
-        ArchivePasswords.forget(archive)
-        ArchiveFileSystem.invalidate(archive)
+            ArchivePasswords.set(archive, "pw-7z".toCharArray())
+            ArchiveFileSystem.invalidate(archive)
+            assertEquals(setOf("docs", "loose"), ArchiveFileSystem.list(rootLoc).entries.map { it.name }.toSet())
+            assertTrue(ArchiveFileSystem.info(archive).encrypted)
+            assertEquals("seven", ArchiveFileSystem.openInput(readme).use { String(it.readBytes()) })
+            ArchivePasswords.forget(archive)
+            ArchiveFileSystem.invalidate(archive)
 
-        val ctx = FakeJobContext()
-        val ref = ArchivePasswords.remember("pw-7z".toCharArray())
-        val spec = ExtractJob.spec(rootLoc, listOf("docs/readme.txt"), Files.createDirectories(root.resolve("e")).loc(), null, ref)
-        runBlocking { try { ExtractJob.run(spec, ctx) } finally { ExtractJob.onTerminal(spec) } }
-        assertEquals("seven", Files.readString(root.resolve("e/readme.txt")))
+            val ctx = FakeJobContext()
+            val ref = ArchivePasswords.remember("pw-7z".toCharArray())
+            val spec = ExtractJob.spec(rootLoc, listOf("docs/readme.txt"), Files.createDirectories(root.resolve("e")).loc(), null, ref)
+            try { ExtractJob.run(spec, ctx) } finally { ExtractJob.onTerminal(spec) }
+            assertEquals("seven", Files.readString(root.resolve("e/readme.txt")))
+        }
     }
 }

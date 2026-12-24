@@ -12,13 +12,14 @@ smbj = "0.15.0"
 bouncycastle = "1.86"
 okhttp = "5.5.1"
 commons-compress = "1.28.0"
-zip4j = "2.11.6"
+zip4j = "2.12.0"
 xz = "1.12"
 re2j = "1.8"
 sora-editor = "0.23.6"
 org-json = "20250517"
 
 [libraries]
+androidx-test-runner = { module = "androidx.test:runner", version = "1.7.0" }
 kotlin-stdlib = { module = "org.jetbrains.kotlin:kotlin-stdlib", version.ref = "kotlin" }
 coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
 coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
