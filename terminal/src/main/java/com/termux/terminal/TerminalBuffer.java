@@ -61,8 +61,18 @@ public final class TerminalBuffer {
         final StringBuilder builder = new StringBuilder();
         final int columns = mColumns;
 
-        if (selY1 < -getActiveTranscriptRows()) selY1 = -getActiveTranscriptRows();
-        if (selY2 >= mScreenRows) selY2 = mScreenRows - 1;
+        // FileXplorer: the range may be older than the current size and rows. Columns outside the buffer are empty. When
+        // the first or last row is outside it, so is that row's column, and the nearest remaining row is taken whole.
+        if (selY1 < -getActiveTranscriptRows()) {
+            selY1 = -getActiveTranscriptRows();
+            selX1 = 0;
+        }
+        if (selY2 >= mScreenRows) {
+            selY2 = mScreenRows - 1;
+            selX2 = columns - 1;
+        }
+        selX1 = Math.max(0, Math.min(selX1, columns));
+        selX2 = Math.max(-1, Math.min(selX2, columns - 1));
 
         for (int row = selY1; row <= selY2; row++) {
             int x1 = (row == selY1) ? selX1 : 0;
@@ -76,7 +86,7 @@ public final class TerminalBuffer {
             TerminalRow lineObject = mLines[externalToInternalRow(row)];
             int x1Index = lineObject.findStartOfColumn(x1);
             int x2Index = (x2 < mColumns) ? lineObject.findStartOfColumn(x2) : lineObject.getSpaceUsed();
-            if (x2Index == x1Index) {
+            if (x2Index == x1Index && x1 < x2) { // FileXplorer: unless the range is empty
                 // Selected the start of a wide character.
                 x2Index = lineObject.findStartOfColumn(x2 + 1);
             }

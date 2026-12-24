@@ -24,6 +24,9 @@ https://github.com/termux/termux-app/tree/6e2689f55295fa444be8ac8592c527c2c5ef32
 - `WcWidth.java` identifies the jquast/wcwidth Unicode tables at
   `b29897e5a1b403a0e36f7fc991614981cbc42475` (2020-07-14). Retain its attribution
   and bundled MIT/Markus Kuhn permission notices.
+- `TerminalBuffer` is one more exception to the byte-identical files above. Its
+  `getSelectedText` accepts any range, because a selection can be older than the
+  screen's size and rows. Both changes are marked `FileXplorer` in the source.
 
 The verbatim upstream declaration in `terminal-notices/termux-LICENSE.txt`
 uses paths relative to the Termux repository at the revision above. The same

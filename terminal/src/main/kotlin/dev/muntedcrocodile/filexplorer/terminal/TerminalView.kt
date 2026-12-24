@@ -87,8 +87,11 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     private var selecting = false
     private var selAnchorX = 0; private var selAnchorY = 0
     private var selX = 0; private var selY = 0
-    private var hasSelection = false
+    /** The screen those coordinates were taken from. On any other screen they would point at other text. */
+    private var selectionScreen: SelectionScreen? = null
+    private val hasSelection get() = selectionScreen?.isCurrent(emulator) == true
     private var draggingSelection = false
+    private var dragCancelled = false
     private var actionMode: ActionMode? = null
 
     private var inputConnection: TerminalInputConnection? = null
@@ -156,7 +159,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         session?.removeListener(listener)
         stopFling()
         resetInput(false)
-        actionMode?.finish()
+        clearSelection()
         super.onDetachedFromWindow()
     }
 
@@ -191,6 +194,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
 
     private fun onScreenUpdated() {
         val emu = emulator ?: return
+        if (selectionScreen != null && !hasSelection) clearSelection()
         val scrolled = emu.scrollCounter
         emu.clearScrollCounter()
         if (topRow != 0 || hasSelection) {
@@ -279,6 +283,9 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         if (emulator == null) return super.onTouchEvent(event)
         scale.onTouchEvent(event)
         if (scale.isInProgress) return true
+        // The rest of a cancelled selection drag must not scroll, tap or send keys.
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) dragCancelled = false
+        if (dragCancelled) return true
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 draggingSelection = hasSelection && grabSelectionEnd(event.x, event.y)
@@ -370,7 +377,8 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         if (cellBlank(emu, col, row)) { start = col; end = col }
         selAnchorX = start; selAnchorY = row
         selX = end; selY = row
-        hasSelection = true
+        selectionScreen = SelectionScreen(emu)
+        emu.clearScrollCounter() // rows that scrolled while no view was looking
         selecting = true
         parent?.requestDisallowInterceptTouchEvent(true)
         invalidate()
@@ -413,8 +421,9 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     }
 
     fun clearSelection() {
-        val had = hasSelection
-        hasSelection = false
+        val had = selectionScreen != null
+        selectionScreen = null
+        if (selecting || draggingSelection) dragCancelled = true
         selecting = false
         draggingSelection = false
         actionMode?.finish()
