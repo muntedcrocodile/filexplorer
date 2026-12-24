@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -45,6 +46,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -83,13 +85,20 @@ fun OverlayHeader(title: String, onClose: () -> Unit, actions: @Composable () ->
 
 // ---------------------------------------------------------------- Search
 
-private fun parseSize(text: String): Long? {
-    val t = text.trim().lowercase().replace(" ", "")
-    if (t.isEmpty()) return null
-    val units = listOf("kib" to 1024L, "mib" to 1024L * 1024, "gib" to 1024L * 1024 * 1024, "kb" to 1000L, "mb" to 1_000_000L, "gb" to 1_000_000_000L, "k" to 1000L, "m" to 1_000_000L, "g" to 1_000_000_000L, "b" to 1L)
-    for ((u, m) in units) if (t.endsWith(u)) return t.removeSuffix(u).toDoubleOrNull()?.let { (it * m).toLong() }
-    return t.toLongOrNull()
+/** Bytes for text such as "500 kB", "1.5 GiB" or "2048", or null when it is empty or cannot be read. */
+internal fun parseSize(text: String): Long? {
+    val (number, unit) = sizeText.matchEntire(text.trim().lowercase())?.destructured ?: return null
+    if (unit.isEmpty()) return number.toLongOrNull()
+    return (number.toDouble() * sizeUnits.getValue(unit)).toLong()
 }
+
+private val sizeUnits = mapOf("b" to 1L, "k" to 1000L, "kb" to 1000L, "kib" to 1024L, "m" to 1_000_000L, "mb" to 1_000_000L,
+    "mib" to 1024L * 1024, "g" to 1_000_000_000L, "gb" to 1_000_000_000L, "gib" to 1024L * 1024 * 1024)
+private val sizeText = Regex("""([0-9]+(?:\.[0-9]+)?) *([kmg]i?b|[bkmg])?""")
+
+/** Why a size field cannot be used, or null. An empty one is no limit. */
+internal fun sizeProblem(text: String): String? =
+    if (text.isBlank() || parseSize(text) != null) null else "Use a size such as 500 kB, 10 MB or 4 GiB"
 
 /** What the user typed into the search form. */
 internal data class SearchForm(
@@ -103,6 +112,9 @@ internal data class SearchForm(
     val content: String = "",
     val hidden: Boolean = true,
 ) {
+    /** False while a size cannot be read: searching without that limit would look as if it had matched. */
+    val valid get() = sizeProblem(minSize) == null && sizeProblem(maxSize) == null
+
     fun query(root: Location, now: Long) = SearchQuery(root, pattern, mode, caseSensitive, type, parseSize(minSize), parseSize(maxSize),
         days.toIntOrNull()?.let { now - it * 86_400_000L }, null, hidden, content = content.ifEmpty { null })
 }
@@ -296,6 +308,17 @@ private fun UnsearchedPlaces(session: SearchSession, onClose: () -> Unit) {
         confirmButton = { TextButton(onClose) { Text("Close") } })
 }
 
+@Composable
+private fun SizeField(label: String, text: String, options: KeyboardOptions, actions: KeyboardActions, modifier: Modifier, onChange: (String) -> Unit) {
+    val problem = sizeProblem(text)
+    OutlinedTextField(text, onChange, singleLine = true, label = { Text(label) }, isError = problem != null,
+        supportingText = problem?.let { { Text(it, fontSize = 10.sp) } },
+        keyboardOptions = options, keyboardActions = actions, modifier = modifier)
+}
+
+/** Over two thousand years, and far from overflowing the time it is subtracted from. */
+private const val MAX_DAY_DIGITS = 6
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SearchScreen(route: Overlay.Search, onClose: () -> Unit) {
@@ -315,15 +338,20 @@ fun SearchScreen(route: Overlay.Search, onClose: () -> Unit) {
     var showPlaces by remember { mutableStateOf(false) }
     val remote = root is Location.Remote || root is Location.Document
 
+    val form = SearchForm(pattern, mode, caseSensitive, type, minSize, maxSize, days, content, hidden)
     fun start() {
-        val form = SearchForm(pattern, mode, caseSensitive, type, minSize, maxSize, days, content, hidden)
+        if (!form.valid) return
         session.start(form.query(root, System.currentTimeMillis()), ws.defaults, form)
     }
+
+    val searchKey = KeyboardOptions(imeAction = ImeAction.Search)
+    // The keyboard goes too, because it covers the results. With a size that cannot be read, only the keyboard goes.
+    val searchOnKey = KeyboardActions(onSearch = { defaultKeyboardAction(ImeAction.Done); start() })
 
     Column(Modifier.fillMaxSize().background(Fx.bg)) {
         OverlayHeader("Search", onClose) {
             if (session.running) BarButton("Stop", Fx.danger, onClick = session::stop)
-            else BarButton("Search", onClick = ::start)
+            else BarButton("Search", enabled = form.valid, onClick = ::start)
         }
         // Progress names long paths and must not push the results around. What ended the search is shown whole.
         session.status?.let {
@@ -345,22 +373,24 @@ fun SearchScreen(route: Overlay.Search, onClose: () -> Unit) {
             item(key = "form") {
                 Column(Modifier.padding(horizontal = 8.dp)) {
                     Text("In ${root.display} (recursive; links and archives are not followed)", color = Fx.muted, fontSize = 10.sp)
-                    OutlinedTextField(pattern, { pattern = it }, singleLine = true, label = { Text("Name") }, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(pattern, { pattern = it }, singleLine = true, label = { Text("Name") }, modifier = Modifier.fillMaxWidth(),
+                        keyboardOptions = searchKey, keyboardActions = searchOnKey)
                     FlowRow(verticalArrangement = Arrangement.Center) {
                         MatchMode.entries.forEach { m -> Row(verticalAlignment = Alignment.CenterVertically) { RadioButton(mode == m, { mode = m }); Text(m.label, fontSize = 11.sp) } }
                         Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(caseSensitive, { caseSensitive = it }); Text("Match case", fontSize = 11.sp) }
                     }
                     FlowRow {
                         TypeFilter.entries.forEach { t -> Row(verticalAlignment = Alignment.CenterVertically) { RadioButton(type == t, { type = t }); Text(t.label, fontSize = 11.sp) } }
-                        Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(hidden, { hidden = it }); Text("Hidden", fontSize = 11.sp) }
+                        Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(hidden, { hidden = it }); Text("Include hidden", fontSize = 11.sp) }
                     }
                     Row {
-                        OutlinedTextField(minSize, { minSize = it }, singleLine = true, label = { Text("Min size") }, modifier = Modifier.weight(1f))
-                        OutlinedTextField(maxSize, { maxSize = it }, singleLine = true, label = { Text("Max size") }, modifier = Modifier.weight(1f))
+                        SizeField("Min size", minSize, searchKey, searchOnKey, Modifier.weight(1f)) { minSize = it }
+                        SizeField("Max size", maxSize, searchKey, searchOnKey, Modifier.weight(1f)) { maxSize = it }
                     }
-                    OutlinedTextField(days, { days = it.filter(Char::isDigit) }, singleLine = true, label = { Text("Modified within days") }, modifier = Modifier.fillMaxWidth(),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-                    OutlinedTextField(content, { content = it }, singleLine = true, label = { Text("Containing text (optional)") }, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(days, { days = it.filter(Char::isDigit).take(MAX_DAY_DIGITS) }, singleLine = true, label = { Text("Modified in the last (days)") }, modifier = Modifier.fillMaxWidth(),
+                            keyboardOptions = searchKey.copy(keyboardType = KeyboardType.Number), keyboardActions = searchOnKey)
+                    OutlinedTextField(content, { content = it }, singleLine = true, label = { Text("Containing text (optional)") }, modifier = Modifier.fillMaxWidth(),
+                        keyboardOptions = searchKey, keyboardActions = searchOnKey)
                     if (content.isNotEmpty()) Text(contentHint(remote), color = if (remote) Fx.warn else Fx.muted, fontSize = 10.sp)
                 }
             }
