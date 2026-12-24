@@ -41,6 +41,14 @@ class TabScopedReadTest {
         val member = Location.Archive(remote, "note.txt")
         assertNotNull(ArchiveErrors.stagingNeeded(runCatching { text(member, null) }.exceptionOrNull()!!))
         assertEquals("staged", text(member, "weak-tab"))
+        // Open with and share stage the member inside the tab's coroutine scope.
+        val batch = StagingCache(Files.createTempDirectory(root, "share").toFile()).Batch()
+        try {
+            val copy = ArchivePasswords.withTab("weak-tab") {
+                Opener.stage(member, Long.MAX_VALUE, Opener.StageConsent { _, _ -> true }, batch)
+            }
+            assertEquals("staged", copy!!.readText())
+        } finally { batch.finish(false) }
         ArchiveStaging.clear()
         ArchivePasswords.closeTab("weak-tab")
     }
