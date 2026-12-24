@@ -14,8 +14,10 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 
 class RemoteLifetimeTest {
     @get:Rule val folder = TemporaryFolder()
@@ -185,6 +187,76 @@ class RemoteLifetimeTest {
             stream.close()
             assertTrue(pool.current(conn.id)!!.alive)
         } finally { pool.shutdown() }
+    }
+
+    @Test fun storeStaysUsableWhileAChangeDisposesASessionOnADeadServer() {
+        val ssh = conn.copy(protocol = Protocol.SFTP, username = "me")
+        val edits = listOf<Pair<String, (Connection) -> Unit>>(
+            "save" to { store.save(it.copy(host = "edited")) },
+            "edit" to { store.saveEdit(it, it.copy(host = "edited"), Secrets()) },
+            "delete" to { store.delete(it.id) },
+            "trust" to { check(store.trust(it, TrustedHostKey("ssh-ed25519", "abc"))) },
+        )
+        for ((name, edit) in edits) {
+            store.delete(ssh.id)
+            store.save(ssh)
+            val profile = store.get(ssh.id)!!
+            val closing = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            store.onChanged = { _, _ ->
+                closing.countDown()
+                release.await(20, TimeUnit.SECONDS)
+            }
+            val worker = thread { edit(profile) }
+            try {
+                assertTrue(name, closing.await(5, TimeUnit.SECONDS))
+                val other = CompletableFuture.supplyAsync { store.secrets(ssh.id) }
+                assertTrue(name, other.get(5, TimeUnit.SECONDS).isEmpty)
+            } finally {
+                release.countDown()
+                worker.join(5000)
+                store.onChanged = { _, _ -> }
+            }
+        }
+    }
+
+    @Test fun editedProfileNeverReusesTheOldSessionWhileItsDisposalIsStuck() {
+        val closing = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        store.save(conn)
+        val pool = SessionPool(store::get, creds, scheduleReaper = false, opener = { profile ->
+            val real = session()
+            if (profile.host != conn.host) real
+            else object : ProtocolSession by real {
+                override fun close() {
+                    closing.countDown()
+                    release.await(20, TimeUnit.SECONDS)
+                    real.close()
+                }
+            }
+        })
+        store.onChanged = { old, _ -> if (old != null) pool.invalidate(old) }
+        val edited = conn.copy(host = "edited")
+        val old = pool.use(root) { it }
+        val worker = thread { store.save(edited) }
+        try {
+            assertTrue(closing.await(5, TimeUnit.SECONDS))
+            assertThrows(FsException::class.java) { pool.use(root) { fail("Old address is still usable") } }
+            val location = root.copy(fingerprint = edited.fingerprint)
+            val fresh = CompletableFuture.supplyAsync {
+                store.secrets(conn.id)
+                pool.use(location) { it }
+            }.get(5, TimeUnit.SECONDS)
+            assertNotSame(old, fresh)
+            release.countDown()
+            worker.join(5000)
+            assertSame(fresh, pool.use(location) { it })
+            assertTrue(fresh.alive)
+            assertFalse(old.alive)
+        } finally {
+            release.countDown()
+            pool.shutdown()
+        }
     }
 
     @Test fun closingBeforeStartIsIdempotentAndPreventsConnection() {
