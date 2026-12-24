@@ -6,6 +6,7 @@ import android.os.Environment
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
+import dev.muntedcrocodile.filexplorer.archive.ArchivePaths
 import dev.muntedcrocodile.filexplorer.fs.DocumentFileSystem
 import dev.muntedcrocodile.filexplorer.fs.DocumentTransfer
 import dev.muntedcrocodile.filexplorer.fs.Entry
@@ -1247,8 +1248,73 @@ private class TransferRun(
     private fun Item.keepsReplacedSource() = move && source.type != EntryType.DIRECTORY &&
         source.location !is Location.Local && receipt().has("replace")
 
-    private val filesByName by lazy {
-        plan.filter { it.source.type != EntryType.DIRECTORY }.groupBy { it.source.name.lowercase() }
+    /** An unfinished source as last seen, and whether its identity already rules it out. */
+    private class Pending(val item: Item, val seen: Entry, val distinct: Boolean)
+
+    /** Identities that stay the same when a file is edited or renamed. */
+    private fun Entry.identities(): List<Any> = listOfNotNull(
+        if (device != null && inode != null) device to inode else null,
+        (location as? Location.Document)?.let { "document" to it.documentId },
+    )
+
+    /** The files of the plan by folded name and by each identity. */
+    private val sourcesByClue by lazy {
+        val index = HashMap<Any, MutableList<Item>>()
+        for (item in plan) if (item.source.type != EntryType.DIRECTORY)
+            for (clue in item.source.identities() + ArchivePaths.folded(item.source.name))
+                index.getOrPut(clue) { ArrayList() }.add(item)
+        index
+    }
+
+    private fun unfinished(clue: Any, item: Item) = sourcesByClue[clue].orEmpty().asSequence().filter {
+        it !== item && it !in missing && outcomes.optString(it.key) != Outcome.DONE.name
+    }
+
+    private val foldedNames = HashMap<Item, String>()
+    private fun Item.foldedName() = foldedNames.getOrPut(this) { ArchivePaths.folded(source.name) }
+
+    /**
+     * Pairs of a source folder and a destination folder that are not the same folder. Two files
+     * with one name showed it: they were separate files, and a folder holds a name only once.
+     * So no other file of the source folder can be in the destination folder either, and the
+     * result holds for the whole job. It is as current as the server's answer was, like every
+     * lookup. Files whose names differ, even only in case, show nothing about their folders.
+     */
+    private val separateFolders = HashSet<Pair<Location, Location>>()
+
+    private fun Item.folder(): Location? = parent?.source?.location
+        ?: source.location.takeIf { it !is Location.Document }?.let { fs.parent(it) }
+
+    private fun rememberSeparate(other: Item, replace: Entry, folder: Location) {
+        if (other.source.name == replace.name) other.folder()?.let { separateFolders.add(it to folder) }
+    }
+
+    /**
+     * Whether [other] can't be a file in [folder], the destination folder of [item]. This keeps a
+     * job with thousands of files named index.html from looking up every one for each Replace.
+     */
+    private fun inAnotherFolder(other: Item, item: Item, folder: Entry): Boolean {
+        val source = other.parent?.source
+        if (source?.device != null && source.inode != null && source.device == folder.device && folder.inode != null)
+            return source.inode != folder.inode
+        if (other.folder()?.let { it to folder.location in separateFolders } == true) return true
+        // Both trees hold real folders, not links. If two of them are one folder, they have the
+        // same name and so do their parents. The selected folder may have been reached by a link.
+        var from = other.parent
+        var to = item.parent
+        while (from?.parent != null && to != null) {
+            if (from.foldedName() != ArchivePaths.folded(directories.getValue(to).name)) return true
+            from = from.parent
+            to = to.parent
+        }
+        return false
+    }
+
+    /** Without a local identity, equal type, size and time are reason enough to suspect one file. */
+    private fun lookalike(source: Entry, replace: Entry): Boolean {
+        fun same(a: Long?, b: Long?) = a == null || b == null || a == b
+        return source.location !is Location.Local && source.type == replace.type && same(source.size, replace.size) &&
+            same(source.modified?.div(1000), replace.modified?.div(1000))
     }
 
     private fun notMovedYet(other: Item): Nothing = invalid("The file to replace may be ${other.rel}, which this job " +
@@ -1256,24 +1322,53 @@ private class TransferRun(
 
     /**
      * The file being replaced may be another source of this job, when the destination lies inside
-     * the source. Refuses if an identity shows that, or if neither is on local storage, where
-     * nothing can rule it out. Returns the other candidates, to look for while the original is away.
+     * the source. Refuses if one is or may be that file, unless the new copy has the same contents,
+     * so nothing can be lost. Returns the other candidates, to look up while the original is away.
      */
-    private fun unfinishedSources(item: Item, replace: Entry): List<Item> =
-        filesByName[replace.name.lowercase()].orEmpty().filter { other ->
-            val source = other.source
-            val local = source.location is Location.Local
-            fun same(a: Long?, b: Long?) = a == null || b == null || a == b
-            when {
-                other === item || other in missing || outcomes.optString(other.key) == Outcome.DONE.name -> false
-                source.type != replace.type || !same(source.size, replace.size) ||
-                    !same(source.modified?.div(1000), replace.modified?.div(1000)) -> false
-                source.sameLocalIdentity(replace) -> notMovedYet(other)
-                local && source.device != null && source.device == replace.device -> false
-                !local && replace.location !is Location.Local && source.size != 0L -> notMovedYet(other)
-                else -> orMissing { other.fs.stat(source.location) } != null
-            }
+    private suspend fun unfinishedSources(item: Item, stage: Entry, replace: Entry): List<Pending> {
+        val folder = item.parent?.let(directories::getValue) ?: destination
+        val pending = ArrayList<Pending>()
+        var found = replace.identities().firstNotNullOfOrNull { identity ->
+            unfinished(identity, item).firstOrNull { aliases(it.source, replace) }
         }
+        if (found == null) for (other in unfinished(ArchivePaths.folded(replace.name), item)) {
+            if (lookalike(other.source, replace)) {
+                found = other
+                break
+            }
+            if (inAnotherFolder(other, item, folder)) continue
+            job.checkpoint()
+            // The file may have been edited or put back under its name since the plan was made.
+            val now = orMissing { other.fs.stat(other.source.location) } ?: continue
+            if (aliases(now, replace) || lookalike(now, replace)) {
+                found = other
+                break
+            }
+            pending.add(Pending(other, now, now.inode != null && replace.inode != null &&
+                now.device != null && now.device == replace.device))
+        }
+        if (found == null) return pending
+        if (!sameContents(item, stage, replace)) notMovedYet(found)
+        return emptyList()
+    }
+
+    /** Whether [replace] already holds what [stage] does. False if that can't be read. */
+    private suspend fun sameContents(item: Item, stage: Entry, replace: Entry): Boolean {
+        if (stage.type != replace.type) return false
+        if (stage.type == EntryType.SYMLINK) return stage.linkTarget != null && stage.linkTarget == replace.linkTarget
+        if (stage.size != null && replace.size != null && stage.size != replace.size) return false
+        return try {
+            val actual = fs.openInput(replace.location).use { Transfer.hash(it, "SHA-256", job) }
+            replace.recheck()
+            Transfer.hex(actual) == item.receipt().getString("hash")
+        } catch (e: FsException) {
+            (e.cause as? CancellationException)?.let { throw it }
+            false
+        } catch (_: IOException) {
+            currentCoroutineContext().ensureActive()
+            false
+        }
+    }
 
     private fun restoreLegacy(item: Item) {
         if (outcomes.has(item.key) || item.rel in legacyIssues) return
@@ -1575,6 +1670,7 @@ private class TransferRun(
             }
             if (src.type == EntryType.SYMLINK && stage.linkTarget != src.linkTarget) invalid("Link target changed")
             item.phase("verified")
+            val unfinished = if (replace == null) emptyList() else unfinishedSources(item, stage, replace)
             job.checkpoint()
             item.checkParents()
             if (!src.matches(item.fs.stat(src.location))) {
@@ -1585,7 +1681,6 @@ private class TransferRun(
             targetParent(item)
             stage.recheck()
             checkAlias(src.location, dir, name)
-            val unfinished = if (replace == null) emptyList() else unfinishedSources(item, replace)
             // Persist all names before the backend can expose a partial file. A crash or
             // cancellation during a publication callback requires reconciliation.
             item.phase("publishing")
@@ -1607,8 +1702,12 @@ private class TransferRun(
                             try {
                                 val current = orMissing { item.fs.stat(src.location) }
                                 if (current == null || !src.matches(current)) invalid(ALIAS)
-                                unfinished.forEach {
-                                    if (orMissing { it.fs.stat(it.source.location) } == null) notMovedYet(it)
+                                // An answer isn't enough: a renamed document keeps its ID.
+                                unfinished.forEach { other ->
+                                    val now = if (other.distinct) other.seen
+                                        else orMissing { other.item.fs.stat(other.item.source.location) }
+                                    if (now == null || !other.seen.matches(now)) notMovedYet(other.item)
+                                    rememberSeparate(other.item, replace, dir)
                                 }
                             } catch (e: FsException) {
                                 rejected = e

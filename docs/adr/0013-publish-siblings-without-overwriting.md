@@ -192,17 +192,35 @@ says so in the result. Recovery follows the same rule, whatever an earlier
 version recorded in the receipt.
 
 The file being replaced can also be another source of the same job, when the
-destination lies inside the source. Before replacing, the worker looks for a
-source that is not yet copied and has the original's name, type, size and
-modification time. If a device and inode show that it is the original, the item
-fails before anything moves. It also fails if neither is on local storage and
-the file is not empty, because no lookup can rule it out. That can refuse a harmless
-Replace when the job holds a second file with the same name, size and time.
-Any other candidate must still exist while the original is away, or the
-original goes back. Both files are kept, and the message names the other one.
-Two cases remain open. A server that exposes this device's own storage and
-answers from a cache can hide a candidate. So can a second route that reports
-a different name, size or time for the same file.
+destination lies inside the source. The item fails before anything moves if an
+address, a document ID or a device and inode show that an unfinished source is
+the original, whatever its name, size and time are now. It also fails if an
+unfinished source outside local storage has the original's name, type, size and
+modification time, because its server's answers may be old. Names are compared
+in one Unicode form and without regard to case.
+
+Neither refusal applies if the original already has the contents of the new
+copy, because then nothing can be lost. Duplicate files in one job therefore
+don't block each other. The worker reads the original for this only when it
+would otherwise refuse, and refuses if it can't read it.
+
+Any other unfinished source with that name is looked up while the original is
+away, unless a device and inode prove it separate. It must be exactly as it was
+just before, because a renamed document can keep its ID. Otherwise the original
+goes back. Both files are kept, and the message names the other one.
+
+Two rules limit these lookups when many files share a name. The worker skips a
+source whose folder can't be the destination folder, because the folders have
+different identities or the folder names below the selected folder differ. Once
+a lookup shows that two folders are separate, it isn't repeated for them.
+
+These cases remain open:
+
+- A server or provider gives an old answer, and also reports another size or
+  time for the same file. The old answer then counts for the whole folder.
+- A second route reports a different name for the same file.
+- A server shows one folder under two names inside the selected folder, and the
+  file was edited after planning or its size or time differs between routes.
 
 A move without Replace publishes to a name that was free when the worker
 looked. If the backend also guaranteed that the name was still free, the move
