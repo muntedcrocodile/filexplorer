@@ -66,6 +66,8 @@ devices. It needs no root.
   before you delete the archive.
 - If storage runs out while a file is being replaced, the original can be left under a hidden
   name starting with `.fx-backup-`, and the job does not tell you.
+- On FAT, exFAT and shared storage, a failing memory card can hide read errors,
+  so a copy can still miss files.
 - A file that changes while it is being added to a ZIP can be stored incomplete, without an
   error.
 - On some SFTP servers, a file that another program creates at the destination in the same
