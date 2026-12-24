@@ -34,8 +34,9 @@ records.
 **Clear storage** in Android's settings, or uninstalling the app, removes all of it.
 Files in shared storage and on servers stay where they are.
 
-An interrupted job or save can also leave hidden files, with names starting `.fx-`, beside
-the file it was working on. They can hold full file contents, in shared storage or on a
+An interrupted job or save can also leave hidden files, with names starting `.fx-` or
+`.fxpart-`, beside the file it was working on or in the destination folder. They can hold
+full file contents, including files from an encrypted archive, in shared storage or on a
 server. Check them before you delete them: one may be the only copy.
 
 ### Passwords and keys
