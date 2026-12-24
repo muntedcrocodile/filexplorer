@@ -951,7 +951,7 @@ public final class TerminalEmulator {
                     for (String part : dcs.substring(2).split(";")) {
                         // FileXplorer: ignore empty names, and names that are not hex instead of throwing NumberFormatException.
                         if (part.isEmpty()) continue;
-                        if (part.length() % 2 == 0 && part.matches("[0-9a-fA-F]*")) {
+                        if (part.length() % 2 == 0 && isHex(part)) {
                             StringBuilder transBuffer = new StringBuilder();
                             for (int i = 0; i < part.length(); i += 2) {
                                 char c = (char) Long.decode("0x" + part.charAt(i) + "" + part.charAt(i + 1)).longValue();
@@ -2108,6 +2108,14 @@ public final class TerminalEmulator {
         mScreen.blockCopy(mLeftMargin, mTopMargin + lines, mRightMargin - mLeftMargin, mBottomMargin - mTopMargin - lines, mLeftMargin, mTopMargin);
         // .. and blank bottom rows between margins:
         mScreen.blockSet(mLeftMargin, mBottomMargin - lines, mRightMargin - mLeftMargin, lines, ' ', mEffect);
+    }
+
+    /** FileXplorer: ASCII only. Character.digit() alone also accepts the digits of other scripts. */
+    private static boolean isHex(String text) {
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) > 127 || Character.digit(text.charAt(i), 16) < 0) return false;
+        }
+        return true;
     }
 
     /** FileXplorer: repeat the last character (REP) without scrolling or writing a line more often than needed. */

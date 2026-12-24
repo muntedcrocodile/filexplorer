@@ -47,7 +47,7 @@ public class MalformedOutputTest extends TerminalTestCase {
 	}
 
 	public void testCapabilityRequestIgnoresNamesThatAreNotHex() {
-		for (String name : new String[]{"zz", "4g", "+1", "-1", "0x", "\uFF11\uFF11"}) {
+		for (String name : new String[]{"zz", "4g", "4G", "4/", "4:", "4@", "4`", "+1", "-1", "0x", "\uFF11\uFF11"}) {
 			withClientAndSize(4, 2);
 			assertEnteringStringGivesResponse("\033P+q" + name + "\033\\ok", "");
 			assertLinesAre("ok  ", "    ");
