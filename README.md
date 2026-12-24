@@ -114,6 +114,8 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   the original or a temporary file can be left beside it under a hidden name.
 - Known problem: if storage runs out while a file is being replaced, the original can be
   left under a hidden name starting with `.fx-backup-`, and the job does not tell you.
+- Known problem: on FAT, exFAT and shared storage, a failing memory card can hide read errors,
+  so a copy can still miss files.
 - Copying or moving to another kind of storage can lose permissions, ownership and
   modification times. Shared storage has no Unix permissions or links.
 - Files in folders from the folder picker, and on some SFTP servers, cannot be saved in
