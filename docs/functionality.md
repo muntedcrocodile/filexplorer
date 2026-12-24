@@ -17,12 +17,12 @@ Full implementation and device acceptance remain open.
 - Independent open directory contexts are **tabs**, each owning both an explorer view and a terminal, with a shared current location, navigation history, and selection.
 - Directory changes in either the terminal or explorer change the current directory for both. Explorer requests wait at the last confirmed shared location until shell integration acknowledges a safe boundary. Show pending navigation, never interrupt work automatically, and leave both views unchanged if the change fails. Shell reports update the explorer; unrelated child-process cwd does not redefine the parent shell's cwd.
 - Support multiple tabs, bookmarks, explicit refresh, and more than one visible directory. Use the selected [B Wrap layout](ui-examples/wrap-terminal/index.html).
-- Use list view throughout directory browsing; hidden entries are included, `.` is omitted, and `..` is an explicit parent-navigation entry. The user's first UI review introduced `..` in place of the back button, superseding the earlier decision to omit both dot entries.
+- Browse in list view by default; each tab can switch to the thumbnail grid below. In both views hidden entries are included, `.` is omitted, and `..` is an explicit parent-navigation entry. The user's first UI review introduced `..` in place of the back button, superseding the earlier decision to omit both dot entries.
 - Expose `ls -al` information: file type/mode, link count, owner/group, exact byte size, modification time, symbolic-link targets, and block totals where supplied by the backend.
 - Resolve owner/group names where possible while making numeric IDs available. Identify missing and synthetic metadata rather than inventing values or implying universal POSIX support.
 - Inspect inode, device, allocated blocks, and timestamps where available. Offer chmod, chown, symbolic-link creation, and hard-link creation only where supported and authorized.
 - Each listing column has a clickable header that sorts ascending/descending by that column.
-- View settings configure included fields and listing behavior, including size format, timezone, timestamp format, and grouping/sorting. Persist global defaults, per-tab overrides, and named saved view presets, with reset/inherit controls. Sorting uses underlying values rather than formatted strings, and optional column choices never remove the exact location address.
+- View settings configure included fields and listing behavior, including size format, timezone, timestamp format, and grouping/sorting. Persist global defaults, per-tab overrides, and named saved view presets, with reset/inherit controls. View mode (list or grid) is a per-tab override: the default is list, reset returns to list, and presets do not carry it. Sorting uses underlying values rather than formatted strings, and optional column choices never remove the exact location address.
 - Default size format: decimal kB/MB/GB at two significant figures. Allow binary KiB/MiB/GiB and exact bytes; properties retain exact bytes. For example, 1,500,000 bytes displays as 1.5 MB by default, but sorts by 1,500,000.
 - Default timestamp format: `%d/%m/%Y - %H:%M:%S`, converted to local time. Allow calendar time in UTC, validated custom strftime strings, presets that assign a format string, a sample output, and the requested generator link. Unsupported or invalid format codes produce a clear error rather than being silently reinterpreted. Unix epoch output is not an additional agreed requirement.
 - Sorting supports all entries together or directories/files separately, with either group first. Default: sort groups separately with directories first. Other earlier proposed defaults do not override this user choice.
@@ -41,6 +41,21 @@ The agreed layout below still calls for the path first and no Back button.
 - Reduce other top chrome so directory contents get substantially more vertical space. Use Wrap's compact layout with fuller metadata values on wrapping lines.
 - The terminal is a directly typed live shell surface, with no separate command field or Send button. If a real shell is unavailable for the selected location, grey out and disable Terminal.
 - The user explicitly approved the updated Wrap/direct-terminal/extra-key preview as the template for the full native implementation. Preserve that approved structure and interaction rather than returning to the earlier alternatives.
+
+## Grid view and thumbnails
+
+The owner approved grid mock v1 on 2026-12-21 (issue #15).
+Its values are fixed, not user settings. ADR-0020 records the thumbnail cache and remote fetch policy.
+
+- A path-bar icon immediately after Search switches the current tab between list and grid.
+- The grid has 4 columns with 2 dp gaps and square tiles. Photos and video frames crop to fill; folders show the folder glyph.
+- Names sit below the tile in up to 2 lines at 10 sp, middle-truncated with the extension kept, followed by size · date. Symlinks keep the list's warning colour and show their target.
+- Hold starts selection, then taps toggle; hold-and-drag extends the selection with edge autoscroll. Checkboxes show only while selecting. The bottom selection bar, a ⋮ details button on each tile and a full-width `..` work as in the list. TalkBack actions cover select, open and details without dragging.
+- List rows show a small thumbnail in place of the type glyph.
+- Thumbnails come from local images, video frames, PDF first pages, APK icons, text heads and audio art; document providers' own thumbnails with a local fallback; and remote images, video and PDFs up to 25 MB (always on, every read capped at 25 MB; the implementation uses 25 MiB, 26,214,400 bytes). Archive members show icons.
+- Remote fetches run at most 2 at once and jobs always come first. They use separate prompt-free sessions bound to the connection's exact identity, never ask for credentials, host keys or consent, and make no further login attempt after an authentication refusal until the credentials or endpoint change.
+- Thumbnails decode within a pixel budget, without hardware bitmaps, and load only for visible items. Failed thumbnails show "!" and retry on Refresh; the status line counts loading and failed ones.
+- Thumbnails stay in bounded app-private memory and disk caches (64 MiB on disk) with hashed names. Clear cache in View wipes them; deleting or re-pointing a connection wipes its thumbnails.
 
 ## Operations and search
 
@@ -117,10 +132,11 @@ and encrypted history/transcripts remain outstanding.
 
 - Native Android application without Google Play dependencies; Android 15+ ARM64 baseline, hardware-keyboard support, and accessibility support.
 - Verify app-visible storage/job behavior through a shared application-facing contract against local, document-provider, SFTP, SMB, and WebDAV fixtures, plus Android UI tests.
-- Cover 10,000-entry directories, long paths, files over 4 GiB, interruption, concurrent external edits, and large-file viewing; keep blocking work off the UI thread.
+- Cover 10,000-entry directories (list and grid), long paths, files over 4 GiB, interruption, concurrent external edits, and large-file viewing; keep blocking work off the UI thread.
 - The user has authorized testing on the shared non-GrapheneOS Android device. Follow the [device testing rules](../AGENTS.md) for exclusive access.
 - Successful verification on the shared test device is sufficient for initial delivery. The user will test on their own GrapheneOS device. Automated real-GrapheneOS validation is not a release gate and must not be claimed.
 - Keep a stable private APK signing identity outside Git.
+- Grid and thumbnail acceptance covers the per-tab toggle across restart, the 4-column grid at 360 dp, each thumbnail kind including SAF and remote sources during a running transfer, selection gestures, a TalkBack pass, and cache wiping.
 - Terminal acceptance covers real PTY input/output and resize, control keys, password echo behavior, a foreground interactive program, and directory synchronization while work is running; a simulated browser command form does not satisfy these tests.
 - Verify every on-screen extra key against a real terminal program, including Ctrl+C, Ctrl+D, Ctrl+Z, Ctrl+L, Alt combinations, Tab completion, Home/End, arrows, and PageUp/PageDown. Tapping an extra key must preserve terminal focus and keep the software keyboard/session active.
 
