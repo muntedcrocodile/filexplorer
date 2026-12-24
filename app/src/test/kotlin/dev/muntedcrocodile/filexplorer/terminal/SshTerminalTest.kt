@@ -47,6 +47,7 @@ class SshTerminalTest {
     @get:Rule val temp = TemporaryFolder()
     private val conn = Connection("test", Protocol.SFTP, "test", "127.0.0.1")
     private val error = MutableStateFlow<String?>(null)
+    private val connected = MutableStateFlow(false)
     private val exits = mutableListOf<Int>()
     private val exited = CountDownLatch(1)
     private val entered = CountDownLatch(1)
@@ -68,7 +69,7 @@ class SshTerminalTest {
     }
 
     private fun transport(connect: (Connection, RemoteCredentials, SocketFactory) -> SSHClient) =
-        SshTransport(SshShellTransport(conn.id, "/data", conn.fingerprint, { conn }, { credentials }, openSession = { it.startSession() }, connect = connect), error)
+        SshTransport(SshShellTransport(conn.id, "/data", conn.fingerprint, { conn }, { credentials }, openSession = { it.startSession() }, connect = connect), error, connected)
 
     private class FakeClient : SSHClient() {
         var disconnected = false
@@ -186,6 +187,7 @@ class SshTerminalTest {
         assertTrue(client.disconnected)
         assertFalse(client.opened)
         assertNull(error.value)
+        assertFalse(connected.value)
     }
 
     @Test fun closeAbortsStalledServerBanner() {
@@ -249,13 +251,41 @@ class SshTerminalTest {
         t.close()
         assertEquals(listOf(-1), exits)
         assertEquals("Could not finish this with \"SSH terminal\". Try again.", error.value)
+        assertFalse(connected.value)
+    }
+
+    @Test fun connectedOnlyOnceTheServerStartedTheShell() {
+        val client = FakeClient()
+        val opening = CountDownLatch(1)
+        client.onExec = { opening.countDown(); resume.expect() }
+        client.stdout = object : InputStream() {
+            var sent = false
+            override fun read(): Int = if (sent) -1 else 'Z'.code.also { sent = true }
+        }
+        var atOutput = false
+        val t = transport { _, _, _ -> client }
+        t.start(80, 24, { _, _ -> atOutput = connected.value }, ::exit)
+        opening.expect()
+        assertFalse(connected.value)
+        resume.countDown()
+        exited.expect()
+        assertTrue(atOutput)
+        assertTrue(connected.value)
+    }
+
+    @Test fun statusSeparatesConnectingFailingAndDisconnecting() {
+        assertEquals("Connecting to me@host…", sshStatus("me@host", connected = false, exit = null))
+        assertNull(sshStatus("me@host", connected = true, exit = null))
+        assertEquals("Could not connect", sshStatus("me@host", connected = false, exit = -1))
+        assertEquals("Disconnected", sshStatus("me@host", connected = true, exit = -1))
+        assertEquals("Remote shell exited with status 7", sshStatus("me@host", connected = true, exit = 7))
     }
 
     @Test fun invalidSavedSettingsKeepTheirAdvice() {
         val old = conn.copy(username = "fixture", tmuxSession = "a:b")
         val ssh = SshShellTransport(old.id, "/data", old.fingerprint, { old }, { credentials },
             connect = { _, _, _ -> error("Unexpected connection") })
-        SshTransport(ssh, error).start(80, 24, { _, _ -> }, ::exit)
+        SshTransport(ssh, error, connected).start(80, 24, { _, _ -> }, ::exit)
         exited.expect()
         assertTrue(error.value!!.contains("tmux session name"))
     }
@@ -284,7 +314,7 @@ class SshTerminalTest {
             override fun read(): Int { entered.expect(); return -1 }
         }
         val shell = SshShellTransport(conn.id, "/data", conn.fingerprint, { conn.copy(tmuxSession = "work") }, { credentials }, openSession = { it.startSession() }) { _, _, _ -> client }
-        val t = SshTransport(shell, error)
+        val t = SshTransport(shell, error, connected)
         t.resize(90, 25)
         t.resize(100, 30)
         t.start(80, 24, { _, _ -> }, ::exit)
@@ -367,7 +397,7 @@ class SshTerminalTest {
             }
         }
         val data = ByteArrayOutputStream()
-        val t = SshTransport(ssh, error)
+        val t = SshTransport(ssh, error, connected)
         t.start(80, 24, { bytes, n -> data.write(bytes, 0, n) }, ::exit)
         t.write(byteArrayOf(1))
         exited.expect()
@@ -408,7 +438,7 @@ class SshTerminalTest {
         }, openSession = { it.startSession() }) { _, _, sockets -> sockets.createSocket(); client }
         val data = ByteArrayOutputStream()
         var sizeAtExit = -1
-        val tab = SshTransport(ssh, error)
+        val tab = SshTransport(ssh, error, connected)
         tab.start(80, 24, { bytes, n -> data.write(bytes, 0, n) }, {
             sizeAtExit = data.size()
             exit(it)
@@ -457,7 +487,7 @@ class SshTerminalTest {
                 }
                 client
             }
-            val t = SshTransport(ssh, error)
+            val t = SshTransport(ssh, error, connected)
             t.start(80, 24, { _, _ -> }, ::exit)
             server.accept().use { peer ->
                 peer.soTimeout = 5000
