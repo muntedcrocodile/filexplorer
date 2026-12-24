@@ -37,6 +37,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,6 +67,7 @@ import kotlinx.coroutines.launch
 fun AppRoot(onExit: () -> Unit) {
     val ws by Workspace.state.collectAsState()
     val drawer = rememberDrawerState(DrawerValue.Closed)
+    val leftPages = rememberSaveableStateHolder()
     var bottomBarHeight by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
     val overlay = AppState.overlays.lastOrNull()
@@ -116,7 +118,8 @@ fun AppRoot(onExit: () -> Unit) {
                                 Page.EXPLORE -> Workspace()
                                 Page.TERMINAL -> TerminalPage(active.id)
                                 Page.JOBS -> JobsScreen()
-                                Page.VIEW -> ViewScreen()
+                                // Text typed there must outlive a visit to another page.
+                                Page.VIEW -> leftPages.SaveableStateProvider(page.name) { ViewScreen() }
                             }
                         }
                         Box(Modifier.onSizeChanged { bottomBarHeight = it.height }) {
