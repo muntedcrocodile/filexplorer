@@ -217,6 +217,11 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
         return target
     }
 
+    override fun checkNewFile(target: Location) {
+        val r = remote(target)
+        pool.use(r, retry = false) { it.checkNewFile(path(r)) }
+    }
+
     override fun delete(location: Location) = delete(location, null)
 
     override fun delete(location: Location, isolationName: String?) {

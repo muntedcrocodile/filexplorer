@@ -63,6 +63,8 @@ interface ProtocolSession : Closeable {
     fun mkdir(path: String)
     /** Creates an empty file; fails with EXISTS when something is already there. */
     fun createFile(path: String)
+    /** See [dev.muntedcrocodile.filexplorer.fs.FileSystem.checkNewFile]. */
+    fun checkNewFile(path: String) {}
     /**
      * Requests deletion of a file, link or empty folder. Only [Capabilities.emptyOnlyDelete]
      * guarantees backend enforcement. WebDAV checks listings before and after isolation,
