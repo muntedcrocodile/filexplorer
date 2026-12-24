@@ -73,8 +73,8 @@ interface ThumbSessions {
     fun signIn(location: Location.Remote) {}
 
     /**
-     * A saved secret has been handed to a sign-in for [connectionId] in this attempt and neither
-     * the sign-in nor a file open has succeeded yet: the auth phase has started.
+     * A saved secret has been handed to a sign-in for [connectionId] in this attempt and that
+     * sign-in has not succeeded yet: the auth phase has started.
      */
     fun signingIn(connectionId: String): Boolean = false
 }
@@ -115,8 +115,12 @@ class PoolThumbSessions(
     }
 
     override fun openInput(location: Location.Remote, offset: Long): InputStream =
-        pool.input(location, retry = true) { it.openInput(location.path, offset) }
-            .also { credentials?.settled(location.connectionId) }
+        pool.input(location, retry = true) {
+            // The pool hands over a session only once its sign-in succeeded. WebDAV with an anonymous
+            // base folder never reports that itself, so an inline sign-in is settled here.
+            credentials?.settled(location.connectionId)
+            it.openInput(location.path, offset)
+        }
 
     override fun invalidate(connectionId: String) = pool.invalidate(connectionId)
 
@@ -126,7 +130,8 @@ class PoolThumbSessions(
 
     override fun needsSignIn(location: Location.Remote) = pool.current(location.connectionId) == null
 
-    override fun signIn(location: Location.Remote) = pool.use(location, retry = false) { }
+    override fun signIn(location: Location.Remote) =
+        pool.use(location, retry = false) { credentials?.settled(location.connectionId) ?: Unit }
 
     override fun signingIn(connectionId: String) = credentials?.signingIn(connectionId) == true
 
