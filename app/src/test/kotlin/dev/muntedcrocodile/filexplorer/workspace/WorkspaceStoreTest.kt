@@ -375,10 +375,11 @@ class WorkspaceStoreTest {
     }
 
     @Test fun entriesSharingALocationAreShownOnceAndReported() = runBlocking {
-        val message = "Some names could not be told apart, so not all entries are shown."
+        val message = "Some entries have the same address and are shown once."
         val first = Entry(Location.Local("/a/c\uFFFD"), "c\uFFFD", EntryType.FILE, size = 1)
         val other = Entry(Location.Local("/a/d"), "d", EntryType.FILE)
-        for ((note, expected) in listOf(null to message, "Server note" to "Server note; $message")) {
+        for ((note, expected) in listOf(null to message, "Server note" to "Server note; $message",
+            "Partial folder." to "Partial folder. $message")) {
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             try {
                 val store = WorkspaceStore(scope) { _, _ -> Listing(listOf(first, other, first.copy(size = 2)), note = note) }

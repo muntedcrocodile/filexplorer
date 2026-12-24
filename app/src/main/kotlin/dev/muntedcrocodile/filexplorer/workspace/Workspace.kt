@@ -80,8 +80,9 @@ data class DirState(
 private fun Listing.distinct(): Listing {
     val unique = entries.distinctBy { it.location }
     if (unique.size == entries.size) return this
-    val message = "Some names could not be told apart, so not all entries are shown."
-    return copy(entries = unique, complete = false, note = listOfNotNull(note, message).joinToString("; "))
+    val message = "Some entries have the same address and are shown once."
+    val joined = note?.let { it + (if (it.endsWith(".")) " " else "; ") + message } ?: message
+    return copy(entries = unique, complete = false, note = joined)
 }
 
 /** Copies of unreadable workspace files kept beside it. */
