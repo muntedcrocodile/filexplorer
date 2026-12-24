@@ -78,11 +78,13 @@ def published_versions(pages):
             if release["draft"]:
                 # GitHub turns a published release into a draft when its tag is deleted.
                 raise Refused(f"a draft release {tag} exists. Publish it, or delete it with "
-                              f"gh release delete {tag}, before a new run. If it was published before, "
-                              "restore its tag and publish it again instead")
+                              f"gh release delete {tag}, before a new run. If this version was ever "
+                              "published, delete the draft and prepare a new version")
             version = version_at(f"refs/tags/{tag}")
             if tag != "v" + version.name:
-                raise Refused(f"tag {tag!a} points at version {version.name}; move it back to the released commit")
+                raise Refused(f"tag {tag!a} points at version {version.name}, so its release is not what was "
+                              f"built. Delete the release with gh release delete {tag}, leave the tag and "
+                              "prepare a new version")
             versions[tag] = version
     return versions
 
@@ -103,8 +105,9 @@ def plan_release(pages):
             raise Refused(f"{version.name} ({version.code}) is not newer than "
                           f"published release {other.name} ({other.code})")
     if git("rev-parse", "--verify", "--quiet", f"refs/tags/{tag}").returncode == 0:
-        raise Refused(f"tag {tag} already exists without a release. Delete it with git push --delete origin {tag} "
-                      "before a new run; publishing the draft creates it")
+        raise Refused(f"tag {tag} already exists without a release. Prepare a new version. Only if {version.name} "
+                      "was never published can an administrator remove the tag instead; the tag rules "
+                      "must be disabled for that. See 'Make a release' in docs/development.md")
     return tag, version
 
 

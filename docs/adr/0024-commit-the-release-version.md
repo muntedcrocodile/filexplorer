@@ -40,7 +40,9 @@ merge as an update.
   or deleted.
 - An urgent fix is released from `main`, with whatever else is there. There are
   no fixes for older versions.
-- Published tags must not be moved or deleted. CI notices only at the next release.
+- Published tags must not be moved or deleted. Repository settings should block it,
+  because CI notices only at the next release. A bad release is not repaired: it is
+  marked as a pre-release or deleted, and a new version follows.
 
 ## Rejected options
 

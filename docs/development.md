@@ -107,10 +107,19 @@ three checks it runs five jobs:
 The APK passes between jobs as an Actions artifact, and its SHA-256 as a job
 output, which other jobs cannot change. A failed upload or download fails the
 release. In a public repository any signed-in user can download artifacts while
-they exist. `cleanup` therefore deletes them at the end of the run, even if it
-failed, and they expire after one day in any case. In between, for some minutes,
-the signed APK can be downloaded from the run although nothing is published.
-Because the artifacts are gone, "Re-run failed jobs" does not work for a
+they exist, although nothing is published:
+
+- The unsigned APK is there from the end of `release_build` until the end of the
+  run. That includes the time `sign` waits for the checks and for approval.
+- The signed APK is there from the end of `sign` until the end of the run,
+  normally some minutes.
+
+`cleanup` deletes both at the end of the run. It is set to run after a failure, a
+rejected approval or a cancelled run too. While nobody approves or rejects `sign`, the
+run does not end, so `cleanup` waits as well: GitHub fails a job that has waited
+[30 days](https://docs.github.com/en/actions/reference/limits) for approval. Both
+artifacts expire after one day, whatever happens to the run. Because the artifacts are
+gone, "Re-run failed jobs" does not work for a
 release. Start a new run.
 
 `publish` jobs wait for each other in a
@@ -145,20 +154,30 @@ when a job names it.
 2. **Secrets:** the two secrets are in the environment only. There is no signing secret at
    repository or organisation level, under any name: every branch could read it.
 3. **Ruleset for `main`:** changes only through a pull request, with the checks `build`,
-   `integration` and `smoke` required. Force pushes and deletion are blocked, and the bypass
-   list is empty. If anyone else has write access, also require an approving review.
-4. **Ruleset for tags `v*`:** creation, update and deletion restricted, with only the
-   maintainers who publish releases on the bypass list.
+   `integration` and `smoke` required. Choose GitHub Actions as the expected source of each
+   check. Otherwise
+   [anyone with write access can report it as passed](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#require-status-checks-to-pass-before-merging).
+   Force pushes and deletion are blocked, and the bypass list is empty. If anyone else has
+   write access, also require an approving review.
+4. **Two rulesets for tags `v*`:** one restricts updates and deletions and has an empty bypass
+   list, so nobody can move or delete a version tag. The other restricts creation, with only
+   the maintainers who publish releases on its bypass list. It takes two, because a bypass
+   applies to every rule in a ruleset: in a single one, the publishers could also move and
+   delete tags.
 5. **Releases:** immutable releases on, so that a published tag and its files cannot change.
-6. **Actions:** default workflow permissions read-only. GitHub Actions may not create or
+6. **Actions:** only actions created by GitHub and the others that the workflow and
+   `tools/ci/setup` name may run, and "Require actions to be pinned to a full-length commit
+   SHA" is on. Default workflow permissions read-only. GitHub Actions may not create or
    approve pull requests. Approval required for all external contributors. No self-hosted
    runners.
 
-To see the first two, run these. The first must print `main branch` and nothing else, the
-second only the two secrets, and the third no signing secret:
+To see the first two settings, run these. The first must print `main branch` and nothing
+else. The second must show a `required_reviewers` rule with the expected maintainers. The
+third must list only the two secrets, and the fourth no signing secret:
 
 ```bash
 gh api repos/muntedcrocodile/filexplorer/environments/release/deployment-branch-policies --jq '.branch_policies[] | "\(.name) \(.type)"'
+gh api repos/muntedcrocodile/filexplorer/environments/release --jq .protection_rules
 gh secret list --env release
 gh secret list
 ```
@@ -169,7 +188,10 @@ What this does not prevent:
   before it is signed. The signature shows that the APK came from this workflow, not that
   every dependency is honest. Dependency verification and review are the defence.
 - Whoever can merge to `main` can change the workflow and this protection with it. The
-  required reviewer of the environment is then the last barrier.
+  required reviewer of the environment then has to approve the run, which helps only if that
+  is someone else and they look at what they approve. A single maintainer approves their own
+  runs. For their account, or anyone who takes it over, the approval is a deliberate second
+  step and not a barrier.
 - The `sign` job trusts GitHub's runner image and GitHub's own actions for uploading and
   downloading artifacts, which are pinned by commit.
 
@@ -202,10 +224,18 @@ an emulator and a differently built APK. Pushing a commit or a tag never release
    ```
 
    It stops if the version is already released, or if its tag or a draft exists, and says
-   what to delete. In CI only the last job can see a draft, because GitHub shows drafts
+   what to do. In CI only the last job can see a draft, because GitHub shows drafts
    only to accounts and tokens with write access. So run it here first.
-5. Start the workflow on `main` with its `release` option, and approve the `sign` job
-   when GitHub asks. Do so within a day, before the unsigned APK expires.
+5. Start the workflow on `main` with its `release` option. GitHub asks for approval before
+   the `sign` job. Before you approve, check on the page of the run that:
+
+   - its commit is the one you mean to release, on `main`, and you know every change since the
+     last release, above all in `.github/` and `tools/ci/`;
+   - the six jobs before `sign` succeeded: `changes`, `build`, `integration`, `smoke`,
+     `version` and `release_build`.
+
+   Approve within a day of the build, before the unsigned APK expires. If anything is wrong,
+   reject it.
 6. Check the draft. The summary of the run gives the commit and the APK's SHA-256. Anyone
    with write access can edit a draft, but not that summary.
 
@@ -238,6 +268,8 @@ an emulator and a differently built APK. Pushing a commit or a tag never release
    gh release view --json tagName
    ```
 
+   If the tag is on another commit, treat the release as a bad one, as described below.
+
 To reject a draft, delete it with `gh release delete vX.Y.Z`. It has no tag yet, so the same
 version can be used again. A failed run removes its own draft. The next release cannot start
 while a draft is waiting.
@@ -245,10 +277,28 @@ while a draft is waiting.
 GitHub does not let the workflow create a release for a commit whose workflow files differ
 from those on `main`. If `main` changed them during the run, start a new one.
 
-Once a release is published, never move or delete its tag, and never reuse its
-version. Release a new version instead. If a tag is lost, push it to the same
-commit again and publish the draft that GitHub made of the release. An urgent
-fix is released from `main` in the same way.
+A published release is final. With
+[immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases)
+its files cannot change, its tag cannot be moved, or deleted while the release exists, and
+the tag's name cannot be used again even after the release is deleted. If a release is bad:
+
+- For an ordinary fault, mark it as a pre-release and say why in its notes. It is then no
+  longer "Latest", but its files can still be downloaded.
+
+  ```bash
+  gh release edit vX.Y.Z --prerelease
+  ```
+
+- If nobody should install it, delete it with `gh release delete vX.Y.Z`. Leave the tag.
+- In both cases release a new version from `main`, with `versionCode` and `versionName` above
+  those of the bad one. CI does not check this against a deleted release. Neither step
+  reaches copies that are already installed.
+
+An urgent fix is released from `main` in the same way.
+
+If CI refuses because the tag exists without a release, raise the version. If that version was
+never published, an administrator can remove the tag instead: disable the ruleset that blocks
+deletion, delete the tag, and enable the ruleset again at once.
 
 ### Gradle dependency verification
 

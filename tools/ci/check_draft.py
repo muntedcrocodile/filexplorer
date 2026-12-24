@@ -19,7 +19,7 @@ def check(release, refs, tag, commit, directory):
     if release['tag_name'] != tag or release['target_commitish'] != commit:
         raise ValueError(f'the draft is not {tag} at {commit}')
     if any(ref['ref'] == f'refs/tags/{tag}' for ref in refs):
-        raise ValueError(f'tag {tag} was created during this run. Delete the tag before a new run')
+        raise ValueError(f'tag {tag} was created during this run. See "Make a release" in docs/development.md')
     local = {path.name: 'sha256:' + hashlib.sha256(path.read_bytes()).hexdigest() for path in directory.iterdir()}
     assets = release['assets']
     uploaded = {asset['name']: asset['digest'] for asset in assets if asset['state'] == 'uploaded'}

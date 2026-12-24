@@ -93,8 +93,12 @@ class ReleaseTest(RepositoryTest):
 
     def test_existing_tag_without_a_release_is_refused(self):
         self.git("tag", "v1.0.0")
-        with self.refused("already exists without a release"):
+        with self.refused("already exists without a release. Prepare a new version") as caught:
             self.plan()
+        # The tag rules refuse this command, so do not advise it.
+        self.assertNotIn("git push", str(caught.exception))
+        self.prepare_version(201000, "1.0.1")
+        self.assertEqual("v1.0.1", self.plan()[0])
 
     def test_commit_must_be_on_main(self):
         self.git("commit", "-q", "--allow-empty", "-m", "not pushed")
@@ -108,14 +112,18 @@ class ReleaseTest(RepositoryTest):
         self.publish("v1.0.0")
         self.prepare_version(201000, "1.1.0")
         self.git("tag", "-f", "v1.0.0")
-        with self.refused("points at version 1.1.0"):
+        with self.refused("points at version 1.1.0.*gh release delete v1.0.0, leave the tag"):
             self.plan()
+        # Following that advice clears the way for the new version.
+        published, self.published = self.published, []
+        self.assertEqual("v1.1.0", self.plan()[0])
+        self.published = published
         self.git("tag", "-d", "v1.0.0")
         with self.refused("missing from this clone"):
             self.plan()
         # GitHub turns the release into a draft when its tag is deleted.
         self.published = [release("v1.0.0", draft=True)]
-        with self.refused("a draft release v1.0.0 exists.*gh release delete v1.0.0"):
+        with self.refused("a draft release v1.0.0 exists.*gh release delete v1.0.0.*prepare a new version"):
             self.plan()
 
     def test_shallow_clone_is_refused(self):
@@ -187,6 +195,7 @@ class ReleaseScriptsTest(RepositoryTest):
         env = {**os.environ, "PATH": f"{self.temp / 'bin'}:{os.environ['PATH']}", "FAKE": str(self.temp),
                "FAIL": fail, "GITHUB_REPOSITORY": "owner/app", "RELEASE_TAG": tag}
         result = subprocess.run(["bash", str(HERE / name)], env=env, capture_output=True, text=True)
+        self.stderr = result.stderr
         return result.returncode, result.stdout, log.read_text().split()
 
     def test_choose_version(self):
@@ -235,10 +244,12 @@ class ReleaseScriptsTest(RepositoryTest):
             with self.subTest(changes=changes):
                 self.draft(**changes)
                 self.assertEqual(removed, self.script("draft-release.sh")[::2])
+                self.assertIn("Draft refused: ", self.stderr)
         with self.subTest("a tag appeared"):
             self.draft()
             (self.temp / "tags.json").write_text(json.dumps([{"ref": "refs/tags/v1.0.0"}]))
             self.assertEqual(removed, self.script("draft-release.sh")[::2])
+            self.assertIn("Draft refused: tag v1.0.0 was created during this run", self.stderr)
 
     def test_published_release_is_never_removed(self):
         self.draft(draft=False)
