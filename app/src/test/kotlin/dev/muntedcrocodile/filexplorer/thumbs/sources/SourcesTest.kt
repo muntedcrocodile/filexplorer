@@ -8,6 +8,7 @@ import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.thumbs.SourcePlan
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbKey
+import dev.muntedcrocodile.filexplorer.thumbs.stableKey
 import java.io.FileDescriptor
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
@@ -27,7 +28,6 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
-import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
@@ -91,13 +91,11 @@ class SourcesTest {
         assertEquals(SourcePlan.Try, s.plan(entry(local, "IMG_1", mime = "image/heic")))
     }
 
-    @Test fun keysUseScopeAndCanonicalLocationJson() {
+    @Test fun keysUseScopeAndStableLocationKey() {
         val lk = LocalThumbnailSource(FakeDecoders()).keyOf(entry(local), 96)
-        assertEquals(ThumbKey(ThumbKey.SCOPE_LOCAL, local.toJson().toString(), 1234, 5678, null, 96), lk)
-        assertEquals(local, Location.fromJson(JSONObject(lk.identity)))
+        assertEquals(ThumbKey(ThumbKey.SCOPE_LOCAL, stableKey(local), 1234, 5678, null, 96), lk)
         val dk = DocumentThumbnailSource(FakeAccess(), FakeDecoders()).keyOf(entry(doc), 256)
-        assertEquals(ThumbKey(ThumbKey.SCOPE_DOCUMENT, doc.toJson().toString(), 1234, 5678, null, 256), dk)
-        assertEquals(doc, Location.fromJson(JSONObject(dk.identity)))
+        assertEquals(ThumbKey(ThumbKey.SCOPE_DOCUMENT, stableKey(doc), 1234, 5678, null, 256), dk)
     }
 
     // ---------------------------------------------------------------- local load

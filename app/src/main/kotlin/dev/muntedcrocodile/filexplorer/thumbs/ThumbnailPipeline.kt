@@ -60,7 +60,11 @@ class ThumbnailPipeline(
     private var clearEpoch = 0L
     private val scopeEpochs = HashMap<String, Long>()
 
-    private val loadingCount = MutableStateFlow(0)
+    /** Live slots per state, maintained by [show] so that no event walks every slot. Guarded by [lock]. */
+    private var loadingSlots = 0
+    private var failedSlots = 0
+
+    private val loadingCount =MutableStateFlow(0)
     private val failedCount = MutableStateFlow(0)
 
     /** Currently requested keys whose load is queued or running. */
@@ -174,8 +178,9 @@ class ThumbnailPipeline(
 
     private fun newSlot(key: ThumbKey, entry: Entry, source: ThumbnailSource): Slot {
         val slot = Slot(key, entry, source)
+        count(slot.state.value, 1)
         val known = remembered(key) ?: memory.get(key)?.let { ThumbState.Ready(it) }
-        if (known != null) slot.state.value = known else startLoad(slot)
+        if (known != null) show(slot, known) else startLoad(slot)
         return slot
     }
 
@@ -187,7 +192,7 @@ class ThumbnailPipeline(
         slot.job?.cancel()
         val generation = ++slot.generation
         val epoch = epochOf(slot.key.scope)
-        slot.state.value = ThumbState.Loading
+        show(slot, ThumbState.Loading)
         slot.job = scope.launch { load(slot, generation, epoch) }
     }
 
@@ -224,7 +229,7 @@ class ThumbnailPipeline(
                 ThumbState.Loading -> Unit
             }
             slot.job = null
-            slot.state.value = outcome
+            show(slot, outcome)
             updateCounts()
             current && !fromDisk && outcome is ThumbState.Ready && persistable(slot.key)
         }
@@ -243,14 +248,26 @@ class ThumbnailPipeline(
             slot.job?.cancel()
             slot.job = null
             slots.remove(slot.key)
+            count(slot.state.value, -1)
             updateCounts()
         }
     }
 
     /** Caller holds [lock]. */
     private fun updateCounts() {
-        loadingCount.value = slots.values.count { it.state.value == ThumbState.Loading }
-        failedCount.value = slots.values.count { it.state.value is ThumbState.Failed }
+        loadingCount.value = loadingSlots
+        failedCount.value = failedSlots
+    }
+
+    /** Changes a live slot's state and its count. Caller holds [lock]. */
+    private fun show(slot: Slot, state: ThumbState) {
+        count(slot.state.value, -1)
+        count(state, 1)
+        slot.state.value = state
+    }
+
+    private fun count(state: ThumbState, change: Int) {
+        if (state == ThumbState.Loading) loadingSlots += change else if (state is ThumbState.Failed) failedSlots += change
     }
 
     private inner class SlotRequest(private val slot: Slot) : ThumbRequest {

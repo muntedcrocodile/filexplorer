@@ -12,14 +12,21 @@ object GridSelection {
     /**
      * Selection while dragging: [base] (the selection when the drag started, anchor included)
      * plus every entry in [dragRange]. Recomputed from [base] on every move, so moving back
-     * towards the anchor deselects again.
+     * towards the anchor deselects again. Costs the length of the range, not the size of [base]:
+     * the result reads through to [base], which must not change afterwards, and is [base] itself
+     * when the range adds nothing.
      */
     fun <K> dragSelection(base: Set<K>, anchor: Int, current: Int, keyAt: (Int) -> K): Set<K> {
-        val range = dragRange(anchor, current)
-        val out = LinkedHashSet<K>(base.size + range.last - range.first + 1)
-        out.addAll(base)
-        for (i in range) out.add(keyAt(i))
-        return out
+        val added = LinkedHashSet<K>()
+        for (i in dragRange(anchor, current)) keyAt(i).let { if (it !in base) added.add(it) }
+        return if (added.isEmpty()) base else ExtendedSet(base, added)
+    }
+
+    /** [base] and the disjoint [added], in that order, without copying either. */
+    private class ExtendedSet<K>(private val base: Set<K>, private val added: Set<K>) : AbstractSet<K>() {
+        override val size get() = base.size + added.size
+        override fun contains(element: K) = element in added || element in base
+        override fun iterator(): Iterator<K> = (base.asSequence() + added.asSequence()).iterator()
     }
 
     /**

@@ -28,19 +28,26 @@ object NameTruncation {
      * Returns [name] (plus "/" for folders) unchanged when it fits; otherwise the longest
      * "head…tail" that fits, keeping [protectedTail]. When even "…" plus the kept tail does not
      * fit, the whole text is truncated in the middle; "…" alone is the last resort.
+     *
+     * [budget] estimates how many characters fit, or is null. It only decides where the search
+     * starts: a right one settles it in two [fits] calls instead of about log2 of the length.
      */
-    fun truncate(name: String, isDirectory: Boolean, fits: (String) -> Boolean): String {
+    fun truncate(name: String, isDirectory: Boolean, budget: Int? = null, fits: (String) -> Boolean): String {
         val full = if (isDirectory) "$name/" else name
         if (fits(full)) return full
         val tail = protectedTail(name, isDirectory)
         val body = full.substring(0, full.length - tail.length)
-        middle(body, tail, fits)?.let { return it }
-        if (tail.isNotEmpty()) middle(full, "", fits)?.let { return it }
+        middle(body, tail, budget?.let { it - tail.length }, fits)?.let { return it }
+        if (tail.isNotEmpty()) middle(full, "", budget, fits)?.let { return it }
         return ELLIPSIS
     }
 
-    /** Binary search on the number of kept clusters k (head gets the odd one). */
-    private fun middle(body: String, tail: String, fits: (String) -> Boolean): String? {
+    /**
+     * Keeps as many clusters k as fit (head gets the odd one); null when not even k = 0 fits.
+     * Gallops away from the [budget] estimate until k is bracketed, then bisects. Without an
+     * estimate it checks k = 0 and bisects.
+     */
+    private fun middle(body: String, tail: String, budget: Int?, fits: (String) -> Boolean): String? {
         val b = clusterBoundaries(body)
         val n = b.size - 1
         fun candidate(k: Int): String {
@@ -48,14 +55,24 @@ object NameTruncation {
             val back = k / 2
             return body.substring(0, b[head]) + ELLIPSIS + body.substring(b[n - back]) + tail
         }
-        if (!fits(candidate(0))) return null
-        var lo = 0
-        var hi = n - 1
+        var lo = -1 // the largest k seen to fit; -1 = none yet
+        var hi = maxOf(n - 1, 0) // every k above this is known, or taken, not to fit
+        var probe = if (budget == null) 0 else (budget - ELLIPSIS.length).coerceIn(0, hi)
+        var step = if (budget == null) 0 else 1 // gallop distance; 0 = bisect
+        var previous: Boolean? = null
         while (lo < hi) {
-            val mid = (lo + hi + 1) ushr 1
-            if (fits(candidate(mid))) lo = mid else hi = mid - 1
+            val fit = fits(candidate(probe))
+            if (fit) lo = probe else hi = probe - 1
+            if (previous != null && previous != fit) step = 0 // bracketed
+            previous = fit
+            probe = when {
+                step == 0 -> (lo + hi + 1) shr 1
+                fit -> minOf(hi, lo + step)
+                else -> maxOf(lo + 1, hi + 1 - step)
+            }
+            step *= 2
         }
-        return candidate(lo)
+        return if (lo < 0) null else candidate(lo)
     }
 
     /**

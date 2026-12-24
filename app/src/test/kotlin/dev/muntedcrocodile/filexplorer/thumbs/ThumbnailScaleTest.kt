@@ -63,6 +63,13 @@ class ThumbnailScaleTest {
         PerfProbe.measure("disk cache path, per lookup", per = 200, warmup = 20) {
             repeat(200) { DiskThumbCache.relPath(key, "webp"); DiskThumbCache.relPath(key, "png") }
         }
+        PerfProbe.measure("before: disk cache path with String.format, per lookup", per = 200, warmup = 20) {
+            fun hash(text: String) = java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
+            repeat(200) { for (ext in listOf("webp", "png")) "${hash(key.scope)}/${hash(DiskThumbCache.cacheName(key))}.$ext".length }
+        }
+        PerfProbe.measure("before: thumbnail key identity as JSON, per tile", per = 200, warmup = 20) {
+            repeat(200) { one.location.toJson().toString() }
+        }
         PerfProbe.measure("local thumbnail key, per tile", per = 200, warmup = 20) {
             repeat(200) { localKey(ThumbKey.SCOPE_LOCAL, one, px) }
         }
@@ -86,6 +93,43 @@ class ThumbnailScaleTest {
             assertEquals(0, p.loading.value)
             assertTrue("tiles that left before their load ran must not load", source.started.isEmpty())
         }
+    }
+
+    /** The status-line counts are maintained per event; they must equal a recount of what is requested. */
+    @Test fun countsStayRightThroughChurn() {
+        val codec = FakeCodec()
+        val random = java.util.Random(7)
+        val gates = HashMap<String, kotlinx.coroutines.CompletableDeferred<Bitmap?>>()
+        val source = FakeSource(loader = { e, _ -> gates.getOrPut(e.name) { kotlinx.coroutines.CompletableDeferred() }.await() })
+        val p = ThumbnailPipeline(MemoryThumbCache(5_000, codec::byteCount), null, CoroutineScope(SupervisorJob() + Dispatchers.Unconfined), loadParallelism = 64)
+        p.register(source)
+        val entries = files(100).take(60)
+        val live = ArrayList<Pair<String, ThumbRequest>>()
+        fun check(step: Int) {
+            val states = live.distinctBy { it.first }.map { it.second.state.value }
+            assertEquals("loading at $step", states.count { it == ThumbState.Loading }, p.loading.value)
+            assertEquals("failed at $step", states.count { it is ThumbState.Failed }, p.failed.value)
+        }
+        repeat(5_000) { step ->
+            when (random.nextInt(20)) {
+                in 0..8 -> entries[random.nextInt(entries.size)].let { live += it.name to p.request(it, px) }
+                in 9..14 -> if (live.isNotEmpty()) live.removeAt(random.nextInt(live.size)).second.release()
+                in 15..17 -> gates.keys.toList().takeIf { it.isNotEmpty() }?.let { names ->
+                    val gate = gates.remove(names[random.nextInt(names.size)])!!
+                    when (random.nextInt(3)) {
+                        0 -> gate.complete(codec.bitmap())
+                        1 -> gate.complete(null)
+                        else -> gate.completeExceptionally(java.io.IOException("x"))
+                    }
+                }
+                18 -> p.retryFailed()
+                else -> if (random.nextInt(10) == 0) p.clearAll()
+            }
+            check(step)
+        }
+        live.forEach { it.second.release() }
+        assertEquals(0, p.loading.value)
+        assertEquals(0, p.failed.value)
     }
 
     @Test fun bitmapMemoryStaysWithinBudgetPlusViewport() {

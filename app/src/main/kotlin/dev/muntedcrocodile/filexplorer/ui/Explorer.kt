@@ -80,6 +80,7 @@ import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.workspace.DirState
 import dev.muntedcrocodile.filexplorer.thumbs.Thumbnails
 import dev.muntedcrocodile.filexplorer.thumbs.rememberThumbnail
+import dev.muntedcrocodile.filexplorer.thumbs.stableKey
 import dev.muntedcrocodile.filexplorer.ui.grid.FileGrid
 import dev.muntedcrocodile.filexplorer.ui.grid.GridSpec
 import dev.muntedcrocodile.filexplorer.ui.grid.ListThumb
@@ -225,7 +226,7 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
                 item(key = "..") { ParentRow(tabId, tab.location, path) }
                 if (error != null) item(key = "error") { ListingError(tabId, tab.location, error) }
                 else if (emptyText != null) item(key = "empty") { EmptyListing(emptyText) }
-                items(visible, key = { it.location.toJson().toString() }) { e ->
+                items(visible, key = { stableKey(it.location) }) { e ->
                     EntryRow(tabId, e, settings, e.location in selection, selection.isNotEmpty(), listThumbPx)
                 }
             }
