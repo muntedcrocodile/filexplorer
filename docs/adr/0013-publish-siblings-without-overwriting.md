@@ -175,16 +175,45 @@ names or IP addresses. The alias check cannot reliably detect those cases.
 Neither can it see a symlinked parent, a second route to one folder, or the
 same storage behind two protocols.
 
-Replacement therefore does not depend on it. While the original has only its
-backup name and before the stage is installed, the transfer worker looks at
-the source again. If the source is missing or no longer matches the plan, both
-names lead to one file. The publisher puts the original back and the item
-fails. Any other lookup failure also rolls back. The receipt records that the
-source was seen apart from the original. Without that record, a source with no
-inode or file index is never removed after a replacement, which covers receipts
-written by earlier versions.
+So replacement does not rely on the alias check alone. While the original has
+only its backup name and before the stage is installed, the transfer worker
+looks at the source again. If the source is missing or no longer matches the
+plan, it may have been the same file, or another program may have changed it.
+The publisher puts the original back and the item fails. Any other lookup
+failure also rolls back.
 
-A folder merged into itself has no such moment. Folder removal is empty-only,
+This check does depend on a current answer. A server that exposes one folder
+through two mounts, or a document provider that answers from its own database,
+can report the source unchanged after it was renamed under its other name.
+Therefore, after a Replace, a move removes the source only if the source is on
+local storage. Local removal requires the planned device and inode, which the
+new copy does not have. For a source on a server or behind a document provider
+the worker publishes the copy, keeps the source and its source folders, and
+says so in the result. Recovery follows the same rule, whatever an earlier
+version recorded in the receipt.
+
+The file being replaced can also be another source of the same job, when the
+destination lies inside the source. Before replacing, the worker looks for a
+source that is not yet copied and has the original's name, type, size and
+modification time. If a device and inode show that it is the original, the item
+fails before anything moves. It also fails if neither is on local storage and
+the file is not empty, because no lookup can rule it out. That can refuse a harmless
+Replace when the job holds a second file with the same name, size and time.
+Any other candidate must still exist while the original is away, or the
+original goes back. Both files are kept, and the message names the other one.
+Two cases remain open. A server that exposes this device's own storage and
+answers from a cache can hide a candidate. So can a second route that reports
+a different name, size or time for the same file.
+
+A move without Replace still removes a source on any backend. It publishes to
+a name that was free when the worker looked. SFTP relies on the server to
+refuse a name taken since then, and the app does not test whether it does.
+Just before removal the worker checks the source against the plan and compares
+its SHA-256 with the copy. One limit is accepted here: if a server or provider
+returns an old version of the source, the worker can delete a newer one that it
+never saw.
+
+A folder merged into itself is never moved aside, so it gets no such check. Folder removal is empty-only,
 so contents protect it. An empty source folder is removed only if an identity
 proves the two folders differ or the destination has entries. When both are
 empty the source folder is kept and reported, along with its source parents.

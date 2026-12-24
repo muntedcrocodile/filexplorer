@@ -696,6 +696,7 @@ private fun Item.resolves(): Boolean = try {
     false
 }
 
+private const val SOURCE_KEPT = "Replaced. Source kept, because it may be the same file under another address"
 private const val SOURCE_GONE = "Source no longer exists"
 
 private fun Entry.checkSavedFolder(fs: FileSystem) {
@@ -959,12 +960,13 @@ private fun JSONObject.validateReceipt(item: Item, dir: Location?, outcome: Any?
         if (key != "replace") valid(type == e.type)
     }
     if (has("created")) {
-        valid(!folder && has("stage") && phase in setOf("publishing", "published", "deleting", "deleted"))
+        valid(!folder && has("stage") && phase in setOf("publishing", "published", "deleting", "deleted", "retained"))
         if (has("final")) valid(getJSONObject("created").entry().samePublication(getJSONObject("final").entry()))
     } else if (dir is Location.Local && !folder && has("final")) {
         valid(getJSONObject("stage").entry().sameLocalIdentity(getJSONObject("final").entry()))
     }
     if (has("backup")) valid(has("replace") && ownedName("backup", ".fx-backup-"))
+    // Written for a while by earlier versions, and no longer used.
     if (has("distinct")) valid(opt("distinct") == true && has("replace") && has("created"))
     if (has("stageName")) {
         valid(!folder && ownedName("stageName", ".fx-stage-"))
@@ -979,7 +981,8 @@ private fun JSONObject.validateReceipt(item: Item, dir: Location?, outcome: Any?
         "copied", "verified", "publishing" -> valid(has("stage"))
         "restoring" -> valid(has("stage") && has("backup") && !has("created"))
         "published" -> valid(has("final"))
-        "retained" -> valid(move && folder && has("final") && outcome == "DONE")
+        "retained" -> valid(move && has("final") && outcome == "DONE" &&
+            (folder || (has("replace") && item.source.location !is Location.Local)))
         "deleting", "deleted" -> valid(move && (native || has("final")))
         else -> damaged()
     }
@@ -1014,7 +1017,7 @@ private class TransferRun(
     private val directories = HashMap<Item, Entry>()
     private val skipped = HashSet<Item>()
     private val issues = HashSet<Item>()
-    /** Source folders that still hold a kept folder, so they are kept too. */
+    /** Source folders that still hold a kept item, so they are kept too. */
     private val holdsKept = HashSet<Item>()
     private val legacy = buildSet<String> {
         state.optJSONArray("done")?.let { for (i in 0 until it.length()) add(it.getString(i)) }
@@ -1196,6 +1199,11 @@ private class TransferRun(
             }
             if (outcomes.optString(item.key) == Outcome.DONE.name) {
                 if (retain && item.receipt().optString("phase") != "retained") item.retainFolder(null)
+                // Only a receipt from an earlier version is still "published" here.
+                if (item.keepsReplacedSource() && item.receipt().optString("phase") == "published") {
+                    item.receipt().put("phase", "retained")
+                    item.record(Outcome.DONE, "$SOURCE_KEPT.")
+                }
                 if (move && item !in issues && item.receipt().optString("phase") != "retained") removeSource(item, unconfirmed)
             } else issues.add(item)
             if (state.optJSONObject("item${item.key}")?.optString("phase") == "retained")
@@ -1230,6 +1238,41 @@ private class TransferRun(
         receipt().put("phase", "retained")
         record(Outcome.DONE, listOfNotNull("Source folder kept", note).joinToString(". "))
     }
+
+    /**
+     * After a Replace, only local storage can show that the source is a different file from the
+     * copy. A server or document provider may answer from a cache or under another address.
+     */
+    private fun Item.keepsReplacedSource() = move && source.type != EntryType.DIRECTORY &&
+        source.location !is Location.Local && receipt().has("replace")
+
+    private val filesByName by lazy {
+        plan.filter { it.source.type != EntryType.DIRECTORY }.groupBy { it.source.name.lowercase() }
+    }
+
+    private fun notMovedYet(other: Item): Nothing = invalid("The file to replace may be ${other.rel}, which this job " +
+        "has not ${if (move) "moved" else "copied"} yet. Both files were kept.")
+
+    /**
+     * The file being replaced may be another source of this job, when the destination lies inside
+     * the source. Refuses if an identity shows that, or if neither is on local storage, where
+     * nothing can rule it out. Returns the other candidates, to look for while the original is away.
+     */
+    private fun unfinishedSources(item: Item, replace: Entry): List<Item> =
+        filesByName[replace.name.lowercase()].orEmpty().filter { other ->
+            val source = other.source
+            val local = source.location is Location.Local
+            fun same(a: Long?, b: Long?) = a == null || b == null || a == b
+            when {
+                other === item || other in missing || outcomes.optString(other.key) == Outcome.DONE.name -> false
+                source.type != replace.type || !same(source.size, replace.size) ||
+                    !same(source.modified?.div(1000), replace.modified?.div(1000)) -> false
+                source.sameLocalIdentity(replace) -> notMovedYet(other)
+                local && source.device != null && source.device == replace.device -> false
+                !local && replace.location !is Location.Local && source.size != 0L -> notMovedYet(other)
+                else -> orMissing { other.fs.stat(source.location) } != null
+            }
+        }
 
     private fun restoreLegacy(item: Item) {
         if (outcomes.has(item.key) || item.rel in legacyIssues) return
@@ -1431,7 +1474,6 @@ private class TransferRun(
         var verifying = false
         var publishing = false
         var cleaned = false
-        var distinct = false
         var rejected: FsException? = null
         // Once publication starts, the backend may have consumed the stage or retained a backup.
         // Leave ambiguous names for reconciliation. Never unlink a replacement at the staging path.
@@ -1521,6 +1563,7 @@ private class TransferRun(
             targetParent(item)
             stage.recheck()
             checkAlias(src.location, dir, name)
+            val unfinished = if (replace == null) emptyList() else unfinishedSources(item, replace)
             // Persist all names before the backend can expose a partial file. A crash or
             // cancellation during a publication callback requires reconciliation.
             item.phase("publishing")
@@ -1529,7 +1572,6 @@ private class TransferRun(
                 if (created.name != name || created.type != stage.type || !below(dir, created) ||
                     created.location == stage.location) invalid("Unexpected publication target. Source kept.")
                 receipt.put("created", created.snapshot())
-                if (distinct) receipt.put("distinct", true)
                 job.saveState(listOf("item${item.key}"))
             }
             val location = when {
@@ -1537,13 +1579,15 @@ private class TransferRun(
                     val worker = currentCoroutineContext()[kotlinx.coroutines.Job]
                     fs.replaceRecoverably(stage.location, replace, receipt.getString("backup"),
                         expectedStage = stage,
-                        // The original now has only its backup name. If the source is gone too,
-                        // both names lead to one file, whatever the paths or accounts say.
+                        // The original now has only its backup name. A source that is gone too
+                        // was probably the same file, whatever the paths or accounts say.
                         verifyOriginal = { _, _ ->
                             try {
                                 val current = orMissing { item.fs.stat(src.location) }
                                 if (current == null || !src.matches(current)) invalid(ALIAS)
-                                distinct = true
+                                unfinished.forEach {
+                                    if (orMissing { it.fs.stat(it.source.location) } == null) notMovedYet(it)
+                                }
                             } catch (e: FsException) {
                                 rejected = e
                                 throw e
@@ -1663,8 +1707,10 @@ private class TransferRun(
         if (!final.samePublication(confirmed) || (src.type == EntryType.SYMLINK &&
                 (!final.matches(confirmed) || confirmed.linkTarget != src.linkTarget)))
             invalid("Destination changed before recording publication. Source kept.")
-        receipt.put("phase", "published").put("final", confirmed.snapshot())
-        item.record(Outcome.DONE, notes.joinToString("; ").ifEmpty { null })
+        val kept = item.keepsReplacedSource()
+        receipt.put("phase", if (kept) "retained" else "published").put("final", confirmed.snapshot())
+        item.record(Outcome.DONE, listOfNotNull(SOURCE_KEPT.takeIf { kept },
+            notes.joinToString("; ").ifEmpty { null }).joinToString(". ").ifEmpty { null })
     }
 
     private fun metadata(item: Item, target: Entry): String? {
@@ -1697,13 +1743,14 @@ private class TransferRun(
             if (phase == "deleting") {
                 if (!item.confirmedAbsent())
                     invalid("Interrupted deletion. The current source was kept.")
+                val copy = receipt.getJSONObject("final").entry()
+                if (orMissing { fs.stat(copy.location) } == null) {
+                    issues.add(item)
+                    return item.record(Outcome.FAILED, "Neither the source nor the copy of ${copy.name} can be found.")
+                }
             } else {
                 unconfirmed?.let { invalid(it) }
                 val src = item.source
-                // A receipt from an earlier version did not check the source while the original was
-                // away. The copy has the source's size and times, so only an inode could tell them apart.
-                if (src.type != EntryType.DIRECTORY && receipt.has("replace") && !receipt.has("distinct") &&
-                    src.inode == null) invalid("It may be the same file as the copy. Source kept.")
                 val final = receipt.getJSONObject("final").entry()
                 targetParent(item)
                 final.checkDestinationFolder()
