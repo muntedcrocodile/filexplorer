@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Smoke build type only; release never reads this file.
 # The instrumentation APK is shrunk against the unshrunk app and omits classes
 # it expects the app to provide. Keep exactly the app-side members that
