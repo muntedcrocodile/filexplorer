@@ -34,7 +34,8 @@ cd test-fixtures/protocols
 
 `cleanup` invalidates all prior host-key/CA trust. `init` generates fresh material;
 it never silently overwrites an existing initialized environment. If generation
-fails partway, use `cleanup` before retrying. `build` rebuilds source changes;
+fails partway, use `cleanup` before retrying. State made before the Go servers
+were added has no keys for them, so commands ask for `cleanup` and `init`. `build` rebuilds source changes;
 `up` deliberately uses `--no-build` and does not silently fetch a new image.
 After editing scripts/config, run `build`, `stop`, then `up`.
 When reusing transferred state, commands restore `.state` and secret-directory
@@ -62,7 +63,7 @@ export FIXTURE_SUBNET=10.254.247.0/28
 This only configures this project's bridge; it changes no daemon pools or VPN
 configuration. Docker installs the usual rules for this project's bridge/ports;
 the scripts edit no host firewall policy. Setup has no network;
-runtime services share a private bridge. All four host port publications
+runtime services share a private bridge. All six host port publications
 explicitly bind **127.0.0.1**. No HTTP listener or NetBIOS ports are published.
 The daemons listen inside their isolated containers; Docker maps only the stated
 loopback host sockets. Other containers on the fixture network can reach them.
@@ -77,6 +78,11 @@ check, which creates no listener.
 The Dockerfile uses the official Debian `12.9-slim` image with multi-architecture
 manifest digest
 `sha256:12c396bd585df7ec21d5679bb6a83d4878bc4415ce926c9e5ea6426d23c60bdc`.
+The two Go SFTP servers are copied from their official images, also pinned by
+multi-architecture digest: SFTPGo `v2.6.6-distroless-slim` at
+`sha256:a4812161a2a9c3335cc5c7a181156048820bfe92b9d436628aa82cf0632b17b9` and
+rclone `1.71.2` at
+`sha256:3103526c506266a9ecdf064efe99bf3677d92ef6407af124d8c56b4f49cbaa51`.
 Both Debian repositories are fixed at **20250224T000000Z**. This pins the package
 set, including transitive dependencies, rather than resolving against a moving
 mirror. APT still verifies repository signatures/package hashes; only historical
@@ -125,6 +131,13 @@ and SMB. HTTPS accepts either `localhost` or `127.0.0.1`.
 - **SFTP only:** host `127.0.0.1`, port `22223`, user `fixture`, initial `/data`.
   Forced `internal-sftp` and denied PTY. Successful SFTP authentication must not
   enable the app's Terminal action; command-shell access also fails.
+- **SFTPGo:** host `127.0.0.1`, port `22224`, user `fixture`, client key only,
+  files at `/`. Its RENAME replaces an existing file, and it offers no hard links.
+- **rclone `serve sftp`:** host `127.0.0.1`, port `22225`, user `fixture`, client
+  key only, files at `/`. Its RENAME and its exclusive OPEN replace an existing
+  file. It advertises hard links that it cannot make, and hides files made in
+  `.state/data/rclone` from clients until its directory cache expires. The app
+  must refuse to write files here.
 - **SMB3:** host `127.0.0.1`, port `24445`, share `files`, user `fixture`,
   workgroup/domain `FIXTURE`. SMB 3.0–3.1.1, authenticated access, signing and
   encryption are required. No guest/SMB1/SMB2 fallback. The app must support a
@@ -141,7 +154,7 @@ context. Private CA key, server keys, SSH host keys, client keys, passwords,
 htpasswd database, logs, and mutable data are never source artifacts. The CA
 private key is not mounted into any server. Each server mounts only its own
 secrets and data. Public artifacts are `.state/trust/ca.crt`, `server.crt`,
-`ssh-host.pub`, `sftp-only-host.pub` and `known_hosts`. Compare the SHA-256
+the four `*-host.pub` keys and `known_hosts`. Compare the SHA-256
 fingerprints printed by `endpoints` before adding a profile. SSH trust comes
 from the generated host public keys, not unauthenticated `ssh-keyscan` output.
 

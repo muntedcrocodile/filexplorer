@@ -74,12 +74,11 @@ If that session cannot confirm the result, reconcile both names.
   neither conditional deletion nor a safe generic replacement primitive.
 - SMB uses rename without replacement, requires full writes and successful
   flush and close, and checks and deletes on the same non-following handle.
-  SFTP admits staged publication on servers with the POSIX rename extension.
-  Publication and rollback use only standard RENAME and require a server that
-  refuses occupied destinations as specified by draft-ietf-secsh-filexfer-02
-  §6.5. A generic SSH_FX_FAILURE indicates a collision only if a follow-up
-  LSTAT confirms the destination exists. Only an explicitly replacing save
-  uses the POSIX extension.
+- SFTP publishes and rolls back with `hardlink@openssh.com` where links work,
+  then removes the old name. The link fails if the name is taken. Elsewhere it
+  uses the request that the server was seen to refuse. See
+  [SFTP servers and occupied names](#sftp-servers-and-occupied-names). Only an
+  explicitly replacing save uses the POSIX rename extension.
 - WebDAV file publication uses MOVE with Overwrite F and a strong source ETag.
   File deletion and the isolated folder DELETE also require a strong ETag.
   Apache serves a weak `W/` ETag for a resource modified less than one second
@@ -205,10 +204,15 @@ Two cases remain open. A server that exposes this device's own storage and
 answers from a cache can hide a candidate. So can a second route that reports
 a different name, size or time for the same file.
 
-A move without Replace still removes a source on any backend. It publishes to
-a name that was free when the worker looked. SFTP relies on the server to
-refuse a name taken since then, and the app does not test whether it does.
-Just before removal the worker checks the source against the plan and compares
+A move without Replace publishes to a name that was free when the worker
+looked. If the backend also guaranteed that the name was still free, the move
+removes its source, whatever backend holds it. An SFTP server guarantees that
+only when it publishes by link. Otherwise the copy may have replaced a file
+that nobody saw, and that file could be the source under another address. So
+the move removes the source only if it is on local storage. For any other source
+the worker keeps it and its source folders, and says why. After a restart the
+guarantee is no longer known, so an interrupted publication keeps such a
+source too. Just before removal the worker checks the source against the plan and compares
 its SHA-256 with the copy. One limit is accepted here: if a server or provider
 returns an old version of the source, the worker can delete a newer one that it
 never saw.
@@ -264,6 +268,56 @@ SFTP and SMB close the exclusive creation handle, then reopen the empty stage
 without creation or truncation and compare the recorded metadata with the open
 handle before writing. Those validators cannot distinguish a substitution with
 identical metadata, especially with second-resolution SFTP timestamps.
+
+## SFTP servers and occupied names
+
+draft-ietf-secsh-filexfer-02 §6.5 says RENAME fails when the new name exists.
+Servers do not all follow it. Requests sent by hand on 25 December 2026, without
+the app's own checks, gave these results for a name that a file already had:
+
+| Server | RENAME | OPEN with CREAT and EXCL | `hardlink@openssh.com` |
+| --- | --- | --- | --- |
+| OpenSSH 9.2p1 | refused | refused | refused |
+| OpenSSH 9.2p1 where `link()` fails | refused | refused | fails for every name |
+| SFTPGo 2.6.6 | replaces the file | refused | not offered |
+| rclone 1.71.2 `serve sftp` | replaces the file | replaces the file | offered, but unsupported |
+
+Two more results matter. Without links, OpenSSH checks the name with `stat()`
+before it renames, so its RENAME replaced a dangling symlink. rclone answers from
+a directory cache: LSTAT reported a file made on the server as missing, and both
+RENAME and an exclusive OPEN then destroyed that file. So neither LSTAT nor an
+advertised extension shows that a name can be claimed.
+
+The first time a connection needs a new name, the app creates two empty files
+with random `.fx-probe-` names in that folder, tries both requests on them and
+removes them. A lost connection can leave them behind, always empty. Then:
+
+- Publication links the stage to its final name, checks the result and removes
+  the stage name. Status codes do not say why a link failed. If LSTAT shows the
+  name, it is taken. Otherwise publication continues as an ordinary rename.
+- An ordinary rename uses RENAME alone if the server refused it for an occupied
+  name. If only the exclusive OPEN was refused, an empty placeholder claims the
+  name and RENAME replaces that. A failed rename removes the placeholder only if
+  it is still empty and unchanged.
+- If the server did not refuse the exclusive OPEN, the app does not create or
+  publish files there, and fails before it uploads anything. If it refused
+  neither request, the app does not rename files there either. Folders can still
+  be created and renamed, because every server tried refuses to replace a file or
+  a folder with contents by a folder.
+- Moving an original to its backup name uses RENAME everywhere. The name is
+  random, so nothing else has it, and one request also moves a version saved a
+  moment earlier.
+
+Two gaps remain without links. A program can replace the placeholder between the
+check and the RENAME. OpenSSH can miss a name taken between its own check and its
+rename. Both are why such a publication does not count as guaranteed.
+
+A connection lost between the link and the removal leaves one file with two
+names. SFTP reports no inode to show that. Recovery compares the published file
+with the recorded stage by time, mode and size, and with its SHA-256. If all
+match, it removes the stage name and finishes the item. That loses nothing even
+if they were two files. If anything differs, it keeps and reports both names.
+After an interrupted Replace it reports every name, as before.
 
 ## Transfer and deletion recovery
 
