@@ -128,7 +128,7 @@ Known differences from the agreement include the following.
   A selected address grants no additional consent. See issue #3
   for safety fixes and the feature-completion milestone for unmet requirements.
 - The grid view, list-row thumbnails and thumbnail pipeline are being delivered under
-  issue #15; the explorer is list-only until that work is integrated.
+  issue #15.
 
 ## Implementation Decisions
 
