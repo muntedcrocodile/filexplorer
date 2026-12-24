@@ -10,12 +10,13 @@ object TerminalTheme {
     const val PANEL = 0xFF161D23.toInt()
     const val PANEL2 = 0xFF1C242C.toInt()
     const val FG = 0xFFE2E8EE.toInt()
-    const val MUTED = 0xFF7C8B98.toInt()
+    const val MUTED = 0xFF83929E.toInt()
     const val BORDER = 0xFF28333D.toInt()
     const val ACCENT = 0xFF059669.toInt()
     const val FOCUS = 0xFF34D399.toInt()
     const val WARN = 0xFFF59E0B.toInt()
-    const val DANGER = 0xFFEF4444.toInt()
+    /** Used for text only, so it matches the app's `Fx.dangerText`. */
+    const val DANGER = 0xFFF05252.toInt()
     /** Selected-key fill (accent at low alpha over the panel). */
     const val SELECTED = 0x33059669
 
