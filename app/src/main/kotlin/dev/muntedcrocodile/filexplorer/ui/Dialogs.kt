@@ -8,6 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -202,6 +203,11 @@ internal fun nameProblem(name: String): String? = try {
     "A name cannot be \".\" or \"..\" and cannot contain \"/\"."
 }
 
+/** Dialog content that scrolls: the buttons keep their place, so long or enlarged text would be cut off. */
+@Composable
+internal fun DialogBody(content: @Composable ColumnScope.() -> Unit) =
+    Column(Modifier.verticalScroll(rememberScrollState()), content = content)
+
 @Composable
 private fun DialogError(text: String, onRetry: (() -> Unit)? = null) {
     Text(text, fontSize = 11.sp, color = Fx.danger, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
@@ -240,7 +246,7 @@ fun DialogHost() {
         is DialogRequest.ArchiveCopy -> FeatureDialogs.ArchiveCopyDialog(req, close)
         is DialogRequest.ArchivePassword -> FeatureDialogs.ArchivePasswordDialog(req, close)
         is DialogRequest.Message -> AlertDialog(onDismissRequest = close, confirmButton = { TextButton(close) { Text("OK") } },
-            title = { Text(req.title) }, text = { Text(req.text, fontSize = 12.sp) })
+            title = { Text(req.title) }, text = { DialogBody { Text(req.text, fontSize = 12.sp) } })
     }
 }
 
@@ -370,7 +376,7 @@ private fun CreateDialog(req: DialogRequest.Create, close: () -> Unit) {
     AlertDialog(onDismissRequest = close,
         title = { Text("New in ${req.dir.name}", fontSize = 14.sp) },
         text = {
-            Column {
+            DialogBody {
                 FlowRow(Modifier.selectableGroup()) {
                     ChoiceRow("Folder", folder, enabled = !action.running) { folder = true; action.edited() }
                     ChoiceRow("Empty file", !folder, enabled = !action.running) { folder = false; action.edited() }
@@ -402,7 +408,7 @@ private fun RenameDialog(req: DialogRequest.Rename, close: () -> Unit) {
     val parent = rememberParent(req.entry.location)?.location
     AlertDialog(onDismissRequest = close, title = { Text("Rename", fontSize = 14.sp) },
         text = {
-            Column {
+            DialogBody {
                 OutlinedTextField(name, { name = it; action.edited() }, singleLine = true, readOnly = action.running, label = { Text("New name") })
                 nameProblem(name)?.let { DialogError(it) }
                 ActionStatus(action)
@@ -458,7 +464,7 @@ private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
     AlertDialog(onDismissRequest = close,
         title = { Text("Permanently delete ${Operations.describe(req.items.map { it.location })}?", fontSize = 14.sp) },
         text = {
-            Column {
+            DialogBody {
                 Text("This cannot be undone: there is no trash." +
                     (if (mayExceedList) " Deleting a folder here can also remove hidden or newly added items that are not in this list." else "") +
                     " Symbolic links are removed, not followed.", fontSize = 12.sp)
@@ -566,7 +572,7 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
     AlertDialog(onDismissRequest = close,
         title = { Text("${if (req.move) "Move" else "Copy"} ${Operations.describe(req.items.map { it.location })}", fontSize = 14.sp) },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
+            DialogBody {
                 Text("Destination", color = Fx.muted, fontSize = 10.sp)
                 val browsed = dest != source && candidates.none { it.second == dest }
                 Column(Modifier.selectableGroup()) {
@@ -646,7 +652,8 @@ fun FolderPicker(start: Location, onPick: (Location) -> Unit, onCancel: () -> Un
     AlertDialog(onDismissRequest = onCancel, title = { Text("Choose folder", fontSize = 14.sp) },
         text = {
             Column {
-                Text(current.display, fontSize = 11.sp, color = Fx.accent)
+                // A long address must leave room for the folders at large font sizes.
+                Text(current.display, fontSize = 11.sp, color = Fx.accent, modifier = Modifier.heightIn(max = 96.dp).verticalScroll(rememberScrollState()))
                 LazyColumn(Modifier.heightIn(max = 380.dp)) {
                     if (parent != null) item { PickerRow("../", Fx.accent) { current = parent } }
                     when (val shown = state) {
@@ -698,7 +705,7 @@ private fun ChmodDialog(req: DialogRequest.Chmod, close: () -> Unit) {
     val bits = listOf("Owner" to listOf(0x100, 0x80, 0x40), "Group" to listOf(0x20, 0x10, 0x8), "Others" to listOf(0x4, 0x2, 0x1))
     AlertDialog(onDismissRequest = close, title = { Text("Permissions: ${Operations.describe(req.items.map { it.location })}", fontSize = 14.sp) },
         text = {
-            Column {
+            DialogBody {
                 if (caps?.chmod == false) Text("This location does not support changing permissions. ${caps?.note ?: ""}", color = Fx.warn, fontSize = 11.sp)
                 if (req.items.size > 1) Text("Starting from the mode of \"${visibleName(first.name)}\". All ${req.items.size} items get the mode below.",
                     fontSize = 11.sp, color = Fx.muted)
@@ -747,7 +754,7 @@ private fun ChownDialog(req: DialogRequest.Chown, close: () -> Unit) {
     }
     AlertDialog(onDismissRequest = close, title = { Text("Owner and group", fontSize = 14.sp) },
         text = {
-            Column {
+            DialogBody {
                 caps.let {
                     if (it == null) Text("Checking what this location allows…", color = Fx.muted, fontSize = 11.sp)
                     else if (!it.chown) Text("Changing ownership is not available here. ${it.note ?: ""}", color = Fx.warn, fontSize = 11.sp)
@@ -790,7 +797,7 @@ private fun LinkDialog(req: DialogRequest.Link, close: () -> Unit) {
     val supported = caps?.let { if (req.hard) it.hardlink else it.symlink } != false
     AlertDialog(onDismissRequest = close, title = { Text(if (req.hard) "Create hard link" else "Create symbolic link", fontSize = 14.sp) },
         text = {
-            Column {
+            DialogBody {
                 if (!supported) Text("This location cannot store ${if (req.hard) "hard" else "symbolic"} links. ${caps?.note ?: ""}", color = Fx.warn, fontSize = 11.sp)
                 Text("In ${dir.display}", fontSize = 10.sp, color = Fx.muted)
                 OutlinedTextField(name, { name = it; action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Link name") })
@@ -832,7 +839,7 @@ private fun GoToPathDialog(req: DialogRequest.GoToPath, close: () -> Unit) {
 private fun BookmarkDialog(req: DialogRequest.Bookmark, close: () -> Unit) {
     var name by rememberSaveable { mutableStateOf(req.location.name) }
     AlertDialog(onDismissRequest = close, title = { Text("Bookmark", fontSize = 14.sp) },
-        text = { Column { Text(req.location.display, fontSize = 10.sp, color = Fx.muted); OutlinedTextField(name, { name = it }, singleLine = true, label = { Text("Name") }) } },
+        text = { DialogBody { Text(req.location.display, fontSize = 10.sp, color = Fx.muted); OutlinedTextField(name, { name = it }, singleLine = true, label = { Text("Name") }) } },
         confirmButton = { TextButton({ close(); Workspace.addBookmark(name, req.location) }, enabled = name.isNotBlank()) { Text("Save") } },
         dismissButton = { TextButton(close) { Text("Cancel") } })
 }
@@ -877,7 +884,7 @@ fun ConflictHost() {
     AlertDialog(onDismissRequest = later, properties = DialogProperties(dismissOnClickOutside = false),
         title = { Text("\"${visibleName(q.incomingName)}\" already exists", fontSize = 14.sp) },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
+            DialogBody {
                 Text("Existing: ${describe(q.existing)}", fontSize = 11.sp)
                 Text("Incoming: ${describe(q.incoming)}", fontSize = 11.sp)
                 Text(q.existing.location.display, fontSize = 10.sp, color = Fx.muted)

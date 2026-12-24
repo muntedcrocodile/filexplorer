@@ -48,7 +48,7 @@ internal fun RebindLocation(location: Location, freshPlan: Boolean = false, onCo
                 onDismissRequest = { confirm = false },
                 title = { Text("Use this connection?") },
                 text = {
-                    Column {
+                    DialogBody {
                         Text("Previous address\n" + visibleName(location.display))
                         Text("New address\n" + visibleName(next.display))
                         Text("Account " + visibleName(account.ifBlank { "(default)" }))
