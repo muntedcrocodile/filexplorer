@@ -103,6 +103,28 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 
 ## Known limits
 
+**Problems that can lose files**
+
+- If replacing a file is cancelled or interrupted, the original can be left under a hidden
+  name starting with `.fx-backup-`, or a copy under `.fx-stage-`. The job's failed items name
+  them. Check them before you delete anything, because one may be the only copy.
+- If storage runs out while a file is being replaced, the original can be left under a hidden
+  name starting with `.fx-backup-`, and the job does not tell you.
+- Android doesn't always report read errors from a failing SD card or USB drive. A copy
+  or archive can then say it completed while files are missing, so check the copy before you
+  erase the card.
+- If a server or storage app returns an old version of a file, a move can delete a newer
+  version. Copy instead of moving when something else may be changing the files.
+- After a move to a server or a folder-picker folder, the copy may not be fully written to the drive
+  yet. Eject a USB drive or SD card before you unplug it.
+- A file that changes while it is being added to a ZIP can be stored incomplete, without an
+  error.
+- On some SFTP servers, a file that another program creates at the destination in the same
+  moment can be overwritten.
+- Hard-linked files in TAR archives are not extracted to shared storage, folder-picker folders or
+  servers. The job can still say **Completed**. Open its results and look for skipped items
+  before you delete the archive.
+
 **Files**
 
 - Delete is permanent. There is no recycle bin. Deleting a folder on a WebDAV server or
@@ -110,20 +132,16 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   the delete runs.
 - An interrupted copy cannot carry on from the middle of a file. The app starts that file
   again or reports it as failed, and keeps the original.
-- Replacing a file, in the editor or in a job, takes several steps. If it is interrupted,
-  the original or a temporary file can be left beside it under a hidden name.
-- Known problem: if storage runs out while a file is being replaced, the original can be
-  left under a hidden name starting with `.fx-backup-`, and the job does not tell you.
-- Known problem: Android doesn't always report read errors from a failing SD card or USB drive. A copy
-  or archive can then say it completed while files are missing, so check the copy before you
-  erase the card.
+- If you choose **Replace** while moving a file from a server or a folder-picker folder, the
+  original is kept. The job's results say so.
 - Copying or moving to another kind of storage can lose permissions, ownership and
   modification times. Shared storage has no Unix permissions or links.
-- Files in folders from the folder picker, and on some SFTP servers, cannot be saved in
-  place. The editor offers to save a new file instead.
+- Files in folders from the folder picker cannot be replaced or saved in place. Keep both, or
+  save a new file. Some SFTP servers do not allow copying to them or saving on them at all.
 - Android limits how long background transfers may run. A long job can pause until you
   open the app and resume it.
 - Without root, the app cannot see other apps' private data or change a local file's owner.
+- An unusual Regex or Glob file-name pattern can hang a search until the app is closed.
 - Other apps cannot open a file in FileXplorer through "Open with" or "Share".
 
 **Servers**
@@ -147,9 +165,6 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 
 - Archives are read-only once created. RAR is not supported, and new 7z archives cannot
   be created. An encrypted ZIP hides the contents of its files but not their names.
-- Known problem: hard-linked files in TAR archives are skipped when you extract to shared
-  storage, a folder-picker folder or a server. Check the job's results before you delete
-  the archive.
 
 ## Build from source
 

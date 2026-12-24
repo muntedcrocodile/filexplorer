@@ -17,7 +17,7 @@ The app is excluded from Android's cloud backup and device-to-device transfer.
 | **Saved passwords and keys** | Only if you tick **Remember**, until you delete the connection, change its server, or the server rejects them | Untick **Remember** and save, or delete the connection |
 | **Tabs, folder history, bookmarks and view presets**, including the addresses of files and servers | History: up to 50 steps back and forward per tab. The rest until you remove it. Up to three older copies may be kept if the file could not be read | Close the tab, or remove the bookmark or preset. For older copies, clear the app's storage |
 | **Job records:** file names, addresses and results | Until you clear them | **Jobs** → Clear finished, or Remove on one job |
-| **Editor drafts:** the full text of unsaved work | Until you save or discard it | **Locations & access** → Recovery drafts |
+| **Editor drafts:** the full text of unsaved work | Until you save or discard it. A draft you chose not to restore stays until you discard it | **Locations & access** → Recovery drafts. For damaged drafts, clear the app's storage |
 | **Editor save records:** details needed to recover an interrupted save | Until the save is finished, restored or discarded | **Locations & access** → Recovery drafts → Discard, on the interrupted save |
 | **Copies made for other apps.** Sharing a file, or opening it in another app, makes a full copy first. Only files from document providers are passed on directly | At least one hour, then removed at a later share or open. At most 512 MiB | **View** → Clear, after that hour |
 | **Thumbnails:** small pictures made from your files | Oldest removed first, at most 64 MiB | **View** → Clear |
@@ -34,10 +34,12 @@ records.
 **Clear storage** in Android's settings, or uninstalling the app, removes all of it.
 Files in shared storage and on servers stay where they are.
 
-An interrupted job or save can also leave hidden files, with names starting `.fx-` or
+A cancelled or interrupted job, or an interrupted save, can also leave hidden files, with names starting `.fx-` or
 `.fxpart-`, beside the file it was working on or in the destination folder. They can hold
 full file contents, including files from an encrypted archive, in shared storage or on a
-server. Check them before you delete them: one may be the only copy.
+server. Check them before you delete them: one may be the only copy. Deleting a folder on a
+WebDAV server first renames it. If that is interrupted, a hidden folder can stay on the
+server, with the start of the old name and `.filexplorer-delete-` in its name.
 
 ### Passwords and keys
 
