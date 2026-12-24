@@ -99,6 +99,54 @@ public class MalformedOutputTest extends TerminalTestCase {
 		enterString("b\033[b").assertLinesAre("a\u0301bb ", "    ");
 	}
 
+	/** The lower cap between margins: the same screen as from repeating the character itself, apart from the last row. */
+	public void testRepeatBetweenLeftAndRightMargins() {
+		final int columns = 8, rows = 6;
+		// The whole height or only some rows, with the cursor in, above, below, left and right of the region.
+		for (String region : new String[]{"\033[8;8s", "\033[1;1s", "\033[4;5s", "\033[2;7s", "\033[7;8s\033[3;5r", "\033[4;4s\033[3;5r"}) {
+			for (String cursor : new String[]{"\033[1;1H", "\033[4;4H", "\033[6;8H", "\033[2;8H"}) {
+				for (String character : new String[]{"x", "枝"}) {
+					String start = "\033[?69h" + region + cursor + character;
+					// Up to one row, which is more than programs ask for, nothing changes at all.
+					for (int count = 1; count <= columns; count++) {
+						String context = (start + count).replace('\033', '^');
+						withTerminalSized(columns, rows).enterString(start + repeat(character, count));
+						String[] expected = screen();
+						int row = mTerminal.getCursorRow(), column = mTerminal.getCursorCol();
+						withTerminalSized(columns, rows).enterString(start + "\033[" + count + "b");
+						assertEquals(context, Arrays.asList(expected), Arrays.asList(screen()));
+						assertEquals(context, row, mTerminal.getCursorRow());
+						assertEquals(context, column, mTerminal.getCursorCol());
+					}
+					String context = (start + "9999").replace('\033', '^');
+					withTerminalSized(columns, rows).enterString(start + repeat(character, 500));
+					String[] expected = screen();
+					int row = mTerminal.getCursorRow();
+					withTerminalSized(columns, rows).enterString(start + "\033[9999b");
+					String[] actual = screen();
+					assertEquals(context, row, mTerminal.getCursorRow());
+					expected[row] = actual[row] = "";
+					assertEquals(context, Arrays.asList(expected), Arrays.asList(actual));
+				}
+			}
+		}
+	}
+
+	private static String repeat(String s, int count) {
+		StringBuilder result = new StringBuilder();
+		for (int i = 0; i < count; i++) result.append(s);
+		return result.toString();
+	}
+
+	private String[] screen() {
+		String[] result = new String[mTerminal.mRows];
+		for (int i = 0; i < result.length; i++) {
+			TerminalRow row = mTerminal.getScreen().allocateFullLineIfNecessary(mTerminal.getScreen().externalToInternalRow(i));
+			result[i] = new String(row.mText, 0, row.getSpaceUsed());
+		}
+		return result;
+	}
+
 	/** As in xterm, scrolling by more than the region is the same as scrolling it all away. */
 	public void testScrollUpStopsWhenTheRegionIsEmpty() {
 		withTerminalSized(3, 4).enterString("1\r\n2\r\n3\r\nhi\033[9999S").assertLinesAre("   ", "   ", "   ", "   ");

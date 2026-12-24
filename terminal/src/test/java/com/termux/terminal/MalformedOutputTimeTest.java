@@ -60,6 +60,12 @@ public class MalformedOutputTimeTest {
 		enter(50, 40, row + "\u0301" + repeat("\033[9999b", 1000));
 	}
 
+	/** Every character scrolled the region by a line. */
+	@Test(timeout = 10000)
+	public void repeatingInAOneColumnRegionEnds() {
+		enter(150, 60, "枝\033[?69h\033[149;149s\033[60;149Hx" + repeat("\033[9999b", 1000));
+	}
+
 	/** Each of the rows was copied once per scrolled line. */
 	@Test(timeout = 10000)
 	public void scrollingBetweenLeftAndRightMarginsEnds() {

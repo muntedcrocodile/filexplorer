@@ -1631,7 +1631,14 @@ public final class TerminalEmulator {
             case 'b': // Repeat the preceding graphic character Ps times (REP).
                 if (mLastEmittedCodePoint == -1) break;
                 // FileXplorer: at most one screen, to bound the work of one sequence.
-                final int numRepeat = Math.min(getArg0(1), mColumns * mRows);
+                int maxRepeat = mColumns * mRows;
+                if (mLeftMargin != 0 || mRightMargin != mColumns) {
+                    // Each line scrolled between margins copies the region. One line to reach the right margin from any
+                    // column, then every row between the margins, fills or clears all that can be reached. There is no
+                    // scrollback here. A larger count may only end in another column of the last row than uncapped.
+                    maxRepeat = Math.min(maxRepeat, mColumns + mRows * (mRightMargin - mLeftMargin));
+                }
+                final int numRepeat = Math.min(getArg0(1), maxRepeat);
                 // Zero width characters are not repeated. xterm repeats only if CharWidth(lastchar) > 0.
                 for (int i = 0; i < numRepeat && mLastEmittedWidth > 0; i++) emitCodePoint(mLastEmittedCodePoint);
                 break;
