@@ -19,9 +19,10 @@ https://github.com/termux/termux-app/tree/6e2689f55295fa444be8ac8592c527c2c5ef32
   - Scroll up (SU) is capped at the height of the scroll region, as in xterm.
     Repeat (REP) is capped at one screen of characters. xterm has only its
     argument cap there.
-  - Colour reset (OSC 104) skips indexes outside the palette and unreadable
-    entries, and stops at the end of its input.
-  - Capability requests (XTGETTCAP) ignore names that are not hexadecimal.
+  - Colour reset (OSC 104) skips empty and unreadable entries and indexes
+    outside the palette, and stops at the end of its input.
+  - Capability requests (XTGETTCAP) ignore names that are empty or not
+    hexadecimal.
   - OSC numbers and colour indexes are capped, so they cannot wrap around.
   - Backspace stops at column 0 when the cursor is left of the left margin.
   - A wide character in the last column beyond the right margin wraps, or is

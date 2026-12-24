@@ -947,7 +947,8 @@ public final class TerminalEmulator {
                     // the meaning of e.g. "ku", "kd", "kr", "kl"
 
                     for (String part : dcs.substring(2).split(";")) {
-                        // FileXplorer: ignore names that are not hex instead of throwing NumberFormatException.
+                        // FileXplorer: ignore empty names, and names that are not hex instead of throwing NumberFormatException.
+                        if (part.isEmpty()) continue;
                         if (part.length() % 2 == 0 && part.matches("[0-9a-fA-F]*")) {
                             StringBuilder transBuffer = new StringBuilder();
                             for (int i = 0; i < part.length(); i += 2) {
@@ -2015,7 +2016,8 @@ public final class TerminalEmulator {
                     for (int charIndex = 0; ; charIndex++) {
                         boolean endOfInput = charIndex == textParameter.length();
                         if (endOfInput || textParameter.charAt(charIndex) == ';') {
-                            try {
+                            // FileXplorer: thousands of empty entries fit into one sequence, so do not throw for each.
+                            if (lastIndex < charIndex) try {
                                 int colorToReset = Integer.parseInt(textParameter.substring(lastIndex, charIndex));
                                 // FileXplorer: skip unknown indexes, and always advance and stop at the end of input.
                                 if (colorToReset >= 0 && colorToReset < TextStyle.NUM_INDEXED_COLORS) {
