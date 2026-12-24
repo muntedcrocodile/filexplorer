@@ -50,12 +50,33 @@ sealed interface SearchEvent {
 object Search {
     /** Compiles the name matcher; throws IllegalArgumentException for an invalid pattern. */
     fun nameMatcher(q: SearchQuery): (String) -> Boolean {
-        if (q.pattern.isEmpty()) return { true }
-        val opts = if (q.caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE)
+        val match = nameMatch(q)
+        return { name -> match.matches(name, Guard()) }
+    }
+
+    /** Matches one name. Glob and regex matching run under [guard], so Stop and the time budget
+     * end it ([Guard.Timeout] when the budget runs out). */
+    internal fun interface NameMatch { fun matches(name: String, guard: Guard): Boolean }
+
+    /** Like [nameMatcher], with content search's repeat cap, Stop checks and time budget. */
+    internal fun nameMatch(q: SearchQuery): NameMatch {
+        if (q.pattern.isEmpty()) return NameMatch { _, _ -> true }
+        val flags = if (q.caseSensitive) 0 else Pattern.CASE_INSENSITIVE or Pattern.UNICODE_CASE
         return when (q.mode) {
-            MatchMode.LITERAL -> { name -> name.contains(q.pattern, ignoreCase = !q.caseSensitive) }
-            MatchMode.GLOB -> { val r = Regex(globToRegex(q.pattern), opts); { name -> r.matches(name) } }
-            MatchMode.REGEX -> { val r = Regex(q.pattern, opts); { name -> r.containsMatchIn(name) } }
+            MatchMode.LITERAL -> NameMatch { name, _ -> name.contains(q.pattern, ignoreCase = !q.caseSensitive) }
+            MatchMode.GLOB -> guardedName(globToRegex(q.pattern), flags, whole = true)
+            MatchMode.REGEX -> guardedName(q.pattern, flags, whole = false)
+        }
+    }
+
+    private fun guardedName(regex: String, flags: Int, whole: Boolean): NameMatch {
+        ContentMatch.checkRepeats(regex)
+        val pattern = Pattern.compile(regex, flags)
+        return NameMatch { name, guard ->
+            guard.timed {
+                val m = pattern.matcher(ContentMatch.Checked(name, guard))
+                if (whole) m.matches() else m.find()
+            }
         }
     }
 
@@ -83,8 +104,10 @@ object Search {
     }
 
     /** Streams results; cancel by cancelling the collecting coroutine. Symlinks and archives are not followed. */
-    fun run(q: SearchQuery, regexBudgetNanos: Long = REGEX_BUDGET_NANOS): Flow<SearchEvent> = flow {
-        val match = nameMatcher(q)
+    fun run(
+        q: SearchQuery, regexBudgetNanos: Long = REGEX_BUDGET_NANOS, nameBudgetNanos: Long = NAME_BUDGET_NANOS,
+    ): Flow<SearchEvent> = flow {
+        val match = nameMatch(q)
         val contentMatcher: ContentMatch? = q.content?.takeIf { it.isNotEmpty() }?.let { ContentMatch.of(it, q.contentRegex, q.caseSensitive) }
         val coroutine = currentCoroutineContext()
         val fs = FileSystems.of(q.root)
@@ -106,7 +129,11 @@ object Search {
                 if (!q.includeHidden && e.isHidden) continue
                 val childRel = if (rel.isEmpty()) e.name else "$rel/${e.name}"
                 if (e.type == EntryType.DIRECTORY && depth + 1 < q.maxDepth) queue.add(Triple(e.location, childRel, depth + 1))
-                if (!match(e.name) || !passesFilters(e, q)) continue
+                val named = try { match.matches(e.name, Guard({ coroutine.isActive }, nameBudgetNanos)) } catch (_: Guard.Timeout) {
+                    // Skipped, never "no match": the summary counts it.
+                    emit(SearchEvent.Problem(e.location, TIMED_OUT)); continue
+                }
+                if (!named || !passesFilters(e, q)) continue
                 if (contentMatcher != null) {
                     if (e.type != EntryType.FILE) continue
                     val result = try {
@@ -154,6 +181,9 @@ object Search {
 
     /** Regex time per file before it is skipped as timed out. */
     internal const val REGEX_BUDGET_NANOS = 2_000_000_000L
+
+    /** Name pattern time per entry before it is skipped as timed out. */
+    internal const val NAME_BUDGET_NANOS = 200_000_000L
 
     internal data class Grep(val hit: String?, val read: Long, val timedOut: Boolean = false)
 
@@ -297,7 +327,7 @@ internal sealed class ContentMatch {
     }
 
     /** Lets Stop and the time budget interrupt a backtracking match. */
-    private class Checked(private val s: String, private val guard: Search.Guard) : CharSequence {
+    internal class Checked(private val s: String, private val guard: Search.Guard) : CharSequence {
         private var reads = 0
         override val length get() = s.length
         override fun get(index: Int): Char {
@@ -327,8 +357,42 @@ internal sealed class ContentMatch {
 
         private val counted = Regex("""\{(\d+)(?:,(\d*))?}""")
 
-        /** Rejects {n}, {n,} and {n,m} above [MAX_REPEAT], including counts multiplied through groups. */
+        // An inline flag group turning on COMMENTS ((?x), (?ix), (?x:…)) lets spaces and comments
+        // sit inside {n, m}, which would hide the count from the scan below.
+        private val comments = Regex("""\(\?[a-zA-Z]*x""")
+
+        /** Index after the \Q at [start]'s quoted run (its \E, or the end). */
+        private fun quoteEnd(p: String, start: Int): Int {
+            val end = p.indexOf("\\E", start + 2)
+            return if (end < 0) p.length else end + 2
+        }
+
+        /** Index after the character class opening at [start], by Java's rules: a leading ]
+         * (after an optional ^) is literal, \Q…\E quotes, and [ opens a nested class. */
+        private fun classEnd(p: String, start: Int): Int {
+            var i = start
+            var depth = 0
+            while (i < p.length) {
+                when {
+                    p[i] == '[' -> {
+                        depth++
+                        i++
+                        if (i < p.length && p[i] == '^') i++
+                        if (i < p.length && p[i] == ']') i++
+                    }
+                    p[i] == ']' -> { i++; if (--depth == 0) return i }
+                    p.startsWith("\\Q", i) -> i = quoteEnd(p, i)
+                    p[i] == '\\' -> i += 2
+                    else -> i++
+                }
+            }
+            return p.length
+        }
+
+        /** Rejects {n}, {n,} and {n,m} above [MAX_REPEAT], including counts multiplied through groups,
+         * and comments mode, in which a count cannot be read reliably. */
         internal fun checkRepeats(pattern: String) {
+            require(!comments.containsMatchIn(pattern)) { "Comments mode (?x) is not supported in search patterns" }
             val outer = ArrayList<Long>() // the enclosing groups' largest products
             var group = 1L // largest product inside the current group
             var atom = 1L // product of the last atom, before its quantifier
@@ -337,25 +401,16 @@ internal sealed class ContentMatch {
             while (i < pattern.length) {
                 val c = pattern[i]
                 when {
-                    pattern.startsWith("\\Q", i) -> {
-                        val end = pattern.indexOf("\\E", i + 2)
-                        i = if (end < 0) pattern.length else end + 2
+                    pattern.startsWith("\\Q", i) -> { i = quoteEnd(pattern, i); atom = 1; continue }
+                    // \x{h…h} names one character; its braces are not a count.
+                    pattern.startsWith("\\x{", i) -> {
+                        val end = pattern.indexOf('}', i)
+                        i = if (end < 0) pattern.length else end + 1
                         atom = 1
                         continue
                     }
                     c == '\\' -> { i += 2; atom = 1; continue }
-                    c == '[' -> {
-                        var depth = 0
-                        while (i < pattern.length) {
-                            when (pattern[i]) {
-                                '\\' -> i++
-                                '[' -> depth++
-                                ']' -> if (--depth == 0) break
-                            }
-                            i++
-                        }
-                        atom = 1
-                    }
+                    c == '[' -> { i = classEnd(pattern, i); atom = 1; continue }
                     c == '(' -> { outer.add(group); group = 1 }
                     c == ')' -> {
                         atom = group

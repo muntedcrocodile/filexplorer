@@ -65,6 +65,21 @@ class ContentSearchTest {
         for (ok in listOf("a{1000}", "(?:a{10}){100}", "\\{5000}", "[{]{2}", "\\Q{5000}\\E", "a{2,}b")) regex(ok)
     }
 
+    @Test fun repeatCapCannotBeBypassed() {
+        // Comments mode lets spaces or comments sit inside {n, m}; it is refused outright.
+        for (bad in listOf("(?x)a{2000, 2000}", "(?x)(?:(?=)){2000000000 }b", "(?ix)a", "(?x:a{ 2 })b", "(?x)a{2#c\n}")) {
+            val e = assertThrows(bad, IllegalArgumentException::class.java) { regex(bad) }
+            assertTrue(e.message!!.contains("(?x)"))
+        }
+        // Class tracking follows Java: \Q…\E quotes inside a class, a leading ] is literal, [ nests,
+        // and \x{h…h} is one character.
+        for (bad in listOf("[\\Q[\\E]a{2000}", "[\\Q[\\E](?:(?=)){2000000000}b", "[^]a]{2000}", "[a[]b]]{2000}",
+            "\\x{2014}{2000}", "(?:[\\Q]\\E]{100}){100}")) {
+            assertThrows(bad, IllegalArgumentException::class.java) { regex(bad) }
+        }
+        for (ok in listOf("(?-x)a{10}", "(?i)a{3}", "\\x{2014}{2}", "[\\Q[\\E]{2}", "[]a]{2}", "[\\Q{5000}\\E]")) regex(ok)
+    }
+
     @Test fun regexMatchesLongLinesWithRealAnchorsOnly() {
         val minified = "x".repeat(50_000) + "TODO" + "y".repeat(100)
         assertTrue(grep(minified, regex("TO+DO")).hit!!.contains("TODO"))
