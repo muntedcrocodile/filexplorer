@@ -1,6 +1,6 @@
 # Agreed FileXplorer functionality
 
-The [design interview](design.md) records the decisions behind these requirements.
+The [architecture decisions](adr/README.md) record the main technical choices behind these requirements.
 The [v1 specification](specifications/filexplorer-v1.md#implementation-status)
 tracks differences between the agreement and the [ADR-0012 rebuild](adr/0012-rebuild-the-application-layer.md).
 Full implementation and device acceptance remain open.
@@ -15,9 +15,11 @@ Full implementation and device acceptance remain open.
 ## Tabs and listings
 
 - Independent open directory contexts are **tabs**, each owning both an explorer view and a terminal, with a shared current location, navigation history, and selection.
-- Directory changes in either the terminal or explorer change the current directory for both. Explorer requests wait at the last confirmed shared location until shell integration acknowledges a safe boundary. Show pending navigation, never interrupt work automatically, and leave both views unchanged if the change fails. Shell reports update the explorer; unrelated child-process cwd does not redefine the parent shell's cwd.
+- Directory changes in either the terminal or explorer change the current directory for both. Explorer requests wait at the last confirmed shared location until shell integration acknowledges a safe boundary. Show pending navigation, never interrupt work automatically, offer interruption only as an explicit user action, and leave both views unchanged if the change fails. Shell reports update the explorer; unrelated child-process cwd does not redefine the parent shell's cwd.
 - Support multiple tabs, bookmarks, explicit refresh, and more than one visible directory. Use the selected [B Wrap layout](ui-examples/wrap-terminal/index.html).
 - Browse in list view by default; each tab can switch to the thumbnail grid below. In both views hidden entries are included, `.` is omitted, and `..` is an explicit parent-navigation entry. The user's first UI review introduced `..` in place of the back button, superseding the earlier decision to omit both dot entries.
+- Keep tabs, navigation history, bookmarks, settings, recovery drafts and job receipts on the device, with clear controls.
+- Show control characters in names in a reversible escaped form. Operations and copied addresses use the original name.
 - Expose `ls -al` information: file type/mode, link count, owner/group, exact byte size, modification time, symbolic-link targets, and block totals where supplied by the backend.
 - Resolve owner/group names where possible while making numeric IDs available. Identify missing and synthetic metadata rather than inventing values or implying universal POSIX support.
 - Inspect inode, device, allocated blocks, and timestamps where available. Offer chmod, chown, symbolic-link creation, and hard-link creation only where supported and authorized.
@@ -76,7 +78,7 @@ as refined by [ADR-0018](adr/0018-bind-identity-where-available-and-recheck-the-
 - Reconcile verification, publication, and source-deletion phases after crashes. Stop for changed files, new conflicts, or ambiguous outcomes; automatic move-source deletion retains its required identity, verification and durability gates. Trash and rollback of already completed items remain outside the accepted scope.
 - Bind operations to identity wherever the backend gives evidence (inode or file ID, ETag, endpoint identity). Otherwise act on the chosen address after the strongest available re-check (type, size, modification time or ETag) immediately before the effect. Never silently overwrite. On SFTP, refuse known symlinks and non-regular files at the pre-check and disclose that a path component can change between the re-check and the open. Use every available check, never invent identity/durability or silently downgrade after a failed strong check. Moves retain their sources when required durability proof is missing; unknown outcomes are not replayed.
 - Preserve symbolic links as links during recursive copies rather than following them; fail explicitly when the destination cannot represent them. Normally copy hard-linked files independently unless explicitly creating a hard link.
-- Search recursively by filename with literal/glob/regex matching, metadata filters, optional text-content search, cancellation, streamed results, and complete location addresses. Do not follow links or recursively search archive contents by default; disclose remote-content download costs.
+- Search recursively by filename, including hidden entries, with literal/glob/regex matching, metadata filters, optional text-content search, cancellation, streamed results, and complete location addresses. Do not follow links or recursively search archive contents by default; disclose remote-content download costs.
 
 ## Archives
 
@@ -106,7 +108,7 @@ and encrypted history/transcripts remain outstanding.
 - User input continues to reach running foreground programs. Only explorer-originated automatic directory requests wait for a safe shell boundary; do not freeze ordinary terminal input while a command runs.
 - Support ordinary shell features available in the chosen genuine shell, including pipes, redirection, scripts, history/completion, job control, and interactive programs. A terminal emulator does not itself supply extra command binaries.
 - Local sessions start in the active accessible filesystem directory when applicable. A remote URL or document URI is not a local working directory.
-- Local processes use FileXplorer's actual app identity and permissions; SSH uses the authenticated server identity.
+- Local processes use FileXplorer's actual app identity and permissions; SSH uses the authenticated server identity. Terminal commands run directly with those privileges: file-job conflict checks and confirmations do not cover them, and they cannot be undone from the app.
 - A full Linux distribution and package manager are deferred.
 - Use the packaged FOSS zsh shell under the Android app identity for local locations, with an immutable installer-managed executable and applicable source/notices. Use SSH for SFTP locations when shell access is separately allowed and the filesystem path mapping is valid. This supplies a shell, not a Linux distribution, package manager or extra command suite; do not download executables into writable app-home storage or silently substitute an unrelated shell.
 - Where a real local/SSH shell is unavailable or cannot represent the location faithfully—including ordinary SMB/WebDAV/document/archive locations and SFTP-only servers—grey out and disable Terminal and make the reason discoverable. Explorer operations remain available according to backend capabilities. Do not provide a substitute command interpreter, fabricated mount, or unrelated local shell for that location.
@@ -132,7 +134,7 @@ and encrypted history/transcripts remain outstanding.
 
 - Native Android application without Google Play dependencies; Android 15+ ARM64 baseline, hardware-keyboard support, and accessibility support.
 - Verify app-visible storage/job behavior through a shared application-facing contract against local, document-provider, SFTP, SMB, and WebDAV fixtures, plus Android UI tests.
-- Cover 10,000-entry directories (list and grid), long paths, files over 4 GiB, interruption, concurrent external edits, and large-file viewing; keep blocking work off the UI thread.
+- Cover 10,000-entry directories (list and grid), long paths, files over 4 GiB, interruption, concurrent external edits, and large-file viewing; keep blocking work off the UI thread. Do not load a whole huge file or directory in work the UI waits for, and set performance budgets from measurements.
 - The user has authorized testing on the shared non-GrapheneOS Android device. Follow the [device testing rules](../AGENTS.md) for exclusive access.
 - Successful verification on the shared test device is sufficient for initial delivery. The user will test on their own GrapheneOS device. Automated real-GrapheneOS validation is not a release gate and must not be claimed.
 - Keep a stable private APK signing identity outside Git.
