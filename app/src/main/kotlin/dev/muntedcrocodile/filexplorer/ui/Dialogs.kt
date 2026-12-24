@@ -59,6 +59,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
@@ -248,10 +249,31 @@ internal fun nameProblem(name: String): String? = try {
     "A name cannot be \".\" or \"..\" and cannot contain \"/\"."
 }
 
-/** Dialog content that scrolls: the buttons keep their place, so long or enlarged text would be cut off. */
+/** A title holding a file name. It does not scroll, so a long one must not take the room of the buttons. */
+@Stable
+internal class DialogTitle(val text: String) {
+    var cut by mutableStateOf(false)
+}
+
 @Composable
-internal fun DialogBody(content: @Composable ColumnScope.() -> Unit) =
-    Column(Modifier.verticalScroll(rememberScrollState()), content = content)
+private fun rememberTitle(text: String): DialogTitle = remember(text) { DialogTitle(text) }
+
+@Composable
+private fun TitleText(title: DialogTitle) {
+    Text(title.text, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, onTextLayout = { title.cut = it.hasVisualOverflow })
+}
+
+/**
+ * Dialog content that scrolls: the buttons keep their place, so long or enlarged text would be cut off.
+ * It starts with the whole [title] when that did not fit above.
+ */
+@Composable
+internal fun DialogBody(title: DialogTitle? = null, content: @Composable ColumnScope.() -> Unit) {
+    Column(Modifier.verticalScroll(rememberScrollState())) {
+        if (title != null && title.cut) Text(title.text, fontSize = 11.sp)
+        content()
+    }
+}
 
 /** What a dialog has to say at the moment. */
 internal data class Status(val text: String, val color: Color)
@@ -415,8 +437,9 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
             }
         }
     }
+    val title = rememberTitle(visibleName(e.name))
     AlertDialog(onDismissRequest = close, confirmButton = { TextButton(close) { Text("Close") } },
-        title = { Text(visibleName(e.name), fontSize = 14.sp) },
+        title = { TitleText(title) },
         text = {
             Column(Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState())) {
                 DialogStatus(stale?.let(::warning))
@@ -451,10 +474,11 @@ private fun CreateDialog(req: DialogRequest.Create, close: () -> Unit) {
             null
         }
     }
+    val title = rememberTitle("New in ${req.dir.name}")
     AlertDialog(onDismissRequest = close,
-        title = { Text("New in ${req.dir.name}", fontSize = 14.sp) },
+        title = { TitleText(title) },
         text = {
-            DialogBody {
+            DialogBody(title) {
                 FlowRow(Modifier.selectableGroup()) {
                     ChoiceRow("Folder", folder, enabled = !action.running) { folder = true; action.edited() }
                     ChoiceRow("Empty file", !folder, enabled = !action.running) { folder = false; action.edited() }
@@ -532,10 +556,11 @@ private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
         }
     }
     val mayExceedList = deleteMayExceedList(req.items) { Remote.store.get(it)?.protocol }
+    val title = rememberTitle("Permanently delete ${Operations.describe(req.items.map { it.location })}?")
     AlertDialog(onDismissRequest = close,
-        title = { Text("Permanently delete ${Operations.describe(req.items.map { it.location })}?", fontSize = 14.sp) },
+        title = { TitleText(title) },
         text = {
-            DialogBody {
+            DialogBody(title) {
                 Text("This cannot be undone: there is no trash." +
                     (if (mayExceedList) " Deleting a folder here can also remove hidden or newly added items that are not in this list." else "") +
                     " Symbolic links are removed, not followed.", fontSize = 12.sp)
@@ -636,10 +661,11 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
         FolderPicker(req, if (stale) Workspace.home else dest, onPick = { dest = it; picking = false }, onCancel = { picking = false })
         return
     }
+    val title = rememberTitle("${if (req.move) "Move" else "Copy"} ${Operations.describe(req.items.map { it.location })}")
     AlertDialog(onDismissRequest = close,
-        title = { Text("${if (req.move) "Move" else "Copy"} ${Operations.describe(req.items.map { it.location })}", fontSize = 14.sp) },
+        title = { TitleText(title) },
         text = {
-            DialogBody {
+            DialogBody(title) {
                 Text("Destination", color = Fx.muted, fontSize = 10.sp)
                 val browsed = dest != source && candidates.none { it.second == dest }
                 Column(Modifier.selectableGroup()) {
@@ -769,9 +795,10 @@ private fun ChmodDialog(req: DialogRequest.Chmod, close: () -> Unit) {
         value = fileIo { runCatching { FileSystems.of(first.location).capabilities(first.location) }.getOrNull() }
     }
     val bits = listOf("Owner" to listOf(0x100, 0x80, 0x40), "Group" to listOf(0x20, 0x10, 0x8), "Others" to listOf(0x4, 0x2, 0x1))
-    AlertDialog(onDismissRequest = close, title = { Text("Permissions: ${Operations.describe(req.items.map { it.location })}", fontSize = 14.sp) },
+    val title = rememberTitle("Permissions: ${Operations.describe(req.items.map { it.location })}")
+    AlertDialog(onDismissRequest = close, title = { TitleText(title) },
         text = {
-            DialogBody {
+            DialogBody(title) {
                 DialogStatus(if (caps?.chmod == false) warning("This location does not support changing permissions. ${caps?.note ?: ""}") else null)
                 if (req.items.size > 1) Text("Starting from the mode of \"${visibleName(first.name)}\". All ${req.items.size} items get the mode below.",
                     fontSize = 11.sp, color = Fx.muted)
@@ -966,12 +993,13 @@ fun ConflictHost() {
             AppState.show("The job is waiting. Tap Jobs to answer.")
         }
     }
+    val title = rememberTitle("\"${visibleName(q.incomingName)}\" already exists")
     AlertDialog(onDismissRequest = later, properties = DialogProperties(dismissOnClickOutside = false),
-        title = { Text("\"${visibleName(q.incomingName)}\" already exists", fontSize = 14.sp) },
+        title = { TitleText(title) },
         text = {
             // A new body for each question, or the next one would keep the scroll position.
             key(q) {
-                DialogBody {
+                DialogBody(title) {
                     Text("Existing: ${describe(q.existing)}", fontSize = 11.sp)
                     Text("Incoming: ${describe(q.incoming)}", fontSize = 11.sp)
                     Text(q.existing.location.display, fontSize = 10.sp, color = Fx.muted)
