@@ -98,8 +98,7 @@ every test build. It skips publication for an older or equal version. For a
 newer version it uploads `filexplorer-arm64-v8a.apk`, `SHA256SUMS` and verification reports
 directly from its local `distribution/` directory to the GitHub release
 `main-<versionCode>`. The signed APK never uses Actions artifact storage.
-See [Before the repository is public](#before-the-repository-is-public) for
-private-repository access.
+See [Install](../README.md#install) for private-repository access.
 
 ### Release hold
 
@@ -180,36 +179,3 @@ for the affected tasks, including `-PfilexplorerSmoke=true` for smoke tasks.
 Check new hashes against the publishers' checksums, remove obsolete entries
 and commit the XML. Rerun the affected tasks with
 `--dependency-verification strict` and no write flag.
-
-## Before the repository is public
-
-New releases are on hold until the repository is public. See the
-[release hold](#release-hold). The existing
-[releases](https://github.com/muntedcrocodile/filexplorer/releases) remain available to
-collaborators, and Obtainium stays on the latest of them until publishing resumes. Newer
-APKs are shared only as [draft test builds](#draft-test-builds), which Obtainium does not see.
-
-Until the corresponding source is public, the project distributes APKs only to private
-repository collaborators. This applies to manual downloads and Obtainium updates. See
-[ADR-0017](adr/0017-distribute-sora-editor-with-corresponding-source.md) for the Sora
-Editor source and rebuild instructions.
-
-For a manual download, sign in to GitHub with an account that has access and open the
-releases link above.
-
-To track updates in [Obtainium](https://wiki.obtainium.imranr.dev/sources/#github),
-configure GitHub access first.
-
-1. In GitHub's [fine-grained personal access tokens](https://github.com/settings/personal-access-tokens),
-   generate a token with an expiry date. Under **Only select repositories**, choose
-   only `muntedcrocodile/filexplorer`. Set [**Contents** to **Read-only**](https://docs.github.com/en/rest/releases/assets#get-a-release-asset)
-   and leave **Metadata** at **Read-only**. No other permissions are needed.
-   If GitHub doesn't offer this repository for your account, use the manual download.
-2. In Obtainium **Settings**, paste the token into **GitHub access token**.
-   Keep it out of URLs, logs and screenshots. Replace it there when it expires.
-3. Open **Add App** and use
-   `https://github.com/muntedcrocodile/filexplorer` as the source URL.
-
-Remove this section once the repository is public, along with the links to it under
-[CI and releases](#ci-and-releases) and in
-[ADR-0017](adr/0017-distribute-sora-editor-with-corresponding-source.md).
