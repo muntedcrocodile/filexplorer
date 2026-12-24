@@ -4,6 +4,7 @@ package dev.muntedcrocodile.filexplorer.editor
 import com.google.re2j.Matcher
 import com.google.re2j.Pattern
 import com.google.re2j.PatternSyntaxException
+import dev.muntedcrocodile.filexplorer.search.Patterns
 
 data class SearchQuery(
     val text: String,
@@ -37,7 +38,7 @@ class SearchPatternException(message: String) : IllegalArgumentException(message
 /**
  * Literal and regular-expression find/replace. Uses RE2/J, which matches in linear time
  * (no catastrophic backtracking); a deadline additionally bounds work on huge texts.
- * RE2 syntax has no backreferences or lookaround.
+ * RE2 syntax has no backreferences or lookaround. [Patterns.translate] adapts it, as in file search.
  */
 object TextSearch {
     const val MAX_MATCHES = 100_000
@@ -52,7 +53,7 @@ object TextSearch {
 
     fun compile(q: SearchQuery): Pattern {
         if (q.text.isEmpty()) throw SearchPatternException("Enter something to find")
-        var body = if (q.regex) q.text else Pattern.quote(q.text)
+        var body = if (q.regex) Patterns.translate(q.text) else Pattern.quote(q.text)
         if (q.wholeWord) body = "\\b(?:$body)\\b"
         val flags = Pattern.MULTILINE or (if (q.matchCase) 0 else Pattern.CASE_INSENSITIVE)
         return try { Pattern.compile(body, flags) } catch (e: PatternSyntaxException) {

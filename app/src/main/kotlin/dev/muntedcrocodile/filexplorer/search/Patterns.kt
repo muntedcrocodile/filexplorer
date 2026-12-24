@@ -25,15 +25,20 @@ internal object Patterns {
     const val NEEDS_MATCH_CASE = "This pattern can't ignore case. Turn on Match case."
 
     private const val UNSUPPORTED = " (lookaround and backreferences aren't supported)"
-    private val unsupported = Regex("""\(\?<?[=!]|\\[1-9]""")
+    private val unsupported = Regex("""\(\?<?[=!]""")
     private val counted = Regex("""\{(\d+)(?:,(\d*))?\}""")
     private val ignoresCase = Regex("""\(\?[a-zA-Z-]*i""")
+
+    // What Android's \w means, by Unicode category. RE2/J's tables are from Unicode 6.0 (2010).
+    private const val WORD = """\p{L}\p{M}\p{Nd}\p{Nl}\p{Pc}"""
+    /** All other categories, for use inside brackets. The two ranges are symbols only, and add the newer emoji. */
+    private const val NOT_WORD = """\p{Pd}\p{Ps}\p{Pe}\p{Pi}\p{Pf}\p{Po}\p{S}\p{Z}\p{No}\p{C}\x{2190}-\x{2BFF}\x{1F000}-\x{1FAFF}"""
 
     fun compile(text: String, caseSensitive: Boolean): Pattern {
         if (text.count { it == '(' } > MAX_GROUPS) throw SearchPatternException(TOO_LARGE)
         checkExpansion(text)
         if (!caseSensitive || ignoresCase.containsMatchIn(text)) checkFolding(text)
-        val pattern = build(text, caseSensitive)
+        val pattern = build(translate(text), caseSensitive)
         if (pattern.programSize() > MAX_PROGRAM) throw SearchPatternException(TOO_LARGE)
         return pattern
     }
@@ -43,10 +48,77 @@ internal object Patterns {
      * finds exactly the matches that end before the last char, and `$` and `\b` see that char
      * instead of a false end.
      */
-    fun compileBeforeCut(text: String, caseSensitive: Boolean): Pattern =
-        try { build("(?:$text)(?s:.)", caseSensitive) } catch (_: SearchPatternException) {
-            build("(?:$text\\E)(?s:.)", caseSensitive) // an unclosed \Q
+    fun compileBeforeCut(text: String, caseSensitive: Boolean): Pattern {
+        val inner = translate(text)
+        return try { build("(?:$inner)(?s:.)", caseSensitive) } catch (_: SearchPatternException) {
+            build("(?:$inner\\E)(?s:.)", caseSensitive) // an unclosed \Q
         }
+    }
+
+    /**
+     * The user's regex [text] for RE2/J, whose `\w`, `\d`, `\W` and `\D` only know ASCII: here they cover
+     * all letters and digits. `\s` and `\b` stay ASCII-only. Refuses what RE2/J accepts but would read
+     * differently than java.util.regex.
+     */
+    fun translate(text: String): String {
+        fun refuse(why: String): Nothing = throw SearchPatternException("Invalid pattern: $why")
+        fun isOctal(at: Int) = text.getOrElse(at) { ' ' } in '0'..'7'
+        val sb = StringBuilder()
+        var inClass = false
+        var i = 0
+        while (i < text.length) {
+            val from = i
+            var replaced: String? = null
+            when {
+                !inClass && text.startsWith("\\Q", i) -> {
+                    val end = text.indexOf("\\E", i + 2)
+                    i = if (end < 0) text.length else end + 2
+                }
+                text[i] == '\\' -> {
+                    i = minOf(text.length, i + 2)
+                    when (text.getOrElse(from + 1) { ' ' }) {
+                        'w' -> replaced = if (inClass) WORD else "[$WORD]"
+                        'W' -> replaced = if (inClass) NOT_WORD else "[^$WORD]"
+                        'd' -> replaced = "\\p{Nd}"
+                        'D' -> replaced = "\\P{Nd}"
+                        // RE2/J reads \10 as an octal char.
+                        in '1'..'9' -> refuse("invalid escape sequence$UNSUPPORTED")
+                        // Java reads up to three digits after the 0, RE2/J two.
+                        '0' -> if (isOctal(from + 2) && text[from + 2] <= '3' && isOctal(from + 3) && isOctal(from + 4)) {
+                            refuse("\\0 with three digits isn't supported")
+                        }
+                        'v' -> refuse("\\v isn't supported")
+                        'b' -> if (!inClass && text.startsWith("{g}", i)) refuse("\\b{g} isn't supported")
+                    }
+                }
+                !inClass && text[i] == '[' -> {
+                    inClass = true
+                    i++
+                    if (text.startsWith("^", i)) i++
+                    if (text.startsWith("]", i)) i++ // a literal, as the first char
+                }
+                !inClass -> {
+                    // Java's Unicode classes; RE2/J swaps greedy and reluctant.
+                    if (text.startsWith("(?", i) && 'U' in text.substring(i + 2).takeWhile { it.isLetter() || it == '-' }) {
+                        refuse("(?U) isn't supported")
+                    }
+                    i++
+                }
+                text.startsWith("&&", i) -> refuse("&& inside [ ] isn't supported")
+                text[i] == '[' -> {
+                    val end = if (text.startsWith("[:", i)) text.indexOf(":]", i + 2) else -1
+                    if (end < 0) refuse("[ inside [ ] isn't supported. Write \\[ for the character.")
+                    i = end + 2
+                }
+                else -> {
+                    if (text[i] == ']') inClass = false
+                    i++
+                }
+            }
+            if (replaced != null) sb.append(replaced) else sb.append(text, from, i)
+        }
+        return sb.toString()
+    }
 
     /** Runs compiling or matching, both of which recurse once per nested or optional part. */
     fun <T> bounded(block: () -> T): T =
@@ -174,7 +246,9 @@ internal object Patterns {
 
     private fun BitSet.addChar(c: Int, caseSensitive: Boolean) {
         set(c)
-        if (!caseSensitive) folds[fold(c)]?.forEach { set(it) }
+        if (caseSensitive) return
+        set(fold(c)) // ß is not in folds: it has no capital, but ẞ has it as its lower case
+        folds[fold(c)]?.forEach { set(it) }
     }
 
     private fun appendSet(sb: StringBuilder, set: BitSet) {
@@ -193,7 +267,7 @@ internal object Patterns {
     /** Java's case-insensitive comparison: two chars are equal when these are. */
     private fun fold(c: Int) = Character.toLowerCase(Character.toUpperCase(c))
 
-    /** Every char with a case variant, by [fold]. No letter above U+1FFFF has one. */
+    /** Every char that changes with case, by [fold]. No letter above U+1FFFF has one. */
     private val folds: Map<Int, List<Int>> by lazy {
         (0..0x1FFFF).filter { fold(it) != it || Character.toUpperCase(it) != it }.groupBy(::fold)
     }
