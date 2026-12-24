@@ -169,7 +169,11 @@ class SmbSession private constructor(
     }
 
     override fun list(path: String): List<RemoteStat> = run(path) {
-        smbListing(path, share.list(smbPath(path)).iterator())
+        // DiskShare.list would read the whole folder first, and may keep a copy for the session.
+        val folder = share.openDirectory(smbPath(path),
+            EnumSet.of(AccessMask.FILE_LIST_DIRECTORY, AccessMask.FILE_READ_ATTRIBUTES, AccessMask.FILE_READ_EA), null,
+            SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN, null)
+        try { smbListing(path, folder.iterator()) } finally { folder.closeSilently() }
     }
 
     override fun stat(path: String): RemoteStat = run(path) {
@@ -374,12 +378,12 @@ private fun smbIndex(value: Long) = value.takeUnless { it == 0L || it == -1L }
 private fun millis(t: FileTime?): Long? = t?.takeIf { it.windowsTimeStamp > 0 }?.toEpochMillis()
 
 internal fun smbListing(path: String, found: Iterator<FileIdBothDirectoryInformation>): List<RemoteStat> {
-    val entries = ArrayList<RemoteStat>()
+    val collected = ListingCollector(path)
     for (info in found) {
         if (info.fileName == "." || info.fileName == "..") continue
         validateSmbName(info.fileName)
         val dir = info.fileAttributes and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value != 0L
-        entries.add(RemoteStat(
+        collected.add(RemoteStat(
             path = RemotePaths.join(path, info.fileName), name = info.fileName,
             type = smbType(info.fileAttributes, dir), inode = smbIndex(info.fileId),
             size = if (dir) null else info.endOfFile,
@@ -387,7 +391,7 @@ internal fun smbListing(path: String, found: Iterator<FileIdBothDirectoryInforma
             modified = millis(info.lastWriteTime), accessed = millis(info.lastAccessTime), changed = millis(info.changeTime),
         ))
     }
-    return entries
+    return collected.entries
 }
 
 /** What stat reports for an open handle, including the file index and raw FILETIMEs. */

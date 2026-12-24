@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.remote
 
+import com.hierynomus.sshj.sftp.RemoteResourceSelector
 import dev.muntedcrocodile.filexplorer.fs.Capabilities
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
@@ -95,7 +96,13 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
     }
 
     override fun list(path: String): List<RemoteStat> = run(path) {
-        sftp.ls(path).filter { it.name != "." && it.name != ".." }.map { toStat(RemotePaths.join(path, it.name), it.attributes) }
+        val found = ListingCollector(path)
+        // Convert each entry as it arrives. sshj leaves out "." and "..", and would hold the whole list first.
+        sftp.ls(path, RemoteResourceSelector { info ->
+            found.add(toStat(RemotePaths.join(path, info.name), info.attributes))
+            RemoteResourceSelector.Result.CONTINUE
+        })
+        found.entries
     }
 
     override fun stat(path: String): RemoteStat = run(path) { toStat(path, sftp.lstat(path)) }
