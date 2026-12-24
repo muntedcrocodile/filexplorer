@@ -91,6 +91,21 @@ class ScreenTextTest {
         assertNull(step(100, true))
     }
 
+    @Test fun readingContinuesOnTheSameLineWhenOutputScrolls() {
+        fun follow(old: String, position: Int, text: String) = TextSteps.follow(old, position, text)
+        assertEquals(3, follow("a\nb\nc", 3, "a\nb\nc"))
+        // One line scrolled off: the end of "b" is now on the first line.
+        assertEquals(1, follow("a\nb\nc", 3, "b\nc\nd"))
+        assertEquals(5, follow("a\nb\n$", 5, "a\nb\n$ ls"))
+        // Half of a wrapped first line scrolled off.
+        assertEquals(5, follow("abcdefghij\nx", 10, "fghij\nx\ny"))
+        // A line above was rewritten in place.
+        assertEquals(7, follow("10%\nlog\n$", 7, "20%\nlog\n$"))
+        // Nothing that was read is left.
+        assertEquals(-1, follow("a\nb", 3, "x\ny"))
+        assertEquals(-1, follow("a\nb", 3, ""))
+    }
+
     @Test fun readsByWordAndCharacter() {
         fun step(text: String, granularity: Int, from: Int, forward: Boolean) =
             TextSteps.step(text, granularity, from, forward)?.let { text.substring(it) }

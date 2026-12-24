@@ -129,6 +129,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
             topRow = 0
             invalidate()
             restartAnnouncer()
+            resetReading()
         }
     }
 
@@ -155,6 +156,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         updateSize()
         invalidate()
         restartAnnouncer()
+        resetReading()
     }
 
     override fun onAttachedToWindow() {
@@ -524,6 +526,8 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     private var reportPending = false
     /** Where reading by character, word or line has got to in the visible text; -1 before the first step. */
     private var readPosition = -1
+    /** The text that [readPosition] refers to; empty before the first step. */
+    private var readText = ""
 
     // Deprecated in favour of live regions, which would read the whole screen again on every change.
     @Suppress("DEPRECATION")
@@ -633,7 +637,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
             AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> return scrollPage(forward = true)
             AccessibilityNodeInfo.ACTION_NEXT_AT_MOVEMENT_GRANULARITY -> return readStep(action, arguments)
             AccessibilityNodeInfo.ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY -> return readStep(action, arguments)
-            AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS -> readPosition = -1
+            AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS -> resetReading()
         }
         return super.performAccessibilityAction(action, arguments)
     }
@@ -648,7 +652,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         val before = topRow
         val page = max(1, emu.mRows - 1)
         scrollByRows(if (forward) page else -page)
-        readPosition = -1
+        resetReading()
         val history = emu.screen.activeTranscriptRows
         sendAccessibility(AccessibilityEvent.TYPE_VIEW_SCROLLED) { event ->
             event.scrollY = (history + topRow) * renderer.fontLineSpacing
@@ -658,13 +662,20 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         return true
     }
 
+    private fun resetReading() {
+        readPosition = -1
+        readText = ""
+    }
+
     private fun readStep(step: Int, arguments: Bundle?): Boolean {
         val granularity = arguments?.getInt(AccessibilityNodeInfo.ACTION_ARGUMENT_MOVEMENT_GRANULARITY_INT) ?: return false
         val visible = emulator?.visibleText(topRow) ?: return false
         val forward = step == AccessibilityNodeInfo.ACTION_NEXT_AT_MOVEMENT_GRANULARITY
-        val from = if (readPosition >= 0) readPosition else if (forward) 0 else visible.length
+        val known = if (readPosition < 0) -1 else TextSteps.follow(readText, readPosition, visible)
+        val from = if (known >= 0) known else if (forward) 0 else visible.length
         val piece = TextSteps.step(visible, granularity, from, forward) ?: return false
         readPosition = if (forward) piece.last + 1 else piece.first
+        readText = visible
         sendAccessibility(AccessibilityEvent.TYPE_VIEW_TEXT_TRAVERSED_AT_MOVEMENT_GRANULARITY) { event ->
             event.contentDescription = null // the positions below refer to the text
             event.text.add(visible)

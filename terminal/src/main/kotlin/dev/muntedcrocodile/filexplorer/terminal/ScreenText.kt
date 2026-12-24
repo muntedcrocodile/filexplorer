@@ -121,6 +121,34 @@ internal object TextSteps {
         }
     }
 
+    /**
+     * Where [position] in [old] is in [text], the screen's text now: on the same line, which output
+     * may have moved up. -1 if that line and everything above it is gone.
+     */
+    fun follow(old: String, position: Int, text: String): Int {
+        val before = old.split('\n')
+        val now = text.split('\n')
+        val at = position.coerceIn(0, old.length)
+        val line = old.substring(0, at).count { it == '\n' }
+        val column = at - before.take(line).sumOf { it.length + 1 }
+        fun positionIn(row: Int, column: Int) =
+            now.take(row).sumOf { it.length + 1 } + column.coerceIn(0, now[row].length)
+
+        // The first line on the screen may have lost its first rows.
+        fun isRest(row: Int, line: String) = row == 0 && now[0].isNotEmpty() && line.endsWith(now[0])
+        for (gone in 0..line) {
+            val row = line - gone
+            if (row > now.lastIndex) continue
+            val sameAbove = (0 until row).all { now[it] == before[it + gone] || isRest(it, before[it + gone]) }
+            if (!sameAbove) continue
+            if (now[row].startsWith(before[line].take(column))) return positionIn(row, column)
+            if (isRest(row, before[line])) return positionIn(row, column - (before[line].length - now[row].length))
+        }
+        // Something above was rewritten in place, such as a progress bar.
+        val inPlace = (0..minOf(line, now.lastIndex)).any { now[it].isNotEmpty() && now[it] == before[it] }
+        return if (inPlace) positionIn(minOf(line, now.lastIndex), column) else -1
+    }
+
     private fun piece(
         text: String, breaks: BreakIterator, from: Int, forward: Boolean, wanted: (String) -> Boolean,
     ): IntRange? {
