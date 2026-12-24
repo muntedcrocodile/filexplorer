@@ -182,8 +182,9 @@ open class WorkspaceStore internal constructor(
         }
         val prefix = f.name + ".unreadable-"
         runCatching {
-            dir.listFiles { _, name -> name.startsWith(prefix) && name.removePrefix(prefix).toLongOrNull() != null }.orEmpty()
-                .sortedByDescending { it.name.removePrefix(prefix).toLong() }.drop(KEEP_ASIDE).forEach { it.delete() }
+            // The copy just made always stays, whatever the clock said for earlier ones.
+            dir.listFiles { _, name -> name != aside.name && name.startsWith(prefix) && name.removePrefix(prefix).toLongOrNull() != null }
+                .orEmpty().sortedByDescending { it.name.removePrefix(prefix).toLong() }.drop(KEEP_ASIDE - 1).forEach { it.delete() }
         }
     }
 

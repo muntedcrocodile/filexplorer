@@ -264,6 +264,7 @@ object ExtractJob : JobKind {
                     val request = consents.firstNotNullOfOrNull { needed.approved(it) }
                     if (request == null || copyUsed(needed.container)) approveAgain(needed)
                     copiesUsed.put(needed.container.toJson().toString(), true)
+                    state.put("copyUsed", true) // so an older build never copies again under this consent
                     ctx.saveState()
                     ctx.progress(0, request.sizeBytes, 0, null, "Copying ${request.name} to app storage")
                     ArchiveStaging.stage(request) { copied, total ->
@@ -275,7 +276,8 @@ object ExtractJob : JobKind {
         }
 
         private fun copyUsed(copy: Location): Boolean = copiesUsed.has(copy.toJson().toString()) ||
-            (state.has("copyUsed") && spec.optString("copyConsent").let { legacy ->
+            // Older single-consent records only: copyUsed marks their one copy.
+            (!spec.has("copyConsents") && state.has("copyUsed") && spec.optString("copyConsent").let { legacy ->
                 legacy.isNotEmpty() && runCatching { Location.fromJson(JSONArray(legacy).getJSONObject(0)) }.getOrNull() == copy
             })
 

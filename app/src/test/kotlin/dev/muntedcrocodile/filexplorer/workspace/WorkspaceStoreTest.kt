@@ -278,15 +278,17 @@ class WorkspaceStoreTest {
             tab.getJSONArray("back").put(JSONObject().put("type", "from-a-newer-build"))
             val text = JSONObject().put("tabs", org.json.JSONArray().put(tab)).put("active", tab.getString("id")).toString()
             file.writeText(text)
-            for (old in 1..4) File(dir, "workspace.json.unreadable-$old").writeText("old $old")
+            // One earlier copy is dated in the future (the clock moved back); the new copy still stays.
+            for (old in listOf(1L, 2L, 3L, 99_999_999_999_999L)) File(dir, "workspace.json.unreadable-$old").writeText("old $old")
             val store = WorkspaceStore(scope, homePath = { "/home" }) { _, _ -> Listing(emptyList()) }
             store.loadFile(file)
             assertEquals(listOf(b), store.state.value.tabs.single().back)
             assertTrue(store.notice.value!!.contains("1 saved workspace entry"))
             val kept = dir.list()!!.filter { it.startsWith("workspace.json.unreadable-") }.toSet()
             assertEquals(3, kept.size)
-            assertTrue(kept.containsAll(setOf("workspace.json.unreadable-3", "workspace.json.unreadable-4")))
-            assertEquals(text, File(dir, (kept - setOf("workspace.json.unreadable-3", "workspace.json.unreadable-4")).single()).readText())
+            val older = setOf("workspace.json.unreadable-3", "workspace.json.unreadable-99999999999999")
+            assertTrue(kept.containsAll(older))
+            assertEquals(text, File(dir, (kept - older).single()).readText())
         } finally { scope.cancel(); dir.deleteRecursively() }
     }
 
