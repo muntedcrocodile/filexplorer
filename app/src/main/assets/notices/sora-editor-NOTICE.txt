@@ -1,11 +1,20 @@
 Sora Editor 0.23.6
 Copyright (C) 2020-2024  Rosemoe
 
-Source for version 0.23.6
+Source for the original version 0.23.6
 https://github.com/Rosemoe/sora-editor/tree/b1777d0d465b42515739ffe529b4ec1634ac2175
 
 Licensed under the GNU Lesser General Public License, version 2.1 or (at your
 option) any later version.
+
+Modified by FileXplorer on 2026-12-25: the class
+io.github.rosemoe.sora.util.Numbers was removed and replaced with one written
+for FileXplorer. The replacement is also licensed under the GNU Lesser General
+Public License, version 2.1 or (at your option) any later version. The rest of
+Sora Editor is unchanged.
+
+Source of the replacement, and of the build step that removes the original
+https://github.com/muntedcrocodile/filexplorer
 
 Sora Editor contains code and icons from the projects below. Each part keeps
 its own copyright and licence. The licence texts follow this notice.
@@ -51,13 +60,3 @@ https://github.com/microsoft/vscode
   CodeSnippetTokenizer.java    closely follows snippetParser.ts
   TokenType.java               closely follows snippetParser.ts
   CodeSnippetParser.java       parts closely follow snippetParser.ts
-
-
-OpenJDK
-Copyright (c) 1994, 2018, Oracle and/or its affiliates. All rights reserved.
-GNU General Public License, version 2 only. Oracle designates the original
-file as subject to the "Classpath" exception.
-https://github.com/openjdk/jdk
-
-  Numbers.java                 parts (stringSize, getChars and the two digit
-                               tables), from java.lang.Integer
