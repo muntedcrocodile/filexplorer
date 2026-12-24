@@ -13,11 +13,13 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.util.Log
+import dev.muntedcrocodile.filexplorer.MainActivity
+import dev.muntedcrocodile.filexplorer.ui.Page
 
 /**
  * Foreground service that keeps the process (and its shells) alive while at least one
  * shell runs. It owns no sessions: [TerminalRegistry] does. The notification shows the
- * count and offers "End all shells"; if the user denied notifications the service still runs.
+ * count and offers "End local shells"; if the user denied notifications the service still runs.
  */
 class TerminalService : Service() {
 
@@ -71,9 +73,6 @@ class TerminalService : Service() {
     }
 
     private fun notification(count: Int): Notification {
-        val open = packageManager.getLaunchIntentForPackage(packageName)?.let {
-            PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        }
         val exitAll = PendingIntent.getForegroundService(
             this, 1, Intent(this, TerminalService::class.java).setAction(ACTION_EXIT_ALL),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
@@ -86,8 +85,8 @@ class TerminalService : Service() {
             .setOnlyAlertOnce(true)
             .setCategory(Notification.CATEGORY_SERVICE)
             .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
-            .apply { if (open != null) setContentIntent(open) }
-            .addAction(Notification.Action.Builder(null, "End all shells", exitAll).build())
+            .setContentIntent(MainActivity.openPage(this, Page.TERMINAL))
+            .addAction(Notification.Action.Builder(null, "End local shells", exitAll).build())
             .build()
     }
 
