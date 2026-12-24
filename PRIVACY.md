@@ -14,22 +14,29 @@ The app is excluded from Android's cloud backup and device-to-device transfer.
 | What | How long it is kept | How to clear it |
 |---|---|---|
 | **Connections:** name, address, user name, share or path, the server's accepted key fingerprint, and any certificate authority you add | Until you delete the connection | **Connections** → Delete |
-| **Saved passwords and keys** | Only if you tick **Remember**, until you delete the connection or change its server | Delete or edit the connection |
+| **Saved passwords and keys** | Only if you tick **Remember**, until you delete the connection, change its server, or the server rejects them | Untick **Remember** and save, or delete the connection |
 | **Tabs, folder history, bookmarks and view presets**, including the addresses of files and servers | History: up to 50 steps back and forward per tab. The rest until you remove it. Up to three older copies may be kept if the file could not be read | Close the tab, or remove the bookmark or preset. For older copies, clear the app's storage |
 | **Job records:** file names, addresses and results | Until you clear them | **Jobs** → Clear finished, or Remove on one job |
 | **Editor drafts:** the full text of unsaved work | Until you save or discard it | **Locations & access** → Recovery drafts |
-| **Editor save records:** details needed to recover an interrupted save | Until the save is settled | Clear the app's storage |
-| **Copies made for other apps** when you share or open a file that is not directly shareable | At least one hour, then removed at a later share or open. At most 512 MiB | **View** → Clear, after that hour |
+| **Editor save records:** details needed to recover an interrupted save | Until the save is finished, restored or discarded | **Locations & access** → Recovery drafts → Discard, on the interrupted save |
+| **Copies made for other apps.** Sharing a file, or opening it in another app, makes a full copy first. Only files from document providers are passed on directly | At least one hour, then removed at a later share or open. At most 512 MiB | **View** → Clear, after that hour |
 | **Thumbnails:** small pictures made from your files | Oldest removed first, at most 64 MiB | **View** → Clear |
-| **Copies of archives** from servers and document providers, made so they can be read | Oldest removed first, at most 4 GiB | **View** → Clear, beside archive copies |
+| **Copies of archives** from servers and document providers, and of archives inside other archives, made so they can be read. An archive taken out of an encrypted archive is stored without that encryption | Oldest removed first, at most 4 GiB | **View** → Clear, beside archive copies |
 | **Shell home folder:** anything you or your commands put there, such as `.zshrc` | Until you delete it | Delete the files |
+| **Temporary files** from terminal commands, thumbnails and archive jobs, and a list of which connections have thumbnails | Usually removed after use. Files left by terminal commands stay | **Clear cache** in Android's settings |
 | **Settings:** view, editor and terminal settings, and whether notifications were requested | Until you change them | Clear the app's storage |
 
-Deleting a connection also deletes its saved password or key and its thumbnails. Tabs,
-bookmarks and job records that mention the server stay until you remove them.
+Deleting a connection also deletes its saved password or key and its thumbnails.
+Everything else from that server stays until it expires or you clear it as shown above:
+archive copies, copies made for other apps, drafts, save records, tabs, bookmarks and job
+records.
 
 **Clear storage** in Android's settings, or uninstalling the app, removes all of it.
 Files in shared storage and on servers stay where they are.
+
+An interrupted job or save can also leave hidden files, with names starting `.fx-`, beside
+the file it was working on. They can hold full file contents, in shared storage or on a
+server. Check them before you delete them: one may be the only copy.
 
 ### Passwords and keys
 
@@ -59,6 +66,8 @@ what you do. This includes:
   PDFs on screen, up to 25 MiB each, on any network. You cannot turn this off.
 - **Searching file contents on a server.** The app downloads up to 8 MiB of each
   file it checks.
+- **Open folders.** If a tab on screen shows a server folder, the app reconnects and
+  reloads it when you open the app or return to it.
 - **Jobs.** Unfinished jobs may reconnect when the app starts again.
 
 Finding a server by name uses your phone's normal DNS service.
@@ -67,8 +76,9 @@ How each connection is protected:
 
 - **SFTP and SSH** are always encrypted. The app shows you the server's key fingerprint the
   first time, and refuses to connect if the key later changes.
-- **WebDAV** is always HTTPS, with certificates checked against the authorities your phone
-  trusts and any you add for that connection.
+- **WebDAV** is always HTTPS, with certificates checked against Android's built-in
+  authorities and any you add for that connection. Authorities you installed in Android's
+  settings are not used.
 - **SMB** is signed by default, and encrypted when the server supports it. If the server
   does not, file contents travel unencrypted unless you tick **Require encryption**, which
   refuses such servers.
@@ -87,8 +97,9 @@ Three things reach the network outside those connections:
 
 - When you share a file or open it in another app, that app gets temporary, read-only
   access to that file and nothing else. It can keep its own copy.
-- Text you copy goes to Android's clipboard. Programs in the terminal, including those on
-  an SSH server, can write to the clipboard but cannot read it.
+- Text you copy goes to Android's clipboard. Programs in the terminal can write to it. The
+  terminal ignores requests to read it, so programs on an SSH server cannot. Commands you
+  run on the phone have the app's own access, which may include the clipboard.
 - The job notification shows the job's title, which can include a file name. Android's
   settings decide whether it appears on the lock screen.
 
@@ -98,7 +109,9 @@ No other app can start file operations in FileXplorer or read its private storag
 
 The app writes a few error messages to Android's system log. They hold the type of error,
 and sometimes a job's random identifier or a path inside the app's own storage. They hold
-no passwords, file contents or names of your files. The app does not send logs anywhere.
+no passwords, file contents or names of your files. If the app crashes,
+Android logs the error itself, which can include a file path or server name. The app does
+not send logs anywhere.
 
 ## What is not protected
 
