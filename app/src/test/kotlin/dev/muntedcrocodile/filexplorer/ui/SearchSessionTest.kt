@@ -4,6 +4,7 @@ package dev.muntedcrocodile.filexplorer.ui
 import dev.muntedcrocodile.filexplorer.archive.JavaIoFileSystem
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.search.MatchMode
 import dev.muntedcrocodile.filexplorer.search.Search
 import java.nio.file.Files
 import dev.muntedcrocodile.filexplorer.search.SearchEvent
@@ -49,6 +50,27 @@ class SearchSessionTest {
         }
     }
 
+    @Test fun unsupportedSyntaxIsAnErrorNotAnEmptyResult() = runBlocking {
+        Dispatchers.setMain(coroutineContext[kotlin.coroutines.ContinuationInterceptor] as kotlinx.coroutines.CoroutineDispatcher)
+        FileSystems.register(JavaIoFileSystem)
+        val dir = Files.createTempDirectory("search-error").toFile()
+        val session = SearchSession()
+        try {
+            val all = SearchQuery(Location.Local(dir.absolutePath), "")
+            for (q in listOf(all.copy(pattern = "a(?!b)", mode = MatchMode.REGEX), all.copy(pattern = "(a)\\1", mode = MatchMode.REGEX),
+                all.copy(content = "(?<=a)b", contentRegex = true))) {
+                session.start(q, ViewSettings())
+                withTimeout(5000) { while (session.running) delay(1) }
+                val status = session.status!!
+                assertTrue(status, status.startsWith("Search failed: Invalid pattern: ") && status.endsWith("(lookaround and backreferences aren't supported)"))
+            }
+        } finally {
+            session.close()
+            Dispatchers.resetMain()
+            dir.deleteRecursively()
+        }
+    }
+
     @Test fun classThatFailsToLoadIsReportedNotThrown() = runBlocking {
         Dispatchers.setMain(coroutineContext[kotlin.coroutines.ContinuationInterceptor] as kotlinx.coroutines.CoroutineDispatcher)
         val session = SearchSession { flow { throw ExceptionInInitializerError(IllegalStateException("bad pattern")) } }
@@ -62,19 +84,19 @@ class SearchSessionTest {
         }
     }
 
-    @Test fun catastrophicRegexFileIsReportedSkippedWithinTheBound() = runBlocking {
+    @Test fun slowRegexFileIsReportedSkippedWithinTheBound() = runBlocking {
         Dispatchers.setMain(coroutineContext[kotlin.coroutines.ContinuationInterceptor] as kotlinx.coroutines.CoroutineDispatcher)
         FileSystems.register(JavaIoFileSystem)
         val dir = Files.createTempDirectory("search-timeout").toFile()
         java.io.File(dir, "a-hit.txt").writeText("key=value\n")
-        java.io.File(dir, "b-slow.txt").writeText("a".repeat(5_000) + "!\n")
-        // Polynomial backtracking that would run for hours on the slow file.
-        val session = SearchSession { q -> Search.run(q, regexBudgetNanos = 300_000_000) }
+        java.io.File(dir, "b-slow.txt").writeText("a".repeat(1_000_000))
+        // Close to the largest pattern accepted: about a minute on the slow file.
+        val session = SearchSession { q -> Search.run(q, regexBudgetNanos = 2_000_000_000) }
         try {
             val started = System.nanoTime()
-            session.start(SearchQuery(Location.Local(dir.absolutePath), "", content = ".*.*.*.*.*.*=", contentRegex = true), ViewSettings())
-            withTimeout(10_000) { while (session.running) delay(5) }
-            assertTrue(System.nanoTime() - started < 5_000_000_000)
+            session.start(SearchQuery(Location.Local(dir.absolutePath), "", content = "(?:a?b?c?d?e?){350}=", contentRegex = true), ViewSettings())
+            withTimeout(30_000) { while (session.running) delay(5) }
+            assertTrue(System.nanoTime() - started < 20_000_000_000)
             assertEquals(listOf("a-hit.txt"), session.results.map { it.entry.name })
             val status = session.status!!
             assertTrue(status, status.startsWith("Finished") && status.contains("1 skipped (${Search.TIMED_OUT})"))

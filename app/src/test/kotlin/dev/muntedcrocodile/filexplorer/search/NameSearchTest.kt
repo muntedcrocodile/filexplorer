@@ -2,6 +2,7 @@
 package dev.muntedcrocodile.filexplorer.search
 
 import dev.muntedcrocodile.filexplorer.archive.JavaIoFileSystem
+import dev.muntedcrocodile.filexplorer.editor.SearchPatternException
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.Location
 import kotlinx.coroutines.flow.toList
@@ -11,41 +12,144 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.CancellationException
 
-/** Name patterns get content search's repeat cap, Stop checks and time budget. */
 class NameSearchTest {
-    private fun events(q: SearchQuery) = runBlocking {
-        withTimeout(30_000) { Search.run(q, nameBudgetNanos = 100_000_000).toList() }
-    }
+    // Only compiled and matched against names here; nothing is listed.
+    private fun query(pattern: String, mode: MatchMode, caseSensitive: Boolean = false) =
+        SearchQuery(Location.Local("/unused"), pattern, mode, caseSensitive)
+    private fun matches(pattern: String, name: String, mode: MatchMode = MatchMode.GLOB, caseSensitive: Boolean = false) =
+        Search.nameMatcher(query(pattern, mode, caseSensitive))(name)
 
-    @Test fun catastrophicNamePatternsAreSkippedNotUnmatched() {
+    @Test fun backtrackingNamePatternsAreDecidedAndTimeoutsAreReported() {
         FileSystems.register(JavaIoFileSystem)
         val dir = Files.createTempDirectory("names").toFile()
         try {
-            val long = "a".repeat(200)
-            File(dir, long).writeText("x")
+            File(dir, "a".repeat(200)).writeText("x")
             File(dir, "x=y").writeText("x")
+            File(dir, "folder").mkdir()
             val root = Location.Local(dir.absolutePath)
+            fun events(q: SearchQuery, budget: Long = Search.NAME_BUDGET_NANOS) = runBlocking {
+                withTimeout(30_000) { Search.run(q, nameBudgetNanos = budget).toList() }
+            }
             for ((mode, pattern) in listOf(MatchMode.REGEX to ".*.*.*.*.*.*=", MatchMode.GLOB to "*a*a*a*a*a*a*a*a*b")) {
                 val all = events(SearchQuery(root, pattern, mode))
-                val skipped = all.filterIsInstance<SearchEvent.Problem>()
-                assertEquals(pattern, listOf(Search.TIMED_OUT), skipped.map { it.message })
-                assertTrue(pattern, (skipped.single().location as Location.Local).path.endsWith("/" + long))
-                assertFalse(pattern, all.filterIsInstance<SearchEvent.Match>().any { it.entry.name == long })
+                assertEquals(pattern, emptyList<Any>(), all.filterIsInstance<SearchEvent.Problem>())
+                assertEquals(pattern, if (mode == MatchMode.REGEX) listOf("x=y") else emptyList<String>(),
+                    all.filterIsInstance<SearchEvent.Match>().map { it.entry.name })
             }
-            // The regex still matches names it can decide in time.
-            val found = events(SearchQuery(root, ".*.*.*.*.*.*=", MatchMode.REGEX)).filterIsInstance<SearchEvent.Match>()
-            assertEquals(listOf("x=y"), found.map { it.entry.name })
+            // Skipped, never "no match". An entry the filters exclude is not skipped.
+            val late = events(SearchQuery(root, "a", MatchMode.REGEX, type = TypeFilter.DIRECTORIES), budget = 0)
+            assertEquals(listOf(Search.TIMED_OUT), late.filterIsInstance<SearchEvent.Problem>().map { it.message })
         } finally { dir.deleteRecursively() }
     }
 
-    @Test fun namePatternsHaveTheRepeatCap() {
-        for (bad in listOf("(?:(?=)){2000000000}b", "(?x)a{2000, 2000}")) {
-            assertThrows(bad, IllegalArgumentException::class.java) {
-                Search.nameMatcher(SearchQuery(Location.Local("/"), bad, MatchMode.REGEX))
+    @Test fun stopAndTheBudgetFireInsideANameMatch() {
+        val match = Search.nameMatch(query("(?:a?b?c?d?e?){350}=", MatchMode.REGEX))
+        val name = "a".repeat(5_000)
+        var checks = 0
+        assertThrows(CancellationException::class.java) { match.matches(name, Search.Guard({ ++checks < 20 })) }
+        assertEquals(20, checks)
+        assertThrows(Search.Guard.Timeout::class.java) { match.matches(name, Search.Guard(budgetNanos = 5_000_000)) }
+    }
+
+    @Test fun unsupportedPatternsAreErrors() {
+        for (bad in listOf("(?:(?=)){2000000000}b", "(?x)a{2000, 2000}", "((a{100}){100})b", "a(?!b)", "(?<=a)b", "(a)\\1", "a++", "(")) {
+            val e = assertThrows(bad, SearchPatternException::class.java) { Search.nameMatcher(query(bad, MatchMode.REGEX)) }
+            assertFalse(e.message.isNullOrBlank())
+        }
+    }
+
+    @Test fun globs() {
+        assertTrue(matches("*.t?t", "notes.txt")); assertFalse(matches("*.t?t", "notes.txt.bak"))
+        // Case, beyond ASCII and beyond simple pairs.
+        assertTrue(matches("*Été*", "ÉTÉ.jpg")); assertFalse(matches("*Été*", "ÉTÉ.jpg", caseSensitive = true))
+        assertTrue(matches("*istanbul*", "İSTANBUL")); assertTrue(matches("σ?", "ςx")); assertTrue(matches("в", "\u1c80"))
+        // * and ? stop at a line break in a name; a class does not.
+        assertFalse(matches("*", "a\nb")); assertFalse(matches("a?b", "a\nb")); assertTrue(matches("a[!x]b", "a\nb"))
+        assertFalse(matches("a", "a\n"))
+        assertTrue(matches("[!x]", "y")); assertFalse(matches("[!x]", "X")); assertTrue(matches("[!x]", "X", caseSensitive = true))
+        assertTrue(matches("a[b", "a[b")); assertTrue(matches("a[]b", "a[]b")); assertTrue(matches("?", "🚀"))
+        assertTrue(matches("{a}(b)\\", "{A}(B)\\"))
+    }
+
+    /** The glob matcher this search had before RE2/J. */
+    private fun previousGlob(glob: String, caseSensitive: Boolean): java.util.regex.Pattern {
+        val sb = StringBuilder("^")
+        var i = 0
+        while (i < glob.length) {
+            when (val c = glob[i]) {
+                '*' -> sb.append(".*")
+                '?' -> sb.append('.')
+                '[' -> {
+                    val end = glob.indexOf(']', i + 1)
+                    if (end > i + 1) {
+                        var cls = glob.substring(i + 1, end)
+                        if (cls.startsWith("!")) cls = "^" + cls.substring(1)
+                        sb.append('[').append(cls.replace("\\", "\\\\")).append(']')
+                        i = end
+                    } else sb.append("\\[")
+                }
+                else -> sb.append(java.util.regex.Pattern.quote(c.toString()))
+            }
+            i++
+        }
+        val flags = if (caseSensitive) 0 else java.util.regex.Pattern.CASE_INSENSITIVE or java.util.regex.Pattern.UNICODE_CASE
+        return java.util.regex.Pattern.compile(sb.append('$').toString(), flags)
+    }
+
+    @Test fun globsMatchAsBefore() {
+        val random = java.util.Random(20261225)
+        fun pick(from: List<String>) = from[random.nextInt(from.size)]
+        val chars = listOf("a", "b", "c", "A", "B", "-", "!", "^", "&", "\\", "i", "I", "İ", "ı", "s", "ſ", "k", "\u212a", "é", "É", "ß",
+            "σ", "ς", "Σ", "в", "В", "\u1c80", ".", "{", "}", "]", ":", "\n", "\r", "\u0085", "\u2028", "🚀", "𐐀", "𐐨")
+        val inClass = chars + listOf("&&", "&&", "-", "-", "a-c", "A-Z", "à-ü", "а-я")
+        var valid = 0
+        var matched = 0
+        repeat(4_000) { round ->
+            val glob = (0..random.nextInt(4)).joinToString("") {
+                when (random.nextInt(6)) {
+                    0 -> "*"
+                    1 -> "?"
+                    2, 3 -> "[" + pick(listOf("", "", "!", "^")) + (0..random.nextInt(4)).joinToString("") { pick(inClass) } + (if (random.nextInt(20) == 0) "[" else "") + "]"
+                    4 -> pick(listOf("[", "]"))
+                    else -> pick(chars)
+                }
+            }
+            val sensitive = random.nextBoolean()
+            val before = try { previousGlob(glob, sensitive) } catch (_: java.util.regex.PatternSyntaxException) { null }
+            val now = try { Search.nameMatcher(query(glob, MatchMode.GLOB, sensitive)) } catch (_: SearchPatternException) { null }
+            val label = "round $round, case ${if (sensitive) "matched" else "ignored"}: $glob"
+            assertEquals(label, before == null, now == null)
+            if (before == null || now == null) return@repeat
+            valid++
+            val names = chars + List(40) { (0..random.nextInt(4)).joinToString("") { pick(chars) } }
+            for (name in names) {
+                val expected = before.matcher(name).matches()
+                if (expected) matched++
+                assertEquals("$label on ${name.map { it.code.toString(16) }}", expected, now(name))
             }
         }
-        val glob = Search.nameMatcher(SearchQuery(Location.Local("/"), "*.t?t", MatchMode.GLOB))
-        assertTrue(glob("notes.txt")); assertFalse(glob("notes.txt.bak"))
+        assertTrue("$valid valid, $matched matched", valid > 2_000 && matched > 5_000)
+    }
+
+    /** RE2/J never returns from ignoring the case of these letters. The smoke test repeats this on Android. */
+    @Test fun lettersThatWouldHangAreRefusedAndNoOthers() {
+        val listed = File("src/androidTest/assets/refused-folds.txt").readLines().map { it.toInt(16) }
+        for (c in 0..Character.MAX_CODE_POINT) {
+            if (Character.toLowerCase(c) == c && Character.toUpperCase(c) == c) continue
+            val letter = String(Character.toChars(c))
+            if (c !in listed) { Patterns.compile(letter, caseSensitive = false); continue }
+            for (bad in listOf(letter, "\\x{${c.toString(16)}}", "[a$letter]", "\\Q$letter\\E")) {
+                val e = assertThrows(SearchPatternException::class.java) { Patterns.compile(bad, caseSensitive = false) }
+                assertEquals(Patterns.NEEDS_MATCH_CASE, e.message)
+                assertThrows(SearchPatternException::class.java) { Patterns.compile("(?i)$bad", caseSensitive = true) }
+                Patterns.compile(bad, caseSensitive = true)
+            }
+        }
+        for (bad in listOf("[\\x80-\\x{ffff}]", "[--\\x{2000}]", "[\\x{1000}-\u1fff]", "[^a-\u2000]")) {
+            assertThrows(bad, SearchPatternException::class.java) { Patterns.compile(bad, caseSensitive = false) }
+        }
+        for (ok in listOf("[а-я]", "[^\\x00-\\x7f]", "[\\x{4e00}-\\x{9fff}]", "a-b", "-", "\\p{L}+", "[\\w-]")) Patterns.compile(ok, caseSensitive = false)
     }
 }

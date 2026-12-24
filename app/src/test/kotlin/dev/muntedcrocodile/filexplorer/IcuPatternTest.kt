@@ -2,7 +2,6 @@
 package dev.muntedcrocodile.filexplorer
 
 import dev.muntedcrocodile.filexplorer.editor.SyntaxPattern
-import dev.muntedcrocodile.filexplorer.search.Search
 import java.io.File
 import java.io.IOException
 import org.junit.Assert.assertEquals
@@ -52,7 +51,7 @@ internal fun assertCompileWithIcu(patterns: Collection<String>) {
 }
 
 class IcuPatternTest {
-    /** Every pattern written in the main sources, and what some globs turn into. */
+    /** Every pattern written in the main sources. */
     private val listed = File("src/androidTest/assets/fixed-patterns.txt").readLines()
 
     @Test fun fixedPatternsCompileWithIcu() = assertCompileWithIcu(listed)
@@ -75,14 +74,9 @@ class IcuPatternTest {
                 }
             }
         }
-        // Patterns that are not one literal: grammars and globs, covered below, and the user's own.
-        assertEquals(
-            setOf("Search.kt: globToRegex(q.pattern", "Search.kt: q.pattern", "Search.kt: text",
-                "Syntax.kt: source", "TextSearch.kt: body"),
-            built,
-        )
+        // Not one literal: the grammars, covered below, and the user's own, which RE2/J runs.
+        assertEquals(setOf("Patterns.kt: text", "Syntax.kt: source", "TextSearch.kt: body"), built)
         found += SyntaxPattern.entries.map { it.source }
-        found += listOf("*.t?t", "{a}*[0-9]", "[{}]", "[!}]", "a[", "a]b", "[]}", "[\\]").map(Search::globToRegex)
         assertEquals(found.joinToString("\n"), listed.sorted().joinToString("\n"))
     }
 }
