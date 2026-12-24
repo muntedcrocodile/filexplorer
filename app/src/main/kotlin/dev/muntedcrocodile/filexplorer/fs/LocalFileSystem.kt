@@ -200,12 +200,19 @@ object LocalFileSystem : FileSystem {
     override fun publishNoReplace(staged: Location, newName: String, onCreated: (Entry) -> Unit) =
         publisher(staged, onCreated).publish(staged, newName)
 
+    override fun restoreBackupExclusive(backup: Entry, name: String) {
+        validateName(name)
+        val dir = parent(backup.location) ?: throw FsException(FsError.INVALID, "Cannot restore a root")
+        localOps.installExclusive(backup, joinPath(path(dir), name), rollback = capabilities(dir))
+    }
+
     override fun replaceRecoverably(
         staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
-        verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
+        verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?,
+        beforeRollback: (() -> Unit)?, onCommitted: ((Entry) -> Unit)?,
     ): Location {
         if (parent(expected.location) != parent(staged)) throw FsException(FsError.INVALID, "Replacement must be a sibling")
-        return publisher(staged).replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, onCommitted)
+        return publisher(staged).replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, beforeRollback, onCommitted)
     }
 
     private val localOps = object : LocalMoveOps {

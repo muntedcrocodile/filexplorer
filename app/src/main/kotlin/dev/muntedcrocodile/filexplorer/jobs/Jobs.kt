@@ -104,6 +104,25 @@ interface JobContext {
     val recovered: Boolean
 }
 
+/** Cause of an INVALID filesystem error when a worker cannot trust a saved checkpoint. */
+internal open class InvalidCheckpoint : Exception()
+
+/**
+ * An uncertain checkpoint that an explicit Resume may confirm. The pause shows [prompt],
+ * which must say what Resume will do and name exactly the [requested] items. With the
+ * pause the queue records [RESUME_CONFIRMATION] as {"requested": [...], "given": [...]},
+ * keeping the worker's earlier [given] items. Only the user's Resume moves requested
+ * items to given. The worker consumes the record when it proceeds and pauses again on
+ * any later uncertainty.
+ */
+internal class ConfirmableCheckpoint(
+    val prompt: String,
+    val requested: List<String>,
+    val given: List<String> = emptyList(),
+) : InvalidCheckpoint()
+
+internal const val RESUME_CONFIRMATION = "resumeConfirmation"
+
 /** A kind of job. [run] must be restartable from [JobContext.state]. */
 interface JobKind {
     val kind: String
@@ -267,6 +286,14 @@ internal class JobQueue(
     fun resume(id: String) = command {
         val task = tasks[id] ?: return@command
         if (task.snapshot.status != JobStatus.PAUSED) return@command
+        // Only this command can turn a recorded request into the worker's one-shot confirmation.
+        val pending = task.record.state.optJSONObject(RESUME_CONFIRMATION)
+        val requested = pending?.optJSONArray("requested")
+        if (task.worker == null && requested != null && requested.length() > 0) {
+            val given = JSONArray(pending.optJSONArray("given")?.toString() ?: "[]")
+            for (i in 0 until requested.length()) given.put(requested.get(i))
+            task.record.confirmation(JSONObject().put("given", given))
+        }
         val status = when {
             task.snapshot.question != null -> JobStatus.WAITING
             task.slot && !task.interrupted -> JobStatus.RUNNING
@@ -443,6 +470,15 @@ internal class JobQueue(
                     release(task)
                 } else if (task.interrupted) {
                     task.interrupted = false
+                } else if (cause is FsException && cause.cause is InvalidCheckpoint) {
+                    task.runnable.value = false
+                    task.resumeFromCheckpoint = true
+                    val confirmable = cause.cause as? ConfirmableCheckpoint
+                    task.record.confirmation(confirmable?.let {
+                        JSONObject().put("requested", JSONArray(it.requested)).put("given", JSONArray(it.given))
+                    })
+                    commit(task, task.snapshot.copy(status = JobStatus.PAUSED, recovered = false,
+                        current = confirmable?.prompt ?: "Recovery uncertain. Check completed work before choosing Resume."))
                 } else if (cause is CancellationException) {
                     finish(task, JobStatus.CANCELLED, "Cancelled. Completed items were kept.")
                 } else if (cause != null) {
@@ -776,6 +812,14 @@ internal class JobRecord(
             addToHistory(item)
             pendingResult = item
         }
+    }
+
+    /** Stage the one-shot Resume confirmation record for the next write. Null removes it. */
+    fun confirmation(value: JSONObject?) {
+        if (value == null && !state.has(RESUME_CONFIRMATION)) return
+        val next = JSONObject(state.toString())
+        if (value == null) next.remove(RESUME_CONFIRMATION) else next.put(RESUME_CONFIRMATION, value)
+        stage(next, arrayOf(listOf(RESUME_CONFIRMATION)))
     }
 
     private fun addToHistory(item: ItemResult) {

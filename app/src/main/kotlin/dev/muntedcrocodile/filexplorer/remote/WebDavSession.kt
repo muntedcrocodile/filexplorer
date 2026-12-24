@@ -6,6 +6,7 @@ import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.opaqueEntityTag
 import dev.muntedcrocodile.filexplorer.fs.sameValidator
 import dev.muntedcrocodile.filexplorer.fs.strongEntityTag
@@ -111,6 +112,13 @@ class WebDavSession internal constructor(
             return b.build()
         }
 
+        internal fun resourceUrl(base: HttpUrl, path: String, collection: Boolean = false): HttpUrl {
+            val b = base.newBuilder()
+            RemotePaths.normalize(path).split('/').filter { it.isNotEmpty() }.forEach { b.addPathSegment(it) }
+            if (collection) b.addPathSegment("")
+            return b.build()
+        }
+
         /** The platform trust store, plus [caPem] (if given) trusted for this connection only. */
         fun trustManager(caPem: String): X509TrustManager {
             val system = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
@@ -186,12 +194,7 @@ class WebDavSession internal constructor(
 
     // ---- URLs and errors ----
 
-    fun url(path: String, collection: Boolean = false): HttpUrl {
-        val b = base.newBuilder()
-        RemotePaths.normalize(path).split('/').filter { it.isNotEmpty() }.forEach { b.addPathSegment(it) }
-        if (collection) b.addPathSegment("")
-        return b.build()
-    }
+    fun url(path: String, collection: Boolean = false): HttpUrl = resourceUrl(base, path, collection)
 
     private val basePath = RemotePaths.normalize(conn.basePath)
 
@@ -678,6 +681,27 @@ class WebDavSession internal constructor(
         else deleteFile(first) { it === st }
     }
 
+    internal fun deleteObserved(path: String, expected: Entry, isolationName: String? = null) {
+        val type = expected.type
+        if (type == EntryType.FILE) {
+            // deleteBackup verifies the recorded observation and binds it to DELETE with If-Match.
+            deleteBackup(path, expected)
+            return
+        }
+        if (type != EntryType.DIRECTORY) throw FsException(FsError.UNSUPPORTED, "Expected a collection")
+        // Explicit folder deletion relies on the two complete listings and exclusive MOVE.
+        // Send the verified validator as an additional condition when it is strong.
+        if (isolationName == null) throw FsException(FsError.INVALID, "Missing journalled isolation name")
+        deleteCollection(RemoteStat(path, RemotePaths.name(path), type, etag = expected.etag, modified = expected.modified),
+            isolationName)
+    }
+
+    /** An observation recorded as separate fields. */
+    internal fun deleteObserved(
+        path: String, type: EntryType, etag: String?, isolationName: String? = null, modified: Long? = null,
+    ) = deleteObserved(path, Entry(Location.Remote(conn.id, path), RemotePaths.name(path), type,
+        modified = modified, etag = etag), isolationName)
+
     override fun deleteBackup(path: String, etag: String?) {
         if (RemotePaths.normalize(path) == "/") throw FsException(FsError.INVALID, "The server folder itself cannot be deleted")
         deleteFile(observe(path)) { it.etag == etag }
@@ -736,7 +760,10 @@ class WebDavSession internal constructor(
         if (!isolationName.startsWith(prefix) || runCatching { UUID.fromString(suffix).toString() }.getOrNull() != suffix) {
             throw FsException(FsError.INVALID, "Invalid isolation name for $path")
         }
-        requireEmptyCollection(path, path)
+        val current = requireEmptyCollection(path, path)
+        if (original.modified != current.stat.modified || !sameValidator(original.etag, original.size,
+                original.modified, current.stat.etag, current.stat.size, current.stat.modified))
+            throw FsException(FsError.INVALID, "Folder changed before deletion: $path")
         val hidden = RemotePaths.join(parent, isolationName)
         try {
             transfer("MOVE", original, hidden)
@@ -748,9 +775,12 @@ class WebDavSession internal constructor(
         try {
             val self = requireEmptyCollection(hidden, path)
             val req = Request.Builder().url(url(hidden, collection = true)).header("Depth", "infinity")
+            // A weak validator cannot condition the recursive DELETE. After settling a fresh
+            // one, refuse and restore rather than deleting unconditionally. A server with no
+            // ETag takes the documented explicit path after both listings and the exclusive MOVE.
             if (self.stat.etag != null) {
                 // Removing the last member just before can leave Apache's folder validator weak.
-                val settled = bindStrong(hidden, self, { true }, "Cannot validate the moved folder",
+                val settled = bindStrong(hidden, self, { true }, "Can't confirm the folder. Try again.",
                     "Folder changed before deletion: $path") { requireEmptyCollection(hidden, path) }
                 req.condition(url(hidden, collection = true), strongEtag(settled.etag)!!)
             }

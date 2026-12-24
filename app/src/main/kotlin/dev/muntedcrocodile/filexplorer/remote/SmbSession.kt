@@ -10,6 +10,7 @@ import com.hierynomus.msfscc.fileinformation.FileBasicInformation
 import com.hierynomus.mssmb2.SMB2CreateDisposition
 import com.hierynomus.mssmb2.SMB2CreateOptions
 import com.hierynomus.mssmb2.SMB2Dialect
+import com.hierynomus.mssmb2.SMB2MessageCommandCode
 import com.hierynomus.mssmb2.SMB2ShareAccess
 import com.hierynomus.mssmb2.SMBApiException
 import com.hierynomus.security.bc.BCSecurityProvider
@@ -107,7 +108,7 @@ class SmbSession private constructor(
                 val share = try {
                     session.connectShare(conn.share)
                 } catch (e: SMBApiException) {
-                    if (e.status == NtStatus.STATUS_BAD_NETWORK_NAME) throw FsException(FsError.NOT_FOUND, "The share \"${conn.share}\" does not exist on ${conn.host}.", e)
+                    if (e.status == NtStatus.STATUS_BAD_NETWORK_NAME) throw FsException(FsError.DISCONNECTED, "The share \"${conn.share}\" does not exist on ${conn.host}.", e)
                     throw e
                 }
                 if (share !is DiskShare) {
@@ -119,19 +120,22 @@ class SmbSession private constructor(
                 runCatching { connection.close(true) }
                 runCatching { client.close() }
                 if (e is FsException) throw e
-                if (e is SMBApiException) throw smbError("/", e)
+                if (e is SMBApiException) throw smbError("/", e, connected = false)
                 throw Ssh.networkError(conn, e)
             }
         }
 
-        fun smbError(path: String, e: Throwable): FsException {
+        fun smbError(path: String, e: Throwable, connected: Boolean = true): FsException {
             if (e is FsException) return e
             if (e !is SMBApiException) {
                 return FsException(FsError.DISCONNECTED, "The connection to the file share was lost while working on $path.", e)
             }
             val (err, msg) = when (e.status) {
-                NtStatus.STATUS_OBJECT_NAME_NOT_FOUND, NtStatus.STATUS_OBJECT_PATH_NOT_FOUND, NtStatus.STATUS_NOT_FOUND,
-                NtStatus.STATUS_NO_SUCH_FILE, NtStatus.STATUS_BAD_NETWORK_NAME -> FsError.NOT_FOUND to "Not found: $path"
+                NtStatus.STATUS_BAD_NETWORK_NAME -> FsError.DISCONNECTED to "The file share is unavailable"
+                NtStatus.STATUS_OBJECT_NAME_NOT_FOUND, NtStatus.STATUS_OBJECT_PATH_NOT_FOUND, NtStatus.STATUS_NO_SUCH_FILE ->
+                    if (connected && e.failedCommand == SMB2MessageCommandCode.SMB2_CREATE)
+                        FsError.NOT_FOUND to "Not found: $path"
+                    else FsError.DISCONNECTED to "The file share is unavailable"
                 NtStatus.STATUS_ACCESS_DENIED -> FsError.ACCESS_DENIED to "Permission denied: $path"
                 NtStatus.STATUS_OBJECT_NAME_COLLISION -> FsError.EXISTS to "Already exists: $path"
                 NtStatus.STATUS_DIRECTORY_NOT_EMPTY -> FsError.NOT_EMPTY to "Folder is not empty: $path"
@@ -160,7 +164,7 @@ class SmbSession private constructor(
     } catch (e: FsException) {
         throw e
     } catch (e: Exception) {
-        throw smbError(path, e)
+        throw smbError(path, e, connected = alive)
     }
 
     private fun isDir(attrs: Long) = attrs and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value != 0L
@@ -173,10 +177,10 @@ class SmbSession private constructor(
             val dir = isDir(it.fileAttributes)
             RemoteStat(
                 path = RemotePaths.join(path, it.fileName), name = it.fileName,
-                type = smbType(it.fileAttributes, dir),
+                type = smbType(it.fileAttributes, dir), inode = smbIndex(it.fileId),
                 size = if (dir) null else it.endOfFile,
+                smbWriteTime = it.lastWriteTime?.windowsTimeStamp, smbChangeTime = it.changeTime?.windowsTimeStamp,
                 modified = millis(it.lastWriteTime), accessed = millis(it.lastAccessTime), changed = millis(it.changeTime),
-                fileIndex = it.fileId.takeUnless { id -> id == 0L },
             )
         }
     }
@@ -185,18 +189,20 @@ class SmbSession private constructor(
         val info = share.open(smbPath(path), EnumSet.of(AccessMask.FILE_READ_ATTRIBUTES), null,
             SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN, EnumSet.of(SMB2CreateOptions.FILE_OPEN_REPARSE_POINT))
             .use { it.fileInformation }
-        fileStat(path, info)
+        observation(path, info)
     }
 
-    private fun fileStat(path: String, info: FileAllInformation): RemoteStat {
+    private fun observation(path: String, info: FileAllInformation): RemoteStat {
         val dir = info.standardInformation.isDirectory
         return RemoteStat(
             path = path, name = if (path == "/") "/" else RemotePaths.name(path),
             type = smbType(info.basicInformation.fileAttributes, dir),
+            inode = smbIndex(info.internalInformation.indexNumber),
             size = if (dir) null else info.standardInformation.endOfFile,
+            smbWriteTime = info.basicInformation.lastWriteTime?.windowsTimeStamp,
+            smbChangeTime = info.basicInformation.changeTime?.windowsTimeStamp,
             modified = millis(info.basicInformation.lastWriteTime), accessed = millis(info.basicInformation.lastAccessTime),
             changed = millis(info.basicInformation.changeTime), links = info.standardInformation.numberOfLinks,
-            fileIndex = info.internalInformation?.indexNumber?.takeUnless { it == 0L },
         )
     }
 
@@ -218,7 +224,9 @@ class SmbSession private constructor(
             requireSmbRegular(smbType(info.basicInformation.fileAttributes, info.standardInformation.isDirectory))
             val size = info.standardInformation.endOfFile
             if (before != null && (before.size != size || before.modified != millis(info.basicInformation.lastWriteTime) ||
-                    before.changed != millis(info.basicInformation.changeTime))) {
+                    before.changed != millis(info.basicInformation.changeTime) ||
+                    before.smbWriteTime != info.basicInformation.lastWriteTime?.windowsTimeStamp ||
+                    before.smbChangeTime != info.basicInformation.changeTime?.windowsTimeStamp)) {
                 throw FsException(FsError.IO, "SMB file changed during open")
             }
             if (writing && create && before != null) file.setLength(0)
@@ -259,16 +267,16 @@ class SmbSession private constructor(
         openFile(path, EnumSet.of(AccessMask.GENERIC_WRITE), SMB2CreateDisposition.FILE_CREATE).close()
     }
 
-    override fun delete(path: String) = run(path) {
+    override fun delete(path: String) = deleteObserved(path, null)
+
+    internal fun deleteObserved(path: String, expected: Entry?) = run(path) {
         if (path == "/") throw FsException(FsError.INVALID, "The share's root folder cannot be deleted")
         deleteSmbEntry(
             open = { access, options ->
-                share.open(smbPath(path), access, null, SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN, options)
+                val sharing = if (expected == null) SMB2ShareAccess.ALL else EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ)
+                share.open(smbPath(path), access, null, sharing, SMB2CreateDisposition.FILE_OPEN, options)
             },
-            type = { handle ->
-                val info = handle.fileInformation
-                smbType(info.basicInformation.fileAttributes, info.standardInformation.isDirectory)
-            },
+            type = { handle -> checkedSmbDeleteType(expected, observation(path, handle.fileInformation)) },
             markDeleted = { it.deleteOnClose() },
         )
     }
@@ -284,7 +292,8 @@ class SmbSession private constructor(
 
     override fun deleteBackup(path: String, expected: Entry) {
         deleteFileVersion(path, RemoteStat(path, expected.name, expected.type, size = expected.size,
-            modified = expected.modified, changed = expected.changed, fileIndex = expected.inode))
+            modified = expected.modified, changed = expected.changed, inode = expected.inode,
+            smbWriteTime = expected.smbWriteTime, smbChangeTime = expected.smbChangeTime))
     }
 
     /**
@@ -298,7 +307,7 @@ class SmbSession private constructor(
             open = { access, sharing, options ->
                 share.openFile(smbPath(path), access, null, sharing, SMB2CreateDisposition.FILE_OPEN, options)
             },
-            stat = { fileStat(path, it.fileInformation) },
+            stat = { observation(path, it.fileInformation) },
             markDeleted = { it.deleteOnClose() },
         )
     }
@@ -379,6 +388,21 @@ internal fun validateSmbName(name: String) {
     }
 }
 
+private fun smbIndex(value: Long) = value.takeUnless { it == 0L || it == -1L }
+
+/** Compare the observation with the opened handle before setting delete disposition.
+ * Access time can change from the job's own reads. */
+internal fun checkedSmbDeleteType(expected: Entry?, actual: RemoteStat): EntryType {
+    if (expected != null && (expected.inode == null || expected.inode != actual.inode ||
+            expected.name != actual.name || expected.type != actual.type || expected.size != actual.size ||
+            expected.smbWriteTime != actual.smbWriteTime || expected.smbChangeTime != actual.smbChangeTime ||
+            expected.modified != actual.modified || expected.changed != actual.changed || expected.links != actual.links ||
+            (actual.type == EntryType.FILE && (actual.size == null || actual.modified == null)))) {
+        throw FsException(FsError.INVALID, "Cannot confirm the SMB version of ${expected.name}. Source kept.")
+    }
+    return actual.type
+}
+
 /**
  * Deny competing writes and renames from the final version check through delete-on-close.
  * A null [expected] skips only the version comparison, for callers that recorded no version.
@@ -398,7 +422,10 @@ internal fun <T : AutoCloseable> deleteSmbBackup(
         requireSmbRegular(actual.type)
         if (expected != null && (expected.size == null || expected.modified == null || expected.size != actual.size ||
             expected.modified != actual.modified || expected.changed != actual.changed ||
-            expected.fileIndex != actual.fileIndex)) {
+            expected.inode != actual.inode ||
+            // Compare raw FILETIME ticks when recorded. Milliseconds can hide a rewrite.
+            (expected.smbWriteTime != null && expected.smbWriteTime != actual.smbWriteTime) ||
+            (expected.smbChangeTime != null && expected.smbChangeTime != actual.smbChangeTime))) {
             throw FsException(FsError.IO, "SMB backup changed or could not be verified: $path")
         }
         markDeleted(handle)
