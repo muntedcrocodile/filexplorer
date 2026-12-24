@@ -1,0 +1,865 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.thumbs.remote
+
+import dev.muntedcrocodile.filexplorer.fs.Capabilities
+import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
+import dev.muntedcrocodile.filexplorer.jobs.JobStatus
+import dev.muntedcrocodile.filexplorer.remote.Connection
+import dev.muntedcrocodile.filexplorer.remote.ConnectionStore
+import dev.muntedcrocodile.filexplorer.remote.ProtocolSession
+import dev.muntedcrocodile.filexplorer.remote.Protocol
+import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
+import dev.muntedcrocodile.filexplorer.remote.RemotePrompts
+import dev.muntedcrocodile.filexplorer.remote.RemoteStat
+import dev.muntedcrocodile.filexplorer.remote.Secrets
+import dev.muntedcrocodile.filexplorer.remote.SessionPool
+import dev.muntedcrocodile.filexplorer.remote.Ssh
+import dev.muntedcrocodile.filexplorer.remote.TrustedHostKey
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import net.schmizz.sshj.userauth.UserAuthException
+
+/** The real store, pool and prompt-free credentials, with protocol sessions faked at the opener. */
+class PoolIdleSessionBorrowerTest {
+    @get:Rule val tmp = TemporaryFolder()
+
+    private val pin = TrustedHostKey("ssh-ed25519", "SHA256:abc")
+    private val profile = Connection("a", Protocol.SFTP, "server", "host", username = "me", hostKey = pin)
+    private val store by lazy { ConnectionStore(File(tmp.root, "conn"), File(tmp.root, "nb"), null) }
+    private val files = ConcurrentHashMap<String, FakeFile>()
+    private val opened = AtomicInteger()
+    private val sessions = mutableListOf<FakeSession>()
+
+    private inner class FakeSession : ProtocolSession {
+        @Volatile override var alive = true
+        @Volatile var aborted = false
+        val streams = mutableListOf<FakeStream>()
+        override fun openInput(path: String, offset: Long): InputStream =
+            (files[path] ?: throw FsException(FsError.NOT_FOUND, "Not found: $path")).open(offset).also { synchronized(streams) { streams += it } }
+        override fun abort() { aborted = true; close() }
+        override fun close() { alive = false; synchronized(streams) { streams.forEach { it.close() } } }
+        override fun list(path: String): List<RemoteStat> = emptyList()
+        override fun stat(path: String): RemoteStat = throw UnsupportedOperationException()
+        override fun openOutput(path: String, append: Boolean): OutputStream = throw AssertionError("thumbnails never write")
+        override fun mkdir(path: String) = throw AssertionError("thumbnails never write")
+        override fun createFile(path: String) = throw AssertionError("thumbnails never write")
+        override fun delete(path: String) = throw AssertionError("thumbnails never write")
+        override fun rename(from: String, to: String) = throw AssertionError("thumbnails never write")
+        override fun capabilities() = Capabilities()
+    }
+
+    /** What the fake SSH server accepts, and how many passwords it has been sent. */
+    @Volatile private var serverPassword = "pw"
+    private val submissions = AtomicInteger()
+
+    /** Server side of SSH password and keyboard-interactive sign-in, driven by the real [Ssh.passwordLogin]. */
+    private inner class FakeServer : Ssh.PasswordAuth {
+        override val connected = true
+        override val partial = false
+        override val allowed = listOf("password", "keyboard-interactive")
+        override fun authenticate(method: String, exchange: Ssh.PasswordExchange) {
+            if (method == "none") throw UserAuthException("methods")
+            submissions.incrementAndGet()
+            if (exchange.password() != serverPassword) throw UserAuthException("rejected")
+        }
+    }
+
+    /** SSH server that holds its answer to the first password until [answer] opens. */
+    private inner class SlowAnswerServer(private val sent: CountDownLatch, private val answer: CountDownLatch) : Ssh.PasswordAuth {
+        override val connected = true
+        override val partial = false
+        override val allowed = listOf("password", "keyboard-interactive")
+        override fun authenticate(method: String, exchange: Ssh.PasswordExchange) {
+            if (method == "none") throw UserAuthException("methods")
+            submissions.incrementAndGet()
+            val ok = exchange.password() == serverPassword
+            sent.countDown()
+            if (!answer.await(10, TimeUnit.SECONDS)) throw AssertionError("never answered")
+            if (!ok) throw UserAuthException("rejected")
+        }
+    }
+
+    /** SSH server that drops the connection after one wrong password (MaxAuthTries reached). */
+    private inner class MaxAuthTriesServer : Ssh.PasswordAuth {
+        @Volatile override var connected = true
+        override val partial = false
+        override val allowed = listOf("password", "keyboard-interactive")
+        override fun authenticate(method: String, exchange: Ssh.PasswordExchange) {
+            if (method == "none") throw UserAuthException("methods")
+            submissions.incrementAndGet()
+            if (exchange.password() == serverPassword) return
+            connected = false
+            throw UserAuthException("Too many authentication failures")
+        }
+    }
+
+    private val creds by lazy { PromptFreeCredentials(store) }
+    /** Before sign-in (DNS, TCP, TLS). */
+    @Volatile private var connect: (Connection) -> Unit = {}
+    /** The protocol sign-in; by default the real SSH password sign-in against [FakeServer]. */
+    @Volatile private var login: (Connection) -> Unit = { c -> Ssh.passwordLogin(c, creds, FakeServer()) }
+
+    /** False: a sign-in that never reports success (WebDAV whose root is anonymous). */
+    @Volatile private var reportsSuccess = true
+
+    /** Thumbnail pool whose opener connects ([connect]), signs in ([login]) and reports success like `Ssh.connect`. */
+    private fun pool(): SessionPool =
+        SessionPool(store::get, creds, scheduleReaper = false, opener = { c ->
+            opened.incrementAndGet()
+            maxInSignIn.accumulateAndGet(inSignIn.incrementAndGet(), ::maxOf)
+            signingInIds += c.id
+            try {
+                connect(c)
+                login(c)
+                if (reportsSuccess) creds.authenticated(c)
+                FakeSession().also { synchronized(sessions) { sessions += it } }
+            } finally {
+                signingInIds -= c.id
+                inSignIn.decrementAndGet()
+            }
+        })
+
+    /** Sign-ins (openers) running now, the most at once, and for which connections. */
+    private val inSignIn = AtomicInteger()
+    private val maxInSignIn = AtomicInteger()
+    private val signingInIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    private fun borrower(pool: SessionPool = pool(), signInMillis: Long = RemoteThumbFetcher.DEADLINE_MILLIS) =
+        PoolIdleSessionBorrower(PoolThumbSessions(store, pool, creds), signInMillis)
+
+    /** Blocks the opener until the attempt's own cancellation scope fires, as a stalled socket would. */
+    private fun stall(aborted: CountDownLatch) {
+        val released = CountDownLatch(1)
+        RemoteCancellation.current!!.onCancel { released.countDown() }
+        if (!released.await(10, TimeUnit.SECONDS)) throw AssertionError("never aborted")
+        aborted.countDown()
+        throw java.net.SocketException("Socket closed")
+    }
+
+    private val codec = dev.muntedcrocodile.filexplorer.thumbs.FakeCodec()
+    private val bitmaps = object : RemoteDecoders<android.graphics.Bitmap> {
+        override fun imageSize(bytes: ByteArray): Pair<Int, Int>? = null
+        override fun decodeImage(bytes: ByteArray, px: Int, orientation: Int) = codec.bitmap()
+        override fun decodeImageFile(file: File, px: Int) = codec.bitmap()
+        override fun videoFrame(source: BlockReader, px: Int) = codec.bitmap()
+        override fun pdfPage(file: File, px: Int) = codec.bitmap()
+    }
+
+    private fun bitmapFetcher(b: IdleSessionBorrower = borrower()) = RemoteThumbFetcher(RemoteThumbPolicy(), b, limiter,
+        SnapshotJobPressure(jobs) { setOf(it.title) }, bitmaps, PrivateTempFiles(File(tmp.root, "thumbs-tmp")))
+
+    private val jobs = MutableStateFlow<List<JobSnapshot>>(emptyList())
+    private val limiter = RemoteThumbLimiter()
+    private val decoders = object : RemoteDecoders<String> {
+        override fun imageSize(bytes: ByteArray): Pair<Int, Int>? = null
+        override fun decodeImage(bytes: ByteArray, px: Int, orientation: Int) = "image:${bytes.size}"
+        override fun decodeImageFile(file: File, px: Int) = "file:${file.length()}"
+        override fun videoFrame(source: BlockReader, px: Int): String? = null
+        override fun pdfPage(file: File, px: Int) = "pdf:${file.length()}"
+    }
+
+    private fun fetcher(b: IdleSessionBorrower) = RemoteThumbFetcher(RemoteThumbPolicy(), b, limiter,
+        SnapshotJobPressure(jobs) { setOf(it.title) }, decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")))
+
+    private fun location(path: String, conn: Connection = profile) = Location.Remote(conn.id, path, conn.address, conn.fingerprint)
+
+    private fun entry(name: String, data: ByteArray, reported: Long = data.size.toLong(), conn: Connection = profile): Entry {
+        files["/m/$name"] = FakeFile(data)
+        return Entry(location("/m/$name", conn), name, EntryType.FILE, size = reported)
+    }
+
+    private fun signedIn(password: String = "pw") = store.save(profile, Secrets(password = password))
+
+    private fun assertNoPrompts() = assertTrue(RemotePrompts.pending.value.isEmpty())
+
+    private suspend fun until(what: String, condition: () -> Boolean) {
+        try { withTimeout(5000) { while (!condition()) delay(5) } } catch (e: CancellationException) { throw AssertionError("Timed out waiting for $what") }
+    }
+
+    @Test fun missingFingerprintOpensNothing() = runBlocking {
+        signedIn()
+        val e = entry("a.pdf", bytes(100))
+        val legacy = e.copy(location = (e.location as Location.Remote).copy(fingerprint = null))
+        assertNull(fetcher(borrower()).fetch(legacy, 64))
+        assertEquals(0, opened.get())
+    }
+
+    @Test fun changedEndpointOpensNothingAndSendsNoSecret() = runBlocking {
+        signedIn()
+        val e = entry("a.pdf", bytes(100))
+        store.save(profile.copy(host = "elsewhere"))
+        assertNull(fetcher(borrower()).fetch(e, 64))
+        assertEquals(0, opened.get())
+        assertEquals(0, submissions.get())
+    }
+
+    @Test fun nothingUsableSavedMeansIconWithoutConnecting() = runBlocking {
+        store.save(profile) // no password saved or typed this session
+        assertNull(withTimeout(5000) { fetcher(borrower()).fetch(entry("a.pdf", bytes(100)), 64) })
+        // SFTP without a pinned host key would need the trust prompt: not even a connection.
+        store.save(profile.copy(hostKey = null), Secrets(password = "pw"))
+        val unpinned = entry("b.pdf", bytes(100), conn = profile.copy(hostKey = null))
+        assertNull(withTimeout(5000) { fetcher(borrower()).fetch(unpinned, 64) })
+        assertEquals(0, opened.get())
+        assertNoPrompts()
+    }
+
+    @Test fun aRefusedSecretIsNeverRetriedUntilTheCredentialsChange() = runBlocking {
+        signedIn("stale")
+        serverPassword = "changed-on-the-server"
+        val f = fetcher(borrower())
+        val tiles = (1..25).map { entry("t$it.pdf", bytes(100)) }
+        // Scrolling over many tiles: one sign-in, which sends the password once per method.
+        for (tile in tiles) assertNull(withTimeout(5000) { f.fetch(tile, 64) })
+        assertEquals(1, opened.get())
+        assertEquals(2, submissions.get())
+        // Rescrolling, revisiting and Refresh-driven reloads still never sign in again.
+        for (tile in tiles) assertNull(f.fetch(tile, 128))
+        assertEquals(1, opened.get())
+        assertNoPrompts()
+        assertEquals("stale", store.secrets(profile.id).password) // thumbnails never forget a secret
+        // The user enters the new password: exactly one new attempt, which succeeds.
+        store.remember(profile.id, Secrets(password = "changed-on-the-server"))
+        assertEquals("pdf:100", f.fetch(tiles[0], 64))
+        for (tile in tiles.drop(1)) assertEquals("pdf:100", f.fetch(tile, 64))
+        assertEquals(2, opened.get()) // later tiles reuse the idle session
+        assertEquals(3, submissions.get())
+    }
+
+    @Test fun aWrongNewSecretIsTriedOnceThenRefusedAgain() = runBlocking {
+        signedIn("stale")
+        serverPassword = "right"
+        val f = fetcher(borrower())
+        assertNull(f.fetch(entry("a.pdf", bytes(10)), 64))
+        store.remember(profile.id, Secrets(password = "also-wrong"))
+        repeat(10) { assertNull(f.fetch(entry("b$it.pdf", bytes(10)), 64)) }
+        assertEquals(2, opened.get())
+        assertEquals(4, submissions.get())
+    }
+
+    @Test fun promptFreeCredentialsNeverAskOrForget() {
+        store.save(profile, Secrets(password = "pw"))
+        val creds = PromptFreeCredentials(store)
+        assertEquals("pw", creds.password(profile, retry = false))
+        for (call in listOf<() -> Unit>(
+            { creds.password(profile, retry = true) },
+            { creds.privateKey(profile, retry = false) },
+            { creds.passphrase(profile, retry = false) },
+            { creds.password(profile.copy(host = "elsewhere"), retry = false) }, // another identity's secret
+        )) {
+            try { call(); fail() } catch (e: FsException) { assertEquals(FsError.AUTH, e.error) }
+        }
+        assertFalse(creds.trustNewHostKey(profile, TrustedHostKey("ssh-ed25519", "SHA256:new")))
+        creds.rejected(profile, password = true)
+        assertEquals("pw", store.secrets(profile.id).password)
+        assertNoPrompts()
+    }
+
+    @Test fun twoParallelFetchesOnOneConnectionBothCompleteOnOneSession() = runBlocking {
+        signedIn()
+        val f = fetcher(borrower())
+        val a = entry("a.pdf", bytes(3000))
+        val b = entry("b.pdf", bytes(4000))
+        val gate = CountDownLatch(1).also { files.getValue("/m/a.pdf").gate = it }
+        val one = async(Dispatchers.Default) { f.fetch(a, 64) }
+        assertTrue(files.getValue("/m/a.pdf").reading.await(5, TimeUnit.SECONDS))
+        val two = async(Dispatchers.Default) { f.fetch(b, 64) }
+        // The waiting fetch holds no app-wide slot: another connection can still load.
+        val other = profile.copy(id = "b")
+        store.save(other, Secrets(password = "pw"))
+        assertEquals("pdf:500", withTimeout(5000) { f.fetch(entry("c.pdf", bytes(500), conn = other), 64) })
+        assertFalse(two.isCompleted) // waits for its connection, not an icon
+        assertEquals(1, limiter.active)
+        gate.countDown()
+        assertEquals("pdf:3000", withTimeout(5000) { one.await() })
+        assertEquals("pdf:4000", withTimeout(5000) { two.await() })
+        assertEquals(2, opened.get()) // one per connection; the second fetch on "a" reused its idle session
+    }
+
+    @Test fun pressureMidFetchAbortsTheSessionAndRequeues() = runBlocking {
+        signedIn()
+        val f = fetcher(borrower())
+        val a = entry("a.pdf", bytes(3000))
+        val gate = CountDownLatch(1).also { files.getValue("/m/a.pdf").gate = it }
+        val one = async(Dispatchers.Default) { f.fetch(a, 64) }
+        assertTrue(files.getValue("/m/a.pdf").reading.await(5, TimeUnit.SECONDS))
+        jobs.value = listOf(JobSnapshot("j", "ops.transfer", profile.id, JobStatus.RUNNING))
+        until("the session to be aborted") { sessions.first().aborted }
+        until("the slot to be released") { limiter.active == 0 }
+        assertFalse(one.isCompleted) // Loading, not Failed
+        gate.countDown()
+        jobs.value = emptyList()
+        assertEquals("pdf:3000", withTimeout(5000) { one.await() })
+        assertEquals(2, opened.get()) // the aborted session was discarded, not reused
+    }
+
+    @Test fun aSettingsChangeStopsTheInFlightReadAndRequeues() = runBlocking {
+        signedIn()
+        val b = borrower()
+        val f = fetcher(b)
+        val a = entry("a.pdf", bytes(3000))
+        val gate = CountDownLatch(1).also { files.getValue("/m/a.pdf").gate = it }
+        val one = async(Dispatchers.Default) { f.fetch(a, 64) }
+        assertTrue(files.getValue("/m/a.pdf").reading.await(5, TimeUnit.SECONDS))
+        b.interrupt(profile.id)
+        until("the session to be aborted") { sessions.first().aborted }
+        gate.countDown()
+        assertEquals("pdf:3000", withTimeout(5000) { one.await() })
+        assertEquals(2, opened.get())
+    }
+
+    @Test fun cancellationAbortsTheSession() = runBlocking {
+        signedIn()
+        val f = fetcher(borrower())
+        val a = entry("a.pdf", bytes(3000))
+        files.getValue("/m/a.pdf").gate = CountDownLatch(1)
+        val one = async(Dispatchers.Default) { f.fetch(a, 64) }
+        assertTrue(files.getValue("/m/a.pdf").reading.await(5, TimeUnit.SECONDS))
+        one.cancel()
+        try { withTimeout(5000) { one.await() }; fail() } catch (e: CancellationException) { /* expected */ }
+        assertTrue(sessions.single().aborted)
+        assertEquals(0, limiter.active)
+    }
+
+    @Test fun aTimedOutFetchDropsItsSession() = runBlocking {
+        signedIn()
+        val f = RemoteThumbFetcher(RemoteThumbPolicy(), borrower(), limiter, SnapshotJobPressure(jobs) { setOf(it.title) },
+            decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")), deadlineMillis = 300)
+        val slow = entry("slow.pdf", bytes(5000)).also { files.getValue("/m/slow.pdf").dripMillis = 20 }
+        try { f.fetch(slow, 64); fail() } catch (e: ThumbFetchTimeout) { /* Failed */ }
+        assertEquals("pdf:100", f.fetch(entry("next.pdf", bytes(100)), 64))
+        assertEquals(2, opened.get()) // the dripping session was not reused
+    }
+
+    @Test fun capIsEnforcedEndToEnd() = runBlocking {
+        signedIn()
+        val e = entry("big.png", bytes(400_000), reported = 100_000)
+        try { fetcher(borrower()).fetch(e, 64); fail() } catch (ex: ThumbFetchException) { assertEquals(CappedReader.OVER_REPORTED, ex.message) }
+        assertTrue(File(tmp.root, "thumbs-tmp").listFiles().isNullOrEmpty())
+    }
+
+    @Test fun missingFileFailsInsteadOfIcon() = runBlocking {
+        signedIn()
+        val e = entry("gone.pdf", bytes(10))
+        files.remove("/m/gone.pdf")
+        try { fetcher(borrower()).fetch(e, 64); fail() } catch (ex: FsException) { assertEquals(FsError.NOT_FOUND, ex.error) }
+    }
+
+    /** Through the real pipeline: a refused tile is an Icon, and neither revisiting nor Refresh signs in again. */
+    @Test fun pipelineRefreshAfterARefusalMakesNoSecondAttempt() = runBlocking {
+        signedIn("stale")
+        serverPassword = "right"
+        val source = RemoteThumbnailSource(bitmapFetcher())
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
+        val pipeline = dev.muntedcrocodile.filexplorer.thumbs.ThumbnailPipeline(
+            dev.muntedcrocodile.filexplorer.thumbs.MemoryThumbCache(1_000_000, codec::byteCount), null, scope)
+        pipeline.register(source)
+        val tiles = (1..6).map { entry("t$it.pdf", bytes(100)) }
+        fun showAll() = tiles.map { pipeline.request(it, 64) }
+        suspend fun settle(requests: List<dev.muntedcrocodile.filexplorer.thumbs.ThumbRequest>) {
+            until("tiles to settle") { requests.all { it.state.value is dev.muntedcrocodile.filexplorer.thumbs.ThumbState.Icon } }
+            requests.forEach { it.release() }
+        }
+        settle(showAll())
+        assertEquals(1, opened.get())
+        pipeline.retryFailed() // Refresh
+        settle(showAll())
+        assertEquals(1, opened.get())
+        assertEquals(2, submissions.get())
+        scope.cancel()
+    }
+
+    private fun slowFetcher(deadline: Long = 300) = RemoteThumbFetcher(RemoteThumbPolicy(), borrower(signInMillis = deadline), limiter,
+        SnapshotJobPressure(jobs) { setOf(it.title) }, decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")), deadlineMillis = deadline)
+
+    // ---- delta 1: the deadline covers connect, sign-in and open ----
+
+    @Test fun aConnectStallingBeforeSignInIsAbortedByTheDeadline() = runBlocking {
+        signedIn()
+        val aborted = CountDownLatch(1)
+        connect = { stall(aborted) }
+        val f = slowFetcher()
+        try { withTimeout(5000) { f.fetch(entry("a.pdf", bytes(100)), 64) }; fail() } catch (e: ThumbFetchTimeout) { /* Failed */ }
+        assertTrue(aborted.await(5, TimeUnit.SECONDS))
+        until("the aborted sign-in to end") { inSignIn.get() == 0 }
+        assertEquals(0, submissions.get())
+        // No secret was sent: the next tile may connect again.
+        connect = {}
+        assertEquals("pdf:100", withTimeout(5000) { f.fetch(entry("b.pdf", bytes(100)), 64) })
+        assertEquals(2, opened.get())
+    }
+
+    @Test fun aSignInStallingAfterThePasswordIsAbortedAndCountsAsARefusal() = runBlocking {
+        signedIn()
+        val aborted = CountDownLatch(1)
+        login = { c -> creds.password(c, retry = false); submissions.incrementAndGet(); stall(aborted) }
+        val f = slowFetcher()
+        try { withTimeout(5000) { f.fetch(entry("a.pdf", bytes(100)), 64) }; fail() } catch (e: ThumbFetchTimeout) { /* Failed */ }
+        assertTrue(aborted.await(5, TimeUnit.SECONDS))
+        until("the aborted sign-in to end") { inSignIn.get() == 0 }
+        repeat(5) { assertNull(withTimeout(5000) { f.fetch(entry("b$it.pdf", bytes(100)), 64) }) }
+        assertEquals(1, opened.get())
+        assertEquals(1, submissions.get())
+    }
+
+    @Test fun anOpenStallingBeforeTheBodyIsAbortedByTheDeadline() = runBlocking {
+        signedIn()
+        val f = slowFetcher()
+        val stalled = entry("headers.pdf", bytes(100))
+        files["/m/headers.pdf"] = object : FakeFile(bytes(100)) {
+            override fun open(offset: Long): FakeStream { stall(CountDownLatch(1)); error("unreachable") }
+        }
+        try { withTimeout(5000) { f.fetch(stalled, 64) }; fail() } catch (e: ThumbFetchTimeout) { /* Failed */ }
+        assertEquals(0, limiter.active)
+        assertTrue(sessions.single().aborted)
+        // Signed in fine, so this is not a refusal: the next tile gets a fresh session.
+        assertEquals("pdf:100", withTimeout(5000) { f.fetch(entry("next.pdf", bytes(100)), 64) })
+        assertEquals(2, opened.get())
+    }
+
+    // ---- delta 1: any failure once a secret went out is a refusal ----
+
+    @Test fun sshMaxAuthTriesDisconnectIsARefusal() = runBlocking {
+        signedIn("stale")
+        serverPassword = "right"
+        login = { c -> Ssh.passwordLogin(c, creds, MaxAuthTriesServer()) }
+        val f = fetcher(borrower())
+        val tiles = (1..25).map { entry("t$it.pdf", bytes(100)) }
+        try { f.fetch(tiles[0], 64); fail() } catch (e: FsException) { assertEquals(FsError.IO, e.error) }
+        for (tile in tiles) assertNull(withTimeout(5000) { f.fetch(tile, 64) })
+        assertEquals(1, opened.get())
+        assertEquals(1, submissions.get())
+        store.remember(profile.id, Secrets(password = "right"))
+        assertEquals("pdf:100", f.fetch(tiles[0], 64))
+        assertEquals(2, opened.get())
+        assertEquals(2, submissions.get())
+    }
+
+    @Test fun smbLockoutOrExpiredPasswordReportedAsAConnectionErrorIsARefusal() = runBlocking {
+        for ((i, error) in listOf(FsError.IO to "STATUS_ACCOUNT_LOCKED_OUT", FsError.DISCONNECTED to "STATUS_PASSWORD_EXPIRED").withIndex()) {
+            val conn = Connection("smb$i", Protocol.SMB, "S", "host", username = "me", share = "data")
+            store.save(conn, Secrets(password = "pw"))
+            val before = opened.get()
+            login = { c -> creds.password(c, retry = false); throw FsException(error.first, "The connection failed", java.io.IOException(error.second)) }
+            val f = fetcher(borrower())
+            val tiles = (1..10).map { entry("s$i-$it.pdf", bytes(100), conn = conn) }
+            try { f.fetch(tiles[0], 64); fail() } catch (e: FsException) { assertEquals(error.first, e.error) }
+            for (tile in tiles) assertNull(withTimeout(5000) { f.fetch(tile, 64) })
+            assertEquals(error.second, 1, opened.get() - before)
+        }
+    }
+
+    @Test fun failuresBeforeTheAuthPhaseStayRetryable() = runBlocking {
+        signedIn()
+        val f = fetcher(borrower())
+        // SSH or SMB: DNS or TCP failed before any secret was handed out.
+        connect = { throw FsException(FsError.DISCONNECTED, "Could not reach host", java.net.UnknownHostException("host")) }
+        repeat(3) { try { f.fetch(entry("a$it.pdf", bytes(100)), 64); fail() } catch (e: FsException) { assertEquals(FsError.DISCONNECTED, e.error) } }
+        assertEquals(3, opened.get())
+        // WebDAV hands its password out before connecting: a refused TCP connect or a failed TLS
+        // handshake is still pre-auth.
+        connect = {}
+        for (cause in listOf(java.net.ConnectException("refused"), javax.net.ssl.SSLHandshakeException("bad cert"))) {
+            login = { c -> creds.password(c, retry = false); throw FsException(FsError.IO, "Could not connect", cause) }
+            try { f.fetch(entry("w.pdf", bytes(100)), 64); fail() } catch (e: FsException) { assertEquals(FsError.IO, e.error) }
+        }
+        assertEquals(5, opened.get())
+        login = { c -> Ssh.passwordLogin(c, creds, FakeServer()) }
+        assertEquals("pdf:100", f.fetch(entry("ok.pdf", bytes(100)), 64))
+        assertEquals(6, opened.get())
+    }
+
+    @Test fun aMissingFileAfterSignInIsNotARefusal() = runBlocking {
+        signedIn()
+        login = { c -> creds.password(c, retry = false) }
+        reportsSuccess = false
+        val f = fetcher(borrower())
+        val gone = entry("gone.pdf", bytes(10)).also { files.remove("/m/gone.pdf") }
+        try { f.fetch(gone, 64); fail() } catch (e: FsException) { assertEquals(FsError.NOT_FOUND, e.error) }
+        assertEquals("pdf:10", f.fetch(entry("here.pdf", bytes(10)), 64))
+    }
+
+    // ---- a sign-in whose secret went out finishes even if its tile is cancelled ----
+
+    @Test fun aTileCancelledAfterAWrongPasswordWasSentStillMakesOneSignIn() = runBlocking {
+        signedIn("stale")
+        serverPassword = "right"
+        val sent = CountDownLatch(1)
+        val answer = CountDownLatch(1)
+        login = { c -> Ssh.passwordLogin(c, creds, SlowAnswerServer(sent, answer)) }
+        val f = fetcher(borrower())
+        val first = async(Dispatchers.Default) { f.fetch(entry("a.pdf", bytes(100)), 64) }
+        assertTrue(sent.await(5, TimeUnit.SECONDS))
+        first.cancel() // scrolled away right after the password went out
+        val rest = (1..25).map { async(Dispatchers.Default) { f.fetch(entry("t$it.pdf", bytes(100)), 64) } }
+        answer.countDown()
+        for (tile in rest) assertNull(withTimeout(5000) { tile.await() })
+        for (it in 1..25) assertNull(withTimeout(5000) { f.fetch(entry("again$it.pdf", bytes(100)), 64) })
+        assertEquals(1, opened.get())
+        assertNoPrompts()
+    }
+
+    @Test fun aTileCancelledAfterARightPasswordWasSentLeavesTheSessionForTheNext() = runBlocking {
+        signedIn()
+        val sent = CountDownLatch(1)
+        val answer = CountDownLatch(1)
+        login = { c -> Ssh.passwordLogin(c, creds, SlowAnswerServer(sent, answer)) }
+        val f = fetcher(borrower())
+        val first = async(Dispatchers.Default) { f.fetch(entry("a.pdf", bytes(100)), 64) }
+        assertTrue(sent.await(5, TimeUnit.SECONDS))
+        first.cancel()
+        val next = async(Dispatchers.Default) { f.fetch(entry("b.pdf", bytes(200)), 64) }
+        answer.countDown()
+        assertEquals("pdf:200", withTimeout(5000) { next.await() })
+        assertEquals(1, opened.get())
+    }
+
+    @Test fun aTileCancelledBeforeAnySecretWentOutStopsItsSignIn() = runBlocking {
+        signedIn()
+        val aborted = CountDownLatch(1)
+        connect = { stall(aborted) }
+        val f = fetcher(borrower())
+        val first = async(Dispatchers.Default) { f.fetch(entry("a.pdf", bytes(100)), 64) }
+        until("the connect to start") { opened.get() == 1 }
+        first.cancel()
+        assertTrue(aborted.await(5, TimeUnit.SECONDS))
+        assertEquals(0, submissions.get())
+        connect = {}
+        assertEquals("pdf:100", withTimeout(5000) { f.fetch(entry("b.pdf", bytes(100)), 64) })
+        assertEquals(2, opened.get())
+    }
+
+    // ---- delta 2: sign-in sits outside the fetch slots, capped app-wide, keyed at its start ----
+
+    private fun saved(id: String) = profile.copy(id = id).also { store.save(it, Secrets(password = "pw")) }
+    private fun reading(name: String) = files.getValue("/m/$name").reading.count == 0L
+
+    @Test fun aStalledSignInHoldsNoFetchSlotAndBlocksNoOtherConnection() = runBlocking {
+        signedIn()
+        val others = listOf("b", "c", "d").map(::saved)
+        val aborted = CountDownLatch(1)
+        connect = { c -> if (c.id == profile.id) stall(aborted) }
+        val f = fetcher(borrower())
+        val stalled = async(Dispatchers.Default) { f.fetch(entry("a.pdf", bytes(100)), 64) }
+        until("a's sign-in to stall") { profile.id in signingInIds }
+        val gate = CountDownLatch(1)
+        val names = others.map { "${it.id}.pdf" }
+        val tiles = others.zip(names).map { (c, name) -> entry(name, bytes(1000), conn = c).also { files.getValue("/m/$name").gate = gate } }
+        val fetches = tiles.map { t -> async(Dispatchers.Default) { f.fetch(t, 64) } }
+        until("two other connections to be reading") { names.count(::reading) == 2 }
+        assertEquals(2, limiter.active) // both slots serve other connections while a's sign-in stalls
+        delay(200)
+        assertEquals(2, names.count(::reading)) // the 2-fetch cap still holds: the third waits
+        assertEquals(2, limiter.active)
+        assertTrue(profile.id in signingInIds)
+        assertFalse(stalled.isCompleted)
+        gate.countDown()
+        for (fetch in fetches) assertEquals("pdf:1000", withTimeout(5000) { fetch.await() })
+        stalled.cancel()
+        assertTrue(aborted.await(5, TimeUnit.SECONDS))
+    }
+
+    @Test fun atMostTwoSignInsRunAppWide() = runBlocking {
+        signedIn()
+        val all = listOf(profile) + listOf("b", "c", "d").map(::saved)
+        val stalls = all.associate { it.id to CountDownLatch(1) }
+        connect = { c -> stall(stalls.getValue(c.id)) }
+        val f = fetcher(borrower())
+        val fetches = all.associate { c -> c.id to async(Dispatchers.Default) { f.fetch(entry("${c.id}-x.pdf", bytes(100), conn = c), 64) } }
+        until("two sign-ins to start") { inSignIn.get() == 2 }
+        delay(200)
+        assertEquals(2, opened.get()) // the others wait for a sign-in slot, not for a connection
+        // One ends (its tile scrolled away before any secret went out): the next one starts.
+        val first = signingInIds.first()
+        fetches.getValue(first).cancel()
+        assertTrue(stalls.getValue(first).await(5, TimeUnit.SECONDS))
+        until("a third sign-in to start") { opened.get() == 3 }
+        assertEquals(2, maxInSignIn.get())
+        fetches.values.forEach { it.cancel() }
+        until("all sign-ins to end") { inSignIn.get() == 0 }
+        assertEquals(2, maxInSignIn.get())
+    }
+
+    /** A session-settings change (host key, CA, signing …) lands while the password is out. */
+    private fun kotlinx.coroutines.CoroutineScope.settingsChangeMidSignIn(password: String, save: Boolean): kotlinx.coroutines.Deferred<String?> {
+        signedIn(password)
+        serverPassword = "right"
+        val sent = CountDownLatch(1)
+        val answer = CountDownLatch(1)
+        login = { c -> Ssh.passwordLogin(c, creds, SlowAnswerServer(sent, answer)) }
+        val b = borrower()
+        val f = fetcher(b)
+        current = f
+        val tile = async(Dispatchers.Default) { f.fetch(entry("a.pdf", bytes(100)), 64) }
+        assertTrue(sent.await(5, TimeUnit.SECONDS))
+        if (save) store.save(store.get(profile.id)!!.copy(hostKey = TrustedHostKey("ssh-ed25519", "SHA256:repinned")))
+        b.reconnect(profile.id) // what RemoteThumbInvalidation does on that change
+        answer.countDown()
+        return tile
+    }
+
+    private lateinit var current: RemoteThumbFetcher<String>
+
+    @Test fun aSettingsChangeMidSignInDoesNotRefuseARightPassword() = runBlocking {
+        val tile = settingsChangeMidSignIn("right", save = false)
+        assertEquals("pdf:100", withTimeout(5000) { tile.await() }) // re-queued, not an icon
+        assertEquals("pdf:50", withTimeout(5000) { current.fetch(entry("b.pdf", bytes(50)), 64) })
+        assertEquals(2, opened.get()) // the old-settings session was dropped and replaced once
+        assertEquals(2, submissions.get())
+    }
+
+    @Test fun aSettingsChangeMidSignInDoesNotResendAWrongPassword() = runBlocking {
+        val tile = settingsChangeMidSignIn("stale", save = false)
+        assertNull(withTimeout(5000) { tile.await() })
+        for (i in 1..25) assertNull(withTimeout(5000) { current.fetch(entry("t$i.pdf", bytes(100)), 64) })
+        assertEquals(1, opened.get()) // its real outcome was recorded under the key it started with
+    }
+
+    @Test fun aSavedSettingsEditIsANewRevisionWithExactlyOneNewAttempt() = runBlocking {
+        val tile = settingsChangeMidSignIn("stale", save = true)
+        assertNull(withTimeout(5000) { tile.await() })
+        for (i in 1..25) assertNull(withTimeout(5000) { current.fetch(entry("t$i.pdf", bytes(100)), 64) })
+        assertEquals(2, opened.get()) // the in-flight one (old revision) and one for the saved edit
+        assertNoPrompts()
+    }
+
+    // ---- delta 1 nit (b): only the current endpoint's scope is recorded ----
+
+    @Test fun aTileWithAnOutdatedFingerprintRecordsNoScope() = runBlocking {
+        signedIn()
+        val scopes = RemoteThumbScopes(File(tmp.root, "scopes.json"))
+        val source = RemoteThumbnailSource(bitmapFetcher(), scopes = scopes, matches = store::matches)
+        val outdated = profile.copy(host = "old-host")
+        assertNull(source.load(entry("old.pdf", bytes(10), conn = outdated), 64))
+        assertTrue(scopes.recorded().isEmpty())
+        assertEquals(0, opened.get())
+        val current = entry("new.pdf", bytes(10))
+        assertTrue(source.load(current, 64) != null)
+        assertEquals(mapOf(profile.id to setOf(RemoteThumbScopes.hash(profile.fingerprint))), scopes.recorded())
+    }
+}
+
+class RemoteThumbInvalidationTest {
+    @get:Rule val tmp = TemporaryFolder()
+
+    private val a = Connection("a", Protocol.SFTP, "A", "host-a", username = "me")
+    private val b = Connection("b", Protocol.SMB, "B", "host-b", username = "me", share = "data")
+    private val wiped = mutableListOf<String>()
+    private val wipedAll = mutableListOf<Set<String>>()
+    private val reconnected = mutableListOf<String>()
+
+    private fun scopes() = RemoteThumbScopes(File(tmp.root, "scopes.json"))
+    /** A record that is known to cover the disk cache (as after a first start). */
+    private fun trusted() = scopes().also { it.markComplete() }
+    private fun loc(c: Connection) = Location.Remote(c.id, "/x", c.address, c.fingerprint)
+
+    private fun invalidation(connections: MutableStateFlow<List<Connection>>, scopes: RemoteThumbScopes, failWipe: Boolean = false) =
+        RemoteThumbInvalidation(connections, scopes,
+            wipe = { synchronized(wiped) { wiped += it }; if (failWipe) error("killed mid-wipe") },
+            wipeAll = { synchronized(wipedAll) { wipedAll += it }; if (failWipe) error("killed mid-wipe") },
+            reconnect = { synchronized(reconnected) { reconnected += it } },
+            dispatcher = Dispatchers.Unconfined)
+
+    @Test fun wipesOnlyDeletedOrRepointedConnections() = runBlocking {
+        val connections = MutableStateFlow(listOf(a, b))
+        val job = invalidation(connections, trusted()).start(this)
+        connections.value = listOf(a.copy(label = "renamed", startPath = "/x"), b) // cosmetic
+        yield()
+        connections.value = listOf(a.copy(label = "renamed", startPath = "/x"), b, Connection("c", Protocol.WEBDAV, "C", "host-c")) // added
+        yield()
+        assertTrue(wiped.isEmpty())
+        connections.value = listOf(a.copy(host = "moved"), b) // endpoint changed; c deleted
+        yield()
+        assertEquals(listOf("a", "c"), wiped.sorted())
+        connections.value = listOf(a.copy(host = "moved")) // b deleted
+        yield()
+        assertEquals(listOf("a", "b", "c"), wiped.sorted())
+        connections.value = listOf(a.copy(host = "moved", username = "you")) // account changed
+        yield()
+        assertEquals(listOf("a", "a", "b", "c"), wiped.sorted())
+        assertTrue(reconnected.isEmpty())
+        job.cancel()
+    }
+
+    @Test fun sessionSettingChangesStopReadsWithoutWiping() = runBlocking {
+        val pinned = a.copy(hostKey = TrustedHostKey("ssh-ed25519", "SHA256:abc"))
+        val connections = MutableStateFlow(listOf(pinned, b))
+        val job = invalidation(connections, trusted()).start(this)
+        connections.value = listOf(pinned.copy(hostKey = null), b.copy(smbRequireEncryption = true))
+        yield()
+        assertTrue(wiped.isEmpty())
+        assertEquals(listOf("a", "b"), reconnected.sorted())
+        job.cancel()
+    }
+
+    @Test fun startReconcilesWhatTheProcessMissed() = runBlocking {
+        val recorded = trusted()
+        recorded.record(loc(a)) // a was later re-pointed while the app was dead
+        recorded.record(loc(b)) // b is unchanged
+        recorded.record(loc(Connection("gone", Protocol.SFTP, "G", "host-g"))) // deleted while dead
+        val connections = MutableStateFlow(listOf(a.copy(host = "moved"), b))
+        val job = invalidation(connections, scopes()).start(this) // fresh instance: reads the file
+        yield()
+        assertEquals(listOf("a", "gone"), wiped.sorted())
+        assertTrue(wipedAll.isEmpty())
+        assertEquals(setOf("b"), scopes().recorded().keys)
+        job.cancel()
+    }
+
+    @Test fun anInterruptedWipeIsRedoneAtTheNextStart() = runBlocking {
+        val recorded = trusted()
+        recorded.record(loc(a))
+        val connections = MutableStateFlow(listOf(a))
+        val first = invalidation(connections, recorded, failWipe = true).start(this)
+        connections.value = emptyList() // deleted; the wipe dies part-way
+        yield()
+        first.cancel()
+        assertEquals(setOf("a"), scopes().recorded().keys)
+        wiped.clear()
+        val second = invalidation(MutableStateFlow(emptyList()), scopes()).start(this)
+        yield()
+        assertEquals(listOf("a"), wiped)
+        assertTrue(scopes().recorded().isEmpty())
+        second.cancel()
+    }
+
+    @Test fun scopeRecordHoldsNoPlainEndpoint() {
+        scopes().record(loc(a))
+        val text = File(tmp.root, "scopes.json").readText()
+        assertFalse(text.contains("host-a"))
+        assertFalse(text.contains(a.fingerprint))
+    }
+
+    // ---- delta 1 nit (c): a missing or unreadable record wipes every remote scope ----
+
+    @Test fun aMissingRecordWipesEveryRemoteScopeOnce() = runBlocking {
+        val first = invalidation(MutableStateFlow(listOf(a, b)), scopes()).start(this)
+        yield()
+        assertEquals(listOf(setOf("a", "b")), wipedAll)
+        assertTrue(scopes().complete())
+        first.cancel()
+        val second = invalidation(MutableStateFlow(listOf(a, b)), scopes()).start(this)
+        yield()
+        assertEquals(1, wipedAll.size)
+        assertTrue(wiped.isEmpty())
+        second.cancel()
+    }
+
+    @Test fun anUnreadableRecordWipesEveryRemoteScopeAndStaysUntrustedUntilThen() = runBlocking {
+        val file = File(tmp.root, "scopes.json")
+        file.writeText("{\"complete\":true,\"scopes\":{\"a\":[") // torn write
+        scopes().record(loc(a)) // tiles load before the start-up wipe: still not trusted on disk
+        assertFalse(scopes().complete())
+        val failing = invalidation(MutableStateFlow(listOf(a)), scopes(), failWipe = true).start(this)
+        yield()
+        failing.cancel()
+        assertFalse(scopes().complete()) // the wipe died: the next start wipes everything again
+        wipedAll.clear()
+        val job = invalidation(MutableStateFlow(listOf(a)), scopes()).start(this)
+        yield()
+        assertEquals(listOf(setOf("a")), wipedAll)
+        assertTrue(scopes().complete())
+        assertEquals(setOf("a"), scopes().recorded().keys) // recorded since; its identity is live
+        job.cancel()
+    }
+
+    // ---- delta 1 nit (a): the start-up wipe deletes files even before the pipeline exists ----
+
+    @Test fun aWipeBeforeThePipelineExistsStillDeletesTheScope() = runBlocking {
+        val root = tmp.newFolder("thumbs")
+        val disk = RemoteThumbDiskScopes(root, clearPipeline = {}) // Thumbnails not initialised: clearScope is a no-op
+        fun dir(scope: String) = File(root, dev.muntedcrocodile.filexplorer.thumbs.DiskThumbCache.sha256(scope)).apply { mkdirs(); File(this, "t.webp").writeText("x") }
+        val gone = dir("gone")
+        val recorded = trusted()
+        recorded.record(loc(Connection("gone", Protocol.SFTP, "G", "host-g")))
+        val job = RemoteThumbInvalidation(MutableStateFlow(emptyList()), scopes(), wipe = disk::wipe, wipeAll = disk::wipeAll,
+            dispatcher = Dispatchers.Unconfined).start(this)
+        yield()
+        assertFalse(gone.exists())
+        assertTrue(scopes().recorded().isEmpty())
+        job.cancel()
+    }
+
+    @Test fun aWipeThatLeavesFilesKeepsTheRecord() = runBlocking {
+        val root = tmp.newFolder("thumbs")
+        val disk = RemoteThumbDiskScopes(root, clearPipeline = {})
+        File(root, dev.muntedcrocodile.filexplorer.thumbs.DiskThumbCache.sha256("gone")).apply { mkdirs(); File(this, "t.webp").writeText("x") }
+        trusted().record(loc(Connection("gone", Protocol.SFTP, "G", "host-g")))
+        root.setWritable(false)
+        try {
+            org.junit.Assume.assumeFalse("running as root", root.canWrite())
+            val job = RemoteThumbInvalidation(MutableStateFlow(emptyList()), scopes(), wipe = disk::wipe, wipeAll = disk::wipeAll,
+                dispatcher = Dispatchers.Unconfined).start(this)
+            yield()
+            assertEquals(setOf("gone"), scopes().recorded().keys)
+            job.cancel()
+        } finally {
+            root.setWritable(true)
+        }
+    }
+
+    @Test fun wipeAllKeepsLocalAndDocumentScopes() {
+        val root = tmp.newFolder("thumbs")
+        val cleared = mutableListOf<String>()
+        val disk = RemoteThumbDiskScopes(root, clearPipeline = { cleared += it })
+        fun dir(scope: String) = File(root, dev.muntedcrocodile.filexplorer.thumbs.DiskThumbCache.sha256(scope)).apply { mkdirs(); File(this, "t.webp").writeText("x") }
+        val local = dir(dev.muntedcrocodile.filexplorer.thumbs.ThumbKey.SCOPE_LOCAL)
+        val document = dir(dev.muntedcrocodile.filexplorer.thumbs.ThumbKey.SCOPE_DOCUMENT)
+        val live = dir("a")
+        val unknown = dir("deleted-long-ago")
+        disk.wipeAll(setOf("a"))
+        assertTrue(local.exists() && document.exists())
+        assertFalse(live.exists() || unknown.exists())
+        assertEquals(listOf("a"), cleared)
+    }
+}
+
+class RemoteDecodeBudgetTest {
+    private val budget = dev.muntedcrocodile.filexplorer.thumbs.sources.Sampling::pixelBudget
+    private fun box(w: Int?, h: Int?, px: Int) = dev.muntedcrocodile.filexplorer.thumbs.sources.AndroidThumbDecoders.videoBox(w, h, px)
+
+    @Test fun videoFramesDecodeWithinTheSharedPixelBudgetWhateverTheMetadataSays() {
+        val sizes = listOf(3840 to 2160, 1080 to 1920, 100 to 100, 20_000 to 200, 200 to 20_000, 1 to 1,
+            1 to 100_000, 65_535 to 1, Int.MAX_VALUE to 1, 1 to Int.MAX_VALUE)
+        for (px in listOf(1, 48, 128, 256, 270, 512, 4096)) {
+            for ((w, h) in sizes) {
+                val b = box(w, h, px).toLong()
+                // Any aspect-preserving fit of the real frame into b×b has area ≤ b².
+                assertTrue("$w×$h@$px", b * b <= budget(px))
+                assertTrue(b >= 1)
+            }
+            assertTrue(box(null, 10, px).toLong().let { it * it } <= budget(px))
+        }
+        // Honest metadata still gets the planned size.
+        val p = dev.muntedcrocodile.filexplorer.thumbs.sources.Sampling.plan(3840, 2160, 256)
+        assertEquals(maxOf(p.scaledWidth, p.scaledHeight), box(3840, 2160, 256))
+        assertEquals(724, box(1, 100_000, 256)) // floor(sqrt(8 * 256²))
+    }
+}

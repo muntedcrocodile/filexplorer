@@ -17,6 +17,7 @@ import dev.muntedcrocodile.filexplorer.ui.Fx
 import java.io.FileDescriptor
 import java.nio.ByteBuffer
 import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Platform decoders behind one seam so the sources' selection and bounds logic is JVM-testable.
@@ -56,12 +57,7 @@ class AndroidThumbDecoders(context: Context) : ThumbDecoders {
     override fun video(fd: FileDescriptor, px: Int): Bitmap? = withRetriever(fd) { r ->
         val w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
         val h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
-        // A square box of the planned longer edge fits the frame whichever way it is rotated.
-        val box = if (w != null && h != null && w > 0 && h > 0) {
-            Sampling.plan(w, h, px).let { max(it.scaledWidth, it.scaledHeight) }
-        } else {
-            px * 2
-        }
+        val box = videoBox(w, h, px)
         val params = MediaMetadataRetriever.BitmapParams().apply { preferredConfig = Bitmap.Config.RGB_565 }
         r.getScaledFrameAtTime(-1, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, box, box, params)?.let { fit(it, px) }
     }
@@ -138,6 +134,28 @@ class AndroidThumbDecoders(context: Context) : ThumbDecoders {
     }
 
     companion object {
+        /**
+         * Bounding square for `getScaledFrameAtTime`. The planned longer edge, so the frame fits
+         * whichever way it is rotated, but never more than sqrt([Sampling.pixelBudget]): the
+         * container's width and height can lie about the real (bitstream) frame, and any
+         * aspect-preserving fit into box × box has area ≤ box² ≤ budget whatever the frame is.
+         */
+        fun videoBox(width: Int?, height: Int?, px: Int): Int {
+            val planned = if (width != null && height != null && width > 0 && height > 0) {
+                Sampling.plan(width, height, px).let { max(it.scaledWidth, it.scaledHeight) }
+            } else {
+                px * 2
+            }
+            return min(planned, isqrt(Sampling.pixelBudget(px)))
+        }
+
+        private fun isqrt(n: Long): Int {
+            var r = kotlin.math.sqrt(n.toDouble()).toLong()
+            while (r * r > n) r--
+            while ((r + 1) * (r + 1) <= n) r++
+            return r.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        }
+
         /** Embedded cover art larger than this is not decoded. */
         const val MAX_EMBEDDED_PICTURE_BYTES = 16 * 1024 * 1024
 
