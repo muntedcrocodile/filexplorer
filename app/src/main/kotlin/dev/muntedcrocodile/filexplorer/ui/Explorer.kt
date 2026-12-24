@@ -145,7 +145,7 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
     val sortedFor by produceState<SortedListing?>(null, owner, contentId, sortKey) {
         if (value?.owner != owner) value = null
         if (entries != null && (entries.isNotEmpty() || dir?.loading == false)) {
-            value = SortedListing(owner, contentId, sortKey, withContext(Dispatchers.Default) { Sorting.sort(entries, settings) })
+            value = SortedListing(owner, contentId, sortKey, withContext(Dispatchers.Default) { Sorting.sort(entries, settings) }, failed = dir?.error != null)
         }
     }
     val sortedListing = sortedFor?.takeIf { it.owner == owner }
@@ -153,15 +153,15 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
     // The list on screen may still be the previous listing's; decisions wait for the current one.
     val current = sortedListing.currentFor(dir, sortKey)
     val visible = sorted.orEmpty()
-    val raw = AppState.selected(tabId)
-    val selected = remember(visible, raw) { effectiveSelection(visible, raw) }
-    val selection = remember(selected) { selected.mapTo(mutableSetOf()) { it.location } }
-    LaunchedEffect(selection, raw, current) {
-        // An error listing proves nothing about which entries exist; keep the selection.
-        if (current && dir?.error == null && raw != selection && AppState.selected(tabId) == raw) {
-            AppState.selection[tabId] = selection
-        }
+    val selection = shownSelection(visible, AppState.selected(tabId))
+    // Rows select only what they show, so entries can drop out of the selection only when the list changes.
+    LaunchedEffect(sortedListing) {
+        val before = AppState.selected(tabId)
+        val kept = sortedListing?.keepListed(before) ?: return@LaunchedEffect
+        if (kept !== before) AppState.selection[tabId] = kept
     }
+    // Read when an action runs, not when its button was drawn: the listing may have changed since.
+    fun selectedEntries() = effectiveSelection(sortedFor?.takeIf { it.owner == owner }?.entries.orEmpty(), AppState.selected(tabId))
     fun selectAll() { AppState.selection[tabId] = visible.mapTo(mutableSetOf()) { it.location } }
 
     Column(modifier.background(Fx.bg)) {
@@ -252,12 +252,12 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
                 }
             }
         }
-        if (selection.isNotEmpty()) SelectionBar(tabId, selected, tab.location, path.containerParent, ::selectAll)
+        if (selection.isNotEmpty()) SelectionBar(tabId, selection.size, ::selectedEntries, tab.location, path.containerParent, ::selectAll)
     }
 }
 
-/** A sorted copy of one published listing ([contentId]) under one set of sort settings ([key]). */
-internal class SortedListing(val owner: Any, val contentId: Any?, val key: Any, val entries: List<Entry>)
+/** A sorted copy of one published listing ([contentId]) under one set of sort settings ([key]). [failed] when it was an error. */
+internal class SortedListing(val owner: Any, val contentId: Any?, val key: Any, val entries: List<Entry>, val failed: Boolean = false)
 
 /** True only when [this] was sorted from [dir]'s published listing with the current settings. */
 internal fun SortedListing?.currentFor(dir: DirState?, key: Any): Boolean =
@@ -283,9 +283,6 @@ internal fun revealDecision(dir: DirState?, sorted: SortedListing?, key: Any, ta
         else -> RevealDecision.Missing
     }
 }
-
-internal fun effectiveSelection(entries: List<Entry>, selected: Set<Location>) =
-    if (selected.isEmpty()) emptyList() else entries.filter { it.location in selected }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -573,46 +570,52 @@ private fun EntryRow(tabId: String, e: Entry, s: ViewSettings, selected: Boolean
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun SelectionBar(tabId: String, items: List<Entry>, dir: Location, containerParent: Location?, selectAll: () -> Unit) {
+private fun SelectionBar(tabId: String, count: Int, items: () -> List<Entry>, dir: Location, containerParent: Location?, selectAll: () -> Unit) {
     val context = LocalContext.current
     var more by remember { mutableStateOf(false) }
-    fun run(action: DetailAction) {
+    // Nothing happens when a refresh has just removed everything that was selected.
+    fun act(use: (List<Entry>) -> Unit) { items().takeIf { it.isNotEmpty() }?.let(use) }
+    fun run(action: DetailAction) = act { now ->
+        val single = now.singleOrNull()
         when (action) {
-            DetailAction.RENAME -> AppState.dialog = DialogRequest.Rename(items[0], tabId)
-            DetailAction.SHA256 -> startFileJob("Checksum job") { Operations.checksum(items.map { it.location }, "SHA-256") }
-            DetailAction.SHA512 -> startFileJob("Checksum job") { Operations.checksum(items.map { it.location }, "SHA-512") }
-            DetailAction.CHMOD -> AppState.dialog = DialogRequest.Chmod(items, tabId)
-            DetailAction.CHOWN -> AppState.dialog = DialogRequest.Chown(items, tabId)
-            DetailAction.SYMLINK -> AppState.dialog = DialogRequest.Link(items[0], false, tabId)
-            DetailAction.HARD_LINK -> AppState.dialog = DialogRequest.Link(items[0], true, tabId)
-            DetailAction.SHARE -> Integration.share(context, items, tabId)
+            DetailAction.RENAME -> single?.let { AppState.dialog = DialogRequest.Rename(it, tabId) }
+            DetailAction.SHA256 -> startFileJob("Checksum job") { Operations.checksum(now.map { it.location }, "SHA-256") }
+            DetailAction.SHA512 -> startFileJob("Checksum job") { Operations.checksum(now.map { it.location }, "SHA-512") }
+            DetailAction.CHMOD -> AppState.dialog = DialogRequest.Chmod(now, tabId)
+            DetailAction.CHOWN -> AppState.dialog = DialogRequest.Chown(now, tabId)
+            DetailAction.SYMLINK -> single?.let { AppState.dialog = DialogRequest.Link(it, false, tabId) }
+            DetailAction.HARD_LINK -> single?.let { AppState.dialog = DialogRequest.Link(it, true, tabId) }
+            DetailAction.SHARE -> Integration.share(context, now, tabId)
             else -> Unit // Not in [moreActions].
         }
     }
     Row(Modifier.fillMaxWidth().background(Fx.panel2).padding(horizontal = 6.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
         // At a larger font the count keeps its line and the buttons wrap. At the normal size nothing moves.
         val large = LocalDensity.current.fontScale > 1f
-        Text("${items.size} selected", color = Fx.fg, fontSize = 11.sp, softWrap = !large, maxLines = if (large) 1 else Int.MAX_VALUE,
+        Text("$count selected", color = Fx.fg, fontSize = 11.sp, softWrap = !large, maxLines = if (large) 1 else Int.MAX_VALUE,
             modifier = if (large) Modifier else Modifier.weight(1f))
         FlowRow(if (large) Modifier.weight(1f) else Modifier, horizontalArrangement = Arrangement.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
             if (dir is Location.Archive) {
                 BarButton("Extract…") {
-                    AppState.dialog = DialogRequest.Extract(Location.Archive(dir.container, ""), containerParent ?: Workspace.home,
-                        items.map { (it.location as Location.Archive).path }, tabId)
+                    act { now ->
+                        AppState.dialog = DialogRequest.Extract(Location.Archive(dir.container, ""), containerParent ?: Workspace.home,
+                            now.map { (it.location as Location.Archive).path }, tabId)
+                    }
                 }
-                BarButton("Copy") { AppState.dialog = DialogRequest.Transfer(items, false, tabId) }
+                BarButton("Copy") { act { AppState.dialog = DialogRequest.Transfer(it, false, tabId) } }
             } else {
-                BarButton("Copy") { AppState.dialog = DialogRequest.Transfer(items, false, tabId) }
-                BarButton("Move") { AppState.dialog = DialogRequest.Transfer(items, true, tabId) }
-                BarButton("Delete", Fx.danger) { AppState.dialog = DialogRequest.Delete(items, tabId) }
+                BarButton("Copy") { act { AppState.dialog = DialogRequest.Transfer(it, false, tabId) } }
+                BarButton("Move") { act { AppState.dialog = DialogRequest.Transfer(it, true, tabId) } }
+                BarButton("Delete", Fx.danger) { act { AppState.dialog = DialogRequest.Delete(it, tabId) } }
             }
             Box {
                 BarButton("More") { more = true }
                 DropdownMenu(more, onDismissRequest = { more = false }) {
                     fun item(label: String, action: () -> Unit) = @Composable { DropdownMenuItem(text = { Text(label) }, onClick = { more = false; action() }) }
-                    moreActions(dir, items).forEach { action ->
+                    val offered = remember { moreActions(dir, items()) }
+                    offered.forEach { action ->
                         if (action == DetailAction.SHARE && dir !is Location.Archive)
-                            item("Create archive…") { AppState.dialog = DialogRequest.Compress(items, dir, tabId) }()
+                            item("Create archive…") { act { AppState.dialog = DialogRequest.Compress(it, dir, tabId) } }()
                         item(action.label) { run(action) }()
                     }
                     item("Select all", selectAll)()
