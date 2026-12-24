@@ -181,4 +181,29 @@ class DialogsTest {
         assertTrue(validId("") && validId("0") && validId("10166"))
         assertFalse(validId("99999999999"))
     }
+
+    @Test fun detailsOffersOnlyWhatCanWork() {
+        val dir = detailActions(Entry(here, "here", EntryType.DIRECTORY), archive = false)
+        for (absent in listOf(DetailAction.OPEN, DetailAction.SHARE, DetailAction.SHA256, DetailAction.SHA512, DetailAction.EXTRACT, DetailAction.HARD_LINK))
+            assertFalse(absent.name, absent in dir)
+        assertTrue(DetailAction.NEW_TAB in dir && DetailAction.DELETE in dir)
+        val zip = detailActions(Entry(here, "a.zip", EntryType.FILE), archive = true)
+        assertTrue(DetailAction.OPEN in zip && DetailAction.EXTRACT in zip && DetailAction.SHARE in zip)
+        assertFalse(DetailAction.NEW_TAB in zip)
+        assertEquals(DetailAction.entries.size, DetailAction.entries.map { it.label }.toSet().size)
+    }
+
+    @Test fun providerFlagsReadAsWords() {
+        val doc = Entry(Location.Document("content://p/tree/t", "x"), "x", EntryType.FILE, synthetic = setOf("movable", "writable", "deletable"))
+        assertEquals("Provider allows" to "write, delete, move", entryNotes(doc))
+        val member = Entry(Location.Archive(here, "m"), "m", EntryType.FILE, synthetic = setOf("hardlink", "encrypted"))
+        assertEquals("Archive notes" to "encrypted, hard link", entryNotes(member))
+        assertNull(entryNotes(member.copy(synthetic = emptySet())))
+    }
+
+    @Test fun detailsThatCouldNotBeReadAgainSaySo() {
+        assertEquals("\"a\" no longer exists. These are the last known values.", staleDetails("a", FsException(FsError.NOT_FOUND, "Not found: /a")))
+        assertEquals("Could not refresh these details. Server gone. These are the last known values.",
+            staleDetails("a", FsException(FsError.DISCONNECTED, "Server gone.")))
+    }
 }

@@ -240,11 +240,54 @@ fun DialogHost() {
     }
 }
 
+/** An ellipsis means that a dialog follows. Deleting asks too, but its name stays as it is everywhere. */
+internal enum class DetailAction(val label: String) {
+    OPEN("Open"), EDIT("Edit as text"), OPEN_WITH("Open with…"), EXTRACT("Extract…"), NEW_TAB("Open in new tab"),
+    RENAME("Rename…"), COPY("Copy to…"), MOVE("Move to…"), DELETE("Delete"),
+    SHA256("SHA-256 checksum"), SHA512("SHA-512 checksum"), CHMOD("Permissions (chmod)…"), CHOWN("Owner and group (chown)…"),
+    SYMLINK("Create symbolic link…"), HARD_LINK("Create hard link…"), SHARE("Share…"), COPY_ADDRESS("Copy address"),
+}
+
+/** Actions that can work on [e], in display order. "Open" already browses an archive. */
+internal fun detailActions(e: Entry, archive: Boolean): List<DetailAction> = DetailAction.entries.filter {
+    when (it) {
+        DetailAction.OPEN, DetailAction.EDIT, DetailAction.OPEN_WITH, DetailAction.SHA256, DetailAction.SHA512,
+        DetailAction.HARD_LINK, DetailAction.SHARE -> !e.isDirectory
+        DetailAction.EXTRACT -> archive
+        DetailAction.NEW_TAB -> e.isDirectory
+        else -> true
+    }
+}
+
+/** What a document provider allows, or what an archive says about its item. */
+internal fun entryNotes(e: Entry): Pair<String, String>? {
+    val (title, words) = when (e.location) {
+        is Location.Document -> "Provider allows" to listOf("writable" to "write", "deletable" to "delete", "renamable" to "rename", "movable" to "move")
+        is Location.Archive -> "Archive notes" to listOf("encrypted" to "encrypted", "hardlink" to "hard link", "derived" to "folder not recorded in the archive")
+        else -> return null
+    }
+    return words.filter { it.first in e.synthetic }.joinToString(", ") { it.second }.takeIf { it.isNotEmpty() }?.let { title to it }
+}
+
+/** Said above details that are only what the listing showed, because reading them again failed. */
+internal fun staleDetails(name: String, e: Exception): String =
+    (if ((e as? FsException)?.error == FsError.NOT_FOUND) "\"${visibleName(name)}\" no longer exists."
+    else "Could not refresh these details. ${failureText(e).trimEnd('.')}.") + " These are the last known values."
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
     val context = LocalContext.current
-    val e by produceState(req.entry, req.entry) { value = fileIo { runCatching { FileSystems.of(req.entry.location).stat(req.entry.location) }.getOrDefault(req.entry) } }
+    val read by produceState(req.entry to null as String?, req.entry) {
+        value = try {
+            fileIo { FileSystems.of(req.entry.location).stat(req.entry.location) } to null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            req.entry to staleDetails(req.entry.name, e)
+        }
+    }
+    val (e, stale) = read
     val s = Workspace.state.collectAsState().value.let { it.tab(req.tabId)?.let { t -> it.settingsFor(t) } ?: it.defaults }
     fun t(v: Long?) = if (v == null) "not reported" else Strftime.format(v, s.timeFormat, s.utc) + if (s.utc) " UTC" else ""
     val rows = buildList {
@@ -264,48 +307,51 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
         add("Blocks" to (e.blocks?.let { "$it × 512 B = ${Format.size(it * 512, s.sizeFormat)}" } ?: "not reported"))
         e.linkTarget?.let { add("Link target" to visibleName(it) + if (e.targetType == null) " (does not resolve)" else " (${e.targetType?.name?.lowercase()})") }
         e.mimeType?.let { add("MIME type" to it) }
-        if (e.synthetic.isNotEmpty()) add("Provider flags" to e.synthetic.sorted().joinToString(", "))
+        entryNotes(e)?.let { add(it) }
     }
     val entryParent = if (Integration.looksLikeArchive(e)) rememberParent(e.location) else null
-    val actions = buildList<Pair<String, () -> Unit>> {
-        if (!e.isDirectory) add("Open" to { close(); Integration.open(context, req.tabId, e) })
-        if (!e.isDirectory) add("Edit as text" to { close(); Integration.edit(req.tabId, e) })
-        if (!e.isDirectory) add("Open with…" to { close(); Integration.openExternally(context, e, req.tabId) })
-        if (Integration.looksLikeArchive(e)) add("Browse archive" to { close(); Integration.openArchive(req.tabId, e) })
-        if (Integration.looksLikeArchive(e)) add("Extract…" to {
-            val parent = entryParent?.location
-            if (parent != null) AppState.dialog = DialogRequest.Extract(e.location, parent, tabId = req.tabId)
-            else AppState.show(if (entryParent == null) "Resolving parent folder…" else "Parent folder unavailable")
-        })
-        if (e.isDirectory) add("Open in new tab" to { close(); Workspace.openTab(e.location) })
-        add("Rename" to { AppState.dialog = DialogRequest.Rename(e, req.tabId) })
-        add("Copy to…" to { AppState.dialog = DialogRequest.Transfer(listOf(e), false, req.tabId) })
-        add("Move to…" to { AppState.dialog = DialogRequest.Transfer(listOf(e), true, req.tabId) })
-        add("Delete" to { AppState.dialog = DialogRequest.Delete(listOf(e), req.tabId) })
-        if (!e.isDirectory) add("SHA-256" to { close(); startFileJob("Checksum job") { Operations.checksum(listOf(e.location), "SHA-256") } })
-        if (!e.isDirectory) add("SHA-512" to { close(); startFileJob("Checksum job") { Operations.checksum(listOf(e.location), "SHA-512") } })
-        add("Permissions…" to { AppState.dialog = DialogRequest.Chmod(listOf(e), req.tabId) })
-        add("Owner…" to { AppState.dialog = DialogRequest.Chown(listOf(e), req.tabId) })
-        add("Symbolic link to this…" to { AppState.dialog = DialogRequest.Link(e, false, req.tabId) })
-        if (!e.isDirectory) add("Hard link to this…" to { AppState.dialog = DialogRequest.Link(e, true, req.tabId) })
-        add("Share" to { close(); Integration.share(context, listOf(e), req.tabId) })
-        add("Copy address" to {
-            context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("address", e.location.display)); AppState.show("Address copied")
-        })
+    fun run(action: DetailAction) {
+        when (action) {
+            DetailAction.OPEN -> { close(); Integration.open(context, req.tabId, e) }
+            DetailAction.EDIT -> { close(); Integration.edit(req.tabId, e) }
+            DetailAction.OPEN_WITH -> { close(); Integration.openExternally(context, e, req.tabId) }
+            DetailAction.EXTRACT -> {
+                val parent = entryParent?.location
+                if (parent != null) AppState.dialog = DialogRequest.Extract(e.location, parent, tabId = req.tabId)
+                else AppState.show(if (entryParent == null) "Resolving parent folder…" else "Parent folder unavailable")
+            }
+            DetailAction.NEW_TAB -> { close(); Workspace.openTab(e.location) }
+            DetailAction.RENAME -> AppState.dialog = DialogRequest.Rename(e, req.tabId)
+            DetailAction.COPY -> AppState.dialog = DialogRequest.Transfer(listOf(e), false, req.tabId)
+            DetailAction.MOVE -> AppState.dialog = DialogRequest.Transfer(listOf(e), true, req.tabId)
+            DetailAction.DELETE -> AppState.dialog = DialogRequest.Delete(listOf(e), req.tabId)
+            DetailAction.SHA256 -> { close(); startFileJob("Checksum job") { Operations.checksum(listOf(e.location), "SHA-256") } }
+            DetailAction.SHA512 -> { close(); startFileJob("Checksum job") { Operations.checksum(listOf(e.location), "SHA-512") } }
+            DetailAction.CHMOD -> AppState.dialog = DialogRequest.Chmod(listOf(e), req.tabId)
+            DetailAction.CHOWN -> AppState.dialog = DialogRequest.Chown(listOf(e), req.tabId)
+            DetailAction.SYMLINK -> AppState.dialog = DialogRequest.Link(e, false, req.tabId)
+            DetailAction.HARD_LINK -> AppState.dialog = DialogRequest.Link(e, true, req.tabId)
+            DetailAction.SHARE -> { close(); Integration.share(context, listOf(e), req.tabId) }
+            DetailAction.COPY_ADDRESS -> {
+                context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("address", e.location.display))
+                AppState.show("Address copied")
+            }
+        }
     }
     AlertDialog(onDismissRequest = close, confirmButton = { TextButton(close) { Text("Close") } },
         title = { Text(visibleName(e.name), fontSize = 14.sp) },
         text = {
             Column(Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState())) {
+                stale?.let { Text(it, color = Fx.warn, fontSize = 11.sp, modifier = Modifier.padding(bottom = 4.dp)) }
                 rows.forEach { (k, v) ->
-                    Row(Modifier.padding(vertical = 1.dp)) {
+                    Row(Modifier.padding(vertical = 1.dp).semantics(mergeDescendants = true) {}) {
                         Text(k, color = Fx.muted, fontSize = 10.sp, modifier = Modifier.weight(0.32f))
                         Text(v, fontSize = 11.sp, modifier = Modifier.weight(0.68f))
                     }
                 }
                 Text("Actions", color = Fx.muted, fontSize = 10.sp, modifier = Modifier.padding(top = 8.dp, bottom = 2.dp))
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    actions.forEach { (label, action) -> BarButton(label, onClick = action) }
+                    detailActions(e, Integration.looksLikeArchive(e)).forEach { action -> BarButton(action.label) { run(action) } }
                 }
             }
         })
