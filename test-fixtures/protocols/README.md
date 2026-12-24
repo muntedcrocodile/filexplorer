@@ -266,7 +266,12 @@ SFTP/HTTPS endpoints too, plus SMB on Linux via a short-lived host-network clien
 Logs/package inventory are in `.state/results`; `logs [service]` shows bounded
 server logs. Avoid adding request authorization headers or secrets to logs.
 
-See [VALIDATION.md](VALIDATION.md) for exactly what ran in this worktree. Native
-terminal control characters, resize, echo-disabled input, mapping handshakes,
+`smoke` and `recovery-smoke` have passed on Linux x86_64 with Docker Engine 29.6.0
+and Compose v5.1.4. In the same run an SFTP listing returned all 10,000 entries of
+the large directory, and an authenticated HTTPS range request read past 4 GiB in a
+sparse file. No complete transfer over 4 GiB was attempted. SMB durable-handle
+reconnect was not tested.
+
+Native terminal control characters, resize, echo-disabled input, mapping handshakes,
 app UI/recovery, SMB durable reconnect and GrapheneOS remain separate acceptance
 work. An SSH PTY/shell smoke pass is not a full terminal emulator validation.
