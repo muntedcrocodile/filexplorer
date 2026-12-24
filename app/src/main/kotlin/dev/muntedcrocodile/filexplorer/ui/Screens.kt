@@ -152,7 +152,7 @@ private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
                 }
             }
         } else {
-            j.error?.let { Text(it, color = Fx.danger, fontSize = 10.sp) }
+            j.error?.let { Text(it, color = jobMessageColor(j.status), fontSize = 10.sp) }
         }
         if (open) {
             if (j.results.isEmpty()) Text("No item results yet", color = Fx.muted, fontSize = 10.sp)

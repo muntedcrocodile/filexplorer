@@ -29,4 +29,9 @@ class JobsTextTest {
         for (status in JobStatus.entries.filter { it.finished })
             assertEquals(emptyList<JobButton>(), jobButtons(job(status), cancelling = false))
     }
+
+    @Test fun aCancelledJobIsNotShownAsAnError() {
+        assertEquals(Fx.muted, jobMessageColor(JobStatus.CANCELLED))
+        assertEquals(Fx.dangerText, jobMessageColor(JobStatus.FAILED))
+    }
 }
