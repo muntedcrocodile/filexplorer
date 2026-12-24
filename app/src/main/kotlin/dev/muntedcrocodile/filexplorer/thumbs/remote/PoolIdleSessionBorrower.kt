@@ -24,6 +24,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.withLock
 import java.io.InputStream
 import java.net.ConnectException
@@ -154,7 +156,9 @@ class PoolThumbSessions(
  *   it, so a rejected secret is never retried on its own (no lockout or fail2ban from
  *   thumbnails). A failure before the auth phase (DNS, TCP connect, TLS handshake) stays
  *   retryable.
- * - Sign-in runs on its own, bounded by [signInMillis]. A tile cancelled (scrolled away,
+ * - Sign-in runs on its own, outside the fetch slots, at most [MAX_SIGN_INS] app-wide, bounded
+ *   by [signInMillis]. Its outcome is keyed on the credential revision and fingerprint captured
+ *   when it starts. A tile cancelled (scrolled away,
  *   preempted) before a secret went out cancels it; after that it finishes and its outcome is
  *   recorded, so fast scrolling over a wrong saved password still makes one sign-in.
  * - One thumbnail fetch per connection at a time: a second waits (cancellably) instead of
@@ -162,13 +166,16 @@ class PoolThumbSessions(
  * - Runs under [withRemoteCancellation]: cancelling the caller aborts the session's I/O, and
  *   [RemoteReader.attempt] gives each fetch attempt its own scope, so a fetch deadline aborts a
  *   stalled connect, sign-in or open as well as a stalled read.
- *   [interrupt] stops an in-flight fetch (settings change) with [SessionChanged].
+ *   [reconnect] (settings change) and [interrupt] (delete, re-point) stop an in-flight fetch
+ *   with [SessionChanged].
  * - A [ThumbFetchTimeout] drops the connection's thumbnail sessions, so a dripping session is not reused.
  */
 class PoolIdleSessionBorrower(
     private val sessions: ThumbSessions,
     /** Bound on one sign-in, which may outlive the tile that started it. */
     private val signInMillis: Long = RemoteThumbFetcher.DEADLINE_MILLIS,
+    /** App-wide cap on concurrent thumbnail sign-ins (one per connection at most anyway). */
+    maxSignIns: Int = MAX_SIGN_INS,
 ) : IdleSessionBorrower {
     private class Running(val job: Job) {
         @Volatile var interrupted = false
@@ -176,7 +183,8 @@ class PoolIdleSessionBorrower(
 
     /** A sign-in in flight; it is not tied to the tile that started it once a secret went out. */
     private class SignIn(val job: Deferred<Unit>) {
-        @Volatile var interrupted = false
+        /** Session settings changed while it ran: its session is dropped and its tile re-queues. */
+        @Volatile var stale = false
     }
 
     private val locks = ConcurrentHashMap<String, Mutex>()
@@ -185,6 +193,7 @@ class PoolIdleSessionBorrower(
     private val running = ConcurrentHashMap<String, Running>()
     private val signIns = ConcurrentHashMap<String, SignIn>()
     private val background = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val signInPermits = Semaphore(maxSignIns)
 
     override suspend fun <T> withIdleSession(target: Location.Remote, block: suspend (RemoteReader) -> T): T? {
         if (target.fingerprint == null || !sessions.matches(target)) return null
@@ -203,8 +212,21 @@ class PoolIdleSessionBorrower(
             if (!sessions.matches(target)) return@withLock null
             val key = sessions.credentialKey(target) ?: return@withLock null
             if (refused[id] == key || !sessions.canSignIn(target)) return@withLock null
+            if (sessions.needsSignIn(target)) {
+                // The sign-in records its own outcome, under the key it started with.
+                val signIn = startSignIn(target)
+                try {
+                    awaitSignIn(id, signIn)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (signIn.stale) throw SessionChanged()
+                    if (e is FsException && (e.error == FsError.AUTH || e.error == FsError.INVALID)) return@withLock null
+                    throw e
+                }
+                if (signIn.stale) throw SessionChanged()
+            }
             try {
-                if (sessions.needsSignIn(target)) awaitSignIn(id, startSignIn(target, key))
                 interruptible(id) {
                     withRemoteCancellation {
                         block(object : RemoteReader {
@@ -241,37 +263,48 @@ class PoolIdleSessionBorrower(
     }
 
     /**
-     * Opens [target]'s session in the background, bounded by [signInMillis]. Its outcome is
-     * recorded whoever is still waiting: success leaves the session idle for the next fetch; a
-     * failure once a secret went out (including a timeout or a late cancel) is a refusal.
+     * Opens [target]'s session in the background, bounded by [signInMillis], at most
+     * [MAX_SIGN_INS] at once app-wide. Its outcome is recorded whoever is still waiting, under
+     * the credential key captured as it starts (so a later edit never inherits it): success
+     * leaves the session idle for the next fetch; a failure once a secret went out (including a
+     * timeout or a late cancel) is a refusal.
      */
-    private fun startSignIn(target: Location.Remote, key: String): SignIn {
+    private fun startSignIn(target: Location.Remote): SignIn {
         val id = target.connectionId
         lateinit var self: SignIn
         val job = background.async(start = CoroutineStart.LAZY) {
             try {
-                try {
-                    withTimeout(signInMillis) {
-                        withRemoteCancellation {
-                            sessions.beginAttempt(id)
-                            try {
-                                sessions.signIn(target)
-                            } catch (e: Exception) {
-                                currentCoroutineContext().ensureActive() // aborted by the deadline: report the timeout
-                                throw e
+                signInPermits.withPermit {
+                    var key: String? = null
+                    try {
+                        try {
+                            withTimeout(signInMillis) {
+                                withRemoteCancellation {
+                                    sessions.beginAttempt(id)
+                                    key = sessions.credentialKey(target)
+                                        ?: throw FsException(FsError.INVALID, "The connection no longer exists")
+                                    try {
+                                        sessions.signIn(target)
+                                    } catch (e: Exception) {
+                                        currentCoroutineContext().ensureActive() // aborted by the deadline: report the timeout
+                                        throw e
+                                    }
+                                }
                             }
+                        } catch (e: TimeoutCancellationException) {
+                            sessions.invalidate(id)
+                            throw ThumbFetchTimeout(e)
                         }
+                    } catch (e: Throwable) {
+                        val auth = e is FsException && (e.error == FsError.AUTH || e.error == FsError.INVALID)
+                        val started = key
+                        if (started != null && (auth || (sessions.signingIn(id) && !beforeAuth(e)))) refused[id] = started
+                        throw e
                     }
-                } catch (e: TimeoutCancellationException) {
-                    sessions.invalidate(id)
-                    throw ThumbFetchTimeout(e)
                 }
-            } catch (e: Throwable) {
-                val auth = e is FsException && (e.error == FsError.AUTH || e.error == FsError.INVALID)
-                if (!self.interrupted && (auth || (sessions.signingIn(id) && !beforeAuth(e)))) refused[id] = key
-                throw e
             } finally {
                 signIns.remove(id, self)
+                if (self.stale) sessions.invalidate(id)
             }
         }
         self = SignIn(job)
@@ -297,12 +330,31 @@ class PoolIdleSessionBorrower(
         }
     }
 
-    /** Stops [connectionId]'s in-flight fetch or sign-in, if any; it re-queues ([SessionChanged]). */
-    fun interrupt(connectionId: String) {
-        signIns[connectionId]?.let {
-            it.interrupted = true
-            it.job.cancel(CancellationException("Connection settings changed"))
+    /**
+     * Session settings changed without changing the identity (host key, CA, signing …). Drops
+     * the connection's sessions and stops its in-flight fetch, which re-queues. A sign-in that
+     * has already sent its secret is left to finish so its real outcome is recorded (no false
+     * refusal, no second send of the same secret); its session is dropped afterwards. One that
+     * has not is cancelled.
+     */
+    fun reconnect(connectionId: String) {
+        val signIn = signIns[connectionId]
+        if (signIn != null && sessions.signingIn(connectionId)) {
+            signIn.stale = true
+        } else {
+            signIn?.job?.cancel(CancellationException("Connection settings changed"))
+            sessions.invalidate(connectionId)
         }
+        stopFetch(connectionId)
+    }
+
+    /** Stops [connectionId]'s in-flight fetch and sign-in, if any (delete or re-point); the fetch re-queues. */
+    fun interrupt(connectionId: String) {
+        signIns[connectionId]?.job?.cancel(CancellationException("Connection changed"))
+        stopFetch(connectionId)
+    }
+
+    private fun stopFetch(connectionId: String) {
         running[connectionId]?.let {
             it.interrupted = true
             it.job.cancel(CancellationException("Connection settings changed"))
@@ -320,6 +372,9 @@ class PoolIdleSessionBorrower(
     }
 
     companion object {
+        /** App-wide concurrent thumbnail sign-ins. */
+        const val MAX_SIGN_INS = 2
+
         private val FILE_ERRORS = setOf(FsError.NOT_FOUND, FsError.NOT_DIRECTORY, FsError.IS_DIRECTORY)
 
         /**

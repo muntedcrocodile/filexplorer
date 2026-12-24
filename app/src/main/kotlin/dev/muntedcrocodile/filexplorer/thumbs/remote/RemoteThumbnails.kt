@@ -66,16 +66,13 @@ class RemoteThumbnails private constructor(
                 connections = store.connections,
                 scopes = scopes,
                 wipe = { id ->
-                    sessions.invalidate(id)
                     borrower.interrupt(id)
+                    sessions.invalidate(id)
                     borrower.forget(id)
                     disk.wipe(id)
                 },
                 wipeAll = disk::wipeAll,
-                reconnect = { id ->
-                    sessions.invalidate(id)
-                    borrower.interrupt(id)
-                },
+                reconnect = borrower::reconnect,
             )
             return RemoteThumbnails(RemoteThumbnailSource(fetcher, scopes = scopes, matches = store::matches), invalidation, temp)
         }

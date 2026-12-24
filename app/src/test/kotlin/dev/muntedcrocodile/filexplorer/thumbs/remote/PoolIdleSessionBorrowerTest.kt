@@ -122,7 +122,7 @@ class PoolIdleSessionBorrowerTest {
 
     private val creds by lazy { PromptFreeCredentials(store) }
     /** Before sign-in (DNS, TCP, TLS). */
-    @Volatile private var connect: () -> Unit = {}
+    @Volatile private var connect: (Connection) -> Unit = {}
     /** The protocol sign-in; by default the real SSH password sign-in against [FakeServer]. */
     @Volatile private var login: (Connection) -> Unit = { c -> Ssh.passwordLogin(c, creds, FakeServer()) }
 
@@ -133,11 +133,23 @@ class PoolIdleSessionBorrowerTest {
     private fun pool(): SessionPool =
         SessionPool(store::get, creds, scheduleReaper = false, opener = { c ->
             opened.incrementAndGet()
-            connect()
-            login(c)
-            if (reportsSuccess) creds.authenticated(c)
-            FakeSession().also { synchronized(sessions) { sessions += it } }
+            maxInSignIn.accumulateAndGet(inSignIn.incrementAndGet(), ::maxOf)
+            signingInIds += c.id
+            try {
+                connect(c)
+                login(c)
+                if (reportsSuccess) creds.authenticated(c)
+                FakeSession().also { synchronized(sessions) { sessions += it } }
+            } finally {
+                signingInIds -= c.id
+                inSignIn.decrementAndGet()
+            }
         })
+
+    /** Sign-ins (openers) running now, the most at once, and for which connections. */
+    private val inSignIn = AtomicInteger()
+    private val maxInSignIn = AtomicInteger()
+    private val signingInIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     private fun borrower(pool: SessionPool = pool(), signInMillis: Long = RemoteThumbFetcher.DEADLINE_MILLIS) =
         PoolIdleSessionBorrower(PoolThumbSessions(store, pool, creds), signInMillis)
@@ -396,7 +408,7 @@ class PoolIdleSessionBorrowerTest {
         val f = slowFetcher()
         try { withTimeout(5000) { f.fetch(entry("a.pdf", bytes(100)), 64) }; fail() } catch (e: ThumbFetchTimeout) { /* Failed */ }
         assertTrue(aborted.await(5, TimeUnit.SECONDS))
-        assertEquals(0, limiter.active)
+        until("the aborted sign-in to end") { inSignIn.get() == 0 }
         assertEquals(0, submissions.get())
         // No secret was sent: the next tile may connect again.
         connect = {}
@@ -411,7 +423,7 @@ class PoolIdleSessionBorrowerTest {
         val f = slowFetcher()
         try { withTimeout(5000) { f.fetch(entry("a.pdf", bytes(100)), 64) }; fail() } catch (e: ThumbFetchTimeout) { /* Failed */ }
         assertTrue(aborted.await(5, TimeUnit.SECONDS))
-        assertEquals(0, limiter.active)
+        until("the aborted sign-in to end") { inSignIn.get() == 0 }
         repeat(5) { assertNull(withTimeout(5000) { f.fetch(entry("b$it.pdf", bytes(100)), 64) }) }
         assertEquals(1, opened.get())
         assertEquals(1, submissions.get())
@@ -542,6 +554,100 @@ class PoolIdleSessionBorrowerTest {
         connect = {}
         assertEquals("pdf:100", withTimeout(5000) { f.fetch(entry("b.pdf", bytes(100)), 64) })
         assertEquals(2, opened.get())
+    }
+
+    // ---- delta 2: sign-in sits outside the fetch slots, capped app-wide, keyed at its start ----
+
+    private fun saved(id: String) = profile.copy(id = id).also { store.save(it, Secrets(password = "pw")) }
+    private fun reading(name: String) = files.getValue("/m/$name").reading.count == 0L
+
+    @Test fun aStalledSignInHoldsNoFetchSlotAndBlocksNoOtherConnection() = runBlocking {
+        signedIn()
+        val others = listOf("b", "c", "d").map(::saved)
+        val aborted = CountDownLatch(1)
+        connect = { c -> if (c.id == profile.id) stall(aborted) }
+        val f = fetcher(borrower())
+        val stalled = async(Dispatchers.Default) { f.fetch(entry("a.pdf", bytes(100)), 64) }
+        until("a's sign-in to stall") { profile.id in signingInIds }
+        val gate = CountDownLatch(1)
+        val names = others.map { "${it.id}.pdf" }
+        val tiles = others.zip(names).map { (c, name) -> entry(name, bytes(1000), conn = c).also { files.getValue("/m/$name").gate = gate } }
+        val fetches = tiles.map { t -> async(Dispatchers.Default) { f.fetch(t, 64) } }
+        until("two other connections to be reading") { names.count(::reading) == 2 }
+        assertEquals(2, limiter.active) // both slots serve other connections while a's sign-in stalls
+        delay(200)
+        assertEquals(2, names.count(::reading)) // the 2-fetch cap still holds: the third waits
+        assertEquals(2, limiter.active)
+        assertTrue(profile.id in signingInIds)
+        assertFalse(stalled.isCompleted)
+        gate.countDown()
+        for (fetch in fetches) assertEquals("pdf:1000", withTimeout(5000) { fetch.await() })
+        stalled.cancel()
+        assertTrue(aborted.await(5, TimeUnit.SECONDS))
+    }
+
+    @Test fun atMostTwoSignInsRunAppWide() = runBlocking {
+        signedIn()
+        val all = listOf(profile) + listOf("b", "c", "d").map(::saved)
+        val stalls = all.associate { it.id to CountDownLatch(1) }
+        connect = { c -> stall(stalls.getValue(c.id)) }
+        val f = fetcher(borrower())
+        val fetches = all.associate { c -> c.id to async(Dispatchers.Default) { f.fetch(entry("${c.id}-x.pdf", bytes(100), conn = c), 64) } }
+        until("two sign-ins to start") { inSignIn.get() == 2 }
+        delay(200)
+        assertEquals(2, opened.get()) // the others wait for a sign-in slot, not for a connection
+        // One ends (its tile scrolled away before any secret went out): the next one starts.
+        val first = signingInIds.first()
+        fetches.getValue(first).cancel()
+        assertTrue(stalls.getValue(first).await(5, TimeUnit.SECONDS))
+        until("a third sign-in to start") { opened.get() == 3 }
+        assertEquals(2, maxInSignIn.get())
+        fetches.values.forEach { it.cancel() }
+        until("all sign-ins to end") { inSignIn.get() == 0 }
+        assertEquals(2, maxInSignIn.get())
+    }
+
+    /** A session-settings change (host key, CA, signing …) lands while the password is out. */
+    private fun kotlinx.coroutines.CoroutineScope.settingsChangeMidSignIn(password: String, save: Boolean): kotlinx.coroutines.Deferred<String?> {
+        signedIn(password)
+        serverPassword = "right"
+        val sent = CountDownLatch(1)
+        val answer = CountDownLatch(1)
+        login = { c -> Ssh.passwordLogin(c, creds, SlowAnswerServer(sent, answer)) }
+        val b = borrower()
+        val f = fetcher(b)
+        current = f
+        val tile = async(Dispatchers.Default) { f.fetch(entry("a.pdf", bytes(100)), 64) }
+        assertTrue(sent.await(5, TimeUnit.SECONDS))
+        if (save) store.save(store.get(profile.id)!!.copy(hostKey = TrustedHostKey("ssh-ed25519", "SHA256:repinned")))
+        b.reconnect(profile.id) // what RemoteThumbInvalidation does on that change
+        answer.countDown()
+        return tile
+    }
+
+    private lateinit var current: RemoteThumbFetcher<String>
+
+    @Test fun aSettingsChangeMidSignInDoesNotRefuseARightPassword() = runBlocking {
+        val tile = settingsChangeMidSignIn("right", save = false)
+        assertEquals("pdf:100", withTimeout(5000) { tile.await() }) // re-queued, not an icon
+        assertEquals("pdf:50", withTimeout(5000) { current.fetch(entry("b.pdf", bytes(50)), 64) })
+        assertEquals(2, opened.get()) // the old-settings session was dropped and replaced once
+        assertEquals(2, submissions.get())
+    }
+
+    @Test fun aSettingsChangeMidSignInDoesNotResendAWrongPassword() = runBlocking {
+        val tile = settingsChangeMidSignIn("stale", save = false)
+        assertNull(withTimeout(5000) { tile.await() })
+        for (i in 1..25) assertNull(withTimeout(5000) { current.fetch(entry("t$i.pdf", bytes(100)), 64) })
+        assertEquals(1, opened.get()) // its real outcome was recorded under the key it started with
+    }
+
+    @Test fun aSavedSettingsEditIsANewRevisionWithExactlyOneNewAttempt() = runBlocking {
+        val tile = settingsChangeMidSignIn("stale", save = true)
+        assertNull(withTimeout(5000) { tile.await() })
+        for (i in 1..25) assertNull(withTimeout(5000) { current.fetch(entry("t$i.pdf", bytes(100)), 64) })
+        assertEquals(2, opened.get()) // the in-flight one (old revision) and one for the saved edit
+        assertNoPrompts()
     }
 
     // ---- delta 1 nit (b): only the current endpoint's scope is recorded ----
