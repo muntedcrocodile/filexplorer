@@ -13,6 +13,8 @@ class RemoteThumbnailSource(
     private val fetcher: RemoteThumbFetcher<Bitmap>,
     /** Content version for the cache key: the server's etag when it reports one (WebDAV). */
     private val versionOf: (Entry) -> String? = { it.etag },
+    /** Durable note of cached scopes for the D-1 wipe at start; written before a fetch can cache. */
+    private val scopes: RemoteThumbScopes? = null,
 ) : ThumbnailSource {
 
     override fun plan(entry: Entry): SourcePlan = fetcher.policy.plan(entry)
@@ -30,7 +32,10 @@ class RemoteThumbnailSource(
         )
     }
 
-    override suspend fun load(entry: Entry, px: Int): Bitmap? = fetcher.fetch(entry, px)
+    override suspend fun load(entry: Entry, px: Int): Bitmap? {
+        if (plan(entry) == SourcePlan.Try) (entry.location as? Location.Remote)?.let { scopes?.record(it) }
+        return fetcher.fetch(entry, px)
+    }
 
     companion object {
         /**

@@ -47,9 +47,10 @@ class PrivateTempFiles(val dir: File) {
         }
     }
 
-    /** Deletes leftovers from a process that died mid-fetch (call once at start). */
-    fun purge() {
-        dir.listFiles()?.forEach { it.delete() }
+    /** Deletes leftovers from a process that died mid-fetch (call once at start); spares files a fetch may be using now. */
+    fun purge(olderThanMillis: Long = 10 * 60_000L) {
+        val cutoff = System.currentTimeMillis() - olderThanMillis
+        dir.listFiles()?.forEach { if (it.lastModified() < cutoff) it.delete() }
     }
 
     companion object {
@@ -99,7 +100,7 @@ class AndroidRemoteDecoders(context: Context) : RemoteDecoders<Bitmap> {
             val w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
             val h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
             // A square box of the planned longer edge fits the frame whichever way it is rotated.
-            val box = videoBox(w, h, px)
+            val box = AndroidThumbDecoders.videoBox(w, h, px)
             val params = MediaMetadataRetriever.BitmapParams().apply { preferredConfig = Bitmap.Config.RGB_565 }
             return r.getScaledFrameAtTime(-1, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, box, box, params)
                 ?.let { Sampling.fit(it, px) }
@@ -130,17 +131,4 @@ class AndroidRemoteDecoders(context: Context) : RemoteDecoders<Bitmap> {
     }
 
     private object HeaderOnly : RuntimeException(null, null, false, false)
-
-    companion object {
-        /**
-         * Bounding square for a scaled video frame: the longer edge of [Sampling.plan], so the
-         * aspect-preserving frame decodes within [Sampling.pixelBudget]; then [Sampling.fit] crops.
-         */
-        fun videoBox(width: Int?, height: Int?, px: Int): Int =
-            if (width != null && height != null && width > 0 && height > 0) {
-                Sampling.plan(width, height, px).let { maxOf(it.scaledWidth, it.scaledHeight) }
-            } else {
-                px * 2
-            }
-    }
 }

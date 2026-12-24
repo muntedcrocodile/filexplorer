@@ -66,7 +66,8 @@ class RemoteThumbFetcherTest {
     private val decoders = Decoders()
     private val limiter = RemoteThumbLimiter()
 
-    private fun fetcher() = RemoteThumbFetcher(RemoteThumbPolicy(), server, limiter, pressure, decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")))
+    private fun fetcher(deadline: Long = RemoteThumbFetcher.DEADLINE_MILLIS) =
+        RemoteThumbFetcher(RemoteThumbPolicy(), server, limiter, pressure, decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")), deadline)
 
     private fun put(conn: String, name: String, data: ByteArray, reported: Long? = data.size.toLong()): Entry {
         server.files["$conn:/m/$name"] = FakeFile(data)
@@ -196,6 +197,26 @@ class RemoteThumbFetcherTest {
         jobs.value = emptyList()
         assertEquals("pdf:100", withTimeout(5000) { one.await() })
         assertEquals(2, refusing.calls.get())
+    }
+
+    @Test fun aDrippingServerHitsTheDeadlineAndFreesItsSlot() = runBlocking {
+        val e = put("c1", "slow.pdf", bytes(5000))
+        file("c1", "slow.pdf").dripMillis = 20 // 5000 bytes would take ~100 s
+        val started = System.nanoTime()
+        try { fetcher(deadline = 300).fetch(e, 64); fail() } catch (ex: ThumbFetchTimeout) { /* Failed, not Loading */ }
+        assertTrue((System.nanoTime() - started) / 1_000_000 < 5000)
+        assertEquals(0, limiter.active)
+        assertTrue(file("c1", "slow.pdf").streams.single().closed)
+        assertTrue(File(tmp.root, "thumbs-tmp").listFiles().isNullOrEmpty())
+    }
+
+    @Test fun exifFollowUpBytesAreNotReadTwice() = runBlocking {
+        decoders.exifSize = 10 to 10 // too small: whole file needed
+        val data = Jpeg.file(Jpeg.tiff(), padding = 65_490, tail = 100_000)
+        val e = put("c1", "p.jpg", data)
+        assertEquals("file:${data.size}", fetcher().fetch(e, 256))
+        // Head, then the follow-up range, then the rest: one stream, read straight through.
+        assertEquals(listOf(0L), file("c1", "p.jpg").opened)
     }
 
     @Test fun scrollingAwayCancelsAndClosesTheStream() = runBlocking {

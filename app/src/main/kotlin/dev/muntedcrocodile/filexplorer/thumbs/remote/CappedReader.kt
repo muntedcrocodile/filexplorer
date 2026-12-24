@@ -18,7 +18,14 @@ fun interface RangeOpener {
 }
 
 /** A remote thumbnail fetch failed (becomes `ThumbState.Failed`). */
-class ThumbFetchException(message: String, cause: Throwable? = null) : IOException(message, cause)
+open class ThumbFetchException(message: String, cause: Throwable? = null) : IOException(message, cause)
+
+/** A fetch ran past its overall deadline (slow or stalling server, or a decoder spinning on hostile content). */
+class ThumbFetchTimeout(cause: Throwable? = null) : ThumbFetchException(TIMED_OUT, cause) {
+    companion object {
+        const val TIMED_OUT = "Thumbnail took too long to fetch"
+    }
+}
 
 /**
  * Bounded reads of one remote file for one thumbnail. Every byte received counts against
@@ -61,10 +68,12 @@ class CappedReader(
         val input = streamAt(offset)
         val out = ByteArray(want)
         var got = 0
+        var stalls = 0
         while (got < want) {
             checkActive()
             val n = guarded { input.read(out, got, minOf(chunk, want - got)) }
             if (n < 0) break
+            stalls = if (n == 0) stall(stalls) else 0
             got += n
             advance(n)
         }
@@ -86,12 +95,14 @@ class CappedReader(
         val input = streamAt(from)
         val buf = ByteArray(chunk)
         var total = 0L
+        var stalls = 0
         while (true) {
             checkActive()
             // Ask for one byte past the limit so an over-sending server is caught.
             val ask = minOf(chunk.toLong(), limit + 1 - total).toInt()
             val n = guarded { input.read(buf, 0, ask) }
             if (n < 0) break
+            stalls = if (n == 0) stall(stalls) else 0
             total += n
             advance(n)
             if (total > limit) {
@@ -114,6 +125,12 @@ class CappedReader(
         stream = null
         position = -1
         s?.let { runCatching { it.close() } }
+    }
+
+    /** A stream that keeps returning 0 for a non-empty read would spin this thread. */
+    private fun stall(count: Int): Int {
+        if (count + 1 >= MAX_EMPTY_READS) throw ThumbFetchException(STALLED)
+        return count + 1
     }
 
     private fun advance(n: Int) {
@@ -182,5 +199,7 @@ class CappedReader(
         const val OVER_REPORTED = "Server sent more than the reported size"
         const val SHORT = "Server sent less than the reported size"
         const val CANCELLED = "Thumbnail fetch cancelled"
+        const val STALLED = "Server stopped sending data"
+        const val MAX_EMPTY_READS = 8
     }
 }

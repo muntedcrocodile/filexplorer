@@ -120,6 +120,12 @@ class CappedReaderTest {
         assertTrue(file.streams.single().closed)
     }
 
+    @Test fun aStreamThatKeepsReturningZeroFailsInsteadOfSpinning() {
+        val file = FakeFile(bytes(100)).apply { zeroReads = true }
+        try { reader(file).read(0, 50); fail() } catch (e: ThumbFetchException) { assertEquals(CappedReader.STALLED, e.message) }
+        try { reader(file).copyTo(CountingOut()); fail() } catch (e: ThumbFetchException) { assertEquals(CappedReader.STALLED, e.message) }
+    }
+
     private class CountingOut : OutputStream() {
         var count = 0L
         override fun write(b: Int) { count++ }
