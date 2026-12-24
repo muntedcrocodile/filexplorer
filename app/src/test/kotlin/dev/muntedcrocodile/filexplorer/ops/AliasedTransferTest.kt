@@ -256,7 +256,7 @@ class AliasedTransferTest {
         assertFalse(Files.exists(pending))
     }
 
-    /** Neither side has an identity in common, so the check runs while the original is away. */
+    /** The server and local storage have no identity in common, but the planned entry matches. */
     @Test fun aFileReachedFromTheServerAndLocallyIsPutBackIfTheJobStillHasToMoveIt() {
         val source = root.resolve("a/x")
         val (first, pending) = nested(source, "sub/x")
@@ -276,6 +276,246 @@ class AliasedTransferTest {
         assertEquals(ItemResult("x/f", ItemOutcome.FAILED,
             "The file to replace may be x/sub/x/f, which this job has not copied yet. Both files were kept."),
             job.results.single { it.name == "x/f" })
+    }
+
+    /** Lists folders first, so the inner f reaches the outer f before that is moved. */
+    private inner class InnerFirst : TransferTestFs(root) {
+        override fun list(dir: Location) = super.list(dir).let { listing ->
+            listing.copy(entries = listing.entries.sortedBy { it.type != EntryType.DIRECTORY })
+        }
+    }
+
+    /** Replaces everything, and runs [edit] once at the first question, when the plan is already saved. */
+    private fun replaceAfter(edit: () -> Unit): FakeJobContext {
+        var edited = false
+        return FakeJobContext { _, _ ->
+            if (!edited) edit()
+            edited = true
+            ConflictDecision(ConflictChoice.REPLACE, applyToAll = true)
+        }
+    }
+
+    @Test fun aPendingLocalFileEditedAfterPlanningIsStillRecognised() {
+        FileSystems.register(InnerFirst())
+        Files.createSymbolicLink(root.resolve("again"), Path.of("top"))
+        for (dest in listOf("top/a", "again/a")) for (swap in listOf(false, true)) {
+            val outer = Files.createDirectories(root.resolve("top/a/x"))
+            val (pending, incoming) = nested(outer.resolve("x"), "x")
+            val job = replaceAfter {
+                // An editor either writes in place or puts a new file under the old name.
+                val target = if (swap) root.resolve("new") else pending
+                Files.writeString(target, "edited while the job waited")
+                if (swap) Files.move(target, pending, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            }
+            transfer(outer.resolve("x").loc(), root.resolve(dest).loc(), job = job)
+            val case = "$dest, swap $swap"
+            assertEquals(case, "edited while the job waited", Files.readString(pending))
+            assertEquals(case, "contents C, longer", Files.readString(incoming))
+            assertEquals(case, "The file to replace may be x/f, $stillToMove", job.last("x/x/f").message)
+            root.resolve("top/a").toFile().deleteRecursively()
+        }
+    }
+
+    /** Moves a/x into its own sub folder by way of a link, listing files first. */
+    private fun moveIntoItself(fs: SftpLikeFs, job: FakeJobContext = answer(ConflictChoice.REPLACE)): FakeJobContext {
+        FileSystems.register(fs)
+        val link = root.resolve("shortcut")
+        if (!Files.isSymbolicLink(link)) Files.createSymbolicLink(link, Path.of("a"))
+        return transfer(fs.at(root.resolve("a/x")), fs.at(link.resolve("x/sub")), job = job)
+    }
+
+    private open class FilesFirst : SftpLikeFs() {
+        override fun list(dir: Location) = super.list(dir).let { listing ->
+            listing.copy(entries = listing.entries.sortedBy { it.type == EntryType.DIRECTORY })
+        }
+    }
+
+    @Test fun aPendingServerFileEditedAfterPlanningIsStillRecognised() {
+        val (first, pending) = nested(root.resolve("a/x"), "sub/x")
+        val job = moveIntoItself(FilesFirst(), replaceAfter { Files.writeString(pending, "edited while the job waited") })
+        assertEquals("edited while the job waited", Files.readString(pending))
+        assertEquals("contents A", Files.readString(first))
+        assertEquals("The file to replace may be x/sub/x/f, $stillToMove", job.last("x/f").message)
+    }
+
+    /**
+     * Storage that keeps the form a name was written in, but finds it in either one. The names
+     * are encoded on disk, because the test host may not accept them.
+     */
+    private class EitherForm : FilesFirst() {
+        private fun encode(path: String) = path.replace(COMPOSED, "%C").replace(DECOMPOSED, "%D")
+        private fun disk(location: Location): Location {
+            val path = encode((location as Location.Remote).path)
+            val other = if (path.endsWith("%C")) path.dropLast(1) + "D" else path.dropLast(1) + "C"
+            val found = if (path.substringAfterLast('/') in setOf("%C", "%D") && !Files.exists(Path.of(path)) &&
+                Files.exists(Path.of(other))) other else path
+            return location.copy(path = found)
+        }
+        override fun stat(location: Location) = super.stat(disk(location)).copy(location = location, name = location.name)
+        override fun list(dir: Location) = super.list(dir).let { listing ->
+            listing.copy(entries = listing.entries.map {
+                val name = it.name.replace("%C", COMPOSED).replace("%D", DECOMPOSED)
+                it.copy(location = child(dir, name), name = name)
+            })
+        }
+        override fun openInput(location: Location, offset: Long) = super.openInput(disk(location), offset)
+        override fun delete(location: Location) = super.delete(disk(location))
+        override fun rename(location: Location, newName: String): Location.Remote {
+            super.rename(disk(location), encode(newName))
+            return child(requireNotNull(parent(location)), newName)
+        }
+        override fun setModified(location: Location, millis: Long) = super.setModified(disk(location), millis)
+        override fun setMode(location: Location, mode: Int) = super.setMode(disk(location), mode)
+        companion object {
+            const val COMPOSED = "\u00e9"
+            const val DECOMPOSED = "e\u0301"
+        }
+    }
+
+    @Test fun aPendingFileWithAnotherUnicodeFormIsStillRecognised() {
+        val source = root.resolve("a/x")
+        val first = write(Files.createDirectories(source).resolve("%C"), "contents A")
+        val pending = write(Files.createDirectories(source.resolve("sub/x")).resolve("%D"), "contents C, longer")
+        val job = moveIntoItself(EitherForm())
+        assertEquals("contents A", Files.readString(first))
+        assertEquals("The file to replace may be x/sub/x/${EitherForm.DECOMPOSED}, $stillToMove",
+            job.last("x/${EitherForm.COMPOSED}").message)
+        // The file it would have destroyed was moved as asked.
+        assertFalse(Files.exists(pending))
+        assertEquals("contents C, longer", Files.readString(source.resolve("sub/x/sub/x/%D")))
+    }
+
+    /** Documents identified by inode. A renamed document keeps its ID and reports its new name. */
+    private inner class RowProvider(private val top: Path, private val clockOffset: Long) : FileSystem by JavaIoFileSystem {
+        fun at(path: Path) = Location.Document("content://rows.app/tree/top", Files.getAttribute(path, "unix:ino").toString())
+        private fun path(location: Location) = Files.walk(top).use { it.toList() }.firstOrNull { at(it) == location }
+            ?: throw FsException(FsError.NOT_FOUND, "missing")
+        private fun entry(path: Path) = JavaIoFileSystem.stat(path.loc()).let {
+            it.copy(location = at(path), device = null, inode = null, mode = null, modified = it.modified?.plus(clockOffset))
+        }
+        override fun handles(location: Location) = location is Location.Document && location.treeUri == "content://rows.app/tree/top"
+        override fun stat(location: Location) = entry(path(location))
+        override fun list(dir: Location) = JavaIoFileSystem.list(path(dir).loc()).let { listing ->
+            listing.copy(entries = listing.entries.map { entry(Path.of((it.location as Location.Local).path)) }
+                .sortedBy { it.type == EntryType.DIRECTORY })
+        }
+        override fun parent(location: Location): Location? = null
+        override fun openInput(location: Location, offset: Long) = JavaIoFileSystem.openInput(path(location).loc(), offset)
+    }
+
+    @Test fun aPendingDocumentThatKeepsItsIdIsStillRecognised() {
+        FileSystems.register(TransferTestFs(root))
+        // With another clock the entries don't match, so only the lookup during the rename can tell.
+        for (clockOffset in listOf(0L, 3_600_000L)) {
+            val source = root.resolve("a/x")
+            val (_, pending) = nested(source, "sub/x")
+            // Folders made in the same millisecond would look like one item.
+            Files.setLastModifiedTime(source, FileTime.fromMillis(1_500_000_000_000))
+            val inode = Files.getAttribute(pending, "unix:ino")
+            val provider = RowProvider(root.resolve("a"), clockOffset).also(FileSystems::register)
+            val job = transfer(provider.at(source), source.resolve("sub").loc(), move = false)
+            assertEquals("contents C, longer", Files.readString(pending))
+            assertEquals(inode, Files.getAttribute(pending, "unix:ino"))
+            assertEquals("The file to replace may be x/sub/x/f, which this job has not copied yet. Both files were kept.",
+                job.last("x/f").message)
+            assertEquals(listOf("f", "sub"), names(source.resolve("sub/x")))
+            root.resolve("a").toFile().deleteRecursively()
+        }
+    }
+
+    /** Counts reads of the old copy, before it is replaced. */
+    private inner class CountingFs(private val readable: Boolean = true) : SftpLikeFs() {
+        var oldReads = 0
+        val lookups = HashMap<Location, Int>()
+        override fun stat(location: Location): Entry {
+            lookups[location] = (lookups[location] ?: 0) + 1
+            return super.stat(location)
+        }
+        override fun openInput(location: Location, offset: Long): java.io.InputStream {
+            val path = Path.of((location as Location.Remote).path)
+            if (path.startsWith(root.resolve("dst")) && !path.fileName.toString().startsWith(".fx-") &&
+                Files.list(path.parent).use { it.toList() }.none { it.fileName.toString().startsWith(".fx-backup-") }) {
+                oldReads++
+                if (!readable) throw FsException(FsError.ACCESS_DENIED, "Permission denied")
+            }
+            return super.openInput(location, offset)
+        }
+    }
+
+    private fun duplicates(top: Path) = listOf("one", "two").map {
+        write(Files.createDirectories(top.resolve("tree/$it")).resolve("LICENSE"), "same")
+    }
+
+    @Test fun duplicatesOnServersCanBeReplacedAgainAndAgain() {
+        FileSystems.register(TransferTestFs(root))
+        duplicates(root.resolve("src"))
+        val copies = duplicates(root.resolve("dst"))
+        for (local in listOf(false, true)) repeat(2) {
+            val fs = CountingFs().also(FileSystems::register)
+            val dest = root.resolve("dst")
+            val job = transfer(fs.at(root.resolve("src/tree")), if (local) dest.loc() else fs.at(dest), move = false)
+            assertTrue(job.results.toString(), job.results.all { it.outcome == ItemOutcome.DONE })
+            for (copy in copies) assertEquals("same", Files.readString(copy))
+            // Only the first one still had an unfinished twin.
+            if (!local) assertEquals(1, fs.oldReads)
+        }
+    }
+
+    @Test fun aDuplicateThatCannotBeComparedIsRefused() {
+        duplicates(root.resolve("src"))
+        val (one, _) = duplicates(root.resolve("dst"))
+        val inode = Files.getAttribute(one, "unix:ino")
+        val fs = CountingFs(readable = false).also(FileSystems::register)
+        val job = transfer(fs.at(root.resolve("src/tree")), fs.at(root.resolve("dst")), move = false)
+        val results = job.results.filter { it.name.endsWith("LICENSE") }
+        assertEquals(List(2) { ItemOutcome.FAILED }, results.map { it.outcome })
+        assertTrue(results.all { it.message!!.startsWith("The file to replace may be tree/") })
+        assertEquals(inode, Files.getAttribute(one, "unix:ino"))
+    }
+
+    @Test fun manyFilesWithOneNameNeedNeitherExtraReadsNorLookupsOfEachOther() {
+        val pages = (1..40).map { number ->
+            val page = write(Files.createDirectories(root.resolve("src/site/page$number")).resolve("index.html"), "new".repeat(number))
+            write(Files.createDirectories(root.resolve("dst/site/page$number")).resolve("index.html"), "older versions")
+            page
+        }
+        val fs = CountingFs().also(FileSystems::register)
+        val job = transfer(fs.at(root.resolve("src/site")), fs.at(root.resolve("dst")), move = false)
+        assertTrue(job.results.toString(), job.results.all { it.outcome == ItemOutcome.DONE })
+        assertEquals(0, fs.oldReads)
+        for (page in pages) assertTrue("${fs.lookups[fs.at(page)]}", fs.lookups.getValue(fs.at(page)) < 20)
+    }
+
+    @Test fun manySelectedFilesWithOneNameAreLookedUpOncePerFolder() {
+        val pages = (1..40).map { number ->
+            write(Files.createDirectories(root.resolve("src/page$number")).resolve("index.html"), "new".repeat(number))
+        }
+        val copy = write(Files.createDirectories(root.resolve("dst")).resolve("index.html"), "older versions")
+        val fs = CountingFs().also(FileSystems::register)
+        val spec = spec(fs.at(pages[0]), fs.at(root.resolve("dst")), move = false)
+            .put("sources", JSONArray(pages.map { fs.at(it).toJson() }))
+        val job = answer(ConflictChoice.REPLACE)
+        runBlocking { TransferJob.run(spec, job) }
+        assertEquals(List(40) { ItemOutcome.DONE }, job.results.map { it.outcome })
+        assertEquals("new".repeat(40), Files.readString(copy))
+        assertEquals(0, fs.oldReads)
+        for (page in pages) assertTrue("${fs.lookups[fs.at(page)]}", fs.lookups.getValue(fs.at(page)) < 20)
+    }
+
+    @Test fun aPendingFileMayBeReplacedByItsOwnContents() {
+        FileSystems.register(InnerFirst())
+        for (link in listOf(false, true)) {
+            val outer = Files.createDirectories(root.resolve("a/x"))
+            val inner = Files.createDirectories(outer.resolve("x/x"))
+            for (dir in listOf(outer.resolve("x"), inner))
+                if (link) Files.createSymbolicLink(dir.resolve("f"), Path.of("somewhere")) else write(dir.resolve("f"), "same")
+            val job = transfer(outer.resolve("x").loc(), root.resolve("a").loc())
+            assertEquals("link $link: ${job.results}", ItemOutcome.DONE, job.results.first { it.name == "x/x/f" }.outcome)
+            val left = outer.resolve("x/f")
+            if (link) assertEquals(Path.of("somewhere"), Files.readSymbolicLink(left))
+            else assertEquals("same", Files.readString(left))
+            root.resolve("a").toFile().deleteRecursively()
+        }
     }
 
     /** Same name, size and time, but a different file, so nothing stands in the way. */
