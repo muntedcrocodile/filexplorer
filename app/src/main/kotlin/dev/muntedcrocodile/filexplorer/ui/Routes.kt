@@ -6,8 +6,15 @@ import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.Location
 import org.json.JSONObject
 
-/** Only lightweight, non-credential routes. Never restore a pending approval or job action. */
-internal fun saveRoute(page: Page, overlay: Overlay?, dialog: DialogRequest?): String {
+/**
+ * Only lightweight, non-credential routes. Never restore a pending approval or job action, nor a dialog
+ * whose own action was [unsettled]: in a new process it could not say what came of it, and would offer
+ * to do again what may already be done.
+ */
+internal fun saveRoute(
+    page: Page, overlay: Overlay?, open: DialogRequest?, unsettled: Boolean = open != null && isUnsettled(open),
+): String {
+    val dialog = open.takeUnless { unsettled }
     val route = JSONObject().put("page", page.name)
     when (overlay) {
         is Overlay.Search -> route.put("search", overlay.root.toJson()).put("tab", overlay.tabId)

@@ -130,6 +130,9 @@ internal class DialogAction(
     var error by mutableStateOf<String?>(null)
         private set
 
+    /** Running, or failed with its reason still shown. */
+    val unsettled get() = running || error != null
+
     /** The input changed, so the last failure no longer describes it. */
     fun edited() { error = null }
 
@@ -166,6 +169,8 @@ private fun opening(req: DialogRequest): DialogOpening = latestOpening?.takeIf {
     ?: DialogOpening(req, UUID.randomUUID().toString()).also { latestOpening = it }
 
 private fun actionOf(req: DialogRequest): DialogAction = opening(req).action
+
+internal fun isUnsettled(req: DialogRequest): Boolean = actionOf(req).unsettled
 
 /** Names the opening of [req]. What was typed is saved under this name and restored only for it. */
 internal fun openingId(req: DialogRequest): String = opening(req).id

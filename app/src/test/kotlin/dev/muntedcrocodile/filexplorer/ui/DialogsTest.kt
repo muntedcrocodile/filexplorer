@@ -258,4 +258,24 @@ class DialogsTest {
         gate.complete(Unit)
         assertNull(actionStatus(action))
     }
+
+    @Test fun aDialogWithARunningOrFailedActionIsNotRestored() {
+        assertFalse(action.unsettled)
+        val gate = CompletableDeferred<Unit>()
+        rename { gate.await(); throw FsException(FsError.EXISTS, "Already exists") }
+        assertTrue(action.unsettled)
+        gate.complete(Unit)
+        assertTrue(action.unsettled)
+        action.edited()
+        assertFalse(action.unsettled)
+        val open = DialogRequest.Create(here, "tab")
+        try {
+            restoreRoute(saveRoute(Page.EXPLORE, null, open, unsettled = true))
+            assertNull(AppState.dialog)
+            restoreRoute(saveRoute(Page.EXPLORE, null, open))
+            assertEquals(open, AppState.dialog)
+        } finally {
+            AppState.dialog = null
+        }
+    }
 }
