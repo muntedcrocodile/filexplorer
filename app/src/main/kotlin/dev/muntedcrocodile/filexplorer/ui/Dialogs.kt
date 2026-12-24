@@ -17,12 +17,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -44,6 +45,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -272,6 +275,7 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
         })
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CreateDialog(req: DialogRequest.Create, close: () -> Unit) {
     val action = remember(req) { actionOf(req) }
@@ -281,9 +285,9 @@ private fun CreateDialog(req: DialogRequest.Create, close: () -> Unit) {
         title = { Text("New in ${req.dir.name}", fontSize = 14.sp) },
         text = {
             Column {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    RadioButton(folder, { folder = true }, enabled = !action.running); Text("Folder", fontSize = 12.sp)
-                    RadioButton(!folder, { folder = false }, enabled = !action.running); Text("Empty file", fontSize = 12.sp)
+                FlowRow(Modifier.selectableGroup()) {
+                    ChoiceRow("Folder", folder, enabled = !action.running) { folder = true; action.edited() }
+                    ChoiceRow("Empty file", !folder, enabled = !action.running) { folder = false; action.edited() }
                 }
                 OutlinedTextField(name, { name = it; action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Name") })
                 nameProblem(name)?.let { DialogError(it) }
@@ -477,19 +481,19 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text("Destination", color = Fx.muted, fontSize = 10.sp)
                 val browsed = dest != source && candidates.none { it.second == dest }
-                candidates.forEach { (label, loc) ->
-                    val available = !unavailable(loc)
-                    Row(Modifier.fillMaxWidth().clickable(enabled = available) { dest = loc }, verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(dest == loc, { dest = loc }, enabled = available)
-                        Column {
-                            Text(if (available) label else "$label · unavailable", fontSize = 10.sp, color = if (available) Fx.muted else Fx.warn)
-                            Text(loc.display, fontSize = 11.sp)
+                Column(Modifier.selectableGroup()) {
+                    candidates.forEach { (label, loc) ->
+                        val available = !unavailable(loc)
+                        ChoiceRow(dest == loc, { dest = loc }, Modifier.fillMaxWidth(), available) {
+                            Column {
+                                Text(if (available) label else "$label · unavailable", fontSize = 10.sp, color = if (available) Fx.muted else Fx.warn)
+                                Text(loc.display, fontSize = 11.sp)
+                            }
                         }
                     }
-                }
-                Row(Modifier.fillMaxWidth().clickable { picking = true }, verticalAlignment = Alignment.CenterVertically) {
-                    RadioButton(browsed, { picking = true })
-                    Column { Text("Browse…", fontSize = 11.sp, color = Fx.accent); if (browsed) Text(dest.display, fontSize = 11.sp) }
+                    ChoiceRow(browsed, { picking = true }, Modifier.fillMaxWidth()) {
+                        Column { Text("Browse…", fontSize = 11.sp, color = Fx.accent); if (browsed) Text(dest.display, fontSize = 11.sp) }
+                    }
                 }
                 when (check) {
                     DestinationCheck.Choose -> Text("Choose a destination.", fontSize = 11.sp, color = Fx.muted)
@@ -498,13 +502,10 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
                     is DestinationCheck.Failed -> DialogError(check.reason) { attempt++ }
                     is DestinationCheck.Ready -> {}
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(keepTime && supportsTime, { keepTime = it }, enabled = supportsTime)
-                    Text(if (check is DestinationCheck.Ready && !supportsTime) "This destination cannot preserve modification times"
-                        else "Keep modification times where supported", fontSize = 11.sp)
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(keepMode, { keepMode = it }); Text("Keep permissions where possible", fontSize = 11.sp) }
-                if (!req.move) Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(verify, { verify = it }); Text("Verify copies by SHA-256 read-back", fontSize = 11.sp) }
+                CheckRow(if (check is DestinationCheck.Ready && !supportsTime) "This destination cannot preserve modification times"
+                    else "Keep modification times where supported", keepTime && supportsTime, enabled = supportsTime) { keepTime = it }
+                CheckRow("Keep permissions where possible", keepMode) { keepMode = it }
+                if (!req.move) CheckRow("Verify copies by SHA-256 read-back", verify) { verify = it }
                 if (req.move) Text("When a move copies a file, SHA-256 read-back verifies it before deletion.", fontSize = 10.sp, color = Fx.muted)
                 Text("Existing items are never silently replaced: you'll be asked to replace, skip or keep both.", fontSize = 10.sp, color = Fx.muted)
             }
@@ -586,6 +587,17 @@ private fun PickerRow(label: String, color: Color, onClick: () -> Unit) {
         contentAlignment = Alignment.CenterStart) { Text(label, color = color, fontSize = 12.sp) }
 }
 
+/** One permission bit: a short [label] to see and the full meaning to hear. */
+@Composable
+private fun ModeBox(label: String, spoken: String, checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
+    Row(Modifier.heightIn(min = 48.dp).toggleable(checked, enabled = enabled, role = Role.Checkbox, onValueChange = onChange)
+        .semantics { contentDescription = spoken }, verticalAlignment = Alignment.CenterVertically) {
+        Checkbox(checked, null, enabled = enabled, modifier = Modifier.padding(horizontal = 12.dp))
+        Text(label, fontSize = 11.sp, modifier = Modifier.clearAndSetSemantics {})
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ChmodDialog(req: DialogRequest.Chmod, close: () -> Unit) {
     val action = remember(req) { actionOf(req) }
@@ -600,17 +612,18 @@ private fun ChmodDialog(req: DialogRequest.Chmod, close: () -> Unit) {
         text = {
             Column {
                 if (caps?.chmod == false) Text("This location does not support changing permissions. ${caps?.note ?: ""}", color = Fx.warn, fontSize = 11.sp)
+                fun set(bit: Int, on: Boolean) { mode = if (on) mode or bit else mode and bit.inv(); text = Format.octal(mode); action.edited() }
                 bits.forEach { (who, b) ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(who, fontSize = 11.sp, modifier = Modifier.weight(1f))
-                        listOf("r", "w", "x").forEachIndexed { i, l ->
-                            Checkbox(mode and b[i] != 0, { on -> mode = if (on) mode or b[i] else mode and b[i].inv(); text = Format.octal(mode); action.edited() }, enabled = !action.running); Text(l, fontSize = 11.sp)
+                        Text(who, fontSize = 11.sp, modifier = Modifier.weight(1f).clearAndSetSemantics {})
+                        listOf("r" to "read", "w" to "write", "x" to "execute").forEachIndexed { i, (letter, word) ->
+                            ModeBox(letter, "$who $word", mode and b[i] != 0, !action.running) { set(b[i], it) }
                         }
                     }
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    listOf("setuid" to 0x800, "setgid" to 0x400, "sticky" to 0x200).forEach { (l, b) ->
-                        Checkbox(mode and b != 0, { on -> mode = if (on) mode or b else mode and b.inv(); text = Format.octal(mode); action.edited() }, enabled = !action.running); Text(l, fontSize = 10.sp)
+                FlowRow {
+                    listOf(Triple("setuid", "Set user ID", 0x800), Triple("setgid", "Set group ID", 0x400), Triple("sticky", "Sticky", 0x200)).forEach { (label, spoken, b) ->
+                        ModeBox(label, spoken, mode and b != 0, !action.running) { set(b, it) }
                     }
                 }
                 OutlinedTextField(text, { t -> text = t; t.toIntOrNull(8)?.takeIf { it in 0..0xfff }?.let { mode = it }; action.edited() }, singleLine = true, readOnly = action.running,
@@ -768,7 +781,7 @@ fun ConflictHost() {
                 Text("Existing: ${describe(q.existing)}", fontSize = 11.sp)
                 Text("Incoming: ${describe(q.incoming)}", fontSize = 11.sp)
                 Text(q.existing.location.display, fontSize = 10.sp, color = Fx.muted)
-                Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(all, { answerAll = if (it) q else null }); Text("Do this for all conflicts in this job", fontSize = 11.sp) }
+                CheckRow("Do this for all conflicts in this job", all) { answerAll = if (it) q else null }
                 if (merge && all) Text("Merge also replaces every file in this job that already exists.", fontSize = 11.sp, color = Fx.danger)
             }
         },
