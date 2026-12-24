@@ -8,10 +8,17 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.terminal.ShellSession
 import dev.muntedcrocodile.filexplorer.terminal.SshSessions
@@ -60,7 +67,7 @@ object FeatureScreens {
     /** One-line shell status for the tabs drawer. */
     fun terminalState(tabId: String): String? {
         val s = TerminalRegistry.get(tabId) ?: return null
-        return if (s.exitCode.value != null) "shell exited" else "shell in " + (s.cwd.value ?: "?")
+        return if (s.exitCode.value != null) "Shell exited" else "Shell in " + (s.cwd.value ?: "?")
     }
 
     @Composable
@@ -70,18 +77,22 @@ object FeatureScreens {
             return
         }
         if (location is Location.Remote && terminalAvailable(location)) {
-            dev.muntedcrocodile.filexplorer.terminal.SshTerminalPane(tabId, location, Modifier.fillMaxSize())
+            var asking by remember(tabId, location.connectionId, location.fingerprint) {
+                mutableStateOf(SshSessions.endsLiveShell(SshSessions.get(tabId), location))
+            }
+            if (asking) ReplaceSshShellDialog(location, onCancel = { AppState.page = Page.EXPLORE }) {
+                SshSessions.close(tabId)
+                asking = false
+            } else dev.muntedcrocodile.filexplorer.terminal.SshTerminalPane(tabId, location, Modifier.fillMaxSize())
             return
         }
-        val (dir, reason) = if (location is Location.Remote)
-            null to (Remote.shellUnavailableReason(location.connectionId) ?: "No terminal for this connection")
-            else Integration.shellDirectory(location)
+        val (dir, reason) = Integration.shellDirectory(location)
         if (dir == null) {
             // Never show another location's interpreter here; a shell started earlier keeps running.
             Column(Modifier.fillMaxSize().background(Fx.bg).padding(12.dp)) {
-                Text("Terminal unavailable for this location", color = Fx.warn, fontSize = 13.sp)
+                Text("Terminal unavailable for this location", color = Fx.warn, fontSize = 13.sp, modifier = Modifier.semantics { heading() })
                 Text(reason ?: "", color = Fx.muted, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp))
-                if (TerminalRegistry.get(tabId) != null) Text("This tab's shell is still running and will reappear when the tab is back in a local folder.",
+                if (liveShells(tabId).local) Text("This tab's shell is still running and will reappear when the tab is back in a local folder.",
                     color = Fx.muted, fontSize = 11.sp, modifier = Modifier.padding(top = 8.dp))
             }
             return
@@ -111,6 +122,9 @@ object FeatureScreens {
         Workspace.shellReport(id, waiting, session.cwd.value, connected)
     }
 
+    /** The local path each tab last asked its shell for. A rejection is always about that one. */
+    private val requested = mutableMapOf<String, String>()
+
     fun wireTerminal() {
         // Start on the next Main dispatch, after feature registration. SSH sessions
         // outlive their pane and are keyed by tab, even after a tab changes folders.
@@ -121,7 +135,11 @@ object FeatureScreens {
                 if (current != previous) {
                     for (tab in Workspace.state.value.tabs) {
                         val ssh = SshSessions.get(tab.id)
-                        if (ssh != null && previous[ssh.connectionId] != current[ssh.connectionId]) SshSessions.close(tab.id)
+                        if (ssh != null && previous[ssh.connectionId] != current[ssh.connectionId]) {
+                            // The profile is already saved or removed, so there is nothing left to ask.
+                            if (ssh.isLive) AppState.show("The shell in \"${visibleName(tab.location.name)}\" was ended because its connection changed.")
+                            SshSessions.close(tab.id)
+                        }
                         val origin = tab.location.remoteOrigin() ?: continue
                         if (previous[origin.connectionId] != current[origin.connectionId]) {
                             AppState.clearSelection(tab.id)
@@ -139,16 +157,18 @@ object FeatureScreens {
             if (session == null || session.exitCode.value != null || !session.syncAvailable.value) false
             else {
                 observe(session, id)
+                requested[id] = path
                 session.requestCd(path)
                 // An immediate rejection or an already-confirmed cwd may emit nothing.
                 report(id, session)
                 true
             }
         }
-        Workspace.onRejected = { AppState.show("Shell did not confirm the directory change") }
+        Workspace.onRejected = { AppState.show(shellStayedMessage(requested.remove(it))) }
         Workspace.onNavigate = { Integration.cancelAdmission(it); AppState.clearSelection(it) }
         Workspace.closeListeners += { id ->
             observers.remove(id)?.second?.cancel()
+            requested.remove(id)
             Integration.cancelAdmission(id)
             AppState.closed(id)
             TerminalRegistry.close(id)
