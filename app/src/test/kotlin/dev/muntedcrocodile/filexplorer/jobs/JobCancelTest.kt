@@ -1,0 +1,512 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.jobs
+
+import dev.muntedcrocodile.filexplorer.archive.JavaIoFileSystem
+import dev.muntedcrocodile.filexplorer.archive.loc
+import dev.muntedcrocodile.filexplorer.fs.Capabilities
+import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.FileSystem
+import dev.muntedcrocodile.filexplorer.fs.FileSystems
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Listing
+import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.ops.TransferJob
+import dev.muntedcrocodile.filexplorer.ops.TransferTestFs
+import dev.muntedcrocodile.filexplorer.remote.Connection
+import dev.muntedcrocodile.filexplorer.remote.Protocol
+import dev.muntedcrocodile.filexplorer.remote.ProtocolSession
+import dev.muntedcrocodile.filexplorer.remote.RemoteCredentials
+import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
+import dev.muntedcrocodile.filexplorer.remote.RemoteStat
+import dev.muntedcrocodile.filexplorer.remote.SessionPool
+import dev.muntedcrocodile.filexplorer.remote.TrustedHostKey
+import dev.muntedcrocodile.filexplorer.remote.sftpCapabilities
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+/** Cancels real transfer jobs through [JobQueue] on backends that stop at a chosen step. */
+class JobCancelTest {
+    @get:Rule val temp = TemporaryFolder()
+    private val owners = mutableListOf<ExecutorService>()
+    private val gates = mutableListOf<Gate>()
+    private val pools = mutableListOf<SessionPool>()
+    private val runs = AtomicInteger()
+    private val exited = CountDownLatch(1)
+
+    @After fun shutdown() {
+        gates.forEach { it.open() }
+        if (runs.get() > 0) assertTrue(exited.await(30, TimeUnit.SECONDS))
+        owners.forEach { it.shutdown() }
+        owners.forEach { assertTrue(it.awaitTermination(30, TimeUnit.SECONDS)) }
+        pools.forEach { it.shutdown() }
+    }
+
+    /** A step that announces itself, then blocks until the test opens it. */
+    private inner class Gate {
+        private val reached = CountDownLatch(1)
+        private val opened = CountDownLatch(1)
+        init { gates.add(this) }
+        val wasReached get() = reached.count == 0L
+        fun hold(interrupted: () -> Boolean = { false }) {
+            reached.countDown()
+            while (!opened.await(5, TimeUnit.MILLISECONDS)) {
+                if (interrupted()) throw FsException(FsError.DISCONNECTED, "Connection closed")
+            }
+        }
+        fun awaitReached() = assertTrue("Step was not reached", reached.await(30, TimeUnit.SECONDS))
+        fun open() = opened.countDown()
+    }
+
+    /** Reports the first durable CANCELLED record, and keeps a copy of the directory as a crash image. */
+    private inner class Journal(private val dir: File, private val crashed: File? = null) : JobJournal(dir) {
+        val cancelled = CompletableDeferred<Unit>()
+        override fun write(record: JobRecord) {
+            super.write(record)
+            val file = File(dir, "${record.snapshot.id}.json")
+            if (!cancelled.isCompleted && JobRecord.decode(file).snapshot.status == JobStatus.CANCELLED) {
+                crashed?.let { file.copyTo(File(it, file.name)) }
+                cancelled.complete(Unit)
+            }
+        }
+    }
+
+    private val foreground = object : JobForeground {
+        override fun start(session: ForegroundSession) = session.promoted()
+        override fun stop(session: ForegroundSession) {}
+    }
+
+    private fun queue(journal: JobJournal, kind: JobKind): JobQueue {
+        // A worker's completion handler can post just after the test has shut its owner down.
+        val owner = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, LinkedBlockingQueue(), ThreadPoolExecutor.DiscardPolicy())
+        owners.add(owner)
+        return JobQueue({ journal }, mapOf(kind.kind to kind), foreground, { error("No Android context") }, owner) { true }
+            .also { it.start() }
+    }
+
+    private fun transfer(body: suspend (JSONObject, JobContext) -> Unit = TransferJob::run) = object : JobKind {
+        override val kind = TransferJob.kind
+        override suspend fun run(spec: JSONObject, ctx: JobContext) {
+            runs.incrementAndGet()
+            try { body(spec, ctx) } finally { exited.countDown() }
+        }
+    }
+
+    private suspend fun JobQueue.submit(sources: List<Path>, dest: Location) = submit(TransferJob.kind, "Copy",
+        JSONObject().put("sources", JSONArray().apply { sources.forEach { put(it.loc().toJson()) } })
+            .put("dest", dest.toJson()).put("move", false))
+
+    private suspend fun JobQueue.replaceWhenAsked(id: String) {
+        jobs.first { list -> list.any { it.id == id && it.question != null } }.single { it.id == id }
+            .question!!.answer.complete(ConflictDecision(ConflictChoice.REPLACE))
+    }
+
+    private suspend fun JobQueue.cancelled(id: String) =
+        jobs.first { list -> list.any { it.id == id && it.status == JobStatus.CANCELLED } }.single { it.id == id }
+
+    /** The final record, checked against what a fresh queue loads from [dir] after an app restart. */
+    private suspend fun JobQueue.settled(id: String, dir: File): JobSnapshot {
+        val job = cancelled(id)
+        val before = runs.get()
+        val restarted = queue(JobJournal(dir), transfer { _, _ -> error("A cancelled job must not run") })
+        restarted.loaded.first { it }
+        val loaded = restarted.jobs.value.single { it.id == id }
+        assertEquals(JobStatus.CANCELLED, loaded.status)
+        assertEquals(job.results.toList(), loaded.results.toList())
+        assertEquals(before, runs.get())
+        return job
+    }
+
+    private fun JobSnapshot.assertNames(vararg names: String) {
+        val failed = results.filter { it.outcome == ItemOutcome.FAILED }.joinToString { "${it.name}: ${it.message}" }
+        assertTrue("No FAILED result in $results", failed.isNotEmpty())
+        for (name in names) assertTrue("$name is not named in $failed", name in failed)
+    }
+
+    private fun Collection<String>.hidden(prefix: String) = filter { it.startsWith(prefix) }
+    private fun Path.names() = toFile().list()!!.toSet()
+
+    // ------------------------------------------------------------------ remote
+
+    /** A server shared by every session, so a fresh session sees what an aborted one left. */
+    private inner class Server {
+        val id = "cancel-${UUID.randomUUID()}"
+        val profile = Connection(id, Protocol.SFTP, "Example", "files.example")
+        val files = java.util.concurrent.ConcurrentSkipListMap<String, Pair<ByteArray, Long>>()
+        private val clock = AtomicLong(1_000)
+        val aborted = AtomicInteger()
+        @Volatile var renamed: (String, String, () -> Boolean) -> Unit = { _, _, _ -> }
+        @Volatile var renaming: (String, String, () -> Boolean) -> Unit = { _, _, _ -> }
+        @Volatile var opened: (String, () -> Boolean) -> Unit = { _, _ -> }
+        @Volatile var wrote: (String, () -> Boolean) -> Unit = { _, _ -> }
+        val dir = Location.Remote(id, "/dest", "Example", profile.fingerprint)
+        fun put(name: String, text: String) { files["/dest/$name"] = text.toByteArray() to clock.incrementAndGet() }
+        fun text(name: String) = files["/dest/$name"]?.first?.decodeToString()
+        val names get() = files.keys.map { it.removePrefix("/dest/") }.toSet()
+
+        private inner class Session : ProtocolSession {
+            @Volatile override var alive = true
+            private fun <T> call(block: () -> T): T {
+                if (!alive) throw FsException(FsError.DISCONNECTED, "Connection closed")
+                return block()
+            }
+            override fun abort() { if (alive) aborted.incrementAndGet(); alive = false }
+            override fun close() { alive = false }
+            override fun capabilities() = sftpCapabilities(posixRename = true, hardlink = false)
+            override fun list(path: String): List<RemoteStat> = call { files.keys.map { stat(it) } }
+            override fun stat(path: String): RemoteStat = call {
+                if (path == "/dest" || path == "/") RemoteStat(path, path.substringAfterLast('/'), EntryType.DIRECTORY)
+                else files[path]?.let { (bytes, time) ->
+                    RemoteStat(path, path.substringAfterLast('/'), EntryType.FILE, bytes.size.toLong(), time)
+                } ?: throw FsException(FsError.NOT_FOUND, path)
+            }
+            override fun openInput(path: String, offset: Long): InputStream = call {
+                opened(path) { !alive }
+                files.getValue(path).first.inputStream()
+            }
+            override fun createFile(path: String): Unit = call { files[path] = byteArrayOf() to clock.incrementAndGet() }
+            override fun openOutput(path: String, append: Boolean): OutputStream = call {
+                object : ByteArrayOutputStream() {
+                    override fun write(b: ByteArray, off: Int, len: Int) {
+                        super.write(b, off, len)
+                        files[path] = toByteArray() to clock.incrementAndGet()
+                        wrote(path) { !alive }
+                    }
+                    override fun close() { call { } }
+                }
+            }
+            override fun rename(from: String, to: String): Unit = call {
+                renaming(from, to) { !alive }
+                if (to in files) throw FsException(FsError.EXISTS, to)
+                files[to] = files.remove(from) ?: throw FsException(FsError.NOT_FOUND, from)
+                renamed(from, to) { !alive }
+            }
+            override fun delete(path: String): Unit = call { files.remove(path); Unit }
+            override fun mkdir(path: String): Unit = error("Unexpected folder")
+        }
+
+        init {
+            val credentials = object : RemoteCredentials {
+                override fun password(c: Connection, retry: Boolean) = error("Unexpected prompt")
+                override fun privateKey(c: Connection, retry: Boolean) = error("Unexpected prompt")
+                override fun passphrase(c: Connection, retry: Boolean) = error("Unexpected prompt")
+                override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) = error("Rejected")
+                override fun trustNewHostKey(c: Connection, key: TrustedHostKey) = error("Unexpected prompt")
+            }
+            val pool = SessionPool({ profile }, credentials, scheduleReaper = false, opener = { Session() }).also { pools.add(it) }
+            FileSystems.register(object : FileSystem by RemoteFileSystem(pool) {
+                override fun handles(location: Location) = location is Location.Remote && location.connectionId == id
+            })
+        }
+    }
+
+    private fun source(name: String = "a.txt", text: String = "new contents"): Path {
+        val root = temp.newFolder().toPath()
+        FileSystems.register(TransferTestFs(root))
+        return Files.writeString(root.resolve(name), text)
+    }
+
+    /** Starts a replacing copy, cancels it at [gate] and lets the step finish. */
+    private suspend fun cancelReplacement(q: JobQueue, journal: Journal, source: Path, dest: Location, gate: Gate): String {
+        val id = q.submit(listOf(source), dest)
+        q.replaceWhenAsked(id)
+        gate.awaitReached()
+        q.cancel(id)
+        journal.cancelled.await()
+        gate.open()
+        return id
+    }
+
+    @Test fun remoteCancelBetweenBackupAndInstallPutsTheOriginalBack() = runBlocking {
+        withTimeout(120_000) {
+            val server = Server().apply { put("a.txt", "original") }
+            val gate = Gate()
+            server.renamed = { _, to, closed -> if (".fx-backup-" in to) gate.hold(closed) }
+            val dir = temp.newFolder()
+            val journal = Journal(dir)
+            val q = queue(journal, transfer())
+            val id = cancelReplacement(q, journal, source(), server.dir, gate)
+            assertTrue(exited.await(30, TimeUnit.SECONDS))
+            val job = q.settled(id, dir)
+            assertEquals("original", server.text("a.txt"))
+            assertEquals(emptyList<String>(), server.names.hidden(".fx-backup-"))
+            // The verified stage is job-owned but a publisher never unlinks it. It must be named.
+            job.assertNames(server.names.hidden(".fx-stage-").single())
+        }
+    }
+
+    @Test fun localCancelBetweenBackupAndInstallPutsTheOriginalBack() = runBlocking {
+        withTimeout(120_000) {
+            val source = source()
+            val dest = temp.newFolder().toPath()
+            Files.writeString(dest.resolve("a.txt"), "original")
+            val gate = Gate()
+            FileSystems.register(object : TransferTestFs(dest) {
+                override fun rename(location: Location, newName: String) = super.rename(location, newName).also {
+                    if (newName.startsWith(".fx-backup-")) gate.hold()
+                }
+            })
+            val dir = temp.newFolder()
+            val journal = Journal(dir)
+            val q = queue(journal, transfer())
+            val id = cancelReplacement(q, journal, source, dest.loc(), gate)
+            assertTrue(exited.await(30, TimeUnit.SECONDS))
+            val job = q.settled(id, dir)
+            assertEquals("original", Files.readString(dest.resolve("a.txt")))
+            assertEquals(emptyList<String>(), dest.names().hidden(".fx-backup-"))
+            job.assertNames(dest.names().hidden(".fx-stage-").single())
+        }
+    }
+
+    /** Case (b): installed, but the check that would release the backup was cancelled. */
+    @Test fun cancelDuringReadBackKeepsAndNamesBothVersions() = runBlocking {
+        withTimeout(120_000) {
+            val server = Server().apply { put("a.txt", "original") }
+            val gate = Gate()
+            // The final name is read only after the stage was installed there.
+            server.opened = { path, closed -> if (path == "/dest/a.txt") gate.hold(closed) }
+            val dir = temp.newFolder()
+            val journal = Journal(dir)
+            val q = queue(journal, transfer())
+            val id = cancelReplacement(q, journal, source(), server.dir, gate)
+            assertTrue(exited.await(30, TimeUnit.SECONDS))
+            val job = q.settled(id, dir)
+            val backup = server.names.hidden(".fx-backup-").single()
+            assertEquals("original", server.text(backup))
+            assertEquals("new contents", server.text("a.txt"))
+            job.assertNames("a.txt", backup)
+        }
+    }
+
+    /** Case (b) through onCommitted: the read-back matched but recording the commit was cancelled. */
+    @Test fun cancelDuringCommitKeepsAndNamesBothVersions() = runBlocking {
+        withTimeout(120_000) {
+            val server = Server().apply { put("a.txt", "original") }
+            val gate = Gate()
+            val dir = temp.newFolder()
+            val journal = Journal(dir)
+            val q = queue(journal, transfer { spec, ctx ->
+                TransferJob.runWithSync(spec, ctx) { _, _ ->
+                    gate.hold()
+                    throw CancellationException("Cancelled while syncing")
+                }
+            })
+            val id = cancelReplacement(q, journal, source(), server.dir, gate)
+            assertTrue(exited.await(30, TimeUnit.SECONDS))
+            val job = q.settled(id, dir)
+            val backup = server.names.hidden(".fx-backup-").single()
+            assertEquals("original", server.text(backup))
+            assertEquals("new contents", server.text("a.txt"))
+            job.assertNames("a.txt", backup)
+        }
+    }
+
+    /** Case (a): the restoring move never answers, so CANCELLED is written while it is in flight. */
+    @Test fun rollbackStillInFlightAtTheBoundNamesTheBackup() = runBlocking {
+        withTimeout(120_000) {
+            val server = Server().apply { put("a.txt", "original") }
+            val gate = Gate()
+            val rollback = Gate()
+            server.renamed = { _, to, closed -> if (".fx-backup-" in to) gate.hold(closed) }
+            server.renaming = { from, _, _ -> if (".fx-backup-" in from) rollback.hold() }
+            val dir = temp.newFolder()
+            val journal = Journal(dir)
+            val q = queue(journal, transfer())
+            val id = cancelReplacement(q, journal, source(), server.dir, gate)
+            val job = q.settled(id, dir)
+            val backup = server.names.hidden(".fx-backup-").single()
+            assertEquals("original", server.text(backup))
+            job.assertNames("a.txt", backup, server.names.hidden(".fx-stage-").single())
+            assertTrue(rollback.wasReached)
+            assertEquals("The worker is still blocked", 1L, exited.count)
+        }
+    }
+
+    @Test fun crashAfterTheDurableIntentEndsCancelledAndNamesTheBackup() = runBlocking {
+        withTimeout(120_000) {
+            val server = Server().apply { put("a.txt", "original") }
+            val gate = Gate()
+            server.renamed = { _, to, closed -> if (".fx-backup-" in to) gate.hold(closed) }
+            val crashed = temp.newFolder()
+            val journal = Journal(temp.newFolder(), crashed)
+            val q = queue(journal, transfer())
+            val id = q.submit(listOf(source()), server.dir)
+            q.replaceWhenAsked(id)
+            gate.awaitReached()
+            val backup = server.names.hidden(".fx-backup-").single()
+            q.cancel(id)
+            journal.cancelled.await()
+            val before = runs.get()
+            repeat(2) { // the second load must neither lose nor repeat the names
+                val restarted = queue(JobJournal(crashed), transfer { _, _ -> error("A cancelled job must not run") })
+                restarted.loaded.first { it }
+                val job = restarted.jobs.value.single()
+                assertEquals(JobStatus.CANCELLED, job.status)
+                job.assertNames("a.txt", backup)
+                assertEquals(1, job.results.size)
+            }
+            assertEquals(before, runs.get())
+            gate.open()
+            q.cancelled(id)
+            Unit
+        }
+    }
+
+    @Test fun cancelledUploadLeavesNoUnnamedStageAndStartsNoFurtherItem() = runBlocking {
+        withTimeout(120_000) {
+            val server = Server()
+            val gate = Gate()
+            server.wrote = { _, closed -> gate.hold(closed) }
+            val first = source("a.txt")
+            val second = source("b.txt")
+            val dir = temp.newFolder()
+            val journal = Journal(dir)
+            val q = queue(journal, transfer())
+            val id = q.submit(listOf(first, second), server.dir)
+            gate.awaitReached()
+            q.cancel(id)
+            // The blocked write ends because Cancel closes its connection, not because the test opens the gate.
+            assertTrue(exited.await(30, TimeUnit.SECONDS))
+            val job = q.settled(id, dir)
+            assertTrue(server.aborted.get() >= 1)
+            assertFalse(server.names.any { it == "a.txt" || it == "b.txt" })
+            job.assertNames(*server.names.hidden(".fx-stage-").toTypedArray())
+            assertTrue(server.names.size <= 1)
+        }
+    }
+
+    // ------------------------------------------------------------------ document provider
+
+    @Test fun cancelDuringADocumentPublishCopyNamesTheDocumentAndItsStage() = runBlocking {
+        withTimeout(120_000) {
+            val folder = Location.Document("content://test/tree/${UUID.randomUUID()}", "folder")
+            val documents = java.util.concurrent.ConcurrentHashMap<Location, ByteArray>()
+            val gate = Gate()
+            FileSystems.register(object : FileSystem by JavaIoFileSystem {
+                override fun handles(location: Location) = location is Location.Document && location.treeUri == folder.treeUri
+                override fun parent(location: Location): Location? = if (location == folder) null else folder
+                override fun list(dir: Location) = Listing(documents.keys.map { stat(it) })
+                override fun child(dir: Location, name: String): Location = folder.copy(documentId = "folder/$name").also { stat(it) }
+                override fun stat(location: Location): Entry = if (location == folder) Entry(folder, "folder", EntryType.DIRECTORY)
+                    else documents[location]?.let {
+                        Entry(location, location.name, EntryType.FILE, it.size.toLong(), synthetic = setOf("deletable"))
+                    } ?: throw FsException(FsError.NOT_FOUND, "missing")
+                override fun capabilities(location: Location) = Capabilities(write = true, publishNoReplace = true, publishByCopy = true)
+                override fun createFile(dir: Location, name: String): Location =
+                    folder.copy(documentId = "folder/$name").also { documents[it] = byteArrayOf() }
+                override fun openInput(location: Location, offset: Long) = documents.getValue(location).inputStream()
+                override fun openOutput(location: Location) = object : ByteArrayOutputStream() {
+                    override fun write(b: ByteArray, off: Int, len: Int) {
+                        super.write(b, off, len / 2) // a provider that has stored only part of the file so far
+                        documents[location] = toByteArray()
+                        if (location.name == "a.txt") gate.hold()
+                        super.write(b, off + len / 2, len - len / 2)
+                        documents[location] = toByteArray()
+                    }
+                }
+                override fun writeWithReceipt(location: Location, write: (OutputStream) -> Unit) =
+                    super<FileSystem>.writeWithReceipt(location, write)
+                override fun delete(location: Location) { documents.remove(location) }
+                override fun deleteObserved(expected: Entry) = super<FileSystem>.deleteObserved(expected)
+            })
+            val dir = temp.newFolder()
+            val journal = Journal(dir)
+            val q = queue(journal, transfer())
+            val id = q.submit(listOf(source()), folder)
+            gate.awaitReached()
+            q.cancel(id)
+            journal.cancelled.await()
+            gate.open()
+            assertTrue(exited.await(30, TimeUnit.SECONDS))
+            val job = q.settled(id, dir)
+            val names = documents.keys.map { it.name }
+            assertEquals(2, names.size)
+            job.assertNames("a.txt", names.hidden(".fx-stage-").single())
+        }
+    }
+
+    // ------------------------------------------------------------------ queue
+
+    @Test fun aWorkerThatNeverReturnsNeitherStaysCancellingNorBlocksTheQueue() = runBlocking {
+        withTimeout(120_000) {
+            val stuck = Gate()
+            val entered = CountDownLatch(2)
+            val returned = CountDownLatch(2)
+            val done = CompletableDeferred<Unit>()
+            val kind = object : JobKind {
+                override val kind = "test"
+                override suspend fun run(spec: JSONObject, ctx: JobContext) {
+                    if (!spec.optBoolean("stuck")) { done.complete(Unit); return }
+                    entered.countDown()
+                    try { stuck.hold() } finally { returned.countDown() }
+                }
+            }
+            val dir = temp.newFolder()
+            val q = queue(Journal(dir), kind)
+            val blocked = List(2) { q.submit("test", "Stuck", JSONObject().put("stuck", true)) }
+            assertTrue(entered.await(30, TimeUnit.SECONDS))
+            val waiting = q.submit("test", "Next", JSONObject())
+            val answers = blocked.map { q.cancel(it) }
+            for (answer in answers) assertEquals(CancelStatus.CANCELLED, answer.first { it != CancelStatus.CANCELLING })
+            assertEquals(2L, returned.count)
+            assertTrue("Stuck workers block the next job", withTimeoutOrNull(20_000) { done.await() } != null)
+            q.jobs.first { list -> list.any { it.id == waiting && it.status == JobStatus.COMPLETED } }
+            for (id in blocked) assertEquals(JobStatus.CANCELLED, JobRecord.decode(File(dir, "$id.json")).snapshot.status)
+            stuck.open()
+            assertTrue(returned.await(30, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test fun theUnwindingWorkerCanSaveStateAndResultsButNotContinue() = runBlocking {
+        withTimeout(120_000) {
+            val gate = Gate()
+            val refused = CompletableDeferred<Boolean>()
+            val dir = temp.newFolder()
+            val journal = Journal(dir)
+            val q = queue(journal, transfer { _, ctx ->
+                gate.hold()
+                refused.complete(runCatching { ctx.checkpoint() }.exceptionOrNull() is CancellationException)
+                ctx.state.put("cleanup", "done")
+                ctx.saveState()
+                ctx.result(ItemResult("kept", ItemOutcome.FAILED, "Check kept"))
+            })
+            val id = q.submit(emptyList(), Location.Local("/"))
+            gate.awaitReached()
+            val answer = q.cancel(id)
+            journal.cancelled.await()
+            gate.open()
+            assertTrue(refused.await())
+            assertEquals(CancelStatus.CANCELLED, answer.first { it != CancelStatus.CANCELLING })
+            assertEquals(listOf("kept"), q.settled(id, dir).results.map { it.name })
+            assertEquals("done", JobRecord.decode(File(dir, "$id.json")).state.getString("cleanup"))
+        }
+    }
+}
