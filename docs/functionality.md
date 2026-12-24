@@ -16,6 +16,7 @@ Full implementation and device acceptance remain open.
 
 - Independent open directory contexts are **tabs**, each owning both an explorer view and a terminal, with a shared current location, navigation history, and selection.
 - Directory changes in either the terminal or explorer change the current directory for both. Explorer requests wait at the last confirmed shared location until shell integration acknowledges a safe boundary. Show pending navigation, never interrupt work automatically, and leave both views unchanged if the change fails. Shell reports update the explorer; unrelated child-process cwd does not redefine the parent shell's cwd.
+- Closing a tab ends its shells. Ask first while one of them is running; a tab without a running shell closes at once.
 - Support multiple tabs, bookmarks, explicit refresh, and more than one visible directory. Use the selected [B Wrap layout](ui-examples/wrap-terminal/index.html).
 - Browse in list view by default; each tab can switch to the thumbnail grid below. In both views hidden entries are included, `.` is omitted, and `..` is an explicit parent-navigation entry. The user's first UI review introduced `..` in place of the back button, superseding the earlier decision to omit both dot entries.
 - Expose `ls -al` information: file type/mode, link count, owner/group, exact byte size, modification time, symbolic-link targets, and block totals where supplied by the backend.

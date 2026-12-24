@@ -17,7 +17,7 @@ import android.util.Log
 /**
  * Foreground service that keeps the process (and its shells) alive while at least one
  * shell runs. It owns no sessions: [TerminalRegistry] does. The notification shows the
- * count and offers "Exit all"; if the user denied notifications the service still runs.
+ * count and offers "End all shells"; if the user denied notifications the service still runs.
  */
 class TerminalService : Service() {
 
@@ -87,7 +87,7 @@ class TerminalService : Service() {
             .setCategory(Notification.CATEGORY_SERVICE)
             .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
             .apply { if (open != null) setContentIntent(open) }
-            .addAction(Notification.Action.Builder(null, "Exit all", exitAll).build())
+            .addAction(Notification.Action.Builder(null, "End all shells", exitAll).build())
             .build()
     }
 
