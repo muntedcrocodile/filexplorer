@@ -164,14 +164,14 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         session?.addListener(listener)
         onScreenUpdated()
         accessibility.addTouchExplorationStateChangeListener(touchExplorationListener)
-        updateAnnouncer(hasWindowFocus())
+        updateAnnouncer(attached = true)
     }
 
     override fun onDetachedFromWindow() {
         // Sessions outlive views (and activities): never leave a listener behind.
         session?.removeListener(listener)
         accessibility.removeTouchExplorationStateChangeListener(touchExplorationListener)
-        updateAnnouncer(false)
+        updateAnnouncer(attached = false)
         removeCallbacks(reportText)
         reportPending = false
         stopFling()
@@ -517,9 +517,9 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
 
     private val accessibility = context.getSystemService(AccessibilityManager::class.java)
     private val touchExplorationListener =
-        AccessibilityManager.TouchExplorationStateChangeListener { updateAnnouncer(hasWindowFocus()) }
+        AccessibilityManager.TouchExplorationStateChangeListener { updateAnnouncer(attached = true) }
 
-    /** Present only while touch exploration is on and this window has focus. */
+    /** Present only while touch exploration is on. Without window focus it counts output but says nothing. */
     private var announcer: OutputAnnouncer? = null
     private val pacer = AnnouncementPacer()
     private var announcementPending = false
@@ -533,6 +533,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     @Suppress("DEPRECATION")
     private val announce = Runnable {
         announcementPending = false
+        if (!hasWindowFocus()) return@Runnable
         val emu = emulator
         val text = if (emu == null) null else announcer?.run { collect(emu); take() }
         pacer.announced(SystemClock.uptimeMillis(), text?.length ?: 0)
@@ -548,8 +549,8 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         sendAccessibility(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {}
     }
 
-    private fun updateAnnouncer(windowFocused: Boolean) {
-        val wanted = windowFocused && accessibility.isEnabled && accessibility.isTouchExplorationEnabled
+    private fun updateAnnouncer(attached: Boolean) {
+        val wanted = attached && accessibility.isEnabled && accessibility.isTouchExplorationEnabled
         if (wanted == (announcer != null)) return
         removeCallbacks(announce)
         announcementPending = false
@@ -563,7 +564,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     }
 
     private fun scheduleAnnouncement() {
-        if (announcementPending) return
+        if (announcementPending || !hasWindowFocus()) return
         announcementPending = true
         postDelayed(announce, pacer.delay(SystemClock.uptimeMillis()))
     }
@@ -895,7 +896,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         super.onWindowFocusChanged(hasWindowFocus)
         resetInput(restart = hasWindowFocus)
-        updateAnnouncer(hasWindowFocus)
+        if (hasWindowFocus && announcer != null) scheduleAnnouncement() // output that arrived meanwhile
     }
 
     private companion object {
