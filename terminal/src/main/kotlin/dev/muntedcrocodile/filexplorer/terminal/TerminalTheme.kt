@@ -19,6 +19,10 @@ object TerminalTheme {
     const val DANGER = 0xFFF05252.toInt()
     /** Selected-key fill (accent at low alpha over the panel). */
     const val SELECTED = 0x33059669
+    // The xterm shades that are too dark on BG, lightened. Black stays: programs use it as a background.
+    const val ANSI_RED = "#fb0000"
+    const val ANSI_MAGENTA = "#dd00dd"
+    const val ANSI_BRIGHT_BLUE = "#6a6aff"
 
     @Volatile private var installed = false
 
@@ -30,6 +34,9 @@ object TerminalTheme {
             setProperty("background", "#0f1418")
             setProperty("foreground", "#e2e8ee")
             setProperty("cursor", "#34d399")
+            setProperty("color1", ANSI_RED)
+            setProperty("color5", ANSI_MAGENTA)
+            setProperty("color12", ANSI_BRIGHT_BLUE)
         })
         installed = true
     }

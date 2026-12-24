@@ -150,7 +150,7 @@ internal class LedgerScheme : EditorColorScheme(true) {
         setColor(IDENTIFIER_NAME, 0xFF67E8F9.toInt())
         setColor(LITERAL, 0xFFFCA5A5.toInt())
         setColor(ATTRIBUTE_VALUE, 0xFFFCD34D.toInt())
-        setColor(COMMENT, 0xFF6B7B88.toInt())
+        setColor(COMMENT, Fx.codeComment.toArgb())
         setColor(ANNOTATION, 0xFFC4B5FD.toInt())
         setColor(FUNCTION_NAME, 0xFF93C5FD.toInt())
         setColor(HTML_TAG, accent)

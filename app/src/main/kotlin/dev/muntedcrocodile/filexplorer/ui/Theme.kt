@@ -34,6 +34,8 @@ object Fx {
     val dangerText = Color(0xFFF05252)
     val selection = Color(0x24059669)
     val rowLine = Color(0x8C28333D)
+    /** Comments in the code editor, on [bg] and, for the current line, on [panel]. */
+    val codeComment = Color(0xFF768693)
     val mono = FontFamily.Monospace
 }
 
