@@ -67,9 +67,6 @@ class ThumbnailScaleTest {
             fun hash(text: String) = java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
             repeat(200) { for (ext in listOf("webp", "png")) "${hash(key.scope)}/${hash(DiskThumbCache.cacheName(key))}.$ext".length }
         }
-        PerfProbe.measure("before: thumbnail key identity as JSON, per tile", per = 200, warmup = 20) {
-            repeat(200) { one.location.toJson().toString() }
-        }
         PerfProbe.measure("local thumbnail key, per tile", per = 200, warmup = 20) {
             repeat(200) { localKey(ThumbKey.SCOPE_LOCAL, one, px) }
         }

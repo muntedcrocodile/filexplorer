@@ -84,7 +84,6 @@ import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.visibleName
-import dev.muntedcrocodile.filexplorer.thumbs.stableKey
 import dev.muntedcrocodile.filexplorer.ui.Fx
 import dev.muntedcrocodile.filexplorer.workspace.Format
 import dev.muntedcrocodile.filexplorer.workspace.Strftime

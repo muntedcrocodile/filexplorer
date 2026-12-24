@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-package dev.muntedcrocodile.filexplorer.thumbs
+package dev.muntedcrocodile.filexplorer.ui.grid
 
 import dev.muntedcrocodile.filexplorer.fs.Location
 import org.junit.Assert.assertEquals
@@ -9,7 +9,7 @@ import org.junit.Test
 
 class LocationKeysTest {
     @Test fun distinctLocationsHaveDistinctKeys() {
-        val local = listOf("/", "/a", "/a/b", "/d3:abc", "/a1:/x").map(Location::Local)
+        val local = listOf("/", "/a", "/a/b", "/d3:abc", "/a1:/x").map { Location.Local(it) }
         // Parts that would run together without length prefixes.
         val documents = listOf(
             Location.Document("content://p/tree/a", "bc"),

@@ -80,10 +80,10 @@ import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.workspace.DirState
 import dev.muntedcrocodile.filexplorer.thumbs.Thumbnails
 import dev.muntedcrocodile.filexplorer.thumbs.rememberThumbnail
-import dev.muntedcrocodile.filexplorer.thumbs.stableKey
 import dev.muntedcrocodile.filexplorer.ui.grid.FileGrid
 import dev.muntedcrocodile.filexplorer.ui.grid.GridSpec
 import dev.muntedcrocodile.filexplorer.ui.grid.ListThumb
+import dev.muntedcrocodile.filexplorer.ui.grid.stableKey
 import dev.muntedcrocodile.filexplorer.ui.grid.ListThumbSize
 import dev.muntedcrocodile.filexplorer.ui.grid.ThumbView
 import dev.muntedcrocodile.filexplorer.workspace.Field

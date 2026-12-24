@@ -8,7 +8,6 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.thumbs.SourcePlan
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbKey
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbnailSource
-import dev.muntedcrocodile.filexplorer.thumbs.stableKey
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 
@@ -30,7 +29,7 @@ internal fun regularFilePlan(entry: Entry): SourcePlan.Skip? = when (entry.type)
 
 internal fun keyFor(scope: String, entry: Entry, px: Int) = ThumbKey(
     scope = scope,
-    identity = stableKey(entry.location),
+    identity = entry.location.toJson().toString(),
     size = entry.size,
     modified = entry.modified,
     version = null,

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-package dev.muntedcrocodile.filexplorer.thumbs
+package dev.muntedcrocodile.filexplorer.ui.grid
 
 import dev.muntedcrocodile.filexplorer.fs.Location
 
 /**
- * Identity of a [Location] as a string, for lazy-item keys and thumbnail cache keys: equal exactly
+ * Identity of a [Location] as a string, for lazy-item keys: equal exactly
  * when the locations are equal, stable across listings, sorts and restarts, and never "..",
  * "error" or "empty" (the explorer's own item keys).
  *

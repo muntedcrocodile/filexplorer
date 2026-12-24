@@ -2,11 +2,11 @@
 package dev.muntedcrocodile.filexplorer.thumbs.remote
 
 import dev.muntedcrocodile.filexplorer.fs.Location
-import dev.muntedcrocodile.filexplorer.thumbs.DiskThumbCache
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.security.MessageDigest
 
 /**
  * Durable record of which remote connections may have thumbnails in the disk cache, and for
@@ -99,6 +99,7 @@ class RemoteThumbScopes(private val file: File) {
 
         fun under(cacheDir: File) = RemoteThumbScopes(File(cacheDir, FILE))
 
-        fun hash(fingerprint: String): String = DiskThumbCache.sha256(fingerprint)
+        fun hash(fingerprint: String): String =
+            MessageDigest.getInstance("SHA-256").digest(fingerprint.toByteArray()).joinToString("") { "%02x".format(it.toInt() and 0xff) }
     }
 }

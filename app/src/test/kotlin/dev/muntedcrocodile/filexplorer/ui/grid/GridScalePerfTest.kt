@@ -2,7 +2,6 @@
 package dev.muntedcrocodile.filexplorer.ui.grid
 
 import dev.muntedcrocodile.filexplorer.fs.Location
-import dev.muntedcrocodile.filexplorer.thumbs.stableKey
 import dev.muntedcrocodile.filexplorer.ui.effectiveSelection
 import dev.muntedcrocodile.filexplorer.workspace.SortKey
 import dev.muntedcrocodile.filexplorer.workspace.Sorting
