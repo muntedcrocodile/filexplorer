@@ -73,6 +73,16 @@ class ElfTest(unittest.TestCase):
         self.package_source('libother.so', source, '-g')
         verify(self.apk, self.bin / 'llvm-readelf', CHECKOUT)
 
+    def test_rejects_build_id_in_our_libraries_only(self):
+        source = b'int function(void) { return 42; }'
+        for name in OURS:
+            with self.subTest(name=name):
+                self.package_source(name, source, '-Wl,--build-id=sha1')
+                with self.assertRaisesRegex(ValueError, name + ': contains a build ID'):
+                    verify(self.apk, self.bin / 'llvm-readelf', CHECKOUT)
+        self.package_source('libother.so', source, '-Wl,--build-id=sha1')
+        verify(self.apk, self.bin / 'llvm-readelf', CHECKOUT)
+
     def test_rejects_checkout_path_in_our_libraries_only(self):
         source = b'const char *path(void) { return "/build/checkout/prefix/share/terminfo"; }'
         for name in OURS:

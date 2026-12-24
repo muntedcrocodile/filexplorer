@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Check the extracted ELF layout independently of APK entry compression/alignment.
 
-The libraries we compile must also be free of debug sections and of the checkout path.
+The libraries we compile must also be free of debug sections, build IDs and the checkout path.
 """
 import os
 from pathlib import Path
@@ -47,6 +47,8 @@ def verify(apk, readelf, checkout):
                 debug = sorted(set(re.findall(r'\.z?debug_\w+', sections)))
                 if debug:
                     raise ValueError(f'{member.filename}: not stripped: {", ".join(debug)}')
+                if '.note.gnu.build-id' in sections:
+                    raise ValueError(f'{member.filename}: contains a build ID')
                 if os.fsencode(checkout) in library.read_bytes():
                     raise ValueError(f'{member.filename}: contains the checkout path {checkout}')
             print(f'{member.filename}: {len(loads)} aligned PT_LOAD segments')
