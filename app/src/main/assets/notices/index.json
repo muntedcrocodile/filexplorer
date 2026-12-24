@@ -105,9 +105,13 @@
   },
   {
     "name": "Bouncy Castle",
-    "summary": "MIT",
+    "summary": "MIT • third-party notices",
     "files": [
-      "notices/BouncyCastle-LICENSE.txt"
+      "notices/BouncyCastle-LICENSE.txt",
+      "notices/BouncyCastle-ports-NOTICE.txt",
+      "terminal-notices/Apache-2.0.txt",
+      "notices/LGPL-3.0.txt",
+      "notices/GPL-3.0.txt"
     ],
     "modules": [
       "org.bouncycastle:bcpkix-jdk18on",

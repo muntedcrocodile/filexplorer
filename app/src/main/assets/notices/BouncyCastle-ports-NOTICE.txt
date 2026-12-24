@@ -1,0 +1,68 @@
+Bouncy Castle contains Java ports of code by other authors. Bouncy Castle
+translated the code from C to Java and changed it. The authors and licences of
+the original code are listed here.
+
+============================================================================
+Apache License 2.0
+============================================================================
+
+The licence text is in terminal-notices/Apache-2.0.txt.
+
+SQIsign
+  Java code: org.bouncycastle.pqc.crypto.sqisign
+  Original:  https://github.com/SQISign/the-sqisign
+  Its NOTICE file:
+
+    Copyright 2023-2025 the SQIsign team. All rights reserved.
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+
+    The DPE Library is (C) 2004-2024 Patrick Pelissier, Paul Zimmermann,
+    LORIA/INRIA, and licensed under the GNU Lesser General Public License,
+    version 3. You may obtain a copy of the License at
+
+        https://www.gnu.org/licenses/lgpl-3.0.en.html
+
+    or in the file COPYING.LGPL.
+
+  The file COPYING.LGPL named above is notices/LGPL-3.0.txt here. That licence
+  adds permissions to the GNU General Public License, version 3, which is in
+  notices/GPL-3.0.txt. Dpe.java follows the DPE Library. Its source is in the
+  Bouncy Castle source: https://github.com/bcgit/bc-java
+
+============================================================================
+MIT License
+============================================================================
+
+Falcon
+  Java code: org.bouncycastle.pqc.crypto.falcon
+  Original:  https://falcon-sign.info/
+  Copyright (c) 2017-2019  Falcon Project
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
