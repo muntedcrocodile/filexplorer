@@ -144,6 +144,19 @@ class PoolThumbSessions(
         // An idle session whose password was never accepted may hold one the user has since replaced.
         val key = credentialKey(location)
         if (key != null && signedInWith.put(id, key) != key) pool.invalidate(id)
+        val reused = pool.current(id) != null
+        try {
+            openAndProve(location)
+        } catch (e: FsException) {
+            // The server may have closed the idle session: reconnect once. Never after the password
+            // went out, or a server that drops the connection on a wrong one would get it twice.
+            if (!reused || e.error != FsError.DISCONNECTED || credentials?.signingIn(id) == true) throw e
+            openAndProve(location)
+        }
+    }
+
+    private fun openAndProve(location: Location.Remote) {
+        val id = location.connectionId
         pool.use(location, retry = false) { session ->
             // WebDAV sends the password only when a path asks for it. Let that happen here, where a
             // scrolled-away tile cannot cut it short, and not in the tile's own fetch.

@@ -167,6 +167,8 @@ internal class IconWalk(private val resources: IconResources, private var pixels
                 if (event.name == "adaptive-icon" && !(atRoot && depth == 0)) return false
                 // <drawable class="adaptive-icon"> is inflated as that element. Real icons don't use it.
                 if (event.name == "drawable") return false
+                // Any name the framework doesn't know is a class to inflate, which would hide a vector.
+                if ('.' in event.name) return false
                 if (event.name == "vector" && ++vectors > IconGuard.MAX_VECTORS) return false
                 atRoot = false
             }

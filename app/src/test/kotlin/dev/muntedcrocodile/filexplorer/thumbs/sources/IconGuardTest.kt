@@ -241,8 +241,9 @@ class IconWalkTest {
     @Test fun aDrawableElementNamingItsClassIsRefused() {
         icons.xml(1, IconEvent("drawable"))
         icons.xml(2, IconEvent("inset"), IconEvent("drawable"))
-        assertFalse(safe(1))
-        assertFalse(safe(2))
+        icons.xml(3, IconEvent("android.graphics.drawable.VectorDrawable"))
+        icons.xml(4, IconEvent("layer-list"), IconEvent("item"), IconEvent("android.graphics.drawable.VectorDrawable"))
+        for (id in 1..4) assertFalse("icon $id", safe(id))
     }
 
     @Test fun everyXmlFileIsClosed() {
