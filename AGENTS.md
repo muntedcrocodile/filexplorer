@@ -18,13 +18,13 @@ step is actually complete; resume unfinished work across turns and compactions.
   Compile-only instrumentation is not device acceptance or GrapheneOS proof.
   Isolated Android native tests passed on an earlier test setup. They cover only
   those parts. Completed-application acceptance is still required.
-- [x] **3. Install repository CI that builds main automatically and provide the
+- [ ] **3. Install repository CI that builds main automatically and provide the
   Obtainium update link.** Build and publish a genuinely installable signed ARM64
   APK with a stable application/signing identity and increasing version code;
   verify the main-triggered workflow and downloadable update artifact. Keep
   signing secrets outside Git. Give the user the exact usable URL.
-  CI on main built and published a signed APK, which was then downloaded and
-  verified independently. Steps 1 and 2 remain open.
+  This was done and checked once, with an earlier repository and signing key. The
+  first public release has to prove it again.
 
 Do not mark a step complete without its corresponding evidence. Keep concrete
 remaining work and validation in repository review documents. Continue independent
