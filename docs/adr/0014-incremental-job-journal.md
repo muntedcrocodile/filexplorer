@@ -140,6 +140,10 @@ frequent rewrites of large, growing result histories. Creation, migration
 and compaction all sync a unique sibling temporary file, atomically rename
 it over the destination, then sync the directory.
 
+A full snapshot is first measured without encoding it. The count is a lower
+bound, so it rejects only snapshots that cannot fit the payload limit. They
+fail as an oversized encoding does, without the memory to build one.
+
 Before rename the old log is authoritative. If a compaction fails at this
 stage, the owner frees the staging space, appends and syncs the pending delta
 in the existing log, and defers another compaction attempt for one more

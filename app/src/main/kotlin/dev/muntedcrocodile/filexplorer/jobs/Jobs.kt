@@ -826,6 +826,50 @@ private object StateChanges {
     }
 }
 
+/**
+ * Counts the fewest bytes JSON text can take without building it, and stops once past [limit].
+ * Every UTF-16 code unit takes at least one byte. Escapes only add to that.
+ */
+private class LeastBytes(private val limit: Long) {
+    var total = 0L
+        private set
+
+    fun skip(bytes: Int) { total += bytes }
+
+    fun add(value: Any?) {
+        when (value) {
+            is String -> total += value.length + 2L
+            is JSONObject -> {
+                total += 2
+                val keys = value.keys()
+                while (total <= limit && keys.hasNext()) {
+                    val key = keys.next()
+                    total += key.length + 3L // its quotes and colon
+                    add(value.opt(key))
+                    if (keys.hasNext()) total++
+                }
+            }
+            is JSONArray -> {
+                total += 2
+                var i = 0
+                while (total <= limit && i < value.length()) {
+                    if (i > 0) total++
+                    add(value.opt(i++))
+                }
+            }
+            is Int, is Long -> {
+                var rest = (value as Number).toLong()
+                if (rest < 0) total++
+                do {
+                    total++
+                    rest /= 10
+                } while (rest != 0L)
+            }
+            else -> total++
+        }
+    }
+}
+
 /** Only the queue owner can modify a record. Workers get their own mutable state. */
 internal class JobRecord(
     var snapshot: JobSnapshot,
@@ -892,7 +936,22 @@ internal class JobRecord(
             .put("results", JSONArray().apply { results.forEach { put(it.toJson()) } })
     }
 
+    /** A floor for the size of [encode], at most one entry past the payload limit. */
+    fun leastSnapshotBytes(): Long = LeastBytes(MAX_PAYLOAD_BYTES.toLong()).apply {
+        add(spec)
+        add(state)
+        for (item in snapshot.results) {
+            if (total > MAX_PAYLOAD_BYTES) break
+            skip(RESULT_BYTES)
+            add(item.name)
+            add(item.outcome.name)
+            item.message?.let { add(it) }
+        }
+    }.total
+
     fun entry(full: Boolean = offset == 0L): ByteArray {
+        // Building text that cannot fit would take several times its size in memory.
+        if (full) require(leastSnapshotBytes() <= MAX_PAYLOAD_BYTES) { "Job payload exceeds journal limit" }
         val body = if (full) encode() else delta(changes, pendingResult)
         val encoded = body.toString()
         require(encoded.length <= MAX_PAYLOAD_BYTES) { "Job payload exceeds journal limit" }
@@ -938,6 +997,7 @@ internal class JobRecord(
         private const val HEADER = "[\"FXJ\",3]\n"
         private const val OLD_HEADER = "[\"FXJ\",2]\n"
         private const val PREFIX = 18
+        private const val RESULT_BYTES = 20 // {"name":,"outcome":}
 
         private fun hex(value: Long) = value.toString(16).padStart(8, '0')
 
