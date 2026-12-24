@@ -13,6 +13,7 @@ import java.io.FileNotFoundException
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.MessageDigest
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 
 /** The provider's side of one folder listing. Android's own classes do nothing in host tests. */
@@ -32,6 +33,12 @@ private class ResolverChildQuery(
     override fun stop() { signal?.cancel() }
 }
 
+/** The [limit] most recently used entries. Safe to share between threads. */
+internal fun <K, V> recentlyUsed(limit: Int): MutableMap<K, V> =
+    Collections.synchronizedMap(object : LinkedHashMap<K, V>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, V>) = size > limit
+    })
+
 /**
  * Storage Access Framework trees the user granted. Locations stay exact document URIs;
  * parents come from the provider (or from listings we performed), never from guessing paths.
@@ -46,9 +53,16 @@ class DocumentFileSystem internal constructor(
 
     override fun handles(location: Location) = location is Location.Document
 
-    /** child document id -> parent document id, learned from listings, keyed per tree. */
-    private val parents = ConcurrentHashMap<Pair<String, String>, String>()
-    private val names = ConcurrentHashMap<Pair<String, String>, String>()
+    /**
+     * child document id -> parent document id, learned from listings, keyed per tree.
+     * Never trimmed. Without an entry [parent] asks the provider, which may not know, or may name
+     * another parent of a document that has several. The check against copying a folder into itself
+     * would then end early, a rename would skip its name check, and a move could take the document out
+     * of the wrong folder.
+     */
+    internal val parents = ConcurrentHashMap<Pair<String, String>, String>()
+    /** Only for display, so a forgotten name costs a query or a less readable message. */
+    internal val names = recentlyUsed<Pair<String, String>, String>(MAX_NAMES)
 
     private fun doc(location: Location) = location as Location.Document
 
@@ -304,6 +318,7 @@ class DocumentFileSystem internal constructor(
     }
 
     companion object {
+        internal const val MAX_NAMES = 20_000
         private const val ROWS_PER_CHECK = 256
 
         fun rootOf(tree: Uri): Location.Document =

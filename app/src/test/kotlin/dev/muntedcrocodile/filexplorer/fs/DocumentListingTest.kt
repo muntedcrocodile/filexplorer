@@ -22,6 +22,7 @@ import java.util.concurrent.CancellationException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 
 class DocumentListingTest {
     private val dir = Location.Document("content://provider/tree/root", "root")
@@ -165,5 +166,41 @@ class DocumentListingTest {
         assertEquals(1_000, provider.read)
         assertEquals(false, provider.stoppable)
         assertEquals(0, provider.stops)
+    }
+
+    @Test fun aLargeFolderKeepsOnlyRecentNamesButEveryParent() {
+        val provider = Provider(50_000)
+        assertEquals(50_000, provider.fs.list(dir).entries.size)
+        assertEquals(20_000, provider.fs.names.size)
+        assertNull(provider.fs.names[dir.treeUri to at(30_000).documentId])
+        assertEquals("name 30001", provider.fs.displayName(at(30_001)))
+        assertEquals("name 50000", provider.fs.displayName(at(50_000)))
+        assertEquals(50_000, provider.fs.parents.size)
+        assertTrue(provider.fs.parents.values.all { it == dir.documentId })
+    }
+
+    @Test fun recentlyUsedEntriesStayUnderConcurrentUse() {
+        val map = recentlyUsed<Int, Int>(3)
+        for (i in 1..3) map[i] = i
+        assertEquals(1, map[1])
+        map[4] = 4
+        assertEquals(setOf(1, 3, 4), map.keys.toSet())
+
+        val shared = recentlyUsed<Int, Int>(100)
+        val failure = AtomicReference<Throwable>()
+        val threads = List(4) { t ->
+            thread {
+                try {
+                    for (i in 0 until 50_000) {
+                        shared[t * 1_000_000 + i] = i
+                        shared[(t + 1) % 4 * 1_000_000 + i]
+                    }
+                } catch (e: Throwable) { failure.set(e) }
+            }
+        }
+        threads.forEach { it.join() }
+        assertNull(failure.get())
+        assertEquals(100, shared.size)
+        assertEquals(100, shared.keys.toSet().size)
     }
 }
