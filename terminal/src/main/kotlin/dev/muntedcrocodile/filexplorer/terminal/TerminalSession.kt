@@ -36,7 +36,10 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
         fun onExit(code: Int) {}
     }
 
-    private val main = Handler(Looper.getMainLooper())
+    private val main by lazy { Handler(Looper.getMainLooper()) }
+    /** Queues work on the main thread. Unit tests replace this and [clock]: a plain JVM has no main looper. */
+    internal var post: (Runnable) -> Unit = { main.post(it) }
+    internal var clock: () -> Long = { SystemClock.uptimeMillis() }
     private val listeners = CopyOnWriteArrayList<Listener>()
     private var transport: TerminalTransport? = null
     private var output: OutputQueue? = null
@@ -92,7 +95,7 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
                 if (output !== queue) return
                 if (feed(queue)) {
                     // Budget exhausted with output remaining: yield to input/rendering first.
-                    if (scheduled.compareAndSet(false, true)) main.post(this)
+                    if (scheduled.compareAndSet(false, true)) post(this)
                 }
             }
         }
@@ -101,18 +104,18 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
             emulator.mColumns, emulator.mRows,
             onOutput = { bytes, length ->
                 queue.put(bytes, length)
-                if (scheduled.compareAndSet(false, true)) main.post(drain)
+                if (scheduled.compareAndSet(false, true)) post(drain)
             },
             onExit = { code ->
                 queue.finish()
-                main.post {
-                    if (transport !== newTransport) return@post
+                post(Runnable {
+                    if (transport !== newTransport) return@Runnable
                     while (feed(queue)) { /* drain everything before reporting */ }
                     transport = null
                     output = null
                     exitCode = code
                     listeners.forEach { it.onExit(code) }
-                }
+                })
             },
         )
     }
@@ -120,7 +123,7 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
     /** Feeds queued output into the emulator; returns true if more remains. */
     private fun feed(queue: OutputQueue): Boolean {
         val chunk = drainBuffer
-        val deadline = SystemClock.uptimeMillis() + FEED_BUDGET_MS
+        val deadline = clock() + FEED_BUDGET_MS
         var any = false
         var more = true
         while (more) {
@@ -128,7 +131,7 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
             if (n <= 0) { more = false; break }
             emulator.append(chunk, n)
             any = true
-            if (SystemClock.uptimeMillis() >= deadline) break
+            if (clock() >= deadline) break
         }
         if (any) listeners.forEach { it.onScreenUpdated() }
         return more && queue.available() > 0
