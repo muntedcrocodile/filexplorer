@@ -245,4 +245,17 @@ class DialogsTest {
             AppState.dialog = null
         }
     }
+
+    @Test fun aDialogSaysOneThingAtATime() {
+        assertNull(actionStatus(action))
+        assertEquals("bad name", actionStatus(action, "bad name")?.text)
+        rename { throw FsException(FsError.EXISTS, "Already exists") }
+        assertEquals("Already exists", actionStatus(action)?.text)
+        assertEquals("bad name", actionStatus(action, "bad name")?.text)
+        val gate = CompletableDeferred<Unit>()
+        rename { gate.await(); null }
+        assertTrue(actionStatus(action)!!.text.startsWith("Working…"))
+        gate.complete(Unit)
+        assertNull(actionStatus(action))
+    }
 }

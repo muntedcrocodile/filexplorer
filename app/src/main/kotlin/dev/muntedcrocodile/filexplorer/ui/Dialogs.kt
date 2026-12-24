@@ -248,10 +248,32 @@ internal fun nameProblem(name: String): String? = try {
 internal fun DialogBody(content: @Composable ColumnScope.() -> Unit) =
     Column(Modifier.verticalScroll(rememberScrollState()), content = content)
 
+/** What a dialog has to say at the moment. */
+internal data class Status(val text: String, val color: Color)
+
+private fun problem(text: String) = Status(text, Fx.danger)
+private fun notice(text: String) = Status(text, Fx.muted)
+private fun warning(text: String) = Status(text, Fx.warn)
+
+/** One message at a time: the running action, then what is wrong with the input, then why the action failed. */
+internal fun actionStatus(action: DialogAction, inputProblem: String? = null): Status? = when {
+    action.running -> notice("Working… Closing this dialog does not stop it.")
+    else -> (inputProblem ?: action.error)?.let(::problem)
+}
+
+/**
+ * Always call this, with null while there is nothing to say. TalkBack announces a changed text, but
+ * probably not one that is added to the screen together with its live region.
+ */
 @Composable
-private fun DialogError(text: String, onRetry: (() -> Unit)? = null) {
-    Text(text, fontSize = 11.sp, color = Fx.danger, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-    if (onRetry != null) Box(Modifier.padding(vertical = 4.dp)) { BarButton("Retry", onClick = onRetry) }
+private fun DialogStatus(status: Status?) {
+    Text(status?.text.orEmpty(), fontSize = 11.sp, color = status?.color ?: Fx.muted,
+        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.then(if (status == null) Modifier.size(1.dp) else Modifier))
+}
+
+@Composable
+private fun RetryButton(onRetry: () -> Unit) {
+    Box(Modifier.padding(vertical = 4.dp)) { BarButton("Retry", onClick = onRetry) }
 }
 
 /** The keyboard's Done key confirms the dialog. While it cannot be confirmed, Done only hides the keyboard. */
@@ -259,12 +281,6 @@ private fun confirmOnDone(enabled: Boolean, confirm: () -> Unit) =
     KeyboardActions(onDone = { if (enabled) confirm() else defaultKeyboardAction(ImeAction.Done) })
 
 private val doneKey = KeyboardOptions(imeAction = ImeAction.Done)
-
-@Composable
-private fun ActionStatus(action: DialogAction) {
-    action.error?.let { DialogError(it) }
-    if (action.running) Text("Working… Closing this dialog does not stop it.", fontSize = 11.sp, color = Fx.muted)
-}
 
 /** Leaves the dialog. A running action is not cancelled, so the button must not say so. */
 @Composable
@@ -398,7 +414,7 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
         title = { Text(visibleName(e.name), fontSize = 14.sp) },
         text = {
             Column(Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState())) {
-                stale?.let { Text(it, color = Fx.warn, fontSize = 11.sp, modifier = Modifier.padding(bottom = 4.dp)) }
+                DialogStatus(stale?.let(::warning))
                 rows.forEach { (k, v) ->
                     Row(Modifier.padding(vertical = 1.dp).semantics(mergeDescendants = true) {}) {
                         Text(k, color = Fx.muted, fontSize = 10.sp, modifier = Modifier.weight(0.32f))
@@ -440,8 +456,7 @@ private fun CreateDialog(req: DialogRequest.Create, close: () -> Unit) {
                 }
                 OutlinedTextField(name, { name = it; action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Name") },
                     keyboardOptions = doneKey, keyboardActions = confirmOnDone(ready, ::confirm))
-                nameProblem(name)?.let { DialogError(it) }
-                ActionStatus(action)
+                DialogStatus(actionStatus(action, nameProblem(name)))
             }
         },
         confirmButton = {
@@ -469,8 +484,7 @@ private fun RenameDialog(req: DialogRequest.Rename, close: () -> Unit) {
             DialogBody {
                 OutlinedTextField(name, { name = it; action.edited() }, singleLine = true, readOnly = action.running, label = { Text("New name") },
                     keyboardOptions = doneKey, keyboardActions = confirmOnDone(ready, ::confirm))
-                nameProblem(name)?.let { DialogError(it) }
-                ActionStatus(action)
+                DialogStatus(actionStatus(action, nameProblem(name)))
             }
         },
         confirmButton = {
@@ -520,8 +534,9 @@ private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
                 Text("This cannot be undone: there is no trash." +
                     (if (mayExceedList) " Deleting a folder here can also remove hidden or newly added items that are not in this list." else "") +
                     " Symbolic links are removed, not followed.", fontSize = 12.sp)
-                error?.let { DialogError(it) { attempt++ } }
-                    ?: Text(plan?.let { "Checked ${it.getJSONArray("plan").length()} item(s)" } ?: "Checking items…", fontSize = 11.sp, color = Fx.muted)
+                DialogStatus(error?.let(::problem)
+                    ?: notice(plan?.let { "Checked ${it.getJSONArray("plan").length()} item(s)" } ?: "Checking items…"))
+                if (error != null) RetryButton { attempt++ }
                 LazyColumn(Modifier.heightIn(max = 240.dp)) {
                     items(paths) { Text("• " + visibleName(it), fontSize = 11.sp, color = Fx.muted) }
                 }
@@ -636,13 +651,14 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
                         Column { Text("Browse…", fontSize = 11.sp, color = Fx.accent); if (browsed) Text(dest.display, fontSize = 11.sp) }
                     }
                 }
-                when (check) {
-                    DestinationCheck.Choose -> Text("Choose a destination.", fontSize = 11.sp, color = Fx.muted)
-                    DestinationCheck.Unavailable -> DialogError("Remote location unavailable. Rebind the tab or bookmark before transferring.")
-                    DestinationCheck.Checking -> Text("Checking destination…", fontSize = 11.sp, color = Fx.muted)
-                    is DestinationCheck.Failed -> DialogError(check.reason) { attempt++ }
-                    is DestinationCheck.Ready -> {}
-                }
+                DialogStatus(when (check) {
+                    DestinationCheck.Choose -> notice("Choose a destination.")
+                    DestinationCheck.Unavailable -> problem("Remote location unavailable. Rebind the tab or bookmark before transferring.")
+                    DestinationCheck.Checking -> notice("Checking destination…")
+                    is DestinationCheck.Failed -> problem(check.reason)
+                    is DestinationCheck.Ready -> null
+                })
+                if (check is DestinationCheck.Failed) RetryButton { attempt++ }
                 CheckRow(if (check is DestinationCheck.Ready && !supportsTime) "This destination cannot preserve modification times"
                     else "Keep modification times where supported", keepTime && supportsTime, enabled = supportsTime) { keepTime = it }
                 CheckRow("Keep permissions where possible", keepMode) { keepMode = it }
@@ -701,22 +717,21 @@ private fun FolderPicker(req: DialogRequest, start: Location, onPick: (Location)
             Column {
                 // A long address must leave room for the folders at large font sizes.
                 Text(current.display, fontSize = 11.sp, color = Fx.accent, modifier = Modifier.heightIn(max = 96.dp).verticalScroll(rememberScrollState()))
-                LazyColumn(Modifier.heightIn(max = 380.dp)) {
+                // The status keeps its place below the list, so rows do not move under a finger.
+                LazyColumn(Modifier.weight(1f, fill = false).heightIn(max = 380.dp)) {
                     if (parent != null) item { PickerRow("../", Fx.accent) { current = parent } }
-                    when (val shown = state) {
-                        PickerState.Loading -> item { Text("Loading…", color = Fx.muted, fontSize = 11.sp) }
-                        is PickerState.Failed -> item { Column { DialogError(shown.reason) { attempt++ } } }
-                        is PickerState.Listed -> {
-                            shown.note?.let { item { Text(it, color = Fx.warn, fontSize = 11.sp) } }
-                            if (shown.folders.isEmpty()) item { Text("No folders here", color = Fx.muted, fontSize = 11.sp) }
-                            items(shown.folders) { e -> PickerRow(visibleName(e.name) + "/", Fx.fg) { current = e.location } }
-                        }
-                    }
+                    items((state as? PickerState.Listed)?.folders.orEmpty()) { e -> PickerRow(visibleName(e.name) + "/", Fx.fg) { current = e.location } }
                     item {
                         Text("To use another storage or connection, open it in a tab or bookmark it first.",
                             color = Fx.muted, fontSize = 10.sp, modifier = Modifier.padding(top = 6.dp))
                     }
                 }
+                DialogStatus(when (val shown = state) {
+                    PickerState.Loading -> notice("Loading…")
+                    is PickerState.Failed -> problem(shown.reason)
+                    is PickerState.Listed -> shown.note?.let(::warning) ?: if (shown.folders.isEmpty()) notice("No folders here") else null
+                })
+                if (state is PickerState.Failed) RetryButton { attempt++ }
             }
         },
         confirmButton = { TextButton({ onPick(folder) }, enabled = state is PickerState.Listed) { Text("Use this folder") } },
@@ -752,7 +767,7 @@ private fun ChmodDialog(req: DialogRequest.Chmod, close: () -> Unit) {
     AlertDialog(onDismissRequest = close, title = { Text("Permissions: ${Operations.describe(req.items.map { it.location })}", fontSize = 14.sp) },
         text = {
             DialogBody {
-                if (caps?.chmod == false) Text("This location does not support changing permissions. ${caps?.note ?: ""}", color = Fx.warn, fontSize = 11.sp)
+                DialogStatus(if (caps?.chmod == false) warning("This location does not support changing permissions. ${caps?.note ?: ""}") else null)
                 if (req.items.size > 1) Text("Starting from the mode of \"${visibleName(first.name)}\". All ${req.items.size} items get the mode below.",
                     fontSize = 11.sp, color = Fx.muted)
                 if (first.mode == null) Text("The present mode was not reported, so this starts from ${Format.octal(0x1a4)}.", fontSize = 11.sp, color = Fx.muted)
@@ -773,8 +788,8 @@ private fun ChmodDialog(req: DialogRequest.Chmod, close: () -> Unit) {
                 OutlinedTextField(text, { t -> text = t; octalMode(t)?.let { mode = it }; action.edited() }, singleLine = true, readOnly = action.running,
                     label = { Text("Octal") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
                 if (octalMode(text) != null) Text(Format.mode(first.type, mode), fontSize = 12.sp, color = Fx.accent)
-                else if (text.isNotEmpty()) DialogError("Enter an octal mode from 0000 to 7777.")
-                ActionStatus(action)
+                DialogStatus(actionStatus(action,
+                    if (text.isNotEmpty() && octalMode(text) == null) "Enter an octal mode from 0000 to 7777." else null))
             }
         },
         confirmButton = {
@@ -801,17 +816,17 @@ private fun ChownDialog(req: DialogRequest.Chown, close: () -> Unit) {
     AlertDialog(onDismissRequest = close, title = { Text("Owner and group", fontSize = 14.sp) },
         text = {
             DialogBody {
-                caps.let {
-                    if (it == null) Text("Checking what this location allows…", color = Fx.muted, fontSize = 11.sp)
-                    else if (!it.chown) Text("Changing ownership is not available here. ${it.note ?: ""}", color = Fx.warn, fontSize = 11.sp)
-                }
+                DialogStatus(when (caps?.chown) {
+                    null -> notice("Checking what this location allows…")
+                    false -> warning("Changing ownership is not available here. ${caps?.note ?: ""}")
+                    true -> null
+                })
                 if (req.items.size > 1) Text("Starting from the owner and group of \"${visibleName(first.name)}\". All ${req.items.size} items get the ids below.",
                     fontSize = 11.sp, color = Fx.muted)
                 Text("Numeric ids; leave blank to keep.", fontSize = 10.sp, color = Fx.muted)
                 OutlinedTextField(uid, { uid = it.filter(Char::isDigit); action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Owner uid") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
                 OutlinedTextField(gid, { gid = it.filter(Char::isDigit); action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Group gid") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-                if (!validId(uid) || !validId(gid)) DialogError("An id cannot be larger than ${Int.MAX_VALUE}.")
-                ActionStatus(action)
+                DialogStatus(actionStatus(action, if (validId(uid) && validId(gid)) null else "An id cannot be larger than ${Int.MAX_VALUE}."))
             }
         },
         confirmButton = {
@@ -831,7 +846,11 @@ private fun LinkDialog(req: DialogRequest.Link, close: () -> Unit) {
     val lookup = rememberParent(req.target.location)
     val dir = lookup?.location
     if (dir == null) {
-        AlertDialog(onDismissRequest = close, text = { Text(if (lookup == null) "Resolving parent folder…" else "Parent folder unavailable") },
+        AlertDialog(onDismissRequest = close,
+            text = {
+                Text(if (lookup == null) "Resolving parent folder…" else "Parent folder unavailable",
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            },
             confirmButton = { TextButton(close) { Text("Cancel") } })
         return
     }
@@ -844,12 +863,11 @@ private fun LinkDialog(req: DialogRequest.Link, close: () -> Unit) {
     AlertDialog(onDismissRequest = close, title = { Text(if (req.hard) "Create hard link" else "Create symbolic link", fontSize = 14.sp) },
         text = {
             DialogBody {
-                if (!supported) Text("This location cannot store ${if (req.hard) "hard" else "symbolic"} links. ${caps?.note ?: ""}", color = Fx.warn, fontSize = 11.sp)
+                DialogStatus(if (supported) null else warning("This location cannot store ${if (req.hard) "hard" else "symbolic"} links. ${caps?.note ?: ""}"))
                 Text("In ${dir.display}", fontSize = 10.sp, color = Fx.muted)
                 OutlinedTextField(name, { name = it; action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Link name") })
-                nameProblem(name)?.let { DialogError(it) }
                 if (!req.hard) OutlinedTextField(target, { target = it; action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Target (stored as typed)") })
-                ActionStatus(action)
+                DialogStatus(actionStatus(action, nameProblem(name)))
             }
         },
         confirmButton = {
@@ -953,7 +971,7 @@ fun ConflictHost() {
                     Text("Incoming: ${describe(q.incoming)}", fontSize = 11.sp)
                     Text(q.existing.location.display, fontSize = 10.sp, color = Fx.muted)
                     CheckRow("Do this for all conflicts in this job", all) { answerAll = if (it) q else null }
-                    if (merge && all) Text("Merge also replaces every file in this job that already exists.", fontSize = 11.sp, color = Fx.danger)
+                    DialogStatus(if (merge && all) problem("Merge also replaces every file in this job that already exists.") else null)
                 }
             }
         },
