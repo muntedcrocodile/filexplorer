@@ -233,7 +233,9 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
         if (path == "/") throw FsException(FsError.INVALID, "The server's root folder cannot be deleted")
         val a = sftp.lstat(path)
         if (a.type == FileMode.Type.DIRECTORY) {
-            if (sftp.ls(path).any { it.name != "." && it.name != ".." }) throw FsException(FsError.NOT_EMPTY, "Folder is not empty: $path")
+            var empty = true
+            sftp.ls(path, RemoteResourceSelector { empty = false; RemoteResourceSelector.Result.BREAK })
+            if (!empty) throw FsException(FsError.NOT_EMPTY, "Folder is not empty: $path")
             sftp.rmdir(path)
         } else {
             sftp.rm(path)
