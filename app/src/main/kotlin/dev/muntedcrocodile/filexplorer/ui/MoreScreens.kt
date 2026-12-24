@@ -6,24 +6,26 @@ import android.os.Environment
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -41,7 +43,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -77,8 +84,10 @@ import kotlinx.coroutines.withContext
 @Composable
 fun OverlayHeader(title: String, onClose: () -> Unit, actions: @Composable () -> Unit = {}) {
     Row(Modifier.fillMaxWidth().background(Fx.panel).padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text("✕", color = Fx.muted, fontSize = 16.sp, modifier = Modifier.clickable(onClick = onClose).padding(end = 10.dp))
-        Text(title, color = Fx.fg, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+        Box(Modifier.clickable(role = Role.Button, onClick = onClose).semantics { contentDescription = "Close" }.padding(end = 10.dp)) {
+            Text("✕", color = Fx.muted, fontSize = 16.sp, modifier = Modifier.clearAndSetSemantics {})
+        }
+        Text(title, color = Fx.fg, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f).semantics { heading() })
         actions()
     }
 }
@@ -162,6 +171,8 @@ internal class SearchSession(
         private set
     var running by mutableStateOf(false)
         private set
+    /** Whether [status] is worth reading out: how a search starts and ends, not its progress. */
+    val announced get() = !running || status == STARTED
     private var cutShort = 0
     /** Matches so far. Past [Search.MAX_MATCHES] they are counted, not listed. */
     private var found = 0
@@ -220,7 +231,7 @@ internal class SearchSession(
         root = q.root
         form = typed
         running = true
-        status = "Searching…"
+        status = STARTED
         job = scope.launch {
             try {
                 withRemoteCancellation {
@@ -266,6 +277,7 @@ internal class SearchSession(
     }
 
     companion object {
+        private const val STARTED = "Searching…"
         /** Enough to see what is wrong. The rest is only counted. */
         const val MAX_PROBLEMS = 100
     }
@@ -354,19 +366,23 @@ fun SearchScreen(route: Overlay.Search, onClose: () -> Unit) {
             else BarButton("Search", enabled = form.valid, onClick = ::start)
         }
         // Progress names long paths and must not push the results around. What ended the search is shown whole.
-        session.status?.let {
-            val places = session.problemCount > 0 && !session.running
-            Text(buildAnnotatedString {
-                append(it)
-                if (places) {
-                    append(" · ")
-                    withStyle(SpanStyle(color = Fx.accentText)) { append(unsearchedPlaces(session.problemCount)) }
-                }
-            }, color = if (session.failed) Fx.dangerText else Fx.muted, fontSize = 10.sp,
-                maxLines = if (session.running) 2 else Int.MAX_VALUE,
-                modifier = (if (places) Modifier.clickable(onClickLabel = "Show them", role = Role.Button) { showPlaces = true } else Modifier)
-                    .padding(horizontal = 8.dp))
+        // TalkBack reads out the start and the end, not each step. The text node is always there, because
+        // one that is added together with its text may not be read out. Before a search it takes no space.
+        val places = session.problemCount > 0 && !session.running
+        val shape = when {
+            session.status == null -> Modifier.height(0.dp).requiredSize(1.dp)
+            places -> Modifier.clickable(onClickLabel = "Show them", role = Role.Button) { showPlaces = true }.padding(horizontal = 8.dp)
+            else -> Modifier.padding(horizontal = 8.dp)
         }
+        Text(buildAnnotatedString {
+            append(session.status.orEmpty())
+            if (places) {
+                append(" · ")
+                withStyle(SpanStyle(color = Fx.accentText)) { append(unsearchedPlaces(session.problemCount)) }
+            }
+        }, color = if (session.failed) Fx.dangerText else Fx.muted, fontSize = 10.sp,
+            maxLines = if (session.running) 2 else Int.MAX_VALUE,
+            modifier = shape.semantics { if (session.announced) liveRegion = LiveRegionMode.Polite })
         if (showPlaces) UnsearchedPlaces(session) { showPlaces = false }
         if (session.running) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Fx.accent, trackColor = Fx.panel2)
         LazyColumn(Modifier.weight(1f)) {
@@ -375,13 +391,13 @@ fun SearchScreen(route: Overlay.Search, onClose: () -> Unit) {
                     Text("In ${root.display} (recursive; links and archives are not followed)", color = Fx.muted, fontSize = 10.sp)
                     OutlinedTextField(pattern, { pattern = it }, singleLine = true, label = { Text("Name") }, modifier = Modifier.fillMaxWidth(),
                         keyboardOptions = searchKey, keyboardActions = searchOnKey)
-                    FlowRow(verticalArrangement = Arrangement.Center) {
-                        MatchMode.entries.forEach { m -> Row(verticalAlignment = Alignment.CenterVertically) { RadioButton(mode == m, { mode = m }); Text(m.label, fontSize = 11.sp) } }
-                        Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(caseSensitive, { caseSensitive = it }); Text("Match case", fontSize = 11.sp) }
+                    FlowRow(Modifier.selectableGroup(), verticalArrangement = Arrangement.Center) {
+                        MatchMode.entries.forEach { m -> ChoiceRow(m.label, mode == m) { mode = m } }
+                        CheckRow("Match case", caseSensitive) { caseSensitive = it }
                     }
-                    FlowRow {
-                        TypeFilter.entries.forEach { t -> Row(verticalAlignment = Alignment.CenterVertically) { RadioButton(type == t, { type = t }); Text(t.label, fontSize = 11.sp) } }
-                        Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(hidden, { hidden = it }); Text("Include hidden", fontSize = 11.sp) }
+                    FlowRow(Modifier.selectableGroup()) {
+                        TypeFilter.entries.forEach { t -> ChoiceRow(t.label, type == t) { type = t } }
+                        CheckRow("Include hidden", hidden) { hidden = it }
                     }
                     Row {
                         SizeField("Min size", minSize, searchKey, searchOnKey, Modifier.weight(1f)) { minSize = it }

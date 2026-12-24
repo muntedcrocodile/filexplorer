@@ -141,6 +141,22 @@ class SearchSessionTest {
         }
     }
 
+    @Test fun onlyTheStartAndTheEndAreReadOut() = runBlocking {
+        Dispatchers.setMain(coroutineContext[kotlin.coroutines.ContinuationInterceptor] as kotlinx.coroutines.CoroutineDispatcher)
+        val session = SearchSession { flow { emit(SearchEvent.Progress(200, "/data", 0)); awaitCancellation() } }
+        try {
+            session.start(SearchQuery(Location.Local("/data"), "x"), ViewSettings())
+            assertTrue(session.announced)
+            withTimeout(5000) { while (session.status == "Searching…") delay(1) }
+            assertFalse(session.status, session.announced)
+            session.stop()
+            assertTrue(session.announced)
+        } finally {
+            session.close()
+            Dispatchers.resetMain()
+        }
+    }
+
     @Test fun placesThatCouldNotBeSearchedAreKeptWithTheirReason() {
         val problem = SearchEvent.Problem(Location.Local("/data/private"), "Not allowed.")
         ended(problem, SearchEvent.Finished(812, 4, 0)) {
