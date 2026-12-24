@@ -26,10 +26,13 @@ internal object Leftovers {
     val STORAGE = Lookup { dir, name ->
         try {
             val fs = FileSystems.of(dir)
-            fs.stat(fs.child(dir, name))
-            true
-        } catch (e: FsException) {
-            if (e.error == FsError.NOT_FOUND) false else null
+            try {
+                fs.stat(fs.child(dir, name))
+                true
+            } catch (e: FsException) {
+                // In a folder that was renamed or unmounted every name is "not found", but the files still exist.
+                if (e.error == FsError.NOT_FOUND && fs.stat(dir).isDirectory) false else null
+            }
         } catch (_: Exception) {
             null
         }
@@ -59,7 +62,9 @@ internal object Leftovers {
     private class Remains(
         val label: String, val dir: Location?, val name: String, val stage: String?, val backup: String?,
         /** Publication had started, so the final name and the backup may exist too. */
-        val publishing: Boolean, val replacing: Boolean, val restoring: Boolean,
+        val publishing: Boolean,
+        /** The final name may be this job's own incomplete copy. */
+        val partial: Boolean, val restoring: Boolean,
         /** Already has a FAILED result. Add only a name that is certainly still there. */
         val decided: Boolean = false,
     ) {
@@ -81,7 +86,7 @@ internal object Leftovers {
             val names = ArrayList<String>()
             // Without a backup, the final name of a replacement is either the restored original
             // or the complete new file. Without a stage, a new file is complete.
-            if (saved != false || (!replacing && staged != false && final != false)) names.add(name)
+            if (saved != false || (partial && staged != false && final != false)) names.add(name)
             if (staged != false) names.add("stage $stage")
             if (saved != false) names.add("backup $backup")
             if (names.isEmpty()) return null
@@ -111,6 +116,12 @@ internal object Leftovers {
         return names.joinToString("/")
     }
 
+    /**
+     * Without this receipt a file at the final name is someone else's, or a finished move. A
+     * document is created before the app can record it, so there the receipt may be missing.
+     */
+    private fun JSONObject.createdIn(dir: Location?) = has("created") || dir is Location.Document
+
     private fun transfer(state: JSONObject, index: Int): Remains? {
         val receipt = state.optJSONObject("item$index") ?: return null
         val phase = receipt.optString("phase")
@@ -124,7 +135,8 @@ internal object Leftovers {
         val dir = if (parent < 0) state.getJSONObject("destination").location("location")
             else state.optJSONObject("item$parent")?.optJSONObject("final")?.location("location")
         return Remains(label(plan, index), dir, receipt.getString("name"), receipt.string("stageName"),
-            receipt.string("backup").takeIf { publishing }, publishing, receipt.has("replace"), phase == "restoring",
+            receipt.string("backup").takeIf { publishing }, publishing,
+            partial = !receipt.has("replace") && receipt.createdIn(dir), restoring = phase == "restoring",
             decided = outcome != null)
     }
 
@@ -133,8 +145,10 @@ internal object Leftovers {
         val stage = pending.string("temp") ?: return null
         val name = pending.getString("name")
         val publishing = pending.has("sealed")
-        return Remains(name, pending.location("directory"), name, stage,
-            pending.string("backup").takeIf { publishing }, publishing, pending.string("backup") != null, restoring = false)
+        val dir = pending.location("directory")
+        val backup = pending.string("backup")
+        return Remains(name, dir, name, stage, backup.takeIf { publishing }, publishing,
+            partial = backup == null && pending.createdIn(dir), restoring = false)
     }
 
     private fun isolation(spec: JSONObject, state: JSONObject, lookup: Lookup): ItemResult? {
