@@ -1,0 +1,124 @@
+# Privacy
+
+FileXplorer has no accounts, telemetry, analytics, advertising or crash reporting, and it
+sends nothing to its developers. What it stores stays on your phone unless you send it
+somewhere.
+
+This page describes what the app stores, what it sends, and what it does not protect.
+
+## What the app stores
+
+Everything below is in the app's private storage, which Android keeps other apps out of.
+The app is excluded from Android's cloud backup and device-to-device transfer.
+
+| What | How long it is kept | How to clear it |
+|---|---|---|
+| **Connections:** name, address, user name, share or path, the server's accepted key fingerprint, and any certificate authority you add | Until you delete the connection | **Connections** → Delete |
+| **Saved passwords and keys** | Only if you tick **Remember**, until you delete the connection or change its server | Delete or edit the connection |
+| **Tabs, folder history, bookmarks and view presets**, including the addresses of files and servers | History: up to 50 steps back and forward per tab. The rest until you remove it. Up to three older copies may be kept if the file could not be read | Close the tab, or remove the bookmark or preset |
+| **Job records:** file names, addresses and results | Until you clear them | **Jobs** → Clear finished, or Remove on one job |
+| **Editor drafts:** the full text of unsaved work | Until you save or discard it | **Locations & access** → Recovery drafts |
+| **Editor save records:** details needed to recover an interrupted save | Until the save is settled | Clear the app's storage |
+| **Copies made for other apps** when you share or open a file that is not directly shareable | At least one hour, then removed at a later share or open. At most 512 MiB | **View** → Clear, after that hour |
+| **Thumbnails:** small pictures made from your files | Oldest removed first, at most 64 MiB | **View** → Clear |
+| **Copies of archives** from servers and document providers, made so they can be read | Oldest removed first, at most 4 GiB | **View** → Clear, beside archive copies |
+| **Shell home folder:** anything you or your commands put there, such as `.zshrc` | Until you delete it | Delete the files |
+| **Settings:** view, editor and terminal settings, and whether notifications were requested | Until you change them | Clear the app's storage |
+
+Deleting a connection also deletes its saved password or key and its thumbnails. Tabs,
+bookmarks and job records that mention the server stay until you remove them.
+
+**Clear storage** in Android's settings, or uninstalling the app, removes all of it.
+Files in shared storage and on servers stay where they are.
+
+### Passwords and keys
+
+Saved passwords and private keys are encrypted with AES-256-GCM. The encryption key is
+held in the Android Keystore and cannot be exported. The app does not ask for your
+fingerprint or screen lock before using it.
+
+If you do not tick **Remember**, the password or key is held in memory only, until the app
+stops. Archive passwords are never saved. Those used for browsing are forgotten after five
+minutes or when the tab closes, and those used by a job when the job ends.
+
+The rest of the list above, including connection details, drafts and job records, is not
+encrypted by the app. It relies on Android's own storage encryption.
+
+### Terminal
+
+Shell command history is held in memory and lost when the shell closes. The app does not
+record what appears in the terminal. Programs you run can write files of their own.
+
+## What the app sends, and to whom
+
+The app connects only to the SFTP, SMB and WebDAV servers you add. Such a server receives
+your sign-in details, your network address, and the file requests and contents needed for
+what you do. This includes:
+
+- **Thumbnails.** While you look at a server folder, the app reads the images, videos and
+  PDFs on screen, up to 25 MiB each, on any network. You cannot turn this off.
+- **Searching file contents on a server.** The app downloads up to 8 MiB of each
+  file it checks.
+- **Jobs.** Unfinished jobs may reconnect when the app starts again.
+
+Finding a server by name uses your phone's normal DNS service.
+
+How each connection is protected:
+
+- **SFTP and SSH** are always encrypted. The app shows you the server's key fingerprint the
+  first time, and refuses to connect if the key later changes.
+- **WebDAV** is always HTTPS, with certificates checked against the authorities your phone
+  trusts and any you add for that connection.
+- **SMB** is signed by default, and encrypted when the server supports it. If the server
+  does not, file contents travel unencrypted unless you tick **Require encryption**, which
+  refuses such servers.
+
+Three things reach the network outside those connections:
+
+- **The terminal.** Commands you run have the app's network access and go wherever you
+  send them.
+- **Document providers.** If you add a folder from a cloud storage app, that app does its
+  own networking under its own privacy policy. Looking at such a folder can make it
+  download files for thumbnails.
+- **One help link.** **Format reference**, beside the time format, opens a public website
+  in your browser.
+
+## What other apps can receive
+
+- When you share a file or open it in another app, that app gets temporary, read-only
+  access to that file and nothing else. It can keep its own copy.
+- Text you copy goes to Android's clipboard. Programs in the terminal, including those on
+  an SSH server, can write to the clipboard but cannot read it.
+- The job notification shows the job's title, which can include a file name. Android's
+  settings decide whether it appears on the lock screen.
+
+No other app can start file operations in FileXplorer or read its private storage.
+
+## Logs
+
+The app writes a few error messages to Android's system log. They hold the type of error,
+and sometimes a job's random identifier or a path inside the app's own storage. They hold
+no passwords, file contents or names of your files. The app does not send logs anywhere.
+
+## What is not protected
+
+- **A rooted or compromised phone.** Anything with root access can read the app's storage
+  and memory.
+- **An unlocked phone in someone else's hands.** The app has no lock of its own. Its
+  screens can appear in screenshots and in the recent apps list.
+- **Files in shared storage.** Any app with access to shared storage can read them. That
+  includes a file you copy there from a server or an encrypted archive.
+- **Passwords in memory.** They are in the app's memory while in use.
+- **Commands you run in the local terminal.** They run as the app, so they can read
+  everything the app can, including its private storage.
+- **Names inside an encrypted ZIP.** Only file contents are encrypted.
+
+## Permissions
+
+The [README](README.md#permissions) explains each permission and what stops working without
+it.
+
+## Questions
+
+TODO(owner): choose a contact for privacy questions. To report a security problem, see
+[SECURITY.md](SECURITY.md).
