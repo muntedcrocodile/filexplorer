@@ -8,6 +8,8 @@ import dev.muntedcrocodile.filexplorer.archive.CreateJob
 import dev.muntedcrocodile.filexplorer.archive.ExtractJob
 import dev.muntedcrocodile.filexplorer.archive.TestEnv
 import dev.muntedcrocodile.filexplorer.archive.loc
+import dev.muntedcrocodile.filexplorer.fs.DirectoryReadException
+import dev.muntedcrocodile.filexplorer.fs.DirectoryReader
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.ops.TransferJob
@@ -16,6 +18,8 @@ import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Listing
+import dev.muntedcrocodile.filexplorer.fs.listDirectory
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
@@ -297,6 +301,69 @@ class JobQueueTest {
             assertEquals(ItemOutcome.FAILED, result.results.last().outcome)
             assertEquals("edited", source.readText())
             assertEquals("before", dest.resolve("source").toFile().readText())
+        }
+    }
+
+    /** Local storage under [root] where reading [broken] fails after its first name, as on a failing card. */
+    private class FailingCard(root: java.nio.file.Path, private val broken: File) : TransferTestFs(root) {
+        override fun list(dir: Location): Listing {
+            val path = (dir as Location.Local).path
+            val names = File(path).list()!!.sorted().iterator()
+            val reader = object : DirectoryReader {
+                private var reads = 0
+                override fun next(): String? {
+                    if (path == broken.path && ++reads == 2) throw DirectoryReadException(5)
+                    return if (names.hasNext()) names.next() else null
+                }
+                override fun close() {}
+            }
+            return listDirectory(path, { reader }) { stat(child(dir, it)) }
+        }
+    }
+
+    private fun photos(root: File) = File(root, "card/photos").apply {
+        check(mkdirs())
+        for (name in listOf("1.jpg", "2.jpg", "3.jpg")) File(this, name).writeText(name)
+    }
+
+    private suspend fun JobQueue.end(id: String) =
+        jobs.first { list -> list.any { it.id == id && it.status.finished } }.single { it.id == id }
+
+    @Test fun copyOfAFolderThatCannotBeReadDoesNotComplete() = runBlocking {
+        withTimeout(30000) {
+            val root = temp.newFolder()
+            val photos = photos(root)
+            val dest = File(root, "dest").apply { check(mkdir()) }
+            FileSystems.register(FailingCard(root.toPath(), photos))
+            val spec = JSONObject().put("move", false).put("dest", dest.toPath().loc().toJson())
+                .put("sources", JSONArray().put(photos.parentFile!!.toPath().loc().toJson()))
+            val q = queue(TransferJob)
+            val id = q.submit(TransferJob.kind, "Copy", spec)
+            starts.receive().promoted()
+            val end = q.end(id)
+            assertEquals(JobStatus.FAILED, end.status)
+            assertEquals("Cannot read directory ${photos.path}", end.error)
+        }
+    }
+
+    @Test fun archiveOfAFolderThatCannotBeReadDoesNotComplete() = runBlocking {
+        withTimeout(30000) {
+            val out = TestEnv.init()
+            try {
+                val root = temp.newFolder()
+                val photos = photos(root)
+                FileSystems.register(FailingCard(root.toPath(), photos))
+                val spec = CreateJob.spec(listOf(photos.parentFile!!.toPath().loc()), out.loc(), "card.zip", ArchiveFormat.ZIP, null)
+                val q = queue(CreateJob)
+                val id = q.submit(CreateJob.kind, "Create ZIP", spec)
+                starts.receive().promoted()
+                val end = q.end(id)
+                assertEquals(JobStatus.FAILED, end.status)
+                assertEquals("Cannot read directory ${photos.path}", end.error)
+                assertFalse(out.resolve("card.zip").toFile().exists())
+            } finally {
+                out.toFile().deleteRecursively()
+            }
         }
     }
 
