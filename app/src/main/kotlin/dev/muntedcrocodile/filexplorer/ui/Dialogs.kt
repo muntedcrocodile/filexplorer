@@ -692,8 +692,7 @@ fun FolderPicker(start: Location, onPick: (Location) -> Unit, onCancel: () -> Un
 
 @Composable
 private fun PickerRow(label: String, color: Color, onClick: () -> Unit) {
-    Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button, onClick = onClick).padding(6.dp),
-        contentAlignment = Alignment.CenterStart) { Text(label, color = color, fontSize = 12.sp) }
+    Box(Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick).padding(6.dp)) { Text(label, color = color, fontSize = 12.sp) }
 }
 
 /** One permission bit: a short [label] to see and the full meaning to hear. */
