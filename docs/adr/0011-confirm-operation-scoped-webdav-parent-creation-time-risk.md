@@ -1,4 +1,13 @@
+---
+status: superseded by ADR-0012
+---
+
 # Confirm operation-scoped WebDAV parent creation-time risk
+
+> **Superseded by [ADR-0012](0012-rebuild-the-application-layer.md).** The rebuild
+> removed this separate mode on 2026-11-14, and the owner accepted ADR-0012 on
+> 2026-12-21 (issue #1 record). The specification no longer requires this mode. The
+> original decision below records the limits of the user's consent.
 
 Some WebDAV servers report a collection creation time derived from filesystem ctime,
 which can change when an acknowledged child is created; without stable parent identity,

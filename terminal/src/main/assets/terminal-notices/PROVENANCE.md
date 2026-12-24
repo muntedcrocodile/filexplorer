@@ -23,14 +23,30 @@ https://github.com/termux/termux-app/tree/6e2689f55295fa444be8ac8592c527c2c5ef32
   `b29897e5a1b403a0e36f7fc991614981cbc42475` (2020-07-14). Retain its attribution
   and bundled MIT/Markus Kuhn permission notices.
 
-Packaged notices are in `src/main/assets/terminal-notices`: the exact upstream
-license declaration, Apache-2.0 text and wcwidth notices. Source headers and
-attributions are retained. Coroutines is pinned to 1.10.2 (Apache-2.0); Kotlin
-stdlib is pinned to 2.4.21 (Apache-2.0). JUnit 4.13.2 is test-only (EPL-1.0).
-No system mksh source/binary is redistributed. ADR0007 selects source-built
-packaged zsh5.9.2 with native7 integration. The shell-runtime target supplies its
-selected source/notices, pinned static ncurses and the original Apache2 minimal
-filexplorer-candidate entry; all historical65 entries remain excluded, not cleared.
-The production owner executes only its verified installer-managed nativeLibraryDir
-path. The old system-shell JNI spawn entry refuses; there is no unrelated fallback.
-Minimal TERM is not full TUI/SSH compatibility acceptance.
+The verbatim upstream declaration in `terminal-notices/termux-LICENSE.txt`
+uses paths relative to the Termux repository at the revision above. The same
+asset directory contains `Apache-2.0.txt` and `wcwidth-LICENSE.txt`.
+
+## Packaged shell
+
+`shell-runtime/tools/build_zsh.py` builds unmodified zsh 5.9.2 for Android.
+The arm64 release includes static modules zsh/main, zsh/zle, zsh/zleparameter,
+zsh/parameter, zsh/system, zsh/complete, zsh/compctl, zsh/datetime, zsh/stat
+and zsh/files.
+The executable links the wide-character terminfo library from ncurses 6.6
+statically. The APK includes the upstream licences and source archive URLs,
+checksums and module list under `filexplorer-shell/notices/`. Additional
+source file notices are in `notices/zsh-source-notices.txt`.
+
+The single xterm-256color entry is original data from
+`shell-runtime/terminfo/filexplorer-xterm-256color.terminfo`
+(Copyright 2026 FileXplorer contributors, Apache-2.0). The source and compiled
+hashes are in `shell-runtime/terminfo/selection.json`. The same entry supplies
+the packaged terminfo file and the compiled fallback. The name supports
+lookup interoperability. It implies neither use of the historical entry
+nor full xterm compatibility.
+
+FileXplorer starts the installer-extracted `libfilexplorer_zsh.so` on a PTY.
+The PTY code closes unwanted inherited descriptors individually before exec.
+The app supplies `filexplorer-terminal/zshrc` as `.zshrc` for directory sync
+over two pipes using standard chpwd, precmd and zle -F hooks.

@@ -1,0 +1,366 @@
+Additional notices from the zsh 5.9.2 source files (paths relative to Src/).
+
+Modules/datetime.c
+Copyright (c) 2002 Peter Stephenson, Clint Adams
+All rights reserved.
+
+Permission is hereby granted, without written agreement and without
+license or royalty fees, to use, copy, modify, and distribute this
+software and to distribute modified versions of this software for any
+purpose, provided that the above copyright notice and the following
+two paragraphs appear in all copies of this software.
+
+In no event shall Peter Stephenson, Clint Adams or the Zsh Development Group
+be liable to any party for direct, indirect, special, incidental, or
+consequential damages arising out of the use of this software and its
+documentation, even if Peter Stephenson, Clint Adams and the Zsh
+Development Group have been advised of the possibility of such damage.
+
+Peter Stephenson, Clint Adams and the Zsh Development Group specifically
+disclaim any warranties, including, but not limited to, the implied
+warranties of merchantability and fitness for a particular purpose.
+The software provided hereunder is on an "as is" basis, and Peter
+Stephenson, Clint Adams and the Zsh Development Group have no obligation
+to provide maintenance, support, updates, enhancements, or modifications.
+
+Modules/files.c
+Copyright (c) 1996-1997 Andrew Main
+All rights reserved.
+
+Permission is hereby granted, without written agreement and without
+license or royalty fees, to use, copy, modify, and distribute this
+software and to distribute modified versions of this software for any
+purpose, provided that the above copyright notice and the following
+two paragraphs appear in all copies of this software.
+
+In no event shall Andrew Main or the Zsh Development Group be liable
+to any party for direct, indirect, special, incidental, or consequential
+damages arising out of the use of this software and its documentation,
+even if Andrew Main and the Zsh Development Group have been advised of
+the possibility of such damage.
+
+Andrew Main and the Zsh Development Group specifically disclaim any
+warranties, including, but not limited to, the implied warranties of
+merchantability and fitness for a particular purpose.  The software
+provided hereunder is on an "as is" basis, and Andrew Main and the
+Zsh Development Group have no obligation to provide maintenance,
+support, updates, enhancements, or modifications.
+
+Modules/parameter.c, Zle/compcore.c, Zle/complete.c, Zle/compmatch.c, Zle/compresult.c, Zle/zleparameter.c
+Copyright (c) 1999 Sven Wischnowsky
+All rights reserved.
+
+Permission is hereby granted, without written agreement and without
+license or royalty fees, to use, copy, modify, and distribute this
+software and to distribute modified versions of this software for any
+purpose, provided that the above copyright notice and the following
+two paragraphs appear in all copies of this software.
+
+In no event shall Sven Wischnowsky or the Zsh Development Group be liable
+to any party for direct, indirect, special, incidental, or consequential
+damages arising out of the use of this software and its documentation,
+even if Sven Wischnowsky and the Zsh Development Group have been advised of
+the possibility of such damage.
+
+Sven Wischnowsky and the Zsh Development Group specifically disclaim any
+warranties, including, but not limited to, the implied warranties of
+merchantability and fitness for a particular purpose.  The software
+provided hereunder is on an "as is" basis, and Sven Wischnowsky and the
+Zsh Development Group have no obligation to provide maintenance,
+support, updates, enhancements, or modifications.
+
+Modules/stat.c
+Copyright (c) 1996-1997 Peter Stephenson
+All rights reserved.
+
+Permission is hereby granted, without written agreement and without
+license or royalty fees, to use, copy, modify, and distribute this
+software and to distribute modified versions of this software for any
+purpose, provided that the above copyright notice and the following
+two paragraphs appear in all copies of this software.
+
+In no event shall Peter Stephenson or the Zsh Development Group be liable
+to any party for direct, indirect, special, incidental, or consequential
+damages arising out of the use of this software and its documentation,
+even if Peter Stephenson and the Zsh Development Group have been advised of
+the possibility of such damage.
+
+Peter Stephenson and the Zsh Development Group specifically disclaim any
+warranties, including, but not limited to, the implied warranties of
+merchantability and fitness for a particular purpose.  The software
+provided hereunder is on an "as is" basis, and Peter Stephenson and the
+Zsh Development Group have no obligation to provide maintenance,
+support, updates, enhancements, or modifications.
+
+Modules/system.c
+Copyright (c) 1998-2003 Peter Stephenson
+All rights reserved.
+
+Permission is hereby granted, without written agreement and without
+license or royalty fees, to use, copy, modify, and distribute this
+software and to distribute modified versions of this software for any
+purpose, provided that the above copyright notice and the following
+two paragraphs appear in all copies of this software.
+
+In no event shall Peter Stephenson or the Zsh Development
+Group be liable to any party for direct, indirect, special, incidental,
+or consequential damages arising out of the use of this software and
+its documentation, even if Peter Stephenson, and the Zsh
+Development Group have been advised of the possibility of such damage.
+
+Peter Stephenson and the Zsh Development Group specifically
+disclaim any warranties, including, but not limited to, the implied
+warranties of merchantability and fitness for a particular purpose.  The
+software provided hereunder is on an "as is" basis, and Peter Stephenson
+and the Zsh Development Group have no obligation to provide maintenance,
+support, updates, enhancements, or modifications.
+
+Zle/comp.h, Zle/compctl.c, Zle/compctl.h, Zle/zle.h, Zle/zle_bindings.c, Zle/zle_hist.c, Zle/zle_keymap.c, Zle/zle_main.c, Zle/zle_misc.c, Zle/zle_move.c, Zle/zle_params.c, Zle/zle_refresh.c, Zle/zle_thingy.c, Zle/zle_tricky.c, Zle/zle_utils.c, Zle/zle_vi.c, Zle/zle_word.c, builtin.c, compat.c, cond.c, exec.c, glob.c, hashnameddir.c, hashtable.c, hashtable.h, hist.c, init.c, input.c, jobs.c, lex.c, linklist.c, loop.c, main.c, math.c, mem.c, options.c, params.c, parse.c, prompt.c, prototypes.h, signals.c, signals.h, subst.c, text.c, utils.c, zsh.h, zsh_system.h, ztype.h
+Copyright (c) 1992-1997 Paul Falstad
+All rights reserved.
+
+Permission is hereby granted, without written agreement and without
+license or royalty fees, to use, copy, modify, and distribute this
+software and to distribute modified versions of this software for any
+purpose, provided that the above copyright notice and the following
+two paragraphs appear in all copies of this software.
+
+In no event shall Paul Falstad or the Zsh Development Group be liable
+to any party for direct, indirect, special, incidental, or consequential
+damages arising out of the use of this software and its documentation,
+even if Paul Falstad and the Zsh Development Group have been advised of
+the possibility of such damage.
+
+Paul Falstad and the Zsh Development Group specifically disclaim any
+warranties, including, but not limited to, the implied warranties of
+merchantability and fitness for a particular purpose.  The software
+provided hereunder is on an "as is" basis, and Paul Falstad and the
+Zsh Development Group have no obligation to provide maintenance,
+support, updates, enhancements, or modifications.
+
+Zle/textobjects.c
+Copyright (c) 2014 Oliver Kiddle
+All rights reserved.
+
+Permission is hereby granted, without written agreement and without
+license or royalty fees, to use, copy, modify, and distribute this
+software and to distribute modified versions of this software for any
+purpose, provided that the above copyright notice and the following
+two paragraphs appear in all copies of this software.
+
+In no event shall Oliver Kiddle or the Zsh Development Group be liable
+to any party for direct, indirect, special, incidental, or consequential
+damages arising out of the use of this software and its documentation,
+even if Oliver Kiddle and the Zsh Development Group have been advised of
+the possibility of such damage.
+
+Oliver Kiddle and the Zsh Development Group specifically disclaim any
+warranties, including, but not limited to, the implied warranties of
+merchantability and fitness for a particular purpose.  The software
+provided hereunder is on an "as is" basis, and Oliver Kiddle and the
+Zsh Development Group have no obligation to provide maintenance,
+support, updates, enhancements, or modifications.
+
+compat.c
+Copyright (c) 1990, 1993
+	The Regents of the University of California.  All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Neither the name of the University nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+context.c
+Copyright (c) 2015 Peter Stephenson
+All rights reserved.
+
+Permission is hereby granted, without written agreement and without
+license or royalty fees, to use, copy, modify, and distribute this
+software and to distribute modified versions of this software for any
+purpose, provided that the above copyright notice and the following
+two paragraphs appear in all copies of this software.
+
+In no event shall Peter Stephenson or the Zsh Development Group be liable
+to any party for direct, indirect, special, incidental, or consequential
+damages arising out of the use of this software and its documentation,
+even if Peter Stephenson and the Zsh Development Group have been advised of
+the possibility of such damage.
+
+Peter Stephenson and the Zsh Development Group specifically disclaim any
+warranties, including, but not limited to, the implied warranties of
+merchantability and fitness for a particular purpose.  The software
+provided hereunder is on an "as is" basis, and Peter Stephenson and the
+Zsh Development Group have no obligation to provide maintenance,
+support, updates, enhancements, or modifications.
+
+module.c
+Copyright (c) 1996-1997 Zoltán Hidvégi
+All rights reserved.
+
+Permission is hereby granted, without written agreement and without
+license or royalty fees, to use, copy, modify, and distribute this
+software and to distribute modified versions of this software for any
+purpose, provided that the above copyright notice and the following
+two paragraphs appear in all copies of this software.
+
+In no event shall Zoltán Hidvégi or the Zsh Development Group be liable
+to any party for direct, indirect, special, incidental, or consequential
+damages arising out of the use of this software and its documentation,
+even if Zoltán Hidvégi and the Zsh Development Group have been advised of
+the possibility of such damage.
+
+Zoltán Hidvégi and the Zsh Development Group specifically disclaim any
+warranties, including, but not limited to, the implied warranties of
+merchantability and fitness for a particular purpose.  The software
+provided hereunder is on an "as is" basis, and Zoltán Hidvégi and the
+Zsh Development Group have no obligation to provide maintenance,
+support, updates, enhancements, or modifications.
+
+openssh_bsd_setres_id.c
+Copyright (c) 2012 Darren Tucker (dtucker at zip com au).
+
+Permission to use, copy, modify, and distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+openssh_bsd_setres_id.c
+Copyright (c) 2019 Daniel Shahaf
+All rights reserved.
+
+Permission is hereby granted, without written agreement and without
+license or royalty fees, to use, copy, modify, and distribute this
+software and to distribute modified versions of this software for any
+purpose, provided that the above copyright notice and the following
+two paragraphs appear in all copies of this software.
+
+In no event shall Daniel Shahaf or the Zsh Development Group be liable
+to any party for direct, indirect, special, incidental, or consequential
+damages arising out of the use of this software and its documentation,
+even if Daniel Shahaf and the Zsh Development Group have been advised of
+the possibility of such damage.
+
+Daniel Shahaf and the Zsh Development Group specifically disclaim any
+warranties, including, but not limited to, the implied warranties of
+merchantability and fitness for a particular purpose.  The software
+provided hereunder is on an "as is" basis, and Daniel Shahaf and the
+Zsh Development Group have no obligation to provide maintenance,
+support, updates, enhancements, or modifications.
+
+pattern.c
+Copyright (c) 1999 Peter Stephenson
+All rights reserved.
+
+Permission is hereby granted, without written agreement and without
+license or royalty fees, to use, copy, modify, and distribute this
+software and to distribute modified versions of this software for any
+purpose, provided that the above copyright notice and the following
+two paragraphs appear in all copies of this software.
+
+In no event shall Peter Stephenson or the Zsh Development Group be liable
+to any party for direct, indirect, special, incidental, or consequential
+damages arising out of the use of this software and its documentation,
+even if Peter Stephenson and the Zsh Development Group have been advised of
+the possibility of such damage.
+
+Peter Stephenson and the Zsh Development Group specifically disclaim any
+warranties, including, but not limited to, the implied warranties of
+merchantability and fitness for a particular purpose.  The software
+provided hereunder is on an "as is" basis, and Peter Stephenson and the
+Zsh Development Group have no obligation to provide maintenance,
+support, updates, enhancements, or modifications.
+
+Pattern matching code derived from the regexp library by Henry
+Spencer, which has the following copyright.
+
+	Copyright (c) 1986 by University of Toronto.
+	Written by Henry Spencer.  Not derived from licensed software.
+
+	Permission is granted to anyone to use this software for any
+	purpose on any computer system, and to redistribute it freely,
+	subject to the following restrictions:
+
+	1. The author is not responsible for the consequences of use of
+		this software, no matter how awful, even if they arise
+		from defects in it.
+
+	2. The origin of this software must not be misrepresented, either
+		by explicit claim or by omission.
+
+	3. Altered versions must be plainly marked as such, and must not
+		be misrepresented as being the original software.
+
+Eagle-eyed readers will notice this is an altered version.  Incredibly
+sharp-eyed readers might even find bits that weren't altered.
+
+sort.c
+Copyright (c) 1992-2007 Paul Falstad
+All rights reserved.
+
+Permission is hereby granted, without written agreement and without
+license or royalty fees, to use, copy, modify, and distribute this
+software and to distribute modified versions of this software for any
+purpose, provided that the above copyright notice and the following
+two paragraphs appear in all copies of this software.
+
+In no event shall Paul Falstad or the Zsh Development Group be liable
+to any party for direct, indirect, special, incidental, or consequential
+damages arising out of the use of this software and its documentation,
+even if Paul Falstad and the Zsh Development Group have been advised of
+the possibility of such damage.
+
+Paul Falstad and the Zsh Development Group specifically disclaim any
+warranties, including, but not limited to, the implied warranties of
+merchantability and fitness for a particular purpose.  The software
+provided hereunder is on an "as is" basis, and Paul Falstad and the
+Zsh Development Group have no obligation to provide maintenance,
+support, updates, enhancements, or modifications.
+
+string.c
+Copyright (c) 2000 Peter Stephenson
+All rights reserved.
+
+Permission is hereby granted, without written agreement and without
+license or royalty fees, to use, copy, modify, and distribute this
+software and to distribute modified versions of this software for any
+purpose, provided that the above copyright notice and the following
+two paragraphs appear in all copies of this software.
+
+In no event shall Peter Stephenson or the Zsh Development Group be liable
+to any party for direct, indirect, special, incidental, or consequential
+damages arising out of the use of this software and its documentation,
+even if Peter Stephenson and the Zsh Development Group have been advised of
+the possibility of such damage.
+
+Peter Stephenson and the Zsh Development Group specifically disclaim any
+warranties, including, but not limited to, the implied warranties of
+merchantability and fitness for a particular purpose.  The software
+provided hereunder is on an "as is" basis, and Peter Stephenson and the
+Zsh Development Group have no obligation to provide maintenance,
+support, updates, enhancements, or modifications.
