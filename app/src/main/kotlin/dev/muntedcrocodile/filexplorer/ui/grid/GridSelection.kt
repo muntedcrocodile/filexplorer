@@ -4,6 +4,9 @@ package dev.muntedcrocodile.filexplorer.ui.grid
 import kotlin.math.max
 import kotlin.math.min
 
+/** Where the grid placed its item [index] (headers included), in px. */
+data class TileBounds(val index: Int, val left: Int, val top: Int, val width: Int, val height: Int)
+
 /** Pure maths for grid drag-extend selection and edge autoscroll (spec #15, GV-3). */
 object GridSelection {
     /** Contiguous entry-index range covered by a drag from [anchor] to [current], in either direction. */
@@ -21,6 +24,22 @@ object GridSelection {
         for (i in range) out.add(keyAt(i))
         return out
     }
+
+    /**
+     * Entry index of the item containing ([x], [y]), or null for gaps, headers and empty space.
+     * Header items precede entries, so entry index = item index - ([itemCount] - [entryCount]).
+     */
+    fun entryAt(x: Float, y: Float, itemCount: Int, entryCount: Int, visible: Sequence<TileBounds>): Int? {
+        val headers = itemCount - entryCount
+        val hit = visible.firstOrNull {
+            it.index >= headers && x >= it.left && x < it.left + it.width && y >= it.top && y < it.top + it.height
+        }
+        return hit?.let { it.index - headers }
+    }
+
+    /** [pointerY] moved to the nearest pixel row inside a viewport of [viewportHeight] px. */
+    fun clampToViewport(pointerY: Float, viewportHeight: Float): Float =
+        pointerY.coerceIn(0f, max(0f, viewportHeight - 1f))
 
     /**
      * Autoscroll velocity in px per second for a pointer at [pointerY] in a viewport of
