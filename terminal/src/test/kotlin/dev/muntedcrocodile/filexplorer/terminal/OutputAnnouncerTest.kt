@@ -68,7 +68,7 @@ class OutputAnnouncerTest {
         assertEquals("git push origin", t.heardAfter(UP, "git push origin"))
         assertEquals("pull", t.heardAfter(UP, "\r$ git pull origin\u001b[K"))
         assertEquals("ls", t.heardAfter(UP, "\r$ ls\u001b[K"))
-        assertEquals("ls deleted", t.heardAfter("\u001b[B", "\r$ \u001b[K"))
+        assertEquals("deleted ls", t.heardAfter("\u001b[B", "\r$ \u001b[K"))
         assertEquals("make", t.heardAfter(UP, "make"))
         assertEquals("ok\n$", t.heardAfter("\r", "\r\nok\r\n$ "))
     }
@@ -116,7 +116,7 @@ class OutputAnnouncerTest {
         val t = Terminal()
         t.heard("$ ")
         assertNull(t.heardAfter("lx", "lx"))
-        assertEquals("x deleted", t.heardAfter("\u007f", "\b \b"))
+        assertEquals("deleted x", t.heardAfter("\u007f", "\b \b"))
         assertNull(t.heardAfter("s", "s"))
         assertEquals("ls\nfile\n$", t.heardAfter("\r", "\r\nfile\r\n$ "))
     }
@@ -238,6 +238,16 @@ class OutputAnnouncerTest {
         assertNull(t.heard("\u001b[2J\u001b[H" + (1..20).joinToString("\r\n")))
         assertEquals("$", t.heard("\u001b[?1049l$ "))
         assertEquals("ls\nfile\n$", t.heard("ls\r\nfile\r\n$ "))
+    }
+
+    @Test fun keysForAFullScreenProgramAreNotTakenForLaterTyping() {
+        val t = Terminal()
+        t.heard("$ ")
+        t.heardAfter("vi", "vi\r\n\u001b[?1049h\u001b[H")
+        assertNull(t.heardAfter("ihello", "hello"))
+        assertEquals("$", t.heard("\u001b[?1049l$ "))
+        assertEquals("ls", t.heardAfter(UP, "ls"))
+        assertNull(t.heardAfter("x", "x"))
     }
 
     @Test fun startingInsideAFullScreenProgramStillFindsThePrompt() {

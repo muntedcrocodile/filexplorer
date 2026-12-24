@@ -51,8 +51,6 @@ internal class OutputAnnouncer {
         skipped = 0
         redrawn = false
         edits = 0
-        typed = 0
-        keyed = false
         skipToNow(emulator)
     }
 
@@ -63,6 +61,8 @@ internal class OutputAnnouncer {
             return
         }
         val cursor = emulator.cursorLine()
+        typed = 0
+        keyed = false
         remember(emulator, cursor.row, cursor.text)
     }
 
@@ -97,7 +97,7 @@ internal class OutputAnnouncer {
         if (fullScreen) {
             // Back from a full-screen program, whose scrolling makes the row count useless.
             say(cursor.text)
-            remember(emulator, cursor.row, cursor.text)
+            leaveLine(emulator, cursor)
             return
         }
         val before = cursorRow - scrolled
@@ -144,7 +144,7 @@ internal class OutputAnnouncer {
         val added = solid(change.added)
         when {
             added == 0 -> {
-                if (change.removed.isNotBlank()) say("${change.removed.trim()} deleted")
+                if (change.removed.isNotBlank()) say("deleted ${change.removed.trim()}")
                 heard = heard.commonPrefixWith(text)
                 typed = 0
             }
