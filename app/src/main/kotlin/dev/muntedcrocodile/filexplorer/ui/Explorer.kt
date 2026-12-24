@@ -73,6 +73,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.muntedcrocodile.filexplorer.fs.DocumentFileSystem
@@ -358,8 +359,9 @@ private fun PathBar(tabId: String, location: Location, bookmarked: Boolean, canB
     var menu by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().background(Fx.panel).padding(horizontal = 6.dp, vertical = 3.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(kindLabel(location).uppercase(), color = Fx.muted, fontSize = 9.sp, letterSpacing = 0.6.sp)
-            Spacer(Modifier.weight(1f))
+            // The label gives way at large font sizes, never the buttons.
+            Text(kindLabel(location).uppercase(), color = Fx.muted, fontSize = 9.sp, letterSpacing = 0.6.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
             ToolIcon(Icons.AutoMirrored.Filled.ArrowBack, "Back", enabled = canBack) { Workspace.back(tabId) }
             ToolIcon(Icons.AutoMirrored.Filled.ArrowForward, "Forward", enabled = canForward) { Workspace.forward(tabId) }
             ToolIcon(Icons.Default.Refresh, "Refresh") {
@@ -558,38 +560,44 @@ private fun EntryRow(tabId: String, e: Entry, s: ViewSettings, selected: Boolean
     Box(Modifier.fillMaxWidth().padding(start = 30.dp).size(width = 1.dp, height = 0.5.dp).background(Fx.rowLine))
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SelectionBar(tabId: String, items: List<Entry>, dir: Location, containerParent: Location?, selectAll: () -> Unit) {
     val context = LocalContext.current
     var more by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth().background(Fx.panel2).padding(horizontal = 6.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text("${items.size} selected", color = Fx.fg, fontSize = 11.sp, modifier = Modifier.weight(1f))
-        if (dir is Location.Archive) {
-            BarButton("Extract…") {
-                AppState.dialog = DialogRequest.Extract(Location.Archive(dir.container, ""), containerParent ?: Workspace.home,
-                    items.map { (it.location as Location.Archive).path }, tabId)
-                AppState.clearSelection(tabId)
+        // At a larger font the count keeps its line and the buttons wrap. At the normal size nothing moves.
+        val large = LocalDensity.current.fontScale > 1f
+        Text("${items.size} selected", color = Fx.fg, fontSize = 11.sp, softWrap = !large, maxLines = if (large) 1 else Int.MAX_VALUE,
+            modifier = if (large) Modifier else Modifier.weight(1f))
+        FlowRow(if (large) Modifier.weight(1f) else Modifier, horizontalArrangement = Arrangement.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            if (dir is Location.Archive) {
+                BarButton("Extract…") {
+                    AppState.dialog = DialogRequest.Extract(Location.Archive(dir.container, ""), containerParent ?: Workspace.home,
+                        items.map { (it.location as Location.Archive).path }, tabId)
+                    AppState.clearSelection(tabId)
+                }
+                BarButton("Copy") { AppState.dialog = DialogRequest.Transfer(items, false, tabId) }
+            } else {
+                BarButton("Copy") { AppState.dialog = DialogRequest.Transfer(items, false, tabId) }
+                BarButton("Move") { AppState.dialog = DialogRequest.Transfer(items, true, tabId) }
+                BarButton("Delete", Fx.danger) { AppState.dialog = DialogRequest.Delete(items, tabId) }
             }
-            BarButton("Copy") { AppState.dialog = DialogRequest.Transfer(items, false, tabId) }
-        } else {
-            BarButton("Copy") { AppState.dialog = DialogRequest.Transfer(items, false, tabId) }
-            BarButton("Move") { AppState.dialog = DialogRequest.Transfer(items, true, tabId) }
-            BarButton("Delete", Fx.danger) { AppState.dialog = DialogRequest.Delete(items, tabId) }
-        }
-        Box {
-            BarButton("More") { more = true }
-            DropdownMenu(more, onDismissRequest = { more = false }) {
-                fun item(label: String, action: () -> Unit) = @Composable { DropdownMenuItem(text = { Text(label) }, onClick = { more = false; action() }) }
-                if (items.size == 1) item("Rename") { AppState.dialog = DialogRequest.Rename(items[0], tabId) }()
-                item("SHA-256") { startFileJob("Checksum job") { dev.muntedcrocodile.filexplorer.ops.Operations.checksum(items.map { it.location }, "SHA-256") } }()
-                item("SHA-512") { startFileJob("Checksum job") { dev.muntedcrocodile.filexplorer.ops.Operations.checksum(items.map { it.location }, "SHA-512") } }()
-                item("Permissions (chmod)…") { AppState.dialog = DialogRequest.Chmod(items, tabId) }()
-                item("Owner (chown)…") { AppState.dialog = DialogRequest.Chown(items, tabId) }()
-                if (items.size == 1) item("Create symbolic link to this…") { AppState.dialog = DialogRequest.Link(items[0], false, tabId) }()
-                if (items.size == 1 && !items[0].isDirectory) item("Create hard link to this…") { AppState.dialog = DialogRequest.Link(items[0], true, tabId) }()
-                item("Compress…") { AppState.dialog = DialogRequest.Compress(items, dir, tabId); AppState.clearSelection(tabId) }()
-                item("Share…") { Integration.share(context, items, tabId) }()
-                item("Select all", selectAll)()
+            Box {
+                BarButton("More") { more = true }
+                DropdownMenu(more, onDismissRequest = { more = false }) {
+                    fun item(label: String, action: () -> Unit) = @Composable { DropdownMenuItem(text = { Text(label) }, onClick = { more = false; action() }) }
+                    if (items.size == 1) item("Rename") { AppState.dialog = DialogRequest.Rename(items[0], tabId) }()
+                    item("SHA-256") { startFileJob("Checksum job") { dev.muntedcrocodile.filexplorer.ops.Operations.checksum(items.map { it.location }, "SHA-256") } }()
+                    item("SHA-512") { startFileJob("Checksum job") { dev.muntedcrocodile.filexplorer.ops.Operations.checksum(items.map { it.location }, "SHA-512") } }()
+                    item("Permissions (chmod)…") { AppState.dialog = DialogRequest.Chmod(items, tabId) }()
+                    item("Owner (chown)…") { AppState.dialog = DialogRequest.Chown(items, tabId) }()
+                    if (items.size == 1) item("Create symbolic link to this…") { AppState.dialog = DialogRequest.Link(items[0], false, tabId) }()
+                    if (items.size == 1 && !items[0].isDirectory) item("Create hard link to this…") { AppState.dialog = DialogRequest.Link(items[0], true, tabId) }()
+                    item("Compress…") { AppState.dialog = DialogRequest.Compress(items, dir, tabId); AppState.clearSelection(tabId) }()
+                    item("Share…") { Integration.share(context, items, tabId) }()
+                    item("Select all", selectAll)()
+                }
             }
         }
         Box(Modifier.size(28.dp).clickable { AppState.clearSelection(tabId) }.semantics { contentDescription = "Clear selection" }, contentAlignment = Alignment.Center) {
