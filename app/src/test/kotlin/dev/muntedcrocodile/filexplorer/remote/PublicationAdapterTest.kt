@@ -168,6 +168,23 @@ class PublicationAdapterTest {
         }
     }
 
+    @Test fun everyCheckBeforePublicationKnowsTheStage() {
+        val pool = SessionPool({ error("must use the pinned session") }, noCredentials)
+        try {
+            val checked = mutableListOf<String>()
+            val files = FakeSession(Protocol.SFTP, "ok")
+            val session = object : ProtocolSession by files {
+                override fun checkPublish(path: String, expected: Entry, staged: String) { checked += "$path $staged" }
+            }
+            val stage = Location.Remote("sftp", "/stage")
+            val original = Entry(stage.copy(path = "/target"), "target", EntryType.FILE, size = 3, modified = 1)
+            RemoteFileSystem(pool).sessionPublisher(stage, session).replace(stage, original, "saved")
+            assertEquals(setOf("/target /stage", "/stage /stage", "/saved /stage"), checked.toSet())
+        } finally {
+            pool.shutdown()
+        }
+    }
+
     @Test fun anUnreachableServerNeverCountsAsRefusingOccupiedNames() {
         val pool = SessionPool({ null }, noCredentials)
         try {

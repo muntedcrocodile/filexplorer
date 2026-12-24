@@ -22,6 +22,11 @@ internal interface SftpRequests {
     fun remove(path: String)
 }
 
+/** Ends the connection when the user cancels. */
+internal class SftpCancel(private val graceMillis: Long = 3_000, private val close: () -> Unit) {
+    fun abort() = close()
+}
+
 /**
  * Gives files their names on one SFTP connection without replacing what already has the name.
  *
@@ -30,7 +35,9 @@ internal interface SftpRequests {
  * links that it cannot make. LSTAT cannot make up for that, because a server may answer it from
  * a cache. So this class tries the server's behaviour on its own empty files.
  */
-internal class SftpNames(private val server: SftpRequests, linksOffered: Boolean) {
+internal class SftpNames(
+    private val server: SftpRequests, linksOffered: Boolean, private val cancel: SftpCancel = SftpCancel {},
+) {
     /** Which requests this server refuses when the name is taken. */
     private class Refusals(val create: Boolean, val rename: Boolean)
 
@@ -48,6 +55,9 @@ internal class SftpNames(private val server: SftpRequests, linksOffered: Boolean
     fun requireSafe(path: String) {
         if (!refusals(path).create) unsafe()
     }
+
+    /** As [requireSafe], before a file is published. The app's own file at [staged] may already exist. */
+    fun requirePublishable(path: String, staged: String?) = requireSafe(path)
 
     /**
      * Installs a job-owned file under a public name. A link fails if the name is taken. If the

@@ -169,7 +169,7 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
                 beforeMutation?.invoke(session, dir)
                 session.deleteBackup(path(it.location), it)
             },
-            preflight = { session.checkPublish(path(it.location), it) },
+            preflight = { session.checkPublish(path(it.location), it, path(base)) },
             validateComponent = session::validateComponent,
             moveChangesValidators = session.moveChangesValidators,
             restore = { backup, name, type ->

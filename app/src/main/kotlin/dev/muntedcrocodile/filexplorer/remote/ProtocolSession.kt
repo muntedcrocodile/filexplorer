@@ -80,6 +80,8 @@ interface ProtocolSession : Closeable {
     fun checkPublish(type: EntryType, etag: String?) {}
     /** As [checkPublish], for the version of [expected] at [path]. WebDAV may wait for a fresh weak validator. */
     fun checkPublish(path: String, expected: Entry) = checkPublish(expected.type, expected.etag)
+    /** As [checkPublish], naming the app's own file at [staged] that already exists by then. */
+    fun checkPublish(path: String, expected: Entry, staged: String) = checkPublish(path, expected)
     /** A [stat] for publication. WebDAV briefly waits for a fresh weak validator to become strong. */
     fun statForPublication(path: String): RemoteStat = stat(path)
     /** Only used for an admitted sibling publish. Bind server validators where available. */

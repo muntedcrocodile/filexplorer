@@ -83,7 +83,7 @@ class SftpNamesTest {
     @Test fun publishingInstallsTheFileAndLeavesNothingElse() {
         for (server in safe()) {
             server.files["/d/stage"] = Node("new")
-            server.names.requireSafe("/d/target")
+            server.names.requirePublishable("/d/target", "/d/stage")
             server.names.publish("/d/stage", "/d/target")
             assertEquals(mapOf("/d/target" to "new"), server.texts())
         }
@@ -101,7 +101,7 @@ class SftpNamesTest {
 
     @Test fun publishingNeverReplacesAFileThatArrivesAfterTheLastLook() {
         for (server in safe()) {
-            server.names.requireSafe("/d/target") // The one-time check creates names of its own.
+            server.names.requirePublishable("/d/target", null) // The one-time check creates names of its own.
             server.files["/d/stage"] = Node("new")
             val arrive = { server.files["/d/target"] = Node("theirs") }
             when (server.links) {
@@ -178,7 +178,7 @@ class SftpNamesTest {
     @Test fun aRefusedRenameLeavesNoPlaceholder() {
         val server = sftpGo()
         server.files["/d/mine"] = Node("mine")
-        server.names.requireSafe("/d/name")
+        server.names.requirePublishable("/d/name", null)
         server.before["rename"] = { throw SFTPException(StatusCode.PERMISSION_DENIED, "denied") }
         assertThrows(Exception::class.java) { server.names.rename("/d/mine", "/d/name") }
         assertEquals(mapOf("/d/mine" to "mine"), server.texts())
@@ -187,7 +187,7 @@ class SftpNamesTest {
     @Test fun aPlaceholderSomeoneFilledIsKept() {
         val server = sftpGo()
         server.files["/d/mine"] = Node("mine")
-        server.names.requireSafe("/d/name")
+        server.names.requirePublishable("/d/name", null)
         server.before["rename"] = {
             server.files["/d/name"] = Node("theirs")
             throw SFTPException(StatusCode.PERMISSION_DENIED, "denied")
@@ -215,11 +215,11 @@ class SftpNamesTest {
 
     @Test fun theServerIsCheckedOncePerConnectionAndLeftClean() {
         for (server in safe()) {
-            server.names.requireSafe("/d/one")
+            server.names.requirePublishable("/d/one", null)
             assertEquals(emptyMap<String, String>(), server.texts())
             val creates = server.calls.count { it == "create" }
             assertTrue("$creates", creates > 0)
-            server.names.requireSafe("/e/two")
+            server.names.requirePublishable("/e/two", null)
             assertEquals(creates, server.calls.count { it == "create" })
         }
     }
@@ -227,7 +227,7 @@ class SftpNamesTest {
     @Test fun aLostReplyDuringTheCheckDecidesNothing() {
         val server = sftpGo()
         server.before["rename"] = { throw lost() }
-        assertThrows(SFTPException::class.java) { server.names.requireSafe("/d/target") }
+        assertThrows(SFTPException::class.java) { server.names.requirePublishable("/d/target", null) }
         server.files.clear()
         server.files["/d/stage"] = Node("new")
         server.files["/d/target"] = Node("theirs")

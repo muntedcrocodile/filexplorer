@@ -36,13 +36,15 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
     val hardlinkSupported = sftp.sftpEngine.supportsServerExtension("hardlink", "openssh.com")
     val posixRenameSupported = sftp.sftpEngine.supportsServerExtension("posix-rename", "openssh.com")
 
+    private val cancel = SftpCancel { runCatching { client.socket?.close() } }
+
     private val names = SftpNames(object : SftpRequests {
         override fun lstat(path: String) = lstatOrNull(path)
         override fun create(path: String) = sftp.open(path, EnumSet.of(OpenMode.WRITE, OpenMode.CREAT, OpenMode.EXCL)).close()
         override fun rename(from: String, to: String) = sftp.rename(from, to, emptySet<RenameFlags>())
         override fun link(existing: String, path: String) = extended("hardlink@openssh.com", existing, path)
         override fun remove(path: String) = sftp.rm(path)
-    }, hardlinkSupported)
+    }, hardlinkSupported, cancel)
 
     /** The folder SFTP starts in for this account (usually the home folder). */
     fun home(): String = run("/") { RemotePaths.normalize(sftp.canonicalize(".")) }
@@ -202,7 +204,8 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
 
     override val nameGuaranteed: Boolean get() = names.guaranteed
 
-    override fun checkPublish(path: String, expected: Entry) = run(path) { names.requireSafe(path) }
+    override fun checkPublish(path: String, expected: Entry, staged: String) =
+        run(path) { names.requirePublishable(path, staged) }
 
     override fun publishNoReplace(from: String, to: String, etag: String?) = run(from) { names.publish(from, to) }
 
@@ -258,7 +261,7 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
             requireRegular(original)
             if (!posixRenameSupported) throw FsException(FsError.UNSUPPORTED, "Server cannot safely replace this file")
         }
-        if (original == null) run(path) { names.requireSafe(path) }
+        if (original == null) run(path) { names.requirePublishable(path, null) }
         val temp = RemotePaths.join(parent, ".fx-${UUID.randomUUID()}.tmp")
         val stream = run(temp) { createOutput(temp) }
         try {
@@ -283,7 +286,7 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
 
     override fun capabilities() = sftpCapabilities(posixRenameSupported, hardlinkSupported)
 
-    override fun abort() { client.socket?.close() }
+    override fun abort() = cancel.abort()
 
     override fun close() {
         runCatching { sftp.close() }
