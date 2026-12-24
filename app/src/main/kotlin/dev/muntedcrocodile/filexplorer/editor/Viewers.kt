@@ -59,6 +59,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -308,16 +309,19 @@ internal fun LargeTextViewer(location: Location, size: Long?, initialEncoding: T
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var last by remember { mutableStateOf<((() -> Unit) -> TextPage)?>(null) }
+    var reading by remember { mutableStateOf<Job?>(null) }
     var menu by remember { mutableStateOf(false) }
     var goTo by remember { mutableStateOf(false) }
     var pickEncoding by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     fun load(block: (() -> Unit) -> TextPage) {
+        // A slow read must not replace the page, or the encoding, that was asked for after it.
+        reading?.cancel()
         loading = true
         error = null
         last = block
-        scope.launch {
+        reading = scope.launch {
             try {
                 asResult {
                     withContext(Dispatchers.IO) { withRemoteCancellation { block { ensureActive() } } }
@@ -326,7 +330,7 @@ internal fun LargeTextViewer(location: Location, size: Long?, initialEncoding: T
                     error = null
                     listState.scrollToItem(0)
                 }.onFailure { error = readFailure(it) }
-            } finally { loading = false }
+            } finally { if (isActive) loading = false }
         }
     }
     LaunchedEffect(pager) { load { pager.pageAt(page?.start ?: 0, checkActive = it) } }
