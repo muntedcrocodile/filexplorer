@@ -18,8 +18,46 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class CappedReaderTest {
+    /** No read-ahead slack: these tests check delivered bytes; read-ahead has its own tests below. */
     private fun reader(file: FakeFile, reported: Long? = file.data.size.toLong(), budget: Long = RemoteThumbPolicy.MAX_BYTES, chunk: Int = 1000) =
-        CappedReader({ file.open(it) }, reported, budget, chunk)
+        CappedReader({ file.open(it) }, reported, budget, chunk, readAheadSlack = 0)
+
+    // ---- read-ahead: each stream may pull up to the slack past what it delivered ----
+
+    @Test fun everyReopenIsChargedItsReadAhead() {
+        val mib = 1024L * 1024
+        val file = FakeFile(bytes((10 * mib).toInt()))
+        val r = CappedReader({ file.open(it) }, file.data.size.toLong(), budget = 4 * mib, chunk = 64 * 1024, readAheadSlack = mib)
+        r.read(0, 64 * 1024)
+        r.read(8 * mib, 64 * 1024) // a seek: the first stream's read-ahead stays charged
+        r.read(4 * mib, 64 * 1024)
+        assertTrue(r.wireBytes <= 4 * mib)
+        assertEquals(3, file.opens.get())
+        try { r.read(mib + 512 * 1024, 64 * 1024); fail() } catch (e: ThumbFetchException) { assertEquals(CappedReader.OVER_BUDGET, e.message) }
+        assertEquals(3, file.opens.get()) // refused before opening
+        assertTrue(r.wireBytes <= 4 * mib)
+    }
+
+    @Test fun aShortForwardSeekReadsThroughInsteadOfReopening() {
+        val file = FakeFile(bytes(100_000))
+        val r = CappedReader({ file.open(it) }, 100_000, chunk = 1000, readAheadSlack = 5000)
+        r.read(0, 100)
+        assertArrayEquals(file.data.copyOfRange(3000, 3100), r.read(3000, 100))
+        assertEquals(1, file.opens.get())
+        assertEquals(100L + 2900 + 100, r.bytesRead)
+        r.read(50_000, 100) // too far ahead: reopen
+        assertEquals(2, file.opens.get())
+    }
+
+    @Test fun aWholeFileAtTheBudgetStillFitsBecauseNothingIsLeftInFlightAtEof() {
+        val file = FakeFile(bytes(50_000))
+        val r = CappedReader({ file.open(it) }, 50_000, budget = 50_000, chunk = 1000, readAheadSlack = 10_000)
+        assertArrayEquals(file.data.copyOfRange(0, 1000), r.read(0, 1000)) // a head read, then the rest
+        val out = ByteArrayOutputStream()
+        assertEquals(49_000L, r.copyTo(out, 1000))
+        assertEquals(1, file.opens.get())
+        assertEquals(50_000L, r.wireBytes)
+    }
 
     @Test fun rangedReadsReturnExactBytes() {
         val file = FakeFile(bytes(10_000))
