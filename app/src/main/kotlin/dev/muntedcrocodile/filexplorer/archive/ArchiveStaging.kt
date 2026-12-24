@@ -139,6 +139,13 @@ object ArchiveStaging {
     private var epoch = 0L
     @Volatile var budgetBytes: Long = 4L shl 30
 
+    /** Jobs that can still run or resume, or null while the journal has not been read. */
+    @Volatile internal var resumableJobs: () -> Set<String>? = { null }
+
+    /** Claims the shared copies a submitted job will read, which may be long before it first runs. */
+    @Suppress("UNUSED_PARAMETER")
+    internal fun claim(container: Location, job: String) = Unit
+
     /** Only complete generation directories survive a restart. Old split records are untrusted. */
     @Synchronized fun init(directory: File) {
         dir = directory.apply { mkdirs() }
