@@ -23,7 +23,7 @@ internal open class PromptGuard<T : Any> {
      * No clocks are compared: a tap that waited behind a busy main thread is handled before the last
      * [nextFrame] returns, so it still finds the prompt unread, however late it is handled.
      */
-    suspend fun show(asked: T, nextFrame: suspend () -> Unit, wait: suspend (Long) -> Unit = { delay(it) }) {
+    suspend fun show(asked: T, nextFrame: suspend () -> Unit, wait: suspend (Long) -> Unit) {
         covered()
         nextFrame() // It starts after the prompt was drawn.
         wait(READ_MILLIS)
@@ -54,5 +54,5 @@ internal open class PromptGuard<T : Any> {
 @Composable
 internal fun <T : Any> ReadInFront(guard: PromptGuard<T>, asked: T) {
     val inFront = LocalWindowInfo.current.isWindowFocused
-    LaunchedEffect(guard, asked, inFront) { if (inFront) guard.show(asked, { withFrameNanos { } }) else guard.covered() }
+    LaunchedEffect(guard, asked, inFront) { if (inFront) guard.show(asked, { withFrameNanos { } }, { delay(it) }) else guard.covered() }
 }
