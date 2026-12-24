@@ -49,13 +49,12 @@ internal fun closeTabQuestion(shells: LiveShells): EndShellQuestion? = when {
 
 /** Closes tabs, asking first when that would end a live shell. */
 internal object CloseTab {
-    class Pending(val tabId: String, val question: EndShellQuestion)
+    class Pending(val tabId: String)
     var pending by mutableStateOf<Pending?>(null)
         private set
 
     fun request(tabId: String) {
-        val question = closeTabQuestion(liveShells(tabId))
-        if (question == null) Workspace.closeTab(tabId) else pending = Pending(tabId, question)
+        if (closeTabQuestion(liveShells(tabId)) == null) Workspace.closeTab(tabId) else pending = Pending(tabId)
     }
 
     fun answer(close: Boolean) {
@@ -74,7 +73,11 @@ internal fun CloseTabHost() {
         LaunchedEffect(pending) { CloseTab.answer(false) }
         return
     }
-    EndShellDialog(pending.question, tab.location.display, "Close tab", onCancel = { CloseTab.answer(false) }) { CloseTab.answer(true) }
+    // A shell can connect or exit while the question is open. Reading these states asks again then.
+    TerminalRegistry.get(tab.id)?.exitCode?.collectAsState()?.value
+    SshSessions.get(tab.id)?.let { ssh -> ssh.connected.collectAsState().value; ssh.exitCode.collectAsState().value }
+    val question = closeTabQuestion(liveShells(tab.id)) ?: EndShellQuestion("Close tab?", "Its shell has ended.")
+    EndShellDialog(question, tab.location.display, "Close tab", onCancel = { CloseTab.answer(false) }) { CloseTab.answer(true) }
 }
 
 /**

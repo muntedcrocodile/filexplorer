@@ -187,6 +187,8 @@ class SshTerminalTest {
         assertTrue(client.disconnected)
         assertFalse(client.opened)
         assertNull(error.value)
+        // The start thread reports the exit before it could set this.
+        Thread.getAllStackTraces().keys.filter { it.name == "fx-ssh-start" }.forEach { it.join(10000) }
         assertFalse(connected.value)
     }
 
