@@ -6,6 +6,8 @@ body:
     attributes:
       value: |
         One person maintains FileXplorer, so not every good idea can be added. The [contributing guide](https://github.com/muntedcrocodile/filexplorer/blob/main/CONTRIBUTING.md#suggest-a-change) lists the app's fixed limits.
+
+        Everything you write here is public. Remove host names, user names, private paths, passwords and keys.
   - type: textarea
     id: problem
     attributes:

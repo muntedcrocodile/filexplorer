@@ -39,12 +39,17 @@ Examples of problems to report privately:
   document, picture or server reply runs code in the app;
 - a saved password, private key or passphrase leaks, for example into a log, a backup
   or another app;
-- the app connects to a server although its SSH host key has changed or its HTTPS
-  certificate is not trusted, or sends credentials to the wrong server;
-- a server or another app sends input to a terminal, or starts a command in it;
+- the app signs in to an SSH server whose host key has changed, or to an HTTPS server
+  whose certificate is not trusted;
+- a server or another app sends input to a terminal, other than the terminal's standard
+  replies to queries, or starts a command on the phone;
 - the app contacts any address the user did not set up;
 - an operation deletes or replaces files it said it would keep, where someone else can
   cause that to happen.
+
+SMB has no check like the SSH host key or the HTTPS certificate: by default its traffic
+must be signed, and it is encrypted if the server supports that, but a server without
+encryption is refused only if **Require encryption** is on.
 
 ## What does not
 
@@ -54,8 +59,16 @@ for these, or no report at all:
 - crashes, wrong listings and failed jobs that no one else can cause on purpose. Data
   loss of this kind is still urgent, so please do report it;
 - what the user can do on purpose. With all-files access, the app and its terminal can
-  read, change and delete everything in shared storage. A command typed in the terminal
-  runs with the app's own permissions;
+  read, change and delete files in shared storage. Commands in the terminal run as the
+  app, so they can also read and change the app's own private storage. Android still
+  protects some places, such as other apps' folders under `Android/data`. Please report a
+  way into those privately;
+- another app or user who can already write to the same folder or server, and who swaps a
+  file or folder between the app's check and its use of it, or swaps in one that passes
+  every check. This can redirect a write or an extraction, or replace or delete the wrong file.
+  The app narrows this gap but cannot always close it. See
+  [ADR-0013](docs/adr/0013-publish-siblings-without-overwriting.md) and
+  [ADR-0018](docs/adr/0018-bind-identity-where-available-and-recheck-the-chosen-address.md);
 - attacks that need root, an unlocked phone in someone else's hands, or a modified
   system or app;
 - a user who accepts an unknown SSH host key without checking it, or who adds a

@@ -57,9 +57,14 @@ will not install one over the other, and uninstalling deletes the app's settings
 
 Some tests are skipped unless their tools are present:
 
-- SFTP, SMB and WebDAV tests need the Docker servers in
-  [test-fixtures/protocols](test-fixtures/protocols/README.md);
-- the shell tests need zsh on the build machine.
+- The shell tests need zsh on the build machine.
+- The SFTP, SMB and WebDAV tests need the Docker servers in
+  [test-fixtures/protocols](test-fixtures/protocols/README.md), and an environment
+  variable. Once the servers are up, run this from the top of the repository:
+
+  ```bash
+  FILEXPLORER_REMOTE_FIXTURES=1 ./gradlew :app:testDebugUnitTest --tests '*.RemoteFixtureTest'
+  ```
 
 If you change `tools/ci` or `shell-runtime/tools`, also run:
 
@@ -92,7 +97,8 @@ on an emulator.
 - Text shown to the user is plain and exact. Say what happened and what they can do.
 - Don't log file names, paths, host names or credentials.
 - A new library needs a good reason and a licence that can be combined with the AGPL.
-  Add its notice to `app/src/main/assets/notices/`, and its checksum as described under
+  Add its notice to `app/src/main/assets/notices/` and list it in `index.json` there, or
+  the build fails. Add its checksum as described under
   [Gradle dependency verification](docs/development.md#gradle-dependency-verification).
 
 ### Commits
