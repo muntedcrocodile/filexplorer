@@ -164,5 +164,6 @@ configure GitHub access first.
 3. Open **Add App** and use
    `https://github.com/muntedcrocodile/filexplorer` as the source URL.
 
-Remove this section, and the link to it under [CI and releases](#ci-and-releases), once
-the repository is public.
+Remove this section once the repository is public, along with the links to it under
+[CI and releases](#ci-and-releases) and in
+[ADR-0017](adr/0017-distribute-sora-editor-with-corresponding-source.md).
