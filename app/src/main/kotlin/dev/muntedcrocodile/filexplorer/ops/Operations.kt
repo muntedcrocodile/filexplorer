@@ -1517,13 +1517,16 @@ private class TransferRun(
             }
             owned = stage
             job.checkpoint()
-            if (src.type == EntryType.FILE && (verify || saved != null || replace != null || dir !is Location.Local)) {
+            val readBack = src.type == EntryType.FILE && (verify || saved != null || replace != null || dir !is Location.Local)
+            if (readBack) {
                 verifying = true
                 verifyBytes(item, stage)
                 verifying = false
             }
             if (src.type == EntryType.SYMLINK && stage.linkTarget != src.linkTarget) invalid("Link target changed")
-            item.phase("verified")
+            // Recovery treats "copied" and "verified" alike, so a fresh stage that was not read
+            // back needs no save. A resumed "publishing" does: its retry has not begun to publish.
+            if (readBack || receipt.getString("phase") != "copied") item.phase("verified")
             job.checkpoint()
             item.checkParents()
             if (!src.matches(item.fs.stat(src.location))) {

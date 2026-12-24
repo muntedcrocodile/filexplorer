@@ -160,6 +160,15 @@ class JournalVolumeTest {
         assertTrue("$move characters per moved file", move <= 400)
     }
 
+    @Test fun eachFileIsSavedOncePerPhaseThatRan() {
+        // The plan, then the folder: creating, published, done.
+        val folder = 4
+        // Per file: writing, copied, publishing, published, done.
+        assertEquals(folder + 5 * 1_000, transfer(1_000, move = false).writes)
+        // A move also verifies and deletes: verified, deleting, deleted.
+        assertEquals(folder + 2 + 8 * 1_000, transfer(1_000, move = true).writes)
+    }
+
     @Test fun bytesWrittenPerFileDoNotGrowWithTheJob() {
         val small = transfer(1_000, move = false).bytes / 1_000.0
         val large = transfer(10_000, move = false).bytes / 10_000.0
