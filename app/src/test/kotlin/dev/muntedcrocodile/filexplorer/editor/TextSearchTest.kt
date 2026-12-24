@@ -24,6 +24,21 @@ class TextSearchTest {
         assertEquals(listOf(0, 11), starts(TextSearch.findAll(text, SearchQuery("^va[lr]\\b", regex = true))))
     }
 
+    @Test fun regexFollowsTheRulesOfFileSearch() {
+        val text = "été 12 ٣!"
+        fun found(pattern: String) = starts(TextSearch.findAll(text, SearchQuery(pattern, regex = true)))
+        assertEquals(listOf(0, 4, 7), found("\\w+"))
+        assertEquals(listOf(4, 7), found("\\d+"))
+        assertEquals(listOf(0, 6, 8), found("[^\\d]+"))
+        assertEquals(listOf(3, 6, 8), found("[\\W]"))
+        assertEquals(listOf(0), starts(TextSearch.findAll("\\w é", SearchQuery("\\w"))))
+        for (bad in listOf("(a)\\10", "[a-z&&[^b]]", "[a[b]]")) {
+            try { TextSearch.findAll("abc", SearchQuery(bad, regex = true)); fail(bad) } catch (e: SearchPatternException) {
+                assertTrue(e.message!!.startsWith("Invalid pattern"))
+            }
+        }
+    }
+
     @Test fun literalReplaceAllIsVerbatim() {
         val r = TextSearch.replaceAll("x+1 x+1", SearchQuery("x+1"), "\$1\\n")
         assertEquals(2, r.count)

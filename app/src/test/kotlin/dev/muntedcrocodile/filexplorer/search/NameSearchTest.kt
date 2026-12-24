@@ -81,6 +81,33 @@ class NameSearchTest {
         }
     }
 
+    /** \w, \d and their opposites know every letter and digit, also inside brackets. \s and \b stay ASCII. */
+    @Test fun wordAndDigitClassesAreNotAsciiOnly() {
+        // The emoji is newer than RE2/J's Unicode tables.
+        for ((pattern, yes, no) in listOf(
+            Triple("^\\w+[.]jpg$", listOf("été.jpg", "e\u0301te\u0301.jpg", "Снимок_1.jpg", "写真.jpg", "٣.jpg"), listOf("a b.jpg", "🥰.jpg", "².jpg")),
+            Triple("^\\W+$", listOf("🥰", " - "), listOf("é", "_", "٣")),
+            Triple("^\\d+$", listOf("12", "٣٤"), listOf("é", "²", "x")),
+            Triple("^\\D+$", listOf("é", "🥰"), listOf("1", "٣")),
+            Triple("^[\\w-]+$", listOf("été-٣_"), listOf("é.", "🥰")),
+            Triple("^[\\w-z]$", listOf("-", "é"), listOf(".")),
+            Triple("^[^\\w-]$", listOf(".", "🥰"), listOf("é", "-", "٣")),
+            Triple("^[\\W1]$", listOf("🥰", "⏸", "$", " ", "²", "1"), listOf("é", "_", "٣", "2")),
+            Triple("^[^\\W_]+$", listOf("é٣写"), listOf("_", "-", "🥰", "⏸")),
+            Triple("^[\\d.]+$", listOf("٣.1"), listOf("é")),
+            Triple("^[^\\d]$", listOf("é", "🥰"), listOf("1", "٣")),
+            Triple("^[\\D1]$", listOf("é", "1", "🥰"), listOf("2", "٣")),
+            Triple("^[^\\D1]$", listOf("2", "٣"), listOf("é", "1")),
+            Triple("^\\s$", listOf(" "), listOf("\u00a0")),
+            Triple("\\bt", listOf("t", "ét"), listOf("at")),
+            Triple("^\\Q\\w\\E$", listOf("\\w"), listOf("é", "w")),
+            Triple("^\\\\w$", listOf("\\w"), listOf("é", "\\é")),
+        )) for (sensitive in listOf(true, false)) {
+            for (name in yes) assertTrue("$pattern on $name", matches(pattern, name, MatchMode.REGEX, sensitive))
+            for (name in no) assertFalse("$pattern on $name", matches(pattern, name, MatchMode.REGEX, sensitive))
+        }
+    }
+
     @Test fun globs() {
         assertTrue(matches("*.t?t", "notes.txt")); assertFalse(matches("*.t?t", "notes.txt.bak"))
         // Case, beyond ASCII and beyond simple pairs.
