@@ -131,14 +131,13 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
 
     /** Feeds queued output into the emulator; returns true if more remains. */
     private fun feed(queue: OutputQueue): Boolean {
-        val chunk = drainBuffer
         val deadline = clock() + FEED_BUDGET_MS
         var any = false
         var more = true
         while (more) {
-            val n = queue.take(chunk)
+            val n = queue.take(slice)
             if (n <= 0) { more = false; break }
-            append(chunk, n)
+            append(slice, n)
             any = true
             if (clock() >= deadline) break
         }
@@ -146,8 +145,8 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
         return more && queue.available() > 0
     }
 
-    /** Small, because the budget is checked between chunks and three bytes can redraw a whole screen. */
-    private val drainBuffer = ByteArray(256)
+    /** Tiny, because the budget is checked between slices and three bytes can redraw a whole screen. */
+    private val slice = ByteArray(16)
 
     /**
      * Last resort for a defect in the emulator: an exception here would end the app and with it
@@ -234,6 +233,11 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
         private var finished = false
         private val lock = Object()
 
+        // Taken from [buffer] but not fed yet. Only the main thread uses these.
+        private val batch = ByteArray(16 * 1024)
+        private var batchHead = 0
+        private var batchSize = 0
+
         fun put(src: ByteArray, length: Int) {
             var off = 0
             synchronized(lock) {
@@ -249,17 +253,29 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
             }
         }
 
-        fun take(dst: ByteArray): Int = synchronized(lock) {
+        /** Takes a whole batch from the producer at a time, so that small reads do not wake it each time. */
+        fun take(dst: ByteArray): Int {
+            if (batchHead == batchSize) {
+                batchSize = takeBatch()
+                batchHead = 0
+            }
+            val n = minOf(dst.size, batchSize - batchHead)
+            System.arraycopy(batch, batchHead, dst, 0, n)
+            batchHead += n
+            return n
+        }
+
+        private fun takeBatch(): Int = synchronized(lock) {
             if (size == 0) return 0
-            val n = minOf(dst.size, size, buffer.size - head)
-            System.arraycopy(buffer, head, dst, 0, n)
+            val n = minOf(batch.size, size, buffer.size - head)
+            System.arraycopy(buffer, head, batch, 0, n)
             head = (head + n) % buffer.size
             size -= n
             lock.notifyAll()
             n
         }
 
-        fun available(): Int = synchronized(lock) { size }
+        fun available(): Int = batchSize - batchHead + synchronized(lock) { size }
 
         /** No more input is accepted, but what is queued stays readable. */
         fun finish() = synchronized(lock) { finished = true; lock.notifyAll() }

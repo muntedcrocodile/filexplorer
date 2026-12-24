@@ -1575,6 +1575,12 @@ public final class TerminalEmulator {
             case 'S': { // "${CSI}${N}S" - scroll up ${N} lines (default = 1) (SU).
                 // FileXplorer: scrolling further than the region is high only adds blank lines. xterm has the same limit.
                 final int linesToScroll = Math.min(getArg0(1), mBottomMargin - mTopMargin);
+                if (mLeftMargin != 0 || mRightMargin != mColumns) {
+                    // FileXplorer: copy each row once, as scroll down does, not once per line.
+                    mScrollCounter += linesToScroll;
+                    scrollUpBetweenMargins(linesToScroll);
+                    break;
+                }
                 for (int i = 0; i < linesToScroll; i++)
                     scrollDownOneLine();
                 break;
@@ -2096,13 +2102,18 @@ public final class TerminalEmulator {
         setCursorRowCol(newRow, newCol);
     }
 
+    /** FileXplorer: split out of {@link #scrollDownOneLine()} and extended to several lines. */
+    private void scrollUpBetweenMargins(int lines) {
+        // Horizontal margin: Do not put anything into scroll history, just non-margin part of screen up.
+        mScreen.blockCopy(mLeftMargin, mTopMargin + lines, mRightMargin - mLeftMargin, mBottomMargin - mTopMargin - lines, mLeftMargin, mTopMargin);
+        // .. and blank bottom rows between margins:
+        mScreen.blockSet(mLeftMargin, mBottomMargin - lines, mRightMargin - mLeftMargin, lines, ' ', mEffect);
+    }
+
     private void scrollDownOneLine() {
         mScrollCounter++;
         if (mLeftMargin != 0 || mRightMargin != mColumns) {
-            // Horizontal margin: Do not put anything into scroll history, just non-margin part of screen up.
-            mScreen.blockCopy(mLeftMargin, mTopMargin + 1, mRightMargin - mLeftMargin, mBottomMargin - mTopMargin - 1, mLeftMargin, mTopMargin);
-            // .. and blank bottom row between margins:
-            mScreen.blockSet(mLeftMargin, mBottomMargin - 1, mRightMargin - mLeftMargin, 1, ' ', mEffect);
+            scrollUpBetweenMargins(1);
         } else {
             mScreen.scrollDownOneLine(mTopMargin, mBottomMargin, getStyle());
         }

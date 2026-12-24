@@ -10,7 +10,7 @@ https://github.com/termux/termux-app/tree/6e2689f55295fa444be8ac8592c527c2c5ef32
   reduced to an emulator-only interface with no-op diagnostics, TerminalEmulator,
   which submits a framed paste in one write, exposes the normal buffer for
   restart history and handles malformed output (below), TerminalRow, which
-  limits combining characters (below), and TerminalOutput,
+  limits combining characters and copies cells in one pass (below), and TerminalOutput,
   which adds an original FileXplorer beforeWrite intent-registration hook before
   response UTF8 encoding. Diagnostic text
   may contain terminal content and is deliberately discarded.
@@ -19,6 +19,10 @@ https://github.com/termux/termux-app/tree/6e2689f55295fa444be8ac8592c527c2c5ef32
   - Scroll up (SU) is capped at the height of the scroll region, as in xterm.
     Repeat (REP) is capped at one screen of characters. xterm has only its
     argument cap there.
+  - Scroll up between left and right margins copies each row once.
+  - Copying part of a row takes one pass over the row, with the same result as
+    copying character by character. Intervals that cut a wide character still
+    use the original code.
   - Colour reset (OSC 104) skips empty and unreadable entries and indexes
     outside the palette, and stops at the end of its input.
   - Capability requests (XTGETTCAP) ignore names that are empty or not
