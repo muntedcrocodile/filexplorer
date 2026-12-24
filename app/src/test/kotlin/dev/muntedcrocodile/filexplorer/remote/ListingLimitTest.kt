@@ -114,6 +114,23 @@ class ListingLimitTest {
         assertEquals(0, server.openListings)
     }
 
+    @Test fun folderIsNotEmptyWhenOnlyItsFirstReplyHoldsNothingButDotEntries() {
+        val server = server(sequenceOf(".", "..", "file").map { FakeSftpServer.Member(it) }, batch = 2)
+        SftpSession(conn, server.client()).use { session ->
+            val failure = assertThrows(FsException::class.java) { session.delete("/dest") }
+            assertEquals(FsError.NOT_EMPTY, failure.error)
+        }
+        assertEquals(2, server.listingReplies)
+        assertEquals(emptyList<String>(), server.log.toList())
+    }
+
+    @Test fun emptyFolderIsDeleted() {
+        val server = server(sequenceOf(".", "..").map { FakeSftpServer.Member(it) })
+        SftpSession(conn, server.client()).use { it.delete("/dest") }
+        assertEquals(listOf("rmdir /dest"), server.log.toList())
+        assertEquals(0, server.openListings)
+    }
+
     /** A partial listing would be shown, searched and copied as the whole folder. */
     @Test fun tooLargeFolderFailsTheTabWithoutAskingTheServerAgain() {
         val server = longNames()

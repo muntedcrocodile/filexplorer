@@ -274,6 +274,13 @@ internal class FakeSftpServer(
                 log.add("remove $path")
                 return status(StatusCode.OK)
             }
+            PacketType.RMDIR -> {
+                val path = request.readString()
+                if (path !in folders) return status(StatusCode.NO_SUCH_FILE)
+                if (members.any { it.name != "." && it.name != ".." }) return status(StatusCode.FAILURE)
+                log.add("rmdir $path")
+                return status(StatusCode.OK)
+            }
             PacketType.RENAME -> return rename(request.readString(), request.readString(), overwrite = false)
             PacketType.EXTENDED -> {
                 val name = request.readString()
