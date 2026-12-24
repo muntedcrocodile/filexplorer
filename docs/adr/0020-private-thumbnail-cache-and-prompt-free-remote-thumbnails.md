@@ -101,13 +101,18 @@ are refused, because they could hide a vector from that count.
   Refusals are kept in memory, so a
   new app process may make one new attempt per connection. One SSH sign-in
   can cost the server two failed logins (password and keyboard-interactive). A
-  sign-in that fails before any secret goes out is not a refusal. It is stopped
+  sign-in that fails before any secret goes out, for example on an untrusted
+  certificate or a changed host key, is not a refusal. It is stopped
   after 20 s unless a secret is then waiting for its answer. This includes WebDAV,
   which sends its password only when asked, and its path lookup. When no session
-  can be opened, or the server cannot be reached or stops answering, that
-  connection's thumbnails fail without connecting for 30 s, or until Refresh or a
-  credential or settings change. An answer about one path, such as "not found",
-  affects only that tile.
+  can be opened, or the server cannot be reached or stops answering during the
+  sign-in or its path lookup, that connection's thumbnails fail without
+  connecting for 30 s, or until Refresh or a credential or settings change.
+  Silence on a session that was already idle is the exception: the next tile opens
+  a new one. A tile that failed stays failed until Refresh; only tiles not yet
+  asked for load by themselves after the 30 s. An answer about one path affects
+  only that tile, unless the password went out with that request (see the accepted
+  limits below). A stalled download also fails only its own tile.
   A wait for one of the 2 sign-in slots is bounded at 60 s. The disk cache is reconciled against the
   saved connections at start, so a wipe missed by a crash still happens.
   Thumbnail sessions close after 60 s idle. The cost is one extra login per

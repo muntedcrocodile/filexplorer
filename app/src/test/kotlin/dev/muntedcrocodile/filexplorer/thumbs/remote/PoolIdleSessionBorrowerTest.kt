@@ -50,6 +50,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import net.schmizz.sshj.common.DisconnectReason
+import net.schmizz.sshj.transport.TransportException
 import net.schmizz.sshj.userauth.UserAuthException
 import okhttp3.Credentials
 import okhttp3.Request
@@ -589,6 +591,42 @@ class PoolIdleSessionBorrowerTest {
         assertEquals(6, opened.get())
     }
 
+    /** Both are reported as AUTH, like a refused password, but come before anything is sent. */
+    @Test fun aBadCertificateOrHostKeyIsNotARefusal() = runBlocking {
+        signedIn()
+        signedInDav()
+        val certificate = javax.net.ssl.SSLHandshakeException("Trust anchor for certification path not found")
+        val hostKey = TransportException(DisconnectReason.HOST_KEY_NOT_VERIFIABLE, "Could not verify the host key")
+        for ((conn, cause) in listOf(davConn to certificate, profile to hostKey)) {
+            val f = fetcher(borrower())
+            connect = { throw FsException(FsError.AUTH, "Not the expected server", cause) }
+            val before = opened.get()
+            for (i in 1..3) { // one tile finds out, the others do not ask
+                try { f.fetch(entry("a$i.pdf", bytes(100), conn = conn), 64); fail(conn.id) } catch (e: FsException) { assertEquals(FsError.AUTH, e.error) }
+            }
+            assertEquals(conn.id, before + 1, opened.get())
+            connect = {}
+            backoffEnds()
+            assertEquals("pdf:100", withTimeout(5000) { f.fetch(entry("b.pdf", bytes(100), conn = conn), 64) })
+        }
+    }
+
+    /** The same, when the session was lost and the tile's own fetch signs in again. */
+    @Test fun aBadCertificateOnAnInlineReSignInIsNotARefusal() = runBlocking {
+        signedIn()
+        val f = fetcher(borrower())
+        assertEquals("pdf:100", f.fetch(entry("warm.pdf", bytes(100)), 64))
+        val lost = entry("a.pdf", bytes(100))
+        files["/m/a.pdf"] = object : FakeFile(bytes(100)) {
+            override fun open(offset: Long): FakeStream = throw FsException(FsError.DISCONNECTED, "Connection lost")
+        }
+        connect = { throw FsException(FsError.AUTH, "Not trusted", javax.net.ssl.SSLHandshakeException("bad certificate")) }
+        try { f.fetch(lost, 64); fail() } catch (e: FsException) { assertEquals(FsError.AUTH, e.error) }
+        connect = {}
+        backoffEnds()
+        assertEquals("pdf:100", withTimeout(5000) { f.fetch(entry("b.pdf", bytes(100)), 64) })
+    }
+
     @Test fun aMissingFileAfterSignInIsNotARefusal() = runBlocking {
         signedInDav()
         val f = fetcher(borrower())
@@ -1092,10 +1130,10 @@ class PoolIdleSessionBorrowerTest {
         val sent = CountDownLatch(1)
         val answer = CountDownLatch(1)
         login = { c -> Ssh.passwordLogin(c, creds, SlowAnswerServer(sent, answer)) }
-        val f = fetcher(boundedBorrower(connectMillis = 1000))
+        val f = fetcher(boundedBorrower(connectMillis = 3000))
         val tile = async(Dispatchers.Default) { f.fetch(entry("a.pdf", bytes(100)), 64) }
         assertTrue(sent.await(5, TimeUnit.SECONDS))
-        delay(1500) // well past the connect bound
+        delay(3500) // well past the connect bound
         answer.countDown()
         assertEquals("pdf:100", withTimeout(5000) { tile.await() })
         assertEquals(1, opened.get())
@@ -1121,15 +1159,28 @@ class PoolIdleSessionBorrowerTest {
         }
     }
 
+    /** The network may have dropped an idle connection without a word: a new one may work at once. */
+    @Test fun aSilentReusedSessionDoesNotBackOff() = runBlocking {
+        signedInDav()
+        dav.protects = { false }
+        val f = fetcher(boundedBorrower(connectMillis = 300))
+        assertEquals("pdf:100", f.fetch(davEntry("warm.pdf"), 64))
+        dav.onAnonymous = { path -> if ("quiet" in path) stall(CountDownLatch(1)) }
+        try { withTimeout(5000) { f.fetch(davEntry("quiet.pdf"), 64) }; fail() } catch (e: ThumbFetchTimeout) { /* Failed */ }
+        assertEquals("pdf:100", withTimeout(5000) { f.fetch(davEntry("next.pdf"), 64) })
+        assertEquals(2, opened.get())
+        assertEquals(0, dav.passwords.get())
+    }
+
     @Test fun theConnectBoundDoesNotCutAWebDavPasswordThatWaitsForItsAnswer() = runBlocking {
         signedInDav()
         val sent = CountDownLatch(1)
         val answer = CountDownLatch(1)
         holdPassword(sent, answer)
-        val f = fetcher(boundedBorrower(connectMillis = 1000))
+        val f = fetcher(boundedBorrower(connectMillis = 3000))
         val tile = async(Dispatchers.Default) { f.fetch(davEntry("a.pdf"), 64) }
         assertTrue(sent.await(5, TimeUnit.SECONDS))
-        delay(1500) // well past the connect bound
+        delay(3500) // well past the connect bound
         answer.countDown()
         assertEquals("pdf:100", withTimeout(5000) { tile.await() })
         assertEquals(1, opened.get())
