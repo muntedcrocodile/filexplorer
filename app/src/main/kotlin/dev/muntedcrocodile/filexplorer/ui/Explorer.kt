@@ -595,7 +595,6 @@ private fun SelectionBar(tabId: String, items: List<Entry>, dir: Location, conta
                 BarButton("Extract…") {
                     AppState.dialog = DialogRequest.Extract(Location.Archive(dir.container, ""), containerParent ?: Workspace.home,
                         items.map { (it.location as Location.Archive).path }, tabId)
-                    AppState.clearSelection(tabId)
                 }
                 BarButton("Copy") { AppState.dialog = DialogRequest.Transfer(items, false, tabId) }
             } else {
@@ -609,7 +608,7 @@ private fun SelectionBar(tabId: String, items: List<Entry>, dir: Location, conta
                     fun item(label: String, action: () -> Unit) = @Composable { DropdownMenuItem(text = { Text(label) }, onClick = { more = false; action() }) }
                     moreActions(dir, items).forEach { action ->
                         if (action == DetailAction.SHARE && dir !is Location.Archive)
-                            item("Compress…") { AppState.dialog = DialogRequest.Compress(items, dir, tabId); AppState.clearSelection(tabId) }()
+                            item("Compress…") { AppState.dialog = DialogRequest.Compress(items, dir, tabId) }()
                         item(action.label) { run(action) }()
                     }
                     item("Select all", selectAll)()

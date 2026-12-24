@@ -19,7 +19,10 @@ object FeatureDialogs {
     @Composable
     fun ExtractDialog(req: DialogRequest.Extract, close: () -> Unit) {
         dev.muntedcrocodile.filexplorer.archive.ExtractDialog(req.archive, req.members, req.dir, close, tabId = req.tabId) {
-            close(); AppState.show("Extract started (see Jobs)")
+            close()
+            // Only the selection bar names members. Extracting a whole archive from Details leaves the selection alone.
+            if (req.members != null) req.tabId?.let(AppState::clearSelection)
+            AppState.show("Extract started (see Jobs)")
         }
     }
 
