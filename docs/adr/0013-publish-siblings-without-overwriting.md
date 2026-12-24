@@ -175,7 +175,7 @@ so two different roots can still identify one resource.
 SMB and WebDAV profiles can reach the same server through different DNS
 names or IP addresses. The alias check cannot reliably detect those cases.
 
-B-16 covers the remaining local pathname race. Before descending, listing,
+A local pathname race remains. Before descending, listing,
 publishing or removing an item, the job checks the relevant directory
 ancestors and the current item against its saved observations. Those checks
 do not pin every ancestor by descriptor. A writer can substitute a symlink

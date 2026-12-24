@@ -1,6 +1,6 @@
 # Controlled protocol fixtures
 
-This directory supplies real, disposable remote services for FileXplorer issue #1.
+This directory supplies real, disposable remote services for testing FileXplorer.
 It does not implement a remote backend, application recovery journal, or Android
 terminal. Read the repository specification and development notes before using
 these fixtures as acceptance evidence. Everything this setup changes is confined
@@ -51,8 +51,8 @@ Snapshot access. A cached image needs neither for subsequent runs.
 A project name derived from the absolute checkout path prevents one checkout's
 `stop` from removing another's containers. Fixed ports intentionally fail on a
 collision. Do not stop unrelated services. The internal bridge uses explicit
-`10.254.246.0/28` because the validation host's default Docker address pools were
-exhausted. If that subnet overlaps another network, choose an unused private
+`10.254.246.0/28` so that it still starts when Docker's default address pools are
+used up. If that subnet overlaps another network, choose an unused private
 subnet, and retain the same environment for **all** commands, for example:
 
 ```bash

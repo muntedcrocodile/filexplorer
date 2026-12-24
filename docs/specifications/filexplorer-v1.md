@@ -126,7 +126,7 @@ Known differences from the agreement include the following.
   [directory identity binding](../adr/0006-bind-output-to-chosen-directory-identity.md)
   where the backend supplies directory identity ([ADR-0018](../adr/0018-bind-identity-where-available-and-recheck-the-chosen-address.md)).
   A selected address grants no additional consent. See issue #3
-  for safety fixes and the feature-completion milestone for unmet requirements.
+  for safety fixes. Requirements not yet met stay in scope.
 - The grid view, list-row thumbnails and thumbnail pipeline
   (issue #15) are
   implemented. Folder tiles show only the date. The item count described under

@@ -93,8 +93,8 @@ Tag `FXTerminal`; failures only. Terminal content, typed input and the directori
 
 The 103801 smoke test
 confirmed zsh startup and command execution, with no runaway process observed
-after exit or force-stop. It also exposed a duplicate prompt. The TD-7 APK
-still needs device checks for prompt layout, IME and restart behavior, directory
+after exit or force-stop. It also exposed a duplicate prompt. Later builds
+still need device checks for prompt layout, IME and restart behavior, directory
 sync, and guardian cleanup under Android procfs and process policies.
 
 The host harness exercises the shell protocol. Use the [v1 testing decisions](../docs/specifications/filexplorer-v1.md#testing-decisions)
