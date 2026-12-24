@@ -185,7 +185,8 @@ object JobManager {
     fun start(context: Context) {
         if (::queue.isInitialized) return
         val app = context.applicationContext
-        queue = JobQueue({ JobJournal(File(app.filesDir, "jobs")) }, kinds, JobService.controller(app), { app })
+        queue = JobQueue({ JobJournal(File(app.filesDir, "jobs")) }, kinds, JobService.controller(app), { app },
+            wakeLock = PartialWakeLock(app))
         queue.start()
     }
 
@@ -240,7 +241,10 @@ internal class JobQueue(
     private val unwindMillis: Long = 30_000,
     private val abortMillis: Long = 5_000,
     private val wakeLock: JobWakeLock = JobWakeLock.None,
-    /** How long a running worker may show no sign of progress and still keep the device awake. */
+    /**
+     * How long a running worker may reach no checkpoint and still keep the device awake. Longer than
+     * any connection timeout (at most 90 seconds) and than a cancelled job's deadline above.
+     */
     private val stallMillis: Long = 300_000,
     private val matches: (Location.Remote) -> Boolean = { Remote.store.matches(it) },
 ) {
@@ -256,6 +260,8 @@ internal class JobQueue(
     val loaded: StateFlow<Boolean> = ready.asStateFlow()
     private var session: ForegroundSession? = null
     private var promoted = false
+    /** Extends the wake lock and looks for silent workers. Not null exactly while the lock is held. */
+    private var awake: Job? = null
 
     private class Task(val record: JobRecord, val restored: Boolean = false) {
         val bindings = remoteBindings(record.spec)
@@ -273,6 +279,15 @@ internal class JobQueue(
         var slot = false
         var interrupted = false
         var removed = false
+        /** When the worker last reached a checkpoint or reported to the owner. */
+        @Volatile var lastSign = 0L
+        /** Silent for too long to keep the device awake. Written by the owner. */
+        @Volatile var stalled = false
+
+        fun signOfLife() {
+            lastSign = System.nanoTime()
+            stalled = false
+        }
     }
 
     private fun command(action: () -> Unit) = owner.execute {
@@ -373,6 +388,7 @@ internal class JobQueue(
             else -> JobStatus.QUEUED
         }
         if (commit(task, task.snapshot.copy(status = status, current = null)) && status == JobStatus.RUNNING) {
+            task.signOfLife()
             task.runnable.value = true
         }
     }
@@ -402,6 +418,7 @@ internal class JobQueue(
             worker.cancel()
             task.interrupted = false
             if (!commit(task, cancelIntent(task))) return@command
+            task.signOfLife()
             task.deadline = scope.launch {
                 delay(unwindMillis)
                 task.remote?.abort()
@@ -515,7 +532,47 @@ internal class JobQueue(
             current = null, question = null, error = message))
     }
 
+    /** Runs after every change to a slot, a status or the session. */
     private fun schedule() {
+        admit()
+        keepAwake()
+    }
+
+    /**
+     * The one place that acquires and releases the wake lock. It compares what the slots need with
+     * [awake], so a second release or acquire does nothing and a missed one is made up by the next
+     * command. Paused, waiting and interrupted jobs are not RUNNING. A cancelled job is, until its
+     * worker has cleaned up or its deadline has passed.
+     */
+    private fun keepAwake() {
+        val working = promoted && tasks.values.any { it.slot && !it.stalled && it.snapshot.status == JobStatus.RUNNING }
+        if (working == (awake != null)) return
+        if (working) {
+            wakeLock.acquire(stallMillis)
+            awake = scope.launch {
+                while (true) {
+                    delay(stallMillis / 10)
+                    command(::extendWakeLock)
+                }
+            }
+        } else {
+            awake?.cancel()
+            awake = null
+            wakeLock.release()
+        }
+    }
+
+    /** Android ends the lock by itself if the owner is stuck and this stops running. */
+    private fun extendWakeLock() {
+        val now = System.nanoTime()
+        for (task in tasks.values) {
+            if (task.slot && now - task.lastSign >= stallMillis * 1_000_000) task.stalled = true
+        }
+        keepAwake()
+        if (awake != null) wakeLock.acquire(stallMillis)
+    }
+
+    private fun admit() {
         if (session?.revoked == true) return
         var slots = tasks.values.count { it.slot }
         val queued = tasks.values.filter {
@@ -555,6 +612,7 @@ internal class JobQueue(
                 if (request.revoked || cancelling.containsKey(id)) false else {
                     task.admission = request
                     task.slot = true
+                    task.signOfLife()
                     slots++
                     task.runnable.value = true
                     true
@@ -564,6 +622,7 @@ internal class JobQueue(
                 if (request.revoked) return
                 continue
             }
+            keepAwake() // before the worker starts, and before the next admission is synced
             if (task.worker == null) launch(task, kind)
         }
         if (slots == 0) stopForeground()
@@ -652,6 +711,9 @@ internal class JobQueue(
         private fun <T> onOwner(action: () -> T): T = try {
             owner.submit<T> {
                 if (task.snapshot.status.finished || task.interrupted) throw CancellationException()
+                val stalled = task.stalled
+                task.signOfLife()
+                if (stalled) keepAwake()
                 // A completed operation may have enqueued its checkpoint before timeout.
                 // Let the owner's FIFO order decide whether interruption precedes this write.
                 action()
@@ -690,6 +752,8 @@ internal class JobQueue(
 
         override suspend fun checkpoint() {
             kotlinx.coroutines.yield()
+            task.lastSign = System.nanoTime()
+            if (task.stalled) onOwner {} // the owner takes the wake lock again
             if (!task.runnable.value) {
                 onOwner {
                     if (!task.runnable.value) {
