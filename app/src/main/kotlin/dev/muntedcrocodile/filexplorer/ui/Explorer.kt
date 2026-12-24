@@ -177,8 +177,12 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
             Banner("All-files access is off: shared storage listings may be incomplete.", "Grant") { Permissions.requestAllFiles(context) }
         }
         StatusLine(dir, visible.size, settings)
-        SortHeader(tabId, settings)
-        if (dir?.loading == true || sorted == null) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Fx.accent, trackColor = Fx.panel2)
+        Box {
+            SortHeader(tabId, settings)
+            // Over the header's lower edge, so that the list does not move when loading starts and ends.
+            if (dir?.loading == true || sorted == null) LinearProgressIndicator(Modifier.align(Alignment.BottomCenter).fillMaxWidth(),
+                color = Fx.accent, trackColor = Fx.panel2)
+        }
         if (sorted == null) return@Column
         val listState = remember(tabId, tab.location) { AppState.restoreScroll(tabId, tab.location) }
         val gridState = remember(tabId, tab.location) { AppState.restoreGridScroll(tabId, tab.location) }
