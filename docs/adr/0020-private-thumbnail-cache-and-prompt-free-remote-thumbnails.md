@@ -1,0 +1,75 @@
+# Keep thumbnails private, bounded and prompt-free
+
+The grid view and list rows (spec #15) show content thumbnails for local,
+document-provider and remote files. Thumbnails reveal file contents, can be
+requested for thousands of entries, and for remote files cost bandwidth and
+sessions that user jobs also need. This records how the thumbnail pipeline
+stays private, bounded in memory and disk, and subordinate to user jobs.
+
+## Cache
+
+- **Key.** A thumbnail is keyed by its scope (the remote connection id, or
+  local/document), the entry's location identity, size, modification time,
+  version (WebDAV etag when known) and requested pixel size. Remote
+  identities include the connection's endpoint fingerprint. A changed size,
+  mtime, version or endpoint is a cache miss, never a stale hit.
+- **Memory.** An LRU sized in bitmap bytes: min(maxMemory/8, 48 MiB).
+- **Disk.** An LRU capped at 64 MiB (counted in 4 KiB blocks) under
+  `cacheDir/thumbs/<sha256(scope)>/<sha256(key)>`. No names or paths appear on
+  disk. Writes go to a temporary file, then rename. Truncated or corrupt files
+  are misses and are deleted, but only if they are still the file that was
+  read. Entries with neither mtime nor version are memory-only.
+- **Privacy.** The cache is app-private cache storage: `allowBackup=false`
+  stays, and the FileProvider exposes only `cache/staged/`, never
+  `cache/thumbs/`. Clear cache in View wipes it. A connection's thumbnails,
+  thumbnail sessions and remembered refusals are wiped when the connection is
+  deleted or its endpoint fingerprint changes (D-1).
+
+## Decoding
+
+Every decode targets the requested tile or row size, with a decoded pixel
+budget of 8·px² (long, thin images shrink their short edge rather than
+allocate more). Output is software RGB_565 for opaque images and ARGB with
+alpha for icons. Hardware bitmaps are not used: the disk cache must encode
+the bitmap, and a hardware bitmap would need a software copy first, so it
+saves nothing. Local and document sources open only regular files
+(`O_NONBLOCK|O_NOFOLLOW`, then `fstat` S_ISREG) and decode from that
+descriptor. Reads are bounded (text head 4 KiB, provider streams 4 MiB with
+a 10 s deadline, embedded art 16 MiB), and APK icon resources are size-checked
+before they are loaded. Document-provider loads have their own limiter, so a
+stalled provider cannot hold up local thumbnails.
+
+## Remote thumbnails
+
+- **Scope.** Images, video and PDF only. Files over 25 MB, or of unknown size,
+  are skipped. Every fetch is hard-capped at 25 MiB even when the server
+  under-reports. Images first try the EXIF embedded JPEG from a bounded head
+  read and use it only when its short edge reaches the requested size. Video
+  frames use ranged reads. A PDF is copied to a private temporary file, which
+  is deleted after rendering. Remote bytes are never kept beyond the
+  generated thumbnail.
+- **Concurrency.** At most 2 fetches run app-wide, newest visible first. A
+  fetch is cancelled when its tile leaves the screen or the folder changes.
+- **Jobs first.** While any QUEUED or RUNNING user job is bound to a
+  connection (`JobSnapshot.remoteBindings`), no thumbnail fetch starts on it.
+  In-flight fetches on it are cancelled and re-queued when the job ends.
+  PAUSED and WAITING jobs do not hold thumbnails back.
+- **Separate, prompt-free sessions.** Thumbnails do not borrow browsing or job
+  sessions. The shared pool cannot lend only idle sessions, and a separate
+  pool guarantees a thumbnail never holds a session a job waits for. The
+  thumbnail pool signs in only with secrets already held for that exact
+  connection identity. It makes one attempt and never retries a rejected
+  secret, never accepts a host key the user has not pinned, never changes
+  saved secrets, and never raises a credential, host-key or consent prompt.
+  A location whose fingerprint is missing or stale gets an icon before any
+  network I/O. After a refusal the connection is not retried for 5 minutes,
+  or until Refresh. Thumbnail sessions close after 60 s idle. The cost is one
+  extra login per browsed connection.
+
+## Consequences
+
+Thumbnails cannot leak through backups, sharing or a changed endpoint, and
+cannot starve user jobs. A user who has not saved credentials, or has not
+pinned an SFTP host key, sees type icons rather than remote thumbnails.
+Grid tiles fetch most remote photos whole (up to 25 MB), because typical EXIF
+thumbnails are smaller than a tile.
