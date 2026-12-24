@@ -12,6 +12,7 @@ import dev.muntedcrocodile.filexplorer.fs.LocalFileSystem
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.opaqueEntityTag
 import dev.muntedcrocodile.filexplorer.fs.strongEntityTag
+import dev.muntedcrocodile.filexplorer.jobs.SignOfLife
 import dev.muntedcrocodile.filexplorer.jobs.Transfer
 import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
 import java.io.Closeable
@@ -118,7 +119,7 @@ object ArchiveStaging {
         @Synchronized fun verify() {
             if (verified) return
             val digest = MessageDigest.getInstance("SHA-256")
-            file.inputStream().use { input ->
+            SignOfLife.reading(file.inputStream()).use { input ->
                 val buffer = ByteArray(Transfer.BUFFER)
                 while (true) {
                     val n = input.read(buffer)
