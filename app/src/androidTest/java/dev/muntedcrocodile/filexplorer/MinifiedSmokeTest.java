@@ -2,13 +2,16 @@
 package dev.muntedcrocodile.filexplorer;
 
 import android.Manifest;
+import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.Instrumentation;
 import android.app.UiAutomation;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Bundle;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
 
 import androidx.test.platform.app.InstrumentationRegistry;
 
@@ -92,7 +95,7 @@ public final class MinifiedSmokeTest {
             if (list != null) list.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
             SystemClock.sleep(150);
         } while (SystemClock.elapsedRealtime() < deadline);
-        throw new AssertionError("Timed out waiting for field " + label);
+        throw new AssertionError("Timed out waiting for field " + label + screen());
     }
 
     private static AccessibilityNodeInfo scrollable(AccessibilityNodeInfo node) {
@@ -119,7 +122,59 @@ public final class MinifiedSmokeTest {
             }
             SystemClock.sleep(150);
         } while (SystemClock.elapsedRealtime() < deadline);
-        throw new AssertionError("Timed out waiting for " + label);
+        throw new AssertionError("Timed out waiting for " + label + screen());
+    }
+
+    /**
+     * What a timed-out wait was looking at: the active window, every window on screen and the app's
+     * main thread, which tells a system dialog on top from a screen that never loaded and from a
+     * stuck main thread. Only the app's and the system dialogs' text is included, so a run on a
+     * real phone cannot log other apps' content.
+     */
+    private String screen() {
+        StringBuilder out = new StringBuilder();
+        try {
+            AccessibilityNodeInfo root = ui.getRootInActiveWindow();
+            out.append("\nActive window: ");
+            if (root == null) out.append("none");
+            else describe(root, out);
+            // Listing windows needs a flag. Set only now, so passing runs behave as before.
+            AccessibilityServiceInfo info = ui.getServiceInfo();
+            info.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
+            ui.setServiceInfo(info);
+            SystemClock.sleep(1_000);
+            for (AccessibilityWindowInfo window : ui.getWindows()) {
+                out.append("\nWindow type ").append(window.getType())
+                        .append(window.isActive() ? " active" : "").append(window.isFocused() ? " focused" : "").append(": ");
+                AccessibilityNodeInfo top = window.getRoot();
+                if (top == null) out.append("no content");
+                else describe(top, out);
+            }
+        } catch (RuntimeException e) {
+            out.append("\nCould not read the screen: ").append(e);
+        }
+        // Instrumentation runs in the app's process.
+        out.append("\nMain thread:");
+        for (StackTraceElement frame : Looper.getMainLooper().getThread().getStackTrace()) out.append("\n    ").append(frame);
+        return out.toString();
+    }
+
+    private void describe(AccessibilityNodeInfo root, StringBuilder out) {
+        String name = String.valueOf(root.getPackageName());
+        out.append(name);
+        if (name.equals(instrumentation.getTargetContext().getPackageName()) || name.equals("android")) texts(root, out);
+    }
+
+    private static void texts(AccessibilityNodeInfo node, StringBuilder out) {
+        if (out.length() > 4_000) return;
+        if (node.isVisibleToUser()) {
+            if (node.getText() != null) out.append(" | ").append(node.getText());
+            if (node.getContentDescription() != null) out.append(" | [").append(node.getContentDescription()).append(']');
+        }
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child != null) texts(child, out);
+        }
     }
 
     /** The first match, or if {@code clickable} the closest clickable node around a match. */
