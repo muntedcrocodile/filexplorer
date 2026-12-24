@@ -7,9 +7,6 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
-val distributionCode = providers.environmentVariable("FILEXPLORER_VERSION_CODE").orNull?.toInt() ?: 1
-val distributionName = providers.environmentVariable("FILEXPLORER_VERSION_NAME").orNull ?: "0.2.0-dev"
-require(distributionCode in 1..2_100_000_000) { "Invalid distribution version code" }
 val releaseStore = providers.environmentVariable("FILEXPLORER_SIGNING_STORE").orNull
 val releaseStorePassword = providers.environmentVariable("FILEXPLORER_SIGNING_STORE_PASSWORD").orNull
 val releaseAlias = providers.environmentVariable("FILEXPLORER_SIGNING_ALIAS").orNull
@@ -35,8 +32,9 @@ android {
         applicationId = "dev.muntedcrocodile.filexplorer"
         minSdk = 35
         targetSdk = 37
-        versionCode = distributionCode
-        versionName = distributionName
+        // tools/ci and F-Droid read these two lines as text, so keep them literal.
+        versionCode = 200000
+        versionName = "0.2.0"
         ndk { abiFilters += if (emulatorSmoke) "x86_64" else "arm64-v8a" }
     }
     if (releaseSigningReady) {
@@ -52,6 +50,7 @@ android {
         buildTypes.getByName("release").signingConfig = signingConfigs.getByName("release")
     }
     buildTypes {
+        getByName("debug") { versionNameSuffix = "-dev" }
         getByName("release") {
             isMinifyEnabled = true
             isShrinkResources = true

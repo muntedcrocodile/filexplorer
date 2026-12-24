@@ -1,0 +1,45 @@
+# Commit the release version
+
+Status: proposed.
+
+## Context
+
+An Android update needs a higher version code than the installed app. If CI
+derives the version from its run number, a tag does not say which version it
+is, and building it again gives a different one. Nobody can then check or
+reproduce a release, and F-Droid, which reads the version from the source at a
+tag, finds none. If every push to `main` publishes, users are also offered every
+merge as an update.
+
+## Decision
+
+- **The version is committed.** `versionCode` and `versionName` are literals in
+  `app/build.gradle.kts`, in the form F-Droid's parser reads, and nowhere else.
+- **A release is started by hand on `main`.** CI checks, builds and signs that
+  commit, then creates the tag `vX.Y.Z` on it and publishes. A pushed tag
+  starts nothing. Otherwise anyone who can push a tag could have any commit signed.
+- **Versions only go up.** The code and the name must both be higher than those
+  of every published release. CI checks this before the build and again just
+  before it publishes.
+- **Doubt stops the release.** CI refuses a shallow clone, a commit that is not
+  on `main`, an existing tag, and a missing or moved tag of an earlier release.
+  It never replaces a published release.
+
+## Consequences
+
+- Anyone can check out a release tag and build the same version. Identical
+  bytes need further work on the build.
+- A release needs a version commit and release notes. Merging to `main`
+  publishes nothing.
+- An urgent fix is released from `main`, with whatever else is there. There are
+  no fixes for older versions.
+- Published tags must not be moved or deleted. CI notices only at the next release.
+
+## Rejected options
+
+- **Put the code in the tag.** The source would still not know its version, so
+  every rebuild and F-Droid's recipe would have to edit it.
+- **Count commits**, as in `git rev-list --count HEAD`. It needs no version
+  commit, but a shallow clone silently gives a wrong code, and F-Droid cannot
+  read it from the source.
+- **Start a release by pushing a tag.** See the decision above.
