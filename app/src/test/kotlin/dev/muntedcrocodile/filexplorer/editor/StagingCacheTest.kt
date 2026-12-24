@@ -155,14 +155,15 @@ class StagingCacheTest {
         try {
             write("first")
             staging.stage(staging.needed(member)!!)
-            val before = staging.resolve(inner).generation
+            val before = staging.resolve(inner).use { it.generation }
             staging.init(root.resolve("staging").toFile())
             assertNull(staging.needed(member))
             write("other")
             assertNotNull(staging.needed(member))
-            assertThrows(dev.muntedcrocodile.filexplorer.fs.FsException::class.java) { staging.requireGeneration(inner, before) }
+            val stale = assertThrows(dev.muntedcrocodile.filexplorer.fs.FsException::class.java) { staging.resolve(inner).close() }
+            assertNotNull(dev.muntedcrocodile.filexplorer.archive.ArchiveErrors.stagingNeeded(stale))
             staging.stage(staging.needed(member)!!)
-            val after = staging.resolve(inner).generation
+            val after = staging.resolve(inner).use { it.generation }
             assertEquals(before.source.copy(containing = after.source.containing), after.source)
             assertNotEquals(before.source.containing, after.source.containing)
             val archive = dev.muntedcrocodile.filexplorer.archive.ArchiveFileSystem
@@ -262,7 +263,7 @@ class StagingCacheTest {
             TarFixtures.write(replacement) { it.file("other.txt", "after!".toByteArray()) }
             java.nio.file.Files.write(tar, java.nio.file.Files.readAllBytes(replacement))
             java.nio.file.Files.setLastModifiedTime(tar, mtime)
-            val after = archive.open(tar.loc()).generation
+            val after = archive.open(tar.loc()).use { it.generation }
             assertEquals(version.container!!.copy(changedNanos = after.changedNanos), after)
             assertNotEquals(version.container, after)
             assertThrows(dev.muntedcrocodile.filexplorer.fs.FsException::class.java) { stream.close() }

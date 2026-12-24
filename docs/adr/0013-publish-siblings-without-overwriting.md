@@ -207,6 +207,19 @@ moved collection through that path. A writer already holding the private name
 can still race the final check when the server lacks a membership-sensitive ETag.
 A hidden name is not an access control mechanism.
 
+Archive jobs recheck every remote destination directory component before each
+mutation and on recovery, reject links and skip link materialisation. SFTP, SMB
+and WebDAV expose no stable directory handle here. Another client with write
+access to the tree could swap a verified directory for a link between a check
+and a write. These checks do not establish a privilege boundary.
+Recovery treats a journalled, unique random staging name as job-owned when the
+backend has no stable ID. A writer who substitutes another file at that private
+name can race cleanup too.
+SFTP and SMB close the exclusive creation handle, then reopen the empty stage
+without creation or truncation and compare the recorded metadata with the open
+handle before writing. Those validators cannot distinguish a substitution with
+identical metadata, especially with second-resolution SFTP timestamps.
+
 ## Transfer and deletion recovery
 
 A copy-based move reads back the published file and checks the source against

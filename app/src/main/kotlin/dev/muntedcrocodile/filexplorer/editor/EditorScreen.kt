@@ -54,11 +54,13 @@ private sealed interface Loading {
  * Android back and the close button both go through the unsaved-changes prompt.
  */
 @Composable
-fun EditorScreen(location: Location, onClose: () -> Unit) = EditorHost(location, null, onClose)
+fun EditorScreen(location: Location, tabId: String? = null, onClose: () -> Unit) =
+    androidx.compose.runtime.CompositionLocalProvider(LocalArchiveTab provides tabId) { EditorHost(location, null, onClose) }
 
 @Composable
 private fun EditorHost(location: Location, selected: Draft?, onClose: () -> Unit) {
     val context = LocalContext.current
+    val tabId = LocalArchiveTab.current
     val editLimit = remember { EditorSettings.editLimit(context) }
     var state by remember(location) { mutableStateOf<Loading>(Loading.Busy) }
     var recovery by remember(location) { mutableStateOf(selected) }
@@ -73,7 +75,7 @@ private fun EditorHost(location: Location, selected: Draft?, onClose: () -> Unit
             }
         }
         val draft = recovery
-        state = if (draft == null) openLocation(context, location, editLimit) else withContext(Dispatchers.IO) {
+        state = if (draft == null) openLocation(context, location, editLimit, tabId) else withContext(Dispatchers.IO) {
             DraftStore.of(context).recover(draft.key)?.let { Loading.Ready(it) }
                 ?: Loading.Failed("The unsaved changes are missing, damaged or too large to edit safely.", null)
         }
@@ -174,9 +176,9 @@ private fun ExportDraft(draft: Draft) {
     result?.let { MessageDialog("Draft export", it) { result = null } }
 }
 
-private suspend fun openLocation(context: Context, location: Location, editLimit: Long): Loading = withContext(Dispatchers.IO) {
+private suspend fun openLocation(context: Context, location: Location, editLimit: Long, tabId: String?): Loading = withContext(Dispatchers.IO) {
     try {
-        Loading.Ready(Documents.open(FileSystems.of(location), location, editLimit))
+        Loading.Ready(Documents.open(sourceFs(location, tabId), location, editLimit))
     } catch (e: FsException) {
         val draft = runCatching { SaveJournal.of(context).unsavedDraft(location) }.getOrNull()
         Loading.Failed(

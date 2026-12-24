@@ -133,6 +133,16 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
         }
     }
 
+    override fun openStage(expected: RemoteStat): OutputStream = run(expected.path) {
+        val path = expected.path
+        val before = sftp.lstat(path)
+        toStat(path, before).requireStage(expected)
+        openRegular(path, EnumSet.of(OpenMode.WRITE), before) { rf, actual ->
+            toStat(path, actual).requireStage(expected)
+            output(path, rf, 0)
+        }
+    }
+
     private fun createOutput(path: String): OutputStream =
         openRegular(path, EnumSet.of(OpenMode.WRITE, OpenMode.CREAT, OpenMode.EXCL), null) { rf, _ ->
             output(path, rf, 0)

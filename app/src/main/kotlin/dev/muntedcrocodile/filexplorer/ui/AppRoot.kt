@@ -88,7 +88,7 @@ fun AppRoot() {
         if (overlay != null) {
             Box(Modifier.fillMaxSize().background(Fx.bg)) {
                 when (overlay) {
-                    is Overlay.Editor -> FeatureScreens.Editor(overlay.location) { AppState.pop() }
+                    is Overlay.Editor -> FeatureScreens.Editor(overlay.location, overlay.tabId) { AppState.pop() }
                     is Overlay.Search -> SearchScreen(overlay.root, overlay.tabId) { AppState.pop() }
                     is Overlay.Locations -> LocationsScreen { AppState.pop() }
                     is Overlay.Connections -> FeatureScreens.Connections { AppState.pop() }

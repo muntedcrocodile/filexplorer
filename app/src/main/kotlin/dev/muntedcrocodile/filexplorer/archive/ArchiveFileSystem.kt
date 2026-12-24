@@ -28,28 +28,35 @@ internal class ArchiveIndex(
     val truncated: Boolean,
     val anyEncrypted: Boolean,
     val headersEncrypted: Boolean,
-    val memberCount: Int,
+    val members: List<RawMember>,
     val totalSize: Long,
     val containerModified: Long?,
 ) {
     val root: Node get() = nodes.getValue("")
+    val memberCount: Int get() = members.size
 
     companion object {
-        fun build(format: ArchiveFormat, list: MemberList, headersEncrypted: Boolean, containerModified: Long?): ArchiveIndex {
+        fun build(format: ArchiveFormat, list: MemberList, headersEncrypted: Boolean, containerModified: Long?,
+                  budget: ArchiveBudget): ArchiveIndex {
+            val names = ArchiveNames(budget)
             val nodes = HashMap<String, Node>()
             nodes[""] = Node("", null, true)
             val unsafe = ArrayList<Pair<String, String>>()
             fun dir(path: String): Node {
                 nodes[path]?.let { if (!it.isDir) { it.isDir = true; it.member = null }; return it }
+                budget.metadata(512L + path.length * 4L)
                 val parent = dir(ArchivePaths.parentOf(path) ?: "")
                 return Node(path, null, true).also { nodes[path] = it; parent.children[ArchivePaths.nameOf(path)] = it }
             }
             var total = 0L
             for (m in list.members) {
+                budget.path(m.rawName)
+                budget.metadata(768)
                 when (val p = ArchivePaths.normalize(m.rawName)) {
                     is MemberPath.Unsafe -> unsafe.add(m.rawName to p.reason)
                     MemberPath.Root -> Unit
                     is MemberPath.Safe -> {
+                        names.check(p.path, m.encodedName)
                         if (m.type == EntryType.DIRECTORY) {
                             dir(p.path).member = m
                         } else {
@@ -66,7 +73,7 @@ internal class ArchiveIndex(
             }
             return ArchiveIndex(
                 format, nodes, unsafe, list.truncated, list.members.any { it.encrypted } || headersEncrypted,
-                headersEncrypted, list.members.size, total, containerModified,
+                headersEncrypted, list.members, total, containerModified,
             )
         }
     }
@@ -92,10 +99,9 @@ object ArchiveFileSystem : FileSystem {
     /** Members indexed for browsing; larger archives are listed partially. */
     var browseLimit = 500_000
 
-    // TD-5 generation binding: Key, Opened, open and openInput. Check the same
-    // generation after indexing, when opening a member and when closing its stream.
+    // Indexes are keyed by the generation bound to the pinned source (TD-5 over TD-4).
     private data class Key(val container: Location, val generation: ArchiveStaging.Generation)
-    private const val CACHE_SIZE = 8
+    private const val CACHE_SIZE = 2
     private val cache = object : LinkedHashMap<Key, ArchiveIndex>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, ArchiveIndex>) = size > CACHE_SIZE
     }
@@ -104,30 +110,54 @@ object ArchiveFileSystem : FileSystem {
 
     private fun arc(location: Location) = location as Location.Archive
 
-    internal class Opened(val file: File, val index: ArchiveIndex, val generation: ArchiveStaging.Generation)
+    internal class Opened(val source: ArchiveStaging.Resolved, val index: ArchiveIndex) : java.io.Closeable by source {
+        val identity get() = source.identity
+        val generation get() = source.generation
+        fun reader(container: Location, password: CharArray?, budget: ArchiveBudget = ArchiveBudget()): ArchiveReader =
+            ArchiveReader.open(source.file, index.format, container, password, budget.apply { beforeOpen = source.check })
+    }
 
     /** Resolves the container to a readable file and its (cached) index. */
-    internal fun open(container: Location, password: CharArray? = ArchivePasswords.get(container)): Opened {
+    internal fun open(container: Location): Opened =
+        ArchivePasswords.get(container).usePassword { open(container, it) }
+
+    internal fun open(container: Location, password: CharArray?, budget: ArchiveBudget? = null): Opened {
         val resolved = ArchiveStaging.resolve(container)
+        try {
+            return index(container, password, budget, resolved)
+        } catch (failure: Throwable) {
+            resolved.close()
+            throw failure
+        }
+    }
+
+    /** The caller owns the source lease, including across password retries. */
+    internal fun index(
+        container: Location, password: CharArray?, budget: ArchiveBudget?, resolved: ArchiveStaging.Resolved,
+    ): Opened {
+        resolved.check()
         val key = Key(container, resolved.generation)
-        synchronized(cache) { cache[key] }?.let { return Opened(resolved.file, it, resolved.generation) }
-        val format = ArchiveFormat.detect(resolved.file, container.name)
+        if (budget == null) synchronized(cache) { cache[key] }?.let { return Opened(resolved, it) }
+        val meter = (budget ?: ArchiveBudget()).apply { beforeOpen = resolved.check }
+        val format = meter.decode { ArchiveFormat.detect(resolved.file, container.name, meter) }
         val list: MemberList
         var headersEncrypted = false
-        ArchiveReader.open(resolved.file, format, container, password).use { reader ->
-            list = reader.members(browseLimit)
+        ArchiveReader.open(resolved.file, format, container, password, meter).use { reader ->
+            list = reader.members(budget?.maxEntries ?: browseLimit)
         }
-        if (format == ArchiveFormat.SEVEN_Z && password != null) {
+        if (budget == null && format == ArchiveFormat.SEVEN_Z && password != null) {
             // Distinguish "listing needed the password" from "only contents are encrypted".
-            headersEncrypted = runCatching { ArchiveReader.open(resolved.file, format, container, null).close() }.isFailure
+            // Only browsing needs this distinction. Extraction retries share a decoder budget.
+            headersEncrypted = runCatching { ArchiveReader.open(resolved.file, format, container, null, ArchiveBudget().apply { beforeOpen = resolved.check }).close() }.isFailure
         }
-        ArchiveStaging.requireGeneration(container, resolved.generation)
-        val index = ArchiveIndex.build(format, list, headersEncrypted, resolved.identity.modified)
+        // The listing must come from the bound generation before it is cached or used.
+        resolved.check()
+        val index = ArchiveIndex.build(format, list, headersEncrypted, resolved.identity.modified, meter)
         synchronized(cache) {
             cache.keys.removeAll { it.container == container }
-            cache[key] = index
+            if (!index.anyEncrypted && password == null) cache[key] = index
         }
-        return Opened(resolved.file, index, resolved.generation)
+        return Opened(resolved, index)
     }
 
     /** Drops cached indexes of [container] (e.g. after a new password or a fresh copy). */
@@ -135,7 +165,7 @@ object ArchiveFileSystem : FileSystem {
 
     /** Format, size and encryption summary of the archive [location] belongs to. Blocking. */
     fun info(location: Location): ArchiveInfo {
-        val idx = open(containerOf(location)).index
+        val idx = open(containerOf(location)).use { it.index }
         return ArchiveInfo(idx.format, idx.memberCount, idx.totalSize, idx.anyEncrypted, idx.unsafe.size)
     }
 
@@ -151,39 +181,40 @@ object ArchiveFileSystem : FileSystem {
             if (ArchiveErrors.passwordNeeded(e) != null) return false
             throw e
         }
-        val idx = opened.index
-        val sample = idx.nodes.values.asSequence().mapNotNull { it.member }
-            .filter { it.encrypted && it.type == EntryType.FILE && !it.hardLink }
-            .minByOrNull { it.size ?: Long.MAX_VALUE } ?: return true
-        return try {
-            ArchiveReader.open(opened.file, idx.format, container, password).use { r ->
-                r.open(sample).use { input ->
-                    val buf = ByteArray(64 * 1024)
-                    var total = 0L
-                    // Read the whole (smallest) member so ZipCrypto/AES/7z integrity checks run.
-                    while (total < (16L shl 20)) { val n = input.read(buf); if (n < 0) break; total += n }
+        opened.use {
+            val idx = opened.index
+            val sample = idx.nodes.values.asSequence().mapNotNull { it.member }
+                .filter { it.encrypted && it.type == EntryType.FILE && !it.hardLink }
+                .minByOrNull { it.size ?: Long.MAX_VALUE } ?: return true
+            return try {
+                opened.reader(container, password).use { r ->
+                    r.open(sample).use { input ->
+                        val buf = ByteArray(64 * 1024)
+                        var total = 0L
+                        // Read the whole (smallest) member so ZipCrypto/AES/7z integrity checks run.
+                        while (total < (16L shl 20)) { val n = input.read(buf); if (n < 0) break; total += n }
+                    }
                 }
+                true
+            } catch (e: FsException) {
+                if (ArchiveErrors.passwordNeeded(e) != null) false else throw e
             }
-            true
-        } catch (e: FsException) {
-            if (ArchiveErrors.passwordNeeded(e) != null) false else throw e
         }
     }
 
     private fun containerOf(location: Location) = if (location is Location.Archive) location.container else location
 
-    private fun node(location: Location): Pair<Opened, Node> {
+    private fun node(location: Location): Pair<ArchiveIndex, Node> {
         val a = arc(location)
-        val opened = open(a.container)
-        val node = opened.index.nodes[a.path] ?: throw FsException(FsError.NOT_FOUND, "Not found in archive: ${a.path}")
-        return opened to node
+        val index = open(a.container).use { it.index }
+        val node = index.nodes[a.path] ?: throw FsException(FsError.NOT_FOUND, "Not found in archive: ${a.path}")
+        return index to node
     }
 
     override fun list(dir: Location): Listing {
         val a = arc(dir)
-        val (opened, node) = node(dir)
+        val (idx, node) = node(dir)
         if (!node.isDir) throw FsException(FsError.NOT_DIRECTORY, "Not a directory: ${a.path}")
-        val idx = opened.index
         val entries = node.children.values.map { entryOf(a.container, it, idx) }
         val notes = buildList {
             if (a.path.isEmpty() && idx.unsafe.isNotEmpty()) add("${idx.unsafe.size} member(s) with unsafe names (absolute or \"..\") are hidden and are never extracted")
@@ -194,16 +225,16 @@ object ArchiveFileSystem : FileSystem {
 
     override fun stat(location: Location): Entry {
         val a = arc(location)
-        val (opened, node) = node(location)
-        return entryOf(a.container, node, opened.index)
+        val (index, node) = node(location)
+        return entryOf(a.container, node, index)
     }
 
     /** The member whose bytes openInput would return, including safe in-archive links. */
     internal fun resolvedEntry(location: Location.Archive): Entry {
-        val (opened, start) = node(location)
-        val target = resolveLink(start, opened.index)
+        val (index, start) = node(location)
+        val target = resolveLink(start, index, location.container)
             ?: throw FsException(FsError.NOT_FOUND, "The archive link is unsafe, cyclic or missing")
-        return entryOf(location.container, target, opened.index)
+        return entryOf(location.container, target, index)
     }
 
     private fun entryOf(container: Location, node: Node, idx: ArchiveIndex): Entry {
@@ -238,10 +269,13 @@ object ArchiveFileSystem : FileSystem {
     }
 
     /** Follows symbolic and hard links inside the archive; null when a link leaves it, loops or dangles. */
-    private fun resolveLink(start: Node, idx: ArchiveIndex): Node? {
+    private fun resolveLink(start: Node, idx: ArchiveIndex, container: Location? = null): Node? {
         var node = start
         repeat(16) {
             val m = node.member ?: return node
+            if (container != null && m.encrypted && m.linkTarget == null && (m.hardLink || m.type == EntryType.SYMLINK)) {
+                throw ArchiveErrors.needPassword(container, false)
+            }
             val next = when {
                 node.isDir -> return node
                 m.hardLink -> m.linkTarget?.let { ArchivePaths.safeOrNull(it) }
@@ -268,20 +302,41 @@ object ArchiveFileSystem : FileSystem {
 
     override fun openInput(location: Location, offset: Long): InputStream {
         val a = arc(location)
-        val (opened, start) = node(location)
+        val opened = open(a.container)
+        return try {
+            openMember(a, offset, opened)
+        } catch (failure: Throwable) {
+            opened.close()
+            throw failure
+        }
+    }
+
+    private fun openMember(a: Location.Archive, offset: Long, opened: Opened): InputStream {
+        val start = opened.index.nodes[a.path] ?: throw FsException(FsError.NOT_FOUND, "Not found in archive: " + a.path)
         if (start.isDir) throw FsException(FsError.IS_DIRECTORY, "Is a directory: ${a.path}")
-        val node = resolveLink(start, opened.index)
+        val node = resolveLink(start, opened.index, a.container)
             ?: throw FsException(FsError.NOT_FOUND, "The link ${start.path} points outside the archive or to a missing member")
         if (node.isDir) throw FsException(FsError.IS_DIRECTORY, "Is a directory: ${node.path}")
         val m = node.member!!
         if (m.type != EntryType.FILE) throw FsException(FsError.UNSUPPORTED, "${node.path} is a special file and has no content")
-        val reader = ArchiveReader.open(opened.file, opened.index.format, a.container, ArchivePasswords.get(a.container))
+        val password = ArchivePasswords.get(a.container)
+        val reader = try {
+            opened.reader(a.container, password)
+        } catch (e: Throwable) {
+            password?.fill('\u0000')
+            throw e
+        }
+        fun release() {
+            try { reader.close() } finally { opened.close(); password?.fill('\u0000') }
+        }
         try {
             val stream = GuardedStream(reader.open(m), { it }) {
-                reader.close()
-                ArchiveStaging.requireGeneration(a.container, opened.generation)
+                try {
+                    reader.close()
+                    opened.source.check()
+                } finally { opened.close(); password?.fill('\u0000') }
             }
-            ArchiveStaging.requireGeneration(a.container, opened.generation)
+            opened.source.check()
             var left = offset
             while (left > 0) {
                 val n = stream.skip(left)
@@ -290,9 +345,19 @@ object ArchiveFileSystem : FileSystem {
             }
             return stream
         } catch (e: Throwable) {
-            reader.close()
+            release()
             throw e
         }
+    }
+
+    /** Retry a viewer/share operation after ArchiveErrors.passwordNeeded. Takes ownership of
+     * the supplied array. Release the tab via ArchivePasswords.closeTab.
+     */
+    suspend fun <T> retryWithPassword(
+        request: PasswordNeeded, password: CharArray, tabId: String, retry: suspend () -> T,
+    ): T {
+        password.usePassword { ArchivePasswords.set(request.container, it!!, tabId) }
+        return ArchivePasswords.withTab(tabId, retry)
     }
 
     private fun readOnly(): Nothing = throw FsException(FsError.UNSUPPORTED, READ_ONLY)

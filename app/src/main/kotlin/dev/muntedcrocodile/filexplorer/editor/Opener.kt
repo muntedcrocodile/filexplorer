@@ -160,7 +160,7 @@ object Opener {
         context.startActivity(intent); Outcome.Started
     } catch (e: ActivityNotFoundException) { Outcome.NoApp }
 
-    private fun containerVersion(container: Location) = ArchiveStaging.resolve(container).generation
+    private fun containerVersion(container: Location) = ArchiveStaging.resolve(container).use { it.generation }
 
     /** Coalesce pinned local and archive generations and strong WebDAV representations. */
     internal data class Version(

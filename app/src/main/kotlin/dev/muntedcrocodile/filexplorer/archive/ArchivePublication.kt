@@ -1,0 +1,464 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.archive
+
+import android.system.Os
+import android.system.OsConstants
+import dev.muntedcrocodile.filexplorer.fs.DocumentFileSystem
+import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.FileSystem
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.LocalFileSystem
+import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.PublicationVerifier
+import dev.muntedcrocodile.filexplorer.fs.publishDocument
+import dev.muntedcrocodile.filexplorer.fs.sameValidator
+import dev.muntedcrocodile.filexplorer.fs.strongEntityTag
+import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
+import dev.muntedcrocodile.filexplorer.jobs.ItemResult
+import dev.muntedcrocodile.filexplorer.jobs.JobContext
+import dev.muntedcrocodile.filexplorer.jobs.Transfer
+import dev.muntedcrocodile.filexplorer.remote.Protocol
+import dev.muntedcrocodile.filexplorer.remote.Remote
+import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.security.MessageDigest
+import java.util.UUID
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+
+/** One in-flight sibling per job. A sealed intent and its exact name survive the move until
+ * the caller checkpoints the output receipt together with its ordinal or creation result.
+ */
+internal class ArchivePublication(
+    private val dest: ArchiveDestination,
+    private val ctx: JobContext,
+    extractionLimit: Long? = null,
+) {
+    private val fs = dest.fs
+    private val state = ctx.state
+    val pending get() = state.optJSONObject("pending")
+
+    // One full output read plus three checks per hard link (target before staging,
+    // target before publication, published bytes). Leave a second pass for recovery.
+    // Creation has a single output and cannot amplify work via archive hard links.
+    private val verificationLimit = extractionLimit?.let { minOf(it, Long.MAX_VALUE / 8) * 8 }
+
+    fun canVerifyHardLink(length: Long): Boolean {
+        val limit = verificationLimit ?: return true
+        val used = state.optLong("verificationBytes")
+        return used in 0..limit / 2 && length in 0..(limit / 2 - used) / 3
+    }
+
+    private fun chargeVerification(length: Long) {
+        val limit = verificationLimit ?: return
+        val used = state.optLong("verificationBytes")
+        if (used !in 0..limit || length !in 0..limit - used) {
+            throw FsException(FsError.INVALID, "Archive verification byte limit reached")
+        }
+        // Reserve before opening, including interrupted reads and receipt checks on restart.
+        state.put("verificationBytes", used + length)
+        ctx.saveState()
+    }
+
+    private fun begin(parent: String, name: String, approved: Entry?, ordinal: Int, link: Boolean = false): JSONObject {
+        check(pending == null)
+        val caps = fs.capabilities(dest.directory(parent))
+        if (!caps.publishNoReplace || (approved != null && !caps.recoverableReplace)) {
+            throw FsException(FsError.UNSUPPORTED, "Safe publication unavailable. Choose Keep both or another destination.")
+        }
+        val intent = JSONObject().put("parent", parent).put("name", name).put("ordinal", ordinal)
+            .put("link", link)
+            .put("temp", ".fxpart-" + UUID.randomUUID()).put("approved", approved?.receipt())
+        val dir = dest.directory(parent)
+        intent.put("directory", dir.toJson())
+        if (dir !is Location.Document) {
+            intent.put("stageUrl", fs.child(dir, intent.getString("temp")).toJson())
+            intent.put("destination", fs.child(dir, name).toJson())
+        }
+        if (approved != null) intent.put("backup", ".fx-backup-" + UUID.randomUUID())
+        state.put("pending", intent)
+        ctx.saveState()
+        return intent
+    }
+
+    private fun own(intent: JSONObject, entry: Entry) {
+        if (entry.name != intent.getString("temp") || entry.type != EntryType.FILE) conflict("Unexpected archive staging entry")
+        intent.put("owner", entry.receipt())
+        ctx.saveState()
+    }
+
+    private fun create(intent: JSONObject, dir: Location, name: String, key: String): Location {
+        fun record(location: Location) {
+            intent.put(key, location.toJson())
+            ctx.saveState()
+        }
+        if (fs is DocumentFileSystem) return fs.createFile(dir, name, ::record)
+        return fs.createFile(dir, name).also { if (it is Location.Document) record(it) }
+    }
+
+    private fun reportLeftover(intent: JSONObject, cause: Throwable) {
+        val temp = intent.getString("temp")
+        val artifact = intent.optString("stageName", temp)
+        val result = ItemResult(artifact, ItemOutcome.FAILED,
+            "Check stage " + artifact + " and destination " + intent.getString("name") + ". " + cause.message.orEmpty())
+        if (result !in ctx.previousResults) ctx.result(result)
+    }
+
+    suspend fun file(
+        parent: String, name: String, approved: Entry?, ordinal: Int,
+        modified: Long? = null, mode: Int? = null,
+        write: suspend (OutputStream) -> Unit,
+    ): Entry {
+        val intent = begin(parent, name, approved, ordinal)
+        val temp = intent.getString("temp")
+        val dir = dest.directory(parent)
+        val digest = MessageDigest.getInstance("SHA-256")
+        var length = 0L
+        val counted: suspend (OutputStream) -> Unit = { output ->
+            write(object : java.io.FilterOutputStream(output) {
+                override fun write(b: Int) { out.write(b); digest.update(b.toByte()); length++ }
+                override fun write(b: ByteArray, off: Int, len: Int) { out.write(b, off, len); digest.update(b, off, len); length += len }
+            })
+        }
+        try {
+            if (dir is Location.Remote && Remote.pool.connection(dir.connectionId).protocol == Protocol.WEBDAV) {
+                // PUT creates this fresh name conditionally. There is no pre-created document.
+                val job = currentCoroutineContext().job
+                val tag = dest.mutate(parent) { checked ->
+                    fs.writeWithReceipt(fs.child(checked, temp)) { out -> runBlocking(job) { counted(out) } }
+                }
+                val stage = dest.existing(parent, temp) ?: conflict("Missing staged upload")
+                if (strongEntityTag(tag) == null || !sameValidator(tag, length, stage.modified, stage.etag, stage.size, stage.modified)) conflict("Cannot verify staged upload " + temp)
+                own(intent, stage)
+            } else {
+                val created = dest.mutate(parent) { create(intent, it, temp, "stageUrl") }
+                val stage = dest.existing(parent, temp) ?: conflict("Missing staging file")
+                if (created is Location.Document && created != stage.location) conflict("Provider changed the staging document")
+                own(intent, stage)
+                val current = dest.existing(parent, temp) ?: conflict("Missing staging file")
+                if (current != stage) conflict("Staging file changed")
+                if (fs === LocalFileSystem) {
+                    val fd = dest.mutate(parent) {
+                        Os.open(fs.child(it, temp).path,
+                            OsConstants.O_WRONLY or OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC or OsConstants.O_NONBLOCK, 0)
+                    }
+                    try {
+                        val stat = Os.fstat(fd)
+                        if (stat.st_ino != stage.inode || stat.st_dev != stage.device || stat.st_size != 0L || stat.st_nlink != 1L) {
+                            conflict("Staging file changed")
+                        }
+                        counted(FileOutputStream(fd))
+                    } finally { Os.close(fd) }
+                } else dest.mutate(parent) {
+                    if (fs is RemoteFileSystem) fs.openStage(stage, dest::rewalk) else fs.openOutput(current.location)
+                }.use { counted(it) }
+            }
+            val written = dest.existing(parent, temp) ?: conflict("Staging file disappeared")
+            if (written.type != EntryType.FILE || (written.size != null && written.size != length) ||
+                (dir !is Location.Remote && !intent.getJSONObject("owner").identifies(written))) {
+                conflict("Cannot verify staging file " + temp)
+            }
+            intent.put("sha256", Transfer.hex(digest.digest())).put("length", length)
+            dest.metadata(parent, written, modified, mode)
+            return publish(intent, approved) {
+                val checked = dest.existing(parent, temp) ?: conflict("Staging file disappeared")
+                if (checked.type != EntryType.FILE || checked.size != written.size ||
+                    (dir !is Location.Remote && !written.receipt().identifies(checked)) ||
+                    (written.etag != null && !sameValidator(written, checked))) conflict("Staging file changed")
+            }
+        } catch (failure: Throwable) {
+            failed(intent, failure)
+        }
+    }
+
+    fun link(
+        parent: String, name: String, approved: Entry?, ordinal: Int,
+        verify: () -> Unit, validateStage: (Entry) -> Boolean, hardTarget: JSONObject? = null,
+        create: (Location, String) -> Unit,
+    ): Entry {
+        val intent = begin(parent, name, approved, ordinal, link = true)
+        try {
+            if (hardTarget != null) {
+                intent.put("sha256", hardTarget.getString("sha256")).put("length", hardTarget.getLong("length"))
+            }
+            verify()
+            dest.mutate(parent) { create(it, intent.getString("temp")) }
+            val stage = dest.existing(parent, intent.getString("temp")) ?: conflict("Missing staged link")
+            if (!validateStage(stage)) conflict("Link target changed while staging " + name)
+            intent.put("owner", stage.receipt())
+            ctx.saveState()
+            return publish(intent, approved, verify)
+        } catch (failure: Throwable) {
+            failed(intent, failure, validateStage)
+        }
+    }
+
+    private fun failed(intent: JSONObject, failure: Throwable, validateLink: ((Entry) -> Boolean)? = null): Nothing {
+        try {
+            if (!intent.has("sealed") || (validateLink != null && linkStillStaged(intent))) {
+                cleanup(intent, validateLink)
+            } else reportLeftover(intent, failure)
+        } catch (cleanup: Exception) {
+            if (failure !== cleanup) failure.addSuppressed(cleanup)
+            reportLeftover(intent, cleanup)
+        }
+        throw failure
+    }
+
+    /** Preserve the journal when publication may have moved the original or installed the link. */
+    private fun linkStillStaged(intent: JSONObject): Boolean {
+        val parent = intent.getString("parent")
+        if (intent.has("published") || dest.existing(parent, intent.getString("temp")) == null) return false
+        if (intent.has("backup") && dest.existing(parent, intent.getString("backup")) != null) return false
+        val target = dest.existing(parent, intent.getString("name")) ?: return true
+        return !intent.getJSONObject("sealed").identifies(target, moved = true)
+    }
+
+    private fun publish(intent: JSONObject, approved: Entry?, verify: () -> Unit = {}): Entry {
+        val parent = intent.getString("parent")
+        val name = intent.getString("name")
+        val temp = intent.getString("temp")
+        val stage = dest.existing(parent, temp) ?: conflict("Staging entry disappeared")
+        if (stage.location !is Location.Remote && !intent.getJSONObject("owner").identifies(stage)) {
+            conflict("Staging entry changed: " + temp)
+        }
+        intent.put("sealed", receipt(stage))
+        ctx.saveState()
+        verify()
+        val current = dest.existing(parent, temp) ?: conflict("Staging entry disappeared")
+        if (current.receipt().toString() != stage.receipt().toString()) conflict("Staging entry changed")
+        var committed: Entry? = null
+        dest.mutate(parent) { dir ->
+            val from = fs.child(dir, temp)
+            when {
+                approved != null -> {
+                    val target = fs.child(dir, name)
+                    val original = approved.copy(location = target)
+                    val expectedStage = stage.copy(location = from)
+                    val backup = intent.getString("backup")
+                    val checkBytes: PublicationVerifier? = if (!intent.has("sha256")) null else { path, open ->
+                        if (path != target || !matchesBytes(intent, open)) conflict("Published bytes do not match " + name)
+                    }
+                    val record: (Entry) -> Unit = { published ->
+                        if (published.location != target || published.name != name) conflict("Published path changed")
+                        // Android local moves use a descriptor-relative path only inside mutate.
+                        val durable = published.copy(location = approved.location)
+                        intent.put("published", receipt(durable))
+                        ctx.saveState()
+                        committed = durable
+                    }
+                    if (fs is RemoteFileSystem) fs.publisher(from, dest::rewalk) { publisher ->
+                        publisher.replace(from, original, backup, expectedStage = expectedStage,
+                            verifyPublished = checkBytes, onCommitted = record)
+                    } else fs.replaceRecoverably(from, original, backup, expectedStage = expectedStage,
+                        verifyPublished = checkBytes, onCommitted = record)
+                }
+                fs is RemoteFileSystem -> fs.publisher(from, dest::rewalk) { publisher ->
+                    publisher.publish(from, name) { created ->
+                        // TD-1 confirms this receipt on the session that performed the MOVE.
+                        // It still needs a digest check before it becomes a completed output.
+                        intent.put("created", created.receipt())
+                        ctx.saveState()
+                    }
+                }
+                dir is Location.Document -> {
+                    val journalled = object : FileSystem by fs {
+                        override fun createFile(dir: Location, name: String): Location =
+                            create(intent, dir, name, "destination")
+
+                        override fun delete(location: Location) {
+                            // TD-1 has checked its own copy. Check against the decoder's
+                            // digest too, while both documents still exist.
+                            val result = dest.existing(parent, name) ?: conflict("Missing published document")
+                            verifyFinal(intent, result)
+                            if (location != from || dest.existing(parent, temp)?.location != from) {
+                                conflict("Staging document changed")
+                            }
+                            fs.delete(from)
+                        }
+                    }
+                    journalled.publishDocument(dir, from, name)
+                }
+                dir is Location.Local && !intent.optBoolean("link") && fs.capabilities(dir).publishByCopy ->
+                    fs.publishNoReplace(from, name) { created ->
+                        // Exclusive copy creates a different inode before it writes any bytes.
+                        val target = Location.fromJson(intent.getJSONObject("destination"))
+                        if (created.location != fs.child(dir, name) || created.type != EntryType.FILE) {
+                            conflict("Unexpected publication target for " + name)
+                        }
+                        intent.put("created", created.copy(location = target).receipt())
+                        ctx.saveState()
+                    }
+                else -> fs.publishNoReplace(from, name)
+            }
+        }
+        if (approved != null) return committed ?: conflict("Missing replacement receipt for " + name)
+        val result = dest.existing(parent, name) ?: conflict("Cannot confirm publication of " + name)
+        if (result.type != stage.type || (stage.size != null && stage.size != result.size) ||
+            (stage.location is Location.Local && !intent.has("sha256") && !stage.receipt().matches(result, moved = true))) {
+            conflict("Published entry changed: " + name)
+        }
+        if (intent.has("sha256")) verifyFinal(intent, result)
+        intent.put("published", receipt(result))
+        ctx.saveState()
+        return result
+    }
+
+    private fun verifyFinal(intent: JSONObject, result: Entry) {
+        if (!proves(intent.getJSONObject("sealed"), result, moved = true)) {
+            conflict("Published bytes do not match " + intent.getString("name"))
+        }
+    }
+
+    fun receipt(entry: Entry): JSONObject {
+        val proof = pending ?: state.optJSONObject("output")
+        return entry.receipt().put("sha256", proof?.opt("sha256")).put("length", proof?.opt("length"))
+    }
+
+    /** Local and SAF files need both identity and content proof. Only a strong server
+     * validator on an already recorded publication can stand in for a bounded re-read.
+     */
+    fun proves(proof: JSONObject, entry: Entry, moved: Boolean = false): Boolean {
+        val created = if (moved) pending?.optJSONObject("created") else null
+        if (moved && entry.location is Location.Remote && created == null) return false
+        if (entry.location is Location.Local) {
+            if (created != null) {
+                if (!created.identifies(entry) || !proof.has("sha256")) return false
+            } else if (!proof.matches(entry, moved)) return false
+            if (!proof.has("sha256")) return true
+        }
+        if (entry.type != EntryType.FILE || !proof.has("sha256")) return false
+        val expected = if (moved) pending?.optJSONObject("destination")?.let(Location::fromJson) else proof.location()
+        val name = if (moved) pending?.getString("name") else proof.getString("name")
+        if (entry.location != expected || entry.name != name) return false
+        val length = proof.getLong("length")
+        if (entry.size != null && length != entry.size) return false
+        if (entry.location is Location.Remote && created?.has("etag") == true &&
+            strongEntityTag(created.getString("etag")) != null && !created.matches(entry)) return false
+        if (!moved && entry.location is Location.Remote && proof.has("etag") &&
+            strongEntityTag(proof.getString("etag")) != null) return proof.matches(entry)
+        return matchesBytes(proof) { dest.readBack(entry) } &&
+            fs.stat(entry.location).receipt().toString() == entry.receipt().toString()
+    }
+
+    private fun matchesBytes(proof: JSONObject, open: () -> InputStream): Boolean {
+        val length = proof.getLong("length")
+        chargeVerification(length)
+        val digest = MessageDigest.getInstance("SHA-256")
+        open().use { input ->
+            val buf = ByteArray(minOf(length, Transfer.BUFFER.toLong()).toInt())
+            var left = length
+            while (left > 0) {
+                val n = input.read(buf, 0, minOf(left, buf.size.toLong()).toInt())
+                if (n <= 0) return false
+                digest.update(buf, 0, n)
+                left -= n
+            }
+            if (input.read() >= 0) return false
+        }
+        return Transfer.hex(digest.digest()) == proof.getString("sha256")
+    }
+
+    /** Before any password lookup. Never delete an unproven stage or an ambiguous backup. */
+    fun recover(): Entry? {
+        val intent = pending ?: return null
+        return try { reconcile(intent) } catch (failure: Exception) {
+            reportLeftover(intent, failure)
+            throw failure
+        }
+    }
+
+    private fun reconcile(intent: JSONObject): Entry? {
+        val parent = intent.getString("parent")
+        val name = intent.getString("name")
+        val temp = intent.getString("temp")
+        val backup = intent.optString("backup")
+        if (backup.isNotEmpty() && dest.existing(parent, backup) != null) {
+            conflict("Interrupted replacement. Check " + name + ", " + temp + " and backup " + backup)
+        }
+        val sealed = intent.optJSONObject("sealed")
+        if (sealed != null) {
+            val result = dest.existing(parent, name)
+            val destination = intent.optJSONObject("destination")?.let(Location::fromJson)
+            if (destination is Location.Document && result?.location != destination) {
+                // A provider can rename the new document before the post-create stat.
+                // Resolve its ID within the pinned parent. Even an absent ID is ambiguous.
+                val actual = fs.list(dest.directory(parent)).entries.singleOrNull { it.location == destination }
+                conflict("Cannot confirm document " + (actual?.name ?: destination.documentId) +
+                    " as " + name + ". Retained stage " + temp)
+            }
+            val published = intent.optJSONObject("published")
+            val staged = dest.existing(parent, temp)
+            if (result != null && (if (published != null) proves(published, result) else proves(sealed, result, moved = true))) {
+                if (staged == null) return result
+                if (result.location is Location.Remote) conflict("Both remote names exist. Check " + name + " and " + temp)
+                // The local link/unlink fallback can be interrupted with both names visible.
+                if (proves(sealed, staged)) {
+                    deleteStage(parent, staged)
+                    return result
+                }
+            }
+            if (result != null || published != null || staged == null || !proves(sealed, staged)) {
+                conflict("Cannot confirm publication of " + name + ". Check " + temp + " before retrying.")
+            }
+        }
+        cleanup(intent)
+        return null
+    }
+
+    private fun deleteStage(parent: String, stage: Entry) {
+        dest.mutate(parent) { dir ->
+            val target = fs.child(dir, stage.name)
+            if (dir is Location.Document && target != stage.location) conflict("Stage document ID changed")
+            if (fs is RemoteFileSystem) fs.deleteStage(stage, dest::rewalk) else fs.delete(target)
+        }
+    }
+
+    private fun cleanup(intent: JSONObject, validateLink: ((Entry) -> Boolean)? = null) {
+        val parent = intent.getString("parent")
+        val temp = intent.getString("temp")
+        val stage = dest.existing(parent, temp)
+        val directory = dest.directory(parent)
+        if (directory is Location.Document) {
+            val id = intent.optJSONObject("stageUrl")?.let(Location::fromJson)
+                ?: intent.optJSONObject("owner")?.location()
+            if (id == null || stage?.location != id) {
+                // A provider can change the requested name. Never infer ownership from
+                // a similar display name or remove a document outside the pinned parent.
+                val children = fs.list(directory)
+                val candidates = children.entries.filter {
+                    if (id != null) it.location == id else it.name.contains(temp.removePrefix(".fxpart-"))
+                }
+                if (candidates.isNotEmpty()) intent.put("stageName", candidates.joinToString { it.name })
+                if (id == null || stage != null || candidates.isNotEmpty() || !children.complete) {
+                    conflict("Cannot reconcile staging document " + temp)
+                }
+            }
+        }
+        if (stage != null) {
+            val sealed = intent.optJSONObject("sealed")
+            val owner = intent.optJSONObject("owner")
+            val privateName = temp.startsWith(".fxpart-") &&
+                runCatching { UUID.fromString(temp.removePrefix(".fxpart-")).toString() == temp.removePrefix(".fxpart-") }.getOrDefault(false)
+            val proven = when {
+                sealed != null -> proves(sealed, stage)
+                owner?.has("etag") == true -> owner.sameValidatorAs(stage)
+                owner != null && stage.location !is Location.Remote -> owner.identifies(stage, writing = true)
+                validateLink != null -> privateName && validateLink(stage)
+                else -> privateName && stage.name == temp &&
+                    (stage.type == EntryType.FILE || (intent.optBoolean("link") && stage.type == EntryType.SYMLINK)) &&
+                    intent.optJSONObject("directory")?.let(Location::fromJson) == dest.directory(parent)
+            }
+            if (!proven) conflict("Cannot verify ownership of " + temp + ". Check the partial file.")
+            deleteStage(parent, stage)
+        }
+        state.remove("pending")
+        ctx.saveState()
+    }
+}

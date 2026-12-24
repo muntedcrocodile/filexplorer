@@ -77,6 +77,11 @@ android {
     testOptions { unitTests.isReturnDefaultValues = true }
 }
 
+// JDK 17 chooses its native filesystem encoding at JVM startup.
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    environment("LC_ALL", "C.UTF-8")
+}
+
 // Never produce a distributable variant with the emulator ABI or test key.
 if (emulatorSmoke) {
     androidComponents.beforeVariants { it.enable = it.buildType == "smoke" }

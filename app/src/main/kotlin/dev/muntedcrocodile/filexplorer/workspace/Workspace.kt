@@ -4,6 +4,7 @@ package dev.muntedcrocodile.filexplorer.workspace
 import android.content.Context
 import android.os.Environment
 import android.util.Log
+import dev.muntedcrocodile.filexplorer.archive.ArchivePasswords
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsException
@@ -176,7 +177,7 @@ object Workspace {
         _dirs.update { m -> m + (tabId to (m[tabId]?.takeIf { it.location == location }?.copy(loading = true, error = null) ?: DirState(location))) }
         loads[tabId] = scope.launch {
             val result = try {
-                val listing = FileSystems.of(location).list(location)
+                val listing = ArchivePasswords.withTab(tabId) { FileSystems.of(location).list(location) }
                 DirState(location, false, listing.entries, listing.totalBlocks, listing.complete, listing.note, null, System.currentTimeMillis())
             } catch (e: FsException) {
                 DirState(location, false, error = e, loadedAt = System.currentTimeMillis())

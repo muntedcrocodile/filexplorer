@@ -23,6 +23,14 @@ internal interface WebDavCollections {
 
 /** [FileSystem] for [Location.Remote]: SFTP, SMB 3 and WebDAV through a shared [SessionPool]. */
 class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollections {
+    internal companion object {
+        /** Every field stat reports for the empty stage, including SMB's file index and FILETIMEs. */
+        internal fun stageIdentity(path: String, expected: Entry) = RemoteStat(path, expected.name, expected.type,
+            expected.size, expected.modified, changed = expected.changed, mode = expected.mode, uid = expected.uid,
+            gid = expected.gid, links = expected.links, etag = expected.etag, inode = expected.inode,
+            smbWriteTime = expected.smbWriteTime, smbChangeTime = expected.smbChangeTime)
+    }
+
     override fun handles(location: Location) = location is Location.Remote
 
     private fun remote(location: Location): Location.Remote =
@@ -77,9 +85,35 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
         return pool.input(r, retry = true) { it.openInput(path(r), offset) }
     }
 
+    /** Reads only the representation that [sameValidator] equates with the expected look. */
+    internal fun openInput(location: Location, expectedEtag: String, size: Long?, modified: Long?): InputStream {
+        val r = remote(location)
+        return pool.input(r, retry = true) { session ->
+            if (session !is WebDavSession) throw FsException(FsError.IO, "Cannot verify WebDAV revision")
+            session.openInput(path(r), 0, expectedEtag, size, modified)
+        }
+    }
+
     override fun openOutput(location: Location): OutputStream {
         val r = remote(location)
         return pool.output(r) { it.openOutput(path(r), append = false) }
+    }
+
+    internal fun openStage(expected: Entry, beforeMutation: (ProtocolSession, Location.Remote) -> Unit): OutputStream {
+        val r = remote(expected.location)
+        val identity = stageIdentity(path(r), expected)
+        return pool.output(r) {
+            beforeMutation(it, parent(r) as Location.Remote)
+            it.openStage(identity)
+        }
+    }
+
+    internal fun deleteStage(stage: Entry, beforeMutation: (ProtocolSession, Location.Remote) -> Unit) {
+        val r = remote(stage.location)
+        pool.use(r, retry = false) {
+            beforeMutation(it, parent(r) as Location.Remote)
+            it.deleteBackup(path(r), stage)
+        }
     }
 
     override fun writeWithReceipt(location: Location, write: (OutputStream) -> Unit): String? =
@@ -87,28 +121,42 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
 
     // Pin every phase, including rollback, to the same session. A reconnect could rebind
     // a saved connection and a replay could repeat a committed mutation.
-    private fun publisher(staged: Location, block: (SiblingPublisher) -> Location): Location {
+    internal fun publisher(
+        staged: Location,
+        beforeMutation: ((ProtocolSession, Location.Remote) -> Unit)? = null,
+        block: (SiblingPublisher) -> Location,
+    ): Location {
         val base = remote(staged)
         return pool.use(base, retry = false) { session ->
-            block(sessionPublisher(base, session))
+            block(sessionPublisher(base, session, beforeMutation))
         }
     }
 
-    internal fun sessionPublisher(base: Location.Remote, session: ProtocolSession): SiblingPublisher {
-        val dir = parent(base) ?: throw FsException(FsError.INVALID, "Cannot publish a root")
+    internal fun sessionPublisher(
+        base: Location.Remote, session: ProtocolSession,
+        beforeMutation: ((ProtocolSession, Location.Remote) -> Unit)? = null,
+    ): SiblingPublisher {
+        val dir = parent(base) as? Location.Remote ?: throw FsException(FsError.INVALID, "Cannot publish a root")
         return SiblingPublisher(session.capabilities(),
             stat = { entry(base, session.statForPublication(path(it))) },
             open = { session.openInput(path(it), 0) },
             move = { from, name ->
                 val target = child(dir, name)
+                beforeMutation?.invoke(session, dir)
                 session.publishNoReplace(path(from.location), path(target), from)
                 target
             },
-            remove = { session.deleteBackup(path(it.location), it) },
+            remove = {
+                beforeMutation?.invoke(session, dir)
+                session.deleteBackup(path(it.location), it)
+            },
             preflight = { session.checkPublish(path(it.location), it) },
             validateComponent = session::validateComponent,
             moveChangesValidators = session.moveChangesValidators,
-            restore = { backup, name, type -> session.restoreBackup(path(backup), path(child(dir, name)), type) },
+            restore = { backup, name, type ->
+                beforeMutation?.invoke(session, dir)
+                session.restoreBackup(path(backup), path(child(dir, name)), type)
+            },
         )
     }
 

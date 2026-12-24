@@ -13,7 +13,8 @@ enum class Page(val label: String) { EXPLORE("Explore"), TERMINAL("Terminal"), J
 
 /** Full-screen views stacked above the workspace. */
 sealed interface Overlay {
-    data class Editor(val location: Location) : Overlay
+    /** [tabId] scopes archive passwords and staged copies for members opened from that tab. */
+    data class Editor(val location: Location, val tabId: String? = null) : Overlay
     data class Search(val root: Location, val tabId: String) : Overlay
     data object Connections : Overlay
     data object Drafts : Overlay
