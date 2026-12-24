@@ -14,8 +14,7 @@ merge as an update.
 ## Decision
 
 - **The version is committed.** `versionCode` and `versionName` are literals in
-  `app/build.gradle.kts`, in the form F-Droid's parser reads. The first release
-  is `0.2.0`, code `200000`.
+  `app/build.gradle.kts`, in the form F-Droid's parser reads, and nowhere else.
 - **A release is started by hand on `main`.** CI checks, builds and signs that
   commit, then creates the tag `vX.Y.Z` on it and publishes. A pushed tag
   starts nothing. Otherwise anyone who can push a tag could have any commit signed.
