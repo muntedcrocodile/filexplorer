@@ -99,16 +99,23 @@ class JobCancelTest {
         }
     }
 
+    @Volatile private var promoted: ForegroundSession? = null
     private val foreground = object : JobForeground {
-        override fun start(session: ForegroundSession) = session.promoted()
+        override fun start(session: ForegroundSession) {
+            promoted = session
+            session.promoted()
+        }
         override fun stop(session: ForegroundSession) {}
     }
 
-    private fun queue(journal: JobJournal, kind: JobKind): JobQueue {
+    private fun queue(
+        journal: JobJournal, kind: JobKind, unwindMillis: Long = 60_000, abortMillis: Long = 5_000,
+    ): JobQueue {
         // A worker's completion handler can post just after the test has shut its owner down.
         val owner = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, LinkedBlockingQueue(), ThreadPoolExecutor.DiscardPolicy())
         owners.add(owner)
-        return JobQueue({ journal }, mapOf(kind.kind to kind), foreground, { error("No Android context") }, owner) { true }
+        return JobQueue({ journal }, mapOf(kind.kind to kind), foreground, { error("No Android context") }, owner,
+            unwindMillis, abortMillis) { true }
             .also { it.start() }
     }
 
@@ -339,7 +346,7 @@ class JobCancelTest {
             server.renaming = { from, _, _ -> if (".fx-backup-" in from) rollback.hold() }
             val dir = temp.newFolder()
             val journal = Journal(dir)
-            val q = queue(journal, transfer())
+            val q = queue(journal, transfer(), unwindMillis = 3_000, abortMillis = 200)
             val id = cancelReplacement(q, journal, source(), server.dir, gate)
             val job = q.settled(id, dir)
             val backup = server.names.hidden(".fx-backup-").single()
@@ -378,6 +385,47 @@ class JobCancelTest {
             q.cancelled(id)
             Unit
         }
+    }
+
+    /** A foreground timeout still closes every connection at once, and a later Cancel names what it left. */
+    @Test fun interruptedReplacementStillPausesAndCancellingItNamesTheBackup() = runBlocking {
+        withTimeout(120_000) {
+            val server = Server().apply { put("a.txt", "original") }
+            val gate = Gate()
+            server.renamed = { _, to, closed -> if (".fx-backup-" in to) gate.hold(closed) }
+            val dir = temp.newFolder()
+            val q = queue(Journal(dir), transfer())
+            val id = q.submit(listOf(source()), server.dir)
+            q.replaceWhenAsked(id)
+            gate.awaitReached()
+            promoted!!.unavailable("Timeout")
+            // The gate never opens. Only the closed connection can end this step.
+            assertTrue(exited.await(30, TimeUnit.SECONDS))
+            val paused = q.jobs.first { list -> list.any { it.id == id && it.status == JobStatus.PAUSED } }.single { it.id == id }
+            assertEquals("Timeout", paused.current)
+            assertEquals(emptyList<ItemResult>(), paused.results.toList())
+            val backup = server.names.hidden(".fx-backup-").single()
+            q.cancel(id)
+            q.settled(id, dir).assertNames("a.txt", backup)
+        }
+    }
+
+    @Test fun interruptedArchivePublicationIsNamedFromItsSavedState() {
+        val pending = JSONObject().put("name", "photos.zip").put("temp", ".fxpart-1").put("backup", ".fx-backup-1")
+            .put("directory", Location.Local("/folder").toJson())
+        val state = JSONObject().put("pending", pending)
+        fun find(results: List<ItemResult> = emptyList(), lookup: Leftovers.Lookup = Leftovers.UNKNOWN) =
+            Leftovers.find(JSONObject(), state, results, lookup)
+        // Before publication only the partial file can exist.
+        assertEquals("Cancelled before it finished. Check stage .fxpart-1.", find().single().message)
+        assertEquals(emptyList<ItemResult>(), find(lookup = { _, _ -> false }))
+        pending.put("sealed", JSONObject())
+        val named = find().single()
+        for (name in listOf("photos.zip", ".fxpart-1", ".fx-backup-1")) assertTrue(name in named.message!!)
+        assertEquals("Names are not repeated", emptyList<ItemResult>(), find(results = listOf(named)))
+        // The original is back under its own name, so only the stage is left.
+        assertEquals("Cancelled before it finished. Check stage .fxpart-1.",
+            find(lookup = { _, name -> name != ".fx-backup-1" }).single().message)
     }
 
     @Test fun cancelledUploadLeavesNoUnnamedStageAndStartsNoFurtherItem() = runBlocking {
@@ -470,7 +518,7 @@ class JobCancelTest {
                 }
             }
             val dir = temp.newFolder()
-            val q = queue(Journal(dir), kind)
+            val q = queue(Journal(dir), kind, unwindMillis = 300, abortMillis = 100)
             val blocked = List(2) { q.submit("test", "Stuck", JSONObject().put("stuck", true)) }
             assertTrue(entered.await(30, TimeUnit.SECONDS))
             val waiting = q.submit("test", "Next", JSONObject())

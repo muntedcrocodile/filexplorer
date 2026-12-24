@@ -17,9 +17,10 @@ import javax.net.SocketFactory
  * stream use. Preserves the dispatcher across suspension. The cancelling hook must run
  * before completion, since completion may be waiting on the very socket it closes.
  */
+suspend fun <T> withRemoteCancellation(block: suspend () -> T): T = withRemoteCancellation(RemoteCancellation(), block)
+
 @OptIn(InternalCoroutinesApi::class)
-suspend fun <T> withRemoteCancellation(block: suspend () -> T): T {
-    val cancellation = RemoteCancellation()
+internal suspend fun <T> withRemoteCancellation(cancellation: RemoteCancellation, block: suspend () -> T): T {
     return withContext(RemoteCancellation.local.asContextElement(cancellation)) {
         val hook = coroutineContext.job.invokeOnCompletion(onCancelling = true) { cause ->
             if (cause != null) cancellation.cancel()
@@ -28,7 +29,14 @@ suspend fun <T> withRemoteCancellation(block: suspend () -> T): T {
     }
 }
 
-internal class RemoteCancellation(private val fence: Any = Any()) {
+/**
+ * Cancelling aborts everything at once. A job uses [unwind] instead (ADR-0025): it aborts the
+ * job's ordinary calls, but not a [shelter], and lets cleanup open new ones until [abort].
+ */
+internal class RemoteCancellation(
+    private val fence: Any = Any(),
+    private val parent: RemoteCancellation? = null,
+) {
     companion object {
         val local = ThreadLocal<RemoteCancellation>()
         val current: RemoteCancellation? get() = local.get()
@@ -44,7 +52,13 @@ internal class RemoteCancellation(private val fence: Any = Any()) {
     }
 
     private val actions = mutableSetOf<() -> Unit>()
+    private val shelters = mutableSetOf<RemoteCancellation>()
     @Volatile private var cancelled = false
+    @Volatile private var stopRequested = false
+
+    /** Cleanup may still run, in shelters only. */
+    @Volatile var unwinding = false
+        private set
 
     fun check() {
         if (cancelled) throw CancellationException("Remote operation cancelled")
@@ -61,12 +75,51 @@ internal class RemoteCancellation(private val fence: Any = Any()) {
         return Closeable {}
     }
 
-    fun cancel() {
+    /** For steps inside a shelter that can stop safely. An interruption that will resume does not count. */
+    fun checkStopRequested() {
+        var scope: RemoteCancellation? = this
+        while (scope != null) {
+            if (scope.stopRequested) throw CancellationException("Cancellation requested")
+            scope = scope.parent
+        }
+    }
+
+    /** The owner's coroutine was cancelled. While unwinding that is already known. */
+    fun cancel() { if (!unwinding) abort() }
+
+    fun unwind() {
         val callbacks = synchronized(fence) {
+            if (cancelled) return
+            stopRequested = true
+            unwinding = true
             cancelled = true
             actions.toList().also { actions.clear() }
         }
         callbacks.forEach { runCatching(it) }
+    }
+
+    /** Ends unwinding too. Nothing remote runs in this scope or its shelters afterwards. */
+    fun abort() {
+        val sheltered: List<RemoteCancellation>
+        val callbacks = synchronized(fence) {
+            cancelled = true
+            unwinding = false
+            sheltered = shelters.toList().also { shelters.clear() }
+            actions.toList().also { actions.clear() }
+        }
+        callbacks.forEach { runCatching(it) }
+        sheltered.forEach { it.abort() }
+    }
+
+    /** A scope that [unwind] leaves alone and [abort] ends. Call [leave] when done. */
+    fun shelter(): RemoteCancellation = synchronized(fence) {
+        if (!unwinding) check()
+        RemoteCancellation(parent = this).also { shelters.add(it) }
+    }
+
+    fun leave() {
+        val outer = parent ?: return
+        synchronized(outer.fence) { outer.shelters.remove(this) }
     }
 
     // SSHJ invokes the host-key verifier on its own reader thread.
