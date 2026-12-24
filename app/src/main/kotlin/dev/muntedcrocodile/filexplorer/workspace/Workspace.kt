@@ -234,11 +234,17 @@ open class WorkspaceStore internal constructor(
         targets.remove(tabId)
     }
 
-    /** Replaces a tab's (unavailable) location with its rebound equivalent without adding history. */
+    /**
+     * Replaces a tab's (unavailable) location with its rebound equivalent without adding history.
+     * History entries on the same confirmed endpoint identity move with it; others stay unavailable.
+     */
     @Synchronized
     fun rebind(tabId: String, location: Location) {
         val tab = state.value.tab(tabId) ?: return
-        request(tab.copy(location = location))
+        val from = tab.location.remoteOrigin()
+        val to = location.remoteOrigin()
+        val move = { l: Location -> if (from != null && to != null) l.reboundFrom(from, to) else l }
+        request(tab.copy(location = location, back = tab.back.map(move), forward = tab.forward.map(move)))
     }
 
     /** Called on Main with a fresh snapshot, including immediately after requesting cd. */

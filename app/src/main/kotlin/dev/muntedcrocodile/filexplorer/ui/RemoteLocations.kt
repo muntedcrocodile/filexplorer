@@ -31,7 +31,10 @@ internal fun RebindLocation(location: Location, freshPlan: Boolean = false, onCo
     val profiles by Remote.store.connections.collectAsState()
     val profile = profiles.firstOrNull { it.id == origin.connectionId }
     Column {
-        Text("Remote location unavailable", color = Fx.warn, fontSize = 11.sp)
+        // Locations saved before endpoint identity checks have no fingerprint; they need the
+        // same explicit confirmation as a changed endpoint, never an automatic upgrade.
+        Text(if (origin.fingerprint == null) "Saved before connection checks: confirm the address to use it"
+            else "Remote location unavailable", color = Fx.warn, fontSize = 11.sp)
         if (profile == null) {
             Text("The saved connection was removed.", color = Fx.muted, fontSize = 10.sp)
             return@Column
@@ -49,6 +52,7 @@ internal fun RebindLocation(location: Location, freshPlan: Boolean = false, onCo
                         Text("Previous address\n" + visibleName(location.display))
                         Text("New address\n" + visibleName(next.display))
                         Text("Account " + visibleName(account.ifBlank { "(default)" }))
+                        Text("This location will use the connection's current sign-in.")
                         if (freshPlan) Text("Open a new tab to plan the operation again. This job stays paused.")
                     }
                 },

@@ -161,6 +161,25 @@ class WorkspaceStoreTest {
         } finally { scope.cancel() }
     }
 
+    @Test fun legacyRebindMovesSameIdentityHistoryOnly() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val store = WorkspaceStore(scope) { _, _ -> Listing(emptyList()) }
+            val legacy = Location.Remote("conn", "/docs", "Server", null)
+            val member = Location.Archive(legacy.copy(path = "/docs/a.zip"), "dir")
+            val other = Location.Remote("other", "/x", "Other", null)
+            val id = store.openTab(a)
+            store.navigate(id, other)
+            store.navigate(id, member)
+            store.navigate(id, legacy)
+            val fresh = legacy.copy(label = "sftp://me@server", fingerprint = "fp")
+            store.rebind(id, fresh)
+            val tab = store.state.value.tab(id)!!
+            assertEquals(fresh, tab.location)
+            assertEquals(listOf(a, other, Location.Archive(fresh.copy(path = "/docs/a.zip"), "dir")), tab.back)
+        } finally { scope.cancel() }
+    }
+
     @Test fun oldAdmissionCannotSurviveReplacementOrAba() {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {

@@ -19,3 +19,13 @@ internal fun Location.rebound(profile: Connection): Location = when (this) {
     }
     else -> error("Not a remote location")
 }
+
+/** [this] with its remote origin moved from [from]'s identity to [to]'s; other locations are unchanged. */
+internal fun Location.reboundFrom(from: Location.Remote, to: Location.Remote): Location = when (this) {
+    is Location.Archive -> copy(container = container.reboundFrom(from, to))
+    is Location.Remote ->
+        if (connectionId == from.connectionId && fingerprint == from.fingerprint && to.connectionId == connectionId)
+            copy(label = to.label, fingerprint = to.fingerprint)
+        else this
+    else -> this
+}
