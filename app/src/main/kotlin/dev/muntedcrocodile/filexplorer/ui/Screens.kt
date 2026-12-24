@@ -42,6 +42,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -49,6 +51,7 @@ import dev.muntedcrocodile.filexplorer.editor.EditorSettings
 import dev.muntedcrocodile.filexplorer.editor.Opener
 import dev.muntedcrocodile.filexplorer.jobs.CancelStatus
 import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
+import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.jobs.JobStatus
@@ -77,8 +80,11 @@ fun SectionTitle(text: String) {
 @Composable
 fun JobsScreen(modifier: Modifier = Modifier) {
     val loaded by JobManager.loaded.collectAsState()
-    val jobs by JobManager.jobs.collectAsState()
+    val jobs = JobManager.jobs.collectAsState().value
     var expanded by rememberSaveable { mutableStateOf<String?>(null) }
+    val opened = jobs.firstOrNull { it.id == expanded }
+    val order = remember(opened?.id) { ResultOrder() }
+    val shown = remember(order, opened?.results?.size) { opened?.let { order.update(it.results) }.orEmpty() }
     Column(modifier.fillMaxSize().background(Fx.bg)) {
         Row(Modifier.fillMaxWidth().background(Fx.panel).padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("Jobs", color = Fx.fg, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
@@ -88,7 +94,19 @@ fun JobsScreen(modifier: Modifier = Modifier) {
         else if (jobs.isEmpty()) Text("No jobs yet. Copy, move, delete, checksum and archive operations appear here with their results.",
             color = Fx.muted, fontSize = 11.sp, modifier = Modifier.padding(12.dp))
         LazyColumn(Modifier.weight(1f)) {
-            items(jobs, key = { it.id }) { j -> JobRow(j, expanded == j.id) { expanded = if (expanded == j.id) null else j.id } }
+            jobs.forEach { j ->
+                val open = j.id == opened?.id
+                item(key = j.id, contentType = "job") { JobRow(j, open) { expanded = if (open) null else j.id } }
+                if (open) {
+                    resultsCut(shown.size, j.results.size)?.let { note ->
+                        item(key = "${j.id}/cut", contentType = "cut") {
+                            Text(note, color = Fx.muted, fontSize = 9.sp, modifier = Modifier.padding(horizontal = 8.dp))
+                        }
+                    }
+                    items(shown, key = { "${j.id}/$it" }, contentType = { "result" }) { ResultRow(j.results[it]) }
+                    item(key = "${j.id}/end", contentType = "end") { ResultsEnd(j) }
+                }
+            }
         }
     }
 }
@@ -105,12 +123,14 @@ private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
         }
     } else emptyList()
     val color = when (j.status) {
-        JobStatus.FAILED -> Fx.danger
+        JobStatus.FAILED -> Fx.dangerText
         JobStatus.COMPLETED_WITH_ISSUES, JobStatus.WAITING, JobStatus.PAUSED -> Fx.warn
-        JobStatus.COMPLETED -> Fx.accent
+        JobStatus.COMPLETED -> Fx.accentText
         else -> Fx.fg
     }
-    Column(Modifier.fillMaxWidth().clickable(onClick = toggle).padding(horizontal = 8.dp, vertical = 6.dp)) {
+    // The results of an open job follow as list items of their own, and [ResultsEnd] closes the row.
+    Column(Modifier.fillMaxWidth().clickable(onClick = toggle).semantics { stateDescription = if (open) "Expanded" else "Collapsed" }
+        .padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = if (open) 0.dp else 6.dp)) {
         Text(j.title, color = Fx.fg, fontSize = 12.sp)
         val statusText = if (cancelling) "Cancelling…" else when (j.status) {
             JobStatus.QUEUED -> "Queued"; JobStatus.RUNNING -> "Running"; JobStatus.PAUSED -> "Paused"
@@ -152,22 +172,30 @@ private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
         } else {
             j.error?.let { Text(it, color = jobMessageColor(j.status), fontSize = 10.sp) }
         }
-        if (open) {
-            if (j.results.isEmpty()) Text("No item results yet", color = Fx.muted, fontSize = 10.sp)
-            val clipboard = LocalContext.current.getSystemService(android.content.ClipboardManager::class.java)
-            j.results.takeLast(500).forEach { r ->
-                val c = when (r.outcome) { ItemOutcome.DONE -> Fx.accent; ItemOutcome.SKIPPED -> Fx.warn; ItemOutcome.FAILED -> Fx.danger }
-                Text(resultText(r), color = c, fontSize = 10.sp,
-                    modifier = Modifier.clickable {
-                        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("result", r.message ?: r.name))
-                        AppState.show("Copied")
-                    })
-            }
-            if (j.results.isNotEmpty()) Text("Tap a result to copy it", color = Fx.muted, fontSize = 9.sp)
-            if (j.status.finished) Row(Modifier.padding(top = 4.dp)) { BarButton("Remove") { JobManager.remove(j.id) } }
-        } else if (j.results.isNotEmpty()) {
+        if (!open && j.results.isNotEmpty()) {
             Text("Tap for ${count(j.results.size, "item result")}", color = Fx.muted, fontSize = 9.sp)
         }
+    }
+}
+
+@Composable
+private fun ResultRow(r: ItemResult) {
+    val clipboard = LocalContext.current.getSystemService(android.content.ClipboardManager::class.java)
+    val c = when (r.outcome) { ItemOutcome.DONE -> Fx.accentText; ItemOutcome.SKIPPED -> Fx.warn; ItemOutcome.FAILED -> Fx.dangerText }
+    Text(resultText(r), color = c, fontSize = 10.sp,
+        modifier = Modifier.padding(horizontal = 8.dp).clickable(onClickLabel = "Copy") {
+            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("result", r.message ?: r.name))
+            AppState.show("Copied")
+        })
+}
+
+/** The last part of an open job, below its results. */
+@Composable
+private fun ResultsEnd(j: JobSnapshot) {
+    Column(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, bottom = 6.dp)) {
+        if (j.results.isEmpty()) Text("No item results yet", color = Fx.muted, fontSize = 10.sp)
+        else Text("Tap a result to copy it", color = Fx.muted, fontSize = 9.sp)
+        if (j.status.finished) Row(Modifier.padding(top = 4.dp)) { BarButton("Remove") { JobManager.remove(j.id) } }
     }
 }
 

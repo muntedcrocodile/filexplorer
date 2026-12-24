@@ -11,6 +11,7 @@ import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.jobs.JobStatus
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class JobsTextTest {
@@ -41,5 +42,43 @@ class JobsTextTest {
         assertEquals("Done  a", resultText(ItemResult("a", ItemOutcome.DONE)))
         assertEquals("Skipped  b\n    Folder", resultText(ItemResult("b", ItemOutcome.SKIPPED, "Folder")))
         assertEquals("Failed  c\n    No space left", resultText(ItemResult("c", ItemOutcome.FAILED, "No space left")))
+    }
+
+    private fun results(size: Int, outcome: (Int) -> ItemOutcome) = List(size) { ItemResult("item-$it", outcome(it)) }
+
+    @Test fun anEarlyFailureInALongJobIsListedFirst() {
+        val all = results(3000) { if (it == 7) ItemOutcome.FAILED else if (it == 3 || it == 2000) ItemOutcome.SKIPPED else ItemOutcome.DONE }
+        val shown = ResultOrder().update(all)
+        assertEquals(500, shown.size)
+        assertEquals(listOf(7, 3, 2000), shown.take(3))
+        assertEquals((2503 until 3000).toList(), shown.drop(3))
+        assertEquals("Showing 500 of 3000 results. Failed and skipped items are listed first.", resultsCut(shown.size, all.size))
+    }
+
+    @Test fun aShortListIsComplete() {
+        val all = results(4) { if (it == 2) ItemOutcome.FAILED else ItemOutcome.DONE }
+        val shown = ResultOrder().update(all)
+        assertEquals(listOf(2, 0, 1, 3), shown)
+        assertNull(resultsCut(shown.size, all.size))
+        assertEquals(emptyList<Int>(), ResultOrder().update(emptyList()))
+    }
+
+    @Test fun problemsNeverPushTheListOverItsLimit() {
+        val order = ResultOrder(limit = 3)
+        assertEquals(listOf(0, 1, 2), order.update(results(5) { ItemOutcome.SKIPPED }))
+        val failing = results(10) { if (it < 5) ItemOutcome.SKIPPED else ItemOutcome.FAILED }
+        assertEquals(listOf(5, 6, 7), order.update(failing))
+    }
+
+    @Test fun aGrowingJobGivesTheSameListAndReadsEachResultOnce() {
+        val all = results(40) { ItemOutcome.entries[it * 7 % 3] }
+        var reads = 0
+        fun upTo(n: Int) = object : AbstractList<ItemResult>() {
+            override val size = n
+            override fun get(index: Int): ItemResult { reads++; return all[index] }
+        }
+        val order = ResultOrder(limit = 30)
+        for (size in listOf(0, 1, 5, 5, 25, 40)) assertEquals(ResultOrder(limit = 30).update(all.take(size)), order.update(upTo(size)))
+        assertEquals(40, reads)
     }
 }
