@@ -35,7 +35,11 @@ inspect, and has a real terminal. It is free software under the AGPL, version 3 
 - Without root, Android hides other apps' private files and some system folders.
 - Files in folders from other storage apps cannot be replaced safely, so the app offers to
   keep both or save under a new name.
-- Moving folders out of those apps, or off WebDAV, leaves the empty source folders.
+- Moving folders that are in those apps or on WebDAV leaves the empty source folders.
+- Moving files within one server, or within one of those apps, copies them through the
+  phone. It is slower than a rename and uses more data.
+- You can open in, or share with, other apps up to 512 MiB of files in an hour. Files in
+  folders from other storage apps do not count.
 - Saving needs strong ETags on WebDAV servers and the OpenSSH `posix-rename` extension on
   SFTP servers. SMB 1 and 2, WebDAV over plain HTTP, and SSH sign-in with a second factor
   are not supported.
@@ -83,8 +87,14 @@ The same value is in
 ## Upgrading from a collaborator build
 
 Install over `main-103801`; do not uninstall it first, or you lose the app's settings and
-drafts. Finish or cancel running jobs before you update. Afterwards, each remote tab and
-bookmark asks you to confirm its server address once.
+drafts. Afterwards, each remote tab and bookmark asks you to confirm its server address
+once.
+
+Let jobs that are running normally finish first. If a move was interrupted or paused, update
+before you open the old build again, and do not resume the move there. The old build restarts
+interrupted moves when it opens, and can then delete originals that were not copied. The new
+build keeps them. After the update, compare the source and the destination before you delete
+anything.
 
 Some actions that `main-103801` allowed now stop with a message. The
 [changelog](https://github.com/muntedcrocodile/filexplorer/blob/main/CHANGELOG.md) lists

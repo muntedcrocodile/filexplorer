@@ -9,4 +9,4 @@ First public version.
 
 Early version: keep backups. There is no trash.
 
-Updating from a collaborator build: finish running jobs first. Remote tabs and bookmarks ask you to confirm the server address once.
+Collaborator builds: if a move was interrupted, update before opening the old build again. That build can delete files that were not copied.
