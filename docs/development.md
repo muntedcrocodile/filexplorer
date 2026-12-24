@@ -191,6 +191,8 @@ gh api $R/environments/release --jq .deployment_branch_policy
 gh api $R/environments/release/deployment-branch-policies --jq '.branch_policies[] | "\(.name) \(.type)"'
 #    a rule "required_reviewers" with only the expected maintainers
 gh api $R/environments/release --jq '.protection_rules[] | {type, reviewers: [.reviewers[]?.reviewer.login]}'
+#    false: administrators cannot bypass these rules
+gh api $R/environments/release --jq .can_admins_bypass
 # 2. no signing secret in the repository; in the environment none yet, later only the two
 gh secret list
 gh secret list --env release
@@ -214,19 +216,20 @@ gh api $R/actions/permissions/fork-pr-contributor-approval
 gh api $R/actions/runners --jq .total_count
 ```
 
-GitHub's API documentation does not describe the administrator bypass, so look at the page:
-**Settings → Environments → release**. "Allow administrators to bypass configured protection
-rules" must be off. It is on by default.
+GitHub's API documentation does not describe `can_admins_bypass`. If the answer is not `false`,
+or there is none, look at **Settings → Environments → release**: "Allow administrators to bypass
+configured protection rules" must be off. It is on by default.
 
 #### Test the environment without a key
 
 This shows that GitHub refuses other branches, while there is nothing to lose. On a new branch,
-add this file as `.github/workflows/environment-test.yml`, push it and open a pull request from
-it:
+delete `.github/workflows/main-apk.yml`, so that the usual checks do not run, and add this file as
+`.github/workflows/environment-test.yml`. Push the branch and open a pull request from it:
 
 ```yaml
 name: Environment test
 on: [push, pull_request]
+permissions: {}
 jobs:
   must-be-refused:
     runs-on: ubuntu-24.04
@@ -315,19 +318,21 @@ an emulator and a differently built APK. Pushing a commit or a tag never release
 
    Approve within a day of the build, before the unsigned APK expires. If anything is wrong,
    reject it.
-6. Check the draft. The summary of the run gives the commit and the APK's SHA-256. Anyone
-   with write access can edit a draft, but not that summary.
+6. Check the draft. Take the commit and the APK's SHA-256 from the log of the `publish` job, at
+   the end of its step "Create the draft release". Anyone with write access can edit a draft, but
+   not that log. Do not rely on the summary page of the run: every job can write to it, so a
+   malicious build dependency could show false values there.
 
    ```bash
    gh release view vX.Y.Z --json isDraft,targetCommitish,assets
    git ls-remote origin refs/tags/vX.Y.Z    # must print nothing
    gh release download vX.Y.Z --dir release-check
    (cd release-check && sha256sum --check SHA256SUMS)
-   sha256sum release-check/filexplorer-arm64-v8a.apk    # must be the value in the summary
+   sha256sum release-check/filexplorer-arm64-v8a.apk    # must be the value in the log
    apksigner verify --print-certs release-check/filexplorer-arm64-v8a.apk
    ```
 
-   The target must be the commit in the summary, and the certificate's SHA-256 the one in
+   The target must be the commit in the log, and the certificate's SHA-256 the one in
    `distribution-signing.json`. Then install that APK on a phone, over the previous release if
    there is one, and use it.
 7. Someone could have changed the draft while you tested. Right before you publish, repeat the
@@ -348,7 +353,7 @@ an emulator and a differently built APK. Pushing a commit or a tag never release
    GitHub now creates the tag on the draft's target. If the tag exists already,
    [GitHub ignores the target](https://docs.github.com/en/rest/releases/releases#update-a-release)
    and the release belongs to whatever the tag points at.
-8. Check that the tag is on the commit in the summary, that the release is marked "Latest", and
+8. Check that the tag is on the commit in the log, that the release is marked "Latest", and
    that it holds the APK you tested, in `release-check` from step 6. The last two commands need
    immutable releases to be on.
 
