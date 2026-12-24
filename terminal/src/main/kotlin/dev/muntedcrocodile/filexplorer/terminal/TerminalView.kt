@@ -534,12 +534,13 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         if (text != null && isShown) announceForAccessibility(text)
     }
 
-    /** Screen readers cache the node, so tell them that its text is out of date. */
+    /**
+     * Screen readers cache the node, so tell them that it is out of date. The event names no kind
+     * of change: for a text change, TalkBack reads the whole node aloud while it has focus.
+     */
     private val reportText = Runnable {
         reportPending = false
-        sendAccessibility(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) { event ->
-            event.contentChangeTypes = AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT
-        }
+        sendAccessibility(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {}
     }
 
     private fun updateAnnouncer(windowFocused: Boolean) {
