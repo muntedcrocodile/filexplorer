@@ -252,6 +252,10 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
     }
 }
 
+/** Seam for the flush tests. Nothing is flushed yet. */
+@Suppress("UNUSED_PARAMETER")
+internal fun documentOutput(out: OutputStream, fsync: () -> Int, onUnsupported: () -> Unit): OutputStream = out
+
 /** Providers may recursively remove a folder. Never infer emptiness from a partial or failed query. */
 internal fun deleteDocumentChecked(entry: Entry, children: () -> Listing, remove: () -> Boolean) {
     if (entry.isDirectory) {
