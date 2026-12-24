@@ -4,8 +4,8 @@ source /opt/fixture/scripts/data.sh
 command=${1:-}
 service=${2:-all}
 case "$service" in
-  all) services=(ssh sftp-only smb webdav);;
-  ssh|sftp-only|smb|webdav) services=("$service");;
+  all) services=(ssh sftp-only sftpgo rclone smb webdav);;
+  ssh|sftp-only|sftpgo|rclone|smb|webdav) services=("$service");;
   *) echo 'Unknown service.' >&2; exit 2;;
 esac
 for service in "${services[@]}"; do

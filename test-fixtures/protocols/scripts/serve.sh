@@ -11,6 +11,22 @@ case "${1:-}" in
     /usr/sbin/sshd -t -f "/opt/fixture/config/$conf.conf"
     exec /usr/sbin/sshd -D -e -f "/opt/fixture/config/$conf.conf"
     ;;
+  sftpgo|rclone)
+    # Both serve as the fixture user, with the generated host key and client keys.
+    export HOME=/home/fixture
+    install -d -o fixture -g fixture -m 700 /tmp/serve
+    cd /tmp/serve
+    run=(setpriv --reuid=fixture --regid=fixture --init-groups)
+    if [[ $1 == sftpgo ]]; then
+      export SFTPGO_SFTPD__HOST_KEYS=/secrets/host_ed25519
+      mapfile -t keys < /secrets/authorized_keys
+      exec "${run[@]}" sftpgo portable --directory /data --sftpd-port 2022 --username fixture \
+        --public-key "${keys[0]}" --public-key "${keys[1]}" --log-level info \
+        --permissions list,download,upload,overwrite,delete,rename,create_dirs,create_symlinks,chmod,chown,chtimes
+    fi
+    exec "${run[@]}" rclone serve sftp /data --addr :2022 --user fixture --key /secrets/host_ed25519 \
+      --authorized-keys /secrets/authorized_keys --vfs-cache-mode writes --cache-dir /tmp/serve --config /tmp/serve/rclone.conf
+    ;;
   smb)
     { cat /secrets/password; cat /secrets/password; } | smbpasswd -s -a fixture >/dev/null
     testparm -s /opt/fixture/config/smb.conf >/dev/null

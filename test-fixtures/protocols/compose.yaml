@@ -1,6 +1,6 @@
 name: filexplorer-protocols
 x-image: &image
-  image: local/filexplorer-protocols:v1-${FIXTURE_UID:-1000}-${FIXTURE_GID:-1000}
+  image: local/filexplorer-protocols:v2-${FIXTURE_UID:-1000}-${FIXTURE_GID:-1000}
   build:
     context: .
     args:
@@ -28,6 +28,20 @@ services:
     volumes:
       - ./.state/data/sftp-only:/data
       - ./.state/secrets/sftp-only:/secrets:ro
+  sftpgo:
+    <<: *runtime
+    command: [sftpgo]
+    ports: ["127.0.0.1:22224:2022"]
+    volumes:
+      - ./.state/data/sftpgo:/data
+      - ./.state/secrets/sftpgo:/secrets:ro
+  rclone:
+    <<: *runtime
+    command: [rclone]
+    ports: ["127.0.0.1:22225:2022"]
+    volumes:
+      - ./.state/data/rclone:/data
+      - ./.state/secrets/rclone:/secrets:ro
   smb:
     <<: *runtime
     command: [smb]

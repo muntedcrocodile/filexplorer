@@ -49,6 +49,21 @@ for service in ssh sftp-only; do
   cmp "$work/encrypted-hello" "/state/data/$service/hello.txt"
   pass "$service: passphrase-protected key SFTP authentication"
 done
+# The Go servers listen on 2022 and serve files from /. They start more slowly than sshd.
+for service in sftpgo rclone; do
+  ready=0
+  for ((attempt=0; attempt<30; attempt++)); do
+    if printf 'ls\n' | timeout 4 sftp -q -P 2022 "${ssh_options[@]}" -o BatchMode=yes -o HostKeyAlias="$service" \
+      -b - "fixture@$service" >/dev/null 2>&1; then ready=1; break; fi
+    sleep 1
+  done
+  [[ $ready == 1 ]] || fail "$service not ready"
+  printf 'get /hello.txt %s/go-hello\nput %s/go-hello /smoke-upload.txt\nrename /smoke-upload.txt /smoke-renamed.txt\nrm /smoke-renamed.txt\n' \
+    "$work" "$work" | timeout 15 sftp -q -P 2022 "${ssh_options[@]}" -o BatchMode=yes -o HostKeyAlias="$service" \
+      -b - "fixture@$service" >/dev/null
+  cmp "$work/go-hello" "/state/data/$service/hello.txt"
+  pass "$service: strict host-key SFTP read/write/rename/delete"
+done
 printf 'deliberately-wrong\n' > "$work/wrong-password"
 expect_rc 5 timeout 10 sshpass -f "$work/wrong-password" ssh "${ssh_options[@]}" \
   -o PubkeyAuthentication=no -o PreferredAuthentications=password fixture@ssh true

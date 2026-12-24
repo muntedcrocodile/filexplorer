@@ -9,6 +9,8 @@ project="fx-proto-$(printf '%s' "$PWD" | sha256sum | cut -c1-12)"
 compose() { docker compose -p "$project" -f "$PWD/compose.yaml" "$@"; }
 need_state() {
   [[ -f .state/initialized ]] || { echo 'Run ./fixture.sh init first.' >&2; exit 1; }
+  [[ $(<.state/initialized) == v2 ]] ||
+    { echo 'This state lacks the Go SFTP servers. Run ./fixture.sh cleanup, then init.' >&2; exit 1; }
   # Transfers between hosts can relax directory modes; restore the private boundary.
   chmod 700 .state
   find .state/secrets -type d -exec chmod 700 {} +
@@ -27,6 +29,8 @@ Project: $project
 SSH + SFTP: 127.0.0.1:22222 (fixture; shell and SFTP both /data)
 SSH PTY denied: 127.0.0.1:22222 (nopty; exec permitted, PTY denied)
 SFTP only: 127.0.0.1:22223 (fixture; /data; shell and PTY unavailable)
+SFTPGo: 127.0.0.1:22224 (fixture; client key only; files at /)
+rclone serve sftp: 127.0.0.1:22225 (fixture; client key only; files at /)
 SMB 3: 127.0.0.1:24445 / files (fixture; domain FIXTURE; signing + encryption required)
 HTTPS WebDAV: https://localhost:24443/ (fixture)
 Disposable password file: $PWD/.state/secrets/password
@@ -41,6 +45,8 @@ Server certificate (public): $PWD/.state/trust/server.crt
 INFO
   ssh-keygen -lf .state/trust/ssh-host.pub
   ssh-keygen -lf .state/trust/sftp-only-host.pub
+  ssh-keygen -lf .state/trust/sftpgo-host.pub
+  ssh-keygen -lf .state/trust/rclone-host.pub
   openssl x509 -in .state/trust/ca.crt -noout -fingerprint -sha256 -dates
   openssl x509 -in .state/trust/server.crt -noout -fingerprint -sha256 -dates
 }
@@ -64,7 +70,7 @@ case "${1:-help}" in
     ;;
   up)
     need_docker; need_state
-    compose up -d --no-build ssh sftp-only smb webdav
+    compose up -d --no-build ssh sftp-only sftpgo rclone smb webdav
     # The smoke check is bounded; up alone does not assert protocol health.
     compose ps
     ;;
@@ -74,8 +80,9 @@ case "${1:-help}" in
     need_docker; need_state
     compose run --rm --no-deps client
     # Also cross the actual host-published boundaries (not just container DNS).
-    for service in '22222' '22223'; do
-      printf 'ls /data\nquit\n' | timeout 15 sftp -q -b - -P "$service" \
+    for service in '22222 /data' '22223 /data' '22224 .' '22225 .'; do
+      read -r port folder <<< "$service"
+      printf 'ls %s\nquit\n' "$folder" | timeout 15 sftp -q -b - -P "$port" \
         -F /dev/null -i .state/secrets/client_key \
         -o IdentityAgent=none -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
         -o UserKnownHostsFile="$PWD/.state/trust/known_hosts" \
@@ -88,14 +95,14 @@ case "${1:-help}" in
       docker run --rm --network host \
         --mount "type=bind,src=$PWD/.state/secrets/smb.auth,dst=/auth,readonly" \
         --entrypoint /usr/bin/timeout \
-        "local/filexplorer-protocols:v1-$FIXTURE_UID-$FIXTURE_GID" \
+        "local/filexplorer-protocols:v2-$FIXTURE_UID-$FIXTURE_GID" \
         15 smbclient //127.0.0.1/files -p 24445 -A /auth -m SMB3 \
         "--option=client min protocol=SMB3_00" --client-protection=encrypt -c ls >/dev/null
       printf 'PASS host-published SMB3 encrypted authentication\n'
     else
       printf 'SKIP host-published SMB check: Linux host networking required; container-network SMB was tested\n'
     fi
-    printf 'PASS host-published SFTP x2 and trusted HTTPS GET\n'
+    printf 'PASS host-published SFTP x4 and trusted HTTPS GET\n'
     ;;
   recovery-smoke) need_docker; need_state; /bin/bash scripts/recovery-smoke.sh ;;
   scenario)
@@ -105,7 +112,7 @@ case "${1:-help}" in
   disconnect|reconnect)
     need_docker; need_state
     service=${2:-}
-    case "$service" in ssh|sftp-only|smb|webdav) ;; *) echo 'Choose ssh, sftp-only, smb or webdav.' >&2; exit 2;; esac
+    case "$service" in ssh|sftp-only|sftpgo|rclone|smb|webdav) ;; *) echo 'Choose ssh, sftp-only, sftpgo, rclone, smb or webdav.' >&2; exit 2;; esac
     if [[ $1 == disconnect ]]; then compose stop -t 2 "$service"; else compose up -d --no-build "$service"; fi
     ;;
   stop) need_docker; compose down --timeout 3 --remove-orphans ;;
@@ -124,6 +131,6 @@ case "${1:-help}" in
   *)
     echo 'Usage: ./fixture.sh doctor|build|init|up|status|endpoints|smoke|recovery-smoke|stop|cleanup'
     echo '       ./fixture.sh scenario reset|mutate|replace|sparse|large-directory [service]'
-    echo '       ./fixture.sh disconnect|reconnect ssh|sftp-only|smb|webdav'
+    echo '       ./fixture.sh disconnect|reconnect ssh|sftp-only|sftpgo|rclone|smb|webdav'
     ;;
 esac
