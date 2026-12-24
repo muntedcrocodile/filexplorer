@@ -1,5 +1,7 @@
 # Keep thumbnails private, bounded and prompt-free
 
+Status: accepted.
+
 Spec: #15, amended in old-15 (amendment).
 
 The grid view and list rows (spec #15) show content thumbnails for local,

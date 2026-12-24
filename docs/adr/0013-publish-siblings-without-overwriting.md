@@ -1,5 +1,7 @@
 # 13. Publish staged siblings without overwriting unapproved entries
 
+Status: accepted.
+
 Date: 2026-12-20
 
 ## Context

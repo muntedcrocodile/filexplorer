@@ -1,5 +1,7 @@
 # Persist job changes in a framed, append-only journal
 
+Status: accepted.
+
 FileXplorer retains one private `jobs/<uuid>.json` file per job. A single IO
 owner orders journal writes, user commands and worker completion. Rewriting all
 prior results and the complete per-item state for every new result made total
