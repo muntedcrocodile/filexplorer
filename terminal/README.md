@@ -98,7 +98,7 @@ prompt layout, IME and restart behavior, directory sync, and guardian cleanup
 under Android procfs and process policies.
 
 The host harness exercises the shell protocol. Use the [v1 testing decisions](../docs/specifications/filexplorer-v1.md#testing-decisions)
-and [device testing rules](../AGENTS.md) to verify the Android
+and [device testing rules](../AGENTS.md#device-testing) to verify the Android
 PTY, keyboard and IME input, job control, resize, session lifetime and navigation
 while a foreground program runs. Record SSH results separately. Full application
 acceptance remains open.

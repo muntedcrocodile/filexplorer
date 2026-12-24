@@ -45,5 +45,7 @@ refines these identity semantics.
 ## Consequences
 
 Large parts of the previous code and its research notes were removed. Validate
-behaviour with unit tests and [tests on an Android phone](../../AGENTS.md). See the [implementation status](../specifications/filexplorer-v1.md#implementation-status)
-for differences between the rebuilt app and the agreed scope.
+behaviour with unit tests and tests on an Android phone that follow the [device
+testing rules](../../AGENTS.md#device-testing). See the [implementation
+status](../specifications/filexplorer-v1.md#implementation-status) for
+differences between the rebuilt app and the agreed scope.

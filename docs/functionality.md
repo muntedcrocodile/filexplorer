@@ -133,7 +133,7 @@ and encrypted history/transcripts remain outstanding.
 - Native Android application without Google Play dependencies; Android 15+ ARM64 baseline, hardware-keyboard support, and accessibility support.
 - Verify app-visible storage/job behavior through a shared application-facing contract against local, document-provider, SFTP, SMB, and WebDAV fixtures, plus Android UI tests.
 - Cover 10,000-entry directories (list and grid), long paths, files over 4 GiB, interruption, concurrent external edits, and large-file viewing; keep blocking work off the UI thread. Do not load a whole huge file or directory in work the UI waits for, and set performance budgets from measurements.
-- Follow the [device testing rules](../AGENTS.md) when testing on a phone.
+- Follow the [device testing rules](../AGENTS.md#device-testing) when testing on a phone.
 - Successful verification on one Android phone that does not run GrapheneOS is sufficient for initial delivery. Testing on GrapheneOS is separate. It is not a condition of the first release and must not be claimed.
 - Keep a stable APK signing identity, with the private key outside Git.
 - Grid and thumbnail acceptance covers the per-tab toggle across restart, the 4-column grid at 360 dp, each thumbnail kind including SAF and remote sources during a running transfer, selection gestures, a TalkBack pass, and cache wiping.
