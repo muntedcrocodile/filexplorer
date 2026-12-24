@@ -1,5 +1,8 @@
 # FileXplorer completion requirements
 
+Instructions for coding agents working for the maintainer, who is "the user" below.
+If you want to contribute, start with [CONTRIBUTING.md](CONTRIBUTING.md).
+
 The user explicitly requires all three steps below. Keep this checklist until every
 step is actually complete; resume unfinished work across turns and compactions.
 
@@ -24,7 +27,7 @@ step is actually complete; resume unfinished work across turns and compactions.
   verify the main-triggered workflow and downloadable update artifact. Keep
   signing secrets outside Git. Give the user the exact usable URL.
   This was done and checked once, with an earlier repository and signing key. The
-  first public release has to prove it again.
+  first public release has to prove it again; name its tag here as the evidence.
 
 Do not mark a step complete without its corresponding evidence. Keep concrete
 remaining work and validation in repository review documents. Continue independent
