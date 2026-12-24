@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -273,12 +272,9 @@ private fun TabsDrawer(onDone: () -> Unit) {
                         if (missing) Text("Unavailable", color = Fx.warn, fontSize = 10.sp)
                         if (term != null) Text(term, color = Fx.muted, fontSize = 9.sp)
                     }
-                    // Takes up 32 dp as drawn; the 48 dp target reaches into the row's own padding.
-                    Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
-                        Box(Modifier.requiredSize(48.dp).clickable(role = Role.Button) { CloseTab.request(t.id) }
-                            .semantics { contentDescription = "Close tab ${t.location.name}" }, contentAlignment = Alignment.Center) {
-                            Icon(Icons.Default.Close, null, tint = Fx.muted, modifier = Modifier.size(16.dp))
-                        }
+                    Box(Modifier.size(32.dp).clickable(role = Role.Button) { CloseTab.request(t.id) }
+                        .semantics { contentDescription = "Close tab ${t.location.name}" }, contentAlignment = Alignment.Center) {
+                        Icon(Icons.Default.Close, null, tint = Fx.muted, modifier = Modifier.size(16.dp))
                     }
                 }
             }
