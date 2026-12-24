@@ -40,9 +40,9 @@ reads it from the tagged commit.
 
 ## Icon
 
-`images/icon.png` is the launcher icon: `app/src/main/res/drawable/ic_launcher_foreground.xml`
-on the `wrap_accent` background, cropped to the 72 dp square a launcher shows. It has no
-rounded corners because stores add their own mask. Render it again if either file changes.
+`images/icon.png` is `assets/icon.svg`, the same artwork as the launcher icon, rendered at
+512 × 512. The green fills the whole square instead of having rounded corners, because
+stores add their own mask. Render it again if the icon changes.
 
 ## Screenshots
 
