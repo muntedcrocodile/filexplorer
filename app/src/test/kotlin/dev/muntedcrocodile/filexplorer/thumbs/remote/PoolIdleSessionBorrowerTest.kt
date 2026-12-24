@@ -20,6 +20,7 @@ import dev.muntedcrocodile.filexplorer.remote.Secrets
 import dev.muntedcrocodile.filexplorer.remote.SessionPool
 import dev.muntedcrocodile.filexplorer.remote.Ssh
 import dev.muntedcrocodile.filexplorer.remote.TrustedHostKey
+import dev.muntedcrocodile.filexplorer.thumbs.NoThumbnailYet
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -44,6 +45,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import net.schmizz.sshj.userauth.UserAuthException
 
 /** The real store, pool and prompt-free credentials, with protocol sessions faked at the opener. */
@@ -152,7 +154,11 @@ class PoolIdleSessionBorrowerTest {
     private val signingInIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     private fun borrower(pool: SessionPool = pool(), signInMillis: Long = RemoteThumbFetcher.DEADLINE_MILLIS) =
-        PoolIdleSessionBorrower(PoolThumbSessions(store, pool, creds), signInMillis)
+        PoolIdleSessionBorrower(PoolThumbSessions(store, pool, creds), signInMillis, backoff = ConnectBackoff(now = clock::get))
+
+    /** The connect backoff's clock, in ms; tests move it past the backoff by hand. */
+    private val clock = AtomicLong()
+    private fun backoffEnds() { clock.addAndGet(ConnectBackoff.BACKOFF_MILLIS) }
 
     /** Blocks the opener until the attempt's own cancellation scope fires, as a stalled socket would. */
     private fun stall(aborted: CountDownLatch) {
@@ -410,8 +416,9 @@ class PoolIdleSessionBorrowerTest {
         assertTrue(aborted.await(5, TimeUnit.SECONDS))
         until("the aborted sign-in to end") { inSignIn.get() == 0 }
         assertEquals(0, submissions.get())
-        // No secret was sent: the next tile may connect again.
+        // No secret was sent: after the backoff the next tile may connect again.
         connect = {}
+        backoffEnds()
         assertEquals("pdf:100", withTimeout(5000) { f.fetch(entry("b.pdf", bytes(100)), 64) })
         assertEquals(2, opened.get())
     }
@@ -481,7 +488,10 @@ class PoolIdleSessionBorrowerTest {
         val f = fetcher(borrower())
         // SSH or SMB: DNS or TCP failed before any secret was handed out.
         connect = { throw FsException(FsError.DISCONNECTED, "Could not reach host", java.net.UnknownHostException("host")) }
-        repeat(3) { try { f.fetch(entry("a$it.pdf", bytes(100)), 64); fail() } catch (e: FsException) { assertEquals(FsError.DISCONNECTED, e.error) } }
+        repeat(3) {
+            try { f.fetch(entry("a$it.pdf", bytes(100)), 64); fail() } catch (e: FsException) { assertEquals(FsError.DISCONNECTED, e.error) }
+            backoffEnds()
+        }
         assertEquals(3, opened.get())
         // WebDAV hands its password out before connecting: a refused TCP connect or a failed TLS
         // handshake is still pre-auth.
@@ -489,6 +499,7 @@ class PoolIdleSessionBorrowerTest {
         for (cause in listOf(java.net.ConnectException("refused"), javax.net.ssl.SSLHandshakeException("bad cert"))) {
             login = { c -> creds.password(c, retry = false); throw FsException(FsError.IO, "Could not connect", cause) }
             try { f.fetch(entry("w.pdf", bytes(100)), 64); fail() } catch (e: FsException) { assertEquals(FsError.IO, e.error) }
+            backoffEnds()
         }
         assertEquals(5, opened.get())
         login = { c -> Ssh.passwordLogin(c, creds, FakeServer()) }
@@ -764,6 +775,140 @@ class PoolIdleSessionBorrowerTest {
         assertEquals(1, opened.get())
     }
 
+    // ---- unreachable servers: connect bound, backoff, slot wait ----
+
+    private val offline: (Connection) -> Unit = {
+        throw FsException(FsError.DISCONNECTED, "Cannot reach host", java.net.NoRouteToHostException("host"))
+    }
+
+    private suspend fun assertUnreachable(f: RemoteThumbFetcher<String>, name: String) {
+        try { withTimeout(5000) { f.fetch(entry(name, bytes(100)), 64) }; fail() } catch (e: FsException) {
+            assertEquals(FsError.DISCONNECTED, e.error)
+            assertEquals("Cannot reach host", e.userMessage) // every tile gives the real reason
+        }
+    }
+
+    @Test fun anUnreachableServerIsTriedOncePerBackoff() = runBlocking {
+        signedIn()
+        connect = offline
+        val f = fetcher(borrower())
+        for (i in 1..25) assertUnreachable(f, "t$i.pdf")
+        assertEquals(1, opened.get())
+        // Other connections are not held back.
+        val other = saved("b")
+        connect = { c -> if (c.id == profile.id) offline(c) }
+        assertEquals("pdf:100", f.fetch(entry("b.pdf", bytes(100), conn = other), 64))
+        assertEquals(2, opened.get())
+        // The server is back: tiles load on their own once the backoff ends, on one session.
+        connect = {}
+        assertUnreachable(f, "early.pdf")
+        backoffEnds()
+        for (i in 1..5) assertEquals("pdf:100", f.fetch(entry("u$i.pdf", bytes(100)), 64))
+        assertEquals(3, opened.get())
+        assertNoPrompts()
+    }
+
+    @Test fun refreshOrASettingsEditTriesAnUnreachableServerAgainAtOnce() = runBlocking {
+        signedIn()
+        connect = offline
+        val b = borrower()
+        val f = fetcher(b)
+        assertUnreachable(f, "a.pdf")
+        b.refresh()
+        assertUnreachable(f, "b.pdf")
+        assertUnreachable(f, "c.pdf")
+        assertEquals(2, opened.get())
+        connect = {}
+        store.remember(profile.id, Secrets(password = "pw")) // a new credential revision
+        assertEquals("pdf:100", f.fetch(entry("d.pdf", bytes(100)), 64))
+        assertEquals(3, opened.get())
+    }
+
+    @Test fun refreshNeverResendsARefusedSecret() = runBlocking {
+        signedIn("stale")
+        serverPassword = "right"
+        val b = borrower()
+        val f = fetcher(b)
+        assertNull(f.fetch(entry("a.pdf", bytes(100)), 64))
+        b.refresh()
+        backoffEnds()
+        assertNull(f.fetch(entry("b.pdf", bytes(100)), 64))
+        assertEquals(1, opened.get())
+    }
+
+    private fun boundedBorrower(connectMillis: Long = 60_000, waitMillis: Long = 60_000, maxSignIns: Int = 1) =
+        PoolIdleSessionBorrower(PoolThumbSessions(store, pool(), creds), maxSignIns = maxSignIns, connectMillis = connectMillis,
+            signInWaitMillis = waitMillis, backoff = ConnectBackoff(now = clock::get))
+
+    @Test fun aSilentServerFreesItsSignInSlotAfterTheConnectBound() = runBlocking {
+        signedIn()
+        val other = saved("b")
+        val aborted = CountDownLatch(1)
+        connect = { c -> if (c.id == profile.id) stall(aborted) }
+        val f = fetcher(boundedBorrower(connectMillis = 300)) // one sign-in slot; the sign-in itself may take 60 s
+        val silent = async(Dispatchers.Default) { runCatching { f.fetch(entry("a.pdf", bytes(100)), 64) } }
+        until("a's connect to stall") { profile.id in signingInIds }
+        assertEquals("pdf:100", withTimeout(5000) { f.fetch(entry("b.pdf", bytes(100), conn = other), 64) })
+        assertTrue(aborted.await(5, TimeUnit.SECONDS))
+        assertTrue(withTimeout(5000) { silent.await() }.exceptionOrNull() is ThumbFetchTimeout)
+        // It backs off like any unreachable server, and is not a refusal.
+        try { f.fetch(entry("a2.pdf", bytes(100)), 64); fail() } catch (e: ThumbFetchTimeout) { /* Failed */ }
+        assertEquals(2, opened.get())
+        connect = {}
+        backoffEnds()
+        assertEquals("pdf:100", f.fetch(entry("a3.pdf", bytes(100)), 64))
+    }
+
+    @Test fun theConnectBoundDoesNotCutASignInThatSentItsSecret() = runBlocking {
+        signedIn()
+        val sent = CountDownLatch(1)
+        val answer = CountDownLatch(1)
+        login = { c -> Ssh.passwordLogin(c, creds, SlowAnswerServer(sent, answer)) }
+        val f = fetcher(boundedBorrower(connectMillis = 1000))
+        val tile = async(Dispatchers.Default) { f.fetch(entry("a.pdf", bytes(100)), 64) }
+        assertTrue(sent.await(5, TimeUnit.SECONDS))
+        delay(1500) // well past the connect bound
+        answer.countDown()
+        assertEquals("pdf:100", withTimeout(5000) { tile.await() })
+        assertEquals(1, opened.get())
+    }
+
+    @Test fun waitingForASignInSlotIsBoundedAndBlamesNobody() = runBlocking {
+        signedIn()
+        val other = saved("b")
+        connect = { c -> if (c.id == profile.id) stall(CountDownLatch(1)) }
+        val f = fetcher(boundedBorrower(waitMillis = 500))
+        val stalled = async(Dispatchers.Default) { f.fetch(entry("a.pdf", bytes(100)), 64) }
+        until("a's connect to stall") { profile.id in signingInIds }
+        try { withTimeout(5000) { f.fetch(entry("b.pdf", bytes(100), conn = other), 64) }; fail() } catch (e: ThumbFetchTimeout) { /* Failed */ }
+        assertEquals(1, opened.get()) // b never connected
+        stalled.cancel()
+        until("the slot to be freed") { inSignIn.get() == 0 }
+        // No backoff and no refusal for b: its next tile signs in at once.
+        assertEquals("pdf:100", withTimeout(5000) { f.fetch(entry("b2.pdf", bytes(100), conn = other), 64) })
+        assertEquals(2, opened.get())
+    }
+
+    @Test fun theNewestWaitingTileOfAConnectionGoesNext() = runBlocking {
+        signedIn()
+        val f = fetcher(borrower())
+        val gate = CountDownLatch(1)
+        val first = entry("first.pdf", bytes(100)).also { files.getValue("/m/first.pdf").gate = gate }
+        val running = async(Dispatchers.Default) { f.fetch(first, 64) }
+        assertTrue(files.getValue("/m/first.pdf").reading.await(5, TimeUnit.SECONDS))
+        val order = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val waiting = listOf("old", "mid", "new").map { name ->
+            val tile = entry("$name.pdf", bytes(100))
+            files["/m/$name.pdf"] = object : FakeFile(bytes(100)) {
+                override fun open(offset: Long): FakeStream { order += name; return super.open(offset) }
+            }
+            async(Dispatchers.Default) { f.fetch(tile, 64) }.also { delay(100) } // queue in this order
+        }
+        gate.countDown()
+        withTimeout(5000) { running.await(); waiting.forEach { it.await() } }
+        assertEquals(listOf("new", "mid", "old"), order)
+    }
+
     // ---- delta 1 nit (b): only the current endpoint's scope is recorded ----
 
     @Test fun aTileWithAnOutdatedFingerprintRecordsNoScope() = runBlocking {
@@ -771,7 +916,8 @@ class PoolIdleSessionBorrowerTest {
         val scopes = RemoteThumbScopes(File(tmp.root, "scopes.json"))
         val source = RemoteThumbnailSource(bitmapFetcher(), scopes = scopes, matches = store::matches)
         val outdated = profile.copy(host = "old-host")
-        assertNull(source.load(entry("old.pdf", bytes(10), conn = outdated), 64))
+        // An icon that Refresh may re-ask (the user can re-point the connection back), still without I/O.
+        try { source.load(entry("old.pdf", bytes(10), conn = outdated), 64); fail() } catch (e: NoThumbnailYet) { /* Icon */ }
         assertTrue(scopes.recorded().isEmpty())
         assertEquals(0, opened.get())
         val current = entry("new.pdf", bytes(10))

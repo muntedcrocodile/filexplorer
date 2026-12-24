@@ -82,7 +82,11 @@ stalled provider cannot hold up local thumbnails.
   app-wide. A sign-in that has sent the secret finishes even if its tile is
   cancelled, so its outcome is recorded. Refusals are kept in memory, so a
   new app process may make one new attempt per connection. One SSH sign-in
-  can cost the server two failed logins (password and keyboard-interactive). The disk cache is reconciled against the
+  can cost the server two failed logins (password and keyboard-interactive). A
+  server that cannot be reached before any secret goes out is not a refusal.
+  Connecting is given 20 s, then that connection's thumbnails fail without
+  connecting for 30 s, or until Refresh or a credential or settings change.
+  A wait for one of the 2 sign-in slots is bounded at 60 s. The disk cache is reconciled against the
   saved connections at start, so a wipe missed by a crash still happens.
   Thumbnail sessions close after 60 s idle. The cost is one extra login per
   browsed connection.

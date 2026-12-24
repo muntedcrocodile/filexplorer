@@ -74,7 +74,7 @@ class RemoteThumbnails private constructor(
                 wipeAll = disk::wipeAll,
                 reconnect = borrower::reconnect,
             )
-            return RemoteThumbnails(RemoteThumbnailSource(fetcher, scopes = scopes, matches = store::matches), invalidation, temp)
+            return RemoteThumbnails(RemoteThumbnailSource(fetcher, scopes = scopes, matches = store::matches, refresh = borrower::refresh), invalidation, temp)
         }
     }
 }
