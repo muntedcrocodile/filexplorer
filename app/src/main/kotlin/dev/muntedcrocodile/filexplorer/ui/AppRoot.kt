@@ -35,6 +35,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -80,7 +81,9 @@ internal fun AppRoot(shortcuts: PageShortcuts, onExit: () -> Unit) {
         Text("Loading workspace…", color = Fx.muted, modifier = Modifier.safeDrawingPadding().padding(12.dp))
         return
     }
-    val selected = listOfNotNull(active.id, ws.split).firstOrNull { AppState.selected(it).isNotEmpty() }
+    // Derived, so that a tap that only changes how much is selected does not redraw everything.
+    val panes = listOfNotNull(active.id, ws.split)
+    val selected by remember(panes) { derivedStateOf { panes.firstOrNull { AppState.selected(it).isNotEmpty() } } }
     BackHandler {
         when (backAction(drawer.isOpen, AppState.dialog != null, overlay != null, AppState.page,
             selected != null, active.back.isNotEmpty())) {

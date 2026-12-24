@@ -129,7 +129,8 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
         }
         return
     }
-    val settings = ws.settingsFor(tab)
+    // One instance while nothing changes: rows compare it by identity and would all be drawn again on each tap.
+    val settings = remember(tab.overrides, ws.defaults) { ws.settingsFor(tab) }
     val dir = dirs[tabId]?.takeIf { it.location == tab.location }
     val context = LocalContext.current
     val path = pathInfo(tab.location)
