@@ -39,6 +39,7 @@ The agreed layout below still calls for the path first and no Back button.
 - The first content at the very top of the app is the exact full location path/address. Each path segment is a clickable navigation control; endpoint/provider identity must stay truthful and complete.
 - Remove the back button; use the `..` list entry for parent navigation instead.
 - Keep Atlas's bottom navigation. Add Tabs as the far-left button, opening a left-side drawer containing all tabs; remove the space-consuming persistent top tab strip.
+- On a hardware keyboard, Ctrl+Shift+1 to 5 open the five bottom-bar items from left to right, on every page, exactly as a tap would. A program in the terminal does not receive these five combinations. They do nothing where the bar cannot be tapped, such as behind the editor, search, a dialog or the open tabs drawer. The number pad does not count. Android's keyboard shortcut list shows them.
 - Reduce other top chrome so directory contents get substantially more vertical space. Use Wrap's compact layout with fuller metadata values on wrapping lines.
 - The terminal is a directly typed live shell surface, with no separate command field or Send button. If a real shell is unavailable for the selected location, grey out and disable Terminal.
 - The user explicitly approved the updated Wrap/direct-terminal/extra-key preview as the template for the full native implementation. Preserve that approved structure and interaction rather than returning to the earlier alternatives.
