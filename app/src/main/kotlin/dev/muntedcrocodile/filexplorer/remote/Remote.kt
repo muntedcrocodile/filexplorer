@@ -160,8 +160,7 @@ object Remote {
                     }
                     val st = s.stat(start)
                     if (st.type != EntryType.DIRECTORY && st.targetType != EntryType.DIRECTORY) throw FsException(FsError.NOT_DIRECTORY, "The start folder $start is not a folder")
-                    val n = s.list(start).size
-                    lines += "Opened $start ($n item${if (n == 1) "" else "s"})"
+                    lines += openStart(s, start)
                     if (s is SftpSession) {
                         val (ok, why) = probeShell(s.client)
                         shellOk = ok
@@ -181,6 +180,15 @@ object Remote {
             lines += Ssh.failureText(e, conn.host, conn.host)
             TestReport(false, lines, creds.accepted, shellOk)
         }
+    }
+
+    /** Lists the start folder and says how that went. One over the listing limit is no fault of the connection. */
+    internal fun openStart(s: ProtocolSession, start: String): String = try {
+        val n = s.list(start).size
+        "Opened $start ($n item${if (n == 1) "" else "s"})"
+    } catch (e: FsException) {
+        if (e.cause !is ListingCollector.LimitReached) throw e
+        "The start folder cannot be shown. ${e.userMessage}"
     }
 
     /** Asks the server for a PTY and an interactive shell, then closes them again. */
