@@ -186,7 +186,8 @@ and commit the XML. Rerun the affected tasks with
 New releases are on hold until the repository is public. See the
 [release hold](#release-hold). The existing
 [releases](https://github.com/muntedcrocodile/filexplorer/releases) remain available to
-collaborators. Obtainium stays on the latest of them until publishing resumes.
+collaborators, and Obtainium stays on the latest of them until publishing resumes. Newer
+APKs are shared only as [draft test builds](#draft-test-builds), which Obtainium does not see.
 
 Until the corresponding source is public, the project distributes APKs only to private
 repository collaborators. This applies to manual downloads and Obtainium updates. See
