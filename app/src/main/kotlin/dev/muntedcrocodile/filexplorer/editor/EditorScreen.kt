@@ -154,7 +154,7 @@ private fun ExportDraft(draft: Draft) {
         }
     }) { Text("Save draft as file…", color = Fx.focus) }
     parent?.let { directory ->
-        ChoiceDialog("Save draft as file?", "Save a new UTF-8 copy named $name in ${directory.display}? The draft and original stay unchanged.",
+        ChoiceDialog(directory, "Save draft as file?", "Save a new UTF-8 copy named $name in ${directory.display}? The draft and original stay unchanged.",
             listOf("Cancel", "Save"), onChoice = { choice ->
                 parent = null
                 if (choice == 1) {
@@ -216,6 +216,7 @@ private fun PendingSaveRow(
     }
     restore?.let { restoring ->
         ChoiceDialog(
+            restoring,
             if (restoring) "Restore backup?" else "Discard interrupted save?",
             if (restoring) "Restore ${row.backup} to ${row.location.display} only if the backup verifies and the destination is vacant? The draft and any staged copy at ${row.stage} will be kept."
             else "Remove the recovery record and its unsaved draft for ${row.location.display}? Files on the backend, including ${row.backup} and ${row.stage}, will be left alone.",
@@ -296,6 +297,7 @@ fun DraftsScreen(@Suppress("UNUSED_PARAMETER") onOpen: (Location) -> Unit, onClo
     }
     confirmDelete?.let { d ->
         ChoiceDialog(
+            d,
             "Discard unsaved changes?",
             "The unsaved changes to ${d.fileName} will be deleted. The file itself is not changed.",
             listOf("Cancel", "Discard"), destructive = setOf(1),

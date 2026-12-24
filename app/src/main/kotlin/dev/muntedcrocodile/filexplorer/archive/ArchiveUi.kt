@@ -41,6 +41,8 @@ import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.ui.Fx
+import dev.muntedcrocodile.filexplorer.ui.PromptGuard
+import dev.muntedcrocodile.filexplorer.ui.ReadInFront
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -168,21 +170,27 @@ fun ArchiveJobPasswordHost() {
     val waiting by ArchivePasswords.prompts.collectAsState()
     val prompt = waiting.firstOrNull() ?: return
     var password by remember(prompt) { mutableStateOf("") }
+    val answers = remember { PromptGuard<ArchivePasswords.Prompt>() }
     fun cancel() {
-        password = ""
-        prompt.cancel()
+        answers.answer(prompt) {
+            password = ""
+            prompt.cancel()
+        }
     }
     FxDialog(
         title = "Resume extraction of " + prompt.container.name,
         onDismiss = ::cancel,
         confirm = {
             Action("Resume", enabled = password.isNotEmpty()) {
-                prompt.submit(password.toCharArray())
-                password = ""
+                answers.answer(prompt) {
+                    prompt.submit(password.toCharArray())
+                    password = ""
+                }
             }
         },
         dismiss = { Action("Cancel extraction", onClick = ::cancel) },
     ) {
+        ReadInFront(answers, prompt)
         if (prompt.wrong) Error("That password is wrong. Try again.")
         Field(password, { password = it }, "Password", password = true)
     }
@@ -202,6 +210,10 @@ fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, o
     var copied by remember { mutableStateOf(0L) }
     var error by remember { mutableStateOf<String?>(null) }
     var job by remember { mutableStateOf<Job?>(null) }
+    // Cancel takes the place of the copy button while copying, and the next copy's button takes it back.
+    val asked = remember(current, copying) { Any() }
+    val answers = remember { PromptGuard<Any>() }
+    fun cancel() { answers.answer(asked) { job?.cancel(); onDismiss() } }
     val scope = rememberCoroutineScope()
 
     fun start() {
@@ -237,10 +249,11 @@ fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, o
 
     FxDialog(
         title = "Copy ${current.name} to open it?",
-        onDismiss = { job?.cancel(); onDismiss() },
-        confirm = { if (!copying) Action(if (error != null) "Try again" else "Copy and open") { start() } },
-        dismiss = { Action("Cancel") { job?.cancel(); onDismiss() } },
+        onDismiss = ::cancel,
+        confirm = { if (!copying) Action(if (error != null) "Try again" else "Copy and open") { answers.answer(asked) { start() } } },
+        dismiss = { Action("Cancel", onClick = ::cancel) },
     ) {
+        ReadInFront(answers, asked)
         Line("This archive can't be read where it is. FileXplorer needs to copy it into its own storage first.")
         Line("Size: ${current.sizeBytes?.let { formatBytes(it) } ?: "unknown"}")
         Muted("From: ${current.source}")
@@ -311,6 +324,9 @@ fun ExtractDialog(
     val showPassword = needsPassword || info?.encrypted == true || staging != null
     // A containing archive is copied here, after its own approval; only then can the next copy be named.
     val outerCopy = staging?.takeIf { it.container != container }
+    // The same button approves each copy in turn, then starts the extraction.
+    val asked = remember(staging) { Any() }
+    val answers = remember { PromptGuard<Any>() }
 
     fun copyOuter(request: ArchiveStaging.Request) {
         error = null
@@ -373,10 +389,11 @@ fun ExtractDialog(
         onDismiss = onDismiss,
         confirm = {
             Action(when { outerCopy != null -> "Copy " + outerCopy.name; staging != null -> "Copy and extract"; else -> "Extract" },
-                enabled = !loading && !busy && loadError == null) { start() }
+                enabled = !loading && !busy && loadError == null) { answers.answer(asked) { start() } }
         },
         dismiss = { Action("Cancel", onClick = onDismiss) },
     ) {
+        ReadInFront(answers, asked)
         when {
             loading -> Muted("Reading archive…")
             loadError != null -> Error(loadError!!)
