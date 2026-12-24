@@ -112,6 +112,8 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
   again or reports it as failed, and keeps the original.
 - Replacing a file, in the editor or in a job, takes several steps. If it is interrupted,
   the original or a temporary file can be left beside it under a hidden name.
+- Known problem: if storage runs out while a file is being replaced, the original can be
+  left under a hidden name starting with `.fx-backup-`, and the job does not tell you.
 - Copying or moving to another kind of storage can lose permissions, ownership and
   modification times. Shared storage has no Unix permissions or links.
 - Files in folders from the folder picker, and on some SFTP servers, cannot be saved in
