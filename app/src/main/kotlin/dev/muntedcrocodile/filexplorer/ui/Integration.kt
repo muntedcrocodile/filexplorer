@@ -25,14 +25,20 @@ internal fun mayNeedPassword(entry: Entry): Boolean {
 /** What a member read may do once its pre-read returns. */
 internal sealed interface PasswordGate {
     data object Run : PasswordGate
-    /** The tab navigated or closed during the read: nothing opens and nothing is asked. */
+    /** The tab navigated or closed, or another view opened, during the read: nothing opens and nothing is asked. */
     data object Stale : PasswordGate
     class Ask(val needed: dev.muntedcrocodile.filexplorer.archive.PasswordNeeded) : PasswordGate
 }
 
-/** Pre-reads the [entries] that may need a password with [read], then re-checks [ticket]. */
+/** Whether the view on top is still the one a read started over. Compared by identity: the same
+ * file closed and opened again is another editor. */
+internal fun sameView(started: Overlay?, now: Overlay?): Boolean = started === now
+
+/** Pre-reads the [entries] that may need a password with [read], then re-checks [ticket] and that
+ * [top] is still the view the user [started] from. */
 internal suspend fun passwordGate(
-    store: WorkspaceStore, ticket: WorkspaceStore.Ticket, entries: List<Entry>, read: suspend (Entry) -> Throwable?,
+    store: WorkspaceStore, ticket: WorkspaceStore.Ticket, entries: List<Entry>,
+    started: Overlay? = null, top: () -> Overlay? = { started }, read: suspend (Entry) -> Throwable?,
 ): PasswordGate {
     var needed: dev.muntedcrocodile.filexplorer.archive.PasswordNeeded? = null
     for (entry in entries) {
@@ -40,7 +46,7 @@ internal suspend fun passwordGate(
         needed = read(entry)?.let { dev.muntedcrocodile.filexplorer.archive.ArchiveErrors.passwordNeeded(it) } ?: continue
         break
     }
-    if (!store.current(ticket)) return PasswordGate.Stale
+    if (!store.current(ticket) || !sameView(started, top())) return PasswordGate.Stale
     return needed?.let { PasswordGate.Ask(it) } ?: PasswordGate.Run
 }
 
@@ -77,19 +83,23 @@ object Integration {
     /** Opens [entry] in the editor, first asking for an archive password its content needs. */
     fun edit(tabId: String, entry: Entry) {
         val open: suspend () -> Unit = { AppState.push(Overlay.Editor(entry.location, tabId)) }
-        if (mayNeedPassword(entry)) withPassword(tabId, listOf(entry), Workspace.ticket(tabId), open)
+        if (mayNeedPassword(entry)) withPassword(tabId, listOf(entry), Workspace.ticket(tabId), action = open)
         else AppState.push(Overlay.Editor(entry.location, tabId))
     }
 
     /**
      * Runs [action] once [entries] can be read in the tab's scope. When one needs a password the
      * prompt opens instead; submitting retries under the same [ticket] (a wrong password asks
-     * again), and Cancel leaves everything as it was. A tab that navigated or closed gets nothing.
+     * again), and Cancel leaves everything as it was. A tab that navigated or closed gets nothing,
+     * and neither does a read that ends after another view opened over the one it [started] from.
      */
-    private fun withPassword(tabId: String, entries: List<Entry>, ticket: WorkspaceStore.Ticket?, action: suspend () -> Unit) {
+    private fun withPassword(
+        tabId: String, entries: List<Entry>, ticket: WorkspaceStore.Ticket?,
+        started: Overlay? = AppState.overlays.lastOrNull(), action: suspend () -> Unit,
+    ) {
         if (ticket == null) return
         scope.launch {
-            val gate = passwordGate(Workspace, ticket, entries) { entry ->
+            val gate = passwordGate(Workspace, ticket, entries, started, { AppState.overlays.lastOrNull() }) { entry ->
                 inTab(tabId) {
                     fileIo { runCatching { FileSystems.of(entry.location).openInput(entry.location, 0).use { it.read() } }.exceptionOrNull() }
                 }
@@ -99,7 +109,7 @@ object Integration {
                 PasswordGate.Run -> action()
                 is PasswordGate.Ask -> if (AppState.dialog == null) {
                     AppState.dialog = DialogRequest.ArchivePassword(gate.needed.container, gate.needed.wrongPassword, tabId, ticket) {
-                        withPassword(tabId, entries, ticket, action)
+                        withPassword(tabId, entries, ticket, started, action)
                     }
                 } else AppState.show(gate.needed.container.name + " needs its password")
             }
@@ -158,7 +168,7 @@ object Integration {
                 inTab(tabId) { dev.muntedcrocodile.filexplorer.editor.Opener.openExternally(app, entry.location, entry.mimeType ?: mimeOf(entry.name), consent) }
             })
         }
-        if (tabId != null && mayNeedPassword(entry)) withPassword(tabId, listOf(entry), Workspace.ticket(tabId), open)
+        if (tabId != null && mayNeedPassword(entry)) withPassword(tabId, listOf(entry), Workspace.ticket(tabId), action = open)
         else scope.launch { open() }
     }
 
@@ -167,7 +177,7 @@ object Integration {
         val send: suspend () -> Unit = {
             report(withRemoteCancellation { inTab(tabId) { dev.muntedcrocodile.filexplorer.editor.Opener.share(app, entries.map { it.location }, consent) } })
         }
-        if (tabId != null && entries.any(::mayNeedPassword)) withPassword(tabId, entries, Workspace.ticket(tabId), send)
+        if (tabId != null && entries.any(::mayNeedPassword)) withPassword(tabId, entries, Workspace.ticket(tabId), action = send)
         else scope.launch { send() }
     }
 
