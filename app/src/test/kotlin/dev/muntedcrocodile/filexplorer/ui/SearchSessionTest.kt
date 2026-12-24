@@ -97,6 +97,43 @@ class SearchSessionTest {
         }
     }
 
+    /** Runs one search over [events] to its end. */
+    private fun ended(vararg events: SearchEvent, check: (SearchSession) -> Unit) = runBlocking {
+        Dispatchers.setMain(coroutineContext[kotlin.coroutines.ContinuationInterceptor] as kotlinx.coroutines.CoroutineDispatcher)
+        val session = SearchSession { flow { events.forEach { emit(it) } } }
+        try {
+            session.start(SearchQuery(Location.Local("/data"), "x"), ViewSettings())
+            withTimeout(5000) { while (session.running) delay(1) }
+            check(session)
+        } finally {
+            session.close()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test fun aStartFolderThatCannotBeReadIsNotASearchWithoutMatches() = ended(
+        SearchEvent.Problem(Location.Local("/data"), "Cannot reach nas."), SearchEvent.Finished(0, 0, 0),
+    ) {
+        assertTrue(it.failed)
+        assertEquals("Could not search \"data\". Cannot reach nas.", it.status)
+        assertEquals(0, it.problemCount)
+    }
+
+    @Test fun placesThatCouldNotBeSearchedAreKeptWithTheirReason() {
+        val problem = SearchEvent.Problem(Location.Local("/data/private"), "Not allowed.")
+        ended(problem, SearchEvent.Finished(812, 4, 0)) {
+            assertFalse(it.failed)
+            assertEquals("Finished: 812 checked, 4 found", it.status)
+            assertEquals(listOf(problem), it.problems.toList())
+        }
+        ended(*Array(SearchSession.MAX_PROBLEMS + 20) { problem }, SearchEvent.Finished(812, 4, 0)) {
+            assertEquals(SearchSession.MAX_PROBLEMS, it.problems.size)
+            assertEquals(SearchSession.MAX_PROBLEMS + 20, it.problemCount)
+        }
+        assertEquals("1 place could not be searched", unsearchedPlaces(1))
+        assertEquals("3 places could not be searched", unsearchedPlaces(3))
+    }
+
     @Test fun slowRegexFileIsReportedSkippedWithinTheBound() = runBlocking {
         Dispatchers.setMain(coroutineContext[kotlin.coroutines.ContinuationInterceptor] as kotlinx.coroutines.CoroutineDispatcher)
         FileSystems.register(JavaIoFileSystem)
@@ -112,7 +149,9 @@ class SearchSessionTest {
             assertTrue(System.nanoTime() - started < 20_000_000_000)
             assertEquals(listOf("a-hit.txt"), session.results.map { it.entry.name })
             val status = session.status!!
-            assertTrue(status, status.startsWith("Finished") && status.contains("1 skipped (${Search.TIMED_OUT})"))
+            assertTrue(status, status.startsWith("Finished"))
+            assertEquals(listOf("b-slow.txt" to Search.TIMED_OUT), session.problems.map { it.location.name to it.message })
+            assertEquals(1, session.problemCount)
         } finally {
             session.close()
             Dispatchers.resetMain()

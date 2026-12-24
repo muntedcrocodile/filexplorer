@@ -18,11 +18,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
@@ -38,8 +40,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -100,12 +107,11 @@ internal class SearchSession(
         private set
     private var job: Job? = null
     private var generation = 0L
-    private var unreadable = 0
-    private var timedOut = 0
-
-    /** Files that were not searched are reported, never folded into "not found". */
-    private fun skipped() = (if (unreadable > 0) ", $unreadable unreadable" else "") +
-        (if (timedOut > 0) ", $timedOut skipped (${Search.TIMED_OUT})" else "")
+    /** The first [MAX_PROBLEMS] places that were not searched, or not completely. */
+    val problems = mutableStateListOf<SearchEvent.Problem>()
+    /** How many there were. They are reported, never folded into "not found". */
+    var problemCount by mutableIntStateOf(0)
+        private set
 
     private fun fail(text: String) {
         failed = true
@@ -121,15 +127,15 @@ internal class SearchSession(
         generation++
         job?.cancel()
         running = false
-        status = "Stopped: ${results.size} found so far" + skipped() + "; the rest was not searched"
+        status = "Stopped: ${results.size} found so far; the rest was not searched"
     }
 
     fun start(q: SearchQuery, s: dev.muntedcrocodile.filexplorer.workspace.ViewSettings) {
         if (running) return
         val current = ++generation
         results.clear()
-        unreadable = 0
-        timedOut = 0
+        problems.clear()
+        problemCount = 0
         failed = false
         running = true
         status = "Searching…"
@@ -141,11 +147,20 @@ internal class SearchSession(
                         when (ev) {
                             is SearchEvent.Match -> if (results.size < 5000) results.add(ev)
                             is SearchEvent.Progress -> status = "Searching… ${ev.visited} checked · ${ev.current}"
-                            is SearchEvent.Problem -> if (ev.message == Search.TIMED_OUT) timedOut++ else unreadable++
-                            is SearchEvent.Finished -> status = "Finished: ${ev.visited} checked, ${ev.matches} found" +
-                                (if (ev.bytesRead > 0) ", ${Format.size(ev.bytesRead, s.sizeFormat)} of content read" else "") +
-                                skipped() +
-                                (if (results.size >= 5000) " (showing first 5000)" else "")
+                            is SearchEvent.Problem -> {
+                                problemCount++
+                                if (problems.size < MAX_PROBLEMS) problems.add(ev)
+                            }
+                            is SearchEvent.Finished -> {
+                                val rootProblem = nothingSearched(q.root, ev, problems)
+                                if (rootProblem != null) {
+                                    problems.clear() // The status says it all.
+                                    problemCount = 0
+                                    fail(rootProblem)
+                                } else status = "Finished: ${ev.visited} checked, ${ev.matches} found" +
+                                    (if (ev.bytesRead > 0) ", ${Format.size(ev.bytesRead, s.sizeFormat)} of content read" else "") +
+                                    (if (results.size >= 5000) " (showing first 5000)" else "")
+                            }
                         }
                     }
                 }
@@ -165,6 +180,36 @@ internal class SearchSession(
         }
     }
 
+    companion object {
+        /** Enough to see what is wrong. The rest is only counted. */
+        const val MAX_PROBLEMS = 100
+    }
+}
+
+/** What to say when [root] itself could not be read, which must not look like a search without matches. */
+internal fun nothingSearched(root: Location, end: SearchEvent.Finished, problems: List<SearchEvent.Problem>): String? =
+    problems.firstOrNull()?.takeIf { end.visited == 0 && it.location == root }
+        ?.let { "Could not search \"${visibleName(root.name)}\". ${it.message}" }
+
+internal fun unsearchedPlaces(count: Int): String = if (count == 1) "1 place could not be searched" else "$count places could not be searched"
+
+@Composable
+private fun UnsearchedPlaces(session: SearchSession, onClose: () -> Unit) {
+    AlertDialog(onDismissRequest = onClose,
+        title = { Text(unsearchedPlaces(session.problemCount), fontSize = 14.sp) },
+        text = {
+            LazyColumn {
+                items(session.problems) { p ->
+                    Column(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}.padding(vertical = 4.dp)) {
+                        Text(visibleName(p.location.display), color = Fx.muted, fontSize = 10.sp)
+                        Text(p.message, fontSize = 11.sp)
+                    }
+                }
+                val more = session.problemCount - session.problems.size
+                if (more > 0) item { Text("$more more are not listed.", color = Fx.muted, fontSize = 10.sp) }
+            }
+        },
+        confirmButton = { TextButton(onClose) { Text("Close") } })
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -182,6 +227,7 @@ fun SearchScreen(route: Overlay.Search, onClose: () -> Unit) {
     var days by rememberSaveable { mutableStateOf("") }
     var content by rememberSaveable { mutableStateOf("") }
     var hidden by rememberSaveable { mutableStateOf(true) }
+    var showPlaces by remember { mutableStateOf(false) }
     val remote = root is Location.Remote || root is Location.Document
 
     fun start() {
@@ -198,9 +244,19 @@ fun SearchScreen(route: Overlay.Search, onClose: () -> Unit) {
         }
         // Progress names long paths and must not push the results around. What ended the search is shown whole.
         session.status?.let {
-            Text(it, color = if (session.failed) Fx.dangerText else Fx.muted, fontSize = 10.sp,
-                maxLines = if (session.running) 2 else Int.MAX_VALUE, modifier = Modifier.padding(horizontal = 8.dp))
+            val places = session.problemCount > 0 && !session.running
+            Text(buildAnnotatedString {
+                append(it)
+                if (places) {
+                    append(" · ")
+                    withStyle(SpanStyle(color = Fx.accentText)) { append(unsearchedPlaces(session.problemCount)) }
+                }
+            }, color = if (session.failed) Fx.dangerText else Fx.muted, fontSize = 10.sp,
+                maxLines = if (session.running) 2 else Int.MAX_VALUE,
+                modifier = (if (places) Modifier.clickable(onClickLabel = "Show them", role = Role.Button) { showPlaces = true } else Modifier)
+                    .padding(horizontal = 8.dp))
         }
+        if (showPlaces) UnsearchedPlaces(session) { showPlaces = false }
         if (session.running) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Fx.accent, trackColor = Fx.panel2)
         LazyColumn(Modifier.weight(1f)) {
             item(key = "form") {

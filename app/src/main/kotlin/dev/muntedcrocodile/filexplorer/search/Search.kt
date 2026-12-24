@@ -94,13 +94,14 @@ object Search {
         while (queue.isNotEmpty()) {
             currentCoroutineContext().ensureActive()
             val (dir, rel, depth) = queue.removeFirst()
-            val entries = try { fs.list(dir).entries } catch (e: FsException) {
+            val listing = try { fs.list(dir) } catch (e: FsException) {
                 emit(SearchEvent.Problem(dir, e.userMessage)); continue
             } catch (e: IOException) {
                 currentCoroutineContext().ensureActive()
                 emit(SearchEvent.Problem(dir, problemText(e, dir))); continue
             }
-            for (e in entries.sortedBy { it.name }) {
+            if (!listing.complete) emit(SearchEvent.Problem(dir, listing.note ?: "Some entries could not be read."))
+            for (e in listing.entries.sortedBy { it.name }) {
                 currentCoroutineContext().ensureActive()
                 visited++
                 if (visited % 200 == 0) emit(SearchEvent.Progress(visited, dir.display))
@@ -165,7 +166,7 @@ object Search {
     internal const val BINARY_PREFIX = 8_192
 
     /** [SearchEvent.Problem] message for a file skipped because its regex ran out of time. */
-    const val TIMED_OUT = "search timed out"
+    const val TIMED_OUT = "This took too long to search, so it was skipped."
 
     /**
      * Regex time per file before it is skipped as timed out, a backstop behind Stop. RE2/J's time is

@@ -5,6 +5,8 @@ import dev.muntedcrocodile.filexplorer.archive.JavaIoFileSystem
 import dev.muntedcrocodile.filexplorer.fs.Failure
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.Location
 import java.io.File
@@ -64,6 +66,27 @@ class SearchRunTest {
             val events = runBlocking { Search.run(SearchQuery(Location.Local(dir.path), "c")).toList() }
             assertEquals(listOf("c.txt"), events.filterIsInstance<SearchEvent.Match>().map { it.relative })
             assertEquals(listOf("sub" to Failure.STORAGE.text("sub")), events.filterIsInstance<SearchEvent.Problem>().map { it.location.name to it.message })
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test fun foldersThatFailOrAreIncompleteAreReported() {
+        val dir = tree()
+        try {
+            val root = Location.Local(dir.path)
+            fun problems(listing: (Location) -> Listing): List<Pair<Location, String>> {
+                FileSystems.register(object : FileSystem by JavaIoFileSystem {
+                    override fun handles(location: Location) = location is Location.Local && location.path.startsWith(dir.path)
+                    override fun list(dir: Location): Listing = listing(dir)
+                })
+                return runBlocking { Search.run(SearchQuery(root, "a")).toList() }
+                    .filterIsInstance<SearchEvent.Problem>().map { it.location to it.message }
+            }
+            val sub = Location.Local("${dir.path}/sub")
+            val denied = FsException(FsError.ACCESS_DENIED, "Not allowed here.")
+            assertEquals(listOf(root to "Not allowed here."), problems { throw denied })
+            assertEquals(listOf(sub to "Not allowed here."), problems { if (it == sub) throw denied else JavaIoFileSystem.list(it) })
+            assertEquals(listOf(sub to "2 entries could not be read"),
+                problems { JavaIoFileSystem.list(it).run { if (it == sub) copy(complete = false, note = "2 entries could not be read") else this } })
         } finally { dir.deleteRecursively() }
     }
 
