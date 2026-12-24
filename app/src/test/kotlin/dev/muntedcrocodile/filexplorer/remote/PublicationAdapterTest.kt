@@ -168,6 +168,15 @@ class PublicationAdapterTest {
         }
     }
 
+    @Test fun anUnreachableServerNeverCountsAsRefusingOccupiedNames() {
+        val pool = SessionPool({ null }, noCredentials)
+        try {
+            assertTrue(RemoteFileSystem(pool).capabilities(Location.Remote("gone", "/")).mayOverwrite)
+        } finally {
+            pool.shutdown()
+        }
+    }
+
     @Test fun recordedVersionCleanupFallsBackToValidatorOnlyOverrides() {
         // Sessions written against the (path, etag) form keep their own checks when
         // publication passes the recorded backup entry.
