@@ -37,10 +37,9 @@ it never silently overwrites an existing initialized environment. If generation
 fails partway, use `cleanup` before retrying. `build` rebuilds source changes;
 `up` deliberately uses `--no-build` and does not silently fetch a new image.
 After editing scripts/config, run `build`, `stop`, then `up`.
-When reusing transferred state, commands restore `.state` and secret-directory
+When reusing state copied from another machine, commands restore `.state` and secret-directory
 modes to 0700; OpenSSH also requires secret directories not be group-writable.
-Preserve private-file modes and ownership during transfer. Keep the original
-checkout as rollback rather than cleaning it as part of a migration.
+Preserve private-file modes and ownership when copying it.
 
 Builds are bounded to ten minutes, APT network requests have a 30-second timeout
 and zero retries, and smoke operations have per-request timeouts. Missing tools,
@@ -67,7 +66,7 @@ explicitly bind **127.0.0.1**. No HTTP listener or NetBIOS ports are published.
 The daemons listen inside their isolated containers; Docker maps only the stated
 loopback host sockets. Other containers on the fixture network can reach them.
 The bridge permits outbound connections. Docker's `internal: true` was tested
-but suppressed the host port mappings on this Engine, so it is deliberately not
+but suppressed the host port mappings on the tested Engine, so it is deliberately not
 used here; no host forwarding or public listener is added as a workaround.
 Host-network mode is used only for the short-lived Linux SMB **client** smoke
 check, which creates no listener.
@@ -170,11 +169,11 @@ host can connect directly. A standard Android emulator on this host can route
 through its [host-loopback alias `10.0.2.2`](https://developer.android.com/studio/run/emulator-networking-address);
 use the same ports and `https://10.0.2.2:24443/` with the generated CA trusted
 for that profile. The generated certificate includes that exact IP SAN;
-never disable hostname validation. No emulator was launched here.
+never disable hostname validation. The emulator route has not been tested.
 A physical phone cannot reach this host's `127.0.0.1`
-directly. Arrange a separately authorized local-only transport when that testing
-is scheduled; this task performs no ADB, forwarding, public publication or
-network-policy changes. Treat the host and emulator address/port as a profile
+directly. Testing from a phone needs a separate local-only route, which these
+scripts do not set up. They use no ADB or port forwarding and change no network
+policy. Treat the host and emulator address/port as a profile
 setting, never as the operation's identity or credential evidence.
 
 ## Deterministic data and controlled changes

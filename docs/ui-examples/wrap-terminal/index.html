@@ -99,7 +99,7 @@ tr.bnd td{color:var(--muted);font-size:9px;padding:3px 5px;background:var(--pane
 .vt{border:1px solid var(--border);border-radius:3px;padding:0 3px;font-size:7.5px;color:var(--muted);background:none}
 .vt[aria-pressed="true"]{color:var(--accent);background:var(--sel)}
 .mhwrap{display:inline-flex;gap:2px;align-items:center;white-space:nowrap}
-/* B · Wrap uses natural wrapping rows — no fixed table layout is needed;
+/* Wrap uses natural wrapping rows — no fixed table layout is needed;
    long values wrap inside their cells and the table never scrolls horizontally */
 .tgt{color:var(--muted);font-size:9px}
 .badge-n{display:inline-block;border:1px solid var(--border);color:var(--muted);border-radius:999px;font-size:7.5px;padding:0 4px;margin-left:3px;vertical-align:1px;white-space:nowrap}
@@ -266,7 +266,7 @@ tr.xrow td{background:var(--panel);border-bottom:1px solid var(--border);padding
 <body>
 <div class="canvas">
   <div class="strip" role="toolbar" aria-label="Prototype review controls">
-    <strong style="font-size:12px;color:var(--foreground,#e6e6ea)">B · Wrap — direct terminal</strong>
+    <strong style="font-size:12px;color:var(--foreground,#e6e6ea)">Wrap — direct terminal</strong>
     <span>· simulated prototype</span>
     <span class="sp"></span>
     <button id="vp-phone" aria-pressed="true">Phone 360</button>
@@ -275,7 +275,7 @@ tr.xrow td{background:var(--panel);border-bottom:1px solid var(--border);padding
   </div>
   <div id="rv-notes" hidden></div>
   <div id="mount"></div>
-  <p class="foot">Interactive HTML review prototype — simulated state with synthetic fixtures. No real shell, SSH, SFTP, provider, archive, or filesystem is involved, and nothing here performs backend operations or spawns any process. The terminal is an interaction simulation only: production agreement requires a genuine PTY engine (see docs/adr/0005); this file demonstrates the interaction. The selected B Wrap design is shown alone; the earlier three-direction and three-iteration prototypes remain in <code>docs/ui-examples/</code>.</p>
+  <p class="foot">Interactive HTML prototype — simulated state with synthetic fixtures. No real shell, SSH, SFTP, provider, archive, or filesystem is involved, and nothing here performs backend operations or spawns any process. The terminal is an interaction simulation only: production agreement requires a genuine PTY engine (see docs/adr/0005); this file demonstrates the interaction.</p>
 </div>
 <script>
 'use strict';
@@ -455,7 +455,7 @@ function fmtSize(bytes, mode) {
   return Number(v.toPrecision(2)) + ' ' + units[i];
 }
 function fmtMtime(ms, s) { return tryStrftime(new Date(ms), s.tsFormat, s.tz === 'utc').out; }
-/* B · Wrap shows the exact configured timestamp format in every listing row —
+/* Wrap shows the exact configured timestamp format in every listing row —
    there is no compact listing timestamp in this design; the default setting stays
    exactly %d/%m/%Y - %H:%M:%S and view settings always remain truthful. */
 function octal(mode) {
@@ -678,7 +678,7 @@ function runCommand(t, line) {
     t.shellBusy = true; t.busyLabel = 'cat ' + argv.slice(1).join(' ');
     t.term.push({ t: 'out', s: '[simulated foreground input demo — explorer navigation now waits for the next confirmed shell boundary; terminal input stays live and goes to the foreground program; Ctrl-C interrupts at a safe boundary]' });
   } else if (c !== '') {
-    t.term.push({ t: 'note', s: c + ': not simulated in this prototype (interaction review only). A real ' + be.termKind.toLowerCase() + ' runs ordinary shell features — pipes, redirection, scripts, job control — via its genuine PTY.' });
+    t.term.push({ t: 'note', s: c + ': not simulated in this prototype. A real ' + be.termKind.toLowerCase() + ' runs ordinary shell features — pipes, redirection, scripts, job control — via its genuine PTY.' });
   }
 }
 
@@ -810,7 +810,7 @@ function sizeCell(t, e) {
   if (!t.settings.columns.size) return '';
   return `<td class="num" title="${e.size == null ? 'not reported by this backend' : e.size.toLocaleString('en-US') + ' bytes (exact; sorts by this value)'}">${e.size == null ? '<span class="k">—</span>' : esc(fmtSize(e.size, t.settings.sizeFormat))}</td>`;
 }
-/* --- B · Wrap: two-line full-value rows (the selected design) --- */
+/* --- Wrap: two-line full-value rows --- */
 function rowB(t, e, tabId) {
   const s = t.settings, c = s.columns;
   const isSel = t.sel.has(e.name);
@@ -1101,7 +1101,7 @@ function detailContent(o) {
 
 const EDITOR_LINES = [
   '#!/system/bin/sh',
-  '# deploy.sh — build + push the APK to the test device (sample content)',
+  '# deploy.sh — build + install the APK on a test device (sample content)',
   'set -eu',
   '',
   'APK="filexplorer-2.4.1-arm64.apk"',
@@ -1113,7 +1113,7 @@ const EDITOR_LINES = [
   'echo "[2/3] signing with the private key (kept outside Git)"',
   'apksigner sign --ks "$KEYSTORE" build/outputs/apk/release/"$APK"',
   '',
-  'echo "[3/3] installing to the shared test device"',
+  'echo "[3/3] installing on the test device"',
   'adb install -r build/outputs/apk/release/"$APK"',
   'echo done.'
 ];
@@ -1737,7 +1737,7 @@ document.addEventListener('input', ev => {
 });
 
 /* selected layout / viewport / notes controls */
-const WRAP_NOTE = '<strong>B · Wrap</strong> — full names and dense wrapping metadata; exact clickable addresses first, ../ parent row, Tabs drawer at bottom left, and the original full timestamp by default. Local and SSH-capable fixtures demonstrate direct simulated input. Provider, archive and SFTP-only contexts disable Terminal with a reason in the drawer and identity sheet. The two-row extra-key strip matches the supplied reference. Explorer navigation waits while a foreground program or unfinished line owns input. Jobs, recovery, settings, search, editor and detail states remain available. No real shell or filesystem operation runs here.';
+const WRAP_NOTE = '<strong>Wrap</strong> — full names and dense wrapping metadata; exact clickable addresses first, ../ parent row, Tabs drawer at bottom left, and the full timestamp by default. Local and SSH-capable fixtures demonstrate direct simulated input. Provider, archive and SFTP-only contexts disable Terminal with a reason in the drawer and identity sheet. The two-row extra-key strip follows the Termux layout. Explorer navigation waits while a foreground program or unfinished line owns input. Jobs, recovery, settings, search, editor and detail states remain available. No real shell or filesystem operation runs here.';
 const notesEl = document.getElementById('rv-notes');
 document.getElementById('notes-toggle').onclick = e => {
   const open = notesEl.hidden;
@@ -1754,7 +1754,7 @@ function showNote() {
 document.getElementById('vp-phone').onclick = () => { state.viewport = 'phone'; renderApp(); };
 document.getElementById('vp-wide').onclick = () => { state.viewport = 'wide'; renderApp(); };
 
-/* Optional geometry logging for a reviewer; no measurements are asserted here. */
+/* Optional geometry logging; no measurements are asserted here. */
 addEventListener('load', () => setTimeout(() => {
   try {
     const app = document.querySelector('.app');
@@ -1772,7 +1772,7 @@ addEventListener('load', () => setTimeout(() => {
       rowsVisible = [...tb.children].filter(tr => tr.getBoundingClientRect().top < bot).length;
     }
     console.log('[measure]', JSON.stringify({
-      layout: 'B Wrap', vp: state.viewport,
+      layout: 'Wrap', vp: state.viewport,
       appWidth: +app.getBoundingClientRect().width.toFixed(0),
       pathHeader: h('.ph'), listHead: h('.list thead'), firstRow: h('.list tbody tr'),
       rowsVisible, docOverflowX: doc.scrollWidth > doc.clientWidth + 1, innerOverflowX: overflow
