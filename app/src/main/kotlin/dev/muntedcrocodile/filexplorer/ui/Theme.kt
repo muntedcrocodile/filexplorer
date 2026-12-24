@@ -61,7 +61,8 @@ object Fx {
 }
 
 internal val fxColorScheme = darkColorScheme(
-    primary = Fx.accent, onPrimary = Color.White, secondary = Fx.focus, onSecondary = Fx.accentFg,
+    // Material draws text buttons and focused labels in primary, so it has to be readable as text.
+    primary = Fx.accentText, onPrimary = Color.White, secondary = Fx.focus, onSecondary = Fx.accentFg,
     background = Fx.bg, onBackground = Fx.fg, surface = Fx.panel, onSurface = Fx.fg,
     surfaceVariant = Fx.panel2, onSurfaceVariant = Fx.muted,
     outline = Fx.outline,

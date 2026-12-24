@@ -20,9 +20,10 @@ class TextContrastTest {
     }
 
     @Test fun whiteTickIsVisibleOnTheAccentFill() =
-        assertContrast(OUTLINE_CONTRAST, "white", Color.White, mapOf("accent" to Fx.accent))
+        assertContrast(OUTLINE_CONTRAST, "white", Color.White, mapOf("accent" to Fx.accent, "primary" to fxColorScheme.primary))
 
     @Test fun materialUsesTheReadableShades() {
+        assertContrast(TEXT_CONTRAST, "text button", fxColorScheme.primary, plainSurfaces)
         assertEquals(Fx.muted, fxColorScheme.onSurfaceVariant)
         assertEquals(Fx.dangerText, fxColorScheme.error)
     }
