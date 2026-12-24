@@ -239,6 +239,9 @@ internal class JobQueue(
     /** How long a cancelled worker may clean up before its connections are closed, then to report. */
     private val unwindMillis: Long = 30_000,
     private val abortMillis: Long = 5_000,
+    private val wakeLock: JobWakeLock = JobWakeLock.None,
+    /** How long a running worker may show no sign of progress and still keep the device awake. */
+    private val stallMillis: Long = 300_000,
     private val matches: (Location.Remote) -> Boolean = { Remote.store.matches(it) },
 ) {
     private val journal by lazy(journalFactory)
