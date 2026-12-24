@@ -221,6 +221,8 @@ class OutputAnnouncerTest {
 
     @Test fun outputBeyondTheTranscriptIsCounted() {
         val t = Terminal(history = 100)
+        // These scroll out of the transcript, so the next look must not compare them.
+        t.heard("first\r\nsecond\r\n")
         val text = t.heard((1..500).joinToString("") { "line $it\r\n" } + "$ ")!!
         assertTrue(text, text.startsWith("463 earlier lines not read\nline 464\n"))
     }
