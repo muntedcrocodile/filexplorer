@@ -4,7 +4,7 @@ Technical Android users need a file explorer that exposes exact locations, detai
 
 ## Solution
 
-Build FileXplorer as a private, native Android application for unrooted GrapheneOS and Android 15+ ARM64. Use the selected dense Atlas Wrap interface with Ledger's dark/green treatment: an exact clickable path first, wrapping technical listings, parent navigation through `..`, and bottom workspace navigation with a left tab drawer. Each tab can switch its listing to the owner-approved thumbnail grid (grid mock v1, approved 2026-12-21), and list rows show small thumbnails.
+Build FileXplorer as a private, native Android application for unrooted GrapheneOS and Android 15+ ARM64. Use the selected dense [Wrap interface](../ui-examples/wrap-terminal/README.md) with its dark/green colours: an exact clickable path first, wrapping technical listings, parent navigation through `..`, and bottom workspace navigation with a left tab drawer. Each tab can switch its listing to the owner-approved thumbnail grid (grid mock v1, approved 2026-12-21), and list rows show small thumbnails.
 
 Each tab owns an explorer and, where genuinely available, a directly typed interactive local or SSH terminal in the same location. Support local and attached storage, Android document providers, SFTP, SMB 3, HTTPS WebDAV, archives, code/config editing, technical metadata/actions, and recoverable file-operation jobs. Grey out Terminal when the location cannot provide a genuine shell. Preserve platform restrictions and show backend limitations truthfully.
 
@@ -200,7 +200,7 @@ Known differences from the agreement include the following.
 
 ## Further Notes
 
-- This specification synthesizes the six functionality interview rounds and the subsequent Atlas/Wrap selections and live-terminal/Termux-control corrections. Later user corrections take precedence over historical prototype behavior and the superseded backend-command decision.
+- This specification synthesizes the six functionality interview rounds and the subsequent Wrap selection and live-terminal/Termux-control corrections. Later user corrections take precedence over historical prototype behavior and the superseded backend-command decision.
 - The shared glossary, accepted ADRs, source-linked platform research, selected Wrap prototype, and user-supplied Termux screenshot provide context. The screenshot is an interaction reference; it is not permission to bundle the Termux application or replace the user's software keyboard.
 - The native implementation must prove PTY/device behavior. Browser prototypes remain explicitly simulated, even when direct input and extra keys are demonstrated interactively.
 - Keep the repository and initial distribution private under `muntedcrocodile/filexplorer`. Deliver the complete agreed scope; do not silently substitute a mock backend, disabled promised feature, or smaller feature set for an unimplemented requirement.

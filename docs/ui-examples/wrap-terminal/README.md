@@ -1,6 +1,6 @@
-# B Wrap terminal interaction prototype
+# Wrap prototype
 
-Open `index.html` as a standalone HTML file. This selected example keeps B Wrap's existing dark/green colours, exact clickable address first, `../` parent row, dense wrapping metadata, full default `%d/%m/%Y - %H:%M:%S` timestamp, and bottom navigation with the Tabs drawer at the far left. Phone/wide review sizes and the existing explorer, jobs/recovery, settings/presets, identity/details, search, editor and delete-confirmation demos remain available. Earlier examples are separate and unchanged.
+This is the approved design for FileXplorer's explorer and terminal. Open `index.html` as a standalone HTML file; it loads nothing from the network. It shows dark/green colours, the exact clickable address first, `../` parent row, dense wrapping metadata, full default `%d/%m/%Y - %H:%M:%S` timestamp, and bottom navigation with the Tabs drawer at the far left. Phone/wide review sizes and explorer, jobs/recovery, settings/presets, identity/details, search, editor and delete-confirmation demos are included.
 
 Tap Terminal in Projects or buildhost, then type directly at the inline prompt. There is no command field or Send button. An invisible textarea receives native typing, IME composition and paste; ordinary characters use native input once. The textarea stays attached during terminal updates and toast expiry.
 

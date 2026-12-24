@@ -16,7 +16,7 @@ Full implementation and device acceptance remain open.
 
 - Independent open directory contexts are **tabs**, each owning both an explorer view and a terminal, with a shared current location, navigation history, and selection.
 - Directory changes in either the terminal or explorer change the current directory for both. Explorer requests wait at the last confirmed shared location until shell integration acknowledges a safe boundary. Show pending navigation, never interrupt work automatically, offer interruption only as an explicit user action, and leave both views unchanged if the change fails. Shell reports update the explorer; unrelated child-process cwd does not redefine the parent shell's cwd.
-- Support multiple tabs, bookmarks, explicit refresh, and more than one visible directory. Use the selected [B Wrap layout](ui-examples/wrap-terminal/index.html).
+- Support multiple tabs, bookmarks, explicit refresh, and more than one visible directory. Use the selected [Wrap layout](ui-examples/wrap-terminal/index.html).
 - Browse in list view by default; each tab can switch to the thumbnail grid below. In both views hidden entries are included, `.` is omitted, and `..` is an explicit parent-navigation entry. The user's first UI review introduced `..` in place of the back button, superseding the earlier decision to omit both dot entries.
 - Keep tabs, navigation history, bookmarks, settings, recovery drafts and job receipts on the device, with clear controls.
 - Show control characters in names in a reversible escaped form. Operations and copied addresses use the original name.
@@ -34,12 +34,11 @@ Full implementation and device acceptance remain open.
 The current explorer shows a toolbar with Back and Forward before the path.
 The agreed layout below still calls for the path first and no Back button.
 
-- B Wrap from the dense Atlas iterations is the selected UI direction.
-- Use Ledger's dark/green colour treatment.
+- The [Wrap prototype](ui-examples/wrap-terminal/README.md) is the selected UI direction, including its dark/green colours.
 - Prioritize information density: reduce row spacing and compact column content/widths so the list fits without horizontal table scrolling.
 - The first content at the very top of the app is the exact full location path/address. Each path segment is a clickable navigation control; endpoint/provider identity must stay truthful and complete.
 - Remove the back button; use the `..` list entry for parent navigation instead.
-- Keep Atlas's bottom navigation. Add Tabs as the far-left button, opening a left-side drawer containing all tabs; remove the space-consuming persistent top tab strip.
+- Use bottom navigation with Tabs as the far-left button, opening a left-side drawer containing all tabs. Do not use a persistent top tab strip.
 - Reduce other top chrome so directory contents get substantially more vertical space. Use Wrap's compact layout with fuller metadata values on wrapping lines.
 - The terminal is a directly typed live shell surface, with no separate command field or Send button. If a real shell is unavailable for the selected location, grey out and disable Terminal.
 - The user explicitly approved the updated Wrap/direct-terminal/extra-key preview as the template for the full native implementation. Preserve that approved structure and interaction rather than returning to the earlier alternatives.
