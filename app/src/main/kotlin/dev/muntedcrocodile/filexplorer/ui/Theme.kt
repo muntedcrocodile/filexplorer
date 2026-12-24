@@ -1,17 +1,38 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.ui
 
+import androidx.compose.foundation.IndicationNodeFactory
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.interaction.FocusInteraction
+import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.text.selection.LocalTextSelectionColors
 import androidx.compose.foundation.text.selection.TextSelectionColors
+import androidx.compose.material3.LocalRippleConfiguration
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.Typography
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
+import androidx.compose.ui.node.DelegatableNode
+import androidx.compose.ui.node.DelegatingNode
+import androidx.compose.ui.node.DrawModifierNode
+import androidx.compose.ui.node.currentValueOf
+import androidx.compose.ui.node.invalidateDraw
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
 
 /** Ledger dark/green tokens from the approved Wrap reference. */
 object Fx {
@@ -60,10 +81,58 @@ private val typography = Typography().let { t ->
     )
 }
 
+/** Material's ripple, plus an [Fx.focus] outline on the control that a keyboard or D-pad has focused. */
+private object FocusIndication : IndicationNodeFactory {
+    override fun create(interactionSource: InteractionSource): DelegatableNode = FocusIndicationNode(interactionSource)
+    override fun hashCode() = -1
+    override fun equals(other: Any?) = other === this
+}
+
+private class FocusIndicationNode(source: InteractionSource) : DelegatingNode() {
+    init {
+        // Delegates draw in this order, so the outline lies on top.
+        delegate(ripple().create(source))
+        delegate(FocusOutlineNode(source))
+    }
+}
+
+private class FocusOutlineNode(private val source: InteractionSource) :
+    Modifier.Node(), DrawModifierNode, CompositionLocalConsumerModifierNode {
+    private var focused = false
+
+    override fun onAttach() {
+        coroutineScope.launch {
+            var count = 0
+            source.interactions.collect { interaction ->
+                when (interaction) {
+                    is FocusInteraction.Focus -> count++
+                    is FocusInteraction.Unfocus -> count--
+                }
+                if (focused != (count > 0)) {
+                    focused = count > 0
+                    invalidateDraw()
+                }
+            }
+        }
+    }
+
+    override fun ContentDrawScope.draw() {
+        // The ripple node draws the content, and drawing it again would cover the ripple.
+        // Without a ripple configuration there is no such node.
+        if (currentValueOf(LocalRippleConfiguration) == null) drawContent()
+        if (!focused || currentValueOf(LocalInputModeManager).inputMode == InputMode.Touch) return
+        val width = 2.dp.toPx()
+        if (size.minDimension <= width) return
+        drawRect(Fx.focus, Offset(width / 2, width / 2), Size(size.width - width, size.height - width), style = Stroke(width))
+    }
+}
+
 @Composable
 fun FxTheme(content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = fxColorScheme, typography = typography) {
+        // Inside MaterialTheme, which provides its own indication and selection colours.
         CompositionLocalProvider(
+            LocalIndication provides FocusIndication,
             LocalTextSelectionColors provides TextSelectionColors(Fx.focus, Fx.selection),
             androidx.compose.material3.LocalContentColor provides Fx.fg,
             content = content,
