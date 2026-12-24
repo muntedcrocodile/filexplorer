@@ -216,9 +216,12 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
         listeners.forEach { it.onScreenUpdated() }
     }
 
-    /** Hangs up the running program, if any. Its exit is still reported to listeners. */
+    /**
+     * Hangs up the running program, if any. Its exit is still reported to listeners, but output that
+     * is not shown yet is dropped: it can take the main thread much longer than anyone would wait.
+     */
     fun close() {
-        output?.finish() // release any reader blocked on main-thread back-pressure
+        output?.discard() // also releases any reader blocked on main-thread back-pressure
         transport?.close()
     }
 
@@ -279,6 +282,12 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
 
         /** No more input is accepted, but what is queued stays readable. */
         fun finish() = synchronized(lock) { finished = true; lock.notifyAll() }
+
+        /** No more input is accepted, and what is queued is dropped. Main thread only. */
+        fun discard() {
+            batchHead = batchSize
+            synchronized(lock) { size = 0; finish() }
+        }
     }
 
     companion object {
