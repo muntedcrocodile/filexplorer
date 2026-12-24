@@ -16,14 +16,17 @@ merge as an update.
 - **The version is committed.** `versionCode` and `versionName` are literals in
   `app/build.gradle.kts`, in the form F-Droid's parser reads, and nowhere else.
 - **A release is started by hand on `main`.** CI checks, builds and signs that
-  commit, then creates the tag `vX.Y.Z` on it and publishes. A pushed tag
-  starts nothing. Otherwise anyone who can push a tag could have any commit signed.
+  commit, then makes a draft release for it. A pushed tag starts nothing.
+  Otherwise anyone who can push a tag could have any commit signed.
+- **A maintainer publishes the draft by hand.** The signed APK exists only after
+  the run, so this is the first time anyone can test the exact file that users
+  will get. Publishing makes GitHub create the tag `vX.Y.Z` on the tested commit.
 - **Versions only go up.** The code and the name must both be higher than those
   of every published release. CI checks this before the build and again just
-  before it publishes.
+  before it makes the draft.
 - **Doubt stops the release.** CI refuses a shallow clone, a commit that is not
-  on `main`, an existing tag, and a missing or moved tag of an earlier release.
-  It never replaces a published release.
+  on `main`, an existing tag or draft, and a missing or moved tag of an earlier
+  release. It never replaces a published release.
 
 ## Consequences
 
@@ -31,6 +34,10 @@ merge as an update.
   bytes need further work on the build.
 - A release needs a version commit and release notes. Merging to `main`
   publishes nothing.
+- A draft is visible only to accounts with write access, and they can also change
+  it. Whoever publishes it checks the target, the tag and the APK first, and the tag
+  afterwards. One draft at a time: the next release waits until it is published
+  or deleted.
 - An urgent fix is released from `main`, with whatever else is there. There are
   no fixes for older versions.
 - Published tags must not be moved or deleted. CI notices only at the next release.
@@ -43,3 +50,5 @@ merge as an update.
   commit, but a shallow clone silently gives a wrong code, and F-Droid cannot
   read it from the source.
 - **Start a release by pushing a tag.** See the decision above.
+- **Publish at the end of the run.** Users would be offered an APK that nobody has
+  installed.

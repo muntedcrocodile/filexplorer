@@ -37,8 +37,9 @@ Gradle runs the script before building `:shell-runtime`. The script validates
 the entire bundle against its recipe and file hashes, including the selected
 terminfo entry, generated fallback and notices. Only the native library and
 assets are packaged. CI restores native outputs keyed by ABI, compiler, NDK,
-recipe and terminfo inputs. A cache miss uses the private `build-sources-v1`
-archives or upstream mirrors, with the same SHA-256 pins in both cases.
+recipe and terminfo inputs. A cache miss uses the archives in this
+repository's `build-sources-v1` release, or the upstream sites if they are not
+there, with the same SHA-256 pins in both cases.
 
 ## Commands
 
@@ -47,22 +48,19 @@ archives or upstream mirrors, with the same SHA-256 pins in both cases.
 ./gradlew :app:testDebugUnitTest :terminal:testDebugUnitTest
 ```
 
-Release builds require the signing variables used by CI (`FILEXPLORER_SIGNING_STORE`,
-`FILEXPLORER_SIGNING_STORE_PASSWORD`, `FILEXPLORER_SIGNING_ALIAS`,
-`FILEXPLORER_SIGNING_KEY_PASSWORD`). To build a release APK without a key, for example to
-sign it yourself, run `./gradlew :app:assembleRelease -PunsignedRelease=true`. It writes
-`app/build/outputs/apk/release/app-release-unsigned.apk` and refuses to run if any signing
-variable is set. CI never uses it, and `tools/ci/verify-release.sh` rejects an unsigned APK.
+To build a release APK, run `./gradlew :app:assembleRelease -PunsignedRelease=true`. It
+writes `app/build/outputs/apk/release/app-release-unsigned.apk`, which you can sign with
+your own key. This is also how CI builds a release. To let Gradle sign with your key
+instead, leave the property out and set `FILEXPLORER_SIGNING_STORE`,
+`FILEXPLORER_SIGNING_STORE_PASSWORD`, `FILEXPLORER_SIGNING_ALIAS` and
+`FILEXPLORER_SIGNING_KEY_PASSWORD`. CI never sets them.
 
 ## CI and releases
 
 `.github/workflows/main-apk.yml` runs on pushes to `main`, pull requests and
 manual dispatches. Branch pushes without a PR do not trigger it. A PR update
-cancels the previous PR check. Manual runs have their own group per ref.
-Each push has an independent check run. The publish job uses a shared
-[release queue](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idconcurrency)
-so version checks and releases run one at a time. GitHub allows up to 100
-pending releases in this queue.
+cancels the previous PR check. Every other run has a group of its own, so none
+replaces another.
 
 Three checks run in parallel on standard GitHub-hosted Ubuntu runners.
 One runs the host unit and packaging checks. A second runs the Docker protocol
@@ -84,29 +82,96 @@ work out what changed. The `changes` job summary gives the reason. GitHub shows
 the checks as skipped, and
 [a skipped job counts as passed](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/troubleshooting-required-status-checks#handling-skipped-but-required-checks)
 where a check is required. Pushes to `main`, manual runs and PRs to other
-branches always run all three, and the signed job needs all three to have run
-and passed.
+branches always run all three, and a release needs all three to have run and
+passed.
 
 PRs and manual dispatches build a debug APK, including dispatches on
 `main`. Only PRs upload that APK as an optional one-day Actions artifact.
 Unit and emulator test reports are also optional one-day uploads on PRs,
-pushes to `main` and [draft test build](#draft-test-builds) runs. An upload
-quota failure on those runs cannot mask a failed test or block an otherwise
-successful release or test build. Other manual runs use the repository
-retention default for test reports and fail if a report upload fails.
+pushes to `main` and release runs. An upload quota failure on those runs cannot
+mask a failed test or block an otherwise successful release. Other manual runs
+use the repository retention default for test reports and fail if a report
+upload fails.
 
-Only a push to `main` can publish a release, and only while the
-[release hold](#release-hold) is lifted. The signed job, `publish`, also runs
-for a manual run on `main` with `draft_test_build=true`, whether or not
-releases are held. That run only uploads a
-[draft test build](#draft-test-builds). In both cases all three checks must
-pass first. The job builds, signs and verifies the ARM64 APK, then publishes
-the release or uploads the draft, all on one runner. The
-keystore and credentials come from encrypted repository secrets during
-preparation and signing. A private local backup is recorded in
-`distribution-signing.json`. CI verifies the package ID, version code,
-certificate fingerprint, ABI, shell and notice assets, ZIP alignment and
-each native library's 16 KiB ELF load segments.
+A release is a manual run on `main` with the `release` option. Besides the
+three checks it runs five jobs:
+
+| Job | What it does | Access |
+|---|---|---|
+| `version` | Checks that the committed version may be released. | read |
+| `release_build` | Builds the unsigned APK with Gradle, without any cache. Checks its version, ABI, shell and notice assets, ZIP alignment and 16 KiB ELF segments. | read |
+| `sign` | Checks the APK's SHA-256, package and version, signs it, checks the certificate. | the signing key, no token permissions |
+| `publish` | Checks the signature again, and that signing changed no file. Creates a draft release. | write to the repository |
+| `cleanup` | Deletes the two APK artifacts of the run. | delete artifacts |
+
+The APK passes between jobs as an Actions artifact, and its SHA-256 as a job
+output, which other jobs cannot change. A failed upload or download fails the
+release. In a public repository any signed-in user can download artifacts while
+they exist. `cleanup` therefore deletes them at the end of the run, even if it
+failed, and they expire after one day in any case. In between, for some minutes,
+the signed APK can be downloaded from the run although nothing is published.
+Because the artifacts are gone, "Re-run failed jobs" does not work for a
+release. Start a new run.
+
+`publish` jobs wait for each other in a
+[queue](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idconcurrency)
+of up to 100, and each checks the version again when its turn comes. An older
+version that arrives after a newer one is refused.
+
+### Signing key
+
+The key is stored only as two secrets of the `release` environment,
+`FILEXPLORER_KEYSTORE_BASE64` and `FILEXPLORER_KEYSTORE_PASSWORD`. Only the `sign`
+job names that environment. It has no checkout, no Gradle, no cache and no script
+from the repository or an artifact: its steps are written out in the workflow, and
+`apksigner` comes from Google with a pinned SHA-256. The certificate's SHA-256 is in
+[`distribution-signing.json`](../distribution-signing.json) and in the workflow.
+`tools/ci/test_workflow.py` fails if one of these rules is broken by mistake.
+
+A pushed tag starts nothing. Otherwise anyone who can push a tag could have any
+commit signed, because a tag needs no review and can point anywhere.
+
+The workflow file alone does not protect the key. Someone who can push a branch can
+change the workflow on that branch. These repository settings stop that, and must be in
+place **before** the secrets are stored and before the first release run. GitHub
+[creates a missing environment without any protection](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments#creating-an-environment)
+when a job names it.
+
+1. **Environment `release`:** under "Deployment branches and tags" choose "Selected
+   branches and tags" with one rule, of type branch: `main`. No tag rule, and nothing with a
+   wildcard. Add a maintainer as required reviewer, so that each signing waits for approval.
+   Leave "Prevent self-review" off if there is only one maintainer.
+   Turn off "Allow administrators to bypass configured protection rules".
+2. **Secrets:** the two secrets are in the environment only. There is no signing secret at
+   repository or organisation level, under any name: every branch could read it.
+3. **Ruleset for `main`:** changes only through a pull request, with the checks `build`,
+   `integration` and `smoke` required. Force pushes and deletion are blocked, and the bypass
+   list is empty. If anyone else has write access, also require an approving review.
+4. **Ruleset for tags `v*`:** creation, update and deletion restricted, with only the
+   maintainers who publish releases on the bypass list.
+5. **Releases:** immutable releases on, so that a published tag and its files cannot change.
+6. **Actions:** default workflow permissions read-only. GitHub Actions may not create or
+   approve pull requests. Approval required for all external contributors. No self-hosted
+   runners.
+
+To see the first two, run these. The first must print `main branch` and nothing else, the
+second only the two secrets, and the third no signing secret:
+
+```bash
+gh api repos/muntedcrocodile/filexplorer/environments/release/deployment-branch-policies --jq '.branch_policies[] | "\(.name) \(.type)"'
+gh secret list --env release
+gh secret list
+```
+
+What this does not prevent:
+
+- A malicious build dependency cannot reach the key, but it can put its own code in the APK
+  before it is signed. The signature shows that the APK came from this workflow, not that
+  every dependency is honest. Dependency verification and review are the defence.
+- Whoever can merge to `main` can change the workflow and this protection with it. The
+  required reviewer of the environment is then the last barrier.
+- The `sign` job trusts GitHub's runner image and GitHub's own actions for uploading and
+  downloading artifacts, which are pinned by commit.
 
 ### Versions
 
@@ -118,7 +183,9 @@ Debug builds add `-dev` to the name. Both values go up with every release.
 
 ### Make a release
 
-Only a manual run on `main` publishes. Pushing a commit or a tag never does.
+A release run ends in a draft. A maintainer checks that exact APK and publishes the draft
+by hand, because the signed APK does not exist before the run, and the automatic tests use
+an emulator and a differently built APK. Pushing a commit or a tag never releases anything.
 
 1. In a pull request, raise `versionCode` and `versionName` in
    `app/build.gradle.kts`. The first release uses the values already there.
@@ -134,14 +201,49 @@ Only a manual run on `main` publishes. Pushing a commit or a tag never does.
    GITHUB_REPOSITORY=muntedcrocodile/filexplorer bash tools/ci/choose-version.sh
    ```
 
-5. Start the workflow on `main` with its `release` option. It runs the same
-   check, tests, builds and signs, then creates the tag `vX.Y.Z` on the commit
-   it built and publishes the release. Do not create the tag yourself.
-6. Check that the release is marked "Latest" and that the APK matches
-   `SHA256SUMS`.
+   It stops if the version is already released, or if its tag or a draft exists, and says
+   what to delete. In CI only the last job can see a draft, because GitHub shows drafts
+   only to accounts and tokens with write access. So run it here first.
+5. Start the workflow on `main` with its `release` option, and approve the `sign` job
+   when GitHub asks. Do so within a day, before the unsigned APK expires.
+6. Check the draft. The summary of the run gives the commit and the APK's SHA-256. Anyone
+   with write access can edit a draft, but not that summary.
 
-A failed run removes its own tag and release, so it can be run again. If it was
-stopped before it could, delete the draft release and the tag by hand first.
+   ```bash
+   gh release view vX.Y.Z --json isDraft,targetCommitish,assets
+   git ls-remote origin refs/tags/vX.Y.Z    # must print nothing
+   gh release download vX.Y.Z --dir release-check && cd release-check
+   sha256sum --check SHA256SUMS
+   sha256sum filexplorer-arm64-v8a.apk      # must be the value in the summary
+   apksigner verify --print-certs filexplorer-arm64-v8a.apk
+   ```
+
+   The target must be the commit in the summary, and the certificate's SHA-256 the one in
+   `distribution-signing.json`. Then install that APK on a phone, over the previous release if
+   there is one, and use it.
+7. Repeat the first two commands, then publish the draft, here or with **Publish release** on
+   its web page:
+
+   ```bash
+   gh release edit vX.Y.Z --draft=false --latest
+   ```
+
+   GitHub now creates the tag on the draft's target. If the tag exists already,
+   [GitHub ignores the target](https://docs.github.com/en/rest/releases/releases#update-a-release)
+   and the release belongs to whatever the tag points at.
+8. Check that the tag is on the commit in the summary, and that the release is marked "Latest":
+
+   ```bash
+   git ls-remote origin refs/tags/vX.Y.Z
+   gh release view --json tagName
+   ```
+
+To reject a draft, delete it with `gh release delete vX.Y.Z`. It has no tag yet, so the same
+version can be used again. A failed run removes its own draft. The next release cannot start
+while a draft is waiting.
+
+GitHub does not let the workflow create a release for a commit whose workflow files differ
+from those on `main`. If `main` changed them during the run, start a new one.
 
 Once a release is published, never move or delete its tag, and never reuse its
 version. Release a new version instead. If a tag is lost, push it to the same
