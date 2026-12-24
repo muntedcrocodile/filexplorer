@@ -90,7 +90,8 @@ class SftpFlushTest {
     }
 
     @Test fun failedFlushFailsTheItemAndKeepsTheSourceAndTheOriginal() {
-        for (refusal in listOf(StatusCode.FAILURE, StatusCode.NO_SPACE_ON_FILESYSTEM, StatusCode.OP_UNSUPPORTED)) {
+        for (refusal in listOf(StatusCode.FAILURE, StatusCode.NO_SPACE_ON_FILESYSTEM,
+            StatusCode.QUOTA_EXCEEDED, StatusCode.NO_CONNECTION)) {
             for (old in listOf(null, "old")) {
                 val server = FakeSftpServer()
                 server.fsyncStatus = refusal
@@ -102,6 +103,24 @@ class SftpFlushTest {
                 // The handle is closed even though its flush failed. Nothing is renamed or deleted.
                 assertEquals(listOf("fsync /dest/.fx-stage-*", "close /dest/.fx-stage-*"), server.events().takeLast(2))
             }
+        }
+    }
+
+    @Test fun serverThatOffersTheFlushButRefusesItIsAskedOncePerSession() {
+        for (refusal in listOf(StatusCode.OP_UNSUPPORTED, StatusCode.BAD_MESSAGE, StatusCode.PERMISSION_DENIED)) {
+            val server = FakeSftpServer()
+            server.fsyncStatus = refusal
+            val job = move(server)
+            assertEquals("$refusal ${job.results}", ItemOutcome.DONE, job.results.single().outcome)
+            assertEquals("new content", text(server.files["/dest/name"]))
+            assertFalse(Files.exists(source))
+            server.log.clear()
+            SftpSession(conn, server.client()).use { session ->
+                assertFalse(session.capabilities().unflushedWrites)
+                for (name in listOf("first", "second")) session.openOutput("/dest/$name", append = false).use { it.write(1) }
+                assertTrue(session.capabilities().unflushedWrites)
+            }
+            assertEquals(listOf("fsync /dest/first"), server.log.filter { it.startsWith("fsync") })
         }
     }
 
