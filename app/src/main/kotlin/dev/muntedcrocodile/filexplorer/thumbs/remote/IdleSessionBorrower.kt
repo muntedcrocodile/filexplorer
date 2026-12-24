@@ -7,6 +7,12 @@ import java.io.InputStream
 /** Read access to a borrowed remote session (`ProtocolSession::openInput`). */
 fun interface RemoteReader {
     fun openInput(path: String, offset: Long): InputStream
+
+    /**
+     * Runs one fetch attempt in its own cancellation scope: cancelling [block] (a deadline, the
+     * caller) aborts whatever blocking connect, sign-in, open or read it is in. Default: no scope.
+     */
+    suspend fun <T> attempt(block: suspend () -> T): T = block()
 }
 
 /**

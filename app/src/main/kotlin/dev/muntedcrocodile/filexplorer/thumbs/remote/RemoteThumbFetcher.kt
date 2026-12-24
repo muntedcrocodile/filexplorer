@@ -22,7 +22,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Order: wait while user jobs pressure the connection -> borrow a session (the borrower
  * serialises fetches per connection; never prompts) -> take a [RemoteThumbLimiter] permit ->
  * bounded fetch and decode within [deadlineMillis]. A fetch waiting for its connection holds no
- * permit, so the second permit can serve another connection. If a job starts needing the
+ * permit, so the second permit can serve another connection. The deadline covers connect,
+ * sign-in, open and reads ([RemoteReader.attempt] aborts them), not a decoder stuck in one call. If a job starts needing the
  * connection, or its session settings change, the fetch is abandoned, the permit released, and
  * the load waits again: it stays Loading (suspended), never Failed, and re-queues.
  *
@@ -69,7 +70,7 @@ class RemoteThumbFetcher<B : Any>(
             pressure.pressure(connection).first { !it }
             val attempt = unlessPressured<B?>(connection) {
                 val box = borrower.withIdleSession(target) { reader ->
-                    limiter.withPermit { Box(withDeadline { decode(reader, target.path, kind, size, px) }) }
+                    limiter.withPermit { Box(withDeadline { reader.attempt { decode(reader, target.path, kind, size, px) } }) }
                 }
                 when {
                     box != null -> Attempt.Done(box.value)

@@ -15,6 +15,8 @@ class RemoteThumbnailSource(
     private val versionOf: (Entry) -> String? = { it.etag },
     /** Durable note of cached scopes for the D-1 wipe at start; written before a fetch can cache. */
     private val scopes: RemoteThumbScopes? = null,
+    /** D-1: the location's fingerprint is the saved connection's current one. */
+    private val matches: (Location.Remote) -> Boolean = { true },
 ) : ThumbnailSource {
 
     override fun plan(entry: Entry): SourcePlan = fetcher.policy.plan(entry)
@@ -33,7 +35,9 @@ class RemoteThumbnailSource(
     }
 
     override suspend fun load(entry: Entry, px: Int): Bitmap? {
-        if (plan(entry) == SourcePlan.Try) (entry.location as? Location.Remote)?.let { scopes?.record(it) }
+        // Only a tile for the current endpoint can be cached, so only that identity is recorded.
+        val remote = entry.location as? Location.Remote
+        if (scopes != null && remote != null && plan(entry) == SourcePlan.Try && matches(remote)) scopes.record(remote)
         return fetcher.fetch(entry, px)
     }
 
