@@ -7,6 +7,7 @@ import com.hierynomus.mserref.NtStatus
 import com.hierynomus.msfscc.FileAttributes
 import com.hierynomus.msfscc.fileinformation.FileAllInformation
 import com.hierynomus.msfscc.fileinformation.FileBasicInformation
+import com.hierynomus.mssmb.SMB1NotSupportedException
 import com.hierynomus.mssmb2.SMB2CreateDisposition
 import com.hierynomus.mssmb2.SMB2CreateOptions
 import com.hierynomus.mssmb2.SMB2Dialect
@@ -24,8 +25,10 @@ import com.hierynomus.smbj.share.File as SmbFile
 import dev.muntedcrocodile.filexplorer.fs.Capabilities
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.Failure
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.THE_SERVER
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import java.io.InputStream
 import java.io.OutputStream
@@ -72,7 +75,7 @@ class SmbSession private constructor(
                 client.connect(conn.host, conn.port)
             } catch (e: Exception) {
                 runCatching { client.close() }
-                throw Ssh.networkError(conn, e)
+                throw connectError(conn, e)
             }
             try {
                 if (conn.smbRequireEncryption && !connection.negotiatedProtocol.dialect.isSmb3x) {
@@ -125,29 +128,39 @@ class SmbSession private constructor(
             }
         }
 
+        /** A server without SMB 3 refuses the dialects smbj offers, or answers in SMB 1. */
+        internal fun connectError(conn: Connection, e: Throwable): FsException {
+            val tooOld = generateSequence(e) { it.cause }.take(16).any {
+                it is SMB1NotSupportedException || (it is SMBApiException && it.status == NtStatus.STATUS_NOT_SUPPORTED &&
+                    it.failedCommand == SMB2MessageCommandCode.SMB2_NEGOTIATE)
+            }
+            return if (tooOld) FsException(FsError.DISCONNECTED,
+                "${conn.host} does not support a file sharing version FileXplorer can use (SMB 3 or newer).", e)
+            else Ssh.networkError(conn, e)
+        }
+
         fun smbError(path: String, e: Throwable, connected: Boolean = true): FsException {
             if (e is FsException) return e
             if (e !is SMBApiException) {
                 return FsException(FsError.DISCONNECTED, "The connection to the file share was lost while working on $path.", e)
             }
-            val (err, msg) = when (e.status) {
-                NtStatus.STATUS_BAD_NETWORK_NAME -> FsError.DISCONNECTED to "The file share is unavailable"
+            val failure = when (e.status) {
+                NtStatus.STATUS_BAD_NETWORK_NAME -> null
                 NtStatus.STATUS_OBJECT_NAME_NOT_FOUND, NtStatus.STATUS_OBJECT_PATH_NOT_FOUND, NtStatus.STATUS_NO_SUCH_FILE ->
-                    if (connected && e.failedCommand == SMB2MessageCommandCode.SMB2_CREATE)
-                        FsError.NOT_FOUND to "Not found: $path"
-                    else FsError.DISCONNECTED to "The file share is unavailable"
-                NtStatus.STATUS_ACCESS_DENIED -> FsError.ACCESS_DENIED to "Permission denied: $path"
-                NtStatus.STATUS_OBJECT_NAME_COLLISION -> FsError.EXISTS to "Already exists: $path"
-                NtStatus.STATUS_DIRECTORY_NOT_EMPTY -> FsError.NOT_EMPTY to "Folder is not empty: $path"
-                NtStatus.STATUS_NOT_A_DIRECTORY -> FsError.NOT_DIRECTORY to "Not a folder: $path"
-                NtStatus.STATUS_FILE_IS_A_DIRECTORY -> FsError.IS_DIRECTORY to "Is a folder: $path"
-                NtStatus.STATUS_LOGON_FAILURE -> FsError.AUTH to "The server did not accept the sign-in"
-                NtStatus.STATUS_SHARING_VIOLATION -> FsError.IO to "The file is in use on the server: $path"
-                NtStatus.STATUS_DISK_FULL -> FsError.IO to "The server is out of space"
-                NtStatus.STATUS_NETWORK_SESSION_EXPIRED, NtStatus.STATUS_USER_SESSION_DELETED -> FsError.DISCONNECTED to "The server ended the session"
-                else -> FsError.IO to "The server refused the operation on $path (${e.status})"
-            }
-            return FsException(err, msg, e)
+                    if (connected && e.failedCommand == SMB2MessageCommandCode.SMB2_CREATE) Failure.GONE else null
+                NtStatus.STATUS_ACCESS_DENIED -> Failure.DENIED
+                NtStatus.STATUS_OBJECT_NAME_COLLISION -> Failure.EXISTS
+                NtStatus.STATUS_DIRECTORY_NOT_EMPTY -> Failure.NOT_EMPTY
+                NtStatus.STATUS_NOT_A_DIRECTORY -> Failure.NOT_DIRECTORY
+                NtStatus.STATUS_FILE_IS_A_DIRECTORY -> Failure.IS_DIRECTORY
+                NtStatus.STATUS_LOGON_FAILURE -> Failure.SIGN_IN
+                NtStatus.STATUS_SHARING_VIOLATION -> Failure.IN_USE
+                NtStatus.STATUS_DISK_FULL -> Failure.FULL
+                NtStatus.STATUS_NETWORK_SESSION_EXPIRED, NtStatus.STATUS_USER_SESSION_DELETED ->
+                    return FsException(FsError.DISCONNECTED, "The server ended the session. Try again.", e)
+                else -> Failure.REFUSED
+            } ?: return FsException(FsError.DISCONNECTED, "The file share is unavailable. Check it on the server and try again.", e)
+            return FsException(failure, path, e, THE_SERVER)
         }
 
         fun smbPath(path: String): String {
