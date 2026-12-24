@@ -5,6 +5,7 @@ import dev.muntedcrocodile.filexplorer.editor.SyntaxPattern
 import java.io.File
 import java.io.IOException
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Assume
 import org.junit.Test
 
@@ -59,17 +60,23 @@ class IcuPatternTest {
     /** Keeps the list complete by reading the pattern literals out of the main sources. */
     @Test fun listMatchesTheSources() {
         val call = Regex("""\b(?:Regex|Pattern\.compile|toRegex|toPattern)\(\s*""")
+        // These take a regex in Java; Kotlin's own versions take plain text or a Regex.
+        val javaCall = Regex("""\.(?:replaceAll|replaceFirst|matches|split)\(\s*""")
         val raw = Regex("\"\"\"(.*?)\"\"\"(?!\")", RegexOption.DOT_MATCHES_ALL)
-        val plain = Regex("\"([^\"\\\\$]*)\"")
+        val plain = Regex("\"((?:[^\"\\\\$]|\\\\.)*)\"")
         val found = sortedSetOf<String>()
         val built = sortedSetOf<String>()
         for (root in listOf("src/main", "../terminal/src/main")) {
+            assertTrue(root, File(root).isDirectory)
             for (file in File(root).walk().filter { it.extension in setOf("kt", "java") }) {
                 val source = file.readText()
-                for (match in call.findAll(source)) {
+                for (match in call.findAll(source) + if (file.extension == "java") javaCall.findAll(source) else emptySequence()) {
                     val at = match.range.last + 1
                     val literal = raw.matchAt(source, at) ?: plain.matchAt(source, at)
-                    if (literal != null) found += literal.groupValues[1]
+                    val whole = literal != null && source.substring(literal.range.last + 1).trimStart().first() in "),"
+                    // \r, \n and \u001B mean the same to the regex compiler, and keep each pattern on one line.
+                    if (whole && literal!!.value.startsWith("\"\"\"")) found += literal.groupValues[1]
+                    else if (whole) found += literal!!.groupValues[1].replace(Regex("""\\(["$\\])"""), "$1")
                     else built += "${file.name}: " + source.substring(at).takeWhile { it !in ",)\n" }
                 }
             }

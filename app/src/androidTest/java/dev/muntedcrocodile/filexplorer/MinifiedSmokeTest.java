@@ -84,11 +84,13 @@ public final class MinifiedSmokeTest {
         click("Close");
         // Android's own regex engine would take years on this name, and could not be stopped.
         Files.write(new File(folder, "a".repeat(200)).toPath(), new byte[0]);
+        // Has the name but not the text searched for below.
+        Files.write(new File(folder, "sample.log").toPath(), "other".getBytes(StandardCharsets.UTF_8));
         click("Search here");
         type("Name", ".*.*.*.*.*.*=");
         choose("Regex");
         click("Search");
-        await("Finished: 2 checked, 0 found", true);
+        await("Finished: 3 checked, 0 found", true);
         type("Name", "^sample[.]");
         type("Containing text (optional)", "second");
         click("Search");

@@ -170,7 +170,7 @@ internal object Patterns {
 
     private fun BitSet.addChar(c: Int, caseSensitive: Boolean) {
         set(c)
-        if (!caseSensitive) folds[fold(c)]?.forEach(::set)
+        if (!caseSensitive) folds[fold(c)]?.forEach { set(it) }
     }
 
     private fun appendSet(sb: StringBuilder, set: BitSet) {

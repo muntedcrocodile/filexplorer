@@ -142,7 +142,7 @@ internal class SearchSession(
                 if (generation == current) status = "Search failed: ${e.message}"
             } catch (e: LinkageError) {
                 // A class that fails to initialise must not take the app down.
-                if (generation == current) status = "Search failed: ${generateSequence<Throwable>(e) { it.cause }.last().message}"
+                if (generation == current) status = "Search failed: ${generateSequence<Throwable>(e) { it.cause }.last().let { it.message ?: it.toString() }}"
             } finally {
                 if (generation == current) running = false
             }

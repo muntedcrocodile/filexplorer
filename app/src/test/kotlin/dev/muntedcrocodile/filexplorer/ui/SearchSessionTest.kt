@@ -73,11 +73,17 @@ class SearchSessionTest {
 
     @Test fun classThatFailsToLoadIsReportedNotThrown() = runBlocking {
         Dispatchers.setMain(coroutineContext[kotlin.coroutines.ContinuationInterceptor] as kotlinx.coroutines.CoroutineDispatcher)
-        val session = SearchSession { flow { throw ExceptionInInitializerError(IllegalStateException("bad pattern")) } }
+        var cause: Exception = IllegalStateException("bad pattern")
+        val session = SearchSession { flow { throw ExceptionInInitializerError(cause) } }
         try {
-            session.start(SearchQuery(Location.Local("/"), "", content = "text"), ViewSettings())
-            withTimeout(5000) { while (session.running) delay(1) }
-            assertEquals("Search failed: bad pattern", session.status)
+            suspend fun status(): String? {
+                session.start(SearchQuery(Location.Local("/"), "", content = "text"), ViewSettings())
+                withTimeout(5000) { while (session.running) delay(1) }
+                return session.status
+            }
+            assertEquals("Search failed: bad pattern", status())
+            cause = NullPointerException()
+            assertEquals("Search failed: java.lang.NullPointerException", status())
         } finally {
             session.close()
             Dispatchers.resetMain()
