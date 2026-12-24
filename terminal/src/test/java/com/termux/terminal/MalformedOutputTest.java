@@ -54,6 +54,13 @@ public class MalformedOutputTest extends TerminalTestCase {
 		assertEnteringStringGivesResponse("\033P+qzz;436f\033\\", "\033P1+r436f=323536\033\\");
 	}
 
+	/** An empty name has no answer, and thousands fit into one request. */
+	public void testCapabilityRequestIgnoresEmptyNames() {
+		withClientAndSize(4, 2);
+		assertEnteringStringGivesResponse("\033P+q\033\\", "");
+		assertEnteringStringGivesResponse("\033P+q;;;436f\033\\", "\033P1+r436f=323536\033\\");
+	}
+
 	public void testCursorForwardStopsAtTheRightEdge() {
 		for (String count : new String[]{INT_MAX, WRAPS_TO_ONE, "99999999999999999999"}) {
 			withTerminalSized(5, 2).enterString("X\033[" + count + "CY").assertLinesAre("X   Y", "     ");
