@@ -8,7 +8,13 @@ import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
 import dev.muntedcrocodile.filexplorer.jobs.ConflictQuestion
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -16,87 +22,95 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ConflictAnswersTest {
-    private var now = 1_000L
-    private val answers = ConflictAnswers { now }
+    private val answers = ConflictAnswers()
     private val replace = ConflictDecision(ConflictChoice.REPLACE)
 
     private fun question(name: String = "a.txt") = ConflictQuestion(
         Entry(Location.Local("/data/$name"), name, EntryType.FILE), name, null, CompletableDeferred(),
     )
 
-    private fun show(question: ConflictQuestion, forMillis: Long) {
-        answers.shown(question)
-        now += forMillis
+    /** One showing of a question, moved on by the test: a frame, the wait, another frame. */
+    private inner class Showing(scope: CoroutineScope, question: ConflictQuestion) {
+        val steps = List(3) { CompletableDeferred<Unit>() }
+        val waited = mutableListOf<Long>()
+        private val frames = listOf(steps[0], steps[2]).iterator()
+        val job: Job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            answers.show(question, { frames.next().await() }) { waited += it; steps[1].await() }
+        }
     }
 
-    @Test fun secondHalfOfADoubleTapDoesNotAnswerTheNextQuestion() {
+    private suspend fun read(scope: CoroutineScope, question: ConflictQuestion) {
+        val showing = Showing(scope, question)
+        showing.steps.forEach { it.complete(Unit) }
+        showing.job.join()
+    }
+
+    @Test fun secondHalfOfADoubleTapDoesNotAnswerTheNextQuestion() = runBlocking {
         val first = question()
         val next = question("b.txt")
-        show(first, 2_000)
+        read(this, first)
         assertTrue(answers.answer(first, replace))
-        show(next, 150)
-        for (choice in ConflictChoice.entries) assertFalse("$choice", answers.answer(next, ConflictDecision(choice)))
+        // Before the dialog has caught up with the next question.
+        assertFalse(answers.answer(next, replace))
+        val showing = Showing(this, next)
+        // At every point before the end, however long each step takes.
+        for (step in showing.steps) {
+            for (choice in ConflictChoice.entries) assertFalse("$choice", answers.answer(next, ConflictDecision(choice)))
+            step.complete(Unit)
+            if (step !== showing.steps.last()) yield()
+        }
+        assertEquals(listOf(ConflictAnswers.READ_MILLIS), showing.waited)
         assertFalse(next.answer.isCompleted)
-        now += ConflictAnswers.READ_MILLIS
+        showing.job.join()
         assertTrue(answers.answer(next, ConflictDecision(ConflictChoice.SKIP)))
         assertEquals(ConflictChoice.SKIP, next.answer.getCompleted().choice)
         assertEquals(ConflictChoice.REPLACE, first.answer.getCompleted().choice)
     }
 
-    @Test fun answerBeforeTheQuestionIsOnTheScreenIsIgnored() {
-        val first = question()
-        val next = question("b.txt")
-        show(first, 2_000)
-        // However long the screen takes to catch up.
-        now += 60_000
-        assertFalse(answers.answer(next, replace))
-        assertFalse(next.answer.isCompleted)
-    }
-
-    @Test fun firstQuestionNeedsTimeToBeReadToo() {
+    @Test fun aCoveredQuestionMustBeReadAgain() = runBlocking {
         val only = question()
-        show(only, ConflictAnswers.READ_MILLIS - 1)
+        read(this, only)
+        answers.covered()
         assertFalse(answers.answer(only, replace))
-        now += 1
+        // It can always be answered in the end.
+        read(this, only)
         assertTrue(answers.answer(only, replace))
     }
 
-    @Test fun showingTheSameQuestionAgainDoesNotStartOver() {
+    @Test fun aQuestionCoveredTooSoonStaysUnread() = runBlocking {
         val only = question()
-        show(only, 400)
-        show(only, 100)
+        val showing = Showing(this, only)
+        showing.steps[0].complete(Unit)
+        yield()
+        showing.job.cancel()
+        showing.steps.forEach { it.complete(Unit) }
+        showing.job.join()
+        assertFalse(answers.answer(only, replace))
+        read(this, only)
         assertTrue(answers.answer(only, replace))
     }
 
-    @Test fun questionsAboutTheSameFileAreToldApart() {
-        val first = question()
-        val again = question()
-        show(first, 2_000)
-        show(again, 10)
-        assertFalse(answers.answer(again, replace))
+    @Test fun questionsAboutTheSameFileAreToldApart() = runBlocking {
+        read(this, question())
+        assertFalse(answers.answer(question(), replace))
     }
 
-    @Test fun answeringTwiceKeepsTheFirstAnswer() {
+    @Test fun answeringTwiceKeepsTheFirstAnswer() = runBlocking {
         val only = question()
-        show(only, 2_000)
+        read(this, only)
         assertTrue(answers.answer(only, replace))
         assertFalse(answers.answer(only, ConflictDecision(ConflictChoice.CANCEL)))
         assertEquals(ConflictChoice.REPLACE, only.answer.getCompleted().choice)
     }
 
-    @Test fun aQuestionCanOnlyBePutOffOnceItCouldBeRead() {
-        val first = question()
-        val next = question("b.txt")
-        show(first, 2_000)
-        assertTrue(answers.readable(first))
-        assertFalse(answers.readable(next))
-        show(next, 150)
-        assertFalse(answers.readable(next))
-        now += ConflictAnswers.READ_MILLIS
-        assertTrue(answers.readable(next))
-        assertFalse(next.answer.isCompleted)
+    @Test fun aQuestionCanOnlyBePutOffOnceItCouldBeRead() = runBlocking {
+        val only = question()
+        assertFalse(answers.readable(only))
+        read(this, only)
+        assertTrue(answers.readable(only))
+        assertFalse(only.answer.isCompleted)
         // The queue has not taken the answer yet, but there is nothing left to put off.
-        assertTrue(answers.answer(next, replace))
-        assertFalse(answers.readable(next))
+        assertTrue(answers.answer(only, replace))
+        assertFalse(answers.readable(only))
     }
 }

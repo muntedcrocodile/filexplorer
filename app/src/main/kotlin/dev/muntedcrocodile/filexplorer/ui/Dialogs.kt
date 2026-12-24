@@ -50,6 +50,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -980,11 +981,7 @@ fun ConflictHost() {
     val q = conflictToShow(jobs) ?: return
     val all = answerAll === q
     val merge = mergesFolders(q)
-    val answers = remember { ConflictAnswers(android.os.SystemClock::uptimeMillis) }
-    LaunchedEffect(q) {
-        withFrameNanos { } // The next frame starts after this question was drawn, and after taps that waited for it.
-        answers.shown(q)
-    }
+    val answers = remember { ConflictAnswers() }
     val s = Workspace.state.collectAsState().value.defaults
     fun describe(e: Entry?) = if (e == null) "unknown" else
         "${if (e.isDirectory) "folder" else Format.size(e.size, s.sizeFormat)} · modified ${Strftime.format(e.modified, s.timeFormat, s.utc)}"
@@ -1000,13 +997,16 @@ fun ConflictHost() {
     AlertDialog(onDismissRequest = later, properties = DialogProperties(dismissOnClickOutside = false),
         title = { TitleText(title) },
         text = {
+            // This dialog's own window, not the activity's. A prompt or another app in front takes its focus.
+            val inFront = LocalWindowInfo.current.isWindowFocused
+            LaunchedEffect(q, inFront) { if (inFront) answers.show(q, { withFrameNanos { } }) else answers.covered() }
             // A new body for each question, or the next one would keep the scroll position.
             key(q) {
                 DialogBody(title) {
                     Text("Existing: ${describe(q.existing)}", fontSize = 11.sp)
                     Text("Incoming: ${describe(q.incoming)}", fontSize = 11.sp)
                     Text(q.existing.location.display, fontSize = 10.sp, color = Fx.muted)
-                    CheckRow("Do this for all conflicts in this job", all) { answerAll = if (it) q else null }
+                    CheckRow("Do this for all conflicts in this job", all) { if (answers.readable(q)) answerAll = if (it) q else null }
                     DialogStatus(if (merge && all) problem("Merge also replaces every file in this job that already exists.") else null)
                 }
             }
