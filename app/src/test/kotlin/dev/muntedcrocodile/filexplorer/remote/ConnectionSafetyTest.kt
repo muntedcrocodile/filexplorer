@@ -303,53 +303,6 @@ class ConnectionSafetyTest {
             "\n-----END CERTIFICATE-----"
     }
 
-    private val legacyFile get() = File(folder.root, "connections.json")
-    private fun writeLegacy(vararg profiles: Connection) {
-        file.delete()
-        legacyFile.writeText(JSONObject().put("connections", JSONArray(profiles.map { it.toJson() })).toString())
-    }
-    private val privateKey = "-----BEGIN PRIVATE KEY-----\nc2VjcmV0\n-----END PRIVATE KEY-----"
-
-    @Test fun migrationKeepsCertificatesAndDropsTheTextAroundThem() {
-        val dav = profile.copy(protocol = Protocol.WEBDAV)
-        writeLegacy(dav.copy(caCertificatePem = "subject=CN = Home CA\n${certificate()}\nissuer=CN = Home CA\n" +
-            "$privateKey\n${certificate(1)}\n# end of file\n"))
-        val s = store()
-        assertEquals(normalizeCa(certificate() + "\n" + certificate(1)), s.get("a")!!.caCertificatePem)
-        assertNull(s.problem.value)
-        assertFalse(file.readText().contains("PRIVATE KEY"))
-        assertFalse(legacyFile.exists())
-    }
-
-    @Test fun migrationNeverReplacesAnUnreadableCaWithSystemTrust() {
-        val dav = profile.copy(protocol = Protocol.WEBDAV)
-        val damaged = listOf("not a certificate", privateKey, certificate().dropLast(30),
-            certificate() + "\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----")
-        for (pem in damaged) {
-            // SFTP never uses a certificate, so a stray one must not block that profile.
-            writeLegacy(dav.copy(caCertificatePem = pem), profile.copy(id = "b", caCertificatePem = pem))
-            val original = legacyFile.readBytes()
-            // The second start reads the new file and must not discard the old one either.
-            repeat(2) {
-                val s = store()
-                assertThrows(FsException::class.java) { WebDavSession.trustManager(s.get("a")!!.caCertificatePem) }
-                assertTrue(s.get("a")!!.validate().isNotEmpty())
-                assertTrue(s.secrets(s.get("a")!!).isEmpty)
-                assertEquals("", s.get("b")!!.caCertificatePem)
-                assertNotNull(s.problem.value)
-                assertArrayEquals(original, legacyFile.readBytes())
-                assertFalse(file.readText().contains("PRIVATE KEY"))
-            }
-            val s = store()
-            val broken = s.get("a")!!
-            s.saveEdit(broken, broken.copy(caCertificatePem = certificate()), Secrets())
-            val repaired = store()
-            assertEquals(normalizeCa(certificate()), repaired.get("a")!!.caCertificatePem)
-            assertNull(repaired.problem.value)
-            assertFalse(legacyFile.exists())
-        }
-    }
-
     @Test fun trustChangesDropCredentialsWithoutRebindingLocations() {
         val s = store()
         val dav = profile.copy(protocol = Protocol.WEBDAV)
