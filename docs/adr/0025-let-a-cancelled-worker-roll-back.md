@@ -18,14 +18,22 @@ record its rollback, so it did not start one, and no result named the backup.
   Its ordinary connections are closed. A connection that is publishing or replacing
   a file stays open, and cleanup may open new ones.
 - A replacement checks for Cancel just before it moves the original and just before
-  it installs the stage. The second check triggers the ordinary rollback. Once the
-  new file is installed, a cancelled check keeps both versions.
+  it installs the stage. The second check triggers the ordinary rollback.
+- Once the new file is installed, a Cancel during its read-back keeps both versions.
+  After the last block is read, the replacement completes and the backup is removed.
+  A symbolic link and an archive job have no cancellable read-back, so they complete
+  too. A completed transfer may then end without its own result.
+- A check that runs while the original is away may look up its source on another
+  server. Cancel closes such a lookup and refuses the next one, so the rollback
+  never waits for that server.
 - When the worker has exited, the terminal frame drops the field. The user sees
   “Cancelling…” until then.
 - Before it exits, the worker looks up the names in its saved state. Each item with
   a remaining stage, backup or partial file gets one FAILED result that names them.
-  A failed lookup counts as “may remain”. An aborted remote write is always named,
-  because it can still become visible later.
+  A failed lookup counts as “may remain”, and so does a missing name in a folder
+  that is itself missing. An aborted remote write is always named, because it can
+  still become visible later. The final name is listed only with a backup, or if it
+  may be the job's own partial copy.
 - The worker has 30 seconds. Then all its connections are closed, and 5 seconds later
   the job ends without it. The queue names every possible leftover from the saved
   state without looking at storage, and gives the slot to the next job.

@@ -237,7 +237,7 @@ internal class JobQueue(
     private val app: () -> Context,
     private val owner: ExecutorService = Executors.newSingleThreadExecutor(),
     /** How long a cancelled worker may clean up before its connections are closed, then to report. */
-    private val unwindMillis: Long = 30_000,
+    private val unwindLimit: suspend () -> Unit = { delay(30_000) },
     private val abortMillis: Long = 5_000,
     private val matches: (Location.Remote) -> Boolean = { Remote.store.matches(it) },
 ) {
@@ -400,7 +400,7 @@ internal class JobQueue(
             task.interrupted = false
             if (!commit(task, cancelIntent(task))) return@command
             task.deadline = scope.launch {
-                delay(unwindMillis)
+                unwindLimit()
                 task.remote?.abort()
                 delay(abortMillis)
                 command {

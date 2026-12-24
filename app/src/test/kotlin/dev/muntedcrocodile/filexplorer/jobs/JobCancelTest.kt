@@ -31,6 +31,7 @@ import dev.muntedcrocodile.filexplorer.remote.WebDavCollections
 import dev.muntedcrocodile.filexplorer.remote.sftpCapabilities
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -115,13 +116,13 @@ class JobCancelTest {
     }
 
     private fun queue(
-        journal: JobJournal, kind: JobKind, unwindMillis: Long = 60_000, abortMillis: Long = 5_000,
+        journal: JobJournal, kind: JobKind, abortMillis: Long = 5_000, unwindLimit: suspend () -> Unit = { delay(60_000) },
     ): JobQueue {
         // A worker's completion handler can post just after the test has shut its owner down.
         val owner = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, LinkedBlockingQueue(), ThreadPoolExecutor.DiscardPolicy())
         owners.add(owner)
         return JobQueue({ journal }, mapOf(kind.kind to kind), foreground, { error("No Android context") }, owner,
-            unwindMillis, abortMillis) { true }
+            unwindLimit, abortMillis) { true }
             .also { it.start() }
     }
 
@@ -455,7 +456,8 @@ class JobCancelTest {
             server.renaming = { from, _, _ -> if (".fx-backup-" in from) rollback.hold() }
             val dir = temp.newFolder()
             val journal = Journal(dir)
-            val q = queue(journal, transfer(), unwindMillis = 3_000, abortMillis = 200)
+            // The time is up as soon as the restoring move is in flight, however slow this machine is.
+            val q = queue(journal, transfer(), abortMillis = 200) { while (!rollback.wasReached) delay(5) }
             val id = cancelReplacement(q, journal, source(), server.dir, gate)
             val job = q.settled(id, dir)
             val backup = server.names.hidden(".fx-backup-").single()
@@ -750,7 +752,7 @@ class JobCancelTest {
                 }
             }
             val dir = temp.newFolder()
-            val q = queue(Journal(dir), kind, unwindMillis = 300, abortMillis = 100)
+            val q = queue(Journal(dir), kind, abortMillis = 100) { delay(300) }
             val blocked = List(2) { q.submit("test", "Stuck", JSONObject().put("stuck", true)) }
             assertTrue(entered.await(30, TimeUnit.SECONDS))
             val waiting = q.submit("test", "Next", JSONObject())
