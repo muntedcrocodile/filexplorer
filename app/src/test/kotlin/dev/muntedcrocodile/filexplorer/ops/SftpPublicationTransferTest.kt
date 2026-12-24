@@ -54,6 +54,42 @@ class SftpPublicationTransferTest {
 
     private fun names(dir: Path) = Files.list(dir).use { it.toList() }.map { it.fileName.toString() }.sorted()
 
+    /** Refuses every new file, as an SFTP session does where nothing protects an existing one. */
+    private class Unprotected : SftpLikeFs() {
+        val refusal = "No file was changed. This server can't protect existing files from being overwritten"
+        override fun checkNewFile(target: Location) = throw FsException(FsError.UNSUPPORTED, refusal)
+        override fun createFile(dir: Location, name: String) = throw FsException(FsError.UNSUPPORTED, refusal)
+    }
+
+    /** Creates no stage, but the check before it leaves a file whose name only the error tells. */
+    private class Untidy : SftpLikeFs() {
+        override fun createFile(dir: Location, name: String) =
+            throw FsException(FsError.DISCONNECTED, "The connection was lost. Test files may remain: /d/.fx-probe-1")
+    }
+
+    @Test fun aRefusedCopySaysThatNothingChangedAndNamesNoStage() {
+        FileSystems.register(TransferTestFs(root))
+        val fs = Unprotected().also(FileSystems::register)
+        val job = FakeJobContext()
+        runBlocking { TransferJob.run(spec(source.loc(), fs.at(to)), job) }
+        val result = job.results.last()
+        assertEquals(ItemOutcome.FAILED, result.outcome)
+        assertEquals(fs.refusal, result.message)
+        assertEquals(emptyList<String>(), names(to))
+        assertEquals("contents", Files.readString(source))
+    }
+
+    @Test fun aFailedStageKeepsTheReasonInItsResult() {
+        FileSystems.register(TransferTestFs(root))
+        val fs = Untidy().also(FileSystems::register)
+        val job = FakeJobContext()
+        runBlocking { TransferJob.run(spec(source.loc(), fs.at(to)), job) }
+        val result = job.results.last()
+        assertEquals(ItemOutcome.FAILED, result.outcome)
+        assertTrue("${result.message}", "/d/.fx-probe-1" in result.message.orEmpty())
+        assertTrue("${result.message}", ".fx-stage-" in result.message.orEmpty())
+    }
+
     @Test fun aMoveBetweenServersKeepsItsSourceWithoutTheServersGuarantee() {
         val fs = Unsure().also(FileSystems::register)
         val job = FakeJobContext()
