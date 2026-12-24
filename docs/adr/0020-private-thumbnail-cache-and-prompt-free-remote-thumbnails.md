@@ -48,9 +48,10 @@ layers of an xxxhdpi adaptive icon), whichever is larger. An icon over that
 gets no preview. Neither does one that could allocate more than its headers
 say: bitmaps must be PNG without a gain map, WebP or GIF (JPEG, HEIF and AVIF
 can carry a gain map, a second image), and an adaptive icon is accepted only
-as the root of the icon's own file. Known gap: vector drawables are not
-counted. Each may cache a bitmap of its bounds, up to 2048 × 2048 (16 MiB), and
-a hostile icon can enlarge those bounds and hold many vectors in one file.
+as the root of the icon's own file. Vector drawables are outside the pixel
+budget: each may cache a bitmap of its bounds, up to 2048 × 2048 (16 MiB), and
+a hostile icon can enlarge those bounds. An icon may therefore hold at most 4
+vectors, so they add up to 64 MiB at worst.
 
 ## Remote thumbnails
 

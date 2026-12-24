@@ -223,6 +223,20 @@ class IconWalkTest {
         assertTrue(safe(7))
     }
 
+    @Test fun theNumberOfVectorsIsCappedAcrossTheWholeIcon() {
+        val max = IconGuard.MAX_VECTORS
+        icons.xml(1, *Array(max) { IconEvent("vector") }) // inline in one file
+        icons.xml(2, *Array(max + 1) { IconEvent("vector") })
+        assertTrue(safe(1))
+        assertFalse(safe(2))
+        // One file referenced again and again makes a new drawable each time.
+        icons.xml(10, IconEvent("vector"))
+        icons.xmlOf(3, *IntArray(max) { 10 })
+        icons.xmlOf(4, *IntArray(max + 1) { 10 })
+        assertTrue(safe(3))
+        assertFalse(safe(4))
+    }
+
     /** `<drawable class="adaptive-icon">` inflates as an adaptive icon. */
     @Test fun aDrawableElementNamingItsClassIsRefused() {
         icons.xml(1, IconEvent("drawable"))

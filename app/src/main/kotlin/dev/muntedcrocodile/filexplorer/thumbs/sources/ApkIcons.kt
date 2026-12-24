@@ -33,6 +33,12 @@ object IconGuard {
     /** Most resources one icon may reference (layers, nested XML). */
     const val MAX_RESOURCES = 32
 
+    /**
+     * Most vector drawables one icon may hold: an adaptive icon's three layers and one to spare.
+     * Each caches a bitmap of its bounds, up to 2048 × 2048, which the pixel budget cannot see.
+     */
+    const val MAX_VECTORS = 4
+
     /** Deepest XML nesting followed. */
     const val MAX_DEPTH = 6
 
@@ -133,6 +139,7 @@ internal data class IconAttribute(
  */
 internal class IconWalk(private val resources: IconResources, private var pixels: Long) {
     private var visited = 0
+    private var vectors = 0
 
     /** False as soon as anything is unreadable, too deep, or brings the total over the budget. */
     fun safe(id: Int, depth: Int = 0): Boolean {
@@ -160,6 +167,7 @@ internal class IconWalk(private val resources: IconResources, private var pixels
                 if (event.name == "adaptive-icon" && !(atRoot && depth == 0)) return false
                 // <drawable class="adaptive-icon"> is inflated as that element. Real icons don't use it.
                 if (event.name == "drawable") return false
+                if (event.name == "vector" && ++vectors > IconGuard.MAX_VECTORS) return false
                 atRoot = false
             }
             for (a in event.attributes) {
