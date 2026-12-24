@@ -110,8 +110,6 @@ private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
         JobStatus.COMPLETED -> Fx.accent
         else -> Fx.fg
     }
-    val failures = j.results.count { it.outcome == ItemOutcome.FAILED }
-    val skipped = j.results.count { it.outcome == ItemOutcome.SKIPPED }
     Column(Modifier.fillMaxWidth().clickable(onClick = toggle).padding(horizontal = 8.dp, vertical = 6.dp)) {
         Text(j.title, color = Fx.fg, fontSize = 12.sp)
         val statusText = if (cancelling) "Cancelling…" else when (j.status) {
@@ -121,10 +119,10 @@ private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
         }
         val progress = buildList {
             add(statusText)
-            j.itemsTotal?.let { add("${j.itemsDone}/$it items") }
+            j.itemsTotal?.let { add("${j.itemsDone}/${count(it, "item")}") }
             if (j.bytesTotal != null && j.bytesTotal > 0) add("${Format.size(j.bytesDone, s.sizeFormat)} of ${Format.size(j.bytesTotal, s.sizeFormat)}")
-            if (failures > 0) add("$failures failed")
-            if (skipped > 0) add("$skipped skipped")
+            if (j.failedItems > 0) add("${j.failedItems} failed")
+            if (j.skippedItems > 0) add("${j.skippedItems} skipped")
             if (j.recovered) add("resumed after restart")
         }
         Text(progress.joinToString(" · "), color = color, fontSize = 10.sp)
@@ -159,7 +157,7 @@ private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
             val clipboard = LocalContext.current.getSystemService(android.content.ClipboardManager::class.java)
             j.results.takeLast(500).forEach { r ->
                 val c = when (r.outcome) { ItemOutcome.DONE -> Fx.accent; ItemOutcome.SKIPPED -> Fx.warn; ItemOutcome.FAILED -> Fx.danger }
-                Text("${r.outcome.name.lowercase()}  ${r.name}" + (r.message?.let { "\n    $it" } ?: ""), color = c, fontSize = 10.sp,
+                Text(resultText(r), color = c, fontSize = 10.sp,
                     modifier = Modifier.clickable {
                         clipboard.setPrimaryClip(android.content.ClipData.newPlainText("result", r.message ?: r.name))
                         AppState.show("Copied")
@@ -168,7 +166,7 @@ private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
             if (j.results.isNotEmpty()) Text("Tap a result to copy it", color = Fx.muted, fontSize = 9.sp)
             if (j.status.finished) Row(Modifier.padding(top = 4.dp)) { BarButton("Remove") { JobManager.remove(j.id) } }
         } else if (j.results.isNotEmpty()) {
-            Text("Tap for ${j.results.size} item result(s)", color = Fx.muted, fontSize = 9.sp)
+            Text("Tap for ${count(j.results.size, "item result")}", color = Fx.muted, fontSize = 9.sp)
         }
     }
 }

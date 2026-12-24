@@ -2,6 +2,8 @@
 package dev.muntedcrocodile.filexplorer.ui
 
 import androidx.compose.ui.graphics.Color
+import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
+import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.jobs.JobStatus
 
@@ -19,3 +21,13 @@ internal fun jobButtons(job: JobSnapshot, cancelling: Boolean): List<JobButton> 
 
 /** Colour of a finished job's message. A cancellation the user asked for is not an error. */
 internal fun jobMessageColor(status: JobStatus): Color = if (status == JobStatus.CANCELLED) Fx.muted else Fx.dangerText
+
+/** One line of a job's results, with its message below. */
+internal fun resultText(result: ItemResult): String {
+    val outcome = when (result.outcome) {
+        ItemOutcome.DONE -> "Done"
+        ItemOutcome.SKIPPED -> "Skipped"
+        ItemOutcome.FAILED -> "Failed"
+    }
+    return "$outcome  ${result.name}" + result.message?.let { "\n    $it" }.orEmpty()
+}

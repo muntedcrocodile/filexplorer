@@ -5,6 +5,8 @@ import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.jobs.ConflictQuestion
+import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
+import dev.muntedcrocodile.filexplorer.jobs.ItemResult
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.jobs.JobStatus
 import kotlinx.coroutines.CompletableDeferred
@@ -33,5 +35,11 @@ class JobsTextTest {
     @Test fun aCancelledJobIsNotShownAsAnError() {
         assertEquals(Fx.muted, jobMessageColor(JobStatus.CANCELLED))
         assertEquals(Fx.dangerText, jobMessageColor(JobStatus.FAILED))
+    }
+
+    @Test fun resultsStartWithAWordForTheOutcome() {
+        assertEquals("Done  a", resultText(ItemResult("a", ItemOutcome.DONE)))
+        assertEquals("Skipped  b\n    Folder", resultText(ItemResult("b", ItemOutcome.SKIPPED, "Folder")))
+        assertEquals("Failed  c\n    No space left", resultText(ItemResult("c", ItemOutcome.FAILED, "No space left")))
     }
 }
