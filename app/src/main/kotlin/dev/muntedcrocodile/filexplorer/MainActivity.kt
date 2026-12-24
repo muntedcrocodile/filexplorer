@@ -124,14 +124,23 @@ internal fun tabWithShell(ws: WorkspaceState, sshAvailable: (Location.Remote) ->
     return tabs.firstOrNull { it.location is Location.Local } ?: tabs.firstOrNull()
 }
 
-/** Without a shell to show, the tap only brings the app forward. */
-private fun showRunningShell() {
-    val tab = tabWithShell(Workspace.state.value, FeatureScreens::terminalAvailable) { id ->
+private fun showRunningShell() = showShell(Workspace::activate) {
+    tabWithShell(Workspace.state.value, FeatureScreens::terminalAvailable) { id ->
         TabShells(
             local = TerminalRegistry.get(id)?.terminal?.isRunning == true,
             ssh = SshSessions.get(id)?.takeIf { it.terminal.isRunning }?.let { it.connectionId to it.fingerprint },
         )
-    } ?: return
-    Workspace.activate(tab.id) // First, so that the page is never composed for the previous tab.
+    }
+}
+
+/**
+ * Shows the terminal of [find]'s tab. Without one, or behind a screen that stays open, the tap only
+ * brings the app forward: Connections opens a server in the active tab, on the current page, so
+ * changing either one behind it would open the server in the wrong tab and start a shell there.
+ */
+internal fun showShell(activate: (String) -> Unit, find: () -> Tab?) {
+    if (AppState.overlays.any { kept(it) != null }) return
+    val tab = find() ?: return
+    activate(tab.id) // First, so that the page is never composed for the previous tab.
     showPage(Page.TERMINAL)
 }
