@@ -42,6 +42,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -72,7 +73,7 @@ import kotlinx.coroutines.withContext
 @Composable
 fun SectionTitle(text: String) {
     Text(text.uppercase(), color = Fx.muted, fontSize = 9.sp, letterSpacing = 0.6.sp, fontWeight = FontWeight.SemiBold,
-        modifier = Modifier.padding(top = 10.dp, bottom = 3.dp))
+        modifier = Modifier.padding(top = 10.dp, bottom = 3.dp).semantics { heading() })
 }
 
 // ---------------------------------------------------------------- Jobs
@@ -88,7 +89,7 @@ fun JobsScreen(modifier: Modifier = Modifier) {
     val shown = remember(order, opened?.results?.size) { opened?.let { order.update(it.results) }.orEmpty() }
     Column(modifier.fillMaxSize().background(Fx.bg)) {
         Row(Modifier.fillMaxWidth().background(Fx.panel).padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("Jobs", color = Fx.fg, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            Text("Jobs", color = Fx.fg, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f).semantics { heading() })
             BarButton("Clear finished", enabled = jobs.any { it.status.finished }) {
                 if (clearFinishedQuestion(jobs) == null) JobManager.clearFinished() else clearing = true
             }
@@ -225,7 +226,7 @@ fun ViewScreen(modifier: Modifier = Modifier) {
     deleting?.let { name -> ConfirmDialog(deletePresetQuestion(name), { deleting = null }) { Workspace.deletePreset(name) } }
     val context = LocalContext.current
     Column(modifier.fillMaxSize().background(Fx.bg).verticalScroll(rememberScrollState()).padding(10.dp)) {
-        Text("View", color = Fx.fg, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+        Text("View", color = Fx.fg, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.semantics { heading() })
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(tabOnly, role = Role.Switch) { tabOnly = it },
             verticalAlignment = Alignment.CenterVertically) {
             Switch(tabOnly, null, colors = SwitchDefaults.colors(checkedTrackColor = Fx.accent))
