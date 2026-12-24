@@ -166,7 +166,7 @@ private fun BottomBar(onTabs: () -> Unit) {
         NavItem(">_", "Terminal", AppState.page == Page.TERMINAL, terminalAvailable, Modifier.weight(1f),
             disabledReason = reason) { AppState.page = Page.TERMINAL }
         NavItem(if (waiting) "!" else "⇅", if (activeJobs > 0) "Jobs $activeJobs" else "Jobs", AppState.page == Page.JOBS, true, Modifier.weight(1f),
-            highlight = waiting) { AppState.page = Page.JOBS }
+            highlight = waiting) { AppState.page = Page.JOBS; answerConflict() }
         NavItem("◫", "View", AppState.page == Page.VIEW, true, Modifier.weight(1f)) { AppState.page = Page.VIEW }
     }
 }

@@ -50,9 +50,11 @@ fun ConsentHost() {
     AlertDialog(onDismissRequest = { r.answer.complete(false) },
         title = { Text("Copy \"${r.name}\" to this device?", fontSize = 14.sp) },
         text = {
-            Text("Another app can only open a local copy. This copies " +
-                (r.bytes?.let { Format.size(it, SizeFormat.DECIMAL) } ?: "a file of unknown size") +
-                " into FileXplorer's cache (clearable in View).", fontSize = 12.sp)
+            DialogBody {
+                Text("Another app can only open a local copy. This copies " +
+                    (r.bytes?.let { Format.size(it, SizeFormat.DECIMAL) } ?: "a file of unknown size") +
+                    " into FileXplorer's cache (clearable in View).", fontSize = 12.sp)
+            }
         },
         confirmButton = { TextButton({ r.answer.complete(true) }) { Text("Copy and open") } },
         dismissButton = { TextButton({ r.answer.complete(false) }) { Text("Cancel") } })
