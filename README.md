@@ -6,7 +6,7 @@ A technical file manager for Android, for people who want exact locations,
 `ls -al`-level detail and a real shell on their phone. It needs Android 15 or later
 on an ARM64 device, and does not need root. It is designed for GrapheneOS.
 
-FileXplorer is young. So far it has only been used on one phone. It has not been tested on GrapheneOS. Keep a
+FileXplorer is young. So far it has only been tested on one phone, and not yet on GrapheneOS. Keep a
 backup of files that matter, and read the [known limits](#known-limits) first.
 
 <!--
