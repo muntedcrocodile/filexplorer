@@ -19,8 +19,10 @@ import dev.muntedcrocodile.filexplorer.ops.Operations
 import dev.muntedcrocodile.filexplorer.ops.TransferJob
 import dev.muntedcrocodile.filexplorer.ops.TransferTestFs
 import dev.muntedcrocodile.filexplorer.remote.Connection
+import dev.muntedcrocodile.filexplorer.remote.ConnectionStore
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.ProtocolSession
+import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
 import dev.muntedcrocodile.filexplorer.remote.RemoteCredentials
 import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
@@ -443,6 +445,43 @@ class JobCancelTest {
             cancelBetweenSourceLookups(dest.loc())
             assertEquals("original", Files.readString(dest.resolve("a.txt")))
             assertEquals(setOf("a.txt", ".fx-stage-1"), dest.names())
+        }
+    }
+
+    /** The real job looks up its source while the original is away (ADR-0013), and that server stalls. */
+    @Test fun cancelledMoveDoesNotWaitForAStalledSourceServer() = runBlocking {
+        withTimeout(120_000) {
+            // Moving between two servers compares their saved profiles. These two have none.
+            Remote.init(ConnectionStore(temp.newFolder(), temp.newFolder(), null))
+            val source = Server().apply { put("a.txt", "new contents") }
+            val server = Server().apply { put("a.txt", "original") }
+            val stalled = Gate()
+            val lookups = AtomicInteger()
+            source.looked = { closed ->
+                lookups.incrementAndGet()
+                if (server.names.hidden(".fx-backup-").isNotEmpty()) stalled.hold(closed)
+            }
+            val dir = temp.newFolder()
+            val q = queue(Journal(dir), transfer())
+            val id = q.submit(TransferJob.kind, "Move", JSONObject()
+                .put("sources", JSONArray().put(source.dir.copy(path = "/dest/a.txt").toJson()))
+                .put("dest", server.dir.toJson()).put("move", true))
+            q.replaceWhenAsked(id)
+            stalled.awaitReached()
+            assertEquals("The original is away", null, server.text("a.txt"))
+            val before = lookups.get()
+            q.cancel(id)
+            // The gate never opens. Only Cancel can end the lookup before the 60-second bound.
+            assertTrue("The rollback waited for the source server", exited.await(30, TimeUnit.SECONDS))
+            val job = q.settled(id, dir)
+            val stage = server.names.hidden(".fx-stage-").single()
+            assertEquals(setOf("a.txt", stage), server.names)
+            assertEquals("original", server.text("a.txt"))
+            assertEquals(setOf("a.txt"), source.names)
+            assertEquals("new contents", source.text("a.txt"))
+            assertEquals("Looked up the source again after Cancel", before, lookups.get())
+            assertEquals(listOf(ItemResult("a.txt", ItemOutcome.FAILED,
+                "Cancelled before it finished. Check stage $stage. The original is back in place.")), job.results.toList())
         }
     }
 
