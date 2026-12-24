@@ -2,8 +2,7 @@
 
 Status: accepted.
 
-Specified in issue #15,
-as amended in this comment.
+Specified in the [v1 specification](../specifications/filexplorer-v1.md#implementation-decisions).
 
 The grid view and list rows show content thumbnails for local,
 document-provider and remote files. Thumbnails reveal file contents, can be

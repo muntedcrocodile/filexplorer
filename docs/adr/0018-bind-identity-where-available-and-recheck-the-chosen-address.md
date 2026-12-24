@@ -15,10 +15,8 @@ refuse ordinary operations. Refusing on such backends is what made the first
 implementation unusable
 ([device triage](../acceptance/device-triage-103601-old-app.md)).
 
-The owner's principle is that backends do the safest thing they can. The owner
-accepted ADR-0012 on 2026-12-21
-(issue #1 record), and
-under that decision the specification adopted ADR-0012's address semantics the
+The guiding principle is that backends do the safest thing they can. ADR-0012 was
+accepted on 2026-12-21, and the specification adopted its address semantics the
 same day, as set out below.
 
 ## Decision
@@ -32,7 +30,7 @@ same day, as set out below.
   ETag.
 - Never silently overwrite. Every other safety rule stays: no invented identity
   or durability, no permission or capability bypass, no silent fallback after
-  a failed strong check, the move-source proof gates, and no blind replay of
+  a failed strong check, the proof required before a move deletes its source, and no blind replay of
   ambiguous mutations.
 - SFTP refuses known symlinks and non-regular files at the pre-check. SFTP v3
   has no no-follow or regular-file-only open, so a path component can still

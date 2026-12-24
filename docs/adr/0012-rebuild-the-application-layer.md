@@ -2,18 +2,18 @@
 
 Date: 2026-11-14
 
-Status: accepted by the owner on 2026-12-21 (issue #1 record). Supersedes
+Status: accepted on 2026-12-21. Supersedes
 [ADR-0008](0008-offer-explicit-observed-path-operations.md),
 [ADR-0009](0009-permit-explicit-sftp-path-resolution-risk.md) and
 [ADR-0011](0011-confirm-operation-scoped-webdav-parent-creation-time-risk.md).
 
 ## Context
 
-The first implementation grew a large "custody/evidence" architecture in which every
-read and mutation had to be admitted through identity and durability proofs. Device
+The first implementation grew a large architecture in which every read and mutation
+had to pass identity and durability proofs first. Device
 testing on 2026-11-14 ([triage report](../acceptance/device-triage-103601-old-app.md)) showed the
 result was unusable: local paths were refused outright, copy/rename/delete/create/
-save/checksum all failed behind unmet evidence gates, archives failed to open, the
+save/checksum all failed checks that could not be met, archives failed to open, the
 terminal was never connected, and the interface exposed internal jargon.
 
 ## Decision
@@ -43,8 +43,6 @@ refines these identity semantics.
 
 ## Consequences
 
-Large parts of the previous code and its research evidence were removed (they remain
-in Git history). Validate behaviour with unit tests
-and [device acceptance](../../AGENTS.md) on the shared Android
-phone. See the [implementation status](../specifications/filexplorer-v1.md#implementation-status)
+Large parts of the previous code and its research notes were removed. Validate
+behaviour with unit tests and [tests on an Android phone](../../AGENTS.md). See the [implementation status](../specifications/filexplorer-v1.md#implementation-status)
 for differences between the rebuilt app and the agreed scope.
