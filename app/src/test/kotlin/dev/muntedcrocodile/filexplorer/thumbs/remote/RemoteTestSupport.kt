@@ -14,6 +14,10 @@ internal class FakeFile(val data: ByteArray) {
     val opened = mutableListOf<Long>()
     val streams = mutableListOf<FakeStream>()
     @Volatile var gate: CountDownLatch? = null
+    /** When set, each read sleeps this long and returns at most one byte (a dripping server). */
+    @Volatile var dripMillis: Long = 0
+    /** When set, reads return 0 forever (a broken transport). */
+    @Volatile var zeroReads = false
     val reading = CountDownLatch(1)
 
     @Synchronized
@@ -41,6 +45,15 @@ internal class FakeStream(private val file: FakeFile, offset: Long) : InputStrea
         }
         if (closed) throw IOException("Stream closed")
         if (len == 0) return 0
+        if (file.zeroReads) return 0
+        val drip = file.dripMillis
+        if (drip > 0) {
+            val until = System.nanoTime() + drip * 1_000_000
+            while (System.nanoTime() < until) { if (closed) throw IOException("Stream closed"); Thread.sleep(1) }
+            if (pos >= file.data.size) return -1
+            b[off] = file.data[pos++]
+            return 1
+        }
         if (pos >= file.data.size) return -1
         val n = minOf(len, file.data.size - pos)
         System.arraycopy(file.data, pos, b, off, n)

@@ -24,21 +24,19 @@ import kotlinx.coroutines.launch
  */
 class RemoteThumbnails private constructor(
     val source: ThumbnailSource,
-    private val borrower: PoolIdleSessionBorrower,
     private val invalidation: RemoteThumbInvalidation,
     private val temp: PrivateTempFiles,
 ) {
     /**
-     * Starts the D-1 wipe (deleted or re-pointed connection: cache, thumbnail sessions, refusals)
-     * and removes staging files a killed process left behind. Both run off the main thread.
+     * Starts the D-1 wipe: reconciles the disk cache against the saved connections first (deletes
+     * and re-points the process missed), then follows changes; settings changes that need new
+     * sessions stop in-flight reads. Also removes staging files a killed process left behind.
+     * Everything runs off the main thread.
      */
     fun startInvalidation(scope: CoroutineScope): Job {
         scope.launch(Dispatchers.IO) { temp.purge() }
         return invalidation.start(scope)
     }
-
-    /** Refresh: retry connections whose prompt-free sign-in was refused earlier. */
-    fun forgetRefusals() = borrower.forget()
 
     companion object {
         /**
@@ -63,12 +61,22 @@ class RemoteThumbnails private constructor(
                 decoders = AndroidRemoteDecoders(app),
                 temp = temp,
             )
-            val invalidation = RemoteThumbInvalidation(store.connections, wipe = { id ->
-                sessions.invalidate(id)
-                borrower.forget(id)
-                Thumbnails.clearScope(id)
-            })
-            return RemoteThumbnails(RemoteThumbnailSource(fetcher), borrower, invalidation, temp)
+            val scopes = RemoteThumbScopes.under(app.cacheDir)
+            val invalidation = RemoteThumbInvalidation(
+                connections = store.connections,
+                scopes = scopes,
+                wipe = { id ->
+                    sessions.invalidate(id)
+                    borrower.interrupt(id)
+                    borrower.forget(id)
+                    Thumbnails.clearScope(id)
+                },
+                reconnect = { id ->
+                    sessions.invalidate(id)
+                    borrower.interrupt(id)
+                },
+            )
+            return RemoteThumbnails(RemoteThumbnailSource(fetcher, scopes = scopes), invalidation, temp)
         }
     }
 }
