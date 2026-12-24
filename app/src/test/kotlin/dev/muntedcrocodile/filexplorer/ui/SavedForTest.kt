@@ -8,7 +8,8 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class SavedForTest {
-    private val typed = with(savedFor<String>("tab a")) { SaverScope { true }.save(mutableStateOf("%H:%M")) }!!
+    private val anything = object : SaverScope { override fun canBeSaved(value: Any) = true }
+    private val typed = with(savedFor<String>("tab a")) { anything.save(mutableStateOf("%H:%M")) }!!
 
     @Test fun typedTextComesBackForTheSameSubject() {
         assertEquals("%H:%M", savedFor<String>("tab a").restore(typed)?.value)
