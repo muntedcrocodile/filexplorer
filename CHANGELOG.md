@@ -120,6 +120,8 @@ These things behave differently after the update:
   app says so and keeps a copy.
 - Whole rows in View can be tapped, and switching to tab-only settings no longer moves the
   controls.
+- The status and navigation bar icons were almost invisible when the phone used the light
+  theme.
 
 **Editor and viewers**
 
