@@ -133,6 +133,7 @@ object FeatureScreens {
             Remote.store.connections.collect { profiles ->
                 val current = profiles.associate { it.id to it.fingerprint }
                 if (current != previous) {
+                    AppState.forgetSearches { previous[it] != current[it] }
                     for (tab in Workspace.state.value.tabs) {
                         val ssh = SshSessions.get(tab.id)
                         if (ssh != null && previous[ssh.connectionId] != current[ssh.connectionId]) {

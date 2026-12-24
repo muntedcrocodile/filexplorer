@@ -67,7 +67,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
@@ -92,11 +91,57 @@ private fun parseSize(text: String): Long? {
     return t.toLongOrNull()
 }
 
-/** The search route owns the running job across Activity recreation. Results stay out of saved state. */
+/** What the user typed into the search form. */
+internal data class SearchForm(
+    val pattern: String = "",
+    val mode: MatchMode = MatchMode.LITERAL,
+    val caseSensitive: Boolean = false,
+    val type: TypeFilter = TypeFilter.ANY,
+    val minSize: String = "",
+    val maxSize: String = "",
+    val days: String = "",
+    val content: String = "",
+    val hidden: Boolean = true,
+) {
+    fun query(root: Location, now: Long) = SearchQuery(root, pattern, mode, caseSensitive, type, parseSize(minSize), parseSize(maxSize),
+        days.toIntOrNull()?.let { now - it * 86_400_000L }, null, hidden, content = content.ifEmpty { null })
+}
+
+/**
+ * Each tab's last search, so that opening one result does not lose the others. A new search in the
+ * tab replaces it; closing the tab or changing the connection it searched drops it. It is held in
+ * memory only, never written to storage, and the oldest go once all of them hold over [maxMatches].
+ */
+internal class KeptSearches(private val maxMatches: Int = 2 * Search.MAX_MATCHES) {
+    private val byTab = LinkedHashMap<String, SearchSession>()
+
+    fun open(tabId: String): SearchSession = byTab[tabId] ?: SearchSession()
+
+    /** Ends [session] if it still runs: nothing searches out of sight. */
+    fun keep(tabId: String, session: SearchSession) {
+        session.stop()
+        byTab.remove(tabId)
+        if (session.form == null) return // Nothing was searched.
+        byTab[tabId] = session
+        while (byTab.size > 1 && byTab.values.sumOf { it.results.size } > maxMatches) forget(byTab.keys.first())
+    }
+
+    fun forget(tabId: String) { byTab.remove(tabId)?.close() }
+
+    fun forgetIf(gone: (root: Location) -> Boolean) =
+        byTab.filterValues { s -> s.root?.let(gone) == true }.keys.forEach { forget(it) }
+}
+
+/** Owns the running job across Activity recreation. Results stay out of saved state. */
 internal class SearchSession(
     private val events: (SearchQuery) -> Flow<SearchEvent> = Search::run,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    /** Where [results] are from and what was asked, or null before the first search. */
+    var root by mutableStateOf<Location?>(null)
+        private set
+    var form: SearchForm? = null
+        private set
     val results = mutableStateListOf<SearchEvent.Match>()
     var status by mutableStateOf<String?>(null)
         private set
@@ -128,24 +173,40 @@ internal class SearchSession(
     private fun foundSoFar() = if (found > results.size) "at least $found" else "$found"
     private fun firstOnly() = if (found > results.size) " (showing first ${results.size})" else ""
 
-    fun close() { scope.cancel() }
-
-    fun stop() {
+    /** Stops the search and drops everything it found. */
+    fun close() {
         generation++
         job?.cancel()
         running = false
-        status = "Stopped: ${foundSoFar()} found so far" + cutShortText(cutShort) + "; the rest was not searched" + firstOnly()
+        clear()
+        root = null
+        form = null
+        status = null
     }
 
-    fun start(q: SearchQuery, s: dev.muntedcrocodile.filexplorer.workspace.ViewSettings) {
-        if (running) return
-        val current = ++generation
+    private fun clear() {
         results.clear()
         problems.clear()
         problemCount = 0
         cutShort = 0
         found = 0
         failed = false
+    }
+
+    fun stop() {
+        if (!running) return
+        generation++
+        job?.cancel()
+        running = false
+        status = "Stopped: ${foundSoFar()} found so far" + cutShortText(cutShort) + "; the rest was not searched" + firstOnly()
+    }
+
+    fun start(q: SearchQuery, s: dev.muntedcrocodile.filexplorer.workspace.ViewSettings, typed: SearchForm = SearchForm()) {
+        if (running) return
+        val current = ++generation
+        clear()
+        root = q.root
+        form = typed
         running = true
         status = "Searching…"
         job = scope.launch {
@@ -241,23 +302,22 @@ fun SearchScreen(route: Overlay.Search, onClose: () -> Unit) {
     val (root, tabId) = route
     val session = route.session
     val ws by Workspace.state.collectAsState()
-    var pattern by rememberSaveable { mutableStateOf("") }
-    var mode by rememberSaveable { mutableStateOf(MatchMode.LITERAL) }
-    var caseSensitive by rememberSaveable { mutableStateOf(false) }
-    var type by rememberSaveable { mutableStateOf(TypeFilter.ANY) }
-    var minSize by rememberSaveable { mutableStateOf("") }
-    var maxSize by rememberSaveable { mutableStateOf("") }
-    var days by rememberSaveable { mutableStateOf("") }
-    var content by rememberSaveable { mutableStateOf("") }
-    var hidden by rememberSaveable { mutableStateOf(true) }
+    val last = remember { session.form ?: SearchForm() }
+    var pattern by rememberSaveable { mutableStateOf(last.pattern) }
+    var mode by rememberSaveable { mutableStateOf(last.mode) }
+    var caseSensitive by rememberSaveable { mutableStateOf(last.caseSensitive) }
+    var type by rememberSaveable { mutableStateOf(last.type) }
+    var minSize by rememberSaveable { mutableStateOf(last.minSize) }
+    var maxSize by rememberSaveable { mutableStateOf(last.maxSize) }
+    var days by rememberSaveable { mutableStateOf(last.days) }
+    var content by rememberSaveable { mutableStateOf(last.content) }
+    var hidden by rememberSaveable { mutableStateOf(last.hidden) }
     var showPlaces by remember { mutableStateOf(false) }
     val remote = root is Location.Remote || root is Location.Document
 
     fun start() {
-        val q = SearchQuery(root, pattern, mode, caseSensitive, type, parseSize(minSize), parseSize(maxSize),
-            days.toIntOrNull()?.let { System.currentTimeMillis() - it * 86_400_000L }, null, hidden,
-            content = content.ifEmpty { null })
-        session.start(q, ws.defaults)
+        val form = SearchForm(pattern, mode, caseSensitive, type, minSize, maxSize, days, content, hidden)
+        session.start(form.query(root, System.currentTimeMillis()), ws.defaults, form)
     }
 
     Column(Modifier.fillMaxSize().background(Fx.bg)) {
@@ -302,6 +362,12 @@ fun SearchScreen(route: Overlay.Search, onClose: () -> Unit) {
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
                     OutlinedTextField(content, { content = it }, singleLine = true, label = { Text("Containing text (optional)") }, modifier = Modifier.fillMaxWidth())
                     if (content.isNotEmpty()) Text(contentHint(remote), color = if (remote) Fx.warn else Fx.muted, fontSize = 10.sp)
+                }
+            }
+            session.root?.takeIf { it != root }?.let { from ->
+                item(key = "from") {
+                    Text("Results from ${visibleName(from.display)}", color = Fx.muted, fontSize = 10.sp,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
                 }
             }
             items(session.results) { m ->
