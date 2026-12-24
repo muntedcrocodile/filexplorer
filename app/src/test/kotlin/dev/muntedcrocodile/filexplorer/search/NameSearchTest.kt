@@ -86,14 +86,15 @@ class NameSearchTest {
         // The emoji is newer than RE2/J's Unicode tables.
         for ((pattern, yes, no) in listOf(
             Triple("^\\w+[.]jpg$", listOf("été.jpg", "e\u0301te\u0301.jpg", "Снимок_1.jpg", "写真.jpg", "٣.jpg"), listOf("a b.jpg", "🥰.jpg", "².jpg")),
-            Triple("^\\W+$", listOf("🥰", " - "), listOf("é", "_", "٣")),
+            Triple("^\\W+$", listOf("🥰", " - ", "₽₿"), listOf("é", "_", "٣")),
             Triple("^\\d+$", listOf("12", "٣٤"), listOf("é", "²", "x")),
             Triple("^\\D+$", listOf("é", "🥰"), listOf("1", "٣")),
             Triple("^[\\w-]+$", listOf("été-٣_"), listOf("é.", "🥰")),
             Triple("^[\\w-z]$", listOf("-", "é"), listOf(".")),
             Triple("^[^\\w-]$", listOf(".", "🥰"), listOf("é", "-", "٣")),
-            Triple("^[\\W1]$", listOf("🥰", "⏸", "$", " ", "²", "1"), listOf("é", "_", "٣", "2")),
-            Triple("^[^\\W_]+$", listOf("é٣写"), listOf("_", "-", "🥰", "⏸")),
+            Triple("^[\\W\\d]+$", listOf("100₽", "₺ 5"), listOf("100e", "_")),
+            Triple("^[\\W1]$", listOf("🥰", "⏸", "₽", "₺", "₿", "$", " ", "²", "1"), listOf("é", "_", "٣", "2")),
+            Triple("^[^\\W_]+$", listOf("é٣写"), listOf("_", "-", "🥰", "⏸", "₽", "₿")),
             Triple("^[\\d.]+$", listOf("٣.1"), listOf("é")),
             Triple("^[^\\d]$", listOf("é", "🥰"), listOf("1", "٣")),
             Triple("^[\\D1]$", listOf("é", "1", "🥰"), listOf("2", "٣")),
@@ -105,6 +106,41 @@ class NameSearchTest {
         )) for (sensitive in listOf(true, false)) {
             for (name in yes) assertTrue("$pattern on $name", matches(pattern, name, MatchMode.REGEX, sensitive))
             for (name in no) assertFalse("$pattern on $name", matches(pattern, name, MatchMode.REGEX, sensitive))
+        }
+    }
+
+    @Test fun oppositeClassesAreExactForEveryCodePoint() {
+        // Low surrogates first, so that none follows a high one and makes a pair.
+        val order = (0xDC00..0xDFFF) + (0xD800..0xDBFF) + (0 until 0xD800) + (0xE000..Character.MAX_CODE_POINT)
+        val all = StringBuilder().apply { order.forEach { appendCodePoint(it) } }.toString()
+        for (sensitive in listOf(true, false)) {
+            fun members(cls: String) = java.util.BitSet().apply {
+                val m = Patterns.compile("$cls+", sensitive).matcher(all)
+                while (m.find()) {
+                    var i = m.start()
+                    while (i < m.end()) { val c = all.codePointAt(i); set(c); i += Character.charCount(c) }
+                }
+            }
+            fun java.util.BitSet.not() = (clone() as java.util.BitSet).apply { flip(0, Character.MAX_CODE_POINT + 1) }
+            fun java.util.BitSet.with(chars: String) = (clone() as java.util.BitSet).apply { chars.forEach { set(it.code) } }
+            fun check(cls: String, expected: java.util.BitSet) {
+                val wrong = members(cls).apply { xor(expected) }
+                assertTrue("$cls, match case $sensitive: ${wrong.cardinality()} wrong, first ${wrong.nextSetBit(0).toString(16)}", wrong.isEmpty)
+            }
+            val word = members("\\w")
+            val digit = members("\\d")
+            assertTrue(word.cardinality() > 100_000 && digit.cardinality() > 400)
+            for (cls in listOf("[\\w]", "[^\\W]", "[^\\W\\W]")) check(cls, word)
+            for (cls in listOf("\\W", "[\\W]", "[^\\w]", "[\\W\\W]")) check(cls, word.not())
+            for (cls in listOf("[\\d]", "[^\\D]")) check(cls, digit)
+            for (cls in listOf("\\D", "[\\D]", "[^\\d]")) check(cls, digit.not())
+            check("[\\W\\d]", word.not().apply { or(digit) })
+            check("[^\\W\\d]", word.not().apply { or(digit) }.not())
+            check("[^\\W_]", word.not().with("_").not())
+            // Not the range a-z.
+            val az = if (sensitive) "a-z" else "a-zAZ"
+            check("[a\\W-z]", word.not().with(az))
+            check("[^a\\W-z]", word.not().with(az).not())
         }
     }
 

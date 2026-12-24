@@ -32,6 +32,9 @@ class TextSearchTest {
         assertEquals(listOf(0, 6, 8), found("[^\\d]+"))
         assertEquals(listOf(3, 6, 8), found("[\\W]"))
         assertEquals(listOf(0), starts(TextSearch.findAll("\\w é", SearchQuery("\\w"))))
+        // Symbols newer than RE2/J's Unicode tables.
+        assertEquals("x", TextSearch.replaceAll("100₽", SearchQuery("^[\\W\\d]+$", regex = true), "x").text)
+        assertEquals("x₿x🥰", TextSearch.replaceAll("é₿1🥰", SearchQuery("[^\\W_]", regex = true), "x").text)
         for (bad in listOf("(a)\\10", "[a-z&&[^b]]", "[a[b]]")) {
             try { TextSearch.findAll("abc", SearchQuery(bad, regex = true)); fail(bad) } catch (e: SearchPatternException) {
                 assertTrue(e.message!!.startsWith("Invalid pattern"))
