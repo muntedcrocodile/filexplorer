@@ -2,10 +2,12 @@
 package dev.muntedcrocodile.filexplorer.editor
 
 import dev.muntedcrocodile.filexplorer.archive.ArchiveErrors
+import dev.muntedcrocodile.filexplorer.archive.ArchiveFileSystem
 import dev.muntedcrocodile.filexplorer.archive.ArchivePasswords
 import dev.muntedcrocodile.filexplorer.archive.ArchiveStaging
 import dev.muntedcrocodile.filexplorer.archive.FakeProviderFileSystem
 import dev.muntedcrocodile.filexplorer.archive.TestEnv
+import dev.muntedcrocodile.filexplorer.archive.archiveRootOf
 import dev.muntedcrocodile.filexplorer.archive.loc
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
@@ -67,5 +69,40 @@ class TabScopedReadTest {
         assertNotNull(ArchiveErrors.passwordNeeded(runCatching { text(member, null) }.exceptionOrNull()!!))
         assertEquals("hidden", text(member, "seven-tab"))
         ArchivePasswords.closeTab("seven-tab")
+    }
+
+    /** Commons Compress encrypts only 7z content. See fixtures/archive/README.md. */
+    @Test fun headerEncrypted7zListsAndOpensOnlyInTheTabThatEnteredThePassword() = runBlocking {
+        val root = TestEnv.init()
+        val file = root.resolve("header-encrypted.7z")
+        javaClass.getResourceAsStream("/fixtures/archive/header-encrypted.7z")!!.use { Files.copy(it, file) }
+        val container = file.loc()
+        val listing = archiveRootOf(container)
+        val member = Location.Archive(container, "note.txt")
+        fun list(tabId: String?) = (if (tabId == null) ArchiveFileSystem else ArchivePasswords.scoped(ArchiveFileSystem, tabId))
+            .list(listing).entries.map { it.name }
+        fun needsPassword(block: () -> Any?) =
+            assertNotNull(ArchiveErrors.passwordNeeded(runCatching { block() }.exceptionOrNull()!!))
+        // The header itself is encrypted: the listing, not just the read, needs the password.
+        needsPassword { list("header-tab") }
+        needsPassword { text(member, "header-tab") }
+        ArchivePasswords.set(container, "fixture-pw".toCharArray(), "header-tab")
+        try {
+            assertEquals(listOf("note.txt"), list("header-tab"))
+            assertEquals("hidden", text(member, "header-tab"))
+            val batch = StagingCache(Files.createTempDirectory(root, "share").toFile()).Batch()
+            try {
+                val copy = ArchivePasswords.withTab("header-tab") {
+                    Opener.stage(member, Long.MAX_VALUE, Opener.StageConsent { _, _ -> true }, batch)
+                }
+                assertEquals("hidden", copy!!.readText())
+            } finally { batch.finish(false) }
+            for (other in listOf(null, "other-tab")) {
+                needsPassword { list(other) }
+                needsPassword { text(member, other) }
+            }
+        } finally {
+            ArchivePasswords.closeTab("header-tab")
+        }
     }
 }

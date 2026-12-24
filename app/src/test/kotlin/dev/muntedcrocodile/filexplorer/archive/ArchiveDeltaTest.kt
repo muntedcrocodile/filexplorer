@@ -17,6 +17,17 @@ import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.remote.RemoteStat
 import dev.muntedcrocodile.filexplorer.remote.requireStage
 import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
+import dev.muntedcrocodile.filexplorer.remote.requireSmbStage
+import com.hierynomus.msdtyp.FileTime
+import com.hierynomus.msfscc.fileinformation.FileAccessInformation
+import com.hierynomus.msfscc.fileinformation.FileAlignmentInformation
+import com.hierynomus.msfscc.fileinformation.FileAllInformation
+import com.hierynomus.msfscc.fileinformation.FileBasicInformation
+import com.hierynomus.msfscc.fileinformation.FileEaInformation
+import com.hierynomus.msfscc.fileinformation.FileInternalInformation
+import com.hierynomus.msfscc.fileinformation.FileModeInformation
+import com.hierynomus.msfscc.fileinformation.FilePositionInformation
+import com.hierynomus.msfscc.fileinformation.FileStandardInformation
 import java.io.FilterOutputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
@@ -159,6 +170,38 @@ class ArchiveDeltaTest {
         val observed = RemoteStat("/stage", "stage", EntryType.FILE, 0, 2000, changed = 3000, links = 1,
             inode = 7, smbWriteTime = 20_000_001, smbChangeTime = 30_000_001)
         observed.requireStage(RemoteFileSystem.stageIdentity("/stage", entry))
+    }
+
+    /** The SMB handle-side check: the stage recorded from stat must match what the opened handle reports,
+     * and a different file index or a FILETIME change within the same millisecond must still be refused. */
+    @Test fun smbHandleMatchesStageIdentityAndRefusesIndexOrFiletimeChange() {
+        val write = FileTime.ofEpochMillis(2000)
+        val change = FileTime.ofEpochMillis(3000)
+        val entry = Entry(Location.Remote("smb", "/stage"), "stage", EntryType.FILE, size = 0, modified = 2000,
+            changed = 3000, links = 1, inode = 7, smbWriteTime = write.windowsTimeStamp,
+            smbChangeTime = change.windowsTimeStamp)
+        val stage = RemoteFileSystem.stageIdentity("/stage", entry)
+        requireSmbStage("/stage", smbInfo(7, write, change), stage)
+        val nudged = { t: FileTime -> FileTime(t.windowsTimeStamp + 1) }
+        for (moved in listOf(smbInfo(8, write, change), smbInfo(7, nudged(write), change),
+                smbInfo(7, write, nudged(change)))) {
+            assertThrows(FsException::class.java) { requireSmbStage("/stage", moved, stage) }
+        }
+    }
+
+    private fun smbInfo(index: Long, write: FileTime, change: FileTime): FileAllInformation {
+        fun <T> make(type: Class<T>, vararg args: Pair<Class<*>, Any?>): T =
+            type.getDeclaredConstructor(*args.map { it.first }.toTypedArray()).apply { isAccessible = true }
+                .newInstance(*args.map { it.second }.toTypedArray())
+        val basic = FileBasicInformation(write, write, write, change, 0x80L)
+        val standard = make(FileStandardInformation::class.java, Long::class.java to 0L, Long::class.java to 0L,
+            Long::class.java to 1L, Boolean::class.java to false, Boolean::class.java to false)
+        val internal = make(FileInternalInformation::class.java, Long::class.java to index)
+        return make(FileAllInformation::class.java, FileBasicInformation::class.java to basic,
+            FileStandardInformation::class.java to standard, FileInternalInformation::class.java to internal,
+            FileEaInformation::class.java to null, FileAccessInformation::class.java to null,
+            FilePositionInformation::class.java to null, FileModeInformation::class.java to null,
+            FileAlignmentInformation::class.java to null, String::class.java to "stage")
     }
 
     @Test fun recoveredMixedZipNeedsOnlyRemainingPlainMember() = runBlocking {
