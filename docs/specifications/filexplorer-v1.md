@@ -133,6 +133,12 @@ Known differences from the agreement include the following.
   [ADR-0004](../adr/0004-recover-jobs-from-validated-durable-checkpoints.md), is
   not implemented.
 - The grid view, list-row thumbnails and thumbnail pipeline are implemented.
+- Testing on a phone is incomplete. The last recorded full run used a build from
+  2026-11-14. It did not test connections to SFTP, SMB or WebDAV servers. Editing
+  and saving files, viewing text inside archives and using the terminal could not
+  be tested because of faults in that build. Sharing was checked only as far as the
+  chooser. A later build was checked for shell startup and command execution. No
+  test on GrapheneOS is recorded.
 
 ## Implementation Decisions
 
