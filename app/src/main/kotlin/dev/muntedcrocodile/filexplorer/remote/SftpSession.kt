@@ -292,15 +292,18 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
 }
 
 
-/** Safe publication also requires standard RENAME conformance (draft-ietf-secsh-filexfer-02 §6.5). */
+/**
+ * [SftpNames] tries on each connection whether the server refuses occupied names, and refuses to
+ * write where nothing does. [RemoteFileSystem] clears `mayOverwrite` for a file
+ * that was published by link.
+ */
 internal fun sftpCapabilities(posixRename: Boolean, hardlink: Boolean) = Capabilities(
     write = true, rename = true, chmod = true, chown = true, symlink = true,
     hardlink = hardlink, setModified = true, atomicReplace = posixRename, nativeMove = true,
-    emptyOnlyDelete = true, publishNoReplace = posixRename, recoverableReplace = posixRename,
+    emptyOnlyDelete = true, publishNoReplace = true, recoverableReplace = true, mayOverwrite = true,
     note = buildList {
         add("SFTP cannot prevent a path changing during open")
-        if (posixRename) add("safe publication requires standard RENAME to refuse occupied names")
-        else add("safe replacement is unavailable on this server")
+        if (!posixRename) add("files cannot be replaced in one step on this server")
         if (!hardlink) add("hard links are not offered by this server")
     }.joinToString("; "),
 )
@@ -320,7 +323,10 @@ internal fun requireRegular(actual: FileAttributes, before: FileAttributes? = nu
     }
 }
 
-/** Standard SFTP v3 RENAME, without the overwriting POSIX extension, including rollback. */
+/**
+ * Standard SFTP v3 RENAME, without the overwriting POSIX extension. Safe only for a private
+ * random name, or after [SftpNames] has seen the server refuse an occupied name.
+ */
 internal fun sftpRenameExclusive(to: String, occupied: () -> Boolean, rename: () -> Unit) {
     if (occupied()) exists(FsError.EXISTS, to)
     try {

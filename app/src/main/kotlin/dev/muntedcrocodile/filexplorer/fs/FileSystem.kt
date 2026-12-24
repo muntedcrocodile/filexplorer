@@ -87,7 +87,10 @@ data class Capabilities(
     val publishByCopy: Boolean = false,
     /** The backend itself refuses to delete a directory containing any children. */
     val emptyOnlyDelete: Boolean = false,
-    /** The backend has not shown that it refuses an occupied name here. Keep the source of a move. */
+    /**
+     * For a file just published: the backend did not guarantee that its name was free. The file
+     * may have replaced one that nobody saw, so a move must keep its source.
+     */
     val mayOverwrite: Boolean = false,
 )
 
