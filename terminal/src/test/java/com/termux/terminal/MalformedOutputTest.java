@@ -93,6 +93,12 @@ public class MalformedOutputTest extends TerminalTestCase {
 		withTerminalSized(5, 2).enterString("-\033[4b").assertLinesAre("-----", "     ");
 	}
 
+	/** As in xterm. A combining character would only pile up on the same cell. */
+	public void testRepeatIgnoresZeroWidthCharacters() {
+		withTerminalSized(4, 2).enterString("a\u0301\033[3b").assertLinesAre("a\u0301   ", "    ");
+		enterString("b\033[b").assertLinesAre("a\u0301bb ", "    ");
+	}
+
 	/** As in xterm, scrolling by more than the region is the same as scrolling it all away. */
 	public void testScrollUpStopsWhenTheRegionIsEmpty() {
 		withTerminalSized(3, 4).enterString("1\r\n2\r\n3\r\nhi\033[9999S").assertLinesAre("   ", "   ", "   ", "   ");

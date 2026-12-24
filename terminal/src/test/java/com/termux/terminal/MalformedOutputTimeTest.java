@@ -53,6 +53,13 @@ public class MalformedOutputTimeTest {
 		enter(50, 40, screen + repeat("\033[$v\033[2$v", 200));
 	}
 
+	/** Every ignored mark still looked for its cell from the start of the row. */
+	@Test(timeout = 10000)
+	public void repeatingACombiningCharacterEnds() {
+		String row = repeat("a" + repeat("\u0301", 15), 50);
+		enter(50, 40, row + "\u0301" + repeat("\033[9999b", 1000));
+	}
+
 	/** Each of the rows was copied once per scrolled line. */
 	@Test(timeout = 10000)
 	public void scrollingBetweenLeftAndRightMarginsEnds() {

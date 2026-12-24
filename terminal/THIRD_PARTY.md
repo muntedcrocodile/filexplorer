@@ -18,7 +18,7 @@ https://github.com/termux/termux-app/tree/6e2689f55295fa444be8ac8592c527c2c5ef32
   - CSI arguments are capped at 9999, as in current upstream (xterm: 65535).
   - Scroll up (SU) is capped at the height of the scroll region, as in xterm.
     Repeat (REP) is capped at one screen of characters. xterm has only its
-    argument cap there.
+    argument cap there. REP ignores zero width characters, as in xterm.
   - Scroll up between left and right margins copies each row once.
   - Copying part of a row takes one pass over the row, with the same result as
     copying character by character. Intervals that cut a wide character still

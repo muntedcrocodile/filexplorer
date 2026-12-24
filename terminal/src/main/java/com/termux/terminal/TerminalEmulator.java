@@ -254,6 +254,8 @@ public final class TerminalEmulator {
     private byte mUtf8ToFollow, mUtf8Index;
     private final byte[] mUtf8InputBuffer = new byte[4];
     private int mLastEmittedCodePoint = -1;
+    /** FileXplorer: the display width of the last emitted character, after character set mapping. */
+    private int mLastEmittedWidth;
 
     public final TerminalColors mColors = new TerminalColors();
 
@@ -1630,7 +1632,8 @@ public final class TerminalEmulator {
                 if (mLastEmittedCodePoint == -1) break;
                 // FileXplorer: at most one screen, to bound the work of one sequence.
                 final int numRepeat = Math.min(getArg0(1), mColumns * mRows);
-                for (int i = 0; i < numRepeat; i++) emitCodePoint(mLastEmittedCodePoint);
+                // Zero width characters are not repeated. xterm repeats only if CharWidth(lastchar) > 0.
+                for (int i = 0; i < numRepeat && mLastEmittedWidth > 0; i++) emitCodePoint(mLastEmittedCodePoint);
                 break;
             case 'c': // Primary Device Attributes (http://www.vt100.net/docs/vt510-rm/DA1) if argument is missing or zero.
                 // The important part that may still be used by some (tmux stores this value but does not currently use it)
@@ -2332,6 +2335,7 @@ public final class TerminalEmulator {
 
         final boolean autoWrap = isDecsetInternalBitSet(DECSET_BIT_AUTOWRAP);
         final int displayWidth = WcWidth.width(codePoint);
+        mLastEmittedWidth = displayWidth;
         // FileXplorer: beyond the right margin, a wide character does not fit in the last column of the screen either.
         final boolean cursorInLastColumn = mCursorCol == mRightMargin - 1 || (displayWidth == 2 && mCursorCol == mColumns - 1);
 
