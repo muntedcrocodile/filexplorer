@@ -82,14 +82,18 @@ fun JobsScreen(modifier: Modifier = Modifier) {
     val loaded by JobManager.loaded.collectAsState()
     val jobs = JobManager.jobs.collectAsState().value
     var expanded by rememberSaveable { mutableStateOf<String?>(null) }
+    var clearing by rememberSaveable { mutableStateOf(false) }
     val opened = jobs.firstOrNull { it.id == expanded }
     val order = remember(opened?.id) { ResultOrder() }
     val shown = remember(order, opened?.results?.size) { opened?.let { order.update(it.results) }.orEmpty() }
     Column(modifier.fillMaxSize().background(Fx.bg)) {
         Row(Modifier.fillMaxWidth().background(Fx.panel).padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("Jobs", color = Fx.fg, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-            BarButton("Clear finished", enabled = jobs.any { it.status.finished }) { JobManager.clearFinished() }
+            BarButton("Clear finished", enabled = jobs.any { it.status.finished }) {
+                if (clearFinishedQuestion(jobs) == null) JobManager.clearFinished() else clearing = true
+            }
         }
+        if (clearing) clearFinishedQuestion(jobs)?.let { ConfirmDialog(it, { clearing = false }) { JobManager.clearFinished() } }
         if (!loaded) Text("Loading jobs…", color = Fx.muted, fontSize = 11.sp, modifier = Modifier.padding(12.dp))
         else if (jobs.isEmpty()) Text("No jobs yet. Copy, move, delete, checksum and archive operations appear here with their results.",
             color = Fx.muted, fontSize = 11.sp, modifier = Modifier.padding(12.dp))
@@ -212,6 +216,13 @@ fun ViewScreen(modifier: Modifier = Modifier) {
     var format by rememberSaveable(tab?.id, tabOnly, current.timeFormat) { mutableStateOf(current.timeFormat) }
     val formatError = Strftime.validate(format)
     var presetName by rememberSaveable { mutableStateOf("") }
+    var replacing by rememberSaveable { mutableStateOf<String?>(null) }
+    var deleting by rememberSaveable { mutableStateOf<String?>(null) }
+    fun savePreset(name: String) { Workspace.savePreset(name, current); presetName = "" }
+    replacing?.let { name ->
+        replacePresetQuestion(ws.presets, name, current)?.let { ConfirmDialog(it, { replacing = null }) { savePreset(name) } }
+    }
+    deleting?.let { name -> ConfirmDialog(deletePresetQuestion(name), { deleting = null }) { Workspace.deletePreset(name) } }
     val context = LocalContext.current
     Column(modifier.fillMaxSize().background(Fx.bg).verticalScroll(rememberScrollState()).padding(10.dp)) {
         Text("View", color = Fx.fg, fontSize = 14.sp, fontWeight = FontWeight.Bold)
@@ -276,12 +287,15 @@ fun ViewScreen(modifier: Modifier = Modifier) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 2.dp)) {
                 Text(name, fontSize = 11.sp, modifier = Modifier.weight(1f))
                 BarButton("Apply") { apply(p) }
-                BarButton("Delete", Fx.danger) { Workspace.deletePreset(name) }
+                BarButton("Delete", Fx.danger) { deleting = name }
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(presetName, { presetName = it }, singleLine = true, label = { Text("New preset name") }, modifier = Modifier.weight(1f))
-            BarButton("Save current", enabled = presetName.isNotBlank()) { Workspace.savePreset(presetName.trim(), current); presetName = "" }
+            BarButton("Save current", enabled = presetName.isNotBlank()) {
+                val name = presetName.trim()
+                if (replacePresetQuestion(ws.presets, name, current) == null) savePreset(name) else replacing = name
+            }
         }
         if (tab != null && !tab.overrides.isEmpty) Row(Modifier.padding(vertical = 2.dp)) {
             Text("This tab overrides the defaults.", color = Fx.warn, fontSize = 10.sp, modifier = Modifier.weight(1f))
