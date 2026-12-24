@@ -98,9 +98,14 @@ class JobNotificationsTest {
         assertNull(stopped(job("b", JobStatus.PAUSED, "x.txt")))
     }
 
+    @Test fun aRecoveredJobThatAndroidRefusesToRunIsReported() {
+        val loaded = JobWatch().next(listOf(job("a", JobStatus.QUEUED)), visible = true)
+        assertEquals(setOf("a"), loaded.next(listOf(job("a", JobStatus.PAUSED)), visible = false).unseen)
+    }
+
     @Test fun jobsLeftByAnEarlierProcessAreNotReported() {
         val old = listOf(job("a", JobStatus.FAILED))
-        val watch = JobWatch().next(old, visible = false)
+        val watch = JobWatch().next(old, visible = true)
         assertTrue(watch.unseen.isEmpty())
         // A job that fails before its first list is seen still counts.
         assertEquals(setOf("b"), watch.next(old + job("b", JobStatus.FAILED), visible = false).unseen)
