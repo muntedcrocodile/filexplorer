@@ -915,7 +915,7 @@ internal fun webDavIsolationName(original: String) = webDavDeletePrefix(original
 internal fun webDavCapabilities() = Capabilities(
     write = true, rename = true, chmod = false, chown = false, symlink = false, hardlink = false,
     setModified = false, atomicReplace = false, nativeMove = true, localShell = false,
-    publishNoReplace = true, recoverableReplace = true,
+    publishNoReplace = true, recoverableReplace = true, unflushedWrites = true,
     note = "WebDAV needs strong ETags for safe file publication and deletion. Empty folders are moved before deletion.",
 )
 
