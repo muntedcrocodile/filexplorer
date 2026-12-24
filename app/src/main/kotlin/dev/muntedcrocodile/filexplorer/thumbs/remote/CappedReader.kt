@@ -20,7 +20,11 @@ fun interface RangeOpener {
 /** A remote thumbnail fetch failed (becomes `ThumbState.Failed`). */
 open class ThumbFetchException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
-/** A fetch ran past its overall deadline (slow or stalling server, or a decoder spinning on hostile content). */
+/**
+ * A fetch attempt ran past its overall deadline: a slow or stalling server during connect,
+ * sign-in, open or the body. Not covered: a platform decoder (PdfRenderer, ImageDecoder,
+ * MediaMetadataRetriever) that spins inside one blocking call keeps its slot until it returns.
+ */
 class ThumbFetchTimeout(cause: Throwable? = null) : ThumbFetchException(TIMED_OUT, cause) {
     companion object {
         const val TIMED_OUT = "Thumbnail took too long to fetch"

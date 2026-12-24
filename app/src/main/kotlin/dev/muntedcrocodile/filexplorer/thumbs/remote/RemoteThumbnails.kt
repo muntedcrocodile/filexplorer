@@ -5,7 +5,6 @@ import android.content.Context
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.remote.Remote
-import dev.muntedcrocodile.filexplorer.thumbs.Thumbnails
 import dev.muntedcrocodile.filexplorer.thumbs.ThumbnailSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -62,6 +61,7 @@ class RemoteThumbnails private constructor(
                 temp = temp,
             )
             val scopes = RemoteThumbScopes.under(app.cacheDir)
+            val disk = RemoteThumbDiskScopes.under(app.cacheDir)
             val invalidation = RemoteThumbInvalidation(
                 connections = store.connections,
                 scopes = scopes,
@@ -69,14 +69,15 @@ class RemoteThumbnails private constructor(
                     sessions.invalidate(id)
                     borrower.interrupt(id)
                     borrower.forget(id)
-                    Thumbnails.clearScope(id)
+                    disk.wipe(id)
                 },
+                wipeAll = disk::wipeAll,
                 reconnect = { id ->
                     sessions.invalidate(id)
                     borrower.interrupt(id)
                 },
             )
-            return RemoteThumbnails(RemoteThumbnailSource(fetcher, scopes = scopes), invalidation, temp)
+            return RemoteThumbnails(RemoteThumbnailSource(fetcher, scopes = scopes, matches = store::matches), invalidation, temp)
         }
     }
 }

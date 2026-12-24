@@ -9,7 +9,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /** Server-side file: serves [data] from any offset; may block reads on [gate] until released or closed. */
-internal class FakeFile(val data: ByteArray) {
+internal open class FakeFile(val data: ByteArray) {
     val opens = AtomicInteger()
     val opened = mutableListOf<Long>()
     val streams = mutableListOf<FakeStream>()
@@ -21,7 +21,7 @@ internal class FakeFile(val data: ByteArray) {
     val reading = CountDownLatch(1)
 
     @Synchronized
-    fun open(offset: Long): FakeStream {
+    open fun open(offset: Long): FakeStream {
         opens.incrementAndGet()
         opened += offset
         return FakeStream(this, offset).also { streams += it }
