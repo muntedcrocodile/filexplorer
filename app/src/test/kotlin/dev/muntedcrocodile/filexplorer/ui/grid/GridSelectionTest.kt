@@ -2,6 +2,7 @@
 package dev.muntedcrocodile.filexplorer.ui.grid
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -74,5 +75,50 @@ class GridSelectionTest {
     @Test fun autoscrollDegenerateInputsAreStill() {
         assertEquals(0f, GridSelection.autoscrollSpeed(0f, 0f, 48f, 100f), 0f)
         assertEquals(0f, GridSelection.autoscrollSpeed(0f, 100f, 0f, 100f), 0f)
+    }
+
+    // ---- hit-testing: 4 columns of 100 px tiles with 2 px gaps under full-width header rows ----
+
+    /** [headers] full-width 40 px rows, then [entries] tiles; the first row starts at [top]. */
+    private fun layout(headers: Int, entries: Int, top: Int = 0): Sequence<TileBounds> {
+        val rows = (0 until headers).map { TileBounds(it, 0, top + it * 42, 406, 40) }
+        val tiles = (0 until entries).map { TileBounds(headers + it, it % 4 * 102, top + headers * 42 + it / 4 * 102, 100, 100) }
+        return (rows + tiles).asSequence()
+    }
+
+    private fun hit(x: Float, y: Float, headers: Int, entries: Int, top: Int = 0) =
+        GridSelection.entryAt(x, y, headers + entries, entries, layout(headers, entries, top))
+
+    @Test fun hitTestSkipsTheParentRow() {
+        assertNull(hit(10f, 10f, headers = 1, entries = 6))
+        assertEquals(0, hit(0f, 42f, headers = 1, entries = 6))
+        assertEquals(3, hit(400f, 100f, headers = 1, entries = 6))
+        assertEquals(5, hit(150f, 200f, headers = 1, entries = 6))
+    }
+
+    @Test fun hitTestSkipsTheParentRowAndTheErrorOrEmptyRow() {
+        assertNull(hit(10f, 50f, headers = 2, entries = 6))
+        assertEquals(0, hit(10f, 90f, headers = 2, entries = 6))
+        assertNull(hit(10f, 10f, headers = 2, entries = 0))
+        assertNull(hit(10f, 50f, headers = 2, entries = 0))
+    }
+
+    @Test fun hitTestIgnoresGapsAndEmptySpace() {
+        assertNull(hit(101f, 60f, headers = 1, entries = 6)) // between columns
+        assertNull(hit(10f, 143f, headers = 1, entries = 6)) // between rows
+        assertNull(hit(250f, 200f, headers = 1, entries = 6)) // after the last tile
+        assertEquals(1, hit(102f, 60f, headers = 1, entries = 6)) // left edge is inside
+    }
+
+    @Test fun hitTestWorksWhenScrolled() {
+        assertEquals(0, hit(10f, 0f, headers = 1, entries = 6, top = -100))
+        assertEquals(4, hit(10f, 60f, headers = 1, entries = 6, top = -100))
+    }
+
+    @Test fun pointerPastTheEdgeIsClampedIntoTheViewport() {
+        assertEquals(0f, GridSelection.clampToViewport(-80f, 500f), 0f)
+        assertEquals(499f, GridSelection.clampToViewport(560f, 500f), 0f)
+        assertEquals(250f, GridSelection.clampToViewport(250f, 500f), 0f)
+        assertEquals(0f, GridSelection.clampToViewport(5f, 0f), 0f)
     }
 }

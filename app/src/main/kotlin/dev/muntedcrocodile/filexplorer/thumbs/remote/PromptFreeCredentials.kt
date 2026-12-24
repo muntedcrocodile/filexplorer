@@ -37,10 +37,10 @@ class PromptFreeCredentials(private val secretsOf: (Connection) -> Secrets) : Re
 
     override fun authenticated(c: Connection) = settled(c.id)
 
-    /** A secret went to [connectionId]'s sign-in, and neither it nor a file open has succeeded since. */
+    /** A secret went to [connectionId]'s sign-in, which has not succeeded since. */
     fun signingIn(connectionId: String): Boolean = connectionId in handedOut
 
-    /** The sign-in is over (signed in, a file opened, or a new attempt starts). */
+    /** The sign-in is over (signed in, or a new attempt starts). */
     fun settled(connectionId: String) {
         handedOut.remove(connectionId)
     }

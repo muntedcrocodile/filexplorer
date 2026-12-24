@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.thumbs.sources
 
-import android.util.TypedValue
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
@@ -24,45 +23,138 @@ class IconGuardTest {
         assertEquals(IconGuard.PIXEL_FLOOR, IconGuard.budget(256))
         assertEquals(Sampling.pixelBudget(512), IconGuard.budget(512))
     }
+}
 
-    @Test fun densityScalingMatchesTheFramework() {
-        assertEquals(96L, IconGuard.scaledEdge(192, 640, 320))
-        assertEquals(432L, IconGuard.scaledEdge(108, 160, 640))
-        assertEquals(432L, IconGuard.scaledEdge(108, TypedValue.DENSITY_DEFAULT, 640)) // unspecified = mdpi
-        assertEquals(30_000L, IconGuard.scaledEdge(30_000, TypedValue.DENSITY_NONE, 120)) // nodpi never scales
-        assertEquals(37L, IconGuard.scaledEdge(55, 480, 320)) // rounds half up
-        assertEquals((Int.MAX_VALUE.toLong() * 640 + 60) / 120, IconGuard.scaledEdge(Int.MAX_VALUE, 120, 640)) // no overflow
-    }
+/** The walk over an icon's resources, with the package behind [IconResources] faked. */
+class IconWalkTest {
+    private class FakeIcons : IconResources {
+        private val values = mutableMapOf<Int, IconValue>()
+        private val xmls = mutableMapOf<String, List<List<IconAttribute>>>()
+        private val bitmaps = mutableMapOf<String, Pair<Int, Int>>()
+        var measured = 0
+        var closed = 0
 
-    @Test fun ordinaryIconsFit() {
-        for (px in listOf(48, 96, 256, 512)) {
-            assertTrue(IconGuard.fits(192, 192, 640, px)) // legacy xxxhdpi launcher icon
-            assertTrue(IconGuard.fits(432, 432, 640, px)) // adaptive layer at xxxhdpi
-            assertTrue(IconGuard.fits(108, 108, 160, px)) // adaptive layer at mdpi, scaled up
-            assertTrue(IconGuard.fits(512, 512, TypedValue.DENSITY_NONE, px)) // nodpi Play-store size
+        fun color(id: Int) { values[id] = IconValue.Inline }
+        fun bitmap(id: Int, width: Int, height: Int) { file(id, "res/$id.png"); bitmaps["res/$id.png"] = width to height }
+        /** One element per entry of [events]. */
+        fun xml(id: Int, vararg events: List<IconAttribute>) { file(id, "res/$id.xml"); xmls["res/$id.xml"] = events.toList() }
+        fun xmlOf(id: Int, vararg children: Int) = xml(id, *children.map { listOf(IconAttribute(it, isDrawable = true)) }.toTypedArray())
+        fun file(id: Int, path: String) { values[id] = IconValue.File(1, path) }
+
+        override fun resolve(id: Int) = values[id]
+        override fun xml(file: IconValue.File): IconXml? = xmls[file.path]?.let { events ->
+            object : IconXml {
+                private val left = events.iterator()
+                override fun next() = if (left.hasNext()) left.next() else null
+                override fun close() { closed++ }
+            }
         }
+        override fun bitmapSize(file: IconValue.File): Pair<Int, Int>? { measured++; return bitmaps[file.path] }
     }
 
-    @Test fun hostileIconsDoNotFit() {
-        // Huge nodpi bitmap: never scaled down, far over budget.
-        assertFalse(IconGuard.fits(30_000, 30_000, TypedValue.DENSITY_NONE, 96))
-        // Modest raw size declared ldpi, scaled 5.3x up at xxxhdpi: 3,200 x 3,200 decoded.
-        assertFalse(IconGuard.fits(600, 600, 120, 256))
-        // Over the raw cap even though density scaling would shrink it.
-        assertFalse(IconGuard.fits(8000, 8000, 640, 48))
-        // Extreme strip within the raw cap but over budget after scaling.
-        assertFalse(IconGuard.fits(4, 4_000_000, TypedValue.DENSITY_NONE, 96))
-        // Unreadable headers.
-        assertFalse(IconGuard.fits(-1, -1, 640, 96))
-        assertFalse(IconGuard.fits(0, 100, 640, 96))
+    private val icons = FakeIcons()
+    private fun safe(id: Int, px: Int = 96) = IconWalk(icons, IconGuard.budget(px)).safe(id)
+
+    @Test fun ordinaryIconsPass() {
+        icons.bitmap(1, 192, 192) // legacy xxxhdpi launcher icon
+        icons.bitmap(2, 512, 512) // nodpi store-size icon
+        icons.bitmap(10, 432, 432)
+        icons.bitmap(11, 432, 432)
+        icons.bitmap(12, 432, 432)
+        icons.xmlOf(3, 10, 11, 12) // adaptive icon with three xxxhdpi bitmap layers
+        icons.color(20)
+        icons.xml(21, listOf(IconAttribute(0)), listOf(IconAttribute(20), IconAttribute(0))) // vector with a colour reference
+        icons.xmlOf(4, 20, 21)
+        for (px in listOf(48, 96, 256, 512)) for (id in 1..4) assertTrue("icon $id at $px", safe(id, px))
     }
 
-    @Test fun boundaryIsInclusive() {
-        // 1024 x 1024 nodpi is exactly the floor budget.
-        assertTrue(IconGuard.fits(1024, 1024, TypedValue.DENSITY_NONE, 96))
-        assertFalse(IconGuard.fits(1025, 1024, TypedValue.DENSITY_NONE, 96))
-        // Raw cap: 4096 x 4096 is allowed by the raw check, then judged after scaling.
-        assertTrue(IconGuard.fits(4096, 4096, 640, 1)) // scaled to 768 x 768 at ldpi
-        assertFalse(IconGuard.fits(4097, 4096, 640, 1))
+    @Test fun aHugeBitmapIsRefused() {
+        icons.bitmap(1, 30_000, 30_000)
+        icons.bitmap(2, 4, 4_000_000) // extreme strip
+        icons.bitmap(3, Int.MAX_VALUE, Int.MAX_VALUE) // no overflow
+        for (id in 1..3) assertFalse(safe(id))
+    }
+
+    @Test fun theBudgetIsForAllBitmapsTogether() {
+        // The reviewed attack: 31 layers that each pass on their own.
+        val layers = (100 until 131).toList().toIntArray()
+        for (id in layers) icons.bitmap(id, 512, 512)
+        icons.xmlOf(1, *layers)
+        assertFalse(safe(1))
+        assertEquals(3, icons.measured) // stopped at the first layer over the total
+        // Spread over nested files the total still counts.
+        icons.xmlOf(2, 100)
+        icons.xmlOf(3, 101)
+        icons.xmlOf(4, 102)
+        icons.xmlOf(5, 2, 3, 4)
+        assertFalse(safe(5))
+        icons.xmlOf(6, 2, 3)
+        assertTrue(safe(6))
+    }
+
+    @Test fun theTotalIsInclusive() {
+        icons.bitmap(1, 432, 432 * 3)
+        icons.bitmap(2, 1, 1)
+        icons.xmlOf(3, 1, 2)
+        assertTrue(safe(1))
+        assertFalse(safe(3))
+    }
+
+    @Test fun nestedReferencesAreFollowedToTheDepthCap() {
+        icons.bitmap(100, 30_000, 30_000)
+        icons.xmlOf(1, 100)
+        icons.xmlOf(2, 1) // <selector> or <inset> around a file around the bitmap
+        assertFalse(safe(2))
+        assertEquals(1, icons.measured)
+        // A chain of files ending in a colour: depth 0..MAX_DEPTH passes, one more does not.
+        icons.color(200)
+        for (d in 1..IconGuard.MAX_DEPTH + 1) icons.xmlOf(200 + d, 199 + d)
+        assertTrue(safe(200 + IconGuard.MAX_DEPTH))
+        assertFalse(safe(201 + IconGuard.MAX_DEPTH))
+        icons.xmlOf(300, 300) // refers to itself
+        assertFalse(safe(300))
+    }
+
+    @Test fun theNumberOfResourcesIsCapped() {
+        icons.color(1)
+        icons.xmlOf(2, *IntArray(IconGuard.MAX_RESOURCES - 1) { 1 })
+        icons.xmlOf(3, *IntArray(IconGuard.MAX_RESOURCES) { 1 })
+        assertTrue(safe(2)) // the file itself counts too
+        assertFalse(safe(3))
+    }
+
+    @Test fun theNumberOfXmlEventsIsCapped() {
+        icons.xml(1, *Array(IconGuard.MAX_XML_EVENTS) { emptyList<IconAttribute>() })
+        icons.xml(2, *Array(IconGuard.MAX_XML_EVENTS + 1) { emptyList<IconAttribute>() })
+        assertTrue(safe(1))
+        assertFalse(safe(2))
+    }
+
+    @Test fun missingOrUnreadableResourcesAreRefused() {
+        assertFalse(safe(1)) // does not resolve
+        icons.file(2, "res/compressed.png")
+        assertFalse(safe(2))
+        icons.file(3, "res/broken.xml")
+        assertFalse(safe(3))
+        icons.bitmap(4, -1, -1) // not an image
+        icons.bitmap(5, 0, 100)
+        assertFalse(safe(4))
+        assertFalse(safe(5))
+    }
+
+    @Test fun aDrawableGivenAsALiteralPathIsRefused() {
+        icons.xml(1, listOf(IconAttribute(0, isDrawable = true))) // android:drawable="res/big.png" as a string
+        assertFalse(safe(1))
+        icons.xml(2, listOf(IconAttribute(0, isDrawable = true, isNumber = true))) // android:drawable="#ff0000"
+        assertTrue(safe(2))
+    }
+
+    @Test fun everyXmlFileIsClosed() {
+        icons.bitmap(100, 30_000, 30_000)
+        icons.color(101)
+        icons.xmlOf(1, 100)
+        icons.xmlOf(2, 101, 1)
+        assertFalse(safe(2))
+        assertEquals(2, icons.closed)
     }
 }
