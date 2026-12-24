@@ -6,8 +6,12 @@ import android.database.Cursor
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
+import android.system.ErrnoException
+import android.system.Os
 import android.webkit.MimeTypeMap
 import java.io.FileNotFoundException
+import java.io.FileOutputStream
+import java.io.FilterOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.MessageDigest
@@ -23,6 +27,8 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
     /** child document id -> parent document id, learned from listings, keyed per tree. */
     private val parents = ConcurrentHashMap<Pair<String, String>, String>()
     private val names = ConcurrentHashMap<Pair<String, String>, String>()
+    /** Trees whose provider returned a stream that cannot be flushed, such as a pipe. */
+    private val unflushed = ConcurrentHashMap.newKeySet<String>()
 
     private fun doc(location: Location) = location as Location.Document
 
@@ -134,7 +140,7 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
 
     override fun capabilities(location: Location): Capabilities {
         val e = runCatching { stat(location) }.getOrNull()
-        return documentCapabilities(e)
+        return documentCapabilities(e, unflushed = doc(location).treeUri in unflushed)
     }
 
     override fun openInput(location: Location, offset: Long): InputStream {
@@ -153,13 +159,18 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
 
     override fun openOutput(location: Location): OutputStream {
         val d = doc(location)
-        return guard(d) { resolver.openOutputStream(d.documentUri(), "wt") } ?: throw FsException(FsError.IO, "Cannot write ${d.display}")
+        return guard(d) { resolver.openOutputStream(d.documentUri(), "wt") }?.let { flushing(d, it) } ?: throw FsException(FsError.IO, "Cannot write ${d.display}")
     }
 
     override fun openAppend(location: Location): OutputStream {
         val d = doc(location)
-        return guard(d) { resolver.openOutputStream(d.documentUri(), "wa") } ?: throw FsException(FsError.IO, "Cannot append ${d.display}")
+        return guard(d) { resolver.openOutputStream(d.documentUri(), "wa") }?.let { flushing(d, it) } ?: throw FsException(FsError.IO, "Cannot append ${d.display}")
     }
+
+    private fun flushing(d: Location.Document, out: OutputStream) = documentOutput(out, fsync = {
+        if (out !is FileOutputStream) EINVAL
+        else try { Os.fsync(out.fd); 0 } catch (e: ErrnoException) { e.errno }
+    }, onUnsupported = { unflushed.add(d.treeUri) })
 
     override fun createDirectory(dir: Location, name: String) = create(dir, name, Document.MIME_TYPE_DIR)
 
@@ -252,9 +263,36 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
     }
 }
 
-/** Seam for the flush tests. Nothing is flushed yet. */
-@Suppress("UNUSED_PARAMETER")
-internal fun documentOutput(out: OutputStream, fsync: () -> Int, onUnsupported: () -> Unit): OutputStream = out
+// Linux errno values. OsConstants reads as 0 in host tests.
+private const val EINVAL = 22
+private const val ENOSPC = 28
+private const val ENOSYS = 38
+private const val EOPNOTSUPP = 95
+
+/**
+ * Flushes a document to storage before closing it (ADR-0013). [fsync] returns an errno, or 0.
+ * Use Os.fsync for it: FileDescriptor.sync drops the errno, which separates a pipe or proxy
+ * that cannot be flushed from a failed write. EROFS counts as a failure because a file system
+ * that shut itself down after an error can return it.
+ */
+internal fun documentOutput(out: OutputStream, fsync: () -> Int, onUnsupported: () -> Unit): OutputStream =
+    object : FilterOutputStream(out) {
+        private var closed = false
+        override fun write(b: ByteArray, off: Int, len: Int) = out.write(b, off, len)
+        override fun close() {
+            if (closed) return
+            closed = true
+            out.use {
+                it.flush()
+                when (val errno = fsync()) {
+                    0 -> {}
+                    EINVAL, ENOSYS, EOPNOTSUPP -> onUnsupported()
+                    ENOSPC -> throw FsException(FsError.IO, "The destination is out of space")
+                    else -> throw FsException(FsError.IO, "The destination could not store the file (error $errno)")
+                }
+            }
+        }
+    }
 
 /** Providers may recursively remove a folder. Never infer emptiness from a partial or failed query. */
 internal fun deleteDocumentChecked(entry: Entry, children: () -> Listing, remove: () -> Boolean) {
@@ -271,12 +309,12 @@ internal fun deleteDocumentChecked(entry: Entry, children: () -> Listing, remove
     if (!remove()) throw FsException(FsError.IO, "Provider did not delete ${entry.name}")
 }
 
-internal fun documentCapabilities(e: Entry?): Capabilities {
+internal fun documentCapabilities(e: Entry?, unflushed: Boolean = false): Capabilities {
     val flags = e?.synthetic.orEmpty()
     return Capabilities(
         write = "writable" in flags, rename = "renamable" in flags, nativeMove = "movable" in flags,
         publishNoReplace = e?.type == EntryType.DIRECTORY && "writable" in flags,
-        recoverableReplace = false, publishByCopy = true,
+        recoverableReplace = false, publishByCopy = true, unflushedWrites = unflushed,
         note = "Document provider: new documents may be visible during publication. Safe replacement is unavailable.",
     )
 }

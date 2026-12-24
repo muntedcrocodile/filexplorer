@@ -111,6 +111,8 @@ class SftpFlushTest {
         assertEquals(job.results.toString(), ItemOutcome.DONE, job.results.single().outcome)
         assertTrue(server.log.none { it.startsWith("fsync") })
         assertFalse(Files.exists(source))
+        SftpSession(conn, server.client()).use { assertTrue(it.capabilities().unflushedWrites) }
+        SftpSession(conn, FakeSftpServer().client()).use { assertFalse(it.capabilities().unflushedWrites) }
     }
 
     @Test fun editorCopyIsFlushedBeforeItIsPublished() {
