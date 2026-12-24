@@ -76,6 +76,14 @@ data class DirState(
     val contentId: Any = Any(),
 )
 
+/** Lossy names or a faulty backend can give two entries one location, which list keys cannot tell apart. */
+private fun Listing.distinct(): Listing {
+    val unique = entries.distinctBy { it.location }
+    if (unique.size == entries.size) return this
+    val message = "Some names could not be told apart, so not all entries are shown."
+    return copy(entries = unique, complete = false, note = listOfNotNull(note, message).joinToString("; "))
+}
+
 /** Copies of unreadable workspace files kept beside it. */
 private const val KEEP_ASIDE = 3
 
@@ -365,7 +373,7 @@ open class WorkspaceStore internal constructor(
         _dirs.value = dirs.value + (tabId to (previous?.copy(loading = true, error = null) ?: DirState(location)))
         val load = scope.launch(start = CoroutineStart.LAZY) {
             val result = try {
-                val listing = withRemoteCancellation { ArchivePasswords.withTab(tabId) { list(tabId, location) } }
+                val listing = withRemoteCancellation { ArchivePasswords.withTab(tabId) { list(tabId, location) } }.distinct()
                 DirState(location, false, listing.entries, listing.totalBlocks, listing.complete, listing.note, null, System.currentTimeMillis())
             } catch (e: FsException) {
                 DirState(location, false, error = e, loadedAt = System.currentTimeMillis())
