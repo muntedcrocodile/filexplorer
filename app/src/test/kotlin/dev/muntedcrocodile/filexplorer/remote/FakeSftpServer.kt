@@ -34,13 +34,26 @@ internal class FakeSftpServer(
 ) {
     class Node(var data: ByteArray = ByteArray(0), var mode: Int = 420, var time: Long = 1_600_000_000)
 
+    class Member(val name: String, val link: Boolean = false)
+
     private class Handle(val path: String, val node: Node, val writes: Boolean)
 
     val files: MutableMap<String, Node> = ConcurrentHashMap()
     val log = CopyOnWriteArrayList<String>()
     @Volatile var fsyncStatus: StatusCode = StatusCode.OK
 
+    /** What every folder contains when listed, [batch] names to a reply. Unrelated to [files]. */
+    @Volatile var members: Sequence<Member> = emptySequence()
+    @Volatile var batch = 100
+    /** Where every link points. Nothing exists there. */
+    @Volatile var linkTarget = "missing"
+    /** How many folders were ever opened for listing, and how many still are. */
+    @Volatile var listings = 0
+        private set
+    val openListings: Int get() = scans.size
+
     private val folders = setOf("/", "/dest")
+    private val scans = ConcurrentHashMap<String, Iterator<List<Member>>>()
     private val handles = ConcurrentHashMap<String, Handle>()
     private var opened = 0
 
@@ -154,6 +167,11 @@ internal class FakeSftpServer(
         return attributes.build().toBytes()
     }
 
+    private fun memberAttributes(type: FileMode.Type) = FileAttributes.Builder().withType(type).withPermissions(420)
+        .withSize(1L).withAtimeMtime(0L, 1_600_000_000L).build().toBytes()
+    private val fileAttributes = memberAttributes(FileMode.Type.REGULAR)
+    private val linkAttributes = memberAttributes(FileMode.Type.SYMLINK)
+
     private fun change(node: Node, request: Buffer.PlainBuffer) {
         val fields = request.readUInt32AsInt()
         if (fields and 1 != 0) node.data = node.data.copyOf(request.readUInt64().toInt())
@@ -193,10 +211,29 @@ internal class FakeSftpServer(
                 return packet(PacketType.HANDLE).putUInt32(id).putString(name).compactData
             }
             PacketType.CLOSE -> {
-                val handle = handles.remove(request.readString()) ?: return status(StatusCode.FAILURE)
+                val name = request.readString()
+                if (scans.remove(name) != null) return status(StatusCode.OK)
+                val handle = handles.remove(name) ?: return status(StatusCode.FAILURE)
                 if (handle.writes) log.add("close ${handle.path}")
                 return status(StatusCode.OK)
             }
+            PacketType.OPENDIR -> {
+                if (request.readString() !in folders) return status(StatusCode.NO_SUCH_FILE)
+                val name = "listing-${++listings}"
+                scans[name] = members.chunked(batch).iterator()
+                return packet(PacketType.HANDLE).putUInt32(id).putString(name).compactData
+            }
+            PacketType.READDIR -> {
+                val scan = scans[request.readString()] ?: return status(StatusCode.FAILURE)
+                if (!scan.hasNext()) return status(StatusCode.EOF)
+                val found = scan.next()
+                val reply = packet(PacketType.NAME).putUInt32(id).putUInt32(found.size.toLong())
+                for (member in found) reply.putString(member.name).putString("")
+                    .putRawBytes(if (member.link) linkAttributes else fileAttributes)
+                return reply.compactData
+            }
+            PacketType.READLINK -> return packet(PacketType.NAME).putUInt32(id).putUInt32(1L)
+                .putString(linkTarget).putString("").putRawBytes(attributes(null)).compactData
             PacketType.FSTAT -> return stat((handles[request.readString()] ?: return status(StatusCode.FAILURE)).node)
             PacketType.FSETSTAT -> {
                 change((handles[request.readString()] ?: return status(StatusCode.FAILURE)).node, request)
