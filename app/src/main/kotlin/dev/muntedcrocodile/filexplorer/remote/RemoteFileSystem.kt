@@ -97,15 +97,15 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
     internal fun sessionPublisher(base: Location.Remote, session: ProtocolSession): SiblingPublisher {
         val dir = parent(base) ?: throw FsException(FsError.INVALID, "Cannot publish a root")
         return SiblingPublisher(session.capabilities(),
-            stat = { entry(base, session.stat(path(it))) },
+            stat = { entry(base, session.statForPublication(path(it))) },
             open = { session.openInput(path(it), 0) },
             move = { from, name ->
                 val target = child(dir, name)
-                session.publishNoReplace(path(from.location), path(target), from.etag)
+                session.publishNoReplace(path(from.location), path(target), from)
                 target
             },
-            remove = { session.deleteBackup(path(it.location), it.etag) },
-            preflight = { session.checkPublish(it.type, it.etag) },
+            remove = { session.deleteBackup(path(it.location), it) },
+            preflight = { session.checkPublish(path(it.location), it) },
             validateComponent = session::validateComponent,
             moveChangesValidators = session.moveChangesValidators,
             restore = { backup, name, type -> session.restoreBackup(path(backup), path(child(dir, name)), type) },
@@ -161,7 +161,7 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
         val r = remote(location)
         if (expected.location != r || expected.type != EntryType.DIRECTORY)
             throw FsException(FsError.INVALID, "Expected the observed collection")
-        withWebDav(r) { it.deleteObserved(path(r), expected.type, expected.etag, isolationName, expected.modified) }
+        withWebDav(r) { it.deleteObserved(path(r), expected, isolationName) }
     }
 
     override fun isWebDav(location: Location.Remote) = pool.connection(location.connectionId).protocol == Protocol.WEBDAV
@@ -181,7 +181,7 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
         pool.use(r, retry = false) { session ->
             val path = path(r)
             if (session is WebDavSession) {
-                session.deleteObserved(path, expected.type, expected.etag)
+                session.deleteObserved(path, expected)
             } else if (session is SmbSession) {
                 session.deleteObserved(path, expected)
             } else {

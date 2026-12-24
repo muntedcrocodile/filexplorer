@@ -100,13 +100,16 @@ object Ssh {
         override fun shouldRetry(resource: Resource<*>?) = false
     }
 
+    private class PasswordChangeRequired : UserAuthException("Password change required")
+
     // SSHJ's default change-password provider can send an empty replacement.
     // Decline before it can build the update, even when a method runs on the reader thread.
+    // passwordLogin stops at this before offering keyboard-interactive.
     internal fun passwordMethod(password: String): AuthPassword = passwordMethod { password }
 
     private fun passwordMethod(secret: () -> String): AuthPassword = object : AuthPassword(finder(secret)) {
         override fun handle(message: Message, packet: SSHPacket) {
-            if (message == Message.USERAUTH_60) throw UserAuthException("Password change required")
+            if (message == Message.USERAUTH_60) throw PasswordChangeRequired()
             super.handle(message, packet)
         }
     }
@@ -114,6 +117,9 @@ object Ssh {
     /** A method error on a live connection is not a rejection of the password. */
     internal fun checkPasswordRejection(error: UserAuthException, connected: Boolean) {
         if (connected && !Thread.currentThread().isInterrupted) {
+            if (error is PasswordChangeRequired || error.cause is PasswordChangeRequired) {
+                throw FsException(FsError.AUTH, "Password change required. Change it on the server before signing in again.", error)
+            }
             val method = error.cause ?: return
             if (method is UserAuthException && method.cause == null) {
                 throw FsException(FsError.AUTH, "The server requested an unsupported password sign-in step.", error)
@@ -176,15 +182,18 @@ object Ssh {
         }
 
         fun checkChallenge(packet: SSHPacket) {
-            if (submitted || unanswered || approvedPrompt != null) decline()
             val start = packet.rpos()
             try {
                 val name = packet.readString()
                 val instruction = packet.readString()
                 packet.readString() // language tag
-                if ((name.isNotBlank() && !matchesPassword(name)) ||
-                    (instruction.isNotBlank() && !matchesPassword(instruction)) ||
-                    packet.readUInt32() != 1L) decline()
+                val count = packet.readUInt32()
+                // PAM may send informational rounds with no prompts, before or after the
+                // password. SSHJ answers them with zero responses; nothing is released.
+                if (count == 0L) return
+                if (count != 1L || submitted || unanswered || approvedPrompt != null ||
+                    (name.isNotBlank() && !matchesPassword(name)) ||
+                    (instruction.isNotBlank() && !matchesPassword(instruction))) decline()
                 val prompt = packet.readString()
                 if (packet.readBoolean() || packet.available() != 0 || !matchesPassword(prompt)) decline()
                 approvedPrompt = prompt

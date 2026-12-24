@@ -329,6 +329,11 @@ public final class TerminalEmulator {
         return mScreen;
     }
 
+    /** FileXplorer: the old session is being discarded. Bypass parser and live cursor restoration. */
+    TerminalBuffer normalScreenForRestart() {
+        return mMainBuffer;
+    }
+
     public boolean isAlternateBufferActive() {
         return mScreen == mAltBuffer;
     }
@@ -2424,9 +2429,8 @@ public final class TerminalEmulator {
 
         // Then: Implement bracketed paste mode if enabled:
         boolean bracketed = isDecsetInternalBitSet(DECSET_BIT_BRACKETED_PASTE_MODE);
-        if (bracketed) mSession.write("\033[200~");
-        mSession.write(text);
-        if (bracketed) mSession.write("\033[201~");
+        // FileXplorer: submit both delimiters and payload under one queue admission.
+        mSession.write(bracketed ? "\033[200~" + text + "\033[201~" : text);
     }
 
     /** http://www.vt100.net/docs/vt510-rm/DECSC */

@@ -580,7 +580,21 @@ internal fun LocalMoveOps.installExclusive(
             else -> fail(to, code)
         }
     }
-    onCreated?.invoke(stat(to))
+    if (onCreated != null) {
+        // Both rename and link preserve identity. A path lookup after either can
+        // already observe a replacement belonging to another writer.
+        val receipt = try {
+            stat(to).also {
+                if (stage.device == null || stage.inode == null || stage.device != it.device ||
+                    stage.inode != it.inode || stage.type != it.type) {
+                    throw FsException(FsError.IO, "Published entry changed: $to")
+                }
+            }
+        } catch (failure: Exception) {
+            throw FsException(FsError.IO, "Ambiguous publication. Check $to and stage $from", failure)
+        }
+        onCreated(receipt)
+    }
     return SiblingPublisher.Installed(target)
 }
 

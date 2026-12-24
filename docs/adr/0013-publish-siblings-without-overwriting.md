@@ -81,6 +81,23 @@ If that session cannot confirm the result, reconcile both names.
   LSTAT confirms the destination exists. Only an explicitly replacing save
   uses the POSIX extension.
 - WebDAV file publication uses MOVE with Overwrite F and a strong source ETag.
+  File deletion and the isolated folder DELETE also require a strong ETag.
+  Apache serves a weak `W/` ETag for a resource modified less than one second
+  before the request. When the observed ETag is weak and the modification time
+  is within about two seconds of the server's `Date` (or of the local clock,
+  with a skew tolerance, when there is no `Date`), wait and look again, within
+  a few attempts and a few seconds, cancellably. The re-stat becomes the
+  observation the operation binds to. It is the same version only when type,
+  size, modification time and the validator value are unchanged apart from
+  the `W/` prefix; anything else is a change and the operation stops. A strong
+  ETag is still required afterwards, so weak-only servers remain unsupported.
+  A caller's weak validator matches the strong form only with the same known
+  size and modification time. The publisher's own version checks (expected
+  original and staged file) and the editor's save checks use the same rule.
+  Remaining limit: server modification times are coarse (one second, or two
+  on FAT), so a same-size rewrite made between the first weak look and the
+  re-stat, within that granularity, can be accepted as the same version. A
+  `W/` validator is exactly Apache's signal that it cannot rule this out.
   Use `writeWithReceipt` only on a fresh staging name with If-None-Match star.
   A server may truncate when PUT starts, so cancellation alone cannot protect
   an existing destination. Verify and publish the stage separately.
@@ -110,8 +127,10 @@ If that session cannot confirm the result, reconcile both names.
   `.<truncated-original>.<short-hash>.filexplorer-delete-<UUID>` within
   255 encoded bytes. Repeat the complete emptiness
   check at that name. DELETE only that sibling, conditioned on the
-  returned ETag when it is strong. An explicit collection delete can proceed
-  without a strong ETag after both checks and an exclusive isolation MOVE.
+  returned ETag when it is strong. A weak ETag cannot condition the DELETE,
+  so the backend restores the folder and reports that it cannot confirm it.
+  An explicit collection delete can proceed without any ETag after both
+  checks and an exclusive isolation MOVE.
   File deletion still requires a strong ETag. On failure try to MOVE the
   collection back with Overwrite F.
   Report the hidden name if restoration fails or the first move is ambiguous.
@@ -224,9 +243,29 @@ Before mutation the worker checks every indexed terminal outcome against
 the durable results, validates live destination folders across all roots,
 and checks that delete results agree with the confirmed plan in reverse
 order. An inconsistent checkpoint pauses the job as recovery uncertain.
+Adding a child changes a folder's size, timestamps and ETag, so after the
+first commit only an identity independent of contents can confirm a saved
+folder: a device and inode, an SMB file index or a SAF document ID. WebDAV
+and SFTP address folders by path alone. If a folder created or merged into
+during the job still anchors work, recovery on those backends pauses as
+recovery uncertain because a folder replaced at the same path looks the same.
+The pause names every such folder by its path below the destination, up to
+five and then “and N more”, for example “Folder <name> can't be confirmed on
+this server. Resume uses the folder now at this path.” The queue journals the
+named folders with the pause. Only the user's Resume confirms them, and only
+those. An unnamed folder pauses again with its own prompt, and earlier
+confirmations carry over until the job proceeds. When every such folder is
+confirmed the worker re-binds each to its current observation and continues.
+Publication still refuses occupied names and source removal still requires
+verified publication, so a replaced folder can at worst receive new, uniquely
+named entries and no data is lost. The confirmation is consumed by that run.
+Any later recovery checks against the re-bound observation and pauses again.
+The destination root is the path the user chose and is checked by path.
 For SAF it verifies planned child membership against a complete parent
 listing. After an interrupted child deletion, absence requires a complete
 listing of the surviving parent and a check of its ancestor chain.
+If the saved document ID still resolves, the child may have moved to
+another folder in the grant, so the outcome stays uncertain.
 A tree grant alone cannot confirm membership in a specific folder.
 A resumed directory move processes the saved plan item by item so it
 cannot move a newly added subtree by renaming a live directory.

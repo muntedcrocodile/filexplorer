@@ -282,7 +282,8 @@ fun ViewScreen(modifier: Modifier = Modifier) {
         }
         Text("Larger text files open in a read-only streaming viewer.", color = Fx.muted, fontSize = 10.sp)
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
-            Text("Copies made for other apps: " + (cacheBytes?.let { Format.size(it, current.sizeFormat) } ?: "Checking…"), fontSize = 11.sp, modifier = Modifier.weight(1f))
+            Text("Copies made for other apps: " + (cacheBytes?.let { Format.size(it, current.sizeFormat) } ?: "Checking…") +
+                ". Copies are protected from clearing for one hour from launch.", fontSize = 11.sp, modifier = Modifier.weight(1f))
             BarButton("Clear", enabled = cacheBytes != null) { scope.launch { refreshCache(true) } }
         }
         SectionTitle("About")

@@ -188,10 +188,27 @@ class RemoteLifetimeTest {
     }
 
     @Test fun closingBeforeStartIsIdempotentAndPreventsConnection() {
-        val t = SshShellTransport("id", null, { error("Unexpected lookup") }, { creds })
+        val t = SshShellTransport("id", null, "fingerprint", { error("Unexpected lookup") }, { creds })
         t.close()
         t.close()
-        assertThrows(FsException::class.java) { t.start(80, 24, { _, _ -> }, {}) }
+        // A cancelled start reports a single exit without connecting.
+        val exits = mutableListOf<Int>()
+        t.start(80, 24, { _, _ -> }, { exits += it })
+        assertEquals(listOf(-1), exits)
+    }
+
+    @Test fun terminalRefusesAnEditedOrUnboundConnectionBeforeConnecting() {
+        val ssh = Connection("ssh", Protocol.SFTP, "label", "host-a.example", username = "me")
+        val edited = ssh.copy(host = "host-b.example")
+        assertNotEquals(ssh.fingerprint, edited.fingerprint)
+        // A tab bound to host A must not open a terminal to host B, and an unbound tab gets none.
+        for (expected in listOf(ssh.fingerprint, null)) {
+            val t = SshShellTransport(ssh.id, null, expected, { edited }, { error("Unexpected credentials") })
+            val error = assertThrows(FsException::class.java) { t.start(80, 24, { _, _ -> }, {}) }
+            assertEquals(dev.muntedcrocodile.filexplorer.fs.FsError.INVALID, error.error)
+            assertEquals("This connection changed. Reopen the folder to confirm the new server.", error.message)
+            t.close()
+        }
     }
 
     @Test fun trustGatesAreReclaimedAfterExceptionsAndConcurrentWaiters() {

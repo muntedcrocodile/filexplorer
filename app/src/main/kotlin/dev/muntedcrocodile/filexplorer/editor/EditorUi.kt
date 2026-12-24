@@ -132,7 +132,7 @@ internal fun EncodingPicker(title: String, note: String?, current: TextEncoding?
 }
 
 @Composable
-internal fun NumberDialog(title: String, label: String, hint: String?, onValue: (String) -> String?, onDismiss: () -> Unit) {
+internal fun NumberDialog(title: String, label: String, hint: String?, onValue: (String) -> String?, onDismiss: () -> Unit, confirmText: String = "Go") {
     var value by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     AlertDialog(
@@ -145,7 +145,7 @@ internal fun NumberDialog(title: String, label: String, hint: String?, onValue: 
                 if (line != null) Text(line, color = if (error != null) Fx.danger else Fx.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp))
             }
         },
-        confirmButton = { TextButton(onClick = { error = onValue(value.trim()) }) { Text("Go") } },
+        confirmButton = { TextButton(onClick = { error = onValue(value.trim()) }) { Text(confirmText) } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
         containerColor = Fx.panel,
     )

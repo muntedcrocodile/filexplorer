@@ -25,8 +25,11 @@ import java.util.Date
 /** Builds hostile or unusual TAR fixtures. */
 object TarFixtures {
     class Builder(private val out: TarArchiveOutputStream) {
-        fun file(name: String, data: ByteArray) {
-            out.putArchiveEntry(TarArchiveEntry(name, true).apply { size = data.size.toLong(); mode = 0x81a4 })
+        fun file(name: String, data: ByteArray, modified: Date? = null) {
+            out.putArchiveEntry(TarArchiveEntry(name, true).apply {
+                size = data.size.toLong(); mode = 0x81a4
+                if (modified != null) modTime = modified
+            })
             out.write(data)
             out.closeArchiveEntry()
         }
@@ -123,7 +126,8 @@ class SevenZTest {
 
         val ctx = FakeJobContext()
         val ref = ArchivePasswords.remember("pw-7z".toCharArray())
-        runBlocking { ExtractJob.run(ExtractJob.spec(rootLoc, listOf("docs/readme.txt"), Files.createDirectories(root.resolve("e")).loc(), null, ref), ctx) }
+        val spec = ExtractJob.spec(rootLoc, listOf("docs/readme.txt"), Files.createDirectories(root.resolve("e")).loc(), null, ref)
+        runBlocking { try { ExtractJob.run(spec, ctx) } finally { ExtractJob.onTerminal(spec) } }
         assertEquals("seven", Files.readString(root.resolve("e/readme.txt")))
     }
 }

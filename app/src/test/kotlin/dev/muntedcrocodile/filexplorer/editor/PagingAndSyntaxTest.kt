@@ -8,7 +8,7 @@ import org.junit.Test
 
 class PagingAndSyntaxTest {
     private fun pager(bytes: ByteArray, enc: TextEncoding = TextEncoding.UTF8, page: Int = 64, chunk: Int = 2000): TextPager {
-        val reads = { off: Long, len: Int -> bytes.copyOfRange(off.toInt().coerceAtMost(bytes.size), (off + len).toInt().coerceAtMost(bytes.size)) }
+        val reads = { off: Long -> bytes.inputStream().apply { skip(off) } }
         return TextPager(reads, bytes.size.toLong(), enc, pageBytes = page, chunkChars = chunk)
     }
 

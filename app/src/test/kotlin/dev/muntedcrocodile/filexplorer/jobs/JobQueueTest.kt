@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.jobs
 
+import dev.muntedcrocodile.filexplorer.archive.ArchiveFileSystem
+import dev.muntedcrocodile.filexplorer.archive.ArchiveFormat
+import dev.muntedcrocodile.filexplorer.archive.ArchivePasswords
+import dev.muntedcrocodile.filexplorer.archive.CreateJob
+import dev.muntedcrocodile.filexplorer.archive.ExtractJob
+import dev.muntedcrocodile.filexplorer.archive.TestEnv
 import dev.muntedcrocodile.filexplorer.archive.loc
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
@@ -11,6 +17,7 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
@@ -73,7 +80,6 @@ class JobQueueTest {
         name: String = "test",
         runJob: suspend (JobContext) -> Unit,
     ): JobQueue {
-        val caller = Thread.currentThread()
         val kind = object : JobKind {
             override val kind = name
             override suspend fun run(spec: JSONObject, ctx: JobContext) {
@@ -83,13 +89,18 @@ class JobQueueTest {
                 runJob(ctx)
             }
         }
+        return queue(kind, journal)
+    }
+
+    private fun queue(kind: JobKind, journal: JobJournal = JobJournal(temp.root)): JobQueue {
+        val caller = Thread.currentThread()
         return JobQueue({
             check(Thread.currentThread() !== caller)
             journal
-        }, mapOf(name to kind), foreground, { error("No Android context") }, owner).also { it.start() }
+        }, mapOf(kind.kind to kind), foreground, { error("No Android context") }, owner).also { it.start() }
     }
 
-    private fun JobQueue.submit() = submit("test", "Job", JSONObject())
+    private suspend fun JobQueue.submit() = submit("test", "Job", JSONObject())
     private suspend fun JobQueue.await(id: String, status: JobStatus): JobSnapshot =
         jobs.first { list -> list.any { it.id == id && it.status == status } }.single { it.id == id }
 
@@ -105,6 +116,71 @@ class JobQueueTest {
             stops.receive()
             assertEquals(JobStatus.PAUSED, disk(id).snapshot.status)
             assertEquals(paused.current, disk(id).snapshot.current)
+            q.cancel(id)
+            q.await(id, JobStatus.CANCELLED)
+            Unit
+        }
+    }
+
+    @Test fun confirmablePauseNeedsAnExplicitResumeEvenAfterRestart() = runBlocking {
+        withTimeout(30000) {
+            fun prompt(name: String) = "Folder $name can't be confirmed on this server. Resume uses the folder now at this path."
+            val seen = ConcurrentLinkedQueue<String>()
+            // Needs "a" and "b" confirmed, but each pause names only one of them.
+            val worker: suspend (JobContext) -> Unit = { ctx ->
+                val given = ctx.state.optJSONObject(RESUME_CONFIRMATION)?.optJSONArray("given")
+                val confirmed = (0 until (given?.length() ?: 0)).map { given!!.getString(it) }
+                seen.add(confirmed.joinToString(",").ifEmpty { "none" })
+                val missing = listOf("a", "b").firstOrNull { it !in confirmed }
+                if (missing != null) throw FsException(FsError.INVALID, prompt(missing),
+                    ConfirmableCheckpoint(prompt(missing), requested = listOf(missing), given = confirmed))
+                ctx.state.remove(RESUME_CONFIRMATION)
+                ctx.saveState(listOf(RESUME_CONFIRMATION))
+            }
+            val q = queue(runJob = worker)
+            val id = q.submit()
+            starts.receive().promoted()
+            assertEquals(prompt("a"), q.await(id, JobStatus.PAUSED).current)
+            stops.receive()
+            val record = disk(id).state.getJSONObject(RESUME_CONFIRMATION)
+            assertEquals("[\"a\"]", record.getJSONArray("requested").toString())
+            assertEquals("[]", record.getJSONArray("given").toString())
+            // Without a Resume nothing runs, including after a restart.
+            val restarted = queue(runJob = worker)
+            assertEquals(prompt("a"), restarted.await(id, JobStatus.PAUSED).current)
+            assertEquals(listOf("none"), seen.toList())
+            restarted.resume(id)
+            starts.receive().promoted()
+            assertEquals(prompt("b"), restarted.jobs.first { list ->
+                list.any { it.id == id && it.status == JobStatus.PAUSED && it.current == prompt("b") }
+            }.single { it.id == id }.current)
+            stops.receive()
+            assertEquals(listOf("none", "a"), seen.toList())
+            restarted.resume(id)
+            starts.receive().promoted()
+            restarted.await(id, JobStatus.COMPLETED)
+            assertEquals(listOf("none", "a", "a,b"), seen.toList())
+            assertFalse(disk(id).state.has(RESUME_CONFIRMATION))
+        }
+    }
+
+    @Test fun resumeAfterAnOrdinaryUncertainPauseGivesNoConfirmation() = runBlocking {
+        withTimeout(30000) {
+            val seen = ConcurrentLinkedQueue<String>()
+            val q = queue { ctx ->
+                seen.add(ctx.state.opt(RESUME_CONFIRMATION)?.toString() ?: "none")
+                throw FsException(FsError.INVALID, "damaged", InvalidCheckpoint())
+            }
+            val id = q.submit()
+            starts.receive().promoted()
+            q.await(id, JobStatus.PAUSED)
+            stops.receive()
+            q.resume(id)
+            starts.receive().promoted()
+            q.jobs.first { list -> list.any { it.id == id && it.status == JobStatus.PAUSED } && seen.size == 2 }
+            stops.receive()
+            assertEquals(listOf("none", "none"), seen.toList())
+            assertFalse(disk(id).state.has(RESUME_CONFIRMATION))
             q.cancel(id)
             q.await(id, JobStatus.CANCELLED)
             Unit
@@ -923,6 +999,135 @@ class JobQueueTest {
             assertFalse(saved.state.has("large"))
             assertEquals(failed.results, saved.snapshot.results)
             assertTrue(temp.root.listFiles()!!.none { it.extension == "bad" })
+        }
+    }
+
+    @Test fun submitWaitsForDirectorySyncBeforeReturningAnId() = submissionSync(fail = false)
+
+    @Test fun failedInitialCommitIsNeverAcknowledgedOrScheduled() = submissionSync(fail = true)
+
+    private fun submissionSync(fail: Boolean) = runBlocking {
+        withTimeout(30000) {
+            val caller = Thread.currentThread()
+            val syncing = CompletableDeferred<Unit>()
+            val release = CountDownLatch(1)
+            val journal = object : JobJournal(temp.root) {
+                override fun sync(directory: File) {
+                    check(Thread.currentThread() !== caller)
+                    if (directory == temp.root && syncing.complete(Unit)) {
+                        check(release.await(30, TimeUnit.SECONDS))
+                        if (fail) throw IOException("Cannot sync jobs directory")
+                    }
+                    super.sync(directory)
+                }
+            }
+            val q = queue(journal) { error("Not promoted") }
+            val submit = async { runCatching { q.submit() } }
+            try {
+                syncing.await()
+                assertFalse(submit.isCompleted)
+                assertTrue(starts.tryReceive().isFailure)
+            } finally {
+                release.countDown()
+            }
+            val result = submit.await()
+            if (fail) {
+                assertTrue(result.exceptionOrNull() is IOException)
+                val failed = q.jobs.first { it.isNotEmpty() }.single()
+                assertEquals(JobStatus.FAILED, failed.status)
+                assertEquals(failed.error, result.exceptionOrNull()!!.message)
+                assertEquals(JobStatus.FAILED, disk(failed.id).snapshot.status)
+                assertTrue(starts.tryReceive().isFailure)
+            } else {
+                val id = result.getOrThrow()
+                assertEquals(JobStatus.QUEUED, disk(id).snapshot.status)
+                starts.receive()
+                q.cancel(id)
+                q.await(id, JobStatus.CANCELLED)
+            }
+            Unit
+        }
+    }
+
+    @Test fun timeoutKeepsPasswordForEncryptedCreateUntilResumeCompletes() = encryptedCreate(cancel = false)
+
+    @Test fun cancellingAndRemovingInterruptedCreateReleasesPassword() = encryptedCreate(cancel = true)
+
+    private fun encryptedCreate(cancel: Boolean) = runBlocking {
+        withTimeout(60000) {
+            val root = TestEnv.init()
+            val input = root.resolve("input.txt")
+            input.toFile().writeText("test content")
+            val password = "fixture password".toCharArray()
+            val ref = ArchivePasswords.remember(password)
+            val secret = requireNotNull(ArchivePasswords.byRef(ref))
+            val spec = CreateJob.spec(listOf(input.loc()), root.loc(), "encrypted.zip", ArchiveFormat.ZIP, ref)
+            val entered = CompletableDeferred<Unit>()
+            val unwound = CompletableDeferred<Unit>()
+            val released = CompletableDeferred<Unit>()
+            val kind = object : JobKind by CreateJob {
+                override fun onTerminal(spec: JSONObject) {
+                    CreateJob.onTerminal(spec)
+                    released.complete(Unit)
+                }
+
+                override suspend fun run(spec: JSONObject, ctx: JobContext) {
+                    if (ctx.recovered) return CreateJob.run(spec, ctx)
+                    // Interrupt inside the real create worker, after its password lookup.
+                    try {
+                        CreateJob.run(spec, object : JobContext by ctx {
+                            override suspend fun checkpoint() {
+                                entered.complete(Unit)
+                                awaitCancellation()
+                            }
+                        })
+                    } finally {
+                        unwound.complete(Unit)
+                    }
+                }
+            }
+            try {
+                val q = queue(kind)
+                val id = q.submit(kind.kind, "Create ZIP", spec)
+                val session = starts.receive()
+                session.promoted()
+                entered.await()
+                session.unavailable("Timeout")
+                q.await(id, JobStatus.PAUSED)
+                unwound.await()
+                assertFalse(released.isCompleted)
+                assertTrue(password.contentEquals(ArchivePasswords.byRef(ref)))
+                if (cancel) {
+                    q.cancel(id)
+                    q.await(id, JobStatus.CANCELLED)
+                    q.remove(id)
+                    q.jobs.first { it.isEmpty() }
+                } else {
+                    q.resume(id)
+                    starts.receive().promoted()
+                    val done = q.jobs.first { it.single().status.finished }.single()
+                    assertEquals(done.error, JobStatus.COMPLETED, done.status)
+                    assertTrue(ArchiveFileSystem.checkPassword(root.resolve("encrypted.zip").loc(), password))
+                }
+                released.await()
+                assertEquals(null, ArchivePasswords.byRef(ref))
+                assertTrue(secret.all { it.code == 0 })
+            } finally {
+                ArchivePasswords.forgetRef(ref)
+                root.toFile().deleteRecursively()
+            }
+        }
+    }
+
+    @Test fun cancellingQueuedExtractionReleasesPasswordWithoutWorker() = runBlocking {
+        withTimeout(30000) {
+            val ref = ArchivePasswords.remember("fixture password".toCharArray())
+            val q = queue(ExtractJob)
+            val id = q.submit(ExtractJob.kind, "Extract", JSONObject().put("passwordRef", ref))
+            starts.receive()
+            q.cancel(id)
+            q.await(id, JobStatus.CANCELLED)
+            assertEquals(null, ArchivePasswords.byRef(ref))
         }
     }
 }

@@ -139,12 +139,30 @@ interface JobContext {
 }
 
 /** Cause of an INVALID filesystem error when a worker cannot trust a saved checkpoint. */
-internal class InvalidCheckpoint : Exception()
+internal open class InvalidCheckpoint : Exception()
+
+/**
+ * An uncertain checkpoint that an explicit Resume may confirm. The pause shows [prompt],
+ * which must say what Resume will do and name exactly the [requested] items. With the
+ * pause the queue records [RESUME_CONFIRMATION] as {"requested": [...], "given": [...]},
+ * keeping the worker's earlier [given] items. Only the user's Resume moves requested
+ * items to given. The worker consumes the record when it proceeds and pauses again on
+ * any later uncertainty.
+ */
+internal class ConfirmableCheckpoint(
+    val prompt: String,
+    val requested: List<String>,
+    val given: List<String> = emptyList(),
+) : InvalidCheckpoint()
+
+internal const val RESUME_CONFIRMATION = "resumeConfirmation"
 
 /** A kind of job. [run] must be restartable from [JobContext.state]. */
 interface JobKind {
     val kind: String
     suspend fun run(spec: JSONObject, ctx: JobContext)
+    /** Release job-scoped resources after the final worker exits, including cancellation before launch. */
+    fun onTerminal(spec: JSONObject) = Unit
 }
 
 /** The journal directory and its contents are first touched on the queue thread. */
@@ -164,7 +182,7 @@ object JobManager {
         queue.start()
     }
 
-    fun submit(kind: String, title: String, spec: JSONObject) = queue.submit(kind, title, spec)
+    suspend fun submit(kind: String, title: String, spec: JSONObject) = queue.submit(kind, title, spec)
     fun pause(id: String) = queue.pause(id)
     fun resume(id: String) = queue.resume(id)
     fun cancel(id: String) = queue.cancel(id)
@@ -277,16 +295,25 @@ internal class JobQueue(
         ready.value = true
     }
 
-    fun submit(kind: String, title: String, spec: JSONObject): String {
+    suspend fun submit(kind: String, title: String, spec: JSONObject): String {
         require(kind in kinds) { "Unknown job kind $kind" }
         val id = UUID.randomUUID().toString()
         val snapshot = JobSnapshot(id, kind, title, JobStatus.QUEUED)
+        val accepted = CompletableDeferred<String>()
         command {
-            val task = Task(JobRecord(snapshot, spec))
-            tasks[id] = task
-            commit(task, snapshot)
+            try {
+                val task = Task(JobRecord(snapshot, spec))
+                tasks[id] = task
+                if (commit(task, snapshot)) accepted.complete(id)
+                else accepted.completeExceptionally(IOException(task.snapshot.error))
+            } catch (e: Throwable) {
+                // Never leave the caller suspended without an answer.
+                accepted.completeExceptionally(e)
+                throw e
+            }
         }
-        return id
+        // The caller can suspend on Main. Only the journal owner writes and syncs the file.
+        return accepted.await()
     }
 
     fun pause(id: String) = command {
@@ -303,6 +330,14 @@ internal class JobQueue(
             // No resume acknowledgement and no rewrite of an uncertain recovery prefix.
             task.record.snapshot = task.snapshot.copy(current = withRemoteNote(task.snapshot.current))
             return@command
+        }
+        // Only this command can turn a recorded request into the worker's one-shot confirmation.
+        val pending = task.record.state.optJSONObject(RESUME_CONFIRMATION)
+        val requested = pending?.optJSONArray("requested")
+        if (task.worker == null && requested != null && requested.length() > 0) {
+            val given = JSONArray(pending.optJSONArray("given")?.toString() ?: "[]")
+            for (i in 0 until requested.length()) given.put(requested.get(i))
+            task.record.confirmation(JSONObject().put("given", given))
         }
         val status = when {
             task.snapshot.question != null -> JobStatus.WAITING
@@ -374,6 +409,17 @@ internal class JobQueue(
                 }
             }
             false
+        } finally {
+            // Cancellation and failed writes can finish a job while its worker still uses resources.
+            if (task.snapshot.status.finished && task.worker == null) release(task)
+        }
+    }
+
+    private fun release(task: Task) {
+        try {
+            kinds[task.snapshot.kind]?.onTerminal(task.record.spec)
+        } catch (e: Exception) {
+            Logger.getLogger("FXJobs").warning("Job cleanup failed for ${task.snapshot.id}: ${e.javaClass.simpleName}")
         }
     }
 
@@ -469,13 +515,19 @@ internal class JobQueue(
                 task.worker = null
                 task.slot = false
                 if (task.removed) tasks.remove(task.snapshot.id)
-                if (task.interrupted || task.snapshot.status.finished) {
+                if (task.snapshot.status.finished) {
+                    release(task)
+                } else if (task.interrupted) {
                     task.interrupted = false
                 } else if (cause is FsException && cause.cause is InvalidCheckpoint) {
                     task.runnable.value = false
                     task.resumeFromCheckpoint = true
+                    val confirmable = cause.cause as? ConfirmableCheckpoint
+                    task.record.confirmation(confirmable?.let {
+                        JSONObject().put("requested", JSONArray(it.requested)).put("given", JSONArray(it.given))
+                    })
                     commit(task, task.snapshot.copy(status = JobStatus.PAUSED, recovered = false,
-                        current = "Recovery uncertain. Check completed work before choosing Resume."))
+                        current = confirmable?.prompt ?: "Recovery uncertain. Check completed work before choosing Resume."))
                 } else if (cause is CancellationException) {
                     finish(task, JobStatus.CANCELLED, "Cancelled. Completed items were kept.")
                 } else if (cause != null) {
@@ -809,6 +861,14 @@ internal class JobRecord(
             addToHistory(item)
             pendingResult = item
         }
+    }
+
+    /** Stage the one-shot Resume confirmation record for the next write. Null removes it. */
+    fun confirmation(value: JSONObject?) {
+        if (value == null && !state.has(RESUME_CONFIRMATION)) return
+        val next = JSONObject(state.toString())
+        if (value == null) next.remove(RESUME_CONFIRMATION) else next.put(RESUME_CONFIRMATION, value)
+        stage(next, arrayOf(listOf(RESUME_CONFIRMATION)))
     }
 
     private fun addToHistory(item: ItemResult) {

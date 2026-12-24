@@ -112,7 +112,6 @@ class RemoteFixtureTest {
             val f = RemotePaths.join(base, "data.bin")
             val bytes = ByteArray(3 * 1024 * 1024 + 17) { (it * 31 + 7).toByte() }
             s.openOutput(f, append = false).use { it.write(bytes, 0, 1000); it.write(bytes, 1000, bytes.size - 1000) }
-            awaitStrongEtag(s, f)
             assertEquals(bytes.size.toLong(), s.stat(f).size)
             assertArrayEquals(bytes, read(s.openInput(f, 0)))
             val off = 2_500_001L
@@ -140,13 +139,11 @@ class RemoteFixtureTest {
 
             // Replace contents.
             s.replaceContents(empty) { it.write("replaced\n".toByteArray()) }
-            awaitStrongEtag(s, empty)
             assertEquals("replaced\n", String(read(s.openInput(empty, 0))))
 
             // Non-recursive delete.
             expect(FsError.NOT_EMPTY) { s.delete(sub) }
             s.delete(RemotePaths.join(sub, "moved.bin"))
-            awaitStrongEtag(s, sub)
             s.delete(sub)
             expect(FsError.NOT_FOUND) { s.stat(sub) }
             expect(FsError.NOT_FOUND) { s.list(RemotePaths.join(base, "nope")) }
@@ -156,18 +153,6 @@ class RemoteFixtureTest {
             runCatching { s.list(base).forEach { e -> runCatching { s.delete(e.path) } } }
             runCatching { s.delete(base) }
         }
-    }
-
-    // Apache initially serves W/ validators for recently modified fixture files.
-    // Wait only in the fixture. The client must still refuse an unvalidated delete.
-    private fun awaitStrongEtag(session: ProtocolSession, path: String) {
-        if (session !is WebDavSession) return
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
-        do {
-            if (session.stat(path).etag?.startsWith('"') == true) return
-            Thread.sleep(100)
-        } while (System.nanoTime() < deadline)
-        fail("Fixture did not issue a strong ETag for $path")
     }
 
     private fun expect(err: FsError, block: () -> Unit) {
@@ -287,13 +272,13 @@ class RemoteFixtureTest {
             exercise(s, "/data", unixy = true)
             assertFalse(Remote.probeShell(s.client).first)
         }
-        val t = SshShellTransport(conn.id, null, { conn }, { creds })
+        val t = SshShellTransport(conn.id, null, conn.fingerprint, { conn }, { creds })
         try { t.start(80, 24, { _, _ -> }, {}); fail() } catch (e: FsException) { assertEquals(FsError.UNSUPPORTED, e.error) }
     }
 
     @Test fun ptyDeniedAccountRefusesTerminal() {
         val conn = sftpConn(user = "nopty")
-        val t = SshShellTransport(conn.id, null, { conn }, { FixedCredentials(secret("password")) })
+        val t = SshShellTransport(conn.id, null, conn.fingerprint, { conn }, { FixedCredentials(secret("password")) })
         try { t.start(80, 24, { _, _ -> }, {}); fail() } catch (e: FsException) {
             assertEquals(FsError.UNSUPPORTED, e.error); assertTrue(e.message!!.contains("terminal"))
         }
@@ -319,7 +304,7 @@ class RemoteFixtureTest {
         val creds = FixedCredentials(secret("password"))
         SftpSession(conn, Ssh.connect(conn, creds)).use { assertTrue(Remote.probeShell(it.client).first) }
         val term = Term()
-        val t = SshShellTransport(conn.id, null, { conn }, { creds })
+        val t = SshShellTransport(conn.id, null, conn.fingerprint, { conn }, { creds })
         t.start(80, 24, term::onOutput, term::onExit)
         try {
             t.write("tty; echo TERM=\$TERM; stty size; echo M\$((40+2))K\n".toByteArray())
@@ -345,7 +330,7 @@ class RemoteFixtureTest {
         val conn = sftpConn()
         val creds = FixedCredentials(secret("password"))
         val term = Term()
-        val t = SshShellTransport(conn.id, "/data/space dir", { conn }, { creds })
+        val t = SshShellTransport(conn.id, "/data/space dir", conn.fingerprint, { conn }, { creds })
         t.start(80, 24, term::onOutput, term::onExit)
         try {
             t.write("pwd; echo D\$((2+3))D\n".toByteArray())
@@ -355,7 +340,7 @@ class RemoteFixtureTest {
         } finally { t.close() }
         // tmux is not installed in the fixture: the PTY command runs and reports that honestly.
         val tm = Term()
-        val t2 = SshShellTransport(conn.id, null, { conn.copy(tmuxSession = "fx") }, { creds })
+        val t2 = SshShellTransport(conn.id, null, conn.fingerprint, { conn.copy(tmuxSession = "fx") }, { creds })
         t2.start(80, 24, tm::onOutput, tm::onExit)
         try {
             assertTrue(tm.exit.await(10, TimeUnit.SECONDS))
@@ -372,7 +357,7 @@ class RemoteFixtureTest {
             s.save(c)
             val closing = CountDownLatch(1)
             val answered = CountDownLatch(1)
-            val t = SshShellTransport(c.id, null, s::get) {
+            val t = SshShellTransport(c.id, null, c.fingerprint, s::get, credentials = {
                 // Pause close before the prompt's own cancellation callback. The real
                 // answer can win the future while the terminal is being torn down.
                 checkNotNull(RemoteCancellation.current).onCancel {
@@ -380,9 +365,10 @@ class RemoteFixtureTest {
                     answered.await(5, TimeUnit.SECONDS)
                 }
                 InteractiveCredentials(s)
-            }
+            })
             try {
-                val worker = async(Dispatchers.IO) { runCatching { t.start(80, 24, { _, _ -> }, {}) } }
+                val exits = java.util.concurrent.CopyOnWriteArrayList<Int>()
+                val worker = async(Dispatchers.IO) { runCatching { t.start(80, 24, { _, _ -> }, { exits += it }) } }
                 val prompt = withTimeout(15000) { RemotePrompts.pending.first { it.isNotEmpty() }.single() }
                 assertEquals(trust, prompt is RemotePrompt.TrustHostKey)
                 val closer = async(Dispatchers.IO) { t.close() }
@@ -394,7 +380,9 @@ class RemoteFixtureTest {
                 }
                 withTimeout(5000) {
                     closer.await()
-                    assertTrue(worker.await().isFailure)
+                    // A closed terminal reports one exit and never completes setup.
+                    assertTrue(worker.await().isSuccess)
+                    assertEquals(listOf(-1), exits.toList())
                     RemotePrompts.pending.first { it.isEmpty() }
                 }
                 assertEquals(c.hostKey, s.get(c.id)?.hostKey)
@@ -504,17 +492,29 @@ class RemoteFixtureTest {
             s.openOutput(f, false).use { it.write("hello dav".toByteArray()) }
             // Cleanup needs its own current validator and must not hide a test failure.
             AutoCloseable {
-                awaitStrongEtag(s, f)
                 s.delete(f)
             }.use {
-                awaitStrongEtag(s, f)
                 assertEquals("dav", String(read(s.openInput(f, 6))))
                 val copy = "$f.copy"
                 assertTrue(s.copy(f, copy))
                 expect(FsError.EXISTS) { s.copy(f, copy) }
-                awaitStrongEtag(s, copy)
                 s.delete(copy)
                 expect(FsError.UNSUPPORTED) { s.openOutput(f, append = true) }
+
+                // Apache serves W/ validators for a second after a write. Publication and
+                // deletion straight after writing must wait for the strong form, not fail.
+                val stage = "$f.stage"
+                val published = "$f.published"
+                s.writeWithReceipt(stage) { it.write("fresh".toByteArray()) }
+                // Bind the full version, as the publisher does. A bare validator observed weak
+                // must not be compared exactly once the window closes before the MOVE.
+                val staged = s.stat(stage)
+                s.publishNoReplace(stage, published, dev.muntedcrocodile.filexplorer.fs.Entry(
+                    Location.Remote(davConn().id, stage), staged.name, staged.type,
+                    size = staged.size, modified = staged.modified, etag = staged.etag))
+                expect(FsError.NOT_FOUND) { s.stat(stage) }
+                s.delete(published)
+                expect(FsError.NOT_FOUND) { s.stat(published) }
             }
         }
     }

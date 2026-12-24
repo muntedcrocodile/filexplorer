@@ -287,7 +287,7 @@ internal class SiblingPublisher(
                 expected.changed != actual.changed || expected.smbChangeTime != actual.smbChangeTime)) ||
             expected.type != actual.type || expected.device != actual.device || expected.inode != actual.inode ||
             expected.size != actual.size || expected.smbWriteTime != actual.smbWriteTime ||
-            (checkValidators && (expected.modified != actual.modified || expected.etag != actual.etag)) ||
+            (checkValidators && (expected.modified != actual.modified || !sameValidator(expected, actual))) ||
             expected.mode != actual.mode || expected.uid != actual.uid || expected.gid != actual.gid ||
             (expected.links != null && expected.links != actual.links) || expected.linkTarget != actual.linkTarget) {
             throw FsException(FsError.EXISTS, "Entry changed: ${expected.name}")

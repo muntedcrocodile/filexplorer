@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.editor
 
 import android.content.Context
 import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
@@ -43,8 +44,9 @@ sealed interface Opened {
         val encoding: TextEncoding,
         val newlines: NewlineInfo,
         val baseline: Baseline,
-        /** Opened from a recovery draft because the file itself could not be read. */
+        /** Opened from a recovery draft independently of the file on disk. */
         val recovered: Boolean = false,
+        val draftNewline: NewlineStyle? = null,
     ) : Opened
 
     /** Text that is not valid in the detected encoding; read-only until the user picks one. */
@@ -73,65 +75,174 @@ class SaveOutcome(val baseline: Baseline, val atomic: Boolean)
 /** Blocking file access for the editor. Call from Dispatchers.IO. */
 object Documents {
     const val SNIFF_BYTES = 8192
+    private val budget = EditBudget()
 
     fun open(fs: FileSystem, location: Location, editLimit: Long): Opened {
         val entry = fs.stat(location)
         if (entry.isDirectory) throw FsException(FsError.IS_DIRECTORY, "${location.name} is a folder")
         val size = entry.size
-        if (size != null && size > editLimit) {
+        val limit = minOf(editLimit, budget.maxChars.toLong())
+        if (size != null && size > limit) {
             val head = fs.openInput(location).use { readUpTo(it, SNIFF_BYTES.toLong()) }
             return if (TextCodec.isProbablyText(head)) Opened.LargeText(location, size, TextCodec.sniff(head)) else Opened.Binary(location, size)
         }
-        val bytes = fs.openInput(location).use { readUpTo(it, editLimit + 1) }
+        val bytes = fs.openInput(location).use { readUpTo(it, limit + 1) }
         val head = bytes.copyOf(minOf(bytes.size, SNIFF_BYTES))
-        if (!TextCodec.isProbablyText(head)) return Opened.Binary(location, size ?: bytes.size.toLong())
-        if (bytes.size > editLimit) return Opened.LargeText(location, size, TextCodec.sniff(head))
-        val baseline = Baseline(bytes.size.toLong(), entry.modified, TextCodec.sha256(bytes))
-        return when (val decoded = TextCodec.decode(bytes, TextCodec.sniff(bytes))) {
-            is DecodeResult.Ok -> Opened.Text(location, decoded.text, decoded.encoding, TextCodec.newlines(decoded.text), baseline)
-            is DecodeResult.Invalid -> Opened.UnknownEncoding(location, bytes, baseline, decoded.message)
-        }
+        if (!TextCodec.isProbablyText(head)) return Opened.Binary(location, size ?: bytes.size.toLong().takeIf { it <= limit })
+        if (bytes.size > limit) return Opened.LargeText(location, size, TextCodec.sniff(head))
+        val baseline = Baseline(bytes.size.toLong(), entry.modified, TextCodec.sha256(bytes), entry)
+        return reinterpret(location, bytes, baseline, TextCodec.sniff(bytes))
     }
 
     /** Decodes bytes already read with an encoding the user chose. */
     fun reinterpret(location: Location, bytes: ByteArray, baseline: Baseline, encoding: TextEncoding): Opened =
-        when (val decoded = TextCodec.decode(bytes, encoding)) {
-            is DecodeResult.Ok -> Opened.Text(location, decoded.text, decoded.encoding, TextCodec.newlines(decoded.text), baseline)
-            is DecodeResult.Invalid -> Opened.UnknownEncoding(location, bytes, baseline, decoded.message)
+        if (bytes.size > budget.maxChars) Opened.LargeText(location, bytes.size.toLong(), encoding)
+        else when (val decoded = TextCodec.decode(bytes, encoding)) {
+            is DecodeResult.Ok -> if (!budget.permits(decoded.text)) Opened.LargeText(location, bytes.size.toLong(), encoding)
+                else Opened.Text(location, decoded.text, decoded.encoding, TextCodec.newlines(decoded.text), baseline)
+            is DecodeResult.Invalid -> if (!budget.permits(TextCodec.decodeForDisplay(bytes, TextEncoding.UTF8)))
+                Opened.LargeText(location, bytes.size.toLong(), encoding)
+                else Opened.UnknownEncoding(location, bytes, baseline, decoded.message)
         }
 
     /** Re-reads the file and decodes it with [encoding]. */
     fun reopen(fs: FileSystem, location: Location, editLimit: Long, encoding: TextEncoding): Opened {
         val entry = fs.stat(location)
-        val bytes = fs.openInput(location).use { readUpTo(it, editLimit + 1) }
-        if (bytes.size > editLimit) return Opened.LargeText(location, entry.size, encoding)
-        return reinterpret(location, bytes, Baseline(bytes.size.toLong(), entry.modified, TextCodec.sha256(bytes)), encoding)
+        val limit = minOf(editLimit, budget.maxChars.toLong())
+        val bytes = fs.openInput(location).use { readUpTo(it, limit + 1) }
+        if (bytes.size > limit) return Opened.LargeText(location, entry.size, encoding)
+        return reinterpret(location, bytes, Baseline(bytes.size.toLong(), entry.modified, TextCodec.sha256(bytes), entry), encoding)
     }
 
-    /**
-     * Whether the file still matches [baseline]. Size and time are compared first; when they match
-     * but cannot be trusted (anything other than a local file), the content is hashed again.
-     */
+    /** The file at the location changed beyond the bytes the editor may read to check it. */
+    class BeyondCheckLimit(val size: Long?, val modified: Long?) :
+        Exception("The file changed elsewhere and is too large to check")
+
+    /** Encoded text holds at most four bytes per character plus a byte-order mark. */
+    internal val checkCap: Long get() = 4L * budget.maxChars + 16
+
+    /** Capture the precise version a conflict prompt refers to. Coarse timestamps,
+     * inode reuse and missing validators all require comparing the actual bytes.
+     * [limit] budgets characters, so the version the editor opened or saved
+     * ([expectedSize] bytes) stays checkable up to [checkCap]. A size mismatch is
+     * hashed within that bound so the caller can offer the conflict prompt. */
+    internal fun observe(
+        fs: FileSystem, location: Location, expectedSize: Long? = null,
+        limit: Long = budget.maxChars.toLong(), checkActive: () -> Unit = {},
+    ): Baseline? {
+        val entry = fs.statIfPresent(location) ?: return null
+        if (entry.type != EntryType.FILE) throw FsException(FsError.UNSUPPORTED, "Only regular files can be replaced")
+        val bound = maxOf(limit, expectedSize?.takeIf { it >= 0 } ?: 0L).coerceAtMost(checkCap)
+        if (entry.size != null && entry.size > bound) throw BeyondCheckLimit(entry.size, entry.modified)
+        val (size, hash) = fs.openInput(location).use { TextCodec.sha256(it, bound, checkActive) }
+        if (size > bound) throw BeyondCheckLimit(entry.size, entry.modified)
+        if (entry.size != null && size != entry.size || entry.version() != fs.statIfPresent(location)?.version()) {
+            throw FsException(FsError.EXISTS, "File changed while checking it")
+        }
+        return Baseline(size, entry.modified, hash, entry)
+    }
+
+    internal fun sameVersion(expected: Baseline, current: Baseline): Boolean =
+        current.size == expected.size && current.sha256 == expected.sha256 &&
+            (expected.modified == null || current.modified == expected.modified) &&
+            (expected.entry == null || expected.entry.version() == current.entry?.version())
+
     fun checkExternal(fs: FileSystem, location: Location, baseline: Baseline): ExternalState {
-        val entry: Entry = try { fs.stat(location) } catch (e: FsException) {
-            if (e.error == FsError.NOT_FOUND) return ExternalState.Missing else throw e
-        }
+        val entry = fs.statIfPresent(location) ?: return ExternalState.Missing
+        // A differing size is a change without re-reading.
         if (entry.size != null && entry.size != baseline.size) return ExternalState.Changed(entry.size, entry.modified)
-        if (entry.modified != null && baseline.modified != null && entry.modified != baseline.modified) return ExternalState.Changed(entry.size, entry.modified)
-        val statTrusted = location is Location.Local && entry.size != null && entry.modified != null && baseline.modified != null
-        if (statTrusted) return ExternalState.Unchanged
-        val (size, hash) = fs.openInput(location).use { TextCodec.sha256(it) }
-        return if (size == baseline.size && hash == baseline.sha256) ExternalState.Unchanged else ExternalState.Changed(size, entry.modified)
+        val observed = try {
+            observe(fs, location, baseline.size)
+        } catch (e: BeyondCheckLimit) {
+            return ExternalState.Changed(e.size, e.modified)
+        } catch (e: FsException) {
+            if (e.error != FsError.UNSUPPORTED) throw e
+            return ExternalState.Changed(entry.size, entry.modified)
+        } ?: return ExternalState.Missing
+        return if (sameVersion(baseline, observed)) ExternalState.Unchanged
+        else ExternalState.Changed(observed.size, observed.modified)
     }
 
-    /** Writes [bytes] through the backend's replace operation and returns the new baseline. */
-    fun save(fs: FileSystem, location: Location, bytes: ByteArray): SaveOutcome {
-        val atomic = fs.replaceContents(location) { it.write(bytes) }
-        val entry = runCatching { fs.stat(location) }.getOrNull()
-        if (entry?.size != null && entry.size != bytes.size.toLong()) {
-            throw FsException(FsError.IO, "The saved file is ${entry.size} bytes but ${bytes.size} were written")
+    /** Null approval means the user agreed to recreate a missing file, never overwrite it. */
+    internal fun save(
+        fs: FileSystem, location: Location, bytes: ByteArray, approved: Baseline?, journal: SaveJournal, draft: Draft,
+    ): SaveOutcome = journal.exclusive(location) {
+        if (journal.pending(location)) throw FsException(FsError.IO, "Reopen to reconcile the interrupted save")
+        val parent = fs.parent(location) ?: throw FsException(FsError.UNSUPPORTED, "No writable parent")
+        val caps = fs.capabilities(parent)
+        if (!caps.publishNoReplace || approved != null && !caps.recoverableReplace) {
+            throw FsException(FsError.UNSUPPORTED, "Cannot safely replace this file. Use Save as…")
         }
-        return SaveOutcome(Baseline(bytes.size.toLong(), entry?.modified, TextCodec.sha256(bytes)), atomic)
+        val size = bytes.size.toLong()
+        val hash = TextCodec.sha256(bytes)
+        val persisted = try {
+            require(draft.location == location)
+            journal.drafts.requirePersisted(draft)
+        } catch (e: DraftStore.Changed) {
+            throw FsException(FsError.IO, e.message!!, e)
+        } catch (e: Exception) {
+            throw FsException(FsError.IO, "Cannot verify the recovery draft. The original is unchanged.", e)
+        }
+        val expected = approved?.entry
+        if (approved != null && (expected == null || expected.location != location || expected.type != EntryType.FILE)) {
+            throw FsException(FsError.UNSUPPORTED, "Cannot safely replace this entry")
+        }
+        if (!sameVersion(fs.statIfPresent(location), expected)) {
+            throw FsException(FsError.EXISTS, "File changed before save")
+        }
+        val staged = fs.stage(parent, size, hash, expected?.mode) { it.write(bytes) }
+        val backup = try {
+            journal.begin(location, approved, staged, hash, size, persisted)
+        } catch (e: Exception) {
+            throw FsException(FsError.IO, "Could not persist the save record. The original is unchanged. Check ${staged.name}.", e)
+        }
+        val result = if (expected == null) {
+            val saved = fs.publishNoReplace(staged.location, location.name)
+            val entry = fs.stat(saved)
+            if (saved != location || !fs.matches(entry, size, hash)) {
+                throw FsException(FsError.IO, "Could not verify the saved file")
+            }
+            journal.recordCompletion(location)
+            entry
+        } else {
+            if (!fs.matches(expected, approved.size, approved.sha256)) {
+                throw FsException(FsError.EXISTS, "File changed during save")
+            }
+            lateinit var verified: Entry
+            fs.replaceRecoverably(staged.location, expected, backup, expectedStage = staged,
+                verifyOriginal = { _, open ->
+                    if (open().use { TextCodec.sha256(it, approved.size) } != (approved.size to approved.sha256)) {
+                        throw FsException(FsError.EXISTS, "Original changed before backup")
+                    }
+                },
+                verifyPublished = { saved, open ->
+                    if (saved != location || open().use { TextCodec.sha256(it, size) } != (size to hash)) {
+                        throw FsException(FsError.IO, "Could not verify the saved file")
+                    }
+                },
+                onCommitted = { published ->
+                    journal.recordCompletion(location)
+                    verified = published
+                },
+            )
+            verified
+        }
+        journal.retireCompleted(fs, location)
+        SaveOutcome(Baseline(size, result.modified, hash, result), atomic = false)
+    }
+
+    internal fun saveCopy(
+        destination: FileSystem, parent: Location, name: String, bytes: ByteArray, drafts: DraftStore, recovery: Draft,
+        sync: (java.io.File) -> Unit = ::syncRecoveryDirectory,
+    ): Pair<Location, Baseline> {
+        val hash = TextCodec.sha256(bytes)
+        val size = bytes.size.toLong()
+        val target = destination.publishCopy(parent, name, size, hash) { it.write(bytes) }
+        val saved = observe(destination, target, size, size)
+        if (saved == null || saved.sha256 != hash) throw FsException(FsError.IO, "Could not verify the new file")
+        syncDestination(target, sync)
+        drafts.retire(recovery.location, requireNotNull(recovery.generation))
+        return target to saved
     }
 
     /** Reads at most [limit] bytes. */

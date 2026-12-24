@@ -90,6 +90,7 @@ class PublicationTest {
         var afterReserve: () -> Unit = {}
         var beforeRename: () -> Unit = {}
         var afterLink: () -> Unit = {}
+        var beforeStat: (String) -> Unit = {}
         var corrupt = false
         var failCleanup = false
         var openedEntry: (String, Entry) -> Entry = { _, e -> e }
@@ -110,7 +111,10 @@ class PublicationTest {
             }
             return code
         }
-        override fun stat(name: String) = entries[key(name)] ?: throw FsException(FsError.NOT_FOUND, name)
+        override fun stat(name: String): Entry {
+            beforeStat(key(name))
+            return entries[key(name)] ?: throw FsException(FsError.NOT_FOUND, name)
+        }
         override fun fail(path: String, code: Int): Nothing =
             throw FsException(if (code == 17) FsError.EXISTS else FsError.IO, path)
         override fun link(from: String, to: String): Int {
@@ -162,6 +166,36 @@ class PublicationTest {
             if (failCleanup) throw FsException(FsError.IO, "cleanup failed")
             entries.remove(key(name))
             bytes.remove(key(name))
+        }
+    }
+
+    @Test fun localRenameNeverJournalsASubstitutedDestination() {
+        val stage = file("a", 1).copy(size = 3)
+        for (case in listOf("inode", "device", "missing", "unchanged")) {
+            val fs = Moves(stage, code = 0)
+            val replacement = file("b", if (case == "inode") 99 else 1).copy(
+                device = if (case == "device") 88 else 7, size = 3)
+            fs.beforeStat = { name ->
+                if (name == "b") {
+                    assertFalse("a" in fs.entries)
+                    if (case == "missing") fs.entries.remove("b") else fs.entries["b"] = replacement
+                    fs.entries["a"] = file("a", 77)
+                }
+            }
+            var receipt: Entry? = null
+            val publisher = fs.publisher(local, "/dir") { receipt = it }
+            if (case == "unchanged") {
+                assertEquals(at("b"), publisher.publish(stage.location, "b"))
+                assertEquals(replacement, receipt)
+            } else {
+                val error = assertThrows(FsException::class.java) { publisher.publish(stage.location, "b") }
+                assertEquals(FsError.IO, error.error)
+                assertTrue(listOf("Ambiguous publication", "/dir/a", "/dir/b").all { it in error.message!! })
+                assertNull(receipt)
+            }
+            assertEquals(77L, fs.entries["a"]?.inode)
+            assertEquals(if (case == "missing") null else replacement, fs.entries["b"])
+            assertTrue(fs.calls.isEmpty())
         }
     }
 
@@ -499,6 +533,49 @@ class PublicationTest {
             assertEquals(if (fail) 2L else 1L, items[old.location]?.inode)
             assertEquals("\"new-target\"", items[old.location]?.etag)
         }
+    }
+
+    // An editor save stages and stats straight after the PUT, inside Apache's weak window. The
+    // publisher's settled looks then report the strong form of the same validator.
+    @Test fun saveInsideTheWeakWindowAcceptsOnlyTheStrongFormOfTheSameVersion() {
+        val old = file("target", 2).copy(size = 9, etag = "W/\"old\"", modified = 1_000)
+        val stage = file("stage", 1).copy(size = 7, etag = "W/\"stage\"", modified = 2_000)
+        fun settled(e: Entry) = e.copy(etag = e.etag!!.removePrefix("W/"))
+        for (drift in listOf<(Entry) -> Entry>(
+            { it },
+            { it.copy(size = 8) },
+            { it.copy(modified = 3_000) },
+            { it.copy(etag = "\"other\"") },
+            { it.copy(modified = null) },
+        )) {
+            val same = drift(stage) == stage
+            val items = mutableMapOf(old.location to settled(old), stage.location to drift(settled(stage)))
+            val backend = SiblingPublisher(dav, items::getValue, move = { e, name ->
+                val to = at(name)
+                assertFalse(to in items)
+                items[to] = items.remove(e.location)!!.copy(name = name, location = to, etag = "\"new-$name\"")
+                to
+            }, remove = { items.remove(it.location) }, moveChangesValidators = true)
+            if (same) {
+                // Both the caller's weak original and the weak stage receipt bind.
+                backend.replace(stage.location, old, "saved", expectedStage = stage)
+                assertEquals(7L, items[old.location]?.size)
+                assertFalse(at("saved") in items)
+            } else {
+                val error = assertThrows(FsException::class.java) {
+                    backend.replace(stage.location, old, "saved", expectedStage = stage)
+                }
+                assertEquals(FsError.EXISTS, error.error)
+                assertEquals(9L, items[old.location]?.size)
+            }
+        }
+        // The original's known size and time must also match before W/ and strong forms bind.
+        val items = mutableMapOf(old.location to settled(old).copy(modified = 1_500), stage.location to settled(stage))
+        val backend = SiblingPublisher(dav, items::getValue, move = { _, _ -> error("premature move") },
+            remove = { error("premature delete") }, moveChangesValidators = true)
+        assertEquals(FsError.EXISTS, assertThrows(FsException::class.java) {
+            backend.replace(stage.location, old, "saved", expectedStage = stage)
+        }.error)
     }
 
     @Test fun missingRecoveryEvidenceRefusesBeforeBackupAndMismatchRestores() {

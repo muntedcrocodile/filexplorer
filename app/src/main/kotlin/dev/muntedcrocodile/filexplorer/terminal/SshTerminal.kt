@@ -25,17 +25,20 @@ import dev.muntedcrocodile.filexplorer.remote.SshShellTransport
 import dev.muntedcrocodile.filexplorer.ui.Fx
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import java.util.concurrent.Executors
+import kotlin.concurrent.thread
 
 /** Adapts the remote package's SSH PTY channel to the terminal module's transport interface. */
-private class SshTransport(private val ssh: SshShellTransport, private val error: MutableStateFlow<String?>) : TerminalTransport {
-    // Network writes happen off the caller's thread, in order.
-    private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "fx-ssh-io").apply { isDaemon = true } }
-
-    override fun start(cols: Int, rows: Int, onOutput: (bytes: ByteArray, length: Int) -> Unit, onExit: (code: Int) -> Unit) {
-        io.execute {
+internal class SshTransport(
+    private val ssh: SshShellTransport,
+    private val error: MutableStateFlow<String?>,
+) : TerminalTransport {
+    override fun start(cols: Int, rows: Int, onOutput: (ByteArray, Int) -> Unit, onExit: (Int) -> Unit) {
+        thread(name = "fx-ssh-start", isDaemon = true) {
             try {
-                ssh.start(cols, rows, onOutput, onExit)
+                ssh.start(cols, rows, onOutput) { code ->
+                    ssh.ioFailure?.let { error.value = it }
+                    onExit(code)
+                }
             } catch (e: Exception) {
                 error.value = (e as? FsException)?.userMessage ?: e.message ?: e.javaClass.simpleName
                 onExit(-1)
@@ -44,21 +47,15 @@ private class SshTransport(private val ssh: SshShellTransport, private val error
     }
 
     override fun write(bytes: ByteArray, offset: Int, length: Int) {
-        val copy = bytes.copyOfRange(offset, offset + length)
-        io.execute { runCatching { ssh.write(copy) }.onFailure { error.value = it.message } }
+        if (!ssh.write(bytes, offset, length)) error.value = "Terminal input full. Input discarded."
     }
 
-    override fun resize(cols: Int, rows: Int) { io.execute { ssh.resize(cols, rows) } }
-
-    override fun close() {
-        // Disconnect from another thread so a blocked start/write is interrupted.
-        Thread({ ssh.close() }, "fx-ssh-close").start()
-        io.shutdown()
-    }
+    override fun resize(cols: Int, rows: Int) = ssh.resize(cols, rows)
+    override fun close() = ssh.close()
 }
 
 /** An SSH terminal session owned by a tab (one per tab and connection). */
-class SshSession internal constructor(val connectionId: String, private val startPath: String?) {
+class SshSession internal constructor(val connectionId: String, val fingerprint: String?, val startPath: String?) {
     val terminal = TerminalSession()
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error
@@ -75,7 +72,7 @@ class SshSession internal constructor(val connectionId: String, private val star
     private fun start() {
         _error.value = null
         _exit.value = null
-        terminal.attach(SshTransport(SshShellTransport(connectionId, startPath), _error))
+        terminal.attach(SshTransport(SshShellTransport(connectionId, startPath, fingerprint), _error))
     }
 
     fun restart() { if (!terminal.isRunning) start() }
@@ -87,8 +84,10 @@ object SshSessions {
     private val sessions = HashMap<String, SshSession>()
 
     fun getOrStart(tabId: String, location: Location.Remote): SshSession {
-        sessions[tabId]?.let { if (it.connectionId == location.connectionId) return it else it.close() }
-        return SshSession(location.connectionId, location.path).also { sessions[tabId] = it }
+        sessions[tabId]?.let {
+            if (it.connectionId == location.connectionId && it.fingerprint == location.fingerprint) return it else it.close()
+        }
+        return SshSession(location.connectionId, location.fingerprint, location.path).also { sessions[tabId] = it }
     }
 
     fun get(tabId: String): SshSession? = sessions[tabId]
@@ -98,11 +97,11 @@ object SshSessions {
 /** Terminal pane for an SFTP tab: a real remote PTY shell over SSH. */
 @Composable
 fun SshTerminalPane(tabId: String, location: Location.Remote, modifier: Modifier = Modifier) {
-    val session = remember(tabId, location.connectionId) { SshSessions.getOrStart(tabId, location) }
+    val session = remember(tabId, location.connectionId, location.fingerprint) { SshSessions.getOrStart(tabId, location) }
     val error by session.error.collectAsState()
     val exit by session.exitCode.collectAsState()
     Column(modifier.background(Fx.bg).imePadding()) {
-        Text("SSH ${location.label} · started in ${location.path} · not synchronised with the explorer",
+        Text("SSH ${location.label} · Start folder: ${session.startPath} · not synchronised with the explorer",
             color = Fx.muted, fontSize = 10.sp, maxLines = 1,
             modifier = Modifier.fillMaxWidth().background(Fx.panel2).padding(horizontal = 8.dp, vertical = 3.dp))
         error?.let { Text(it, color = Fx.danger, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)) }

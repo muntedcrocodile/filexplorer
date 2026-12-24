@@ -3,10 +3,8 @@ package dev.muntedcrocodile.filexplorer.terminal
 
 import android.content.Context
 import android.util.Log
-import java.io.File
+import android.widget.Toast
 import java.io.IOException
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -29,6 +27,8 @@ interface ShellSession {
 
     /** Queues an absolute directory; applied only at an idle prompt, never typed into the terminal. */
     fun requestCd(path: String)
+    /** Launch only after the view has measured the initial PTY size. */
+    fun startIfNeeded()
     /** Starts a new shell in the last confirmed directory. Never replays commands. */
     fun restart()
     fun close()
@@ -42,22 +42,16 @@ internal class LocalShellSession(
 ) : ShellSession {
 
     override val terminal = TerminalSession()
-    private val _cwd = MutableStateFlow<String?>(null)
-    private val _pendingCd = MutableStateFlow<String?>(null)
+    private val directory = LocalDirectorySync { id, path -> transport?.requestCd(id, path) == true }
     private val _exitCode = MutableStateFlow<Int?>(null)
-    private val _lastCdError = MutableStateFlow<String?>(null)
-    private val _syncAvailable = MutableStateFlow(false)
-    override val cwd: StateFlow<String?> = _cwd.asStateFlow()
-    override val pendingCd: StateFlow<String?> = _pendingCd.asStateFlow()
-    override val exitCode: StateFlow<Int?> = _exitCode.asStateFlow()
-    override val lastCdError: StateFlow<String?> = _lastCdError.asStateFlow()
-    override val syncAvailable: StateFlow<Boolean> = _syncAvailable.asStateFlow()
+    override val exitCode = _exitCode.asStateFlow()
+    override val cwd = directory.cwd
+    override val pendingCd = directory.pendingCd
+    override val lastCdError = directory.lastCdError
+    override val syncAvailable = directory.syncAvailable
 
-    private val lock = Any()
-    private var nextRequestId = 1L
-    private var pendingId = 0L
     private var transport: LocalPtyTransport? = null
-    private var sideWriter: ExecutorService? = null
+    private var initial = true
     private var restartRequested = false
     private var closed = false
 
@@ -70,6 +64,11 @@ internal class LocalShellSession(
 
     init {
         terminal.addListener(terminalListener)
+    }
+
+    override fun startIfNeeded() {
+        if (closed || !initial) return
+        initial = false
         start(startDir)
     }
 
@@ -83,38 +82,130 @@ internal class LocalShellSession(
             onLifecycleChanged()
             return
         }
-        val workDir = dir.takeIf { File(it).isDirectory } ?: env.home.absolutePath
-        val t = LocalPtyTransport(env.executable.absolutePath, env.argv, env.environment, workDir, withSideChannel = true)
+        val t = LocalPtyTransport(
+            env.executable.absolutePath, env.argv, env.environment, dir, withSideChannel = true,
+            onReport = directory::handle,
+            onSyncLost = directory::unavailable,
+            onRequestFailed = { directory.resolve(it, "Could not deliver directory request") },
+            onInputRejected = {
+                Toast.makeText(context, "Terminal input full. Input discarded.", Toast.LENGTH_SHORT).show()
+            },
+        )
         transport = t
         _exitCode.value = null
-        _syncAvailable.value = false
-        synchronized(lock) { pendingId = 0; _pendingCd.value = null }
+        directory.start()
         terminal.attach(t)
-        if (transport !== t) return // spawn failed and exit was already handled
-        val channel = t.sideChannel
-        if (channel == null) {
-            Log.w(TAG, "shell started without a sync channel")
-        } else {
-            sideWriter = Executors.newSingleThreadExecutor { r -> Thread(r, "FXTerminal-sync-write").apply { isDaemon = true } }
-            Thread({ readReports(channel) }, "FXTerminal-sync-read").apply { isDaemon = true; start() }
-        }
         onLifecycleChanged()
     }
 
-    private fun readReports(channel: LocalPtyTransport.SideChannel) {
-        val decoder = ShellProtocol.Decoder()
-        val buffer = ByteArray(4096)
-        while (true) {
-            val n = channel.read(buffer)
-            if (n < 0) break
-            for (message in decoder.feed(buffer, 0, n)) handle(message)
+    override fun requestCd(path: String) = directory.requestCd(path)
+
+    override fun restart() {
+        if (closed) return
+        if (transport != null) {
+            restartRequested = true
+            terminal.close()
+        } else {
+            terminal.printNotice("\n[Restarting shell]\n")
+            start(cwd.value ?: startDir)
         }
     }
 
-    /** Called on the sync reader thread; StateFlow updates are thread safe. */
-    private fun handle(message: ShellProtocol.Message) {
+    private fun onShellExit(code: Int) {
+        val failure = transport?.startupFailure
+        val ioFailure = transport?.ioFailure
+        transport = null
+        directory.stop()
+        if (closed) {
+            terminal.removeListener(terminalListener)
+            onLifecycleChanged()
+            return
+        }
+        if (restartRequested) {
+            restartRequested = false
+            terminal.printNotice("\n[Shell restarted]\n")
+            start(cwd.value ?: startDir)
+            return
+        }
+        terminal.printNotice(when {
+            ioFailure != null -> "\n[Terminal I/O failed: ${ioFailure.message}]\n"
+            code < 0 -> "\n[Shell could not be started: ${failure ?: "unknown error"}]\n"
+            else -> "\n[Shell exited with status $code]\n"
+        })
+        _exitCode.value = code
+        onLifecycleChanged()
+    }
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        _exitCode.value = CLOSED
+        directory.stop(clearCwd = true)
+        terminal.close()
+        if (!isAlive) terminal.removeListener(terminalListener)
+    }
+
+    companion object {
+        const val CLOSED = -2
+        private const val TAG = "FXTerminal"
+    }
+}
+
+/** A single outstanding request, gated on the root shell's ready record. */
+internal class LocalDirectorySync(private val deliver: (Long, String) -> Boolean) {
+    private val _cwd = MutableStateFlow<String?>(null)
+    private val _pendingCd = MutableStateFlow<String?>(null)
+    private val _lastCdError = MutableStateFlow<String?>(null)
+    private val _syncAvailable = MutableStateFlow(false)
+    val cwd: StateFlow<String?> = _cwd.asStateFlow()
+    val pendingCd: StateFlow<String?> = _pendingCd.asStateFlow()
+    val lastCdError: StateFlow<String?> = _lastCdError.asStateFlow()
+    val syncAvailable: StateFlow<Boolean> = _syncAvailable.asStateFlow()
+
+    private val lock = Any()
+    private var nextRequestId = 1L
+    private var pendingId = 0L
+    private var closed = true
+    private var syncLost = false
+
+    fun start() = synchronized(lock) {
+        closed = false
+        syncLost = false
+        _lastCdError.value = null
+    }
+
+    fun stop(clearCwd: Boolean = false) = synchronized(lock) {
+        closed = true
+        pendingId = 0
+        _pendingCd.value = null
+        _syncAvailable.value = false
+        _lastCdError.value = null
+        if (clearCwd) _cwd.value = null
+    }
+
+    fun unavailable() {
+        synchronized(lock) {
+            if (closed) return
+            syncLost = true
+            _syncAvailable.value = false
+            _pendingCd.value = null
+            pendingId = 0
+            _lastCdError.value = "Shell directory sync is unavailable"
+        }
+    }
+
+    /** Readers stop before the transport can report exit or be replaced. */
+    fun handle(message: ShellProtocol.Message): Unit = synchronized(lock) {
+        if (closed || syncLost) return
+        if (message is ShellProtocol.Message.Ready) {
+            if (_syncAvailable.value) return
+            if (message.version != ShellProtocol.VERSION) return unavailable()
+            _syncAvailable.value = true
+            _pendingCd.value?.let { sendRequest(pendingId, it) }
+            return
+        }
+        if (!_syncAvailable.value) return
         when (message) {
-            is ShellProtocol.Message.Ready -> _syncAvailable.value = message.version == ShellProtocol.VERSION
             is ShellProtocol.Message.Cwd -> _cwd.value = message.path
             is ShellProtocol.Message.CdOk -> {
                 _cwd.value = message.path
@@ -133,7 +224,7 @@ internal class LocalShellSession(
         else -> "cd failed"
     }
 
-    private fun resolve(id: Long, error: String?) {
+    fun resolve(id: Long, error: String?) {
         synchronized(lock) {
             if (id != pendingId) return // an older, superseded request
             pendingId = 0
@@ -142,72 +233,24 @@ internal class LocalShellSession(
         }
     }
 
-    override fun requestCd(path: String) {
+    fun requestCd(path: String) {
         if (!path.startsWith("/") || '\u0000' in path) {
             _lastCdError.value = "$path: not an absolute path"
             return
         }
-        val t = transport
-        val channel = t?.sideChannel
-        if (t == null || channel == null) {
-            _lastCdError.value = "$path: shell directory sync is not available"
-            return
-        }
-        val id: Long
         synchronized(lock) {
-            if (_pendingCd.value == path) return
-            if (_pendingCd.value == null && _cwd.value == path) return
-            id = nextRequestId++
-            pendingId = id
-            _pendingCd.value = path
-        }
-        val record = ShellProtocol.encodeCd(id, path)
-        sideWriter?.execute {
-            if (!channel.write(record)) {
-                Log.w(TAG, "sync request not delivered")
-                resolve(id, "$path: shell directory sync is not available")
+            if (closed || syncLost) {
+                _lastCdError.value = "Shell directory sync is unavailable"
+                return
             }
+            if (_pendingCd.value == path || (_pendingCd.value == null && _cwd.value == path)) return
+            pendingId = nextRequestId++
+            _pendingCd.value = path
+            if (_syncAvailable.value) sendRequest(pendingId, path)
         }
     }
 
-    override fun restart() {
-        if (closed) return
-        if (transport != null) {
-            restartRequested = true
-            terminal.close()
-        } else {
-            terminal.printNotice("\n[Restarting shell]\n")
-            start(_cwd.value ?: startDir)
-        }
+    private fun sendRequest(id: Long, path: String) {
+        if (!deliver(id, path)) resolve(id, "Could not queue directory request")
     }
-
-    private fun onShellExit(code: Int) {
-        transport = null
-        sideWriter?.shutdown()
-        sideWriter = null
-        _syncAvailable.value = false
-        synchronized(lock) { pendingId = 0; _pendingCd.value = null }
-        if (closed) return
-        if (restartRequested) {
-            restartRequested = false
-            terminal.printNotice("\n[Shell restarted]\n")
-            start(_cwd.value ?: startDir)
-            return
-        }
-        terminal.printNotice(if (code < 0) "\n[Shell could not be started]\n" else "\n[Shell exited with status $code]\n")
-        _exitCode.value = code
-        onLifecycleChanged()
-    }
-
-    override fun close() {
-        if (closed) return
-        closed = true
-        terminal.close() // hang-up; the transport closes its side channel when the shell exits
-        terminal.removeListener(terminalListener)
-        sideWriter?.shutdown()
-        sideWriter = null
-        synchronized(lock) { pendingId = 0; _pendingCd.value = null }
-    }
-
-    private companion object { const val TAG = "FXTerminal" }
 }
