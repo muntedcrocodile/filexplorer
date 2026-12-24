@@ -6,6 +6,7 @@ import android.app.Instrumentation;
 import android.app.UiAutomation;
 import android.content.Context;
 import android.content.Intent;
+import android.os.Bundle;
 import android.os.SystemClock;
 import android.view.accessibility.AccessibilityNodeInfo;
 
@@ -14,8 +15,11 @@ import androidx.test.platform.app.InstrumentationRegistry;
 import org.junit.Test;
 
 import java.io.File;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.List;
+import java.util.regex.Pattern;
 
 import static org.junit.Assert.*;
 
@@ -24,7 +28,20 @@ public final class MinifiedSmokeTest {
     private final Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
     private final UiAutomation ui = instrumentation.getUiAutomation();
 
-    @Test public void listOpenAndStartShell() throws Exception {
+    /** IcuPatternTest keeps this list equal to the app's sources. */
+    @Test public void fixedPatternsCompileOnAndroid() throws Exception {
+        List<String> patterns;
+        try (InputStream in = instrumentation.getContext().getAssets().open("fixed-patterns.txt")) {
+            patterns = new String(in.readAllBytes(), StandardCharsets.UTF_8).lines().toList();
+        }
+        assertTrue("Only " + patterns.size() + " patterns", patterns.size() > 20);
+        for (String pattern : patterns) {
+            Pattern.compile(pattern);
+            Pattern.compile(pattern, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+        }
+    }
+
+    @Test public void listOpenSearchAndStartShell() throws Exception {
         Context app = instrumentation.getTargetContext();
         // Only run on a fresh install. Never replace a user's persisted workspace.
         File workspace = new File(app.getFilesDir(), "workspace.json");
@@ -42,24 +59,62 @@ public final class MinifiedSmokeTest {
         click("sample.txt");
         await("3 lines", false);
         click("Close");
+        click("Search here");
+        type("Containing text (optional)", "second");
+        click("Search");
+        await("1 found", false);
+        click("\u2715"); // The search screen's close mark.
         click("Terminal");
         // Only the running zsh reports cwd on the PTY side channel.
         await(folder.getCanonicalPath(), true);
     }
 
     private void click(String label) {
-        AccessibilityNodeInfo node = await(label, true);
-        while (node != null && !node.isClickable()) node = node.getParent();
-        assertNotNull("No clickable control for " + label, node);
+        // A label can also be plain text elsewhere, such as the search screen's title.
+        AccessibilityNodeInfo node = await(label, true, true);
         assertTrue("Could not click " + label, node.performAction(AccessibilityNodeInfo.ACTION_CLICK));
     }
 
+    /** Fills the text field with this label, scrolling to it first. */
+    private void type(String label, String text) {
+        long deadline = SystemClock.elapsedRealtime() + 30_000;
+        do {
+            AccessibilityNodeInfo root = ui.getRootInActiveWindow();
+            AccessibilityNodeInfo field = root == null ? null : find(root, label, true, false);
+            while (field != null && !field.isEditable()) field = field.getParent();
+            if (field != null) {
+                Bundle value = new Bundle();
+                value.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
+                assertTrue("Could not type into " + label, field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, value));
+                return;
+            }
+            AccessibilityNodeInfo list = root == null ? null : scrollable(root);
+            if (list != null) list.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
+            SystemClock.sleep(150);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        throw new AssertionError("Timed out waiting for field " + label);
+    }
+
+    private static AccessibilityNodeInfo scrollable(AccessibilityNodeInfo node) {
+        if (node.isVisibleToUser() && node.isScrollable()) return node;
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            AccessibilityNodeInfo match = child == null ? null : scrollable(child);
+            if (match != null) return match;
+        }
+        return null;
+    }
+
     private AccessibilityNodeInfo await(String label, boolean exact) {
+        return await(label, exact, false);
+    }
+
+    private AccessibilityNodeInfo await(String label, boolean exact, boolean clickable) {
         long deadline = SystemClock.elapsedRealtime() + 30_000;
         do {
             AccessibilityNodeInfo root = ui.getRootInActiveWindow();
             if (root != null) {
-                AccessibilityNodeInfo match = find(root, label, exact);
+                AccessibilityNodeInfo match = find(root, label, exact, clickable);
                 if (match != null) return match;
             }
             SystemClock.sleep(150);
@@ -67,14 +122,19 @@ public final class MinifiedSmokeTest {
         throw new AssertionError("Timed out waiting for " + label);
     }
 
-    private static AccessibilityNodeInfo find(AccessibilityNodeInfo node, String label, boolean exact) {
+    /** The first match, or if {@code clickable} the closest clickable node around a match. */
+    private static AccessibilityNodeInfo find(AccessibilityNodeInfo node, String label, boolean exact, boolean clickable) {
         if (node.isVisibleToUser() && (label.equals(String.valueOf(node.getContentDescription()))
                 || (exact ? label.equals(String.valueOf(node.getText()))
-                          : String.valueOf(node.getText()).contains(label)))) return node;
+                          : String.valueOf(node.getText()).contains(label)))) {
+            AccessibilityNodeInfo match = node;
+            while (clickable && match != null && !match.isClickable()) match = match.getParent();
+            if (match != null) return match;
+        }
         for (int i = 0; i < node.getChildCount(); i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child == null) continue;
-            AccessibilityNodeInfo match = find(child, label, exact);
+            AccessibilityNodeInfo match = find(child, label, exact, clickable);
             if (match != null) return match;
         }
         return null;

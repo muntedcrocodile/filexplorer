@@ -355,7 +355,8 @@ internal sealed class ContentMatch {
                 Literal(text, !caseSensitive)
             }
 
-        private val counted = Regex("""\{(\d+)(?:,(\d*))?}""")
+        // Android's ICU engine rejects an unescaped closing brace.
+        private val counted = Regex("""\{(\d+)(?:,(\d*))?\}""")
 
         // An inline flag group turning on COMMENTS ((?x), (?ix), (?x:…)) lets spaces and comments
         // sit inside {n, m}, which would hide the count from the scan below.
