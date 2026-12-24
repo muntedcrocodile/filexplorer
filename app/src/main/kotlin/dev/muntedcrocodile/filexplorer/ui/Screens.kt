@@ -297,7 +297,7 @@ fun ViewScreen(modifier: Modifier = Modifier) {
         LaunchedEffect(Unit) { refreshArchives(false) }
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
             Text("Archive copies for browsing and extraction: " + (archiveBytes?.let { Format.size(it, current.sizeFormat) } ?: "Checking…") +
-                ". Copies in use are removed once they are closed. Paused extractions lose their copy and must be started again.", fontSize = 11.sp, modifier = Modifier.weight(1f))
+                ". Copies in use are removed once they are closed. Copies that unfinished extractions need are kept.", fontSize = 11.sp, modifier = Modifier.weight(1f))
             BarButton("Clear", enabled = archiveBytes != null) { scope.launch { refreshArchives(true) } }
         }
         SectionTitle("About")
