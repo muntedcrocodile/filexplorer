@@ -46,7 +46,11 @@ object FeatureScreens {
         onOpen = { loc -> onClose(); AppState.push(Overlay.Editor(loc)) }, onClose = onClose)
 
     @Composable
-    fun GlobalHosts() { dev.muntedcrocodile.filexplorer.remote.RemotePromptHost(); ConsentHost() }
+    fun GlobalHosts() {
+        dev.muntedcrocodile.filexplorer.remote.RemotePromptHost()
+        ConsentHost()
+        dev.muntedcrocodile.filexplorer.archive.ArchiveJobPasswordHost()
+    }
 
     /** Remote (SSH) terminals; local ones are handled by [Integration.shellDirectory]. */
     fun terminalAvailable(location: Location?): Boolean =
@@ -149,6 +153,7 @@ object FeatureScreens {
             AppState.closed(id)
             TerminalRegistry.close(id)
             SshSessions.close(id)
+            dev.muntedcrocodile.filexplorer.archive.ArchivePasswords.closeTab(id)
         }
     }
 
