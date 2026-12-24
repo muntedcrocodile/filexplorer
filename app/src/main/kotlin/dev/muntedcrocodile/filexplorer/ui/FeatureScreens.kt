@@ -18,7 +18,8 @@ import dev.muntedcrocodile.filexplorer.workspace.Workspace
 /** Entry points into feature packages (editor, remote, terminal). */
 object FeatureScreens {
     @Composable
-    fun Editor(location: Location, onClose: () -> Unit) = dev.muntedcrocodile.filexplorer.editor.EditorScreen(location, onClose)
+    fun Editor(location: Location, tabId: String?, onClose: () -> Unit) =
+        dev.muntedcrocodile.filexplorer.editor.EditorScreen(location, tabId, onClose)
 
     @Composable
     fun Connections(onClose: () -> Unit) {

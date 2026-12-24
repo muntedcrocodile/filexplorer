@@ -665,7 +665,8 @@ class BackendTransferTest {
 
     @Test fun backendWithoutAnIdentityOrConditionalDeleteKeepsTheFile() {
         val path = Files.writeString(root.resolve("unguarded"), "original")
-        val expected = JavaIoFileSystem.stat(path.loc())
+        // The shared host backend reports an inode and device. Drop them to model a backend without either.
+        val expected = JavaIoFileSystem.stat(path.loc()).copy(inode = null, device = null)
         val error = assertThrows(FsException::class.java) { JavaIoFileSystem.deleteObserved(expected) }
         assertEquals(FsError.UNSUPPORTED, error.error)
         assertEquals("original", Files.readString(path))

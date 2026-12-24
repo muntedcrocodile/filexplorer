@@ -23,6 +23,16 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import org.json.JSONObject
 
+/** The tab that opened this editor. Archive members read with its passwords and copies. */
+internal val LocalArchiveTab = androidx.compose.runtime.staticCompositionLocalOf<String?> { null }
+
+/** [location]'s filesystem, scoped to [tabId] for archive members. */
+internal fun sourceFs(location: Location, tabId: String?): FileSystem {
+    val fs = dev.muntedcrocodile.filexplorer.fs.FileSystems.of(location)
+    return if (tabId == null || location !is Location.Archive) fs
+    else dev.muntedcrocodile.filexplorer.archive.ArchivePasswords.scoped(fs, tabId)
+}
+
 internal fun FileSystem.statIfPresent(location: Location): Entry? = try {
     stat(location)
 } catch (e: FsException) {

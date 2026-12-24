@@ -435,18 +435,29 @@ class WebDavSession internal constructor(
         return settle(first) { observe(path) }.stat
     }
 
-    override fun openInput(path: String, offset: Long): InputStream {
+    override fun openInput(path: String, offset: Long): InputStream = openInput(path, offset, null, null, null)
+
+    internal fun openInput(
+        path: String, offset: Long, expectedEtag: String?, expectedSize: Long?, expectedModified: Long?,
+    ): InputStream {
         if (offset < 0) throw FsException(FsError.INVALID, "Negative file offset")
         val st = stat(path)
         if (st.type == EntryType.DIRECTORY) throw FsException(FsError.IS_DIRECTORY, "Is a folder: $path")
         val b = Request.Builder().url(url(path)).get().header("Accept-Encoding", "identity")
         if (offset > 0) b.header("Range", "bytes=$offset-")
-        strongEtag(st.etag)?.let { b.header("If-Match", it) }
+        if (expectedEtag != null &&
+            !sameValidator(expectedEtag, expectedSize, expectedModified, st.etag, st.size, st.modified)) {
+            throw FsException(FsError.IO, "WebDAV representation changed")
+        }
+        (strongEtag(expectedEtag) ?: strongEtag(st.etag))?.let { b.header("If-Match", it) }
         val r = execute(b.build(), path)
         try {
             if (r.header("Content-Encoding")?.equals("identity", true) == false ||
                 // A fresh Apache W/ validator can turn strong between PROPFIND and GET.
-                (st.etag != null && r.header("ETag")?.let { it != st.etag && (opaque(it) == null || opaque(it) != opaque(st.etag)) } == true)) {
+                (st.etag != null && r.header("ETag")?.let { it != st.etag && (opaque(it) == null || opaque(it) != opaque(st.etag)) } == true) ||
+                (expectedEtag != null && r.header("ETag")?.let {
+                    sameValidator(expectedEtag, expectedSize, expectedModified, it, st.size, st.modified)
+                } != true)) {
                 throw FsException(FsError.IO, "WebDAV representation changed")
             }
             var rangeLength: Long? = null
