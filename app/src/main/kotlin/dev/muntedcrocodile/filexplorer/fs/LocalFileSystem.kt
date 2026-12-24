@@ -34,12 +34,12 @@ object LocalFileSystem : FileSystem {
             ?: throw if (runCatching { Os.access(p, OsConstants.R_OK) }.getOrDefault(false))
                 FsException(FsError.IO, "Cannot read directory $p")
                 else FsException(FsError.ACCESS_DENIED, "Android does not allow this app to list $p")
-        var failures = 0
-        val entries = names.mapNotNull { name ->
-            try { entry(Location.Local(joinPath(p, name)), name) } catch (e: FsException) { failures++; null }
+        val reader = object : DirectoryReader {
+            private val rest = names.iterator()
+            override fun next() = if (rest.hasNext()) rest.next() else null
+            override fun close() {}
         }
-        return Listing(entries, complete = failures == 0,
-            note = if (failures > 0) "$failures entr${if (failures == 1) "y" else "ies"} could not be read" else null)
+        return listDirectory(p, { reader }) { name -> entry(Location.Local(joinPath(p, name)), name) }
     }
 
     override fun stat(location: Location): Entry = entry(location, location.name)
