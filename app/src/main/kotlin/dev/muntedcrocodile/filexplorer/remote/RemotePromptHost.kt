@@ -3,12 +3,11 @@ package dev.muntedcrocodile.filexplorer.remote
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -19,12 +18,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
+import dev.muntedcrocodile.filexplorer.ui.CheckRow
+import dev.muntedcrocodile.filexplorer.ui.DialogBody
 import dev.muntedcrocodile.filexplorer.ui.Fx
 
 /** Shows whatever remote sign-in or trust question is pending. Place once at the app root. */
@@ -58,6 +61,12 @@ fun RemotePromptHost() {
     }
 }
 
+/** Scrolls, so that a fingerprint and the warning under it can be read in full at any font size. */
+@Composable
+private fun PromptBody(content: @Composable ColumnScope.() -> Unit) = DialogBody {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
+}
+
 @Composable
 private fun SecretDialog(prompt: RemotePrompt, title: String, body: String, label: String, multiline: Boolean) {
     var value by remember(prompt.id) { mutableStateOf("") }
@@ -73,8 +82,10 @@ private fun SecretDialog(prompt: RemotePrompt, title: String, body: String, labe
         properties = DialogProperties(dismissOnClickOutside = false),
         title = { Text(title, style = MaterialTheme.typography.titleMedium) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(body, style = MaterialTheme.typography.bodyMedium, color = Fx.muted)
+            PromptBody {
+                // After a refused answer the body says why the question is back.
+                Text(body, style = MaterialTheme.typography.bodyMedium, color = Fx.muted,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                 OutlinedTextField(
                     value = value, onValueChange = { value = it }, label = { Text(label) },
                     singleLine = !multiline,
@@ -84,10 +95,7 @@ private fun SecretDialog(prompt: RemotePrompt, title: String, body: String, labe
                     textStyle = MaterialTheme.typography.bodyMedium,
                 )
                 if (canSave) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = save, onCheckedChange = { save = it })
-                        Text("Remember on this device (encrypted)", style = MaterialTheme.typography.bodySmall)
-                    }
+                    CheckRow("Remember on this device (encrypted)", save, Modifier.fillMaxWidth()) { save = it }
                     if (!save) Text("Otherwise it is kept only until the app closes.", style = MaterialTheme.typography.bodySmall, color = Fx.muted)
                 }
             }
@@ -107,7 +115,7 @@ private fun TrustDialog(prompt: RemotePrompt.TrustHostKey) {
         properties = DialogProperties(dismissOnClickOutside = false),
         title = { Text("New server: ${prompt.connectionName}", style = MaterialTheme.typography.titleMedium) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            PromptBody {
                 Text(
                     "This is the first connection to ${prompt.address}. Check that the server's key fingerprint below " +
                         "matches the one the server's administrator gave you.",
