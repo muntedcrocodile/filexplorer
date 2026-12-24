@@ -64,28 +64,40 @@ devices. It needs no root.
 - Hard-linked files in TAR archives are not extracted to shared storage, document folders or
   servers. The job can still say **Completed**. Open its results and look for skipped items
   before you delete the archive.
+- If replacing a file is cancelled or interrupted, the original can be left under a hidden
+  name starting with `.fx-backup-`, or a copy under `.fx-stage-`. The job's failed items name
+  them. Check them before you delete anything, because one may be the only copy.
 - If storage runs out while a file is being replaced, the original can be left under a hidden
   name starting with `.fx-backup-`, and the job does not tell you.
 - Android doesn't always report read errors from a failing SD card or USB drive. A copy
   or archive can then say it completed while files are missing, so check the copy before you
   erase the card.
+- If a server or storage app returns an old version of a file, a move can delete a newer
+  version. Copy instead of moving when something else may be changing the files.
+- After a move to a server or a document folder, the copy may not be fully written to the drive
+  yet. Eject a USB drive or SD card before you unplug it.
 - A file that changes while it is being added to a ZIP can be stored incomplete, without an
   error.
 - On some SFTP servers, a file that another program creates at the destination in the same
   moment can be overwritten.
 - A job that waits for your answer, for example about an existing name, may show no
   notification. Open **Jobs** to answer it.
-- Some regular expressions take very long, and **Stop** may not end the search.
+- An unusual Regex or Glob file-name pattern can hang a search until the app is closed.
 - Screen readers cannot read the text in the terminal.
 
 ### Known limits
 
-- There is no trash. Deleting is permanent.
+- There is no trash. Deleting is permanent. Deleting a folder on a WebDAV server or in a
+  document folder can also remove files that are not listed, or that are added while the
+  delete runs.
 - Without root, Android hides other apps' private files and some system folders. Without
   all-files access it also hides other files in shared storage, and copies and archives leave
   them out.
 - Files in document folders cannot be replaced or saved in place. The app offers to keep both
   or save a new file.
+- If you choose **Replace** while moving a file from a server or a document folder, the file is
+  copied and the original stays where it was. The job's results say so. Delete the original
+  yourself once you have checked the copy.
 - Moving files within one server or one document folder copies them through the phone.
   Moving folders that are in a document folder or on a WebDAV server leaves the empty source
   folders.
@@ -95,7 +107,7 @@ devices. It needs no root.
   the app and resume it.
 - You can open in, or share with, other apps up to 512 MiB of files in an hour. Files in
   document folders do not count.
-- Copying to, or saving on, SFTP servers needs the OpenSSH `posix-rename` extension. Writing
+- Copying or moving to, or saving on, SFTP servers needs the OpenSSH `posix-rename` extension. Writing
   and deleting files over WebDAV needs strong ETags.
 - SMB 1 and 2, SMB guest access, WebDAV over plain HTTP, and SSH sign-in with a second factor
   are not supported.
