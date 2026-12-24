@@ -63,7 +63,8 @@ public class MalformedOutputTimeTest {
 	/** Every character scrolled the region by a line. */
 	@Test(timeout = 10000)
 	public void repeatingInAOneColumnRegionEnds() {
-		enter(150, 60, "枝\033[?69h\033[149;149s\033[60;149Hx" + repeat("\033[9999b", 1000));
+		String screen = "\033[H" + repeat("枝" + repeat(" ", 48), 40);
+		enter(50, 40, screen + "\033[?69h\033[49;49s\033[40;49Hx" + repeat("\033[9999b", 1000));
 	}
 
 	/** Each of the rows was copied once per scrolled line. */

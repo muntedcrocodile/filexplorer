@@ -1636,7 +1636,7 @@ public final class TerminalEmulator {
                     // Each line scrolled between margins copies the region. One line to reach the right margin from any
                     // column, then every row between the margins, fills or clears all that can be reached. There is no
                     // scrollback here. A larger count may only end in another column of the last row than uncapped.
-                    maxRepeat = Math.min(maxRepeat, mColumns + mRows * (mRightMargin - mLeftMargin));
+                    maxRepeat = mColumns + mRows * (mRightMargin - mLeftMargin);
                 }
                 final int numRepeat = Math.min(getArg0(1), maxRepeat);
                 // Zero width characters are not repeated. xterm repeats only if CharWidth(lastchar) > 0.
