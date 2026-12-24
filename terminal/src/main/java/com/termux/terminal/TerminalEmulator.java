@@ -572,7 +572,8 @@ public final class TerminalEmulator {
                         setCursorRowCol(previousRow, mRightMargin - 1);
                     }
                 } else {
-                    setCursorCol(mCursorCol - 1);
+                    // FileXplorer: the cursor may already be in column 0, left of the left margin.
+                    setCursorCol(Math.max(0, mCursorCol - 1));
                 }
                 break;
             case 9: // Horizontal tab (HT, \t) - move to next tab stop, but not past edge of screen
@@ -720,6 +721,9 @@ public final class TerminalEmulator {
                                 int left = Math.min(getArg(1, 1, true) - 1, effectiveRightMargin) + effectiveLeftMargin;
                                 int bottom = Math.min(getArg(2, mRows, true) + 1, effectiveBottomMargin - 1) + effectiveTopMargin;
                                 int right = Math.min(getArg(3, mColumns, true) + 1, effectiveRightMargin - 1) + effectiveLeftMargin;
+                                // FileXplorer: adding the margin in origin mode must not leave the screen.
+                                bottom = Math.min(bottom, effectiveBottomMargin);
+                                right = Math.min(right, effectiveRightMargin);
                                 if (mArgIndex >= 4) {
                                     if (mArgIndex >= mArgs.length) mArgIndex = mArgs.length - 1;
                                     for (int i = 4; i <= mArgIndex; i++) {
@@ -804,7 +808,8 @@ public final class TerminalEmulator {
                             int columnsToDelete = Math.min(getArg0(1), columnsAfterCursor);
                             int columnsToMove = columnsAfterCursor - columnsToDelete;
                             mScreen.blockCopy(mCursorCol + columnsToDelete, 0, columnsToMove, mRows, mCursorCol, 0);
-                            blockClear(mCursorRow + columnsToMove, 0, columnsToDelete, mRows);
+                            // FileXplorer: was mCursorRow, which cleared the wrong columns or threw.
+                            blockClear(mCursorCol + columnsToMove, 0, columnsToDelete, mRows);
                         } else {
                             unknownSequence(b);
                         }
@@ -1904,7 +1909,8 @@ public final class TerminalEmulator {
                 textParameter = mOSCOrDeviceControlArgs.substring(mOSCArgTokenizerIndex + 1);
                 break;
             } else if (b >= '0' && b <= '9') {
-                value = ((value < 0) ? 0 : value * 10) + (b - '0');
+                // FileXplorer: capped, so that a long number cannot wrap around to a valid one.
+                value = Math.min(((value < 0) ? 0 : value * 10) + (b - '0'), MAX_ESCAPE_ARGUMENT);
             } else {
                 unknownSequence(b);
                 return;
@@ -1947,7 +1953,7 @@ public final class TerminalEmulator {
                     } else if (parsingPairStart >= 0) {
                         // We have passed a color index and are now going through color spec.
                     } else if (parsingPairStart < 0 && (b >= '0' && b <= '9')) {
-                        colorIndex = ((colorIndex < 0) ? 0 : colorIndex * 10) + (b - '0');
+                        colorIndex = Math.min(((colorIndex < 0) ? 0 : colorIndex * 10) + (b - '0'), MAX_ESCAPE_ARGUMENT);
                     } else {
                         unknownSequence(b);
                         return;
@@ -2313,7 +2319,8 @@ public final class TerminalEmulator {
 
         final boolean autoWrap = isDecsetInternalBitSet(DECSET_BIT_AUTOWRAP);
         final int displayWidth = WcWidth.width(codePoint);
-        final boolean cursorInLastColumn = mCursorCol == mRightMargin - 1;
+        // FileXplorer: beyond the right margin, a wide character does not fit in the last column of the screen either.
+        final boolean cursorInLastColumn = mCursorCol == mRightMargin - 1 || (displayWidth == 2 && mCursorCol == mColumns - 1);
 
         if (autoWrap) {
             if (cursorInLastColumn && ((mAboutToAutoWrap && displayWidth == 1) || displayWidth == 2)) {

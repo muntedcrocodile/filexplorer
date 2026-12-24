@@ -109,13 +109,19 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
             },
             onExit = { code ->
                 queue.finish()
-                post(Runnable {
-                    if (transport !== newTransport) return@Runnable
-                    while (feed(queue)) { /* drain everything before reporting */ }
-                    transport = null
-                    output = null
-                    exitCode = code
-                    listeners.forEach { it.onExit(code) }
+                post(object : Runnable {
+                    override fun run() {
+                        if (transport !== newTransport) return
+                        // Show everything before reporting, but keep yielding to input and rendering.
+                        if (feed(queue)) {
+                            post(this)
+                            return
+                        }
+                        transport = null
+                        output = null
+                        exitCode = code
+                        listeners.forEach { it.onExit(code) }
+                    }
                 })
             },
         )
@@ -138,7 +144,8 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
         return more && queue.available() > 0
     }
 
-    private val drainBuffer = ByteArray(16 * 1024)
+    /** Small, because the budget is checked between chunks and three bytes can redraw a whole screen. */
+    private val drainBuffer = ByteArray(256)
 
     /**
      * Last resort for a defect in the emulator: an exception here would end the app and with it

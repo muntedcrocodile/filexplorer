@@ -11,6 +11,12 @@ public final class TerminalRow {
 
     private static final float SPARE_CAPACITY_FACTOR = 1.5f;
 
+    /**
+     * FileXplorer: further combining characters in a cell are ignored, with the same limit as current upstream.
+     * Without one, {@link #mSpaceUsed} overflows and every write to the row gets slower.
+     */
+    private static final int MAX_COMBINING_CHARACTERS_PER_COLUMN = 15;
+
     /** The number of columns in this terminal row. */
     private final int mColumns;
     /** The text filling this terminal row. */
@@ -166,12 +172,14 @@ public final class TerminalRow {
             oldCharactersUsedForColumn = mSpaceUsed - oldStartOfColumnIndex;
         }
 
+        if (newIsCombining && combiningCharacters(text, oldStartOfColumnIndex, oldCharactersUsedForColumn) >= MAX_COMBINING_CHARACTERS_PER_COLUMN)
+            return;
+
         // Find how many chars this column will need
         int newCharactersUsedForColumn = Character.charCount(codePoint);
         if (newIsCombining) {
             // Combining characters are added to the contents of the column instead of overwriting them, so that they
             // modify the existing contents.
-            // FIXME: Put a limit of combining characters.
             // FIXME: Unassigned characters also get width=0.
             newCharactersUsedForColumn += oldCharactersUsedForColumn;
         }
@@ -232,6 +240,14 @@ public final class TerminalRow {
                 mSpaceUsed -= nextLen;
             }
         }
+    }
+
+    /** The number of combining characters among the given java chars of one column. */
+    private static int combiningCharacters(char[] text, int start, int length) {
+        int count = 0;
+        for (int i = start; i < start + length; i += Character.isHighSurrogate(text[i]) ? 2 : 1)
+            if (WcWidth.width(text, i) <= 0) count++;
+        return count;
     }
 
     boolean isBlank() {
