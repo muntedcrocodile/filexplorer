@@ -80,8 +80,8 @@ as refined by [ADR-0018](adr/0018-bind-identity-where-available-and-recheck-the-
 
 ## Archives
 
-- Browse and extract ZIP, 7z, TAR, TAR.GZ, and TAR.XZ.
-- Create ZIP and TAR variants, read/write encrypted ZIP, and extract encrypted 7z.
+- Browse and extract ZIP, 7z, TAR, TAR.GZ, TAR.XZ, and TAR.BZ2.
+- Create ZIP, TAR, TAR.GZ, and TAR.XZ (not TAR.BZ2), read/write encrypted ZIP, and extract encrypted 7z.
 - Explicitly account for temporary downloads needed for remote/seek-dependent archive access.
 - Reject archive paths escaping the destination, including escapes through links. Do not create device/socket/FIFO entries; report skipped unsupported entries and enforce configurable expansion/count limits. Nested archives may be opened explicitly without automatic recursive extraction.
 - RAR, multipart archives, direct modification of existing archives, and encrypted 7z creation are outside the agreed v1 scope.
@@ -139,7 +139,3 @@ and encrypted history/transcripts remain outstanding.
 - Grid and thumbnail acceptance covers the per-tab toggle across restart, the 4-column grid at 360 dp, each thumbnail kind including SAF and remote sources during a running transfer, selection gestures, a TalkBack pass, and cache wiping.
 - Terminal acceptance covers real PTY input/output and resize, control keys, password echo behavior, a foreground interactive program, and directory synchronization while work is running; a simulated browser command form does not satisfy these tests.
 - Verify every on-screen extra key against a real terminal program, including Ctrl+C, Ctrl+D, Ctrl+Z, Ctrl+L, Alt combinations, Tab completion, Home/End, arrows, and PageUp/PageDown. Tapping an extra key must preserve terminal focus and keep the software keyboard/session active.
-
-## Next stage
-
-The selected Wrap example now demonstrates direct terminal interaction, the exact extra-key strip, and disabled terminal availability. The final specification is published as repository issue #1 and native Android implementation is in progress. Browser simulation does not satisfy the real PTY/device acceptance criteria; no further layout alternatives are requested.
