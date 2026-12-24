@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package dev.muntedcrocodile.filexplorer.ui
+
+import androidx.compose.foundation.layout.Column
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.unit.sp
+import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.visibleName
+import dev.muntedcrocodile.filexplorer.remote.Remote
+import dev.muntedcrocodile.filexplorer.workspace.rebound
+import dev.muntedcrocodile.filexplorer.workspace.remoteOrigin
+
+@Composable
+internal fun unavailable(location: Location): Boolean {
+    val origin = location.remoteOrigin() ?: return false
+    val profiles by Remote.store.connections.collectAsState()
+    return remember(profiles, origin) { !Remote.store.matches(origin) }
+}
+
+@Composable
+internal fun RebindLocation(location: Location, freshPlan: Boolean = false, onConfirm: (Location) -> Unit) {
+    val origin = location.remoteOrigin() ?: return
+    val profiles by Remote.store.connections.collectAsState()
+    val profile = profiles.firstOrNull { it.id == origin.connectionId }
+    Column {
+        // Locations saved before endpoint identity checks have no fingerprint; they need the
+        // same explicit confirmation as a changed endpoint, never an automatic upgrade.
+        Text(if (origin.fingerprint == null) "Saved before connection checks: confirm the address to use it"
+            else "Remote location unavailable", color = Fx.warn, fontSize = 11.sp)
+        if (profile == null) {
+            Text("The saved connection was removed.", color = Fx.muted, fontSize = 10.sp)
+            return@Column
+        }
+        var confirm by remember(location, profile) { mutableStateOf(false) }
+        BarButton(if (freshPlan) "Rebind for a new plan…" else "Rebind…") { confirm = true }
+        if (confirm) {
+            val next = location.rebound(profile)
+            val account = listOf(profile.domain, profile.username).filter { it.isNotBlank() }.joinToString("\\")
+            AlertDialog(
+                onDismissRequest = { confirm = false },
+                title = { Text("Use this connection?") },
+                text = {
+                    Column {
+                        Text("Previous address\n" + visibleName(location.display))
+                        Text("New address\n" + visibleName(next.display))
+                        Text("Account " + visibleName(account.ifBlank { "(default)" }))
+                        Text("This location will use the connection's current sign-in.")
+                        if (freshPlan) Text("Open a new tab to plan the operation again. This job stays paused.")
+                    }
+                },
+                confirmButton = {
+                    TextButton({
+                        confirm = false
+                        if (Remote.store.matches(checkNotNull(next.remoteOrigin()))) onConfirm(next)
+                        else AppState.show("Connection changed again. Check the new address.")
+                    }) { Text(if (freshPlan) "Open new tab" else "Rebind") }
+                },
+                dismissButton = { TextButton({ confirm = false }) { Text("Cancel") } },
+            )
+        }
+    }
+}

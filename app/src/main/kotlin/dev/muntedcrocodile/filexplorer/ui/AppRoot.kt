@@ -2,11 +2,11 @@
 package dev.muntedcrocodile.filexplorer.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -44,26 +44,36 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
+import dev.muntedcrocodile.filexplorer.workspace.SaveStatus
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
 import kotlinx.coroutines.launch
 
 @Composable
-fun AppRoot() {
+fun AppRoot(onExit: () -> Unit) {
     val ws by Workspace.state.collectAsState()
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val overlay = AppState.overlays.lastOrNull()
     val active = ws.activeTab
 
-    BackHandler(enabled = true) {
-        when {
-            drawer.isOpen -> scope.launch { drawer.close() }
-            AppState.dialog != null -> AppState.dialog = null
-            overlay != null -> AppState.pop()
-            active != null && AppState.selected(active.id).isNotEmpty() -> AppState.clearSelection(active.id)
-            AppState.page != Page.EXPLORE -> AppState.page = Page.EXPLORE
-            active != null && active.back.isNotEmpty() -> Workspace.back(active.id)
-            else -> AppState.show("Use Home to leave FileXplorer")
+    val pickTree = documentPicker()
+    val saveStatus by Workspace.saveStatus.collectAsState()
+    val workspaceNotice by Workspace.notice.collectAsState()
+    if (active == null) {
+        Text("Loading workspace…", color = Fx.muted, modifier = Modifier.safeDrawingPadding().padding(12.dp))
+        return
+    }
+    val selected = listOfNotNull(active.id, ws.split).firstOrNull { AppState.selected(it).isNotEmpty() }
+    BackHandler {
+        when (backAction(drawer.isOpen, AppState.dialog != null, overlay != null, AppState.page,
+            selected != null, active.back.isNotEmpty())) {
+            BackAction.DRAWER -> scope.launch { drawer.close() }
+            BackAction.DIALOG -> AppState.dialog = null
+            BackAction.OVERLAY -> AppState.pop()
+            BackAction.EXPLORE -> AppState.page = Page.EXPLORE
+            BackAction.SELECTION -> selected?.let(AppState::clearSelection)
+            BackAction.HISTORY -> Workspace.back(active.id)
+            BackAction.EXIT -> onExit()
         }
     }
 
@@ -77,7 +87,7 @@ fun AppRoot() {
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     when (AppState.page) {
                         Page.EXPLORE -> Workspace()
-                        Page.TERMINAL -> TerminalPage(active?.id)
+                        Page.TERMINAL -> TerminalPage(active.id)
                         Page.JOBS -> JobsScreen()
                         Page.VIEW -> ViewScreen()
                     }
@@ -89,13 +99,17 @@ fun AppRoot() {
             Box(Modifier.fillMaxSize().background(Fx.bg)) {
                 when (overlay) {
                     is Overlay.Editor -> FeatureScreens.Editor(overlay.location, overlay.tabId) { AppState.pop() }
-                    is Overlay.Search -> SearchScreen(overlay.root, overlay.tabId) { AppState.pop() }
-                    is Overlay.Locations -> LocationsScreen { AppState.pop() }
+                    is Overlay.Search -> SearchScreen(overlay) { AppState.pop() }
+                    is Overlay.Locations -> LocationsScreen(overlay.tabId, pickTree) { AppState.pop() }
                     is Overlay.Connections -> FeatureScreens.Connections { AppState.pop() }
                     is Overlay.Drafts -> FeatureScreens.Drafts { AppState.pop() }
                     is Overlay.About -> AboutScreen { AppState.pop() }
                 }
             }
+        }
+        workspaceNotice?.let { Banner(it, "OK", Workspace::dismissNotice) }
+        if (saveStatus == SaveStatus.FAILED) {
+            Banner("Workspace changes could not be saved", "Retry", Workspace::retrySave)
         }
         DialogHost()
         ConflictHost()
@@ -145,7 +159,7 @@ private fun BottomBar(onTabs: () -> Unit) {
     val waiting = jobs.any { it.question != null }
     val tab = ws.activeTab
     val (shellDir, reason) = tab?.let { Integration.shellDirectory(it.location) } ?: (null to "No tab open")
-    val terminalAvailable = shellDir != null || FeatureScreens.terminalAvailable(tab?.location)
+    val terminalAvailable = shellDir != null || (tab != null && !unavailable(tab.location) && FeatureScreens.terminalAvailable(tab.location))
     Row(Modifier.fillMaxWidth().background(Fx.panel).padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
         NavItem("☰", "Tabs (${ws.tabs.size})", false, true, Modifier.weight(1f), onClick = onTabs)
         NavItem("▤", "Explore", AppState.page == Page.EXPLORE, true, Modifier.weight(1f)) { AppState.page = Page.EXPLORE }
@@ -189,7 +203,7 @@ private fun TabsDrawer(onDone: () -> Unit) {
         Row(Modifier.padding(horizontal = 10.dp)) {
             if (ws.split == null) BarButton("Split view") { Workspace.openSplit(); onDone() }
             else BarButton("Single pane") { Workspace.setSplit(null); onDone() }
-            BarButton("Locations…") { AppState.push(Overlay.Locations); onDone() }
+            BarButton("Locations…") { ws.active?.let { AppState.push(Overlay.Locations(it)) }; onDone() }
         }
         Text("Tap to switch · hold to show beside the active tab", color = Fx.muted, fontSize = 9.sp, modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
         LazyColumn(Modifier.weight(1f)) {
@@ -205,6 +219,7 @@ private fun TabsDrawer(onDone: () -> Unit) {
                         Text("${i + 1}. ${t.location.name}" + if (isActive) "  ●" else if (isSplit) "  ◐" else "",
                             color = if (isActive) Fx.accent else Fx.fg, fontSize = 12.sp, fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal)
                         Text(t.location.display, color = Fx.muted, fontSize = 9.sp, maxLines = 2)
+                        if (unavailable(t.location)) Text("Unavailable", color = Fx.warn, fontSize = 10.sp)
                         if (term != null) Text(term, color = Fx.muted, fontSize = 9.sp)
                     }
                     Box(Modifier.size(32.dp).clickable { Workspace.closeTab(t.id) }.semantics { contentDescription = "Close tab ${t.location.name}" },

@@ -7,13 +7,24 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.remote.Remote
+import dev.muntedcrocodile.filexplorer.terminal.ShellSession
+import dev.muntedcrocodile.filexplorer.terminal.SshSessions
 import dev.muntedcrocodile.filexplorer.terminal.TerminalPane
 import dev.muntedcrocodile.filexplorer.terminal.TerminalRegistry
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
+import dev.muntedcrocodile.filexplorer.workspace.remoteOrigin
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
 
 /** Entry points into feature packages (editor, remote, terminal). */
 object FeatureScreens {
@@ -35,11 +46,16 @@ object FeatureScreens {
         onOpen = { loc -> onClose(); AppState.push(Overlay.Editor(loc)) }, onClose = onClose)
 
     @Composable
-    fun GlobalHosts() { dev.muntedcrocodile.filexplorer.remote.RemotePromptHost(); ConsentHost() }
+    fun GlobalHosts() {
+        dev.muntedcrocodile.filexplorer.remote.RemotePromptHost()
+        ConsentHost()
+        dev.muntedcrocodile.filexplorer.archive.ArchiveJobPasswordHost()
+    }
 
     /** Remote (SSH) terminals; local ones are handled by [Integration.shellDirectory]. */
     fun terminalAvailable(location: Location?): Boolean =
-        location is Location.Remote && dev.muntedcrocodile.filexplorer.remote.Remote.shellAvailability(location.connectionId) != false
+        location is Location.Remote && Remote.store.matches(location) &&
+            Remote.shellAvailability(location.connectionId) != false
 
     /** One-line shell status for the tabs drawer. */
     fun terminalState(tabId: String): String? {
@@ -49,12 +65,16 @@ object FeatureScreens {
 
     @Composable
     fun Terminal(tabId: String, location: Location) {
+        if (unavailable(location)) {
+            RebindLocation(location) { Workspace.rebind(tabId, location, it); AppState.page = Page.EXPLORE }
+            return
+        }
         if (location is Location.Remote && terminalAvailable(location)) {
             dev.muntedcrocodile.filexplorer.terminal.SshTerminalPane(tabId, location, Modifier.fillMaxSize())
             return
         }
         val (dir, reason) = if (location is Location.Remote)
-            null to (dev.muntedcrocodile.filexplorer.remote.Remote.shellUnavailableReason(location.connectionId) ?: "No terminal for this connection")
+            null to (Remote.shellUnavailableReason(location.connectionId) ?: "No terminal for this connection")
             else Integration.shellDirectory(location)
         if (dir == null) {
             // Never show another location's interpreter here; a shell started earlier keeps running.
@@ -66,22 +86,75 @@ object FeatureScreens {
             }
             return
         }
-        TerminalPane(tabId, dir, onCwdChanged = { cwd ->
-            // While an explorer request is pending the shell has not reached it yet; don't snap back.
-            if (TerminalRegistry.get(tabId)?.pendingCd?.value == null) {
-                val current = Workspace.state.value.tab(tabId)?.location
-                if (current !is Location.Local || current.path != cwd) Workspace.navigate(tabId, Location.Local(cwd), fromShell = true)
-            }
-        }, modifier = Modifier.fillMaxSize())
+        TerminalPane(tabId, dir, onCwdChanged = {}, modifier = Modifier.fillMaxSize())
+        SideEffect { TerminalRegistry.get(tabId)?.let { observe(it, tabId) } }
     }
 
-    /** Explorer navigation and tab lifecycle drive the tab's shell. */
-    fun wireTerminal() {
-        val main = android.os.Handler(android.os.Looper.getMainLooper())
-        Workspace.navigationListeners += { tabId, location ->
-            if (location is Location.Local) main.post { TerminalRegistry.get(tabId)?.requestCd(location.path) }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val observers = mutableMapOf<String, Pair<ShellSession, Job>>()
+
+    private fun observe(session: ShellSession, id: String) {
+        if (observers[id]?.first === session) return
+        observers.remove(id)?.second?.cancel()
+        val job = scope.launch {
+            combine(session.cwd, session.pendingCd, session.syncAvailable) { _, _, _ -> Unit }.collect {
+                if (TerminalRegistry.get(id) === session) report(id, session)
+            }
         }
-        Workspace.closeListeners += { tabId -> main.post { TerminalRegistry.close(tabId); dev.muntedcrocodile.filexplorer.terminal.SshSessions.close(tabId) } }
+        observers[id] = session to job
+    }
+
+    // Re-read the latest snapshot on Main. A queued emission may predate another request.
+    private fun report(id: String, session: ShellSession) {
+        val waiting = session.pendingCd.value != null
+        val connected = session.syncAvailable.value && session.exitCode.value == null
+        Workspace.shellReport(id, waiting, session.cwd.value, connected)
+    }
+
+    fun wireTerminal() {
+        // Start on the next Main dispatch, after feature registration. SSH sessions
+        // outlive their pane and are keyed by tab, even after a tab changes folders.
+        scope.launch {
+            var previous = Remote.store.connections.value.associate { it.id to it.fingerprint }
+            Remote.store.connections.collect { profiles ->
+                val current = profiles.associate { it.id to it.fingerprint }
+                if (current != previous) {
+                    for (tab in Workspace.state.value.tabs) {
+                        val ssh = SshSessions.get(tab.id)
+                        if (ssh != null && previous[ssh.connectionId] != current[ssh.connectionId]) SshSessions.close(tab.id)
+                        val origin = tab.location.remoteOrigin() ?: continue
+                        if (previous[origin.connectionId] != current[origin.connectionId]) {
+                            AppState.clearSelection(tab.id)
+                            Integration.cancelAdmission(tab.id)
+                            Workspace.refresh(tab.id)
+                        }
+                    }
+                    previous = current
+                }
+            }
+        }
+
+        Workspace.requestShell = { id, path ->
+            val session = TerminalRegistry.get(id)
+            if (session == null || session.exitCode.value != null || !session.syncAvailable.value) false
+            else {
+                observe(session, id)
+                session.requestCd(path)
+                // An immediate rejection or an already-confirmed cwd may emit nothing.
+                report(id, session)
+                true
+            }
+        }
+        Workspace.onRejected = { AppState.show("Shell did not confirm the directory change") }
+        Workspace.onNavigate = { Integration.cancelAdmission(it); AppState.clearSelection(it) }
+        Workspace.closeListeners += { id ->
+            observers.remove(id)?.second?.cancel()
+            Integration.cancelAdmission(id)
+            AppState.closed(id)
+            TerminalRegistry.close(id)
+            SshSessions.close(id)
+            dev.muntedcrocodile.filexplorer.archive.ArchivePasswords.closeTab(id)
+        }
     }
 
     @Composable

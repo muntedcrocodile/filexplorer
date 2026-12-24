@@ -10,6 +10,8 @@ import dev.muntedcrocodile.filexplorer.ui.AppRoot
 import dev.muntedcrocodile.filexplorer.ui.AppState
 import dev.muntedcrocodile.filexplorer.ui.FxTheme
 import dev.muntedcrocodile.filexplorer.ui.Page
+import dev.muntedcrocodile.filexplorer.ui.restoreRoute
+import dev.muntedcrocodile.filexplorer.ui.saveRoute
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
 
 class MainActivity : ComponentActivity() {
@@ -17,8 +19,18 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         Workspace.load(this)
-        handle(intent)
-        setContent { FxTheme { AppRoot() } }
+        savedInstanceState?.getString("route")?.let { restoreRoute(it) } ?: handle(intent)
+        setContent { FxTheme { AppRoot(onExit = ::finish) } }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("route", saveRoute(AppState.page, AppState.overlays.lastOrNull(), AppState.dialog))
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onDestroy() {
+        if (isFinishing) dev.muntedcrocodile.filexplorer.ui.Integration.close()
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -29,7 +41,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         // Access may have changed in Settings while we were away.
-        Workspace.state.value.activeTab?.let { Workspace.refresh(it.id) }
+        Workspace.refreshShowing(null)
     }
 
     private fun handle(intent: Intent?) {

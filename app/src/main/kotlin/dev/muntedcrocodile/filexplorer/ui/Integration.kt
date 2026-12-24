@@ -2,15 +2,54 @@
 package dev.muntedcrocodile.filexplorer.ui
 
 import android.content.Context
-import android.content.Intent
 import android.webkit.MimeTypeMap
-import androidx.core.content.FileProvider
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.remote.withRemoteCancellation
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
+import dev.muntedcrocodile.filexplorer.workspace.WorkspaceStore
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.launch
-import java.io.File
+
+// Encrypted members, and links or nested archives that may lead to one, can need a password
+// the tab does not hold (none yet, or it expired). Plain members open without the extra read.
+internal fun mayNeedPassword(entry: Entry): Boolean {
+    val location = entry.location as? Location.Archive ?: return false
+    return "encrypted" in entry.synthetic || "hardlink" in entry.synthetic || entry.linkTarget != null ||
+        location.container is Location.Archive
+}
+
+/** What a member read may do once its pre-read returns. */
+internal sealed interface PasswordGate {
+    data object Run : PasswordGate
+    /** The tab navigated or closed during the read: nothing opens and nothing is asked. */
+    data object Stale : PasswordGate
+    class Ask(val needed: dev.muntedcrocodile.filexplorer.archive.PasswordNeeded) : PasswordGate
+}
+
+/** Pre-reads the [entries] that may need a password with [read], then re-checks [ticket]. */
+internal suspend fun passwordGate(
+    store: WorkspaceStore, ticket: WorkspaceStore.Ticket, entries: List<Entry>, read: suspend (Entry) -> Throwable?,
+): PasswordGate {
+    var needed: dev.muntedcrocodile.filexplorer.archive.PasswordNeeded? = null
+    for (entry in entries) {
+        if (!mayNeedPassword(entry)) continue
+        needed = read(entry)?.let { dev.muntedcrocodile.filexplorer.archive.ArchiveErrors.passwordNeeded(it) } ?: continue
+        break
+    }
+    if (!store.current(ticket)) return PasswordGate.Stale
+    return needed?.let { PasswordGate.Ask(it) } ?: PasswordGate.Run
+}
+
+/** The password prompt stores a password only for a tab that exists and, for a member read,
+ * is still on the navigation the read began in. */
+internal fun mayStorePassword(store: WorkspaceStore, req: DialogRequest.ArchivePassword): Boolean =
+    req.ticket?.let { store.current(it) } ?: (store.state.value.tab(req.tabId) != null)
+
+internal suspend fun <T> fileIo(block: suspend () -> T): T =
+    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { withRemoteCancellation(block) }
 
 /** Glue between the explorer and the feature packages (editor, archives, remote, terminal). */
 object Integration {
@@ -28,40 +67,107 @@ object Integration {
     fun open(context: Context, tabId: String, entry: Entry) {
         val mime = entry.mimeType ?: mimeOf(entry.name)
         when {
-            looksLikeArchive(entry) -> openArchive(context, tabId, entry)
+            looksLikeArchive(entry) -> openArchive(tabId, entry)
             isMedia(mime) -> openExternally(context, entry, tabId)
-            else -> AppState.push(Overlay.Editor(entry.location, tabId))
+            else -> edit(tabId, entry)
         }
     }
 
-    /** Browses an archive as a folder; non-local archives need an explicit, consented local copy first. */
-    fun openArchive(context: Context, tabId: String, entry: Entry) {
-        val root = dev.muntedcrocodile.filexplorer.archive.archiveRootOf(entry.location)
+    /** Opens [entry] in the editor, first asking for an archive password its content needs. */
+    fun edit(tabId: String, entry: Entry) {
+        val open: suspend () -> Unit = { AppState.push(Overlay.Editor(entry.location, tabId)) }
+        if (mayNeedPassword(entry)) withPassword(tabId, listOf(entry), Workspace.ticket(tabId), open)
+        else AppState.push(Overlay.Editor(entry.location, tabId))
+    }
+
+    /**
+     * Runs [action] once [entries] can be read in the tab's scope. When one needs a password the
+     * prompt opens instead; submitting retries under the same [ticket] (a wrong password asks
+     * again), and Cancel leaves everything as it was. A tab that navigated or closed gets nothing.
+     */
+    private fun withPassword(tabId: String, entries: List<Entry>, ticket: WorkspaceStore.Ticket?, action: suspend () -> Unit) {
+        if (ticket == null) return
         scope.launch {
-            // In the tab's scope, so the consented copy is the one the tab's listing resolves.
-            val request = inTab(tabId) {
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    runCatching { dev.muntedcrocodile.filexplorer.archive.ArchiveStaging.needed(root) }.getOrNull()
+            val gate = passwordGate(Workspace, ticket, entries) { entry ->
+                inTab(tabId) {
+                    fileIo { runCatching { FileSystems.of(entry.location).openInput(entry.location, 0).use { it.read() } }.exceptionOrNull() }
                 }
             }
-            if (request != null) AppState.dialog = DialogRequest.ArchiveCopy(request, tabId, root)
-            else Workspace.navigate(tabId, root)
+            when (gate) {
+                PasswordGate.Stale -> {}
+                PasswordGate.Run -> action()
+                is PasswordGate.Ask -> if (AppState.dialog == null) {
+                    AppState.dialog = DialogRequest.ArchivePassword(gate.needed.container, gate.needed.wrongPassword, tabId, ticket) {
+                        withPassword(tabId, entries, ticket, action)
+                    }
+                } else AppState.show(gate.needed.container.name + " needs its password")
+            }
+        }
+    }
+
+    private val admissions = mutableMapOf<String, Job>()
+
+    fun cancelAdmission(tabId: String) {
+        admissions.remove(tabId)?.cancel()
+        when (val d = AppState.dialog) {
+            is DialogRequest.ArchiveCopy -> if (d.tabId == tabId) AppState.dialog = null
+            is DialogRequest.ArchivePassword -> if (d.tabId == tabId && d.retry != null) AppState.dialog = null
+            else -> {}
+        }
+    }
+
+    fun close() {
+        scope.coroutineContext.cancelChildren()
+        admissions.clear()
+        Consent.dismissAll()
+    }
+
+    /** Browses an archive only while its initiating tab and navigation are current. */
+    fun openArchive(tabId: String, entry: Entry) {
+        val ticket = Workspace.ticket(tabId) ?: return
+        val root = dev.muntedcrocodile.filexplorer.archive.archiveRootOf(entry.location)
+        cancelAdmission(tabId)
+        admissions[tabId] = scope.launch {
+            try {
+                // In the tab's scope, so the consented copy is the one the tab's listing resolves.
+                val probe = inTab(tabId) {
+                    fileIo { runCatching { dev.muntedcrocodile.filexplorer.archive.ArchiveStaging.needed(root) } }
+                }
+                if (!Workspace.current(ticket) || AppState.dialog != null || AppState.overlays.isNotEmpty() ||
+                    AppState.page != Page.EXPLORE) return@launch
+                val ws = Workspace.state.value
+                if (tabId != ws.active && tabId != ws.split) return@launch
+                val request = probe.getOrElse {
+                    AppState.show(it.message ?: "Could not check archive")
+                    return@launch
+                }
+                if (request != null) AppState.dialog = DialogRequest.ArchiveCopy(request, tabId, root, ticket)
+                else Workspace.navigate(tabId, root)
+            } finally {
+                if (admissions[tabId] === coroutineContext[Job]) admissions.remove(tabId)
+            }
         }
     }
 
     /** Opens a file in another app via a temporary URI grant; remote/archive files are staged first (with consent when large). */
     fun openExternally(context: Context, entry: Entry, tabId: String?) {
-        scope.launch {
-            report(inTab(tabId) {
-                dev.muntedcrocodile.filexplorer.editor.Opener.openExternally(context, entry.location, entry.mimeType ?: mimeOf(entry.name), consent)
+        val app = context.applicationContext
+        val open: suspend () -> Unit = {
+            report(withRemoteCancellation {
+                inTab(tabId) { dev.muntedcrocodile.filexplorer.editor.Opener.openExternally(app, entry.location, entry.mimeType ?: mimeOf(entry.name), consent) }
             })
         }
+        if (tabId != null && mayNeedPassword(entry)) withPassword(tabId, listOf(entry), Workspace.ticket(tabId), open)
+        else scope.launch { open() }
     }
 
     fun share(context: Context, entries: List<Entry>, tabId: String?) {
-        scope.launch {
-            report(inTab(tabId) { dev.muntedcrocodile.filexplorer.editor.Opener.share(context, entries.map { it.location }, consent) })
+        val app = context.applicationContext
+        val send: suspend () -> Unit = {
+            report(withRemoteCancellation { inTab(tabId) { dev.muntedcrocodile.filexplorer.editor.Opener.share(app, entries.map { it.location }, consent) } })
         }
+        if (tabId != null && entries.any(::mayNeedPassword)) withPassword(tabId, entries, Workspace.ticket(tabId), send)
+        else scope.launch { send() }
     }
 
     /** Archive members use the passwords and staged copies of the tab they were opened from. */

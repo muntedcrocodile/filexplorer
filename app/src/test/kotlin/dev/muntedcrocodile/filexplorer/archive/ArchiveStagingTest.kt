@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.archive
 
+import dev.muntedcrocodile.filexplorer.fs.FileSystem
+import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import kotlinx.coroutines.Dispatchers
@@ -90,5 +92,83 @@ class ArchiveStagingTest {
         val error = runCatching { ExtractJob.run(spec, FakeJobContext()) }.exceptionOrNull()!!
         assertEquals(second, ArchiveErrors.stagingNeeded(error)?.container)
         assertEquals(0L, ArchiveStaging.usedBytes())
+    }
+
+    /** Like SFTP or SMB: no inode, device or strong validator, so copies belong to their owner. */
+    private fun weakRemote(file: java.nio.file.Path): Location.Remote {
+        val remote = Location.Remote(java.util.UUID.randomUUID().toString(), file.toString())
+        FileSystems.register(object : FileSystem by FakeProviderFileSystem {
+            override fun handles(location: Location) = location == remote
+            override fun stat(location: Location) = FakeProviderFileSystem.stat(location).copy(inode = null, device = null)
+        })
+        return remote
+    }
+
+    private fun outerZip(root: java.nio.file.Path): java.nio.file.Path {
+        val nested = root.resolve("inner.tar")
+        TarFixtures.write(nested) { it.file("note.txt", "inner".toByteArray()) }
+        val zip = root.resolve("outer.zip")
+        java.util.zip.ZipOutputStream(Files.newOutputStream(zip)).use {
+            it.putNextEntry(java.util.zip.ZipEntry("inner.tar"))
+            it.write(Files.readAllBytes(nested))
+            it.closeEntry()
+        }
+        return zip
+    }
+
+    @Test fun nestedArchiveOnWeakStorageExtractsWithEachApprovedCopy() = runBlocking {
+        val root = TestEnv.init()
+        val outer = weakRemote(outerZip(root))
+        val inner = Location.Archive(outer, "inner.tar")
+        val archive = Location.Archive(inner, "")
+        // The extract dialog approves and makes the outer copy in the tab, then names the inner one.
+        val (outerCopy, innerCopy) = ArchivePasswords.withTab("extract-tab") {
+            val first = ArchiveStaging.needed(archive)!!
+            assertEquals(outer, first.container)
+            ArchiveStaging.stage(first)
+            val second = ArchiveStaging.needed(archive)!!
+            assertEquals(inner, second.container)
+            first to second
+        }
+        val staged = ArchiveStaging.usedBytes()
+
+        // One consent cannot cover the chain: the job pauses for approval without copying.
+        val single = ExtractJob.spec(archive, null, root.loc(), "single", null, copyRequest = innerCopy)
+        val paused = runCatching { ExtractJob.run(single, FakeJobContext(id = "single-consent")) }.exceptionOrNull()!!
+        assertTrue(generateSequence(paused) { it.cause }.any { it is dev.muntedcrocodile.filexplorer.jobs.ConfirmableCheckpoint })
+        assertEquals(outer, ArchiveErrors.stagingNeeded(paused)?.container)
+        assertEquals(staged, ArchiveStaging.usedBytes())
+
+        val spec = ExtractJob.spec(archive, null, root.loc(), "out", null, copyRequest = innerCopy, copyRequests = listOf(outerCopy))
+        val ctx = FakeJobContext(id = "chain-consent")
+        ExtractJob.run(spec, ctx)
+        assertEquals("inner", Files.readString(root.resolve("out/note.txt")))
+        val used = ctx.state.getJSONObject("copiesUsed")
+        assertTrue(used.has(outer.toJson().toString()) && used.has(inner.toJson().toString()))
+        ArchiveStaging.clear()
+        ArchivePasswords.closeTab("extract-tab")
+    }
+
+    @Test fun singleConsentRecordFromBeforeNestedConsentsStillResumes() = runBlocking {
+        val root = TestEnv.init()
+        val remote = weakRemote(root.resolve("outer.zip").also {
+            java.util.zip.ZipOutputStream(Files.newOutputStream(it)).use { zip ->
+                zip.putNextEntry(java.util.zip.ZipEntry("note.txt"))
+                zip.write("weak".toByteArray())
+                zip.closeEntry()
+            }
+        })
+        val spec = ExtractJob.spec(remote, null, root.loc(), "out", null, copyRequest = ArchiveStaging.needed(remote))
+        assertFalse(spec.has("copyConsents"))
+        val state = org.json.JSONObject()
+        ExtractJob.run(spec, FakeJobContext(id = "legacy-job", state = state))
+        assertEquals("weak", Files.readString(root.resolve("out/note.txt")))
+        // Rewrite the state as a record saved before per-container use tracking.
+        val used = state.remove("copiesUsed") as org.json.JSONObject
+        state.put("copyUsed", used.getString(remote.toJson().toString()))
+        val resumed = FakeJobContext(id = "legacy-job", recovered = true, state = state)
+        ExtractJob.run(spec, resumed)
+        assertEquals(1, resumed.results.size)
+        ArchiveStaging.clear()
     }
 }

@@ -8,22 +8,22 @@ import dev.muntedcrocodile.filexplorer.archive.ArchivePasswords
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Listing
 import dev.muntedcrocodile.filexplorer.fs.Location
+import java.io.File
+import java.util.UUID
+import dev.muntedcrocodile.filexplorer.remote.Remote
+import dev.muntedcrocodile.filexplorer.remote.withRemoteCancellation
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
-import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 
 data class Tab(
     val id: String = UUID.randomUUID().toString(),
@@ -37,10 +37,11 @@ data class Tab(
         .put("overrides", overrides.toJson())
 
     companion object {
-        fun fromJson(o: JSONObject) = Tab(
+        /** [dropped] is called for each history entry or override set that cannot be read. */
+        fun fromJson(o: JSONObject, dropped: () -> Unit = {}) = Tab(
             id = o.getString("id"), location = Location.fromJson(o.getJSONObject("location")),
-            back = o.optJSONArray("back").locations(), forward = o.optJSONArray("forward").locations(),
-            overrides = ViewOverrides.fromJson(o.optJSONObject("overrides")),
+            back = o.optJSONArray("back").locations(dropped), forward = o.optJSONArray("forward").locations(dropped),
+            overrides = runCatching { ViewOverrides.fromJson(o.optJSONObject("overrides")) }.getOrElse { dropped(); ViewOverrides() },
         )
     }
 }
@@ -71,113 +72,300 @@ data class DirState(
     val note: String? = null,
     val error: FsException? = null,
     val loadedAt: Long = 0,
+    /** Stable for a loading copy, unique for every newly published listing. */
+    val contentId: Any = Any(),
 )
 
-private fun JSONArray?.locations(): List<Location> =
-    if (this == null) emptyList() else (0 until length()).mapNotNull { runCatching { Location.fromJson(getJSONObject(it)) }.getOrNull() }
+/** Copies of unreadable workspace files kept beside it. */
+private const val KEEP_ASIDE = 3
+
+private fun JSONArray?.locations(dropped: () -> Unit): List<Location> =
+    if (this == null) emptyList() else (0 until length()).mapNotNull {
+        runCatching { Location.fromJson(getJSONObject(it)) }.onFailure { dropped() }.getOrNull()
+    }
 
 /**
  * Process-wide workspace: tabs with their own location/history/view overrides, bookmarks,
  * global view defaults and named presets. Persisted to filesDir/workspace.json.
  */
-object Workspace {
-    private const val TAG = "FXWorkspace"
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+object Workspace : WorkspaceStore()
+
+open class WorkspaceStore internal constructor(
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val homePath: () -> String = { Environment.getExternalStorageDirectory().absolutePath },
+    private val list: (String, Location) -> Listing = { _, location ->
+        location.remoteOrigin()?.let {
+            if (!Remote.store.matches(it)) throw FsException(dev.muntedcrocodile.filexplorer.fs.FsError.INVALID,
+                "Remote location unavailable. Check the connection and rebind.")
+        }
+        FileSystems.of(location).list(location)
+    },
+) {
     private val _state = MutableStateFlow(WorkspaceState())
-    val state: StateFlow<WorkspaceState> = _state.asStateFlow()
+    val state = _state.asStateFlow()
     private val _dirs = MutableStateFlow<Map<String, DirState>>(emptyMap())
-    val dirs: StateFlow<Map<String, DirState>> = _dirs.asStateFlow()
-    private val loads = ConcurrentHashMap<String, Job>()
+    val dirs = _dirs.asStateFlow()
+    private val loads = mutableMapOf<String, Job>()
+    private var started = false
     private var file: File? = null
-    private var saveJob: Job? = null
+    private val writer = WorkspaceWriter(scope) { writeWorkspace(checkNotNull(file), it) }
+    val saveStatus = writer.status
 
-    /** Listeners told about explorer-originated navigation (used for terminal sync). */
-    val navigationListeners = mutableListOf<(tabId: String, location: Location) -> Unit>()
+    val home: Location get() = Location.Local(homePath())
 
-    val home: Location get() = Location.Local(Environment.getExternalStorageDirectory().absolutePath)
+    private val _notice = MutableStateFlow<String?>(null)
+    /** A problem with the saved workspace that the user must hear about once. */
+    val notice = _notice.asStateFlow()
+    fun dismissNotice() { _notice.value = null }
 
     @Synchronized
     fun load(context: Context) {
-        if (file != null) return
-        val f = File(context.filesDir, "workspace.json")
-        file = f
-        val loaded = runCatching { if (f.exists()) parse(JSONObject(f.readText())) else null }
-            .onFailure { Log.w(TAG, "Workspace state unreadable; starting fresh") }.getOrNull()
-        _state.value = loaded?.takeIf { it.tabs.isNotEmpty() } ?: run {
+        if (started) return
+        started = true
+        val app = context.applicationContext
+        scope.launch { loadFile(File(app.filesDir, "workspace.json")) }
+    }
+
+    /**
+     * Never replaces a saved workspace it could not fully read: entries that fail to parse are
+     * dropped from the session, and the original file is first kept beside it (unreadable-<time>).
+     * If the file cannot be kept, nothing is saved this session.
+     */
+    internal fun loadFile(f: File) {
+        val exists = f.exists()
+        var dropped = 0
+        val loaded = if (!exists) null else try {
+            parse(JSONObject(f.readText())) { dropped++ }
+        } catch (e: Exception) {
+            Log.w("FXWorkspace", "Workspace state unreadable")
+            dropped = -1
+            null
+        }
+        var writable = true
+        if (dropped != 0) {
+            val aside = File(f.parentFile, "${f.name}.unreadable-${System.currentTimeMillis()}")
+            // An unreadable file moves aside; a partly read one is copied so the session can save.
+            val kept = runCatching { keepAside(f, aside, move = dropped < 0) }.isSuccess
+            writable = kept
+            _notice.value = when {
+                !kept -> "The saved workspace could not be read and could not be kept aside. Changes are not saved this session."
+                dropped < 0 -> "The saved workspace could not be read. It was kept as ${aside.name}; starting with a new workspace."
+                else -> "$dropped saved workspace entr${if (dropped == 1) "y" else "ies"} could not be read and were left out. The original was kept as ${aside.name}."
+            }
+        }
+        val initial = loaded?.takeIf { it.tabs.isNotEmpty() } ?: run {
             val t = Tab(location = home)
             (loaded ?: WorkspaceState()).copy(tabs = listOf(t), active = t.id)
         }
-        state.value.tabs.forEach { refresh(it.id) }
-    }
-
-    private fun parse(o: JSONObject): WorkspaceState {
-        val tabs = o.optJSONArray("tabs")?.let { a -> (0 until a.length()).mapNotNull { runCatching { Tab.fromJson(a.getJSONObject(it)) }.getOrNull() } } ?: emptyList()
-        val bookmarks = o.optJSONArray("bookmarks")?.let { a ->
-            (0 until a.length()).mapNotNull { i -> runCatching { a.getJSONObject(i).let { Bookmark(it.getString("name"), Location.fromJson(it.getJSONObject("location"))) } }.getOrNull() }
-        } ?: emptyList()
-        val presets = o.optJSONObject("presets")?.let { p -> p.keys().asSequence().associateWith { ViewSettings.fromJson(p.getJSONObject(it)) } } ?: emptyMap()
-        return WorkspaceState(
-            tabs = tabs, active = o.optString("active").takeIf { id -> tabs.any { it.id == id } } ?: tabs.firstOrNull()?.id,
-            split = o.optString("split").takeIf { id -> tabs.any { it.id == id } },
-            bookmarks = bookmarks, defaults = ViewSettings.fromJson(o.optJSONObject("defaults")), presets = presets,
-        )
-    }
-
-    private fun persist() {
-        val f = file ?: return
-        saveJob?.cancel()
-        saveJob = scope.launch {
-            delay(300)
-            val s = state.value
-            val o = JSONObject().put("tabs", JSONArray(s.tabs.map { it.toJson() })).put("active", s.active ?: "")
-                .put("split", s.split ?: "").put("defaults", s.defaults.toJson())
-                .put("bookmarks", JSONArray(s.bookmarks.map { JSONObject().put("name", it.name).put("location", it.location.toJson()) }))
-                .put("presets", JSONObject().also { p -> s.presets.forEach { (k, v) -> p.put(k, v.toJson()) } })
-            val tmp = File(f.parentFile, f.name + ".tmp")
-            tmp.writeText(o.toString())
-            tmp.renameTo(f)
+        synchronized(this) {
+            mutate { initial }
+            if (writable) {
+                file = f
+                if (!f.exists()) writer.save(initial)
+            }
         }
     }
 
-    private fun mutate(block: (WorkspaceState) -> WorkspaceState) { _state.update(block); persist() }
+    /** Makes [aside] durable before any save can replace [f], then keeps only the newest copies. */
+    private fun keepAside(f: File, aside: File, move: Boolean) {
+        val dir = requireNotNull(f.parentFile)
+        if (move) check(f.renameTo(aside)) else {
+            val tmp = File(dir, aside.name + ".tmp")
+            try {
+                f.inputStream().use { input -> tmp.outputStream().use { input.copyTo(it); it.fd.sync() } }
+                java.nio.file.Files.move(tmp.toPath(), aside.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+            } finally { tmp.delete() }
+        }
+        // As for saves: a platform that cannot fsync a directory still has the renamed copy.
+        runCatching {
+            java.nio.channels.FileChannel.open(dir.toPath(), java.nio.file.StandardOpenOption.READ).use { it.force(true) }
+        }
+        val prefix = f.name + ".unreadable-"
+        runCatching {
+            // The copy just made always stays, whatever the clock said for earlier ones.
+            dir.listFiles { _, name -> name != aside.name && name.startsWith(prefix) && name.removePrefix(prefix).toLongOrNull() != null }
+                .orEmpty().sortedByDescending { it.name.removePrefix(prefix).toLong() }.drop(KEEP_ASIDE - 1).forEach { it.delete() }
+        }
+    }
+
+    /** Parses each entry on its own; [dropped] is called for every entry that cannot be read. */
+    private fun parse(o: JSONObject, dropped: () -> Unit): WorkspaceState {
+        fun <T> each(block: () -> T): T? = runCatching(block).onFailure { dropped() }.getOrNull()
+        val tabs = o.optJSONArray("tabs")?.let { a -> (0 until a.length()).mapNotNull { each { Tab.fromJson(a.getJSONObject(it), dropped) } } } ?: emptyList()
+        val bookmarks = o.optJSONArray("bookmarks")?.let { a ->
+            (0 until a.length()).mapNotNull { i -> each { a.getJSONObject(i).let { Bookmark(it.getString("name"), Location.fromJson(it.getJSONObject("location"))) } } }
+        } ?: emptyList()
+        val presets = o.optJSONObject("presets")?.let { p ->
+            p.keys().asSequence().toList().mapNotNull { k -> each { k to ViewSettings.fromJson(p.getJSONObject(k)) } }.toMap()
+        } ?: emptyMap()
+        return WorkspaceState(
+            tabs = tabs, active = o.optString("active").takeIf { id -> tabs.any { it.id == id } } ?: tabs.firstOrNull()?.id,
+            split = o.optString("split").takeIf { id -> tabs.any { it.id == id } },
+            bookmarks = bookmarks, defaults = each { ViewSettings.fromJson(o.optJSONObject("defaults")) } ?: ViewSettings(),
+            presets = presets,
+        )
+    }
+
+    @Synchronized
+    fun retrySave() { if (file != null) writer.save(state.value) }
+
+    @Synchronized
+    private fun mutate(block: (WorkspaceState) -> WorkspaceState) {
+        val old = state.value
+        val next = block(old)
+        if (next == old) return
+        _state.value = next
+        retrySave()
+        // Only visible tabs own listings. A hidden tab reloads when it reappears.
+        val visible = setOfNotNull(next.active, next.split)
+        for (id in dirs.value.keys - visible) {
+            tickets.remove(id)
+            loads.remove(id)?.cancel()
+            _dirs.value = dirs.value - id
+        }
+        for (id in visible) {
+            if (dirs.value[id]?.location != next.tab(id)?.location) refresh(id)
+        }
+    }
 
     private fun updateTab(id: String, block: (Tab) -> Tab) = mutate { s -> s.copy(tabs = s.tabs.map { if (it.id == id) block(it) else it }) }
 
     // --- navigation ----------------------------------------------------------
 
-    /** Explorer navigation: records history and notifies listeners (terminal sync). */
-    fun navigate(tabId: String, location: Location, fromShell: Boolean = false) {
-        val tab = state.value.tab(tabId) ?: return
-        if (tab.location == location) { refresh(tabId); return }
-        updateTab(tabId) { it.copy(location = location, back = (it.back + it.location).takeLast(50), forward = emptyList()) }
-        refresh(tabId)
-        if (!fromShell) navigationListeners.forEach { it(tabId, location) }
+    /** Probes (including archive admission) must still belong to the same navigation. */
+    class Ticket internal constructor(val tabId: String, val origin: Location)
+    private val tickets = mutableMapOf<String, Ticket>()
+    private val lastCwd = mutableMapOf<String, String?>()
+    private val pending = mutableMapOf<String, Tab>()
+    private val _pendingTargets = MutableStateFlow<Map<String, Location>>(emptyMap())
+    /** Per tab, the location a navigation is waiting on the shell to confirm. */
+    val pendingTargets = _pendingTargets.asStateFlow()
+    private fun publishPending() { _pendingTargets.value = pending.mapValues { it.value.location } }
+    class Reveal(val directory: Location, val target: Location)
+    private val _reveals = MutableStateFlow<Map<String, Reveal>>(emptyMap())
+    val reveals = _reveals.asStateFlow()
+    private val targets = mutableMapOf<String, Location>()
+    internal var requestShell: (String, String) -> Boolean = { _, _ -> false }
+    internal var onNavigate: (String) -> Unit = {}
+    internal var onRejected: (String) -> Unit = {}
+
+    @Synchronized
+    fun ticket(tabId: String): Ticket? = state.value.tab(tabId)?.takeIf { tabId !in pending }?.let {
+        Ticket(tabId, it.location).also { ticket -> tickets[tabId] = ticket }
     }
 
+    @Synchronized
+    fun current(ticket: Ticket) = tickets[ticket.tabId] === ticket && state.value.tab(ticket.tabId)?.location == ticket.origin
+
+    @Synchronized
+    fun navigate(tabId: String, location: Location, reveal: Location? = null) {
+        val tab = state.value.tab(tabId) ?: return
+        val next = if (tab.location == location) tab else
+            tab.copy(location = location, back = (tab.back + tab.location).takeLast(50), forward = emptyList())
+        request(next, reveal)
+    }
+
+    @Synchronized
     fun back(tabId: String) {
         val tab = state.value.tab(tabId) ?: return
         val target = tab.back.lastOrNull() ?: return
-        updateTab(tabId) { it.copy(location = target, back = it.back.dropLast(1), forward = listOf(it.location) + it.forward) }
-        refresh(tabId)
-        navigationListeners.forEach { it(tabId, target) }
+        request(tab.copy(location = target, back = tab.back.dropLast(1), forward = listOf(tab.location) + tab.forward))
     }
 
+    @Synchronized
     fun forward(tabId: String) {
         val tab = state.value.tab(tabId) ?: return
         val target = tab.forward.firstOrNull() ?: return
-        updateTab(tabId) { it.copy(location = target, back = it.back + it.location, forward = it.forward.drop(1)) }
-        refresh(tabId)
-        navigationListeners.forEach { it(tabId, target) }
+        request(tab.copy(location = target, back = tab.back + tab.location, forward = tab.forward.drop(1)))
     }
 
+    private fun request(next: Tab, reveal: Location? = null) {
+        val id = next.id
+        tickets.remove(id)
+        pending[id] = next
+        publishPending()
+        targets.remove(id)
+        if (reveal != null) targets[id] = reveal
+        val location = next.location
+        if (location is Location.Local && requestShell(id, location.path)) return
+        commit(next)
+    }
+
+    /**
+     * Stops waiting for the shell; the tab keeps its last confirmed location and history for now.
+     * The shell has no cancel for a queued cd. If it later really arrives there, [shellReport]
+     * follows it: one shared location (spec "synchronized navigation", ADR-0003/0005) beats a
+     * diverged explorer, and the reveal of the abandoned request is not restored.
+     */
+    @Synchronized
+    fun cancelPending(tabId: String) {
+        if (pending.remove(tabId) == null) return
+        publishPending()
+        targets.remove(tabId)
+    }
+
+    /**
+     * Replaces a tab's (unavailable) location with its rebound equivalent without adding history.
+     * History entries on the same confirmed endpoint identity move with it; others stay unavailable.
+     */
+    @Synchronized
+    fun rebind(tabId: String, expected: Location, location: Location) {
+        val tab = state.value.tab(tabId) ?: return
+        // Only the location the user confirmed, to a known identity on the same connection.
+        if (tab.location != expected) return
+        val from = expected.remoteOrigin() ?: return
+        val to = location.remoteOrigin() ?: return
+        if (to.connectionId != from.connectionId || to.fingerprint == null || location != expected.reboundFrom(from, to)) return
+        val move = { l: Location -> l.reboundFrom(from, to) }
+        request(tab.copy(location = location, back = tab.back.map(move), forward = tab.forward.map(move)))
+    }
+
+    /** Called on Main with a fresh snapshot, including immediately after requesting cd. */
+    @Synchronized
+    internal fun shellReport(id: String, waiting: Boolean, cwd: String?, connected: Boolean) {
+        if (waiting) return
+        val tab = state.value.tab(id) ?: return
+        val changed = lastCwd.put(id, cwd) != cwd
+        val next = pending.remove(id)
+        if (next != null) {
+            publishPending()
+            if (connected && cwd != null && next.location == Location.Local(cwd)) return commit(next)
+            targets.remove(id)
+            onRejected(id)
+        }
+        // The shell may have moved elsewhere while a request was pending (for example a typed cd).
+        if (changed && connected && cwd != null && tab.location is Location.Local && tab.location.path != cwd) {
+            commit(tab.copy(location = Location.Local(cwd), back = (tab.back + tab.location).takeLast(50), forward = emptyList()))
+        }
+    }
+
+    private fun commit(next: Tab) {
+        val id = next.id
+        tickets.remove(id)
+        if (pending.remove(id) != null) publishPending()
+        val reveal = targets.remove(id)
+        _reveals.value = if (reveal == null) reveals.value - id else reveals.value + (id to Reveal(next.location, reveal))
+        onNavigate(id)
+        if (state.value.tab(id)?.location == next.location) refresh(id)
+        else updateTab(id) { next.copy(overrides = it.overrides) }
+    }
+
+    @Synchronized
+    fun consumedReveal(id: String, reveal: Reveal) {
+        if (reveals.value[id] === reveal) _reveals.value = reveals.value - id
+    }
+
+    @Synchronized
     fun refresh(tabId: String) {
         val tab = state.value.tab(tabId) ?: return
+        if (tabId != state.value.active && tabId != state.value.split) return
         val location = tab.location
-        loads[tabId]?.cancel()
-        _dirs.update { m -> m + (tabId to (m[tabId]?.takeIf { it.location == location }?.copy(loading = true, error = null) ?: DirState(location))) }
-        loads[tabId] = scope.launch {
+        loads.remove(tabId)?.cancel()
+        val previous = dirs.value[tabId]?.takeIf { it.location == location }
+        _dirs.value = dirs.value + (tabId to (previous?.copy(loading = true, error = null) ?: DirState(location)))
+        val load = scope.launch(start = CoroutineStart.LAZY) {
             val result = try {
-                val listing = ArchivePasswords.withTab(tabId) { FileSystems.of(location).list(location) }
+                val listing = withRemoteCancellation { ArchivePasswords.withTab(tabId) { list(tabId, location) } }
                 DirState(location, false, listing.entries, listing.totalBlocks, listing.complete, listing.note, null, System.currentTimeMillis())
             } catch (e: FsException) {
                 DirState(location, false, error = e, loadedAt = System.currentTimeMillis())
@@ -186,7 +374,26 @@ object Workspace {
             } catch (e: Exception) {
                 DirState(location, false, error = FsException(dev.muntedcrocodile.filexplorer.fs.FsError.IO, e.message ?: e.javaClass.simpleName, e))
             }
-            if (state.value.tab(tabId)?.location == location) _dirs.update { it + (tabId to result) }
+            synchronized(this@WorkspaceStore) {
+                // Job identity is the generation, even for A → B → A or repeated refreshes.
+                if (loads[tabId] === coroutineContext[Job] && state.value.tab(tabId)?.location == location) {
+                    loads.remove(tabId)
+                    _dirs.value = dirs.value + (tabId to result)
+                }
+            }
+        }
+        loads[tabId] = load
+        load.start()
+    }
+
+    @Synchronized
+    internal fun loading(id: String) = loads[id]
+
+    @Synchronized
+    fun invalidate() {
+        for (id in dirs.value.keys) {
+            _dirs.value = dirs.value - id
+            refresh(id)
         }
     }
 
@@ -200,12 +407,12 @@ object Workspace {
     fun openTab(location: Location, activate: Boolean = true): String {
         val t = Tab(location = location)
         mutate { s -> s.copy(tabs = s.tabs + t, active = if (activate) t.id else s.active) }
-        refresh(t.id)
         return t.id
     }
 
     fun activate(id: String) = mutate { s -> if (s.tabs.any { it.id == id }) s.copy(active = id, split = if (s.split == id) s.active else s.split) else s }
 
+    @Synchronized
     fun closeTab(id: String) {
         mutate { s ->
             val remaining = s.tabs.filter { it.id != id }
@@ -219,8 +426,11 @@ object Workspace {
                 s.copy(tabs = remaining, active = active, split = split)
             }
         }
-        _dirs.update { it - id }
-        state.value.tabs.forEach { if (dirs.value[it.id] == null) refresh(it.id) }
+        tickets.remove(id)
+        if (pending.remove(id) != null) publishPending()
+        lastCwd.remove(id)
+        targets.remove(id)
+        _reveals.value = reveals.value - id
         closeListeners.forEach { it(id) }
     }
 
@@ -248,6 +458,9 @@ object Workspace {
     // --- bookmarks & settings -------------------------------------------------
 
     fun addBookmark(name: String, location: Location) = mutate { s -> s.copy(bookmarks = s.bookmarks.filter { it.location != location } + Bookmark(name, location)) }
+    fun rebindBookmark(bookmark: Bookmark, next: Location) = mutate { s ->
+        s.copy(bookmarks = s.bookmarks.map { if (it == bookmark) it.copy(location = next) else it })
+    }
     fun removeBookmark(location: Location) = mutate { s -> s.copy(bookmarks = s.bookmarks.filter { it.location != location }) }
 
     fun setDefaults(settings: ViewSettings) = mutate { it.copy(defaults = settings) }

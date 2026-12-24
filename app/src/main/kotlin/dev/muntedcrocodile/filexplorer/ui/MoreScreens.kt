@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.ui
 
-import android.content.Intent
 import android.net.Uri
 import android.os.Environment
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -33,8 +30,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,6 +47,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import dev.muntedcrocodile.filexplorer.fs.DocumentFileSystem
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.visibleName
+import dev.muntedcrocodile.filexplorer.remote.withRemoteCancellation
 import dev.muntedcrocodile.filexplorer.search.MatchMode
 import dev.muntedcrocodile.filexplorer.search.Search
 import dev.muntedcrocodile.filexplorer.search.SearchEvent
@@ -56,10 +55,15 @@ import dev.muntedcrocodile.filexplorer.search.SearchQuery
 import dev.muntedcrocodile.filexplorer.search.TypeFilter
 import dev.muntedcrocodile.filexplorer.workspace.Format
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun OverlayHeader(title: String, onClose: () -> Unit, actions: @Composable () -> Unit = {}) {
@@ -80,97 +84,129 @@ private fun parseSize(text: String): Long? {
     return t.toLongOrNull()
 }
 
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-fun SearchScreen(root: Location, tabId: String, onClose: () -> Unit) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var pattern by remember { mutableStateOf("") }
-    var mode by remember { mutableStateOf(MatchMode.LITERAL) }
-    var caseSensitive by remember { mutableStateOf(false) }
-    var type by remember { mutableStateOf(TypeFilter.ANY) }
-    var minSize by remember { mutableStateOf("") }
-    var maxSize by remember { mutableStateOf("") }
-    var days by remember { mutableStateOf("") }
-    var content by remember { mutableStateOf("") }
-    var hidden by remember { mutableStateOf(true) }
-    val results = remember { mutableStateListOf<SearchEvent.Match>() }
-    var status by remember { mutableStateOf<String?>(null) }
-    var problems by remember { mutableIntStateOf(0) }
-    var job by remember { mutableStateOf<Job?>(null) }
-    val running = job?.isActive == true
-    val remote = root is Location.Remote || root is Location.Document
-    val s = Workspace.state.value.defaults
+/** The search route owns the running job across Activity recreation. Results stay out of saved state. */
+internal class SearchSession(
+    private val events: (SearchQuery) -> Flow<SearchEvent> = Search::run,
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    val results = mutableStateListOf<SearchEvent.Match>()
+    var status by mutableStateOf<String?>(null)
+        private set
+    var running by mutableStateOf(false)
+        private set
+    private var job: Job? = null
+    private var generation = 0L
+    private var unreadable = 0
+    private var timedOut = 0
 
-    fun start() {
-        results.clear(); problems = 0
-        val q = SearchQuery(root, pattern, mode, caseSensitive, type, parseSize(minSize), parseSize(maxSize),
-            days.toIntOrNull()?.let { System.currentTimeMillis() - it * 86_400_000L }, null, hidden,
-            content = content.ifEmpty { null })
-        try { Search.nameMatcher(q) } catch (e: Exception) { status = "Invalid pattern: ${e.message}"; return }
+    /** Files that were not searched are reported, never folded into "not found". */
+    private fun skipped() = (if (unreadable > 0) ", $unreadable unreadable" else "") +
+        (if (timedOut > 0) ", $timedOut skipped (${Search.TIMED_OUT})" else "")
+
+    fun close() { scope.cancel() }
+
+    fun stop() {
+        generation++
+        job?.cancel()
+        running = false
+        status = "Stopped: ${results.size} found so far" + skipped() + "; the rest was not searched"
+    }
+
+    fun start(q: SearchQuery, s: dev.muntedcrocodile.filexplorer.workspace.ViewSettings) {
+        if (running) return
+        val current = ++generation
+        results.clear()
+        unreadable = 0
+        timedOut = 0
+        running = true
         status = "Searching…"
         job = scope.launch {
             try {
-                Search.run(q).flowOn(Dispatchers.IO).collect { ev ->
-                    when (ev) {
-                        is SearchEvent.Match -> if (results.size < 5000) results.add(ev)
-                        is SearchEvent.Progress -> status = "Searching… ${ev.visited} checked · ${ev.current}"
-                        is SearchEvent.Problem -> problems++
-                        is SearchEvent.Finished -> status = "Finished: ${ev.visited} checked, ${ev.matches} found" +
-                            (if (ev.bytesRead > 0) ", ${Format.size(ev.bytesRead, s.sizeFormat)} of content read" else "") +
-                            (if (problems > 0) ", $problems folder(s) unreadable" else "") +
-                            (if (results.size >= 5000) " (showing first 5000)" else "")
+                withRemoteCancellation {
+                    events(q).flowOn(Dispatchers.IO).collect { ev ->
+                        if (generation != current) return@collect
+                        when (ev) {
+                            is SearchEvent.Match -> if (results.size < 5000) results.add(ev)
+                            is SearchEvent.Progress -> status = "Searching… ${ev.visited} checked · ${ev.current}"
+                            is SearchEvent.Problem -> if (ev.message == Search.TIMED_OUT) timedOut++ else unreadable++
+                            is SearchEvent.Finished -> status = "Finished: ${ev.visited} checked, ${ev.matches} found" +
+                                (if (ev.bytesRead > 0) ", ${Format.size(ev.bytesRead, s.sizeFormat)} of content read" else "") +
+                                skipped() +
+                                (if (results.size >= 5000) " (showing first 5000)" else "")
+                        }
                     }
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
-                status = "Stopped: ${results.size} found so far"
+                throw e
             } catch (e: Exception) {
-                status = "Search failed: ${e.message}"
+                if (generation == current) status = "Search failed: ${e.message}"
+            } finally {
+                if (generation == current) running = false
             }
         }
     }
 
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun SearchScreen(route: Overlay.Search, onClose: () -> Unit) {
+    val (root, tabId) = route
+    val session = route.session
+    val ws by Workspace.state.collectAsState()
+    var pattern by rememberSaveable { mutableStateOf("") }
+    var mode by rememberSaveable { mutableStateOf(MatchMode.LITERAL) }
+    var caseSensitive by rememberSaveable { mutableStateOf(false) }
+    var type by rememberSaveable { mutableStateOf(TypeFilter.ANY) }
+    var minSize by rememberSaveable { mutableStateOf("") }
+    var maxSize by rememberSaveable { mutableStateOf("") }
+    var days by rememberSaveable { mutableStateOf("") }
+    var content by rememberSaveable { mutableStateOf("") }
+    var hidden by rememberSaveable { mutableStateOf(true) }
+    val remote = root is Location.Remote || root is Location.Document
+
+    fun start() {
+        val q = SearchQuery(root, pattern, mode, caseSensitive, type, parseSize(minSize), parseSize(maxSize),
+            days.toIntOrNull()?.let { System.currentTimeMillis() - it * 86_400_000L }, null, hidden,
+            content = content.ifEmpty { null })
+        session.start(q, ws.defaults)
+    }
+
     Column(Modifier.fillMaxSize().background(Fx.bg)) {
-        OverlayHeader("Search", { job?.cancel(); onClose() })
+        OverlayHeader("Search", onClose) {
+            if (session.running) BarButton("Stop", Fx.danger, onClick = session::stop)
+            else BarButton("Search", onClick = ::start)
+        }
+        session.status?.let { Text(it, color = Fx.muted, fontSize = 10.sp, maxLines = 2, modifier = Modifier.padding(horizontal = 8.dp)) }
+        if (session.running) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Fx.accent, trackColor = Fx.panel2)
         LazyColumn(Modifier.weight(1f)) {
-          item(key = "form") {
-          Column(Modifier.padding(horizontal = 8.dp)) {
-            Text("In ${root.display} (recursive; links and archives are not followed)", color = Fx.muted, fontSize = 10.sp)
-            OutlinedTextField(pattern, { pattern = it }, singleLine = true, label = { Text("Name") }, modifier = Modifier.fillMaxWidth())
-            FlowRow(verticalArrangement = Arrangement.Center) {
-                MatchMode.entries.forEach { m -> Row(verticalAlignment = Alignment.CenterVertically) { RadioButton(mode == m, { mode = m }); Text(m.label, fontSize = 11.sp) } }
-                Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(caseSensitive, { caseSensitive = it }); Text("Match case", fontSize = 11.sp) }
-            }
-            FlowRow {
-                TypeFilter.entries.forEach { t -> Row(verticalAlignment = Alignment.CenterVertically) { RadioButton(type == t, { type = t }); Text(t.label, fontSize = 11.sp) } }
-                Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(hidden, { hidden = it }); Text("Hidden", fontSize = 11.sp) }
-            }
-            Row {
-                OutlinedTextField(minSize, { minSize = it }, singleLine = true, label = { Text("Min size") }, modifier = Modifier.weight(1f))
-                OutlinedTextField(maxSize, { maxSize = it }, singleLine = true, label = { Text("Max size") }, modifier = Modifier.weight(1f))
-                OutlinedTextField(days, { days = it.filter(Char::isDigit) }, singleLine = true, label = { Text("Modified ≤ days") }, modifier = Modifier.weight(1f),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-            }
-            OutlinedTextField(content, { content = it }, singleLine = true, label = { Text("Containing text (optional)") }, modifier = Modifier.fillMaxWidth())
-            if (content.isNotEmpty() && remote) Text("Content search downloads each candidate file (up to 8 MB each) from this location.", color = Fx.warn, fontSize = 10.sp)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(vertical = 4.dp)) {
-                if (running) BarButton("Stop", Fx.danger) { job?.cancel() } else BarButton("Search") { start() }
-            }
-          }
-          }
-          item(key = "status") {
-            status?.let { Text(it, color = Fx.muted, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 8.dp)) }
-            if (running) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Fx.accent, trackColor = Fx.panel2)
-          }
-            items(results) { m ->
-                Column(Modifier.fillMaxWidth().clickable {
-                    val parent = Integration.parentOrNull(m.entry.location)
-                    job?.cancel(); onClose()
-                    if (m.entry.isDirectory) Workspace.navigate(tabId, m.entry.location)
-                    else {
-                        if (parent != null) Workspace.navigate(tabId, parent)
-                        AppState.selection[tabId] = setOf(m.entry.location)
+            item(key = "form") {
+                Column(Modifier.padding(horizontal = 8.dp)) {
+                    Text("In ${root.display} (recursive; links and archives are not followed)", color = Fx.muted, fontSize = 10.sp)
+                    OutlinedTextField(pattern, { pattern = it }, singleLine = true, label = { Text("Name") }, modifier = Modifier.fillMaxWidth())
+                    FlowRow(verticalArrangement = Arrangement.Center) {
+                        MatchMode.entries.forEach { m -> Row(verticalAlignment = Alignment.CenterVertically) { RadioButton(mode == m, { mode = m }); Text(m.label, fontSize = 11.sp) } }
+                        Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(caseSensitive, { caseSensitive = it }); Text("Match case", fontSize = 11.sp) }
                     }
+                    FlowRow {
+                        TypeFilter.entries.forEach { t -> Row(verticalAlignment = Alignment.CenterVertically) { RadioButton(type == t, { type = t }); Text(t.label, fontSize = 11.sp) } }
+                        Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(hidden, { hidden = it }); Text("Hidden", fontSize = 11.sp) }
+                    }
+                    Row {
+                        OutlinedTextField(minSize, { minSize = it }, singleLine = true, label = { Text("Min size") }, modifier = Modifier.weight(1f))
+                        OutlinedTextField(maxSize, { maxSize = it }, singleLine = true, label = { Text("Max size") }, modifier = Modifier.weight(1f))
+                    }
+                    OutlinedTextField(days, { days = it.filter(Char::isDigit) }, singleLine = true, label = { Text("Modified within days") }, modifier = Modifier.fillMaxWidth(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                    OutlinedTextField(content, { content = it }, singleLine = true, label = { Text("Containing text (optional)") }, modifier = Modifier.fillMaxWidth())
+                    if (content.isNotEmpty() && remote) Text("Content search downloads each candidate file (up to 8 MB each) from this location.", color = Fx.warn, fontSize = 10.sp)
+                }
+            }
+            items(session.results) { m ->
+                Column(Modifier.fillMaxWidth().clickable {
+                    onClose()
+                    if (m.entry.isDirectory) Workspace.navigate(tabId, m.entry.location)
+                    else Workspace.navigate(tabId, m.parent, reveal = m.entry.location)
                 }.padding(horizontal = 8.dp, vertical = 4.dp)) {
                     Text(visibleName(m.entry.name) + if (m.entry.isDirectory) "/" else "", color = if (m.entry.isDirectory) Fx.accent else Fx.fg, fontSize = 12.sp)
                     Text(m.entry.location.display, color = Fx.muted, fontSize = 9.sp)
@@ -184,7 +220,7 @@ fun SearchScreen(root: Location, tabId: String, onClose: () -> Unit) {
 // ---------------------------------------------------------------- Locations & access
 
 @Composable
-fun LocationsScreen(onClose: () -> Unit) {
+fun LocationsScreen(tabId: String, pickTree: (String) -> Unit, onClose: () -> Unit) {
     val context = LocalContext.current
     val ws by Workspace.state.collectAsState()
     var refresh by remember { mutableIntStateOf(0) }
@@ -193,20 +229,13 @@ fun LocationsScreen(onClose: () -> Unit) {
         val obs = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) refresh++ }
         lifecycle.addObserver(obs); onDispose { lifecycle.removeObserver(obs) }
     }
-    val trees = remember(refresh) { Permissions.grantedTrees(context) }
-    val allFiles = remember(refresh) { Permissions.hasAllFiles() }
-    val tabId = ws.activeTab?.id
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri: Uri? ->
-        if (uri != null) {
-            runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) }
-                .recoverCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-            refresh++
-            onClose()
-            val loc = DocumentFileSystem.rootOf(uri)
-            if (tabId != null) Workspace.navigate(tabId, loc) else Workspace.openTab(loc)
-        }
+    val changes by Permissions.changes.collectAsState()
+    val trees by produceState<List<Uri>>(emptyList(), refresh, changes) {
+        value = withContext(Dispatchers.IO) { runCatching { Permissions.grantedTrees(context) } }
+            .onFailure { AppState.show("Could not read persisted folder permissions") }.getOrDefault(emptyList())
     }
-    fun go(l: Location) { onClose(); if (tabId != null) Workspace.navigate(tabId, l) else Workspace.openTab(l) }
+    val allFiles = remember(refresh) { Permissions.hasAllFiles() }
+    fun go(l: Location) { onClose(); Workspace.navigate(tabId, l) }
     Column(Modifier.fillMaxSize().background(Fx.bg)) {
         OverlayHeader("Locations & access", onClose)
         Column(Modifier.verticalScroll(rememberScrollState()).padding(10.dp)) {
@@ -216,7 +245,7 @@ fun LocationsScreen(onClose: () -> Unit) {
                 color = if (allFiles) Fx.fg else Fx.warn, fontSize = 11.sp)
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(vertical = 4.dp)) {
                 BarButton(if (allFiles) "Manage all-files access" else "Grant all-files access") { Permissions.requestAllFiles(context) }
-                BarButton("Add document folder…") { picker.launch(null) }
+                BarButton("Add document folder…") { pickTree(tabId) }
             }
 
             SectionTitle("Places")
@@ -237,7 +266,7 @@ fun LocationsScreen(onClose: () -> Unit) {
                         Text(Uri.decode(uri.lastPathSegment ?: uri.toString()), fontSize = 12.sp, color = Fx.accent)
                         Text(uri.toString(), fontSize = 9.sp, color = Fx.muted)
                     }
-                    BarButton("Revoke", Fx.danger) { Permissions.releaseTree(context, uri); refresh++ }
+                    BarButton("Revoke", Fx.danger) { Permissions.revoke(context, uri) }
                 }
             }
 
@@ -245,7 +274,13 @@ fun LocationsScreen(onClose: () -> Unit) {
             if (ws.bookmarks.isEmpty()) Text("No bookmarks. Use ☆ in the path bar.", color = Fx.muted, fontSize = 10.sp)
             ws.bookmarks.forEach { b ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) { LocationRow(b.name, b.location.display) { go(b.location) } }
+                    Column(Modifier.weight(1f)) {
+                        if (unavailable(b.location)) {
+                            Text(b.name, color = Fx.fg, fontSize = 11.sp)
+                            Text(b.location.display, color = Fx.muted, fontSize = 9.sp)
+                            RebindLocation(b.location) { Workspace.rebindBookmark(b, it) }
+                        } else LocationRow(b.name, b.location.display) { go(b.location) }
+                    }
                     BarButton("Remove", Fx.danger) { Workspace.removeBookmark(b.location) }
                 }
             }

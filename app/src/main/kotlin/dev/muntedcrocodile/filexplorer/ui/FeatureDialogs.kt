@@ -5,6 +5,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import dev.muntedcrocodile.filexplorer.workspace.Workspace
 
 /** Entry points into feature packages that are wired after their integration. */
 object FeatureDialogs {
@@ -17,7 +18,7 @@ object FeatureDialogs {
 
     @Composable
     fun ExtractDialog(req: DialogRequest.Extract, close: () -> Unit) {
-        dev.muntedcrocodile.filexplorer.archive.ExtractDialog(req.archive, req.members, req.dir, close) {
+        dev.muntedcrocodile.filexplorer.archive.ExtractDialog(req.archive, req.members, req.dir, close, tabId = req.tabId) {
             close(); AppState.show("Extract started (see Jobs)")
         }
     }
@@ -25,14 +26,19 @@ object FeatureDialogs {
     @Composable
     fun ArchiveCopyDialog(req: DialogRequest.ArchiveCopy, close: () -> Unit) {
         dev.muntedcrocodile.filexplorer.archive.StagingConsentDialog(req.request, onReady = {
-            close(); dev.muntedcrocodile.filexplorer.workspace.Workspace.navigate(req.tabId, req.target)
+            if (AppState.dialog === req && Workspace.current(req.ticket)) {
+                close()
+                Workspace.navigate(req.tabId, req.target)
+            } else close()
         }, onDismiss = close)
     }
 
     @Composable
     fun ArchivePasswordDialog(req: DialogRequest.ArchivePassword, close: () -> Unit) {
-        dev.muntedcrocodile.filexplorer.archive.ArchivePasswordDialog(req.container, req.wrong, close, tabId = req.tabId) {
-            close(); dev.muntedcrocodile.filexplorer.workspace.Workspace.refresh(req.tabId)
+        dev.muntedcrocodile.filexplorer.archive.ArchivePasswordDialog(req.container, req.wrong, close, tabId = req.tabId,
+            canSubmit = { mayStorePassword(Workspace, req) }) {
+            close()
+            req.retry?.invoke() ?: dev.muntedcrocodile.filexplorer.workspace.Workspace.refresh(req.tabId)
         }
     }
 }

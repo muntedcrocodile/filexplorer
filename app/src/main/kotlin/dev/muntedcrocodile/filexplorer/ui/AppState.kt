@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.ui
 
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -8,6 +9,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.jobs.CancelStatus
+import dev.muntedcrocodile.filexplorer.jobs.JobManager
+import dev.muntedcrocodile.filexplorer.workspace.Workspace
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 enum class Page(val label: String) { EXPLORE("Explore"), TERMINAL("Terminal"), JOBS("Jobs"), VIEW("View") }
 
@@ -15,10 +25,10 @@ enum class Page(val label: String) { EXPLORE("Explore"), TERMINAL("Terminal"), J
 sealed interface Overlay {
     /** [tabId] scopes archive passwords and staged copies for members opened from that tab. */
     data class Editor(val location: Location, val tabId: String? = null) : Overlay
-    data class Search(val root: Location, val tabId: String) : Overlay
+    data class Search(val root: Location, val tabId: String) : Overlay { internal val session = SearchSession() }
     data object Connections : Overlay
     data object Drafts : Overlay
-    data object Locations : Overlay
+    data class Locations(val tabId: String) : Overlay
     data object About : Overlay
 }
 
@@ -35,9 +45,13 @@ sealed interface DialogRequest {
     data class GoToPath(val tabId: String) : DialogRequest
     data class Bookmark(val location: Location) : DialogRequest
     data class Compress(val items: List<Entry>, val dir: Location, val tabId: String) : DialogRequest
-    data class Extract(val archive: Location, val dir: Location, val members: List<String>? = null) : DialogRequest
-    data class ArchiveCopy(val request: dev.muntedcrocodile.filexplorer.archive.ArchiveStaging.Request, val tabId: String, val target: Location) : DialogRequest
-    data class ArchivePassword(val container: Location, val wrong: Boolean, val tabId: String) : DialogRequest
+    data class Extract(val archive: Location, val dir: Location, val members: List<String>? = null, val tabId: String? = null) : DialogRequest
+    data class ArchiveCopy(val request: dev.muntedcrocodile.filexplorer.archive.ArchiveStaging.Request, val tabId: String, val target: Location, val ticket: dev.muntedcrocodile.filexplorer.workspace.WorkspaceStore.Ticket) : DialogRequest
+    /** [retry] repeats the member read that needed the password under [ticket]; null refreshes the tab's listing. */
+    data class ArchivePassword(
+        val container: Location, val wrong: Boolean, val tabId: String,
+        val ticket: dev.muntedcrocodile.filexplorer.workspace.WorkspaceStore.Ticket? = null, val retry: (() -> Unit)? = null,
+    ) : DialogRequest
     data class Message(val title: String, val text: String) : DialogRequest
 }
 
@@ -50,9 +64,44 @@ object AppState {
     val selection = mutableStateMapOf<String, Set<Location>>()
     var toast by mutableStateOf<String?>(null)
 
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    internal val cancellations = mutableStateMapOf<String, StateFlow<CancelStatus>>()
+
+    fun cancelJob(id: String) {
+        if (id in cancellations) return
+        val result = JobManager.cancel(id)
+        cancellations[id] = result
+        scope.launch {
+            val outcome = result.first { it != CancelStatus.CANCELLING }
+            cancellations.remove(id)
+            if (outcome == CancelStatus.NOT_CANCELLED) show("Job was not cancelled. Check its status in Jobs.")
+        }
+    }
+
     fun push(o: Overlay) { overlays.add(o) }
-    fun pop() { if (overlays.isNotEmpty()) overlays.removeAt(overlays.size - 1) }
+    fun pop() {
+        if (overlays.isEmpty()) return
+        (overlays.removeAt(overlays.lastIndex) as? Overlay.Search)?.session?.close()
+    }
     fun show(message: String) { toast = message }
+
+    // Keep offsets only, never a LazyListState retaining a disposed pane or its entries.
+    private val scroll = mutableMapOf<String, LinkedHashMap<Location, Pair<Int, Int>>>()
+    fun restoreScroll(id: String, location: Location): LazyListState {
+        val position = scroll[id]?.get(location)
+        return LazyListState(position?.first ?: 0, position?.second ?: 0)
+    }
+    fun saveScroll(id: String, location: Location, state: LazyListState) {
+        if (Workspace.state.value.tab(id) == null) return
+        val positions = scroll.getOrPut(id) { linkedMapOf() }
+        positions.remove(location)
+        positions[location] = state.firstVisibleItemIndex to state.firstVisibleItemScrollOffset
+        if (positions.size > 50) positions.remove(positions.keys.first())
+    }
+    fun closed(id: String) {
+        clearSelection(id)
+        scroll.remove(id)
+    }
 
     fun selected(tabId: String): Set<Location> = selection[tabId] ?: emptySet()
     fun toggle(tabId: String, location: Location) {

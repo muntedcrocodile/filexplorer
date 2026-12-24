@@ -130,11 +130,16 @@ object Sorting {
             if (ca.isDigit() && cb.isDigit()) {
                 var ei = i; while (ei < a.length && a[ei].isDigit()) ei++
                 var ej = j; while (ej < b.length && b[ej].isDigit()) ej++
-                val na = a.substring(i, ei).trimStart('0'); val nb = b.substring(j, ej).trimStart('0')
-                if (na.length != nb.length) return na.length - nb.length
-                val c = na.compareTo(nb)
-                if (c != 0) return c
-                i = ei; j = ej
+                // Compare numeric runs in place. Large listings should not allocate
+                // substrings on each comparison, and a run can exceed Long.MAX_VALUE.
+                while (i < ei && a[i] == '0') i++
+                while (j < ej && b[j] == '0') j++
+                val length = (ei - i) - (ej - j)
+                if (length != 0) return length
+                while (i < ei) {
+                    val digit = a[i++].compareTo(b[j++])
+                    if (digit != 0) return digit
+                }
             } else {
                 val c = ca.lowercaseChar().compareTo(cb.lowercaseChar())
                 if (c != 0) return c

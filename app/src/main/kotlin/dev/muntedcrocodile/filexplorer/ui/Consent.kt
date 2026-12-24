@@ -5,29 +5,48 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.unit.sp
 import dev.muntedcrocodile.filexplorer.workspace.Format
 import dev.muntedcrocodile.filexplorer.workspace.SizeFormat
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /** Asks before downloading/copying a file locally so another app can open it. */
 object Consent {
     class Request(val name: String, val bytes: Long?, val answer: CompletableDeferred<Boolean>)
-    var pending by mutableStateOf<Request?>(null)
+    private val requests = ArrayDeque<Request>()
+    private val current = MutableStateFlow<Request?>(null)
+    val pending = current.asStateFlow()
 
     suspend fun ask(name: String, bytes: Long?): Boolean {
         val r = Request(name, bytes, CompletableDeferred())
-        pending = r
-        return try { r.answer.await() } finally { if (pending === r) pending = null }
+        synchronized(requests) {
+            requests.addLast(r)
+            current.value = requests.first()
+        }
+        return try { r.answer.await() } finally {
+            synchronized(requests) {
+                requests.remove(r)
+                current.value = requests.firstOrNull()
+            }
+        }
+    }
+
+    fun dismissAll() = synchronized(requests) {
+        val removed = requests.toList()
+        requests.clear()
+        current.value = null
+        removed.forEach { it.answer.complete(false) }
     }
 }
 
 @Composable
 fun ConsentHost() {
-    val r = Consent.pending ?: return
+    val pending by Consent.pending.collectAsState()
+    val r = pending ?: return
     AlertDialog(onDismissRequest = { r.answer.complete(false) },
         title = { Text("Copy \"${r.name}\" to this device?", fontSize = 14.sp) },
         text = {
