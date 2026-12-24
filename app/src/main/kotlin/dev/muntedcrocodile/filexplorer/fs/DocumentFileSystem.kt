@@ -41,40 +41,43 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(d.tree(), d.documentId)
         val entries = ArrayList<Entry>()
         val cursor = guard(d) { resolver.query(childrenUri, columns, null, null, null) }
-            ?: throw FsException(FsError.IO, "Provider returned no listing for ${d.display}")
-        var partial = false
-        readCursor(cursor) {
+            ?: throw FsException(Failure.PROVIDER, label(d))
+        return readCursor(d, cursor) {
             while (it.moveToNext()) {
-                val e = entryFrom(it, d.treeUri) ?: run { partial = true; null } ?: continue
+                val e = entryFrom(it, d.treeUri) ?: continue
                 parents[d.treeUri to (e.location as Location.Document).documentId] = d.documentId
                 names[d.treeUri to e.location.documentId] = e.name
                 entries.add(e)
             }
             val extras = it.extras
-            if (extras?.getBoolean(DocumentsContract.EXTRA_LOADING) == true ||
-                extras?.containsKey(DocumentsContract.EXTRA_ERROR) == true || entries.size != it.count) partial = true
+            documentListing(entries, unread = entries.size != it.count,
+                loading = extras?.getBoolean(DocumentsContract.EXTRA_LOADING) == true,
+                failed = extras?.containsKey(DocumentsContract.EXTRA_ERROR) == true,
+                error = extras?.getString(DocumentsContract.EXTRA_ERROR),
+                info = extras?.getString(DocumentsContract.EXTRA_INFO))
         }
-        return Listing(entries, totalBlocks = null, complete = !partial,
-            note = if (partial) "The provider reported a partial listing; refresh to load more" else null)
     }
 
     override fun stat(location: Location): Entry {
         val d = doc(location)
         val cursor = guard(d) { resolver.query(d.documentUri(), columns, null, null, null) }
-            ?: throw FsException(FsError.NOT_FOUND, "Not found: ${d.display}")
-        return readCursor(cursor) {
-            if (!it.moveToFirst()) throw FsException(FsError.NOT_FOUND, "Not found: ${d.display}")
-            entryFrom(it, d.treeUri) ?: throw FsException(FsError.IO, "Unreadable document ${d.display}")
+            ?: throw FsException(Failure.GONE, label(d))
+        return readCursor(d, cursor) {
+            if (!it.moveToFirst()) throw FsException(Failure.GONE, label(d))
+            entryFrom(it, d.treeUri) ?: throw FsException(Failure.PROVIDER, label(d))
         }
     }
 
-    private fun <T> readCursor(cursor: Cursor, read: (Cursor) -> T): T = try {
+    private fun <T> readCursor(d: Location.Document, cursor: Cursor, read: (Cursor) -> T): T = try {
         cursor.use(read)
     } catch (failure: FsException) {
         throw failure
     } catch (failure: Exception) {
-        throw FsException(FsError.IO, "Could not read the document provider cursor", failure)
+        throw FsException(Failure.PROVIDER, label(d), failure)
     }
+
+    /** A name for messages, without asking the provider again. */
+    private fun label(d: Location.Document) = names[d.treeUri to d.documentId] ?: d.name
 
     fun displayName(location: Location.Document): String =
         names[location.treeUri to location.documentId] ?: runCatching { stat(location).name }.getOrDefault(location.name)
@@ -124,7 +127,7 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
         val matches = listing.entries.filter { it.name == name }
         if (matches.size > 1) throw FsException(FsError.EXISTS, "Ambiguous document name: $name")
         val match = matches.singleOrNull()
-            ?: throw FsException(FsError.NOT_FOUND, "No entry named \"$name\" in ${d.display}")
+            ?: throw FsException(FsError.NOT_FOUND, "No entry named \"$name\" in \"${label(d)}\"")
         return match.location
     }
 
@@ -139,12 +142,12 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
 
     override fun openInput(location: Location, offset: Long): InputStream {
         val d = doc(location)
-        val input = guard(d) { resolver.openInputStream(d.documentUri()) } ?: throw FsException(FsError.IO, "Cannot open ${d.display}")
+        val input = guard(d) { resolver.openInputStream(d.documentUri()) } ?: throw FsException(Failure.PROVIDER, label(d))
         if (offset > 0) {
             var left = offset
             while (left > 0) {
                 val n = input.skip(left)
-                if (n <= 0) { input.close(); throw FsException(FsError.IO, "Cannot seek in ${d.display}") }
+                if (n <= 0) { input.close(); throw FsException(Failure.PROVIDER, label(d)) }
                 left -= n
             }
         }
@@ -153,12 +156,12 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
 
     override fun openOutput(location: Location): OutputStream {
         val d = doc(location)
-        return guard(d) { resolver.openOutputStream(d.documentUri(), "wt") } ?: throw FsException(FsError.IO, "Cannot write ${d.display}")
+        return guard(d) { resolver.openOutputStream(d.documentUri(), "wt") } ?: throw FsException(Failure.PROVIDER, label(d))
     }
 
     override fun openAppend(location: Location): OutputStream {
         val d = doc(location)
-        return guard(d) { resolver.openOutputStream(d.documentUri(), "wa") } ?: throw FsException(FsError.IO, "Cannot append ${d.display}")
+        return guard(d) { resolver.openOutputStream(d.documentUri(), "wa") } ?: throw FsException(Failure.PROVIDER, label(d))
     }
 
     override fun createDirectory(dir: Location, name: String) = create(dir, name, Document.MIME_TYPE_DIR)
@@ -236,20 +239,62 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
 
     private inline fun <T> guard(d: Location.Document, block: () -> T): T = try {
         block()
-    } catch (e: SecurityException) {
-        throw FsException(FsError.ACCESS_DENIED, "Access to this document tree was revoked or denied: ${d.display}", e)
-    } catch (e: FileNotFoundException) {
-        throw FsException(FsError.NOT_FOUND, "Not found: ${d.display}", e)
-    } catch (e: IllegalArgumentException) {
-        throw FsException(FsError.NOT_FOUND, "Provider rejected ${d.display}: ${e.message}", e)
-    } catch (e: UnsupportedOperationException) {
-        throw FsException(FsError.UNSUPPORTED, "The provider does not support this operation", e)
+    } catch (e: java.util.concurrent.CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        when (e) {
+            is SecurityException, is FileNotFoundException, is IllegalArgumentException,
+            is IllegalStateException, is UnsupportedOperationException ->
+                throw FsException(documentFailure(e), label(d), e)
+            else -> throw e
+        }
     }
 
     companion object {
         fun rootOf(tree: Uri): Location.Document =
             Location.Document(tree.toString(), DocumentsContract.getTreeDocumentId(tree))
     }
+}
+
+/**
+ * A provider runs in another process, so only the exception's type and message arrive here.
+ * Callers treat NOT_FOUND as proof that a document is gone. A rejected call is not that proof.
+ */
+internal fun documentFailure(e: Exception): Failure {
+    val text = e.message.orEmpty()
+    return when (e) {
+        is SecurityException -> Failure.DENIED
+        is UnsupportedOperationException -> Failure.UNSUPPORTED
+        is FileNotFoundException ->
+            // The resolver also uses this type when the provider itself died or was removed.
+            if (text.startsWith("Dead content provider") || text.startsWith("No content provider")) Failure.PROVIDER
+            else failureOf(e) ?: Failure.GONE
+        is IllegalArgumentException ->
+            // Android's own provider checks a document against its tree first. For a deleted
+            // document that check fails with this type, and only the text says why.
+            if ("java.io.FileNotFoundException" in text) Failure.GONE
+            else failureOf(e) ?: Failure.PROVIDER
+        else -> failureOf(e) ?: Failure.PROVIDER
+    }
+}
+
+/**
+ * [unread] entries, a provider that is still [loading] and one that [failed] each leave the listing
+ * incomplete, but need different advice. [info] is only a remark.
+ */
+internal fun documentListing(
+    entries: List<Entry>, unread: Boolean, loading: Boolean, failed: Boolean, error: String?, info: String?,
+): Listing {
+    fun quote(text: String?) = text?.replace(Regex("""[\s\p{Cc}]+"""), " ")?.trim()?.take(200)
+        ?.ifEmpty { null }?.let { if (it.last() in ".!?…") it else "$it." }
+    val note = listOfNotNull(
+        if (failed) quote(error)?.let { "The provider reported a problem: $it" }
+            ?: "The provider reported a problem. Refresh to try again." else null,
+        if (loading) "The provider is still loading. Refresh to see more." else null,
+        if (unread) "Some entries could not be read." else null,
+        quote(info)?.let { "The provider says: $it" },
+    ).joinToString(" ").ifEmpty { null }
+    return Listing(entries, totalBlocks = null, complete = !(unread || loading || failed), note = note)
 }
 
 /** Providers may recursively remove a folder. Never infer emptiness from a partial or failed query. */
@@ -342,7 +387,7 @@ internal fun FileSystem.publishDocument(
         // SAF has no conditional delete. Even matching size and mtime cannot prove
         // ownership after a digest mismatch. Preserve both names for reconciliation.
         throw FsException((failure as? FsException)?.error ?: FsError.IO,
-            "Publication failed. Check destination $name and stage ${source.name}. ${failure.message}", failure)
+            "Publication failed. Check destination $name and stage ${source.name}. ${describe(failure, name)}", failure)
     }
 }
 
