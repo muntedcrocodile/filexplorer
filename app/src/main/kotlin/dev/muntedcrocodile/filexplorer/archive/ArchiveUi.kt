@@ -45,6 +45,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -262,16 +265,34 @@ fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, o
 
 // --- submitting ----------------------------------------------------------------
 
-/** The work behind a dialog's confirm button. Main thread only. */
+/**
+ * The work behind a dialog's confirm button. Cancel stops it until the job goes to the queue,
+ * which may accept a job even when its submitter is cancelled. From then on the dialog stays
+ * until the job is saved or refused, so nothing starts after a Cancel. Main thread only.
+ */
 internal class Submission(private val scope: CoroutineScope) {
-    val committing = false
+    private var work: Job? = null
+    var committing by mutableStateOf(false)
+        private set
 
-    fun launch(block: suspend () -> Unit) { scope.launch { block() } }
+    fun launch(block: suspend () -> Unit) { work = scope.launch { block() } }
 
-    fun cancel(onDismiss: () -> Unit) = onDismiss()
+    fun cancel(onDismiss: () -> Unit) {
+        if (committing) return
+        work?.cancel()
+        onDismiss()
+    }
 
-    /** Reports the submitted job through [onStarted]. */
-    suspend fun commit(onStarted: (jobId: String) -> Unit, submit: suspend () -> String) = onStarted(submit())
+    /** Reports the job through [onStarted] even if the dialog goes away meanwhile. */
+    suspend fun commit(onStarted: (jobId: String) -> Unit, submit: suspend () -> String) {
+        currentCoroutineContext().ensureActive()
+        committing = true
+        try {
+            withContext(NonCancellable) { onStarted(submit()) }
+        } finally {
+            committing = false
+        }
+    }
 }
 
 @Composable
