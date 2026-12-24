@@ -15,7 +15,7 @@ The app is excluded from Android's cloud backup and device-to-device transfer.
 |---|---|---|
 | **Connections:** name, address, user name, share or path, the server's accepted key fingerprint, and any certificate authority you add | Until you delete the connection | **Connections** → Delete |
 | **Saved passwords and keys** | Only if you tick **Remember**, until you delete the connection or change its server | Delete or edit the connection |
-| **Tabs, folder history, bookmarks and view presets**, including the addresses of files and servers | History: up to 50 steps back and forward per tab. The rest until you remove it. Up to three older copies may be kept if the file could not be read | Close the tab, or remove the bookmark or preset |
+| **Tabs, folder history, bookmarks and view presets**, including the addresses of files and servers | History: up to 50 steps back and forward per tab. The rest until you remove it. Up to three older copies may be kept if the file could not be read | Close the tab, or remove the bookmark or preset. For older copies, clear the app's storage |
 | **Job records:** file names, addresses and results | Until you clear them | **Jobs** → Clear finished, or Remove on one job |
 | **Editor drafts:** the full text of unsaved work | Until you save or discard it | **Locations & access** → Recovery drafts |
 | **Editor save records:** details needed to recover an interrupted save | Until the save is settled | Clear the app's storage |
