@@ -71,6 +71,19 @@ shell binaries. It opens an app-private directory, loads a three-line text
 file in the editor and waits for a real shell cwd report. This does not
 establish ARM64 device or GrapheneOS acceptance.
 
+A PR to `main` that changes only documentation skips these three checks. A
+short first job, `changes`, runs `tools/ci/docs_only.py`, which holds the list
+of documentation paths: `docs/`, Markdown files in the repository root,
+`LICENSE`, the issue and PR templates and the store text in `fastlane/`. No
+build, test or CI script may read those paths. A change to any other file,
+including Markdown elsewhere, runs all three checks, as does any failure to
+work out what changed. The `changes` job summary gives the reason. GitHub shows
+the checks as skipped, and
+[a skipped job counts as passed](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/troubleshooting-required-status-checks#handling-skipped-but-required-checks)
+where a check is required. Pushes to `main`, manual runs and PRs to other
+branches always run all three, and the signed job needs all three to have run
+and passed.
+
 PRs and manual dispatches build a debug APK, including dispatches on
 `main`. Only PRs upload that APK as an optional one-day Actions artifact.
 Unit and emulator test reports are also optional one-day uploads on PRs,
