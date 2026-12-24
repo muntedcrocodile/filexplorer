@@ -29,10 +29,12 @@ internal object Patterns {
     private val counted = Regex("""\{(\d+)(?:,(\d*))?\}""")
     private val ignoresCase = Regex("""\(\?[a-zA-Z-]*i""")
 
-    // What Android's \w means, by Unicode category. RE2/J's tables are from Unicode 6.0 (2010).
-    private const val WORD = """\p{L}\p{M}\p{Nd}\p{Nl}\p{Pc}"""
-    /** All other categories, for use inside brackets. The two ranges are symbols only, and add the newer emoji. */
-    private const val NOT_WORD = """\p{Pd}\p{Ps}\p{Pe}\p{Pi}\p{Pf}\p{Po}\p{S}\p{Z}\p{No}\p{C}\x{2190}-\x{2BFF}\x{1F000}-\x{1FAFF}"""
+    /**
+     * The Unicode categories of `\w`, close to what Android's means. RE2/J's tables are from Unicode 6.0
+     * (2010); chars that are newer have no category at all, so `\W` can't be a list of categories.
+     */
+    private val wordCategories = listOf("L", "M", "Nd", "Nl", "Pc")
+    private val word = wordCategories.joinToString("") { "\\p{$it}" }
 
     fun compile(text: String, caseSensitive: Boolean): Pattern {
         if (text.count { it == '(' } > MAX_GROUPS) throw SearchPatternException(TOO_LARGE)
@@ -65,6 +67,8 @@ internal object Patterns {
         fun isOctal(at: Int) = text.getOrElse(at) { ' ' } in '0'..'7'
         val sb = StringBuilder()
         var inClass = false
+        var classAt = 0 // where the current class starts in sb
+        val pieces = ArrayList<String>() // what the current class has before and between its \W
         var i = 0
         while (i < text.length) {
             val from = i
@@ -77,8 +81,12 @@ internal object Patterns {
                 text[i] == '\\' -> {
                     i = minOf(text.length, i + 2)
                     when (text.getOrElse(from + 1) { ' ' }) {
-                        'w' -> replaced = if (inClass) WORD else "[$WORD]"
-                        'W' -> replaced = if (inClass) NOT_WORD else "[^$WORD]"
+                        'w' -> replaced = if (inClass) word else "[$word]"
+                        'W' -> if (inClass) {
+                            pieces += sb.substring(classAt)
+                            sb.setLength(classAt)
+                            replaced = ""
+                        } else replaced = "[^$word]"
                         'd' -> replaced = "\\p{Nd}"
                         'D' -> replaced = "\\P{Nd}"
                         // RE2/J reads \10 as an octal char.
@@ -93,6 +101,7 @@ internal object Patterns {
                 }
                 !inClass && text[i] == '[' -> {
                     inClass = true
+                    classAt = sb.length
                     i++
                     if (text.startsWith("^", i)) i++
                     if (text.startsWith("]", i)) i++ // a literal, as the first char
@@ -110,15 +119,31 @@ internal object Patterns {
                     if (end < 0) refuse("[ inside [ ] isn't supported. Write \\[ for the character.")
                     i = end + 2
                 }
-                else -> {
-                    if (text[i] == ']') inClass = false
+                text[i] == ']' -> {
+                    inClass = false
                     i++
+                    if (pieces.isNotEmpty()) {
+                        pieces += sb.substring(classAt) + "]"
+                        sb.setLength(classAt)
+                        replaced = classWithNotWord(pieces)
+                        pieces.clear()
+                    }
                 }
+                else -> i++
             }
             if (replaced != null) sb.append(replaced) else sb.append(text, from, i)
         }
-        return sb.toString()
+        return if (inClass) text else sb.toString() // RE2/J reports the unclosed class
     }
+
+    /**
+     * A class with a `\W` between each two [pieces]. Brackets can only hold the opposite of one category,
+     * so `[a\W]` becomes `[a]|\W`, and `[^a\W]` becomes the letters except a, or the marks except a, and so on.
+     * RE2/J merges these into one class. A category takes the place of `\W`, so that `[a\W-z]` gets no range.
+     */
+    private fun classWithNotWord(pieces: List<String>): String =
+        if (pieces[0].startsWith("[^")) wordCategories.joinToString("|", "(?:", ")") { pieces.joinToString("\\P{$it}") }
+        else "(?:" + pieces.joinToString("\\p{Z}") + "|[^$word])"
 
     /** Runs compiling or matching, both of which recurse once per nested or optional part. */
     fun <T> bounded(block: () -> T): T =

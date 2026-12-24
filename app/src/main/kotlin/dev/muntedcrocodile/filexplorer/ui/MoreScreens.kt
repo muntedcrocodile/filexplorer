@@ -191,7 +191,7 @@ fun SearchScreen(route: Overlay.Search, onClose: () -> Unit) {
                         MatchMode.entries.forEach { m -> Row(verticalAlignment = Alignment.CenterVertically) { RadioButton(mode == m, { mode = m }); Text(m.label, fontSize = 11.sp) } }
                         Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(caseSensitive, { caseSensitive = it }); Text("Match case", fontSize = 11.sp) }
                     }
-                    if (mode == MatchMode.REGEX) Text("\\w and \\d match all letters and digits. \\s and \\b know ASCII only.", color = Fx.muted, fontSize = 10.sp)
+                    if (mode == MatchMode.REGEX) Text("\\w matches letters, digits and _ in any language, \\d matches digits. \\s and \\b know ASCII only.", color = Fx.muted, fontSize = 10.sp)
                     FlowRow {
                         TypeFilter.entries.forEach { t -> Row(verticalAlignment = Alignment.CenterVertically) { RadioButton(type == t, { type = t }); Text(t.label, fontSize = 11.sp) } }
                         Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(hidden, { hidden = it }); Text("Hidden", fontSize = 11.sp) }
