@@ -57,12 +57,16 @@ class SearchSessionTest {
         val session = SearchSession()
         try {
             val all = SearchQuery(Location.Local(dir.absolutePath), "")
+            session.start(all.copy(pattern = "(", mode = MatchMode.REGEX), ViewSettings())
+            withTimeout(5000) { while (session.running) delay(1) }
+            assertTrue(session.failed)
+            assertTrue(session.status!!, session.status!!.startsWith("Invalid pattern: ") && '\n' !in session.status!!)
             for (q in listOf(all.copy(pattern = "a(?!b)", mode = MatchMode.REGEX), all.copy(pattern = "(a)\\1", mode = MatchMode.REGEX),
                 all.copy(content = "(?<=a)b", contentRegex = true))) {
                 session.start(q, ViewSettings())
                 withTimeout(5000) { while (session.running) delay(1) }
                 val status = session.status!!
-                assertTrue(status, status.startsWith("Search failed: Invalid pattern: ") && status.endsWith("(lookaround and backreferences aren't supported)"))
+                assertTrue(status, status.startsWith("Invalid pattern: ") && status.endsWith("(lookaround and backreferences aren't supported)"))
             }
         } finally {
             session.close()
@@ -81,9 +85,12 @@ class SearchSessionTest {
                 withTimeout(5000) { while (session.running) delay(1) }
                 return session.status
             }
-            assertEquals("Search failed: bad pattern", status())
+            // Never the exception's own words.
+            val stopped = "Search stopped after a problem: Could not finish this with \"/\". Try again. 0 found so far; the rest was not searched."
+            assertEquals(stopped, status())
+            assertTrue(session.failed)
             cause = NullPointerException()
-            assertEquals("Search failed: java.lang.NullPointerException", status())
+            assertEquals(stopped, status())
         } finally {
             session.close()
             Dispatchers.resetMain()

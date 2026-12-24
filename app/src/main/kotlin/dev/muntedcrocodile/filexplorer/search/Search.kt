@@ -2,11 +2,14 @@
 package dev.muntedcrocodile.filexplorer.search
 
 import com.google.re2j.Pattern
+import dev.muntedcrocodile.filexplorer.editor.SearchPatternException
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.THE_SERVER
+import dev.muntedcrocodile.filexplorer.fs.errorText
 import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
@@ -93,6 +96,9 @@ object Search {
             val (dir, rel, depth) = queue.removeFirst()
             val entries = try { fs.list(dir).entries } catch (e: FsException) {
                 emit(SearchEvent.Problem(dir, e.userMessage)); continue
+            } catch (e: IOException) {
+                currentCoroutineContext().ensureActive()
+                emit(SearchEvent.Problem(dir, problemText(e, dir))); continue
             }
             for (e in entries.sortedBy { it.name }) {
                 currentCoroutineContext().ensureActive()
@@ -117,7 +123,7 @@ object Search {
                     } catch (x: IOException) {
                         // Failed while being read: this file only. Stop can also surface as an IOException.
                         currentCoroutineContext().ensureActive()
-                        emit(SearchEvent.Problem(e.location, x.message ?: "Could not read the file")); continue
+                        emit(SearchEvent.Problem(e.location, problemText(x, e.location))); continue
                     }
                     bytesRead += result.read
                     // Skipped, never "no match": the summary counts it.
@@ -133,6 +139,10 @@ object Search {
         }
         emit(SearchEvent.Finished(visited, matches, bytesRead))
     }
+
+    /** What to tell the user about [e], which happened at [location]. */
+    internal fun problemText(e: Throwable, location: Location): String =
+        errorText(e, location.name, if (location is Location.Remote) THE_SERVER else null)
 
     private fun passesFilters(e: Entry, q: SearchQuery): Boolean {
         when (q.type) {
@@ -344,7 +354,7 @@ internal sealed class ContentMatch {
             if (regex) {
                 RegexMatch(Patterns.compile(text, caseSensitive), Patterns.compileBeforeCut(text, caseSensitive))
             } else {
-                require(text.length <= MAX_LITERAL) { "Containing text is limited to $MAX_LITERAL characters" }
+                if (text.length > MAX_LITERAL) throw SearchPatternException("Containing text is limited to $MAX_LITERAL characters.")
                 Literal(text, !caseSensitive)
             }
     }

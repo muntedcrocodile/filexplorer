@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import dev.muntedcrocodile.filexplorer.editor.SearchPatternException
 import dev.muntedcrocodile.filexplorer.fs.DocumentFileSystem
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.visibleName
@@ -92,6 +93,9 @@ internal class SearchSession(
     val results = mutableStateListOf<SearchEvent.Match>()
     var status by mutableStateOf<String?>(null)
         private set
+    /** [status] says what went wrong. */
+    var failed by mutableStateOf(false)
+        private set
     var running by mutableStateOf(false)
         private set
     private var job: Job? = null
@@ -102,6 +106,14 @@ internal class SearchSession(
     /** Files that were not searched are reported, never folded into "not found". */
     private fun skipped() = (if (unreadable > 0) ", $unreadable unreadable" else "") +
         (if (timedOut > 0) ", $timedOut skipped (${Search.TIMED_OUT})" else "")
+
+    private fun fail(text: String) {
+        failed = true
+        status = text
+    }
+
+    private fun broken(e: Throwable, root: Location) =
+        "Search stopped after a problem: ${Search.problemText(e, root)} ${results.size} found so far; the rest was not searched."
 
     fun close() { scope.cancel() }
 
@@ -118,6 +130,7 @@ internal class SearchSession(
         results.clear()
         unreadable = 0
         timedOut = 0
+        failed = false
         running = true
         status = "Searching…"
         job = scope.launch {
@@ -138,11 +151,14 @@ internal class SearchSession(
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
+            } catch (e: SearchPatternException) {
+                // Found before anything was searched. The message is for the user.
+                if (generation == current) fail(e.message!!)
             } catch (e: Exception) {
-                if (generation == current) status = "Search failed: ${e.message}"
+                if (generation == current) fail(broken(e, q.root))
             } catch (e: LinkageError) {
                 // A class that fails to initialise must not take the app down.
-                if (generation == current) status = "Search failed: ${generateSequence<Throwable>(e) { it.cause }.last().let { it.message ?: it.toString() }}"
+                if (generation == current) fail(broken(e, q.root))
             } finally {
                 if (generation == current) running = false
             }
@@ -180,7 +196,11 @@ fun SearchScreen(route: Overlay.Search, onClose: () -> Unit) {
             if (session.running) BarButton("Stop", Fx.danger, onClick = session::stop)
             else BarButton("Search", onClick = ::start)
         }
-        session.status?.let { Text(it, color = Fx.muted, fontSize = 10.sp, maxLines = 2, modifier = Modifier.padding(horizontal = 8.dp)) }
+        // Progress names long paths and must not push the results around. What ended the search is shown whole.
+        session.status?.let {
+            Text(it, color = if (session.failed) Fx.dangerText else Fx.muted, fontSize = 10.sp,
+                maxLines = if (session.running) 2 else Int.MAX_VALUE, modifier = Modifier.padding(horizontal = 8.dp))
+        }
         if (session.running) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Fx.accent, trackColor = Fx.panel2)
         LazyColumn(Modifier.weight(1f)) {
             item(key = "form") {
