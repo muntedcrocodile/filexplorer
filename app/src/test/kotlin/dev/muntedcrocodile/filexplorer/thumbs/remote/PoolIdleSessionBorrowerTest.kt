@@ -91,6 +91,21 @@ class PoolIdleSessionBorrowerTest {
         }
     }
 
+    /** SSH server that holds its answer to the first password until [answer] opens. */
+    private inner class SlowAnswerServer(private val sent: CountDownLatch, private val answer: CountDownLatch) : Ssh.PasswordAuth {
+        override val connected = true
+        override val partial = false
+        override val allowed = listOf("password", "keyboard-interactive")
+        override fun authenticate(method: String, exchange: Ssh.PasswordExchange) {
+            if (method == "none") throw UserAuthException("methods")
+            submissions.incrementAndGet()
+            val ok = exchange.password() == serverPassword
+            sent.countDown()
+            if (!answer.await(10, TimeUnit.SECONDS)) throw AssertionError("never answered")
+            if (!ok) throw UserAuthException("rejected")
+        }
+    }
+
     /** SSH server that drops the connection after one wrong password (MaxAuthTries reached). */
     private inner class MaxAuthTriesServer : Ssh.PasswordAuth {
         @Volatile override var connected = true
@@ -124,7 +139,8 @@ class PoolIdleSessionBorrowerTest {
             FakeSession().also { synchronized(sessions) { sessions += it } }
         })
 
-    private fun borrower(pool: SessionPool = pool()) = PoolIdleSessionBorrower(PoolThumbSessions(store, pool, creds))
+    private fun borrower(pool: SessionPool = pool(), signInMillis: Long = RemoteThumbFetcher.DEADLINE_MILLIS) =
+        PoolIdleSessionBorrower(PoolThumbSessions(store, pool, creds), signInMillis)
 
     /** Blocks the opener until the attempt's own cancellation scope fires, as a stalled socket would. */
     private fun stall(aborted: CountDownLatch) {
@@ -368,7 +384,7 @@ class PoolIdleSessionBorrowerTest {
         scope.cancel()
     }
 
-    private fun slowFetcher(deadline: Long = 300) = RemoteThumbFetcher(RemoteThumbPolicy(), borrower(), limiter,
+    private fun slowFetcher(deadline: Long = 300) = RemoteThumbFetcher(RemoteThumbPolicy(), borrower(signInMillis = deadline), limiter,
         SnapshotJobPressure(jobs) { setOf(it.title) }, decoders, PrivateTempFiles(File(tmp.root, "thumbs-tmp")), deadlineMillis = deadline)
 
     // ---- delta 1: the deadline covers connect, sign-in and open ----
@@ -476,6 +492,56 @@ class PoolIdleSessionBorrowerTest {
         val gone = entry("gone.pdf", bytes(10)).also { files.remove("/m/gone.pdf") }
         try { f.fetch(gone, 64); fail() } catch (e: FsException) { assertEquals(FsError.NOT_FOUND, e.error) }
         assertEquals("pdf:10", f.fetch(entry("here.pdf", bytes(10)), 64))
+    }
+
+    // ---- a sign-in whose secret went out finishes even if its tile is cancelled ----
+
+    @Test fun aTileCancelledAfterAWrongPasswordWasSentStillMakesOneSignIn() = runBlocking {
+        signedIn("stale")
+        serverPassword = "right"
+        val sent = CountDownLatch(1)
+        val answer = CountDownLatch(1)
+        login = { c -> Ssh.passwordLogin(c, creds, SlowAnswerServer(sent, answer)) }
+        val f = fetcher(borrower())
+        val first = async(Dispatchers.Default) { f.fetch(entry("a.pdf", bytes(100)), 64) }
+        assertTrue(sent.await(5, TimeUnit.SECONDS))
+        first.cancel() // scrolled away right after the password went out
+        val rest = (1..25).map { async(Dispatchers.Default) { f.fetch(entry("t$it.pdf", bytes(100)), 64) } }
+        answer.countDown()
+        for (tile in rest) assertNull(withTimeout(5000) { tile.await() })
+        for (it in 1..25) assertNull(withTimeout(5000) { f.fetch(entry("again$it.pdf", bytes(100)), 64) })
+        assertEquals(1, opened.get())
+        assertNoPrompts()
+    }
+
+    @Test fun aTileCancelledAfterARightPasswordWasSentLeavesTheSessionForTheNext() = runBlocking {
+        signedIn()
+        val sent = CountDownLatch(1)
+        val answer = CountDownLatch(1)
+        login = { c -> Ssh.passwordLogin(c, creds, SlowAnswerServer(sent, answer)) }
+        val f = fetcher(borrower())
+        val first = async(Dispatchers.Default) { f.fetch(entry("a.pdf", bytes(100)), 64) }
+        assertTrue(sent.await(5, TimeUnit.SECONDS))
+        first.cancel()
+        val next = async(Dispatchers.Default) { f.fetch(entry("b.pdf", bytes(200)), 64) }
+        answer.countDown()
+        assertEquals("pdf:200", withTimeout(5000) { next.await() })
+        assertEquals(1, opened.get())
+    }
+
+    @Test fun aTileCancelledBeforeAnySecretWentOutStopsItsSignIn() = runBlocking {
+        signedIn()
+        val aborted = CountDownLatch(1)
+        connect = { stall(aborted) }
+        val f = fetcher(borrower())
+        val first = async(Dispatchers.Default) { f.fetch(entry("a.pdf", bytes(100)), 64) }
+        until("the connect to start") { opened.get() == 1 }
+        first.cancel()
+        assertTrue(aborted.await(5, TimeUnit.SECONDS))
+        assertEquals(0, submissions.get())
+        connect = {}
+        assertEquals("pdf:100", withTimeout(5000) { f.fetch(entry("b.pdf", bytes(100)), 64) })
+        assertEquals(2, opened.get())
     }
 
     // ---- delta 1 nit (b): only the current endpoint's scope is recorded ----

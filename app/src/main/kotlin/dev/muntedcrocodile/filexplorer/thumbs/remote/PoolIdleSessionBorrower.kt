@@ -10,10 +10,19 @@ import dev.muntedcrocodile.filexplorer.remote.SessionPool
 import dev.muntedcrocodile.filexplorer.remote.SftpAuth
 import dev.muntedcrocodile.filexplorer.remote.withRemoteCancellation
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.InputStream
@@ -52,8 +61,14 @@ interface ThumbSessions {
     /** Drops the connection's thumbnail sessions (identity or settings change, delete, timeout). */
     fun invalidate(connectionId: String)
 
-    /** A fetch attempt starts: forget any earlier attempt's sign-in state. */
+    /** A sign-in attempt starts: forget any earlier attempt's sign-in state. */
     fun beginAttempt(connectionId: String) {}
+
+    /** No idle thumbnail session is open for [location]'s connection: a fetch would sign in. */
+    fun needsSignIn(location: Location.Remote): Boolean = false
+
+    /** Blocking. Opens a session for [location] and leaves it idle for the next fetch. */
+    fun signIn(location: Location.Remote) {}
 
     /**
      * A saved secret has been handed to a sign-in for [connectionId] in this attempt and neither
@@ -107,6 +122,10 @@ class PoolThumbSessions(
         credentials?.settled(connectionId)
     }
 
+    override fun needsSignIn(location: Location.Remote) = pool.current(location.connectionId) == null
+
+    override fun signIn(location: Location.Remote) = pool.use(location, retry = false) { }
+
     override fun signingIn(connectionId: String) = credentials?.signingIn(connectionId) == true
 
     companion object {
@@ -135,6 +154,9 @@ class PoolThumbSessions(
  *   it, so a rejected secret is never retried on its own (no lockout or fail2ban from
  *   thumbnails). A failure before the auth phase (DNS, TCP connect, TLS handshake) stays
  *   retryable.
+ * - Sign-in runs on its own, bounded by [signInMillis]. A tile cancelled (scrolled away,
+ *   preempted) before a secret went out cancels it; after that it finishes and its outcome is
+ *   recorded, so fast scrolling over a wrong saved password still makes one sign-in.
  * - One thumbnail fetch per connection at a time: a second waits (cancellably) instead of
  *   returning null, and reuses the idle session the first one returned.
  * - Runs under [withRemoteCancellation]: cancelling the caller aborts the session's I/O, and
@@ -143,8 +165,17 @@ class PoolThumbSessions(
  *   [interrupt] stops an in-flight fetch (settings change) with [SessionChanged].
  * - A [ThumbFetchTimeout] drops the connection's thumbnail sessions, so a dripping session is not reused.
  */
-class PoolIdleSessionBorrower(private val sessions: ThumbSessions) : IdleSessionBorrower {
+class PoolIdleSessionBorrower(
+    private val sessions: ThumbSessions,
+    /** Bound on one sign-in, which may outlive the tile that started it. */
+    private val signInMillis: Long = RemoteThumbFetcher.DEADLINE_MILLIS,
+) : IdleSessionBorrower {
     private class Running(val job: Job) {
+        @Volatile var interrupted = false
+    }
+
+    /** A sign-in in flight; it is not tied to the tile that started it once a secret went out. */
+    private class SignIn(val job: Deferred<Unit>) {
         @Volatile var interrupted = false
     }
 
@@ -152,16 +183,28 @@ class PoolIdleSessionBorrower(private val sessions: ThumbSessions) : IdleSession
     /** Connection id -> credential key that the server refused. */
     private val refused = ConcurrentHashMap<String, String>()
     private val running = ConcurrentHashMap<String, Running>()
+    private val signIns = ConcurrentHashMap<String, SignIn>()
+    private val background = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override suspend fun <T> withIdleSession(target: Location.Remote, block: suspend (RemoteReader) -> T): T? {
         if (target.fingerprint == null || !sessions.matches(target)) return null
         val id = target.connectionId
         return locks.computeIfAbsent(id) { Mutex() }.withLock {
+            // A sign-in a cancelled tile left running decides for this tile too.
+            signIns[id]?.let { prior ->
+                try {
+                    awaitSignIn(id, prior)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // Its outcome (a refusal, or nothing) is already recorded; checked below.
+                }
+            }
             if (!sessions.matches(target)) return@withLock null
             val key = sessions.credentialKey(target) ?: return@withLock null
             if (refused[id] == key || !sessions.canSignIn(target)) return@withLock null
-            sessions.beginAttempt(id)
             try {
+                if (sessions.needsSignIn(target)) awaitSignIn(id, startSignIn(target, key))
                 interruptible(id) {
                     withRemoteCancellation {
                         block(object : RemoteReader {
@@ -197,13 +240,69 @@ class PoolIdleSessionBorrower(private val sessions: ThumbSessions) : IdleSession
         }
     }
 
-    /** A failure once a secret went to the sign-in is a refusal, unless it is plainly pre-auth. */
-    private fun refuseIfSigningIn(id: String, key: String, e: Throwable) {
-        if (sessions.signingIn(id) && !beforeAuth(e)) refused[id] = key
+    /**
+     * Opens [target]'s session in the background, bounded by [signInMillis]. Its outcome is
+     * recorded whoever is still waiting: success leaves the session idle for the next fetch; a
+     * failure once a secret went out (including a timeout or a late cancel) is a refusal.
+     */
+    private fun startSignIn(target: Location.Remote, key: String): SignIn {
+        val id = target.connectionId
+        lateinit var self: SignIn
+        val job = background.async(start = CoroutineStart.LAZY) {
+            try {
+                try {
+                    withTimeout(signInMillis) {
+                        withRemoteCancellation {
+                            sessions.beginAttempt(id)
+                            try {
+                                sessions.signIn(target)
+                            } catch (e: Exception) {
+                                currentCoroutineContext().ensureActive() // aborted by the deadline: report the timeout
+                                throw e
+                            }
+                        }
+                    }
+                } catch (e: TimeoutCancellationException) {
+                    sessions.invalidate(id)
+                    throw ThumbFetchTimeout(e)
+                }
+            } catch (e: Throwable) {
+                val auth = e is FsException && (e.error == FsError.AUTH || e.error == FsError.INVALID)
+                if (!self.interrupted && (auth || (sessions.signingIn(id) && !beforeAuth(e)))) refused[id] = key
+                throw e
+            } finally {
+                signIns.remove(id, self)
+            }
+        }
+        self = SignIn(job)
+        signIns[id] = self
+        job.start()
+        return self
     }
 
-    /** Stops [connectionId]'s in-flight fetch, if any; it re-queues ([SessionChanged]). */
+    /**
+     * Waits for [signIn]. A caller cancelled before any secret went out cancels it; after that the
+     * sign-in finishes on its own, so its outcome is known before the next attempt.
+     */
+    private suspend fun awaitSignIn(id: String, signIn: SignIn) {
+        try {
+            signIn.job.await()
+        } catch (e: CancellationException) {
+            if (!currentCoroutineContext().isActive) {
+                if (!sessions.signingIn(id)) signIn.job.cancel()
+                throw e
+            }
+            // The sign-in itself was cancelled (interrupt, invalidate): no session, try later.
+            throw SessionChanged()
+        }
+    }
+
+    /** Stops [connectionId]'s in-flight fetch or sign-in, if any; it re-queues ([SessionChanged]). */
     fun interrupt(connectionId: String) {
+        signIns[connectionId]?.let {
+            it.interrupted = true
+            it.job.cancel(CancellationException("Connection settings changed"))
+        }
         running[connectionId]?.let {
             it.interrupted = true
             it.job.cancel(CancellationException("Connection settings changed"))
@@ -213,6 +312,11 @@ class PoolIdleSessionBorrower(private val sessions: ThumbSessions) : IdleSession
     /** Drops state for a deleted or re-pointed connection (its credential key changes anyway). */
     fun forget(connectionId: String) {
         refused.remove(connectionId)
+    }
+
+    /** A failure once a secret went to the sign-in is a refusal, unless it is plainly pre-auth. */
+    private fun refuseIfSigningIn(id: String, key: String, e: Throwable) {
+        if (sessions.signingIn(id) && !beforeAuth(e)) refused[id] = key
     }
 
     companion object {
