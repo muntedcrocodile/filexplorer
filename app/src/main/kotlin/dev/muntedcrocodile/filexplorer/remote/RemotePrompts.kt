@@ -46,7 +46,15 @@ sealed class PromptAnswer {
     data class Text(val value: String, val save: Boolean) : PromptAnswer() { override fun toString() = "Text(redacted)" }
     data object Accept : PromptAnswer()
     data object Cancel : PromptAnswer()
+    /** Nobody answered. Unlike [Cancel], the user has not chosen this. */
+    data object TimedOut : PromptAnswer()
 }
+
+/** Marks a sign-in that the user cancelled in the dialog. It carries nothing about the connection. */
+internal class SignInCancelled : Exception()
+
+/** True when [error] only reports the user's own cancel, which needs no error message. */
+internal fun isSignInCancelled(error: Throwable): Boolean = generateSequence(error) { it.cause }.any { it is SignInCancelled }
 
 /**
  * Pending questions for the UI. Backend threads call [ask] and block until [RemotePromptHost]
@@ -99,7 +107,7 @@ object RemotePrompts {
         return try {
             p.future.get(timeoutMinutes, TimeUnit.MINUTES).also { cancellation?.check() }
         } catch (e: TimeoutException) {
-            PromptAnswer.Cancel
+            PromptAnswer.TimedOut
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
             PromptAnswer.Cancel
@@ -159,11 +167,12 @@ class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredent
         original?.let { store.accept(c, it.revision, entered, optedIn) }
     }
 
-    private fun cancelled(): Nothing = throw FsException(FsError.AUTH, "Sign-in was cancelled")
+    private fun cancelled(): Nothing = throw FsException(FsError.AUTH, "Sign-in was cancelled", SignInCancelled())
 
     private fun askText(make: (Long) -> RemotePrompt): PromptAnswer.Text {
         return when (val a = RemotePrompts.ask(make(RemotePrompts.nextId()))) {
             is PromptAnswer.Text -> a
+            PromptAnswer.TimedOut -> throw FsException(FsError.AUTH, "Sign-in was not answered in time. Try again.")
             else -> cancelled()
         }
     }
