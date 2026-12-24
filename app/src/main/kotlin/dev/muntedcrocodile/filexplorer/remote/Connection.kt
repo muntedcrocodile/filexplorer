@@ -73,13 +73,10 @@ data class Connection(
 
     internal val normalizedCa by lazy { if (caCertificatePem.isEmpty()) "" else normalizeCa(caCertificatePem) }
 
-    /** An unreadable CA matches only itself, so replacing it is a trust change and not an error. */
-    private val trustRoots by lazy { runCatching { normalizedCa }.getOrDefault(caCertificatePem) }
-
     /** Locations identify a remote path. Password reuse also requires the same TLS trust roots. */
     internal fun sharesCredentialsWith(other: Connection): Boolean =
         id == other.id && fingerprint == other.fingerprint &&
-            (protocol != Protocol.WEBDAV || trustRoots == other.trustRoots)
+            (protocol != Protocol.WEBDAV || normalizedCa == other.normalizedCa)
 
     /** Exact, secret-free address, e.g. "sftp://me@host:2222", "smb://host/share", "https://host/dav". */
     val address: String get() {

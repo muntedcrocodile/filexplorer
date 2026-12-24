@@ -49,18 +49,3 @@ internal fun normalizeCa(text: String): String {
     }
     return pem.toString()
 }
-
-/** Stands in for a saved certificate that could not be read. It never parses, so connecting and saving
- * both fail until the user replaces or clears it. The editor shows this text in the certificate field. */
-internal const val UNREADABLE_CA = "The saved certificate could not be read. Paste it again."
-
-/**
- * Profiles saved before imports were strict can hold text around the certificates, such as "subject="
- * lines. Keep every certificate and drop the rest. Throws if one is damaged or there is none.
- */
-internal fun migrateCa(text: String): String {
-    if (text.isBlank()) return ""
-    val blocks = text.split(BEGIN).drop(1)
-    require(blocks.isNotEmpty())
-    return normalizeCa(blocks.joinToString("\n") { BEGIN + it.substringBefore(END, "") + END })
-}
