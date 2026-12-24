@@ -18,7 +18,7 @@ object FeatureDialogs {
 
     @Composable
     fun ExtractDialog(req: DialogRequest.Extract, close: () -> Unit) {
-        dev.muntedcrocodile.filexplorer.archive.ExtractDialog(req.archive, req.members, req.dir, close) {
+        dev.muntedcrocodile.filexplorer.archive.ExtractDialog(req.archive, req.members, req.dir, close, tabId = req.tabId) {
             close(); AppState.show("Extract started (see Jobs)")
         }
     }

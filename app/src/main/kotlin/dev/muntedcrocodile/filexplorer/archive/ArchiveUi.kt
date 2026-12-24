@@ -258,16 +258,20 @@ fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, o
  * Starts an extraction job. [archive] is the archive root (or the container file); [members] are
  * archive paths to extract (null = everything); [defaultDestination] is the directory holding the
  * archive (or where the user is). Offers a new directory named after the archive, or extracting
- * directly into the destination.
+ * directly into the destination. When a containing archive must be copied first (a nested archive
+ * on storage that cannot confirm changes), each copy is approved and made in turn in [tabId]'s
+ * scope, and the job receives every approval.
  */
 @Composable
 fun ExtractDialog(
     archive: Location, members: List<String>?, defaultDestination: Location,
-    onDismiss: () -> Unit, onStarted: (jobId: String) -> Unit,
+    onDismiss: () -> Unit, tabId: String? = null, onStarted: (jobId: String) -> Unit,
 ) {
     val container = ExtractJob.containerOf(archive)
     var info by remember { mutableStateOf<ArchiveInfo?>(null) }
     var staging by remember { mutableStateOf<ArchiveStaging.Request?>(null) }
+    var approved by remember { mutableStateOf(emptyList<ArchiveStaging.Request>()) }
+    var copied by remember { mutableStateOf<Long?>(null) }
     var needsPassword by remember { mutableStateOf(false) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
@@ -280,8 +284,11 @@ fun ExtractDialog(
     var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
-    LaunchedEffect(archive) {
-        val outcome = withContext(Dispatchers.IO) {
+    suspend fun <T> scoped(block: suspend () -> T): T =
+        withContext(Dispatchers.IO) { if (tabId != null) ArchivePasswords.withTab(tabId, block) else block() }
+
+    suspend fun probe() {
+        val outcome = scoped {
             runCatching {
                 val copy = ArchiveStaging.needed(archive)
                 copy to (if (copy == null) ArchiveFileSystem.info(archive) else null)
@@ -293,7 +300,31 @@ fun ExtractDialog(
         }
         loading = false
     }
+    LaunchedEffect(archive) { probe() }
     val showPassword = needsPassword || info?.encrypted == true || staging != null
+    // A containing archive is copied here, after its own approval; only then can the next copy be named.
+    val outerCopy = staging?.takeIf { it.container != container }
+
+    fun copyOuter(request: ArchiveStaging.Request) {
+        error = null
+        busy = true
+        copied = 0
+        scope.launch {
+            try {
+                scoped { ArchiveStaging.stage(request) { c, _ -> copied = c } }
+                approved = approved + request
+                loading = true
+                probe()
+                if (staging?.container == request.container) error = "Could not prepare " + request.name
+            } catch (e: Throwable) {
+                if (e is CancellationException) throw e
+                error = messageOf(e)
+            } finally {
+                busy = false
+                copied = null
+            }
+        }
+    }
 
     fun start() {
         error = null
@@ -303,13 +334,14 @@ fun ExtractDialog(
         if (newDir) {
             try { validateName(dirName.trim()) } catch (e: FsException) { error = e.userMessage; return }
         }
+        outerCopy?.let { copyOuter(it); return }
         if ((needsPassword || info?.encrypted == true) && password.isEmpty()) { error = "Enter the archive password"; return }
         busy = true
         scope.launch {
             try {
                 val ref = password.takeIf { it.isNotEmpty() }?.toCharArray().usePassword { pw ->
                     if (pw != null && staging == null) {
-                        val ok = withContext(Dispatchers.IO) { ArchiveFileSystem.checkPassword(archive, pw) }
+                        val ok = scoped { ArchiveFileSystem.checkPassword(archive, pw) }
                         if (!ok) { error = "That password is wrong"; busy = false; return@launch }
                     }
                     pw?.let { ArchivePasswords.remember(it) }
@@ -318,7 +350,7 @@ fun ExtractDialog(
                 val spec = ExtractJob.spec(
                     archive = archive, members = members, destination = defaultDestination,
                     newDirectory = if (newDir) dirName.trim() else null, passwordRef = ref,
-                    maxBytes = gib shl 30, maxEntries = items, copyRequest = staging,
+                    maxBytes = gib shl 30, maxEntries = items, copyRequest = staging, copyRequests = approved,
                 )
                 onStarted(ExtractJob.submit(archive, spec))
             } catch (e: Throwable) {
@@ -332,7 +364,10 @@ fun ExtractDialog(
     FxDialog(
         title = "Extract ${container.name}",
         onDismiss = onDismiss,
-        confirm = { Action(if (staging != null) "Copy and extract" else "Extract", enabled = !loading && !busy && loadError == null) { start() } },
+        confirm = {
+            Action(when { outerCopy != null -> "Copy " + outerCopy.name; staging != null -> "Copy and extract"; else -> "Extract" },
+                enabled = !loading && !busy && loadError == null) { start() }
+        },
         dismiss = { Action("Cancel", onClick = onDismiss) },
     ) {
         when {
@@ -346,6 +381,7 @@ fun ExtractDialog(
                 }
                 Line("${info?.format?.label ?: ""} $what".trim())
                 info?.unsafeMembers?.takeIf { it > 0 }?.let { Muted("$it item(s) with unsafe names will be skipped.") }
+                copied?.let { Muted("Copied " + formatBytes(it)) }
                 staging?.let {
                     Line("${it.source} will first be copied into app storage (${it.sizeBytes?.let(::formatBytes) ?: "size unknown"}).", Fx.warn)
                 }

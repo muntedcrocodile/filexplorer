@@ -145,7 +145,7 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
         if (Integration.looksLikeArchive(e)) add("Browse archive" to { close(); Integration.openArchive(req.tabId, e) })
         if (Integration.looksLikeArchive(e)) add("Extract…" to {
             val parent = entryParent?.location
-            if (parent != null) AppState.dialog = DialogRequest.Extract(e.location, parent)
+            if (parent != null) AppState.dialog = DialogRequest.Extract(e.location, parent, tabId = req.tabId)
             else AppState.show(if (entryParent == null) "Resolving parent folder…" else "Parent folder unavailable")
         })
         if (e.isDirectory) add("Open in new tab" to { close(); Workspace.openTab(e.location) })

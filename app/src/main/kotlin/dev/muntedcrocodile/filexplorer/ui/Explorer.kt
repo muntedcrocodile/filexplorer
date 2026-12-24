@@ -465,7 +465,7 @@ private fun SelectionBar(tabId: String, items: List<Entry>, dir: Location, conta
         if (dir is Location.Archive) {
             BarButton("Extract…") {
                 AppState.dialog = DialogRequest.Extract(Location.Archive(dir.container, ""), containerParent ?: Workspace.home,
-                    items.map { (it.location as Location.Archive).path })
+                    items.map { (it.location as Location.Archive).path }, tabId)
                 AppState.clearSelection(tabId)
             }
             BarButton("Copy") { AppState.dialog = DialogRequest.Transfer(items, false, tabId) }

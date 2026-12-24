@@ -45,11 +45,12 @@ object ExtractJob : JobKind {
      * [newDirectory] creates a directory with that name inside [destination] (a free name is chosen if taken).
      * [passwordRef] comes from [ArchivePasswords.remember]; the password itself is never stored.
      * [copyRequest] records that the user agreed to a local copy of a non-local archive.
+     * [copyRequests] adds the copies a nested archive needs, one per container, outermost first.
      */
     fun spec(
         archive: Location, members: List<String>?, destination: Location, newDirectory: String?,
         passwordRef: String?, maxBytes: Long = DEFAULT_MAX_BYTES, maxEntries: Int = DEFAULT_MAX_ENTRIES,
-        copyRequest: ArchiveStaging.Request? = null,
+        copyRequest: ArchiveStaging.Request? = null, copyRequests: List<ArchiveStaging.Request> = emptyList(),
     ): JSONObject = JSONObject()
         .put("archive", archive.toJson())
         .apply { if (members != null) put("members", JSONArray(members)) }
@@ -57,6 +58,9 @@ object ExtractJob : JobKind {
         .apply { if (newDirectory != null) put("newDirectory", newDirectory) }
         .apply { if (passwordRef != null) put("passwordRef", passwordRef) }
         .put("maxBytes", maxBytes).put("maxEntries", maxEntries).put("copyConsent", copyRequest?.consent())
+        .apply {
+            if (copyRequests.isNotEmpty()) put("copyConsents", JSONArray((copyRequests + listOfNotNull(copyRequest)).map { it.consent() }))
+        }
 
     suspend fun submit(archive: Location, spec: JSONObject): String =
         JobManager.submit(kind, "Extract ${containerOf(archive).name}", spec)
@@ -89,6 +93,11 @@ object ExtractJob : JobKind {
         val receipts = state.optJSONObject("receipts") ?: JSONObject().also { state.put("receipts", it) }
         val dirMeta = state.optJSONObject("dirMeta") ?: JSONObject().also { state.put("dirMeta", it) }
         val hardTargets = state.optJSONObject("hardTargets") ?: JSONObject().also { state.put("hardTargets", it) }
+        // Each approved copy, by container. Records from before nested consents hold a
+        // single copyConsent, and copyUsed for the copy it approved.
+        val consents: List<String> = spec.optJSONArray("copyConsents")?.let { a -> (0 until a.length()).map { a.getString(it) } }
+            ?: listOfNotNull(spec.optString("copyConsent").takeIf { it.isNotEmpty() })
+        val copiesUsed = state.optJSONObject("copiesUsed") ?: JSONObject().also { state.put("copiesUsed", it) }
         private val linkTargets = HashSet<String>()
         lateinit var root: String
         var bytes = state.optLong("bytes", 0)
@@ -122,10 +131,10 @@ object ExtractJob : JobKind {
                     throw FsException(FsError.INVALID, "Archive changed. Start a new extraction into a separate directory.")
                 }
                 if (source.consent != null) {
-                    if (source.consent != spec.optString("copyConsent") || !state.has("copyUsed")) {
+                    if (source.consent !in consents || !copyUsed(container)) {
                         conflict("Cannot confirm consent for this archive copy")
                     }
-                    state.put("copyUsed", version)
+                    copiesUsed.put(container.toJson().toString(), version)
                 }
                 state.put("containerVersion", version)
                 ctx.saveState()
@@ -249,9 +258,11 @@ object ExtractJob : JobKind {
                         (ArchiveErrors.stagingNeeded(e) != null || e.error == FsError.NOT_FOUND)) {
                         throw FsException(FsError.INVALID, "Archive changed or the original copy is missing. Start a new extraction.")
                     }
-                    val request = ArchiveErrors.stagingNeeded(e)?.approved(spec.optString("copyConsent")) ?: throw e
-                    if (state.has("copyUsed")) throw e
-                    state.put("copyUsed", true)
+                    val needed = ArchiveErrors.stagingNeeded(e) ?: throw e
+                    // Each copy needs its own approval, used once; nothing is copied without one.
+                    val request = consents.firstNotNullOfOrNull { needed.approved(it) }
+                    if (request == null || copyUsed(needed.container)) approveAgain(needed)
+                    copiesUsed.put(needed.container.toJson().toString(), true)
                     ctx.saveState()
                     ctx.progress(0, request.sizeBytes, 0, null, "Copying ${request.name} to app storage")
                     ArchiveStaging.stage(request) { copied, total ->
@@ -260,6 +271,19 @@ object ExtractJob : JobKind {
                 }
             }
             throw FsException(FsError.IO, "Could not prepare ${container.name}")
+        }
+
+        private fun copyUsed(copy: Location): Boolean = copiesUsed.has(copy.toJson().toString()) ||
+            (state.has("copyUsed") && spec.optString("copyConsent").let { legacy ->
+                legacy.isNotEmpty() && runCatching { Location.fromJson(JSONArray(legacy).getJSONObject(0)) }.getOrNull() == copy
+            })
+
+        /** Pauses without copying. Resume checks again; a new extraction asks for the copy. */
+        private fun approveAgain(needed: ArchiveStaging.Request): Nothing {
+            val prompt = "Approve the copy of ${needed.name} again: cancel this job and start a new extraction."
+            val pause = dev.muntedcrocodile.filexplorer.jobs.ConfirmableCheckpoint(prompt, emptyList())
+            pause.initCause(StagingNeeded(needed))
+            throw FsException(FsError.INVALID, prompt, pause)
         }
 
         private fun selected(path: String): String? {
