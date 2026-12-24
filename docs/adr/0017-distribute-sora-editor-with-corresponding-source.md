@@ -23,7 +23,7 @@ whether and when to make the repository public.
 
 ## Consequences
 
-- [Manual downloads and Obtainium updates](../../README.md#install) remain
+- [Manual downloads and Obtainium updates](../development.md#before-the-repository-is-public) remain
   collaborator-only. Obtainium uses a private GitHub token. Do not distribute
   project APKs beyond collaborators before the source is public.
 - The owner has also held new releases until the repository is public. CI
