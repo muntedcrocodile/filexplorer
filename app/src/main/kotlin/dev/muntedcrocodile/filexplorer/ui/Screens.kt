@@ -255,12 +255,12 @@ fun ViewScreen(modifier: Modifier = Modifier) {
         }
         SectionTitle("Editor & cache")
         val scope = rememberCoroutineScope()
-        var cacheBytes by remember { mutableStateOf<Long?>(null) }
+        var cacheBytes by remember { mutableStateOf<dev.muntedcrocodile.filexplorer.thumbs.CacheUsage?>(null) }
         suspend fun refreshCache(clear: Boolean) {
             cacheBytes = null
             cacheBytes = withContext(Dispatchers.IO) {
-                if (clear) Opener.clearStagingCache(context)
-                Opener.stagingCacheSize(context)
+                dev.muntedcrocodile.filexplorer.thumbs.CacheClear.run(clear,
+                    clearStaging = { Opener.clearStagingCache(context) }, stagingSize = { Opener.stagingCacheSize(context) })
             }
         }
         LaunchedEffect(Unit) { refreshCache(false) }
@@ -282,8 +282,11 @@ fun ViewScreen(modifier: Modifier = Modifier) {
         }
         Text("Larger text files open in a read-only streaming viewer.", color = Fx.muted, fontSize = 10.sp)
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
-            Text("Copies made for other apps: " + (cacheBytes?.let { Format.size(it, current.sizeFormat) } ?: "Checking…") +
-                ". Copies are protected from clearing for one hour from launch.", fontSize = 11.sp, modifier = Modifier.weight(1f))
+            Column(Modifier.weight(1f)) {
+                Text("Copies made for other apps: " + (cacheBytes?.let { Format.size(it.staging, current.sizeFormat) } ?: "Checking…") +
+                    ". Copies are protected from clearing for one hour from launch.", fontSize = 11.sp)
+                Text("Thumbnails: " + (cacheBytes?.let { Format.size(it.thumbnails, current.sizeFormat) } ?: "Checking…"), fontSize = 11.sp)
+            }
             BarButton("Clear", enabled = cacheBytes != null) { scope.launch { refreshCache(true) } }
         }
         var archiveBytes by remember { mutableStateOf<Long?>(null) }
