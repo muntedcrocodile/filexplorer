@@ -34,6 +34,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -548,6 +549,12 @@ fun ConflictHost() {
     val jobs by JobManager.jobs.collectAsState()
     val q = jobs.firstNotNullOfOrNull { it.question } ?: return
     var all by remember(q) { mutableStateOf(false) }
+    val answers = remember { ConflictAnswers(android.os.SystemClock::uptimeMillis) }
+    LaunchedEffect(q) {
+        withFrameNanos { } // The next frame starts after this question was drawn, and after taps that waited for it.
+        answers.shown(q)
+    }
+    fun answer(choice: ConflictChoice, forAll: Boolean = false) { answers.answer(q, ConflictDecision(choice, forAll)) }
     val s = Workspace.state.collectAsState().value.defaults
     fun describe(e: Entry?) = if (e == null) "unknown" else
         "${if (e.isDirectory) "folder" else Format.size(e.size, s.sizeFormat)} · modified ${Strftime.format(e.modified, s.timeFormat, s.utc)}"
@@ -564,12 +571,12 @@ fun ConflictHost() {
         },
         confirmButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                TextButton({ q.answer.complete(ConflictDecision(ConflictChoice.REPLACE, all)) }) { Text("Replace", color = Fx.danger) }
-                TextButton({ q.answer.complete(ConflictDecision(ConflictChoice.KEEP_BOTH, all)) }) { Text("Keep both") }
-                TextButton({ q.answer.complete(ConflictDecision(ConflictChoice.SKIP, all)) }) { Text("Skip") }
+                TextButton({ answer(ConflictChoice.REPLACE, all) }) { Text("Replace", color = Fx.danger) }
+                TextButton({ answer(ConflictChoice.KEEP_BOTH, all) }) { Text("Keep both") }
+                TextButton({ answer(ConflictChoice.SKIP, all) }) { Text("Skip") }
             }
         },
-        dismissButton = { TextButton({ q.answer.complete(ConflictDecision(ConflictChoice.CANCEL)) }) { Text("Cancel job") } })
+        dismissButton = { TextButton({ answer(ConflictChoice.CANCEL) }) { Text("Cancel job") } })
 }
 
 @Composable
