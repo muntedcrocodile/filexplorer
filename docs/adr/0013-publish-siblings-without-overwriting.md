@@ -228,26 +228,32 @@ the saved plan before removal. On local destinations, including moves across
 volumes, the worker also syncs the file and its containing directory. It
 syncs the parent of each newly created directory in order from the existing
 destination down, before processing children. Recovery repeats that check.
-A sync failure keeps the affected sources. WebDAV file deletion carries the
-verified source ETag through to the conditional request. A later observation
-cannot authorize removal of a newer version.
+A sync failure keeps the affected sources. An archive job that replaces a
+local file syncs the stage before publication, and a failure keeps the
+original. WebDAV file deletion carries the verified source ETag through to
+the conditional request. A later observation cannot authorize removal of a
+newer version.
 
 A read-back can come from a cache, so it does not show that the bytes are on
-disk. SMB, SFTP and SAF therefore flush each written file before its stream
-closes. That is before the stage is published, and before the source, backup
-or SAF stage is deleted.
+disk. SMB and SFTP therefore flush each written file before its stream closes,
+so before the stage is published. SAF publishes by copying the stage, and
+flushes that copy. Both happen before the source, backup or SAF stage is
+deleted.
 
 - SMB sends FLUSH on the open handle.
 - SFTP sends `fsync@openssh.com` on the open handle when the server offers it.
-  It waits up to ten minutes for the reply. Any refusal is an error.
-- SAF calls fsync on the provider's descriptor, for the stage and again for
-  the published copy. EINVAL, ENOSYS and EOPNOTSUPP mean the provider cannot
-  flush it, for example because it is a pipe. Any other error is a failure.
+  It waits up to ten minutes for the reply. OP_UNSUPPORTED, BAD_MESSAGE and
+  PERMISSION_DENIED mean the server cannot flush, although it offered to. The
+  session then stops asking. Any other refusal is an error.
+- SAF calls fsync on the provider's descriptor for the published copy. The
+  stage is not flushed, because it is deleted only after that. EBADF, EINVAL,
+  ENOSYS and EOPNOTSUPP mean the provider cannot flush, for example because it
+  returned a pipe. Any other error is a failure.
 
 A failed flush fails the item and keeps both copies. WebDAV has no flush
-request. There, on SFTP servers without the extension and on SAF providers
-that cannot flush, the acknowledgement is the only evidence. The job still
-proceeds, and `Capabilities.unflushedWrites` marks the destination.
+request. There, and on SFTP servers and SAF providers that cannot flush, the
+acknowledgement is the only evidence. The job still proceeds, and
+`Capabilities.unflushedWrites` marks the destination.
 
 A flush covers a file's contents, not its name. SFTP defines no folder flush
 and SAF gives no descriptor for a folder, so a power loss can still undo a
@@ -255,10 +261,11 @@ recent creation or rename. Symbolic links cannot be flushed either. A
 successful reply says only that the server or provider accepted the flush. It
 may not have passed it on, and a drive can hold data in its own cache.
 
-The backends cannot tell a move from a copy, so they flush every file they
-write. This costs one disk commit per file, two on SAF, plus one round trip on
-SFTP. A stage written by a version without these flushes is not flushed when
-its job resumes.
+The backends cannot tell a move from a copy, so plain copies are flushed too.
+This costs one disk commit per file, plus one round trip on SFTP. After a
+power loss a SAF stage can be incomplete. The resumed job then fails that item
+and keeps the source. A stage written by a version without these flushes is
+not flushed when its job resumes.
 
 Each transfer records a fresh stage name before creation or conditional PUT,
 and the backup name before replacement. Recovery checks all three names.
