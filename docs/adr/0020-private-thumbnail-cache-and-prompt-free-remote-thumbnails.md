@@ -1,5 +1,7 @@
 # Keep thumbnails private, bounded and prompt-free
 
+Spec: #15, amended in old-15 (amendment).
+
 The grid view and list rows (spec #15) show content thumbnails for local,
 document-provider and remote files. Thumbnails reveal file contents, can be
 requested for thousands of entries, and for remote files cost bandwidth and
@@ -29,7 +31,7 @@ stays private, bounded in memory and disk, and subordinate to user jobs.
 
 Every decode targets the requested tile or row size, with a decoded pixel
 budget of 8·px² (long, thin images shrink their short edge rather than
-allocate more). Output is software RGB_565 for opaque images and ARGB with
+allocate more), whatever sizes a file's headers or container metadata claim. Output is software RGB_565 for opaque images and ARGB with
 alpha for icons. Hardware bitmaps are not used: the disk cache must encode
 the bitmap, and a hardware bitmap would need a software copy first, so it
 saves nothing. Local and document sources open only regular files
@@ -43,7 +45,8 @@ stalled provider cannot hold up local thumbnails.
 
 - **Scope.** Images, video and PDF only. Files over 25 MB, or of unknown size,
   are skipped. Every fetch is hard-capped at 25 MiB even when the server
-  under-reports. Images first try the EXIF embedded JPEG from a bounded head
+  under-reports. Every fetch also has an overall deadline, so a slow
+  server cannot hold the fetch slots. Images first try the EXIF embedded JPEG from a bounded head
   read and use it only when its short edge reaches the requested size. Video
   frames use ranged reads. A PDF is copied to a private temporary file, which
   is deleted after rendering. Remote bytes are never kept beyond the
@@ -62,9 +65,13 @@ stalled provider cannot hold up local thumbnails.
   secret, never accepts a host key the user has not pinned, never changes
   saved secrets, and never raises a credential, host-key or consent prompt.
   A location whose fingerprint is missing or stale gets an icon before any
-  network I/O. After a refusal the connection is not retried for 5 minutes,
-  or until Refresh. Thumbnail sessions close after 60 s idle. The cost is one
-  extra login per browsed connection.
+  network I/O. After an authentication refusal, thumbnails make no further
+  login attempt for that connection until its stored credentials or endpoint
+  fingerprint change: no timer, and Refresh does not retry it, so thumbnails
+  cannot cause account lockouts. The disk cache is reconciled against the
+  saved connections at start, so a wipe missed by a crash still happens.
+  Thumbnail sessions close after 60 s idle. The cost is one extra login per
+  browsed connection.
 
 ## Consequences
 
