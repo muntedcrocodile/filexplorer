@@ -32,6 +32,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -92,6 +93,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.IOException
+import java.util.UUID
 
 /** Outlives the dialog that starts an action: closing a dialog must not stop or lose it. */
 private val actionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -153,12 +155,47 @@ internal class DialogAction(
     }
 }
 
-private var latestAction: Pair<DialogRequest, DialogAction>? = null
+/** One opening of a dialog. It is the same one after the activity is recreated, because [req] is. */
+private class DialogOpening(val req: DialogRequest, val id: String) {
+    val action = DialogAction({ AppState.dialog === req })
+}
 
-/** The action of [req], which is the same one after the activity is recreated. */
-private fun actionOf(req: DialogRequest): DialogAction =
-    latestAction?.takeIf { it.first === req }?.second
-        ?: DialogAction({ AppState.dialog === req }).also { latestAction = req to it }
+private var latestOpening: DialogOpening? = null
+
+private fun opening(req: DialogRequest): DialogOpening = latestOpening?.takeIf { it.req === req }
+    ?: DialogOpening(req, UUID.randomUUID().toString()).also { latestOpening = it }
+
+private fun actionOf(req: DialogRequest): DialogAction = opening(req).action
+
+/** Names the opening of [req]. What was typed is saved under this name and restored only for it. */
+internal fun openingId(req: DialogRequest): String = opening(req).id
+
+/** [req] is the dialog that was open as [id] before Android ended the process. */
+internal fun continueOpening(req: DialogRequest, id: String) { latestOpening = DialogOpening(req, id) }
+
+/**
+ * Saves an input with the [opening] of the dialog it was typed in. Compose keeps saved values that
+ * nothing asked for and gives them to the next dialog in the same place in the code. After process
+ * death that dialog can be for another item, so values from any other opening are dropped.
+ */
+@Suppress("UNCHECKED_CAST")
+internal fun <T : Any> inputSaver(
+    opening: String, write: (T) -> Any = { it }, read: (Any) -> T = { it as T },
+): Saver<MutableState<T>, Any> = Saver(
+    save = { arrayListOf(opening, write(it.value)) },
+    restore = { saved -> (saved as? List<*>)?.takeIf { it.size == 2 && it[0] == opening }?.get(1)?.let { mutableStateOf(read(it)) } },
+)
+
+/** The only way a dialog here keeps input through activity recreation. Never use rememberSaveable directly. */
+@Composable
+private fun <T : Any> rememberInput(req: DialogRequest, initial: () -> T): MutableState<T> =
+    rememberSaveable(saver = inputSaver<T>(openingId(req))) { mutableStateOf(initial()) }
+
+@Composable
+private fun rememberLocation(req: DialogRequest, initial: () -> Location): MutableState<Location> =
+    rememberSaveable(saver = inputSaver<Location>(openingId(req), { it.toJson().toString() }, { Location.fromJson(org.json.JSONObject(it as String)) })) {
+        mutableStateOf(initial())
+    }
 
 /** Runs [change] on IO, then refreshes the tabs showing [dir] (all tabs when null), also after a failure. */
 private suspend fun <T> changeIn(dir: Location?, change: () -> T): T =
@@ -380,8 +417,8 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
 @Composable
 private fun CreateDialog(req: DialogRequest.Create, close: () -> Unit) {
     val action = remember(req) { actionOf(req) }
-    var name by rememberSaveable { mutableStateOf("") }
-    var folder by rememberSaveable { mutableStateOf(true) }
+    var name by rememberInput(req) { "" }
+    var folder by rememberInput(req) { true }
     val ready = name.isNotEmpty() && nameProblem(name) == null && !action.running
     fun confirm() {
         val (newName, asFolder) = name to folder
@@ -416,7 +453,7 @@ private fun CreateDialog(req: DialogRequest.Create, close: () -> Unit) {
 @Composable
 private fun RenameDialog(req: DialogRequest.Rename, close: () -> Unit) {
     val action = remember(req) { actionOf(req) }
-    var name by rememberSaveable { mutableStateOf(req.entry.name) }
+    var name by rememberInput(req) { req.entry.name }
     val parent = rememberParent(req.entry.location)?.location
     val ready = name.isNotEmpty() && name != req.entry.name && nameProblem(name) == null && !action.running
     fun confirm() {
@@ -522,11 +559,6 @@ internal fun transferDestinations(ws: WorkspaceState, owner: String): List<Pair<
     }.distinctBy { it.second }.filter { it.second != ws.tab(owner)?.location }
 }
 
-private val locationSaver = Saver<Location, String>(
-    save = { it.toJson().toString() },
-    restore = { Location.fromJson(org.json.JSONObject(it)) },
-)
-
 /** The first destination that can be used, or [source], which asks the user to choose one. */
 internal fun defaultDestination(candidates: List<Pair<String, Location>>, source: Location?, available: (Location) -> Boolean): Location? =
     candidates.firstOrNull { available(it.second) }?.second ?: source
@@ -553,13 +585,13 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
     val ws by Workspace.state.collectAsState()
     val source = ws.tab(req.tabId)?.location
     val candidates = remember(ws, req.tabId) { transferDestinations(ws, req.tabId) }
-    var dest by rememberSaveable(stateSaver = locationSaver) {
-        mutableStateOf(defaultDestination(candidates, source) { it.remoteOrigin()?.let(Remote.store::matches) ?: true } ?: Workspace.home)
+    var dest by rememberLocation(req) {
+        defaultDestination(candidates, source) { it.remoteOrigin()?.let(Remote.store::matches) ?: true } ?: Workspace.home
     }
-    var picking by rememberSaveable { mutableStateOf(false) }
-    var verify by rememberSaveable { mutableStateOf(false) }
-    var keepTime by rememberSaveable { mutableStateOf(true) }
-    var keepMode by rememberSaveable { mutableStateOf(true) }
+    var picking by rememberInput(req) { false }
+    var verify by rememberInput(req) { false }
+    var keepTime by rememberInput(req) { true }
+    var keepMode by rememberInput(req) { true }
     var result by remember(req, dest) { mutableStateOf<DestinationCheck?>(null) }
     var attempt by remember(req, dest) { mutableIntStateOf(0) }
     val stale = unavailable(dest)
@@ -581,7 +613,7 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
         }
     }
     if (picking) {
-        FolderPicker(if (stale) Workspace.home else dest, onPick = { dest = it; picking = false }, onCancel = { picking = false })
+        FolderPicker(req, if (stale) Workspace.home else dest, onPick = { dest = it; picking = false }, onCancel = { picking = false })
         return
     }
     AlertDialog(onDismissRequest = close,
@@ -646,10 +678,10 @@ internal fun pickerState(listing: Listing) = PickerState.Listed(
     if (listing.complete) null else listing.note ?: "Some items could not be read, so folders may be missing.",
 )
 
-/** Minimal folder browser used to pick destinations. */
+/** Minimal folder browser used to pick a destination for [req]. */
 @Composable
-fun FolderPicker(start: Location, onPick: (Location) -> Unit, onCancel: () -> Unit) {
-    var current by rememberSaveable(stateSaver = locationSaver) { mutableStateOf(start) }
+private fun FolderPicker(req: DialogRequest, start: Location, onPick: (Location) -> Unit, onCancel: () -> Unit) {
+    var current by rememberLocation(req) { start }
     var attempt by remember { mutableIntStateOf(0) }
     val folder = current
     val state by key(folder, attempt) {
@@ -711,8 +743,8 @@ private fun ModeBox(label: String, spoken: String, checked: Boolean, enabled: Bo
 private fun ChmodDialog(req: DialogRequest.Chmod, close: () -> Unit) {
     val action = remember(req) { actionOf(req) }
     val first = req.items.first()
-    var mode by rememberSaveable { mutableStateOf(first.mode ?: 0x1a4) } // 0644
-    var text by rememberSaveable { mutableStateOf(Format.octal(mode)) }
+    var mode by rememberInput(req) { first.mode ?: 0x1a4 } // 0644
+    var text by rememberInput(req) { Format.octal(mode) }
     val caps by produceState<Capabilities?>(null) {
         value = fileIo { runCatching { FileSystems.of(first.location).capabilities(first.location) }.getOrNull() }
     }
@@ -760,8 +792,8 @@ private fun ChmodDialog(req: DialogRequest.Chmod, close: () -> Unit) {
 private fun ChownDialog(req: DialogRequest.Chown, close: () -> Unit) {
     val action = remember(req) { actionOf(req) }
     val first = req.items.first()
-    var uid by rememberSaveable { mutableStateOf(first.uid?.toString() ?: "") }
-    var gid by rememberSaveable { mutableStateOf(first.gid?.toString() ?: "") }
+    var uid by rememberInput(req) { first.uid?.toString() ?: "" }
+    var gid by rememberInput(req) { first.gid?.toString() ?: "" }
     val caps by produceState<Capabilities?>(null) {
         value = fileIo { runCatching { FileSystems.of(first.location).capabilities(first.location) } }
             .getOrElse { Capabilities(note = failureText(it)) }
@@ -803,8 +835,8 @@ private fun LinkDialog(req: DialogRequest.Link, close: () -> Unit) {
             confirmButton = { TextButton(close) { Text("Cancel") } })
         return
     }
-    var name by rememberSaveable { mutableStateOf(req.target.name + if (req.hard) ".link" else ".symlink") }
-    var target by rememberSaveable { mutableStateOf((req.target.location as? Location.Local)?.path ?: req.target.name) }
+    var name by rememberInput(req) { req.target.name + if (req.hard) ".link" else ".symlink" }
+    var target by rememberInput(req) { (req.target.location as? Location.Local)?.path ?: req.target.name }
     val caps by produceState<Capabilities?>(null) {
         value = fileIo { runCatching { FileSystems.of(dir).capabilities(dir) }.getOrNull() }
     }
@@ -838,7 +870,7 @@ private fun LinkDialog(req: DialogRequest.Link, close: () -> Unit) {
 @Composable
 private fun GoToPathDialog(req: DialogRequest.GoToPath, close: () -> Unit) {
     val current = Workspace.state.collectAsState().value.tab(req.tabId)?.location
-    var path by rememberSaveable { mutableStateOf((current as? Location.Local)?.path ?: "/") }
+    var path by rememberInput(req) { (current as? Location.Local)?.path ?: "/" }
     val target = normalizeLocalPath(path)
     fun confirm() { if (target != null) { close(); Workspace.navigate(req.tabId, Location.Local(target)) } }
     AlertDialog(onDismissRequest = close, title = { Text("Go to local path", fontSize = 14.sp) },
@@ -852,7 +884,7 @@ private fun GoToPathDialog(req: DialogRequest.GoToPath, close: () -> Unit) {
 
 @Composable
 private fun BookmarkDialog(req: DialogRequest.Bookmark, close: () -> Unit) {
-    var name by rememberSaveable { mutableStateOf(req.location.name) }
+    var name by rememberInput(req) { req.location.name }
     fun confirm() { close(); Workspace.addBookmark(name, req.location) }
     AlertDialog(onDismissRequest = close, title = { Text("Bookmark", fontSize = 14.sp) },
         text = {

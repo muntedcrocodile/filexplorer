@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.ui
 
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.SaverScope
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
@@ -205,5 +207,42 @@ class DialogsTest {
         assertEquals("\"a\" no longer exists. These are the last known values.", staleDetails("a", FsException(FsError.NOT_FOUND, "Not found: /a")))
         assertEquals("Could not refresh these details. Server gone. These are the last known values.",
             staleDetails("a", FsException(FsError.DISCONNECTED, "Server gone.")))
+    }
+
+    private val anything = object : SaverScope { override fun canBeSaved(value: Any) = true }
+
+    private fun <T : Any> saved(opening: String, value: T): Any =
+        with(inputSaver<T>(opening)) { anything.save(mutableStateOf(value)) }!!
+
+    @Test fun inputComesBackOnlyToTheDialogItWasTypedIn() {
+        assertEquals("0777", inputSaver<String>("a").restore(saved("a", "0777"))?.value)
+        assertEquals(false, inputSaver<Boolean>("a").restore(saved("a", false))?.value)
+        assertNull(inputSaver<String>("b").restore(saved("a", "0777")))
+        // Saved by a version that did not name the dialog.
+        assertNull(inputSaver<String>("a").restore(mutableStateOf("0777")))
+        assertNull(inputSaver<String>("a").restore("0777"))
+    }
+
+    @Test fun eachOpeningIsItsOwnEvenForTheSameItem() {
+        fun chmod(name: String) = DialogRequest.Chmod(listOf(Entry(Location.Local("/$name"), name, EntryType.FILE)), "tab")
+        val a = chmod("a")
+        val id = openingId(a)
+        assertEquals("recreating the activity keeps the input", id, openingId(a))
+        assertNotEquals(id, openingId(chmod("b")))
+        assertNotEquals(id, openingId(chmod("a")))
+    }
+
+    @Test fun aRestoredDialogContinuesTheOneThatWasOpen() {
+        try {
+            val open = DialogRequest.Create(here, "tab")
+            val id = openingId(open)
+            val route = saveRoute(Page.EXPLORE, null, open)
+            openingId(DialogRequest.Bookmark(other)) // Nothing of the old process is left.
+            restoreRoute(route)
+            assertEquals(open, AppState.dialog)
+            assertEquals(id, openingId(AppState.dialog!!))
+        } finally {
+            AppState.dialog = null
+        }
     }
 }

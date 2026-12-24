@@ -22,6 +22,7 @@ internal fun saveRoute(page: Page, overlay: Overlay?, dialog: DialogRequest?): S
         is DialogRequest.Bookmark -> route.put("bookmark", dialog.location.toJson())
         else -> Unit
     }
+    if (dialog != null) route.put("opening", openingId(dialog))
     return route.toString()
 }
 
@@ -32,14 +33,17 @@ internal fun restoreRoute(saved: String) {
         if (route.has("search")) AppState.push(Overlay.Search(Location.fromJson(route.getJSONObject("search")), route.getString("tab")))
         if (route.has("locations")) AppState.push(Overlay.Locations(route.getString("locations")))
     }
-    if (AppState.dialog == null) AppState.dialog = when {
+    if (AppState.dialog != null) return
+    val dialog = when {
         route.has("create") -> DialogRequest.Create(Location.fromJson(route.getJSONObject("create")), route.getString("owner"))
         route.has("rename") -> DialogRequest.Rename(Entry(Location.fromJson(route.getJSONObject("rename")),
             route.getString("name"), EntryType.valueOf(route.getString("type"))), route.getString("owner"))
         route.has("go") -> DialogRequest.GoToPath(route.getString("go"))
         route.has("bookmark") -> DialogRequest.Bookmark(Location.fromJson(route.getJSONObject("bookmark")))
         else -> null
-    }
+    } ?: return
+    if (route.has("opening")) continueOpening(dialog, route.getString("opening"))
+    AppState.dialog = dialog
 }
 
 internal enum class BackAction { DRAWER, DIALOG, OVERLAY, EXPLORE, SELECTION, HISTORY, EXIT }
