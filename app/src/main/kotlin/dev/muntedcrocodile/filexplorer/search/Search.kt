@@ -325,7 +325,8 @@ internal sealed class ContentMatch {
                 Literal(text, !caseSensitive)
             }
 
-        private val counted = Regex("""\{(\d+)(?:,(\d*))?}""")
+        // Android's ICU engine rejects an unescaped closing brace.
+        private val counted = Regex("""\{(\d+)(?:,(\d*))?\}""")
 
         /** Rejects {n}, {n,} and {n,m} above [MAX_REPEAT], including counts multiplied through groups. */
         internal fun checkRepeats(pattern: String) {
