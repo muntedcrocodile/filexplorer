@@ -679,6 +679,68 @@ class PoolIdleSessionBorrowerTest {
         assertNoPrompts()
     }
 
+    /** WebDAV whose base folder is anonymous: the password is handed over, but no request ever proves it. */
+    private fun anonymousRoot() {
+        login = { c -> creds.password(c, retry = false) }
+        reportsSuccess = false
+    }
+
+    /** A file whose open blocks (the GET is in flight) after [drops] lost connections. */
+    private fun stallingOpen(name: String, opening: CountDownLatch, drops: Int = 0): Entry = entry(name, bytes(100)).also {
+        files["/m/$name"] = object : FakeFile(bytes(100)) {
+            private val left = AtomicInteger(drops)
+            override fun open(offset: Long): FakeStream {
+                if (left.getAndDecrement() > 0) throw FsException(FsError.DISCONNECTED, "Connection lost")
+                opening.countDown()
+                stall(CountDownLatch(1))
+                error("unreachable")
+            }
+        }
+    }
+
+    @Test fun aTileCancelledAfterAnAnonymousSignInIsNotARefusal() = runBlocking {
+        signedIn()
+        anonymousRoot()
+        val f = fetcher(borrower())
+        val opening = CountDownLatch(1)
+        val tile = async(Dispatchers.Default) { f.fetch(stallingOpen("a.pdf", opening), 64) }
+        assertTrue(opening.await(5, TimeUnit.SECONDS))
+        tile.cancel() // scrolled away while its GET was in flight
+        withTimeout(5000) { tile.join() }
+        for (i in 1..5) assertEquals("pdf:100", withTimeout(5000) { f.fetch(entry("t$i.pdf", bytes(100)), 64) })
+        assertEquals(2, opened.get()) // only the aborted session was replaced
+    }
+
+    @Test fun aJobPreemptingATileAfterAnAnonymousSignInIsNotARefusal() = runBlocking {
+        signedIn()
+        anonymousRoot()
+        val f = fetcher(borrower())
+        val opening = CountDownLatch(1)
+        val tile = async(Dispatchers.Default) { f.fetch(stallingOpen("a.pdf", opening), 64) }
+        assertTrue(opening.await(5, TimeUnit.SECONDS))
+        jobs.value = listOf(JobSnapshot("j", "ops.transfer", profile.id, JobStatus.RUNNING))
+        until("the session to be aborted") { sessions.first().aborted }
+        files["/m/a.pdf"] = FakeFile(bytes(100))
+        jobs.value = emptyList()
+        assertEquals("pdf:100", withTimeout(5000) { tile.await() })
+    }
+
+    @Test fun aTileCancelledAfterAnAnonymousInlineReSignInIsNotARefusal() = runBlocking {
+        signedIn()
+        anonymousRoot()
+        val f = fetcher(borrower())
+        assertEquals("pdf:100", f.fetch(entry("warm.pdf", bytes(100)), 64))
+        // The idle session is lost as the file opens: pool.input signs in again and reopens it.
+        val opening = CountDownLatch(1)
+        val tile = async(Dispatchers.Default) { f.fetch(stallingOpen("a.pdf", opening, drops = 1), 64) }
+        assertTrue(opening.await(5, TimeUnit.SECONDS))
+        assertEquals(2, opened.get())
+        tile.cancel()
+        withTimeout(5000) { tile.join() }
+        for (i in 1..5) assertEquals("pdf:100", withTimeout(5000) { f.fetch(entry("t$i.pdf", bytes(100)), 64) })
+        assertEquals(3, opened.get())
+    }
+
     @Test fun anInvalidDuringSignInIsNotARefusal() = runBlocking {
         signedIn()
         // The pool's fingerprint check fails after the open: an edit raced matches().

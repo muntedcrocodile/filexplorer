@@ -154,7 +154,9 @@ fun FileGrid(
             val speed = GridSelection.autoscrollSpeed(input.pointer.y, height, edge, maxSpeed = height)
             if (speed != 0f && dt > 0f) {
                 state.scrollBy(speed * dt)
-                entryIndexAt(state.layoutInfo, input.pointer, input.entries.size)?.let(input::dragTo)
+                // Past the edge (over the sort header or the selection bar) the range follows the edge row.
+                val at = input.pointer.copy(y = GridSelection.clampToViewport(input.pointer.y, height))
+                entryIndexAt(state.layoutInfo, at, input.entries.size)?.let(input::dragTo)
             }
         }
     }
@@ -187,7 +189,7 @@ fun FileGrid(
                 FileTile(
                     entry = e, name = name, meta = remember(e, settings) { metaLine(e, settings) },
                     index = i, selected = e.location in selection, selecting = selecting,
-                    onTap = { input.tap(i) }, onOpen = { onOpen(e) }, onToggle = { onToggle(e.location) }, onDetails = { onDetails(e) },
+                    onTap = { input.tap(e.location) }, onOpen = { onOpen(e) }, onToggle = { onToggle(e.location) }, onDetails = { onDetails(e) },
                     thumb = thumb,
                 )
             }
@@ -323,43 +325,71 @@ private fun Modifier.consumeDown(): Modifier = pointerInput(Unit) {
     awaitEachGesture { awaitFirstDown(requireUnconsumed = false).consume() }
 }
 
-/** Gesture state and actions shared between the grid's recogniser, autoscroll loop and tiles. */
-private class GridInput(
+/**
+ * Gesture state and actions shared between the grid's recogniser, autoscroll loop and tiles.
+ * A refresh may replace [entries] at any moment of a press or drag, so items are held by
+ * [Location]; an index is only ever used against the list it was hit-tested on.
+ */
+internal class GridInput(
     private val haptics: HapticFeedback,
     private val onOpen: State<(Entry) -> Unit>,
     private val onToggle: State<(Location) -> Unit>,
     private val onSetSelection: State<(Set<Location>) -> Unit>,
 ) {
+    /** [base] is the selection the drag extends; [anchorIndex] and [current] index [list]. */
+    private class Drag(val anchor: Location, var base: Set<Location>, var list: List<Entry>, var anchorIndex: Int) {
+        var current = anchorIndex
+    }
+
     var entries: List<Entry> = emptyList()
     var selection: Set<Location> = emptySet()
     var dragging by mutableStateOf(false)
+        private set
     var pointer: Offset = Offset.Zero
-    private var base: Set<Location> = emptySet()
-    private var anchor = -1
-    private var current = -1
+    private var drag: Drag? = null
 
-    /** Tap: open, or toggle while a selection exists. */
-    fun tap(i: Int) {
-        val e = entries.getOrNull(i) ?: return
+    /** Tap: open, or toggle while a selection exists. Nothing when [target] is no longer listed. */
+    fun tap(target: Location) {
+        val e = entries.firstOrNull { it.location == target } ?: return
         if (selection.isNotEmpty()) onToggle.value(e.location) else onOpen.value(e)
     }
 
-    /** Hold: add the item (never removes, as in mock v1) and anchor a drag over the current selection. */
-    fun hold(i: Int) {
-        val e = entries.getOrNull(i) ?: return
+    /**
+     * Hold: add the item (never removes, as in mock v1) and anchor a drag over the current
+     * selection. Nothing when [target] is no longer listed.
+     */
+    fun hold(target: Location) {
+        val i = entries.indexOfFirst { it.location == target }
+        if (i < 0) return
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-        val selected = e.location in selection
-        base = if (selected) selection else selection + e.location
-        anchor = i
-        current = i
-        if (!selected) onToggle.value(e.location)
+        val selected = target in selection
+        drag = Drag(target, if (selected) selection else selection + target, entries, i)
+        dragging = true
+        if (!selected) onToggle.value(target)
     }
 
+    /** The finger is over entry [i] of the current [entries]. Ends the drag when its anchor is gone. */
     fun dragTo(i: Int) {
+        val d = drag ?: return
         val list = entries
-        if (anchor !in list.indices || i !in list.indices || i == current) return
-        current = i
-        onSetSelection.value(GridSelection.dragSelection(base, anchor, i) { list[it].location })
+        val refreshed = d.list !== list
+        if (refreshed) {
+            val anchorIndex = list.indexOfFirst { it.location == d.anchor }
+            if (anchorIndex < 0) { endDrag(); return }
+            val listed = list.mapTo(HashSet(list.size)) { it.location }
+            d.base = d.base.filterTo(LinkedHashSet()) { it in listed }
+            d.list = list
+            d.anchorIndex = anchorIndex
+            d.current = -1
+        }
+        if (i !in list.indices || i == d.current) return
+        d.current = i
+        onSetSelection.value(GridSelection.dragSelection(d.base, d.anchorIndex, i) { list[it].location })
+    }
+
+    fun endDrag() {
+        drag = null
+        dragging = false
     }
 }
 
@@ -372,7 +402,9 @@ private fun Modifier.gridGestures(state: LazyGridState, input: GridInput): Modif
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false)
         if (down.isConsumed) return@awaitEachGesture
-        val start = entryIndexAt(state.layoutInfo, down.position, input.entries.size) ?: return@awaitEachGesture
+        // Held as a Location: the list may be refreshed before the finger lifts or the hold fires.
+        val start = entryIndexAt(state.layoutInfo, down.position, input.entries.size)
+            ?.let { input.entries.getOrNull(it)?.location } ?: return@awaitEachGesture
         val slop = viewConfiguration.touchSlop
         // true = tap, false = cancelled, null = long press.
         val tapped: Boolean? = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
@@ -393,9 +425,8 @@ private fun Modifier.gridGestures(state: LazyGridState, input: GridInput): Modif
             true -> input.tap(start)
             false -> Unit
             null -> {
-                input.hold(start)
                 input.pointer = down.position
-                input.dragging = true
+                input.hold(start)
                 try {
                     while (true) {
                         val ev = awaitPointerEvent(PointerEventPass.Initial)
@@ -406,25 +437,15 @@ private fun Modifier.gridGestures(state: LazyGridState, input: GridInput): Modif
                         entryIndexAt(state.layoutInfo, ch.position, input.entries.size)?.let(input::dragTo)
                     }
                 } finally {
-                    input.dragging = false
+                    input.endDrag()
                 }
             }
         }
     }
 }
 
-/**
- * Entry index under [position] (grid-local px), or null for gaps, headers and empty space.
- * Header items precede entries, so entry index = item index - (total items - [entryCount]).
- */
-internal fun entryIndexAt(info: LazyGridLayoutInfo, position: Offset, entryCount: Int): Int? {
-    val headers = info.totalItemsCount - entryCount
-    val x = position.x
-    val y = position.y + info.viewportStartOffset
-    for (item in info.visibleItemsInfo) {
-        if (item.index < headers) continue
-        val o = item.offset
-        if (x >= o.x && x < o.x + item.size.width && y >= o.y && y < o.y + item.size.height) return item.index - headers
-    }
-    return null
-}
+/** Entry index under [position] (grid-local px), or null for gaps, headers and empty space. */
+private fun entryIndexAt(info: LazyGridLayoutInfo, position: Offset, entryCount: Int): Int? = GridSelection.entryAt(
+    position.x, position.y + info.viewportStartOffset, info.totalItemsCount, entryCount,
+    info.visibleItemsInfo.asSequence().map { TileBounds(it.index, it.offset.x, it.offset.y, it.size.width, it.size.height) },
+)

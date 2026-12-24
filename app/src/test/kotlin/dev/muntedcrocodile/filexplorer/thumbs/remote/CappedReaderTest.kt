@@ -38,6 +38,26 @@ class CappedReaderTest {
         assertTrue(r.wireBytes <= 4 * mib)
     }
 
+    @Test fun anUnderReportingServerCannotPassTheCapThroughReadAhead() {
+        val mib = 1024L * 1024
+        val chunk = 64 * 1024
+        val cap = RemoteThumbPolicy.MAX_BYTES
+        val reported = 20 * mib
+        val server = ReadAheadFile(bytes((24 * mib).toInt())) // SSHJ-like read-ahead, stopped only by the real end
+        val r = CappedReader({ server.open(it) }, reported)
+        // Seeks backwards through the last MiB over and over: every read reopens near the reported end.
+        var refused: ThumbFetchException? = null
+        var block = 0
+        while (refused == null && block < 10_000) {
+            try { r.read(reported - (block % 16 + 1) * chunk, chunk) } catch (e: ThumbFetchException) { refused = e }
+            block++
+        }
+        assertEquals(CappedReader.OVER_BUDGET, refused?.message)
+        assertTrue("wire ${server.wire}", server.wire <= cap)
+        assertTrue(server.wire <= r.wireBytes)
+        assertTrue(r.wireBytes <= cap)
+    }
+
     @Test fun aShortForwardSeekReadsThroughInsteadOfReopening() {
         val file = FakeFile(bytes(100_000))
         val r = CappedReader({ file.open(it) }, 100_000, chunk = 1000, readAheadSlack = 5000)

@@ -45,7 +45,11 @@ stalled provider cannot hold up local thumbnails.
 
 - **Scope.** Images, video and PDF only. Files over 25 MB, or of unknown size,
   are skipped. Every fetch is hard-capped at 25 MiB even when the server
-  under-reports. Every fetch has an overall deadline covering connect,
+  under-reports. Known gap: SFTP read-ahead already in flight when a
+  whole-file read stops is not taken back, so a file reported at about 24 to
+  25 MiB that is really larger can send up to about 1.1 MiB past the cap;
+  WebDAV over HTTP/2 may also overshoot (not measured). Those bytes are
+  discarded. Every fetch has an overall deadline covering connect,
   sign-in, open and reads; on expiry the connection is aborted, so a slow
   server cannot hold the fetch slots. A platform decoder stuck on hostile
   content is not covered and holds its slot until it returns. Images first try the EXIF embedded JPEG from a bounded head
