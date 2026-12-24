@@ -404,7 +404,7 @@ private fun PathBar(tabId: String, location: Location, bookmarked: Boolean, canB
                     loc is Location.Archive && crumbs[i - 1].first !is Location.Archive -> " "
                     else -> "/"
                 }
-                if (sep.isNotEmpty()) Text(sep, color = Fx.muted, fontSize = 12.sp)
+                if (sep.isNotEmpty()) Text(sep, color = Fx.muted, fontSize = 12.sp, modifier = Modifier.clearAndSetSemantics {})
                 Text(visibleName(label), fontSize = 12.sp, fontWeight = if (current) FontWeight.Bold else FontWeight.Normal,
                     color = if (current) Fx.accent else Fx.fg,
                     modifier = Modifier.clickable(enabled = !current) { Workspace.navigate(tabId, loc) }.padding(horizontal = 1.dp, vertical = 2.dp))
