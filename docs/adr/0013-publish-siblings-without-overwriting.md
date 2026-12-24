@@ -320,7 +320,8 @@ depends only on what the server did, never on its name or version:
   placeholder below. Without this, cancelling could leave a file behind.
 - If a file may remain, because the server refused its removal or the connection
   was lost, the error names it. The pool passes that error on even after Cancel.
-- Publication checks both requests before it moves an original.
+- Transfers and archive jobs run both checks before they name a stage, and
+  publication makes sure of them again before it moves an original.
 
 The results decide how the app names files:
 

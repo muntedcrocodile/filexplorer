@@ -1113,7 +1113,9 @@ private class TransferRun(
         val saved = state.optJSONObject("item$key")
         val note = if (outcome == Outcome.FAILED && destination.location is Location.Remote &&
             saved?.optString("phase") == "writing") {
-            "Remote write unresolved. Check ${saved.getString("stageName")}. Source kept."
+            // The reason can name another file that remains.
+            listOfNotNull("Remote write unresolved. Check ${saved.getString("stageName")}. Source kept.",
+                message?.ifEmpty { null }).joinToString(" ")
         } else message
         outcomes.put(key, outcome.name)
         job.commit(ItemResult(rel, outcome.result, note), listOf("outcomes", key), listOf("item$key"))
@@ -1613,6 +1615,12 @@ private class TransferRun(
                 val previous = receipt.opt("stageName") as? String
                 if (previous != null && child(fs, dir, previous) != null)
                     invalid("Interrupted write. Check $previous. Source kept.")
+                // Before the stage gets a name, so that a refusal is not reported as an unfinished write.
+                if (src.type == EntryType.FILE && dir is Location.Remote) {
+                    job.checkpoint()
+                    targetParent(item)
+                    fs.checkNewFile(fs.child(dir, name))
+                }
                 val temp = ".fx-stage-${UUID.randomUUID()}"
                 receipt.remove("stage")
                 receipt.remove("hash")

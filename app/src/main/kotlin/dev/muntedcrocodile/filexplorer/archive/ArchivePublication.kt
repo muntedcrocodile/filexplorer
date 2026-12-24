@@ -115,6 +115,8 @@ internal class ArchivePublication(
         modified: Long? = null, mode: Int? = null,
         write: suspend (OutputStream) -> Unit,
     ): Entry {
+        // Before the stage gets a name, so that a refusal is not reported as a leftover stage.
+        dest.mutate(parent) { if (it is Location.Remote) fs.checkNewFile(fs.child(it, name)) }
         val intent = begin(parent, name, approved, ordinal)
         val temp = intent.getString("temp")
         val dir = dest.directory(parent)
