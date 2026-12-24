@@ -37,8 +37,8 @@ clear a blocker.
 
 ## Device testing
 
-These rules apply to every test on a real phone. How to reach the shared test phone
-is not part of this repository.
+These rules apply to every test on a real phone. How to reach the test phone is
+not part of this repository.
 
 1. Use an APK built by CI or on a development machine. Record its version code and
    SHA-256.
