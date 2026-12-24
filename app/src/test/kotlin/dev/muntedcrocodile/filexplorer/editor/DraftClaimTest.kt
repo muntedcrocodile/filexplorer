@@ -47,7 +47,7 @@ class DraftClaimTest {
         assertEquals(listOf("A", "B"), texts(dir))
         val store = DraftStore(dir)
         val kept = store.list().single { it.generation == declined.generation }
-        store.delete(kept.key)
+        store.retire(kept.location, kept.id)
         assertEquals(listOf("B"), texts(dir))
     }
 
@@ -98,6 +98,10 @@ class DraftClaimTest {
         DraftClaim(drafts, location).write("C")
         val row = journal.pendingRow(location)
         assertEquals("B", drafts.text(row.draft!!))
+        // The row shows only its own draft, so the list still has the newest and the set-aside one.
+        val listed = journal.recovery()
+        assertEquals(listOf(row), listed.pending)
+        assertEquals(listOf("A", "C"), listed.drafts.map { drafts.text(it)!! }.sorted())
         journal.discard(row)
         assertFalse(journal.pending(location))
         assertEquals(listOf("A", "C"), drafts.list().map { drafts.text(it)!! }.sorted())
@@ -146,6 +150,22 @@ class DraftClaimTest {
         claim.write("A edited")
         assertEquals(listOf("A edited", "B"), texts(dir))
         assertEquals("A edited", store.text(store.find(location)!!))
+    }
+
+    @Test fun discardingAListedDraftFollowsItAfterTheCurrentKeyChangesHands() {
+        val dir = temp.newFolder()
+        val location = Location.Local("/note")
+        val store = DraftStore(dir)
+        val a = store.keep(location, "A")
+        store.keep(location, "B", now = 2)
+        val listed = store.list().single { it.textSha256 == TextCodec.sha256("B".toByteArray()) }
+        assertEquals(store.keyFor(location), listed.key)
+        DraftClaim(store, location).run { adopt(a); write("A edited") }
+        assertEquals("A edited", store.text(store.find(location)!!))
+        store.retire(listed.location, listed.id)
+        assertEquals(listOf("A edited"), texts(dir))
+        store.retire(listed.location, listed.id)
+        assertEquals(listOf("A edited"), texts(dir))
     }
 
     @Test fun legacyDraftIsSetAsideListedAndRestorable() {

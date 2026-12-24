@@ -163,6 +163,17 @@ internal class SaveJournal(
         return Pending(location, json.getString("backup"), json.getString("stage"), draft)
     }
 
+    data class Recovery(val pending: List<Pending>, val drafts: List<Draft>)
+
+    /** Every interrupted save, and every draft that none of their rows already shows. */
+    fun recovery(): Recovery {
+        val rows = pendingLocations().mapNotNull { location ->
+            try { pendingRow(location) } catch (_: Exception) { null }
+        }
+        val shown = rows.mapNotNullTo(hashSetOf()) { it.draft?.id }
+        return Recovery(rows, drafts.list().filterNot { it.id in shown })
+    }
+
     /** Called after confirmation. Never delete unverified siblings or a draft this save did not write. */
     fun discard(row: Pending) = exclusive(row.location) {
         if (pendingRow(row.location) != row) throw IOException("The interrupted save changed. Reopen unsaved changes.")
