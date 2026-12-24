@@ -2,8 +2,10 @@
 package dev.muntedcrocodile.filexplorer
 
 import android.content.Intent
+import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import dev.muntedcrocodile.filexplorer.ui.AppRoot
@@ -16,7 +18,9 @@ import dev.muntedcrocodile.filexplorer.workspace.Workspace
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
-        enableEdgeToEdge()
+        // The app is always dark: light system-bar icons whatever the phone's theme.
+        val bars = SystemBarStyle.dark(Color.TRANSPARENT)
+        enableEdgeToEdge(bars, bars)
         super.onCreate(savedInstanceState)
         Workspace.load(this)
         savedInstanceState?.getString("route")?.let { restoreRoute(it) } ?: handle(intent)

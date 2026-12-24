@@ -32,6 +32,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -43,11 +44,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -57,6 +60,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
@@ -91,6 +95,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.IOException
+import java.util.UUID
 
 /** Outlives the dialog that starts an action: closing a dialog must not stop or lose it. */
 private val actionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -127,6 +132,9 @@ internal class DialogAction(
     var error by mutableStateOf<String?>(null)
         private set
 
+    /** Running, or failed with its reason still shown. */
+    val unsettled get() = running || error != null
+
     /** The input changed, so the last failure no longer describes it. */
     fun edited() { error = null }
 
@@ -145,19 +153,56 @@ internal class DialogAction(
             running = false
             when {
                 problem == null -> { if (shown()) onDone(); report(success) }
-                shown() -> error = problem
+                shown() -> { error = problem }
                 else -> late?.let(report)
             }
         }
     }
 }
 
-private var latestAction: Pair<DialogRequest, DialogAction>? = null
+/** One opening of a dialog. It is the same one after the activity is recreated, because [req] is. */
+private class DialogOpening(val req: DialogRequest, val id: String) {
+    val action = DialogAction({ AppState.dialog === req })
+}
 
-/** The action of [req], which is the same one after the activity is recreated. */
-private fun actionOf(req: DialogRequest): DialogAction =
-    latestAction?.takeIf { it.first === req }?.second
-        ?: DialogAction({ AppState.dialog === req }).also { latestAction = req to it }
+private var latestOpening: DialogOpening? = null
+
+private fun opening(req: DialogRequest): DialogOpening = latestOpening?.takeIf { it.req === req }
+    ?: DialogOpening(req, UUID.randomUUID().toString()).also { latestOpening = it }
+
+private fun actionOf(req: DialogRequest): DialogAction = opening(req).action
+
+internal fun isUnsettled(req: DialogRequest): Boolean = actionOf(req).unsettled
+
+/** Names the opening of [req]. What was typed is saved under this name and restored only for it. */
+internal fun openingId(req: DialogRequest): String = opening(req).id
+
+/** [req] is the dialog that was open as [id] before Android ended the process. */
+internal fun continueOpening(req: DialogRequest, id: String) { latestOpening = DialogOpening(req, id) }
+
+/**
+ * Saves an input with the [opening] of the dialog it was typed in. Compose keeps saved values that
+ * nothing asked for and gives them to the next dialog in the same place in the code. After process
+ * death that dialog can be for another item, so values from any other opening are dropped.
+ */
+@Suppress("UNCHECKED_CAST")
+internal fun <T : Any> inputSaver(
+    opening: String, write: (T) -> Any = { it }, read: (Any) -> T = { it as T },
+): Saver<MutableState<T>, Any> = Saver(
+    save = { arrayListOf(opening, write(it.value)) },
+    restore = { saved -> (saved as? List<*>)?.takeIf { it.size == 2 && it[0] == opening }?.get(1)?.let { mutableStateOf(read(it)) } },
+)
+
+/** The only way a dialog here keeps input through activity recreation. Never use rememberSaveable directly. */
+@Composable
+private fun <T : Any> rememberInput(req: DialogRequest, initial: () -> T): MutableState<T> =
+    rememberSaveable(saver = inputSaver<T>(openingId(req))) { mutableStateOf(initial()) }
+
+@Composable
+private fun rememberLocation(req: DialogRequest, initial: () -> Location): MutableState<Location> =
+    rememberSaveable(saver = inputSaver<Location>(openingId(req), { it.toJson().toString() }, { Location.fromJson(org.json.JSONObject(it as String)) })) {
+        mutableStateOf(initial())
+    }
 
 /** Runs [change] on IO, then refreshes the tabs showing [dir] (all tabs when null), also after a failure. */
 private suspend fun <T> changeIn(dir: Location?, change: () -> T): T =
@@ -205,15 +250,58 @@ internal fun nameProblem(name: String): String? = try {
     "A name cannot be \".\" or \"..\" and cannot contain \"/\"."
 }
 
-/** Dialog content that scrolls: the buttons keep their place, so long or enlarged text would be cut off. */
-@Composable
-internal fun DialogBody(content: @Composable ColumnScope.() -> Unit) =
-    Column(Modifier.verticalScroll(rememberScrollState()), content = content)
+/** A title holding a file name. It does not scroll, so a long one must not take the room of the buttons. */
+@Stable
+internal class DialogTitle(val text: String) {
+    var cut by mutableStateOf(false)
+}
 
 @Composable
-private fun DialogError(text: String, onRetry: (() -> Unit)? = null) {
-    Text(text, fontSize = 11.sp, color = Fx.danger, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-    if (onRetry != null) Box(Modifier.padding(vertical = 4.dp)) { BarButton("Retry", onClick = onRetry) }
+private fun rememberTitle(text: String): DialogTitle = remember(text) { DialogTitle(text) }
+
+@Composable
+private fun TitleText(title: DialogTitle) {
+    Text(title.text, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, onTextLayout = { title.cut = it.hasVisualOverflow })
+}
+
+/**
+ * Dialog content that scrolls: the buttons keep their place, so long or enlarged text would be cut off.
+ * It starts with the whole [title] when that did not fit above.
+ */
+@Composable
+internal fun DialogBody(title: DialogTitle? = null, content: @Composable ColumnScope.() -> Unit) {
+    Column(Modifier.verticalScroll(rememberScrollState())) {
+        if (title != null && title.cut) Text(title.text, fontSize = 11.sp)
+        content()
+    }
+}
+
+/** What a dialog has to say at the moment. */
+internal data class Status(val text: String, val color: Color)
+
+private fun problem(text: String) = Status(text, Fx.danger)
+private fun notice(text: String) = Status(text, Fx.muted)
+private fun warning(text: String) = Status(text, Fx.warn)
+
+/** One message at a time: the running action, then what is wrong with the input, then why the action failed. */
+internal fun actionStatus(action: DialogAction, inputProblem: String? = null): Status? = when {
+    action.running -> notice("Working… Closing this dialog does not stop it.")
+    else -> (inputProblem ?: action.error)?.let(::problem)
+}
+
+/**
+ * Always call this, with null while there is nothing to say. TalkBack announces a changed text, but
+ * probably not one that is added to the screen together with its live region.
+ */
+@Composable
+private fun DialogStatus(status: Status?) {
+    Text(status?.text.orEmpty(), fontSize = 11.sp, color = status?.color ?: Fx.muted,
+        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.then(if (status == null) Modifier.size(1.dp) else Modifier))
+}
+
+@Composable
+private fun RetryButton(onRetry: () -> Unit) {
+    Box(Modifier.padding(vertical = 4.dp)) { BarButton("Retry", onClick = onRetry) }
 }
 
 /** The keyboard's Done key confirms the dialog. While it cannot be confirmed, Done only hides the keyboard. */
@@ -221,12 +309,6 @@ private fun confirmOnDone(enabled: Boolean, confirm: () -> Unit) =
     KeyboardActions(onDone = { if (enabled) confirm() else defaultKeyboardAction(ImeAction.Done) })
 
 private val doneKey = KeyboardOptions(imeAction = ImeAction.Done)
-
-@Composable
-private fun ActionStatus(action: DialogAction) {
-    action.error?.let { DialogError(it) }
-    if (action.running) Text("Working… Closing this dialog does not stop it.", fontSize = 11.sp, color = Fx.muted)
-}
 
 /** Leaves the dialog. A running action is not cancelled, so the button must not say so. */
 @Composable
@@ -356,11 +438,12 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
             }
         }
     }
+    val title = rememberTitle(visibleName(e.name))
     AlertDialog(onDismissRequest = close, confirmButton = { TextButton(close) { Text("Close") } },
-        title = { Text(visibleName(e.name), fontSize = 14.sp) },
+        title = { TitleText(title) },
         text = {
             Column(Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState())) {
-                stale?.let { Text(it, color = Fx.warn, fontSize = 11.sp, modifier = Modifier.padding(bottom = 4.dp)) }
+                DialogStatus(stale?.let(::warning))
                 rows.forEach { (k, v) ->
                     Row(Modifier.padding(vertical = 1.dp).semantics(mergeDescendants = true) {}) {
                         Text(k, color = Fx.muted, fontSize = 10.sp, modifier = Modifier.weight(0.32f))
@@ -379,8 +462,8 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
 @Composable
 private fun CreateDialog(req: DialogRequest.Create, close: () -> Unit) {
     val action = remember(req) { actionOf(req) }
-    var name by rememberSaveable { mutableStateOf("") }
-    var folder by rememberSaveable { mutableStateOf(true) }
+    var name by rememberInput(req) { "" }
+    var folder by rememberInput(req) { true }
     val ready = name.isNotEmpty() && nameProblem(name) == null && !action.running
     fun confirm() {
         val (newName, asFolder) = name to folder
@@ -392,18 +475,18 @@ private fun CreateDialog(req: DialogRequest.Create, close: () -> Unit) {
             null
         }
     }
+    val title = rememberTitle("New in ${req.dir.name}")
     AlertDialog(onDismissRequest = close,
-        title = { Text("New in ${req.dir.name}", fontSize = 14.sp) },
+        title = { TitleText(title) },
         text = {
-            DialogBody {
+            DialogBody(title) {
                 FlowRow(Modifier.selectableGroup()) {
                     ChoiceRow("Folder", folder, enabled = !action.running) { folder = true; action.edited() }
                     ChoiceRow("Empty file", !folder, enabled = !action.running) { folder = false; action.edited() }
                 }
                 OutlinedTextField(name, { name = it; action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Name") },
                     keyboardOptions = doneKey, keyboardActions = confirmOnDone(ready, ::confirm))
-                nameProblem(name)?.let { DialogError(it) }
-                ActionStatus(action)
+                DialogStatus(actionStatus(action, nameProblem(name)))
             }
         },
         confirmButton = {
@@ -415,7 +498,7 @@ private fun CreateDialog(req: DialogRequest.Create, close: () -> Unit) {
 @Composable
 private fun RenameDialog(req: DialogRequest.Rename, close: () -> Unit) {
     val action = remember(req) { actionOf(req) }
-    var name by rememberSaveable { mutableStateOf(req.entry.name) }
+    var name by rememberInput(req) { req.entry.name }
     val parent = rememberParent(req.entry.location)?.location
     val ready = name.isNotEmpty() && name != req.entry.name && nameProblem(name) == null && !action.running
     fun confirm() {
@@ -431,8 +514,7 @@ private fun RenameDialog(req: DialogRequest.Rename, close: () -> Unit) {
             DialogBody {
                 OutlinedTextField(name, { name = it; action.edited() }, singleLine = true, readOnly = action.running, label = { Text("New name") },
                     keyboardOptions = doneKey, keyboardActions = confirmOnDone(ready, ::confirm))
-                nameProblem(name)?.let { DialogError(it) }
-                ActionStatus(action)
+                DialogStatus(actionStatus(action, nameProblem(name)))
             }
         },
         confirmButton = {
@@ -475,15 +557,17 @@ private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
         }
     }
     val mayExceedList = deleteMayExceedList(req.items) { Remote.store.get(it)?.protocol }
+    val title = rememberTitle("Permanently delete ${Operations.describe(req.items.map { it.location })}?")
     AlertDialog(onDismissRequest = close,
-        title = { Text("Permanently delete ${Operations.describe(req.items.map { it.location })}?", fontSize = 14.sp) },
+        title = { TitleText(title) },
         text = {
-            DialogBody {
+            DialogBody(title) {
                 Text("This cannot be undone: there is no trash." +
                     (if (mayExceedList) " Deleting a folder here can also remove hidden or newly added items that are not in this list." else "") +
                     " Symbolic links are removed, not followed.", fontSize = 12.sp)
-                error?.let { DialogError(it) { attempt++ } }
-                    ?: Text(plan?.let { "Checked ${it.getJSONArray("plan").length()} item(s)" } ?: "Checking items…", fontSize = 11.sp, color = Fx.muted)
+                DialogStatus(error?.let(::problem)
+                    ?: notice(plan?.let { "Checked ${it.getJSONArray("plan").length()} item(s)" } ?: "Checking items…"))
+                if (error != null) RetryButton { attempt++ }
                 LazyColumn(Modifier.heightIn(max = 240.dp)) {
                     items(paths) { Text("• " + visibleName(it), fontSize = 11.sp, color = Fx.muted) }
                 }
@@ -521,11 +605,6 @@ internal fun transferDestinations(ws: WorkspaceState, owner: String): List<Pair<
     }.distinctBy { it.second }.filter { it.second != ws.tab(owner)?.location }
 }
 
-private val locationSaver = Saver<Location, String>(
-    save = { it.toJson().toString() },
-    restore = { Location.fromJson(org.json.JSONObject(it)) },
-)
-
 /** The first destination that can be used, or [source], which asks the user to choose one. */
 internal fun defaultDestination(candidates: List<Pair<String, Location>>, source: Location?, available: (Location) -> Boolean): Location? =
     candidates.firstOrNull { available(it.second) }?.second ?: source
@@ -552,13 +631,13 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
     val ws by Workspace.state.collectAsState()
     val source = ws.tab(req.tabId)?.location
     val candidates = remember(ws, req.tabId) { transferDestinations(ws, req.tabId) }
-    var dest by rememberSaveable(stateSaver = locationSaver) {
-        mutableStateOf(defaultDestination(candidates, source) { it.remoteOrigin()?.let(Remote.store::matches) ?: true } ?: Workspace.home)
+    var dest by rememberLocation(req) {
+        defaultDestination(candidates, source) { it.remoteOrigin()?.let(Remote.store::matches) ?: true } ?: Workspace.home
     }
-    var picking by rememberSaveable { mutableStateOf(false) }
-    var verify by rememberSaveable { mutableStateOf(false) }
-    var keepTime by rememberSaveable { mutableStateOf(true) }
-    var keepMode by rememberSaveable { mutableStateOf(true) }
+    var picking by rememberInput(req) { false }
+    var verify by rememberInput(req) { false }
+    var keepTime by rememberInput(req) { true }
+    var keepMode by rememberInput(req) { true }
     var result by remember(req, dest) { mutableStateOf<DestinationCheck?>(null) }
     var attempt by remember(req, dest) { mutableIntStateOf(0) }
     val stale = unavailable(dest)
@@ -580,13 +659,14 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
         }
     }
     if (picking) {
-        FolderPicker(if (stale) Workspace.home else dest, onPick = { dest = it; picking = false }, onCancel = { picking = false })
+        FolderPicker(req, if (stale) Workspace.home else dest, onPick = { dest = it; picking = false }, onCancel = { picking = false })
         return
     }
+    val title = rememberTitle("${if (req.move) "Move" else "Copy"} ${Operations.describe(req.items.map { it.location })}")
     AlertDialog(onDismissRequest = close,
-        title = { Text("${if (req.move) "Move" else "Copy"} ${Operations.describe(req.items.map { it.location })}", fontSize = 14.sp) },
+        title = { TitleText(title) },
         text = {
-            DialogBody {
+            DialogBody(title) {
                 Text("Destination", color = Fx.muted, fontSize = 10.sp)
                 val browsed = dest != source && candidates.none { it.second == dest }
                 Column(Modifier.selectableGroup()) {
@@ -603,13 +683,14 @@ private fun TransferDialog(req: DialogRequest.Transfer, close: () -> Unit) {
                         Column { Text("Browse…", fontSize = 11.sp, color = Fx.accent); if (browsed) Text(dest.display, fontSize = 11.sp) }
                     }
                 }
-                when (check) {
-                    DestinationCheck.Choose -> Text("Choose a destination.", fontSize = 11.sp, color = Fx.muted)
-                    DestinationCheck.Unavailable -> DialogError("Remote location unavailable. Rebind the tab or bookmark before transferring.")
-                    DestinationCheck.Checking -> Text("Checking destination…", fontSize = 11.sp, color = Fx.muted)
-                    is DestinationCheck.Failed -> DialogError(check.reason) { attempt++ }
-                    is DestinationCheck.Ready -> {}
-                }
+                DialogStatus(when (check) {
+                    DestinationCheck.Choose -> notice("Choose a destination.")
+                    DestinationCheck.Unavailable -> problem("Remote location unavailable. Rebind the tab or bookmark before transferring.")
+                    DestinationCheck.Checking -> notice("Checking destination…")
+                    is DestinationCheck.Failed -> problem(check.reason)
+                    is DestinationCheck.Ready -> null
+                })
+                if (check is DestinationCheck.Failed) RetryButton { attempt++ }
                 CheckRow(if (check is DestinationCheck.Ready && !supportsTime) "This destination cannot preserve modification times"
                     else "Keep modification times where supported", keepTime && supportsTime, enabled = supportsTime) { keepTime = it }
                 CheckRow("Keep permissions where possible", keepMode) { keepMode = it }
@@ -645,10 +726,10 @@ internal fun pickerState(listing: Listing) = PickerState.Listed(
     if (listing.complete) null else listing.note ?: "Some items could not be read, so folders may be missing.",
 )
 
-/** Minimal folder browser used to pick destinations. */
+/** Minimal folder browser used to pick a destination for [req]. */
 @Composable
-fun FolderPicker(start: Location, onPick: (Location) -> Unit, onCancel: () -> Unit) {
-    var current by rememberSaveable(stateSaver = locationSaver) { mutableStateOf(start) }
+private fun FolderPicker(req: DialogRequest, start: Location, onPick: (Location) -> Unit, onCancel: () -> Unit) {
+    var current by rememberLocation(req) { start }
     var attempt by remember { mutableIntStateOf(0) }
     val folder = current
     val state by key(folder, attempt) {
@@ -668,22 +749,21 @@ fun FolderPicker(start: Location, onPick: (Location) -> Unit, onCancel: () -> Un
             Column {
                 // A long address must leave room for the folders at large font sizes.
                 Text(current.display, fontSize = 11.sp, color = Fx.accent, modifier = Modifier.heightIn(max = 96.dp).verticalScroll(rememberScrollState()))
-                LazyColumn(Modifier.heightIn(max = 380.dp)) {
+                // The status keeps its place below the list, so rows do not move under a finger.
+                LazyColumn(Modifier.weight(1f, fill = false).heightIn(max = 380.dp)) {
                     if (parent != null) item { PickerRow("../", Fx.accent) { current = parent } }
-                    when (val shown = state) {
-                        PickerState.Loading -> item { Text("Loading…", color = Fx.muted, fontSize = 11.sp) }
-                        is PickerState.Failed -> item { Column { DialogError(shown.reason) { attempt++ } } }
-                        is PickerState.Listed -> {
-                            shown.note?.let { item { Text(it, color = Fx.warn, fontSize = 11.sp) } }
-                            if (shown.folders.isEmpty()) item { Text("No folders here", color = Fx.muted, fontSize = 11.sp) }
-                            items(shown.folders) { e -> PickerRow(visibleName(e.name) + "/", Fx.fg) { current = e.location } }
-                        }
-                    }
+                    items((state as? PickerState.Listed)?.folders.orEmpty()) { e -> PickerRow(visibleName(e.name) + "/", Fx.fg) { current = e.location } }
                     item {
                         Text("To use another storage or connection, open it in a tab or bookmark it first.",
                             color = Fx.muted, fontSize = 10.sp, modifier = Modifier.padding(top = 6.dp))
                     }
                 }
+                DialogStatus(when (val shown = state) {
+                    PickerState.Loading -> notice("Loading…")
+                    is PickerState.Failed -> problem(shown.reason)
+                    is PickerState.Listed -> shown.note?.let(::warning) ?: if (shown.folders.isEmpty()) notice("No folders here") else null
+                })
+                if (state is PickerState.Failed) RetryButton { attempt++ }
             }
         },
         confirmButton = { TextButton({ onPick(folder) }, enabled = state is PickerState.Listed) { Text("Use this folder") } },
@@ -692,8 +772,7 @@ fun FolderPicker(start: Location, onPick: (Location) -> Unit, onCancel: () -> Un
 
 @Composable
 private fun PickerRow(label: String, color: Color, onClick: () -> Unit) {
-    Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button, onClick = onClick).padding(6.dp),
-        contentAlignment = Alignment.CenterStart) { Text(label, color = color, fontSize = 12.sp) }
+    Box(Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick).padding(6.dp)) { Text(label, color = color, fontSize = 12.sp) }
 }
 
 /** One permission bit: a short [label] to see and the full meaning to hear. */
@@ -711,16 +790,17 @@ private fun ModeBox(label: String, spoken: String, checked: Boolean, enabled: Bo
 private fun ChmodDialog(req: DialogRequest.Chmod, close: () -> Unit) {
     val action = remember(req) { actionOf(req) }
     val first = req.items.first()
-    var mode by rememberSaveable { mutableStateOf(first.mode ?: 0x1a4) } // 0644
-    var text by rememberSaveable { mutableStateOf(Format.octal(mode)) }
+    var mode by rememberInput(req) { first.mode ?: 0x1a4 } // 0644
+    var text by rememberInput(req) { Format.octal(mode) }
     val caps by produceState<Capabilities?>(null) {
         value = fileIo { runCatching { FileSystems.of(first.location).capabilities(first.location) }.getOrNull() }
     }
     val bits = listOf("Owner" to listOf(0x100, 0x80, 0x40), "Group" to listOf(0x20, 0x10, 0x8), "Others" to listOf(0x4, 0x2, 0x1))
-    AlertDialog(onDismissRequest = close, title = { Text("Permissions: ${Operations.describe(req.items.map { it.location })}", fontSize = 14.sp) },
+    val title = rememberTitle("Permissions: ${Operations.describe(req.items.map { it.location })}")
+    AlertDialog(onDismissRequest = close, title = { TitleText(title) },
         text = {
-            DialogBody {
-                if (caps?.chmod == false) Text("This location does not support changing permissions. ${caps?.note ?: ""}", color = Fx.warn, fontSize = 11.sp)
+            DialogBody(title) {
+                DialogStatus(if (caps?.chmod == false) warning("This location does not support changing permissions. ${caps?.note ?: ""}") else null)
                 if (req.items.size > 1) Text("Starting from the mode of \"${visibleName(first.name)}\". All ${req.items.size} items get the mode below.",
                     fontSize = 11.sp, color = Fx.muted)
                 if (first.mode == null) Text("The present mode was not reported, so this starts from ${Format.octal(0x1a4)}.", fontSize = 11.sp, color = Fx.muted)
@@ -741,8 +821,8 @@ private fun ChmodDialog(req: DialogRequest.Chmod, close: () -> Unit) {
                 OutlinedTextField(text, { t -> text = t; octalMode(t)?.let { mode = it }; action.edited() }, singleLine = true, readOnly = action.running,
                     label = { Text("Octal") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
                 if (octalMode(text) != null) Text(Format.mode(first.type, mode), fontSize = 12.sp, color = Fx.accent)
-                else if (text.isNotEmpty()) DialogError("Enter an octal mode from 0000 to 7777.")
-                ActionStatus(action)
+                DialogStatus(actionStatus(action,
+                    if (text.isNotEmpty() && octalMode(text) == null) "Enter an octal mode from 0000 to 7777." else null))
             }
         },
         confirmButton = {
@@ -760,8 +840,8 @@ private fun ChmodDialog(req: DialogRequest.Chmod, close: () -> Unit) {
 private fun ChownDialog(req: DialogRequest.Chown, close: () -> Unit) {
     val action = remember(req) { actionOf(req) }
     val first = req.items.first()
-    var uid by rememberSaveable { mutableStateOf(first.uid?.toString() ?: "") }
-    var gid by rememberSaveable { mutableStateOf(first.gid?.toString() ?: "") }
+    var uid by rememberInput(req) { first.uid?.toString() ?: "" }
+    var gid by rememberInput(req) { first.gid?.toString() ?: "" }
     val caps by produceState<Capabilities?>(null) {
         value = fileIo { runCatching { FileSystems.of(first.location).capabilities(first.location) } }
             .getOrElse { Capabilities(note = failureText(it)) }
@@ -769,17 +849,17 @@ private fun ChownDialog(req: DialogRequest.Chown, close: () -> Unit) {
     AlertDialog(onDismissRequest = close, title = { Text("Owner and group", fontSize = 14.sp) },
         text = {
             DialogBody {
-                caps.let {
-                    if (it == null) Text("Checking what this location allows…", color = Fx.muted, fontSize = 11.sp)
-                    else if (!it.chown) Text("Changing ownership is not available here. ${it.note ?: ""}", color = Fx.warn, fontSize = 11.sp)
-                }
+                DialogStatus(when (caps?.chown) {
+                    null -> notice("Checking what this location allows…")
+                    false -> warning("Changing ownership is not available here. ${caps?.note ?: ""}")
+                    true -> null
+                })
                 if (req.items.size > 1) Text("Starting from the owner and group of \"${visibleName(first.name)}\". All ${req.items.size} items get the ids below.",
                     fontSize = 11.sp, color = Fx.muted)
                 Text("Numeric ids; leave blank to keep.", fontSize = 10.sp, color = Fx.muted)
                 OutlinedTextField(uid, { uid = it.filter(Char::isDigit); action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Owner uid") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
                 OutlinedTextField(gid, { gid = it.filter(Char::isDigit); action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Group gid") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-                if (!validId(uid) || !validId(gid)) DialogError("An id cannot be larger than ${Int.MAX_VALUE}.")
-                ActionStatus(action)
+                DialogStatus(actionStatus(action, if (validId(uid) && validId(gid)) null else "An id cannot be larger than ${Int.MAX_VALUE}."))
             }
         },
         confirmButton = {
@@ -799,12 +879,16 @@ private fun LinkDialog(req: DialogRequest.Link, close: () -> Unit) {
     val lookup = rememberParent(req.target.location)
     val dir = lookup?.location
     if (dir == null) {
-        AlertDialog(onDismissRequest = close, text = { Text(if (lookup == null) "Resolving parent folder…" else "Parent folder unavailable") },
+        AlertDialog(onDismissRequest = close,
+            text = {
+                Text(if (lookup == null) "Resolving parent folder…" else "Parent folder unavailable",
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            },
             confirmButton = { TextButton(close) { Text("Cancel") } })
         return
     }
-    var name by rememberSaveable { mutableStateOf(req.target.name + if (req.hard) ".link" else ".symlink") }
-    var target by rememberSaveable { mutableStateOf((req.target.location as? Location.Local)?.path ?: req.target.name) }
+    var name by rememberInput(req) { req.target.name + if (req.hard) ".link" else ".symlink" }
+    var target by rememberInput(req) { (req.target.location as? Location.Local)?.path ?: req.target.name }
     val caps by produceState<Capabilities?>(null) {
         value = fileIo { runCatching { FileSystems.of(dir).capabilities(dir) }.getOrNull() }
     }
@@ -812,12 +896,11 @@ private fun LinkDialog(req: DialogRequest.Link, close: () -> Unit) {
     AlertDialog(onDismissRequest = close, title = { Text(if (req.hard) "Create hard link" else "Create symbolic link", fontSize = 14.sp) },
         text = {
             DialogBody {
-                if (!supported) Text("This location cannot store ${if (req.hard) "hard" else "symbolic"} links. ${caps?.note ?: ""}", color = Fx.warn, fontSize = 11.sp)
+                DialogStatus(if (supported) null else warning("This location cannot store ${if (req.hard) "hard" else "symbolic"} links. ${caps?.note ?: ""}"))
                 Text("In ${dir.display}", fontSize = 10.sp, color = Fx.muted)
                 OutlinedTextField(name, { name = it; action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Link name") })
-                nameProblem(name)?.let { DialogError(it) }
                 if (!req.hard) OutlinedTextField(target, { target = it; action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Target (stored as typed)") })
-                ActionStatus(action)
+                DialogStatus(actionStatus(action, nameProblem(name)))
             }
         },
         confirmButton = {
@@ -838,7 +921,7 @@ private fun LinkDialog(req: DialogRequest.Link, close: () -> Unit) {
 @Composable
 private fun GoToPathDialog(req: DialogRequest.GoToPath, close: () -> Unit) {
     val current = Workspace.state.collectAsState().value.tab(req.tabId)?.location
-    var path by rememberSaveable { mutableStateOf((current as? Location.Local)?.path ?: "/") }
+    var path by rememberInput(req) { (current as? Location.Local)?.path ?: "/" }
     val target = normalizeLocalPath(path)
     fun confirm() { if (target != null) { close(); Workspace.navigate(req.tabId, Location.Local(target)) } }
     AlertDialog(onDismissRequest = close, title = { Text("Go to local path", fontSize = 14.sp) },
@@ -852,7 +935,7 @@ private fun GoToPathDialog(req: DialogRequest.GoToPath, close: () -> Unit) {
 
 @Composable
 private fun BookmarkDialog(req: DialogRequest.Bookmark, close: () -> Unit) {
-    var name by rememberSaveable { mutableStateOf(req.location.name) }
+    var name by rememberInput(req) { req.location.name }
     fun confirm() { close(); Workspace.addBookmark(name, req.location) }
     AlertDialog(onDismissRequest = close, title = { Text("Bookmark", fontSize = 14.sp) },
         text = {
@@ -873,13 +956,17 @@ private var deferred by mutableStateOf(emptySet<ConflictQuestion>())
 private var answerAll by mutableStateOf<ConflictQuestion?>(null)
 
 /** The first waiting question that was not put off. */
-internal fun conflictToShow(jobs: List<JobSnapshot>, deferred: Set<ConflictQuestion>): ConflictQuestion? =
+internal fun conflictToShow(jobs: List<JobSnapshot>): ConflictQuestion? =
     jobs.firstNotNullOfOrNull { job -> job.question?.takeIf { it !in deferred } }
 
+/** Hides [question]. Those that no longer wait are dropped here, so the set never outgrows [jobs]. */
+internal fun decideLater(question: ConflictQuestion, jobs: List<JobSnapshot>) {
+    deferred = deferred.intersect(jobs.mapNotNull { it.question }.toSet()) + question
+}
+
 /** Shows again the question of [jobId], or every question that was put off, one after the other. */
-internal fun answerConflict(jobId: String? = null) {
-    deferred = if (jobId == null) emptySet()
-        else deferred - setOfNotNull(JobManager.jobs.value.firstOrNull { it.id == jobId }?.question)
+internal fun answerConflict(jobId: String? = null, jobs: List<JobSnapshot> = JobManager.jobs.value) {
+    deferred = if (jobId == null) emptySet() else deferred - setOfNotNull(jobs.firstOrNull { it.id == jobId }?.question)
 }
 
 /** Replacing a directory with a directory merges them. A link to a directory never merges. */
@@ -891,27 +978,37 @@ internal fun mergesFolders(q: ConflictQuestion) =
 @Composable
 fun ConflictHost() {
     val jobs by JobManager.jobs.collectAsState()
-    val q = conflictToShow(jobs, deferred) ?: return
+    val q = conflictToShow(jobs) ?: return
     val all = answerAll === q
     val merge = mergesFolders(q)
+    val answers = remember { ConflictAnswers() }
     val s = Workspace.state.collectAsState().value.defaults
     fun describe(e: Entry?) = if (e == null) "unknown" else
         "${if (e.isDirectory) "folder" else Format.size(e.size, s.sizeFormat)} · modified ${Strftime.format(e.modified, s.timeFormat, s.utc)}"
-    fun answer(choice: ConflictChoice) { q.answer.complete(ConflictDecision(choice, all && choice != ConflictChoice.CANCEL)) }
+    fun answer(choice: ConflictChoice) { answers.answer(q, ConflictDecision(choice, all && choice != ConflictChoice.CANCEL)) }
     val later = {
-        // Answered questions are dropped here, so the set holds only jobs that still wait.
-        deferred = deferred.intersect(jobs.mapNotNull { it.question }.toSet()) + q
-        AppState.show("The job is waiting. Tap Jobs to answer.")
+        // Also for Back: the second half of a double tap must not put off a question nobody saw.
+        if (answers.readable(q)) {
+            decideLater(q, jobs)
+            AppState.show("The job is waiting. Tap Jobs to answer.")
+        }
     }
+    val title = rememberTitle("\"${visibleName(q.incomingName)}\" already exists")
     AlertDialog(onDismissRequest = later, properties = DialogProperties(dismissOnClickOutside = false),
-        title = { Text("\"${visibleName(q.incomingName)}\" already exists", fontSize = 14.sp) },
+        title = { TitleText(title) },
         text = {
-            DialogBody {
-                Text("Existing: ${describe(q.existing)}", fontSize = 11.sp)
-                Text("Incoming: ${describe(q.incoming)}", fontSize = 11.sp)
-                Text(q.existing.location.display, fontSize = 10.sp, color = Fx.muted)
-                CheckRow("Do this for all conflicts in this job", all) { answerAll = if (it) q else null }
-                if (merge && all) Text("Merge also replaces every file in this job that already exists.", fontSize = 11.sp, color = Fx.danger)
+            // This dialog's own window, not the activity's. A prompt or another app in front takes its focus.
+            val inFront = LocalWindowInfo.current.isWindowFocused
+            LaunchedEffect(q, inFront) { if (inFront) answers.show(q, { withFrameNanos { } }) else answers.covered() }
+            // A new body for each question, or the next one would keep the scroll position.
+            key(q) {
+                DialogBody(title) {
+                    Text("Existing: ${describe(q.existing)}", fontSize = 11.sp)
+                    Text("Incoming: ${describe(q.incoming)}", fontSize = 11.sp)
+                    Text(q.existing.location.display, fontSize = 10.sp, color = Fx.muted)
+                    CheckRow("Do this for all conflicts in this job", all) { if (answers.readable(q)) answerAll = if (it) q else null }
+                    DialogStatus(if (merge && all) problem("Merge also replaces every file in this job that already exists.") else null)
+                }
             }
         },
         confirmButton = {
