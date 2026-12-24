@@ -112,7 +112,8 @@ public abstract class StripSoraNumbers implements TransformAction<StripSoraNumbe
         entry.setMethod(ZipEntry.STORED);
         entry.setSize(content.length);
         entry.setCrc(crc.getValue());
-        entry.setTimeLocal(LocalDateTime.of(1980, 1, 1, 0, 0));
+        // Not 1 January 1980: Java stores that with an extra timestamp that depends on the time zone.
+        entry.setTimeLocal(LocalDateTime.of(1980, 2, 1, 0, 0));
         out.putNextEntry(entry);
         out.write(content);
         out.closeEntry();

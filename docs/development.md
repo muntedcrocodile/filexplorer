@@ -40,6 +40,25 @@ assets are packaged. CI restores native outputs keyed by ABI, compiler, NDK,
 recipe and terminfo inputs. A cache miss uses the private `build-sources-v1`
 archives or upstream mirrors, with the same SHA-256 pins in both cases.
 
+## The modified Sora Editor
+
+FileXplorer replaces one class of Sora Editor, `io.github.rosemoe.sora.util.Numbers`, with
+[its own version](../app/src/main/java/io/github/rosemoe/sora/util/Numbers.java). After Gradle
+has verified the downloaded AAR, `StripSoraNumbers` in `buildSrc` removes the original class.
+The replacement is compiled with the app under the same name, so Sora's compiled code calls it.
+
+The build fails if the original class is missing, present twice or changed, for example after a
+Sora update. Check that the replacement still does what the new version needs, then update the
+SHA-256 in [SoraNumbers.java](../buildSrc/src/main/java/dev/muntedcrocodile/filexplorer/buildlogic/SoraNumbers.java).
+Do not copy from the original class.
+
+`assemble` also runs `verify<Variant>SoraNumbers`, which checks every class that goes into the
+APK. Release verification checks the finished APK, and you can check any APK yourself:
+
+```bash
+python3 tools/ci/verify_sora_numbers.py app/build/outputs/apk/debug/app-debug.apk
+```
+
 ## Commands
 
 ```bash
