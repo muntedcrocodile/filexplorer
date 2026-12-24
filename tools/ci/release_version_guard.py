@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Check that HEAD may be released, and print its version.
 
     release_version_guard.py RELEASES [TAG]

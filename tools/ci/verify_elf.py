@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Check the extracted ELF layout independently of APK entry compression/alignment."""
+"""Check the extracted ELF layout independently of APK entry compression/alignment.
+
+The libraries we compile must also be free of debug sections and of the checkout path.
+"""
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -10,7 +14,10 @@ import tempfile
 import zipfile
 
 
-def verify(apk, readelf):
+OURS = ('libfilexplorer_pty.so', 'libfilexplorer_zsh.so')
+
+
+def verify(apk, readelf, checkout):
     with zipfile.ZipFile(apk) as archive, tempfile.TemporaryDirectory() as temp:
         members = [m for m in archive.infolist() if m.filename.endswith('.so')]
         if not members:
@@ -35,9 +42,16 @@ def verify(apk, readelf):
                 if (align < 16384 or align & (align - 1)
                         or (int(segment[1], 0) - int(segment[2], 0)) % align):
                     raise ValueError(f'{member.filename}: invalid 16 KiB PT_LOAD layout: {segment}')
+            if Path(member.filename).name in OURS:
+                sections = subprocess.check_output([readelf, '-SW', library], text=True)
+                debug = sorted(set(re.findall(r'\.z?debug_\w+', sections)))
+                if debug:
+                    raise ValueError(f'{member.filename}: not stripped: {", ".join(debug)}')
+                if os.fsencode(checkout) in library.read_bytes():
+                    raise ValueError(f'{member.filename}: contains the checkout path {checkout}')
             print(f'{member.filename}: {len(loads)} aligned PT_LOAD segments')
 
 
 if __name__ == '__main__':
     llvm = Path(os.environ['ANDROID_HOME']) / 'ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64'
-    verify(sys.argv[1], llvm / 'bin/llvm-readelf')
+    verify(sys.argv[1], llvm / 'bin/llvm-readelf', Path(__file__).resolve().parents[2])
