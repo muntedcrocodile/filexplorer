@@ -238,13 +238,19 @@ class PoolIdleSessionBorrower(
                     }
                 }
             } catch (e: CancellationException) {
+                // The idle session died while this fetch waited, so pool.input signed in again
+                // inline. Cancelled once its secret went out: the outcome is unknown, so refuse.
+                if (sessions.signingIn(id)) refused[id] = key
                 throw e
             } catch (e: SessionChanged) {
+                if (sessions.signingIn(id)) refused[id] = key
                 throw e
             } catch (e: FsException) {
+                // INVALID: the identity changed under us (an edit raced matches()). Not a refusal:
+                // the key may already be the new one.
+                if (e.error == FsError.INVALID) return@withLock null
                 // AUTH: the server refused what is saved, or sign-in would need the user.
-                // INVALID: the identity changed under us.
-                if (e.error == FsError.AUTH || e.error == FsError.INVALID) {
+                if (e.error == FsError.AUTH) {
                     refused[id] = key
                     return@withLock null
                 }
@@ -296,9 +302,11 @@ class PoolIdleSessionBorrower(
                             throw ThumbFetchTimeout(e)
                         }
                     } catch (e: Throwable) {
-                        val auth = e is FsException && (e.error == FsError.AUTH || e.error == FsError.INVALID)
+                        // INVALID (identity changed under the sign-in) is never a refusal.
+                        val invalid = e is FsException && e.error == FsError.INVALID
+                        val auth = e is FsException && e.error == FsError.AUTH
                         val started = key
-                        if (started != null && (auth || (sessions.signingIn(id) && !beforeAuth(e)))) refused[id] = started
+                        if (started != null && !invalid && (auth || (sessions.signingIn(id) && !beforeAuth(e)))) refused[id] = started
                         throw e
                     }
                 }

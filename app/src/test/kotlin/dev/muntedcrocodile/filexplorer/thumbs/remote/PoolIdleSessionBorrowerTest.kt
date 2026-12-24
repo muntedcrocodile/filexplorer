@@ -650,6 +650,58 @@ class PoolIdleSessionBorrowerTest {
         assertNoPrompts()
     }
 
+    // ---- follow-ups: inline re-sign-in and INVALID ----
+
+    @Test fun aTileCancelledDuringAnInlineReSignInAfterTheSecretWentOutIsARefusal() = runBlocking {
+        signedIn("pw")
+        val f = fetcher(borrower())
+        assertEquals("pdf:100", f.fetch(entry("warm.pdf", bytes(100)), 64))
+        assertEquals(1, opened.get())
+        // The server changes the password and drops the idle session as the next fetch opens its
+        // file, so pool.input signs in again inside that fetch.
+        serverPassword = "rotated"
+        val sent = CountDownLatch(1)
+        val answer = CountDownLatch(1)
+        login = { c -> Ssh.passwordLogin(c, creds, SlowAnswerServer(sent, answer)) }
+        val b = entry("b.pdf", bytes(100))
+        files["/m/b.pdf"] = object : FakeFile(bytes(100)) {
+            private val dropped = java.util.concurrent.atomic.AtomicBoolean()
+            override fun open(offset: Long): FakeStream =
+                if (dropped.compareAndSet(false, true)) throw FsException(FsError.DISCONNECTED, "Connection lost") else super.open(offset)
+        }
+        val tile = async(Dispatchers.Default) { f.fetch(b, 64) }
+        assertTrue(sent.await(5, TimeUnit.SECONDS))
+        tile.cancel() // scrolled away after the password went out
+        answer.countDown()
+        withTimeout(5000) { tile.join() }
+        for (i in 1..25) assertNull(withTimeout(5000) { f.fetch(entry("t$i.pdf", bytes(100)), 64) })
+        assertEquals(2, opened.get())
+        assertNoPrompts()
+    }
+
+    @Test fun anInvalidDuringSignInIsNotARefusal() = runBlocking {
+        signedIn()
+        // The pool's fingerprint check fails after the open: an edit raced matches().
+        login = { c -> creds.password(c, retry = false); throw FsException(FsError.INVALID, "This remote address is unavailable") }
+        val f = fetcher(borrower())
+        assertNull(f.fetch(entry("a.pdf", bytes(100)), 64))
+        login = { c -> Ssh.passwordLogin(c, creds, FakeServer()) }
+        assertEquals("pdf:100", f.fetch(entry("b.pdf", bytes(100)), 64))
+        assertEquals(2, opened.get())
+    }
+
+    @Test fun anInvalidOnOpenIsNotARefusal() = runBlocking {
+        signedIn()
+        val f = fetcher(borrower())
+        val a = entry("a.pdf", bytes(100))
+        files["/m/a.pdf"] = object : FakeFile(bytes(100)) {
+            override fun open(offset: Long): FakeStream = throw FsException(FsError.INVALID, "This remote address is unavailable")
+        }
+        assertNull(f.fetch(a, 64))
+        assertEquals("pdf:100", f.fetch(entry("b.pdf", bytes(100)), 64))
+        assertEquals(1, opened.get())
+    }
+
     // ---- delta 1 nit (b): only the current endpoint's scope is recorded ----
 
     @Test fun aTileWithAnOutdatedFingerprintRecordsNoScope() = runBlocking {
