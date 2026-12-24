@@ -4,6 +4,7 @@ package dev.muntedcrocodile.filexplorer.terminal
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import com.termux.terminal.TerminalEmulator
 import com.termux.terminal.TerminalOutput
 import com.termux.terminal.TerminalSessionClient
@@ -129,7 +130,7 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
         while (more) {
             val n = queue.take(chunk)
             if (n <= 0) { more = false; break }
-            emulator.append(chunk, n)
+            append(chunk, n)
             any = true
             if (clock() >= deadline) break
         }
@@ -138,6 +139,41 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
     }
 
     private val drainBuffer = ByteArray(16 * 1024)
+
+    /**
+     * Last resort for a defect in the emulator: an exception here would end the app and with it
+     * every open shell and running job. The rest of [bytes] is dropped.
+     */
+    private fun append(bytes: ByteArray, length: Int) {
+        try {
+            emulator.append(bytes, length)
+        } catch (e: Exception) {
+            // Never log the message: it may quote terminal content.
+            Log.e(TAG, "emulator failed: ${e.javaClass.name} at ${e.stackTrace.firstOrNull()}")
+            replaceFailedEmulator()
+        }
+    }
+
+    /**
+     * The failure may have left the cursor or any row inconsistent, which would break the next
+     * redraw, so start a new emulator. Keeps the scrollback if it is still readable. Does not
+     * go through [append], so a failure here cannot repeat itself.
+     */
+    private fun replaceFailedEmulator() {
+        val old = emulator
+        try {
+            emulator = try {
+                newEmulator(old.mColumns, old.mRows).also { it.restoreScrollback(old) }
+            } catch (_: Exception) {
+                newEmulator(old.mColumns, old.mRows)
+            }
+            if (old.title != null) listeners.forEach { it.onTitleChanged(null) }
+            val notice = RESET_NOTICE.toByteArray(Charsets.UTF_8)
+            emulator.append(notice, notice.size)
+        } catch (e: Exception) {
+            Log.e(TAG, "emulator reset failed: ${e.javaClass.name}")
+        }
+    }
 
     /** Sends raw bytes to the running program. */
     fun write(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size) {
@@ -167,7 +203,7 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
     /** Shows an application notice on the screen (not sent to the program). */
     fun printNotice(text: String) {
         val bytes = text.replace("\n", "\r\n").toByteArray(Charsets.UTF_8)
-        emulator.append(bytes, bytes.size)
+        append(bytes, bytes.size)
         listeners.forEach { it.onScreenUpdated() }
     }
 
@@ -224,5 +260,7 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
         const val MIN_COLUMNS = 4
         const val MIN_ROWS = 2
         private const val FEED_BUDGET_MS = 12L
+        private const val RESET_NOTICE = "[Terminal reset: some output could not be shown]\r\n"
+        private const val TAG = "FXTerminal"
     }
 }

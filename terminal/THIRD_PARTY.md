@@ -8,14 +8,23 @@ https://github.com/termux/termux-app/tree/6e2689f55295fa444be8ac8592c527c2c5ef32
   encoder, Unicode width and output classes from `terminal-emulator/src/main/java`.
   These files are byte-identical at that revision except `TerminalSessionClient`,
   reduced to an emulator-only interface with no-op diagnostics, TerminalEmulator,
-  which submits a framed paste in one write and exposes the normal buffer for
-  restart history, and TerminalOutput,
+  which submits a framed paste in one write, exposes the normal buffer for
+  restart history and handles malformed output (below), and TerminalOutput,
   which adds an original FileXplorer beforeWrite intent-registration hook before
   response UTF8 encoding. Diagnostic text
   may contain terminal content and is deliberately discarded.
+  Changes for malformed output, each marked `FileXplorer` in the source:
+  - CSI arguments are capped at 9999, as in current upstream (xterm: 65535).
+  - Scroll up (SU) is capped at the height of the scroll region, as in xterm.
+    Repeat (REP) is capped at one screen of characters. xterm has only its
+    argument cap there.
+  - Colour reset (OSC 104) skips indexes outside the palette and unreadable
+    entries, and stops at the end of its input.
+  - Capability requests (XTGETTCAP) ignore names that are not hexadecimal.
 - `src/main/java/com/termux/view/TerminalRenderer.java`: byte-identical Canvas
   renderer from `terminal-view/src/main/java` at the same revision.
-- `src/test/java/com/termux/terminal`: upstream emulator regression tests.
+- `src/test/java/com/termux/terminal`: upstream emulator regression tests, plus
+  the original FileXplorer `MalformedOutput*` tests.
 - The upstream repository's `LICENSE.md` grants an Apache-2.0 exception to the
   terminal-emulator / terminal-view code derived from Terminal Emulator for
   Android. The rest of Termux is not included. No upstream process/session, JNI,

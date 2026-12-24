@@ -83,6 +83,9 @@ public final class TerminalEmulator {
     /** The number of parameter arguments. This name comes from the ANSI standard for terminal escape codes. */
     private static final int MAX_ESCAPE_PARAMETERS = 16;
 
+    /** FileXplorer: larger arguments are read as this, as upstream does since. xterm's limit is 65535. */
+    private static final int MAX_ESCAPE_ARGUMENT = 9999;
+
     /** Needs to be large enough to contain reasonable OSC 52 pastes. */
     private static final int MAX_OSC_STRING_LENGTH = 8192;
 
@@ -939,7 +942,8 @@ public final class TerminalEmulator {
                     // the meaning of e.g. "ku", "kd", "kr", "kl"
 
                     for (String part : dcs.substring(2).split(";")) {
-                        if (part.length() % 2 == 0) {
+                        // FileXplorer: ignore names that are not hex instead of throwing NumberFormatException.
+                        if (part.length() % 2 == 0 && part.matches("[0-9a-fA-F]*")) {
                             StringBuilder transBuffer = new StringBuilder();
                             for (int i = 0; i < part.length(); i += 2) {
                                 char c = (char) Long.decode("0x" + part.charAt(i) + "" + part.charAt(i + 1)).longValue();
@@ -979,7 +983,7 @@ public final class TerminalEmulator {
                                 mSession.write("\033P1+r" + part + "=" + hexEncoded + "\033\\");
                             }
                         } else {
-                            mClient.logError(LOG_TAG, "Invalid device termcap/terminfo name of odd length: " + part);
+                            mClient.logError(LOG_TAG, "Invalid device termcap/terminfo name, odd length or not hex: " + part);
                         }
                     }
                 } else {
@@ -1563,7 +1567,8 @@ public final class TerminalEmulator {
             }
             break;
             case 'S': { // "${CSI}${N}S" - scroll up ${N} lines (default = 1) (SU).
-                final int linesToScroll = getArg0(1);
+                // FileXplorer: scrolling further than the region is high only adds blank lines. xterm has the same limit.
+                final int linesToScroll = Math.min(getArg0(1), mBottomMargin - mTopMargin);
                 for (int i = 0; i < linesToScroll; i++)
                     scrollDownOneLine();
                 break;
@@ -1611,7 +1616,8 @@ public final class TerminalEmulator {
                 break;
             case 'b': // Repeat the preceding graphic character Ps times (REP).
                 if (mLastEmittedCodePoint == -1) break;
-                final int numRepeat = getArg0(1);
+                // FileXplorer: at most one screen, to bound the work of one sequence.
+                final int numRepeat = Math.min(getArg0(1), mColumns * mRows);
                 for (int i = 0; i < numRepeat; i++) emitCodePoint(mLastEmittedCodePoint);
                 break;
             case 'c': // Primary Device Attributes (http://www.vt100.net/docs/vt510-rm/DA1) if argument is missing or zero.
@@ -2005,14 +2011,16 @@ public final class TerminalEmulator {
                         if (endOfInput || textParameter.charAt(charIndex) == ';') {
                             try {
                                 int colorToReset = Integer.parseInt(textParameter.substring(lastIndex, charIndex));
-                                mColors.reset(colorToReset);
-                                mSession.onColorsChanged();
-                                if (endOfInput) break;
-                                charIndex++;
-                                lastIndex = charIndex;
+                                // FileXplorer: skip unknown indexes, and always advance and stop at the end of input.
+                                if (colorToReset >= 0 && colorToReset < TextStyle.NUM_INDEXED_COLORS) {
+                                    mColors.reset(colorToReset);
+                                    mSession.onColorsChanged();
+                                }
                             } catch (NumberFormatException e) {
                                 // Ignore.
                             }
+                            if (endOfInput) break;
+                            lastIndex = charIndex + 1;
                         }
                     }
                 }
@@ -2104,7 +2112,7 @@ public final class TerminalEmulator {
                 } else {
                     value = thisDigit;
                 }
-                mArgs[mArgIndex] = value;
+                mArgs[mArgIndex] = Math.min(value, MAX_ESCAPE_ARGUMENT);
             }
             continueSequence(mEscapeState);
         } else if (b == ';') {
