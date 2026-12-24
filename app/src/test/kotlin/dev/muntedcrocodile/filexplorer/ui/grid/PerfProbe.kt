@@ -11,7 +11,7 @@ import java.util.Locale
 /**
  * Report-only cost probe: CPU time (not wall time, so a loaded machine distorts it less) and bytes
  * allocated by the calling thread. Lines go to stdout as `PERF ...` and to
- * `app/build/reports/gv-perf/jvm.txt`. Tests assert counts and generous ceilings, never time.
+ * `app/build/reports/tests/gv-perf/jvm.txt` (CI uploads that directory). Tests assert counts and generous ceilings, never time.
  */
 internal object PerfProbe {
     data class Cost(val micros: Double, val bytes: Long)
@@ -24,7 +24,7 @@ internal object PerfProbe {
 
     /** Gradle runs unit tests in the module directory. Truncated once per test process. */
     private val file: File by lazy {
-        File("build/reports/gv-perf/jvm.txt").apply { parentFile!!.mkdirs(); writeText("") }
+        File("build/reports/tests/gv-perf/jvm.txt").apply { parentFile!!.mkdirs(); writeText("") }
     }
 
     private fun bytes(): Long = allocated?.invoke(bean, Thread.currentThread().id) as? Long ?: 0
