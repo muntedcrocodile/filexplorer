@@ -38,6 +38,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -72,6 +73,7 @@ import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -83,6 +85,7 @@ import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.visibleName
+import dev.muntedcrocodile.filexplorer.thumbs.stableKey
 import dev.muntedcrocodile.filexplorer.ui.Fx
 import dev.muntedcrocodile.filexplorer.workspace.Format
 import dev.muntedcrocodile.filexplorer.workspace.Strftime
@@ -161,12 +164,19 @@ fun FileGrid(
         }
     }
 
+    // Items read these through state, so a selection or settings change recomposes the visible
+    // tiles only. Captured directly they would replace the grid's content, and the grid would
+    // rebuild its key window and every item span up to the scroll position.
+    val latestDetails = rememberUpdatedState(onDetails)
+    val latestSettings = rememberUpdatedState(settings)
+    val latestSelection = remember { mutableStateOf(selection, referentialEqualityPolicy()) }.apply { value = selection }
+
     BoxWithConstraints(modifier) {
         val tileWidth = (maxWidth - GridSpec.outerPadding * 2 - GridSpec.gap * (GridSpec.COLUMNS - 1)) / GridSpec.COLUMNS
         val textWidthPx = with(density) { (tileWidth - GridSpec.tilePadding * 2 - GridSpec.captionPadding * 2).roundToPx() }.coerceAtLeast(1)
         val measurer = rememberTextMeasurer()
+        val captions = remember(textWidthPx, measurer) { captionFitter(measurer, textWidthPx) }
         val rows = ceil(entries.size / GridSpec.COLUMNS.toDouble()).toInt()
-        val selecting = selection.isNotEmpty()
         LazyVerticalGrid(
             columns = GridCells.Fixed(GridSpec.COLUMNS),
             state = state,
@@ -178,23 +188,40 @@ fun FileGrid(
             verticalArrangement = Arrangement.spacedBy(GridSpec.gap),
         ) {
             header()
-            itemsIndexed(entries, key = { _, e -> e.location.toJson().toString() }, contentType = { _, _ -> GridSpec.ENTRY_CONTENT_TYPE }) { i, e ->
-                val name = remember(e.name, e.isDirectory, textWidthPx, measurer) {
-                    val style = GridSpec.nameStyle(e.isDirectory)
-                    NameTruncation.truncate(visibleName(e.name), e.isDirectory) { text ->
-                        !measurer.measure(text, style = style, overflow = TextOverflow.Clip, softWrap = true, maxLines = GridSpec.NAME_LINES,
-                            constraints = Constraints(maxWidth = textWidthPx)).hasVisualOverflow
-                    }
-                }
+            itemsIndexed(entries, key = { _, e -> stableKey(e.location) }, contentType = { _, _ -> GridSpec.ENTRY_CONTENT_TYPE }) { i, e ->
+                val current = latestSettings.value
+                val selected = latestSelection.value
                 FileTile(
-                    entry = e, name = name, meta = remember(e, settings) { metaLine(e, settings) },
-                    index = i, selected = e.location in selection, selecting = selecting,
-                    onTap = { input.tap(e.location) }, onOpen = { onOpen(e) }, onToggle = { onToggle(e.location) }, onDetails = { onDetails(e) },
+                    entry = e, name = remember(e.name, e.isDirectory, captions) { captions.caption(e.name, e.isDirectory) },
+                    meta = remember(e, current) { metaLine(e, current) },
+                    index = i, selected = e.location in selected, selecting = selected.isNotEmpty(),
+                    onTap = { input.tap(e.location) }, onOpen = { latestOpen.value(e) },
+                    onToggle = { latestToggle.value(e.location) }, onDetails = { latestDetails.value(e) },
                     thumb = thumb,
                 )
             }
         }
     }
+}
+
+/** Captions of [GridSpec.NAME_LINES] lines in [widthPx], decided by [measurer]. */
+private fun captionFitter(measurer: TextMeasurer, widthPx: Int): CaptionFitter {
+    val file by lazy(LazyThreadSafetyMode.NONE) { captionColumns(measurer, GridSpec.nameStyle(false), widthPx) }
+    val folder by lazy(LazyThreadSafetyMode.NONE) { captionColumns(measurer, GridSpec.nameStyle(true), widthPx) }
+    return CaptionFitter(GridSpec.NAME_LINES, { isDirectory -> if (isDirectory) folder else file }) { text, isDirectory ->
+        !measurer.measure(
+            text, style = GridSpec.nameStyle(isDirectory), overflow = TextOverflow.Clip, softWrap = true,
+            maxLines = GridSpec.NAME_LINES, constraints = Constraints(maxWidth = widthPx),
+        ).hasVisualOverflow
+    }
+}
+
+/** Characters per line in [style], rounded down; 0 when the device's font is not monospaced. */
+private fun captionColumns(measurer: TextMeasurer, style: TextStyle, widthPx: Int): Int {
+    val probe = 40
+    fun width(c: Char) = measurer.measure(c.toString().repeat(probe), style = style, softWrap = false, maxLines = 1).size.width
+    val wide = width('W')
+    return if (wide <= 0 || width('i') != wide) 0 else widthPx * probe / wide
 }
 
 /** Caption's muted line: files "size · date", folders "date", symlinks "→ target". */
@@ -363,7 +390,8 @@ internal class GridInput(
         if (i < 0) return
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
         val selected = target in selection
-        drag = Drag(target, if (selected) selection else selection + target, entries, i)
+        // Always a copy: the last drag's result reads through to its own base, and must not be extended again.
+        drag = Drag(target, selection + target, entries, i)
         dragging = true
         if (!selected) onToggle.value(target)
     }
