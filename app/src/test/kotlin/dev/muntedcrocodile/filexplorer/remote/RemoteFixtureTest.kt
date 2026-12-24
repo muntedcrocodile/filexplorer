@@ -500,12 +500,13 @@ class RemoteFixtureTest {
                     assertEquals(files.keys + "empty", s.list(photos).map { it.name }.toSet())
                 }
 
-                // A different folder still merges, replaces and loses its source folders.
+                // A different folder still merges and replaces. Only the replaced file keeps its source.
                 s.openOutput("$base/other/photos/a.jpg", append = false).use { it.write("older".toByteArray()) }
                 val ordinary = transfer(photos, "$base/other", move = true).results
                 assertTrue("$ordinary", ordinary.none { it.outcome == ItemOutcome.FAILED })
                 assertEquals(files, contents("$base/other/photos"))
-                expect(FsError.NOT_FOUND) { s.stat(photos) }
+                assertTrue(ordinary.single { it.name == "photos/a.jpg" }.message!!.contains("Source kept"))
+                assertEquals(listOf("a.jpg"), s.list(photos).map { it.name })
             } finally {
                 fun remove(path: String) {
                     if (s.stat(path).type == EntryType.DIRECTORY) s.list(path).forEach { remove(it.path) }

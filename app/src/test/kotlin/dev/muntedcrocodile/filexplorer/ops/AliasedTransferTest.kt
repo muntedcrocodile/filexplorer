@@ -2,8 +2,13 @@
 package dev.muntedcrocodile.filexplorer.ops
 
 import dev.muntedcrocodile.filexplorer.archive.FakeJobContext
+import dev.muntedcrocodile.filexplorer.archive.JavaIoFileSystem
 import dev.muntedcrocodile.filexplorer.archive.TestEnv
+import dev.muntedcrocodile.filexplorer.archive.loc
+import dev.muntedcrocodile.filexplorer.fs.Capabilities
 import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
@@ -39,6 +44,7 @@ class AliasedTransferTest {
     /** link/home is home. The link itself is never the chosen destination. */
     private val alias = Files.createSymbolicLink(root.resolve("link"), Path.of("real")).resolve("home")
     private val sameItem = "Source and destination refer to the same item. Choose a different folder."
+    private val sourceKept = "Source kept, because it may be the same file under another address"
 
     @After fun cleanup() { root.toFile().deleteRecursively() }
 
@@ -97,14 +103,192 @@ class AliasedTransferTest {
         assertEquals(ItemResult("a.jpg", ItemOutcome.FAILED, "Connection lost"), job.results.single())
     }
 
-    @Test fun anOrdinaryReplaceStillMovesTheFile() {
-        val source = write(root.resolve("a.jpg"), "new")
+    @Test fun replacingFromLocalStorageStillMovesTheFile() {
+        FileSystems.register(TransferTestFs(root))
+        val remote = SftpLikeFs().also(FileSystems::register)
+        for (dest in listOf(photos.loc(), remote.at(photos))) {
+            write(file, "older")
+            val source = write(root.resolve("a.jpg"), "new")
+            val job = transfer(source.loc(), dest)
+            assertEquals("new", Files.readString(file))
+            assertFalse(Files.exists(source))
+            assertEquals(listOf("a.jpg"), names(photos))
+            assertEquals(ItemOutcome.DONE, job.results.single().outcome)
+        }
+    }
+
+    @Test fun replacingFromAServerCopiesTheFileAndKeepsItsSource() {
+        FileSystems.register(TransferTestFs(root))
         val fs = SftpLikeFs().also(FileSystems::register)
-        val job = transfer(fs.at(source), fs.at(photos))
-        assertEquals("new", Files.readString(file))
-        assertFalse(Files.exists(source))
+        for (dest in listOf(photos.loc(), fs.at(photos))) {
+            write(file, "older")
+            val source = write(root.resolve("a.jpg"), "new")
+            val job = transfer(fs.at(source), dest)
+            assertEquals("new", Files.readString(file))
+            assertEquals("new", Files.readString(source))
+            assertEquals(listOf("a.jpg"), names(photos))
+            val result = job.results.single()
+            assertEquals(ItemOutcome.DONE, result.outcome)
+            assertTrue(result.message, result.message!!.contains(sourceKept))
+        }
+        // Copy never removes a source, so it has nothing to explain.
+        val copied = transfer(fs.at(root.resolve("a.jpg")), fs.at(photos), move = false).results.single()
+        assertFalse(copied.message.orEmpty().contains(sourceKept))
+    }
+
+    @Test fun aKeptFileAlsoKeepsItsSourceFolders() {
+        write(Files.createDirectories(photos.resolve("sub/deep")).resolve("b.jpg"), "second")
+        write(photos.resolve("c.jpg"), "third")
+        val other = Files.createDirectories(root.resolve("other/photos/sub/deep"))
+        write(other.resolve("b.jpg"), "older")
+        val fs = SftpLikeFs().also(FileSystems::register)
+        val job = transfer(fs.at(photos), fs.at(root.resolve("other")))
+        assertEquals("second", Files.readString(other.resolve("b.jpg")))
+        assertEquals(listOf("sub"), names(photos))
+        assertEquals("second", Files.readString(photos.resolve("sub/deep/b.jpg")))
+        assertTrue(job.results.none { it.outcome == ItemOutcome.FAILED })
+        for (name in listOf("photos", "photos/sub", "photos/sub/deep"))
+            assertTrue(name, job.results.single { it.name == name }.message!!.startsWith("Source folder kept"))
+    }
+
+    /** Answers for the source from a cache that a rename through the other name doesn't clear. */
+    @Test fun aCachedAnswerForTheSourceNeverAuthorisesItsRemoval() {
+        val fs = object : SftpLikeFs() {
+            private var cached: Entry? = null
+            override fun stat(location: Location) = if (location != at(file)) super.stat(location)
+                else cached ?: super.stat(location).also { cached = it }
+        }
+        FileSystems.register(fs)
+        val job = transfer(fs.at(file), fs.at(alias.resolve("photos")))
+        assertEquals("the only copy", Files.readString(file))
         assertEquals(listOf("a.jpg"), names(photos))
-        assertEquals(ItemOutcome.DONE, job.results.single().outcome)
+        assertTrue(job.results.single().message!!.contains(sourceKept))
+    }
+
+    /** A document that always looks unchanged, because its provider answers from its own database. */
+    private inner class DatabaseProvider : FileSystem by JavaIoFileSystem {
+        val document = Location.Document("content://sync.app/tree/root", "a.jpg")
+        override fun handles(location: Location) = location == document
+        override fun stat(location: Location) =
+            Entry(document, "a.jpg", EntryType.FILE, "the only copy".length.toLong(), synthetic = setOf("deletable"))
+        override fun parent(location: Location): Location? = null
+        override fun capabilities(location: Location) = Capabilities(write = true)
+        override fun openInput(location: Location, offset: Long) = JavaIoFileSystem.openInput(file.loc(), offset)
+        override fun delete(location: Location) = Files.delete(file)
+        override fun deleteObserved(expected: Entry) = super<FileSystem>.deleteObserved(expected)
+    }
+
+    @Test fun aDocumentIsKeptAfterReplacingTheSameFileAtAnotherAddress() {
+        FileSystems.register(TransferTestFs(root))
+        val remote = SftpLikeFs().also(FileSystems::register)
+        val provider = DatabaseProvider().also(FileSystems::register)
+        for (dest in listOf(remote.at(photos), photos.loc())) {
+            val job = transfer(provider.document, dest)
+            assertTrue("$dest", Files.exists(file))
+            assertEquals("the only copy", Files.readString(file))
+            assertEquals(listOf("a.jpg"), names(photos))
+            assertEquals(ItemOutcome.DONE, job.results.single().outcome)
+            assertTrue(job.results.single().message!!.contains(sourceKept))
+        }
+    }
+
+    /**
+     * [folder] holds f with contents A and [inner]/f with contents C. Moving it as planned
+     * puts A where C is, so C must be moved first or left alone.
+     */
+    private fun nested(folder: Path, inner: String): Pair<Path, Path> {
+        val first = write(Files.createDirectories(folder).resolve("f"), "contents A")
+        return first to write(Files.createDirectories(folder.resolve(inner)).resolve("f"), "contents C, longer")
+    }
+
+    private val stillToMove = "which this job has not moved yet. Both files were kept."
+
+    @Test fun aLocalReplaceNeverDestroysAFileTheJobStillHasToMove() {
+        val outer = Files.createDirectories(root.resolve("a/x"))
+        val source = outer.resolve("x")
+        val (pending, incoming) = nested(source, "x")
+        // The inner folder is listed first, so its f reaches the outer f before that is moved.
+        var backups = 0
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun list(dir: Location) = super.list(dir).let { listing ->
+                listing.copy(entries = listing.entries.sortedBy { it.type != EntryType.DIRECTORY })
+            }
+            override fun replaceRecoverably(
+                staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
+                verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?,
+                beforeRollback: (() -> Unit)?, onCommitted: ((Entry) -> Unit)?,
+            ): Location {
+                backups++
+                return super.replaceRecoverably(staged, expected, backupName, expectedStage, verifyOriginal,
+                    verifyPublished, beforeRollback, onCommitted)
+            }
+        })
+        val job = transfer(source.loc(), root.resolve("a").loc())
+        assertEquals("contents C, longer", Files.readString(incoming))
+        assertEquals(0, backups)
+        val refused = job.results.single { it.name == "x/x/f" }
+        assertEquals(ItemOutcome.FAILED, refused.outcome)
+        assertEquals("The file to replace may be x/f, $stillToMove", refused.message)
+        // The file it would have destroyed then moves as asked.
+        assertEquals("contents A", Files.readString(outer.resolve("f")))
+        assertEquals(ItemOutcome.DONE, job.results.last { it.name == "x/f" }.outcome)
+        assertFalse(Files.exists(pending))
+        assertEquals(listOf("x"), names(source))
+    }
+
+    @Test fun aLinkedReplaceNeverDestroysAFileTheJobStillHasToMove() {
+        val source = root.resolve("a/x")
+        val (first, pending) = nested(source, "sub/x")
+        val link = Files.createSymbolicLink(root.resolve("shortcut"), Path.of("a"))
+        val fs = object : SftpLikeFs() {
+            override fun list(dir: Location) = super.list(dir).let { listing ->
+                listing.copy(entries = listing.entries.sortedBy { it.type == EntryType.DIRECTORY })
+            }
+        }
+        FileSystems.register(fs)
+        val job = transfer(fs.at(source), fs.at(link.resolve("x/sub")))
+        assertEquals("contents A", Files.readString(first))
+        assertEquals(ItemResult("x/f", ItemOutcome.FAILED, "The file to replace may be x/sub/x/f, $stillToMove"),
+            job.results.single { it.name == "x/f" })
+        val survivors = Files.walk(root.resolve("a")).use { it.toList() }.filter { it.fileName.toString() == "f" }
+            .map { Files.readString(it) }.sorted()
+        assertEquals(listOf("contents A", "contents C, longer"), survivors)
+        assertFalse(Files.exists(pending))
+    }
+
+    /** Neither side has an identity in common, so the check runs while the original is away. */
+    @Test fun aFileReachedFromTheServerAndLocallyIsPutBackIfTheJobStillHasToMoveIt() {
+        val source = root.resolve("a/x")
+        val (first, pending) = nested(source, "sub/x")
+        FileSystems.register(TransferTestFs(root))
+        val fs = object : SftpLikeFs() {
+            override fun list(dir: Location) = super.list(dir).let { listing ->
+                listing.copy(entries = listing.entries.sortedBy { it.type == EntryType.DIRECTORY })
+            }
+        }
+        FileSystems.register(fs)
+        val inode = Files.getAttribute(pending, "unix:ino")
+        val job = transfer(fs.at(source), source.resolve("sub").loc(), move = false)
+        assertEquals("contents A", Files.readString(first))
+        assertEquals("contents C, longer", Files.readString(pending))
+        assertEquals(inode, Files.getAttribute(pending, "unix:ino"))
+        assertEquals(listOf("f", "sub"), names(source.resolve("sub/x")))
+        assertEquals(ItemResult("x/f", ItemOutcome.FAILED,
+            "The file to replace may be x/sub/x/f, which this job has not copied yet. Both files were kept."),
+            job.results.single { it.name == "x/f" })
+    }
+
+    /** Same name, size and time, but a different file, so nothing stands in the way. */
+    @Test fun aLookalikeInTheSameJobDoesNotBlockALocalReplace() {
+        val source = Files.createDirectories(root.resolve("src/tree"))
+        for (folder in listOf("one", "two")) write(Files.createDirectory(source.resolve(folder)).resolve("LICENSE"), "same")
+        val dest = Files.createDirectories(root.resolve("dst/tree/one"))
+        write(dest.resolve("LICENSE"), "same")
+        FileSystems.register(TransferTestFs(root))
+        val job = transfer(source.loc(), root.resolve("dst").loc())
+        assertTrue(job.results.toString(), job.results.all { it.outcome == ItemOutcome.DONE })
+        assertFalse(Files.exists(source))
+        assertEquals("same", Files.readString(dest.resolve("LICENSE")))
     }
 
     @Test fun keepBothInTheSameFolderKeepsTheContents() {
@@ -223,6 +407,97 @@ class AliasedTransferTest {
         assertTrue("Only $cut steps", cut > 5)
     }
 
+    /** Interrupts at every durable write, resumes, and reports the phase saved at that point. */
+    private fun resumeOrdinaryReplaceEverywhere(from: (Path) -> Location, to: Location, check: (String, Path, FakeJobContext) -> Unit) {
+        val source = root.resolve("a.jpg")
+        val phases = HashSet<String>()
+        var cut = 1
+        while (true) {
+            write(file, "older")
+            write(source, "new")
+            val spec = spec(from(source), to)
+            val next = interrupt(spec, cut)
+            if (next != null) {
+                val phase = next.state.optJSONObject("item0")?.optString("phase").orEmpty()
+                phases.add(phase)
+                runCatching { runBlocking { TransferJob.run(spec, next) } }
+                check(phase, source, next)
+            }
+            photos.toFile().listFiles()!!.forEach { it.delete() }
+            Files.deleteIfExists(source)
+            if (next == null) break
+            cut++
+        }
+        assertTrue("$phases", phases.containsAll(listOf("writing", "publishing", "published")))
+    }
+
+    @Test fun aResumedLocalReplaceRemovesItsSourceOncePublished() {
+        FileSystems.register(TransferTestFs(root))
+        resumeOrdinaryReplaceEverywhere({ it.loc() }, photos.loc()) { phase, source, next ->
+            // Resume never repeats a removal it had already started, so "deleting" keeps the source.
+            if (phase in setOf("published", "deleted")) {
+                assertFalse(phase, Files.exists(source))
+                assertEquals(phase, "new", Files.readString(file))
+                assertEquals(phase, ItemOutcome.DONE, next.results.last().outcome)
+            } else assertTrue(phase, Files.exists(source) || Files.readString(file) == "new")
+        }
+    }
+
+    @Test fun aResumedReplaceFromAServerNeverRemovesItsSource() {
+        val fs = SftpLikeFs().also(FileSystems::register)
+        resumeOrdinaryReplaceEverywhere({ fs.at(it) }, fs.at(photos)) { phase, source, next ->
+            assertEquals(phase, "new", Files.readString(source))
+            if (phase in setOf("published", "retained")) {
+                assertEquals(phase, "new", Files.readString(file))
+                assertEquals(phase, ItemOutcome.DONE, next.results.last().outcome)
+                assertTrue(phase, next.results.last().message!!.contains(sourceKept))
+            }
+        }
+    }
+
+    /** Earlier versions saved "published" here, and briefly marked the receipt "distinct". */
+    @Test fun aFinishedReceiptFromAnEarlierVersionNeverAuthorisesRemoval() {
+        val fs = SftpLikeFs().also(FileSystems::register)
+        for (distinct in listOf(true, false)) {
+            write(file, "older")
+            val source = write(root.resolve("a.jpg"), "new")
+            val first = transfer(fs.at(source), fs.at(photos))
+            write(source, "new")
+            val next = FakeJobContext(recovered = true, state = JSONObject(first.state.toString()))
+            next.results.add(ItemResult("a.jpg", ItemOutcome.DONE, "SHA-256 verified"))
+            val receipt = next.state.getJSONObject("item0").put("phase", "published")
+            if (distinct) receipt.put("distinct", true) else receipt.remove("distinct")
+            runBlocking { TransferJob.run(spec(fs.at(source), fs.at(photos)), next) }
+            assertEquals("new", Files.readString(source))
+            assertEquals(ItemOutcome.DONE, next.results.last().outcome)
+            assertTrue(next.results.last().message!!.contains(sourceKept))
+        }
+    }
+
+    /** An earlier version could delete both names and die before it recorded the removal. */
+    @Test fun anInterruptedRemovalIsNotReportedAsMovedWhenTheCopyIsGoneToo() {
+        val fs = SftpLikeFs().also(FileSystems::register)
+        val source = write(root.resolve("a.jpg"), "new")
+        Files.delete(file)
+        val spec = spec(fs.at(source), fs.at(photos))
+        var seen = 0
+        var cut = 1
+        while (true) {
+            val next = interrupt(spec, cut++) ?: break
+            if (next.state.optJSONObject("item0")?.optString("phase") == "deleting") {
+                seen++
+                Files.delete(file)
+                Files.delete(source)
+                runBlocking { TransferJob.run(spec, next) }
+                assertEquals(ItemOutcome.FAILED, next.results.last().outcome)
+                assertEquals("Neither the source nor the copy of a.jpg can be found.", next.results.last().message)
+            }
+            photos.toFile().listFiles()!!.forEach { it.delete() }
+            write(source, "new")
+        }
+        assertEquals(1, seen)
+    }
+
     /** Behaves as versions that did not look at the source while the original was away. */
     private class Unchecked : SftpLikeFs() {
         var dieAfterBackup = false
@@ -249,11 +524,10 @@ class AliasedTransferTest {
             val receipt = next.state.optJSONObject("item0")
             if (receipt?.optString("phase") == "published") {
                 published++
-                assertFalse(receipt.has("distinct"))
                 runBlocking { TransferJob.run(spec, next) }
                 assertEquals("the only copy", Files.readString(file))
-                assertEquals(ItemOutcome.FAILED, next.results.last().outcome)
-                assertTrue(next.results.last().message!!.contains("may be the same file"))
+                assertEquals(ItemOutcome.DONE, next.results.last().outcome)
+                assertTrue(next.results.last().message!!.contains(sourceKept))
             }
             photos.toFile().listFiles()!!.forEach { it.delete() }
             write(file, "the only copy")
