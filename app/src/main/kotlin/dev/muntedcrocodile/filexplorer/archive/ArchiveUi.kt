@@ -41,6 +41,8 @@ import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.ui.Fx
+import dev.muntedcrocodile.filexplorer.ui.PromptGuard
+import dev.muntedcrocodile.filexplorer.ui.ReadInFront
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -168,21 +170,27 @@ fun ArchiveJobPasswordHost() {
     val waiting by ArchivePasswords.prompts.collectAsState()
     val prompt = waiting.firstOrNull() ?: return
     var password by remember(prompt) { mutableStateOf("") }
+    val answers = remember { PromptGuard<ArchivePasswords.Prompt>() }
     fun cancel() {
-        password = ""
-        prompt.cancel()
+        answers.answer(prompt) {
+            password = ""
+            prompt.cancel()
+        }
     }
     FxDialog(
         title = "Resume extraction of " + prompt.container.name,
         onDismiss = ::cancel,
         confirm = {
             Action("Resume", enabled = password.isNotEmpty()) {
-                prompt.submit(password.toCharArray())
-                password = ""
+                answers.answer(prompt) {
+                    prompt.submit(password.toCharArray())
+                    password = ""
+                }
             }
         },
         dismiss = { Action("Cancel extraction", onClick = ::cancel) },
     ) {
+        ReadInFront(answers, prompt)
         if (prompt.wrong) Error("That password is wrong. Try again.")
         Field(password, { password = it }, "Password", password = true)
     }
