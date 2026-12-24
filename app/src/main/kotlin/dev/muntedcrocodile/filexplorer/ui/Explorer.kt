@@ -26,7 +26,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridItemSpanScope
-import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.Icons
@@ -174,10 +173,12 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
         if (dir?.loading == true || sorted == null) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Fx.accent, trackColor = Fx.panel2)
         if (sorted == null) return@Column
         val listState = remember(tabId, tab.location) { AppState.restoreScroll(tabId, tab.location) }
-        // A new grid state per location starts at the top, like a newly opened list.
-        val gridState = remember(tabId, tab.location) { LazyGridState() }
-        DisposableEffect(listState) {
-            onDispose { AppState.saveScroll(tabId, tab.location, listState) }
+        val gridState = remember(tabId, tab.location) { AppState.restoreGridScroll(tabId, tab.location) }
+        DisposableEffect(listState, gridState) {
+            onDispose {
+                AppState.saveScroll(tabId, tab.location, listState)
+                AppState.saveGridScroll(tabId, tab.location, gridState)
+            }
         }
         LaunchedEffect(tabId, tab.location, reveal, current) {
             if (reveal == null) return@LaunchedEffect
