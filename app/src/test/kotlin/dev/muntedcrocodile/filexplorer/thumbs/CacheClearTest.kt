@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.thumbs
 
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CacheClearTest {
-    @Test fun clearRunsBothClearsThenMeasures() {
+    @Test fun clearRunsBothClearsThenMeasures() = runBlocking {
         val calls = mutableListOf<String>()
         val usage = CacheClear.run(true,
             clearStaging = { calls += "staging" }, stagingSize = { calls += "stagingSize"; 0 },
@@ -15,7 +17,7 @@ class CacheClearTest {
         assertEquals(CacheUsage(0, 0), usage)
     }
 
-    @Test fun measuringClearsNothing() {
+    @Test fun measuringClearsNothing() = runBlocking {
         val calls = mutableListOf<String>()
         val usage = CacheClear.run(false,
             clearStaging = { calls += "staging" }, stagingSize = { 10 },
@@ -24,7 +26,7 @@ class CacheClearTest {
         assertEquals(CacheUsage(10, 20), usage)
     }
 
-    @Test fun thumbnailsClearEvenWhenStagingClearFails() {
+    @Test fun thumbnailsClearEvenWhenStagingClearFails() = runBlocking {
         var thumbs = false
         val result = runCatching {
             CacheClear.run(true, clearStaging = { error("busy") }, stagingSize = { 0 },
@@ -32,5 +34,15 @@ class CacheClearTest {
         }
         assertTrue(result.isFailure)
         assertTrue(thumbs)
+    }
+
+    @Test fun everyStepRunsOffTheCallersThread() = runBlocking {
+        val caller = Thread.currentThread()
+        val steps = mutableMapOf<String, Thread>()
+        CacheClear.run(true,
+            clearStaging = { steps["staging"] = Thread.currentThread() }, stagingSize = { steps["stagingSize"] = Thread.currentThread(); 0 },
+            clearThumbnails = { steps["thumbs"] = Thread.currentThread() }, thumbnailBytes = { steps["thumbBytes"] = Thread.currentThread(); 0 })
+        assertEquals(setOf("staging", "stagingSize", "thumbs", "thumbBytes"), steps.keys)
+        assertFalse(steps.values.any { it === caller })
     }
 }
