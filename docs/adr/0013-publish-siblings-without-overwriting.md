@@ -172,6 +172,22 @@ WebDAV compares the normalised URL including the profile's base folder,
 so two different roots can still identify one resource.
 SMB and WebDAV profiles can reach the same server through different DNS
 names or IP addresses. The alias check cannot reliably detect those cases.
+Neither can it see a symlinked parent, a second route to one folder, or the
+same storage behind two protocols.
+
+Replacement therefore does not depend on it. While the original has only its
+backup name and before the stage is installed, the transfer worker looks at
+the source again. If the source is missing or no longer matches the plan, both
+names lead to one file. The publisher puts the original back and the item
+fails. Any other lookup failure also rolls back. The receipt records that the
+source was seen apart from the original. Without that record, a source with no
+inode or file index is never removed after a replacement, which covers receipts
+written by earlier versions.
+
+A folder merged into itself has no such moment. Folder removal is empty-only,
+so contents protect it. An empty source folder is removed only if an identity
+proves the two folders differ or the destination has entries. When both are
+empty the source folder is kept and reported, along with its source parents.
 
 B-16 covers the remaining local pathname race. Before descending, listing,
 publishing or removing an item, the job checks the relevant directory
