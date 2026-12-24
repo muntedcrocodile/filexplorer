@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      draft_test_build:
+        description: On main, also build a release-signed APK and upload it to a draft test release
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -201,13 +206,17 @@ jobs:
         run: echo '::error::Check the verification details above. For intentional changes run ./gradlew --refresh-dependencies --write-verification-metadata sha256 help and the affected tasks, verify new hashes and commit gradle/verification-metadata.xml. See docs/development.md.'
 
   publish:
-    # Serialize the counter check and release together, retaining pending pushes.
+    # Serialize counter checks with releases and draft test builds, retaining pending runs.
     concurrency:
       group: apk-publish-main
       queue: max
     needs: [build, integration, smoke]
     # Releases are held until the repository is public; see docs/development.md.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PUBLISH_RELEASES == 'true'
+    # A manual run on main with draft_test_build uploads a draft test release instead.
+    if: >-
+      github.ref == 'refs/heads/main' && (
+        (github.event_name == 'push' && vars.PUBLISH_RELEASES == 'true') ||
+        (github.event_name == 'workflow_dispatch' && inputs.draft_test_build))
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -222,12 +231,13 @@ jobs:
       - name: Prepare signing and increasing version code
         id: release
         env:
+          FILEXPLORER_RELEASE_CHANNEL: ${{ github.event_name == 'push' && 'main' || 'test' }}
           FILEXPLORER_KEYSTORE_BASE64: ${{ secrets.FILEXPLORER_KEYSTORE_BASE64 }}
         run: bash tools/ci/prepare-release.sh
       - name: Build signed release APK
         env:
           FILEXPLORER_VERSION_CODE: ${{ steps.release.outputs.version_code }}
-          FILEXPLORER_VERSION_NAME: 0.2.0-main.${{ steps.release.outputs.version_code }}
+          FILEXPLORER_VERSION_NAME: ${{ steps.release.outputs.version_name }}
           FILEXPLORER_SIGNING_STORE: ${{ runner.temp }}/filexplorer-release.p12
           FILEXPLORER_SIGNING_STORE_PASSWORD: ${{ secrets.FILEXPLORER_SIGNING_STORE_PASSWORD }}
           FILEXPLORER_SIGNING_ALIAS: ${{ secrets.FILEXPLORER_SIGNING_ALIAS }}
@@ -241,6 +251,7 @@ jobs:
           FILEXPLORER_VERSION_CODE: ${{ steps.release.outputs.version_code }}
         run: bash tools/ci/verify-release.sh
       - name: Publish release for Obtainium
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
@@ -259,6 +270,35 @@ jobs:
             status=$?
             if [[ "$status" -ne 3 ]]; then exit "$status"; fi
           fi
+      - name: Upload draft test build
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          VERSION_CODE: ${{ steps.release.outputs.version_code }}
+        run: |
+          cat > "$RUNNER_TEMP/release-notes.md" <<NOTES
+          Unpublished signed ARM64 test build of main at ${GITHUB_SHA}. This is not a release.
+
+          Only collaborators with write access can see this draft, so Obtainium does not offer it.
+          It uses the release key and version code ${VERSION_CODE}, so it installs over earlier releases and keeps app data.
+          The next published release has a higher version code and installs over it.
+          Install filexplorer-arm64-v8a.apk (verify with SHA256SUMS).
+          NOTES
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          if ! python3 tools/ci/release_version_guard.py "$RELEASE_TAG" "$RUNNER_TEMP/releases.json"; then
+            echo '::error::This test build would not install over the latest release or test build. Start a new run instead of re-running an old one.'
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" distribution/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "FileXplorer test build $RELEASE_TAG" --notes-file "$RUNNER_TEMP/release-notes.md" --draft --latest=false
+          # Keep the two newest test drafts; the highest one keeps later releases above it.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          python3 tools/ci/release_version_guard.py --stale-test-drafts "$RUNNER_TEMP/releases.json" > "$RUNNER_TEMP/stale-test-drafts.txt"
+          while read -r release_id; do
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$release_id"
+          done < "$RUNNER_TEMP/stale-test-drafts.txt"
+          echo "Draft test build $RELEASE_TAG: \`gh release download $RELEASE_TAG --repo $GITHUB_REPOSITORY\`" >> "$GITHUB_STEP_SUMMARY"
       - name: Explain dependency verification failures
         if: failure() && hashFiles('**/build/reports/dependency-verification/**/dependency-verification-report.html') != ''
         run: echo '::error::Check the verification details above. For intentional changes run ./gradlew --refresh-dependencies --write-verification-metadata sha256 help and the affected tasks, verify new hashes and commit gradle/verification-metadata.xml. See docs/development.md.'
