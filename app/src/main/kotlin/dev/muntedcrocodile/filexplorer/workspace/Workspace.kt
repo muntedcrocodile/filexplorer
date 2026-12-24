@@ -37,10 +37,11 @@ data class Tab(
         .put("overrides", overrides.toJson())
 
     companion object {
-        fun fromJson(o: JSONObject) = Tab(
+        /** [dropped] is called for each history entry or override set that cannot be read. */
+        fun fromJson(o: JSONObject, dropped: () -> Unit = {}) = Tab(
             id = o.getString("id"), location = Location.fromJson(o.getJSONObject("location")),
-            back = o.optJSONArray("back").locations(), forward = o.optJSONArray("forward").locations(),
-            overrides = runCatching { ViewOverrides.fromJson(o.optJSONObject("overrides")) }.getOrElse { ViewOverrides() },
+            back = o.optJSONArray("back").locations(dropped), forward = o.optJSONArray("forward").locations(dropped),
+            overrides = runCatching { ViewOverrides.fromJson(o.optJSONObject("overrides")) }.getOrElse { dropped(); ViewOverrides() },
         )
     }
 }
@@ -75,8 +76,13 @@ data class DirState(
     val contentId: Any = Any(),
 )
 
-private fun JSONArray?.locations(): List<Location> =
-    if (this == null) emptyList() else (0 until length()).mapNotNull { runCatching { Location.fromJson(getJSONObject(it)) }.getOrNull() }
+/** Copies of unreadable workspace files kept beside it. */
+private const val KEEP_ASIDE = 3
+
+private fun JSONArray?.locations(dropped: () -> Unit): List<Location> =
+    if (this == null) emptyList() else (0 until length()).mapNotNull {
+        runCatching { Location.fromJson(getJSONObject(it)) }.onFailure { dropped() }.getOrNull()
+    }
 
 /**
  * Process-wide workspace: tabs with their own location/history/view overrides, bookmarks,
@@ -138,10 +144,8 @@ open class WorkspaceStore internal constructor(
         var writable = true
         if (dropped != 0) {
             val aside = File(f.parentFile, "${f.name}.unreadable-${System.currentTimeMillis()}")
-            val kept = runCatching {
-                // An unreadable file moves aside; a partly read one is copied so the session can save.
-                if (dropped < 0) check(f.renameTo(aside)) else f.copyTo(aside)
-            }.isSuccess
+            // An unreadable file moves aside; a partly read one is copied so the session can save.
+            val kept = runCatching { keepAside(f, aside, move = dropped < 0) }.isSuccess
             writable = kept
             _notice.value = when {
                 !kept -> "The saved workspace could not be read and could not be kept aside. Changes are not saved this session."
@@ -162,10 +166,31 @@ open class WorkspaceStore internal constructor(
         }
     }
 
+    /** Makes [aside] durable before any save can replace [f], then keeps only the newest copies. */
+    private fun keepAside(f: File, aside: File, move: Boolean) {
+        val dir = requireNotNull(f.parentFile)
+        if (move) check(f.renameTo(aside)) else {
+            val tmp = File(dir, aside.name + ".tmp")
+            try {
+                f.inputStream().use { input -> tmp.outputStream().use { input.copyTo(it); it.fd.sync() } }
+                java.nio.file.Files.move(tmp.toPath(), aside.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+            } finally { tmp.delete() }
+        }
+        // As for saves: a platform that cannot fsync a directory still has the renamed copy.
+        runCatching {
+            java.nio.channels.FileChannel.open(dir.toPath(), java.nio.file.StandardOpenOption.READ).use { it.force(true) }
+        }
+        val prefix = f.name + ".unreadable-"
+        runCatching {
+            dir.listFiles { _, name -> name.startsWith(prefix) && name.removePrefix(prefix).toLongOrNull() != null }.orEmpty()
+                .sortedByDescending { it.name.removePrefix(prefix).toLong() }.drop(KEEP_ASIDE).forEach { it.delete() }
+        }
+    }
+
     /** Parses each entry on its own; [dropped] is called for every entry that cannot be read. */
     private fun parse(o: JSONObject, dropped: () -> Unit): WorkspaceState {
         fun <T> each(block: () -> T): T? = runCatching(block).onFailure { dropped() }.getOrNull()
-        val tabs = o.optJSONArray("tabs")?.let { a -> (0 until a.length()).mapNotNull { each { Tab.fromJson(a.getJSONObject(it)) } } } ?: emptyList()
+        val tabs = o.optJSONArray("tabs")?.let { a -> (0 until a.length()).mapNotNull { each { Tab.fromJson(a.getJSONObject(it), dropped) } } } ?: emptyList()
         val bookmarks = o.optJSONArray("bookmarks")?.let { a ->
             (0 until a.length()).mapNotNull { i -> each { a.getJSONObject(i).let { Bookmark(it.getString("name"), Location.fromJson(it.getJSONObject("location"))) } } }
         } ?: emptyList()

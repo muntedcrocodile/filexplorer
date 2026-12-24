@@ -57,6 +57,14 @@ class ContentSearchTest {
         assertThrows(IllegalArgumentException::class.java) { literal("L".repeat(ContentMatch.MAX_LITERAL + 1)) }
     }
 
+    @Test fun countedRepetitionIsCapped() {
+        // Zero-width repetition never reads text, so Stop and the time budget could not end it.
+        for (bad in listOf("(?:(?=)){2000000000}b", "a{1001}", "a{2,1001}", "a{1001,}", "(?:(?:a{100}b){100})c", "a{99999999999999999999}")) {
+            assertThrows(bad, IllegalArgumentException::class.java) { regex(bad) }
+        }
+        for (ok in listOf("a{1000}", "(?:a{10}){100}", "\\{5000}", "[{]{2}", "\\Q{5000}\\E", "a{2,}b")) regex(ok)
+    }
+
     @Test fun regexMatchesLongLinesWithRealAnchorsOnly() {
         val minified = "x".repeat(50_000) + "TODO" + "y".repeat(100)
         assertTrue(grep(minified, regex("TO+DO")).hit!!.contains("TODO"))

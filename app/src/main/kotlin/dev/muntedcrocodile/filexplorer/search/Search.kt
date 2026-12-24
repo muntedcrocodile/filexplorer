@@ -312,11 +312,68 @@ internal sealed class ContentMatch {
         /** Longest literal the windows can always find. */
         const val MAX_LITERAL = Search.LINE_CAP / 2
 
+        /** Largest counted repetition, nested counts multiplied. A zero-width body repeats
+         * without reading text, so neither Stop nor the time budget could interrupt it. */
+        const val MAX_REPEAT = 1000
+
         fun of(text: String, regex: Boolean, caseSensitive: Boolean): ContentMatch =
-            if (regex) RegexMatch(Pattern.compile(text, if (caseSensitive) 0 else Pattern.CASE_INSENSITIVE or Pattern.UNICODE_CASE))
-            else {
+            if (regex) {
+                checkRepeats(text)
+                RegexMatch(Pattern.compile(text, if (caseSensitive) 0 else Pattern.CASE_INSENSITIVE or Pattern.UNICODE_CASE))
+            } else {
                 require(text.length <= MAX_LITERAL) { "Containing text is limited to $MAX_LITERAL characters" }
                 Literal(text, !caseSensitive)
             }
+
+        private val counted = Regex("""\{(\d+)(?:,(\d*))?}""")
+
+        /** Rejects {n}, {n,} and {n,m} above [MAX_REPEAT], including counts multiplied through groups. */
+        internal fun checkRepeats(pattern: String) {
+            val outer = ArrayList<Long>() // the enclosing groups' largest products
+            var group = 1L // largest product inside the current group
+            var atom = 1L // product of the last atom, before its quantifier
+            var i = 0
+            fun fail(): Nothing = throw IllegalArgumentException("Repeat counts in a pattern are limited to $MAX_REPEAT")
+            while (i < pattern.length) {
+                val c = pattern[i]
+                when {
+                    pattern.startsWith("\\Q", i) -> {
+                        val end = pattern.indexOf("\\E", i + 2)
+                        i = if (end < 0) pattern.length else end + 2
+                        atom = 1
+                        continue
+                    }
+                    c == '\\' -> { i += 2; atom = 1; continue }
+                    c == '[' -> {
+                        var depth = 0
+                        while (i < pattern.length) {
+                            when (pattern[i]) {
+                                '\\' -> i++
+                                '[' -> depth++
+                                ']' -> if (--depth == 0) break
+                            }
+                            i++
+                        }
+                        atom = 1
+                    }
+                    c == '(' -> { outer.add(group); group = 1 }
+                    c == ')' -> {
+                        atom = group
+                        group = maxOf(outer.removeLastOrNull() ?: 1L, atom)
+                    }
+                    c == '{' -> counted.matchAt(pattern, i)?.let { m ->
+                        val low = m.groupValues[1].toLongOrNull() ?: fail()
+                        val high = m.groupValues[2].takeIf { it.isNotEmpty() }?.let { it.toLongOrNull() ?: fail() } ?: low
+                        val count = maxOf(low, high)
+                        if (count > MAX_REPEAT || atom * count > MAX_REPEAT) fail()
+                        atom *= count
+                        group = maxOf(group, atom)
+                        i = m.range.last
+                    }
+                    else -> atom = 1
+                }
+                i++
+            }
+        }
     }
 }

@@ -269,6 +269,27 @@ class WorkspaceStoreTest {
         } finally { scope.cancel(); dir.deleteRecursively() }
     }
 
+    @Test fun droppedHistoryIsReportedAndOnlyTheNewestCopiesAreKept() {
+        val dir = Files.createTempDirectory("workspace-test").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val file = File(dir, "workspace.json")
+            val tab = Tab(location = a, back = listOf(b)).toJson()
+            tab.getJSONArray("back").put(JSONObject().put("type", "from-a-newer-build"))
+            val text = JSONObject().put("tabs", org.json.JSONArray().put(tab)).put("active", tab.getString("id")).toString()
+            file.writeText(text)
+            for (old in 1..4) File(dir, "workspace.json.unreadable-$old").writeText("old $old")
+            val store = WorkspaceStore(scope, homePath = { "/home" }) { _, _ -> Listing(emptyList()) }
+            store.loadFile(file)
+            assertEquals(listOf(b), store.state.value.tabs.single().back)
+            assertTrue(store.notice.value!!.contains("1 saved workspace entry"))
+            val kept = dir.list()!!.filter { it.startsWith("workspace.json.unreadable-") }.sorted()
+            assertEquals(3, kept.size)
+            assertEquals(listOf("workspace.json.unreadable-3", "workspace.json.unreadable-4"), kept.take(2))
+            assertEquals(text, File(dir, kept.last()).readText())
+        } finally { scope.cancel(); dir.deleteRecursively() }
+    }
+
     @Test fun unreadableWorkspaceIsMovedAsideAndNeverOverwritten() = runBlocking {
         val dir = Files.createTempDirectory("workspace-test").toFile()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
