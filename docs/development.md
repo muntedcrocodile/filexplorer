@@ -49,7 +49,10 @@ archives or upstream mirrors, with the same SHA-256 pins in both cases.
 
 Release builds require the signing variables used by CI (`FILEXPLORER_SIGNING_STORE`,
 `FILEXPLORER_SIGNING_STORE_PASSWORD`, `FILEXPLORER_SIGNING_ALIAS`,
-`FILEXPLORER_SIGNING_KEY_PASSWORD`).
+`FILEXPLORER_SIGNING_KEY_PASSWORD`). To build a release APK without a key, for example to
+sign it yourself, run `./gradlew :app:assembleRelease -PunsignedRelease=true`. It writes
+`app/build/outputs/apk/release/app-release-unsigned.apk` and refuses to run if any signing
+variable is set. CI never uses it, and `tools/ci/verify-release.sh` rejects an unsigned APK.
 
 ## CI and releases
 

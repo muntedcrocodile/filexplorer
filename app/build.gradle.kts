@@ -17,10 +17,19 @@ val releaseKeyPassword = providers.environmentVariable("FILEXPLORER_SIGNING_KEY_
 val releaseSigningReady = listOf(releaseStore, releaseStorePassword, releaseAlias, releaseKeyPassword).all { !it.isNullOrBlank() }
 
 val emulatorSmoke = providers.gradleProperty("filexplorerSmoke").orNull == "true"
+
+// For people who sign the APK themselves, such as F-Droid. Release builds need a key unless this is set.
+val unsignedRelease = providers.gradleProperty("unsignedRelease").orNull == "true"
+require(!unsignedRelease || listOf(releaseStore, releaseStorePassword, releaseAlias, releaseKeyPassword).all { it == null }) {
+    "-PunsignedRelease=true cannot be combined with FILEXPLORER_SIGNING_* variables. Unset them or drop the property"
+}
 android {
     namespace = "dev.muntedcrocodile.filexplorer"
     compileSdk = 37
     buildToolsVersion = "36.0.0"
+    // Packaging strips native libraries with this NDK. Without it the plugin looks for its own
+    // default version and, if that is missing, packages them unstripped with only a warning.
+    ndkVersion = "29.0.14206865"
     defaultConfig {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         applicationId = "dev.muntedcrocodile.filexplorer"
@@ -60,6 +69,11 @@ android {
         testBuildType = "smoke"
     }
     buildFeatures { compose = true }
+    // The plugin's dependency list is encrypted for Google Play, so nobody else can read it.
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -150,8 +164,9 @@ tasks.named("preBuild").configure { dependsOn(verifyRuntimeLicences) }
 
 val requireReleaseSigning by tasks.registering {
     doLast {
-        check(releaseSigningReady && file(checkNotNull(releaseStore)).isFile) {
-            "Release builds require all FILEXPLORER_SIGNING_* variables and the keystore"
+        check(unsignedRelease || (releaseSigningReady && file(checkNotNull(releaseStore)).isFile)) {
+            "Release builds require all FILEXPLORER_SIGNING_* variables and the keystore. " +
+                "To build an unsigned APK on purpose, use -PunsignedRelease=true"
         }
     }
 }
