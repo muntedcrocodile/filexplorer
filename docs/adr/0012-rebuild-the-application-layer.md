@@ -9,12 +9,13 @@ Status: accepted on 2026-12-21. Supersedes
 
 ## Context
 
-The first implementation grew a large architecture in which every read and mutation
-had to pass identity and durability proofs first. Device
-testing on 2026-11-14 ([triage report](../acceptance/device-triage-103601-old-app.md)) showed the
-result was unusable: local paths were refused outright, copy/rename/delete/create/
-save/checksum all failed checks that could not be met, archives failed to open, the
-terminal was never connected, and the interface exposed internal jargon.
+The first implementation grew a large architecture in which every read and
+mutation had to pass identity and durability proofs first. Device testing on
+2026-11-14 showed the result was unusable: local paths were refused outright,
+copy/rename/delete/create/ save/checksum all failed checks that could not be
+met, archives failed to open, the terminal was never connected, and the
+interface exposed internal jargon. Connecting to SFTP, SMB and WebDAV servers
+was not tested.
 
 ## Decision
 

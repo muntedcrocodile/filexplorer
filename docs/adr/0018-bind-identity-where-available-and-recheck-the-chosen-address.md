@@ -12,8 +12,8 @@ address the user chose. The specification still required strong identity
 binding and an SFTP no-follow guarantee by default. Many backends cannot supply
 stable identity or a no-follow open, so those requirements would make them
 refuse ordinary operations. Refusing on such backends is what made the first
-implementation unusable
-([device triage](../acceptance/device-triage-103601-old-app.md)).
+implementation unusable in the device test described in ADR-0012. Connecting to
+SFTP, SMB and WebDAV servers was not tested then.
 
 The guiding principle is that backends do the safest thing they can. ADR-0012 was
 accepted on 2026-12-21, and the specification adopted its address semantics the
