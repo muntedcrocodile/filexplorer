@@ -316,6 +316,52 @@ class AliasedTransferTest {
         }
     }
 
+    @Test fun aPendingFileWhoseFolderWasReplacedAfterPlanningIsStillRecognised() {
+        FileSystems.register(InnerFirst())
+        val outer = Files.createDirectories(root.resolve("a/x"))
+        val folder = Files.createDirectories(outer.resolve("x/b"))
+        write(folder.resolve("f"), "contents A")
+        val incoming = write(Files.createDirectories(outer.resolve("x/x/b")).resolve("f"), "contents C, longer")
+        val job = replaceAfter {
+            // The old folder stays, so the new one can't get its inode.
+            Files.move(folder, root.resolve("old"))
+            write(Files.createDirectory(folder).resolve("f"), "put there while the job waited")
+        }
+        transfer(outer.resolve("x").loc(), root.resolve("a").loc(), job = job)
+        assertEquals("put there while the job waited", Files.readString(folder.resolve("f")))
+        assertEquals("contents C, longer", Files.readString(incoming))
+        assertEquals("The file to replace may be x/b/f, $stillToMove", job.last("x/x/b/f").message)
+    }
+
+    /** The pending file lies in the selected folder itself, so that folder's name is compared too. */
+    @Test fun anEditedServerFileInTheSelectedFolderIsStillRecognised() {
+        Remote.init(ConnectionStore(root.resolve("profiles").toFile(), root.resolve("secrets").toFile(), null))
+        // The top of a connection or document tree has a name of its own, which proves nothing.
+        for (top in listOf(false, true)) {
+            val selected = Files.createDirectories(root.resolve(if (top) "a/start" else "a/x")).resolve("x")
+            val (pending, incoming) = nested(selected, "x")
+            val from = object : SftpLikeFs() {
+                override fun parent(location: Location) =
+                    if (top && location == at(selected)) null else super.parent(location)
+                override fun stat(location: Location) = super.stat(location).let {
+                    if (top && location == at(selected)) it.copy(name = "start") else it
+                }
+                override fun list(dir: Location) = super.list(dir).let { listing ->
+                    listing.copy(entries = listing.entries.sortedBy { it.type != EntryType.DIRECTORY })
+                }
+            }
+            FileSystems.register(from)
+            val to = SftpLikeFs().also(FileSystems::register)
+            val job = replaceAfter { Files.writeString(pending, "edited while the job waited") }
+            transfer(from.at(selected), to.at(root.resolve("a")), job = job)
+            val name = if (top) "start" else "x"
+            assertEquals(name, "edited while the job waited", Files.readString(pending))
+            assertEquals(name, "contents C, longer", Files.readString(incoming))
+            assertEquals("The file to replace may be $name/f, $stillToMove", job.last("$name/x/f").message)
+            root.resolve("a").toFile().deleteRecursively()
+        }
+    }
+
     /** Moves a/x into its own sub folder by way of a link, listing files first. */
     private fun moveIntoItself(fs: SftpLikeFs, job: FakeJobContext = answer(ConflictChoice.REPLACE)): FakeJobContext {
         FileSystems.register(fs)
@@ -500,6 +546,24 @@ class AliasedTransferTest {
         assertEquals("new".repeat(40), Files.readString(copy))
         assertEquals(0, fs.oldReads)
         for (page in pages) assertTrue("${fs.lookups[fs.at(page)]}", fs.lookups.getValue(fs.at(page)) < 20)
+    }
+
+    @Test fun manySelectedFoldersWithOneFileNameAreNotLookedUpForEachOther() {
+        FileSystems.register(TransferTestFs(root))
+        val folders = (1..40).map { Files.createDirectories(root.resolve("src/page$it")) }
+        val pages = folders.mapIndexed { i, folder -> write(folder.resolve("index.html"), "new".repeat(i + 1)) }
+        for (local in listOf(false, true)) {
+            for (folder in folders)
+                write(Files.createDirectories(root.resolve("dst/${folder.fileName}")).resolve("index.html"), "older versions")
+            val fs = CountingFs().also(FileSystems::register)
+            val dest = root.resolve("dst")
+            val spec = spec(fs.at(folders[0]), if (local) dest.loc() else fs.at(dest), move = false)
+                .put("sources", JSONArray(folders.map { fs.at(it).toJson() }))
+            val job = answer(ConflictChoice.REPLACE)
+            runBlocking { TransferJob.run(spec, job) }
+            assertTrue(job.results.toString(), job.results.all { it.outcome == ItemOutcome.DONE })
+            for (page in pages) assertTrue("${fs.lookups[fs.at(page)]}", fs.lookups.getValue(fs.at(page)) < 20)
+        }
     }
 
     @Test fun aPendingFileMayBeReplacedByItsOwnContents() {
