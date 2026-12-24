@@ -22,6 +22,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -54,6 +55,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -214,6 +216,12 @@ private fun DialogError(text: String, onRetry: (() -> Unit)? = null) {
     if (onRetry != null) Box(Modifier.padding(vertical = 4.dp)) { BarButton("Retry", onClick = onRetry) }
 }
 
+/** The keyboard's Done key confirms the dialog. While it cannot be confirmed, Done only hides the keyboard. */
+private fun confirmOnDone(enabled: Boolean, confirm: () -> Unit) =
+    KeyboardActions(onDone = { if (enabled) confirm() else defaultKeyboardAction(ImeAction.Done) })
+
+private val doneKey = KeyboardOptions(imeAction = ImeAction.Done)
+
 @Composable
 private fun ActionStatus(action: DialogAction) {
     action.error?.let { DialogError(it) }
@@ -373,6 +381,17 @@ private fun CreateDialog(req: DialogRequest.Create, close: () -> Unit) {
     val action = remember(req) { actionOf(req) }
     var name by rememberSaveable { mutableStateOf("") }
     var folder by rememberSaveable { mutableStateOf(true) }
+    val ready = name.isNotEmpty() && nameProblem(name) == null && !action.running
+    fun confirm() {
+        val (newName, asFolder) = name to folder
+        action.run("Created \"$newName\"", "Could not create \"$newName\"", close) {
+            changeIn(req.dir) {
+                val fs = FileSystems.of(req.dir)
+                if (asFolder) fs.createDirectory(req.dir, newName) else fs.createFile(req.dir, newName)
+            }
+            null
+        }
+    }
     AlertDialog(onDismissRequest = close,
         title = { Text("New in ${req.dir.name}", fontSize = 14.sp) },
         text = {
@@ -381,22 +400,14 @@ private fun CreateDialog(req: DialogRequest.Create, close: () -> Unit) {
                     ChoiceRow("Folder", folder, enabled = !action.running) { folder = true; action.edited() }
                     ChoiceRow("Empty file", !folder, enabled = !action.running) { folder = false; action.edited() }
                 }
-                OutlinedTextField(name, { name = it; action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Name") })
+                OutlinedTextField(name, { name = it; action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Name") },
+                    keyboardOptions = doneKey, keyboardActions = confirmOnDone(ready, ::confirm))
                 nameProblem(name)?.let { DialogError(it) }
                 ActionStatus(action)
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                val (newName, asFolder) = name to folder
-                action.run("Created \"$newName\"", "Could not create \"$newName\"", close) {
-                    changeIn(req.dir) {
-                        val fs = FileSystems.of(req.dir)
-                        if (asFolder) fs.createDirectory(req.dir, newName) else fs.createFile(req.dir, newName)
-                    }
-                    null
-                }
-            }, enabled = name.isNotEmpty() && nameProblem(name) == null && !action.running) { Text("Create") }
+            TextButton(::confirm, enabled = ready) { Text("Create") }
         },
         dismissButton = { LeaveButton(action, close) })
 }
@@ -406,23 +417,26 @@ private fun RenameDialog(req: DialogRequest.Rename, close: () -> Unit) {
     val action = remember(req) { actionOf(req) }
     var name by rememberSaveable { mutableStateOf(req.entry.name) }
     val parent = rememberParent(req.entry.location)?.location
+    val ready = name.isNotEmpty() && name != req.entry.name && nameProblem(name) == null && !action.running
+    fun confirm() {
+        val newName = name
+        action.run("Renamed to \"$newName\"", "Could not rename \"${visibleName(req.entry.name)}\"",
+            { close(); AppState.clearSelection(req.tabId) }) {
+            changeIn(parent) { FileSystems.of(req.entry.location).rename(req.entry.location, newName) }
+            null
+        }
+    }
     AlertDialog(onDismissRequest = close, title = { Text("Rename", fontSize = 14.sp) },
         text = {
             DialogBody {
-                OutlinedTextField(name, { name = it; action.edited() }, singleLine = true, readOnly = action.running, label = { Text("New name") })
+                OutlinedTextField(name, { name = it; action.edited() }, singleLine = true, readOnly = action.running, label = { Text("New name") },
+                    keyboardOptions = doneKey, keyboardActions = confirmOnDone(ready, ::confirm))
                 nameProblem(name)?.let { DialogError(it) }
                 ActionStatus(action)
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                val newName = name
-                action.run("Renamed to \"$newName\"", "Could not rename \"${visibleName(req.entry.name)}\"",
-                    { close(); AppState.clearSelection(req.tabId) }) {
-                    changeIn(parent) { FileSystems.of(req.entry.location).rename(req.entry.location, newName) }
-                    null
-                }
-            }, enabled = name.isNotEmpty() && name != req.entry.name && nameProblem(name) == null && !action.running) { Text("Rename") }
+            TextButton(::confirm, enabled = ready) { Text("Rename") }
         },
         dismissButton = { LeaveButton(action, close) })
 }
@@ -825,22 +839,30 @@ private fun LinkDialog(req: DialogRequest.Link, close: () -> Unit) {
 private fun GoToPathDialog(req: DialogRequest.GoToPath, close: () -> Unit) {
     val current = Workspace.state.collectAsState().value.tab(req.tabId)?.location
     var path by rememberSaveable { mutableStateOf((current as? Location.Local)?.path ?: "/") }
+    val target = normalizeLocalPath(path)
+    fun confirm() { if (target != null) { close(); Workspace.navigate(req.tabId, Location.Local(target)) } }
     AlertDialog(onDismissRequest = close, title = { Text("Go to local path", fontSize = 14.sp) },
-        text = { OutlinedTextField(path, { path = it }, singleLine = true, label = { Text("Absolute path") }) },
-        confirmButton = {
-            val target = normalizeLocalPath(path)
-            TextButton(onClick = { if (target != null) { close(); Workspace.navigate(req.tabId, Location.Local(target)) } },
-                enabled = target != null) { Text("Go") }
+        text = {
+            OutlinedTextField(path, { path = it }, singleLine = true, label = { Text("Absolute path") },
+                keyboardOptions = doneKey, keyboardActions = confirmOnDone(target != null, ::confirm))
         },
+        confirmButton = { TextButton(::confirm, enabled = target != null) { Text("Go") } },
         dismissButton = { TextButton(close) { Text("Cancel") } })
 }
 
 @Composable
 private fun BookmarkDialog(req: DialogRequest.Bookmark, close: () -> Unit) {
     var name by rememberSaveable { mutableStateOf(req.location.name) }
+    fun confirm() { close(); Workspace.addBookmark(name, req.location) }
     AlertDialog(onDismissRequest = close, title = { Text("Bookmark", fontSize = 14.sp) },
-        text = { DialogBody { Text(req.location.display, fontSize = 10.sp, color = Fx.muted); OutlinedTextField(name, { name = it }, singleLine = true, label = { Text("Name") }) } },
-        confirmButton = { TextButton({ close(); Workspace.addBookmark(name, req.location) }, enabled = name.isNotBlank()) { Text("Save") } },
+        text = {
+            DialogBody {
+                Text(req.location.display, fontSize = 10.sp, color = Fx.muted)
+                OutlinedTextField(name, { name = it }, singleLine = true, label = { Text("Name") },
+                    keyboardOptions = doneKey, keyboardActions = confirmOnDone(name.isNotBlank(), ::confirm))
+            }
+        },
+        confirmButton = { TextButton(::confirm, enabled = name.isNotBlank()) { Text("Save") } },
         dismissButton = { TextButton(close) { Text("Cancel") } })
 }
 
