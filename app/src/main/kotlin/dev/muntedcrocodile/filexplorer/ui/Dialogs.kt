@@ -152,7 +152,7 @@ internal class DialogAction(
             running = false
             when {
                 problem == null -> { if (shown()) onDone(); report(success) }
-                shown() -> error = problem
+                shown() -> { error = problem }
                 else -> late?.let(report)
             }
         }
@@ -955,13 +955,17 @@ private var deferred by mutableStateOf(emptySet<ConflictQuestion>())
 private var answerAll by mutableStateOf<ConflictQuestion?>(null)
 
 /** The first waiting question that was not put off. */
-internal fun conflictToShow(jobs: List<JobSnapshot>, deferred: Set<ConflictQuestion>): ConflictQuestion? =
+internal fun conflictToShow(jobs: List<JobSnapshot>): ConflictQuestion? =
     jobs.firstNotNullOfOrNull { job -> job.question?.takeIf { it !in deferred } }
 
+/** Hides [question]. Those that no longer wait are dropped here, so the set never outgrows [jobs]. */
+internal fun decideLater(question: ConflictQuestion, jobs: List<JobSnapshot>) {
+    deferred = deferred.intersect(jobs.mapNotNull { it.question }.toSet()) + question
+}
+
 /** Shows again the question of [jobId], or every question that was put off, one after the other. */
-internal fun answerConflict(jobId: String? = null) {
-    deferred = if (jobId == null) emptySet()
-        else deferred - setOfNotNull(JobManager.jobs.value.firstOrNull { it.id == jobId }?.question)
+internal fun answerConflict(jobId: String? = null, jobs: List<JobSnapshot> = JobManager.jobs.value) {
+    deferred = if (jobId == null) emptySet() else deferred - setOfNotNull(jobs.firstOrNull { it.id == jobId }?.question)
 }
 
 /** Replacing a directory with a directory merges them. A link to a directory never merges. */
@@ -973,7 +977,7 @@ internal fun mergesFolders(q: ConflictQuestion) =
 @Composable
 fun ConflictHost() {
     val jobs by JobManager.jobs.collectAsState()
-    val q = conflictToShow(jobs, deferred) ?: return
+    val q = conflictToShow(jobs) ?: return
     val all = answerAll === q
     val merge = mergesFolders(q)
     val answers = remember { ConflictAnswers(android.os.SystemClock::uptimeMillis) }
@@ -988,8 +992,7 @@ fun ConflictHost() {
     val later = {
         // Also for Back: the second half of a double tap must not put off a question nobody saw.
         if (answers.readable(q)) {
-            // Answered questions are dropped here, so the set holds only jobs that still wait.
-            deferred = deferred.intersect(jobs.mapNotNull { it.question }.toSet()) + q
+            decideLater(q, jobs)
             AppState.show("The job is waiting. Tap Jobs to answer.")
         }
     }

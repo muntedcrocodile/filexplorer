@@ -16,6 +16,7 @@ import dev.muntedcrocodile.filexplorer.remote.Protocol
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -83,17 +84,36 @@ class DialogsTest {
         return JobSnapshot(id, "transfer", "Copy $id", JobStatus.WAITING, question = q)
     }
 
+    @After fun showEveryQuestionAgain() = answerConflict(jobs = emptyList())
+
     @Test fun deferringOneQuestionShowsTheNextAndNeverAnswersIt() {
         val (a, b) = listOf(waiting("a"), waiting("b"))
         val jobs = listOf(a, b)
-        assertSame(a.question, conflictToShow(jobs, emptySet()))
-        assertSame(b.question, conflictToShow(jobs, setOf(a.question!!)))
-        assertNull(conflictToShow(jobs, setOf(a.question!!, b.question!!)))
+        assertSame(a.question, conflictToShow(jobs))
+        decideLater(a.question!!, jobs)
+        assertSame(b.question, conflictToShow(jobs))
+        decideLater(b.question!!, jobs)
+        assertNull(conflictToShow(jobs))
         // Progress updates copy the snapshot. The question stays put off, and its job's next one shows.
-        assertNull(conflictToShow(listOf(a.copy(itemsDone = 3)), setOf(a.question!!)))
+        assertNull(conflictToShow(listOf(a.copy(itemsDone = 3), b)))
         val next = waiting("a")
-        assertSame(next.question, conflictToShow(listOf(next), setOf(a.question!!)))
-        assertFalse(a.question!!.answer.isCompleted)
+        assertSame(next.question, conflictToShow(listOf(next, b)))
+        assertFalse(a.question!!.answer.isCompleted || b.question!!.answer.isCompleted)
+    }
+
+    @Test fun questionsPutOffCanBeReopenedAllAtOnceOrByJob() {
+        val (a, b) = listOf(waiting("a"), waiting("b"))
+        val jobs = listOf(a, b)
+        for (job in jobs) decideLater(job.question!!, jobs)
+        answerConflict("b", jobs)
+        assertSame(b.question, conflictToShow(jobs))
+        decideLater(b.question!!, jobs)
+        answerConflict("finished", jobs)
+        assertNull(conflictToShow(jobs))
+        answerConflict(jobs = jobs)
+        assertSame(a.question, conflictToShow(jobs))
+        decideLater(a.question!!, jobs)
+        assertSame(b.question, conflictToShow(jobs))
     }
 
     @Test fun onlyTwoRealDirectoriesMerge() {
