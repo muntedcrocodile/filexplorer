@@ -15,9 +15,10 @@ import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.io.OutputStream
 import java.nio.file.Files
 
-/** ADR-0013: a document is flushed before the stage or the source it was copied from is deleted. */
+/** ADR-0013: a published document is flushed before the stage and the source it was copied from are deleted. */
 class DocumentFlushTest {
     private val root = TestEnv.init()
     private val dir = Location.Document("content://test/tree/${root.fileName}", "folder")
@@ -52,14 +53,20 @@ class DocumentFlushTest {
         override fun createDirectory(dir: Location, name: String) = error("unused")
         override fun rename(location: Location, newName: String) = error("unused")
         override fun openInput(location: Location, offset: Long) = bytes.getValue(location).inputStream()
-        override fun openOutput(location: Location) = documentOutput(object : ByteArrayOutputStream() {
+        private fun raw(location: Location): OutputStream = object : ByteArrayOutputStream() {
             override fun write(b: ByteArray, off: Int, len: Int) {
                 log.add("write ${label(location)}")
                 super.write(b, off, len)
                 bytes[location] = toByteArray()
             }
             override fun close() { log.add("close ${label(location)}") }
-        }, fsync = {
+        }
+        // As in DocumentFileSystem: only the stage is written without a flush.
+        override fun writeWithReceipt(location: Location, write: (OutputStream) -> Unit): String? {
+            raw(location).use(write)
+            return null
+        }
+        override fun openOutput(location: Location) = documentOutput(raw(location), fsync = {
             log.add("fsync ${label(location)}")
             errno(label(location))
         }, onUnsupported = { unsupported++ })
@@ -85,11 +92,11 @@ class DocumentFlushTest {
         return job
     }
 
-    @Test fun moveFlushesTheStageAndTheCopyBeforeEitherOriginalIsDeleted() {
+    @Test fun moveFlushesTheCopyBeforeTheStageAndTheSourceAreDeleted() {
         val provider = Provider()
         val job = move(provider)
         assertEquals(job.results.toString(), ItemOutcome.DONE, job.results.single().outcome)
-        assertEquals(listOf("write stage", "fsync stage", "close stage", "write name", "fsync name", "close name",
+        assertEquals(listOf("write stage", "close stage", "write name", "fsync name", "close name",
             "delete stage", "delete source"), provider.log)
         assertEquals(0, provider.unsupported)
         assertEquals("new content", provider.bytes.getValue(doc("name")).decodeToString())
@@ -97,24 +104,24 @@ class DocumentFlushTest {
 
     @Test fun storageErrorDuringTheFlushKeepsTheSourceAndTheStage() {
         // EIO, EROFS after a file system shut itself down, ENOSPC and EDQUOT.
-        for (code in listOf(5, 30, 28, 122)) for (failing in listOf("stage", "name")) {
-            val provider = Provider { if (it == failing) code else 0 }
+        for (code in listOf(5, 30, 28, 122)) {
+            val provider = Provider { code }
             val job = move(provider)
-            assertEquals("$code $failing", ItemOutcome.FAILED, job.results.single().outcome)
+            assertEquals("$code", ItemOutcome.FAILED, job.results.single().outcome)
             assertEquals("new content", Files.readString(source))
             assertTrue(provider.log.none { it.startsWith("delete") })
-            assertEquals("close $failing", provider.log.last())
+            assertEquals("close name", provider.log.last())
             assertEquals(0, provider.unsupported)
         }
     }
 
     @Test fun providerWithoutFlushSupportStillCompletesAndIsRemembered() {
-        // EINVAL from a pipe or a default proxy callback, ENOSYS and EOPNOTSUPP.
-        for (code in listOf(22, 38, 95)) {
+        // EBADF from a proxy descriptor without onFsync, EINVAL from a pipe, ENOSYS and EOPNOTSUPP.
+        for (code in listOf(9, 22, 38, 95)) {
             val provider = Provider { code }
             val job = move(provider)
             assertEquals(job.results.toString(), ItemOutcome.DONE, job.results.single().outcome)
-            assertEquals(2, provider.unsupported)
+            assertEquals(1, provider.unsupported)
             assertFalse(Files.exists(source))
         }
     }

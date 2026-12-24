@@ -157,9 +157,20 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
         return input
     }
 
-    override fun openOutput(location: Location): OutputStream {
+    override fun openOutput(location: Location): OutputStream = flushing(doc(location), openStage(location))
+
+    /**
+     * A stage is written without a flush. Only [publishDocument] can publish it, and that flushes
+     * the published copy before it deletes the stage and before the caller deletes a source or draft.
+     */
+    internal fun openStage(location: Location): OutputStream {
         val d = doc(location)
-        return guard(d) { resolver.openOutputStream(d.documentUri(), "wt") }?.let { flushing(d, it) } ?: throw FsException(FsError.IO, "Cannot write ${d.display}")
+        return guard(d) { resolver.openOutputStream(d.documentUri(), "wt") } ?: throw FsException(FsError.IO, "Cannot write ${d.display}")
+    }
+
+    override fun writeWithReceipt(location: Location, write: (OutputStream) -> Unit): String? {
+        openStage(location).use(write)
+        return null
     }
 
     override fun openAppend(location: Location): OutputStream {
@@ -264,6 +275,7 @@ class DocumentFileSystem(private val resolver: ContentResolver) : FileSystem {
 }
 
 // Linux errno values. OsConstants reads as 0 in host tests.
+private const val EBADF = 9
 private const val EINVAL = 22
 private const val ENOSPC = 28
 private const val ENOSYS = 38
@@ -272,8 +284,9 @@ private const val EOPNOTSUPP = 95
 /**
  * Flushes a document to storage before closing it (ADR-0013). [fsync] returns an errno, or 0.
  * Use Os.fsync for it: FileDescriptor.sync drops the errno, which separates a pipe or proxy
- * that cannot be flushed from a failed write. EROFS counts as a failure because a file system
- * that shut itself down after an error can return it.
+ * that cannot be flushed from a failed write. Android answers EBADF for a proxy whose provider has
+ * no onFsync. EROFS counts as a failure because a file system that shut itself down after an error
+ * can return it.
  */
 internal fun documentOutput(out: OutputStream, fsync: () -> Int, onUnsupported: () -> Unit): OutputStream =
     object : FilterOutputStream(out) {
@@ -286,7 +299,7 @@ internal fun documentOutput(out: OutputStream, fsync: () -> Int, onUnsupported: 
                 it.flush()
                 when (val errno = fsync()) {
                     0 -> {}
-                    EINVAL, ENOSYS, EOPNOTSUPP -> onUnsupported()
+                    EBADF, EINVAL, ENOSYS, EOPNOTSUPP -> onUnsupported()
                     ENOSPC -> throw FsException(FsError.IO, "The destination is out of space")
                     else -> throw FsException(FsError.IO, "The destination could not store the file (error $errno)")
                 }

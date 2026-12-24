@@ -30,6 +30,9 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
         const val WRITE_CHUNK = 32 * 1024
         /** A slow disk can take minutes to write what the server has cached. Keep-alive still ends a dead connection. */
         const val FSYNC_TIMEOUT_MS = 10 * 60_000L
+        /** Answers that mean the flush itself is unavailable. OpenSSH reports a disk error or a full disk as FAILURE. */
+        val CANNOT_FLUSH = setOf(Response.StatusCode.OP_UNSUPPORTED, Response.StatusCode.BAD_MESSAGE,
+            Response.StatusCode.PERMISSION_DENIED)
     }
 
     private val sftp: SFTPClient = try {
@@ -41,7 +44,9 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
 
     val hardlinkSupported = sftp.sftpEngine.supportsServerExtension("hardlink", "openssh.com")
     val posixRenameSupported = sftp.sftpEngine.supportsServerExtension("posix-rename", "openssh.com")
-    val fsyncSupported = sftp.sftpEngine.supportsServerExtension("fsync", "openssh.com")
+    /** Whether the server offers fsync@openssh.com and has not refused it in this session. */
+    @Volatile var fsyncSupported = sftp.sftpEngine.supportsServerExtension("fsync", "openssh.com")
+        private set
 
     /** The folder SFTP starts in for this account (usually the home folder). */
     fun home(): String = run("/") { RemotePaths.normalize(sftp.canonicalize(".")) }
@@ -202,17 +207,24 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
             override fun close() = run(path) {
                 rf.use {
                     out.close()
-                    if (fsyncSupported) requireFlushed(path, rf)
+                    if (fsyncSupported) flushFile(path, rf)
                 }
             }
         }
     }
 
-    /** The server offered this, so any refusal is an error. */
-    private fun requireFlushed(path: String, rf: WritableFile) {
+    /**
+     * A server can offer the flush and still not do it: some refuse it by policy, others run on a
+     * file system without it. That says nothing about the write, so the session stops asking.
+     */
+    private fun flushFile(path: String, rf: WritableFile) {
         try {
             rf.fsync()
         } catch (e: Exception) {
+            if (e is SFTPException && e.statusCode in CANNOT_FLUSH) {
+                fsyncSupported = false
+                return
+            }
             val cause = Ssh.sftpError(path, e)
             if (cause.error == FsError.DISCONNECTED) throw cause
             throw FsException(FsError.IO, "The server did not confirm that $path is on its disk.", e)

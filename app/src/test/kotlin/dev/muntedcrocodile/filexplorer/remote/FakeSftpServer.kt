@@ -102,9 +102,14 @@ internal class FakeSftpServer(
 
     private inline fun <reified T : Any> fake(crossinline answer: (String) -> Any?): T {
         val type = T::class.java
-        val proxy = Proxy.newProxyInstance(type.classLoader, arrayOf<Class<*>>(type)) { _, method, _ ->
-            // A void method must return null.
-            answer(method.name).takeUnless { it == Unit }
+        val proxy = Proxy.newProxyInstance(type.classLoader, arrayOf<Class<*>>(type)) { self, method, args ->
+            when (method.name) {
+                "equals" -> self === args[0]
+                "hashCode" -> System.identityHashCode(self)
+                "toString" -> "fake ${type.simpleName}"
+                // A void method must return null. The answer may be another fake, so compare identities.
+                else -> answer(method.name).takeUnless { it === Unit }
+            }
         }
         return type.cast(proxy)!!
     }
