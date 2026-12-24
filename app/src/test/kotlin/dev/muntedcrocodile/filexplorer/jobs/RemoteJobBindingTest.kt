@@ -86,6 +86,36 @@ class RemoteJobBindingTest {
         }
     }
 
+    @Test fun staleQueuedJobPausesAtAdmissionWithoutRunning() = runBlocking {
+        val owner = Executors.newSingleThreadExecutor()
+        val journal = JobJournal(temp.root)
+        val ran = AtomicBoolean(false)
+        val stopped = AtomicBoolean(false)
+        val foreground = object : JobForeground {
+            override fun start(session: ForegroundSession) { session.promoted() }
+            override fun stop(session: ForegroundSession) { stopped.set(true) }
+        }
+        val kind = object : JobKind {
+            override val kind = "test"
+            override suspend fun run(spec: JSONObject, ctx: JobContext) { ran.set(true) }
+        }
+        try {
+            val queue = JobQueue({ journal }, mapOf("test" to kind), foreground, { error("No Android context") }, owner) { false }
+            queue.start()
+            withTimeout(5000) { queue.loaded.first { it } }
+            val id = queue.submit("test", "Job", spec)
+            withTimeout(5000) { queue.jobs.first { jobs -> jobs.any { it.id == id && it.status == JobStatus.PAUSED } } }
+            owner.submit {}.get(5, TimeUnit.SECONDS)
+            val job = queue.jobs.value.single()
+            assertTrue(job.current!!.startsWith(UNAVAILABLE_REMOTE))
+            assertFalse(ran.get())
+            assertTrue(stopped.get())
+        } finally {
+            owner.shutdown()
+            assertTrue(owner.awaitTermination(5, TimeUnit.SECONDS))
+        }
+    }
+
     @Test fun cancelReleasesBlockedRemoteCall() = runBlocking {
         val owner = Executors.newSingleThreadExecutor()
         val entered = CountDownLatch(1)

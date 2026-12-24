@@ -127,6 +127,13 @@ class WorkspaceStoreTest {
             assertTrue(tab.back.isEmpty())
             assertEquals(0, rejected)
             assertTrue(store.reveals.value.isEmpty())
+            // The abandoned cd completes later: the shell really is in /b, so the tab follows it.
+            store.shellReport(id, false, "/b", true)
+            val moved = store.state.value.tab(id)!!
+            assertEquals(b, moved.location)
+            assertEquals(listOf(a), moved.back)
+            assertEquals(0, rejected)
+            assertTrue(store.reveals.value.isEmpty())
         } finally { scope.cancel() }
     }
 
@@ -146,37 +153,46 @@ class WorkspaceStoreTest {
         } finally { scope.cancel() }
     }
 
-    @Test fun rebindReplacesLocationWithoutHistory() {
+    @Test fun rebindReplacesOnlyTheConfirmedLocationWithoutHistory() {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
             val store = WorkspaceStore(scope) { _, _ -> Listing(emptyList()) }
-            val stale = Location.Remote("old", "/docs", "Server")
-            val fresh = Location.Remote("new", "/docs", "Server")
+            val stale = Location.Remote("conn", "/docs", "sftp://me@old", "old")
+            val fresh = stale.copy(label = "sftp://me@new", fingerprint = "new")
             val id = store.openTab(a)
             store.navigate(id, stale)
-            store.rebind(id, fresh)
-            val tab = store.state.value.tab(id)!!
-            assertEquals(fresh, tab.location)
-            assertEquals(listOf(a), tab.back)
+            fun tab() = store.state.value.tab(id)!!
+            // Another connection, a changed path, an unconfirmed tab location or a missing identity are refused.
+            store.rebind(id, stale, Location.Remote("other", "/docs", "sftp://x", "new"))
+            store.rebind(id, stale, fresh.copy(path = "/elsewhere"))
+            store.rebind(id, stale.copy(path = "/other"), fresh.copy(path = "/other"))
+            store.rebind(id, stale, fresh.copy(fingerprint = null))
+            assertEquals(stale, tab().location)
+            store.rebind(id, stale, fresh)
+            assertEquals(fresh, tab().location)
+            assertEquals(listOf(a), tab().back)
         } finally { scope.cancel() }
     }
 
-    @Test fun legacyRebindMovesSameIdentityHistoryOnly() {
+    @Test fun legacyRebindMovesOnlyHistoryUnderTheConfirmedAddress() {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
             val store = WorkspaceStore(scope) { _, _ -> Listing(emptyList()) }
-            val legacy = Location.Remote("conn", "/docs", "Server", null)
+            val legacy = Location.Remote("conn", "/docs", "sftp://u@nas.home", null)
             val member = Location.Archive(legacy.copy(path = "/docs/a.zip"), "dir")
+            // Saved on the same profile before it was edited to another address: never confirmed.
+            val secret = Location.Remote("conn", "/secret", "sftp://u@10.0.0.5", null)
             val other = Location.Remote("other", "/x", "Other", null)
             val id = store.openTab(a)
+            store.navigate(id, secret)
             store.navigate(id, other)
             store.navigate(id, member)
             store.navigate(id, legacy)
-            val fresh = legacy.copy(label = "sftp://me@server", fingerprint = "fp")
-            store.rebind(id, fresh)
+            val fresh = legacy.copy(fingerprint = "fp")
+            store.rebind(id, legacy, fresh)
             val tab = store.state.value.tab(id)!!
             assertEquals(fresh, tab.location)
-            assertEquals(listOf(a, other, Location.Archive(fresh.copy(path = "/docs/a.zip"), "dir")), tab.back)
+            assertEquals(listOf(a, secret, other, Location.Archive(fresh.copy(path = "/docs/a.zip"), "dir")), tab.back)
         } finally { scope.cancel() }
     }
 
@@ -220,6 +236,78 @@ class WorkspaceStoreTest {
             withTimeout(5000) { writer.status.first { it == SaveStatus.SAVED } }
             assertEquals("retry", seen.last())
         } finally { release.countDown(); scope.cancel() }
+    }
+
+    @Test fun badEntriesAreDroppedAndTheOriginalIsKept() = runBlocking {
+        val dir = Files.createTempDirectory("workspace-test").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val file = File(dir, "workspace.json")
+            val good = Tab(location = a)
+            val text = JSONObject()
+                .put("tabs", org.json.JSONArray().put(good.toJson()).put(JSONObject().put("id", "broken")))
+                .put("active", good.id)
+                .put("bookmarks", org.json.JSONArray().put(JSONObject().put("name", "B").put("location", b.toJson())))
+                .put("presets", JSONObject().put("kept", ViewSettings(showHidden = true).toJson()).put("bad", 5))
+                .toString()
+            file.writeText(text)
+            val store = WorkspaceStore(scope, homePath = { "/home" }) { _, _ -> Listing(emptyList()) }
+            store.loadFile(file)
+            val s = store.state.value
+            assertEquals(listOf(good.id), s.tabs.map { it.id })
+            assertEquals(listOf("B"), s.bookmarks.map { it.name })
+            assertEquals(setOf("kept"), s.presets.keys)
+            assertTrue(s.presets.getValue("kept").showHidden)
+            assertTrue(store.notice.value!!.contains("2 saved workspace entries"))
+            val aside = dir.listFiles()!!.single { it.name.startsWith("workspace.json.unreadable-") }
+            assertEquals(text, aside.readText())
+            // The session saves normally; the copy of the original stays.
+            store.openTab(c)
+            withTimeout(5000) { store.saveStatus.first { it == SaveStatus.SAVED } }
+            assertEquals(2, JSONObject(file.readText()).getJSONArray("tabs").length())
+            assertEquals(text, aside.readText())
+        } finally { scope.cancel(); dir.deleteRecursively() }
+    }
+
+    @Test fun unreadableWorkspaceIsMovedAsideAndNeverOverwritten() = runBlocking {
+        val dir = Files.createTempDirectory("workspace-test").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val file = File(dir, "workspace.json")
+            file.writeText("{not json")
+            val store = WorkspaceStore(scope, homePath = { "/home" }) { _, _ -> Listing(emptyList()) }
+            store.loadFile(file)
+            assertEquals(listOf(Location.Local("/home")), store.state.value.tabs.map { it.location })
+            assertTrue(store.notice.value!!.contains("could not be read"))
+            val aside = dir.listFiles()!!.single { it.name.startsWith("workspace.json.unreadable-") }
+            assertEquals("{not json", aside.readText())
+            withTimeout(5000) { store.saveStatus.first { it == SaveStatus.SAVED } }
+            store.openTab(c)
+            withTimeout(5000) { store.saveStatus.first { it == SaveStatus.SAVED } }
+            assertEquals("{not json", aside.readText())
+            assertEquals(2, JSONObject(file.readText()).getJSONArray("tabs").length())
+        } finally { scope.cancel(); dir.deleteRecursively() }
+    }
+
+    @Test fun unreadableWorkspaceThatCannotBeMovedIsNeverWritten() {
+        val dir = Files.createTempDirectory("workspace-test").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val file = File(dir, "workspace.json")
+            file.writeText("{not json")
+            assertTrue(dir.setWritable(false))
+            // Root ignores directory permissions; the case cannot be staged there.
+            val probe = File(dir, "probe")
+            org.junit.Assume.assumeFalse(runCatching { probe.createNewFile() }.getOrDefault(false).also { if (it) probe.delete() })
+            val store = WorkspaceStore(scope, homePath = { "/home" }) { _, _ -> Listing(emptyList()) }
+            store.loadFile(file)
+            assertTrue(store.notice.value!!.contains("not saved this session"))
+            store.openTab(c)
+            store.retrySave()
+            Thread.sleep(200)
+            assertEquals("{not json", file.readText())
+            assertEquals(listOf("workspace.json"), dir.list()!!.toList())
+        } finally { dir.setWritable(true); scope.cancel(); dir.deleteRecursively() }
     }
 
     @Test fun failedTemporaryWriteLeavesPreviousWorkspaceReadable() {

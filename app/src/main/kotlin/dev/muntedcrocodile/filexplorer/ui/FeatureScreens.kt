@@ -61,7 +61,7 @@ object FeatureScreens {
     @Composable
     fun Terminal(tabId: String, location: Location) {
         if (unavailable(location)) {
-            RebindLocation(location) { Workspace.rebind(tabId, it); AppState.page = Page.EXPLORE }
+            RebindLocation(location) { Workspace.rebind(tabId, location, it); AppState.page = Page.EXPLORE }
             return
         }
         if (location is Location.Remote && terminalAvailable(location)) {

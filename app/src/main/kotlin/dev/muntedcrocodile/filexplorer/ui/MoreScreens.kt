@@ -96,6 +96,12 @@ internal class SearchSession(
         private set
     private var job: Job? = null
     private var generation = 0L
+    private var unreadable = 0
+    private var timedOut = 0
+
+    /** Files that were not searched are reported, never folded into "not found". */
+    private fun skipped() = (if (unreadable > 0) ", $unreadable unreadable" else "") +
+        (if (timedOut > 0) ", $timedOut skipped (${Search.TIMED_OUT})" else "")
 
     fun close() { scope.cancel() }
 
@@ -103,14 +109,15 @@ internal class SearchSession(
         generation++
         job?.cancel()
         running = false
-        status = "Stopped: ${results.size} found so far"
+        status = "Stopped: ${results.size} found so far" + skipped() + "; the rest was not searched"
     }
 
     fun start(q: SearchQuery, s: dev.muntedcrocodile.filexplorer.workspace.ViewSettings) {
         if (running) return
         val current = ++generation
         results.clear()
-        var problems = 0
+        unreadable = 0
+        timedOut = 0
         running = true
         status = "Searching…"
         job = scope.launch {
@@ -121,10 +128,10 @@ internal class SearchSession(
                         when (ev) {
                             is SearchEvent.Match -> if (results.size < 5000) results.add(ev)
                             is SearchEvent.Progress -> status = "Searching… ${ev.visited} checked · ${ev.current}"
-                            is SearchEvent.Problem -> problems++
+                            is SearchEvent.Problem -> if (ev.message == Search.TIMED_OUT) timedOut++ else unreadable++
                             is SearchEvent.Finished -> status = "Finished: ${ev.visited} checked, ${ev.matches} found" +
                                 (if (ev.bytesRead > 0) ", ${Format.size(ev.bytesRead, s.sizeFormat)} of content read" else "") +
-                                (if (problems > 0) ", $problems folder(s) unreadable" else "") +
+                                skipped() +
                                 (if (results.size >= 5000) " (showing first 5000)" else "")
                         }
                     }

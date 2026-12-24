@@ -2,49 +2,90 @@
 package dev.muntedcrocodile.filexplorer.search
 
 import java.io.ByteArrayInputStream
+import java.io.InputStream
+import java.util.concurrent.CancellationException
 import org.junit.Assert.*
 import org.junit.Test
 
 class ContentSearchTest {
+    // Polynomial backtracking that runs for hours on 5,000 chars. (\w+\s?)+$ is slow on Android's
+    // ICU engine but the desktop JDK finishes it, so it would not exercise Stop here.
+    private val CATASTROPHIC = ".*.*.*.*.*.*="
+
+    private fun literal(text: String) = ContentMatch.of(text, regex = false, caseSensitive = true)
+    private fun regex(text: String) = ContentMatch.of(text, regex = true, caseSensitive = true)
+    private fun grep(text: String, m: ContentMatch, limit: Long = 1_000_000, guard: Search.Guard = Search.Guard()) =
+        Search.grep(text.byteInputStream(), m, limit, guard)
+
+    private fun oneByteReads(bytes: ByteArray): InputStream = object : ByteArrayInputStream(bytes) {
+        override fun read(b: ByteArray, off: Int, len: Int) = super.read(b, off, minOf(len, 1))
+    }
+
     @Test fun splitUtf8AndEof() {
         val text = "naïve café 🚀"
         val bytes = text.toByteArray()
-        val input = object : ByteArrayInputStream(bytes) {
-            override fun read(b: ByteArray, off: Int, len: Int) = super.read(b, off, minOf(len, 1))
-        }
-        assertEquals(text to bytes.size.toLong(), Search.grep(input, { it == text }, 8192))
-        assertEquals("a�" to 2L, Search.grep("aé".byteInputStream(), { true }, 2))
+        assertEquals(Search.Grep(text, bytes.size.toLong()), Search.grep(oneByteReads(bytes), regex("^naïve café 🚀$"), 8192))
+        assertEquals(Search.Grep("a�", 2L), grep("aé", regex("^a.$"), limit = 2))
     }
 
     @Test fun binaryAndEmptyInputNeverMatch() {
-        assertNull(Search.grep("match\n\u0000".byteInputStream(), { true }, 100).first)
-        assertEquals(null to 0L, Search.grep("match".byteInputStream(), { true }, 0))
+        assertNull(grep("match\n\u0000", literal("match")).hit)
+        assertEquals(Search.Grep(null, 0L), grep("match", literal("match"), limit = 0))
+    }
+
+    @Test fun binaryIsDecidedByPrefixWhateverTheReadSizes() {
+        val early = ("hit\n" + "z".repeat(4_000) + "\u0000").toByteArray()
+        assertNull(Search.grep(oneByteReads(early), literal("hit"), 1_000_000).hit)
+        assertNull(Search.grep(ByteArrayInputStream(early), literal("hit"), 1_000_000).hit)
+        val late = ("hit\n" + "z".repeat(9_000) + "\u0000").toByteArray()
+        assertEquals("hit", Search.grep(oneByteReads(late), literal("hit"), 1_000_000).hit)
+        assertEquals("hit", Search.grep(ByteArrayInputStream(late), literal("hit"), 1_000_000).hit)
     }
 
     @Test fun longLinesUseOverlappingWindowsForLiterals() {
         val text = "x".repeat(16383) + "abcd" + "y".repeat(49148) + "é"
-        fun find(overlap: Int?, test: (String) -> Boolean) = Search.grep(text.byteInputStream(), test, 100_000, overlap).first
         // "xabcd" straddles the first 16,384-char window boundary.
-        assertNotNull(find(4) { it.contains("xabcd") })
-        assertNull(find(0) { it.contains("xabcd") })
-        assertNotNull(find(0) { it.contains("yé") })
-        assertNull(Search.grep(text.byteInputStream(), { it.contains("abcd") }, 16384, 3).first)
+        assertTrue(grep(text, literal("xabcd"), limit = 100_000).hit!!.contains("xabcd"))
+        assertTrue(grep(text, literal("yé"), limit = 100_000).hit!!.contains("yé"))
+        assertNull(grep(text, literal("abcd"), limit = 16384).hit)
+        // The snippet shows the match, not the start of its window.
+        val far = "q".repeat(30_000) + "needle" + "q".repeat(30_000)
+        assertTrue(grep(far, literal("needle")).hit!!.contains("needle"))
+        // Longest allowed literal, straddling a window edge.
+        val long = "L".repeat(ContentMatch.MAX_LITERAL)
+        assertNotNull(grep("x".repeat(12_000) + long + "x".repeat(20_000), literal(long)).hit)
+        assertThrows(IllegalArgumentException::class.java) { literal("L".repeat(ContentMatch.MAX_LITERAL + 1)) }
     }
 
-    @Test fun regexOnlySeesWholeLinesWithinTheCap() {
-        val long = "x".repeat(Search.LINE_CAP) + "abc"
-        val text = "$long\nstart abc end\r\n"
-        val anchored = Regex("^start.*end$")
-        assertEquals("start abc end", Search.grep(text.byteInputStream(), { anchored.containsMatchIn(it) }, 100_000).first)
-        // The over-long line is never tested as a fragment, so "^x+abc$" cannot match a window.
-        assertNull(Search.grep(long.byteInputStream(), { Regex("abc$").containsMatchIn(it) }, 100_000).first)
-        assertNull(Search.grep(long.byteInputStream(), { it.endsWith("x") }, 100_000).first)
+    @Test fun regexMatchesLongLinesWithRealAnchorsOnly() {
+        val minified = "x".repeat(50_000) + "TODO" + "y".repeat(100)
+        assertTrue(grep(minified, regex("TO+DO")).hit!!.contains("TODO"))
+        // Across the first window edge.
+        assertNotNull(grep("x".repeat(16383) + "abcd" + "y".repeat(40_000), regex("x{5}abcd")).hit)
+        // $ and ^ match at the real line edges, never at a window cut.
+        assertNotNull(grep("x".repeat(Search.LINE_CAP) + "abc", regex("abc$")).hit)
+        assertNull(grep("x".repeat(Search.LINE_CAP * 2) + "y", regex("x$")).hit)
+        assertNull(grep("x".repeat(Search.LINE_CAP) + "y".repeat(100), regex("^y")).hit)
+        assertNotNull(grep("x".repeat(Search.LINE_CAP) + "y".repeat(100), regex("(?<=x)y")).hit)
+        // Whole lines (with CRLF) keep normal anchors.
+        assertEquals("start abc end", grep("${"x".repeat(Search.LINE_CAP)}\nstart abc end\r\n", regex("^start.*end$")).hit)
     }
 
-    @Test fun binaryIsDetectedPerChunk() {
-        // A match in the first chunk is reported; a NUL in the chunk holding the match rejects it.
-        val first = "hit\n" + "z".repeat(70_000) + "\u0000"
-        assertEquals("hit", Search.grep(first.byteInputStream(), { it == "hit" }, 1_000_000).first)
-        assertNull(Search.grep("z\u0000hit\n".byteInputStream(), { it == "hit" }, 1_000_000).first)
+    @Test fun stopEndsACatastrophicRegexQuickly() {
+        val text = "a".repeat(5_000) + "!"
+        val stopAt = System.nanoTime() + 200_000_000
+        val started = System.nanoTime()
+        assertThrows(CancellationException::class.java) {
+            grep(text, regex(CATASTROPHIC), guard = Search.Guard(isActive = { System.nanoTime() < stopAt }, budgetNanos = Long.MAX_VALUE / 2))
+        }
+        assertTrue(System.nanoTime() - started < 3_000_000_000)
+    }
+
+    @Test fun regexOverBudgetIsReportedAndSkipped() {
+        val started = System.nanoTime()
+        val result = grep("a".repeat(5_000) + "!", regex(CATASTROPHIC), guard = Search.Guard(budgetNanos = 200_000_000))
+        assertTrue(result.timedOut)
+        assertNull(result.hit)
+        assertTrue(System.nanoTime() - started < 3_000_000_000)
     }
 }

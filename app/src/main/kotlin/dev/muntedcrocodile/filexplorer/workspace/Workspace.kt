@@ -39,7 +39,7 @@ data class Tab(
         fun fromJson(o: JSONObject) = Tab(
             id = o.getString("id"), location = Location.fromJson(o.getJSONObject("location")),
             back = o.optJSONArray("back").locations(), forward = o.optJSONArray("forward").locations(),
-            overrides = ViewOverrides.fromJson(o.optJSONObject("overrides")),
+            overrides = runCatching { ViewOverrides.fromJson(o.optJSONObject("overrides")) }.getOrElse { ViewOverrides() },
         )
     }
 }
@@ -85,6 +85,7 @@ object Workspace : WorkspaceStore()
 
 open class WorkspaceStore internal constructor(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val homePath: () -> String = { Environment.getExternalStorageDirectory().absolutePath },
     private val list: (String, Location) -> Listing = { _, location ->
         location.remoteOrigin()?.let {
             if (!Remote.store.matches(it)) throw FsException(dev.muntedcrocodile.filexplorer.fs.FsError.INVALID,
@@ -103,41 +104,78 @@ open class WorkspaceStore internal constructor(
     private val writer = WorkspaceWriter(scope) { writeWorkspace(checkNotNull(file), it) }
     val saveStatus = writer.status
 
-    val home: Location get() = Location.Local(Environment.getExternalStorageDirectory().absolutePath)
+    val home: Location get() = Location.Local(homePath())
+
+    private val _notice = MutableStateFlow<String?>(null)
+    /** A problem with the saved workspace that the user must hear about once. */
+    val notice = _notice.asStateFlow()
+    fun dismissNotice() { _notice.value = null }
 
     @Synchronized
     fun load(context: Context) {
         if (started) return
         started = true
         val app = context.applicationContext
-        scope.launch {
-            val f = File(app.filesDir, "workspace.json")
-            val exists = f.exists()
-            val loaded = runCatching { if (exists) parse(JSONObject(f.readText())) else null }
-                .onFailure { Log.w("FXWorkspace", "Workspace state unreadable; starting fresh") }.getOrNull()
-            val initial = loaded?.takeIf { it.tabs.isNotEmpty() } ?: run {
-                val t = Tab(location = home)
-                (loaded ?: WorkspaceState()).copy(tabs = listOf(t), active = t.id)
+        scope.launch { loadFile(File(app.filesDir, "workspace.json")) }
+    }
+
+    /**
+     * Never replaces a saved workspace it could not fully read: entries that fail to parse are
+     * dropped from the session, and the original file is first kept beside it (unreadable-<time>).
+     * If the file cannot be kept, nothing is saved this session.
+     */
+    internal fun loadFile(f: File) {
+        val exists = f.exists()
+        var dropped = 0
+        val loaded = if (!exists) null else try {
+            parse(JSONObject(f.readText())) { dropped++ }
+        } catch (e: Exception) {
+            Log.w("FXWorkspace", "Workspace state unreadable")
+            dropped = -1
+            null
+        }
+        var writable = true
+        if (dropped != 0) {
+            val aside = File(f.parentFile, "${f.name}.unreadable-${System.currentTimeMillis()}")
+            val kept = runCatching {
+                // An unreadable file moves aside; a partly read one is copied so the session can save.
+                if (dropped < 0) check(f.renameTo(aside)) else f.copyTo(aside)
+            }.isSuccess
+            writable = kept
+            _notice.value = when {
+                !kept -> "The saved workspace could not be read and could not be kept aside. Changes are not saved this session."
+                dropped < 0 -> "The saved workspace could not be read. It was kept as ${aside.name}; starting with a new workspace."
+                else -> "$dropped saved workspace entr${if (dropped == 1) "y" else "ies"} could not be read and were left out. The original was kept as ${aside.name}."
             }
-            synchronized(this@WorkspaceStore) {
-                // Do not publish a fresh snapshot over an unreadable existing file at startup.
-                mutate { initial }
+        }
+        val initial = loaded?.takeIf { it.tabs.isNotEmpty() } ?: run {
+            val t = Tab(location = home)
+            (loaded ?: WorkspaceState()).copy(tabs = listOf(t), active = t.id)
+        }
+        synchronized(this) {
+            mutate { initial }
+            if (writable) {
                 file = f
-                if (!exists) writer.save(initial)
+                if (!f.exists()) writer.save(initial)
             }
         }
     }
 
-    private fun parse(o: JSONObject): WorkspaceState {
-        val tabs = o.optJSONArray("tabs")?.let { a -> (0 until a.length()).mapNotNull { runCatching { Tab.fromJson(a.getJSONObject(it)) }.getOrNull() } } ?: emptyList()
+    /** Parses each entry on its own; [dropped] is called for every entry that cannot be read. */
+    private fun parse(o: JSONObject, dropped: () -> Unit): WorkspaceState {
+        fun <T> each(block: () -> T): T? = runCatching(block).onFailure { dropped() }.getOrNull()
+        val tabs = o.optJSONArray("tabs")?.let { a -> (0 until a.length()).mapNotNull { each { Tab.fromJson(a.getJSONObject(it)) } } } ?: emptyList()
         val bookmarks = o.optJSONArray("bookmarks")?.let { a ->
-            (0 until a.length()).mapNotNull { i -> runCatching { a.getJSONObject(i).let { Bookmark(it.getString("name"), Location.fromJson(it.getJSONObject("location"))) } }.getOrNull() }
+            (0 until a.length()).mapNotNull { i -> each { a.getJSONObject(i).let { Bookmark(it.getString("name"), Location.fromJson(it.getJSONObject("location"))) } } }
         } ?: emptyList()
-        val presets = o.optJSONObject("presets")?.let { p -> p.keys().asSequence().associateWith { ViewSettings.fromJson(p.getJSONObject(it)) } } ?: emptyMap()
+        val presets = o.optJSONObject("presets")?.let { p ->
+            p.keys().asSequence().toList().mapNotNull { k -> each { k to ViewSettings.fromJson(p.getJSONObject(k)) } }.toMap()
+        } ?: emptyMap()
         return WorkspaceState(
             tabs = tabs, active = o.optString("active").takeIf { id -> tabs.any { it.id == id } } ?: tabs.firstOrNull()?.id,
             split = o.optString("split").takeIf { id -> tabs.any { it.id == id } },
-            bookmarks = bookmarks, defaults = ViewSettings.fromJson(o.optJSONObject("defaults")), presets = presets,
+            bookmarks = bookmarks, defaults = each { ViewSettings.fromJson(o.optJSONObject("defaults")) } ?: ViewSettings(),
+            presets = presets,
         )
     }
 
@@ -226,7 +264,12 @@ open class WorkspaceStore internal constructor(
         commit(next)
     }
 
-    /** Stops waiting for the shell; the tab keeps its last confirmed location and history. */
+    /**
+     * Stops waiting for the shell; the tab keeps its last confirmed location and history for now.
+     * The shell has no cancel for a queued cd. If it later really arrives there, [shellReport]
+     * follows it: one shared location (spec "synchronized navigation", ADR-0003/0005) beats a
+     * diverged explorer, and the reveal of the abandoned request is not restored.
+     */
     @Synchronized
     fun cancelPending(tabId: String) {
         if (pending.remove(tabId) == null) return
@@ -239,11 +282,14 @@ open class WorkspaceStore internal constructor(
      * History entries on the same confirmed endpoint identity move with it; others stay unavailable.
      */
     @Synchronized
-    fun rebind(tabId: String, location: Location) {
+    fun rebind(tabId: String, expected: Location, location: Location) {
         val tab = state.value.tab(tabId) ?: return
-        val from = tab.location.remoteOrigin()
-        val to = location.remoteOrigin()
-        val move = { l: Location -> if (from != null && to != null) l.reboundFrom(from, to) else l }
+        // Only the location the user confirmed, to a known identity on the same connection.
+        if (tab.location != expected) return
+        val from = expected.remoteOrigin() ?: return
+        val to = location.remoteOrigin() ?: return
+        if (to.connectionId != from.connectionId || to.fingerprint == null || location != expected.reboundFrom(from, to)) return
+        val move = { l: Location -> l.reboundFrom(from, to) }
         request(tab.copy(location = location, back = tab.back.map(move), forward = tab.forward.map(move)))
     }
 

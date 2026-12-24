@@ -58,6 +58,7 @@ fun AppRoot(onExit: () -> Unit) {
 
     val pickTree = documentPicker()
     val saveStatus by Workspace.saveStatus.collectAsState()
+    val workspaceNotice by Workspace.notice.collectAsState()
     if (active == null) {
         Text("Loading workspace…", color = Fx.muted, modifier = Modifier.safeDrawingPadding().padding(12.dp))
         return
@@ -106,6 +107,7 @@ fun AppRoot(onExit: () -> Unit) {
                 }
             }
         }
+        workspaceNotice?.let { Banner(it, "OK", Workspace::dismissNotice) }
         if (saveStatus == SaveStatus.FAILED) {
             Banner("Workspace changes could not be saved", "Retry", Workspace::retrySave)
         }

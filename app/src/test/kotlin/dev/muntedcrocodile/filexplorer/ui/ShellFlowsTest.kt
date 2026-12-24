@@ -4,6 +4,7 @@ package dev.muntedcrocodile.filexplorer.ui
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.workspace.DirState
 import dev.muntedcrocodile.filexplorer.workspace.Tab
 import dev.muntedcrocodile.filexplorer.workspace.WorkspaceState
 import kotlinx.coroutines.CoroutineStart
@@ -71,6 +72,30 @@ class ShellFlowsTest {
         assertEquals("/", normalizeLocalPath("/"))
         assertNull(normalizeLocalPath("a/b"))
         assertNull(normalizeLocalPath("/a\u0000b"))
+    }
+
+    @Test fun revealAndPruneWaitForTheRefreshedListing() {
+        val dir = Location.Local("/dir")
+        val old = Entry(Location.Local("/dir/old"), "old", EntryType.FILE)
+        val fresh = Entry(Location.Local("/dir/new.txt"), "new.txt", EntryType.FILE)
+        val hidden = Entry(Location.Local("/dir/.h"), ".h", EntryType.FILE)
+        val key = listOf(false)
+        val before = DirState(dir, loading = false, entries = listOf(old))
+        val after = DirState(dir, loading = false, entries = listOf(old, fresh, hidden))
+        val stale = SortedListing("tab", before.contentId, key, listOf(old))
+        val sorted = SortedListing("tab", after.contentId, key, listOf(fresh, old))
+        // The refreshed listing is published but its sort has not landed: no decision yet.
+        assertEquals(RevealDecision.Wait, revealDecision(after, stale, key, fresh.location))
+        assertFalse(stale.currentFor(after, key))
+        assertEquals(RevealDecision.Wait, revealDecision(after.copy(loading = true), sorted, key, fresh.location))
+        assertEquals(RevealDecision.Wait, revealDecision(after, sorted, listOf(true), fresh.location))
+        assertTrue(sorted.currentFor(after, key))
+        assertEquals(RevealDecision.Show(0), revealDecision(after, sorted, key, fresh.location))
+        assertEquals(RevealDecision.Hidden, revealDecision(after, sorted, key, hidden.location))
+        assertEquals(RevealDecision.Missing, revealDecision(after, sorted, key, Location.Local("/dir/gone")))
+        val failed = DirState(dir, loading = false, error = dev.muntedcrocodile.filexplorer.fs.FsException(
+            dev.muntedcrocodile.filexplorer.fs.FsError.IO, "boom"))
+        assertEquals(RevealDecision.Drop, revealDecision(failed, SortedListing("tab", failed.contentId, key, emptyList()), key, fresh.location))
     }
 
     @Test fun grantsReleaseOnlyFlagsActuallyHeld() {

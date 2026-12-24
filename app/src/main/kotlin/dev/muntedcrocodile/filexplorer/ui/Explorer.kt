@@ -67,6 +67,7 @@ import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.fs.visibleName
+import dev.muntedcrocodile.filexplorer.workspace.DirState
 import dev.muntedcrocodile.filexplorer.workspace.Field
 import dev.muntedcrocodile.filexplorer.workspace.Format
 import dev.muntedcrocodile.filexplorer.workspace.SortKey
@@ -97,7 +98,7 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
         }
         Column(modifier.padding(8.dp)) {
             Text(tab.location.display, color = Fx.muted, fontSize = 11.sp)
-            RebindLocation(tab.location) { Workspace.rebind(tabId, it) }
+            RebindLocation(tab.location) { Workspace.rebind(tabId, tab.location, it) }
             if (tab.back.isNotEmpty()) BarButton("Back") { Workspace.back(tabId) }
             BarButton("Locations…") { AppState.push(Overlay.Locations(tabId)) }
         }
@@ -114,21 +115,25 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
     // Keep the previous sorted list on screen while a refresh or re-sort runs; only another
     // tab or location starts from an empty list.
     val owner = tabId to tab.location
-    val sortedFor by produceState<Pair<Pair<String, Location>, List<Entry>>?>(null, owner, dir?.contentId,
-        settings.showHidden, settings.sortKey, settings.ascending, settings.grouping) {
-        if (value?.first != owner) value = null
+    val sortKey = listOf(settings.showHidden, settings.sortKey, settings.ascending, settings.grouping)
+    val contentId = dir?.contentId
+    val sortedFor by produceState<SortedListing?>(null, owner, contentId, sortKey) {
+        if (value?.owner != owner) value = null
         if (entries != null && (entries.isNotEmpty() || dir?.loading == false)) {
-            value = owner to withContext(Dispatchers.Default) { Sorting.sort(entries, settings) }
+            value = SortedListing(owner, contentId, sortKey, withContext(Dispatchers.Default) { Sorting.sort(entries, settings) })
         }
     }
-    val sorted = sortedFor?.takeIf { it.first == owner }?.second
+    val sortedListing = sortedFor?.takeIf { it.owner == owner }
+    val sorted = sortedListing?.entries
+    // The list on screen may still be the previous listing's; decisions wait for the current one.
+    val current = sortedListing.currentFor(dir, sortKey)
     val visible = sorted.orEmpty()
     val raw = AppState.selected(tabId)
     val selected = remember(visible, raw) { effectiveSelection(visible, raw) }
     val selection = remember(selected) { selected.mapTo(mutableSetOf()) { it.location } }
-    LaunchedEffect(selection, raw, sorted, dir?.loading) {
+    LaunchedEffect(selection, raw, current) {
         // An error listing proves nothing about which entries exist; keep the selection.
-        if (sorted != null && dir?.loading == false && dir.error == null && raw != selection && AppState.selected(tabId) == raw) {
+        if (current && dir?.error == null && raw != selection && AppState.selected(tabId) == raw) {
             AppState.selection[tabId] = selection
         }
     }
@@ -152,19 +157,19 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
         DisposableEffect(listState) {
             onDispose { AppState.saveScroll(tabId, tab.location, listState) }
         }
-        LaunchedEffect(tabId, tab.location, reveal, visible, dir?.loading) {
-            if (reveal != null && dir?.loading == false && dir.error != null) {
-                // The listing failed; the match cannot be shown, so do not reveal it later.
-                Workspace.consumedReveal(tabId, reveal)
-            } else if (reveal != null && dir?.loading == false) {
-                val index = visible.indexOfFirst { it.location == reveal.target }
-                if (index >= 0) {
-                    listState.scrollToItem(index + 1) // parent row
+        LaunchedEffect(tabId, tab.location, reveal, current) {
+            if (reveal == null) return@LaunchedEffect
+            when (val decision = revealDecision(dir, sortedListing, sortKey, reveal.target)) {
+                RevealDecision.Wait -> return@LaunchedEffect
+                RevealDecision.Drop -> Unit // The listing failed; do not reveal it later.
+                is RevealDecision.Show -> {
+                    listState.scrollToItem(decision.index + 1) // parent row
                     AppState.selection[tabId] = setOf(reveal.target)
-                } else AppState.show(if (dir.entries.any { it.location == reveal.target && it.isHidden })
-                    "This match is hidden. Enable Show hidden entries in View." else "Match no longer listed")
-                Workspace.consumedReveal(tabId, reveal)
+                }
+                RevealDecision.Hidden -> AppState.show("This match is hidden. Enable Show hidden entries in View.")
+                RevealDecision.Missing -> AppState.show("Match no longer listed")
             }
+            Workspace.consumedReveal(tabId, reveal)
         }
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState) {
             item(key = "..") { ParentRow(tabId, tab.location, path) }
@@ -193,6 +198,34 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
             }
         }
         if (selection.isNotEmpty()) SelectionBar(tabId, selected, tab.location, path.containerParent, ::selectAll)
+    }
+}
+
+/** A sorted copy of one published listing ([contentId]) under one set of sort settings ([key]). */
+internal class SortedListing(val owner: Any, val contentId: Any?, val key: Any, val entries: List<Entry>)
+
+/** True only when [this] was sorted from [dir]'s published listing with the current settings. */
+internal fun SortedListing?.currentFor(dir: DirState?, key: Any): Boolean =
+    this != null && dir != null && !dir.loading && contentId == dir.contentId && this.key == key
+
+internal sealed interface RevealDecision {
+    data object Wait : RevealDecision
+    data object Drop : RevealDecision
+    data class Show(val index: Int) : RevealDecision
+    data object Hidden : RevealDecision
+    data object Missing : RevealDecision
+}
+
+/** What to do with a pending search reveal, judged only against the current listing. */
+internal fun revealDecision(dir: DirState?, sorted: SortedListing?, key: Any, target: Location): RevealDecision {
+    if (!sorted.currentFor(dir, key)) return RevealDecision.Wait
+    checkNotNull(sorted); checkNotNull(dir)
+    if (dir.error != null) return RevealDecision.Drop
+    val index = sorted.entries.indexOfFirst { it.location == target }
+    return when {
+        index >= 0 -> RevealDecision.Show(index)
+        dir.entries.any { it.location == target && it.isHidden } -> RevealDecision.Hidden
+        else -> RevealDecision.Missing
     }
 }
 

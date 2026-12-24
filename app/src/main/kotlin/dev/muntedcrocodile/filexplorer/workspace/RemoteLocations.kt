@@ -20,12 +20,18 @@ internal fun Location.rebound(profile: Connection): Location = when (this) {
     else -> error("Not a remote location")
 }
 
-/** [this] with its remote origin moved from [from]'s identity to [to]'s; other locations are unchanged. */
+/**
+ * [this] with its remote origin moved from [from]'s identity to [to]'s; other locations are unchanged.
+ * A missing (legacy) fingerprint proves nothing, so a legacy entry moves only when it was saved under
+ * the same address ([Location.Remote.label]) that the user confirmed for [from].
+ */
 internal fun Location.reboundFrom(from: Location.Remote, to: Location.Remote): Location = when (this) {
     is Location.Archive -> copy(container = container.reboundFrom(from, to))
     is Location.Remote ->
-        if (connectionId == from.connectionId && fingerprint == from.fingerprint && to.connectionId == connectionId)
-            copy(label = to.label, fingerprint = to.fingerprint)
+        if (sameIdentity(from) && to.connectionId == connectionId) copy(label = to.label, fingerprint = to.fingerprint)
         else this
     else -> this
 }
+
+private fun Location.Remote.sameIdentity(other: Location.Remote) = connectionId == other.connectionId &&
+    if (other.fingerprint == null) fingerprint == null && label == other.label else fingerprint == other.fingerprint

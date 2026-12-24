@@ -10,7 +10,10 @@ import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
+import java.util.concurrent.CancellationException
+import java.util.regex.Pattern
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -80,14 +83,10 @@ object Search {
     }
 
     /** Streams results; cancel by cancelling the collecting coroutine. Symlinks and archives are not followed. */
-    fun run(q: SearchQuery): Flow<SearchEvent> = flow {
+    fun run(q: SearchQuery, regexBudgetNanos: Long = REGEX_BUDGET_NANOS): Flow<SearchEvent> = flow {
         val match = nameMatcher(q)
-        val contentMatcher: ((String) -> Boolean)? = q.content?.takeIf { it.isNotEmpty() }?.let { text ->
-            if (q.contentRegex) Regex(text, if (q.caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE)).let { r -> { s: String -> r.containsMatchIn(s) } }
-            else { s: String -> s.contains(text, ignoreCase = !q.caseSensitive) }
-        }
-        // A literal can straddle two windows of a long line; a regex is only tested on whole lines.
-        val overlap = q.content?.takeUnless { q.contentRegex }?.let { it.length - 1 }
+        val contentMatcher: ContentMatch? = q.content?.takeIf { it.isNotEmpty() }?.let { ContentMatch.of(it, q.contentRegex, q.caseSensitive) }
+        val coroutine = currentCoroutineContext()
         val fs = FileSystems.of(q.root)
         var visited = 0
         var matches = 0
@@ -110,11 +109,15 @@ object Search {
                 if (!match(e.name) || !passesFilters(e, q)) continue
                 if (contentMatcher != null) {
                     if (e.type != EntryType.FILE) continue
-                    val (hit, read) = try { grep(fs.openInput(e.location), contentMatcher, q.contentByteLimit, overlap) } catch (x: FsException) {
+                    val result = try {
+                        grep(fs.openInput(e.location), contentMatcher, q.contentByteLimit, Guard({ coroutine.isActive }, regexBudgetNanos))
+                    } catch (x: FsException) {
                         emit(SearchEvent.Problem(e.location, x.userMessage)); continue
                     }
-                    bytesRead += read
-                    if (hit == null) continue
+                    bytesRead += result.read
+                    // Skipped, never "no match": the summary counts it.
+                    if (result.timedOut) emit(SearchEvent.Problem(e.location, TIMED_OUT))
+                    val hit = result.hit ?: continue
                     matches++
                     emit(SearchEvent.Match(e, childRel, dir, hit))
                 } else {
@@ -143,27 +146,65 @@ object Search {
     /** Longest line or window held in memory while matching content. */
     internal const val LINE_CAP = 16_384
 
+    /** Bytes inspected for NUL to classify a file as binary, independent of read sizes (as git does). */
+    internal const val BINARY_PREFIX = 8_192
+
+    /** [SearchEvent.Problem] message for a file skipped because its regex ran out of time. */
+    const val TIMED_OUT = "search timed out"
+
+    /** Regex time per file before it is skipped as timed out. */
+    internal const val REGEX_BUDGET_NANOS = 2_000_000_000L
+
+    internal data class Grep(val hit: String?, val read: Long, val timedOut: Boolean = false)
+
+    /** Per-file stop and time limits, checked inside regex matching. */
+    internal class Guard(val isActive: () -> Boolean = { true }, val budgetNanos: Long = REGEX_BUDGET_NANOS) {
+        private var spent = 0L
+        private var deadline = Long.MAX_VALUE
+
+        fun <T> timed(block: () -> T): T {
+            val start = System.nanoTime()
+            val remaining = budgetNanos - spent
+            deadline = if (remaining > Long.MAX_VALUE - start) Long.MAX_VALUE else start + remaining
+            try { return block() } finally { spent += System.nanoTime() - start; deadline = Long.MAX_VALUE }
+        }
+
+        fun check() {
+            if (!isActive()) throw CancellationException("Search stopped")
+            if (System.nanoTime() > deadline) throw Timeout()
+        }
+
+        class Timeout : RuntimeException("Regex timed out")
+    }
+
     /**
-     * Returns the first matching line (trimmed to 200 chars) and bytes read. Binary files (a NUL byte
-     * in a chunk before any match) never match. Lines longer than [LINE_CAP] are tested in windows
-     * that share [overlap] chars when [overlap] is set (literal text); otherwise (regex) only whole
-     * lines within the cap are tested, so anchors keep their meaning.
+     * Returns the first match as a snippet of at most 200 chars around it. Long lines are tested in
+     * [LINE_CAP] windows that share more than [ContentMatch.maxMatch] chars, so any match up to that
+     * length is found once; `^` and `$` only match at real line edges.
      */
-    internal fun grep(input: InputStream, matcher: (String) -> Boolean, limit: Long, overlap: Int? = null): Pair<String?, Long> {
+    internal fun grep(input: InputStream, matcher: ContentMatch, limit: Long, guard: Guard = Guard()): Grep {
         input.use { stream ->
             val decoder = Charsets.UTF_8.newDecoder()
                 .onMalformedInput(CodingErrorAction.REPLACE).onUnmappableCharacter(CodingErrorAction.REPLACE)
-            // Undecoded bytes (an incomplete UTF-8 sequence) stay in [bytes] for the next read.
+            // Undecoded bytes (an incomplete UTF-8 sequence, or the binary-check prefix) stay in [bytes].
             val bytes = ByteBuffer.allocate(64 * 1024)
             val chars = CharBuffer.allocate(64 * 1024)
             val line = StringBuilder()
-            val keep = overlap?.coerceIn(0, LINE_CAP - 1)
-            var skipping = false
+            val keep = matcher.maxMatch + 1
+            var continued = false
             var read = 0L
 
-            fun test(text: CharSequence): String? {
-                val s = text.toString().removeSuffix("\r")
-                return if (matcher(s)) s.trim().take(200) else null
+            fun test(lineEnd: Boolean): String? {
+                var end = line.length
+                if (lineEnd && end > 0 && line[end - 1] == '\r') end--
+                // In a continuation window the first char was already tested; before the line ends
+                // the last char is tested again in the next window.
+                val from = if (continued) 1 else 0
+                val to = if (lineEnd) end else end - 1
+                if (to <= from) return null
+                val text = line.substring(0, end)
+                val at = try { guard.timed { matcher.find(text, from, to, guard) } } catch (_: Guard.Timeout) { throw TimedOut() }
+                return if (at < 0) null else snippet(text, at)
             }
 
             fun feed(): String? {
@@ -171,45 +212,111 @@ object Search {
                 while (chars.hasRemaining()) {
                     val c = chars.get()
                     if (c == '\n') {
-                        if (!skipping) test(line)?.let { return it }
+                        test(lineEnd = true)?.let { return it }
                         line.setLength(0)
-                        skipping = false
+                        continued = false
                         continue
                     }
-                    if (skipping) continue
                     line.append(c)
                     if (line.length >= LINE_CAP) {
-                        if (keep == null) {
-                            line.setLength(0)
-                            skipping = true
-                        } else {
-                            test(line)?.let { return it }
-                            line.delete(0, line.length - keep)
-                        }
+                        test(lineEnd = false)?.let { return it }
+                        line.delete(0, line.length - keep)
+                        continued = true
                     }
                 }
                 chars.clear()
                 return null
             }
 
-            while (read < limit) {
-                val start = bytes.position()
-                val n = stream.read(bytes.array(), start, minOf(bytes.remaining().toLong(), limit - read).toInt())
-                if (n < 0) break
-                for (k in start until start + n) if (bytes.array()[k] == 0.toByte()) return null to read + n
-                read += n
-                bytes.position(start + n)
+            try {
+                var eof = false
+                while (read < limit && !eof) {
+                    if (!guard.isActive()) throw CancellationException("Search stopped")
+                    val start = bytes.position()
+                    val n = stream.read(bytes.array(), start, minOf(bytes.remaining().toLong(), limit - read).toInt())
+                    if (n < 0) { eof = true; break }
+                    for (k in start until start + n) {
+                        if (read + (k - start) >= BINARY_PREFIX) break
+                        if (bytes.array()[k] == 0.toByte()) return Grep(null, read + n)
+                    }
+                    read += n
+                    bytes.position(start + n)
+                    // Decide text vs binary on the whole prefix before decoding any of it.
+                    if (read < BINARY_PREFIX && read < limit && bytes.hasRemaining()) continue
+                    bytes.flip()
+                    decoder.decode(bytes, chars, false)
+                    bytes.compact()
+                    feed()?.let { return Grep(it, read) }
+                }
                 bytes.flip()
-                decoder.decode(bytes, chars, false)
-                bytes.compact()
-                feed()?.let { return it to read }
+                decoder.decode(bytes, chars, true)
+                decoder.flush(chars)
+                feed()?.let { return Grep(it, read) }
+                if (line.isNotEmpty()) test(lineEnd = true)?.let { return Grep(it, read) }
+                return Grep(null, read)
+            } catch (_: TimedOut) {
+                return Grep(null, read, timedOut = true)
             }
-            bytes.flip()
-            decoder.decode(bytes, chars, true)
-            decoder.flush(chars)
-            feed()?.let { return it to read }
-            if (!skipping && line.isNotEmpty()) test(line)?.let { return it to read }
-            return null to read
         }
+    }
+
+    private class TimedOut : RuntimeException()
+
+    private fun snippet(text: String, at: Int): String {
+        if (text.length <= 200) return text.trim()
+        val from = (at - 60).coerceIn(0, text.length)
+        return text.substring(from, minOf(text.length, from + 200)).trim()
+    }
+}
+
+/** Content matcher over one window of a line. */
+internal sealed class ContentMatch {
+    /** Longest match guaranteed to be found on lines longer than [Search.LINE_CAP]. */
+    abstract val maxMatch: Int
+
+    /** Start of the first match lying entirely within [from, to) of [text], or -1. */
+    abstract fun find(text: String, from: Int, to: Int, guard: Search.Guard): Int
+
+    class Literal(private val text: String, private val ignoreCase: Boolean) : ContentMatch() {
+        override val maxMatch get() = text.length
+        override fun find(text: String, from: Int, to: Int, guard: Search.Guard): Int {
+            val at = text.indexOf(this.text, from, ignoreCase)
+            return if (at >= 0 && at + this.text.length <= to) at else -1
+        }
+    }
+
+    class RegexMatch(private val pattern: Pattern) : ContentMatch() {
+        override val maxMatch get() = Search.LINE_CAP / 2
+        override fun find(text: String, from: Int, to: Int, guard: Search.Guard): Int {
+            // Transparent, non-anchoring bounds: look-around sees the neighbours, and ^/$ only
+            // match at the real line edges (text start and end), never at a window cut.
+            val m = pattern.matcher(Checked(text, guard)).region(from, to)
+                .useTransparentBounds(true).useAnchoringBounds(false)
+            return if (m.find()) m.start() else -1
+        }
+    }
+
+    /** Lets Stop and the time budget interrupt a backtracking match. */
+    private class Checked(private val s: String, private val guard: Search.Guard) : CharSequence {
+        private var reads = 0
+        override val length get() = s.length
+        override fun get(index: Int): Char {
+            if (++reads and 4095 == 0) guard.check()
+            return s[index]
+        }
+        override fun subSequence(startIndex: Int, endIndex: Int): CharSequence = s.substring(startIndex, endIndex)
+        override fun toString() = s
+    }
+
+    companion object {
+        /** Longest literal the windows can always find. */
+        const val MAX_LITERAL = Search.LINE_CAP / 2
+
+        fun of(text: String, regex: Boolean, caseSensitive: Boolean): ContentMatch =
+            if (regex) RegexMatch(Pattern.compile(text, if (caseSensitive) 0 else Pattern.CASE_INSENSITIVE or Pattern.UNICODE_CASE))
+            else {
+                require(text.length <= MAX_LITERAL) { "Containing text is limited to $MAX_LITERAL characters" }
+                Literal(text, !caseSensitive)
+            }
     }
 }
