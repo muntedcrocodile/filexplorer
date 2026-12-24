@@ -164,8 +164,9 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
         if (waiting != null) Banner("Waiting for the shell prompt to open ${visibleName(waiting.name.ifEmpty { waiting.display })}", "Cancel") {
             Workspace.cancelPending(tabId)
         }
-        if (tab.location is Location.Local && !Environment.isExternalStorageManager() &&
-            (tab.location.path.startsWith("/storage/") || tab.location.path.startsWith("/sdcard"))) {
+        val accessOff = tab.location is Location.Local && !Environment.isExternalStorageManager() &&
+            (tab.location.path.startsWith("/storage/") || tab.location.path.startsWith("/sdcard"))
+        if (accessOff) {
             Banner("All-files access is off: shared storage listings may be incomplete.", "Grant") { Permissions.requestAllFiles(context) }
         }
         StatusLine(dir, visible.size, settings)
@@ -196,8 +197,18 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
             Workspace.consumedReveal(tabId, reveal)
         }
         val error = dir?.error
-        val emptyText = if (error == null && dir != null && !dir.loading && visible.isEmpty())
-            (if (dir.entries.isEmpty()) "Empty folder" else "Only hidden entries (hidden entries are turned off in View)") else null
+        // Judged on the current listing only: until its sort lands, the list on screen is the previous one.
+        val nothing = if (current && dir != null) nothingShown(dir, visible.size, accessOff) else null
+        val parent = path.parent ?: path.containerParent
+        fun help(way: ListingHelp) {
+            when (way) {
+                ListingHelp.RETRY -> Workspace.refresh(tabId)
+                ListingHelp.ACCESS -> AppState.push(Overlay.Locations(tabId))
+                ListingHelp.CONNECTION -> AppState.push(Overlay.Connections)
+                ListingHelp.PARENT -> parent?.let { Workspace.navigate(tabId, it) }
+                ListingHelp.GRANT -> Permissions.requestAllFiles(context)
+            }
+        }
         if (tab.overrides.effectiveViewMode == ViewMode.GRID) {
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                 val density = LocalDensity.current
@@ -215,16 +226,16 @@ fun ExplorerPane(tabId: String, modifier: Modifier = Modifier, compactHeader: Bo
                 ) {
                     val full: LazyGridItemSpanScope.() -> GridItemSpan = { GridItemSpan(maxLineSpan) }
                     item(key = "..", span = full) { ParentRow(tabId, tab.location, path) }
-                    if (error != null) item(key = "error", span = full) { ListingError(tabId, tab.location, error) }
-                    else if (emptyText != null) item(key = "empty", span = full) { EmptyListing(emptyText) }
+                    if (error != null) item(key = "error", span = full) { ListingError(tabId, tab.location, error, parent != null, ::help) }
+                    else if (nothing != null) item(key = "empty", span = full) { EmptyListing(nothing, ::help) }
                 }
             }
         } else {
             val listThumbPx = with(LocalDensity.current) { ListThumbSize.roundToPx() }
             LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState) {
                 item(key = "..") { ParentRow(tabId, tab.location, path) }
-                if (error != null) item(key = "error") { ListingError(tabId, tab.location, error) }
-                else if (emptyText != null) item(key = "empty") { EmptyListing(emptyText) }
+                if (error != null) item(key = "error") { ListingError(tabId, tab.location, error, parent != null, ::help) }
+                else if (nothing != null) item(key = "empty") { EmptyListing(nothing, ::help) }
                 items(visible, key = { it.location.toJson().toString() }) { e ->
                     EntryRow(tabId, e, settings, e.location in selection, selection.isNotEmpty(), listThumbPx)
                 }
@@ -265,8 +276,10 @@ internal fun revealDecision(dir: DirState?, sorted: SortedListing?, key: Any, ta
 internal fun effectiveSelection(entries: List<Entry>, selected: Set<Location>) =
     if (selected.isEmpty()) emptyList() else entries.filter { it.location in selected }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ListingError(tabId: String, location: Location, error: dev.muntedcrocodile.filexplorer.fs.FsException) {
+private fun ListingError(tabId: String, location: Location, error: dev.muntedcrocodile.filexplorer.fs.FsException, hasParent: Boolean,
+                         onHelp: (ListingHelp) -> Unit) {
     val password = dev.muntedcrocodile.filexplorer.archive.ArchiveErrors.passwordNeeded(error)
     val copy = dev.muntedcrocodile.filexplorer.archive.ArchiveErrors.stagingNeeded(error)
     Column(Modifier.padding(10.dp)) {
@@ -275,14 +288,22 @@ private fun ListingError(tabId: String, location: Location, error: dev.muntedcro
             copy != null -> "This archive must be copied to the device before it can be browsed"
             else -> error.userMessage
         }, color = if (password != null || copy != null) Fx.warn else Fx.danger, fontSize = 12.sp)
-        if (password != null) BarButton("Enter password") { AppState.dialog = DialogRequest.ArchivePassword(password.container, password.wrongPassword, tabId) }
-        if (copy != null) BarButton("Copy and open…") { Workspace.ticket(tabId)?.let { AppState.dialog = DialogRequest.ArchiveCopy(copy, tabId, location, it) } }
+        FlowRow(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (password != null) BarButton("Enter password") { AppState.dialog = DialogRequest.ArchivePassword(password.container, password.wrongPassword, tabId) }
+            if (copy != null) BarButton("Copy and open…") { Workspace.ticket(tabId)?.let { AppState.dialog = DialogRequest.ArchiveCopy(copy, tabId, location, it) } }
+            listingHelp(error.error, location, hasParent, needsAnswer = password != null || copy != null).forEach { way ->
+                BarButton(way.label) { onHelp(way) }
+            }
+        }
     }
 }
 
 @Composable
-private fun EmptyListing(text: String) {
-    Text(text, color = Fx.muted, fontSize = 11.sp, modifier = Modifier.padding(10.dp))
+private fun EmptyListing(nothing: NothingShown, onHelp: (ListingHelp) -> Unit) {
+    Column(Modifier.padding(10.dp)) {
+        Text(nothing.text, color = Fx.muted, fontSize = 11.sp)
+        nothing.help?.let { BarButton(it.label) { onHelp(it) } }
+    }
 }
 
 /** Pipeline thumbnail for a grid tile or list row; decorative (the tile or row carries the semantics). */
@@ -296,7 +317,9 @@ private data class PathInfo(
     val crumbs: List<Pair<Location, String>>,
     val containerParent: Location? = null,
     val status: String? = null,
-)
+) {
+    val parent: Location? get() = crumbs.getOrNull(crumbs.lastIndex - 1)?.first
+}
 
 @Composable
 private fun pathInfo(location: Location): PathInfo = key(location) {
@@ -406,18 +429,10 @@ fun Banner(text: String, action: String?, onAction: () -> Unit) {
 @Composable
 private fun StatusLine(dir: dev.muntedcrocodile.filexplorer.workspace.DirState?, shown: Int, s: ViewSettings) {
     if (dir == null) return
-    val parts = buildList {
-        add("$shown shown")
-        if (dir.entries.size != shown) add("${dir.entries.size - shown} hidden")
-        dir.totalBlocks?.let { add("${Format.size(it * 512, s.sizeFormat)} allocated") }
-        if (!dir.complete) add("partial listing")
-        dir.note?.let { add(it) }
-        if (dir.loadedAt > 0) add("listed " + Strftime.format(dir.loadedAt, "%H:%M:%S", s.utc))
-    }
     val loading by Thumbnails.loading.collectAsState()
     val failed by Thumbnails.failed.collectAsState()
     val text = buildAnnotatedString {
-        append(parts.joinToString(" · "))
+        append(statusParts(dir, shown, s).joinToString(" · "))
         if (loading > 0) withStyle(SpanStyle(color = Fx.focus)) { append(" · $loading thumbnails loading") }
         if (failed > 0) withStyle(SpanStyle(color = Fx.warn)) { append(" · $failed thumbnails failed") }
     }
@@ -445,7 +460,7 @@ private fun SortHeader(tabId: String, s: ViewSettings) {
 
 @Composable
 private fun ParentRow(tabId: String, location: Location, path: PathInfo) {
-    val parent = path.crumbs.getOrNull(path.crumbs.lastIndex - 1)?.first
+    val parent = path.parent
     if (path.status != null) {
         // Same height as the parent row it stands in for, so the list does not jump.
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
