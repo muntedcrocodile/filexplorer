@@ -2,7 +2,7 @@
 """Reject an automatic main release counter that would move backwards.
 
 Input is gh api --paginate's stream of release pages, never credentials.
-Exit 3 means an older/equal rebuild remains an Actions artifact, not an update.
+Exit 3 skips publication for an older or equal version code.
 """
 import json
 import re
@@ -62,7 +62,7 @@ def run():
     if len(sys.argv) != 3:
         raise ValueError("Expected candidate tag and release metadata path")
     if not newer_than_published(sys.argv[1], read_pages(Path(sys.argv[2]).read_text())):
-        print("Older/equal automatic main build: keeping the verified Actions artifact; no release/update published.")
+        print("The verified build is older than or equal to the latest version. Skipping publication.")
         return 3
     print("Automatic main release counter is newer than all published automatic main releases.")
     return 0

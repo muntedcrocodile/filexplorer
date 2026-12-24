@@ -1,0 +1,5 @@
+Sora Editor 0.23.6
+Copyright (C) 2020-2024  Rosemoe
+
+Source for version 0.23.6
+https://github.com/Rosemoe/sora-editor/tree/b1777d0d465b42515739ffe529b4ec1634ac2175

@@ -53,7 +53,12 @@ if 'FILEXPLORER_SYNC' in os.environ:
     os.dup2(100, 3)
     os.dup2(101, 4)
 os.closerange(5 if 'FILEXPLORER_SYNC' in os.environ else 3, max(slave, requests, reports, 101) + 1)
-os.execve(os.environ['SHELL'], ['-zsh', '-i'], os.environ)
+# -d (NO_GLOBAL_RCS) makes a distro zsh match the packaged build, which has no
+# global rc directory (--enable-etcdir=/nonexistent), so system startup files
+# such as Ubuntu's global compinit can't change the protocol run. The global
+# zshenv (/etc/zshenv, /etc/zsh/zshenv on Debian) is still read by design; -d
+# is a no-op for the pinned host build.
+os.execve(os.environ['SHELL'], ['-zsh', '-i', '-d'], os.environ)
 """
         self.child = subprocess.Popen(
             [sys.executable, '-I', '-c', setup, str(slave), str(req_r), str(evt_w)],
@@ -473,10 +478,19 @@ def main():
     def _(sh, root):
         prompt_ready(sh)
         m = sh.mark()
-        sh.type("/bin/sh -c 'ls /proc/$$/fd | tr \"\\n\" \" \"; echo; test -t 0 && test -t 1 && test -t 2 && echo TTY-OK'\r")
-        line = sh.wait_output(rb'\r\n([0-9 ]+)\r\n', m).group(1).split()
+        # Probe fds 3-9 with a builtin redirection in sh itself. Listing
+        # /proc/<pid>/fd through a pipeline or a child races: sh holds the
+        # pipe's own fds (3/4) while the lister reads the table. `true`, not
+        # the special builtin `:`, whose redirection error would exit sh;
+        # dash keeps its own saved fds at 10 and up. The shell's cloexec
+        # copies (_fx_in/_fx_out, 10 and up) are checked by number, directly.
+        sh.type("/bin/sh -c 'for f in 3 4 5 6 7 8 9; do { true >&$f; } 2>/dev/null"
+                " && printf \"%s \" $f; done; for f; do test -e /proc/$$/fd/$f"
+                " && printf \"%s \" $f; done; echo END-$((2+3));"
+                " test -t 0 && test -t 1 && test -t 2 && echo TTY-OK' sh $_fx_in $_fx_out\r")
+        line = sh.wait_output(rb'\r\n([0-9 ]*)END-5\r\n', m).group(1).split()
         sh.wait_output(rb'TTY-OK', m)
-        assert set(line) == {b'0', b'1', b'2'}, line
+        assert line == [], line
 
     @case('job control: Ctrl+Z suspends, fg resumes')
     def _(sh, root):
