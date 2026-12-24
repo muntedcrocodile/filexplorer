@@ -14,4 +14,4 @@
 - [ ] Changed behaviour has a test, or I have said why not
 - [ ] Documentation is still correct
 - [ ] Visible changes have a screenshot with no private data
-- [ ] I may license this work under AGPL-3.0-or-later (see CONTRIBUTING.md)
+- [ ] I have the right to contribute this work (see Licence in CONTRIBUTING.md)

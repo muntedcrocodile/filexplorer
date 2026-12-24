@@ -15,12 +15,6 @@ Use GitHub's private form:
 You need a GitHub account. Only you, the maintainer and people the maintainer adds can
 read the report.
 
-> TODO(owner): turn on "Private vulnerability reporting" in the repository settings when
-> the repository becomes public. The form does not work until then. Then delete this note.
-
-> TODO(owner): give an email address for people without a GitHub account, or delete this
-> note.
-
 Please include:
 
 - the app version, from **View → About & licences**;
