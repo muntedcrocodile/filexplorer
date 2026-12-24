@@ -14,11 +14,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -42,6 +44,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -82,6 +85,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.IOException
 
@@ -898,11 +902,19 @@ fun ConflictHost() {
         })
 }
 
+/** The text node is always there, because a live region added together with its text may not be read out. */
 @Composable
 fun ToastHost() {
-    val msg = AppState.toast ?: return
-    LaunchedEffect(msg) { kotlinx.coroutines.delay(3500); if (AppState.toast == msg) AppState.toast = null }
-    Text(msg, color = Fx.fg, fontSize = 12.sp, fontWeight = FontWeight.Medium,
-        modifier = Modifier.padding(12.dp).background(Fx.panel2, androidx.compose.foundation.shape.RoundedCornerShape(8.dp))
-            .clickable { AppState.toast = null }.padding(horizontal = 12.dp, vertical = 8.dp))
+    val msg = AppState.toast
+    val accessibility = LocalAccessibilityManager.current
+    LaunchedEffect(msg) {
+        if (msg == null) return@LaunchedEffect
+        // Longer when the user asked Android for more time to read messages.
+        delay(accessibility?.calculateRecommendedTimeoutMillis(3500L, containsText = true) ?: 3500L)
+        if (AppState.toast == msg) AppState.toast = null
+    }
+    val shape = if (msg == null) Modifier.size(1.dp) else Modifier.padding(12.dp).background(Fx.panel2, RoundedCornerShape(8.dp))
+        .clickable(onClickLabel = "Dismiss") { AppState.toast = null }.padding(horizontal = 12.dp, vertical = 8.dp)
+    Text(msg.orEmpty(), color = Fx.fg, fontSize = 12.sp, fontWeight = FontWeight.Medium,
+        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.then(shape))
 }
