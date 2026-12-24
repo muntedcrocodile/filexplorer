@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.remote
 
+import dev.muntedcrocodile.filexplorer.archive.FakeJobContext
 import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.FileSystem
+import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
+import dev.muntedcrocodile.filexplorer.ops.TransferJob
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -12,6 +17,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -445,6 +452,60 @@ class RemoteFixtureTest {
         fs.delete(moved)
         fs.delete(dir)
         p.shutdown()
+    }
+
+    /** One folder under two names: the server resolves a symlinked parent, and SFTP reports no inode. */
+    @Test fun sftpMoveOntoItselfThroughALinkedParentKeepsTheOnlyCopy() {
+        val conn = sftpConn().copy(id = "sftp-alias-${System.nanoTime()}")
+        val p = pool(conn, FixedCredentials(secret("password")))
+        val remote = RemoteFileSystem(p)
+        FileSystems.register(object : FileSystem by remote {
+            override fun handles(location: Location) = location is Location.Remote && location.connectionId == conn.id
+        })
+        fun at(path: String) = Location.Remote(conn.id, path, conn.address, conn.fingerprint)
+        fun move(source: String, dest: String) = FakeJobContext().also { job ->
+            val spec = JSONObject().put("sources", JSONArray().put(at(source).toJson())).put("dest", at(dest).toJson())
+                .put("move", true)
+            runBlocking { TransferJob.run(spec, job) }
+        }
+        val base = "/data/fx-alias-${System.nanoTime()}"
+        val photos = "$base/real/home/photos"
+        val session = SftpSession(conn, Ssh.connect(conn, FixedCredentials(secret("password"))))
+        session.use { s ->
+            listOf(base, "$base/real", "$base/real/home", photos, "$photos/empty", "$base/other", "$base/other/photos").forEach(s::mkdir)
+            s.symlink("$base/link", "real")
+            try {
+                s.openOutput("$photos/a.jpg", append = false).use { it.write("the only copy".toByteArray()) }
+                s.setModified("$photos/a.jpg", 1_600_000_000_000L)
+                fun content(path: String) = String(read(s.openInput(path, 0)))
+
+                val one = move("$photos/a.jpg", "$base/link/home/photos").results.single()
+                assertEquals(ItemOutcome.FAILED, one.outcome)
+                assertTrue(one.message, one.message!!.contains("same item"))
+                assertEquals("the only copy", content("$photos/a.jpg"))
+                assertEquals(setOf("a.jpg", "empty"), s.list(photos).map { it.name }.toSet())
+
+                val merged = move(photos, "$base/link/home").results
+                assertEquals(ItemOutcome.FAILED, merged.first { it.name == "photos/a.jpg" }.outcome)
+                assertTrue(merged.last { it.name == "photos/empty" }.message!!.startsWith("Source folder kept"))
+                assertEquals("the only copy", content("$photos/a.jpg"))
+                assertEquals(setOf("a.jpg", "empty"), s.list(photos).map { it.name }.toSet())
+
+                // A different folder still merges, replaces and loses its source folders.
+                s.openOutput("$base/other/photos/a.jpg", append = false).use { it.write("older".toByteArray()) }
+                val ordinary = move(photos, "$base/other").results
+                assertTrue("$ordinary", ordinary.none { it.outcome == ItemOutcome.FAILED })
+                assertEquals("the only copy", content("$base/other/photos/a.jpg"))
+                expect(FsError.NOT_FOUND) { s.stat(photos) }
+            } finally {
+                fun remove(path: String) {
+                    if (s.stat(path).type == EntryType.DIRECTORY) s.list(path).forEach { remove(it.path) }
+                    s.delete(path)
+                }
+                runCatching { remove(base) }
+                p.shutdown()
+            }
+        }
     }
 
     // ---------------- SMB ----------------
