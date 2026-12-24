@@ -115,10 +115,14 @@ saved only if you ask, encrypted with a key held in the Android Keystore. See
 
 **Files**
 
-- Delete is permanent. There is no recycle bin.
-- Android hides other apps' private data, and nothing here works around that. Changing
-  a local file's owner needs root. Shared storage does not support Unix permissions or
-  links.
+- Delete is permanent. There is no recycle bin. Deleting a folder on a WebDAV server or
+  from a document provider can also remove files that the server does not list, or that
+  are added while the delete runs.
+- An interrupted copy cannot carry on from the middle of a file. The app starts that file
+  again or reports it as failed, and keeps the original.
+- Copying or moving to another kind of storage can lose permissions, ownership and
+  modification times. Shared storage has no Unix permissions or links.
+- Android hides other apps' private data, and changing a local file's owner needs root.
 - Files from document providers, and on some SFTP servers, cannot be saved in place.
   The editor offers to save a new file instead.
 - Saving replaces the original in steps, not in one atomic step. If a save is
@@ -129,8 +133,8 @@ saved only if you ask, encrypted with a key held in the Android Keystore. See
 
 **Servers**
 
-- SMB needs version 3 and an account. Guest access and older versions are not supported.
-- WebDAV needs HTTPS. Some changes also need the server to supply strong ETags.
+- SMB needs version 3 and an account, not guest access. WebDAV needs HTTPS, and some
+  changes also need the server to supply strong ETags.
 - SFTP cannot rule out that another user on the server swaps part of a path between the
   app's check and its use of the file.
 - To make thumbnails, the app reads the images, videos and PDFs you scroll past in a
@@ -139,27 +143,27 @@ saved only if you ask, encrypted with a key held in the Android Keystore. See
 
 **Terminal**
 
-- It offers zsh and the commands Android itself includes. There is no package manager.
-- Command history is lost when the shell closes.
+- It offers zsh and the commands Android itself includes, with no package manager. Command
+  history is lost when the shell closes.
 - SSH terminals do not follow the file list, and Android may end them while the app is
   in the background. SMB, WebDAV, document providers and archives have no terminal.
 
 **Archives**
 
 - Archives are read-only once created. RAR is not supported, and new 7z archives cannot
-  be created.
-- An encrypted ZIP hides the contents of its files but not their names.
+  be created. An encrypted ZIP hides the contents of its files but not their names.
 
 ## Build from source
 
-You need Linux on x86_64, JDK 17, Python 3.12 or later, and the Android SDK and NDK. Then:
+You need Linux on x86_64, JDK 17, Python 3.12 or later, common build tools such as make and
+GCC, and the Android SDK, NDK and CMake. Install the versions listed in
+[docs/development.md](docs/development.md), set `ANDROID_HOME`, then run:
 
 ```bash
 ./gradlew :app:assembleDebug
 ```
 
-[docs/development.md](docs/development.md) lists the exact versions, the modules and the
-tests.
+The same guide describes the modules and the tests.
 
 ## More
 
