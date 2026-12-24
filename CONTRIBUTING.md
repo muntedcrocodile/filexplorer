@@ -119,9 +119,6 @@ superseded.
 FileXplorer is licensed under the GNU Affero General Public License, version 3 or later
 ([LICENSE](LICENSE)).
 
-**Proposed, not yet final:** by sending a contribution you agree to license it under the
-same terms, and you confirm that you have the right to do so. You keep your copyright.
-
 Code copied from other projects keeps its own licence. See
 [terminal/THIRD_PARTY.md](terminal/THIRD_PARTY.md) and
 [app/THIRD_PARTY.md](app/THIRD_PARTY.md).
