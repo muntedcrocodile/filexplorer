@@ -262,11 +262,9 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
         }
         if (legacy) {
             val sanitized = list.map { c ->
-                val pem = runCatching { normalizeCa(c.caCertificatePem) }.getOrElse {
-                    _problem.value = "Removed invalid private CA data. Check the certificate before reconnecting."
-                    ""
-                }
-                c.copy(caCertificatePem = pem)
+                // Only WebDAV uses a private CA. Never fall back to system trust alone without the user's choice.
+                c.copy(caCertificatePem = runCatching { migrateCa(c.caCertificatePem) }
+                    .getOrDefault(if (c.protocol == Protocol.WEBDAV) UNREADABLE_CA else ""))
             }
             write(sanitized, migrated)
             _connections.value = sanitized
@@ -275,8 +273,12 @@ class ConnectionStore(dir: File, secretDir: File, private val cipher: SecretCiph
             _connections.value = list
         }
         blobs = migrated
+        // Only the old file still holds the text of an unreadable CA. Keep it until the user replaces or clears the CA.
+        val unreadableCa = _connections.value.any { it.caCertificatePem == UNREADABLE_CA }
+        if (unreadableCa) _problem.value = listOfNotNull(_problem.value,
+            "A saved private certificate could not be read. Edit the connection and add the certificate again.").joinToString(" ")
         // A crash after the snapshot rename can leave these behind. Never import them twice.
-        for (old in listOf(legacySecrets, legacyProfiles)) {
+        for (old in listOfNotNull(legacySecrets, legacyProfiles.takeUnless { unreadableCa })) {
             if (old.exists() && !old.delete()) _problem.value = "Could not remove old connection storage. Check device storage and restart."
         }
     }
