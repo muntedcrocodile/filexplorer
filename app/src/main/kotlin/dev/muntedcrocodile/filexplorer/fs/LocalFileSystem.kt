@@ -30,16 +30,7 @@ object LocalFileSystem : FileSystem {
         val st = lstatOrThrow(p)
         val isDir = OsConstants.S_ISDIR(st.st_mode) || (OsConstants.S_ISLNK(st.st_mode) && runCatching { OsConstants.S_ISDIR(Os.stat(p).st_mode) }.getOrDefault(false))
         if (!isDir) throw FsException(FsError.NOT_DIRECTORY, "Not a directory: $p")
-        val names = File(p).list()
-            ?: throw if (runCatching { Os.access(p, OsConstants.R_OK) }.getOrDefault(false))
-                FsException(FsError.IO, "Cannot read directory $p")
-                else FsException(FsError.ACCESS_DENIED, "Android does not allow this app to list $p")
-        val reader = object : DirectoryReader {
-            private val rest = names.iterator()
-            override fun next() = if (rest.hasNext()) rest.next() else null
-            override fun close() {}
-        }
-        return listDirectory(p, { reader }) { name -> entry(Location.Local(joinPath(p, name)), name) }
+        return listDirectory(p, { NativeDirectoryReader(p) }) { name -> entry(Location.Local(joinPath(p, name)), name) }
     }
 
     override fun stat(location: Location): Entry = entry(location, location.name)

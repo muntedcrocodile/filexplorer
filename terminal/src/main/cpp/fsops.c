@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <jni.h>
 #include <limits.h>
 #include <linux/fs.h>
+#include <stdint.h>
 #include <string.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -38,4 +40,41 @@ Java_dev_muntedcrocodile_filexplorer_fs_LocalRename_unlink(
     if ((*env)->ExceptionCheck(env) || memchr(path, 0, n)) return EINVAL;
     path[n] = '\0';
     return unlinkat(AT_FDCWD, path, directory ? AT_REMOVEDIR : 0) == 0 ? 0 : errno;
+}
+
+// Local listings must name files exactly as java.io.File.list() does. The runtime implements it
+// with these same GetStringUTFChars, readdir and NewStringUTF calls, but ignores readdir errors.
+JNIEXPORT jlong JNICALL
+Java_dev_muntedcrocodile_filexplorer_fs_LocalDirectory_open(
+        JNIEnv *env, jclass cls, jstring path, jintArray error) {
+    (void)cls;
+    const char *name = (*env)->GetStringUTFChars(env, path, NULL);
+    if (name == NULL) return 0; // OutOfMemoryError is pending.
+    DIR *dir = opendir(name);
+    jint code = dir == NULL ? errno : 0;
+    (*env)->ReleaseStringUTFChars(env, path, name);
+    (*env)->SetIntArrayRegion(env, error, 0, 1, &code);
+    return (jlong)(intptr_t)dir;
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_muntedcrocodile_filexplorer_fs_LocalDirectory_read(
+        JNIEnv *env, jclass cls, jlong handle, jintArray error) {
+    (void)cls;
+    struct dirent *entry;
+    do {
+        errno = 0; // Only errno tells a failure from the end.
+        entry = readdir((DIR *)(intptr_t)handle);
+    } while (entry != NULL && (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0));
+    jint code = entry == NULL ? errno : 0;
+    (*env)->SetIntArrayRegion(env, error, 0, 1, &code);
+    return entry == NULL ? NULL : (*env)->NewStringUTF(env, entry->d_name);
+}
+
+JNIEXPORT jint JNICALL
+Java_dev_muntedcrocodile_filexplorer_fs_LocalDirectory_close(JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    // Linux releases the descriptor even when close is interrupted.
+    return closedir((DIR *)(intptr_t)handle) == 0 || errno == EINTR ? 0 : errno;
 }
