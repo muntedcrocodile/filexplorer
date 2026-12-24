@@ -125,8 +125,6 @@ saved only if you ask, encrypted with a key held in the Android Keystore.
 
 **Servers**
 
-- On Android 17, servers on your local network cannot be reached. Android now requires a
-  permission for them that the app does not ask for yet.
 - SMB needs version 3 and an account, not guest access. WebDAV needs HTTPS, and some
   changes also need the server to supply strong ETags.
 - SFTP cannot rule out that another user on the server swaps part of a path between the
