@@ -78,8 +78,11 @@ devices. It needs no root.
   yet. Eject a USB drive or SD card before you unplug it.
 - A file that changes while it is being added to a ZIP can be stored incomplete, without an
   error.
-- On some SFTP servers, a file that another program creates at the destination in the same
-  moment can be overwritten.
+- On some SFTP servers, including rclone's, copying, moving, saving or renaming a file can
+  overwrite an existing file with the same name, even one that FileXplorer didn't show. Check
+  the destination folder in another program first, and keep a backup of important files. On
+  other servers, such as SFTPGo, renaming a file can overwrite one that another program
+  creates at the same moment.
 - A job that waits for your answer, for example about an existing name, may show no
   notification. Open **Jobs** to answer it.
 - An unusual Regex or Glob file-name pattern can hang a search until the app is closed.
