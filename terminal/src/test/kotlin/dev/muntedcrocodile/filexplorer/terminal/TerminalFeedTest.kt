@@ -12,6 +12,16 @@ class TerminalFeedTest {
     private lateinit var finish: (Int) -> Unit
     private val exits = mutableListOf<Int>()
 
+    private val program = object : TerminalTransport {
+        override fun start(cols: Int, rows: Int, onOutput: (bytes: ByteArray, length: Int) -> Unit, onExit: (code: Int) -> Unit) {
+            emit = onOutput
+            finish = onExit
+        }
+        override fun write(bytes: ByteArray, offset: Int, length: Int) {}
+        override fun resize(cols: Int, rows: Int) {}
+        override fun close() {}
+    }
+
     /** Every look at the clock takes longer than the whole budget. */
     private val session = TerminalSession(60, 10).apply {
         post = { posted.addLast(it) }
@@ -19,15 +29,7 @@ class TerminalFeedTest {
         addListener(object : TerminalSession.Listener {
             override fun onExit(code: Int) { exits.add(code) }
         })
-        attach(object : TerminalTransport {
-            override fun start(cols: Int, rows: Int, onOutput: (bytes: ByteArray, length: Int) -> Unit, onExit: (code: Int) -> Unit) {
-                emit = onOutput
-                finish = onExit
-            }
-            override fun write(bytes: ByteArray, offset: Int, length: Int) {}
-            override fun resize(cols: Int, rows: Int) {}
-            override fun close() {}
-        })
+        attach(program)
     }
     private val shown get() = session.emulator.screen.transcriptText.count { it == 'x' }
 
@@ -38,7 +40,7 @@ class TerminalFeedTest {
         send(4096)
         assertEquals(1, posted.size)
         runNext()
-        assertTrue("shown: $shown", shown in 1..1024)
+        assertTrue("shown: $shown", shown in 1..32)
         assertEquals("the rest waits for the next turn", 1, posted.size)
         while (posted.isNotEmpty()) runNext()
         assertEquals(4096, shown)
@@ -57,5 +59,19 @@ class TerminalFeedTest {
         assertEquals(listOf(3), exits)
         assertEquals(3, session.exitCode)
         assertFalse(session.isRunning)
+    }
+
+    @Test fun outputLeftOverFromOneTurnStaysWithItsOwnProgram() {
+        send(100)
+        runNext()
+        finish(0)
+        while (session.isRunning) runNext()
+        assertEquals(100, shown)
+        // A turn of the old program may still be waiting when the next one starts.
+        session.attach(program)
+        send(50)
+        while (posted.isNotEmpty()) runNext()
+        assertEquals(150, shown)
+        assertTrue(session.isRunning)
     }
 }

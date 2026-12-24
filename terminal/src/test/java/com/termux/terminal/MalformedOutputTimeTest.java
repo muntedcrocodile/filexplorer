@@ -12,7 +12,11 @@ import java.nio.charset.StandardCharsets;
 public class MalformedOutputTimeTest {
 
 	private static void enter(String output) {
-		TerminalEmulator terminal = new TerminalEmulator(new TerminalTestCase.MockTerminalOutput(), 80, 24, 5000,
+		enter(80, 24, output);
+	}
+
+	private static void enter(int columns, int rows, String output) {
+		TerminalEmulator terminal = new TerminalEmulator(new TerminalTestCase.MockTerminalOutput(), columns, rows, 5000,
 			new TerminalSessionClient() {});
 		byte[] bytes = output.getBytes(StandardCharsets.UTF_8);
 		terminal.append(bytes, bytes.length);
@@ -34,6 +38,26 @@ public class MalformedOutputTimeTest {
 		StringBuilder marks = new StringBuilder("a");
 		for (int i = 0; i < 40000; i++) marks.append('\u0301');
 		enter(marks.toString());
+	}
+
+	private static String repeat(String s, int count) {
+		StringBuilder result = new StringBuilder();
+		for (int i = 0; i < count; i++) result.append(s);
+		return result.toString();
+	}
+
+	/** Copying a row took time proportional to the square of its length. */
+	@Test(timeout = 10000)
+	public void copyingAScreenFullOfCombiningCharactersEnds() {
+		String screen = "\033[H" + repeat("a" + repeat("\u0301", 15), 50 * 40);
+		enter(50, 40, screen + repeat("\033[$v\033[2$v", 200));
+	}
+
+	/** Each of the rows was copied once per scrolled line. */
+	@Test(timeout = 10000)
+	public void scrollingBetweenLeftAndRightMarginsEnds() {
+		String screen = "\033[H" + repeat("枝" + repeat(" ", 148), 60);
+		enter(150, 60, screen + "\033[?69h\033[2;999s" + repeat("\033[99S", 100));
 	}
 
 }

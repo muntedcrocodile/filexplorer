@@ -103,6 +103,18 @@ public class MalformedOutputTest extends TerminalTestCase {
 		assertEquals(2, mTerminal.getScreen().getActiveTranscriptRows());
 	}
 
+	/** Already worked: scrolling by several lines at once between left and right margins. */
+	public void testScrollUpBetweenLeftAndRightMargins() {
+		for (String scroll : new String[]{"\033[2S", "\033[S\033[S"}) {
+			withTerminalSized(5, 4).enterString("ABCDEFGHIJKLMNOPQRST\033[?69h\033[2;4s" + scroll);
+			assertLinesAre("ALMNE", "FQRSJ", "K   O", "P   T");
+			assertEquals(2, mTerminal.getScrollCounter());
+			assertEquals(0, mTerminal.getScreen().getActiveTranscriptRows());
+		}
+		withTerminalSized(5, 4).enterString("ABCDEFGHIJKLMNOPQRST\033[?69h\033[2;4s\033[2;3r\033[99S");
+		assertLinesAre("ABCDE", "F   J", "K   O", "PQRST");
+	}
+
 	/** With left and right margins on, the cursor can stand left of the left margin. */
 	public void testBackspaceStopsAtTheScreenEdgeOutsideTheMargins() {
 		withTerminalSized(10, 2).enterString("\033[?69h\033[5;8s").assertCursorAt(0, 0);
