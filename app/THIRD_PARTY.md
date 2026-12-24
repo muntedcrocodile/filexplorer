@@ -4,9 +4,13 @@
   (`io.github.Rosemoe.sora-editor:editor`, Maven Central) provides rendering,
   line numbers, input and undo/redo. The app compiles the unmodified editor
   into the APK. About includes the [Rosemoe attribution and source](src/main/assets/notices/sora-editor-NOTICE.txt)
-  and [LGPL-2.1 licence](src/main/assets/notices/sora-editor-LGPL-2.1.txt).
-  Two of its files (`AndroidEmoji.java`, `TextUtilsP.java`) come from the Android
-  Open Source Project under Apache-2.0.
+  and [LGPL-2.1-or-later licence](src/main/assets/notices/sora-editor-LGPL-2.1.txt).
+  Sora contains code and icons from other projects. The attribution lists the files:
+  - Android Open Source Project, AndroidFastScroll and Google's Material icons (Apache-2.0).
+  - Visual Studio Code ([MIT](src/main/assets/notices/vscode-LICENSE.txt)).
+  - OpenJDK's `java.lang.Integer`, in part of `Numbers.java`
+    ([GPL-2.0 only, with the Classpath exception](src/main/assets/notices/openjdk-GPL-2.0-with-classpath-exception.txt)).
+
   See [ADR-0017](../docs/adr/0017-distribute-sora-editor-with-corresponding-source.md)
   for distribution, corresponding source and rebuilding with a modified editor.
   Its transitive dependencies are AndroidX Annotation/Collection (Apache-2.0) and the

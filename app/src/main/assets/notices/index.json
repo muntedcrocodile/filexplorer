@@ -290,11 +290,13 @@
   },
   {
     "name": "Sora Editor",
-    "summary": "LGPL 2.1 • unmodified",
+    "summary": "LGPL 2.1 or later • unmodified • third-party notices",
     "files": [
       "notices/sora-editor-NOTICE.txt",
       "notices/sora-editor-LGPL-2.1.txt",
-      "terminal-notices/Apache-2.0.txt"
+      "terminal-notices/Apache-2.0.txt",
+      "notices/vscode-LICENSE.txt",
+      "notices/openjdk-GPL-2.0-with-classpath-exception.txt"
     ],
     "modules": [
       "io.github.Rosemoe.sora-editor:editor"

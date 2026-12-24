@@ -7,6 +7,57 @@ https://github.com/Rosemoe/sora-editor/tree/b1777d0d465b42515739ffe529b4ec1634ac
 Licensed under the GNU Lesser General Public License, version 2.1 or (at your
 option) any later version.
 
-AndroidEmoji.java and TextUtilsP.java in the editor are
+Sora Editor contains code and icons from the projects below. Each part keeps
+its own copyright and licence. The licence texts follow this notice.
+
+
+Android Open Source Project
 Copyright (C) 2006 The Android Open Source Project
-and licensed under the Apache License, Version 2.0.
+Apache License, Version 2.0
+https://android.googlesource.com/platform/frameworks/base/
+
+  AndroidEmoji.java            from android.text.Emoji
+  TextUtilsP.java              from android.text.method.BaseKeyListener
+  TextBidi.java                parts, from android.text.TextUtils
+  TemporaryCharBuffer.java     from android.text.TextUtils
+  TemporaryFloatBuffer.java    the same code, changed to hold floats
+
+
+AndroidFastScroll
+Copyright 2019 Google LLC
+Apache License, Version 2.0
+https://github.com/zhanghai/AndroidFastScroll
+
+  BubbleHelper.java            from Md2PopupBackground.java
+
+
+Material Icons and Material Symbols
+Google
+Apache License, Version 2.0
+https://github.com/google/material-design-icons
+
+  The copy, cut, paste, save, select all and "more" icons. The text selection
+  icon follows the Material Symbols design.
+
+
+Visual Studio Code
+Copyright (c) 2015 - present Microsoft Corporation
+MIT License
+https://github.com/microsoft/vscode
+
+  filters.kt                   translated from filters.ts
+  comparators.kt               parts, translated from completionModel.ts
+  CharCode.kt                  translated from part of charCode.ts
+  CodeSnippetTokenizer.java    closely follows snippetParser.ts
+  TokenType.java               closely follows snippetParser.ts
+  CodeSnippetParser.java       parts closely follow snippetParser.ts
+
+
+OpenJDK
+Copyright (c) 1994, 2018, Oracle and/or its affiliates. All rights reserved.
+GNU General Public License, version 2 only. Oracle designates the original
+file as subject to the "Classpath" exception.
+https://github.com/openjdk/jdk
+
+  Numbers.java                 parts (stringSize, getChars and the two digit
+                               tables), from java.lang.Integer
