@@ -29,17 +29,28 @@ stays private, bounded in memory and disk, and subordinate to user jobs.
 
 ## Decoding
 
-Every decode targets the requested tile or row size, with a decoded pixel
-budget of 8·px² (long, thin images shrink their short edge rather than
-allocate more), whatever sizes a file's headers or container metadata claim. Output is software RGB_565 for opaque images and ARGB with
+Except for APK icons (below), every decode targets the requested tile or row
+size, with a decoded pixel budget of 8·px² (long, thin images shrink their
+short edge rather than allocate more), whatever sizes a file's headers or
+container metadata claim. Output is software RGB_565 for opaque images and ARGB with
 alpha for icons. Hardware bitmaps are not used: the disk cache must encode
 the bitmap, and a hardware bitmap would need a software copy first, so it
 saves nothing. Local and document sources open only regular files
 (`O_NONBLOCK|O_NOFOLLOW`, then `fstat` S_ISREG) and decode from that
 descriptor. Reads are bounded (text head 4 KiB, provider streams 4 MiB with
-a 10 s deadline, embedded art 16 MiB), and APK icon resources are size-checked
-before they are loaded. Document-provider loads have their own limiter, so a
+a 10 s deadline, embedded art 16 MiB). Document-provider loads have their own limiter, so a
 stalled provider cannot hold up local thumbnails.
+
+The framework decodes an APK icon's bitmaps at their stored size, not the
+tile's, so they are checked before the icon is loaded. All bitmaps of one icon
+together may hold 8·px² pixels or 3 × 432² (559,872, about 2.2 MB: the three
+layers of an xxxhdpi adaptive icon), whichever is larger. An icon over that
+gets no preview. Neither does one that could allocate more than its headers
+say: bitmaps must be PNG without a gain map, WebP or GIF (JPEG, HEIF and AVIF
+can carry a gain map, a second image), and an adaptive icon is accepted only
+as the root of the icon's own file. Known gap: vector drawables are not
+counted. Each may cache a bitmap of its bounds, up to 2048 × 2048 (16 MiB), and
+a hostile icon can enlarge those bounds and hold many vectors in one file.
 
 ## Remote thumbnails
 
@@ -48,8 +59,8 @@ stalled provider cannot hold up local thumbnails.
   under-reports. Known gap: SFTP read-ahead already in flight when a
   whole-file read stops is not taken back, so a file reported at about 24 to
   25 MiB that is really larger can send up to about 1.1 MiB past the cap;
-  WebDAV over HTTP/2 may also overshoot (not measured). Those bytes are
-  discarded. Every fetch has an overall deadline covering connect,
+  WebDAV over HTTP/2 can overshoot by up to 16 MiB (OkHttp's stream window)
+  for each stream closed early (not measured). Those bytes are discarded. Every fetch has an overall deadline covering connect,
   sign-in, open and reads; on expiry the connection is aborted, so a slow
   server cannot hold the fetch slots. A platform decoder stuck on hostile
   content is not covered and holds its slot until it returns. Images first try the EXIF embedded JPEG from a bounded head
@@ -80,7 +91,10 @@ stalled provider cannot hold up local thumbnails.
   sign-in started). There is no timer and Refresh does not retry. At most one
   thumbnail sign-in per connection is in flight at a time, and at most 2
   app-wide. A sign-in that has sent the secret finishes even if its tile is
-  cancelled, so its outcome is recorded. Refusals are kept in memory, so a
+  cancelled, so its outcome is recorded. A WebDAV server with an anonymous
+  base folder first asks for the password on a deeper path, so until it has
+  accepted the password each sign-in also looks up the tile's own path.
+  Refusals are kept in memory, so a
   new app process may make one new attempt per connection. One SSH sign-in
   can cost the server two failed logins (password and keyboard-interactive). The disk cache is reconciled against the
   saved connections at start, so a wipe missed by a crash still happens.
