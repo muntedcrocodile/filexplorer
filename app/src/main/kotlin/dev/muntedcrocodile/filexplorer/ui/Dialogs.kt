@@ -140,7 +140,7 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
     val entryParent = if (Integration.looksLikeArchive(e)) rememberParent(e.location) else null
     val actions = buildList<Pair<String, () -> Unit>> {
         if (!e.isDirectory) add("Open" to { close(); Integration.open(context, req.tabId, e) })
-        if (!e.isDirectory) add("Edit as text" to { close(); AppState.push(Overlay.Editor(e.location, req.tabId)) })
+        if (!e.isDirectory) add("Edit as text" to { close(); Integration.edit(req.tabId, e) })
         if (!e.isDirectory) add("Open with…" to { close(); Integration.openExternally(context, e, req.tabId) })
         if (Integration.looksLikeArchive(e)) add("Browse archive" to { close(); Integration.openArchive(req.tabId, e) })
         if (Integration.looksLikeArchive(e)) add("Extract…" to {

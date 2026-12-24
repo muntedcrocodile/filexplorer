@@ -33,15 +33,57 @@ object Integration {
         when {
             looksLikeArchive(entry) -> openArchive(tabId, entry)
             isMedia(mime) -> openExternally(context, entry, tabId)
-            else -> AppState.push(Overlay.Editor(entry.location, tabId))
+            else -> edit(tabId, entry)
         }
+    }
+
+    /** Opens [entry] in the editor, first asking for an archive password its content needs. */
+    fun edit(tabId: String, entry: Entry) {
+        if (!mayNeedPassword(entry)) { AppState.push(Overlay.Editor(entry.location, tabId)); return }
+        val ticket = Workspace.ticket(tabId) ?: return
+        scope.launch {
+            if (askedForPassword(tabId, listOf(entry)) { edit(tabId, entry) }) return@launch
+            if (Workspace.current(ticket)) AppState.push(Overlay.Editor(entry.location, tabId))
+        }
+    }
+
+    // Encrypted members, and links or nested archives that may lead to one, can need a password
+    // the tab does not hold (none yet, or it expired). Plain members open without the extra read.
+    private fun mayNeedPassword(entry: Entry): Boolean {
+        val location = entry.location as? Location.Archive ?: return false
+        return "encrypted" in entry.synthetic || "hardlink" in entry.synthetic || entry.linkTarget != null ||
+            location.container is Location.Archive
+    }
+
+    /**
+     * Reads the start of each archive member in [entries] in the tab's scope. When one needs a
+     * password, shows the password prompt and returns true; submitting it runs [retry] (which
+     * reads again and reports a wrong password), and Cancel leaves everything as it was.
+     */
+    private suspend fun askedForPassword(tabId: String, entries: List<Entry>, retry: () -> Unit): Boolean {
+        for (entry in entries) {
+            if (!mayNeedPassword(entry)) continue
+            val failure = inTab(tabId) {
+                fileIo { runCatching { FileSystems.of(entry.location).openInput(entry.location, 0).use { it.read() } } }
+            }.exceptionOrNull() ?: continue
+            val needed = dev.muntedcrocodile.filexplorer.archive.ArchiveErrors.passwordNeeded(failure) ?: continue
+            if (AppState.dialog == null) {
+                AppState.dialog = DialogRequest.ArchivePassword(needed.container, needed.wrongPassword, tabId, retry)
+            } else AppState.show("${needed.container.name} needs its password")
+            return true
+        }
+        return false
     }
 
     private val admissions = mutableMapOf<String, Job>()
 
     fun cancelAdmission(tabId: String) {
         admissions.remove(tabId)?.cancel()
-        if ((AppState.dialog as? DialogRequest.ArchiveCopy)?.tabId == tabId) AppState.dialog = null
+        when (val d = AppState.dialog) {
+            is DialogRequest.ArchiveCopy -> if (d.tabId == tabId) AppState.dialog = null
+            is DialogRequest.ArchivePassword -> if (d.tabId == tabId && d.retry != null) AppState.dialog = null
+            else -> {}
+        }
     }
 
     fun close() {
@@ -81,6 +123,7 @@ object Integration {
     fun openExternally(context: Context, entry: Entry, tabId: String?) {
         val app = context.applicationContext
         scope.launch {
+            if (tabId != null && askedForPassword(tabId, listOf(entry)) { openExternally(app, entry, tabId) }) return@launch
             report(withRemoteCancellation {
                 inTab(tabId) { dev.muntedcrocodile.filexplorer.editor.Opener.openExternally(app, entry.location, entry.mimeType ?: mimeOf(entry.name), consent) }
             })
@@ -90,6 +133,7 @@ object Integration {
     fun share(context: Context, entries: List<Entry>, tabId: String?) {
         val app = context.applicationContext
         scope.launch {
+            if (tabId != null && askedForPassword(tabId, entries) { share(app, entries, tabId) }) return@launch
             report(withRemoteCancellation { inTab(tabId) { dev.muntedcrocodile.filexplorer.editor.Opener.share(app, entries.map { it.location }, consent) } })
         }
     }
