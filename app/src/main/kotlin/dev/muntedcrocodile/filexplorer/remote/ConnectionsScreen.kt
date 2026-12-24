@@ -69,6 +69,8 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.ui.CheckRow
 import dev.muntedcrocodile.filexplorer.ui.DialogBody
 import dev.muntedcrocodile.filexplorer.ui.Fx
+import dev.muntedcrocodile.filexplorer.ui.PromptGuard
+import dev.muntedcrocodile.filexplorer.ui.ReadInFront
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -282,17 +284,20 @@ fun ConnectionsScreen(onOpen: (Location.Remote) -> Unit, onClose: () -> Unit) {
     }
 
     deleting?.let { c ->
+        val answers = remember { PromptGuard<Connection>() }
         AlertDialog(
             onDismissRequest = { deleting = null },
-            title = { Text("Delete \"${c.label}\"?", style = MaterialTheme.typography.titleMedium) },
+            title = { ReadInFront(answers, c); Text("Delete \"${c.label}\"?", style = MaterialTheme.typography.titleMedium) },
             text = { DialogBody { Text("This removes the saved connection and any password or key saved for it on this device. Files on the server are not touched.",
                 style = MaterialTheme.typography.bodyMedium) } },
-            confirmButton = { TextButton(onClick = { deleting = null
+            confirmButton = { TextButton(onClick = { answers.answer(c) {
+                deleting = null
                 if (problem?.retryId == c.id) problem = null
                 scope.launch {
                     runCatching { withContext(Dispatchers.IO) { Remote.store.delete(c.id) } }
                         .onFailure { problem = ConnectionProblem("Could not delete the saved connection. Check device storage.") }
-                } }) { Text("Delete", color = Fx.danger) } },
+                }
+            } }) { Text("Delete", color = Fx.danger) } },
             dismissButton = { TextButton(onClick = { deleting = null }) { Text("Cancel") } },
             containerColor = Fx.panel,
         )
@@ -591,19 +596,24 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
         }
     }
 
-    if (discarding) AlertDialog(
-        onDismissRequest = { discarding = false },
-        title = { Text("Discard changes?", style = MaterialTheme.typography.titleMedium) },
-        text = {
-            DialogBody {
-                Text(if (isNew) "This connection has not been saved." else "Your changes to this connection have not been saved.",
-                    style = MaterialTheme.typography.bodyMedium)
-            }
-        },
-        confirmButton = { TextButton(onClick = ::leave) { Text("Discard", color = Fx.danger) } },
-        dismissButton = { TextButton(onClick = { discarding = false }) { Text("Keep editing") } },
-        containerColor = Fx.panel,
-    )
+    if (discarding) {
+        // A sign-in prompt of a running test can close above this question.
+        val question = remember { Any() }
+        val answers = remember { PromptGuard<Any>() }
+        AlertDialog(
+            onDismissRequest = { discarding = false },
+            title = { ReadInFront(answers, question); Text("Discard changes?", style = MaterialTheme.typography.titleMedium) },
+            text = {
+                DialogBody {
+                    Text(if (isNew) "This connection has not been saved." else "Your changes to this connection have not been saved.",
+                        style = MaterialTheme.typography.bodyMedium)
+                }
+            },
+            confirmButton = { TextButton(onClick = { answers.answer(question) { leave() } }) { Text("Discard", color = Fx.danger) } },
+            dismissButton = { TextButton(onClick = { discarding = false }) { Text("Keep editing") } },
+            containerColor = Fx.panel,
+        )
+    }
 }
 
 @Composable

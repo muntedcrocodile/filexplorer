@@ -64,6 +64,8 @@ import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.ui.Fx
+import dev.muntedcrocodile.filexplorer.ui.PromptGuard
+import dev.muntedcrocodile.filexplorer.ui.ReadInFront
 import io.github.rosemoe.sora.event.ContentChangeEvent
 import io.github.rosemoe.sora.event.SelectionChangeEvent
 import io.github.rosemoe.sora.text.LineSeparator
@@ -190,7 +192,10 @@ private class EditSession(
 
     suspend fun choose(title: String, text: String, choices: List<String>, destructive: Set<Int> = emptySet()): Int {
         val answer = CompletableDeferred<Int>()
-        dialog = { ChoiceDialog(title, text, choices, onChoice = { answer.complete(it) }, onDismiss = { answer.complete(-1) }, destructive = destructive) }
+        // One question can follow another at once, with its buttons in the same place.
+        dialog = {
+            ChoiceDialog(answer, title, text, choices, onChoice = { answer.complete(it) }, onDismiss = { answer.complete(-1) }, destructive = destructive)
+        }
         return try { answer.await() } finally { dialog = null }
     }
 
@@ -484,12 +489,14 @@ private class EditSession(
     ): Boolean {
         val parent = withContext(Dispatchers.IO) { copyDirectory(location) }
         val answer = CompletableDeferred<String?>()
+        val guard = PromptGuard<Any>()
         dialog = {
             NumberDialog("Save as…", "New file name", "$reason ${parent.display}.",
                 onValue = { name ->
                     try { validateName(name); answer.complete(name); null }
                     catch (e: FsException) { e.userMessage }
-                }, onDismiss = { answer.complete(null) }, confirmText = "Save")
+                }, onDismiss = { guard.answer(answer) { answer.complete(null) } }, confirmText = "Save",
+                inWindow = { ReadInFront(guard, answer) })
         }
         val name = try { answer.await() } finally { dialog = null } ?: return false
         val (target, saved) = withContext(Dispatchers.IO) {

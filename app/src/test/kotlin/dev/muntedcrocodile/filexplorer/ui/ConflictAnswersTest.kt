@@ -59,7 +59,7 @@ class ConflictAnswersTest {
             step.complete(Unit)
             if (step !== showing.steps.last()) yield()
         }
-        assertEquals(listOf(ConflictAnswers.READ_MILLIS), showing.waited)
+        assertEquals(listOf(PromptGuard.READ_MILLIS), showing.waited)
         assertFalse(next.answer.isCompleted)
         showing.job.join()
         assertTrue(answers.answer(next, ConflictDecision(ConflictChoice.SKIP)))
