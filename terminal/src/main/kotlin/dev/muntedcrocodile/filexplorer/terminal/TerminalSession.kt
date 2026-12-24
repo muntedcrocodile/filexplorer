@@ -176,6 +176,7 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
             } catch (_: Exception) {
                 newEmulator(old.mColumns, old.mRows)
             }
+            listeners.forEach { it.onEmulatorReplaced() }
             if (old.title != null) listeners.forEach { it.onTitleChanged(null) }
             val notice = RESET_NOTICE.toByteArray(Charsets.UTF_8)
             emulator.append(notice, notice.size)
