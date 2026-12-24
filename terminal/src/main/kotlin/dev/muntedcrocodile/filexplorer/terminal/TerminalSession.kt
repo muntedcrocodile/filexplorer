@@ -34,6 +34,8 @@ class TerminalSession(columns: Int = 80, rows: Int = 24, private val transcriptR
         /** A program asked (OSC 52) to put [text] on the clipboard. */
         fun onCopyToClipboard(text: String) {}
         fun onStarted() {}
+        /** [emulator] failed and was replaced while the program keeps running. */
+        fun onEmulatorReplaced() {}
         fun onExit(code: Int) {}
     }
 

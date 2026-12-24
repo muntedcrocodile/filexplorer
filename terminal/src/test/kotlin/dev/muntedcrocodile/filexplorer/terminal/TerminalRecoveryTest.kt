@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.terminal
 
+import com.termux.terminal.TerminalEmulator
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -80,6 +81,7 @@ class TerminalRecoveryTest {
             override fun onScreenUpdated() {
                 if (armed && ++updates <= 2) throw IllegalStateException()
             }
+            override fun onEmulatorReplaced() = fail("nothing was replaced")
         })
         program.output("before\r\n")
         program.output("\u0007")
@@ -88,6 +90,32 @@ class TerminalRecoveryTest {
         program.output("after")
         assertTrue(session.isRunning)
         assertTrue(text, text.contains("before") && text.contains("after"))
+    }
+
+    /** The view's input connection belongs to one emulator, so typing depends on this. */
+    @Test fun listenersLearnOnceThatTheEmulatorWasReplaced() {
+        var failNextUpdate = false
+        val replaced = mutableListOf<TerminalEmulator>()
+        session.addListener(object : TerminalSession.Listener {
+            override fun onBell() { throw IllegalStateException() }
+            override fun onScreenUpdated() {
+                if (failNextUpdate) { failNextUpdate = false; throw IllegalStateException() }
+            }
+            override fun onEmulatorReplaced() { replaced += session.emulator }
+        })
+        val first = session.emulator
+        program.output("fine")
+        assertEquals(0, replaced.size)
+        program.output("\u0007")
+        assertEquals(1, replaced.size)
+        assertNotSame(first, replaced[0])
+        // Now the first new emulator fails too, while it is being constructed.
+        failNextUpdate = true
+        program.output("\u0007")
+        assertEquals(2, replaced.size)
+        assertFalse(failNextUpdate)
+        assertNotSame(replaced[0], replaced[1])
+        assertSame(session.emulator, replaced[1])
     }
 
     @Test fun appNoticesSurviveAnEmulatorThatThrows() {
