@@ -14,6 +14,13 @@ internal fun ViewSettings.sortedBy(key: SortKey): ViewSettings =
     if (key == sortKey) copy(ascending = !ascending)
     else copy(sortKey = key, ascending = key in setOf(SortKey.NAME, SortKey.TYPE, SortKey.EXTENSION, SortKey.OWNER, SortKey.GROUP))
 
+/** Spoken label of a sort button. */
+internal fun sortDescription(key: SortKey, settings: ViewSettings): String = "Sort by ${key.label}" + when {
+    key != settings.sortKey -> ""
+    settings.ascending -> ", ascending"
+    else -> ", descending"
+}
+
 internal val maxEditLimitMiB = EditorSettings.MAX_EDIT_LIMIT shr 20
 
 /** Why the digits typed as the edit limit cannot be used, or null. */

@@ -22,6 +22,12 @@ class ViewTextTest {
         assertEquals(ViewSettings(), ViewSettings(ascending = false).sortedBy(SortKey.NAME))
     }
 
+    @Test fun theActiveSortKeyIsSpokenWithItsDirection() {
+        assertEquals("Sort by Name, ascending", sortDescription(SortKey.NAME, ViewSettings()))
+        assertEquals("Sort by Name, descending", sortDescription(SortKey.NAME, ViewSettings(ascending = false)))
+        assertEquals("Sort by Size", sortDescription(SortKey.SIZE, ViewSettings()))
+    }
+
     @Test fun anEditLimitAboveTheLargestIsRefusedNotChanged() {
         for (text in listOf("", "1", "16", "128")) assertNull(text, editLimitProblem(text))
         for (text in listOf("129", "500", "99999999999999999999")) assertEquals("The largest edit limit is 128 MiB.", editLimitProblem(text))

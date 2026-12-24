@@ -6,6 +6,7 @@ import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -42,7 +43,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -262,9 +268,16 @@ fun ViewScreen(modifier: Modifier = Modifier) {
         SectionTitle("Sorting")
         FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             SortKey.entries.forEach { k ->
-                BarButton(k.label + if (current.sortKey == k) (if (current.ascending) " ↑" else " ↓") else "",
-                    color = if (current.sortKey == k) Fx.accent else Fx.muted) {
-                    apply(current.sortedBy(k))
+                val active = current.sortKey == k
+                // The arrow and the colour show the state; one stop with words in place of the button says it.
+                Box(Modifier.clearAndSetSemantics {
+                    contentDescription = sortDescription(k, current)
+                    selected = active
+                    role = Role.Button
+                    onClick { apply(current.sortedBy(k)); true }
+                }) {
+                    BarButton(k.label + if (active) (if (current.ascending) " ↑" else " ↓") else "",
+                        color = if (active) Fx.accent else Fx.muted) { apply(current.sortedBy(k)) }
                 }
             }
         }
