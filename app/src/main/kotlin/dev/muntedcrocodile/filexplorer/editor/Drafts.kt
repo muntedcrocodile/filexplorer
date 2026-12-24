@@ -8,10 +8,12 @@ import dev.muntedcrocodile.filexplorer.fs.Location
 import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.EOFException
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.OutputStream
 import java.util.UUID
 
 /** What the original file looked like when editing started; used to spot changes made elsewhere. */
@@ -59,17 +61,30 @@ data class Draft(
     val textLength: Int,
     val textSha256: String,
     val generation: String? = null,
-)
+) {
+    /** Names this exact draft. Legacy drafts have no generation. */
+    internal val id: String get() = generation ?: "$savedAt:$textSha256"
+}
 
 /** A length-prefixed JSON header and UTF-8 payload share one atomic publication.
- * The old sidecar is only consulted for legacy, unframed UTF-8 drafts. */
+ * The old sidecar is only consulted for legacy, unframed UTF-8 drafts.
+ *
+ * Each location has one current draft. Writing over a draft the caller does not own first
+ * moves that draft to a key derived from its [Draft.id], where [list] still finds it. */
 class DraftStore(
     private val dir: File,
     private val publish: (File, File) -> Boolean = File::renameTo,
 ) {
     fun keyFor(location: Location): String = TextCodec.sha256(location.toJson().toString().toByteArray()).take(32)
 
-    fun save(location: Location, baseline: Baseline?, encoding: TextEncoding, newline: NewlineStyle, text: String, now: Long = System.currentTimeMillis()): Draft {
+    private fun asideKey(key: String, id: String) = TextCodec.sha256("$key/$id".toByteArray()).take(32)
+
+    /** Only [replaces], the draft the caller wrote or restored earlier, is superseded.
+     * Any other current draft is set aside first, and a failure to do so stops the write. */
+    fun save(
+        location: Location, baseline: Baseline?, encoding: TextEncoding, newline: NewlineStyle, text: String,
+        now: Long = System.currentTimeMillis(), replaces: Draft? = null, onSetAside: () -> Unit = {},
+    ): Draft {
         establishRecoveryDirectory(dir)
         val key = keyFor(location)
         val bytes = when (val encoded = TextCodec.encode(text, TextEncoding.UTF8)) {
@@ -91,6 +106,25 @@ class DraftStore(
         baseline?.let { meta.put("baseline", it.toJson()) }
         val header = meta.toString().toByteArray()
         if (header.size > MAX_HEADER) throw IOException("Draft metadata too large")
+        framed(key, header, { it.write(bytes) }) { tmp ->
+            synchronized(publicationLock) {
+                val kept = try {
+                    setAside(key, replaces)
+                } catch (e: Exception) {
+                    throw IOException("Earlier unsaved changes could not be set aside. ${e.message}", e)
+                }
+                if (kept) onSetAside()
+                if (!publish(tmp, File(dir, "$key.txt"))) throw IOException("Could not store draft")
+                File(dir, "$key.json").delete()
+                syncRecoveryDirectory(dir)
+                // Another editor may have set the superseded draft aside. The new one is durable now.
+                replaces?.let { File(dir, "${asideKey(keyFor(it.location), it.id)}.txt").delete() }
+            }
+        }
+        return parse(key, meta)
+    }
+
+    private fun framed(key: String, header: ByteArray, payload: (OutputStream) -> Unit, use: (File) -> Unit) {
         val tmp = File.createTempFile(key, ".tmp", dir)
         try {
             FileOutputStream(tmp).use { file ->
@@ -98,21 +132,57 @@ class DraftStore(
                 out.writeInt(MAGIC)
                 out.writeInt(header.size)
                 out.write(header)
-                out.write(bytes)
+                payload(out)
                 file.fd.sync()
             }
-            synchronized(publicationLock) {
-                if (!publish(tmp, File(dir, "$key.txt"))) throw IOException("Could not store draft")
-                File(dir, "$key.json").delete()
-                syncRecoveryDirectory(dir)
-            }
+            use(tmp)
         } finally {
             tmp.delete()
         }
-        return parse(key, meta)
+    }
+
+    /** Durably moves the current draft of [key] to its own key unless it is [owned].
+     * Returns whether a readable draft was moved. */
+    private fun setAside(key: String, owned: Draft?): Boolean {
+        val file = File(dir, "$key.txt")
+        if (!file.exists()) return false
+        val sidecar = File(dir, "$key.json")
+        var legacy = false
+        val current = try {
+            withRecord(key) { draft, input -> draft.also { legacy = input.channel.position() == 0L } }
+        } catch (e: IOException) {
+            // The read may succeed later, so the draft must not be treated as damaged.
+            if (e !is EOFException) throw e
+            null
+        } catch (_: Exception) { null }
+        if (current != null && current.id == owned?.id) return false
+        fun move(from: File, to: File) {
+            if (!publish(from, to)) throw IOException("Could not rename the draft")
+        }
+        if (current == null) {
+            // Nothing here can be listed or restored, but it is still not ours to delete.
+            val name = "$key-${UUID.randomUUID()}"
+            move(file, File(dir, "$name.damaged"))
+            if (sidecar.exists()) move(sidecar, File(dir, "$name.json.damaged"))
+        } else {
+            val target = File(dir, "${asideKey(key, current.id)}.txt")
+            if (legacy) {
+                // Two files cannot be renamed at once. Publish one framed copy and leave the pair in place.
+                val header = sidecar.readBytes()
+                if (header.size > MAX_HEADER) throw IOException("Draft metadata too large")
+                framed(key, header, { out -> file.inputStream().use { it.copyTo(out, 64 * 1024) } }) { move(it, target) }
+            } else move(file, target)
+        }
+        syncRecoveryDirectory(dir)
+        return current != null
     }
 
     fun find(location: Location): Draft? = read(keyFor(location)) { draft, _ -> draft }
+
+    /** The draft named [id], whether it is current or set aside. */
+    internal fun find(location: Location, id: String): Draft? = keyFor(location).let { key ->
+        listOf(key, asideKey(key, id)).firstNotNullOfOrNull { k -> read(k) { draft, _ -> draft }?.takeIf { it.id == id } }
+    }
 
     fun list(): List<Draft> = (dir.listFiles { f -> f.name.endsWith(".txt") } ?: emptyArray())
         .mapNotNull { read(it.nameWithoutExtension) { draft, _ -> draft } }
@@ -120,6 +190,11 @@ class DraftStore(
 
     fun text(draft: Draft): String? = read(draft.key) { current, input ->
         if (current == draft) verifiedText(current, input) else null
+    }
+
+    /** The draft [opened] was recovered from, matched by content. */
+    internal fun source(opened: Opened.Text): Draft? = list().firstOrNull {
+        it.location == opened.location && it.textLength == opened.text.length && text(it) == opened.text
     }
 
     /** Metadata and payload are read from one open generation, even across concurrent renames. */
@@ -147,22 +222,24 @@ class DraftStore(
         Unit
     }
 
-    /** Check and unlink under the same lock used by every store publishing a generation. */
-    internal fun retire(location: Location, generation: String) = synchronized(publicationLock) {
-        val file = File(dir, "${keyFor(location)}.txt")
-        if (!file.exists()) return@synchronized
-        val current = find(location) ?: throw IOException("Could not identify the saved draft")
-        if (current.generation == generation) {
+    /** Check and unlink under the same lock used by every store publishing a generation.
+     * Removes only the draft named [id], including where another editor set it aside. */
+    internal fun retire(location: Location, id: String) = synchronized(publicationLock) {
+        val key = keyFor(location)
+        fun remove(file: File) {
             if (!file.delete()) throw IOException("Could not retire the saved draft")
             syncRecoveryDirectory(dir)
         }
-    }
-
-    internal fun discardIfCurrent(location: Location, confirmed: Draft?) = synchronized(publicationLock) {
-        if (find(location) != confirmed) throw IOException("The draft changed. Reopen unsaved changes.")
-        if (confirmed != null) {
-            delete(confirmed.key)
-            if (File(dir, "${confirmed.key}.txt").exists()) throw IOException("Could not discard the draft")
+        val aside = File(dir, "${asideKey(key, id)}.txt")
+        val found = aside.exists()
+        if (found) remove(aside)
+        val file = File(dir, "$key.txt")
+        if (!file.exists()) return@synchronized
+        val current = find(location)
+            ?: if (found) return@synchronized else throw IOException("Could not identify the saved draft")
+        if (current.id == id) {
+            remove(file)
+            File(dir, "$key.json").delete()
         }
     }
 
@@ -215,10 +292,13 @@ class DraftStore(
                 require(size in 1..MAX_HEADER)
                 String(ByteArray(size).also(input::readFully), Charsets.UTF_8)
             } else {
-                File(dir, "$key.json").readText()
+                val sidecar = File(dir, "$key.json")
+                require(sidecar.exists())
+                sidecar.readText()
             }
             val draft = parse(key, JSONObject(header))
-            require(keyFor(draft.location) == key)
+            val current = keyFor(draft.location)
+            require(key == current || key == asideKey(current, draft.id))
             block(draft, stream)
         }
     }
@@ -243,5 +323,24 @@ class DraftStore(
         private const val MAX_HEADER = 1024 * 1024
         private val KEY = Regex("[a-f0-9]{32}")
         fun of(context: android.content.Context) = DraftStore(File(context.filesDir, "drafts"))
+    }
+}
+
+/** One editor's hold on the drafts of [location]. It replaces or removes only the draft it
+ * wrote or restored. A draft the user declined, or was never asked about, belongs to nobody here. */
+internal class DraftClaim(
+    private val store: DraftStore, private val location: Location, private val onSetAside: () -> Unit = {},
+) {
+    private var held: Draft? = null
+
+    /** The editor now shows [draft]'s text, or the user chose to discard it. */
+    @Synchronized fun adopt(draft: Draft?) { held = draft }
+
+    @Synchronized fun write(baseline: Baseline?, encoding: TextEncoding, newline: NewlineStyle, text: String): Draft =
+        store.save(location, baseline, encoding, newline, text, replaces = held, onSetAside = onSetAside).also { held = it }
+
+    @Synchronized fun discard() {
+        held?.let { store.retire(location, it.id) }
+        held = null
     }
 }

@@ -4,11 +4,13 @@ package dev.muntedcrocodile.filexplorer.editor
 import dev.muntedcrocodile.filexplorer.archive.JavaIoFileSystem
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.Location
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 
 class DraftClaimTest {
     @get:Rule val temp = TemporaryFolder()
@@ -21,8 +23,19 @@ class DraftClaimTest {
     private fun DraftStore.keep(location: Location, text: String, now: Long = 1) =
         save(location, null, TextEncoding.UTF8, NewlineStyle.LF, text, now)
 
+    private fun DraftClaim.write(text: String) = write(null, TextEncoding.UTF8, NewlineStyle.LF, text)
+
     /** Every draft a restarted app can list and restore. */
     private fun texts(dir: File) = DraftStore(dir).run { list().map { recover(it.key)!!.text }.sorted() }
+
+    private fun legacy(dir: File, location: Location, text: String) {
+        val key = DraftStore(dir).keyFor(location)
+        File(dir, "$key.txt").writeText(text)
+        File(dir, "$key.json").writeText(JSONObject().put("version", 1).put("location", location.toJson())
+            .put("fileName", location.name).put("address", location.display).put("charset", "UTF-8").put("bom", false)
+            .put("newline", "LF").put("savedAt", 100).put("textLength", text.length)
+            .put("textSha256", TextCodec.sha256(text.toByteArray())).toString())
+    }
 
     @Test fun declinedDraftSurvivesTheNextDraft() {
         val dir = temp.newFolder()
@@ -47,5 +60,134 @@ class DraftClaimTest {
         assertEquals("B", folder.resolve("note").readText())
         assertNull(drafts.find(location))
         assertEquals(listOf("A"), drafts.list().map { drafts.text(it) })
+    }
+
+    @Test fun declinedDraftSurvivesSaveAsAndCrashRecovery() {
+        val folder = temp.newFolder()
+        val location = Location.Local(folder.resolve("note").path)
+        val journal = SaveJournal(temp.newFolder())
+        val drafts = journal.drafts
+        drafts.keep(location, "A")
+        val claim = DraftClaim(drafts, location)
+        Documents.saveCopy(local, Location.Local(folder.path), "copy", "B".toByteArray(), drafts, claim.write("B"))
+        assertEquals(listOf("A"), drafts.list().map { drafts.text(it) })
+
+        // The app dies after the new file is in place, while another editor holds the current draft.
+        val own = claim.write("C")
+        val hash = TextCodec.sha256("C".toByteArray())
+        val stage = local.stage(Location.Local(folder.path), 1, hash) { it.write("C".toByteArray()) }
+        journal.begin(location, null, stage, hash, 1, own)
+        local.rename(stage.location, "note")
+        DraftClaim(drafts, location).write("D")
+        journal.reconcile(local, location)
+        assertFalse(journal.pending(location))
+        assertEquals(listOf("A", "D"), drafts.list().map { drafts.text(it)!! }.sorted())
+    }
+
+    @Test fun discardingAnInterruptedSaveRemovesOnlyItsOwnDraft() {
+        val location = Location.Local(temp.newFolder().resolve("note").path)
+        val journal = SaveJournal(temp.newFolder())
+        val drafts = journal.drafts
+        drafts.keep(location, "A")
+        val own = DraftClaim(drafts, location).write("B")
+        val hash = TextCodec.sha256("B".toByteArray())
+        val stage = local.stage(local.parent(location)!!, 1, hash) { it.write("B".toByteArray()) }
+        journal.begin(location, null, stage, hash, 1, own)
+        DraftClaim(drafts, location).write("C")
+        val row = journal.pendingRow(location)
+        assertEquals("B", drafts.text(row.draft!!))
+        journal.discard(row)
+        assertFalse(journal.pending(location))
+        assertEquals(listOf("A", "C"), drafts.list().map { drafts.text(it)!! }.sorted())
+    }
+
+    @Test fun severalSetAsideDraftsSurviveAndOwnDraftsDoNotPileUp() {
+        val dir = temp.newFolder()
+        val location = Location.Local("/note")
+        val store = DraftStore(dir)
+        store.keep(location, "A")
+        repeat(3) { DraftClaim(store, location).write("B$it") }
+        assertEquals(listOf("A", "B0", "B1", "B2"), texts(dir))
+        var notices = 0
+        val claim = DraftClaim(store, location) { notices++ }
+        repeat(3) { claim.write("C$it") }
+        assertEquals(1, notices)
+        assertEquals(listOf("A", "B0", "B1", "B2", "C2"), texts(dir))
+        claim.discard()
+        assertEquals(listOf("A", "B0", "B1", "B2"), texts(dir))
+    }
+
+    @Test fun editorsOnOneFileKeepEachOthersDrafts() {
+        val dir = temp.newFolder()
+        val location = Location.Local("/note")
+        val first = DraftClaim(DraftStore(dir), location)
+        val second = DraftClaim(DraftStore(dir), location)
+        repeat(3) {
+            first.write("first $it")
+            second.write("second $it")
+            assertEquals(listOf("first $it", "second $it"), texts(dir))
+        }
+        first.discard()
+        assertEquals(listOf("second 2"), texts(dir))
+        first.discard()
+        assertEquals(listOf("second 2"), texts(dir))
+    }
+
+    @Test fun restoredSetAsideDraftIsReplacedOnlyByItsEditor() {
+        val dir = temp.newFolder()
+        val location = Location.Local("/note")
+        val store = DraftStore(dir)
+        val a = store.keep(location, "A")
+        store.keep(location, "B", now = 2)
+        val opened = store.recover(store.list().single { it.generation == a.generation }.key)!!
+        val claim = DraftClaim(store, location).apply { adopt(store.source(opened)) }
+        claim.write("A edited")
+        assertEquals(listOf("A edited", "B"), texts(dir))
+        assertEquals("A edited", store.text(store.find(location)!!))
+    }
+
+    @Test fun legacyDraftIsSetAsideListedAndRestorable() {
+        val dir = temp.newFolder()
+        val location = Location.Remote("server", "/note")
+        legacy(dir, location, "ä old")
+        val store = DraftStore(dir)
+        val offered = store.find(location)!!
+        assertEquals("ä old", store.text(offered))
+        DraftClaim(store, location).write("B")
+        assertEquals(listOf("B", "ä old"), texts(dir))
+        assertEquals(100L, store.list().single { it.generation == null }.savedAt)
+
+        // Restoring it, or discarding it from the prompt, removes exactly that draft.
+        DraftClaim(store, location).run { adopt(offered); discard() }
+        assertEquals(listOf("B"), texts(dir))
+        val other = Location.Local("/other")
+        legacy(dir, other, "legacy")
+        DraftClaim(store, other).run { adopt(store.find(other)); write("edited") }
+        assertEquals(listOf("B", "edited"), texts(dir))
+    }
+
+    @Test fun failureToSetAsideLeavesTheDraftAndRefusesTheWrite() {
+        val location = Location.Local("/note")
+        for (old in listOf(false, true)) {
+            val dir = temp.newFolder()
+            if (old) legacy(dir, location, "A") else DraftStore(dir).keep(location, "A")
+            val current = File(dir, "${DraftStore(dir).keyFor(location)}.txt")
+            val before = current.readBytes()
+            // Only the final publication over the current key would succeed.
+            val store = DraftStore(dir) { from, to -> to == current && from.renameTo(to) }
+            assertThrows(IOException::class.java) { DraftClaim(store, location).write("B") }
+            assertArrayEquals(before, current.readBytes())
+            assertEquals(listOf("A"), texts(dir))
+        }
+    }
+
+    @Test fun unreadableDraftIsKeptOnDisk() {
+        val dir = temp.newFolder()
+        val location = Location.Local("/note")
+        val current = File(dir, "${DraftStore(dir).keyFor(location)}.txt").apply { writeText("no metadata") }
+        DraftClaim(DraftStore(dir), location) { fail("Nothing was kept in the list") }.write("B")
+        assertEquals(listOf("B"), texts(dir))
+        val kept = dir.listFiles()!!.single { it != current }
+        assertEquals("no metadata", kept.readText())
     }
 }
