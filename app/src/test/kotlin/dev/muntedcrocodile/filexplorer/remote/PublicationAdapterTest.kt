@@ -47,10 +47,7 @@ class PublicationAdapterTest {
                 if (files.putIfAbsent(to, files.getValue(from)) != null) throw FsException(FsError.EXISTS, to)
                 files.remove(from)
             }
-            if (protocol == Protocol.SFTP) sftpRenameExclusive(to, { to in files }) { flags ->
-                assertTrue(flags.isEmpty())
-                move()
-            } else move()
+            if (protocol == Protocol.SFTP) sftpRenameExclusive(to, { to in files }, ::move) else move()
         }
 
         override fun deleteBackup(path: String, expected: Entry) {

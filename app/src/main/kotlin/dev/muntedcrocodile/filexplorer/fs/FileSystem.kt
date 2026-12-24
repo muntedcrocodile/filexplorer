@@ -87,6 +87,8 @@ data class Capabilities(
     val publishByCopy: Boolean = false,
     /** The backend itself refuses to delete a directory containing any children. */
     val emptyOnlyDelete: Boolean = false,
+    /** The backend has not shown that it refuses an occupied name here. Keep the source of a move. */
+    val mayOverwrite: Boolean = false,
 )
 
 enum class FsError { NOT_FOUND, ACCESS_DENIED, EXISTS, NOT_EMPTY, NOT_DIRECTORY, IS_DIRECTORY, UNSUPPORTED, INVALID, DISCONNECTED, CANCELLED, AUTH, IO }

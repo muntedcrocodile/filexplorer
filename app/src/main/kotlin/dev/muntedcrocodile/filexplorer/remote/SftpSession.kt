@@ -2,6 +2,7 @@
 package dev.muntedcrocodile.filexplorer.remote
 
 import dev.muntedcrocodile.filexplorer.fs.Capabilities
+import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
@@ -34,6 +35,14 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
 
     val hardlinkSupported = sftp.sftpEngine.supportsServerExtension("hardlink", "openssh.com")
     val posixRenameSupported = sftp.sftpEngine.supportsServerExtension("posix-rename", "openssh.com")
+
+    private val names = SftpNames(object : SftpRequests {
+        override fun lstat(path: String) = lstatOrNull(path)
+        override fun create(path: String) = sftp.open(path, EnumSet.of(OpenMode.WRITE, OpenMode.CREAT, OpenMode.EXCL)).close()
+        override fun rename(from: String, to: String) = sftp.rename(from, to, emptySet<RenameFlags>())
+        override fun link(existing: String, path: String) = extended("hardlink@openssh.com", existing, path)
+        override fun remove(path: String) = sftp.rm(path)
+    }, hardlinkSupported)
 
     /** The folder SFTP starts in for this account (usually the home folder). */
     fun home(): String = run("/") { RemotePaths.normalize(sftp.canonicalize(".")) }
@@ -174,6 +183,7 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
 
     override fun createFile(path: String) = run(path) {
         if (lstatOrNull(path) != null) exists(FsError.EXISTS, path)
+        names.requireSafe(path)
         sftp.open(path, EnumSet.of(OpenMode.WRITE, OpenMode.CREAT, OpenMode.EXCL)).close()
     }
 
@@ -188,9 +198,17 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
         }
     }
 
-    override fun rename(from: String, to: String) = run(from) {
-        sftpRenameExclusive(to, { lstatOrNull(to) != null }) { flags -> sftp.rename(from, to, flags) }
-    }
+    override fun rename(from: String, to: String) = run(from) { names.rename(from, to) }
+
+    override val nameGuaranteed: Boolean get() = names.guaranteed
+
+    override fun checkPublish(path: String, expected: Entry) = run(path) { names.requireSafe(path) }
+
+    override fun publishNoReplace(from: String, to: String, etag: String?) = run(from) { names.publish(from, to) }
+
+    override fun setAside(from: String, to: String, expected: Entry) = run(from) { names.setAside(from, to) }
+
+    override fun restoreBackup(from: String, to: String, type: EntryType) = run(from) { names.publish(from, to) }
 
     override fun setModified(path: String, millis: Long): Boolean = run(path) {
         val a = sftp.stat(path)
@@ -240,6 +258,7 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
             requireRegular(original)
             if (!posixRenameSupported) throw FsException(FsError.UNSUPPORTED, "Server cannot safely replace this file")
         }
+        if (original == null) run(path) { names.requireSafe(path) }
         val temp = RemotePaths.join(parent, ".fx-${UUID.randomUUID()}.tmp")
         val stream = run(temp) { createOutput(temp) }
         try {
@@ -254,7 +273,7 @@ class SftpSession(private val conn: Connection, internal val client: SSHClient) 
         }
         // A lost response is ambiguous. Leave the completed upload for reconciliation.
         try {
-            if (original == null) rename(temp, path)
+            if (original == null) run(path) { names.publish(temp, path) }
             else run(path) { extended("posix-rename@openssh.com", temp, path) }
         } catch (failure: FsException) {
             throw FsException(failure.error, "Save not confirmed. Check $path and $temp", failure)
@@ -302,10 +321,10 @@ internal fun requireRegular(actual: FileAttributes, before: FileAttributes? = nu
 }
 
 /** Standard SFTP v3 RENAME, without the overwriting POSIX extension, including rollback. */
-internal fun sftpRenameExclusive(to: String, occupied: () -> Boolean, rename: (Set<RenameFlags>) -> Unit) {
+internal fun sftpRenameExclusive(to: String, occupied: () -> Boolean, rename: () -> Unit) {
     if (occupied()) exists(FsError.EXISTS, to)
     try {
-        rename(emptySet())
+        rename()
     } catch (e: SFTPException) {
         if (e.statusCode == Response.StatusCode.FAILURE && runCatching(occupied).getOrDefault(false)) {
             throw FsException(FsError.EXISTS, "Already exists: $to", e)

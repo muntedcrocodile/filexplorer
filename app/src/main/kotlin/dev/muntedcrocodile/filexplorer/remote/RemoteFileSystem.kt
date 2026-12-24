@@ -143,8 +143,14 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollec
             move = { from, name ->
                 val target = child(dir, name)
                 beforeMutation?.invoke(session, dir)
-                session.publishNoReplace(path(from.location), path(target), from)
+                session.setAside(path(from.location), path(target), from)
                 target
+            },
+            install = { stage, name ->
+                val target = child(dir, name)
+                beforeMutation?.invoke(session, dir)
+                session.publishNoReplace(path(stage.location), path(target), stage)
+                SiblingPublisher.Installed(target)
             },
             remove = {
                 beforeMutation?.invoke(session, dir)

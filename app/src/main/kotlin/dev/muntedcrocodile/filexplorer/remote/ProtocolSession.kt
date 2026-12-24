@@ -89,6 +89,10 @@ interface ProtocolSession : Closeable {
     }
     /** As [publishNoReplace], bound to the full [expected] version where the protocol uses it. */
     fun publishNoReplace(from: String, to: String, expected: Entry) = publishNoReplace(from, to, expected.etag)
+    /** Move the original to its private, random backup name. */
+    fun setAside(from: String, to: String, expected: Entry) = publishNoReplace(from, to, expected)
+    /** Whether the server itself guaranteed that the last published name was free. */
+    val nameGuaranteed: Boolean get() = true
     /** Restore a confirmed backup without overwriting a competing entry. */
     fun restoreBackup(from: String, to: String, type: EntryType) = rename(from, to)
     /** Delete a backup when only its validator is known. */
