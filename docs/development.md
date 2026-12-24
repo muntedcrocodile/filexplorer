@@ -53,8 +53,8 @@ Release builds require the signing variables used by CI (`FILEXPLORER_SIGNING_ST
 
 ## CI and releases
 
-`.github/workflows/main-apk.yml` runs on pushes to `main`, `vX.Y.Z` tags, pull
-requests and manual dispatches. Branch pushes without a PR do not trigger it. A PR update
+`.github/workflows/main-apk.yml` runs on pushes to `main`, pull requests and
+manual dispatches. Branch pushes without a PR do not trigger it. A PR update
 cancels the previous PR check. Manual runs have their own group per ref.
 Each push has an independent check run. The publish job uses a shared
 [release queue](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idconcurrency)
@@ -74,147 +74,63 @@ establish ARM64 device or GrapheneOS acceptance.
 PRs and manual dispatches build a debug APK, including dispatches on
 `main`. Only PRs upload that APK as an optional one-day Actions artifact.
 Unit and emulator test reports are also optional one-day uploads on PRs,
-pushes and [draft test build](#draft-test-builds) runs. An upload
+pushes to `main` and [draft test build](#draft-test-builds) runs. An upload
 quota failure on those runs cannot mask a failed test or block an otherwise
 successful release or test build. Other manual runs use the repository
 retention default for test reports and fail if a report upload fails.
 
-Only a `vX.Y.Z` tag can publish a release, and only while the
+Only a push to `main` can publish a release, and only while the
 [release hold](#release-hold) is lifted. The signed job, `publish`, also runs
 for a manual run on `main` with `draft_test_build=true`, whether or not
 releases are held. That run only uploads a
 [draft test build](#draft-test-builds). In both cases all three checks must
-pass first, in the same run. The job builds, signs and verifies the ARM64 APK,
-then publishes the release or uploads the draft, all on one runner. The
+pass first. The job builds, signs and verifies the ARM64 APK, then publishes
+the release or uploads the draft, all on one runner. The
 keystore and credentials come from encrypted repository secrets during
 preparation and signing. A private local backup is recorded in
-`distribution-signing.json`. CI verifies the package ID, version code and name,
+`distribution-signing.json`. CI verifies the package ID, version code,
 certificate fingerprint, ABI, shell and notice assets, ZIP alignment and
 each native library's 16 KiB ELF load segments.
-
-Either way the job uploads `filexplorer-arm64-v8a.apk`, `SHA256SUMS` and the
-verification reports directly from its local `distribution/` directory to the
-GitHub release. The signed APK never uses Actions artifact storage.
 
 ### Versions
 
 `versionCode` and `versionName` are literal values in `defaultConfig` in
-`app/build.gradle.kts`, and nowhere else. F-Droid and `tools/ci` read them as
-text, so keep them plain. Building a release tag gives the version that was
-released. [ADR 0024](adr/0024-commit-the-release-version.md) gives the reasons.
-
-| Build | Version code | Version name |
-|---|---|---|
-| Release | committed, a multiple of 1000 | `X.Y.Z`, as committed |
-| Draft test build, before the first `vX.Y.Z` release | `100000 + run_number × 100 + run_attempt` | `X.Y.Z-test.<code>`, before `X.Y.Z` |
-| Draft test build, after a release | that release's code plus 1 to 999 | `X.Y.Z+test.<code>`, after `X.Y.Z` |
-| Debug | as committed | `X.Y.Z-dev` |
-
-`tools/ci/release_version_guard.py` chooses and checks the version before
-anything is built. Each build must be newer than every release and test build
-before it. A release must therefore install over all earlier test builds.
+`app/build.gradle.kts`, and nowhere else. CI and F-Droid read them as text, so
+keep them plain. Building a release tag gives the version that was released.
+Debug builds add `-dev` to the name. Both values go up with every release.
+[ADR 0024](adr/0024-commit-the-release-version.md) gives the reasons.
 
 ### Make a release
 
-1. On a branch, raise `versionCode` to the next multiple of 1000 and set
-   `versionName` in `app/build.gradle.kts`. The first release uses the values
-   already there.
-2. Name the section in `CHANGELOG.md` `## [X.Y.Z]`. For longer release notes,
-   write `docs/releases/vX.Y.Z.md`, which is used instead. Neither may contain
-   `TODO(`. CI adds the link to the source.
-3. If the store listing is in use, write
+Only a manual run on `main` publishes. Pushing a commit or a tag never does.
+
+1. In a pull request, raise `versionCode` and `versionName` in
+   `app/build.gradle.kts`. The first release uses the values already there.
+2. In the same pull request, name the section in `CHANGELOG.md` `## [X.Y.Z]`.
+   For longer release notes, write `docs/releases/vX.Y.Z.md`, which is used
+   instead. Neither may contain `TODO(`. CI adds the link to the source.
+3. If the store listing is in use, add
    `fastlane/metadata/android/en-US/changelogs/<versionCode>.txt`, at most 500
    characters.
-4. Merge to `main` with a merge commit. Try a
-   [draft test build](#draft-test-builds) on a phone.
-5. In a full clone, check out the commit to release and check it:
+4. Merge it. On an up-to-date `main`, with all tags fetched, check it:
 
    ```bash
-   git fetch origin --tags
-   gh api --paginate "repos/muntedcrocodile/filexplorer/releases?per_page=100" > /tmp/releases.json
-   python3 tools/ci/release_version_guard.py release vX.Y.Z /tmp/releases.json
-   python3 tools/ci/release_notes.py vX.Y.Z "$(git rev-parse HEAD)"
+   GITHUB_REPOSITORY=muntedcrocodile/filexplorer bash tools/ci/choose-version.sh
    ```
 
-6. Check that the [release hold](#release-hold) is lifted. Tag that commit and
-   push only the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
-7. When the run finishes, check that the release is marked "Latest" and that
-   the APK matches `SHA256SUMS`.
+5. Start the workflow on `main` with its `release` option. It runs the same
+   check, tests, builds and signs, then creates the tag `vX.Y.Z` on the commit
+   it built and publishes the release. Do not create the tag yourself.
+6. Check that the release is marked "Latest" and that the APK matches
+   `SHA256SUMS`.
 
-If the run fails, nothing is published. Re-run it for a passing fault. If the
-code must change, delete the tag, fix `main` and tag the new commit with the
-same version. If the upload stopped halfway, delete the draft release first.
+A failed run removes its own tag and release, so it can be run again. If it was
+stopped before it could, delete the draft release and the tag by hand first.
 
-Once a release is published, never move or delete its tag, delete the release
-or reuse its version. Release a new version instead. If a tag is lost, push it
-to the same commit again and publish the draft that GitHub made of the release.
-
-For an urgent fix without the unreleased work on `main`, branch from the last
-release tag, commit the fix and the new version there, merge that branch to
-`main` with a merge commit, and tag the branch's last commit. This works only
-from the newest release, because versions never go backwards.
-
-### Release hold
-
-Releases are held until the repository is public. Publishing requires the
-repository variable `PUBLISH_RELEASES` to be `true`. The variable is unset, so
-a release tag still runs all three checks but skips the signed job. The
-hold does not stop draft test builds, which use the release key whatever the
-variable is. Existing releases stay available to collaborators; the
-latest is `main-103801`. Test APKs are shared privately with collaborators
-in the meantime, as [draft test builds](#draft-test-builds).
-
-Only the owner sets the variable, after making the repository public. Under
-**Settings → Secrets and variables → Actions → Variables**, add a repository
-variable named `PUBLISH_RELEASES` with the value `true`, or run
-`gh variable set PUBLISH_RELEASES --body true --repo muntedcrocodile/filexplorer`.
-Lifting the hold publishes nothing by itself. The next release tag publishes,
-and so does re-running all jobs of a held tag's run. Delete the variable to
-hold releases again.
-
-### Draft test builds
-
-A draft test build is a release-signed ARM64 APK that is never published.
-It has the same package ID and signature as the releases, so it installs
-over any release or test build with a lower version code, including
-`main-103801`, and keeps app data. Start one on
-`main`:
-
-```bash
-gh workflow run main-apk.yml --ref main -f draft_test_build=true
-```
-
-The run does the usual three checks. Then the signed job builds, signs and
-verifies the APK as for a release, and uploads `distribution/` to a draft
-GitHub release `test-<versionCode>`. It never creates a published, latest or
-pre-release. Drafts are visible only to accounts with write access, so
-Obtainium and read-only tokens do not see them. Download the assets with:
-
-```bash
-gh release download test-<versionCode> --repo muntedcrocodile/filexplorer
-```
-
-The job summary shows the exact tag. Install `filexplorer-arm64-v8a.apk`
-and check it against `SHA256SUMS`.
-
-Before the first `vX.Y.Z` release, the version code comes from the run
-number. It must stay below the committed code, which run 1000 would reach. To
-build again, start a new run rather than re-running an older one.
-
-After that, the version code is the last published release's code plus the
-number of commits on `main` since its tag. A merged pull request counts once.
-A commit has one test build: a second one is refused, so download the first.
-After 999 commits, publish a release before building again. A tag without a
-published release changes nothing.
-
-The job keeps the two test drafts with the highest version codes and
-deletes older ones. The kept drafts include the highest code, which every
-later build must exceed. Don't delete or publish test drafts by hand.
-
-The `test-` and `v<number>` tag names are reserved for this workflow. A
-release or draft named `test-latest`, or a draft named `vX.Y.Z`, stops both
-releases and test builds until it is removed. The guard names the tag in the
-job log.
+Once a release is published, never move or delete its tag, and never reuse its
+version. Release a new version instead. If a tag is lost, push it to the same
+commit again and publish the draft that GitHub made of the release. An urgent
+fix is released from `main` in the same way.
 
 ### Gradle dependency verification
 

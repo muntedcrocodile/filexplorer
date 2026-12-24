@@ -7,11 +7,6 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
-// CI gives test builds their own version. Every other build uses the one in defaultConfig.
-val distributionCode = providers.environmentVariable("FILEXPLORER_VERSION_CODE").orNull?.toInt()
-val distributionName = providers.environmentVariable("FILEXPLORER_VERSION_NAME").orNull
-require((distributionCode == null) == (distributionName == null)) { "Set both version variables or neither" }
-require(distributionCode == null || distributionCode in 1..2_100_000_000) { "Invalid distribution version code" }
 val releaseStore = providers.environmentVariable("FILEXPLORER_SIGNING_STORE").orNull
 val releaseStorePassword = providers.environmentVariable("FILEXPLORER_SIGNING_STORE_PASSWORD").orNull
 val releaseAlias = providers.environmentVariable("FILEXPLORER_SIGNING_ALIAS").orNull
@@ -28,12 +23,9 @@ android {
         applicationId = "dev.muntedcrocodile.filexplorer"
         minSdk = 35
         targetSdk = 37
-        // The version of the next release, or of the last one until the next is prepared.
         // tools/ci and F-Droid read these two lines as text, so keep them literal.
         versionCode = 200000
         versionName = "0.2.0"
-        distributionCode?.let { versionCode = it }
-        distributionName?.let { versionName = it }
         ndk { abiFilters += if (emulatorSmoke) "x86_64" else "arm64-v8a" }
     }
     if (releaseSigningReady) {

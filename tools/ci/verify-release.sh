@@ -2,7 +2,6 @@
 set -euo pipefail
 : "${ANDROID_HOME:?Android SDK required}"
 : "${FILEXPLORER_VERSION_CODE:?Actual release version required}"
-: "${FILEXPLORER_VERSION_NAME:?Actual release version name required}"
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo_root"
 apk=app/build/outputs/apk/release/app-release.apk
@@ -23,8 +22,7 @@ actual=re.search(r'Signer #1 certificate SHA-256 digest: ([a-fA-F0-9]+)',signatu
 if not actual or actual.group(1).lower()!=expected['certificateSha256'].lower():
     raise SystemExit('Release signing identity mismatch')
 badging=(root/'distribution/apk-badging.txt').read_text()
-version="versionCode='"+os.environ['FILEXPLORER_VERSION_CODE']+"' versionName='"+os.environ['FILEXPLORER_VERSION_NAME']+"'"
-if not badging.startswith("package: name='dev.muntedcrocodile.filexplorer' "+version+' '):
+if not re.search(r"package: name='dev\.muntedcrocodile\.filexplorer' versionCode='"+os.environ['FILEXPLORER_VERSION_CODE']+"'",badging):
     raise SystemExit('Release package/version mismatch')
 with zipfile.ZipFile(apk) as archive:
     libs=[n for n in archive.namelist() if n.startswith('lib/') and n.endswith('.so')]

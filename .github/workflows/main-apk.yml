@@ -3,8 +3,6 @@ name: Main signed Android APK
 on:
   push:
     branches: [main]
-    # A release is published only from one of these tags; see docs/development.md.
-    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
   workflow_dispatch:
     inputs:
@@ -66,10 +64,10 @@ jobs:
         run: python3 tools/ci/print_test_failures.py app/build terminal/build shell-runtime/build
       - name: Preserve test results
         if: always()
-        continue-on-error: ${{ github.event_name == 'pull_request' || github.event_name == 'push' || inputs.draft_test_build == true }}
+        continue-on-error: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.draft_test_build == true }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          retention-days: ${{ (github.event_name == 'pull_request' || github.event_name == 'push' || inputs.draft_test_build == true) && 1 || 0 }}
+          retention-days: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.draft_test_build == true) && 1 || 0 }}
           name: test-results
           path: |
             **/build/test-results/**/*.xml
@@ -197,9 +195,9 @@ jobs:
         run: python3 tools/ci/print_test_failures.py app/build terminal/build shell-runtime/build
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
-        continue-on-error: ${{ github.event_name == 'pull_request' || github.event_name == 'push' || inputs.draft_test_build == true }}
+        continue-on-error: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.draft_test_build == true }}
         with:
-          retention-days: ${{ (github.event_name == 'pull_request' || github.event_name == 'push' || inputs.draft_test_build == true) && 1 || 0 }}
+          retention-days: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.draft_test_build == true) && 1 || 0 }}
           name: smoke-results
           path: app/build/reports/androidTests/connected/
           if-no-files-found: ignore
@@ -208,7 +206,7 @@ jobs:
         run: echo '::error::Check the verification details above. For intentional changes run ./gradlew --refresh-dependencies --write-verification-metadata sha256 help and the affected tasks, verify new hashes and commit gradle/verification-metadata.xml. See docs/development.md.'
 
   publish:
-    # One release or draft test build at a time, so the version chosen at the start stays valid.
+    # Serialize counter checks with releases and draft test builds, retaining pending runs.
     concurrency:
       group: apk-publish-main
       queue: max
@@ -216,8 +214,9 @@ jobs:
     # Releases are held until the repository is public; see docs/development.md.
     # A manual run on main with draft_test_build uploads a draft test release instead.
     if: >-
-      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && vars.PUBLISH_RELEASES == 'true') ||
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.draft_test_build)
+      github.ref == 'refs/heads/main' && (
+        (github.event_name == 'push' && vars.PUBLISH_RELEASES == 'true') ||
+        (github.event_name == 'workflow_dispatch' && inputs.draft_test_build))
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -226,20 +225,15 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-          # The version check needs main, the release tags and the commits between them.
-          fetch-depth: 0
       - uses: ./tools/ci/setup
         with:
           abi: arm64-v8a
-      - name: Prepare signing and version
+      - name: Prepare signing and increasing version code
         id: release
         env:
-          GH_TOKEN: ${{ github.token }}
-          FILEXPLORER_RELEASE_CHANNEL: ${{ github.event_name == 'push' && 'release' || 'test' }}
+          FILEXPLORER_RELEASE_CHANNEL: ${{ github.event_name == 'push' && 'main' || 'test' }}
           FILEXPLORER_KEYSTORE_BASE64: ${{ secrets.FILEXPLORER_KEYSTORE_BASE64 }}
-        run: |
-          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
-          bash tools/ci/prepare-release.sh
+        run: bash tools/ci/prepare-release.sh
       - name: Build signed release APK
         env:
           FILEXPLORER_VERSION_CODE: ${{ steps.release.outputs.version_code }}
@@ -255,23 +249,27 @@ jobs:
       - name: Verify APK identity, signature, ABI and alignment
         env:
           FILEXPLORER_VERSION_CODE: ${{ steps.release.outputs.version_code }}
-          FILEXPLORER_VERSION_NAME: ${{ steps.release.outputs.version_name }}
         run: bash tools/ci/verify-release.sh
       - name: Publish release for Obtainium
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
-          VERSION_NAME: ${{ steps.release.outputs.version_name }}
         run: |
-          # The checkout keeps the commit that started the run, even if the tag has moved since.
-          tagged="$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$RELEASE_TAG" --jq .sha)"
-          if [[ "$tagged" != "$(git rev-parse HEAD)" ]]; then
-            echo '::error::The tag has moved since this run started. Nothing was published.'
-            exit 1
+          cat > "$RUNNER_TEMP/release-notes.md" <<NOTES
+          Automated signed ARM64 build of main at ${GITHUB_SHA}.
+
+          Package: dev.muntedcrocodile.filexplorer. Install filexplorer-arm64-v8a.apk (verify with SHA256SUMS).
+          For Obtainium, follow the [README Install instructions](https://github.com/muntedcrocodile/filexplorer#install) to authenticate to the private repository.
+          NOTES
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/published-releases.json"
+          if python3 tools/ci/release_version_guard.py "$RELEASE_TAG" "$RUNNER_TEMP/published-releases.json"; then
+            gh release create "$RELEASE_TAG" distribution/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "FileXplorer $RELEASE_TAG" --notes-file "$RUNNER_TEMP/release-notes.md" --latest
+          else
+            status=$?
+            if [[ "$status" -ne 3 ]]; then exit "$status"; fi
           fi
-          gh release create "$RELEASE_TAG" distribution/* --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "FileXplorer $VERSION_NAME" --notes-file "$RUNNER_TEMP/release-notes.md" --latest
       - name: Upload draft test build
         if: github.event_name == 'workflow_dispatch'
         env:
@@ -287,11 +285,18 @@ jobs:
           The next published release has a higher version code and installs over it.
           Install filexplorer-arm64-v8a.apk (verify with SHA256SUMS).
           NOTES
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          status=0
+          python3 tools/ci/release_version_guard.py "$RELEASE_TAG" "$RUNNER_TEMP/releases.json" || status=$?
+          if [[ "$status" -eq 3 ]]; then
+            echo '::error::This test build would not install over the latest release or test build. Start a new run instead of re-running an old one.'
+          fi
+          if [[ "$status" -ne 0 ]]; then exit "$status"; fi
           gh release create "$RELEASE_TAG" distribution/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "FileXplorer test build $RELEASE_TAG" --notes-file "$RUNNER_TEMP/release-notes.md" --draft --latest=false
           # Keep the two newest test drafts; the highest one keeps later releases above it.
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
-          python3 tools/ci/release_version_guard.py stale-test-drafts "$RUNNER_TEMP/releases.json" > "$RUNNER_TEMP/stale-test-drafts.txt"
+          python3 tools/ci/release_version_guard.py --stale-test-drafts "$RUNNER_TEMP/releases.json" > "$RUNNER_TEMP/stale-test-drafts.txt"
           while read -r release_id; do
             gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$release_id"
           done < "$RUNNER_TEMP/stale-test-drafts.txt"
