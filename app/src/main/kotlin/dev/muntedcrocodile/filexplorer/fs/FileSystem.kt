@@ -87,6 +87,8 @@ data class Capabilities(
     val publishByCopy: Boolean = false,
     /** The backend itself refuses to delete a directory containing any children. */
     val emptyOnlyDelete: Boolean = false,
+    /** A finished write may exist only in the server's or provider's memory (ADR-0013). */
+    val unflushedWrites: Boolean = false,
 )
 
 enum class FsError { NOT_FOUND, ACCESS_DENIED, EXISTS, NOT_EMPTY, NOT_DIRECTORY, IS_DIRECTORY, UNSUPPORTED, INVALID, DISCONNECTED, CANCELLED, AUTH, IO }

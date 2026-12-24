@@ -6,10 +6,15 @@ umask 077
 : "${GITHUB_RUN_NUMBER:?CI run number required}"
 : "${GITHUB_RUN_ATTEMPT:?CI attempt number required}"
 : "${FILEXPLORER_KEYSTORE_BASE64:?Signing keystore secret missing}"
+# main: published release; test: unpublished draft test build. Both share one counter.
+export FILEXPLORER_RELEASE_CHANNEL="${FILEXPLORER_RELEASE_CHANNEL:-main}"
 python3 - <<'PY'
 import base64, os
 from pathlib import Path
 run, attempt = int(os.environ['GITHUB_RUN_NUMBER']), int(os.environ['GITHUB_RUN_ATTEMPT'])
+channel = os.environ['FILEXPLORER_RELEASE_CHANNEL']
+if channel not in ('main', 'test'):
+    raise SystemExit('Unknown release channel')
 if not 1 <= run <= 20_000_000 or not 1 <= attempt <= 99:
     raise SystemExit('Version counter outside supported range')
 code = 100_000 + run * 100 + attempt
@@ -20,5 +25,5 @@ with store.open('xb') as output:
     output.write(base64.b64decode(os.environ['FILEXPLORER_KEYSTORE_BASE64'], validate=True))
 store.chmod(0o600)
 with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
-    out.write(f'tag=main-{code}\nversion_code={code}\n')
+    out.write(f'tag={channel}-{code}\nversion_code={code}\nversion_name=0.2.0-{channel}.{code}\n')
 PY

@@ -29,6 +29,7 @@ class FileXplorerApp : Application() {
         Features.registerAll(this)
         JobManager.start(this)
         registerActivityLifecycleCallbacks(JobNotificationPermission())
+        dev.muntedcrocodile.filexplorer.jobs.JobNotifications.start(this)
     }
 
     companion object {
