@@ -14,7 +14,7 @@ step is actually complete; resume unfinished work across turns and compactions.
   Apply these gates to the [ADR-0012 rebuild](docs/adr/0012-rebuild-the-application-layer.md),
   including the direct storage backends, job journal, staged inputs and session
   resources. Retiring the old proof machinery does not clear any safety gate.
-- [ ] **2. Test the completed application on the shared Android device.**
+- [ ] **2. Test the completed application on an Android phone.**
   Follow the [device testing rules](#device-testing) below. Test controlled
   fixtures, preserve the user's data and record the actual device/OS, APK
   identity, executed scenarios and results. Release the device after testing.
