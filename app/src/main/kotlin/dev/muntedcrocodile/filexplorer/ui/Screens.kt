@@ -250,6 +250,7 @@ fun ViewScreen(modifier: Modifier = Modifier) {
             BarButton("Apply format", enabled = formatError == null && format != current.timeFormat) { apply(current.copy(timeFormat = format)) }
             BarButton("Format reference ↗") {
                 runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(Strftime.GENERATOR_URL)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                    .onFailure { AppState.show("No browser can open the format reference.") }
             }
         }
         if (formatError != null) Text("The last valid format (${current.timeFormat}) stays in use.", color = Fx.muted, fontSize = 10.sp)
@@ -262,7 +263,7 @@ fun ViewScreen(modifier: Modifier = Modifier) {
             SortKey.entries.forEach { k ->
                 BarButton(k.label + if (current.sortKey == k) (if (current.ascending) " ↑" else " ↓") else "",
                     color = if (current.sortKey == k) Fx.accent else Fx.muted) {
-                    apply(if (current.sortKey == k) current.copy(ascending = !current.ascending) else current.copy(sortKey = k))
+                    apply(current.sortedBy(k))
                 }
             }
         }
@@ -304,25 +305,38 @@ fun ViewScreen(modifier: Modifier = Modifier) {
         SectionTitle("Editor & cache")
         val scope = rememberCoroutineScope()
         var cacheBytes by remember { mutableStateOf<dev.muntedcrocodile.filexplorer.thumbs.CacheUsage?>(null) }
-        suspend fun refreshCache(clear: Boolean) {
+        fun cacheUsage(clear: Boolean) = dev.muntedcrocodile.filexplorer.thumbs.CacheClear.run(clear,
+            clearStaging = { Opener.clearStagingCache(context) }, stagingSize = { Opener.stagingCacheSize(context) })
+        suspend fun clearCache() {
             cacheBytes = null
-            cacheBytes = withContext(Dispatchers.IO) {
-                dev.muntedcrocodile.filexplorer.thumbs.CacheClear.run(clear,
-                    clearStaging = { Opener.clearStagingCache(context) }, stagingSize = { Opener.stagingCacheSize(context) })
+            val message = withContext(Dispatchers.IO) {
+                try {
+                    val before = cacheUsage(false)
+                    val after = cacheUsage(true)
+                    clearedMessage(before.staging + before.thumbnails, after.staging + after.thumbnails, after.staging,
+                        "protected for other apps", current.sizeFormat)
+                } catch (_: Exception) {
+                    CLEAR_FAILED
+                }
             }
+            AppState.show(message)
+            cacheBytes = withContext(Dispatchers.IO) { cacheUsage(false) }
         }
-        LaunchedEffect(Unit) { refreshCache(false) }
+        LaunchedEffect(Unit) { cacheBytes = withContext(Dispatchers.IO) { cacheUsage(false) } }
         var limitMiB by rememberSaveable { mutableStateOf<String?>(null) }
         LaunchedEffect(Unit) {
             if (limitMiB == null) limitMiB = withContext(Dispatchers.IO) { (EditorSettings.editLimit(context) shr 20).toString() }
         }
+        val limitProblem = editLimitProblem(limitMiB.orEmpty())
         Row(verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(limitMiB.orEmpty(), { limitMiB = it.filter(Char::isDigit) }, enabled = limitMiB != null, singleLine = true, label = { Text("Edit limit (MiB)") }, modifier = Modifier.weight(1f))
+            OutlinedTextField(limitMiB.orEmpty(), { limitMiB = it.filter(Char::isDigit) }, enabled = limitMiB != null, singleLine = true,
+                label = { Text("Edit limit (MiB, up to $maxEditLimitMiB)") }, isError = limitProblem != null,
+                supportingText = limitProblem?.let { { Text(it, fontSize = 10.sp) } }, modifier = Modifier.weight(1f))
             val limit = limitMiB?.toLongOrNull()
-            BarButton("Apply", enabled = limit != null) {
+            BarButton("Apply", enabled = limit != null && limitProblem == null) {
                 if (limit != null) scope.launch {
                     limitMiB = withContext(Dispatchers.IO) {
-                        EditorSettings.setEditLimit(context, limit.coerceAtMost(EditorSettings.MAX_EDIT_LIMIT shr 20) shl 20)
+                        EditorSettings.setEditLimit(context, limit shl 20)
                         (EditorSettings.editLimit(context) shr 20).toString()
                     }
                 }
@@ -332,24 +346,33 @@ fun ViewScreen(modifier: Modifier = Modifier) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
             Column(Modifier.weight(1f)) {
                 Text("Copies made for other apps: " + (cacheBytes?.let { Format.size(it.staging, current.sizeFormat) } ?: "Checking…") +
-                    ". Copies are protected from clearing for one hour from launch.", fontSize = 11.sp)
+                    ". Copies less than an hour old are kept.", fontSize = 11.sp)
                 Text("Thumbnails: " + (cacheBytes?.let { Format.size(it.thumbnails, current.sizeFormat) } ?: "Checking…"), fontSize = 11.sp)
             }
-            BarButton("Clear", enabled = cacheBytes != null) { scope.launch { refreshCache(true) } }
+            BarButton("Clear cache", enabled = cacheBytes != null) { scope.launch { clearCache() } }
         }
         var archiveBytes by remember { mutableStateOf<Long?>(null) }
-        suspend fun refreshArchives(clear: Boolean) {
+        fun archiveUsage() = dev.muntedcrocodile.filexplorer.archive.ArchiveStaging.usedBytes()
+        suspend fun clearArchives() {
             archiveBytes = null
-            archiveBytes = withContext(Dispatchers.IO) {
-                if (clear) dev.muntedcrocodile.filexplorer.archive.ArchiveStaging.clear()
-                dev.muntedcrocodile.filexplorer.archive.ArchiveStaging.usedBytes()
+            val message = withContext(Dispatchers.IO) {
+                try {
+                    val before = archiveUsage()
+                    dev.muntedcrocodile.filexplorer.archive.ArchiveStaging.clear()
+                    val after = archiveUsage()
+                    clearedMessage(before, after, after, "in use", current.sizeFormat)
+                } catch (_: Exception) {
+                    CLEAR_FAILED
+                }
             }
+            AppState.show(message)
+            archiveBytes = withContext(Dispatchers.IO) { archiveUsage() }
         }
-        LaunchedEffect(Unit) { refreshArchives(false) }
+        LaunchedEffect(Unit) { archiveBytes = withContext(Dispatchers.IO) { archiveUsage() } }
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
             Text("Archive copies for browsing and extraction: " + (archiveBytes?.let { Format.size(it, current.sizeFormat) } ?: "Checking…") +
                 ". Copies in use are removed once they are closed. Paused extractions lose their copy and must be started again.", fontSize = 11.sp, modifier = Modifier.weight(1f))
-            BarButton("Clear", enabled = archiveBytes != null) { scope.launch { refreshArchives(true) } }
+            BarButton("Clear", enabled = archiveBytes != null) { scope.launch { clearArchives() } }
         }
         SectionTitle("About")
         BarButton("About & licences") { AppState.push(Overlay.About) }
