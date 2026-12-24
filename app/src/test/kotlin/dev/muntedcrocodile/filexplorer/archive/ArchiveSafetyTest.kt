@@ -67,12 +67,13 @@ class ArchiveSafetyTest {
             override fun handles(location: Location) = location == out.loc()
             override fun replaceRecoverably(
                 staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
-                verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
+                verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?,
+        beforeRollback: (() -> Unit)?, onCommitted: ((Entry) -> Unit)?,
             ): Location {
                 assertEquals(backupName, ctx.state.getJSONObject("pending").getString("backup"))
                 return SiblingPublisher(capabilities(staged), ::stat,
                     move = { entry, name -> rename(entry.location, name) }, remove = { delete(it.location) })
-                    .replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, onCommitted)
+                    .replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, beforeRollback, onCommitted)
             }
             override fun rename(location: Location, newName: String): Location {
                 if (location.name.startsWith(".fxpart-")) throw FsException(FsError.IO, "publish refused")

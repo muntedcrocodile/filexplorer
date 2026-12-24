@@ -16,6 +16,7 @@ import dev.muntedcrocodile.filexplorer.jobs.ItemOutcome
 import dev.muntedcrocodile.filexplorer.jobs.JobContext
 import dev.muntedcrocodile.filexplorer.remote.RemoteStat
 import dev.muntedcrocodile.filexplorer.remote.requireStage
+import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
 import java.io.FilterOutputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
@@ -142,10 +143,22 @@ class ArchiveDeltaTest {
             sftp.copy(type = EntryType.SYMLINK))) {
             assertThrows(FsException::class.java) { change.requireStage(sftp) }
         }
-        val smb = RemoteStat("/stage", "stage", EntryType.FILE, 0, 2000, changed = 3000, links = 1)
+        val smb = RemoteStat("/stage", "stage", EntryType.FILE, 0, 2000, changed = 3000, links = 1,
+            inode = 7, smbWriteTime = 20_000_001, smbChangeTime = 30_000_001)
         smb.requireStage(smb)
         assertThrows(FsException::class.java) { smb.copy(changed = 4000).requireStage(smb) }
         assertThrows(FsException::class.java) { smb.copy(links = 2).requireStage(smb) }
+        // Sub-millisecond FILETIME changes and a different file index are distinct stages.
+        assertThrows(FsException::class.java) { smb.copy(smbWriteTime = 20_000_002).requireStage(smb) }
+        assertThrows(FsException::class.java) { smb.copy(inode = 8).requireStage(smb) }
+    }
+
+    @Test fun remoteStageIdentityCarriesSmbIndexAndFiletimes() {
+        val entry = Entry(Location.Remote("smb", "/stage"), "stage", EntryType.FILE, size = 0, modified = 2000,
+            changed = 3000, links = 1, inode = 7, smbWriteTime = 20_000_001, smbChangeTime = 30_000_001)
+        val observed = RemoteStat("/stage", "stage", EntryType.FILE, 0, 2000, changed = 3000, links = 1,
+            inode = 7, smbWriteTime = 20_000_001, smbChangeTime = 30_000_001)
+        observed.requireStage(RemoteFileSystem.stageIdentity("/stage", entry))
     }
 
     @Test fun recoveredMixedZipNeedsOnlyRemainingPlainMember() = runBlocking {
@@ -258,7 +271,8 @@ class ArchiveDeltaTest {
                 override fun openInput(location: Location, offset: Long) = error("Reopened outside the publisher")
                 override fun replaceRecoverably(
                     staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
-                    verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
+                    verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?,
+        beforeRollback: (() -> Unit)?, onCommitted: ((Entry) -> Unit)?,
                 ): Location {
                     assertEquals(stat(staged), expectedStage)
                     val publisher = SiblingPublisher(capabilities(staged), ::stat,
@@ -277,7 +291,7 @@ class ArchiveDeltaTest {
                             delete(it.location)
                         })
                     return publisher.replace(staged, expected, backupName, expectedStage,
-                        verifyOriginal, verifyPublished, onCommitted)
+                        verifyOriginal, verifyPublished, beforeRollback, onCommitted)
                 }
             })
             val result = runCatching { ExtractJob.run(ExtractJob.spec(archive.loc(), null, dir.loc(), null, null), ctx) }

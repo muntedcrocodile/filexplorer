@@ -11,12 +11,12 @@ also removes children that arrive after the last listing.
 
 ## Application integration
 
-TD-1 provides the filesystem operations described below. At this revision
-`Operations.copyFile` still publishes a stage through `destFs.rename`, which
-uses `movePublic` on local storage and can enter the FUSE reservation fallback.
-`CopyJob` still removes source folders after an empty listing without checking
-`emptyOnlyDelete`. The publication and source-folder safeguards take effect
-in these application paths only when TD-2 switches the callers.
+Transfer jobs publish a staged file with `publishNoReplace` or
+`replaceRecoverably`. They journal the final name before calling either
+operation. For a visible copy they record the new identity before the first
+write. Remote creation receipts come from the session that performed the
+move. After a copy-based move the worker removes a source directory only
+when the backend advertises `emptyOnlyDelete` and a complete listing is empty.
 
 ## Decision
 
@@ -63,7 +63,6 @@ If that session cannot confirm the result, reconcile both names.
   identity before the first write. Reconcile a partial destination with the
   stage and any backup before retrying.
 - The FUSE reservation fallback belongs to ordinary rename and native move.
-  The legacy copy caller above still reaches it until TD-2.
   Reserve a file with O_CREAT, O_EXCL and O_NOFOLLOW,
   or a directory with mkdir. Record device and inode and recheck the empty
   reservation before rename. Remove only a matching empty reservation on
@@ -128,7 +127,12 @@ If that session cannot confirm the result, reconcile both names.
   `.<truncated-original>.<short-hash>.filexplorer-delete-<UUID>` within
   255 encoded bytes. Repeat the complete emptiness
   check at that name. DELETE only that sibling, conditioned on the
-  returned ETag when available. On failure try to MOVE it back with Overwrite F.
+  returned ETag when it is strong. A weak ETag cannot condition the DELETE,
+  so the backend restores the folder and reports that it cannot confirm it.
+  An explicit collection delete can proceed without any ETag after both
+  checks and an exclusive isolation MOVE.
+  File deletion still requires a strong ETag. On failure try to MOVE the
+  collection back with Overwrite F.
   Report the hidden name if restoration fails or the first move is ambiguous.
 
 ## Consequences
@@ -162,6 +166,33 @@ and verification. The move can change its validators, so this write can go
 undetected. The later writer supersedes both versions just as it would after
 the replacement completes. Backup cleanup follows the same rule in either case.
 
+Two SFTP profiles with the same trusted host-key fingerprint, username
+and normalised path identify an alias even when their host or port differs.
+WebDAV compares the normalised URL including the profile's base folder,
+so two different roots can still identify one resource.
+SMB and WebDAV profiles can reach the same server through different DNS
+names or IP addresses. The alias check cannot reliably detect those cases.
+
+B-16 covers the remaining local pathname race. Before descending, listing,
+publishing or removing an item, the job checks the relevant directory
+ancestors and the current item against its saved observations. Those checks
+do not pin every ancestor by descriptor. A writer can substitute a symlink
+between the last check and the subsequent pathname operation, redirecting
+that operation. Shared storage is not a privilege boundary.
+
+SAF and SFTP delete by path or document ID. A concurrent writer can replace
+an entry between the final observation and deletion. For explicit deletes
+through ExternalStorageProvider, the confirmation records the local device
+and inode when accessible. On resume the job requires a fresh confirmation
+if that evidence is unavailable. Other SAF providers supply opaque IDs.
+SFTP can also miss
+a replacement made during suspension if its metadata matches. On SMB, the
+job checks the file index, type, size, full-resolution last-write and
+change timestamps, and link count on the
+opened deletion handle before setting delete disposition. A missing file
+index or a changed version keeps the source. Failed SMB stage cleanup uses
+the same handle check. A share connection failure cannot establish absence.
+
 ADR 0012 removed ADR 0009's separate observed-path mode. SFTP checks the path
 before opening and checks the resulting handle before payload I/O or truncation.
 A raced FIFO can block OPEN before the handle check. The user can cancel the job,
@@ -188,3 +219,86 @@ SFTP and SMB close the exclusive creation handle, then reopen the empty stage
 without creation or truncation and compare the recorded metadata with the open
 handle before writing. Those validators cannot distinguish a substitution with
 identical metadata, especially with second-resolution SFTP timestamps.
+
+## Transfer and deletion recovery
+
+A copy-based move reads back the published file and checks the source against
+the saved plan before removal. On local destinations, including moves across
+volumes, the worker also syncs the file and its containing directory. It
+syncs the parent of each newly created directory in order from the existing
+destination down, before processing children. Recovery repeats that check.
+A sync failure keeps the affected sources. On SAF and remote destinations the provider or
+server acknowledgement is the available evidence. It does not guarantee that
+the other device has flushed its storage. WebDAV file deletion carries the
+verified source ETag through to the conditional request. A later observation
+cannot authorize removal of a newer version.
+
+Each transfer records a fresh stage name before creation or conditional PUT,
+and the backup name before replacement. Recovery checks all three names.
+A remote write without a confirmed outcome can still become visible after
+a missing lookup. Keep and report its recorded stage name without retrying.
+
+Each WebDAV backup name embeds a fresh random UUID recorded for that job
+and item before MOVE. The exact journalled name provides ownership evidence
+across a MOVE that changes the ETag. Recovery checks the original's type
+and size and binds the exclusive restore to the checked backup validator.
+The publisher and recovery worker persist rollback intent before restoring.
+An interrupted rollback is reported with both names. A later lookup cannot
+prove a pending MOVE failed, so recovery never retries that rollback.
+If confirmation fails the job reports both names. A writer that knows and
+reuses the private name can still interfere with recovery.
+When the original is confirmed at its backup name and the destination is
+empty, an exclusive move restores it. An ambiguous stage is left recorded for
+inspection. A legacy result without source observations never authorizes
+deletion.
+
+Before mutation the worker checks every indexed terminal outcome against
+the durable results, validates live destination folders across all roots,
+and checks that delete results agree with the confirmed plan in reverse
+order. An inconsistent checkpoint pauses the job as recovery uncertain.
+Adding a child changes a folder's size, timestamps and ETag, so after the
+first commit only an identity independent of contents can confirm a saved
+folder: a device and inode, an SMB file index or a SAF document ID. WebDAV
+and SFTP address folders by path alone. If a folder created or merged into
+during the job still anchors work, recovery on those backends pauses as
+recovery uncertain because a folder replaced at the same path looks the same.
+The pause names every such folder by its path below the destination, up to
+five and then “and N more”, for example “Folder <name> can't be confirmed on
+this server. Resume uses the folder now at this path.” The queue journals the
+named folders with the pause. Only the user's Resume confirms them, and only
+those. An unnamed folder pauses again with its own prompt, and earlier
+confirmations carry over until the job proceeds. When every such folder is
+confirmed the worker re-binds each to its current observation and continues.
+Publication still refuses occupied names and source removal still requires
+verified publication, so a replaced folder can at worst receive new, uniquely
+named entries and no data is lost. The confirmation is consumed by that run.
+Any later recovery checks against the re-bound observation and pauses again.
+The destination root is the path the user chose and is checked by path.
+For SAF it verifies planned child membership against a complete parent
+listing. After an interrupted child deletion, absence requires a complete
+listing of the surviving parent and a check of its ancestor chain.
+If the saved document ID still resolves, the child may have moved to
+another folder in the grant, so the outcome stays uncertain.
+A tree grant alone cannot confirm membership in a specific folder.
+A resumed directory move processes the saved plan item by item so it
+cannot move a newly added subtree by renaming a live directory.
+
+For SAF the worker indexes one complete listing per parent and adds its own
+creations. A miss still requires createDocument to return a distinct ID and
+the requested name. Conflicts invalidate the index. Publication checks for
+cancellation while copying and reading back the new document.
+
+After a copy-based move, a backend must enforce empty-only folder removal
+before the worker may delete a source folder. SAF and WebDAV cannot provide
+this guarantee. The job reports “Source folder kept” even if a complete
+listing appears empty.
+
+For an explicit WebDAV folder delete the job journals the public path and
+exact random isolation name before MOVE. The last public PROPFIND must
+still match the checked modification time and ETag, including a weak ETag.
+Only a strong ETag can condition MOVE. Without one a concurrent writer
+can still replace the empty folder after that check and before isolation.
+If both paths appear absent on recovery, the MOVE may still be in flight.
+The worker reports both paths as uncertain. Recovery restores that sibling with
+Overwrite: F when the public name is free. If restoration is uncertain the
+job reports both paths. A matching prefix alone never establishes ownership.

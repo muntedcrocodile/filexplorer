@@ -62,6 +62,17 @@ class PublicationTest {
     @Test fun sftpPublishAndRecovery() = exercise(sftp)
     @Test fun webDavPublishAndRecovery() = exercise(dav)
 
+    @Test fun recoveryCannotReplaceTheCheckedBackupValidatorWithANewerOne() {
+        val checked = file("backup", 1).copy(etag = "\"old\"")
+        val fs = Namespace(dav)
+        fs.items[checked.location] = checked.copy(etag = "\"other\"")
+        val failure = assertThrows(FsException::class.java) {
+            fs.backend.publish(checked.location, "original", expected = checked)
+        }
+        assertEquals(FsError.EXISTS, failure.error)
+        assertEquals(setOf(checked.location), fs.items.keys)
+    }
+
     @Test fun smbValidatesStageDestinationAndBackupBeforeAnyMove() {
         val fs = SiblingPublisher(smb, stat = { file(it.name, 1) }, move = { _, _ -> error("premature move") },
             remove = { error("premature delete") }, validateComponent = ::validateSmbName)
@@ -309,6 +320,21 @@ class PublicationTest {
                 assertEquals(stage, fs.entries["a"])
                 assertEquals("new", fs.bytes["a"])
                 assertFalse("unlink:a" in fs.calls)
+            }
+        }
+    }
+
+    @Test fun recoveryCopyRollbackPreservesMetadataOrRetainsTheBackup() {
+        val backup = file("a", 1).copy(size = 3, modified = 1234567L, mode = 0x1a0)
+        for (fail in listOf(false, true)) {
+            val fs = Moves(backup).apply { linkError = 1 }
+            if (fail) fs.applyMetadata = { _, _ -> throw FsException(FsError.IO, "metadata failed") }
+            val result = runCatching { fs.installExclusive(backup, "/dir/b", rollback = local.copy(chmod = true)) }
+            assertEquals(fail, result.isFailure)
+            assertEquals(fail, "a" in fs.entries)
+            if (!fail) {
+                assertEquals(backup.modified, fs.entries.getValue("b").modified)
+                assertEquals(backup.mode, fs.entries.getValue("b").mode)
             }
         }
     }

@@ -64,9 +64,9 @@ class RemotePublicationTest {
     }
 
     @Test fun smbBackupCleanupChecksTheLockedHandleAndKeepsConcurrentEdits() {
-        val backup = RemoteStat("/saved", "saved", EntryType.FILE, size = 3, modified = 10, changed = 11, fileIndex = 91)
+        val backup = RemoteStat("/saved", "saved", EntryType.FILE, size = 3, modified = 10, changed = 11, inode = 91)
         for (actual in listOf(backup, backup.copy(size = 4), backup.copy(modified = 12), backup.copy(changed = 13),
-            backup.copy(fileIndex = 92), backup.copy(fileIndex = null), backup.copy(type = EntryType.OTHER))) {
+            backup.copy(inode = 92), backup.copy(inode = null), backup.copy(type = EntryType.OTHER))) {
             val events = mutableListOf<String>()
             val handle = AutoCloseable { events += "close" }
             val failure = runCatching {
@@ -98,7 +98,7 @@ class RemotePublicationTest {
 
     @Test fun smbValidatorOnlyBackupCleanupStillLocksAndRefusesNonFiles() {
         val backup = RemoteStat("/saved", "saved", EntryType.FILE, size = 3, modified = 10)
-        for (actual in listOf(backup, backup.copy(size = 4, fileIndex = 5), backup.copy(type = EntryType.OTHER),
+        for (actual in listOf(backup, backup.copy(size = 4, inode = 5), backup.copy(type = EntryType.OTHER),
             backup.copy(type = EntryType.DIRECTORY), backup.copy(type = EntryType.SYMLINK))) {
             val events = mutableListOf<String>()
             val handle = AutoCloseable { events += "close" }
@@ -721,6 +721,37 @@ class RemotePublicationTest {
         assertEquals(listOf("PROPFIND", "PROPFIND", "MOVE", "PROPFIND", "MOVE"), requests.map { it.method })
         assertEquals("F", requests.last().headers.getFirst("Overwrite"))
         assertTrue(requests.last().headers.getFirst("Destination").endsWith("/folder/"))
+    }
+
+    @Test fun weakEtagOnMovedCollectionIsRestoredWithoutDelete() {
+        withServer({ request ->
+            when (request.method) {
+                "MOVE" -> Reply(201)
+                else -> Reply(207, resource(request.path, collection = true,
+                    etag = if (request.path.startsWith("/.folder.")) "W/$tag" else tag))
+            }
+        }) { session ->
+            val error = assertThrows(FsException::class.java) { session.delete("/folder") }
+            assertEquals(FsError.UNSUPPORTED, error.error)
+            assertTrue(error.message!!.contains("Can't confirm the folder"))
+        }
+        assertEquals(listOf("PROPFIND", "PROPFIND", "MOVE", "PROPFIND", "MOVE"), requests.map { it.method })
+        assertTrue(requests.last().headers.getFirst("Destination").endsWith("/folder/"))
+        assertEquals("F", requests.last().headers.getFirst("Overwrite"))
+    }
+
+    @Test fun collectionWithoutEtagTakesTheExplicitUnconditionalPath() {
+        withServer({ request ->
+            when (request.method) {
+                "MOVE" -> Reply(201)
+                "DELETE" -> Reply(204)
+                else -> Reply(207, resource(request.path, collection = true).replace("<getetag>$tag</getetag>", ""))
+            }
+        }) { it.delete("/folder") }
+        assertEquals(listOf("PROPFIND", "PROPFIND", "MOVE", "PROPFIND", "DELETE"), requests.map { it.method })
+        val delete = requests.last().headers
+        assertNull(delete.getFirst("If-Match"))
+        assertNull(delete.getFirst("If"))
     }
 
     @Test fun nonEmptyPublicFolderIsNeverMoved() {

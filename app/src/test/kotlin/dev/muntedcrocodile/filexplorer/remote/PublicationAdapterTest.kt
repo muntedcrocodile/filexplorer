@@ -22,7 +22,7 @@ class PublicationAdapterTest {
             val old = files.getValue(path) == "old"
             val entry = RemoteStat(path, path.substringAfterLast('/'), EntryType.FILE,
                 size = files.getValue(path).length.toLong(), modified = if (old) 1L else 2L,
-                fileIndex = if (protocol != Protocol.SMB) null else if (old) 11L else 22L)
+                inode = if (protocol != Protocol.SMB) null else if (old) 11L else 22L)
             if (path != "/published") return entry
             events += "stat"
             return when (failAt) {

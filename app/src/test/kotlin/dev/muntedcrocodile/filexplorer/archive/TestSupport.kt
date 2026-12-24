@@ -92,8 +92,9 @@ object JavaIoFileSystem : FileSystem {
     override fun publishNoReplace(staged: Location, newName: String) = publisher(staged).publish(staged, newName)
     override fun replaceRecoverably(
         staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
-        verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
-    ) = publisher(staged).replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, onCommitted)
+        verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?,
+        beforeRollback: (() -> Unit)?, onCommitted: ((Entry) -> Unit)?,
+    ) = publisher(staged).replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, beforeRollback, onCommitted)
     override fun rename(location: Location, newName: String): Location {
         validateName(newName)
         val target = child(parent(location)!!, newName)

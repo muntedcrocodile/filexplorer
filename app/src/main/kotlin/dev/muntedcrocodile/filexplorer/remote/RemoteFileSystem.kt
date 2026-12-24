@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.remote
 
 import dev.muntedcrocodile.filexplorer.fs.Capabilities
 import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
@@ -14,8 +15,22 @@ import dev.muntedcrocodile.filexplorer.fs.validateName
 import java.io.InputStream
 import java.io.OutputStream
 
+/** Collection isolation and rollback must stay on a WebDAV session. */
+internal interface WebDavCollections {
+    fun isWebDav(location: Location.Remote): Boolean
+    fun restoreCollection(original: Location.Remote, isolationName: String)
+}
+
 /** [FileSystem] for [Location.Remote]: SFTP, SMB 3 and WebDAV through a shared [SessionPool]. */
-class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
+class RemoteFileSystem(private val pool: SessionPool) : FileSystem, WebDavCollections {
+    internal companion object {
+        /** Every field stat reports for the empty stage, including SMB's file index and FILETIMEs. */
+        internal fun stageIdentity(path: String, expected: Entry) = RemoteStat(path, expected.name, expected.type,
+            expected.size, expected.modified, changed = expected.changed, mode = expected.mode, uid = expected.uid,
+            gid = expected.gid, links = expected.links, etag = expected.etag, inode = expected.inode,
+            smbWriteTime = expected.smbWriteTime, smbChangeTime = expected.smbChangeTime)
+    }
+
     override fun handles(location: Location) = location is Location.Remote
 
     private fun remote(location: Location): Location.Remote =
@@ -29,7 +44,8 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
         location = at(base, s.path), name = if (s.path == "/") base.name else s.name, type = s.type,
         size = s.size, modified = s.modified, mode = s.mode, links = s.links, uid = s.uid, gid = s.gid,
         linkTarget = s.linkTarget, targetType = s.targetType, accessed = s.accessed, changed = s.changed,
-        mimeType = s.mimeType, etag = s.etag, inode = s.fileIndex,
+        mimeType = s.mimeType, etag = s.etag, inode = s.inode,
+        smbWriteTime = s.smbWriteTime, smbChangeTime = s.smbChangeTime,
     )
 
     override fun list(dir: Location): Listing {
@@ -85,9 +101,7 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
 
     internal fun openStage(expected: Entry, beforeMutation: (ProtocolSession, Location.Remote) -> Unit): OutputStream {
         val r = remote(expected.location)
-        val identity = RemoteStat(path(r), expected.name, expected.type, expected.size, expected.modified,
-            changed = expected.changed, mode = expected.mode, uid = expected.uid, gid = expected.gid, links = expected.links,
-            etag = expected.etag)
+        val identity = stageIdentity(path(r), expected)
         return pool.output(r) {
             beforeMutation(it, parent(r) as Location.Remote)
             it.openStage(identity)
@@ -150,14 +164,21 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
         publisher(staged) { it.publish(staged, newName) }
 
     override fun publishNoReplace(staged: Location, newName: String, onCreated: (Entry) -> Unit) =
-        publisher(staged) { it.publish(staged, newName, onCreated) }
+        publisher(staged) { it.publish(staged, newName, onCreated = onCreated) }
+
+    override fun restoreBackupExclusive(backup: Entry, name: String) {
+        publisher(backup.location) { it.publish(backup.location, name, expected = backup) }
+    }
 
     override fun replaceRecoverably(
         staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
-        verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
+        verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?,
+        beforeRollback: (() -> Unit)?, onCommitted: ((Entry) -> Unit)?,
     ): Location {
         if (parent(expected.location) != parent(staged)) throw FsException(FsError.INVALID, "Replacement must be a sibling")
-        return publisher(staged) { it.replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, onCommitted) }
+        return publisher(staged) {
+            it.replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, beforeRollback, onCommitted)
+        }
     }
 
     override fun openAppend(location: Location): OutputStream {
@@ -182,6 +203,45 @@ class RemoteFileSystem(private val pool: SessionPool) : FileSystem {
     override fun delete(location: Location, isolationName: String?) {
         val r = remote(location)
         pool.use(r, retry = false) { it.delete(path(r), isolationName) }
+    }
+
+    override fun delete(location: Location, isolationName: String, expected: Entry) {
+        val r = remote(location)
+        if (expected.location != r || expected.type != EntryType.DIRECTORY)
+            throw FsException(FsError.INVALID, "Expected the observed collection")
+        withWebDav(r) { it.deleteObserved(path(r), expected, isolationName) }
+    }
+
+    override fun isWebDav(location: Location.Remote) = pool.connection(location.connectionId).protocol == Protocol.WEBDAV
+
+    private fun withWebDav(location: Location.Remote, block: (WebDavSession) -> Unit) =
+        pool.use(location, retry = false) { session ->
+            block(session as? WebDavSession ?: throw FsException(FsError.INVALID, "Expected a WebDAV collection"))
+        }
+
+    override fun restoreCollection(original: Location.Remote, isolationName: String) = withWebDav(original) {
+        val parent = parent(original) ?: throw FsException(FsError.INVALID, "Cannot restore the server root")
+        it.restoreBackup(path(child(parent, isolationName)), path(original), EntryType.DIRECTORY)
+    }
+
+    override fun deleteObserved(expected: Entry) {
+        val r = remote(expected.location)
+        pool.use(r, retry = false) { session ->
+            val path = path(r)
+            if (session is WebDavSession) {
+                session.deleteObserved(path, expected)
+            } else if (session is SmbSession) {
+                session.deleteObserved(path, expected)
+            } else {
+                val now = entry(r, session.stat(path))
+                if (now.copy(accessed = expected.accessed) != expected || expected.etag != null ||
+                    (expected.type == EntryType.FILE &&
+                        (expected.size == null || expected.modified == null))) {
+                    throw FsException(FsError.INVALID, "Cannot confirm the version of ${expected.name}")
+                }
+                session.delete(path)
+            }
+        }
     }
 
     override fun rename(location: Location, newName: String): Location {

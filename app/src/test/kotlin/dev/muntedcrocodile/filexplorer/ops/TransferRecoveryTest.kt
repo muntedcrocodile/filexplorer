@@ -4,8 +4,6 @@ package dev.muntedcrocodile.filexplorer.ops
 import dev.muntedcrocodile.filexplorer.archive.FakeJobContext
 import dev.muntedcrocodile.filexplorer.archive.TestEnv
 import dev.muntedcrocodile.filexplorer.archive.loc
-import dev.muntedcrocodile.filexplorer.archive.JavaIoFileSystem
-import dev.muntedcrocodile.filexplorer.fs.FileSystem
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
@@ -34,6 +32,8 @@ class TransferRecoveryTest {
     private val source = Files.createDirectory(root.resolve("source"))
     private val dest = Files.createDirectory(root.resolve("dest"))
 
+    init { FileSystems.register(TransferTestFs(root)) }
+
     @After fun cleanUp() { root.toFile().deleteRecursively() }
 
     private fun move(vararg names: String) = JSONObject()
@@ -42,7 +42,7 @@ class TransferRecoveryTest {
 
     private data class Snapshot(val state: JSONObject, val results: List<ItemResult> = emptyList())
 
-    private fun interruptAfter(spec: JSONObject, ctx: JobContext, checkpoints: Int, atResult: Boolean = false): Snapshot {
+    private fun interruptAfter(spec: JSONObject, ctx: JobContext, checkpoints: Int): Snapshot {
         lateinit var snapshot: Snapshot
         val interrupted = object : JobContext by ctx {
             var saves = 0
@@ -50,12 +50,9 @@ class TransferRecoveryTest {
                 snapshot = Snapshot(JSONObject(state.toString()), previousResults.toList())
                 if (++saves == checkpoints) throw CancellationException("Interrupted before source deletion")
             }
-            override fun result(item: ItemResult) {
-                ctx.result(item)
-                if (atResult) persist()
-            }
-            override fun saveState() {
-                if (!atResult) persist()
+            override fun commit(result: ItemResult, vararg paths: List<String>) {
+                ctx.commit(result)
+                persist()
             }
         }
         assertThrows(CancellationException::class.java) { runBlocking { TransferJob.run(spec, interrupted) } }
@@ -107,7 +104,7 @@ class TransferRecoveryTest {
             }
         }
         val saved = interruptAfter(spec, first, 2)
-        assertEquals("CHANGED", saved.state.getJSONObject("outcomes").getString("changed"))
+        assertEquals("CHANGED", saved.state.getJSONObject("outcomes").getString("2"))
 
         resume(spec, saved)
         assertEquals("payload", Files.readString(changed))
@@ -188,19 +185,18 @@ class TransferRecoveryTest {
         assertFalse(Files.exists(dest.resolve("Photos (1)/new")))
     }
 
-    @Test fun failureResultIsPersistedBeforeOutcome() {
+    @Test fun failureAndOutcomeCommitTogetherAndAreNeverReplayed() {
         Files.writeString(source.resolve("failed"), "blocked")
         Files.createDirectory(dest.resolve("failed"))
         val spec = move("failed")
-        val saved = interruptAfter(spec, FakeJobContext(), 1, atResult = true)
+        val saved = interruptAfter(spec, FakeJobContext(), 1)
         assertEquals(ItemOutcome.FAILED, saved.results.single().outcome)
-        assertFalse(saved.state.getJSONObject("outcomes").has("failed"))
+        assertEquals("FAILED", saved.state.getJSONObject("outcomes").getString("0"))
 
-        // The durable failure decides the item even though its outcome was never stored.
         Files.delete(dest.resolve("failed"))
         val results = resume(spec, saved)
-        assertEquals(listOf(ItemOutcome.FAILED), results.map { it.outcome })
-        assertEquals("blocked", Files.readString(source.resolve("failed")))
+        assertEquals(saved.results, results)
+        assertTrue(Files.exists(source.resolve("failed")))
         assertFalse(Files.exists(dest.resolve("failed")))
     }
 
@@ -208,8 +204,9 @@ class TransferRecoveryTest {
         Files.writeString(source.resolve("skipped"), "original")
         Files.writeString(dest.resolve("skipped"), "keep")
         val spec = move("skipped")
-        val first = FakeJobContext { _, _ -> ConflictDecision(ConflictChoice.SKIP) }
-        val saved = interruptAfter(spec, first, 1, atResult = true)
+        // Old workers could persist a result before writing the outcome.
+        val saved = Snapshot(JSONObject().put("outcomes", JSONObject()),
+            listOf(ItemResult("skipped", ItemOutcome.SKIPPED)))
         assertEquals(ItemOutcome.SKIPPED, saved.results.single().outcome)
         assertFalse(saved.state.getJSONObject("outcomes").has("skipped"))
 
@@ -222,7 +219,7 @@ class TransferRecoveryTest {
         Files.writeString(source.resolve("skipped"), "original")
         Files.writeString(dest.resolve("skipped"), "keep")
         val spec = move("skipped")
-        val saved = interruptAfter(spec, FakeJobContext { _, _ -> ConflictDecision(ConflictChoice.SKIP) }, 1, atResult = true)
+        val saved = Snapshot(JSONObject().put("outcomes", JSONObject()), listOf(ItemResult("skipped", ItemOutcome.SKIPPED)))
         assertFalse(saved.state.getJSONObject("outcomes").has("skipped"))
         Files.delete(dest.resolve("skipped"))
 
@@ -262,17 +259,19 @@ class TransferRecoveryTest {
         Files.createDirectories(dest.resolve("top/mid"))
         Files.writeString(dest.resolve("top/mid/a"), "copied")
         Files.writeString(dest.resolve("top/mid/b"), "existing")
-        PartialListing.install()
+        val partialFs = PartialListing(root)
+        FileSystems.register(partialFs)
         val saved = JSONObject().put("outcomes", JSONObject()
             .put("top", "DONE").put("top/mid", "DONE").put("top/mid/a", "DONE").put("top/mid/b", "SKIPPED"))
         val spec = JSONObject().put("sources", JSONArray(listOf(top.loc().toJson())))
             .put("dest", dest.loc().toJson()).put("move", true).put("verify", true)
-        PartialListing.listed.clear()
+        partialFs.listed.clear()
         resume(spec, Snapshot(saved, listOf(ItemResult("top/mid/b", ItemOutcome.SKIPPED))))
         // Only the planning walk lists each folder; the deletion pass never reaches them.
-        assertEquals(1, PartialListing.listed.count { it.endsWith("/partial-src/top") })
-        assertEquals(1, PartialListing.listed.count { it.endsWith("/partial-src/top/mid") })
-        assertFalse(Files.exists(mid.resolve("a")))
+        assertEquals(1, partialFs.listed.count { it.endsWith("/partial-src/top") })
+        assertEquals(1, partialFs.listed.count { it.endsWith("/partial-src/top/mid") })
+        // A legacy DONE without a source observation cannot authorise deletion.
+        assertEquals("copied", Files.readString(mid.resolve("a")))
         assertEquals("skipped", Files.readString(mid.resolve("b")))
     }
 
@@ -294,15 +293,19 @@ class TransferRecoveryTest {
         Files.writeString(folder.resolve("b"), "skip me")
         Files.createDirectory(dest.resolve("folder"))
         Files.writeString(dest.resolve("folder").resolve("b"), "existing")
-        PartialListing.install()
+        val partialFs = PartialListing(root)
+        FileSystems.register(partialFs)
         val spec = JSONObject().put("sources", JSONArray(listOf(folder.loc().toJson())))
             .put("dest", dest.loc().toJson()).put("move", true).put("verify", true)
         val ctx = FakeJobContext { _, name -> ConflictDecision(if (name == "b") ConflictChoice.SKIP else ConflictChoice.REPLACE) }
-        PartialListing.partial = false
+        partialFs.partial = false
         val armed = object : JobContext by ctx {
-            override fun result(item: ItemResult) { ctx.result(item); if (item.name == "folder/b") PartialListing.partial = true }
+            override fun commit(result: ItemResult, vararg paths: List<String>) {
+                ctx.commit(result)
+                if (result.name == "folder/b") partialFs.partial = true
+            }
         }
-        try { runBlocking { TransferJob.run(spec, armed) } } finally { PartialListing.partial = false }
+        try { runBlocking { TransferJob.run(spec, armed) } } finally { partialFs.partial = false }
         assertEquals("skip me", Files.readString(folder.resolve("b")))
         assertTrue(Files.isDirectory(folder))
     }
@@ -310,45 +313,52 @@ class TransferRecoveryTest {
     @Test fun incompleteEmptyListingNeverAuthorisesFolderDeletion() {
         val folder = Files.createDirectories(root.resolve("partial-src/folder"))
         Files.writeString(folder.resolve("a"), "copied")
-        PartialListing.install()
+        val partialFs = PartialListing(root)
+        FileSystems.register(partialFs)
         val spec = JSONObject().put("sources", JSONArray(listOf(folder.loc().toJson())))
             .put("dest", dest.loc().toJson()).put("move", true).put("verify", true)
         val ctx = FakeJobContext()
-        PartialListing.partial = false
+        partialFs.partial = false
         val armed = object : JobContext by ctx {
-            override fun result(item: ItemResult) {
-                ctx.result(item)
-                if (item.name == "folder/a") { Files.writeString(folder.resolve("late"), "new"); PartialListing.partial = true }
+            override fun commit(result: ItemResult, vararg paths: List<String>) {
+                ctx.commit(result)
+                if (result.name == "folder/a") { Files.writeString(folder.resolve("late"), "new"); partialFs.partial = true }
             }
         }
-        try { runBlocking { TransferJob.run(spec, armed) } } finally { PartialListing.partial = false }
+        try { runBlocking { TransferJob.run(spec, armed) } } finally { partialFs.partial = false }
         assertEquals("new", Files.readString(folder.resolve("late")))
         assertEquals("copied", Files.readString(dest.resolve("folder/a")))
         assertTrue(ctx.results.any { it.name == "folder" && it.outcome == ItemOutcome.FAILED })
     }
 
     /** A provider-like source whose listings can turn incomplete and whose folder delete is recursive (as SAF). */
-    private object PartialListing : FileSystem by JavaIoFileSystem {
-        @Volatile var partial = false
-        val listed: MutableList<String> = java.util.Collections.synchronizedList(ArrayList())
-        private var installed = false
-        fun install() { if (!installed) { installed = true; FileSystems.register(this) } }
-        override fun handles(location: Location) = location is Location.Local && location.path.contains("/partial-src")
+    private class PartialListing(root: java.nio.file.Path) : TransferTestFs(root) {
+        var partial = false
+        val listed = mutableListOf<String>()
         override fun list(dir: Location): Listing {
-            listed.add((dir as Location.Local).path.trimEnd('/'))
-            return if (partial) JavaIoFileSystem.list(dir).copy(entries = emptyList(), complete = false) else JavaIoFileSystem.list(dir)
+            listed.add((dir as Location.Local).path)
+            return if (partial) super.list(dir).copy(entries = emptyList(), complete = false) else super.list(dir)
         }
         override fun delete(location: Location) {
             val file = java.io.File((location as Location.Local).path)
-            if (file.isDirectory) file.deleteRecursively() else JavaIoFileSystem.delete(location)
+            if (file.isDirectory) file.deleteRecursively() else super.delete(location)
         }
     }
 
-    @Test fun directoryResultIsPersistedBeforeOutcome() {
+    @Test fun failureWithoutOutcomeStillDecidesLegacyItem() {
+        Files.writeString(source.resolve("failed"), "blocked")
+        val results = listOf(ItemResult("failed", ItemOutcome.FAILED))
+        val saved = Snapshot(JSONObject().put("outcomes", JSONObject()), results)
+        assertEquals(results, resume(move("failed"), saved))
+        assertEquals("blocked", Files.readString(source.resolve("failed")))
+        assertFalse(Files.exists(dest.resolve("failed")))
+    }
+
+    @Test fun directoryAndOutcomeCommitBeforeRemoval() {
         Files.createDirectory(source.resolve("Photos"))
-        val saved = interruptAfter(move("Photos"), FakeJobContext(), 1, atResult = true)
+        val saved = interruptAfter(move("Photos"), FakeJobContext(), 1)
         assertEquals(ItemResult("Photos", ItemOutcome.DONE), saved.results.single())
-        assertFalse(saved.state.getJSONObject("outcomes").has("Photos"))
+        assertEquals("DONE", saved.state.getJSONObject("outcomes").getString("0"))
         assertTrue(Files.isDirectory(source.resolve("Photos")))
     }
 }
