@@ -133,5 +133,6 @@ it.
 
 ## Questions
 
-TODO(owner): choose a contact for privacy questions. To report a security problem, see
-[SECURITY.md](SECURITY.md).
+Ask in a [public issue](https://github.com/muntedcrocodile/filexplorer/issues), without
+personal details. For a privacy problem that should not be public, or a security problem,
+use the private form in [SECURITY.md](SECURITY.md).
