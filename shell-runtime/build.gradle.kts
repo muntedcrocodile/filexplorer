@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Packages the source-built zsh (shell-runtime/tools/build_zsh.py) as an
 // installer-extracted native library plus its terminfo/notice assets.
 plugins { alias(libs.plugins.android.library) }

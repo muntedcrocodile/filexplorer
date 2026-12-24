@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Keep stack traces readable in bug reports.
 -keepattributes SourceFile,LineNumberTable,Signature,InnerClasses,EnclosingMethod,*Annotation*
 -renamesourcefileattribute SourceFile
@@ -38,6 +39,6 @@
 -dontwarn javax.annotation.**
 -dontwarn kotlin.reflect.jvm.internal.**
 
-# Code editor component (LGPL, kept unmodified and unobfuscated).
+# Code editor component (LGPL, one class replaced: see app/THIRD_PARTY.md). Kept unobfuscated.
 -keep class io.github.rosemoe.** { *; }
 -dontwarn io.github.rosemoe.**

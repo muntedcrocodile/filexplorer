@@ -7,9 +7,11 @@ https://github.com/termux/termux-app/tree/6e2689f55295fa444be8ac8592c527c2c5ef32
 - `src/main/java/com/termux/terminal`: emulator, screen/buffer/color/row, key
   encoder, Unicode width and output classes from `terminal-emulator/src/main/java`.
   These files are byte-identical at that revision except `TerminalSessionClient`,
-  reduced to an emulator-only interface with no-op diagnostics, and TerminalOutput,
+  reduced to an emulator-only interface with no-op diagnostics, TerminalEmulator,
+  which submits a framed paste in one write and exposes the normal buffer for
+  restart history, and TerminalOutput,
   which adds an original FileXplorer beforeWrite intent-registration hook before
-  response UTF8 encoding. Diagnostic text
+  response UTF8 encoding. Each modified file says so at the top. Diagnostic text
   may contain terminal content and is deliberately discarded.
 - `src/main/java/com/termux/view/TerminalRenderer.java`: byte-identical Canvas
   renderer from `terminal-view/src/main/java` at the same revision.

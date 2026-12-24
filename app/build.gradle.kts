@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+import com.android.build.api.artifact.ScopedArtifact
+import com.android.build.api.variant.ScopedArtifacts
+import dev.muntedcrocodile.filexplorer.buildlogic.StripSoraNumbers
+import dev.muntedcrocodile.filexplorer.buildlogic.VerifySoraNumbers
 import groovy.json.JsonSlurper
 import org.gradle.api.artifacts.component.ModuleComponentIdentifier
 import org.gradle.api.artifacts.component.ProjectComponentIdentifier
@@ -212,4 +217,32 @@ configurations.matching { it.name.contains("UnitTest") }.configureEach {
     resolutionStrategy.dependencySubstitution {
         substitute(module("com.squareup.okhttp3:okhttp")).using(module("com.squareup.okhttp3:okhttp-jvm:${libs.versions.okhttp.get()}"))
     }
+}
+
+// Sora Editor without its Numbers class. Ours is src/main/java/io/github/rosemoe/sora/util/Numbers.java.
+// Every compile and runtime class path asks for AARs that have been through StripSoraNumbers,
+// so unit tests, debug builds and R8 all see the same library.
+val soraNumbersStripped = Attribute.of("dev.muntedcrocodile.filexplorer.sora-numbers-stripped", Boolean::class.javaObjectType)
+dependencies {
+    attributesSchema { attribute(soraNumbersStripped) }
+    artifactTypes.maybeCreate("aar").attributes.attribute(soraNumbersStripped, false)
+    registerTransform(StripSoraNumbers::class) {
+        from.attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, "aar").attribute(soraNumbersStripped, false)
+        to.attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, "aar").attribute(soraNumbersStripped, true)
+        parameters { aarName.set("editor-${libs.versions.sora.editor.get()}.aar") }
+    }
+}
+configurations.matching { it.name.endsWith("CompileClasspath") || it.name.endsWith("RuntimeClasspath") }.configureEach {
+    attributes { attribute(soraNumbersStripped, true) }
+}
+androidComponents.onVariants { variant ->
+    val name = variant.name.replaceFirstChar { it.uppercase() }
+    val verifySoraNumbers = tasks.register<VerifySoraNumbers>("verify${name}SoraNumbers") {
+        group = "verification"
+        description = "Check that the ${variant.name} APK gets FileXplorer's Numbers class and not Sora Editor's."
+        report.set(layout.buildDirectory.file("reports/sora-numbers/${variant.name}.txt"))
+    }
+    variant.artifacts.forScope(ScopedArtifacts.Scope.ALL).use(verifySoraNumbers)
+        .toGet(ScopedArtifact.CLASSES, VerifySoraNumbers::getJars, VerifySoraNumbers::getDirectories)
+    tasks.matching { it.name == "assemble$name" }.configureEach { dependsOn(verifySoraNumbers) }
 }
