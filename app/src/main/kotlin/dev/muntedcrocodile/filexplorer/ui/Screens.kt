@@ -93,6 +93,7 @@ fun JobsScreen(modifier: Modifier = Modifier) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
     val s = Workspace.state.collectAsState().value.defaults
@@ -139,9 +140,16 @@ private fun JobRow(j: JobSnapshot, open: Boolean, toggle: () -> Unit) {
             stale.forEach { binding ->
                 RebindLocation(binding, freshPlan = true) { Workspace.openTab(it); AppState.page = Page.EXPLORE }
             }
-            if (!cancelling) Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (j.status == JobStatus.PAUSED) BarButton("Resume", enabled = stale.isEmpty()) { JobManager.resume(j.id) } else BarButton("Pause") { JobManager.pause(j.id) }
-                BarButton("Cancel", Fx.danger) { AppState.cancelJob(j.id) }
+            // Wraps only when an enlarged font leaves no room for three buttons side by side.
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                jobButtons(j, cancelling).forEach { button ->
+                    when (button) {
+                        JobButton.ANSWER -> BarButton(button.label) { answerConflict(j.id) }
+                        JobButton.RESUME -> BarButton(button.label, enabled = stale.isEmpty()) { JobManager.resume(j.id) }
+                        JobButton.PAUSE -> BarButton(button.label) { JobManager.pause(j.id) }
+                        JobButton.CANCEL -> BarButton(button.label, Fx.danger) { AppState.cancelJob(j.id) }
+                    }
+                }
             }
         } else {
             j.error?.let { Text(it, color = Fx.danger, fontSize = 10.sp) }
