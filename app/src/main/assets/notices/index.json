@@ -51,9 +51,10 @@
   },
   {
     "name": "Apache Commons Codec",
-    "summary": "Apache 2.0",
+    "summary": "Apache 2.0 • Intel CRC32C code (BSD)",
     "files": [
       "notices/commons-codec-NOTICE.txt",
+      "notices/commons-codec-CRC32C-NOTICE.txt",
       "terminal-notices/Apache-2.0.txt"
     ],
     "modules": [
@@ -105,9 +106,10 @@
   },
   {
     "name": "Bouncy Castle",
-    "summary": "MIT",
+    "summary": "MIT • Serpent code notice",
     "files": [
-      "notices/BouncyCastle-LICENSE.txt"
+      "notices/BouncyCastle-LICENSE.txt",
+      "notices/BouncyCastle-Serpent-NOTICE.txt"
     ],
     "modules": [
       "org.bouncycastle:bcpkix-jdk18on",

@@ -1,0 +1,7 @@
+Bouncy Castle's Serpent cipher (SerpentEngineBase.java) uses S-box functions
+based on the work of Dr Brian Gladman and Sam Simpson, 17th December 1998.
+
+Their notice says:
+
+  We hereby give permission for information in this file to be used freely
+  subject only to acknowledgement of its origin.

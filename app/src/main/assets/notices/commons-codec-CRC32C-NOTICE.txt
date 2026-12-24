@@ -1,0 +1,12 @@
+Apache Commons Codec's PureJavaCrc32C.java was copied from Apache Hadoop. Its
+header says:
+
+  Some portions of this file Copyright (c) 2004-2006 Intel Corporation
+  and licensed under the BSD license.
+
+Intel's own notice for its CRC32C code says:
+
+  Copyright (c) 2004-2006 Intel Corporation - All Rights Reserved
+
+  This software program is licensed subject to the BSD License, available at
+  http://www.opensource.org/licenses/bsd-license.html.
