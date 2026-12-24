@@ -74,8 +74,9 @@ A failed or inapplicable request returns NOT_CANCELLED.
 There is a crash window between tapping Cancel and the cancellation becoming
 durable. If the process dies in that window and leaves the previous active
 checkpoint intact, an otherwise auto-recoverable job replays on restart.
-A torn cancellation instead triggers the confirmation rule below. TD-9 tracks
-the Jobs UI acknowledgement under `td9-cancel-status-ui`.
+A torn cancellation instead triggers the confirmation rule below. The Jobs page
+shows “Cancelling…” until the request is acknowledged, and says so if the job
+was not cancelled.
 
 Recovery reads the fixed prefix and exactly the declared number of payload
 bytes, then verifies the LF at the expected position. It checks the checksum,
