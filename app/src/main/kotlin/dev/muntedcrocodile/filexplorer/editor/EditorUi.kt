@@ -36,6 +36,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.muntedcrocodile.filexplorer.ui.Fx
+import dev.muntedcrocodile.filexplorer.ui.PromptGuard
+import dev.muntedcrocodile.filexplorer.ui.ReadInFront
 import java.text.DateFormat
 import java.util.Date
 
@@ -68,34 +70,44 @@ internal fun Banner(text: String, color: Color = Fx.warn, action: String? = null
 
 @Composable
 internal fun MessageDialog(title: String, text: String, onDismiss: () -> Unit) {
+    // It can appear by itself, and may be the only place that names a kept copy.
+    val shown = remember(title, text) { Any() }
+    val answers = remember { PromptGuard<Any>() }
+    val dismiss: () -> Unit = { answers.answer(shown, onDismiss) }
     AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title) },
+        onDismissRequest = dismiss,
+        title = { ReadInFront(answers, shown); Text(title) },
         text = { Text(text) },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("OK") } },
+        confirmButton = { TextButton(onClick = dismiss) { Text("OK") } },
         containerColor = Fx.panel,
     )
 }
 
-/** [inWindow] runs inside the dialog's own window and shows nothing. */
+/**
+ * Ignores an answer until the user can have read the question. [question] must differ from the one
+ * asked just before in the same place.
+ */
 @Composable
 internal fun ChoiceDialog(
+    question: Any,
     title: String,
     text: String,
     choices: List<String>,
     onChoice: (Int) -> Unit,
     onDismiss: () -> Unit,
     destructive: Set<Int> = emptySet(),
-    inWindow: @Composable () -> Unit = {},
 ) {
+    // An equal question may be passed as another object, but the guard goes by identity.
+    val asked = remember(question) { Any() }
+    val answers = remember { PromptGuard<Any>() }
     AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { inWindow(); Text(title) },
+        onDismissRequest = { answers.answer(asked, onDismiss) },
+        title = { ReadInFront(answers, asked); Text(title) },
         text = { Text(text) },
         confirmButton = {
             Row(horizontalArrangement = Arrangement.End) {
                 choices.forEachIndexed { i, label ->
-                    TextButton(onClick = { onChoice(i) }) { Text(label, color = if (i in destructive) Fx.danger else Fx.focus) }
+                    TextButton(onClick = { answers.answer(asked) { onChoice(i) } }) { Text(label, color = if (i in destructive) Fx.danger else Fx.focus) }
                 }
             }
         },

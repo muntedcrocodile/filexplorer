@@ -193,11 +193,8 @@ private class EditSession(
     suspend fun choose(title: String, text: String, choices: List<String>, destructive: Set<Int> = emptySet()): Int {
         val answer = CompletableDeferred<Int>()
         // One question can follow another at once, with its buttons in the same place.
-        val guard = PromptGuard<Any>()
-        fun give(choice: Int) { guard.answer(answer) { answer.complete(choice) } }
         dialog = {
-            ChoiceDialog(title, text, choices, onChoice = { give(it) }, onDismiss = { give(-1) }, destructive = destructive,
-                inWindow = { ReadInFront(guard, answer) })
+            ChoiceDialog(answer, title, text, choices, onChoice = { answer.complete(it) }, onDismiss = { answer.complete(-1) }, destructive = destructive)
         }
         return try { answer.await() } finally { dialog = null }
     }

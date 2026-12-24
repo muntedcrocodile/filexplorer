@@ -95,7 +95,7 @@ private fun SecretDialog(prompt: RemotePrompt, title: String, body: String, labe
                 )
                 if (canSave) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = save, onCheckedChange = { save = it })
+                        Checkbox(checked = save, onCheckedChange = { if (answers.readable(prompt)) save = it })
                         Text("Remember on this device (encrypted)", style = MaterialTheme.typography.bodySmall)
                     }
                     if (!save) Text("Otherwise it is kept only until the app closes.", style = MaterialTheme.typography.bodySmall, color = Fx.muted)

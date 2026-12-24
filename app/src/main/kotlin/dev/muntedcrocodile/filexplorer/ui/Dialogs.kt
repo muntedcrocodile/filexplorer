@@ -232,6 +232,8 @@ private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
     var plan by remember(req) { mutableStateOf<org.json.JSONObject?>(null) }
     var paths by remember(req) { mutableStateOf(emptyList<String>()) }
     var error by remember(req) { mutableStateOf<String?>(null) }
+    // Details can put this question where its own Delete button was.
+    val answers = remember { PromptGuard<DialogRequest.Delete>() }
     LaunchedEffect(req) {
         try {
             val (confirmed, names) = fileIo {
@@ -246,7 +248,7 @@ private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
     }
     val dirs = req.items.count { it.isDirectory && it.type == EntryType.DIRECTORY }
     AlertDialog(onDismissRequest = close,
-        title = { Text("Permanently delete ${Operations.describe(req.items.map { it.location })}?", fontSize = 14.sp) },
+        title = { ReadInFront(answers, req); Text("Permanently delete ${Operations.describe(req.items.map { it.location })}?", fontSize = 14.sp) },
         text = {
             Column {
                 Text("This cannot be undone: there is no trash." +
@@ -262,8 +264,10 @@ private fun DeleteDialog(req: DialogRequest.Delete, close: () -> Unit) {
         confirmButton = {
             TextButton(enabled = plan != null, onClick = {
                 val confirmed = plan ?: return@TextButton
-                close(); AppState.clearSelection(req.tabId)
-                startFileJob("Delete") { Operations.delete(confirmed) }
+                answers.answer(req) {
+                    close(); AppState.clearSelection(req.tabId)
+                    startFileJob("Delete") { Operations.delete(confirmed) }
+                }
             }) { Text("Delete permanently", color = Fx.danger) }
         },
         dismissButton = { TextButton(close) { Text("Cancel") } })
