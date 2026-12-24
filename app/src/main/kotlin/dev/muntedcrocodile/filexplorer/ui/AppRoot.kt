@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.DrawerValue
@@ -32,19 +34,32 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
 import dev.muntedcrocodile.filexplorer.workspace.SaveStatus
+import dev.muntedcrocodile.filexplorer.workspace.Tab
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
 import kotlinx.coroutines.launch
 
@@ -52,6 +67,8 @@ import kotlinx.coroutines.launch
 fun AppRoot(onExit: () -> Unit) {
     val ws by Workspace.state.collectAsState()
     val drawer = rememberDrawerState(DrawerValue.Closed)
+    val leftPages = rememberSaveableStateHolder()
+    var bottomBarHeight by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
     val overlay = AppState.overlays.lastOrNull()
     val active = ws.activeTab
@@ -78,43 +95,61 @@ fun AppRoot(onExit: () -> Unit) {
     }
 
     Box(Modifier.fillMaxSize().background(Fx.bg).safeDrawingPadding()) {
-        if (overlay == null) ModalNavigationDrawer(drawerState = drawer, drawerContent = {
-            ModalDrawerSheet(drawerContainerColor = Fx.panel, modifier = Modifier.width(300.dp)) {
-                TabsDrawer(onDone = { scope.launch { drawer.close() } })
+        Column(Modifier.fillMaxSize()) {
+            // Warnings push the content down. Banner is translucent, so it gets a solid base.
+            Column(Modifier.fillMaxWidth().background(Fx.bg)) {
+                workspaceNotice?.let { Banner(it, "Dismiss", Workspace::dismissNotice) }
+                if (saveStatus == SaveStatus.FAILED) {
+                    Banner("Workspace changes could not be saved", "Retry", Workspace::retrySave)
+                }
             }
-        }) {
-            Column(Modifier.fillMaxSize()) {
-                Box(Modifier.weight(1f).fillMaxWidth()) {
-                    when (AppState.page) {
-                        Page.EXPLORE -> Workspace()
-                        Page.TERMINAL -> TerminalPage(active.id)
-                        Page.JOBS -> JobsScreen()
-                        Page.VIEW -> ViewScreen()
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                if (overlay == null) ModalNavigationDrawer(drawerState = drawer, drawerContent = {
+                    ModalDrawerSheet(drawerContainerColor = Fx.panel, modifier = Modifier.width(300.dp)) {
+                        TabsDrawer(onDone = { scope.launch { drawer.close() } })
+                    }
+                }) {
+                    Column(Modifier.fillMaxSize()) {
+                        val page = AppState.page
+                        // Explorer panes name themselves after their folder.
+                        val named = if (page == Page.EXPLORE) Modifier else Modifier.semantics { paneTitle = page.label }
+                        Box(Modifier.weight(1f).fillMaxWidth().then(named)) {
+                            when (page) {
+                                Page.EXPLORE -> Workspace()
+                                Page.TERMINAL -> TerminalPage(active.id)
+                                Page.JOBS -> JobsScreen()
+                                // Text typed there must outlive a visit to another page.
+                                Page.VIEW -> leftPages.SaveableStateProvider(page.name) { ViewScreen() }
+                            }
+                        }
+                        Box(Modifier.onSizeChanged { bottomBarHeight = it.height }) {
+                            BottomBar(onTabs = { scope.launch { drawer.open() } })
+                        }
                     }
                 }
-                BottomBar(onTabs = { scope.launch { drawer.open() } })
-            }
-        }
-        if (overlay != null) {
-            Box(Modifier.fillMaxSize().background(Fx.bg)) {
-                when (overlay) {
-                    is Overlay.Editor -> FeatureScreens.Editor(overlay.location, overlay.tabId) { AppState.pop() }
-                    is Overlay.Search -> SearchScreen(overlay) { AppState.pop() }
-                    is Overlay.Locations -> LocationsScreen(overlay.tabId, pickTree) { AppState.pop() }
-                    is Overlay.Connections -> FeatureScreens.Connections { AppState.pop() }
-                    is Overlay.Drafts -> FeatureScreens.Drafts { AppState.pop() }
-                    is Overlay.About -> AboutScreen { AppState.pop() }
+                if (overlay != null) {
+                    Box(Modifier.fillMaxSize().background(Fx.bg).semantics { paneTitle = overlayPaneTitle(overlay) }) {
+                        when (overlay) {
+                            is Overlay.Editor -> FeatureScreens.Editor(overlay.location, overlay.tabId) { AppState.pop() }
+                            is Overlay.Search -> SearchScreen(overlay) { AppState.pop() }
+                            is Overlay.Locations -> LocationsScreen(overlay.tabId, pickTree) { AppState.pop() }
+                            is Overlay.Connections -> FeatureScreens.Connections { AppState.pop() }
+                            is Overlay.Drafts -> FeatureScreens.Drafts { AppState.pop() }
+                            is Overlay.About -> AboutScreen { AppState.pop() }
+                        }
+                    }
                 }
             }
         }
-        workspaceNotice?.let { Banner(it, "OK", Workspace::dismissNotice) }
-        if (saveStatus == SaveStatus.FAILED) {
-            Banner("Workspace changes could not be saved", "Retry", Workspace::retrySave)
-        }
         DialogHost()
+        CloseTabHost()
         ConflictHost()
         FeatureScreens.GlobalHosts()
-        Box(Modifier.fillMaxSize().imePadding(), contentAlignment = Alignment.BottomCenter) { Box(Modifier.padding(bottom = 48.dp)) { ToastHost() } }
+        val lift = with(LocalDensity.current) {
+            messageLift(if (overlay == null) bottomBarHeight.toDp() else 0.dp,
+                selecting = overlay == null && AppState.page == Page.EXPLORE && selected != null, line = 24.sp.toDp(), fontScale = fontScale)
+        }
+        Box(Modifier.fillMaxSize().imePadding(), contentAlignment = Alignment.BottomCenter) { Box(Modifier.padding(bottom = lift)) { ToastHost() } }
     }
 }
 
@@ -125,29 +160,35 @@ private fun Workspace() {
     val active = ws.activeTab ?: return
     val second = ws.tab(ws.split)
     if (second == null) {
-        ExplorerPane(active.id, Modifier.fillMaxSize())
+        ExplorerPane(active.id, Modifier.fillMaxSize().semantics { paneTitle = folderPaneTitle(active.location) })
         return
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth > 600.dp
         val panes = listOf(active, second)
         if (wide) Row(Modifier.fillMaxSize()) {
-            panes.forEachIndexed { i, t -> PaneFrame(t.id, i == 0, Modifier.weight(1f).fillMaxHeight()) }
+            panes.forEachIndexed { i, t -> PaneFrame(t, i == 0, Modifier.weight(1f).fillMaxHeight()) }
         } else Column(Modifier.fillMaxSize()) {
-            panes.forEachIndexed { i, t -> PaneFrame(t.id, i == 0, Modifier.weight(1f).fillMaxWidth()) }
+            panes.forEachIndexed { i, t -> PaneFrame(t, i == 0, Modifier.weight(1f).fillMaxWidth()) }
         }
     }
 }
 
 @Composable
-private fun PaneFrame(tabId: String, isActive: Boolean, modifier: Modifier) {
+private fun PaneFrame(tab: Tab, isActive: Boolean, modifier: Modifier) {
+    val activate = if (isActive) Modifier.semantics(mergeDescendants = true) {}
+        else Modifier.clickable(onClickLabel = "Make this pane active", role = Role.Tab) { Workspace.activate(tab.id) }
     Column(modifier.border(if (isActive) 1.dp else 0.5.dp, if (isActive) Fx.accent else Fx.border)) {
-        Row(Modifier.fillMaxWidth().background(Fx.panel2).clickable(enabled = !isActive) { Workspace.activate(tabId) }.padding(horizontal = 8.dp, vertical = 1.dp),
+        Row(Modifier.fillMaxWidth().background(Fx.panel2).then(activate).semantics {
+            role = Role.Tab
+            selected = isActive
+            contentDescription = if (isActive) "Active pane" else "Other pane"
+        }.padding(horizontal = 8.dp, vertical = 1.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            Text(if (isActive) "● ACTIVE PANE" else "○ tap to make active", color = if (isActive) Fx.accent else Fx.muted, fontSize = 9.sp, modifier = Modifier.weight(1f))
-            if (!isActive) Text("close split", color = Fx.muted, fontSize = 9.sp, modifier = Modifier.clickable { Workspace.setSplit(null) }.padding(horizontal = 4.dp))
+            Text(if (isActive) "● Active pane" else "○ Tap to make active", color = if (isActive) Fx.accent else Fx.muted, fontSize = 9.sp, modifier = Modifier.weight(1f))
+            if (!isActive) Text("Close split", color = Fx.muted, fontSize = 9.sp, modifier = Modifier.clickable(role = Role.Button) { Workspace.setSplit(null) }.padding(horizontal = 4.dp))
         }
-        ExplorerPane(tabId, Modifier.weight(1f))
+        ExplorerPane(tab.id, Modifier.weight(1f).semantics { paneTitle = folderPaneTitle(tab.location) })
     }
 }
 
@@ -160,8 +201,8 @@ private fun BottomBar(onTabs: () -> Unit) {
     val tab = ws.activeTab
     val (shellDir, reason) = tab?.let { Integration.shellDirectory(it.location) } ?: (null to "No tab open")
     val terminalAvailable = shellDir != null || (tab != null && !unavailable(tab.location) && FeatureScreens.terminalAvailable(tab.location))
-    Row(Modifier.fillMaxWidth().background(Fx.panel).padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-        NavItem("☰", "Tabs (${ws.tabs.size})", false, true, Modifier.weight(1f), onClick = onTabs)
+    Row(Modifier.fillMaxWidth().background(Fx.panel).selectableGroup().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+        NavItem("☰", "Tabs (${ws.tabs.size})", null, true, Modifier.weight(1f), onClick = onTabs)
         NavItem("▤", "Explore", AppState.page == Page.EXPLORE, true, Modifier.weight(1f)) { AppState.page = Page.EXPLORE }
         NavItem(">_", "Terminal", AppState.page == Page.TERMINAL, terminalAvailable, Modifier.weight(1f),
             disabledReason = reason) { AppState.page = Page.TERMINAL }
@@ -171,23 +212,28 @@ private fun BottomBar(onTabs: () -> Unit) {
     }
 }
 
+/** [selected] is null for an item that opens something instead of being a page. */
 @Composable
-private fun NavItem(glyph: String, label: String, selected: Boolean, enabled: Boolean, modifier: Modifier,
+private fun NavItem(glyph: String, label: String, selected: Boolean?, enabled: Boolean, modifier: Modifier,
                     disabledReason: String? = null, highlight: Boolean = false, onClick: () -> Unit) {
     val color = when {
         !enabled -> Fx.border
         highlight -> Fx.warn
-        selected -> Fx.accent
+        selected == true -> Fx.accent
         else -> Fx.muted
     }
-    Column(modifier.clickable {
+    val press: () -> Unit = {
         if (enabled) onClick() else AppState.show("Terminal unavailable: ${disabledReason ?: "no shell for this location"}")
-    }.semantics {
-        contentDescription = label + if (!enabled) ", unavailable: ${disabledReason ?: ""}" else ""
+    }
+    val pressable = if (selected == null) Modifier.clickable(role = Role.Button, onClick = press)
+        else Modifier.selectable(selected = selected, role = Role.Tab, onClick = press)
+    Column(modifier.then(pressable).semantics {
+        contentDescription = navDescription(label, needsChoice = highlight, enabled, disabledReason)
         if (!enabled) disabled()
     }.padding(vertical = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Text(glyph, color = color, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-        Text(label, color = color, fontSize = 9.sp, textAlign = TextAlign.Center, maxLines = 1)
+        Text(label, color = color, fontSize = 9.sp, autoSize = navLabelAutoSize(LocalDensity.current.fontScale),
+            textAlign = TextAlign.Center, softWrap = false, maxLines = 1)
     }
 }
 
@@ -197,13 +243,13 @@ private fun TabsDrawer(onDone: () -> Unit) {
     val ws by Workspace.state.collectAsState()
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("Tabs", color = Fx.fg, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            Text("Tabs", color = Fx.fg, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f).semantics { heading() })
             BarButton("+ New tab") { Workspace.openTab(ws.activeTab?.location ?: Workspace.home); onDone() }
         }
         Row(Modifier.padding(horizontal = 10.dp)) {
             if (ws.split == null) BarButton("Split view") { Workspace.openSplit(); onDone() }
-            else BarButton("Single pane") { Workspace.setSplit(null); onDone() }
-            BarButton("Locations…") { ws.active?.let { AppState.push(Overlay.Locations(it)) }; onDone() }
+            else BarButton("Close split") { Workspace.setSplit(null); onDone() }
+            BarButton("Locations & access…") { ws.active?.let { AppState.push(Overlay.Locations(it)) }; onDone() }
         }
         Text("Tap to switch · hold to show beside the active tab", color = Fx.muted, fontSize = 9.sp, modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
         LazyColumn(Modifier.weight(1f)) {
@@ -211,19 +257,28 @@ private fun TabsDrawer(onDone: () -> Unit) {
                 val isActive = t.id == ws.active
                 val isSplit = t.id == ws.split
                 val term = FeatureScreens.terminalState(t.id)
+                val missing = unavailable(t.location)
                 Row(Modifier.fillMaxWidth().background(if (isActive) Fx.selection else Color.Transparent)
-                    .combinedClickable(onClick = { Workspace.activate(t.id); AppState.page = Page.EXPLORE; onDone() },
+                    .combinedClickable(role = Role.Tab, onLongClickLabel = if (isActive) null else "Show beside the active tab",
+                        onClick = { Workspace.activate(t.id); AppState.page = Page.EXPLORE; onDone() },
                         onLongClick = { if (!isActive) { Workspace.setSplit(t.id); onDone() } })
+                    .semantics {
+                        selected = isActive
+                        contentDescription = tabDescription(i + 1, t.location.name, t.location.display, missing, term)
+                        tabState(isActive, isSplit)?.let { stateDescription = it }
+                    }
                     .padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("${i + 1}. ${t.location.name}" + if (isActive) "  ●" else if (isSplit) "  ◐" else "",
                             color = if (isActive) Fx.accent else Fx.fg, fontSize = 12.sp, fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal)
                         Text(t.location.display, color = Fx.muted, fontSize = 9.sp, maxLines = 2)
-                        if (unavailable(t.location)) Text("Unavailable", color = Fx.warn, fontSize = 10.sp)
+                        if (missing) Text("Unavailable", color = Fx.warn, fontSize = 10.sp)
                         if (term != null) Text(term, color = Fx.muted, fontSize = 9.sp)
                     }
-                    Box(Modifier.size(32.dp).clickable { Workspace.closeTab(t.id) }.semantics { contentDescription = "Close tab ${t.location.name}" },
-                        contentAlignment = Alignment.Center) { Icon(Icons.Default.Close, null, tint = Fx.muted, modifier = Modifier.size(16.dp)) }
+                    Box(Modifier.size(32.dp).clickable(role = Role.Button) { CloseTab.request(t.id) }
+                        .semantics { contentDescription = "Close tab ${t.location.name}" }, contentAlignment = Alignment.Center) {
+                        Icon(Icons.Default.Close, null, tint = Fx.muted, modifier = Modifier.size(16.dp))
+                    }
                 }
             }
         }
