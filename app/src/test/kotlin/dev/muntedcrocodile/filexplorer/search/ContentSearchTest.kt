@@ -154,7 +154,7 @@ class ContentSearchTest {
             val from = maxOf(0, expected - 60)
             assertTrue(at, text.substring(from, minOf(text.length, from + 200)).trimStart().startsWith(hit!!))
         }
-        assertTrue("$hits hits, $misses misses", hits > 400 && misses > 100)
+        assertTrue("$hits hits, $misses misses", hits > 200 && misses > 200)
     }
 
     @Test fun literalWindowsEqualWholeLineSearch() {

@@ -60,11 +60,35 @@ class NameSearchTest {
         }
     }
 
+    /** RE2/J accepts these, but would match something else than java.util.regex did. */
+    @Test fun patternsWithAnotherMeaningInRe2jAreErrors() {
+        for (bad in listOf(
+            // Back-references that RE2/J reads as octal chars.
+            "^(.)\\10[.]txt$", "(a)\\11", "(\\d)\\100", "[\\12]",
+            // Set operations and nested sets, which it reads as literal chars and an early end.
+            "^[a-z&&[^aeiou]]+[.]txt$", "[a-z&&b]", "[^a&&b]", "[a[bc]]", "[\\w--[a]]", "[[]", "[[:a]",
+            "\\v", "[\\v]", "(?U)a", "(?i-U:a)", "a\\b{g}", "\\0101",
+        )) {
+            val e = assertThrows(bad, SearchPatternException::class.java) { Search.nameMatcher(query(bad, MatchMode.REGEX)) }
+            assertTrue(e.message, e.message!!.startsWith("Invalid pattern: "))
+        }
+        val reference = assertThrows(SearchPatternException::class.java) { Search.nameMatcher(query("(a)\\10", MatchMode.REGEX)) }
+        assertTrue(reference.message, reference.message!!.endsWith("(lookaround and backreferences aren't supported)"))
+        for ((good, name) in listOf("[[:alpha:]]+" to "x", "[^[:digit:]x]" to "a", "[(?x]" to "?", "[(?U]" to "U", "a&&b" to "a&&b", "[a&b]" to "&",
+            "\\[a[\\[]\\]" to "[a[]", "[]a]" to "]", "[^]a]" to "b", "\\Q[a[&&\\10]\\E" to "[a[&&\\10]", "\\Q[[" to "[[", "\\012" to "\n", "\\\\1" to "\\1",
+            "x\\b[.]" to "x.")) {
+            assertTrue(good, matches(good, name, MatchMode.REGEX))
+        }
+    }
+
     @Test fun globs() {
         assertTrue(matches("*.t?t", "notes.txt")); assertFalse(matches("*.t?t", "notes.txt.bak"))
         // Case, beyond ASCII and beyond simple pairs.
         assertTrue(matches("*Été*", "ÉTÉ.jpg")); assertFalse(matches("*Été*", "ÉTÉ.jpg", caseSensitive = true))
         assertTrue(matches("*istanbul*", "İSTANBUL")); assertTrue(matches("σ?", "ςx")); assertTrue(matches("в", "\u1c80"))
+        // ß has no single capital in Java, so it is not a case variant like the others.
+        assertTrue(matches("*STRAẞE*", "straße.txt")); assertTrue(matches("[ẞ]", "ß")); assertTrue(matches("ß", "ẞ"))
+        assertFalse(matches("ẞ", "ß", caseSensitive = true)); assertFalse(matches("[!ẞ]", "ß"))
         // * and ? stop at a line break in a name; a class does not.
         assertFalse(matches("*", "a\nb")); assertFalse(matches("a?b", "a\nb")); assertTrue(matches("a[!x]b", "a\nb"))
         assertFalse(matches("a", "a\n"))
@@ -73,15 +97,16 @@ class NameSearchTest {
         assertTrue(matches("{a}(b)\\", "{A}(B)\\"))
     }
 
-    /** The glob matcher this search had before RE2/J. */
+    /** The glob matcher this search had before RE2/J, except that it quotes whole code points. It quoted
+     * each half of a surrogate pair, so an emoji in a glob never matched. */
     private fun previousGlob(glob: String, caseSensitive: Boolean): java.util.regex.Pattern {
         val sb = StringBuilder("^")
         var i = 0
         while (i < glob.length) {
-            when (val c = glob[i]) {
-                '*' -> sb.append(".*")
-                '?' -> sb.append('.')
-                '[' -> {
+            when (val c = glob.codePointAt(i).let { String(Character.toChars(it)) }) {
+                "*" -> sb.append(".*")
+                "?" -> sb.append('.')
+                "[" -> {
                     val end = glob.indexOf(']', i + 1)
                     if (end > i + 1) {
                         var cls = glob.substring(i + 1, end)
@@ -90,7 +115,7 @@ class NameSearchTest {
                         i = end
                     } else sb.append("\\[")
                 }
-                else -> sb.append(java.util.regex.Pattern.quote(c.toString()))
+                else -> { sb.append(java.util.regex.Pattern.quote(c)); i += c.length - 1 }
             }
             i++
         }
@@ -101,7 +126,7 @@ class NameSearchTest {
     @Test fun globsMatchAsBefore() {
         val random = java.util.Random(20261225)
         fun pick(from: List<String>) = from[random.nextInt(from.size)]
-        val chars = listOf("a", "b", "c", "A", "B", "-", "!", "^", "&", "\\", "i", "I", "İ", "ı", "s", "ſ", "k", "\u212a", "é", "É", "ß",
+        val chars = listOf("a", "b", "c", "A", "B", "-", "!", "^", "&", "\\", "i", "I", "İ", "ı", "s", "ſ", "k", "\u212a", "é", "É", "ß", "ẞ",
             "σ", "ς", "Σ", "в", "В", "\u1c80", ".", "{", "}", "]", ":", "\n", "\r", "\u0085", "\u2028", "🚀", "𐐀", "𐐨")
         val inClass = chars + listOf("&&", "&&", "-", "-", "a-c", "A-Z", "à-ü", "а-я")
         var valid = 0
@@ -127,6 +152,8 @@ class NameSearchTest {
             valid++
             val names = chars + List(40) { (0..random.nextInt(4)).joinToString("") { pick(chars) } }
             for (name in names) {
+                // Java matched ẞ with ß but not the other way round; both ways match now.
+                if (!sensitive && "ß" in glob && "ẞ" in name) continue
                 val expected = before.matcher(name).matches()
                 if (expected) matched++
                 assertEquals("$label on ${name.map { it.code.toString(16) }}", expected, now(name))
