@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package dev.muntedcrocodile.filexplorer.ui
 
+import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.jobs.ConflictQuestion
+import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
+import dev.muntedcrocodile.filexplorer.jobs.JobStatus
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -65,5 +71,33 @@ class DialogsTest {
     @Test fun namesAreCheckedAsTheyAreTyped() {
         for (name in listOf("", "a", ".hidden", "...", "résumé 1.txt")) assertNull(name, nameProblem(name))
         for (name in listOf(".", "..", "a/b", "/")) assertNotNull(name, nameProblem(name))
+    }
+
+    private fun waiting(id: String, existing: EntryType = EntryType.FILE, incoming: EntryType? = EntryType.FILE): JobSnapshot {
+        fun entry(dir: String, type: EntryType) = Entry(Location.Local("/$dir/$id"), id, type, targetType = EntryType.DIRECTORY)
+        val q = ConflictQuestion(entry("to", existing), id, incoming?.let { entry("from", it) }, CompletableDeferred())
+        return JobSnapshot(id, "transfer", "Copy $id", JobStatus.WAITING, question = q)
+    }
+
+    @Test fun deferringOneQuestionShowsTheNextAndNeverAnswersIt() {
+        val (a, b) = listOf(waiting("a"), waiting("b"))
+        val jobs = listOf(a, b)
+        assertSame(a.question, conflictToShow(jobs, emptySet()))
+        assertSame(b.question, conflictToShow(jobs, setOf(a.question!!)))
+        assertNull(conflictToShow(jobs, setOf(a.question!!, b.question!!)))
+        // Progress updates copy the snapshot. The question stays put off, and its job's next one shows.
+        assertNull(conflictToShow(listOf(a.copy(itemsDone = 3)), setOf(a.question!!)))
+        val next = waiting("a")
+        assertSame(next.question, conflictToShow(listOf(next), setOf(a.question!!)))
+        assertFalse(a.question!!.answer.isCompleted)
+    }
+
+    @Test fun onlyTwoRealDirectoriesMerge() {
+        fun merges(existing: EntryType, incoming: EntryType?) = mergesFolders(waiting("x", existing, incoming).question!!)
+        assertTrue(merges(EntryType.DIRECTORY, EntryType.DIRECTORY))
+        assertFalse(merges(EntryType.DIRECTORY, EntryType.FILE))
+        assertFalse(merges(EntryType.FILE, EntryType.DIRECTORY))
+        assertFalse(merges(EntryType.SYMLINK, EntryType.DIRECTORY))
+        assertFalse(merges(EntryType.DIRECTORY, null))
     }
 }

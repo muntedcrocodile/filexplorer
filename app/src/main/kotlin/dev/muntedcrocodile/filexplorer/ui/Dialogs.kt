@@ -7,6 +7,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -44,6 +46,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
@@ -53,7 +56,9 @@ import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
+import dev.muntedcrocodile.filexplorer.jobs.ConflictQuestion
 import dev.muntedcrocodile.filexplorer.jobs.JobManager
+import dev.muntedcrocodile.filexplorer.jobs.JobSnapshot
 import dev.muntedcrocodile.filexplorer.ops.Operations
 import dev.muntedcrocodile.filexplorer.workspace.Format
 import dev.muntedcrocodile.filexplorer.workspace.SizeFormat
@@ -186,6 +191,7 @@ fun DialogHost() {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
     val context = LocalContext.current
@@ -249,7 +255,7 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
                     }
                 }
                 Text("Actions", color = Fx.muted, fontSize = 10.sp, modifier = Modifier.padding(top = 8.dp, bottom = 2.dp))
-                androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     actions.forEach { (label, action) -> BarButton(label, onClick = action) }
                 }
             }
@@ -634,34 +640,69 @@ private fun BookmarkDialog(req: DialogRequest.Bookmark, close: () -> Unit) {
         dismissButton = { TextButton(close) { Text("Cancel") } })
 }
 
+/** Questions put off with "Decide later". Hiding one never answers it: its job keeps waiting. */
+private var deferred by mutableStateOf(emptySet<ConflictQuestion>())
+
+/** The question whose "Do this for all" is ticked. It never carries over to another question. */
+private var answerAll by mutableStateOf<ConflictQuestion?>(null)
+
+/** The first waiting question that was not put off. */
+internal fun conflictToShow(jobs: List<JobSnapshot>, deferred: Set<ConflictQuestion>): ConflictQuestion? =
+    jobs.firstNotNullOfOrNull { job -> job.question?.takeIf { it !in deferred } }
+
+/** Shows again the question of [jobId], or every question that was put off, one after the other. */
+internal fun answerConflict(jobId: String? = null) {
+    deferred = if (jobId == null) emptySet()
+        else deferred - setOfNotNull(JobManager.jobs.value.firstOrNull { it.id == jobId }?.question)
+}
+
+/** Replacing a directory with a directory merges them. A link to a directory never merges. */
+internal fun mergesFolders(q: ConflictQuestion) =
+    q.existing.type == EntryType.DIRECTORY && q.incoming?.type == EntryType.DIRECTORY
+
 /** Shows a pending job conflict question, if any. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ConflictHost() {
     val jobs by JobManager.jobs.collectAsState()
-    val q = jobs.firstNotNullOfOrNull { it.question } ?: return
-    var all by remember(q) { mutableStateOf(false) }
+    val q = conflictToShow(jobs, deferred) ?: return
+    val all = answerAll === q
+    val merge = mergesFolders(q)
     val s = Workspace.state.collectAsState().value.defaults
     fun describe(e: Entry?) = if (e == null) "unknown" else
         "${if (e.isDirectory) "folder" else Format.size(e.size, s.sizeFormat)} · modified ${Strftime.format(e.modified, s.timeFormat, s.utc)}"
-    AlertDialog(onDismissRequest = {},
+    fun answer(choice: ConflictChoice) { q.answer.complete(ConflictDecision(choice, all && choice != ConflictChoice.CANCEL)) }
+    val later = {
+        // Answered questions are dropped here, so the set holds only jobs that still wait.
+        deferred = deferred.intersect(jobs.mapNotNull { it.question }.toSet()) + q
+        AppState.show("The job is waiting. Tap Jobs to answer.")
+    }
+    AlertDialog(onDismissRequest = later, properties = DialogProperties(dismissOnClickOutside = false),
         title = { Text("\"${visibleName(q.incomingName)}\" already exists", fontSize = 14.sp) },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text("Existing: ${describe(q.existing)}", fontSize = 11.sp)
                 Text("Incoming: ${describe(q.incoming)}", fontSize = 11.sp)
                 Text(q.existing.location.display, fontSize = 10.sp, color = Fx.muted)
-                if (q.existing.isDirectory && q.incoming?.isDirectory == true) Text("Replace merges the folders.", fontSize = 10.sp, color = Fx.muted)
-                Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(all, { all = it }); Text("Do this for all conflicts in this job", fontSize = 11.sp) }
+                Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(all, { answerAll = if (it) q else null }); Text("Do this for all conflicts in this job", fontSize = 11.sp) }
+                if (merge && all) Text("Merge also replaces every file in this job that already exists.", fontSize = 11.sp, color = Fx.danger)
             }
         },
         confirmButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                TextButton({ q.answer.complete(ConflictDecision(ConflictChoice.REPLACE, all)) }) { Text("Replace", color = Fx.danger) }
-                TextButton({ q.answer.complete(ConflictDecision(ConflictChoice.KEEP_BOTH, all)) }) { Text("Keep both") }
-                TextButton({ q.answer.complete(ConflictDecision(ConflictChoice.SKIP, all)) }) { Text("Skip") }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(2.dp, Alignment.End)) {
+                TextButton({ answer(ConflictChoice.SKIP) }) { Text("Skip") }
+                TextButton({ answer(ConflictChoice.KEEP_BOTH) }) { Text("Keep both") }
+                TextButton({ answer(ConflictChoice.REPLACE) }) {
+                    Text(if (merge) "Merge" else "Replace", color = if (merge && !all) Fx.accent else Fx.danger)
+                }
             }
         },
-        dismissButton = { TextButton({ q.answer.complete(ConflictDecision(ConflictChoice.CANCEL)) }) { Text("Cancel job") } })
+        dismissButton = {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(2.dp, Alignment.End)) {
+                TextButton({ answer(ConflictChoice.CANCEL) }) { Text("Cancel job") }
+                TextButton(later) { Text("Decide later") }
+            }
+        })
 }
 
 @Composable
