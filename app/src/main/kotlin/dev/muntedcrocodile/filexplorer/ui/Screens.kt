@@ -286,6 +286,20 @@ fun ViewScreen(modifier: Modifier = Modifier) {
                 ". Copies are protected from clearing for one hour from launch.", fontSize = 11.sp, modifier = Modifier.weight(1f))
             BarButton("Clear", enabled = cacheBytes != null) { scope.launch { refreshCache(true) } }
         }
+        var archiveBytes by remember { mutableStateOf<Long?>(null) }
+        suspend fun refreshArchives(clear: Boolean) {
+            archiveBytes = null
+            archiveBytes = withContext(Dispatchers.IO) {
+                if (clear) dev.muntedcrocodile.filexplorer.archive.ArchiveStaging.clear()
+                dev.muntedcrocodile.filexplorer.archive.ArchiveStaging.usedBytes()
+            }
+        }
+        LaunchedEffect(Unit) { refreshArchives(false) }
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
+            Text("Archive copies for browsing and extraction: " + (archiveBytes?.let { Format.size(it, current.sizeFormat) } ?: "Checking…") +
+                ". Copies in use are removed once they are closed.", fontSize = 11.sp, modifier = Modifier.weight(1f))
+            BarButton("Clear", enabled = archiveBytes != null) { scope.launch { refreshArchives(true) } }
+        }
         SectionTitle("About")
         BarButton("About & licences") { AppState.push(Overlay.About) }
         Spacer(Modifier.padding(20.dp))
