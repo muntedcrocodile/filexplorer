@@ -49,7 +49,7 @@ Its values are fixed, not user settings. ADR-0020 records the thumbnail cache an
 
 - A path-bar icon immediately after Search switches the current tab between list and grid.
 - The grid has 4 columns with 2 dp gaps and square tiles. Photos and video frames crop to fill; folders show the folder glyph.
-- Names sit below the tile in up to 2 lines at 10 sp, middle-truncated with the extension kept, followed by size · date. Symlinks keep the list's warning colour and show their target.
+- Names sit below the tile in up to 2 lines at 10 sp, middle-truncated with the extension kept, followed by size · date for files and the date alone for folders. Symlinks keep the list's warning colour and show their target instead.
 - Hold starts selection, then taps toggle; hold-and-drag extends the selection with edge autoscroll. Checkboxes show only while selecting. The bottom selection bar, a ⋮ details button on each tile and a full-width `..` work as in the list. TalkBack actions cover select, open and details without dragging.
 - List rows show a small thumbnail in place of the type glyph.
 - Thumbnails come from local images, video frames, PDF first pages, APK icons, text heads and audio art; document providers' own thumbnails with a local fallback; and remote images, video and PDFs up to 25 MB (always on, every read capped at 25 MB; the implementation uses 25 MiB, 26,214,400 bytes). Archive members show icons.
