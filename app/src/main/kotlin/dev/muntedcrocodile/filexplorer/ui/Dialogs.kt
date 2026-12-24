@@ -34,11 +34,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -558,9 +556,7 @@ fun ConflictHost() {
     AlertDialog(onDismissRequest = {},
         title = { Text("\"${visibleName(q.incomingName)}\" already exists", fontSize = 14.sp) },
         text = {
-            // This dialog's own window, not the activity's. A prompt or another app in front takes its focus.
-            val inFront = LocalWindowInfo.current.isWindowFocused
-            LaunchedEffect(q, inFront) { if (inFront) answers.show(q, { withFrameNanos { } }) else answers.covered() }
+            ReadInFront(answers, q)
             Column {
                 Text("Existing: ${describe(q.existing)}", fontSize = 11.sp)
                 Text("Incoming: ${describe(q.incoming)}", fontSize = 11.sp)
