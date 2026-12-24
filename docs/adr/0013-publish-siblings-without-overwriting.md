@@ -211,17 +211,27 @@ just before, because a renamed document can keep its ID. Otherwise the original
 goes back. Both files are kept, and the message names the other one.
 
 Two rules limit these lookups when many files share a name. The worker skips a
-source whose folder can't be the destination folder, because the folders have
-different identities or the folder names below the selected folder differ. Once
-a lookup shows that two folders are separate, it isn't repeated for them.
+source whose folder can't be the destination folder, because the names of the
+folders or of their parents differ, up to and including the selected folder, or
+because the two local folders have different identities now. The top of a
+connection or document tree is not compared, since its name need not be the
+folder's own. Once a lookup shows that two folders are separate, it isn't
+repeated for them.
 
 These cases remain open:
 
 - A server or provider gives an old answer, and also reports another size or
   time for the same file. The old answer then counts for the whole folder.
+- An old answer has the same size and time, and the old contents are the same
+  as the new copy. The contents check then passes, although the file is newer.
 - A second route reports a different name for the same file.
-- A server shows one folder under two names inside the selected folder, and the
-  file was edited after planning or its size or time differs between routes.
+- A source on a server or behind a document provider is renamed after planning
+  to the name of the file being replaced. Only a document ID can still show it.
+- The selected folder, or a folder below it, is really the destination folder
+  or one of its parents, but has another name there. Examples are a link that
+  the server follows, a bind mount and a provider that shows its own folder
+  names. The file is missed if it was also edited after planning, or if its
+  size or time differs between routes.
 
 A move without Replace still removes a source on any backend. It publishes to
 a name that was free when the worker looked. SFTP relies on the server to

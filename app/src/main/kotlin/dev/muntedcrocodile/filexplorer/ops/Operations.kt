@@ -1269,8 +1269,12 @@ private class TransferRun(
         it !== item && it !in missing && outcomes.optString(it.key) != Outcome.DONE.name
     }
 
-    private val foldedNames = HashMap<Item, String>()
-    private fun Item.foldedName() = foldedNames.getOrPut(this) { ArchivePaths.folded(source.name) }
+    private val folderNames = HashMap<Item, String>()
+
+    /** Null for the top of a connection or document tree, whose name need not be the folder's own. */
+    private fun Item.folderName(): String? = folderNames.getOrPut(this) {
+        if (parent == null && fs.parent(source.location) == null) "" else ArchivePaths.folded(source.name)
+    }.ifEmpty { null }
 
     /**
      * Pairs of a source folder and a destination folder that are not the same folder. Two files
@@ -1293,20 +1297,22 @@ private class TransferRun(
      * job with thousands of files named index.html from looking up every one for each Replace.
      */
     private fun inAnotherFolder(other: Item, item: Item, folder: Entry): Boolean {
-        val source = other.parent?.source
-        if (source?.device != null && source.inode != null && source.device == folder.device && folder.inode != null)
-            return source.inode != folder.inode
         if (other.folder()?.let { it to folder.location in separateFolders } == true) return true
         // Both trees hold real folders, not links. If two of them are one folder, they have the
-        // same name and so do their parents. The selected folder may have been reached by a link.
+        // same name and so do their parents. ADR-0013 lists where a server breaks this rule.
         var from = other.parent
         var to = item.parent
-        while (from?.parent != null && to != null) {
-            if (from.foldedName() != ArchivePaths.folded(directories.getValue(to).name)) return true
+        while (from != null && to != null) {
+            val name = from.folderName() ?: break
+            if (name != ArchivePaths.folded(directories.getValue(to).name)) return true
             from = from.parent
             to = to.parent
         }
-        return false
+        // Another app may have replaced the source folder since the plan, so look at it now.
+        val source = other.parent?.source?.location as? Location.Local ?: return false
+        val now = orMissing { other.fs.stat(source) } ?: return false
+        return now.type == EntryType.DIRECTORY && now.inode != null && folder.inode != null &&
+            now.device != null && now.device == folder.device && now.inode != folder.inode
     }
 
     /** Without a local identity, equal type, size and time are reason enough to suspect one file. */
