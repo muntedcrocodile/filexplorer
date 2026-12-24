@@ -2,7 +2,8 @@
 
 Status: accepted.
 
-Specified in the [v1 specification](../specifications/filexplorer-v1.md#implementation-decisions).
+Specified under Grid view, Thumbnails, Remote thumbnail sessions and Thumbnail caches in
+the [v1 specification](../specifications/filexplorer-v1.md#implementation-decisions).
 
 The grid view and list rows show content thumbnails for local,
 document-provider and remote files. Thumbnails reveal file contents, can be

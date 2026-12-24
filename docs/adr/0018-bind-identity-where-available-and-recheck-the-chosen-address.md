@@ -16,8 +16,9 @@ implementation unusable in the device test described in ADR-0012. Connecting to
 SFTP, SMB and WebDAV servers was not tested then.
 
 The guiding principle is that backends do the safest thing they can. ADR-0012 was
-accepted on 2026-12-21, and the specification adopted its address semantics the
-same day, as set out below.
+accepted on 2026-12-21. On the strength of that, it was then decided separately, on
+the same day, that the specification adopts ADR-0012's address semantics as set
+out below.
 
 ## Decision
 

@@ -101,7 +101,7 @@ Unsaved editor text kept in the app's private storage, separate from the file be
 _Avoid_: Saved copy, backup
 
 **Permanent deletion consent**:
-Explicit confirmation to delete an exact selection permanently, including any explicitly enumerated descendants. Identity-bound consent excludes replacement objects; observed-path consent accepts that a current occupant may differ from the earlier observation.
+Explicit confirmation to delete an exact selection permanently, including any explicitly enumerated descendants. Identity-bound consent excludes replacement objects.
 _Avoid_: Blanket recursive permission, trash operation
 
 **View settings**:
