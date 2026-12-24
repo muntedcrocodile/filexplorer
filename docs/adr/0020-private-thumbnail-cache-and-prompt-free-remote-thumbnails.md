@@ -51,7 +51,8 @@ can carry a gain map, a second image), and an adaptive icon is accepted only
 as the root of the icon's own file. Vector drawables are outside the pixel
 budget: each may cache a bitmap of its bounds, up to 2048 × 2048 (16 MiB), and
 a hostile icon can enlarge those bounds. An icon may therefore hold at most 4
-vectors, so they add up to 64 MiB at worst.
+vectors, so they add up to 64 MiB at worst. Elements that name a drawable class
+are refused, because they could hide a vector from that count.
 
 ## Remote thumbnails
 
@@ -91,10 +92,12 @@ vectors, so they add up to 64 MiB at worst.
   stored credentials or endpoint fingerprint change (as captured when that
   sign-in started). There is no timer and Refresh does not retry. At most one
   thumbnail sign-in per connection is in flight at a time, and at most 2
-  app-wide. A sign-in that has sent the secret finishes even if its tile is
-  cancelled, so its outcome is recorded. A WebDAV server with an anonymous
+  app-wide. A sign-in of its own that has sent the secret finishes even if its
+  tile is cancelled, so its outcome is recorded. A WebDAV server with an anonymous
   base folder first asks for the password on a deeper path, so until it has
-  accepted the password each sign-in also looks up the tile's own path.
+  accepted the password each sign-in also looks up the tile's own path. If the
+  server closed the idle session before that lookup, and no password went out,
+  the sign-in reconnects once.
   Refusals are kept in memory, so a
   new app process may make one new attempt per connection. One SSH sign-in
   can cost the server two failed logins (password and keyboard-interactive). A
@@ -109,6 +112,24 @@ vectors, so they add up to 64 MiB at worst.
   saved connections at start, so a wipe missed by a crash still happens.
   Thumbnail sessions close after 60 s idle. The cost is one extra login per
   browsed connection.
+- **Accepted limits of refusals.** The thumbnail code cannot always tell a wrong
+  password from a right one, and then prefers a false refusal to sending a wrong
+  password again:
+  - A 403 on the first path that asks for the password counts as a refusal, even
+    if the password is right and only that path is forbidden.
+  - A tile's own fetch may carry the password: when the server asks for it only
+    on downloads, or when the session was lost and the fetch signs in again. If
+    that tile is cancelled, or a job takes over, before the server answers, that
+    counts as a refusal too.
+
+  After a false refusal that connection shows type icons, while browsing keeps
+  working. Saving the connection again (the same password is enough) or
+  restarting the app brings thumbnails back.
+
+  The opposite case is a server that asks for a password and answers a wrong one
+  with 404 or 410. It gets that password once per tile. Such an answer normally
+  means the file is gone, and refusing after a few of them would block thumbnails
+  whenever a folder was moved on the server. No server is known to do this.
 
 ## Consequences
 

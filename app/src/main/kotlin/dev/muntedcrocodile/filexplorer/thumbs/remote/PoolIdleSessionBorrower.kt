@@ -79,10 +79,11 @@ interface ThumbSessions {
 
     /**
      * Blocking. Opens a session for [location] and leaves it idle for the next fetch. A server that
-     * did not ask for the password yet gets the chance to on [location]'s own path. [onOpen] runs
-     * once a session is open (or was already), so a later failure is about that path's lookup.
+     * did not ask for the password yet gets the chance to on [location]'s own path. [onOpen] gets
+     * true once a session is open (or was already), so a later failure is about that path's lookup,
+     * and false when that session turned out to be lost and another is being opened.
      */
-    fun signIn(location: Location.Remote, onOpen: () -> Unit = {}) {}
+    fun signIn(location: Location.Remote, onOpen: (Boolean) -> Unit = {}) {}
 
     /**
      * A saved secret went out for [connectionId] in this attempt (WebDAV: a request carried it;
@@ -142,13 +143,29 @@ class PoolThumbSessions(
     override fun needsSignIn(location: Location.Remote) =
         pool.current(location.connectionId) == null || credentials?.unproven(location.connectionId) == true
 
-    override fun signIn(location: Location.Remote, onOpen: () -> Unit) {
+    override fun signIn(location: Location.Remote, onOpen: (Boolean) -> Unit) {
         val id = location.connectionId
         // An idle session whose password was never accepted may hold one the user has since replaced.
         val key = credentialKey(location)
         if (key != null && signedInWith.put(id, key) != key) pool.invalidate(id)
+        val reused = pool.current(id) != null
+        try {
+            openAndProve(location, onOpen)
+        } catch (e: FsException) {
+            // The server may have closed the idle session: reconnect once. Never after the password
+            // went out, or a server that drops the connection on a wrong one would get it twice.
+            // An unreachable server is not asked again either.
+            if (!reused || e.error != FsError.DISCONNECTED || credentials?.signingIn(id) == true ||
+                PoolIdleSessionBorrower.beforeAuth(e)) throw e
+            onOpen(false)
+            openAndProve(location, onOpen)
+        }
+    }
+
+    private fun openAndProve(location: Location.Remote, onOpen: (Boolean) -> Unit) {
+        val id = location.connectionId
         pool.use(location, retry = false) { session ->
-            onOpen()
+            onOpen(true)
             // WebDAV sends the password only when a path asks for it. Let that happen here, where a
             // scrolled-away tile cannot cut it short, and not in the tile's own fetch.
             if (credentials?.unproven(id) == true) {
@@ -343,7 +360,7 @@ class PoolIdleSessionBorrower(
                         connectBounded(id) {
                             withRemoteCancellation {
                                 try {
-                                    sessions.signIn(target) { open = true }
+                                    sessions.signIn(target) { open = it }
                                 } catch (e: Exception) {
                                     currentCoroutineContext().ensureActive() // aborted by a deadline: report the timeout
                                     throw e

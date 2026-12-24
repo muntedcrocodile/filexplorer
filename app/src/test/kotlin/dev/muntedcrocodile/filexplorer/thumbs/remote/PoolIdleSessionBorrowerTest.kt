@@ -160,6 +160,8 @@ class PoolIdleSessionBorrowerTest {
         @Volatile var onPassword: () -> Unit = {}
         /** Runs when a request without the password has arrived for a path, before the answer. */
         @Volatile var onAnonymous: (String) -> Unit = {}
+        /** How many of the next requests find the connection closed and never arrive. */
+        val drops = AtomicInteger()
         /** Requests that carried a password, and those that carried a wrong one. */
         val passwords = AtomicInteger()
         val wrong = AtomicInteger()
@@ -189,6 +191,7 @@ class PoolIdleSessionBorrowerTest {
         }
 
         private fun answer(request: Request, c: Connection, path: String): Response {
+            if (drops.getAndUpdate { maxOf(0, it - 1) } > 0) throw IOException("connection closed")
             val given = request.header("Authorization")
             val right = given == Credentials.basic(c.username, password, Charsets.UTF_8)
             if (given != null) {
@@ -944,6 +947,37 @@ class PoolIdleSessionBorrowerTest {
         withTimeout(5000) { tile.join() }
         for (i in 1..5) assertEquals("pdf:100", withTimeout(5000) { f.fetch(davEntry("t$i.pdf"), 64) })
         assertEquals(3, opened.get())
+    }
+
+    @Test fun anIdleAnonymousSessionTheServerClosedIsReopenedOnce() = runBlocking {
+        signedInDav()
+        dav.protects = { false }
+        val f = fetcher(borrower())
+        assertEquals("pdf:100", f.fetch(davEntry("warm.pdf"), 64))
+        dav.drops.set(1)
+        assertEquals("pdf:100", withTimeout(5000) { f.fetch(davEntry("a.pdf"), 64) })
+        assertEquals(2, opened.get())
+        // The new connection fails too: no session could be opened, so the connection backs off.
+        dav.drops.set(2)
+        try { f.fetch(davEntry("b.pdf"), 64); fail() } catch (e: FsException) { assertEquals(FsError.DISCONNECTED, e.error) }
+        try { f.fetch(davEntry("c.pdf"), 64); fail() } catch (e: FsException) { assertEquals(FsError.DISCONNECTED, e.error) }
+        assertEquals(3, opened.get())
+        backoffEnds()
+        assertEquals("pdf:100", withTimeout(5000) { f.fetch(davEntry("d.pdf"), 64) })
+        assertEquals(4, opened.get())
+        assertEquals(0, dav.passwords.get())
+    }
+
+    @Test fun aWrongPasswordThatDropsAnIdleAnonymousSessionIsSentOnce() = runBlocking {
+        signedInDav("stale")
+        dav.protects = { "locked" in it }
+        dav.toWrong = null
+        val f = fetcher(borrower())
+        assertEquals("pdf:100", f.fetch(davEntry("warm.pdf"), 64))
+        try { f.fetch(davEntry("locked.pdf"), 64); fail() } catch (e: FsException) { assertEquals(FsError.DISCONNECTED, e.error) }
+        for (i in 1..5) assertNull(withTimeout(5000) { f.fetch(davEntry("locked$i.pdf"), 64) })
+        assertEquals(1, dav.wrong.get())
+        assertEquals(1, opened.get())
     }
 
     @Test fun anInvalidDuringSignInIsNotARefusal() = runBlocking {
