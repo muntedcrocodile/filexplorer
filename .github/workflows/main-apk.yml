@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 name: Main signed Android APK
 
 on:
@@ -20,7 +21,26 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    # Lets a pull request that changes only documentation skip the three jobs below.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.decide.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # A pull request is checked out as a test merge; its first parent is the base.
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Look for changes outside documentation
+        id: decide
+        run: python3 tools/ci/docs_only.py
+
   build:
+    needs: changes
+    # Skip only on a definite answer: if the changes job fails, run.
+    if: ${{ !cancelled() && !(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -78,6 +98,9 @@ jobs:
         run: echo '::error::Check the verification details above. For intentional changes run ./gradlew --refresh-dependencies --write-verification-metadata sha256 help and the affected tasks, verify new hashes and commit gradle/verification-metadata.xml. See docs/development.md.'
 
   integration:
+    needs: changes
+    # Skip only on a definite answer: if the changes job fails, run.
+    if: ${{ !cancelled() && !(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -122,6 +145,9 @@ jobs:
         run: echo '::error::Check the verification details above. For intentional changes run ./gradlew --refresh-dependencies --write-verification-metadata sha256 help and the affected tasks, verify new hashes and commit gradle/verification-metadata.xml. See docs/development.md.'
 
   smoke:
+    needs: changes
+    # Skip only on a definite answer: if the changes job fails, run.
+    if: ${{ !cancelled() && !(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     steps:
@@ -213,8 +239,10 @@ jobs:
     needs: [build, integration, smoke]
     # Releases are held until the repository is public; see docs/development.md.
     # A manual run on main with draft_test_build uploads a draft test release instead.
+    # Never publish unless all three checks ran and passed; a skipped check does not count.
     if: >-
-      github.ref == 'refs/heads/main' && (
+      needs.build.result == 'success' && needs.integration.result == 'success' &&
+      needs.smoke.result == 'success' && github.ref == 'refs/heads/main' && (
         (github.event_name == 'push' && vars.PUBLISH_RELEASES == 'true') ||
         (github.event_name == 'workflow_dispatch' && inputs.draft_test_build))
     runs-on: ubuntu-24.04
