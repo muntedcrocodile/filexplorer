@@ -47,9 +47,10 @@ sealed interface DialogRequest {
     data class Compress(val items: List<Entry>, val dir: Location, val tabId: String) : DialogRequest
     data class Extract(val archive: Location, val dir: Location, val members: List<String>? = null, val tabId: String? = null) : DialogRequest
     data class ArchiveCopy(val request: dev.muntedcrocodile.filexplorer.archive.ArchiveStaging.Request, val tabId: String, val target: Location, val ticket: dev.muntedcrocodile.filexplorer.workspace.WorkspaceStore.Ticket) : DialogRequest
-    /** [retry] repeats the member read that needed the password; null refreshes the tab's listing. */
+    /** [retry] repeats the member read that needed the password under [ticket]; null refreshes the tab's listing. */
     data class ArchivePassword(
-        val container: Location, val wrong: Boolean, val tabId: String, val retry: (() -> Unit)? = null,
+        val container: Location, val wrong: Boolean, val tabId: String,
+        val ticket: dev.muntedcrocodile.filexplorer.workspace.WorkspaceStore.Ticket? = null, val retry: (() -> Unit)? = null,
     ) : DialogRequest
     data class Message(val title: String, val text: String) : DialogRequest
 }

@@ -8,9 +8,45 @@ import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.Location
 import dev.muntedcrocodile.filexplorer.remote.withRemoteCancellation
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
+import dev.muntedcrocodile.filexplorer.workspace.WorkspaceStore
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.launch
+
+// Encrypted members, and links or nested archives that may lead to one, can need a password
+// the tab does not hold (none yet, or it expired). Plain members open without the extra read.
+internal fun mayNeedPassword(entry: Entry): Boolean {
+    val location = entry.location as? Location.Archive ?: return false
+    return "encrypted" in entry.synthetic || "hardlink" in entry.synthetic || entry.linkTarget != null ||
+        location.container is Location.Archive
+}
+
+/** What a member read may do once its pre-read returns. */
+internal sealed interface PasswordGate {
+    data object Run : PasswordGate
+    /** The tab navigated or closed during the read: nothing opens and nothing is asked. */
+    data object Stale : PasswordGate
+    class Ask(val needed: dev.muntedcrocodile.filexplorer.archive.PasswordNeeded) : PasswordGate
+}
+
+/** Pre-reads the [entries] that may need a password with [read], then re-checks [ticket]. */
+internal suspend fun passwordGate(
+    store: WorkspaceStore, ticket: WorkspaceStore.Ticket, entries: List<Entry>, read: suspend (Entry) -> Throwable?,
+): PasswordGate {
+    var needed: dev.muntedcrocodile.filexplorer.archive.PasswordNeeded? = null
+    for (entry in entries) {
+        if (!mayNeedPassword(entry)) continue
+        needed = read(entry)?.let { dev.muntedcrocodile.filexplorer.archive.ArchiveErrors.passwordNeeded(it) } ?: continue
+        break
+    }
+    if (!store.current(ticket)) return PasswordGate.Stale
+    return needed?.let { PasswordGate.Ask(it) } ?: PasswordGate.Run
+}
+
+/** The password prompt stores a password only for a tab that exists and, for a member read,
+ * is still on the navigation the read began in. */
+internal fun mayStorePassword(store: WorkspaceStore, req: DialogRequest.ArchivePassword): Boolean =
+    req.ticket?.let { store.current(it) } ?: (store.state.value.tab(req.tabId) != null)
 
 internal suspend fun <T> fileIo(block: suspend () -> T): T =
     kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { withRemoteCancellation(block) }
@@ -39,40 +75,34 @@ object Integration {
 
     /** Opens [entry] in the editor, first asking for an archive password its content needs. */
     fun edit(tabId: String, entry: Entry) {
-        if (!mayNeedPassword(entry)) { AppState.push(Overlay.Editor(entry.location, tabId)); return }
-        val ticket = Workspace.ticket(tabId) ?: return
-        scope.launch {
-            if (askedForPassword(tabId, listOf(entry)) { edit(tabId, entry) }) return@launch
-            if (Workspace.current(ticket)) AppState.push(Overlay.Editor(entry.location, tabId))
-        }
-    }
-
-    // Encrypted members, and links or nested archives that may lead to one, can need a password
-    // the tab does not hold (none yet, or it expired). Plain members open without the extra read.
-    private fun mayNeedPassword(entry: Entry): Boolean {
-        val location = entry.location as? Location.Archive ?: return false
-        return "encrypted" in entry.synthetic || "hardlink" in entry.synthetic || entry.linkTarget != null ||
-            location.container is Location.Archive
+        val open: suspend () -> Unit = { AppState.push(Overlay.Editor(entry.location, tabId)) }
+        if (mayNeedPassword(entry)) withPassword(tabId, listOf(entry), Workspace.ticket(tabId), open)
+        else AppState.push(Overlay.Editor(entry.location, tabId))
     }
 
     /**
-     * Reads the start of each archive member in [entries] in the tab's scope. When one needs a
-     * password, shows the password prompt and returns true; submitting it runs [retry] (which
-     * reads again and reports a wrong password), and Cancel leaves everything as it was.
+     * Runs [action] once [entries] can be read in the tab's scope. When one needs a password the
+     * prompt opens instead; submitting retries under the same [ticket] (a wrong password asks
+     * again), and Cancel leaves everything as it was. A tab that navigated or closed gets nothing.
      */
-    private suspend fun askedForPassword(tabId: String, entries: List<Entry>, retry: () -> Unit): Boolean {
-        for (entry in entries) {
-            if (!mayNeedPassword(entry)) continue
-            val failure = inTab(tabId) {
-                fileIo { runCatching { FileSystems.of(entry.location).openInput(entry.location, 0).use { it.read() } } }
-            }.exceptionOrNull() ?: continue
-            val needed = dev.muntedcrocodile.filexplorer.archive.ArchiveErrors.passwordNeeded(failure) ?: continue
-            if (AppState.dialog == null) {
-                AppState.dialog = DialogRequest.ArchivePassword(needed.container, needed.wrongPassword, tabId, retry)
-            } else AppState.show("${needed.container.name} needs its password")
-            return true
+    private fun withPassword(tabId: String, entries: List<Entry>, ticket: WorkspaceStore.Ticket?, action: suspend () -> Unit) {
+        if (ticket == null) return
+        scope.launch {
+            val gate = passwordGate(Workspace, ticket, entries) { entry ->
+                inTab(tabId) {
+                    fileIo { runCatching { FileSystems.of(entry.location).openInput(entry.location, 0).use { it.read() } }.exceptionOrNull() }
+                }
+            }
+            when (gate) {
+                PasswordGate.Stale -> {}
+                PasswordGate.Run -> action()
+                is PasswordGate.Ask -> if (AppState.dialog == null) {
+                    AppState.dialog = DialogRequest.ArchivePassword(gate.needed.container, gate.needed.wrongPassword, tabId, ticket) {
+                        withPassword(tabId, entries, ticket, action)
+                    }
+                } else AppState.show(gate.needed.container.name + " needs its password")
+            }
         }
-        return false
     }
 
     private val admissions = mutableMapOf<String, Job>()
@@ -122,20 +152,22 @@ object Integration {
     /** Opens a file in another app via a temporary URI grant; remote/archive files are staged first (with consent when large). */
     fun openExternally(context: Context, entry: Entry, tabId: String?) {
         val app = context.applicationContext
-        scope.launch {
-            if (tabId != null && askedForPassword(tabId, listOf(entry)) { openExternally(app, entry, tabId) }) return@launch
+        val open: suspend () -> Unit = {
             report(withRemoteCancellation {
                 inTab(tabId) { dev.muntedcrocodile.filexplorer.editor.Opener.openExternally(app, entry.location, entry.mimeType ?: mimeOf(entry.name), consent) }
             })
         }
+        if (tabId != null && mayNeedPassword(entry)) withPassword(tabId, listOf(entry), Workspace.ticket(tabId), open)
+        else scope.launch { open() }
     }
 
     fun share(context: Context, entries: List<Entry>, tabId: String?) {
         val app = context.applicationContext
-        scope.launch {
-            if (tabId != null && askedForPassword(tabId, entries) { share(app, entries, tabId) }) return@launch
+        val send: suspend () -> Unit = {
             report(withRemoteCancellation { inTab(tabId) { dev.muntedcrocodile.filexplorer.editor.Opener.share(app, entries.map { it.location }, consent) } })
         }
+        if (tabId != null && entries.any(::mayNeedPassword)) withPassword(tabId, entries, Workspace.ticket(tabId), send)
+        else scope.launch { send() }
     }
 
     /** Archive members use the passwords and staged copies of the tab they were opened from. */

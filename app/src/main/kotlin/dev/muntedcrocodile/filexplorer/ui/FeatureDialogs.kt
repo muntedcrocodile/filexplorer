@@ -35,7 +35,8 @@ object FeatureDialogs {
 
     @Composable
     fun ArchivePasswordDialog(req: DialogRequest.ArchivePassword, close: () -> Unit) {
-        dev.muntedcrocodile.filexplorer.archive.ArchivePasswordDialog(req.container, req.wrong, close, tabId = req.tabId) {
+        dev.muntedcrocodile.filexplorer.archive.ArchivePasswordDialog(req.container, req.wrong, close, tabId = req.tabId,
+            canSubmit = { mayStorePassword(Workspace, req) }) {
             close()
             req.retry?.invoke() ?: dev.muntedcrocodile.filexplorer.workspace.Workspace.refresh(req.tabId)
         }

@@ -127,12 +127,14 @@ private fun messageOf(e: Throwable): String = (e as? FsException)?.userMessage ?
 
 /**
  * Asks for the password of [container] (from [PasswordNeeded.container]) and keeps it in memory for
- * browsing. Call [onSubmitted] to retry the failed listing or open.
+ * browsing. Call [onSubmitted] to retry the failed listing or open. When [canSubmit] is false at
+ * submission (the tab closed or moved on), nothing is stored and the dialog is dismissed.
  */
 @Composable
 fun ArchivePasswordDialog(
     container: Location, wrongPassword: Boolean, onDismiss: () -> Unit,
-    tabId: String? = dev.muntedcrocodile.filexplorer.workspace.Workspace.state.value.active, onSubmitted: () -> Unit,
+    tabId: String? = dev.muntedcrocodile.filexplorer.workspace.Workspace.state.value.active,
+    canSubmit: () -> Boolean = { true }, onSubmitted: () -> Unit,
 ) {
     var password by remember { mutableStateOf("") }
     FxDialog(
@@ -140,6 +142,11 @@ fun ArchivePasswordDialog(
         onDismiss = onDismiss,
         confirm = {
             Action("Open", enabled = password.isNotEmpty()) {
+                if (!canSubmit()) {
+                    password = ""
+                    onDismiss()
+                    return@Action
+                }
                 password.toCharArray().usePassword { ArchivePasswords.set(container, it!!, tabId) }
                 password = ""
                 onSubmitted()
