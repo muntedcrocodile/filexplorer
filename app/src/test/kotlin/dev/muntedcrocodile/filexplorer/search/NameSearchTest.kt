@@ -116,6 +116,8 @@ class NameSearchTest {
                     else -> pick(chars)
                 }
             }
+            // Java has no consistent meaning for && without a set on both sides: it may ignore it, unite or crash.
+            if (listOf("&&&", "&&]", "[&&", "[!&&", "[^&&").any { it in glob }) return@repeat
             val sensitive = random.nextBoolean()
             val before = try { previousGlob(glob, sensitive) } catch (_: java.util.regex.PatternSyntaxException) { null }
             val now = try { Search.nameMatcher(query(glob, MatchMode.GLOB, sensitive)) } catch (_: SearchPatternException) { null }
@@ -130,7 +132,7 @@ class NameSearchTest {
                 assertEquals("$label on ${name.map { it.code.toString(16) }}", expected, now(name))
             }
         }
-        assertTrue("$valid valid, $matched matched", valid > 2_000 && matched > 5_000)
+        assertTrue("$valid valid, $matched matched", valid > 1_500 && matched > 2_000)
     }
 
     /** RE2/J never returns from ignoring the case of these letters. The smoke test repeats this on Android. */

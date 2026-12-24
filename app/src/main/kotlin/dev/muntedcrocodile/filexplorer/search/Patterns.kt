@@ -18,7 +18,10 @@ internal object Patterns {
     /** Upper bound on what the repeat counts may expand to, checked before compiling. */
     private const val MAX_EXPANSION = 50_000L
 
-    const val TOO_LARGE = "This pattern is too large. Use smaller or fewer repeat counts."
+    /** Most groups in one pattern. RE2/J recurses into nested ones. */
+    private const val MAX_GROUPS = 500
+
+    const val TOO_LARGE = "This pattern is too large. Use fewer groups or smaller repeat counts."
     const val NEEDS_MATCH_CASE = "This pattern can't ignore case. Turn on Match case."
 
     private const val UNSUPPORTED = " (lookaround and backreferences aren't supported)"
@@ -27,6 +30,7 @@ internal object Patterns {
     private val ignoresCase = Regex("""\(\?[a-zA-Z-]*i""")
 
     fun compile(text: String, caseSensitive: Boolean): Pattern {
+        if (text.count { it == '(' } > MAX_GROUPS) throw SearchPatternException(TOO_LARGE)
         checkExpansion(text)
         if (!caseSensitive || ignoresCase.containsMatchIn(text)) checkFolding(text)
         val pattern = build(text, caseSensitive)
@@ -109,7 +113,7 @@ internal object Patterns {
 
     /**
      * A glob for whole names: `*`, `?`, `[a-z]` and `[!a-z]`. Classes follow java.util.regex rules
-     * (`&&` intersects, `[` inside one is an error), as this search always has. Case is folded here,
+     * (`&&` between two sets intersects them, `[` is an error), as this search always has. Case is folded here,
      * not by RE2/J, which hangs on some letters and does not match i with İ or ı.
      */
     fun compileGlob(glob: String, caseSensitive: Boolean): Pattern = build(globToRegex(glob, caseSensitive), caseSensitive = true)
@@ -142,7 +146,7 @@ internal object Patterns {
         val negated = cls[0] == '!' || cls[0] == '^'
         var i = if (negated) 1 else 0
         if (i == cls.length || '[' in cls) throw SearchPatternException("Invalid pattern: unclosed [ in [$cls]")
-        var all: BitSet? = null
+        var all = null as BitSet?
         var part = BitSet()
         fun closePart() {
             if (!part.isEmpty) all = all?.apply { and(part) } ?: part
