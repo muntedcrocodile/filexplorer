@@ -463,11 +463,12 @@ class RemoteFixtureTest {
             override fun handles(location: Location) = location is Location.Remote && location.connectionId == conn.id
         })
         fun at(path: String) = Location.Remote(conn.id, path, conn.address, conn.fingerprint)
-        fun move(source: String, dest: String) = FakeJobContext().also { job ->
+        fun transfer(source: String, dest: String, move: Boolean) = FakeJobContext().also { job ->
             val spec = JSONObject().put("sources", JSONArray().put(at(source).toJson())).put("dest", at(dest).toJson())
-                .put("move", true)
+                .put("move", move)
             runBlocking { TransferJob.run(spec, job) }
         }
+        val files = mapOf("a.jpg" to "the only copy", "b.jpg" to "second", "c.jpg" to "third ".repeat(20_000))
         val base = "/data/fx-alias-${System.nanoTime()}"
         val photos = "$base/real/home/photos"
         val session = SftpSession(conn, Ssh.connect(conn, FixedCredentials(secret("password"))))
@@ -475,27 +476,35 @@ class RemoteFixtureTest {
             listOf(base, "$base/real", "$base/real/home", photos, "$photos/empty", "$base/other", "$base/other/photos").forEach(s::mkdir)
             s.symlink("$base/link", "real")
             try {
-                s.openOutput("$photos/a.jpg", append = false).use { it.write("the only copy".toByteArray()) }
-                s.setModified("$photos/a.jpg", 1_600_000_000_000L)
-                fun content(path: String) = String(read(s.openInput(path, 0)))
+                for ((name, text) in files) {
+                    s.openOutput("$photos/$name", append = false).use { it.write(text.toByteArray()) }
+                    s.setModified("$photos/$name", 1_600_000_000_000L)
+                }
+                fun contents(dir: String) = files.keys.associateWith { String(read(s.openInput("$dir/$it", 0))) }
 
-                val one = move("$photos/a.jpg", "$base/link/home/photos").results.single()
-                assertEquals(ItemOutcome.FAILED, one.outcome)
-                assertTrue(one.message, one.message!!.contains("same item"))
-                assertEquals("the only copy", content("$photos/a.jpg"))
-                assertEquals(setOf("a.jpg", "empty"), s.list(photos).map { it.name }.toSet())
+                for (move in listOf(true, false)) {
+                    val one = transfer("$photos/a.jpg", "$base/link/home/photos", move).results.single()
+                    assertEquals(ItemOutcome.FAILED, one.outcome)
+                    assertTrue(one.message, one.message!!.contains("same item"))
+                    assertEquals(files, contents(photos))
+                    assertEquals(files.keys + "empty", s.list(photos).map { it.name }.toSet())
 
-                val merged = move(photos, "$base/link/home").results
-                assertEquals(ItemOutcome.FAILED, merged.first { it.name == "photos/a.jpg" }.outcome)
-                assertTrue(merged.last { it.name == "photos/empty" }.message!!.startsWith("Source folder kept"))
-                assertEquals("the only copy", content("$photos/a.jpg"))
-                assertEquals(setOf("a.jpg", "empty"), s.list(photos).map { it.name }.toSet())
+                    val merged = transfer(photos, "$base/link/home", move).results
+                    for (name in files.keys) {
+                        val result = merged.single { it.name == "photos/$name" }
+                        assertEquals(ItemOutcome.FAILED, result.outcome)
+                        assertTrue(result.message, result.message!!.contains("same item"))
+                    }
+                    if (move) assertTrue(merged.last { it.name == "photos/empty" }.message!!.startsWith("Source folder kept"))
+                    assertEquals(files, contents(photos))
+                    assertEquals(files.keys + "empty", s.list(photos).map { it.name }.toSet())
+                }
 
                 // A different folder still merges, replaces and loses its source folders.
                 s.openOutput("$base/other/photos/a.jpg", append = false).use { it.write("older".toByteArray()) }
-                val ordinary = move(photos, "$base/other").results
+                val ordinary = transfer(photos, "$base/other", move = true).results
                 assertTrue("$ordinary", ordinary.none { it.outcome == ItemOutcome.FAILED })
-                assertEquals("the only copy", content("$base/other/photos/a.jpg"))
+                assertEquals(files, contents("$base/other/photos"))
                 expect(FsError.NOT_FOUND) { s.stat(photos) }
             } finally {
                 fun remove(path: String) {

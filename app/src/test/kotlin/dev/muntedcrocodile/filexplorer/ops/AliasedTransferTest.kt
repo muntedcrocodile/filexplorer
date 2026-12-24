@@ -131,6 +131,22 @@ class AliasedTransferTest {
         }
     }
 
+    @Test fun replacingEveryFileOfAFolderWithItselfKeepsTheirContents() {
+        val files = mapOf("a.jpg" to "the only copy", "b.jpg" to "second", "c.jpg" to "third ".repeat(20_000))
+        for ((name, text) in files) write(photos.resolve(name), text)
+        fun contents() = names(photos).associateWith { Files.readString(photos.resolve(it)) }
+        fun inodes() = names(photos).associateWith { Files.getAttribute(photos.resolve(it), "unix:ino") }
+        val before = inodes()
+        for (move in listOf(true, false)) for (times in listOf(true, false)) {
+            val fs = SftpLikeFs(times).also(FileSystems::register)
+            val job = transfer(fs.at(photos), fs.at(alias), move)
+            assertEquals(files, contents())
+            assertEquals(before, inodes())
+            for (name in files.keys) assertEquals(ItemResult("photos/$name", ItemOutcome.FAILED, sameItem),
+                job.results.single { it.name == "photos/$name" })
+        }
+    }
+
     @Test fun mergingAnEmptyFolderIntoItselfKeepsIt() {
         Files.delete(file)
         val fs = SftpLikeFs().also(FileSystems::register)
