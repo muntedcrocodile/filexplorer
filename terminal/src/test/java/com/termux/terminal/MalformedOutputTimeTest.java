@@ -53,6 +53,13 @@ public class MalformedOutputTimeTest {
 		enter(50, 40, screen + repeat("\033[$v\033[2$v", 200));
 	}
 
+	/** The same with a wide character across the edge of the copied columns. */
+	@Test(timeout = 10000)
+	public void copyingRowsThatCutAWideCharacterEnds() {
+		String screen = "\033[H" + repeat("枝" + repeat("a" + repeat("\u0301", 15), 48), 40);
+		enter(50, 40, screen + repeat("\033[1;2$v", 200));
+	}
+
 	/** Every ignored mark still looked for its cell from the start of the row. */
 	@Test(timeout = 10000)
 	public void repeatingACombiningCharacterEnds() {

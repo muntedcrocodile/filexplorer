@@ -38,64 +38,61 @@ public final class TerminalRow {
         clear(style);
     }
 
-    /** NOTE: The sourceX2 is exclusive. */
-    public void copyInterval(TerminalRow line, int sourceX1, int sourceX2, int destinationX) {
-        if (copyCells(line, sourceX1, sourceX2, destinationX)) return;
-        mHasNonOneWidthOrSurrogateChars |= line.mHasNonOneWidthOrSurrogateChars;
-        final int x1 = line.findStartOfColumn(sourceX1);
-        final int x2 = line.findStartOfColumn(sourceX2);
-        boolean startingFromSecondHalfOfWideChar = (sourceX1 > 0 && line.wideDisplayCharacterStartingAt(sourceX1 - 1));
-        final char[] sourceChars = (this == line) ? Arrays.copyOf(line.mText, line.mText.length) : line.mText;
-        int latestNonCombiningWidth = 0;
-        for (int i = x1; i < x2; i++) {
-            char sourceChar = sourceChars[i];
-            int codePoint = Character.isHighSurrogate(sourceChar) ? Character.toCodePoint(sourceChar, sourceChars[++i]) : sourceChar;
-            if (startingFromSecondHalfOfWideChar) {
-                // Just treat copying second half of wide char as copying whitespace.
-                codePoint = ' ';
-                startingFromSecondHalfOfWideChar = false;
-            }
-            int w = WcWidth.width(codePoint);
-            if (w > 0) {
-                destinationX += latestNonCombiningWidth;
-                sourceX1 += latestNonCombiningWidth;
-                latestNonCombiningWidth = w;
-            }
-            setChar(destinationX, codePoint, line.getStyle(sourceX1));
-        }
-    }
-
     /**
-     * FileXplorer: {@link #copyInterval} in one pass over the two rows, instead of several scans of the row for each
-     * character. The result is the same, including the styles. Returns false without having changed anything if the
-     * interval cuts a wide character in either row.
+     * NOTE: The sourceX2 is exclusive.
+     * <p>
+     * FileXplorer: works in one pass over the two rows. Upstream called {@link #setChar} for each character, which scans
+     * the row several times. The result is the same, including the styles.
      */
-    private boolean copyCells(TerminalRow line, int sourceX1, int sourceX2, int destinationX) {
+    public void copyInterval(TerminalRow line, int sourceX1, int sourceX2, int destinationX) {
+        int x2 = line.startOfCell(sourceX2);
+        if (x2 < 0) {
+            // The first half of a wide character is not copied, and the destination column keeps its contents.
+            x2 = ~x2;
+            sourceX2--;
+        }
         final int columns = sourceX2 - sourceX1;
-        final int x1 = line.startOfCell(sourceX1), x2 = line.startOfCell(sourceX2);
-        final int start = startOfCell(destinationX), end = startOfCell(destinationX + columns);
-        if (x1 < 0 || x2 < 0 || start < 0 || end < 0) return false;
-        if (this == line && sourceX1 == destinationX) return true;
+        if (columns <= 0) {
+            mHasNonOneWidthOrSurrogateChars |= line.mHasNonOneWidthOrSurrogateChars;
+            return;
+        }
+        int x1 = line.startOfCell(sourceX1);
+        // Just treat copying second half of wide char as copying whitespace.
+        final boolean startingFromSecondHalfOfWideChar = x1 < 0;
+        if (startingFromSecondHalfOfWideChar) x1 = ~x1;
+        if (this == line && sourceX1 == destinationX && !startingFromSecondHalfOfWideChar) return;
 
         if (!mHasNonOneWidthOrSurrogateChars && !line.mHasNonOneWidthOrSurrogateChars) {
             System.arraycopy(line.mText, sourceX1, mText, destinationX, columns);
             // Not arraycopy: within one row, copying to the right has always repeated the first styles.
             for (int i = 0; i < columns; i++) mStyle[destinationX + i] = line.mStyle[sourceX1 + i];
-            return true;
+            return;
         }
 
         final char[] source = line.mText, old = mText;
         final char[] text = new char[Math.max(old.length, mSpaceUsed + x2 - x1)];
-        System.arraycopy(old, 0, text, 0, start);
-        int used = start;
-        // The first cell of the old contents that starts at or after the one being written.
-        int oldColumn = destinationX, oldIndex = start;
+        final int start = startOfCell(destinationX), end = startOfCell(destinationX + columns);
+        int used = start < 0 ? ~start : start;
+        System.arraycopy(old, 0, text, 0, used);
+        // The first cell of the old contents that starts at or after the column being written.
+        int oldColumn = destinationX, oldIndex = used;
+        if (start < 0) {
+            // Overwriting the second half of a wide character leaves a space in place of the first half.
+            text[used++] = ' ';
+            mStyle[destinationX - 1] = line.mStyle[sourceX1];
+            oldColumn++;
+            oldIndex = endOfCell(old, oldIndex, mSpaceUsed);
+        }
         for (int i = x1; i < x2; ) {
-            final int width = WcWidth.width(source, i);
+            final boolean blank = startingFromSecondHalfOfWideChar && i == x1;
+            final int width = blank ? 1 : WcWidth.width(source, i);
             final int marks = i + charsAt(source, i), next = endOfCell(source, i, x2);
             final long style = line.mStyle[sourceX1];
             mStyle[destinationX] = style;
-            int oldMarks = 0, oldNext = 0;
+            if (blank) text[used++] = ' ';
+            else for (int c = i; c < marks; c++) text[used++] = source[c];
+
+            int count = 0;
             if (width == 2) {
                 // setChar() removes only the base character of the cell under the second half. Its combining characters stay.
                 while (oldColumn <= destinationX) {
@@ -106,46 +103,48 @@ public final class TerminalRow {
                     if (WcWidth.width(old, oldIndex) == 2) {
                         mStyle[destinationX + 1] = style;
                     } else if (destinationX < mColumns - 2) {
-                        oldMarks = oldIndex + charsAt(old, oldIndex);
-                        oldNext = endOfCell(old, oldIndex, mSpaceUsed);
+                        final int oldMarks = oldIndex + charsAt(old, oldIndex);
+                        final int length = endOfCell(old, oldIndex, mSpaceUsed) - oldMarks;
+                        System.arraycopy(old, oldMarks, text, used, length);
+                        used += length;
+                        count = combiningCharacters(old, oldMarks, length);
                     }
                 }
             }
-            if (oldMarks == oldNext) {
-                System.arraycopy(source, i, text, used, next - i);
-                used += next - i;
-            } else {
-                System.arraycopy(source, i, text, used, marks - i);
-                used += marks - i;
-                System.arraycopy(old, oldMarks, text, used, oldNext - oldMarks);
-                used += oldNext - oldMarks;
-                int count = combiningCharacters(old, oldMarks, oldNext - oldMarks);
-                for (int m = marks; m < next && count < MAX_COMBINING_CHARACTERS_PER_COLUMN; m++) {
-                    text[used++] = source[m];
-                    if (!Character.isHighSurrogate(source[m])) count++;
-                }
+            for (int m = marks; m < next && count < MAX_COMBINING_CHARACTERS_PER_COLUMN; m++) {
+                text[used++] = source[m];
+                if (!Character.isHighSurrogate(source[m])) count++;
             }
             i = next;
             sourceX1 += width;
             destinationX += width;
         }
-        System.arraycopy(old, end, text, used, mSpaceUsed - end);
-        mSpaceUsed = (short) (used + mSpaceUsed - end);
+        int tail = end;
+        if (end < 0) {
+            // Overwriting the first half of a wide character leaves a space in place of the second half.
+            text[used++] = ' ';
+            tail = endOfCell(old, ~end, mSpaceUsed);
+        }
+        System.arraycopy(old, tail, text, used, mSpaceUsed - tail);
+        mSpaceUsed = (short) (used + mSpaceUsed - tail);
         mText = text;
         mHasNonOneWidthOrSurrogateChars |= line.mHasNonOneWidthOrSurrogateChars;
-        return true;
     }
 
-    /** The index in {@link #mText} of the cell that starts at a column, or -1 if a wide character covers it from the left. */
+    /**
+     * The index in {@link #mText} of the cell that starts at a column. If the column is the second half of a wide
+     * character, the bitwise complement (always negative) of the index of that character.
+     */
     private int startOfCell(int column) {
         if (!mHasNonOneWidthOrSurrogateChars) return column;
         if (column == mColumns) return mSpaceUsed;
         int index = 0, current = 0;
         while (current < column) {
             current += WcWidth.width(mText, index);
+            if (current > column) return ~index;
             index = endOfCell(mText, index, mSpaceUsed);
         }
-        return current == column ? index : -1;
+        return index;
     }
 
     /** The index after the character at start and the combining characters that follow it. */

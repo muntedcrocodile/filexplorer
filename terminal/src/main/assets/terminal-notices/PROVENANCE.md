@@ -23,8 +23,7 @@ https://github.com/termux/termux-app/tree/6e2689f55295fa444be8ac8592c527c2c5ef32
     the margins.
   - Scroll up between left and right margins copies each row once.
   - Copying part of a row takes one pass over the row, with the same result as
-    copying character by character. Intervals that cut a wide character still
-    use the original code.
+    copying character by character.
   - Colour reset (OSC 104) skips empty and unreadable entries and indexes
     outside the palette, and stops at the end of its input.
   - Capability requests (XTGETTCAP) ignore names that are empty or not
