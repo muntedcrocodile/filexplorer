@@ -24,19 +24,22 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -46,6 +49,7 @@ import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.validateName
 import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.jobs.ConflictChoice
 import dev.muntedcrocodile.filexplorer.jobs.ConflictDecision
@@ -56,12 +60,18 @@ import dev.muntedcrocodile.filexplorer.workspace.SizeFormat
 import dev.muntedcrocodile.filexplorer.workspace.Strftime
 import dev.muntedcrocodile.filexplorer.workspace.Workspace
 import dev.muntedcrocodile.filexplorer.workspace.WorkspaceState
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import java.io.IOException
 
-/** Runs a quick filesystem action on IO, then refreshes and reports errors as a toast. */
-private val actionScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Main)
+/** Outlives the dialog that starts an action: closing a dialog must not stop or lose it. */
+private val actionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+/** Every failure these dialogs show becomes text here. */
+private fun failureText(e: Throwable): String =
+    (e as? FsException)?.userMessage ?: e.message ?: "The reason was not reported. Check the item before trying again."
 
 /** The submitting dialog can close while the journal owner saves the job. */
 internal fun startFileJob(label: String, submit: suspend () -> String) {
@@ -76,16 +86,80 @@ internal fun startFileJob(label: String, submit: suspend () -> String) {
 }
 
 /**
- * Runs a quick filesystem action on IO, then refreshes and reports the result. Uses an app-level
- * scope: the dialog that started the action is already gone, and its scope is cancelled with it.
+ * The filesystem action of one open dialog. The dialog stays open while it runs, so a failure keeps
+ * what was typed. State is held outside the composition: the action and its result survive a
+ * configuration change, and a result that arrives after the dialog has gone is still reported.
  */
-@Suppress("UNUSED_PARAMETER")
-fun quick(scope: kotlinx.coroutines.CoroutineScope, refresh: Location?, success: String? = null, block: () -> Unit) {
-    actionScope.launch {
-        val error = fileIo { try { block(); null } catch (e: FsException) { e.userMessage } catch (e: Exception) { e.message ?: e.javaClass.simpleName } }
-        Workspace.refreshShowing(refresh)
-        AppState.show(error ?: success ?: return@launch)
+@Stable
+internal class DialogAction(
+    private val shown: () -> Boolean,
+    private val report: (String) -> Unit = AppState::show,
+    private val scope: CoroutineScope = actionScope,
+) {
+    var running by mutableStateOf(false)
+        private set
+    var error by mutableStateOf<String?>(null)
+        private set
+
+    /** The input changed, so the last failure no longer describes it. */
+    fun edited() { error = null }
+
+    /**
+     * Runs [work] unless it is already running. [work] returns null, or what went wrong when only
+     * part of it could be done. [failed] introduces an error reported outside the dialog, and
+     * [onDone] runs only while the dialog is still open.
+     */
+    fun run(success: String, failed: String, onDone: () -> Unit, work: suspend () -> String?) {
+        if (running) return
+        running = true
+        error = null
+        scope.launch {
+            var late: String? = null
+            val problem = try { work().also { late = it } } catch (e: Exception) { failureText(e).also { late = "$failed: $it" } }
+            running = false
+            when {
+                problem == null -> { if (shown()) onDone(); report(success) }
+                shown() -> error = problem
+                else -> late?.let(report)
+            }
+        }
     }
+}
+
+private var latestAction: Pair<DialogRequest, DialogAction>? = null
+
+/** The action of [req], which is the same one after the activity is recreated. */
+private fun actionOf(req: DialogRequest): DialogAction =
+    latestAction?.takeIf { it.first === req }?.second
+        ?: DialogAction({ AppState.dialog === req }).also { latestAction = req to it }
+
+/** Runs [change] on IO, then refreshes the tabs showing [dir] (all tabs when null), also after a failure. */
+private suspend fun changeIn(dir: Location?, change: () -> Unit): String? =
+    try { fileIo { change() }; null } finally { Workspace.refreshShowing(dir) }
+
+/** Why [name] cannot be used, or null while it is empty or usable. */
+internal fun nameProblem(name: String): String? = try {
+    if (name.isNotEmpty()) validateName(name)
+    null
+} catch (_: FsException) {
+    "A name cannot be \".\" or \"..\" and cannot contain \"/\"."
+}
+
+@Composable
+private fun DialogError(text: String) {
+    Text(text, fontSize = 11.sp, color = Fx.danger, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+}
+
+@Composable
+private fun ActionStatus(action: DialogAction) {
+    action.error?.let { DialogError(it) }
+    if (action.running) Text("Working… Closing this dialog does not stop it.", fontSize = 11.sp, color = Fx.muted)
+}
+
+/** Leaves the dialog. A running action is not cancelled, so the button must not say so. */
+@Composable
+private fun LeaveButton(action: DialogAction, close: () -> Unit) {
+    TextButton(close) { Text(if (action.running) "Close" else "Cancel") }
 }
 
 @Composable
@@ -184,7 +258,7 @@ private fun DetailsDialog(req: DialogRequest.Details, close: () -> Unit) {
 
 @Composable
 private fun CreateDialog(req: DialogRequest.Create, close: () -> Unit) {
-    val scope = rememberCoroutineScope()
+    val action = remember(req) { actionOf(req) }
     var name by rememberSaveable { mutableStateOf("") }
     var folder by rememberSaveable { mutableStateOf(true) }
     AlertDialog(onDismissRequest = close,
@@ -192,39 +266,51 @@ private fun CreateDialog(req: DialogRequest.Create, close: () -> Unit) {
         text = {
             Column {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    RadioButton(folder, { folder = true }); Text("Folder", fontSize = 12.sp)
-                    RadioButton(!folder, { folder = false }); Text("Empty file", fontSize = 12.sp)
+                    RadioButton(folder, { folder = true }, enabled = !action.running); Text("Folder", fontSize = 12.sp)
+                    RadioButton(!folder, { folder = false }, enabled = !action.running); Text("Empty file", fontSize = 12.sp)
                 }
-                OutlinedTextField(name, { name = it }, singleLine = true, label = { Text("Name") })
+                OutlinedTextField(name, { name = it; action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Name") })
+                nameProblem(name)?.let { DialogError(it) }
+                ActionStatus(action)
             }
         },
         confirmButton = {
             TextButton(onClick = {
-                close()
-                quick(scope, req.dir, "Created \"$name\"") {
-                    val fs = FileSystems.of(req.dir)
-                    if (folder) fs.createDirectory(req.dir, name) else fs.createFile(req.dir, name)
+                val (newName, asFolder) = name to folder
+                action.run("Created \"$newName\"", "Could not create \"$newName\"", close) {
+                    changeIn(req.dir) {
+                        val fs = FileSystems.of(req.dir)
+                        if (asFolder) fs.createDirectory(req.dir, newName) else fs.createFile(req.dir, newName)
+                    }
                 }
-            }, enabled = name.isNotEmpty()) { Text("Create") }
+            }, enabled = name.isNotEmpty() && nameProblem(name) == null && !action.running) { Text("Create") }
         },
-        dismissButton = { TextButton(close) { Text("Cancel") } })
+        dismissButton = { LeaveButton(action, close) })
 }
 
 @Composable
 private fun RenameDialog(req: DialogRequest.Rename, close: () -> Unit) {
-    val scope = rememberCoroutineScope()
+    val action = remember(req) { actionOf(req) }
     var name by rememberSaveable { mutableStateOf(req.entry.name) }
     val parent = rememberParent(req.entry.location)?.location
     AlertDialog(onDismissRequest = close, title = { Text("Rename", fontSize = 14.sp) },
-        text = { OutlinedTextField(name, { name = it }, singleLine = true, label = { Text("New name") }) },
+        text = {
+            Column {
+                OutlinedTextField(name, { name = it; action.edited() }, singleLine = true, readOnly = action.running, label = { Text("New name") })
+                nameProblem(name)?.let { DialogError(it) }
+                ActionStatus(action)
+            }
+        },
         confirmButton = {
             TextButton(onClick = {
-                close()
-                AppState.clearSelection(req.tabId)
-                quick(scope, parent, "Renamed to \"$name\"") { FileSystems.of(req.entry.location).rename(req.entry.location, name) }
-            }, enabled = name.isNotEmpty() && name != req.entry.name) { Text("Rename") }
+                val newName = name
+                action.run("Renamed to \"$newName\"", "Could not rename \"${visibleName(req.entry.name)}\"",
+                    { close(); AppState.clearSelection(req.tabId) }) {
+                    changeIn(parent) { FileSystems.of(req.entry.location).rename(req.entry.location, newName) }
+                }
+            }, enabled = name.isNotEmpty() && name != req.entry.name && nameProblem(name) == null && !action.running) { Text("Rename") }
         },
-        dismissButton = { TextButton(close) { Text("Cancel") } })
+        dismissButton = { LeaveButton(action, close) })
 }
 
 @Composable
@@ -412,7 +498,7 @@ fun FolderPicker(start: Location, onPick: (Location) -> Unit, onCancel: () -> Un
 
 @Composable
 private fun ChmodDialog(req: DialogRequest.Chmod, close: () -> Unit) {
-    val scope = rememberCoroutineScope()
+    val action = remember(req) { actionOf(req) }
     val first = req.items.first()
     var mode by rememberSaveable { mutableStateOf(first.mode ?: 0) }
     var text by rememberSaveable { mutableStateOf(Format.octal(first.mode).takeIf { it != "?" } ?: "0644") }
@@ -428,34 +514,35 @@ private fun ChmodDialog(req: DialogRequest.Chmod, close: () -> Unit) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(who, fontSize = 11.sp, modifier = Modifier.weight(1f))
                         listOf("r", "w", "x").forEachIndexed { i, l ->
-                            Checkbox(mode and b[i] != 0, { on -> mode = if (on) mode or b[i] else mode and b[i].inv(); text = Format.octal(mode) }); Text(l, fontSize = 11.sp)
+                            Checkbox(mode and b[i] != 0, { on -> mode = if (on) mode or b[i] else mode and b[i].inv(); text = Format.octal(mode); action.edited() }, enabled = !action.running); Text(l, fontSize = 11.sp)
                         }
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     listOf("setuid" to 0x800, "setgid" to 0x400, "sticky" to 0x200).forEach { (l, b) ->
-                        Checkbox(mode and b != 0, { on -> mode = if (on) mode or b else mode and b.inv(); text = Format.octal(mode) }); Text(l, fontSize = 10.sp)
+                        Checkbox(mode and b != 0, { on -> mode = if (on) mode or b else mode and b.inv(); text = Format.octal(mode); action.edited() }, enabled = !action.running); Text(l, fontSize = 10.sp)
                     }
                 }
-                OutlinedTextField(text, { t -> text = t; t.toIntOrNull(8)?.takeIf { it in 0..0xfff }?.let { mode = it } }, singleLine = true,
+                OutlinedTextField(text, { t -> text = t; t.toIntOrNull(8)?.takeIf { it in 0..0xfff }?.let { mode = it }; action.edited() }, singleLine = true, readOnly = action.running,
                     label = { Text("Octal") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
                 Text(Format.mode(first.type, mode), fontSize = 12.sp, color = Fx.accent)
+                ActionStatus(action)
             }
         },
         confirmButton = {
             TextButton(onClick = {
-                close()
-                quick(scope, null, "Permissions changed") {
-                    req.items.forEach { FileSystems.of(it.location).setMode(it.location, mode) }
+                val newMode = mode
+                action.run("Permissions changed", "Could not change permissions", close) {
+                    changeIn(null) { req.items.forEach { FileSystems.of(it.location).setMode(it.location, newMode) } }
                 }
-            }, enabled = caps?.chmod != false) { Text("Apply") }
+            }, enabled = caps?.chmod != false && !action.running) { Text("Apply") }
         },
-        dismissButton = { TextButton(close) { Text("Cancel") } })
+        dismissButton = { LeaveButton(action, close) })
 }
 
 @Composable
 private fun ChownDialog(req: DialogRequest.Chown, close: () -> Unit) {
-    val scope = rememberCoroutineScope()
+    val action = remember(req) { actionOf(req) }
     val first = req.items.first()
     var uid by rememberSaveable { mutableStateOf(first.uid?.toString() ?: "") }
     var gid by rememberSaveable { mutableStateOf(first.gid?.toString() ?: "") }
@@ -467,24 +554,25 @@ private fun ChownDialog(req: DialogRequest.Chown, close: () -> Unit) {
             Column {
                 if (caps?.chown != true) Text("Changing ownership is not available here. ${caps?.note ?: ""}", color = Fx.warn, fontSize = 11.sp)
                 Text("Numeric ids; leave blank to keep.", fontSize = 10.sp, color = Fx.muted)
-                OutlinedTextField(uid, { uid = it.filter(Char::isDigit) }, singleLine = true, label = { Text("Owner uid") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-                OutlinedTextField(gid, { gid = it.filter(Char::isDigit) }, singleLine = true, label = { Text("Group gid") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                OutlinedTextField(uid, { uid = it.filter(Char::isDigit); action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Owner uid") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                OutlinedTextField(gid, { gid = it.filter(Char::isDigit); action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Group gid") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                ActionStatus(action)
             }
         },
         confirmButton = {
             TextButton(onClick = {
-                close()
-                quick(scope, null, "Ownership changed") {
-                    req.items.forEach { FileSystems.of(it.location).setOwner(it.location, uid.toIntOrNull(), gid.toIntOrNull()) }
+                val (newUid, newGid) = uid.toIntOrNull() to gid.toIntOrNull()
+                action.run("Ownership changed", "Could not change ownership", close) {
+                    changeIn(null) { req.items.forEach { FileSystems.of(it.location).setOwner(it.location, newUid, newGid) } }
                 }
-            }, enabled = caps?.chown == true) { Text("Apply") }
+            }, enabled = caps?.chown == true && !action.running) { Text("Apply") }
         },
-        dismissButton = { TextButton(close) { Text("Cancel") } })
+        dismissButton = { LeaveButton(action, close) })
 }
 
 @Composable
 private fun LinkDialog(req: DialogRequest.Link, close: () -> Unit) {
-    val scope = rememberCoroutineScope()
+    val action = remember(req) { actionOf(req) }
     val lookup = rememberParent(req.target.location)
     val dir = lookup?.location
     if (dir == null) {
@@ -503,20 +591,24 @@ private fun LinkDialog(req: DialogRequest.Link, close: () -> Unit) {
             Column {
                 if (!supported) Text("This location cannot store ${if (req.hard) "hard" else "symbolic"} links. ${caps?.note ?: ""}", color = Fx.warn, fontSize = 11.sp)
                 Text("In ${dir.display}", fontSize = 10.sp, color = Fx.muted)
-                OutlinedTextField(name, { name = it }, singleLine = true, label = { Text("Link name") })
-                if (!req.hard) OutlinedTextField(target, { target = it }, singleLine = true, label = { Text("Target (stored as typed)") })
+                OutlinedTextField(name, { name = it; action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Link name") })
+                nameProblem(name)?.let { DialogError(it) }
+                if (!req.hard) OutlinedTextField(target, { target = it; action.edited() }, singleLine = true, readOnly = action.running, label = { Text("Target (stored as typed)") })
+                ActionStatus(action)
             }
         },
         confirmButton = {
             TextButton(onClick = {
-                close()
-                quick(scope, dir, "Link created") {
-                    val fs = FileSystems.of(dir)
-                    if (req.hard) fs.createHardLink(dir, name, req.target.location) else fs.createSymlink(dir, name, target)
+                val (newName, linkTarget) = name to target
+                action.run("Link created", "Could not create the link \"$newName\"", close) {
+                    changeIn(dir) {
+                        val fs = FileSystems.of(dir)
+                        if (req.hard) fs.createHardLink(dir, newName, req.target.location) else fs.createSymlink(dir, newName, linkTarget)
+                    }
                 }
-            }, enabled = name.isNotEmpty() && supported) { Text("Create") }
+            }, enabled = name.isNotEmpty() && nameProblem(name) == null && supported && !action.running) { Text("Create") }
         },
-        dismissButton = { TextButton(close) { Text("Cancel") } })
+        dismissButton = { LeaveButton(action, close) })
 }
 
 @Composable
