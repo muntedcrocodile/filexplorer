@@ -1,5 +1,5 @@
 # DRAFT. Not submitted to F-Droid. Not built, locally or on F-Droid's server.
-# Read docs/fdroid/README.md first: the blockers listed there come before this file.
+# Read docs/fdroid/README.md first: it lists what is needed before this file can be used.
 # It targets the fdroiddata format. Remove every comment before any submission.
 Categories:
   - File Manager
@@ -19,7 +19,7 @@ Repo: https://github.com/muntedcrocodile/filexplorer.git
 # Binaries: https://github.com/muntedcrocodile/filexplorer/releases/download/v%v/filexplorer-arm64-v8a.apk
 
 Builds:
-  # Placeholders. Use the version name, version code and full commit hash of the first release tag.
+  # Replace the commit with the full hash of the tag v0.2.0.
   - versionName: 0.2.0
     versionCode: 200000
     commit: '0000000000000000000000000000000000000000'
@@ -36,20 +36,18 @@ Builds:
       - yes
     prebuild:
       - sdkmanager "platforms;android-37.0" "build-tools;36.0.0" "cmake;3.22.1"
-      # Drop this line when the version is committed in the source (blocker 2).
-      - >-
-        sed -i -e 's/?: 1$/?: $$VERCODE$$/' -e 's/?: "0.2.0-dev"$/?: "$$VERSION$$"/' build.gradle.kts
-      # Drop this line when the source allows an unsigned release build (blocker 3).
-      - sed -i -e '/preReleaseBuild/d' build.gradle.kts
       # Downloads the zsh and ncurses source archives from upstream and checks their SHA-256.
       - python3 ../shell-runtime/tools/build_zsh.py --fetch
     # Upstream source code, not a binary. Unpacked and compiled by build_zsh.py.
     scanignore:
       - shell-runtime/build/downloads/ncurses-6.6.tar.gz
     ndk: 29.0.14206865
+    # Release builds stop without a signing key unless this is set.
+    gradleprops:
+      - unsignedRelease=true
 
 # Our release certificate, from distribution-signing.json. Only with Binaries above.
-# AllowedAPKSigningKeys: 6b99993721bdba85d6e850b692e3126337f26ea438c487cba677d96d4d5b1f2f
+# AllowedAPKSigningKeys: 344e47937316c321bf109ee69cbe22e90357ff6f541f197bb5fa0f0c64ba0ee3
 
 AutoUpdateMode: Version
 UpdateCheckMode: Tags ^v\d+\.\d+\.\d+$

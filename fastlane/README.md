@@ -35,8 +35,8 @@ only what the released version does.
 
 Name each file after the exact version code of the release, with no padding or prefix:
 version code `200000` is `changelogs/200000.txt`. F-Droid ignores a file whose name is
-not the version code of a published APK. Commit the file before tagging, because F-Droid
-reads it from the tagged commit.
+not the version code of a published APK. Commit the file before starting the release, because
+F-Droid reads it from the tagged commit.
 
 ## Icon
 
