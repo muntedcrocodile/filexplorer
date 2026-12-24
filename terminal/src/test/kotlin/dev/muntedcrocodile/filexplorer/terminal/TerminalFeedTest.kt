@@ -61,6 +61,26 @@ class TerminalFeedTest {
         assertFalse(session.isRunning)
     }
 
+    /** More than one batch, so that both the batch already taken and the rest of the queue are dropped. */
+    @Test fun closingDropsTheOutputThatIsNotShownYet() {
+        send(40_000)
+        runNext()
+        val before = shown
+        assertTrue("shown: $before", before in 1..32)
+        session.close()
+        send(100)
+        finish(9)
+        while (posted.isNotEmpty()) runNext()
+        assertEquals(before, shown)
+        assertEquals(listOf(9), exits)
+        assertFalse(session.isRunning)
+        // The next program starts with an empty queue.
+        session.attach(program)
+        send(50)
+        while (posted.isNotEmpty()) runNext()
+        assertEquals(before + 50, shown)
+    }
+
     @Test fun outputLeftOverFromOneTurnStaysWithItsOwnProgram() {
         send(100)
         runNext()

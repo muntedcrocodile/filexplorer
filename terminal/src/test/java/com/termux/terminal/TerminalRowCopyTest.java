@@ -35,6 +35,16 @@ public class TerminalRowCopyTest extends TestCase {
 					expected[row].setChar(column, codePoint, style);
 					actual[row].setChar(column, codePoint, style);
 				}
+				if (round % 4 == 1) {
+					// Full cells, so that the limit is reached where the marks of two cells meet.
+					for (int row = 0; row < 2; row++) {
+						int column = random.nextInt(columns);
+						for (int i = 0; i < 20; i++) {
+							expected[row].setChar(column, 0x0301, row);
+							actual[row].setChar(column, 0x0301, row);
+						}
+					}
+				}
 				int width = random.nextInt(4) == 0 ? columns : 1 + random.nextInt(columns);
 				int from = random.nextInt(columns - width + 1), to = random.nextInt(columns - width + 1);
 				int source = random.nextInt(2), destination = random.nextInt(2);

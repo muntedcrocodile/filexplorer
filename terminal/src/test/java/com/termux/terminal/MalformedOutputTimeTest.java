@@ -50,14 +50,14 @@ public class MalformedOutputTimeTest {
 	@Test(timeout = 10000)
 	public void copyingAScreenFullOfCombiningCharactersEnds() {
 		String screen = "\033[H" + repeat("a" + repeat("\u0301", 15), 50 * 40);
-		enter(50, 40, screen + repeat("\033[$v\033[2$v", 200));
+		enter(50, 40, screen + repeat("\033[$v\033[2$v", 400));
 	}
 
 	/** The same with a wide character across the edge of the copied columns. Copies to other rows, so that it stays there. */
 	@Test(timeout = 10000)
 	public void copyingRowsThatCutAWideCharacterEnds() {
 		String screen = "\033[H" + repeat("枝" + repeat("a" + repeat("\u0301", 15), 48), 40);
-		enter(50, 40, screen + repeat("\033[1;2;20;;1;21;1$v", 300));
+		enter(50, 40, screen + repeat("\033[1;2;20;;1;21;1$v", 600));
 	}
 
 	/** Every ignored mark still looked for its cell from the start of the row. */
@@ -70,15 +70,22 @@ public class MalformedOutputTimeTest {
 	/** Every character scrolled the region by a line. */
 	@Test(timeout = 10000)
 	public void repeatingInAOneColumnRegionEnds() {
-		String screen = "\033[H" + repeat("枝" + repeat(" ", 48), 40);
-		enter(50, 40, screen + "\033[?69h\033[49;49s\033[40;49Hx" + repeat("\033[9999b", 1000));
+		String screen = "\033[H" + repeat("a" + repeat("\u0301", 15), 50 * 40);
+		enter(50, 40, screen + "\033[?69h\033[49;49s\033[40;49Hx" + repeat("\033[9999b", 300));
+	}
+
+	/** Every character was written to the last cell of the row again. */
+	@Test(timeout = 10000)
+	public void repeatingInTheLastColumnWithoutAutowrapEnds() {
+		String row = "\033[H" + repeat("a" + repeat("\u0301", 15), 50);
+		enter(50, 40, row + "\033[?7lx" + repeat("\033[9999b", 1000));
 	}
 
 	/** Each of the rows was copied once per scrolled line. */
 	@Test(timeout = 10000)
 	public void scrollingBetweenLeftAndRightMarginsEnds() {
 		String screen = "\033[H" + repeat("枝" + repeat(" ", 148), 60);
-		enter(150, 60, screen + "\033[?69h\033[2;999s" + repeat("\033[99S", 100));
+		enter(150, 60, screen + "\033[?69h\033[2;999s" + repeat("\033[99S", 200));
 	}
 
 }

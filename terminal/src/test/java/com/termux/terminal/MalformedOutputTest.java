@@ -2,7 +2,9 @@
 package com.termux.terminal;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 
@@ -129,6 +131,59 @@ public class MalformedOutputTest extends TerminalTestCase {
 					assertEquals(context, Arrays.asList(expected), Arrays.asList(actual));
 				}
 			}
+		}
+	}
+
+	/**
+	 * Between margins, repeating a character gives the same as sending it that often, however large the count is.
+	 * Not compared, because each scroll used to change more of them: characters with marks and wide characters from
+	 * before that a wide character or the edge of the region cuts, and the style under the second half of a wide one.
+	 */
+	public void testRepeatBetweenMarginsIsTheSameAsSendingEachCharacter() {
+		final long seed = 20261225L;
+		final Random random = new Random(seed);
+		for (int round = 0; round < 6000; round++) {
+			final int columns = 4 + random.nextInt(9), rows = 3 + random.nextInt(6);
+			final int left = 1 + random.nextInt(columns), right = left + random.nextInt(columns - left + 1);
+			final int top = 1 + random.nextInt(rows), bottom = top + random.nextInt(rows - top + 1);
+			final boolean wide = random.nextInt(3) == 0;
+			final String character = wide ? "枝" : "x";
+			StringBuilder start = new StringBuilder();
+			// A wide character in a region of one column stays where it is, and only the rows above it would still move.
+			for (int i = wide && left == right ? 0 : columns * rows; i > 0; i--) {
+				start.append("\033[3").append(random.nextInt(8)).append('m').append((char) ('a' + random.nextInt(26)));
+				if (!wide && random.nextInt(4) == 0) start.append('\u0301');
+			}
+			start.append("\033[35m\033[?69h\033[").append(left).append(';').append(right).append("s\033[").append(top).append(';').append(bottom).append('r');
+			if (random.nextInt(4) == 0) start.append("\033[?7l");
+			if (random.nextInt(3) == 0) start.append("\033[4h");
+			start.append("\033[").append(1 + random.nextInt(rows)).append(';').append(1 + random.nextInt(columns)).append('H').append(character);
+			final int count = 1 + random.nextInt(random.nextBoolean() ? 2 * columns : 3 * columns * rows);
+			final String context = "seed=" + seed + ", round=" + round + ", " + columns + "x" + rows + ", count=" + count + ", "
+				+ start.toString().replace('\033', '^');
+
+			List<String> expected = new ArrayList<>(), actual = new ArrayList<>();
+			withTerminalSized(columns, rows).enterString(start + repeat(character, count));
+			addState(expected);
+			withTerminalSized(columns, rows).enterString(start + "\033[" + count + "b");
+			addState(actual);
+			assertEquals(context, String.join("\n", expected), String.join("\n", actual));
+		}
+	}
+
+	/** Also what the next character does, which depends on whether the cursor is about to wrap. */
+	private void addState(List<String> state) {
+		for (int i = 0; i < 2; i++) {
+			state.addAll(Arrays.asList(screen()));
+			for (int y = 0; y < mTerminal.mRows; y++) {
+				TerminalRow row = mTerminal.getScreen().allocateFullLineIfNecessary(mTerminal.getScreen().externalToInternalRow(y));
+				StringBuilder line = new StringBuilder(row.mLineWrap ? "wrap" : "");
+				for (int x = 0; x < mTerminal.mColumns; x += Math.max(1, WcWidth.width(row.mText, row.findStartOfColumn(x))))
+					line.append(' ').append(Long.toHexString(row.getStyle(x)));
+				state.add(line.toString());
+			}
+			state.add("cursor " + mTerminal.getCursorRow() + "," + mTerminal.getCursorCol() + " scrolled " + mTerminal.getScrollCounter());
+			enterString("y");
 		}
 	}
 
