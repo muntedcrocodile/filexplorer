@@ -38,6 +38,9 @@ import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLPeerUnverifiedException
 import java.util.concurrent.ConcurrentHashMap
 
+/** The server answered about the file itself, so it accepted the sign-in. */
+private val FILE_ERRORS = setOf(FsError.NOT_FOUND, FsError.NOT_DIRECTORY, FsError.IS_DIRECTORY)
+
 /** The session operations thumbnails need, as a seam over the store and a prompt-free pool. */
 interface ThumbSessions {
     /** D-1: [location]'s fingerprint is present and equals the saved connection's current one. */
@@ -66,15 +69,21 @@ interface ThumbSessions {
     /** A sign-in attempt starts: forget any earlier attempt's sign-in state. */
     fun beginAttempt(connectionId: String) {}
 
-    /** No idle thumbnail session is open for [location]'s connection: a fetch would sign in. */
+    /**
+     * A fetch of [location] could be the first to send a secret: no idle thumbnail session is open,
+     * or the open one has not had its password accepted yet (WebDAV with an anonymous base folder).
+     */
     fun needsSignIn(location: Location.Remote): Boolean = false
 
-    /** Blocking. Opens a session for [location] and leaves it idle for the next fetch. */
+    /**
+     * Blocking. Opens a session for [location] and leaves it idle for the next fetch. A server that
+     * did not ask for the password yet gets the chance to on [location]'s own path.
+     */
     fun signIn(location: Location.Remote) {}
 
     /**
-     * A saved secret has been handed to a sign-in for [connectionId] in this attempt and that
-     * sign-in has not succeeded yet: the auth phase has started.
+     * A saved secret went out for [connectionId] in this attempt (WebDAV: a request carried it;
+     * otherwise it was handed to the sign-in) and nothing has succeeded yet: the auth phase has started.
      */
     fun signingIn(connectionId: String): Boolean = false
 }
@@ -90,6 +99,9 @@ class PoolThumbSessions(
     private val pool: SessionPool,
     private val credentials: PromptFreeCredentials? = null,
 ) : ThumbSessions {
+    /** Connection id -> credential key its latest [signIn] ran with. */
+    private val signedInWith = ConcurrentHashMap<String, String>()
+
     override fun matches(location: Location.Remote) = store.matches(location)
 
     override fun credentialKey(location: Location.Remote): String? {
@@ -115,12 +127,8 @@ class PoolThumbSessions(
     }
 
     override fun openInput(location: Location.Remote, offset: Long): InputStream =
-        pool.input(location, retry = true) {
-            // The pool hands over a session only once its sign-in succeeded. WebDAV with an anonymous
-            // base folder never reports that itself, so an inline sign-in is settled here.
-            credentials?.settled(location.connectionId)
-            it.openInput(location.path, offset)
-        }
+        pool.input(location, retry = true) { it.openInput(location.path, offset) }
+            .also { credentials?.settled(location.connectionId) }
 
     override fun invalidate(connectionId: String) = pool.invalidate(connectionId)
 
@@ -128,10 +136,28 @@ class PoolThumbSessions(
         credentials?.settled(connectionId)
     }
 
-    override fun needsSignIn(location: Location.Remote) = pool.current(location.connectionId) == null
+    override fun needsSignIn(location: Location.Remote) =
+        pool.current(location.connectionId) == null || credentials?.unproven(location.connectionId) == true
 
-    override fun signIn(location: Location.Remote) =
-        pool.use(location, retry = false) { credentials?.settled(location.connectionId) ?: Unit }
+    override fun signIn(location: Location.Remote) {
+        val id = location.connectionId
+        // An idle session whose password was never accepted may hold one the user has since replaced.
+        val key = credentialKey(location)
+        if (key != null && signedInWith.put(id, key) != key) pool.invalidate(id)
+        pool.use(location, retry = false) { session ->
+            // WebDAV sends the password only when a path asks for it. Let that happen here, where a
+            // scrolled-away tile cannot cut it short, and not in the tile's own fetch.
+            if (credentials?.unproven(id) == true) {
+                try {
+                    session.stat(location.path)
+                } catch (e: FsException) {
+                    // The server answered about the file itself: the password, if sent, got through.
+                    if (e.error in FILE_ERRORS) credentials.settled(id)
+                    throw e
+                }
+            }
+        }
+    }
 
     override fun signingIn(connectionId: String) = credentials?.signingIn(connectionId) == true
 
@@ -388,11 +414,9 @@ class PoolIdleSessionBorrower(
         /** App-wide concurrent thumbnail sign-ins. */
         const val MAX_SIGN_INS = 2
 
-        private val FILE_ERRORS = setOf(FsError.NOT_FOUND, FsError.NOT_DIRECTORY, FsError.IS_DIRECTORY)
-
         /**
          * The failure happened before any credential could reach the server: name lookup, TCP
-         * connect or the TLS handshake. (WebDAV hands out its password before connecting.)
+         * connect or the TLS handshake.
          */
         fun beforeAuth(e: Throwable): Boolean {
             var t: Throwable? = e
