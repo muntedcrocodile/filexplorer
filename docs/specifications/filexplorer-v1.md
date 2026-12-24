@@ -16,7 +16,7 @@ Each tab owns an explorer and, where genuinely available, a directly typed inter
 4. As a technical Android user, I want each meaningful path segment to navigate to its parent location, so that I can traverse a hierarchy directly.
 5. As a technical Android user, I want a `..` listing entry with explicit root and grant boundaries, so that parent navigation does not need a separate back button or imply unavailable parents.
 6. As a technical Android user, I want a dense wrapping list without horizontal table scrolling at phone width, so that scarce screen space is devoted to useful file information.
-7. As a technical Android user, I want Ledger's dark/green treatment and the selected Wrap arrangement, so that the application feels like the technical tool I chose.
+7. As a technical Android user, I want the dark/green colours and layout of the Wrap design, so that the application feels like the technical tool I chose.
 8. As a technical Android user, I want bottom navigation for Tabs, Explore, Terminal, Jobs, and View, so that the workspace controls remain predictable.
 9. As a technical Android user, I want the far-left Tabs control to open a left drawer, so that the open-tab list does not permanently consume the top of the screen.
 10. As a technical Android user, I want independent tabs with their own location, history, selection, terminal, and view settings, so that switching tasks preserves context.
@@ -134,11 +134,12 @@ Known differences from the agreement include the following.
   not implemented.
 - The grid view, list-row thumbnails and thumbnail pipeline are implemented.
 - Testing on a phone is incomplete. The last recorded full run used a build from
-  2026-11-14. It did not test connections to SFTP, SMB or WebDAV servers. Editing
-  and saving files, viewing text inside archives and using the terminal could not
-  be tested because of faults in that build. Sharing was checked only as far as the
-  chooser. A later build was checked for shell startup and command execution. No
-  test on GrapheneOS is recorded.
+  2026-11-14, before the grid view and thumbnails were added. It did not test
+  connections to SFTP, SMB or WebDAV servers. Editing and saving files, viewing text
+  inside archives and using the terminal could not be tested because of faults in
+  that build. Sharing was checked only as far as the chooser. Most of the other
+  checks passed only in part. A build from 2026-12-20 was checked for shell startup
+  and command execution. No test on GrapheneOS is recorded.
 
 ## Implementation Decisions
 

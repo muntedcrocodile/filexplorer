@@ -2,6 +2,8 @@
 
 Date: 2026-12-21
 
+Amended 2026-12-25: the rule for the time before publication was replaced.
+
 ## Context
 
 FileXplorer uses unmodified [Sora Editor 0.23.6](https://github.com/Rosemoe/sora-editor/tree/b1777d0d465b42515739ffe529b4ec1634ac2175)

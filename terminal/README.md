@@ -91,7 +91,7 @@ Tag `FXTerminal`; failures only. Terminal content, typed input and the directori
 
 ## Device coverage
 
-A smoke test of an early build on an Android phone confirmed zsh startup and
+A smoke test of a build from 2026-12-20 on an Android phone confirmed zsh startup and
 command execution, with no runaway process observed after exit or force-stop. It
 also exposed a duplicate prompt. Later builds still need device checks for
 prompt layout, IME and restart behavior, directory sync, and guardian cleanup
