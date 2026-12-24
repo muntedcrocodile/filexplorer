@@ -40,6 +40,32 @@ SQIsign
   notices/GPL-3.0.txt. Dpe.java follows the DPE Library. Its source is in the
   Bouncy Castle source: https://github.com/bcgit/bc-java
 
+MAYO
+  Java code: org.bouncycastle.pqc.crypto.mayo
+  Original:  https://github.com/PQCMayo/MAYO-C
+  Its NOTICE file:
+
+    Copyright 2023-2025 the MAYO team. All rights reserved.
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+
+SDitH
+  Java code: org.bouncycastle.pqc.crypto.sdith
+  Original:  https://github.com/sdith/sdith (version 1)
+  Its NOTICE file:
+
+    Copyright 2023 The SDitH Consortium
+
 ============================================================================
 MIT License
 ============================================================================
@@ -48,6 +74,51 @@ Falcon
   Java code: org.bouncycastle.pqc.crypto.falcon
   Original:  https://falcon-sign.info/
   Copyright (c) 2017-2019  Falcon Project
+
+FAEST
+  Java code: org.bouncycastle.pqc.crypto.faest
+  Original:  https://github.com/faest-sign/faest-ref
+  Copyright (c) 2023-2026 Sebastian Ramacher, AIT Austrian Institute of Technology
+
+MQOM
+  Java code: org.bouncycastle.pqc.crypto.mqom
+  Original:  https://github.com/mqom/mqom-v2
+  Copyright (c) 2025 CryptoExperts
+
+SMAUG-T
+  Java code: org.bouncycastle.pqc.crypto.smaugt
+  Original:  https://github.com/hmchoe0528/SMAUG-T_public
+  Copyright (c) 2023 Team SMAUG-T
+
+SNOVA
+  Java code: org.bouncycastle.pqc.crypto.snova
+  Original:  the SNOVA round 2 submission to NIST
+  Copyright (c) 2024 SNOVA TEAM
+
+NTRU+
+  Java code: org.bouncycastle.pqc.crypto.ntruplus
+  Original:  https://github.com/ntruplus/ntruplus
+  Copyright (c) 2024–2026 NTRU+ TEAM (https://www.ntruplus.org/)
+
+HAETAE
+  Java code: org.bouncycastle.pqc.crypto.haetae
+  Original:  https://github.com/CryptoLabInc/HAETAE
+  Copyright (c) 2026 Team HAETAE
+
+AIMer
+  Java code: org.bouncycastle.pqc.crypto.aimer
+  Original:  https://github.com/samsungsds-opensource/AIMer
+  Copyright (c) 2022-2026 SAMSUNG SDS
+
+Hawk
+  Java code: org.bouncycastle.pqc.legacy.hawk
+  Original:  https://github.com/hawk-sign/dev
+  Copyright (c) 2022 Hawk Project
+
+BearSSL AES code, by way of the SPHINCS+ reference code
+  Java code: org.bouncycastle.pqc.legacy.sphincsplus.HarakaSBase
+  Original:  https://bearssl.org/
+  Copyright (c) 2016 Thomas Pornin <pornin@bolet.org>
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -66,3 +137,44 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+============================================================================
+BIKE licence
+============================================================================
+
+BIKE
+  Java code: org.bouncycastle.pqc.legacy.bike
+  Original:  the BIKE round 4 submission to NIST
+  The contact addresses are left out here.
+
+BIKE -- Bit Flipping Key Encapsulation
+
+Copyright (c) 2021 Nir Drucker, Shay Gueron, Rafael Misoczki, Tobias Oder,
+Tim Gueneysu, Jan Richter-Brockmann.
+
+Permission to use this code for BIKE is granted.
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice,
+  this list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright
+  notice, this list of conditions and the following disclaimer in the
+  documentation and/or other materials provided with the distribution.
+
+* The names of the contributors may not be used to endorse or promote
+  products derived from this software without specific prior written
+  permission.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHORS ""AS IS"" AND ANY
+EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS CORPORATION OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
