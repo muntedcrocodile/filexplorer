@@ -104,7 +104,8 @@ class JobWakeLockTest {
     private fun latch() = CountDownLatch(1).also { latches.add(it) }
 
     private fun queue(
-        journal: JobJournal = JobJournal(temp.root), unwindMillis: Long = 60_000, stallMillis: Long = 300_000,
+        journal: JobJournal = JobJournal(temp.root), stallMillis: Long = 300_000,
+        unwindLimit: suspend () -> Unit = { delay(60_000) },
         runJob: suspend (JSONObject, JobContext) -> Unit,
     ): JobQueue {
         val kind = object : JobKind {
@@ -112,7 +113,7 @@ class JobWakeLockTest {
             override suspend fun run(spec: JSONObject, ctx: JobContext) = runJob(spec, ctx)
         }
         return JobQueue({ journal }, mapOf("test" to kind), foreground, { error("No Android context") }, owner,
-            unwindMillis, abortMillis = 100, wakeLock = lock, stallMillis = stallMillis) { true }.also { it.start() }
+            unwindLimit, abortMillis = 100, wakeLock = lock, stallMillis = stallMillis) { true }.also { it.start() }
     }
 
     private suspend fun JobQueue.submit(n: Int = 0) = submit("test", "Job", JSONObject().put("n", n))
@@ -272,7 +273,7 @@ class JobWakeLockTest {
     @Test fun aCancelledWorkerThatNeverReturnsReleasesAtItsDeadline() = test {
         val entered = CompletableDeferred<Unit>()
         val stuck = latch()
-        val q = queue(unwindMillis = 300) { _, _ ->
+        val q = queue(unwindLimit = {}) { _, _ ->
             entered.complete(Unit)
             stuck.await(60, TimeUnit.SECONDS)
         }
