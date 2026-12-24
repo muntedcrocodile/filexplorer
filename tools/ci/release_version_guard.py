@@ -19,13 +19,17 @@ from pathlib import Path
 KEEP_TEST_DRAFTS = 2
 
 
+class TagError(ValueError):
+    """An invalid release tag; the message names only the tag, escaped for the log."""
+
+
 def release_code(tag, channel):
     match = re.fullmatch(channel + r"-([0-9]+)", tag)
     if match is None:
-        raise ValueError(f"Invalid automatic {channel} release tag")
+        raise TagError(f"invalid automatic {channel} release tag {tag!a}")
     code = int(match.group(1))
     if not 100_001 <= code <= 2_100_000_000:
-        raise ValueError("Automatic Android version code outside supported range")
+        raise TagError(f"version code outside supported range in tag {tag!a}")
     return code
 
 
@@ -138,6 +142,9 @@ def run():
 if __name__ == "__main__":
     try:
         sys.exit(run())
+    except TagError as error:
+        print(f"Release counter guard refused: {error}", file=sys.stderr)
+        sys.exit(1)
     except (ValueError, OSError) as error:
         # No input JSON or credentials are echoed into the log.
         print(f"Release counter guard refused: {type(error).__name__}", file=sys.stderr)

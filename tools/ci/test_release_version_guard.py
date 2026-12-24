@@ -1,4 +1,12 @@
+import base64
+import json
+import os
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
+
 from release_version_guard import main_code, newer_test_build, newer_than_published, read_pages, stale_test_drafts, test_build_code
 
 
@@ -76,6 +84,60 @@ class ReleaseVersionGuardTest(unittest.TestCase):
                 stale_test_drafts([[release("test-114101", draft=True, id=bad)]])
         with self.assertRaises(ValueError):
             stale_test_drafts([[release("test-latest", draft=True, id=5)]])
+
+
+class ReleaseScriptsTest(unittest.TestCase):
+    """The exit codes and outputs that main-apk.yml relies on."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.temp = Path(temporary.name)
+
+    def guard(self, argument, *releases):
+        path = self.temp / "releases.json"
+        path.write_text(json.dumps(list(releases)) + "\n[]\n")
+        script = Path(__file__).with_name("release_version_guard.py")
+        return subprocess.run([sys.executable, str(script), argument, str(path)], capture_output=True, text=True)
+
+    def test_guard_exit_codes_for_each_channel(self):
+        existing = [release("main-103801"), release("test-114101", draft=True)]
+        for tag, code in (("main-114201", 0), ("main-114101", 3), ("test-114201", 0), ("test-114101", 3)):
+            with self.subTest(tag=tag):
+                self.assertEqual(code, self.guard(tag, *existing).returncode)
+
+    def test_guard_names_an_invalid_tag_on_one_line(self):
+        for tag in ("test-latest", "test-1\n::error::x"):
+            with self.subTest(tag=tag):
+                result = self.guard("main-114201", release(tag, draft=True))
+                self.assertEqual(1, result.returncode)
+                self.assertIn(ascii(tag), result.stderr)
+                self.assertEqual(1, len(result.stderr.splitlines()))
+
+    def test_guard_prints_only_stale_draft_ids(self):
+        drafts = [release(f"test-{code}", draft=True, id=code) for code in (114101, 114301, 114201)]
+        result = self.guard("--stale-test-drafts", *drafts)
+        self.assertEqual((0, "114101\n"), (result.returncode, result.stdout))
+        result = self.guard("--stale-test-drafts", *drafts[:2])
+        self.assertEqual((0, ""), (result.returncode, result.stdout))
+
+    def prepare(self, **extra):
+        output, store = self.temp / "output", self.temp / "filexplorer-release.p12"
+        output.unlink(missing_ok=True)
+        store.unlink(missing_ok=True)
+        env = {key: value for key, value in os.environ.items() if key != "FILEXPLORER_RELEASE_CHANNEL"}
+        env.update(RUNNER_TEMP=str(self.temp), GITHUB_OUTPUT=str(output), GITHUB_RUN_NUMBER="142",
+                   GITHUB_RUN_ATTEMPT="1", FILEXPLORER_KEYSTORE_BASE64=base64.b64encode(b"dummy").decode(), **extra)
+        script = Path(__file__).with_name("prepare-release.sh")
+        result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True)
+        return result.returncode, output.read_text() if output.exists() else "", store.exists()
+
+    def test_prepare_release_names_each_channel_and_rejects_others(self):
+        main = "tag=main-114201\nversion_code=114201\nversion_name=0.2.0-main.114201\n"
+        self.assertEqual((0, main, True), self.prepare())
+        self.assertEqual((0, main, True), self.prepare(FILEXPLORER_RELEASE_CHANNEL="main"))
+        self.assertEqual((0, main.replace("main", "test"), True), self.prepare(FILEXPLORER_RELEASE_CHANNEL="test"))
+        self.assertEqual((1, "", False), self.prepare(FILEXPLORER_RELEASE_CHANNEL="other"))
 
 
 if __name__ == "__main__":
