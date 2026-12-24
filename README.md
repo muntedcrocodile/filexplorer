@@ -2,83 +2,172 @@
 
 # FileXplorer
 
-A technical Android file explorer for people who want exact locations, `ls -al`-level
-metadata and a real shell, built for unrooted GrapheneOS / Android 15+ on ARM64.
+A technical file manager for Android, for people who want exact locations,
+`ls -al`-level detail and a real shell on their phone. It needs Android 15 or later
+on an ARM64 device, and does not need root. It is designed for GrapheneOS.
 
-- **Locations.** Below the toolbar, tap an ancestor in the path or use `..` to
-  go up where a parent is available. For document providers, archives and
-  remote locations, the address appears below the breadcrumbs.
-- **Dense listings.** File type and mode, link count, owner/group (names and ids),
-  size, modification time, symlink targets and block totals, wrapping to fit a phone
-  without horizontal scrolling. Sort by supported fields using raw values.
-  Show directories first, files first or both together. Size, timezone and
-  strftime time formats, per-tab overrides and named presets.
-- **Storage.** Local and shared storage (with all-files access), Android document
-  providers (SAF), SFTP, SMB 3 and HTTPS WebDAV, archives (ZIP, 7z, TAR, TAR.GZ,
-  TAR.XZ) browsed as folders.
-- **Operations as jobs.** Copy, move, delete, checksums, extract and compress run as
-  inspectable jobs with progress, pause/resume/cancel, explicit replace / skip /
-  keep-both conflict choices, per-item results and recovery after restarts.
-  When a move copies a regular file and then deletes the source, FileXplorer
-  first checks the copy by SHA-256 read-back, and keeps the source if the check
-  fails.
-- **Real terminal.** Each local tab can start zsh on a real PTY in its
-  directory, typed into directly, with a two-row extra-key strip (ESC, /, -, HOME,
-  ↑, END, PGUP / TAB, CTRL, ALT, ←, ↓, →, PGDN). Local zsh and the explorer follow
-  each other's directory changes at safe points. SSH terminals for SFTP connections
-  use a remote PTY without ongoing directory synchronization.
-- **Editor.** Code/config editor with highlighting, find/replace (regex),
-  go-to-line, undo/redo, encoding/BOM/newline preservation, recovery drafts and
-  external-change detection; streamed and hex viewers for large or binary files.
-- **Private by design.** No telemetry, no analytics, no network access except to
-  servers you configure. Saved credentials are optional and encrypted with the
-  Android Keystore.
+FileXplorer is young. So far it has only been used on one phone. It has not been tested on GrapheneOS. Keep a
+backup of files that matter, and read the [known limits](#known-limits) first.
 
-Implementation and device acceptance are still in progress. See the
-[known differences from the agreed scope](docs/specifications/filexplorer-v1.md#implementation-status).
+<!--
+Screenshots: remove this comment's markers once the files exist.
+
+<p>
+  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/01-list.png" width="200" alt="A folder in the list view, with permissions, owner, size and time for each item">
+  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/02-grid.png" width="200" alt="A folder of photos in the grid view">
+  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/03-terminal.png" width="200" alt="The terminal running zsh, with two rows of extra keys">
+  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/04-job.png" width="200" alt="A copy job showing its progress">
+  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/05-editor.png" width="200" alt="A source file open in the editor">
+  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/06-archive.png" width="200" alt="The contents of an archive shown as a folder">
+  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/07-connections.png" width="200" alt="The list of saved server connections">
+  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/08-search.png" width="200" alt="Search results">
+</p>
+-->
+
+## Features
+
+- **Exact locations.** The full path is shown above every file list. Tap any part of
+  it, or `..`, to go up. Use tabs, two folders side by side, bookmarks and "go to path" to
+  get around.
+- **Detailed lists.** Each row can show type and permissions, link count, owner and
+  group, size, modification time and link target, wrapped to fit a phone. Sort by
+  any of them, choose the size and time formats, and save view settings as presets.
+- **Grid view.** Thumbnails for images, videos, PDFs, text files, APKs and album art,
+  switched on per tab.
+- **Many kinds of storage.** Shared storage, folders from other apps' document
+  providers, SFTP, SMB 3 and WebDAV over HTTPS.
+- **Archives as folders.** Browse and extract ZIP, 7z, TAR, TAR.GZ, TAR.BZ2 and
+  TAR.XZ, including password-protected ZIP and 7z. Create ZIP (optionally with
+  AES-256 encryption), TAR, TAR.GZ and TAR.XZ.
+- **Operations you can follow.** Copy, move, delete, checksum, extract and compress
+  run as jobs with progress, pause, cancel and a result for each item. Nothing is
+  replaced without asking: you choose replace, skip or keep both. Unfinished jobs are
+  kept if the app stops. When a move has to copy a file, the copy is read back and
+  compared by SHA-256 before the original is deleted.
+- **A real terminal.** Each local tab can run zsh in its own folder. The shell and the
+  file list follow each other's folder changes. SFTP connections can open an SSH
+  terminal, optionally attached to tmux. Two rows of extra keys supply ESC, TAB, CTRL,
+  ALT, arrows and more.
+- **A text editor.** Syntax highlighting, find and replace with regular expressions,
+  go to line, undo and redo. It keeps the file's encoding and line endings, saves
+  drafts of unsaved work and notices when the file changes elsewhere. Very large and
+  binary files open in read-only text and hex viewers.
+- **Search.** Look through folders by name, type, size, age and text content.
+- **File details.** Change permissions, create links, compute SHA-256 and SHA-512,
+  and see inode, device and block information where the storage provides it.
 
 ## Install
 
-New releases are on hold until the repository is public. `main` is still
-built and tested on every push, but CI does not publish it. The latest
-release, `main-103801`, remains available to collaborators:
-<https://github.com/muntedcrocodile/filexplorer/releases>. Obtainium stays
-on that release until publishing resumes. See the
-[release hold](docs/development.md#release-hold).
+Releases start when this repository becomes public.
 
-Until the corresponding source is public, the project distributes APKs only
-to private repository collaborators. This applies to manual downloads and
-Obtainium updates. See [ADR-0017](docs/adr/0017-distribute-sora-editor-with-corresponding-source.md)
-for the Sora Editor source and rebuild instructions.
+**With [Obtainium](https://obtainium.imranr.dev/)**, which also keeps the app up to date:
+choose **Add App** and enter
 
-For a manual download, sign in to GitHub with an account that has access
-and open the releases link above.
+```
+https://github.com/muntedcrocodile/filexplorer
+```
 
-To track updates in [Obtainium](https://wiki.obtainium.imranr.dev/sources/#github), configure GitHub access first.
+You do not need an access token or an APK filter. If you installed the APK by hand
+first, Obtainium may offer the same version once more.
 
-1. In GitHub's [fine-grained personal access tokens](https://github.com/settings/personal-access-tokens),
-   generate a token with an expiry date. Under **Only select repositories**, choose
-   only `muntedcrocodile/filexplorer`. Set [**Contents** to **Read-only**](https://docs.github.com/en/rest/releases/assets#get-a-release-asset)
-   and leave **Metadata** at **Read-only**. No other permissions are needed.
-   If GitHub doesn't offer this repository for your account, use the manual download.
-2. In Obtainium **Settings**, paste the token into **GitHub access token**.
-   Keep it out of URLs, logs and screenshots. Replace it there when it expires.
-3. Open **Add App** and use
-   `https://github.com/muntedcrocodile/filexplorer` as the source URL.
+**By hand:** download `filexplorer-arm64-v8a.apk` from the
+[latest release](https://github.com/muntedcrocodile/filexplorer/releases/latest) and
+open it. `SHA256SUMS` in the same release lists its checksum.
 
-The package id is `dev.muntedcrocodile.filexplorer`; the signing certificate
-SHA-256 is recorded in [`distribution-signing.json`](distribution-signing.json).
+To check that an APK comes from this project, run `apksigner` from the Android SDK
+build tools:
 
-## Build
+```bash
+apksigner verify --print-certs filexplorer-arm64-v8a.apk
+```
 
-See [docs/development.md](docs/development.md).
+The certificate SHA-256 digest must be:
 
-## Documentation
+```
+6b99993721bdba85d6e850b692e3126337f26ea438c487cba677d96d4d5b1f2f
+```
 
-- [Specification](docs/specifications/filexplorer-v1.md) and [agreed functionality](docs/functionality.md)
-- [Design interview](docs/design.md), [UI examples](docs/ui-examples/index.html) and the selected [Wrap terminal prototype](docs/ui-examples/wrap-terminal/index.html)
-- [Architecture decisions](docs/adr/) and [glossary](GLOSSARY.md)
-- [Reviewed device reports](docs/acceptance/) and [remaining acceptance requirements](AGENTS.md)
+The same value is in [distribution-signing.json](distribution-signing.json). The
+package name is `dev.muntedcrocodile.filexplorer`. Android only accepts updates signed
+with the same certificate.
+
+## Permissions
+
+| Permission | Why, and when | Without it |
+|---|---|---|
+| All files access | To list and change shared storage. You grant it in Android's settings, which open only when you tap **Grant** in a shared folder or in **Locations & access**. | Shared storage may look empty or incomplete. Folders you add from document providers, servers and the app's own folder still work. |
+| Notifications | To show running jobs and terminals. Android asks once, the first time you open **Jobs** or a local terminal. | Jobs and terminals still run. Follow jobs in the app instead. |
+| Network | To reach the servers you add. Android grants it at install. GrapheneOS lets you turn it off. | Servers, and terminal commands that use the network, do not work. Everything on the phone does. |
+| Foreground service | To keep jobs and local terminals running while you use other apps. Granted at install. | Not something you can turn off. |
+| Keep awake | Requested at install, but the app does not use it at present. | Nothing changes. |
+
+Adding a folder from a document provider uses Android's folder picker and gives access
+to that folder only. You can revoke it in **Locations & access**.
+
+## Privacy
+
+There is no telemetry, advertising or crash reporting. The app connects only to servers
+you add, apart from anything you run in the terminal yourself. Passwords and keys are
+saved only if you ask, encrypted with a key held in the Android Keystore. See
+[PRIVACY.md](PRIVACY.md) for what is stored, where, and how to clear it.
+
+## Known limits
+
+**Files**
+
+- Delete is permanent. There is no recycle bin.
+- Android hides other apps' private data, and nothing here works around that. Changing
+  a local file's owner needs root. Shared storage does not support Unix permissions or
+  links.
+- Files from document providers, and on some SFTP servers, cannot be saved in place.
+  The editor offers to save a new file instead.
+- Saving replaces the original in steps, not in one atomic step. If a save is
+  interrupted, a backup or temporary file can be left beside the original.
+- Android limits how long background transfers may run. A long job can pause until you
+  open the app and resume it.
+- Other apps cannot open a file in FileXplorer through "Open with" or "Share".
+
+**Servers**
+
+- SMB needs version 3 and an account. Guest access and older versions are not supported.
+- WebDAV needs HTTPS. Some changes also need the server to supply strong ETags.
+- SFTP cannot rule out that another user on the server swaps part of a path between the
+  app's check and its use of the file.
+- To make thumbnails, the app reads the images, videos and PDFs you scroll past in a
+  server folder, up to 25 MiB each, on mobile data too. This cannot be turned off.
+- Searching file contents on a server downloads up to 8 MiB of each file it checks.
+
+**Terminal**
+
+- It offers zsh and the commands Android itself includes. There is no package manager.
+- Command history is lost when the shell closes.
+- SSH terminals do not follow the file list, and Android may end them while the app is
+  in the background. SMB, WebDAV, document providers and archives have no terminal.
+
+**Archives**
+
+- Archives are read-only once created. RAR is not supported, and new 7z archives cannot
+  be created.
+- An encrypted ZIP hides the contents of its files but not their names.
+
+## Build from source
+
+You need Linux on x86_64, JDK 17, Python 3.12 or later, and the Android SDK and NDK. Then:
+
+```bash
+./gradlew :app:assembleDebug
+```
+
+[docs/development.md](docs/development.md) lists the exact versions, the modules and the
+tests.
+
+## More
+
+- [Changelog](CHANGELOG.md)
+- [Contributing](CONTRIBUTING.md)
+- [Reporting a security problem](SECURITY.md)
+- [Specification](docs/specifications/filexplorer-v1.md), [agreed functionality](docs/functionality.md),
+  [architecture decisions](docs/adr/) and [glossary](GLOSSARY.md)
 
 ## Licence
 
