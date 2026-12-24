@@ -43,7 +43,7 @@ class SshShellTransportFixtureTest {
     private var code: Int? = null
 
     private fun start(path: String, source: RemoteCredentials = credentials): SshTransport {
-        val tab = SshTransport(SshShellTransport(conn.id, path, { conn }, { source }), error)
+        val tab = SshTransport(SshShellTransport(conn.id, path, conn.fingerprint, { conn }, { source }), error)
         tab.start(80, 24, { bytes, n ->
             output.write(bytes, 0, n)
             if ("ready42" in output.toString(Charsets.UTF_8)) ready.countDown()
@@ -100,32 +100,40 @@ class SshShellTransportFixtureTest {
     @Test fun closeWhileWaitingForServerAuthReplyKeepsCredentials() {
         val provided = AtomicBoolean()
         val rejected = AtomicInteger()
+        val requests = AtomicInteger()
+        val released = AtomicBoolean()
         val reply = CountDownLatch(1)
         val disposed = CountDownLatch(1)
         val source = object : RemoteCredentials by credentials {
+            // One attempt only. Delegating forAttempt would return the base and drop these overrides.
+            override fun forAttempt() = this
             override fun password(c: Connection, retry: Boolean) =
                 credentials.password(c, retry).also { provided.set(true) }
             override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) {
                 rejected.incrementAndGet()
             }
         }
-        val ssh = SshShellTransport(conn.id, "/data", { conn }, { source }, newSocket = { check ->
+        val ssh = SshShellTransport(conn.id, "/data", conn.fingerprint, { conn }, { source }, newSocket = { check ->
             object : TerminalSocket(check) {
-                private val requests = AtomicInteger()
                 override fun getOutputStream() = object : FilterOutputStream(super.getOutputStream()) {
                     override fun write(b: ByteArray, off: Int, len: Int) {
-                        if (provided.get()) requests.incrementAndGet()
                         out.write(b, off, len)
+                        // Count only packets that reached the wire after the password was supplied.
+                        if (provided.get()) requests.incrementAndGet()
                     }
                 }
                 override fun getInputStream() = object : FilterInputStream(super.getInputStream()) {
                     override fun read(b: ByteArray, off: Int, len: Int): Int {
                         val n = super.read(b, off, len)
-                        // Hold the server response after the SSH userauth service acceptance.
-                        if (n > 0 && requests.get() >= 2) {
+                        // The userauth service was accepted during the "none" probe, before the
+                        // password. Hold the server's reply to the password request itself.
+                        if (n > 0 && requests.get() >= 1 && released.compareAndSet(false, true)) {
                             reply.countDown()
-                            disposed.await(10, TimeUnit.SECONDS)
-                            throw SocketException("Cancelled while waiting for authentication")
+                            // Only close may end the wait. Otherwise deliver the reply late, so a
+                            // close that does not interrupt lets authentication complete and fails.
+                            if (disposed.await(30, TimeUnit.SECONDS)) {
+                                throw SocketException("Cancelled while waiting for authentication")
+                            }
                         }
                         return n
                     }
@@ -139,6 +147,8 @@ class SshShellTransportFixtureTest {
             assertTrue(reply.await(15, TimeUnit.SECONDS))
             tab.close()
             assertTrue(exited.await(10, TimeUnit.SECONDS))
+            // Authentication never completed: nothing followed the password request.
+            assertEquals(1, requests.get())
             assertEquals(0, rejected.get())
             assertEquals(-1, code)
             assertNull(error.value)
@@ -148,6 +158,8 @@ class SshShellTransportFixtureTest {
     @Test fun actualPasswordRejectionStillAllowsRetry() {
         val rejected = AtomicInteger()
         val source = object : RemoteCredentials by credentials {
+            // One attempt only. Delegating forAttempt would return the base and drop these overrides.
+            override fun forAttempt() = this
             override fun password(c: Connection, retry: Boolean) =
                 if (retry) credentials.password(c, false) else "invalid-fixture-password"
             override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) {
@@ -162,6 +174,8 @@ class SshShellTransportFixtureTest {
         val waiting = CountDownLatch(1)
         val release = CountDownLatch(1)
         val tab = start("/data", object : RemoteCredentials by credentials {
+            // One attempt only. Delegating forAttempt would return the base and drop these overrides.
+            override fun forAttempt() = this
             override fun password(c: Connection, retry: Boolean): String {
                 waiting.countDown()
                 release.await(30, TimeUnit.SECONDS)

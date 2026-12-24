@@ -106,12 +106,6 @@ Known differences from the agreement include the following.
   [ADR-0010 helper](../adr/0010-use-an-explicit-ssh-helper-with-a-real-inner-pty.md)
   remains outstanding. Local shell history is in memory. Encrypted, opt-in
   history and transcripts remain requirements.
-- Cross-storage move verification is not yet met (see issue #3,
-  B-8). For regular files, [TransferJob.copyFile](../../app/src/main/kotlin/dev/muntedcrocodile/filexplorer/ops/Operations.kt)
-  checks the SHA-256 digest of the written bytes by read-back when verification
-  is requested or a move crosses `FileSystem` instances. Different local mounts,
-  document providers or remote connections can share an instance. In those
-  cases a copy-and-delete move can delete the source without read-back.
 - The direct backends are not yet verified against the [ADR-0018](../adr/0018-bind-identity-where-available-and-recheck-the-chosen-address.md)
   identity and re-check rules. For example, the
   [SFTP backend](../../app/src/main/kotlin/dev/muntedcrocodile/filexplorer/remote/SftpSession.kt)

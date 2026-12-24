@@ -11,6 +11,8 @@ import java.io.Closeable
 import java.io.InputStream
 import java.io.OutputStream
 
+data class RemoteListing(val entries: List<RemoteStat>, val complete: Boolean = true)
+
 /** Metadata as one protocol reported it. Null = not reported. */
 data class RemoteStat(
     /** Connection-relative absolute path. */
@@ -29,8 +31,11 @@ data class RemoteStat(
     val targetType: EntryType? = null,
     val etag: String? = null,
     val mimeType: String? = null,
-    /** SMB file index on the connected volume, when reported. */
-    val fileIndex: Long? = null,
+    /** SMB file index, scoped to the connected volume. */
+    val inode: Long? = null,
+    /** Raw SMB FILETIME values (100 ns ticks). Epoch milliseconds lose version changes. */
+    val smbWriteTime: Long? = null,
+    val smbChangeTime: Long? = null,
 )
 
 /**
@@ -38,6 +43,9 @@ data class RemoteStat(
  * absolute paths ("/" = connection root). Methods block and throw [FsException].
  */
 interface ProtocolSession : Closeable {
+    fun listing(path: String): RemoteListing = RemoteListing(list(path))
+    /** Interrupt blocking I/O without waiting for a graceful protocol shutdown. */
+    fun abort() = close()
     val alive: Boolean
     fun list(path: String): List<RemoteStat>
     fun stat(path: String): RemoteStat
@@ -67,11 +75,17 @@ interface ProtocolSession : Closeable {
     val moveChangesValidators: Boolean get() = false
     /** Check protocol requirements for both entries before moving either one. */
     fun checkPublish(type: EntryType, etag: String?) {}
+    /** As [checkPublish], for the version of [expected] at [path]. WebDAV may wait for a fresh weak validator. */
+    fun checkPublish(path: String, expected: Entry) = checkPublish(expected.type, expected.etag)
+    /** A [stat] for publication. WebDAV briefly waits for a fresh weak validator to become strong. */
+    fun statForPublication(path: String): RemoteStat = stat(path)
     /** Only used for an admitted sibling publish. Bind server validators where available. */
     fun publishNoReplace(from: String, to: String, etag: String?) {
         if (!capabilities().publishNoReplace) throw FsException(FsError.UNSUPPORTED, "Safe publication is unavailable here")
         rename(from, to)
     }
+    /** As [publishNoReplace], bound to the full [expected] version where the protocol uses it. */
+    fun publishNoReplace(from: String, to: String, expected: Entry) = publishNoReplace(from, to, expected.etag)
     /** Restore a confirmed backup without overwriting a competing entry. */
     fun restoreBackup(from: String, to: String, type: EntryType) = rename(from, to)
     /** Delete a backup when only its validator is known. */

@@ -19,7 +19,6 @@ import net.schmizz.sshj.connection.channel.direct.Session
 import net.schmizz.sshj.transport.Transport
 import net.schmizz.sshj.transport.TransportException
 import net.schmizz.sshj.userauth.UserAuthException
-import net.schmizz.sshj.userauth.method.AuthMethod
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -69,7 +68,7 @@ class SshTerminalTest {
     }
 
     private fun transport(connect: (Connection, RemoteCredentials, SocketFactory) -> SSHClient) =
-        SshTransport(SshShellTransport(conn.id, "/data", { conn }, { credentials }, openSession = { it.startSession() }, connect = connect), error)
+        SshTransport(SshShellTransport(conn.id, "/data", conn.fingerprint, { conn }, { credentials }, openSession = { it.startSession() }, connect = connect), error)
 
     private class FakeClient : SSHClient() {
         var disconnected = false
@@ -110,50 +109,51 @@ class SshTerminalTest {
         }
     }
 
-    private class SignInClient(private val changeRequired: Boolean) : SSHClient() {
+    /** Replies like SSHJ: a method error arrives as the cause of the auth call's exception. */
+    private class SignIn(private val changeRequired: Boolean) : Ssh.PasswordAuth {
         val attempts = mutableListOf<String>()
-        private val connectionSocket = Socket()
-        override fun isConnected() = !connectionSocket.isClosed
-        override fun getSocket() = connectionSocket
-        override fun disconnect() = connectionSocket.close()
-
-        override fun auth(username: String, methods: Iterable<AuthMethod>) {
-            // Like SSHJ, continue through the supplied methods even after a method error.
-            var failure: UserAuthException? = null
-            for (method in methods) {
-                attempts.add(method.name)
-                when (method.name) {
-                    "keyboard-interactive" -> return
-                    "password" -> if (changeRequired) {
-                        try {
-                            method.handle(Message.USERAUTH_60, SSHPacket().putString("Password expired").putString("en"))
-                        } catch (e: UserAuthException) {
-                            failure = e
-                        }
+        override val connected = true
+        override val partial = false
+        override val allowed = listOf("password", "keyboard-interactive")
+        override fun authenticate(method: String, exchange: Ssh.PasswordExchange) {
+            attempts.add(method)
+            when (method) {
+                "none" -> throw UserAuthException("Exhausted available authentication methods")
+                "keyboard-interactive" -> return
+                "password" -> {
+                    val request = Ssh.passwordMethod(exchange.password())
+                    val failure = if (!changeRequired) null else assertThrows(UserAuthException::class.java) {
+                        request.handle(Message.USERAUTH_60, SSHPacket().putString("Password expired").putString("en"))
                     }
-                    else -> error("Unexpected method")
+                    throw UserAuthException("Exhausted available authentication methods", failure)
                 }
+                else -> error("Unexpected method")
             }
-            throw UserAuthException("Exhausted available authentication methods", failure)
         }
+    }
+
+    private val rejections = mutableListOf<Boolean>()
+    private val saved = object : RemoteCredentials {
+        override fun password(c: Connection, retry: Boolean) = "saved"
+        override fun privateKey(c: Connection, retry: Boolean) = error("Unexpected key")
+        override fun passphrase(c: Connection, retry: Boolean) = error("Unexpected passphrase")
+        override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) { rejections.add(password) }
+        override fun trustNewHostKey(c: Connection, key: TrustedHostKey) = false
     }
 
     @Test fun passwordChangeStopsSignInBeforeKeyboardInteractive() {
-        SignInClient(changeRequired = true).use { client ->
-            val failure = assertThrows(FsException::class.java) {
-                Ssh.authenticatePassword(client, "test", "saved")
-            }
-            assertEquals(FsError.AUTH, failure.error)
-            assertTrue(failure.message.orEmpty().contains("Password change required"))
-            assertEquals(listOf("password"), client.attempts)
-        }
+        val auth = SignIn(changeRequired = true)
+        val failure = assertThrows(FsException::class.java) { Ssh.passwordLogin(conn, saved, auth) }
+        assertEquals(FsError.AUTH, failure.error)
+        assertTrue(failure.message.orEmpty().contains("Password change required"))
+        assertEquals(listOf("none", "password"), auth.attempts)
+        assertTrue(rejections.isEmpty())
     }
 
     @Test fun ordinaryPasswordRejectionStillTriesKeyboardInteractive() {
-        SignInClient(changeRequired = false).use { client ->
-            Ssh.authenticatePassword(client, "test", "saved")
-            assertEquals(listOf("password", "keyboard-interactive"), client.attempts)
-        }
+        val auth = SignIn(changeRequired = false)
+        Ssh.passwordLogin(conn, saved, auth)
+        assertEquals(listOf("none", "password", "keyboard-interactive"), auth.attempts)
     }
 
     @Test fun passwordChangeRequestIsAnAuthErrorAndNeverARejectedPassword() {
@@ -274,7 +274,7 @@ class SshTerminalTest {
         client.stdout = object : InputStream() {
             override fun read(): Int { entered.expect(); return -1 }
         }
-        val shell = SshShellTransport(conn.id, "/data", { conn.copy(tmuxSession = "work") }, { credentials }, openSession = { it.startSession() }) { _, _, _ -> client }
+        val shell = SshShellTransport(conn.id, "/data", conn.fingerprint, { conn.copy(tmuxSession = "work") }, { credentials }, openSession = { it.startSession() }) { _, _, _ -> client }
         val t = SshTransport(shell, error)
         t.resize(90, 25)
         t.resize(100, 30)
@@ -342,7 +342,7 @@ class SshTerminalTest {
             override fun write(b: Int) { entered.countDown(); throw IOException("write failed") }
         }
         val disposed = CountDownLatch(1)
-        val ssh = SshShellTransport(conn.id, "/data", { conn }, { credentials }, newSocket = { check ->
+        val ssh = SshShellTransport(conn.id, "/data", conn.fingerprint, { conn }, { credentials }, newSocket = { check ->
             object : TerminalSocket(check) {
                 override fun dispose() { super.dispose(); disposed.countDown() }
             }
@@ -392,7 +392,7 @@ class SshTerminalTest {
         client.sink = object : OutputStream() {
             override fun write(b: Int) { throw IOException("write failed") }
         }
-        val ssh = SshShellTransport(conn.id, "/data", { conn }, { credentials }, newSocket = { check ->
+        val ssh = SshShellTransport(conn.id, "/data", conn.fingerprint, { conn }, { credentials }, newSocket = { check ->
             object : TerminalSocket(check) {
                 override fun dispose() { super.dispose(); disposed.countDown() }
             }
@@ -424,7 +424,7 @@ class SshTerminalTest {
         val attempted = CountDownLatch(1)
         ServerSocket(0, 1, InetAddress.getByName(conn.host)).use { server ->
             server.soTimeout = 5000
-            val ssh = SshShellTransport(conn.id, "/data", { conn.copy(tmuxSession = "work") }, { credentials },
+            val ssh = SshShellTransport(conn.id, "/data", conn.fingerprint, { conn.copy(tmuxSession = "work") }, { credentials },
                 newSocket = { check ->
                     object : TerminalSocket(check) {
                         override fun dispose() {

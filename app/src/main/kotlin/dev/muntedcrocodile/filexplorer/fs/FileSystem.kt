@@ -45,6 +45,9 @@ data class Entry(
     val synthetic: Set<String> = emptySet(),
     /** Opaque server validator, including quotes and any weak prefix. */
     val etag: String? = null,
+    /** Raw SMB FILETIME values (100 ns ticks). Epoch milliseconds lose version changes. */
+    val smbWriteTime: Long? = null,
+    val smbChangeTime: Long? = null,
 ) {
     val isDirectory get() = type == EntryType.DIRECTORY || (type == EntryType.SYMLINK && targetType == EntryType.DIRECTORY)
     val isHidden get() = name.startsWith(".")
@@ -133,8 +136,26 @@ interface FileSystem {
      * listing. Keep source folders during copy-move on these backends.
      */
     fun delete(location: Location)
+
+    /** Delete only the version observed by the caller. Backends issuing validators must
+     * bind them to the mutation instead of substituting a newer value from stat(). */
+    fun deleteObserved(expected: Entry) {
+        if (expected.etag != null || (expected.location !is Location.Document &&
+                (expected.device == null || expected.inode == null))) {
+            throw FsException(FsError.UNSUPPORTED, "Cannot guard deletion of ${expected.name}")
+        }
+        val current = stat(expected.location)
+        if (current.copy(accessed = expected.accessed) != expected)
+            throw FsException(FsError.INVALID, "Changed before deletion: ${expected.name}")
+        delete(expected.location)
+    }
+
     /** WebDAV callers can journal the exact sibling name before isolating a collection. */
     fun delete(location: Location, isolationName: String?) = delete(location)
+    /** Jobs must also bind the isolation MOVE to the validator from [expected]. */
+    fun delete(location: Location, isolationName: String, expected: Entry) {
+        throw FsException(FsError.UNSUPPORTED, "Cannot condition collection deletion")
+    }
     /**
      * Ordinary local rename and native move on FUSE may reserve a destination before
      * renaming. A writer replacing the reservation after the last check is overwritten.
@@ -154,6 +175,11 @@ interface FileSystem {
     fun publishNoReplace(staged: Location, newName: String): Location =
         throw FsException(FsError.UNSUPPORTED, "Exclusive publication unavailable")
 
+    /** Recover a checked backup exclusively, preserving metadata on copy rollback. */
+    fun restoreBackupExclusive(backup: Entry, name: String) {
+        throw FsException(FsError.UNSUPPORTED, "Exclusive restoration unavailable")
+    }
+
     /** For a visible copy, record the new identity before writing. Other modes report the completed entry. */
     fun publishNoReplace(staged: Location, newName: String, onCreated: (Entry) -> Unit): Location =
         publishNoReplace(staged, newName).also { onCreated(stat(it)) }
@@ -171,6 +197,7 @@ interface FileSystem {
      * [verifyPublished] and [onCommitted] must succeed before backup cleanup.
      * Use only the supplied openers for verification. Do not retain them.
      *
+     * [beforeRollback] lets a job persist rollback intent before any restore operation.
      * On remote backends this checks all reported metadata at the chosen address
      * (ADR 0012). Use unique random, job-owned staging and backup names. Path-based
      * cleanup can race another writer to those names. This is not a privilege
@@ -183,6 +210,7 @@ interface FileSystem {
         expectedStage: Entry? = null,
         verifyOriginal: PublicationVerifier? = null,
         verifyPublished: PublicationVerifier? = null,
+        beforeRollback: (() -> Unit)? = null,
         onCommitted: ((Entry) -> Unit)? = null,
     ): Location = throw FsException(FsError.UNSUPPORTED, "Recoverable replacement unavailable")
 
@@ -256,21 +284,22 @@ internal class SiblingPublisher(
         // Rename can change ctime and the name. Reads can change atime.
         val checkValidators = !moved || !moveChangesValidators
         if ((!moved && (expected.location != actual.location || expected.name != actual.name ||
-                expected.changed != actual.changed)) ||
+                expected.changed != actual.changed || expected.smbChangeTime != actual.smbChangeTime)) ||
             expected.type != actual.type || expected.device != actual.device || expected.inode != actual.inode ||
-            expected.size != actual.size ||
-            (checkValidators && (expected.modified != actual.modified || expected.etag != actual.etag)) ||
+            expected.size != actual.size || expected.smbWriteTime != actual.smbWriteTime ||
+            (checkValidators && (expected.modified != actual.modified || !sameValidator(expected, actual))) ||
             expected.mode != actual.mode || expected.uid != actual.uid || expected.gid != actual.gid ||
             (expected.links != null && expected.links != actual.links) || expected.linkTarget != actual.linkTarget) {
             throw FsException(FsError.EXISTS, "Entry changed: ${expected.name}")
         }
     }
 
-    fun publish(staged: Location, name: String, onCreated: ((Entry) -> Unit)? = null): Location {
+    fun publish(staged: Location, name: String, expected: Entry? = null, onCreated: ((Entry) -> Unit)? = null): Location {
         validateComponent(name)
         validateComponent(staged.name)
         if (!caps.publishNoReplace) throw FsException(FsError.UNSUPPORTED, "Safe publication is unavailable here")
         val incoming = stat(staged)
+        if (expected != null) requireVersion(expected, incoming)
         supported(incoming)
         if (incoming.name == name) throw FsException(FsError.EXISTS, "Already exists: $name")
         val installed = installStage(incoming, name)
@@ -293,6 +322,7 @@ internal class SiblingPublisher(
     fun replace(
         staged: Location, expected: Entry, backupName: String, expectedStage: Entry? = null,
         verifyOriginal: PublicationVerifier? = null, verifyPublished: PublicationVerifier? = null,
+        beforeRollback: (() -> Unit)? = null,
         onCommitted: ((Entry) -> Unit)? = null,
     ): Location {
         validateComponent(staged.name)
@@ -330,6 +360,7 @@ internal class SiblingPublisher(
             try {
                 // The successful exclusive move is the namespace receipt. In particular,
                 // never demand the pre-MOVE validator again to put a WebDAV backup back.
+                beforeRollback?.invoke()
                 restore(backup, expected.name, approved.type)
             } catch (restore: Throwable) {
                 failure.addSuppressed(restore)

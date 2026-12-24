@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.locks.ReentrantLock
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicLong
@@ -55,6 +56,30 @@ object RemotePrompts {
     private class Pending(val prompt: RemotePrompt, val future: CompletableFuture<PromptAnswer>)
 
     private val ids = AtomicLong()
+    private class TrustGate {
+        val lock = ReentrantLock()
+        var users = 0
+    }
+    private val trustLocks = mutableMapOf<String, TrustGate>()
+    internal val trustGateCount get() = synchronized(trustLocks) { trustLocks.size }
+
+    internal fun <T> withTrustLock(c: Connection, block: () -> T): T {
+        val gate = synchronized(trustLocks) {
+            trustLocks.getOrPut(c.fingerprint) { TrustGate() }.also { it.users++ }
+        }
+        try {
+            while (!gate.lock.tryLock(100, TimeUnit.MILLISECONDS)) RemoteCancellation.current?.check()
+            try {
+                RemoteCancellation.current?.check()
+                return block()
+            } finally {
+                gate.lock.unlock()
+            }
+        } finally {
+            synchronized(trustLocks) { if (--gate.users == 0) trustLocks.remove(c.fingerprint) }
+        }
+    }
+
     private val waiting = MutableStateFlow<List<Pending>>(emptyList())
     private val _pending = MutableStateFlow<List<RemotePrompt>>(emptyList())
 
@@ -67,16 +92,19 @@ object RemotePrompts {
         val main = Looper.getMainLooper()
         check(main == null || main.thread !== Thread.currentThread()) { "Remote prompts cannot block the main thread" }
         val p = Pending(prompt, CompletableFuture())
+        val cancellation = RemoteCancellation.current
+        val hook = cancellation?.onCancel { p.future.complete(PromptAnswer.Cancel) }
         waiting.update { it + p }
         publish()
         return try {
-            p.future.get(timeoutMinutes, TimeUnit.MINUTES)
+            p.future.get(timeoutMinutes, TimeUnit.MINUTES).also { cancellation?.check() }
         } catch (e: TimeoutException) {
             PromptAnswer.Cancel
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
             PromptAnswer.Cancel
         } finally {
+            hook?.close()
             waiting.update { list -> list.filter { it !== p } }
             publish()
         }
@@ -86,11 +114,14 @@ object RemotePrompts {
         waiting.value.firstOrNull { it.prompt.id == id }?.future?.complete(answer)
     }
 
-    private fun publish() { _pending.value = waiting.value.map { it.prompt } }
+    @Synchronized private fun publish() { _pending.value = waiting.value.map { it.prompt } }
 }
 
 /** Supplies credentials and trust decisions to protocol sessions. */
 interface RemoteCredentials {
+    /** State for one protocol login, including its bounded retries. */
+    fun forAttempt(): RemoteCredentials = this
+    fun authenticated(c: Connection) {}
     /** Password for [c]; [retry] = the previous one was rejected. Throws AUTH when the user cancels. */
     fun password(c: Connection, retry: Boolean): String
     fun privateKey(c: Connection, retry: Boolean): String
@@ -103,46 +134,82 @@ interface RemoteCredentials {
 
 /** Uses session/saved credentials first, then asks through [RemotePrompts]. */
 class InteractiveCredentials(private val store: ConnectionStore) : RemoteCredentials {
+    override fun forAttempt() = InteractiveCredentials(store)
+
+    private var original: ConnectionStore.CredentialSnapshot? = null
+    private var entered = Secrets()
+    private var optedIn = Secrets()
+
+    private fun snapshot(c: Connection): ConnectionStore.CredentialSnapshot {
+        val current = store.snapshot(c)
+        val used = original
+        if (used != null && current.revision != used.revision) {
+            throw FsException(FsError.AUTH, "Credentials changed. Sign in again.")
+        }
+        original = current
+        return current
+    }
+
+    private fun stage(value: Secrets, save: Boolean) {
+        entered = entered.merge(value)
+        optedIn = if (save) optedIn.merge(value) else optedIn.without(value)
+    }
+
+    override fun authenticated(c: Connection) {
+        original?.let { store.accept(c, it.revision, entered, optedIn) }
+    }
+
     private fun cancelled(): Nothing = throw FsException(FsError.AUTH, "Sign-in was cancelled")
 
-    private fun askText(c: Connection, make: (Long) -> RemotePrompt): String {
+    private fun askText(make: (Long) -> RemotePrompt): PromptAnswer.Text {
         return when (val a = RemotePrompts.ask(make(RemotePrompts.nextId()))) {
-            is PromptAnswer.Text -> {
-                if (a.save && !c.saveSecrets) store.get(c.id)?.let { runCatching { store.save(it.copy(saveSecrets = true)) } }
-                a.value
-            }
+            is PromptAnswer.Text -> a
             else -> cancelled()
         }
     }
 
     override fun password(c: Connection, retry: Boolean): String {
-        if (!retry) store.secrets(c.id).password?.let { return it }
-        val v = askText(c) { RemotePrompt.Password(it, c.label, c.address, c.username, retry, canSave = true) }
-        store.remember(c.id, Secrets(password = v))
-        return v
+        val known = snapshot(c).secrets
+        if (!retry) known.password?.let { return it }
+        val v = askText { RemotePrompt.Password(it, c.label, c.address, c.username, retry, canSave = true) }
+        stage(Secrets(password = v.value), v.save)
+        return v.value
     }
 
     override fun privateKey(c: Connection, retry: Boolean): String {
-        if (!retry) store.secrets(c.id).privateKey?.let { return it }
-        val v = askText(c) { RemotePrompt.PrivateKey(it, c.label, c.address, retry, canSave = true) }
-        store.remember(c.id, Secrets(privateKey = v))
-        return v
+        val known = snapshot(c).secrets
+        if (!retry) known.privateKey?.let { return it }
+        val v = askText { RemotePrompt.PrivateKey(it, c.label, c.address, retry, canSave = true) }
+        stage(Secrets(privateKey = v.value), v.save)
+        return v.value
     }
 
     override fun passphrase(c: Connection, retry: Boolean): String {
-        if (!retry) store.secrets(c.id).passphrase?.let { return it }
-        val v = askText(c) { RemotePrompt.KeyPassphrase(it, c.label, c.address, retry, canSave = true) }
-        store.remember(c.id, Secrets(passphrase = v))
-        return v
+        val known = snapshot(c).secrets
+        if (!retry) known.passphrase?.let { return it }
+        val v = askText { RemotePrompt.KeyPassphrase(it, c.label, c.address, retry, canSave = true) }
+        stage(Secrets(passphrase = v.value), v.save)
+        return v.value
     }
 
-    override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) =
-        store.forget(c.id, password, privateKey, passphrase)
-
-    override fun trustNewHostKey(c: Connection, key: TrustedHostKey): Boolean {
-        val a = RemotePrompts.ask(RemotePrompt.TrustHostKey(RemotePrompts.nextId(), c.label, c.address, key.algorithm, key.fingerprint))
-        if (a != PromptAnswer.Accept) return false
-        store.setHostKey(c.id, key)
-        return true
+    override fun rejected(c: Connection, password: Boolean, privateKey: Boolean, passphrase: Boolean) {
+        RemoteCancellation.current?.check()
+        val used = original ?: return
+        val mask = Secrets("".takeIf { password }, "".takeIf { privateKey }, "".takeIf { passphrase })
+        // Failed prompt answers never reached the store.
+        original = store.forget(c, used.revision, mask.without(entered))
+            ?: throw FsException(FsError.AUTH, "Credentials changed. Sign in again.")
+        entered = entered.without(mask)
+        optedIn = optedIn.without(mask)
     }
+
+    override fun trustNewHostKey(c: Connection, key: TrustedHostKey): Boolean =
+        RemotePrompts.withTrustLock(c) {
+            val current = store.get(c.id) ?: return@withTrustLock false
+            if (current !== c) return@withTrustLock current.fingerprint == c.fingerprint && current.hostKey == key
+            if (c.hostKey != null) return@withTrustLock c.hostKey == key
+            val answer = RemotePrompts.ask(RemotePrompt.TrustHostKey(RemotePrompts.nextId(),
+                c.label, c.address, key.algorithm, key.fingerprint))
+            answer == PromptAnswer.Accept && store.trust(c, key)
+        }
 }

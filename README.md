@@ -19,11 +19,9 @@ metadata and a real shell, built for unrooted GrapheneOS / Android 15+ on ARM64.
 - **Operations as jobs.** Copy, move, delete, checksums, extract and compress run as
   inspectable jobs with progress, pause/resume/cancel, explicit replace / skip /
   keep-both conflict choices, per-item results and recovery after restarts.
-  When moving a regular file by copying and deleting it, FileXplorer checks
-  the copy by SHA-256 read-back before deleting the source if the two locations
-  use different `FileSystem` instances or the job explicitly requests verification.
-  Moves between local mounts or between document providers can skip this check
-  because each pair shares an instance.
+  When a move copies a regular file and then deletes the source, FileXplorer
+  first checks the copy by SHA-256 read-back, and keeps the source if the check
+  fails.
 - **Real terminal.** Each local tab can start zsh on a real PTY in its
   directory, typed into directly, with a two-row extra-key strip (ESC, /, -, HOME,
   ↑, END, PGUP / TAB, CTRL, ALT, ←, ↓, →, PGDN). Local zsh and the explorer follow

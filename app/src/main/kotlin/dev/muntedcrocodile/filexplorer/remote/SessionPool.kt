@@ -3,161 +3,219 @@ package dev.muntedcrocodile.filexplorer.remote
 
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Location
+import java.io.Closeable
 import java.io.FilterInputStream
 import java.io.FilterOutputStream
 import java.io.InputStream
 import java.io.OutputStream
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * One live session per connection, opened on demand, reopened after a lost connection, and
- * closed after [idleMillis] without use (never while a stream is open).
+ * At most one idle session per profile. A borrower owns its socket exclusively until
+ * release, so cancellation can interrupt I/O without breaking another operation.
+ * No network operation or user prompt holds the pool monitor.
  */
 class SessionPool(
     private val lookup: (String) -> Connection?,
     private val credentials: RemoteCredentials,
     private val idleMillis: Long = 3 * 60_000L,
+    scheduleReaper: Boolean = true,
+    private val opener: ((Connection) -> ProtocolSession)? = null,
 ) {
-    private class Slot(val session: ProtocolSession) {
-        @Volatile var lastUsed = System.currentTimeMillis()
-        val users = AtomicInteger()
+    private class Slot(val connection: Connection, val session: ProtocolSession) {
+        var lastUsed = System.nanoTime()
+        @Volatile var retired = false
     }
 
-    private val slots = ConcurrentHashMap<String, Slot>()
-    private val locks = ConcurrentHashMap<String, Any>()
+    private val idle = mutableMapOf<String, Slot>()
+    private val active = mutableSetOf<Slot>()
+    private val opening = mutableMapOf<RemoteCancellation, Connection>()
+    private var stopped = false
     private val reaper = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "remote-idle").apply { isDaemon = true } }
 
     init {
         val period = (idleMillis / 4).coerceIn(1_000, 30_000)
-        reaper.scheduleWithFixedDelay({ closeIdle() }, period, period, TimeUnit.MILLISECONDS)
+        if (scheduleReaper) reaper.scheduleWithFixedDelay({ closeIdle() }, period, period, TimeUnit.MILLISECONDS)
     }
 
     fun connection(id: String): Connection =
         lookup(id) ?: throw FsException(FsError.NOT_FOUND, "This saved connection no longer exists")
 
-    /** Opens a fresh session for [conn] outside the pool (used by tests and "Test connection"). */
+    private fun checked(location: Location.Remote): Connection {
+        val conn = connection(location.connectionId)
+        if (location.fingerprint != conn.fingerprint) throw FsException(FsError.INVALID,
+            "This remote address is unavailable. Reopen the saved connection and select the location again.")
+        if (conn.protocol == Protocol.SMB) SmbSession.smbPath(location.path)
+        return conn
+    }
+
+    /** Opens a fresh session outside the pool. Caller owns it. */
     fun openSession(conn: Connection, creds: RemoteCredentials = credentials): ProtocolSession = when (conn.protocol) {
-        Protocol.SFTP -> SftpSession(conn, Ssh.connect(conn, creds))
+        Protocol.SFTP -> {
+            val sockets = RemoteSockets()
+            val hook = RemoteCancellation.current?.onCancel(sockets::close)
+            try { SftpSession(conn, Ssh.connect(conn, creds, sockets)) }
+            catch (e: Throwable) { sockets.close(); throw e }
+            finally { hook?.close() }
+        }
         Protocol.SMB -> SmbSession.open(conn, creds)
         Protocol.WEBDAV -> WebDavSession.open(conn, creds)
     }
 
-    private fun acquire(id: String): Slot {
-        synchronized(locks.getOrPut(id) { Any() }) {
-            val existing = slots[id]
-            if (existing != null) {
-                if (existing.session.alive) { existing.users.incrementAndGet(); return existing }
-                slots.remove(id, existing)
-                if (existing.users.get() == 0) runCatching { existing.session.close() }
+    private fun Slot.dispose() { runCatching { session.close() } }
+
+    private fun acquire(location: Location.Remote): Slot {
+        RemoteCancellation.current?.check()
+        val setup = RemoteCancellation()
+        val old: Slot?
+        val conn: Connection
+        synchronized(this) {
+            check(!stopped)
+            conn = checked(location)
+            old = idle.remove(conn.id)
+            if (old != null && old.connection.sessionGeneration === conn.sessionGeneration && old.session.alive) {
+                active.add(old)
+                return old
             }
-            val slot = Slot(openSession(connection(id)))
-            slot.users.incrementAndGet()
-            slots[id] = slot
-            return slot
+            opening[setup] = conn
         }
-    }
-
-    private fun release(slot: Slot) {
-        slot.lastUsed = System.currentTimeMillis()
-        slot.users.decrementAndGet()
-    }
-
-    private fun drop(id: String, slot: Slot) {
-        if (slots.remove(id, slot)) runCatching { slot.session.close() }
-    }
-
-    /** The live session if one is open, without connecting. */
-    fun current(id: String): ProtocolSession? = slots[id]?.session?.takeIf { it.alive }
-
-    /**
-     * Runs [block] on the connection's session. When the connection turns out to be lost and
-     * [retry] is true (safe, repeatable operations), reconnects once and runs it again.
-     */
-    fun <T> use(id: String, retry: Boolean = true, block: (ProtocolSession) -> T): T {
-        val slot = acquire(id)
+        old?.dispose()
+        val hook = RemoteCancellation.current?.onCancel(setup::cancel)
         try {
-            return block(slot.session)
-        } catch (e: FsException) {
-            if (e.error != FsError.DISCONNECTED) throw e
-            drop(id, slot)
-            if (!retry) throw e
+            val session = setup.run { opener?.invoke(conn) ?: openSession(conn) }
+            val slot = Slot(conn, session)
+            try {
+                synchronized(this) {
+                    if (opening.remove(setup) == null || conn.sessionGeneration !== checked(location).sessionGeneration) {
+                        throw FsException(FsError.DISCONNECTED, "Connection changed during sign-in")
+                    }
+                    setup.check()
+                    active.add(slot)
+                }
+                return slot
+            } catch (e: Throwable) {
+                slot.dispose()
+                throw e
+            }
         } finally {
-            release(slot)
-        }
-        val again = acquire(id)
-        try {
-            return block(again.session)
-        } catch (e: FsException) {
-            if (e.error == FsError.DISCONNECTED) drop(id, again)
-            throw e
-        } finally {
-            release(again)
+            hook?.close()
+            synchronized(this) { opening.remove(setup) }
         }
     }
 
-    /** Opens a stream that keeps the session from idling out until the stream is closed. */
-    fun input(id: String, retry: Boolean, open: (ProtocolSession) -> InputStream): InputStream {
-        val slot = acquireFor(id, retry) { open(it) }
-        val (s, stream) = slot
-        val released = AtomicBoolean()
-        return object : FilterInputStream(stream) {
-            override fun close() { try { super.close() } finally { if (released.compareAndSet(false, true)) release(s) } }
+    private inner class Lease(val slot: Slot) : Closeable {
+        private val released = AtomicBoolean()
+        private val cancellation = RemoteCancellation.current
+        private val hook = cancellation?.onCancel {
+            // Fence late callbacks from an earlier borrower before returning a slot to idle.
+            synchronized(this) {
+                if (!released.get()) {
+                    slot.retired = true
+                    slot.session.abort()
+                }
+            }
+        }
+
+        fun check() = cancellation?.check()
+
+        override fun close() {
+            synchronized(this) { if (!released.compareAndSet(false, true)) return }
+            hook?.close()
+            val discard = synchronized(this@SessionPool) {
+                active.remove(slot)
+                if (slot.retired || !slot.session.alive || idle.containsKey(slot.connection.id)) true
+                else {
+                    slot.lastUsed = System.nanoTime()
+                    idle[slot.connection.id] = slot
+                    false
+                }
+            }
+            if (discard) slot.dispose()
         }
     }
 
-    fun output(id: String, open: (ProtocolSession) -> OutputStream): OutputStream {
-        val (s, stream) = acquireFor(id, retry = false) { open(it) }
-        val released = AtomicBoolean()
-        return object : FilterOutputStream(stream) {
-            override fun write(b: ByteArray, off: Int, len: Int) = stream.write(b, off, len)
-            override fun close() { try { stream.close() } finally { if (released.compareAndSet(false, true)) release(s) } }
+    @Synchronized fun current(id: String): ProtocolSession? = idle[id]?.session?.takeIf { it.alive }
+
+    private fun <T> borrow(location: Location.Remote, retry: Boolean, block: (Lease) -> T): T {
+        var mayRetry = retry
+        while (true) {
+            val lease = Lease(acquire(location))
+            try {
+                lease.check()
+                return block(lease)
+            } catch (e: Throwable) {
+                val disconnected = e is FsException && e.error == FsError.DISCONNECTED
+                if (disconnected) lease.slot.retired = true
+                lease.close()
+                if (e is FsException && e.cause is WebDavSession.RecoveryRequired) throw e
+                lease.check()
+                if (!mayRetry || !disconnected) throw e
+                mayRetry = false
+            }
         }
     }
 
-    private fun <S> acquireFor(id: String, retry: Boolean, open: (ProtocolSession) -> S): Pair<Slot, S> {
-        var slot = acquire(id)
-        try {
-            return slot to open(slot.session)
-        } catch (e: FsException) {
-            release(slot)
-            if (e.error != FsError.DISCONNECTED) throw e
-            drop(id, slot)
-            if (!retry) throw e
-        } catch (e: Throwable) {
-            release(slot)
-            throw e
-        }
-        slot = acquire(id)
-        try {
-            return slot to open(slot.session)
-        } catch (e: Throwable) {
-            release(slot)
-            throw e
-        }
-    }
+    fun <T> use(location: Location.Remote, retry: Boolean = true, block: (ProtocolSession) -> T): T =
+        borrow(location, retry) { lease -> block(lease.slot.session).also { lease.close() } }
 
-    /** Closes the connection's session (after a settings change or deletion). Open streams finish on their own. */
-    fun invalidate(id: String) {
-        slots.remove(id)?.let { slot -> if (slot.users.get() == 0) runCatching { slot.session.close() } }
+    fun input(location: Location.Remote, retry: Boolean, open: (ProtocolSession) -> InputStream): InputStream =
+        borrow(location, retry) { lease ->
+            object : FilterInputStream(open(lease.slot.session)) {
+                private val closed = AtomicBoolean()
+                override fun close() {
+                    if (closed.compareAndSet(false, true)) lease.use { super.close() }
+                }
+            }
+        }
+
+    fun output(location: Location.Remote, open: (ProtocolSession) -> OutputStream): OutputStream =
+        borrow(location, false) { lease ->
+            object : FilterOutputStream(open(lease.slot.session)) {
+                private val closed = AtomicBoolean()
+                override fun write(b: ByteArray, off: Int, len: Int) = out.write(b, off, len)
+                override fun close() {
+                    if (closed.compareAndSet(false, true)) lease.use { out.close() }
+                }
+            }
+        }
+
+    fun invalidate(id: String) = retire(id)
+
+    /** A post-publication callback must leave borrowers of the new profile alone. */
+    internal fun invalidate(previous: Connection) = retire(previous.id, previous.sessionGeneration)
+
+    private fun retire(id: String? = null, generation: Any? = null) {
+        fun matches(conn: Connection) = (id == null || conn.id == id) &&
+            (generation == null || conn.sessionGeneration === generation)
+        val detached: List<Slot>
+        val pending: List<RemoteCancellation>
+        synchronized(this) {
+            active.filter { matches(it.connection) }.forEach { it.retired = true }
+            detached = idle.filterValues { matches(it.connection) }.keys.mapNotNull(idle::remove)
+            pending = opening.filterValues(::matches).keys.toList()
+            pending.forEach(opening::remove)
+        }
+        pending.forEach { it.cancel() }
+        detached.forEach { it.dispose() }
     }
 
     fun closeIdle() {
-        val now = System.currentTimeMillis()
-        for ((id, slot) in slots) {
-            if (slot.users.get() == 0 && now - slot.lastUsed > idleMillis) drop(id, slot)
-            else if (!slot.session.alive && slot.users.get() == 0) drop(id, slot)
+        val detached = synchronized(this) {
+            val now = System.nanoTime()
+            idle.filterValues {
+                now - it.lastUsed >= TimeUnit.MILLISECONDS.toNanos(idleMillis) || !it.session.alive
+            }.keys.mapNotNull(idle::remove)
         }
+        detached.forEach { it.dispose() }
     }
 
-    fun closeAll() {
-        for ((id, slot) in slots) drop(id, slot)
-    }
+    fun closeAll() = retire()
 
     fun shutdown() {
+        synchronized(this) { stopped = true }
         closeAll()
         reaper.shutdownNow()
     }

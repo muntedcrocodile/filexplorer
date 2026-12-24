@@ -2,10 +2,20 @@
 package dev.muntedcrocodile.filexplorer.remote
 
 import dev.muntedcrocodile.filexplorer.fs.Capabilities
+import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.opaqueEntityTag
+import dev.muntedcrocodile.filexplorer.fs.sameValidator
+import dev.muntedcrocodile.filexplorer.fs.strongEntityTag
 import dev.muntedcrocodile.filexplorer.fs.validateName
+import dev.muntedcrocodile.filexplorer.fs.weakEntityTag
+import okhttp3.Call
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
+import okhttp3.EventListener
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -31,6 +41,9 @@ import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLContext
@@ -42,13 +55,27 @@ import javax.net.ssl.X509TrustManager
 /** WebDAV over HTTPS. Paths are relative to the connection's server folder ("/" = that folder). */
 class WebDavSession internal constructor(
     private val conn: Connection,
-    client: OkHttpClient,
+    private val client: OkHttpClient,
     private val base: HttpUrl,
     val auth: HttpAuth,
 ) : ProtocolSession {
+    // The dispatcher stops tracking synchronous calls as soon as headers arrive.
+    // Keep tracking through response-body reads, including streaming downloads.
+    private val calls = ConcurrentHashMap.newKeySet<Call>()
+    private val pipes = ConcurrentHashMap.newKeySet<Pipe>()
+    private val waits = ConcurrentHashMap.newKeySet<CountDownLatch>()
+    private val listener = object : EventListener() {
+        override fun callStart(call: Call) {
+            calls.add(call)
+            if (closed) call.cancel()
+        }
+        override fun callEnd(call: Call) { calls.remove(call) }
+        override fun callFailed(call: Call, ioe: IOException) { calls.remove(call) }
+    }
+
     // WebDAV methods must never turn into a GET or move to another resource.
     private val http = client.newBuilder().followRedirects(false).followSslRedirects(false)
-        .retryOnConnectionFailure(false)
+        .retryOnConnectionFailure(false).eventListener(listener)
         .authenticator { route, response ->
             // After a challenge, no second automatic follow-up is safe for a mutation.
             if (response.request.method.isMutation() && response.priorResponse != null) null
@@ -85,13 +112,20 @@ class WebDavSession internal constructor(
             return b.build()
         }
 
+        internal fun resourceUrl(base: HttpUrl, path: String, collection: Boolean = false): HttpUrl {
+            val b = base.newBuilder()
+            RemotePaths.normalize(path).split('/').filter { it.isNotEmpty() }.forEach { b.addPathSegment(it) }
+            if (collection) b.addPathSegment("")
+            return b.build()
+        }
+
         /** The platform trust store, plus [caPem] (if given) trusted for this connection only. */
         fun trustManager(caPem: String): X509TrustManager {
             val system = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
                 .apply { init(null as KeyStore?) }.trustManagers.filterIsInstance<X509TrustManager>().first()
             if (caPem.isBlank()) return system
             val certs = try {
-                CertificateFactory.getInstance("X.509").generateCertificates(ByteArrayInputStream(caPem.trim().toByteArray())).filterIsInstance<X509Certificate>()
+                CertificateFactory.getInstance("X.509").generateCertificates(ByteArrayInputStream(normalizeCa(caPem).toByteArray())).filterIsInstance<X509Certificate>()
             } catch (e: Exception) {
                 throw FsException(FsError.INVALID, "The private certificate authority could not be read. Paste a PEM certificate (-----BEGIN CERTIFICATE-----).", e)
             }
@@ -114,13 +148,14 @@ class WebDavSession internal constructor(
         }
 
         fun open(conn: Connection, creds: RemoteCredentials): WebDavSession {
+            val login = creds.forAttempt()
             val tm = trustManager(conn.caCertificatePem)
             val ssl = SSLContext.getInstance("TLS").apply { init(null, arrayOf(tm), null) }
             val base = baseUrl(conn)
             var attempt = 0
             while (true) {
-                val pw = creds.password(conn, retry = attempt > 0)
-                val auth = HttpAuth(conn.username, pw, base.host, base.port)
+                val pw = login.password(conn, retry = attempt > 0)
+                val auth = HttpAuth(conn.username, pw, base.host, base.port) { login.authenticated(conn) }
                 val http = OkHttpClient.Builder()
                     .sslSocketFactory(ssl.socketFactory, tm)
                     .connectTimeout(15, TimeUnit.SECONDS)
@@ -128,17 +163,24 @@ class WebDavSession internal constructor(
                     .writeTimeout(60, TimeUnit.SECONDS)
                     .build()
                 val s = WebDavSession(conn, http, base, auth)
+                val hook = RemoteCancellation.current?.onCancel(s::abort)
                 try {
                     s.stat("/").also { if (it.type != EntryType.DIRECTORY) throw FsException(FsError.NOT_DIRECTORY, "The server folder ${conn.basePath} is not a WebDAV folder") }
                     return s
                 } catch (e: FsException) {
                     s.close()
-                    if (e.error == FsError.AUTH && e.cause is HttpStatus) {
-                        creds.rejected(conn, password = true)
+                    if (e.error == FsError.AUTH && (e.cause as? HttpStatus)?.code == 401 && auth.rejectedPassword) {
+                        RemoteCancellation.current?.check()
+                        login.rejected(conn, password = true)
                         if (++attempt < 3) continue
                         throw FsException(FsError.AUTH, "The server did not accept the user name or password.", e)
                     }
                     throw e
+                } catch (e: Throwable) {
+                    s.close()
+                    throw e
+                } finally {
+                    hook?.close()
                 }
             }
         }
@@ -152,12 +194,7 @@ class WebDavSession internal constructor(
 
     // ---- URLs and errors ----
 
-    fun url(path: String, collection: Boolean = false): HttpUrl {
-        val b = base.newBuilder()
-        RemotePaths.normalize(path).split('/').filter { it.isNotEmpty() }.forEach { b.addPathSegment(it) }
-        if (collection) b.addPathSegment("")
-        return b.build()
-    }
+    fun url(path: String, collection: Boolean = false): HttpUrl = resourceUrl(base, path, collection)
 
     private val basePath = RemotePaths.normalize(conn.basePath)
 
@@ -217,14 +254,23 @@ class WebDavSession internal constructor(
 
     // ---- PROPFIND ----
 
-    private fun propfind(path: String, depth: Int): List<Pair<String, DavResource>> {
+    /** [date] is the server's Date header, used only to judge how recent a weak validator is. */
+    private data class Props(val items: List<Pair<String, DavResource>>, val complete: Boolean, val date: Long?)
+
+    private fun propfind(path: String, depth: Int): Props {
+        val props = readProperties(path, depth)
+        if (!props.complete) throw FsException(FsError.IO, "Incomplete WebDAV response")
+        return props
+    }
+
+    private fun readProperties(path: String, depth: Int): Props {
         val u = url(path, collection = depth == 1 || path == "/")
         val req = Request.Builder().url(u).header("Depth", depth.toString())
             .method("PROPFIND", WebDavXml.PROPFIND_BODY.toRequestBody(XML)).build()
         val first = execute(req, path)
         val canonical = u.newBuilder().addPathSegment("").build()
         val redirect = first.code in setOf(301, 308) && !u.encodedPath.endsWith('/') &&
-            first.header("Location")?.let { u.resolve(it) } == canonical
+            first.headers.values("Location").singleOrNull()?.let { u.resolve(it) } == canonical
         val response = if (redirect) {
             first.close()
             execute(req.newBuilder().url(canonical).build(), path)
@@ -232,10 +278,10 @@ class WebDavSession internal constructor(
         return response.use { r ->
             if (r.code != 207) throw statusError(r.code, path, "PROPFIND")
             val body = r.body.byteStream()
-            val list = try { WebDavXml.parseMultistatus(body, r.request.url.toString(), requireComplete = true) } catch (e: Exception) {
+            val list = try { WebDavXml.listing(body, r.request.url.toString()) } catch (e: Exception) {
                 throw FsException(FsError.IO, "The server sent a folder listing that could not be read", e)
             }
-            list.map { res ->
+            val items = list.resources.map { res ->
                 val name = relative(res.serverPath) ?: throw FsException(FsError.IO, "Unexpected WebDAV resource")
                 // A decoded name must round-trip to the same resource before it can be used for I/O.
                 val expected = if (depth == 0) r.request.url else url(name)
@@ -245,6 +291,7 @@ class WebDavSession internal constructor(
                 }
                 name to res
             }
+            Props(items, list.complete, r.headers.getDate("Date")?.time)
         }
     }
 
@@ -255,26 +302,138 @@ class WebDavSession internal constructor(
         mimeType = if (r.collection) null else r.contentType,
     )
 
-    override fun stat(path: String): RemoteStat {
+    override fun stat(path: String): RemoteStat = observe(path).stat
+
+    /** One look at a resource, with the server's clock when it sent one. */
+    private class Observation(val stat: RemoteStat, val date: Long?)
+
+    private fun observe(path: String): Observation {
         val p = RemotePaths.normalize(path)
-        val items = propfind(p, 0)
-        val self = items.singleOrNull()?.takeIf { it.first == p }
+        val props = propfind(p, 0)
+        val self = props.items.singleOrNull()?.takeIf { it.first == p }
             ?: throw FsException(FsError.IO, "Missing or ambiguous WebDAV response for $p")
-        return toStat(p, self.second)
+        return Observation(toStat(p, self.second), props.date)
     }
 
     override fun list(path: String): List<RemoteStat> {
+        val result = listing(path)
+        if (!result.complete) throw FsException(FsError.IO, "Incomplete WebDAV listing")
+        return result.entries
+    }
+
+    override fun listing(path: String): RemoteListing {
         val p = RemotePaths.normalize(path)
-        val items = propfind(p, 1)
-        val self = items.firstOrNull { it.first == p }
+        val (items, complete) = readProperties(p, 1)
+        val self = items.singleOrNull { it.first == p }
         if (self != null && !self.second.collection) throw FsException(FsError.NOT_DIRECTORY, "Not a folder: $p")
-        return items.filter { it.first != p && RemotePaths.parent(it.first) == p }.map { toStat(it.first, it.second) }
+        val children = items.filter { it.first != p && RemotePaths.parent(it.first) == p }
+        return RemoteListing(children.map { toStat(it.first, it.second) },
+            complete && self != null && items.size == children.size + 1)
     }
 
     // ---- content ----
 
-    private fun strongEtag(value: String?): String? =
-        value?.takeIf { it.matches(Regex(""""[!#-~]*"""")) && ']' !in it }
+    private fun strongEtag(value: String?): String? = strongEntityTag(value)
+
+    // ---- weak validators ----
+
+    private fun weakEtag(value: String?): String? = weakEntityTag(value)
+
+    private fun opaque(value: String?): String? = opaqueEntityTag(value)
+
+    /** Two looks differ at most in the W/ prefix of the same validator (folders have no size). */
+    private fun sameVersion(a: RemoteStat, b: RemoteStat) =
+        a.type == b.type && a.size == b.size && a.modified == b.modified &&
+            opaque(a.etag) != null && opaque(a.etag) == opaque(b.etag)
+
+    /** The caller's [expected] version, under the shared ADR-0013 equivalence. */
+    private fun matches(expected: Entry, actual: RemoteStat) =
+        expected.type == actual.type && expected.size == actual.size && expected.modified == actual.modified &&
+            sameValidator(expected.etag, expected.size, expected.modified, actual.etag, actual.size, actual.modified)
+
+    /** A weak validator for a change within [WeakValidatorWait.windowMs] of the server's (else our) clock. */
+    private fun recentlyWeak(look: Observation): Boolean {
+        if (weakEtag(look.stat.etag) == null) return false
+        val modified = look.stat.modified ?: return false
+        val policy = weakWait
+        val now = look.date ?: clock()
+        // HTTP dates have one-second resolution. Our own clock may also be skewed.
+        val skew = if (look.date != null) 1_000 else policy.localSkewMs
+        return modified >= now - policy.windowMs - skew && modified <= now + skew
+    }
+
+    internal data class WeakValidatorWait(
+        val windowMs: Long = 2_000,
+        val localSkewMs: Long = 5_000,
+        val stepMs: Long = 500,
+        val attempts: Int = 5,
+        val totalMs: Long = 3_000,
+    )
+    internal var weakWait = WeakValidatorWait()
+    internal var clock: () -> Long = System::currentTimeMillis
+
+    private class Settled(val stat: RemoteStat, val sameVersion: Boolean)
+
+    /**
+     * Apache serves W/ for anything modified within the last second. When [first] is such a
+     * fresh weak validator, wait briefly and [look] again, within a small bound. Each later look
+     * must be the same version apart from the W/ prefix; otherwise it is reported as a change.
+     * The result is the observation to bind to. Callers still require a strong validator.
+     */
+    private fun settle(first: Observation, look: () -> Observation): Settled {
+        val policy = weakWait
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(policy.totalMs)
+        var current = first
+        var attempts = 0
+        while (recentlyWeak(current) && attempts < policy.attempts) {
+            val left = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+            if (left <= 0) break
+            pause(minOf(policy.stepMs, left))
+            attempts++
+            val next = look()
+            if (!sameVersion(current.stat, next.stat)) return Settled(next.stat, false)
+            current = next
+        }
+        return Settled(current.stat, true)
+    }
+
+    /**
+     * The one gate for every operation that needs a strong validator. Binds [first] to
+     * [expected], settles a fresh weak validator, then requires the strong form.
+     */
+    private fun bindStrong(
+        path: String, first: Observation, expected: (RemoteStat) -> Boolean,
+        unsupported: String, changed: String, look: () -> Observation = { observe(path) },
+    ): RemoteStat {
+        if (!expected(first.stat)) throw FsException(FsError.IO, changed)
+        val settled = settle(first, look)
+        if (!settled.sameVersion) throw FsException(FsError.IO, changed)
+        strongEtag(settled.stat.etag) ?: throw FsException(FsError.UNSUPPORTED, unsupported)
+        return settled.stat
+    }
+
+    /** Waits for [ms], or less when the operation is cancelled or the session aborts. */
+    private fun pause(ms: Long) {
+        val scope = RemoteCancellation.current
+        val latch = CountDownLatch(1)
+        waits.add(latch)
+        val hook = scope?.onCancel(latch::countDown)
+        try {
+            if (closed) latch.countDown()
+            latch.await(ms, TimeUnit.MILLISECONDS)
+        } finally {
+            hook?.close()
+            waits.remove(latch)
+        }
+        scope?.check()
+        if (closed) throw FsException(FsError.DISCONNECTED, "The connection was closed")
+    }
+
+    /** A settled look for publication, so later version checks compare the strong validator. */
+    override fun statForPublication(path: String): RemoteStat {
+        val first = observe(path)
+        return settle(first) { observe(path) }.stat
+    }
 
     override fun openInput(path: String, offset: Long): InputStream {
         if (offset < 0) throw FsException(FsError.INVALID, "Negative file offset")
@@ -286,7 +445,8 @@ class WebDavSession internal constructor(
         val r = execute(b.build(), path)
         try {
             if (r.header("Content-Encoding")?.equals("identity", true) == false ||
-                (st.etag != null && r.header("ETag")?.let { it != st.etag } == true)) {
+                // A fresh Apache W/ validator can turn strong between PROPFIND and GET.
+                (st.etag != null && r.header("ETag")?.let { it != st.etag && (opaque(it) == null || opaque(it) != opaque(st.etag)) } == true)) {
                 throw FsException(FsError.IO, "WebDAV representation changed")
             }
             var rangeLength: Long? = null
@@ -341,6 +501,12 @@ class WebDavSession internal constructor(
     override fun writeWithReceipt(path: String, write: (OutputStream) -> Unit): String? =
         put(path, createOnly = true, write)
 
+    private fun uploadFailure(path: String, e: Throwable): FsException {
+        val error = networkError(path, e)
+        if (error.error != FsError.DISCONNECTED) return error
+        return FsException(FsError.IO, "Upload not confirmed. Check $path on the server before retrying.", error)
+    }
+
     private fun put(path: String, createOnly: Boolean, write: (OutputStream) -> Unit): String? {
         if (closed) throw FsException(FsError.DISCONNECTED, "The connection was closed")
         lateinit var call: okhttp3.Call
@@ -372,7 +538,7 @@ class WebDavSession internal constructor(
                 it.header("ETag")
             }
         } catch (e: Exception) {
-            throw writerFailure ?: networkError(path, e)
+            throw writerFailure ?: uploadFailure(path, e)
         }
     }
 
@@ -384,6 +550,12 @@ class WebDavSession internal constructor(
     override fun openOutput(path: String, append: Boolean): OutputStream {
         if (append) throw FsException(FsError.UNSUPPORTED, "WebDAV uploads cannot be resumed; the file is sent again from the start")
         val pipe = Pipe(256 * 1024)
+        pipe.sink.timeout().timeout(90, TimeUnit.SECONDS)
+        pipes.add(pipe)
+        if (closed) {
+            pipes.remove(pipe)
+            throw FsException(FsError.DISCONNECTED, "The connection was closed")
+        }
         val body = object : RequestBody() {
             override fun contentType() = OCTETS
             override fun isOneShot() = true
@@ -391,15 +563,20 @@ class WebDavSession internal constructor(
         }
         val req = Request.Builder().url(url(path)).put(body).build()
         val result = CompletableFuture<Unit>()
+        // A streamed PUT may be the first authenticated call. Keep the borrower's
+        // cancellation fence around any resulting credential commit on this worker.
+        val cancellation = RemoteCancellation.current
         val worker = Thread({
             try {
-                execute(req, path).use {
+                val response = cancellation?.run { execute(req, path) } ?: execute(req, path)
+                response.use {
                     checkMutation(it, path)
                     result.complete(Unit)
                 }
             } catch (e: Throwable) {
-                result.completeExceptionally(e)
+                result.completeExceptionally(uploadFailure(path, e))
             } finally {
+                pipes.remove(pipe)
                 pipe.cancel() // unblock a writer if the server stopped reading early
             }
         }, "webdav-put")
@@ -410,7 +587,7 @@ class WebDavSession internal constructor(
             var closed = false
             private fun failure(e: Throwable): Throwable {
                 if (result.isDone) return runCatching { result.get(); e }.getOrElse { (it as? ExecutionException)?.cause ?: it }
-                return networkError(path, e)
+                return uploadFailure(path, e)
             }
             override fun write(b: Int) { write(byteArrayOf(b.toByte()), 0, 1) }
             override fun write(b: ByteArray, off: Int, len: Int) {
@@ -421,7 +598,14 @@ class WebDavSession internal constructor(
                 if (closed) return
                 closed = true
                 try { sink.close() } catch (e: IOException) { if (!result.isDone) throw failure(e) }
-                try { result.get() } catch (e: ExecutionException) { throw e.cause ?: e }
+                try {
+                    result.get(90, TimeUnit.SECONDS)
+                } catch (e: ExecutionException) {
+                    throw e.cause ?: e
+                } catch (e: TimeoutException) {
+                    abort()
+                    throw FsException(FsError.IO, "Upload timed out. Check the server before retrying.", e)
+                }
             }
         }
     }
@@ -482,38 +666,81 @@ class WebDavSession internal constructor(
         call(req, path) { checkMutation(it, path) }
     }
 
-    private fun Request.Builder.condition(etag: String) =
-        header("If-Match", etag).header("If", "([$etag])")
+    // Tag the source explicitly. An untagged DAV If list can also be evaluated
+    // against the parent collection, whose ETag is necessarily different.
+    private fun Request.Builder.condition(source: HttpUrl, etag: String) =
+        header("If-Match", etag).header("If", "<$source> ([$etag])")
 
     override fun delete(path: String) = delete(path, null)
 
     override fun delete(path: String, isolationName: String?) {
         if (RemotePaths.normalize(path) == "/") throw FsException(FsError.INVALID, "The server folder itself cannot be deleted")
-        val st = stat(path)
+        val first = observe(path)
+        val st = first.stat
         if (st.type == EntryType.DIRECTORY) deleteCollection(st, isolationName ?: webDavIsolationName(st.name))
-        else deleteFile(st, st.etag)
+        else deleteFile(first) { it === st }
     }
+
+    internal fun deleteObserved(path: String, expected: Entry, isolationName: String? = null) {
+        val type = expected.type
+        if (type == EntryType.FILE) {
+            // deleteBackup verifies the recorded observation and binds it to DELETE with If-Match.
+            deleteBackup(path, expected)
+            return
+        }
+        if (type != EntryType.DIRECTORY) throw FsException(FsError.UNSUPPORTED, "Expected a collection")
+        // Explicit folder deletion relies on the two complete listings and exclusive MOVE.
+        // Send the verified validator as an additional condition when it is strong.
+        if (isolationName == null) throw FsException(FsError.INVALID, "Missing journalled isolation name")
+        deleteCollection(RemoteStat(path, RemotePaths.name(path), type, etag = expected.etag, modified = expected.modified),
+            isolationName)
+    }
+
+    /** An observation recorded as separate fields. */
+    internal fun deleteObserved(
+        path: String, type: EntryType, etag: String?, isolationName: String? = null, modified: Long? = null,
+    ) = deleteObserved(path, Entry(Location.Remote(conn.id, path), RemotePaths.name(path), type,
+        modified = modified, etag = etag), isolationName)
 
     override fun deleteBackup(path: String, etag: String?) {
         if (RemotePaths.normalize(path) == "/") throw FsException(FsError.INVALID, "The server folder itself cannot be deleted")
-        deleteFile(stat(path), etag)
+        deleteFile(observe(path)) { it.etag == etag }
     }
 
-    private fun deleteFile(st: RemoteStat, etag: String?) {
-        val path = st.path
-        if (st.type != EntryType.FILE) throw FsException(FsError.IO, "WebDAV file changed type")
-        val tag = strongEtag(st.etag) ?: throw FsException(FsError.UNSUPPORTED, "WebDAV deletion requires a strong ETag")
-        if (etag != tag) throw FsException(FsError.IO, "File changed before deletion")
-        val req = Request.Builder().url(url(path)).header("Depth", "0").condition(tag).delete().build()
+    override fun deleteBackup(path: String, expected: Entry) {
+        if (RemotePaths.normalize(path) == "/") throw FsException(FsError.INVALID, "The server folder itself cannot be deleted")
+        deleteFile(observe(path)) { matches(expected, it) }
+    }
+
+    private fun deleteFile(first: Observation, expected: (RemoteStat) -> Boolean) {
+        val path = first.stat.path
+        if (first.stat.type != EntryType.FILE) throw FsException(FsError.IO, "WebDAV file changed type")
+        val st = bindStrong(path, first, expected, "WebDAV deletion requires a strong ETag", "File changed before deletion")
+        val tag = strongEtag(st.etag)!!
+        val req = Request.Builder().url(url(path)).header("Depth", "0").condition(url(path), tag).delete().build()
         call(req, path) { checkMutation(it, path) }
     }
 
-    private fun requireEmptyCollection(path: String, original: String): DavResource {
-        val contents = propfind(path, 1)
+    /** Preserve recovery instructions even when the caller has cancelled its job. */
+    internal class RecoveryRequired(cause: Throwable) : IOException(cause)
+
+    private fun restoreCollection(hidden: String, path: String) {
+        // The original session may be aborting. Reuse only its fixed origin, TLS
+        // policy and accepted authentication, never its calls or connection pool.
+        val fresh = client.newBuilder().connectionPool(ConnectionPool()).dispatcher(Dispatcher())
+            .callTimeout(20, TimeUnit.SECONDS).build()
+        WebDavSession(conn, fresh, base, auth).use {
+            it.restoreBackup(hidden, path, EntryType.DIRECTORY)
+        }
+    }
+
+    private fun requireEmptyCollection(path: String, original: String): Observation {
+        val props = propfind(path, 1)
+        val contents = props.items
         val self = contents.singleOrNull { it.first == path }?.second
         if (self?.collection != true) throw FsException(FsError.IO, "Could not verify folder: $path")
         if (contents.size != 1) throw FsException(FsError.NOT_EMPTY, "Folder is not empty: $original")
-        return self
+        return Observation(toStat(path, self), props.date)
     }
 
     /**
@@ -533,29 +760,37 @@ class WebDavSession internal constructor(
         if (!isolationName.startsWith(prefix) || runCatching { UUID.fromString(suffix).toString() }.getOrNull() != suffix) {
             throw FsException(FsError.INVALID, "Invalid isolation name for $path")
         }
-        requireEmptyCollection(path, path)
+        val current = requireEmptyCollection(path, path)
+        if (original.modified != current.stat.modified || !sameValidator(original.etag, original.size,
+                original.modified, current.stat.etag, current.stat.size, current.stat.modified))
+            throw FsException(FsError.INVALID, "Folder changed before deletion: $path")
         val hidden = RemotePaths.join(parent, isolationName)
         try {
             transfer("MOVE", original, hidden)
         } catch (failure: FsException) {
             // Never claim a colliding destination or blindly undo an unconfirmed MOVE.
             val error = if (failure.error == FsError.NOT_FOUND) FsError.IO else failure.error
-            throw FsException(error, "Folder move not confirmed. Check $path and $hidden", failure)
+            throw FsException(error, "Folder move not confirmed. Check $path and $hidden", RecoveryRequired(failure))
         }
         try {
             val self = requireEmptyCollection(hidden, path)
             val req = Request.Builder().url(url(hidden, collection = true)).header("Depth", "infinity")
-            self.etag?.let { value ->
-                val tag = strongEtag(value) ?: throw FsException(FsError.UNSUPPORTED, "Cannot validate the moved folder")
-                req.condition(tag)
+            // A weak validator cannot condition the recursive DELETE. After settling a fresh
+            // one, refuse and restore rather than deleting unconditionally. A server with no
+            // ETag takes the documented explicit path after both listings and the exclusive MOVE.
+            if (self.stat.etag != null) {
+                // Removing the last member just before can leave Apache's folder validator weak.
+                val settled = bindStrong(hidden, self, { true }, "Can't confirm the folder. Try again.",
+                    "Folder changed before deletion: $path") { requireEmptyCollection(hidden, path) }
+                req.condition(url(hidden, collection = true), strongEtag(settled.etag)!!)
             }
             call(req.delete().build(), hidden) { checkMutation(it, hidden) }
         } catch (failure: Throwable) {
             try {
-                restoreBackup(hidden, path, original.type)
+                restoreCollection(hidden, path)
             } catch (restore: Throwable) {
                 failure.addSuppressed(restore)
-                throw FsException(FsError.IO, "Could not restore $path. Check $hidden", failure)
+                throw FsException(FsError.IO, "Could not restore $path. Check $hidden", RecoveryRequired(failure))
             }
             if (failure is FsException && failure.error == FsError.NOT_FOUND) {
                 throw FsException(FsError.IO, "Could not verify the moved folder. Restored $path", failure)
@@ -574,21 +809,33 @@ class WebDavSession internal constructor(
         val req = Request.Builder().url(url(st.path, dir)).method(method, null)
             .header("Destination", url(to, dir).toString()).header("Overwrite", "F")
             .header("Depth", if (method == "COPY" && !dir) "0" else "infinity")
-        strongEtag(st.etag)?.let { req.condition(it) }
+        strongEtag(st.etag)?.let { req.condition(url(st.path, dir), it) }
         call(req.build(), to) { checkMutation(it, to) }
     }
 
     override fun checkPublish(type: EntryType, etag: String?) {
-        if (type != EntryType.FILE || strongEtag(etag) == null) {
-            throw FsException(FsError.UNSUPPORTED, "WebDAV publication requires an unchanged file with a strong ETag")
+        if (type != EntryType.FILE || strongEtag(etag) == null) throw FsException(FsError.UNSUPPORTED, PUBLISH_UNSUPPORTED)
+    }
+
+    override fun checkPublish(path: String, expected: Entry) {
+        if (strongEtag(expected.etag) != null || expected.type != EntryType.FILE || weakEtag(expected.etag) == null) {
+            return checkPublish(expected.type, expected.etag)
         }
+        bindPublication(path) { matches(expected, it) }
     }
 
     override fun publishNoReplace(from: String, to: String, etag: String?) {
-        val source = stat(from)
-        checkPublish(source.type, source.etag)
-        if (source.etag != etag) throw FsException(FsError.IO, "File changed before publication")
-        transfer("MOVE", source, to)
+        transfer("MOVE", bindPublication(from) { it.etag == etag }, to)
+    }
+
+    override fun publishNoReplace(from: String, to: String, expected: Entry) {
+        transfer("MOVE", bindPublication(from) { matches(expected, it) }, to)
+    }
+
+    private fun bindPublication(path: String, expected: (RemoteStat) -> Boolean): RemoteStat {
+        val first = observe(path)
+        if (first.stat.type != EntryType.FILE || opaque(first.stat.etag) == null) throw FsException(FsError.UNSUPPORTED, PUBLISH_UNSUPPORTED)
+        return bindStrong(path, first, expected, PUBLISH_UNSUPPORTED, "File changed before publication")
     }
 
     override fun rename(from: String, to: String) {
@@ -606,14 +853,23 @@ class WebDavSession internal constructor(
 
     override fun capabilities() = webDavCapabilities()
 
-    override fun close() {
+    override fun abort() {
         closed = true
+        waits.forEach { it.countDown() }
+        pipes.forEach { it.cancel() }
+        calls.forEach { it.cancel() }
+    }
+
+    override fun close() {
+        abort()
         runCatching { http.connectionPool.evictAll() }
     }
 
     /** For tests: hrefs resolve against this. */
     internal fun baseUri(): URI = base.toUri()
 }
+
+private const val PUBLISH_UNSUPPORTED = "WebDAV publication requires an unchanged file with a strong ETag"
 
 private fun String.isMutation() = this != "GET" && this != "PROPFIND" && this != "HEAD" && this != "OPTIONS"
 

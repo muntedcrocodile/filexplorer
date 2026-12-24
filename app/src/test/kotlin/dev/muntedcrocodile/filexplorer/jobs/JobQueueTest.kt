@@ -9,8 +9,13 @@ import dev.muntedcrocodile.filexplorer.archive.ExtractJob
 import dev.muntedcrocodile.filexplorer.archive.TestEnv
 import dev.muntedcrocodile.filexplorer.archive.loc
 import dev.muntedcrocodile.filexplorer.fs.Entry
+import dev.muntedcrocodile.filexplorer.fs.FileSystems
+import dev.muntedcrocodile.filexplorer.ops.TransferJob
+import dev.muntedcrocodile.filexplorer.ops.TransferTestFs
 import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.FsError
+import dev.muntedcrocodile.filexplorer.fs.FsException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
@@ -101,6 +106,87 @@ class JobQueueTest {
 
     private fun disk(id: String) = JobRecord.decode(File(temp.root, "$id.json"))
 
+    @Test fun workerRejectingCheckpointPausesWithRecoveryUncertain() = runBlocking {
+        withTimeout(30000) {
+            val q = queue { throw FsException(FsError.INVALID, "damaged", InvalidCheckpoint()) }
+            val id = q.submit()
+            starts.receive().promoted()
+            val paused = q.await(id, JobStatus.PAUSED)
+            assertTrue(paused.current!!.startsWith("Recovery uncertain."))
+            stops.receive()
+            assertEquals(JobStatus.PAUSED, disk(id).snapshot.status)
+            assertEquals(paused.current, disk(id).snapshot.current)
+            q.cancel(id)
+            q.await(id, JobStatus.CANCELLED)
+            Unit
+        }
+    }
+
+    @Test fun confirmablePauseNeedsAnExplicitResumeEvenAfterRestart() = runBlocking {
+        withTimeout(30000) {
+            fun prompt(name: String) = "Folder $name can't be confirmed on this server. Resume uses the folder now at this path."
+            val seen = ConcurrentLinkedQueue<String>()
+            // Needs "a" and "b" confirmed, but each pause names only one of them.
+            val worker: suspend (JobContext) -> Unit = { ctx ->
+                val given = ctx.state.optJSONObject(RESUME_CONFIRMATION)?.optJSONArray("given")
+                val confirmed = (0 until (given?.length() ?: 0)).map { given!!.getString(it) }
+                seen.add(confirmed.joinToString(",").ifEmpty { "none" })
+                val missing = listOf("a", "b").firstOrNull { it !in confirmed }
+                if (missing != null) throw FsException(FsError.INVALID, prompt(missing),
+                    ConfirmableCheckpoint(prompt(missing), requested = listOf(missing), given = confirmed))
+                ctx.state.remove(RESUME_CONFIRMATION)
+                ctx.saveState(listOf(RESUME_CONFIRMATION))
+            }
+            val q = queue(runJob = worker)
+            val id = q.submit()
+            starts.receive().promoted()
+            assertEquals(prompt("a"), q.await(id, JobStatus.PAUSED).current)
+            stops.receive()
+            val record = disk(id).state.getJSONObject(RESUME_CONFIRMATION)
+            assertEquals("[\"a\"]", record.getJSONArray("requested").toString())
+            assertEquals("[]", record.getJSONArray("given").toString())
+            // Without a Resume nothing runs, including after a restart.
+            val restarted = queue(runJob = worker)
+            assertEquals(prompt("a"), restarted.await(id, JobStatus.PAUSED).current)
+            assertEquals(listOf("none"), seen.toList())
+            restarted.resume(id)
+            starts.receive().promoted()
+            assertEquals(prompt("b"), restarted.jobs.first { list ->
+                list.any { it.id == id && it.status == JobStatus.PAUSED && it.current == prompt("b") }
+            }.single { it.id == id }.current)
+            stops.receive()
+            assertEquals(listOf("none", "a"), seen.toList())
+            restarted.resume(id)
+            starts.receive().promoted()
+            restarted.await(id, JobStatus.COMPLETED)
+            assertEquals(listOf("none", "a", "a,b"), seen.toList())
+            assertFalse(disk(id).state.has(RESUME_CONFIRMATION))
+        }
+    }
+
+    @Test fun resumeAfterAnOrdinaryUncertainPauseGivesNoConfirmation() = runBlocking {
+        withTimeout(30000) {
+            val seen = ConcurrentLinkedQueue<String>()
+            val q = queue { ctx ->
+                seen.add(ctx.state.opt(RESUME_CONFIRMATION)?.toString() ?: "none")
+                throw FsException(FsError.INVALID, "damaged", InvalidCheckpoint())
+            }
+            val id = q.submit()
+            starts.receive().promoted()
+            q.await(id, JobStatus.PAUSED)
+            stops.receive()
+            q.resume(id)
+            starts.receive().promoted()
+            q.jobs.first { list -> list.any { it.id == id && it.status == JobStatus.PAUSED } && seen.size == 2 }
+            stops.receive()
+            assertEquals(listOf("none", "none"), seen.toList())
+            assertFalse(disk(id).state.has(RESUME_CONFIRMATION))
+            q.cancel(id)
+            q.await(id, JobStatus.CANCELLED)
+            Unit
+        }
+    }
+
     @Test fun cancelQueuedJobIsDurableAndNeverRunsAfterRestart() = runBlocking {
         withTimeout(30000) {
             val ran = AtomicInteger()
@@ -171,6 +257,46 @@ class JobQueueTest {
             replacement.promoted()
             q.await(id, JobStatus.COMPLETED)
             assertEquals(replacement, stops.receive())
+        }
+    }
+
+    @Test fun foregroundTimeoutAfterCopyKeepsAnEditedSourceOnResume() = runBlocking {
+        withTimeout(30000) {
+            val root = temp.newFolder().toPath()
+            FileSystems.register(TransferTestFs(root))
+            val source = root.resolve("source").toFile().apply { writeText("before") }
+            val originalTime = source.lastModified()
+            val dest = java.nio.file.Files.createDirectory(root.resolve("dest"))
+            val spec = JSONObject().put("move", true).put("dest", dest.loc().toJson())
+                .put("sources", JSONArray().put(source.toPath().loc().toJson()))
+            val copied = CompletableDeferred<Unit>()
+            val q = queue(name = TransferJob.kind) { ctx ->
+                if (ctx.recovered) TransferJob.run(spec, ctx)
+                else TransferJob.run(spec, object : JobContext by ctx {
+                    override suspend fun checkpoint() {
+                        ctx.checkpoint()
+                        if (state.optJSONObject("outcomes")?.optString("0") == "DONE") {
+                            copied.complete(Unit)
+                            awaitCancellation()
+                        }
+                    }
+                })
+            }
+            val id = q.submit(TransferJob.kind, "Move", spec)
+            val session = starts.receive()
+            session.promoted()
+            copied.await()
+            session.unavailable("Timeout")
+            assertEquals("Timeout", q.await(id, JobStatus.PAUSED).current)
+            assertEquals(ItemOutcome.DONE, disk(id).snapshot.results.single().outcome)
+            source.writeText("edited")
+            assertTrue(source.setLastModified(originalTime))
+            q.resume(id)
+            starts.receive().promoted()
+            val result = q.await(id, JobStatus.COMPLETED_WITH_ISSUES)
+            assertEquals(ItemOutcome.FAILED, result.results.last().outcome)
+            assertEquals("edited", source.readText())
+            assertEquals("before", dest.resolve("source").toFile().readText())
         }
     }
 

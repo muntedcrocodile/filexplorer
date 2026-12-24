@@ -16,19 +16,52 @@ internal class BudgetInputConnection(
     private fun permits(text: CharSequence, composing: Boolean): Boolean {
         if (!editable()) return false
         val active = composition()
-        // Sora commits by deleting the composition and then editing at the cursor.
-        // Only a collapsed caret at its end guarantees the preflighted replacement.
-        if (!composing && active != null && selection() != (active.second to active.second)) return false
+        if (!composing && active != null) return permitsCommit(text, active)
         val (start, end) = active ?: selection()
         if (!content.permitsRange(start, end, text)) return false
-        val deleteFirst = if (composing) active == null else active != null
-        if (!deleteFirst || start == end) return true
-        // A lone LF is dispatched as an Enter key without deleting a composition.
-        if (!composing && text.length == 1 && text[0] == '\n') return true
+        // Without a composition, setComposingText deletes the selection before inserting.
+        if (!composing || active != null || start == end) return true
         // A leading newline can trigger additional indentation after deletion.
         if (text.firstOrNull() == '\r' || text.firstOrNull() == '\n') return false
         return content.permitsRange(start, end, "")
     }
+
+    /** Sora commits by deleting the composition, then inserting at the caret or
+     * replacing the selection that remains. Check the intermediate deletion and the
+     * combined result, so a refused insertion can never follow a landed deletion. */
+    private fun permitsCommit(text: CharSequence, active: Pair<Int, Int>): Boolean {
+        val (start, end) = active
+        val (left, right) = selection()
+        val length = content.length
+        if (start !in 0..length || end !in start..length || left !in 0..length || right !in left..length) return false
+        // A lone LF is dispatched as an Enter key without deleting a composition.
+        if (text.length == 1 && text[0] == '\n') return content.permitsRange(start, end, text)
+        // Content widens a deletion that splits CRLF; IMEs never compose that way.
+        if (splitsCrLf(start) || splitsCrLf(end)) return false
+        // With the caret at the end of a composition the new text extends, Sora may
+        // insert only the extension instead of deleting the composition.
+        val extends = left == right && left == end && text.length > end - start &&
+            text.startsWith(content.substring(start, end))
+        val inserted = if (extends) text.subSequence(end - start, text.length) else text
+        // An insertion at a collapsed caret auto-indents after a leading newline.
+        val collapsed = left == right || start <= left && right <= end
+        if (collapsed && (inserted.firstOrNull() == '\r' || inserted.firstOrNull() == '\n')) return false
+        if (!content.permitsRange(start, end, "")) return false
+        // Touching ranges leave one replacement spanning both, such as a suggestion
+        // tapped with the caret inside the word being composed.
+        if (left <= end && right >= start) return content.permitsRange(minOf(start, left), maxOf(end, right), text)
+        // Separate ranges: removing a single-line composition only shortens text, so the
+        // current content is a conservative check. A multiline one joins two lines,
+        // which must not hold the selection.
+        if (!content.permitsRange(left, right, text)) return false
+        val first = line(start)
+        val last = line(end)
+        return first == last || line(right) < first || line(left) > last
+    }
+
+    private fun line(index: Int) = content.indexer.getCharPosition(index).line
+
+    private fun splitsCrLf(index: Int) = index in 1 until content.length && content[index - 1] == '\r' && content[index] == '\n'
 
     fun permitsPaste(text: CharSequence) = permits(text, composing = false)
 

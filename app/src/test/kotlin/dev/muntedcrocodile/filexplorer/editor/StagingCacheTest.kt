@@ -222,13 +222,15 @@ class StagingCacheTest {
         val cache = StagingCache(tmp.newFolder())
         val batch = cache.Batch()
         try {
-            TarFixtures.write(tar) { it.file("same.txt", "before".toByteArray()) }
+            // Pin member times: a second boundary between the writes would change member metadata.
+            val memberTime = java.util.Date(1_700_000_000_000L)
+            TarFixtures.write(tar) { it.file("same.txt", "before".toByteArray(), memberTime) }
             val member = Location.Archive(tar.loc(), "same.txt")
             val before = Opener.sourceVersion(member)
             try {
                 Opener.stage(member, 1, Opener.StageConsent { _, _ ->
                     val next = root.resolve("next.tar")
-                    TarFixtures.write(next) { it.file("same.txt", "after!".toByteArray()) }
+                    TarFixtures.write(next) { it.file("same.txt", "after!".toByteArray(), memberTime) }
                     java.nio.file.Files.setLastModifiedTime(next, java.nio.file.Files.getLastModifiedTime(tar))
                     java.nio.file.Files.move(next, tar, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
                     true

@@ -93,7 +93,8 @@ private class MemoryFs(var atomic: Boolean = false) : FileSystem {
 
     override fun replaceRecoverably(
         staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
-        verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
+        verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?,
+        beforeRollback: (() -> Unit)?, onCommitted: ((Entry) -> Unit)?,
     ): Location {
         approved = expected
         beforePublisher(staged)
@@ -103,7 +104,7 @@ private class MemoryFs(var atomic: Boolean = false) : FileSystem {
             throw InterruptedException("simulated process death")
         }
         return publisher(staged).replace(staged, expected, backupName, expectedStage, verifyOriginal,
-            verifyPublished, onCommitted)
+            verifyPublished, beforeRollback, onCommitted)
     }
 }
 
@@ -233,11 +234,12 @@ class DocumentsTest {
 
                 override fun replaceRecoverably(
                     staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
-                    verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?, onCommitted: ((Entry) -> Unit)?,
+                    verifyOriginal: PublicationVerifier?, verifyPublished: PublicationVerifier?,
+                    beforeRollback: (() -> Unit)?, onCommitted: ((Entry) -> Unit)?,
                 ) = dev.muntedcrocodile.filexplorer.fs.SiblingPublisher(
                     capabilities(parent(staged)!!), ::stat, move = { e, name -> rename(e.location, name) },
                     remove = { events.add("cleanup"); delete(it.location) }, open = { openInput(it) },
-                ).replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, onCommitted)
+                ).replace(staged, expected, backupName, expectedStage, verifyOriginal, verifyPublished, beforeRollback, onCommitted)
             }
             val base = Documents.observe(fs, location)!!
             val draft = journal.drafts.save(location, base, TextEncoding.UTF8, NewlineStyle.LF, "mine")
@@ -455,6 +457,29 @@ class DocumentsTest {
             assertNull(fs.approved)
             assertEquals("old", String(fs.files.getValue(loc.path)))
         }
+    }
+
+    @Test fun autosaveRaceContinuesForSameContentAndAsksToRetryOtherwise() {
+        val fs = fsWith("old".toByteArray())
+        val base = Documents.observe(fs, loc)!!
+        val journal = SaveJournal(tmp.newFolder())
+        val stale = journal.drafts.save(loc, base, TextEncoding.UTF8, NewlineStyle.LF, "mine", now = 1)
+        val newer = journal.drafts.save(loc, base, TextEncoding.UTF8, NewlineStyle.LF, "mine", now = 2)
+        assertTrue(stale.generation != newer.generation)
+        val edited = journal.drafts.save(loc, base, TextEncoding.UTF8, NewlineStyle.LF, "mine!", now = 3)
+        val error = assertThrows(FsException::class.java) {
+            Documents.save(fs, loc, "mine".toByteArray(), base, journal, newer)
+        }
+        assertEquals(FsError.IO, error.error)
+        assertEquals("The recovery draft changed while saving. Save again.", error.userMessage)
+        assertEquals("old", String(fs.files.getValue(loc.path)))
+        assertEquals(edited, journal.drafts.find(loc))
+        journal.drafts.save(loc, base, TextEncoding.UTF8, NewlineStyle.LF, "mine", now = 4)
+        Documents.save(fs, loc, "mine".toByteArray(), base, journal, stale)
+        assertEquals("mine", String(fs.files.getValue(loc.path)))
+        // The save record names the generation it verified, so that one is retired.
+        assertNull(journal.drafts.find(loc))
+        assertFalse(journal.pending(loc))
     }
 
     @Test fun pendingSaveCanBeFoundEvenWhenTheDraftAndOriginalAreMissing() {

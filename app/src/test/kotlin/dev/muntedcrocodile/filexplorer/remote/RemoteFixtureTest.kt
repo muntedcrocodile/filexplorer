@@ -5,6 +5,13 @@ import dev.muntedcrocodile.filexplorer.fs.EntryType
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
 import dev.muntedcrocodile.filexplorer.fs.Location
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -265,13 +272,13 @@ class RemoteFixtureTest {
             exercise(s, "/data", unixy = true)
             assertFalse(Remote.probeShell(s.client).first)
         }
-        val t = SshShellTransport(conn.id, null, { conn }, { creds })
+        val t = SshShellTransport(conn.id, null, conn.fingerprint, { conn }, { creds })
         try { t.start(80, 24, { _, _ -> }, {}); fail() } catch (e: FsException) { assertEquals(FsError.UNSUPPORTED, e.error) }
     }
 
     @Test fun ptyDeniedAccountRefusesTerminal() {
         val conn = sftpConn(user = "nopty")
-        val t = SshShellTransport(conn.id, null, { conn }, { FixedCredentials(secret("password")) })
+        val t = SshShellTransport(conn.id, null, conn.fingerprint, { conn }, { FixedCredentials(secret("password")) })
         try { t.start(80, 24, { _, _ -> }, {}); fail() } catch (e: FsException) {
             assertEquals(FsError.UNSUPPORTED, e.error); assertTrue(e.message!!.contains("terminal"))
         }
@@ -297,7 +304,7 @@ class RemoteFixtureTest {
         val creds = FixedCredentials(secret("password"))
         SftpSession(conn, Ssh.connect(conn, creds)).use { assertTrue(Remote.probeShell(it.client).first) }
         val term = Term()
-        val t = SshShellTransport(conn.id, null, { conn }, { creds })
+        val t = SshShellTransport(conn.id, null, conn.fingerprint, { conn }, { creds })
         t.start(80, 24, term::onOutput, term::onExit)
         try {
             t.write("tty; echo TERM=\$TERM; stty size; echo M\$((40+2))K\n".toByteArray())
@@ -323,7 +330,7 @@ class RemoteFixtureTest {
         val conn = sftpConn()
         val creds = FixedCredentials(secret("password"))
         val term = Term()
-        val t = SshShellTransport(conn.id, "/data/space dir", { conn }, { creds })
+        val t = SshShellTransport(conn.id, "/data/space dir", conn.fingerprint, { conn }, { creds })
         t.start(80, 24, term::onOutput, term::onExit)
         try {
             t.write("pwd; echo D\$((2+3))D\n".toByteArray())
@@ -333,7 +340,7 @@ class RemoteFixtureTest {
         } finally { t.close() }
         // tmux is not installed in the fixture: the PTY command runs and reports that honestly.
         val tm = Term()
-        val t2 = SshShellTransport(conn.id, null, { conn.copy(tmuxSession = "fx") }, { creds })
+        val t2 = SshShellTransport(conn.id, null, conn.fingerprint, { conn.copy(tmuxSession = "fx") }, { creds })
         t2.start(80, 24, tm::onOutput, tm::onExit)
         try {
             assertTrue(tm.exit.await(10, TimeUnit.SECONDS))
@@ -342,17 +349,91 @@ class RemoteFixtureTest {
         } finally { t2.close() }
     }
 
+    @Test fun terminalCloseDismissesSetupPromptsAndRejectsLateAnswers() = runBlocking {
+        for (trust in listOf(true, false)) {
+            val dir = java.nio.file.Files.createTempDirectory("fx-term-close").toFile()
+            val s = ConnectionStore(dir, dir, null)
+            val c = sftpConn(key = if (trust) null else sshHost)
+            s.save(c)
+            val closing = CountDownLatch(1)
+            val answered = CountDownLatch(1)
+            val t = SshShellTransport(c.id, null, c.fingerprint, s::get, credentials = {
+                // Pause close before the prompt's own cancellation callback. The real
+                // answer can win the future while the terminal is being torn down.
+                checkNotNull(RemoteCancellation.current).onCancel {
+                    closing.countDown()
+                    answered.await(5, TimeUnit.SECONDS)
+                }
+                InteractiveCredentials(s)
+            })
+            try {
+                val exits = java.util.concurrent.CopyOnWriteArrayList<Int>()
+                val worker = async(Dispatchers.IO) { runCatching { t.start(80, 24, { _, _ -> }, { exits += it }) } }
+                val prompt = withTimeout(15000) { RemotePrompts.pending.first { it.isNotEmpty() }.single() }
+                assertEquals(trust, prompt is RemotePrompt.TrustHostKey)
+                val closer = async(Dispatchers.IO) { t.close() }
+                try {
+                    assertTrue(closing.await(5, TimeUnit.SECONDS))
+                    RemotePrompts.answer(prompt.id, if (trust) PromptAnswer.Accept else PromptAnswer.Text("late", true))
+                } finally {
+                    answered.countDown()
+                }
+                withTimeout(5000) {
+                    closer.await()
+                    // A closed terminal reports one exit and never completes setup.
+                    assertTrue(worker.await().isSuccess)
+                    assertEquals(listOf(-1), exits.toList())
+                    RemotePrompts.pending.first { it.isEmpty() }
+                }
+                assertEquals(c.hostKey, s.get(c.id)?.hostKey)
+                assertTrue(s.secrets(c.id).isEmpty)
+            } finally {
+                t.close()
+                dir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test fun cancellingUnknownHostDuringRealHandshakeDismissesVerifierPrompt() = runBlocking {
+        val dir = java.nio.file.Files.createTempDirectory("fx-fixture-trust").toFile()
+        val store = ConnectionStore(dir, dir, null)
+        val conn = sftpConn(key = null)
+        store.save(conn)
+        val p = SessionPool(store::get, InteractiveCredentials(store))
+        try {
+            val worker = launch(Dispatchers.IO) {
+                withRemoteCancellation {
+                    runCatching { p.use(Location.Remote(conn.id, "/", conn.address, conn.fingerprint)) { fail() } }
+                }
+            }
+            val prompt = withTimeout(15_000) {
+                RemotePrompts.pending.first { it.isNotEmpty() }.single() as RemotePrompt.TrustHostKey
+            }
+            assertEquals(sshHost.fingerprint, prompt.fingerprint)
+            withTimeout(5000) {
+                worker.cancelAndJoin()
+                RemotePrompts.pending.first { it.isEmpty() }
+            }
+            RemotePrompts.answer(prompt.id, PromptAnswer.Accept)
+            assertNull(store.get(conn.id)?.hostKey)
+            assertNull(p.current(conn.id))
+        } finally {
+            p.shutdown()
+            dir.deleteRecursively()
+        }
+    }
+
     @Test fun remoteFileSystemThroughPool() {
         val conn = sftpConn()
         val p = pool(conn, FixedCredentials(secret("password")))
         val fs = RemoteFileSystem(p)
-        val root = Location.Remote(conn.id, "/data", conn.address)
+        val root = Location.Remote(conn.id, "/data", conn.address, conn.fingerprint)
         val entries = fs.list(root).entries
         val hello = entries.single { it.name == "hello.txt" }
-        assertEquals(Location.Remote(conn.id, "/data/hello.txt", conn.address), hello.location)
+        assertEquals(root.copy(path = "/data/hello.txt"), hello.location)
         assertEquals("sftp://fixture@127.0.0.1:22222/data/hello.txt", hello.location.display)
         assertEquals("BEGIN fixture v1\n", fs.openInput(fs.child(root, "transfers").let { fs.child(it, "payload.bin") }).use { String(it.readNBytes(17)) })
-        assertEquals("END fixture v1\n", fs.openInput(Location.Remote(conn.id, "/data/transfers/payload.bin"), 16777201).use { String(it.readBytes()) })
+        assertEquals("END fixture v1\n", fs.openInput(root.copy(path = "/data/transfers/payload.bin"), 16777201).use { String(it.readBytes()) })
         assertNull(fs.parent(Location.Remote(conn.id, "/")))
         // A dropped connection is reopened transparently for reads.
         p.current(conn.id)!!.close()
@@ -396,7 +477,7 @@ class RemoteFixtureTest {
     @Test fun smbWrongPasswordAndMissingShare() {
         try { SmbSession.open(smbConn(), FixedCredentials("deliberately-wrong")); fail() } catch (e: FsException) { assertEquals(FsError.AUTH, e.error) }
         try { SmbSession.open(smbConn().copy(share = "nope"), FixedCredentials(secret("password"))); fail() } catch (e: FsException) {
-            assertEquals(FsError.NOT_FOUND, e.error)
+            assertEquals(FsError.DISCONNECTED, e.error)
         }
     }
 
@@ -409,14 +490,32 @@ class RemoteFixtureTest {
             assertNotNull(s.stat("/hello.txt").etag)
             val f = "/fx-dav-${System.nanoTime()}.txt"
             s.openOutput(f, false).use { it.write("hello dav".toByteArray()) }
-            try {
+            // Cleanup needs its own current validator and must not hide a test failure.
+            AutoCloseable {
+                s.delete(f)
+            }.use {
                 assertEquals("dav", String(read(s.openInput(f, 6))))
                 val copy = "$f.copy"
                 assertTrue(s.copy(f, copy))
                 expect(FsError.EXISTS) { s.copy(f, copy) }
                 s.delete(copy)
                 expect(FsError.UNSUPPORTED) { s.openOutput(f, append = true) }
-            } finally { s.delete(f) }
+
+                // Apache serves W/ validators for a second after a write. Publication and
+                // deletion straight after writing must wait for the strong form, not fail.
+                val stage = "$f.stage"
+                val published = "$f.published"
+                s.writeWithReceipt(stage) { it.write("fresh".toByteArray()) }
+                // Bind the full version, as the publisher does. A bare validator observed weak
+                // must not be compared exactly once the window closes before the MOVE.
+                val staged = s.stat(stage)
+                s.publishNoReplace(stage, published, dev.muntedcrocodile.filexplorer.fs.Entry(
+                    Location.Remote(davConn().id, stage), staged.name, staged.type,
+                    size = staged.size, modified = staged.modified, etag = staged.etag))
+                expect(FsError.NOT_FOUND) { s.stat(stage) }
+                s.delete(published)
+                expect(FsError.NOT_FOUND) { s.stat(published) }
+            }
         }
     }
 

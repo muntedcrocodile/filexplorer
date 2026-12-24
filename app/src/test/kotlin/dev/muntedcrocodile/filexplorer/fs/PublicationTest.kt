@@ -62,6 +62,17 @@ class PublicationTest {
     @Test fun sftpPublishAndRecovery() = exercise(sftp)
     @Test fun webDavPublishAndRecovery() = exercise(dav)
 
+    @Test fun recoveryCannotReplaceTheCheckedBackupValidatorWithANewerOne() {
+        val checked = file("backup", 1).copy(etag = "\"old\"")
+        val fs = Namespace(dav)
+        fs.items[checked.location] = checked.copy(etag = "\"other\"")
+        val failure = assertThrows(FsException::class.java) {
+            fs.backend.publish(checked.location, "original", expected = checked)
+        }
+        assertEquals(FsError.EXISTS, failure.error)
+        assertEquals(setOf(checked.location), fs.items.keys)
+    }
+
     @Test fun smbValidatesStageDestinationAndBackupBeforeAnyMove() {
         val fs = SiblingPublisher(smb, stat = { file(it.name, 1) }, move = { _, _ -> error("premature move") },
             remove = { error("premature delete") }, validateComponent = ::validateSmbName)
@@ -313,6 +324,21 @@ class PublicationTest {
         }
     }
 
+    @Test fun recoveryCopyRollbackPreservesMetadataOrRetainsTheBackup() {
+        val backup = file("a", 1).copy(size = 3, modified = 1234567L, mode = 0x1a0)
+        for (fail in listOf(false, true)) {
+            val fs = Moves(backup).apply { linkError = 1 }
+            if (fail) fs.applyMetadata = { _, _ -> throw FsException(FsError.IO, "metadata failed") }
+            val result = runCatching { fs.installExclusive(backup, "/dir/b", rollback = local.copy(chmod = true)) }
+            assertEquals(fail, result.isFailure)
+            assertEquals(fail, "a" in fs.entries)
+            if (!fail) {
+                assertEquals(backup.modified, fs.entries.getValue("b").modified)
+                assertEquals(backup.mode, fs.entries.getValue("b").mode)
+            }
+        }
+    }
+
     @Test fun copyRollbackVerifiesMetadataBeforeConsumingTheBackup() {
         val stage = file("a", 1).copy(size = 3)
         val old = file("b", 2).copy(size = 3, modified = 1234567L, mode = 0x1a0)
@@ -507,6 +533,49 @@ class PublicationTest {
             assertEquals(if (fail) 2L else 1L, items[old.location]?.inode)
             assertEquals("\"new-target\"", items[old.location]?.etag)
         }
+    }
+
+    // An editor save stages and stats straight after the PUT, inside Apache's weak window. The
+    // publisher's settled looks then report the strong form of the same validator.
+    @Test fun saveInsideTheWeakWindowAcceptsOnlyTheStrongFormOfTheSameVersion() {
+        val old = file("target", 2).copy(size = 9, etag = "W/\"old\"", modified = 1_000)
+        val stage = file("stage", 1).copy(size = 7, etag = "W/\"stage\"", modified = 2_000)
+        fun settled(e: Entry) = e.copy(etag = e.etag!!.removePrefix("W/"))
+        for (drift in listOf<(Entry) -> Entry>(
+            { it },
+            { it.copy(size = 8) },
+            { it.copy(modified = 3_000) },
+            { it.copy(etag = "\"other\"") },
+            { it.copy(modified = null) },
+        )) {
+            val same = drift(stage) == stage
+            val items = mutableMapOf(old.location to settled(old), stage.location to drift(settled(stage)))
+            val backend = SiblingPublisher(dav, items::getValue, move = { e, name ->
+                val to = at(name)
+                assertFalse(to in items)
+                items[to] = items.remove(e.location)!!.copy(name = name, location = to, etag = "\"new-$name\"")
+                to
+            }, remove = { items.remove(it.location) }, moveChangesValidators = true)
+            if (same) {
+                // Both the caller's weak original and the weak stage receipt bind.
+                backend.replace(stage.location, old, "saved", expectedStage = stage)
+                assertEquals(7L, items[old.location]?.size)
+                assertFalse(at("saved") in items)
+            } else {
+                val error = assertThrows(FsException::class.java) {
+                    backend.replace(stage.location, old, "saved", expectedStage = stage)
+                }
+                assertEquals(FsError.EXISTS, error.error)
+                assertEquals(9L, items[old.location]?.size)
+            }
+        }
+        // The original's known size and time must also match before W/ and strong forms bind.
+        val items = mutableMapOf(old.location to settled(old).copy(modified = 1_500), stage.location to settled(stage))
+        val backend = SiblingPublisher(dav, items::getValue, move = { _, _ -> error("premature move") },
+            remove = { error("premature delete") }, moveChangesValidators = true)
+        assertEquals(FsError.EXISTS, assertThrows(FsException::class.java) {
+            backend.replace(stage.location, old, "saved", expectedStage = stage)
+        }.error)
     }
 
     @Test fun missingRecoveryEvidenceRefusesBeforeBackupAndMismatchRestores() {

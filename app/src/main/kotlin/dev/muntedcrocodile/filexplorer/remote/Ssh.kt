@@ -6,6 +6,8 @@ import dev.muntedcrocodile.filexplorer.fs.FsException
 import net.schmizz.keepalive.KeepAliveProvider
 import net.schmizz.sshj.DefaultConfig
 import net.schmizz.sshj.SSHClient
+import net.schmizz.sshj.SecurityProfile
+import net.schmizz.sshj.connection.ConnectionException
 import net.schmizz.sshj.common.Buffer
 import net.schmizz.sshj.common.KeyType
 import net.schmizz.sshj.common.Message
@@ -17,8 +19,9 @@ import net.schmizz.sshj.transport.TransportException
 import net.schmizz.sshj.transport.verification.HostKeyVerifier
 import net.schmizz.sshj.userauth.UserAuthException
 import net.schmizz.sshj.userauth.method.AuthKeyboardInteractive
+import net.schmizz.sshj.userauth.method.AuthNone
 import net.schmizz.sshj.userauth.method.AuthPassword
-import net.schmizz.sshj.userauth.method.PasswordResponseProvider
+import net.schmizz.sshj.userauth.method.ChallengeResponseProvider
 import net.schmizz.sshj.userauth.password.PasswordFinder
 import net.schmizz.sshj.userauth.password.Resource
 import org.bouncycastle.jce.provider.BouncyCastleProvider
@@ -32,6 +35,7 @@ import java.security.MessageDigest
 import java.security.PublicKey
 import java.security.Security
 import java.util.Base64
+import java.util.concurrent.TimeoutException
 import javax.net.SocketFactory
 
 /** SSH connection set-up shared by the SFTP backend and the SSH terminal. */
@@ -65,18 +69,24 @@ object Ssh {
     fun algorithm(key: PublicKey): String = KeyType.fromKey(key).toString()
 
     private class Verifier(val conn: Connection, val creds: RemoteCredentials) : HostKeyVerifier {
+        private val cancellation = RemoteCancellation.current
+        private var pinned = conn.hostKey
         var changed: TrustedHostKey? = null
         var declined = false
 
         override fun verify(hostname: String, port: Int, key: PublicKey): Boolean {
             val seen = TrustedHostKey(algorithm(key), fingerprint(key))
-            val trusted = conn.hostKey
+            val trusted = pinned
             if (trusted != null) {
                 if (trusted == seen) return true
                 changed = seen
                 return false
             }
-            if (creds.trustNewHostKey(conn, seen)) return true
+            val trust = { creds.trustNewHostKey(conn, seen) }
+            if (cancellation?.run(trust) ?: trust()) {
+                pinned = seen
+                return true
+            }
             declined = true
             return false
         }
@@ -92,27 +102,19 @@ object Ssh {
 
     private class PasswordChangeRequired : UserAuthException("Password change required")
 
-    // SSHJ's default password update provider returns null, serialized as an empty new
-    // password. FileXplorer has no password-change flow, so decline before any reply.
-    internal fun passwordMethod(password: String): AuthPassword = object : AuthPassword(finder { password }) {
+    // SSHJ's default change-password provider can send an empty replacement.
+    // Decline before it can build the update, even when a method runs on the reader thread.
+    // passwordLogin stops at this before offering keyboard-interactive.
+    internal fun passwordMethod(password: String): AuthPassword = passwordMethod { password }
+
+    private fun passwordMethod(secret: () -> String): AuthPassword = object : AuthPassword(finder(secret)) {
         override fun handle(message: Message, packet: SSHPacket) {
             if (message == Message.USERAUTH_60) throw PasswordChangeRequired()
             super.handle(message, packet)
         }
     }
 
-    // SSHJ tries every method in one auth call even after a method throws. Only offer
-    // keyboard-interactive after we have ruled out a password change or transport error.
-    internal fun authenticatePassword(client: SSHClient, username: String, password: String) {
-        try {
-            client.auth(username, passwordMethod(password))
-        } catch (e: UserAuthException) {
-            checkPasswordRejection(e, client.isConnected && !client.socket.isClosed)
-            client.auth(username, AuthKeyboardInteractive(PasswordResponseProvider(finder { password })))
-        }
-    }
-
-    /** Only an ordinary server rejection (no nested method failure) may invalidate the password. */
+    /** A method error on a live connection is not a rejection of the password. */
     internal fun checkPasswordRejection(error: UserAuthException, connected: Boolean) {
         if (connected && !Thread.currentThread().isInterrupted) {
             if (error is PasswordChangeRequired || error.cause is PasswordChangeRequired) {
@@ -126,17 +128,165 @@ object Ssh {
         throw FsException(FsError.DISCONNECTED, "The SSH connection was interrupted during sign-in.", error)
     }
 
+    // No legacy fallback, including for previously saved profiles.
+    internal fun config() = DefaultConfig(SecurityProfile.DEFAULT).apply {
+        keepAliveProvider = KeepAliveProvider.KEEP_ALIVE
+        setKeyExchangeFactories(keyExchangeFactories.filterNot { "sha1" in it.name || "group1-" in it.name })
+        setKeyAlgorithms(keyAlgorithms.filterNot { it.name.startsWith("ssh-dss") || it.name.startsWith("ssh-rsa") })
+        setCipherFactories(cipherFactories.filter { "-gcm" in it.name || "-ctr" in it.name || "poly1305" in it.name })
+        setMACFactories(getMACFactories().filter { it.name.startsWith("hmac-sha2-") })
+    }
+
+    internal fun checkAuthTransport(error: Throwable, connected: Boolean) {
+        RemoteCancellation.current?.check()
+        if (!connected || generateSequence<Throwable>(error) { it.cause }.any {
+                it is TransportException || it is ConnectionException || it is SocketException ||
+                    it is SocketTimeoutException || it is TimeoutException
+            }) {
+            throw FsException(FsError.IO, "The connection failed during sign-in. Try again.", error)
+        }
+    }
+
+    internal fun checkShellRefusal(error: ConnectionException, connected: Boolean) {
+        // SSHJ 0.50 reports SSH_MSG_CHANNEL_FAILURE as a bare "Request failed".
+        // Wrapped errors, timeouts and closed channels do not establish shell policy.
+        if (!connected || error.cause != null || error.message != "Request failed") {
+            throw FsException(FsError.DISCONNECTED, "The terminal connection was lost.", error)
+        }
+    }
+
+    private fun anotherFactor(): Nothing = throw FsException(FsError.AUTH,
+        "The server needs another sign-in factor that FileXplorer does not support")
+
+    private val passwordPrompt = Regex(
+        """(?:(?:\(([^()\s]+)\)|(\S+)'s)\s+)?password(?:\s+for\s+([^\s:]+))?\s*:?""", RegexOption.IGNORE_CASE)
+
+    /** SSHJ calls the provider separately for each prompt. Inspect the entire challenge first. */
+    internal class PasswordExchange(private val username: String, private val value: String? = null) : ChallengeResponseProvider {
+        @Volatile var submitted = false
+            private set
+        @Volatile var unanswered = false
+            private set
+        private var approvedPrompt: String? = null
+
+        fun password(): String = checkNotNull(value).also { submitted = true }
+
+        private fun matchesPassword(text: String): Boolean {
+            val match = passwordPrompt.matchEntire(text.trim()) ?: return false
+            return match.groupValues.drop(1).all { it.isEmpty() || it == username }
+        }
+
+        private fun decline(): Nothing {
+            unanswered = true
+            throw UserAuthException("Unsupported keyboard-interactive challenge")
+        }
+
+        fun checkChallenge(packet: SSHPacket) {
+            val start = packet.rpos()
+            try {
+                val name = packet.readString()
+                val instruction = packet.readString()
+                packet.readString() // language tag
+                val count = packet.readUInt32()
+                // PAM may send informational rounds with no prompts, before or after the
+                // password. SSHJ answers them with zero responses; nothing is released.
+                if (count == 0L) return
+                if (count != 1L || submitted || unanswered || approvedPrompt != null ||
+                    (name.isNotBlank() && !matchesPassword(name)) ||
+                    (instruction.isNotBlank() && !matchesPassword(instruction))) decline()
+                val prompt = packet.readString()
+                if (packet.readBoolean() || packet.available() != 0 || !matchesPassword(prompt)) decline()
+                approvedPrompt = prompt
+            } catch (_: Buffer.BufferException) {
+                decline()
+            } finally {
+                packet.rpos(start)
+            }
+        }
+
+        fun keyboardMethod() = object : AuthKeyboardInteractive(this) {
+            override fun handle(message: Message, packet: SSHPacket) {
+                if (message == Message.USERAUTH_60) checkChallenge(packet)
+                super.handle(message, packet)
+            }
+        }
+
+        override fun getSubmethods() = emptyList<String>()
+        override fun init(resource: Resource<*>?, name: String, instruction: String) = Unit
+        override fun shouldRetry() = false
+
+        override fun getResponse(prompt: String, echo: Boolean): CharArray {
+            if (submitted || unanswered || echo || approvedPrompt != prompt) decline()
+            approvedPrompt = null
+            return password().toCharArray()
+        }
+    }
+
+    internal interface PasswordAuth {
+        val connected: Boolean
+        val partial: Boolean
+        val allowed: Collection<String>
+        fun authenticate(method: String, exchange: PasswordExchange)
+    }
+
+    // SSHJ retains only the last exception in a multi-method auth call. Inspect the
+    // reply to each method before trying the next, including the initial method list.
+    internal fun passwordLogin(conn: Connection, login: RemoteCredentials, auth: PasswordAuth) {
+        fun attempt(method: String, exchange: PasswordExchange): Boolean {
+            RemoteCancellation.current?.check()
+            try {
+                auth.authenticate(method, exchange)
+                return true
+            } catch (e: IOException) {
+                checkAuthTransport(e, auth.connected)
+                if (auth.partial || exchange.unanswered) anotherFactor()
+                // SSHJ wraps method errors as the cause. Only a plain failure reply
+                // (authenticate returned false) is evidence of server rejection.
+                if (e !is UserAuthException) {
+                    throw FsException(FsError.IO, "The connection failed during sign-in. Try again.", e)
+                }
+                checkPasswordRejection(e, auth.connected)
+                return false
+            }
+        }
+
+        // Discover supported methods without sending a password. This distinguishes
+        // keyboard-only servers from a change of methods after accepting a factor.
+        if (attempt("none", PasswordExchange(conn.username))) {
+            throw FsException(FsError.AUTH, "The server did not require a password for this account.")
+        }
+        val methods = listOf("password", "keyboard-interactive")
+        repeat(3) { retry ->
+            if (methods.none { it in auth.allowed }) anotherFactor()
+            val pw = login.password(conn, retry > 0)
+            var rejected = false
+            for (method in methods) {
+                if (method !in auth.allowed) continue
+                val exchange = PasswordExchange(conn.username, pw)
+                if (attempt(method, exchange)) return
+                if (exchange.submitted) {
+                    if (method !in auth.allowed) anotherFactor()
+                    rejected = true
+                }
+            }
+            if (!rejected) anotherFactor()
+            login.rejected(conn, password = true)
+        }
+        throw FsException(FsError.AUTH, "The server did not accept the user name or password.")
+    }
+
     /** Opens, verifies and authenticates an SSH connection. Throws [FsException] with a plain-language reason. */
     fun connect(conn: Connection, creds: RemoteCredentials, socketFactory: SocketFactory? = null): SSHClient {
         ensureCrypto()
-        val verifier = Verifier(conn, creds)
+        val login = creds.forAttempt()
+        val verifier = Verifier(conn, login)
         fun open(): SSHClient {
-            val config = DefaultConfig().apply { keepAliveProvider = KeepAliveProvider.KEEP_ALIVE }
-            val client = SSHClient(config)
+            val client = SSHClient(config())
             if (socketFactory != null) client.socketFactory = socketFactory
             client.addHostKeyVerifier(verifier)
+            client.connection.keepAlive.keepAliveInterval = 20
             client.connectTimeout = 15_000
-            client.timeout = 0
+            client.timeout = 90_000
             try {
                 client.connect(conn.host, conn.port)
             } catch (e: Exception) {
@@ -151,59 +301,62 @@ object Ssh {
                 if (verifier.declined) throw FsException(FsError.AUTH, "You did not trust the server's identity, so the connection was not made.", e)
                 throw networkError(conn, e)
             }
-            client.connection.keepAlive.keepAliveInterval = 20
             return client
         }
 
-        var client = open()
+        val client = open()
         try {
             when (conn.sftpAuth) {
-                SftpAuth.PASSWORD -> {
-                    var attempt = 0
-                    while (true) {
-                        val pw = creds.password(conn, retry = attempt > 0)
-                        try {
-                            authenticatePassword(client, conn.username, pw)
-                            break
-                        } catch (e: UserAuthException) {
-                            checkPasswordRejection(e, client.isConnected && !client.socket.isClosed)
-                            creds.rejected(conn, password = true)
-                            if (++attempt >= 3) throw FsException(FsError.AUTH, "The server did not accept the user name or password.", e)
-                            if (!client.isConnected) { runCatching { client.disconnect() }; client = open() }
+                SftpAuth.PASSWORD -> passwordLogin(conn, login, object : PasswordAuth {
+                    override val connected get() = client.isConnected && client.socket?.isClosed == false && client.transport.isRunning
+                    override val partial get() = client.userAuth.hadPartialSuccess()
+                    override val allowed get() = client.userAuth.allowedMethods
+                    override fun authenticate(method: String, exchange: PasswordExchange) {
+                        val request = when (method) {
+                            "none" -> AuthNone()
+                            "password" -> passwordMethod(exchange::password)
+                            "keyboard-interactive" -> exchange.keyboardMethod()
+                            else -> error("Unknown SSH method")
                         }
+                        client.auth(conn.username, request)
                     }
-                }
+                })
                 SftpAuth.KEY -> {
-                    var keyText = creds.privateKey(conn, retry = false)
+                    var keyText = login.privateKey(conn, retry = false)
                     var attempt = 0
                     while (true) {
                         var asked = false
                         val provider = try {
-                            val kp = client.loadKeys(keyText, null as String?, finder { asked = true; creds.passphrase(conn, retry = attempt > 0) })
+                            val kp = client.loadKeys(keyText, null as String?, finder { asked = true; login.passphrase(conn, retry = attempt > 0) })
                             kp.private // decrypt now so a wrong passphrase is reported here
                             kp
                         } catch (e: FsException) {
                             throw e
                         } catch (e: Exception) {
                             if (asked) {
-                                creds.rejected(conn, passphrase = true)
+                                RemoteCancellation.current?.check()
+                                login.rejected(conn, passphrase = true)
                                 if (++attempt >= 3) throw FsException(FsError.AUTH, "The key passphrase was not correct.", e)
                                 continue
                             }
-                            creds.rejected(conn, privateKey = true)
+                            RemoteCancellation.current?.check()
+                            login.rejected(conn, privateKey = true)
                             if (++attempt >= 3) throw FsException(FsError.AUTH, "The private key could not be read. Use an OpenSSH or PEM private key.", e)
-                            keyText = creds.privateKey(conn, retry = true)
+                            keyText = login.privateKey(conn, retry = true)
                             continue
                         }
                         try {
                             client.authPublickey(conn.username, provider)
                             break
                         } catch (e: UserAuthException) {
+                            checkAuthTransport(e, client.isConnected)
+                            if (client.userAuth.hadPartialSuccess()) anotherFactor()
                             throw FsException(FsError.AUTH, "The server did not accept this key for user ${conn.username}.", e)
                         }
                     }
                 }
             }
+            login.authenticated(conn)
             return client
         } catch (e: Throwable) {
             runCatching { client.disconnect() }
