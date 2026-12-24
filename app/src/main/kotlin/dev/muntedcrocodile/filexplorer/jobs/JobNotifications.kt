@@ -11,10 +11,15 @@ import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.ui.Page
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -70,19 +75,41 @@ private const val MAX_LINES = 5
 
 /**
  * Finds jobs that failed, finished with failed items or were paused while the app was not visible.
- * Only the user can pause a job from inside the app, so a pause out of sight is never their choice.
- * The first list is what an earlier process left behind and is not reported.
+ * A pause out of sight is normally the system's. One the user made just before leaving counts too,
+ * because a job does not record who paused it.
  */
-internal data class JobWatch(private val statuses: Map<String, JobStatus>? = null, val unseen: Set<String> = emptySet()) {
+internal data class JobWatch(private val statuses: Map<String, JobStatus> = emptyMap(), val unseen: Set<String> = emptySet()) {
     fun next(jobs: List<JobSnapshot>, visible: Boolean) = JobWatch(
         jobs.associate { it.id to it.status },
-        if (visible || statuses == null) emptySet() else jobs.filter {
+        if (visible) emptySet() else jobs.filter {
             it.status in STOPPED && it.question == null && (it.id in unseen || statuses[it.id] != it.status)
         }.map { it.id }.toSet(),
     )
 
     private companion object {
         val STOPPED = setOf(JobStatus.FAILED, JobStatus.COMPLETED_WITH_ISSUES, JobStatus.PAUSED)
+    }
+}
+
+/**
+ * Calls [onChange] with each job list, the stops in it that nobody has seen, and whether the app is
+ * visible. What an earlier process left behind is not news, so the list as loaded is where it starts.
+ */
+internal fun CoroutineScope.watchStops(
+    loaded: Flow<Boolean>, jobs: StateFlow<List<JobSnapshot>>, visible: Flow<Boolean>,
+    onChange: (jobs: List<JobSnapshot>, unseen: Set<String>, visible: Boolean) -> Unit,
+): Job {
+    // Unconfined, so that it is read as soon as it loads: later it could already hold a pause made since.
+    val asLoaded = async(Dispatchers.Unconfined) {
+        loaded.first { it }
+        jobs.value
+    }
+    return launch {
+        var watch = JobWatch().next(asLoaded.await(), visible = true)
+        combine(jobs, visible) { list, seen -> list to seen }.collect { (list, seen) ->
+            watch = watch.next(list, seen)
+            onChange(list, watch.unseen, seen)
+        }
     }
 }
 
@@ -95,26 +122,17 @@ internal object JobNotifications {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val visibleActivities = MutableStateFlow(0)
     private val shown = mutableMapOf<Int, JobNotice?>()
-    private var started = false
 
     fun activityStarted() = visibleActivities.update { it + 1 }
     fun activityStopped() = visibleActivities.update { it - 1 }
 
-    /** Jobs start only from the app's screens, so the first activity is early enough. */
-    fun start(context: Context) {
-        if (started) return
-        started = true
-        val app = context.applicationContext
-        scope.launch {
-            JobManager.loaded.first { it }
-            var watch = JobWatch()
-            combine(JobManager.jobs, visibleActivities) { jobs, activities -> jobs to (activities > 0) }
-                .collect { (jobs, visible) ->
-                    watch = watch.next(jobs, visible)
-                    val notices = jobNotices(jobs, watch.unseen)
-                    show(app, WAITING_ID, notices.waiting)
-                    show(app, STOPPED_ID, notices.stopped)
-                }
+    /** Call right after [JobManager.start]: recovered jobs can stop in a process that never shows an activity. */
+    fun start(app: Context) {
+        scope.watchStops(JobManager.loaded, JobManager.jobs, visibleActivities.map { it > 0 }) { jobs, unseen, visible ->
+            val notices = jobNotices(jobs, unseen)
+            show(app, WAITING_ID, notices.waiting)
+            // An earlier process may have reported a stop that nobody has seen yet. Keep it until then.
+            if (notices.stopped != null || visible || STOPPED_ID in shown) show(app, STOPPED_ID, notices.stopped)
         }
     }
 
