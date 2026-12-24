@@ -697,6 +697,7 @@ private fun Item.resolves(): Boolean = try {
 }
 
 private const val SOURCE_KEPT = "Replaced. Source kept, because it may be the same file under another address"
+private const val NAME_UNSURE = "Copied. Source kept, because FileXplorer could not confirm that the server refuses to replace a file"
 private const val SOURCE_GONE = "Source no longer exists"
 
 private fun Entry.checkSavedFolder(fs: FileSystem) {
@@ -982,7 +983,7 @@ private fun JSONObject.validateReceipt(item: Item, dir: Location?, outcome: Any?
         "restoring" -> valid(has("stage") && has("backup") && !has("created"))
         "published" -> valid(has("final"))
         "retained" -> valid(move && has("final") && outcome == "DONE" &&
-            (folder || (has("replace") && item.source.location !is Location.Local)))
+            (folder || item.source.location !is Location.Local))
         "deleting", "deleted" -> valid(move && (native || has("final")))
         else -> damaged()
     }
@@ -1358,6 +1359,7 @@ private class TransferRun(
                 restoreBackup(item, replace, backup)
             }
             val before = receipt.getJSONObject("stage").entry()
+            if (replace == null) settleLink(item, dir, before)?.let { return finish(item, it, recovering = true) }
             val created = receipt.optJSONObject("created")?.entry()
             if (created != null && (final == null || !created.samePublication(final) ||
                     (dir is Location.Remote && !created.matches(final))))
@@ -1456,6 +1458,26 @@ private class TransferRun(
             invalid("Restore unconfirmed. Check ${expected.name} and $savedName. ${e.userMessage.trimEnd('.')}. $source.")
         }
         invalid("Restored ${expected.name} after interrupted publication. $source.")
+    }
+
+    /**
+     * An SFTP server that publishes by link can lose the connection before the stage name is
+     * removed. Both names then lead to one file. Removing the stage is safe if the published
+     * file has its time, mode and contents, even if they are two files. Returns that file.
+     */
+    private suspend fun settleLink(item: Item, dir: Location, stage: Entry): Entry? {
+        if (dir !is Location.Remote) return null
+        val receipt = item.receipt()
+        val final = child(fs, dir, receipt.getString("name")) ?: return null
+        val left = child(fs, dir, stage.name) ?: return null
+        if (!stage.matches(left) || !stage.matches(final.copy(location = stage.location, name = stage.name))) return null
+        if (final.type == EntryType.FILE) {
+            job.checkpoint()
+            val actual = fs.openInput(final.location).use { Transfer.hash(it, "SHA-256", job) }
+            if (Transfer.hex(actual) != receipt.getString("hash")) return null
+        }
+        removeStage(item, stage)?.let { invalid("${final.name} is complete, but $it remains. Source kept.") }
+        return final
     }
 
     private suspend fun publish(item: Item, dir: Location, name: String, replace: Entry?) {
@@ -1631,6 +1653,12 @@ private class TransferRun(
                 // cannot determine its outcome. Never issue a second rollback.
                 invalid("${failure.userMessage}. Check $name and ${receipt.getString("backup")}. Source kept.")
             }
+            if (publishing && replace == null && receipt.optString("phase") == "publishing") {
+                val settled = try { settleLink(item, dir, receipt.getJSONObject("stage").entry()) }
+                    catch (lookup: FsException) { failure.addSuppressed(lookup); null }
+                    catch (lookup: IOException) { failure.addSuppressed(lookup); null }
+                if (settled != null) return finish(item, settled, recovering = true)
+            }
             cleanup()?.let { throw FsException(failure.error, withStage(failure.userMessage, it), failure) }
             throw failure
         } catch (failure: IOException) {
@@ -1707,9 +1735,13 @@ private class TransferRun(
         if (!final.samePublication(confirmed) || (src.type == EntryType.SYMLINK &&
                 (!final.matches(confirmed) || confirmed.linkTarget != src.linkTarget)))
             invalid("Destination changed before recording publication. Source kept.")
-        val kept = item.keepsReplacedSource()
-        receipt.put("phase", if (kept) "retained" else "published").put("final", confirmed.snapshot())
-        item.record(Outcome.DONE, listOfNotNull(SOURCE_KEPT.takeIf { kept },
+        val kept = when {
+            item.keepsReplacedSource() -> SOURCE_KEPT
+            move && src.location !is Location.Local && fs.capabilities(final.location).mayOverwrite -> NAME_UNSURE
+            else -> null
+        }
+        receipt.put("phase", if (kept != null) "retained" else "published").put("final", confirmed.snapshot())
+        item.record(Outcome.DONE, listOfNotNull(kept,
             notes.joinToString("; ").ifEmpty { null }).joinToString(". ").ifEmpty { null })
     }
 
