@@ -91,9 +91,21 @@ data class Capabilities(
 
 enum class FsError { NOT_FOUND, ACCESS_DENIED, EXISTS, NOT_EMPTY, NOT_DIRECTORY, IS_DIRECTORY, UNSUPPORTED, INVALID, DISCONNECTED, CANCELLED, AUTH, IO }
 
-class FsException(val error: FsError, message: String, cause: Throwable? = null) : Exception(message, cause) {
-    /** Short user-facing description. */
-    val userMessage: String get() = message ?: error.name
+/**
+ * The message is shown to the user, so never build it from another exception's message. Pass that
+ * exception as the cause and take the wording from a [Failure], [asFsException] or [errorText].
+ */
+class FsException private constructor(
+    val error: FsError, message: String, cause: Throwable?,
+    /** Set when the message is shared wording rather than text for one particular situation. */
+    internal val failure: Failure?,
+) : Exception(message, cause) {
+    constructor(error: FsError, message: String, cause: Throwable? = null) : this(error, message, cause, null)
+    constructor(failure: Failure, name: String, cause: Throwable? = null, host: String? = null) :
+        this(failure.error, failure.text(name, host), cause, failure)
+
+    /** User-facing description. */
+    val userMessage: String get() = message ?: Failure.OTHER.text("")
 }
 
 /**

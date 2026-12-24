@@ -353,7 +353,7 @@ private fun ConnectionEditor(initial: Connection, isNew: Boolean, onDone: () -> 
                             style = MaterialTheme.typography.bodySmall, color = Fx.muted)
                     } else {
                         Text("${hk.algorithm}\n${hk.fingerprint}", style = MaterialTheme.typography.bodySmall, color = Fx.focus)
-                        OutlinedButton(onClick = { c = c.copy(hostKey = null) }) { Text("Forget this server key") }
+                        OutlinedButton(onClick = { c = c.copy(hostKey = null) }) { Text(Ssh.FORGET_SERVER_KEY) }
                         Text("Only do this if you know the server was reinstalled or its key was changed on purpose.",
                             style = MaterialTheme.typography.bodySmall, color = Fx.muted)
                     }

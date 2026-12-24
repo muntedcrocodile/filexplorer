@@ -4,6 +4,7 @@ package dev.muntedcrocodile.filexplorer.terminal
 import android.content.Context
 import android.util.Log
 import android.widget.Toast
+import dev.muntedcrocodile.filexplorer.fs.shortErrorText
 import java.io.IOException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -77,7 +78,7 @@ internal class LocalShellSession(
             ShellEnvironment.prepare(context)
         } catch (e: IOException) {
             Log.e(TAG, "cannot start shell: ${e.message}")
-            terminal.printNotice("\n[Cannot start the local shell: ${e.message}]\n")
+            terminal.printNotice("\n[The local shell could not start. ${shortErrorText(e)}. Use Restart to try again.]\n")
             _exitCode.value = -1
             onLifecycleChanged()
             return
@@ -127,9 +128,12 @@ internal class LocalShellSession(
             start(cwd.value ?: startDir)
             return
         }
+        // Both name the failed system call, never a path.
+        if (ioFailure != null) Log.w(TAG, "terminal I/O failed: ${ioFailure.message}")
+        else if (failure != null) Log.w(TAG, "shell startup failed: $failure")
         terminal.printNotice(when {
-            ioFailure != null -> "\n[Terminal I/O failed: ${ioFailure.message}]\n"
-            code < 0 -> "\n[Shell could not be started: ${failure ?: "unknown error"}]\n"
+            ioFailure != null -> "\n[The terminal lost its connection to the local shell. Use Restart to start a new one.]\n"
+            code < 0 -> "\n[The local shell could not start. Use Restart to try again.]\n"
             else -> "\n[Shell exited with status $code]\n"
         })
         _exitCode.value = code
