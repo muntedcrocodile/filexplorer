@@ -127,8 +127,9 @@ Known differences from the agreement include the following.
   where the backend supplies directory identity ([ADR-0018](../adr/0018-bind-identity-where-available-and-recheck-the-chosen-address.md)).
   A selected address grants no additional consent. See issue #3
   for safety fixes. Requirements not yet met stay in scope.
-- An interrupted copy keeps its completed items and starts the unfinished file
-  again. Resuming a file at a verified offset, as described in
+- An interrupted copy keeps its completed items. It starts the unfinished file
+  again, or reports it as failed when a partly written file needs checking.
+  Resuming a file at a verified offset, as described in
   [ADR-0004](../adr/0004-recover-jobs-from-validated-durable-checkpoints.md), is
   not implemented.
 - The grid view, list-row thumbnails and thumbnail pipeline
