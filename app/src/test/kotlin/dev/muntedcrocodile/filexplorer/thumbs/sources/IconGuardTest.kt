@@ -6,6 +6,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
+import java.io.IOException
 
 class IconGuardTest {
     @Test fun densityTracksPxWithinLdpiToXxxhdpi() {
@@ -23,22 +26,58 @@ class IconGuardTest {
         assertEquals(IconGuard.PIXEL_FLOOR, IconGuard.budget(256))
         assertEquals(Sampling.pixelBudget(512), IconGuard.budget(512))
     }
+
+    /** A PNG of [chunks], each with 5 bytes of data and a checksum nobody checks. */
+    private fun png(vararg chunks: String): ByteArray {
+        val bytes = ByteArrayOutputStream()
+        DataOutputStream(bytes).run {
+            write(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
+            for (type in chunks) {
+                writeInt(5)
+                writeBytes(type)
+                writeBytes("gdAT!") // in the data, so not a chunk type
+                writeInt(0)
+            }
+        }
+        return bytes.toByteArray()
+    }
+
+    @Test fun aGainMapInAPngIsFound() {
+        assertFalse(IconGuard.hasGainMap(png("IHDR", "IDAT", "IDAT", "IEND").inputStream()))
+        assertTrue(IconGuard.hasGainMap(png("IHDR", "gmAP", "gdAT", "IDAT", "IEND").inputStream()))
+        assertTrue(IconGuard.hasGainMap(png("IHDR", "IDAT", "gdAT", "IEND").inputStream()))
+    }
+
+    @Test fun aPngThatCannotBeReadToItsEndIsAnError() {
+        val whole = png("IHDR", "IDAT", "IEND")
+        val noEnd = png("IHDR", "IDAT")
+        val negativeLength = png("IHDR").also { it[8] = -1 }
+        val endless = png(*Array(IconGuard.MAX_PNG_CHUNKS + 1) { "IDAT" })
+        for (bad in listOf(ByteArray(0), whole.copyOf(20), noEnd, whole.drop(1).toByteArray(), negativeLength, endless)) {
+            assertThrows(IOException::class.java) { IconGuard.hasGainMap(bad.inputStream()) }
+        }
+    }
 }
 
 /** The walk over an icon's resources, with the package behind [IconResources] faked. */
 class IconWalkTest {
     private class FakeIcons : IconResources {
         private val values = mutableMapOf<Int, IconValue>()
-        private val xmls = mutableMapOf<String, List<List<IconAttribute>>>()
-        private val bitmaps = mutableMapOf<String, Pair<Int, Int>>()
+        private val xmls = mutableMapOf<String, List<IconEvent>>()
+        private val bitmaps = mutableMapOf<String, IconBitmap>()
         var measured = 0
         var closed = 0
 
         fun color(id: Int) { values[id] = IconValue.Inline }
-        fun bitmap(id: Int, width: Int, height: Int) { file(id, "res/$id.png"); bitmaps["res/$id.png"] = width to height }
-        /** One element per entry of [events]. */
-        fun xml(id: Int, vararg events: List<IconAttribute>) { file(id, "res/$id.xml"); xmls["res/$id.xml"] = events.toList() }
-        fun xmlOf(id: Int, vararg children: Int) = xml(id, *children.map { listOf(IconAttribute(it, isDrawable = true)) }.toTypedArray())
+        fun bitmap(id: Int, width: Int, height: Int, type: String? = "image/png", hasGainMap: Boolean = false) {
+            file(id, "res/$id.png")
+            bitmaps["res/$id.png"] = IconBitmap(width, height, type, hasGainMap)
+        }
+        fun xml(id: Int, vararg events: IconEvent) { file(id, "res/$id.xml"); xmls["res/$id.xml"] = events.toList() }
+        /** A file with root element [root] and one `<item>` for each of [children]. */
+        fun xmlOf(id: Int, vararg children: Int, root: String = "layer-list") =
+            xml(id, IconEvent(root), *children.map { item(IconAttribute(it, isDrawable = true)) }.toTypedArray())
+        fun item(vararg attributes: IconAttribute) = IconEvent("item", attributes.toList())
         fun file(id: Int, path: String) { values[id] = IconValue.File(1, path) }
 
         override fun resolve(id: Int) = values[id]
@@ -49,7 +88,7 @@ class IconWalkTest {
                 override fun close() { closed++ }
             }
         }
-        override fun bitmapSize(file: IconValue.File): Pair<Int, Int>? { measured++; return bitmaps[file.path] }
+        override fun bitmap(file: IconValue.File): IconBitmap? { measured++; return bitmaps[file.path] }
     }
 
     private val icons = FakeIcons()
@@ -61,9 +100,10 @@ class IconWalkTest {
         icons.bitmap(10, 432, 432)
         icons.bitmap(11, 432, 432)
         icons.bitmap(12, 432, 432)
-        icons.xmlOf(3, 10, 11, 12) // adaptive icon with three xxxhdpi bitmap layers
+        icons.xmlOf(3, 10, 11, 12, root = "adaptive-icon") // adaptive icon with three xxxhdpi bitmap layers
         icons.color(20)
-        icons.xml(21, listOf(IconAttribute(0)), listOf(IconAttribute(20), IconAttribute(0))) // vector with a colour reference
+        icons.xml(21, IconEvent("vector", listOf(IconAttribute(0))),
+            IconEvent("path", listOf(IconAttribute(20), IconAttribute(0))), IconEvent(null)) // vector with a colour reference
         icons.xmlOf(4, 20, 21)
         for (px in listOf(48, 96, 256, 512)) for (id in 1..4) assertTrue("icon $id at $px", safe(id, px))
     }
@@ -124,8 +164,8 @@ class IconWalkTest {
     }
 
     @Test fun theNumberOfXmlEventsIsCapped() {
-        icons.xml(1, *Array(IconGuard.MAX_XML_EVENTS) { emptyList<IconAttribute>() })
-        icons.xml(2, *Array(IconGuard.MAX_XML_EVENTS + 1) { emptyList<IconAttribute>() })
+        icons.xml(1, *Array(IconGuard.MAX_XML_EVENTS) { IconEvent(null) })
+        icons.xml(2, *Array(IconGuard.MAX_XML_EVENTS + 1) { IconEvent(null) })
         assertTrue(safe(1))
         assertFalse(safe(2))
     }
@@ -143,10 +183,52 @@ class IconWalkTest {
     }
 
     @Test fun aDrawableGivenAsALiteralPathIsRefused() {
-        icons.xml(1, listOf(IconAttribute(0, isDrawable = true))) // android:drawable="res/big.png" as a string
+        icons.xml(1, icons.item(IconAttribute(0, isDrawable = true))) // android:drawable="res/big.png" as a string
         assertFalse(safe(1))
-        icons.xml(2, listOf(IconAttribute(0, isDrawable = true, isNumber = true))) // android:drawable="#ff0000"
+        icons.xml(2, icons.item(IconAttribute(0, isDrawable = true, isNumber = true))) // android:drawable="#ff0000"
         assertTrue(safe(2))
+    }
+
+    @Test fun bitmapTypesThatCanHideASecondImageAreRefused() {
+        for (type in listOf("image/png", "image/webp", "image/gif")) {
+            icons.bitmap(1, 192, 192, type)
+            assertTrue(type, safe(1))
+        }
+        for (type in listOf("image/jpeg", "image/heif", "image/heic", "image/avif", "image/x-adobe-dng", null)) {
+            icons.bitmap(1, 192, 192, type) // still called .png
+            assertFalse("$type", safe(1))
+            icons.xmlOf(2, 1, root = "adaptive-icon")
+            assertFalse("$type in a layer", safe(2))
+        }
+        icons.bitmap(1, 192, 192, "image/png", hasGainMap = true)
+        assertFalse(safe(1))
+    }
+
+    @Test fun anAdaptiveIconIsOnlyAllowedAsTheIconsOwnRoot() {
+        icons.color(100)
+        icons.xmlOf(1, 100, root = "adaptive-icon")
+        assertTrue(safe(1))
+        // Inline inside another drawable, whose insets could enlarge it, also below an adaptive root.
+        icons.xml(2, IconEvent("inset"), IconEvent("adaptive-icon"))
+        icons.xml(3, IconEvent("adaptive-icon"), IconEvent("background"), IconEvent("inset"), IconEvent("adaptive-icon"))
+        assertFalse(safe(2))
+        assertFalse(safe(3))
+        // A root of its own file, reached by reference from another drawable or from a layer.
+        icons.xml(4, IconEvent("inset", listOf(IconAttribute(1, isDrawable = true))))
+        icons.xmlOf(5, 1, root = "adaptive-icon")
+        icons.xmlOf(6, 4)
+        for (id in 4..6) assertFalse("icon $id", safe(id))
+        // Events before the root element do not make it nested.
+        icons.xml(7, IconEvent(null), IconEvent("adaptive-icon"), IconEvent(null))
+        assertTrue(safe(7))
+    }
+
+    /** `<drawable class="adaptive-icon">` inflates as an adaptive icon. */
+    @Test fun aDrawableElementNamingItsClassIsRefused() {
+        icons.xml(1, IconEvent("drawable"))
+        icons.xml(2, IconEvent("inset"), IconEvent("drawable"))
+        assertFalse(safe(1))
+        assertFalse(safe(2))
     }
 
     @Test fun everyXmlFileIsClosed() {
