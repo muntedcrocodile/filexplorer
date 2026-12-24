@@ -118,29 +118,30 @@ class GridScrollPerfTest {
         try {
             assumeTrue("Not enough free space", root.usableSpace > count * 3L * 4096)
             createFiles(dir, count)
-            activity = instrumentation.startActivitySync(
+            val launched = instrumentation.startActivitySync(
                 Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
             )
+            activity = launched
             await("workspace") { Workspace.state.value.activeTab != null }
-            onMain { activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+            onMain { launched.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
             closeLeftovers()
             before = Workspace.state.value.let { it.activeTab?.id to it.split }
             Thumbnails.clearAll()
             heap("before opening")
             val started = SystemClock.elapsedRealtime()
-            tab = onMain {
+            val id = onMain {
                 AppState.page = Page.EXPLORE
                 Workspace.setSplit(null)
                 Workspace.openTab(Location.Local(dir.path))
             }
-            val id = tab
+            tab = id
             await("listing", 180_000) { Workspace.dirs.value[id]?.loading == false }
             report("listed in ${SystemClock.elapsedRealtime() - started} ms")
             assertEquals(count, Workspace.dirs.value.getValue(id).entries.size)
             for (mode in listOf(ViewMode.GRID, ViewMode.LIST)) {
                 Thumbnails.clearAll()
                 onMain { Workspace.setViewMode(id, mode) }
-                scenario(activity, id, mode, count)
+                scenario(launched, id, mode, count)
             }
         } finally {
             onMain {
