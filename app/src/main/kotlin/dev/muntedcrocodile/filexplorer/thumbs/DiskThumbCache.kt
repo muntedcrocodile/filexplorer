@@ -9,6 +9,7 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.util.HexFormat
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -198,17 +199,7 @@ class DiskThumbCache(
             field(key.px.toString())
         }
 
-        fun sha256(text: String): String {
-            val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
-            // Not String.format, which would parse a pattern 64 times for every cache lookup.
-            val out = CharArray(digest.size * 2)
-            digest.forEachIndexed { i, byte ->
-                out[2 * i] = HEX[(byte.toInt() shr 4) and 0xF]
-                out[2 * i + 1] = HEX[byte.toInt() and 0xF]
-            }
-            return String(out)
-        }
-
-        private const val HEX = "0123456789abcdef"
+        fun sha256(text: String): String =
+            HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8)))
     }
 }

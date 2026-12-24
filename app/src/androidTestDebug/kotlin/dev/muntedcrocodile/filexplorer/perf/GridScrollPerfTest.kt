@@ -162,9 +162,9 @@ class GridScrollPerfTest {
         // The list is on screen once it has been sorted.
         await("$name on screen", 60_000) { onMain { scroller(activity) } != null }
         SystemClock.sleep(1_500)
-        val scroller = checkNotNull(onMain { scroller(activity) })
+        val layout = checkNotNull(onMain { scroller(activity) })
         heap("$name at top")
-        pass(activity, "$name down, cold cache") { flingToEnd(scroller, forward = true, count) }
+        pass(activity, "$name down, cold cache") { flingToEnd(layout, forward = true, count) }
         heap("$name at bottom")
         // Every selection change rebuilds what depends on it; the bottom is the worst place for it.
         val entries = Workspace.dirs.value.getValue(tab).entries
@@ -174,7 +174,7 @@ class GridScrollPerfTest {
         pass(activity, "$name toggle, all selected") { toggles(tab, entries.take(20).map { it.location }) }
         onMain { AppState.clearSelection(tab) }
         SystemClock.sleep(500)
-        pass(activity, "$name up, warm cache") { flingToEnd(scroller, forward = false, count) }
+        pass(activity, "$name up, warm cache") { flingToEnd(layout, forward = false, count) }
         heap("$name back at top")
     }
 

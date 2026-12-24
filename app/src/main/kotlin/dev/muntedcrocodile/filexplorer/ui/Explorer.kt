@@ -83,9 +83,9 @@ import dev.muntedcrocodile.filexplorer.thumbs.rememberThumbnail
 import dev.muntedcrocodile.filexplorer.ui.grid.FileGrid
 import dev.muntedcrocodile.filexplorer.ui.grid.GridSpec
 import dev.muntedcrocodile.filexplorer.ui.grid.ListThumb
-import dev.muntedcrocodile.filexplorer.ui.grid.stableKey
 import dev.muntedcrocodile.filexplorer.ui.grid.ListThumbSize
 import dev.muntedcrocodile.filexplorer.ui.grid.ThumbView
+import dev.muntedcrocodile.filexplorer.ui.grid.stableKey
 import dev.muntedcrocodile.filexplorer.workspace.Field
 import dev.muntedcrocodile.filexplorer.workspace.Format
 import dev.muntedcrocodile.filexplorer.workspace.SortKey
