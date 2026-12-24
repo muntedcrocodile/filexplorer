@@ -45,8 +45,10 @@ stalled provider cannot hold up local thumbnails.
 
 - **Scope.** Images, video and PDF only. Files over 25 MB, or of unknown size,
   are skipped. Every fetch is hard-capped at 25 MiB even when the server
-  under-reports. Every fetch also has an overall deadline, so a slow
-  server cannot hold the fetch slots. Images first try the EXIF embedded JPEG from a bounded head
+  under-reports. Every fetch has an overall deadline covering connect,
+  sign-in, open and reads; on expiry the connection is aborted, so a slow
+  server cannot hold the fetch slots. A platform decoder stuck on hostile
+  content is not covered and holds its slot until it returns. Images first try the EXIF embedded JPEG from a bounded head
   read and use it only when its short edge reaches the requested size. Video
   frames use ranged reads. A PDF is copied to a private temporary file, which
   is deleted after rendering. Remote bytes are never kept beyond the
@@ -65,10 +67,13 @@ stalled provider cannot hold up local thumbnails.
   secret, never accepts a host key the user has not pinned, never changes
   saved secrets, and never raises a credential, host-key or consent prompt.
   A location whose fingerprint is missing or stale gets an icon before any
-  network I/O. After an authentication refusal, thumbnails make no further
-  login attempt for that connection until its stored credentials or endpoint
-  fingerprint change: no timer, and Refresh does not retry it, so thumbnails
-  cannot cause account lockouts. The disk cache is reconciled against the
+  network I/O. After a refusal (any failure once sign-in has started,
+  including servers that disconnect or report a locked or expired account),
+  thumbnails make no further login attempt for that connection until its
+  stored credentials or endpoint fingerprint change. There is no timer and
+  Refresh does not retry. Refusals are kept in memory, so this holds within
+  one app process: at most one thumbnail sign-in per connection per process
+  start, which is accepted. The disk cache is reconciled against the
   saved connections at start, so a wipe missed by a crash still happens.
   Thumbnail sessions close after 60 s idle. The cost is one extra login per
   browsed connection.
