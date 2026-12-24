@@ -77,6 +77,7 @@ internal fun MessageDialog(title: String, text: String, onDismiss: () -> Unit) {
     )
 }
 
+/** [inWindow] runs inside the dialog's own window and shows nothing. */
 @Composable
 internal fun ChoiceDialog(
     title: String,
@@ -85,10 +86,11 @@ internal fun ChoiceDialog(
     onChoice: (Int) -> Unit,
     onDismiss: () -> Unit,
     destructive: Set<Int> = emptySet(),
+    inWindow: @Composable () -> Unit = {},
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(title) },
+        title = { inWindow(); Text(title) },
         text = { Text(text) },
         confirmButton = {
             Row(horizontalArrangement = Arrangement.End) {
@@ -131,13 +133,17 @@ internal fun EncodingPicker(title: String, note: String?, current: TextEncoding?
     )
 }
 
+/** [inWindow] runs inside the dialog's own window and shows nothing. */
 @Composable
-internal fun NumberDialog(title: String, label: String, hint: String?, onValue: (String) -> String?, onDismiss: () -> Unit, confirmText: String = "Go") {
+internal fun NumberDialog(
+    title: String, label: String, hint: String?, onValue: (String) -> String?, onDismiss: () -> Unit, confirmText: String = "Go",
+    inWindow: @Composable () -> Unit = {},
+) {
     var value by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(title) },
+        title = { inWindow(); Text(title) },
         text = {
             Column {
                 OutlinedTextField(value, { value = it; error = null }, singleLine = true, label = { Text(label) }, isError = error != null, modifier = Modifier.fillMaxWidth())
