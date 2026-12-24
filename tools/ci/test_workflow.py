@@ -18,7 +18,8 @@ SETUP = ROOT / 'tools/ci/setup/action.yml'
 SIGNING = ROOT / 'distribution-signing.json'
 
 SECRETS = ['FILEXPLORER_KEYSTORE_BASE64', 'FILEXPLORER_KEYSTORE_PASSWORD']
-JOBS = ['changes', 'build', 'integration', 'smoke', 'version', 'release_build', 'sign', 'publish']
+JOBS = ['changes', 'build', 'integration', 'smoke', 'version', 'release_build', 'sign', 'publish', 'cleanup']
+TOKENS = {'sign': '{}', 'publish': 'contents: write', 'cleanup': 'actions: write'}
 SIGN_ACTIONS = ['actions/download-artifact', 'actions/upload-artifact']
 TRIGGERS = '''on:
   push:
@@ -27,7 +28,7 @@ TRIGGERS = '''on:
   workflow_dispatch:
     inputs:
       release:
-        description: Release the version committed on main, if all checks pass
+        description: Build, sign and draft a release of the version committed on main
         type: boolean
         default: false
 '''
@@ -130,8 +131,7 @@ def main_problems(raw):
         if re.findall(r'(?m)^    runs-on: (.*?)\s*$', body) != ['ubuntu-24.04']:
             yield f'job {name} must run on ubuntu-24.04'
         granted = re.search(r'(?m)^    permissions:(.*\n(?:      .*\n)*)', body)
-        expected = {'sign': ['{}'], 'publish': ['contents:', 'write']}.get(name)
-        if (granted[1].split() if granted else None) != expected or len(re.findall('permissions', body)) > 1:
+        if (' '.join(granted[1].split()) if granted else None) != TOKENS.get(name) or body.count('permissions') > 1:
             yield f'unexpected token permissions in job {name}'
     if re.search(r'\bsecrets\b', text[:text.index('\njobs:')]):
         yield 'secret outside a job'
@@ -148,6 +148,13 @@ def main_problems(raw):
             yield f'job {name} must not run Gradle or use a cache'
     if "          cache: 'false'\n" not in job['release_build'] or 'actions/cache' in job['release_build']:
         yield 'the release build must not use a cache'
+    if 'uses:' in job['cleanup'] or 'git ' in job['cleanup']:
+        yield 'the cleanup job must not use an action or the repository'
+    if '    if: always() && ' not in job['cleanup'] or '    needs: [release_build, sign, publish]\n' not in job['cleanup']:
+        yield 'the cleanup job must run last, even after a failure'
+    for name in ('release_build', 'sign'):
+        if job[name].count('uses: actions/upload-artifact@') != 1 or '          retention-days: 1\n' not in job[name]:
+            yield f'job {name} must hand over one artifact that is kept for one day'
     if 'continue-on-error' in job['release_build'] + job['sign'] + job['publish']:
         yield 'a release step may not fail quietly'
 
@@ -228,6 +235,11 @@ class WorkflowTest(unittest.TestCase):
                                          '  release_build:\n    permissions:\n      contents: write\n'),
             'write token in sign': ('    permissions: {}\n', '    permissions: write-all\n'),
             'write token by default': ('permissions:\n  contents: read\n', 'permissions:\n  contents: write\n'),
+            'write token for the wrong thing': ('      actions: write\n', '      contents: write\n'),
+            'checkout in cleanup': ('      - name: Delete the APK artifacts of this run\n',
+                                    checkout + '      - name: Delete the APK artifacts of this run\n'),
+            'no cleanup after a failure': ('if: always() && github', 'if: github'),
+            'APK artifact kept longer': ('          retention-days: 1\n\n', '          retention-days: 5\n\n'),
             'action pinned by tag': (gradle_step, '      - uses: actions/checkout@v4\n' + gradle_step),
             'quoted action': (gradle_step, '      - "uses": actions/checkout@v4\n' + gradle_step),
             'tag trigger': ('    branches: [main]\n', "    branches: [main]\n    tags: ['v*']\n"),

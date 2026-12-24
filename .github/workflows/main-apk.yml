@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       release:
-        description: Release the version committed on main, if all checks pass
+        description: Build, sign and draft a release of the version committed on main
         type: boolean
         default: false
 
@@ -239,7 +239,7 @@ jobs:
         if: failure() && hashFiles('**/build/reports/dependency-verification/**/dependency-verification-report.html') != ''
         run: echo '::error::Check the verification details above. For intentional changes run ./gradlew --refresh-dependencies --write-verification-metadata sha256 help and the affected tasks, verify new hashes and commit gradle/verification-metadata.xml. See docs/development.md.'
 
-  # The four jobs below run only for a release: a manual run on main with "release" ticked.
+  # The five jobs below run only for a release: a manual run on main with "release" ticked.
   # docs/development.md, "Signing key", explains the split and the settings it relies on.
 
   version:
@@ -421,6 +421,7 @@ jobs:
           retention-days: 1
 
   publish:
+    # Creates a draft release; a maintainer tests that APK and publishes it by hand.
     # The only job that can write to the repository. It gets no secret and runs no Gradle.
     needs: [version, release_build, sign]
     if: >-
@@ -466,8 +467,35 @@ jobs:
           UNSIGNED_SHA256: ${{ needs.release_build.outputs.apk_sha256 }}
           SIGNED_SHA256: ${{ needs.sign.outputs.apk_sha256 }}
         run: bash tools/ci/verify-signed-release.sh "$RUNNER_TEMP/unsigned" "$RUNNER_TEMP/signed" "$RUNNER_TEMP/build-tools/android-16/lib/apksigner.jar"
-      - name: Publish the release
+      - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.version.outputs.tag }}
-        run: bash tools/ci/publish-release.sh
+        run: bash tools/ci/draft-release.sh
+
+  cleanup:
+    # In a public repository any signed-in user can download a run's artifacts. Remove the APKs
+    # even after a failure, so a draft that is rejected does not stay available here.
+    needs: [release_build, sign, publish]
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Delete the APK artifacts of this run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ids="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.name | test("^release-(un)?signed-[0-9]+$")) | .id')"
+          failed=0
+          for id in $ids; do
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" || failed=1
+          done
+          if [[ "$failed" -ne 0 ]]; then
+            echo '::error::An APK artifact is left. Delete it on the page of this run; it expires after one day.'
+            exit 1
+          fi

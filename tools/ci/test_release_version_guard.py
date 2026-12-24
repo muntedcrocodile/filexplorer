@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
+import hashlib
 import json
 import os
 import subprocess
@@ -114,7 +115,7 @@ class ReleaseTest(RepositoryTest):
             self.plan()
         # GitHub turns the release into a draft when its tag is deleted.
         self.published = [release("v1.0.0", draft=True)]
-        with self.refused("is a draft"):
+        with self.refused("a draft release v1.0.0 exists.*gh release delete v1.0.0"):
             self.plan()
 
     def test_shallow_clone_is_refused(self):
@@ -155,10 +156,13 @@ GH = r"""#!/bin/sh
 change() { echo "$1" >> "$FAKE/log"; [ "$1" != "$FAIL" ]; }
 case "$*" in
   *'releases?per_page=100') cat "$FAKE/releases.json" ;;
-  *'--method DELETE'*'/git/refs/tags/v1.0.0') change delete-tag ;;
-  *'/git/refs -f ref=refs/tags/v1.0.0 -f sha='*) change create-tag ;;
-  'release delete v1.0.0 '*) change delete-release ;;
-  'release create v1.0.0 '*) printf '%s\n' "$@" > "$FAKE/created"; change create-release ;;
+  'api repos/owner/app/releases -f tag_name=v1.0.0 -f target_commitish='*' -F draft=true --jq .id')
+    printf '%s\n' "$@" > "$FAKE/created"; change create-draft && echo 7 ;;
+  'api --method POST https://uploads.github.com/repos/owner/app/releases/7/assets?name='*) change upload ;;
+  'api repos/owner/app/releases/7 --jq .draft') cat "$FAKE/still-draft" ;;
+  'api repos/owner/app/releases/7') cat "$FAKE/draft.json" ;;
+  'api repos/owner/app/git/matching-refs/tags/v1.0.0') cat "$FAKE/tags.json" ;;
+  'api --method DELETE repos/owner/app/releases/7') change delete-draft ;;
   *) exit 9 ;;
 esac
 """
@@ -191,28 +195,65 @@ class ReleaseScriptsTest(RepositoryTest):
         (self.root / "CHANGELOG.md").unlink()
         self.assertEqual((1, "", []), self.script("choose-version.sh"))
 
-    def test_publish_release(self):
-        status, _, changes = self.script("publish-release.sh")
-        self.assertEqual((0, ["create-tag", "create-release"]), (status, changes))
+    def draft(self, **changes):
+        """What GitHub returns for a good draft, with changes."""
+        assets = [{"name": path.name, "state": "uploaded",
+                   "digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()}
+                  for path in (self.root / "distribution").iterdir()]
+        (self.temp / "tags.json").write_text(json.dumps([{"ref": "refs/tags/v1.0.0-other"}]))
+        (self.temp / "still-draft").write_text("true\n")
+        (self.temp / "draft.json").write_text(json.dumps({
+            "draft": True, "tag_name": "v1.0.0", "target_commitish": self.git("rev-parse", "HEAD"),
+            "assets": assets, **changes}))
+        return assets
+
+    def test_draft_release(self):
+        self.draft()
+        status, output, changes = self.script("draft-release.sh")
+        self.assertEqual((0, ["create-draft", "upload", "upload"]), (status, changes))
+        commit = self.git("rev-parse", "HEAD")
         created = (self.temp / "created").read_text().splitlines()
-        self.assertIn("distribution/filexplorer-arm64-v8a.apk", created)
-        self.assertIn("--verify-tag", created)
-        self.assertEqual("FileXplorer 1.0.0", created[created.index("--title") + 1])
+        self.assertIn(f"target_commitish={commit}", created)
+        self.assertIn("name=FileXplorer 1.0.0", created)
+        self.assertIn(commit, output)
+        self.assertEqual("", self.git("tag"))
 
-    def test_failed_publication_is_undone(self):
-        status, _, changes = self.script("publish-release.sh", fail="create-release")
-        self.assertEqual((1, ["create-tag", "create-release", "delete-release", "delete-tag"]), (status, changes))
-        # A tag that someone else made is left alone.
-        status, _, changes = self.script("publish-release.sh", fail="create-tag")
-        self.assertEqual((1, ["create-tag"]), (status, changes))
+    def test_incomplete_draft_is_removed(self):
+        self.draft()
+        self.assertEqual((1, ["create-draft"]), self.script("draft-release.sh", fail="create-draft")[::2])
+        self.assertEqual((1, ["create-draft", "upload", "delete-draft"]),
+                         self.script("draft-release.sh", fail="upload")[::2])
 
-    def test_publication_repeats_the_checks_first(self):
-        self.assertEqual((1, []), self.script("publish-release.sh", tag="v1.0.1")[::2])
+    def test_draft_that_reads_back_wrong_is_removed(self):
+        removed = (1, ["create-draft", "upload", "upload", "delete-draft"])
+        good = self.draft()
+        for changes in ({"target_commitish": "main"}, {"draft": False}, {"tag_name": "v1.0.1"},
+                        {"assets": good[:1]}, {"assets": good + good[:1]},
+                        {"assets": [{**good[0], "digest": None}, good[1]]},
+                        {"assets": [{**good[0], "digest": good[0]["digest"][:-1] + "g"}, good[1]]},
+                        {"assets": [{**good[0], "state": "starter"}, good[1]]}):
+            with self.subTest(changes=changes):
+                self.draft(**changes)
+                self.assertEqual(removed, self.script("draft-release.sh")[::2])
+        with self.subTest("a tag appeared"):
+            self.draft()
+            (self.temp / "tags.json").write_text(json.dumps([{"ref": "refs/tags/v1.0.0"}]))
+            self.assertEqual(removed, self.script("draft-release.sh")[::2])
+
+    def test_published_release_is_never_removed(self):
+        self.draft(draft=False)
+        (self.temp / "still-draft").write_text("false\n")
+        self.assertEqual((1, ["create-draft", "upload", "upload"]), self.script("draft-release.sh")[::2])
+
+    def test_drafting_repeats_the_checks_first(self):
+        self.draft()
+        self.assertEqual((1, []), self.script("draft-release.sh", tag="v1.0.1")[::2])
         (self.root / "distribution/SHA256SUMS").unlink()
-        self.assertEqual((1, []), self.script("publish-release.sh")[::2])
+        self.assertEqual((1, []), self.script("draft-release.sh")[::2])
         (self.root / "distribution/SHA256SUMS").write_text("x")
-        self.publish("v1.0.0")
-        self.assertEqual((1, []), self.script("publish-release.sh")[::2])
+        self.published.append(release("v1.0.0", draft=True))
+        self.assertEqual((1, []), self.script("draft-release.sh")[::2])
+        self.assertEqual((1, "", []), self.script("choose-version.sh"))
 
 
 if __name__ == "__main__":
