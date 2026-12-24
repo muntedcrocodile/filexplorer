@@ -3,6 +3,7 @@ package dev.muntedcrocodile.filexplorer.editor
 
 import org.junit.Assert.*
 import org.junit.Test
+import dev.muntedcrocodile.filexplorer.assertCompileWithIcu
 import java.util.concurrent.CancellationException
 
 class HighlightSessionTest {
