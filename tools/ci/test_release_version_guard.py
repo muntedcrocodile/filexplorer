@@ -100,6 +100,25 @@ class ReleaseTest(RepositoryTest):
         self.prepare_version(201000, "1.0.1")
         self.assertEqual("v1.0.1", self.plan()[0])
 
+    def test_version_must_be_above_a_deleted_release(self):
+        self.prepare_version(203000, "1.3.0")
+        self.publish("v1.3.0")
+        self.published = []
+        for code, name in ((202000, "1.2.1"), (204000, "1.2.1"), (203000, "1.4.0")):
+            self.prepare_version(code, name)
+            with self.subTest(code=code, name=name), self.refused(r"not newer than tag v1\.3\.0 \(203000\)"):
+                self.plan()
+        self.prepare_version(204000, "1.3.1")
+        self.assertEqual("v1.3.1", self.plan()[0])
+
+    def test_version_tag_that_cannot_be_read_is_refused(self):
+        self.git("tag", "v1.0")  # not a version tag of ours
+        self.assertEqual("v1.0.0", self.plan()[0])
+        empty = self.git("commit-tree", self.git("hash-object", "-t", "tree", "-w", os.devnull), "-m", "empty")
+        self.git("tag", "v0.1.0", empty)
+        with self.refused("v0.1.0 has no release, and its commit has no readable version"):
+            self.plan()
+
     def test_commit_must_be_on_main(self):
         self.git("commit", "-q", "--allow-empty", "-m", "not pushed")
         with self.refused("not on main"):
@@ -114,8 +133,11 @@ class ReleaseTest(RepositoryTest):
         self.git("tag", "-f", "v1.0.0")
         with self.refused("points at version 1.1.0.*gh release delete v1.0.0, leave the tag"):
             self.plan()
-        # Following that advice clears the way for the new version.
+        # Following that advice clears the way, for a version above everything the tag shows.
         published, self.published = self.published, []
+        with self.refused(r"not newer than tag v1\.0\.0 \(201000\)"):
+            self.plan()
+        self.prepare_version(202000, "1.1.0")
         self.assertEqual("v1.1.0", self.plan()[0])
         self.published = published
         self.git("tag", "-d", "v1.0.0")

@@ -2,6 +2,8 @@
 
 Date: 2026-12-21
 
+Amended 2026-12-25: the rule for the time before publication was replaced.
+
 ## Context
 
 FileXplorer uses unmodified [Sora Editor 0.23.6](https://github.com/Rosemoe/sora-editor/tree/b1777d0d465b42515739ffe529b4ec1634ac2175)
@@ -11,25 +13,15 @@ DEX files. Replacing Sora requires rebuilding the app.
 
 ## Decision
 
-The owner plans to publish FileXplorer under [AGPLv3](../../LICENSE) and
-make the full corresponding source public to meet the source and rebuild
-requirements of [LGPL-2.1 section 6](https://opensource.org/license/lgpl-2-1).
-Sora retains its LGPL-2.1 licence.
+FileXplorer is published under [AGPLv3](../../LICENSE) with its full
+corresponding source, to meet the source and rebuild requirements of
+[LGPL-2.1 section 6](https://opensource.org/license/lgpl-2-1). Sora retains its LGPL-2.1 licence.
 
-Until the corresponding source is public, the project distributes APKs only
-to private repository collaborators. They already have access to the full
-FileXplorer source, build scripts and instructions. Only the owner decides
-whether and when to make the repository public.
+Do not distribute a project APK unless the full FileXplorer source, build
+scripts and instructions for it are public.
 
 ## Consequences
 
-- [Manual downloads and Obtainium updates](../../README.md#install) remain
-  collaborator-only. Obtainium uses a private GitHub token. Do not distribute
-  project APKs beyond collaborators before the source is public.
-- The owner has also held new releases until the repository is public. CI
-  publishes only when the owner sets the `PUBLISH_RELEASES` repository
-  variable, so no new releases appear in the meantime. See the
-  [release hold](../development.md#release-hold).
 - For each APK, recipients must be able to obtain the exact source and rebuild
   with a modified editor. Start with the FileXplorer commit identified in the
   release notes and the Sora revision linked above. Publish the modified

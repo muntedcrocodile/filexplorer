@@ -22,7 +22,7 @@ merge as an update.
   the run, so this is the first time anyone can test the exact file that users
   will get. Publishing makes GitHub create the tag `vX.Y.Z` on the tested commit.
 - **Versions only go up.** The code and the name must both be higher than those
-  of every published release. CI checks this before the build and again just
+  of every published release and every version tag. CI checks this before the build and again just
   before it makes the draft.
 - **Doubt stops the release.** CI refuses a shallow clone, a commit that is not
   on `main`, an existing tag or draft, and a missing or moved tag of an earlier

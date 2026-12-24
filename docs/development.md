@@ -76,12 +76,17 @@ A PR to `main` that changes only documentation skips these three checks. A
 short first job, `changes`, runs `tools/ci/docs_only.py`, which holds the list
 of documentation paths: `docs/`, Markdown files in the repository root,
 `LICENSE`, the issue and PR templates and the store text in `fastlane/`. No
-build, test or CI script may read those paths. A change to any other file,
+build, test or CI script may read those paths, except for the release notes in a
+release run. A change to any other file,
 including Markdown elsewhere, runs all three checks, as does any failure to
 work out what changed. The `changes` job summary gives the reason. GitHub shows
-the checks as skipped, and
-[a skipped job counts as passed](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/troubleshooting-required-status-checks#handling-skipped-but-required-checks)
-where a check is required. Pushes to `main`, manual runs and PRs to other
+the three as skipped.
+
+The job after them, `checks`, always runs. It passes if all three passed, or if `changes`
+found only documentation and all three were skipped. Anything else fails it, including a
+cancelled check. It is the one to require for a merge, because GitHub
+[counts a skipped job as passed](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/troubleshooting-required-status-checks#handling-skipped-but-required-checks),
+whatever the reason. Pushes to `main`, manual runs and PRs to other
 branches always run all three, and a release needs all three to have run and
 passed.
 
@@ -135,7 +140,9 @@ job names that environment. It has no checkout, no Gradle, no cache and no scrip
 from the repository or an artifact: its steps are written out in the workflow, and
 `apksigner` comes from Google with a pinned SHA-256. The certificate's SHA-256 is in
 [`distribution-signing.json`](../distribution-signing.json) and in the workflow.
-`tools/ci/test_workflow.py` fails if one of these rules is broken by mistake.
+`tools/ci/test_workflow.py` fails if one of these rules is broken by mistake. It also pins the
+SHA-256 of the whole `sign` job and of the values it takes from the top of the workflow, so that
+any change to them needs a second, deliberate one.
 
 A pushed tag starts nothing. Otherwise anyone who can push a tag could have any
 commit signed, because a tag needs no review and can point anywhere.
@@ -153,9 +160,9 @@ when a job names it.
    Turn off "Allow administrators to bypass configured protection rules".
 2. **Secrets:** the two secrets are in the environment only. There is no signing secret at
    repository or organisation level, under any name: every branch could read it.
-3. **Ruleset for `main`:** changes only through a pull request, with the checks `build`,
-   `integration` and `smoke` required. Choose GitHub Actions as the expected source of each
-   check. Otherwise
+3. **Ruleset for `main`:** changes only through a pull request, with the check `checks`
+   required. It covers `build`, `integration` and `smoke`. Choose GitHub Actions as its expected
+   source. Otherwise
    [anyone with write access can report it as passed](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#require-status-checks-to-pass-before-merging).
    Force pushes and deletion are blocked, and the bypass list is empty. If anyone else has
    write access, also require an approving review.
@@ -171,22 +178,94 @@ when a job names it.
    approve pull requests. Approval required for all external contributors. No self-hosted
    runners.
 
-To see the first two settings, run these. The first must print `main branch` and nothing
-else. The second must show a `required_reviewers` rule with the expected maintainers. The
-third must list only the two secrets, and the fourth no signing secret:
+#### Check the settings
+
+Do this before the key is loaded, and again after any change to the settings. Compare each
+answer with the comment. An administrator has to run it, because GitHub hides some of these
+values from others.
 
 ```bash
-gh api repos/muntedcrocodile/filexplorer/environments/release/deployment-branch-policies --jq '.branch_policies[] | "\(.name) \(.type)"'
-gh api repos/muntedcrocodile/filexplorer/environments/release --jq .protection_rules
-gh secret list --env release
+R=repos/muntedcrocodile/filexplorer
+# 1. {"custom_branch_policies":true,"protected_branches":false}, then only: main branch
+gh api $R/environments/release --jq .deployment_branch_policy
+gh api $R/environments/release/deployment-branch-policies --jq '.branch_policies[] | "\(.name) \(.type)"'
+#    a rule "required_reviewers" with only the expected maintainers
+gh api $R/environments/release --jq '.protection_rules[] | {type, reviewers: [.reviewers[]?.reviewer.login]}'
+# 2. no signing secret in the repository; in the environment none yet, later only the two
 gh secret list
+gh secret list --env release
+# 3 and 4. three rulesets, each "active":
+#    main:                deletion, non_fast_forward, pull_request, required_status_checks; bypass []
+#    v* tags, changes:    deletion, update; bypass []
+#    v* tags, creation:   creation; bypass only the maintainers who publish
+gh api $R/rulesets --jq '.[].id' | while read -r id; do
+  gh api "$R/rulesets/$id" --jq '{name, target, enforcement, refs: .conditions.ref_name, rules: [.rules[].type], bypass: .bypass_actors}'
+done
+#    only "checks", with the integration_id of GitHub Actions (15368)
+gh api $R/rules/branches/main --jq '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks'
+# 5. true
+gh api $R/immutable-releases --jq .enabled
+# 6. "allowed_actions":"selected" and "sha_pinning_required":true, then the allowed actions
+gh api $R/actions/permissions
+gh api $R/actions/permissions/selected-actions
+#    "read" and false, then all_external_contributors, then 0 self-hosted runners
+gh api $R/actions/permissions/workflow
+gh api $R/actions/permissions/fork-pr-contributor-approval
+gh api $R/actions/runners --jq .total_count
 ```
+
+GitHub's API documentation does not describe the administrator bypass, so look at the page:
+**Settings → Environments → release**. "Allow administrators to bypass configured protection
+rules" must be off. It is on by default.
+
+#### Test the environment without a key
+
+This shows that GitHub refuses other branches, while there is nothing to lose. On a new branch,
+add this file as `.github/workflows/environment-test.yml`, push it and open a pull request from
+it:
+
+```yaml
+name: Environment test
+on: [push, pull_request]
+jobs:
+  must-be-refused:
+    runs-on: ubuntu-24.04
+    environment: release
+    steps:
+      - run: echo 'The environment is NOT protected.'
+```
+
+Both runs must fail before their step starts, and the message must say that the branch is not
+allowed to deploy to `release`. If a run prints the line or waits for approval, the branch
+rule is wrong: reject it, and do not load the key. Afterwards close the pull request and
+delete the branch. Never merge it.
+
+#### Load the key
+
+Load it only when the checks and the test above are right. `gh` reads each value from standard
+input. Do not use `--body`, which puts the value in the process list and the shell history. The
+file with the password holds only the password, on one line.
+
+```bash
+base64 -w0 < KEYSTORE.p12 | gh secret set FILEXPLORER_KEYSTORE_BASE64 --env release
+gh secret set FILEXPLORER_KEYSTORE_PASSWORD --env release < PASSWORD_FILE
+```
+
+#### What remains
 
 What this does not prevent:
 
 - A malicious build dependency cannot reach the key, but it can put its own code in the APK
   before it is signed. The signature shows that the APK came from this workflow, not that
   every dependency is honest. Dependency verification and review are the defence.
+- Whoever controls the maintainer's account, or a token with administrator rights, can remove
+  every setting above and approve the signing. That includes any automation that uses the
+  maintainer's account. Give automation an account or token of its own, without administrator
+  rights.
+- A pull request runs its own copy of the workflow and of `tools/ci`. It can therefore make its
+  checks pass without testing anything. Someone must read every pull request from outside, and
+  every change to `.github/` or `tools/ci/`, before it is merged. Never merge automatically
+  because the checks are green.
 - Whoever can merge to `main` can change the workflow and this protection with it. The
   required reviewer of the environment then has to approve the run, which helps only if that
   is someone else and they look at what they approve. A single maintainer approves their own
@@ -231,8 +310,8 @@ an emulator and a differently built APK. Pushing a commit or a tag never release
 
    - its commit is the one you mean to release, on `main`, and you know every change since the
      last release, above all in `.github/` and `tools/ci/`;
-   - the six jobs before `sign` succeeded: `changes`, `build`, `integration`, `smoke`,
-     `version` and `release_build`.
+   - the seven jobs before `sign` succeeded: `changes`, `build`, `integration`, `smoke`,
+     `checks`, `version` and `release_build`.
 
    Approve within a day of the build, before the unsigned APK expires. If anything is wrong,
    reject it.
@@ -242,17 +321,25 @@ an emulator and a differently built APK. Pushing a commit or a tag never release
    ```bash
    gh release view vX.Y.Z --json isDraft,targetCommitish,assets
    git ls-remote origin refs/tags/vX.Y.Z    # must print nothing
-   gh release download vX.Y.Z --dir release-check && cd release-check
-   sha256sum --check SHA256SUMS
-   sha256sum filexplorer-arm64-v8a.apk      # must be the value in the summary
-   apksigner verify --print-certs filexplorer-arm64-v8a.apk
+   gh release download vX.Y.Z --dir release-check
+   (cd release-check && sha256sum --check SHA256SUMS)
+   sha256sum release-check/filexplorer-arm64-v8a.apk    # must be the value in the summary
+   apksigner verify --print-certs release-check/filexplorer-arm64-v8a.apk
    ```
 
    The target must be the commit in the summary, and the certificate's SHA-256 the one in
    `distribution-signing.json`. Then install that APK on a phone, over the previous release if
    there is one, and use it.
-7. Repeat the first two commands, then publish the draft, here or with **Publish release** on
-   its web page:
+7. Someone could have changed the draft while you tested. Right before you publish, repeat the
+   first two commands of step 6 and compare the digest of the APK with the SHA-256 that the
+   `publish` job printed:
+
+   ```bash
+   gh release view vX.Y.Z --json assets --jq '.assets[] | select(.name == "filexplorer-arm64-v8a.apk") | .digest'
+   ```
+
+   If anything differs, do not publish. Otherwise publish the draft, here or with **Publish
+   release** on its web page:
 
    ```bash
    gh release edit vX.Y.Z --draft=false --latest
@@ -261,14 +348,18 @@ an emulator and a differently built APK. Pushing a commit or a tag never release
    GitHub now creates the tag on the draft's target. If the tag exists already,
    [GitHub ignores the target](https://docs.github.com/en/rest/releases/releases#update-a-release)
    and the release belongs to whatever the tag points at.
-8. Check that the tag is on the commit in the summary, and that the release is marked "Latest":
+8. Check that the tag is on the commit in the summary, that the release is marked "Latest", and
+   that it holds the APK you tested, in `release-check` from step 6. The last two commands need
+   immutable releases to be on.
 
    ```bash
    git ls-remote origin refs/tags/vX.Y.Z
    gh release view --json tagName
+   gh release verify vX.Y.Z
+   gh release verify-asset vX.Y.Z release-check/filexplorer-arm64-v8a.apk
    ```
 
-   If the tag is on another commit, treat the release as a bad one, as described below.
+   If one of them fails or shows something else, treat the release as a bad one, as described below.
 
 To reject a draft, delete it with `gh release delete vX.Y.Z`. It has no tag yet, so the same
 version can be used again. A failed run removes its own draft. The next release cannot start
@@ -291,8 +382,8 @@ the tag's name cannot be used again even after the release is deleted. If a rele
 
 - If nobody should install it, delete it with `gh release delete vX.Y.Z`. Leave the tag.
 - In both cases release a new version from `main`, with `versionCode` and `versionName` above
-  those of the bad one. CI does not check this against a deleted release. Neither step
-  reaches copies that are already installed.
+  those of the bad one. CI checks this against the tag, which is why it must stay. Neither
+  step reaches copies that are already installed.
 
 An urgent fix is released from `main` in the same way.
 

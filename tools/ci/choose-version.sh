@@ -5,7 +5,7 @@
 # Needs:   the repository root of a full clone of main with tags; gh, python3
 # Env:     GH_TOKEN (contents: read), GITHUB_REPOSITORY (owner/name)
 # Stdout:  tag=vX.Y.Z, version_code=N, version_name=X.Y.Z; append it to GITHUB_OUTPUT
-# Fails if the version is not above every published release, if its tag exists,
+# Fails if the version is not above every published release and version tag, if its tag exists,
 # or if there are no release notes for it. The reason is on stderr.
 # A draft release stops it too, but GitHub lists drafts only for a token that can write.
 # CI runs this with a read-only token, so there draft-release.sh is the first to see a draft.
