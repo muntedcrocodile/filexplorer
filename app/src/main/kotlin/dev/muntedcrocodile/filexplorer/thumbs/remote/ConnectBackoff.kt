@@ -5,10 +5,10 @@ import dev.muntedcrocodile.filexplorer.fs.FsException
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Remembers, for [millis], connections whose server could not be reached before any secret went
- * out, so the other tiles of a folder on an offline server fail at once instead of each holding a
- * sign-in slot for another connect timeout. Refresh ([clear]) or a changed credential key ends it
- * early. This is only about reachability: refused sign-ins are kept apart and never time out.
+ * Remembers, for [millis], connections that could not be opened, or whose server could not be
+ * reached, with no secret sent, so the other tiles of a folder on an offline server fail at once
+ * instead of each holding a sign-in slot for another connect timeout. Refresh ([clear]) or a
+ * changed credential key ends it early. This is not about credentials: refused sign-ins are kept apart and never time out.
  */
 class ConnectBackoff(
     private val millis: Long = BACKOFF_MILLIS,
@@ -18,7 +18,7 @@ class ConnectBackoff(
 
     private val failures = ConcurrentHashMap<String, Failure>()
 
-    /** [connectionId]'s server could not be reached with the settings and credentials of [key]. */
+    /** [connectionId] could not be used with the settings and credentials of [key]. */
     fun failed(connectionId: String, key: String, cause: Exception) {
         failures[connectionId] = Failure(key, now(), cause)
     }

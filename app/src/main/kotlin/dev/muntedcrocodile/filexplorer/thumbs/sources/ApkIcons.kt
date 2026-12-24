@@ -11,13 +11,17 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.util.TypedValue
 import org.xmlpull.v1.XmlPullParser
+import java.io.BufferedInputStream
 import java.io.Closeable
+import java.io.DataInputStream
+import java.io.IOException
+import java.io.InputStream
 import kotlin.math.max
 
 /**
  * Size guard for APK icons. `ApplicationInfo.loadIcon` decodes the icon's bitmaps at their full
  * size, so a hostile APK could ship a 30,000-pixel PNG. Before any inflation every bitmap the
- * icon references is header-checked, and their total is held to [budget]. Pure maths.
+ * icon references is header-checked, and their total is held to [budget]. Uses no Android types.
  */
 object IconGuard {
     /**
@@ -29,11 +33,26 @@ object IconGuard {
     /** Most resources one icon may reference (layers, nested XML). */
     const val MAX_RESOURCES = 32
 
+    /**
+     * Most vector drawables one icon may hold: an adaptive icon's three layers and one to spare.
+     * Each caches a bitmap of its bounds, up to 2048 × 2048, which the pixel budget cannot see.
+     */
+    const val MAX_VECTORS = 4
+
     /** Deepest XML nesting followed. */
     const val MAX_DEPTH = 6
 
     /** Most parser events read from one XML file. */
     const val MAX_XML_EVENTS = 10_000
+
+    /** Most chunks read from one PNG. */
+    const val MAX_PNG_CHUNKS = 10_000
+
+    /**
+     * Bitmap types an icon may use. JPEG, HEIF and AVIF can carry a gain map, a second image that
+     * the framework decodes too and the size in the header says nothing about.
+     */
+    val BITMAP_TYPES = setOf("image/png", "image/webp", "image/gif")
 
     private const val DENSITY_MDPI = 160
     private const val DENSITY_MIN = 120
@@ -48,6 +67,26 @@ object IconGuard {
 
     /** Pixel budget for all of one icon's bitmaps together at [px]. */
     fun budget(px: Int): Long = max(Sampling.pixelBudget(px), PIXEL_FLOOR)
+
+    /** Whether [png] carries a gain map (a `gdAT` chunk). Throws [IOException] when it is not a whole PNG. */
+    fun hasGainMap(png: InputStream): Boolean {
+        val data = DataInputStream(BufferedInputStream(png))
+        if (data.readLong() != PNG_SIGNATURE) throw IOException("Not a PNG")
+        repeat(MAX_PNG_CHUNKS) {
+            val length = data.readInt()
+            if (length < 0) throw IOException("Bad PNG chunk length")
+            when (data.readInt()) {
+                GDAT -> return true
+                IEND -> return false
+            }
+            data.skipNBytes(length + 4L) // the chunk's data and its checksum
+        }
+        throw IOException("Too many PNG chunks")
+    }
+
+    private const val PNG_SIGNATURE = -0x76afb1b8f2f5e5f6L // 89 50 4E 47 0D 0A 1A 0A
+    private const val GDAT = 0x67644154
+    private const val IEND = 0x49454E44
 }
 
 /** The resources an icon is made of. Everything resolves at one density, chosen by the implementation. */
@@ -58,9 +97,12 @@ internal interface IconResources {
     /** Opens a compiled XML file, or null when it cannot be read. */
     fun xml(file: IconValue.File): IconXml?
 
-    /** Width and height from the image header (no pixels decoded), or null when unreadable. */
-    fun bitmapSize(file: IconValue.File): Pair<Int, Int>?
+    /** What the image's headers say (no pixels decoded), or null when unreadable. */
+    fun bitmap(file: IconValue.File): IconBitmap?
 }
+
+/** [mimeType] is the type the decoder recognised, whatever the file is called. */
+internal data class IconBitmap(val width: Int, val height: Int, val mimeType: String?, val hasGainMap: Boolean = false)
 
 internal sealed interface IconValue {
     /** A colour or another value without a file. */
@@ -69,9 +111,12 @@ internal sealed interface IconValue {
 }
 
 internal interface IconXml : Closeable {
-    /** Attributes of the element the next event starts, empty for any other event, null at the end. */
-    fun next(): List<IconAttribute>?
+    /** The next event, or null at the end. */
+    fun next(): IconEvent?
 }
+
+/** The start of element [name], or any other event when that is null. */
+internal data class IconEvent(val name: String?, val attributes: List<IconAttribute> = emptyList())
 
 /** [reference] is the resource an attribute points at, or 0. */
 internal data class IconAttribute(
@@ -85,10 +130,16 @@ internal data class IconAttribute(
 /**
  * Walks an icon and everything it references before it is inflated, adding up the pixels of all
  * its bitmaps. Raw sizes are counted: the framework only ever scales resource bitmaps down (and
- * nine-patches not at all), so no decode exceeds them. Single use.
+ * nine-patches not at all), so no decode exceeds them.
+ *
+ * Drawing an `<adaptive-icon>` allocates a bitmap of its bounds. As the icon's own root those are
+ * the requested size, but anything around it (an `<inset>` with negative insets, a `<layer-list>`)
+ * can enlarge them without limit, so it is refused everywhere else: nested in a file, or as the
+ * root of a file that another drawable refers to. Single use.
  */
 internal class IconWalk(private val resources: IconResources, private var pixels: Long) {
     private var visited = 0
+    private var vectors = 0
 
     /** False as soon as anything is unreadable, too deep, or brings the total over the budget. */
     fun safe(id: Int, depth: Int = 0): Boolean {
@@ -96,6 +147,7 @@ internal class IconWalk(private val resources: IconResources, private var pixels
         return when (val value = resources.resolve(id)) {
             null -> false
             IconValue.Inline -> true
+            // An alias (a resource that is only a reference) has already been followed at this depth.
             is IconValue.File -> if (value.path.endsWith(".xml")) safeXml(value, depth) else safeBitmap(value)
         }
     }
@@ -107,10 +159,18 @@ internal class IconWalk(private val resources: IconResources, private var pixels
 
     private fun safeElements(xml: IconXml, depth: Int): Boolean {
         var events = 0
+        var atRoot = true
         while (true) {
-            val attributes = xml.next() ?: return true
+            val event = xml.next() ?: return true
             if (++events > IconGuard.MAX_XML_EVENTS) return false
-            for (a in attributes) {
+            if (event.name != null) {
+                if (event.name == "adaptive-icon" && !(atRoot && depth == 0)) return false
+                // <drawable class="adaptive-icon"> is inflated as that element. Real icons don't use it.
+                if (event.name == "drawable") return false
+                if (event.name == "vector" && ++vectors > IconGuard.MAX_VECTORS) return false
+                atRoot = false
+            }
+            for (a in event.attributes) {
                 if (a.reference != 0) {
                     if (!safe(a.reference, depth + 1)) return false
                 } else if (a.isDrawable && !a.isNumber) {
@@ -122,9 +182,10 @@ internal class IconWalk(private val resources: IconResources, private var pixels
     }
 
     private fun safeBitmap(file: IconValue.File): Boolean {
-        val (width, height) = resources.bitmapSize(file) ?: return false
-        if (width <= 0 || height <= 0) return false
-        pixels -= width.toLong() * height
+        val bitmap = resources.bitmap(file) ?: return false
+        if (bitmap.mimeType !in IconGuard.BITMAP_TYPES || bitmap.hasGainMap) return false
+        if (bitmap.width <= 0 || bitmap.height <= 0) return false
+        pixels -= bitmap.width.toLong() * bitmap.height
         return pixels >= 0
     }
 }
@@ -164,34 +225,41 @@ private class PackageIconResources(private val res: Resources) : IconResources {
     override fun xml(file: IconValue.File): IconXml? =
         try { PackageIconXml(res.assets.openXmlResourceParser(file.cookie, file.path)) } catch (_: Exception) { null }
 
-    override fun bitmapSize(file: IconValue.File): Pair<Int, Int>? {
+    override fun bitmap(file: IconValue.File): IconBitmap? {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        read(file) { BitmapFactory.decodeStream(it, null, opts); true } ?: return null
+        // A PNG whose chunks cannot be read may have a gain map.
+        val gainMap = opts.outMimeType == "image/png" && read(file) { IconGuard.hasGainMap(it) } != false
+        return IconBitmap(opts.outWidth, opts.outHeight, opts.outMimeType, gainMap)
+    }
+
+    /** Null when [file] cannot be opened or [block] fails. */
+    private fun read(file: IconValue.File, block: (InputStream) -> Boolean): Boolean? {
         // Image entries are stored uncompressed by the build tools; a compressed one cannot be
         // opened as a descriptor, so it gets no preview.
         val afd = try { res.assets.openNonAssetFd(file.cookie, file.path) } catch (_: Exception) { return null }
-        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        try {
-            afd.createInputStream().use { BitmapFactory.decodeStream(it, null, opts) }
+        return try {
+            afd.createInputStream().use(block)
         } catch (_: Exception) {
-            return null
+            null
         } finally {
             try { afd.close() } catch (_: Exception) { }
         }
-        return opts.outWidth to opts.outHeight
     }
 }
 
 private class PackageIconXml(private val parser: XmlResourceParser) : IconXml {
-    override fun next(): List<IconAttribute>? = when (parser.next()) {
+    override fun next(): IconEvent? = when (parser.next()) {
         XmlPullParser.END_DOCUMENT -> null
-        XmlPullParser.START_TAG -> List(parser.attributeCount) { i ->
+        XmlPullParser.START_TAG -> IconEvent(parser.name, List(parser.attributeCount) { i ->
             IconAttribute(
                 reference = parser.getAttributeResourceValue(i, 0),
                 isDrawable = parser.getAttributeNameResource(i) == android.R.attr.drawable,
                 // Each call returns its default only when the value is not a compiled number or colour.
                 isNumber = parser.getAttributeIntValue(i, 0) == parser.getAttributeIntValue(i, 1),
             )
-        }
-        else -> emptyList()
+        })
+        else -> IconEvent(null)
     }
 
     override fun close() = parser.close()

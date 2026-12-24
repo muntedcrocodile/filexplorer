@@ -122,6 +122,11 @@ interface RemoteCredentials {
     /** State for one protocol login, including its bounded retries. */
     fun forAttempt(): RemoteCredentials = this
     fun authenticated(c: Connection) {}
+    /**
+     * WebDAV only: a request is about to carry the password, and none that did has succeeded yet.
+     * Called on the requesting thread. The other protocols send it as part of their sign-in.
+     */
+    fun sendingPassword(c: Connection) {}
     /** Password for [c]; [retry] = the previous one was rejected. Throws AUTH when the user cancels. */
     fun password(c: Connection, retry: Boolean): String
     fun privateKey(c: Connection, retry: Boolean): String
