@@ -82,6 +82,9 @@ data class JobSnapshot(
     val recovered: Boolean = false,
     /** Derived once from the immutable spec. Not part of the journal format. */
     val remoteBindings: List<Location.Remote> = emptyList(),
+    /** How many [results] failed or were skipped, so that a screen need not count them. Not part of the journal format. */
+    val failedItems: Int = results.count { it.outcome == ItemOutcome.FAILED },
+    val skippedItems: Int = results.count { it.outcome == ItemOutcome.SKIPPED },
 )
 
 internal const val UNAVAILABLE_REMOTE = "Remote location unavailable. Check the connection and create a new plan."
@@ -873,7 +876,9 @@ internal class JobRecord(
 
     private fun addToHistory(item: ItemResult) {
         history.add(item)
-        snapshot = snapshot.copy(results = ResultView(history))
+        snapshot = snapshot.copy(results = ResultView(history),
+            failedItems = snapshot.failedItems + if (item.outcome == ItemOutcome.FAILED) 1 else 0,
+            skippedItems = snapshot.skippedItems + if (item.outcome == ItemOutcome.SKIPPED) 1 else 0)
     }
 
     private fun delta(edits: JSONArray?, item: ItemResult?) = metadata()
