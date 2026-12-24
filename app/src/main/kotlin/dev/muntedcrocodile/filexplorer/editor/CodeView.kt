@@ -7,6 +7,8 @@ import android.os.Bundle
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
+import androidx.compose.ui.graphics.toArgb
+import dev.muntedcrocodile.filexplorer.ui.Fx
 import io.github.rosemoe.sora.widget.compositionBounds
 import io.github.rosemoe.sora.widget.pasteConnection
 import java.util.concurrent.CancellationException
@@ -120,7 +122,7 @@ internal class LedgerScheme : EditorColorScheme(true) {
         val bg = 0xFF0F1418.toInt()
         val panel = 0xFF161D23.toInt()
         val fg = 0xFFE2E8EE.toInt()
-        val muted = 0xFF7C8B98.toInt()
+        val muted = Fx.muted.toArgb()
         val accent = 0xFF34D399.toInt()
         setColor(WHOLE_BACKGROUND, bg)
         setColor(TEXT_NORMAL, fg)
@@ -148,7 +150,7 @@ internal class LedgerScheme : EditorColorScheme(true) {
         setColor(IDENTIFIER_NAME, 0xFF67E8F9.toInt())
         setColor(LITERAL, 0xFFFCA5A5.toInt())
         setColor(ATTRIBUTE_VALUE, 0xFFFCD34D.toInt())
-        setColor(COMMENT, 0xFF6B7B88.toInt())
+        setColor(COMMENT, Fx.codeComment.toArgb())
         setColor(ANNOTATION, 0xFFC4B5FD.toInt())
         setColor(FUNCTION_NAME, 0xFF93C5FD.toInt())
         setColor(HTML_TAG, accent)
