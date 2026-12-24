@@ -1,0 +1,4 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:drawable="@drawable/icon_huge"
+    android:inset="0dp" />
