@@ -357,7 +357,9 @@ internal class SiblingPublisher(
             original = stat(backup)
             requireVersion(approved, original, moved = true)
             supported(original)
-            verifyOriginal?.invoke(backup) { openExpected(original) }
+            // It may look up the source on another server. That must end with Cancel, not hold up the
+            // rollback. A check of the published file has no rollback waiting for it.
+            if (verifyOriginal != null) RemoteCancellation.interruptible { verifyOriginal(backup) { openExpected(original) } }
             requireVersion(expectedStage ?: incoming, stat(staged))
             checkCancelled()
             installed = installStage(incoming, expected.name)

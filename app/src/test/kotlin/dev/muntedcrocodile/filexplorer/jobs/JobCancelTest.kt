@@ -21,6 +21,7 @@ import dev.muntedcrocodile.filexplorer.ops.TransferTestFs
 import dev.muntedcrocodile.filexplorer.remote.Connection
 import dev.muntedcrocodile.filexplorer.remote.Protocol
 import dev.muntedcrocodile.filexplorer.remote.ProtocolSession
+import dev.muntedcrocodile.filexplorer.remote.RemoteCancellation
 import dev.muntedcrocodile.filexplorer.remote.RemoteCredentials
 import dev.muntedcrocodile.filexplorer.remote.RemoteFileSystem
 import dev.muntedcrocodile.filexplorer.remote.RemoteStat
@@ -556,6 +557,25 @@ class JobCancelTest {
             assertFalse(server.names.any { it == "a.txt" || it == "b.txt" })
             job.assertNames(*server.names.hidden(".fx-stage-").toTypedArray())
             assertTrue(server.names.size <= 1)
+        }
+    }
+
+    /** Cancel unwinds. A foreground time limit aborts. Both end the scope, called from a shelter or not. */
+    @Test fun interruptibleCallsEndWithTheJobAndWorkWithoutOne() {
+        assertEquals("plain", RemoteCancellation.interruptible { "plain" })
+        val failure = FsException(FsError.NOT_FOUND, "missing")
+        for (stop in listOf(RemoteCancellation::unwind, RemoteCancellation::abort)) for (sheltered in listOf(false, true)) {
+            val job = RemoteCancellation()
+            val scope = if (sheltered) job.shelter() else job
+            scope.run {
+                assertEquals("Other failures pass through", failure,
+                    runCatching { RemoteCancellation.interruptible<Unit> { throw failure } }.exceptionOrNull())
+                val stopped = runCatching { RemoteCancellation.interruptible<Unit> { stop(job); throw failure } }
+                assertTrue(stopped.exceptionOrNull() is CancellationException)
+                val later = runCatching { RemoteCancellation.interruptible<Unit> { error("Must not start") } }
+                assertTrue(later.exceptionOrNull() is CancellationException)
+                assertEquals(scope, RemoteCancellation.current)
+            }
         }
     }
 
