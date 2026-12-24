@@ -43,7 +43,7 @@ class SshShellTransportFixtureTest {
     private var code: Int? = null
 
     private fun start(path: String, source: RemoteCredentials = credentials): SshTransport {
-        val tab = SshTransport(SshShellTransport(conn.id, path, conn.fingerprint, { conn }, { source }), error)
+        val tab = SshTransport(SshShellTransport(conn.id, path, conn.fingerprint, { conn }, { source }), error, MutableStateFlow(false))
         tab.start(80, 24, { bytes, n ->
             output.write(bytes, 0, n)
             if ("ready42" in output.toString(Charsets.UTF_8)) ready.countDown()
@@ -141,7 +141,7 @@ class SshShellTransportFixtureTest {
                 override fun dispose() { super.dispose(); disposed.countDown() }
             }
         })
-        val tab = SshTransport(ssh, error)
+        val tab = SshTransport(ssh, error, MutableStateFlow(false))
         tab.start(80, 24, { _, _ -> }, { code = it; exited.countDown() })
         try {
             assertTrue(reply.await(15, TimeUnit.SECONDS))

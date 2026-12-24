@@ -18,7 +18,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.muntedcrocodile.filexplorer.fs.Location
-import dev.muntedcrocodile.filexplorer.fs.visibleName
 import dev.muntedcrocodile.filexplorer.remote.Remote
 import dev.muntedcrocodile.filexplorer.terminal.ShellSession
 import dev.muntedcrocodile.filexplorer.terminal.SshSessions
@@ -133,11 +132,12 @@ object FeatureScreens {
             Remote.store.connections.collect { profiles ->
                 val current = profiles.associate { it.id to it.fingerprint }
                 if (current != previous) {
+                    // The profile is already saved or removed, so there is nothing left to ask.
+                    val ended = mutableListOf<String>()
                     for (tab in Workspace.state.value.tabs) {
                         val ssh = SshSessions.get(tab.id)
                         if (ssh != null && previous[ssh.connectionId] != current[ssh.connectionId]) {
-                            // The profile is already saved or removed, so there is nothing left to ask.
-                            if (ssh.isLive) AppState.show("The shell in \"${visibleName(tab.location.name)}\" was ended because its connection changed.")
+                            if (ssh.isLive) ended += tab.location.name
                             SshSessions.close(tab.id)
                         }
                         val origin = tab.location.remoteOrigin() ?: continue
@@ -147,6 +147,7 @@ object FeatureScreens {
                             Workspace.refresh(tab.id)
                         }
                     }
+                    if (ended.isNotEmpty()) AppState.show(endedShellsMessage(ended))
                     previous = current
                 }
             }
