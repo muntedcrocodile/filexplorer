@@ -150,7 +150,9 @@ class PoolThumbSessions(
         } catch (e: FsException) {
             // The server may have closed the idle session: reconnect once. Never after the password
             // went out, or a server that drops the connection on a wrong one would get it twice.
-            if (!reused || e.error != FsError.DISCONNECTED || credentials?.signingIn(id) == true) throw e
+            // An unreachable server is not asked again either.
+            if (!reused || e.error != FsError.DISCONNECTED || credentials?.signingIn(id) == true ||
+                PoolIdleSessionBorrower.beforeAuth(e)) throw e
             openAndProve(location)
         }
     }
