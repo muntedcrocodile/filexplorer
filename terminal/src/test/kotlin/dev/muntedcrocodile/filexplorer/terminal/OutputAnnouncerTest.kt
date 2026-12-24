@@ -11,6 +11,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class OutputAnnouncerTest {
+    private companion object {
+        const val UP = "\u001b[A"
+    }
+
     private class Terminal(columns: Int = 20, rows: Int = 6, history: Int = 1000) {
         val emulator = TerminalEmulator(MockTerminalOutput(), columns, rows, history, object : TerminalSessionClient {})
         val announcer = OutputAnnouncer().apply { start(emulator) }
@@ -20,6 +24,12 @@ class OutputAnnouncerTest {
             emulator.append(bytes, bytes.size)
             announcer.onOutput(emulator, emulator.scrollCounter)
             emulator.clearScrollCounter()
+        }
+
+        /** Sends [input], after which the program prints [echo]. */
+        fun heardAfter(input: String, echo: String): String? {
+            announcer.onInput(input)
+            return heard(echo)
         }
 
         fun heard(): String? {
@@ -36,9 +46,102 @@ class OutputAnnouncerTest {
     @Test fun commandOutputIsSaidOnceWithThePrompts() {
         val t = Terminal()
         assertEquals("$", t.heard("$ "))
-        assertNull(t.heard("ls"))
-        assertEquals("ls\na\nb\n$", t.heard("\r\na\r\nb\r\n$ "))
+        assertEquals("ls\na\nb\n$", t.heard("ls\r\na\r\nb\r\n$ "))
         assertNull(t.heard())
+    }
+
+    @Test fun typingIsSaidOnceWhenTheLineIsFinished() {
+        val t = Terminal()
+        t.heard("$ ")
+        assertNull(t.heardAfter("l", "l"))
+        assertNull(t.heardAfter("s", "s"))
+        assertNull(t.heardAfter(" ", " "))
+        // Two keys whose echo arrives in two parts.
+        assertNull(t.heardAfter("-a", "-"))
+        assertNull(t.heard("a"))
+        assertEquals("ls -a\nfile\n$", t.heardAfter("\r", "\r\nfile\r\n$ "))
+    }
+
+    @Test fun recalledCommandIsSaidBeforeItRuns() {
+        val t = Terminal(columns = 40)
+        t.heard("$ ")
+        assertEquals("git push origin", t.heardAfter(UP, "git push origin"))
+        assertEquals("pull", t.heardAfter(UP, "\r$ git pull origin\u001b[K"))
+        assertEquals("ls", t.heardAfter(UP, "\r$ ls\u001b[K"))
+        assertEquals("ls deleted", t.heardAfter("\u001b[B", "\r$ \u001b[K"))
+        assertEquals("make", t.heardAfter(UP, "make"))
+        assertEquals("ok\n$", t.heardAfter("\r", "\r\nok\r\n$ "))
+    }
+
+    @Test fun recalledCommandThatArrivesInPartsOrAfterANewPromptIsSaid() {
+        val t = Terminal()
+        t.heard("$ ")
+        assertEquals("git", t.heardAfter(UP, "git"))
+        assertEquals("status", t.heard(" status"))
+        // The key was pressed before the look that found the prompt.
+        t.announcer.onInput("\r")
+        t.print("\r\n$ ")
+        t.announcer.onInput(UP)
+        assertEquals("$", t.heard())
+        assertEquals("cd", t.heard("cd"))
+    }
+
+    @Test fun shortRecallIsNotTakenForTyping() {
+        val t = Terminal()
+        t.heard("$ ")
+        t.announcer.onInput("ls")
+        t.announcer.onInput("\u007f\u007f")
+        assertEquals("cd", t.heardAfter(UP, "cd"))
+    }
+
+    @Test fun shorterCommandReplacingSeveralLinesIsSaid() {
+        val t = Terminal()
+        t.heard("hi\r\n$ ls\r\n$ ")
+        assertEquals("for i\ndo", t.heardAfter(UP, "for i\r\ndo"))
+        // The same text further up the screen does not make it known.
+        assertEquals("$ ls", t.heardAfter("\u001b[B", "\r\u001b[A\u001b[J$ ls"))
+    }
+
+    @Test fun completedWordIsSaid() {
+        val t = Terminal()
+        t.heard("$ ")
+        assertNull(t.heardAfter("cat Doc", "cat Doc"))
+        assertEquals("cat Documents/", t.heardAfter("\t", "uments/"))
+        assertNull(t.heardAfter("\t", "\u0007"))
+        assertNull(t.heardAfter("x", "x"))
+        assertEquals("x\ntext\n$", t.heardAfter("\r", "\r\ntext\r\n$ "))
+    }
+
+    @Test fun deletedTextIsSaid() {
+        val t = Terminal()
+        t.heard("$ ")
+        assertNull(t.heardAfter("lx", "lx"))
+        assertEquals("x deleted", t.heardAfter("\u007f", "\b \b"))
+        assertNull(t.heardAfter("s", "s"))
+        assertEquals("ls\nfile\n$", t.heardAfter("\r", "\r\nfile\r\n$ "))
+    }
+
+    @Test fun pastedTextIsSaid() {
+        val t = Terminal()
+        t.heard("$ cp a b")
+        assertEquals("-r", t.heardAfter("", "\r$ cp -r a b"))
+    }
+
+    @Test fun inputThatDoesNotShowIsNeverSaid() {
+        val t = Terminal()
+        t.heard("$ ")
+        assertNull(t.heardAfter("secret", ""))
+        assertNull(t.heardAfter(UP, "\u001b[8msecret\u001b[0m"))
+        assertEquals("ok\n$", t.heardAfter("\r", "\r\nok\r\n$ "))
+    }
+
+    @Test fun oneKeyDoesNotMakeAProgressLineSpeakForLong() {
+        val t = Terminal()
+        t.heard("10%")
+        assertEquals("20%", t.heardAfter("x", "\r20%"))
+        assertEquals("30%", t.heard("\r30%"))
+        assertNull(t.heard("\r40%"))
+        assertNull(t.heardAfter("\r", "\r50%"))
     }
 
     @Test fun repeatedOutputIsSaidAgain() {
@@ -58,8 +161,8 @@ class OutputAnnouncerTest {
         val t = Terminal()
         assertEquals("Password:", t.heard("Password: "))
         // The program reads the password and prints nothing.
-        assertNull(t.heard())
-        assertEquals("welcome\n$", t.heard("\r\nwelcome\r\n$ "))
+        assertNull(t.heardAfter("hunter2", ""))
+        assertEquals("welcome\n$", t.heardAfter("\r", "\r\nwelcome\r\n$ "))
     }
 
     @Test fun progressOnOneLineIsSaidAtTheStartAndTheEnd() {

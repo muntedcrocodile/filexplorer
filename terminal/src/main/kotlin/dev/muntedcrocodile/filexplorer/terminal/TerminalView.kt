@@ -506,6 +506,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         val text = clip.getItemAt(0).coerceToText(context)?.toString() ?: return
         if (text.isEmpty()) return
         scrollToBottom()
+        announcer?.onInput()
         hurryAnnouncement()
         session?.paste(text)
     }
@@ -692,6 +693,7 @@ class TerminalView @JvmOverloads constructor(context: Context, attrs: AttributeS
         val s = session ?: return
         if (text.isEmpty() || !s.isRunning) return
         scrollToBottom()
+        announcer?.onInput(text)
         hurryAnnouncement()
         s.write(text)
     }
