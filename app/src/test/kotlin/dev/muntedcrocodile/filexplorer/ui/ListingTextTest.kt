@@ -63,6 +63,10 @@ class ListingTextTest {
         assertEquals(listOf("Listing…"), statusParts(failed.copy(loading = true, error = null), 0, utc))
     }
 
+    @Test fun oneThumbnailIsNotCountedAsSeveral() {
+        assertEquals(listOf("0 thumbnails", "1 thumbnail", "2 thumbnails"), (0..2).map(::thumbnailCount))
+    }
+
     @Test fun aRefreshKeepsDescribingTheEntriesOnScreen() {
         val dir = listed.copy(entries = listOf(file, hidden), complete = false, note = "2 unread")
         val parts = listOf("1 shown", "1 hidden", "partial listing", "2 unread", "listed 00:00:01")

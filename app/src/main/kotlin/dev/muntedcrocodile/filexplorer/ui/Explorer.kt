@@ -446,8 +446,8 @@ private fun StatusLine(dir: dev.muntedcrocodile.filexplorer.workspace.DirState?,
     val failed by Thumbnails.failed.collectAsState()
     val text = buildAnnotatedString {
         append(statusParts(dir, shown, s).joinToString(" · "))
-        if (loading > 0) withStyle(SpanStyle(color = Fx.focus)) { append(" · $loading thumbnails loading") }
-        if (failed > 0) withStyle(SpanStyle(color = Fx.warn)) { append(" · $failed thumbnails failed") }
+        if (loading > 0) withStyle(SpanStyle(color = Fx.focus)) { append(" · ${thumbnailCount(loading)} loading") }
+        if (failed > 0) withStyle(SpanStyle(color = Fx.warn)) { append(" · ${thumbnailCount(failed)} failed") }
     }
     Text(text, color = if (!dir.complete) Fx.warn else Fx.muted, fontSize = 9.sp,
         modifier = Modifier.fillMaxWidth().background(Fx.panel2).padding(horizontal = 8.dp, vertical = 2.dp))
