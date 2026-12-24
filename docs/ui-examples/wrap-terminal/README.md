@@ -11,7 +11,7 @@ Tap Terminal in Projects or buildhost, then type directly at the inline prompt. 
 
 Reports, the archive and SFTP-only fixture show a grey native-disabled Terminal button with `aria-disabled`. Reasons appear in its tooltip, the Tabs drawer and location identity sheet. Switching from Terminal to any unavailable tab shows Explorer instead of a stale terminal.
 
-Everything is an in-memory browser simulation: no host shell, backend service, filesystem or SSH connection runs. It cannot prove production PTY behavior, mode-aware key encoding, termios/password echo, VT compatibility, process signals/job control, resize, or safe shell integration. The native app must implement genuine local/SSH PTY sessions and pass the acceptance criteria in [ADR-0005](../../adr/0005-require-genuine-live-shells.md) and [interactive-terminal research](../../research/interactive-terminal.md). Browser/mobile verification belongs to the review; this implementation pass used static/source checks only.
+Everything is an in-memory browser simulation: no host shell, backend service, filesystem or SSH connection runs. It cannot prove production PTY behavior, mode-aware key encoding, termios/password echo, VT compatibility, process signals/job control, resize, or safe shell integration. The native app must implement genuine local/SSH PTY sessions and pass the acceptance criteria in [ADR-0005](../../adr/0005-require-genuine-live-shells.md) and historical interactive-terminal research. Browser/mobile verification belongs to the review; this implementation pass used static/source checks only.
 
 ## Parent browser validation
 

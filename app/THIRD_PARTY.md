@@ -1,11 +1,13 @@
 # App third-party components (editor)
 
-- **sora-editor** `io.github.Rosemoe.sora-editor:editor` **0.23.6** (Maven Central),
-  https://github.com/Rosemoe/sora-editor — LGPL-2.1 (`assets/notices/sora-editor-LGPL-2.1.txt`).
-  Used unmodified as a separate library (AAR dependency) for the virtualized code editor view
-  (rendering, line numbers, input, undo/redo). FileXplorer is AGPL-3.0-or-later; LGPL-2.1 §3
-  permits distributing the library under GPL terms, and its source is available from the link
-  above. Its transitive dependencies are AndroidX Annotation/Collection (Apache-2.0) and the
+- **[Sora Editor 0.23.6](https://github.com/Rosemoe/sora-editor/tree/b1777d0d465b42515739ffe529b4ec1634ac2175)**
+  (`io.github.Rosemoe.sora-editor:editor`, Maven Central) provides rendering,
+  line numbers, input and undo/redo. The app compiles the unmodified editor
+  into the APK. About includes the [Rosemoe attribution and source](src/main/assets/notices/sora-editor-NOTICE.txt)
+  and [LGPL-2.1 licence](src/main/assets/notices/sora-editor-LGPL-2.1.txt).
+  See [ADR-0017](../docs/adr/0017-distribute-sora-editor-with-corresponding-source.md)
+  for distribution, corresponding source and rebuilding with a modified editor.
+  Its transitive dependencies are AndroidX Annotation/Collection (Apache-2.0) and the
   Kotlin stdlib (Apache-2.0). The `language-textmate` module and its grammars are **not** used;
   syntax highlighting is FileXplorer's own lexer (`editor/Syntax.kt`).
 - **RE2/J** `com.google.re2j:re2j` 1.8 (BSD-3-Clause) — linear-time regular expressions for the

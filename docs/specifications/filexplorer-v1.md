@@ -85,9 +85,47 @@ Each tab owns an explorer and, where genuinely available, a directly typed inter
 73. As a technical Android user, I want responsive large-directory, long-path, and large-file behavior with keyboard/accessibility support, so that information density does not make the tool unusable.
 74. As the initial recipient, I want verification on the shared Android device and a downloadable signed APK, so that I can then perform GrapheneOS-specific testing on my own device.
 
+## Implementation status
+
+The stories and acceptance criteria describe the agreed scope. The Android app
+has been rebuilt around [ADR-0012](../adr/0012-rebuild-the-application-layer.md).
+The [app](../../app/) uses Compose, direct `FileSystem` backends and a JSON job
+journal. The [terminal](../../terminal/README.md) and [shell runtime](../../shell-runtime/)
+supply the emulator, PTY bridge and packaged zsh. See the
+[build guide](../development.md) for the toolchain and modules.
+
+Known differences from the agreement include the following.
+
+- The [explorer](../../app/src/main/kotlin/dev/muntedcrocodile/filexplorer/ui/Explorer.kt)
+  places a toolbar with Back and Forward above the path. The approved Wrap design
+  still requires the address first and `..` for parent navigation without a Back button.
+- [Packaged zsh](../adr/0007-package-foss-zsh-for-native-synchronization.md)
+  uses standard hooks and a private channel for local directory changes.
+  SSH requests a remote PTY and can start a shell or attach to tmux. Choosing a
+  start directory does not synchronize later navigation. The synchronized
+  [ADR-0010 helper](../adr/0010-use-an-explicit-ssh-helper-with-a-real-inner-pty.md)
+  remains outstanding. Local shell history is in memory. Encrypted, opt-in
+  history and transcripts remain requirements.
+- The direct backends are not yet verified against the [ADR-0018](../adr/0018-bind-identity-where-available-and-recheck-the-chosen-address.md)
+  identity and re-check rules. For example, the
+  [SFTP backend](../../app/src/main/kotlin/dev/muntedcrocodile/filexplorer/remote/SftpSession.kt)
+  now refuses known symlinks before opening a file and re-checks the opened
+  handle, but this has not been audited across every backend operation.
+- [ADR-0012](../adr/0012-rebuild-the-application-layer.md) retired the separate
+  [observed-path](../adr/0008-offer-explicit-observed-path-operations.md),
+  [SFTP path-resolution](../adr/0009-permit-explicit-sftp-path-resolution-risk.md)
+  and [WebDAV parent creation-time](../adr/0011-confirm-operation-scoped-webdav-parent-creation-time-risk.md)
+  modes in the rebuild. The owner accepted ADR-0012 on 2026-12-21 (see
+  issue #1 record), so this specification no longer requires those modes.
+  The direct backends must still enforce the same safety requirements, including
+  [directory identity binding](../adr/0006-bind-output-to-chosen-directory-identity.md)
+  where the backend supplies directory identity ([ADR-0018](../adr/0018-bind-identity-where-available-and-recheck-the-chosen-address.md)).
+  A selected address grants no additional consent. See issue #3
+  for safety fixes and the feature-completion milestone for unmet requirements.
+
 ## Implementation Decisions
 
-- **Application shape:** native Android, minimum Android 15, ARM64 initial delivery, no Google Play dependency. Separate location/storage capabilities, tab state, file jobs/recovery, editor/archive services, and terminal session ownership behind application-facing behavior contracts. The repository currently contains agreements and review prototypes, not a prior Android implementation. Select and pin compatible Android/JVM/native toolchain versions and dependencies using primary documentation and actual builds.
+- **Application shape:** native Android, minimum Android 15, ARM64 initial delivery, no Google Play dependency. Separate location/storage capabilities, tab state, file jobs/recovery, editor/archive services, and terminal session ownership behind application-facing behavior contracts. Select and pin compatible Android/JVM/native toolchain versions and dependencies using primary documentation and actual builds.
 - **Selected interface:** Atlas B Wrap with Ledger dark/green colors. Exact location segments are the first app content; minimize other top chrome. Wrap rows and compact content to fit phone width without horizontal table scrolling. Full exact values remain inspectable. Keep bottom navigation with Tabs at the far left opening a left drawer. Preserve accessibility and keyboard access despite compact presentation.
 - **Navigation model:** each Tab owns confirmed location, history, selection, settings, and genuine terminal state when available. Support multiple tabs and a representative two-visible-directory workspace. `..` is navigation only, never selected or passed into file jobs; `.` is omitted. Roots, provider grants, server roots, and archive boundaries cannot invent parents. Keep absolute navigation and resolved symlink paths distinct.
 - **Location identity:** support app-visible local filesystem paths, endpoint/share-qualified remote paths, exact labeled document URIs, and explicit archive container/member addresses. Provider document IDs are opaque; do not construct fake filesystem paths from them. Preserve operation identity through display escaping and URI/path conversion.
@@ -97,8 +135,9 @@ Each tab owns an explorer and, where genuinely available, a directly typed inter
 - **Size/time formatting:** default to decimal kB/MB/GB at two significant figures and local time using `%d/%m/%Y - %H:%M:%S`. Offer exact bytes, binary units, UTC, validated documented strftime directives, presets that set the format, one real preview formatter, and the requested generator link. Unsupported or malformed strings produce an error and retain the last valid actual format. Compact prototype representations are not permission to silently override selected settings.
 - **Remote access:** SFTP, SMB 3, HTTPS WebDAV. Implement protocol-specific capability discovery, cancellation, errors, and object/version evidence. Support SFTP password and passphrase-protected key authentication with host-key verification, SMB username/password/domain with signing/encryption where supported, and WebDAV credentials with normal TLS validation plus explicit private-CA trust. Store credentials only through opt-in encrypted storage; redact secrets from addresses and diagnostics.
 - **Operation contract:** multiple selection, copy/move/rename/create/delete/checksums/open/share. Queue inspectable jobs with progress, pause/resume, cancellation, per-item outcomes, and retained failures. Existing destinations require explicit replace/skip/keep-both decisions. Permanent deletion is clearly confirmed; completed items need not roll back. Cancellation is not successful completion.
-- **Observed-path choice:** strong identity-bound operations remain the default. Offer explicit observed-path copy/edit/rename/delete for backends lacking stable identity evidence, persisting the exact choice, addresses and available observations. A same-path replacement may be affected despite rechecks; show that weaker guarantee before admission. Never invent identity/durability, bypass permissions/capabilities, or silently fall back after a strong check fails. This is separate from directory identity binding. Automatic move-source deletion keeps its required proof gates, including source retention without destination durability; ambiguous mutations are not blindly replayed. See ADR-0008.
-- **SFTP path-resolution choice:** separately offer explicitly disclosed observed-path regular-file reads and writes where SFTP cannot prevent a path component becoming a symlink between rechecking and opening. Persist that choice and retain every available original expectation; strong no-follow remains the default. This choice does not authorize recursive effects or directory-replacement deletion, establish shell/SFTP namespace mapping, or upgrade identity/durability. See ADR-0009.
+- **Identity binding:** backends do the safest thing they can ([ADR-0018](../adr/0018-bind-identity-where-available-and-recheck-the-chosen-address.md)). Bind to identity wherever the backend gives evidence (inode or file ID, ETag, endpoint identity). Otherwise act on the chosen address with the strongest re-check available (type, size, modification time or ETag) immediately before the effect. Never silently overwrite. Never invent identity/durability, bypass permissions/capabilities, or silently fall back after a strong check fails. Automatic move-source deletion keeps its required proof gates, including source retention without destination durability; ambiguous mutations are not blindly replayed.
+- **SFTP path resolution:** retain every available original expectation. Refuse known symlinks and non-regular files at the pre-check. SFTP cannot guarantee no-follow, so disclose that a path component can change between the re-check and the open ([ADR-0018](../adr/0018-bind-identity-where-available-and-recheck-the-chosen-address.md)).
+- **Superseded consent modes:** the owner accepted [ADR-0012](../adr/0012-rebuild-the-application-layer.md) on 2026-12-21 (issue #1 record). The explicit observed-path ([ADR-0008](../adr/0008-offer-explicit-observed-path-operations.md)), SFTP path-resolution ([ADR-0009](../adr/0009-permit-explicit-sftp-path-resolution-risk.md)) and WebDAV parent creation-time ([ADR-0011](../adr/0011-confirm-operation-scoped-webdav-parent-creation-time-risk.md)) consent modes are superseded and not required. Their removal grants no additional consent.
 - **Transfers and links:** cross-backend moves read back destination bytes and compare SHA-256 before deleting the source. Recheck source identity/version and retain changed originals. Ordinary copies check completion/byte count with optional hashing. Attempt supported mode/mtime preservation and report losses; do not change ownership by default. Preserve symlinks as links without recursive traversal; fail explicitly if a destination cannot represent them. Normally copy hard-linked files independently. Expose explicit capability-aware chmod/chown and link creation.
 - **Durable recovery:** persist per-item identities, validated partial progress, conflict decisions, pause state, and copy/verify/publish/delete phases. Resume verified offsets where supported; otherwise restart only unfinished items. Recover previously running jobs when Android execution and credentials permit, retaining completed work. Stop for changed objects, conflicts, or ambiguous crash outcomes. Reconcile publication and source deletion instead of blindly replaying a pathname operation. Remote durable handles or acknowledged writes do not replace the app journal.
 - **Search:** cancellable streamed recursive filename search with literal/glob/regex matching, metadata filters, optional text-content search, and complete result addresses. Do not follow symlinks or recursively search archives by default. Disclose remote content-download costs. Bound processing for large files, long lines, and expensive searches.
@@ -118,7 +157,7 @@ Each tab owns an explorer and, where genuinely available, a directly typed inter
 
 - The user already accepted the proposed seam: prefer one shared application-facing storage/operation contract, exercised across local, document-provider, SFTP, SMB, and WebDAV fixtures, with Android UI scenarios for the selected user interactions. Add process/PTY tests at the real external OS boundary because mocked command execution cannot establish terminal behavior.
 - Test observable results: entries and raw/formatted values, actual bytes and metadata after operations, exact addresses and capability errors, conflict/recovery outcomes, saved files/drafts, terminal input/output, and UI focus. Do not test private implementation structure or duplicate behavior with low-value helper tests.
-- There is no prior Android app/test suite in this repository. Existing HTML examples are design evidence, not storage, shell, or device-validation prior art. Build fixture providers and controlled protocol servers so unsupported capabilities, rejected authentication, and interruption can be exercised deterministically.
+- Extend the [app tests](../../app/src/test/), [terminal tests](../../terminal/src/test/) and [controlled protocol fixtures](../../test-fixtures/protocols/README.md). Existing HTML examples are design evidence, not storage, shell, or device-validation prior art. Build fixture providers and controlled protocol servers so unsupported capabilities, rejected authentication, and interruption can be exercised deterministically.
 - Cover hidden/long/unusual names, symlinks and cycles, unknown/synthetic metadata, grants/revocation, Storage Scopes-compatible restrictions, disconnected providers, safe archive boundaries, unsupported writes, and same-named objects that change during a job. Verify directories/files grouping and raw-value sorting with rounded displays.
 - Cover cross-backend move read-back verification and source-change retention; crash/restart at copy, verification, publication, and deletion boundaries; partial-output revalidation; no-offset-resume fallback; paused versus running recovery; retained per-item results; and explicit conflict choices.
 - Cover code/config editing, encodings/BOM/newlines, malformed format strings, external modifications, interrupted and non-atomic saves, recovery drafts, binary read-only behavior, oversized files, long lines, and cache/download decisions.
@@ -126,7 +165,7 @@ Each tab owns an explorer and, where genuinely available, a directly typed inter
 - Exercise every extra key and modifier through a real terminal program, including Ctrl+C/D/Z/L, Alt combinations, arrows, Home/End, Tab, PageUp/PageDown, normal/application cursor modes, software/hardware keyboards, composition/paste, and keyboard/rotation resizing. Verify a foreground program remains interactive while explorer navigation is pending and that no automatic command injection occurs.
 - Android UI acceptance covers path-first clickable navigation, `..` boundaries, drawer tab state, wrapping lists without horizontal table scrolling at 360-pixel phone width, bottom navigation, disabled unavailable terminals, multiple visible directories, view presets, accessibility, and keyboard focus. Test the actual application rather than treating the HTML prototype as implementation.
 - Performance scenarios include at least 10,000 directory entries, long paths, files larger than 4 GiB where supported, streaming text viewing, large lines, cancellation, and concurrent external edits. Measure budgets and keep blocking work off the UI thread; unsupported filesystem limits must produce accurate errors.
-- The user authorized the shared non-GrapheneOS Android phone as sufficient initial device acceptance. Every phone operation needs exclusive use of the phone, including read-only checks. Tests use controlled fixtures rather than destructive operations on the user's files. Report tested device/OS and actual checks without claiming GrapheneOS testing; the user will perform that testing personally.
+- The user authorized the shared non-GrapheneOS Android phone as sufficient initial device acceptance. Follow the [device testing rules](../../AGENTS.md) for every phone operation, including read-only checks. Release before waiting for user input. Tests use controlled fixtures rather than destructive operations on the user's files. Record the APK identity, scenarios and results. Report tested device/OS and actual checks without claiming GrapheneOS testing; the user will perform that testing personally.
 
 ## Out of Scope
 

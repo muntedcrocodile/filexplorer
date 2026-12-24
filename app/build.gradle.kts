@@ -1,3 +1,7 @@
+import groovy.json.JsonSlurper
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+import org.gradle.api.artifacts.component.ProjectComponentIdentifier
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -12,17 +16,19 @@ val releaseAlias = providers.environmentVariable("FILEXPLORER_SIGNING_ALIAS").or
 val releaseKeyPassword = providers.environmentVariable("FILEXPLORER_SIGNING_KEY_PASSWORD").orNull
 val releaseSigningReady = listOf(releaseStore, releaseStorePassword, releaseAlias, releaseKeyPassword).all { !it.isNullOrBlank() }
 
+val emulatorSmoke = providers.gradleProperty("filexplorerSmoke").orNull == "true"
 android {
     namespace = "dev.muntedcrocodile.filexplorer"
     compileSdk = 37
     buildToolsVersion = "36.0.0"
     defaultConfig {
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         applicationId = "dev.muntedcrocodile.filexplorer"
         minSdk = 35
         targetSdk = 37
         versionCode = distributionCode
         versionName = distributionName
-        ndk { abiFilters += "arm64-v8a" }
+        ndk { abiFilters += if (emulatorSmoke) "x86_64" else "arm64-v8a" }
     }
     if (releaseSigningReady) {
         signingConfigs.create("release") {
@@ -43,6 +49,16 @@ android {
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
+    if (emulatorSmoke) {
+        buildTypes.create("smoke") {
+            initWith(buildTypes.getByName("release"))
+            proguardFiles("src/smoke/proguard-rules.pro")
+            testProguardFiles("src/androidTest/smoke-rules.pro")
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += "release"
+        }
+        testBuildType = "smoke"
+    }
     buildFeatures { compose = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -60,6 +76,72 @@ android {
     }
     testOptions { unitTests.isReturnDefaultValues = true }
 }
+
+// Never produce a distributable variant with the emulator ABI or test key.
+if (emulatorSmoke) {
+    androidComponents.beforeVariants { it.enable = it.buildType == "smoke" }
+}
+
+// Keep this in the module script. Lint crashes on applied Kotlin scripts (b/430991549).
+// About reads this same index. Keep the text under assets/ so Java resource
+// exclusions and collisions between identically named META-INF files cannot drop it.
+// All enabled APK variants share the same index. An entry used only in debug is still current.
+val apkRuntimeModules = objects.setProperty(String::class.java)
+androidComponents.onVariants { variant ->
+    val modules = variant.runtimeConfiguration.incoming.artifactView {
+        componentFilter { it !is ProjectComponentIdentifier }
+    }.artifacts.resolvedArtifacts.map { artifacts ->
+        artifacts.map {
+            when (val id = it.id.componentIdentifier) {
+                is ModuleComponentIdentifier -> "${id.group}:${id.module}"
+                else -> id.displayName
+            }
+        }
+    }
+    apkRuntimeModules.addAll(modules)
+}
+
+val verifyRuntimeLicences by tasks.registering {
+    group = "verification"
+    description = "Check runtime artifacts and bundled licence texts against the About list."
+    val index = file("src/main/assets/notices/index.json")
+    val roots = listOf(
+        file("src/main/assets"),
+        project(":terminal").file("src/main/assets"),
+        project(":shell-runtime").layout.buildDirectory.dir("zsh/assets").get().asFile,
+    )
+    dependsOn(":shell-runtime:buildPackagedShell")
+    inputs.property("runtime", apkRuntimeModules)
+    inputs.files(roots)
+    doLast {
+        val modules = mutableSetOf<String>()
+        val paths = mutableSetOf<String>()
+        for (entry in JsonSlurper().parse(index) as List<*>) {
+            val row = entry as Map<*, *>
+            val files = row["files"] as List<*>
+            check(files.isNotEmpty()) { "No licence for ${row["name"]} in $index" }
+            for (path in files) paths.add(path as String)
+            for (module in row["modules"] as List<*>) {
+                check(modules.add(module as String)) { "Duplicate licence entry for $module" }
+            }
+        }
+        val resolved = apkRuntimeModules.get().toSortedSet()
+        val missing = resolved - modules
+        // The smoke-only build cannot see entries used by the disabled debug and release variants.
+        val stale = if (emulatorSmoke) emptySet() else modules - resolved
+        check(missing.isEmpty() && stale.isEmpty()) {
+            "Update app/src/main/assets/notices/index.json and its licence texts. " +
+                "Missing: $missing. Stale: $stale."
+        }
+        for (path in paths) {
+            val asset = roots.map { it.resolve(path) }.singleOrNull { it.isFile }
+            check(asset != null && asset.readText().isNotBlank()) { "Missing, duplicate or empty licence asset: $path" }
+        }
+        logger.lifecycle("Verified ${resolved.size} runtime modules and ${paths.size} licence assets")
+    }
+}
+
+tasks.named("preBuild").configure { dependsOn(verifyRuntimeLicences) }
 
 val requireReleaseSigning by tasks.registering {
     doLast {
@@ -98,10 +180,12 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.slf4j.nop)
     implementation(libs.sora.editor)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.junit)
     testImplementation(libs.junit)
     testImplementation(libs.coroutines.test)
     // Real org.json for host tests (android.jar only has stubs).
-    testImplementation("org.json:json:20250517")
+    testImplementation(libs.org.json)
 }
 
 // Host unit tests use OkHttp's JVM artifact.
