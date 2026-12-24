@@ -7,6 +7,7 @@ import com.hierynomus.mserref.NtStatus
 import com.hierynomus.msfscc.FileAttributes
 import com.hierynomus.msfscc.fileinformation.FileAllInformation
 import com.hierynomus.msfscc.fileinformation.FileBasicInformation
+import com.hierynomus.msfscc.fileinformation.FileIdBothDirectoryInformation
 import com.hierynomus.mssmb2.SMB2CreateDisposition
 import com.hierynomus.mssmb2.SMB2CreateOptions
 import com.hierynomus.mssmb2.SMB2Dialect
@@ -167,20 +168,8 @@ class SmbSession private constructor(
         throw smbError(path, e, connected = alive)
     }
 
-    private fun isDir(attrs: Long) = attrs and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value != 0L
-
     override fun list(path: String): List<RemoteStat> = run(path) {
-        share.list(smbPath(path)).filter { it.fileName != "." && it.fileName != ".." }.map {
-            validateSmbName(it.fileName)
-            val dir = isDir(it.fileAttributes)
-            RemoteStat(
-                path = RemotePaths.join(path, it.fileName), name = it.fileName,
-                type = smbType(it.fileAttributes, dir), inode = smbIndex(it.fileId),
-                size = if (dir) null else it.endOfFile,
-                smbWriteTime = it.lastWriteTime?.windowsTimeStamp, smbChangeTime = it.changeTime?.windowsTimeStamp,
-                modified = millis(it.lastWriteTime), accessed = millis(it.lastAccessTime), changed = millis(it.changeTime),
-            )
-        }
+        smbListing(path, share.list(smbPath(path)).iterator())
     }
 
     override fun stat(path: String): RemoteStat = run(path) {
@@ -383,6 +372,23 @@ internal fun validateSmbName(name: String) {
 private fun smbIndex(value: Long) = value.takeUnless { it == 0L || it == -1L }
 
 private fun millis(t: FileTime?): Long? = t?.takeIf { it.windowsTimeStamp > 0 }?.toEpochMillis()
+
+internal fun smbListing(path: String, found: Iterator<FileIdBothDirectoryInformation>): List<RemoteStat> {
+    val entries = ArrayList<RemoteStat>()
+    for (info in found) {
+        if (info.fileName == "." || info.fileName == "..") continue
+        validateSmbName(info.fileName)
+        val dir = info.fileAttributes and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value != 0L
+        entries.add(RemoteStat(
+            path = RemotePaths.join(path, info.fileName), name = info.fileName,
+            type = smbType(info.fileAttributes, dir), inode = smbIndex(info.fileId),
+            size = if (dir) null else info.endOfFile,
+            smbWriteTime = info.lastWriteTime?.windowsTimeStamp, smbChangeTime = info.changeTime?.windowsTimeStamp,
+            modified = millis(info.lastWriteTime), accessed = millis(info.lastAccessTime), changed = millis(info.changeTime),
+        ))
+    }
+    return entries
+}
 
 /** What stat reports for an open handle, including the file index and raw FILETIMEs. */
 internal fun smbObservation(path: String, info: FileAllInformation): RemoteStat {
