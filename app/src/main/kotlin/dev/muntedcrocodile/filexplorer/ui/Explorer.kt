@@ -61,11 +61,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -503,6 +507,8 @@ private fun EntryRow(tabId: String, e: Entry, s: ViewSettings, selected: Boolean
         Modifier.fillMaxWidth()
             .background(if (selected) Fx.selection else Color.Transparent)
             .combinedClickable(
+                onClickLabel = tapLabel(selecting, selected),
+                onLongClickLabel = toggleLabel(selected),
                 onClick = {
                     if (selecting) AppState.toggle(tabId, e.location)
                     else if (e.isDirectory) Workspace.navigate(tabId, e.location)
@@ -510,10 +516,18 @@ private fun EntryRow(tabId: String, e: Entry, s: ViewSettings, selected: Boolean
                 },
                 onLongClick = { AppState.toggle(tabId, e.location) },
             )
+            .semantics {
+                this.selected = selected
+                customActions = listOf(
+                    CustomAccessibilityAction(toggleLabel(selected)) { AppState.toggle(tabId, e.location); true },
+                    CustomAccessibilityAction("Details and actions") { AppState.dialog = DialogRequest.Details(e, tabId); true },
+                )
+            }
             .padding(start = 2.dp, end = 4.dp, top = 1.dp, bottom = 1.dp),
         verticalAlignment = Alignment.Top,
     ) {
-        Checkbox(selected, onCheckedChange = { AppState.toggle(tabId, e.location) }, modifier = Modifier.size(28.dp),
+        // Not a stop for TalkBack: the row says whether it is selected and has the same action.
+        Checkbox(selected, onCheckedChange = { AppState.toggle(tabId, e.location) }, modifier = Modifier.size(28.dp).clearAndSetSemantics {},
             colors = CheckboxDefaults.colors(checkedColor = Fx.accent, uncheckedColor = Fx.border))
         // Mock v1 List with list thumbnails: the type-glyph column becomes a 36 dp thumbnail square.
         ListThumb(e, thumb = { entry, m -> EntryThumb(entry, thumbPx, m) },
@@ -536,7 +550,7 @@ private fun EntryRow(tabId: String, e: Entry, s: ViewSettings, selected: Boolean
             }
             if (meta.isNotEmpty()) Text(meta.joinToString("  ") { it.replace(' ', '\u00A0') }, color = Fx.muted, fontSize = 10.sp, lineHeight = 13.sp)
         }
-        Box(Modifier.size(28.dp).clickable { AppState.dialog = DialogRequest.Details(e, tabId) }
+        Box(Modifier.size(28.dp).clickable(role = Role.Button) { AppState.dialog = DialogRequest.Details(e, tabId) }
             .semantics { contentDescription = "Details and actions for ${e.name}" }, contentAlignment = Alignment.Center) {
             Text("⋮", color = Fx.muted, fontSize = 14.sp)
         }
