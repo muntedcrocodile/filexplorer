@@ -2,15 +2,30 @@
 package dev.muntedcrocodile.filexplorer.jobs
 
 import android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+import dev.muntedcrocodile.filexplorer.archive.ArchiveBudget
+import dev.muntedcrocodile.filexplorer.archive.ArchiveFormat
+import dev.muntedcrocodile.filexplorer.archive.CreateJob
+import dev.muntedcrocodile.filexplorer.archive.JavaIoFileSystem
+import dev.muntedcrocodile.filexplorer.archive.loc
+import dev.muntedcrocodile.filexplorer.fs.Capabilities
 import dev.muntedcrocodile.filexplorer.fs.Entry
 import dev.muntedcrocodile.filexplorer.fs.EntryType
+import dev.muntedcrocodile.filexplorer.fs.FileSystem
+import dev.muntedcrocodile.filexplorer.fs.FileSystems
 import dev.muntedcrocodile.filexplorer.fs.FsError
 import dev.muntedcrocodile.filexplorer.fs.FsException
+import dev.muntedcrocodile.filexplorer.fs.LocalMoveOps
 import dev.muntedcrocodile.filexplorer.fs.Location
+import dev.muntedcrocodile.filexplorer.fs.Reservation
+import dev.muntedcrocodile.filexplorer.fs.RollbackMetadata
+import dev.muntedcrocodile.filexplorer.fs.installExclusive
+import dev.muntedcrocodile.filexplorer.fs.publishDocument
+import dev.muntedcrocodile.filexplorer.ops.TransferTestFs
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -22,14 +37,21 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FilterInputStream
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.random.Random
 
 /** Runs jobs through [JobQueue] and [JobServiceAdapter] and counts what happens to the wake lock. */
 class JobWakeLockTest {
@@ -392,7 +414,7 @@ class JobWakeLockTest {
 
     @Test fun aWorkerThatReachesCheckpointsKeepsTheLockBeyondTheStallTime() = test {
         val finish = CompletableDeferred<Unit>()
-        val q = queue(stallMillis = 2_000) { _, ctx ->
+        val q = queue(stallMillis = STALL) { _, ctx ->
             while (!finish.isCompleted) {
                 ctx.checkpoint()
                 delay(5)
@@ -401,11 +423,133 @@ class JobWakeLockTest {
         val id = q.submit()
         q.await(id, JobStatus.RUNNING)
         lock.assertHeld(1)
-        assertEquals("Android itself ends a forgotten lock", 2_000L, lock.timeout)
-        lock.extended.first { it >= 15 } // one extension each 200 ms
-        lock.assertHeld(1)
+        assertEquals("Android itself ends a forgotten lock", STALL, lock.timeout)
+        outlastStall()
         finish.complete(Unit)
         q.await(id, JobStatus.COMPLETED)
         lock.assertReleased(1)
+    }
+
+    /** Waits until the lock is lost or was extended for longer than [STALL]. */
+    private suspend fun outlastStall() {
+        val from = lock.extended.value
+        combine(lock.held, lock.extended) { held, now -> !held || now >= from + 13 }.first { it }
+        lock.assertHeld(1)
+    }
+
+    /** Part of a step that reads a stream byte by byte until the test has seen enough. */
+    private inner class SlowPart {
+        val reached = CompletableDeferred<Unit>()
+        val hurry = latch()
+        fun slow(input: InputStream): InputStream = object : FilterInputStream(input) {
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                reached.complete(Unit)
+                val slow = hurry.count > 0
+                if (slow) Thread.sleep(5)
+                return super.read(b, off, if (slow) minOf(len, 1) else len)
+            }
+        }
+    }
+
+    private val content = Random(1).nextBytes(100_000)
+
+    /** Runs [step] as a job. It reaches no checkpoint while its [parts] each outlast [STALL]. */
+    private fun keepsTheLock(vararg parts: SlowPart, step: suspend (JobContext) -> Unit) = test {
+        val q = queue(stallMillis = STALL) { _, ctx -> step(ctx) }
+        val id = q.submit()
+        for (part in parts) {
+            part.reached.await()
+            outlastStall()
+            part.hurry.countDown()
+        }
+        q.await(id, JobStatus.COMPLETED)
+        lock.assertReleased(1)
+    }
+
+    /** Shared storage refuses an exclusive rename and links, so publishing copies the file again (ADR-0013). */
+    @Test fun aLongLocalPublishKeepsTheLock() {
+        val dir = temp.newFolder().toPath()
+        val stage = Files.write(dir.resolve(".fx-stage-1"), content)
+        val target = dir.resolve("movie.mkv")
+        val copy = SlowPart()
+        val readBack = SlowPart()
+        val ops = object : LocalMoveOps {
+            override fun stat(name: String) = JavaIoFileSystem.stat(Location.Local(name))
+            override fun noReplace(from: String, to: String) = 38 // ENOSYS
+            override fun link(from: String, to: String) = 1 // EPERM
+            override fun fail(path: String, code: Int): Nothing = throw FsException(FsError.IO, "$path: $code")
+            override fun reserve(name: String, directory: Boolean): Reservation = error("Unexpected reservation")
+            override fun writeExclusive(name: String, restore: RollbackMetadata?, write: (Reservation, OutputStream) -> Unit) {
+                val created = stat(Files.createFile(Path.of(name)).toString())
+                Files.newOutputStream(Path.of(name)).use { write(Reservation(created.device!!, created.inode!!, false), it) }
+            }
+            override fun open(name: String, expected: Entry?): InputStream =
+                (if (name == stage.toString()) copy else readBack).slow(Files.newInputStream(Path.of(name)))
+            override fun rename(from: String, to: String): Unit = error("Unexpected rename")
+            override fun unlink(name: String, directory: Boolean) = Files.delete(Path.of(name))
+        }
+        keepsTheLock(copy, readBack) { ops.installExclusive(ops.stat(stage.toString()), target.toString()) }
+        assertTrue(content.contentEquals(Files.readAllBytes(target)))
+        assertFalse(Files.exists(stage))
+    }
+
+    /** As an archive publishes to a picked folder, with the default check that looks only for Cancel. */
+    @Test fun aLongDocumentPublishKeepsTheLock() {
+        val folder = Location.Document("content://test/tree/wake", "folder")
+        val stage = folder.copy(documentId = "folder/.fxpart-1")
+        val target = folder.copy(documentId = "folder/photos.zip")
+        val documents = mutableMapOf<Location, ByteArray>(stage to content)
+        val copy = SlowPart()
+        val readBack = SlowPart()
+        val fs = object : FileSystem by JavaIoFileSystem {
+            override fun stat(location: Location): Entry =
+                documents[location]?.let {
+                    Entry(location, location.name, EntryType.FILE, it.size.toLong(), synthetic = setOf("deletable"))
+                } ?: throw FsException(FsError.NOT_FOUND, "missing")
+            override fun child(dir: Location, name: String): Location = folder.copy(documentId = "folder/$name").also { stat(it) }
+            override fun capabilities(location: Location) = Capabilities(write = true, publishNoReplace = true, publishByCopy = true)
+            override fun createFile(dir: Location, name: String): Location =
+                folder.copy(documentId = "folder/$name").also { documents[it] = byteArrayOf() }
+            override fun openInput(location: Location, offset: Long): InputStream =
+                (if (location == stage) copy else readBack).slow(documents.getValue(location).inputStream())
+            override fun openOutput(location: Location): OutputStream = object : ByteArrayOutputStream() {
+                override fun close() { documents[location] = toByteArray() }
+            }
+            override fun delete(location: Location) { documents.remove(location) }
+        }
+        keepsTheLock(copy, readBack) { fs.publishDocument(folder, stage, "photos.zip") }
+        assertEquals(setOf<Location>(target), documents.keys.toSet())
+        assertTrue(content.contentEquals(documents.getValue(target)))
+    }
+
+    @Test fun aLongArchiveReadBackKeepsTheLock() {
+        val root = temp.newFolder().toPath()
+        val source = Files.write(root.resolve("photo.raw"), content)
+        val out = Files.createDirectory(root.resolve("out"))
+        val readBack = SlowPart()
+        FileSystems.register(object : TransferTestFs(root) {
+            // The final name is read only after the archive was published there.
+            override fun openInput(location: Location, offset: Long): InputStream {
+                val input = super.openInput(location, offset)
+                return if (location.name == "photos.zip") readBack.slow(input) else input
+            }
+        })
+        val spec = CreateJob.spec(listOf(source.loc()), out.loc(), "photos.zip", ArchiveFormat.ZIP, null)
+        keepsTheLock(readBack) { ctx -> CreateJob.run(spec, ctx) }
+        assertTrue(Files.exists(out.resolve("photos.zip")))
+    }
+
+    /** Skipping or indexing a large member decodes all of it before the job sees the next one. */
+    @Test fun aLongArchiveSkipKeepsTheLock() {
+        val member = SlowPart()
+        keepsTheLock(member) {
+            val decoded = ArchiveBudget().stream(member.slow(content.inputStream()))
+            val buffer = ByteArray(8192)
+            while (decoded.read(buffer) >= 0) { }
+        }
+    }
+
+    private companion object {
+        const val STALL = 3_000L
     }
 }
