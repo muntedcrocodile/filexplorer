@@ -208,27 +208,42 @@ class BackendTransferTest {
         var folderDeletes = 0
         var excluded: Location? = null
         var failWriteAt: Int? = null
+        var failStatAfterCreate = false
+        private val unobservable = mutableSetOf<Location>()
         val bytes = mutableMapOf<Location, ByteArray>()
+        /** Nested folders below the root, addressed as folder/sub. */
+        val folders = mutableSetOf<Location>()
+        /** Display names that differ from the document ID, as after a rename. */
+        val names = mutableMapOf<Location, String>()
         override fun handles(location: Location) = location is Location.Document && location.treeUri == dir.treeUri
-        override fun parent(location: Location) = if (location == dir) null else dir
+        override fun parent(location: Location): Location? {
+            if (location == dir) return null
+            val id = (location as Location.Document).documentId
+            return if (id.count { it == '/' } > 1) location.copy(documentId = id.substringBeforeLast('/')) else dir
+        }
         override fun list(dir: Location): Listing {
             listings++
-            return Listing(bytes.keys.filter { it != excluded }.map { stat(it) }, complete = complete)
+            return Listing((folders + bytes.keys).filter { it != excluded && parent(it) == dir }.map { stat(it) },
+                complete = complete)
         }
         override fun child(dir: Location, name: String): Location = error("Unindexed provider lookup")
         override fun stat(location: Location): Entry {
             // A deleted ID can fail the provider's isChildDocument check.
             if (location == forbiddenLookup) throw FsException(FsError.ACCESS_DENIED, "not in tree")
             if (location == dir) return Entry(dir, "folder", EntryType.DIRECTORY)
-            if (location == movedAway) return Entry(location, location.name, EntryType.FILE, 1)
+            if (location in unobservable) throw FsException(FsError.IO, "Provider process died")
+            val name = names[location] ?: location.name
+            if (location == movedAway) return Entry(location, name, EntryType.FILE, 1)
+            if (location in folders) return Entry(location, name, EntryType.DIRECTORY)
             val data = bytes[location] ?: throw FsException(FsError.NOT_FOUND, "missing")
-            return Entry(location, location.name, EntryType.FILE, data.size.toLong(), synthetic = setOf("deletable"))
+            return Entry(location, name, EntryType.FILE, data.size.toLong(), synthetic = setOf("deletable"))
         }
         override fun capabilities(location: Location) = Capabilities(write = true, publishNoReplace = true, publishByCopy = true)
         override fun createFile(dir: Location, name: String): Location {
             val location = doc(name)
             if (location in bytes) throw FsException(FsError.EXISTS, "conflict")
             bytes[location] = byteArrayOf()
+            if (failStatAfterCreate) unobservable.add(location)
             return location
         }
         override fun openInput(location: Location, offset: Long) = bytes.getValue(location).inputStream()
@@ -249,6 +264,7 @@ class BackendTransferTest {
         override fun delete(location: Location) {
             if (location == dir) folderDeletes++
             bytes.remove(location)
+            folders.remove(location)
         }
         override fun deleteObserved(expected: Entry) = super<FileSystem>.deleteObserved(expected)
     }
@@ -332,7 +348,7 @@ class BackendTransferTest {
 
     @Test fun safStageWithItsCreationObservationIsRemovedOnFailure() {
         val provider = Provider()
-        // Empty source: the stage still matches its creation observation, so it is provably ours.
+        // The provider rejects the first write, so the stage still matches its creation observation.
         provider.failWriteAt = 0
         FileSystems.register(provider)
         val source = Files.writeString(root.resolve("file"), "verified")
@@ -345,13 +361,13 @@ class BackendTransferTest {
         assertFalse(job.results.single().message!!.contains(".fx-stage-"))
     }
 
-    private fun interruptedSafCopy(provider: Provider): Pair<JSONObject, FakeJobContext> {
+    private fun interruptedSafCopy(provider: Provider, move: Boolean = false): Pair<JSONObject, FakeJobContext> {
         provider.bytes[doc("a")] = "first".toByteArray()
         provider.bytes[doc("b")] = "second".toByteArray()
         FileSystems.register(provider)
         FileSystems.register(TransferTestFs(root))
         val spec = JSONObject().put("sources", JSONArray().put(dir.toJson())).put("dest", root.loc().toJson())
-            .put("move", false)
+            .put("move", move)
         val first = FakeJobContext()
         val cut = object : JobContext by first {
             override fun commit(result: ItemResult, vararg paths: List<String>) {
@@ -377,6 +393,135 @@ class BackendTransferTest {
         assertFalse(Files.exists(root.resolve("folder/b")))
         assertEquals("first", Files.readString(root.resolve("folder/a")))
         assertTrue(next.results.any { it.name == "folder" })
+    }
+
+    @Test fun safChildDeletedBeforeDeleteJobFailsOnlyThatChild() {
+        val provider = Provider()
+        provider.bytes[doc("a")] = byteArrayOf(1)
+        provider.bytes[doc("b")] = byteArrayOf(2)
+        FileSystems.register(provider)
+        val spec = runBlocking { Operations.prepareDelete(listOf(provider.stat(dir))) }
+        provider.bytes.remove(doc("b"))
+        val job = FakeJobContext()
+        runBlocking { DeleteJob.run(spec, job) }
+        val byName = job.results.associateBy { it.name }
+        assertEquals(ItemOutcome.FAILED, byName.getValue("folder/b").outcome)
+        assertEquals("Source no longer exists", byName.getValue("folder/b").message)
+        assertEquals(ItemOutcome.DONE, byName.getValue("folder/a").outcome)
+        assertEquals(ItemOutcome.SKIPPED, byName.getValue("folder").outcome)
+        assertTrue(provider.bytes.isEmpty())
+        assertEquals(0, provider.folderDeletes)
+    }
+
+    @Test fun stageCreatedButNeverObservedIsNamed() {
+        val provider = Provider()
+        provider.failStatAfterCreate = true
+        FileSystems.register(provider)
+        val source = Files.writeString(root.resolve("file"), "verified")
+        val spec = JSONObject().put("sources", JSONArray().put(source.loc().toJson())).put("dest", dir.toJson())
+            .put("move", true)
+        val job = FakeJobContext()
+        runBlocking { TransferJob.run(spec, job) }
+        val stage = provider.bytes.keys.single()
+        assertTrue(stage.name.startsWith(".fx-stage-"))
+        val result = job.results.single()
+        assertEquals(ItemOutcome.FAILED, result.outcome)
+        assertTrue(result.message!!, result.message!!.contains(stage.name))
+        assertEquals("verified", Files.readString(source))
+    }
+
+    @Test fun deniedLookupOfADeletedSafSourceCountsAsGone() {
+        val provider = Provider()
+        val (spec, next) = interruptedSafCopy(provider)
+        provider.bytes.remove(doc("b"))
+        provider.forbiddenLookup = doc("b")
+        runBlocking { TransferJob.run(spec, next) }
+        assertEquals("Source no longer exists", next.results.single { it.name == "folder/b" }.message)
+    }
+
+    @Test fun copiedSafSourceDeletedBeforeRemovalIsReportedAsCopied() {
+        val provider = Provider()
+        val (spec, next) = interruptedSafCopy(provider, move = true)
+        provider.bytes.remove(doc("a"))
+        runBlocking { TransferJob.run(spec, next) }
+        val copied = next.results.last { it.name == "folder/a" }
+        assertEquals(ItemOutcome.FAILED, copied.outcome)
+        assertEquals("Copied. Source no longer exists", copied.message)
+        assertEquals("first", Files.readString(root.resolve("folder/a")))
+        assertEquals("second", Files.readString(root.resolve("folder/b")))
+        assertEquals(0, provider.folderDeletes)
+    }
+
+    @Test fun renamedOrReplacedSafSourcesStillPause() {
+        for (variant in listOf("renamed", "replaced")) {
+            val provider = Provider()
+            val (spec, next) = interruptedSafCopy(provider)
+            if (variant == "renamed") provider.names[doc("b")] = "renamed"
+            else {
+                provider.bytes.remove(doc("b"))
+                provider.bytes[dir.copy(documentId = "folder/other").also { provider.names[it] = "b" }] = byteArrayOf(1)
+            }
+            val failure = assertThrows(FsException::class.java) { runBlocking { TransferJob.run(spec, next) } }
+            assertTrue(variant, failure.cause is dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint)
+            assertFalse(Files.exists(root.resolve("folder/b")))
+            root.resolve("folder").toFile().deleteRecursively()
+        }
+    }
+
+    @Test fun missingSafFolderRestoresItsChildsBackupAndReportsEveryDescendant() {
+        val provider = Provider()
+        val sub = doc("sub")
+        val replaced = sub.copy(documentId = "folder/sub/c")
+        val untouched = sub.copy(documentId = "folder/sub/d")
+        provider.folders.add(sub)
+        provider.bytes[replaced] = "new".toByteArray()
+        provider.bytes[untouched] = "more".toByteArray()
+        FileSystems.register(provider)
+        val target = Files.createDirectories(root.resolve("out/folder/sub")).resolve("c")
+        Files.writeString(target, "old")
+        val out = root.resolve("out")
+        // Process death after the original moved to its backup, before publication finished.
+        FileSystems.register(object : TransferTestFs(root) {
+            override fun replaceRecoverably(
+                staged: Location, expected: Entry, backupName: String, expectedStage: Entry?,
+                verifyOriginal: dev.muntedcrocodile.filexplorer.fs.PublicationVerifier?,
+                verifyPublished: dev.muntedcrocodile.filexplorer.fs.PublicationVerifier?,
+                beforeRollback: (() -> Unit)?, onCommitted: ((Entry) -> Unit)?,
+            ): Location {
+                Files.move(target, target.resolveSibling(backupName))
+                throw CancellationException()
+            }
+        })
+        val spec = JSONObject().put("sources", JSONArray().put(dir.toJson())).put("dest", out.loc().toJson())
+            .put("move", true)
+        val first = FakeJobContext { _, _ -> dev.muntedcrocodile.filexplorer.jobs.ConflictDecision(
+            dev.muntedcrocodile.filexplorer.jobs.ConflictChoice.REPLACE) }
+        assertThrows(CancellationException::class.java) { runBlocking { TransferJob.run(spec, first) } }
+        assertFalse(Files.exists(target))
+        // The user deletes the source subfolder while the job is paused.
+        provider.folders.remove(sub)
+        provider.bytes.remove(replaced)
+        provider.bytes.remove(untouched)
+        FileSystems.register(TransferTestFs(root))
+        val next = FakeJobContext(recovered = true, state = first.state) { _, _ -> error("Repeated conflict") }
+        next.results.addAll(first.results)
+        runBlocking { TransferJob.run(spec, next) }
+        assertEquals("old", Files.readString(target))
+        val left = Files.list(target.parent).use { it.toList() }.map { it.fileName.toString() }.sorted()
+        assertEquals(2, left.size)
+        val stage = left.first()
+        assertTrue(stage, stage.startsWith(".fx-stage-"))
+        // The stage holds the only copy of the deleted source, so it is named instead of removed.
+        assertEquals("new", Files.readString(target.resolveSibling(stage)))
+        val byName = next.results.associateBy { it.name }
+        for (name in listOf("folder/sub", "folder/sub/c", "folder/sub/d")) {
+            assertEquals(name, ItemOutcome.FAILED, byName.getValue(name).outcome)
+        }
+        assertEquals("Restored c after interrupted publication. Source no longer exists. Check $stage.",
+            byName.getValue("folder/sub/c").message)
+        assertTrue(byName.getValue("folder/sub").message!!.startsWith("Source no longer exists"))
+        assertEquals("Source no longer exists", byName.getValue("folder/sub/d").message)
+        assertEquals(0, provider.folderDeletes)
     }
 
     @Test fun safSourceStillResolvingOutsideItsParentStillPauses() {
