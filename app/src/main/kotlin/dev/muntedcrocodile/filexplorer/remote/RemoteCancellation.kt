@@ -41,6 +41,25 @@ internal class RemoteCancellation(
         val local = ThreadLocal<RemoteCancellation>()
         val current: RemoteCancellation? get() = local.get()
 
+        /**
+         * Runs [block] in a scope of its own that ends with the job, even when called from a
+         * [shelter]. It never unwinds, so after Cancel no call in it counts as cleanup: a blocked
+         * one is closed and the next one is refused.
+         */
+        fun <T> interruptible(block: () -> T): T {
+            var job = current ?: return block()
+            while (true) job = job.parent ?: break
+            val scope = RemoteCancellation(parent = job)
+            return job.onCancel(scope::cancel).use {
+                scope.run {
+                    try { block() } catch (e: Throwable) {
+                        scope.check() // whatever a closed connection reported, the cause is the cancellation
+                        throw e
+                    }
+                }
+            }
+        }
+
         /** The final store change and cancellation must have one observable order. */
         fun commit(change: () -> Unit) {
             val scope = current ?: return change()
