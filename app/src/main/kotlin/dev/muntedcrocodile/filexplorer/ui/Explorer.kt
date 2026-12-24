@@ -608,7 +608,7 @@ private fun SelectionBar(tabId: String, items: List<Entry>, dir: Location, conta
                     fun item(label: String, action: () -> Unit) = @Composable { DropdownMenuItem(text = { Text(label) }, onClick = { more = false; action() }) }
                     moreActions(dir, items).forEach { action ->
                         if (action == DetailAction.SHARE && dir !is Location.Archive)
-                            item("Compress…") { AppState.dialog = DialogRequest.Compress(items, dir, tabId) }()
+                            item("Create archive…") { AppState.dialog = DialogRequest.Compress(items, dir, tabId) }()
                         item(action.label) { run(action) }()
                     }
                     item("Select all", selectAll)()
