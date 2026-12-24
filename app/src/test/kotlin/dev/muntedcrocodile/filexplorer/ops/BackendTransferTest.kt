@@ -652,6 +652,38 @@ class BackendTransferTest {
         assertEquals(1, provider.listings)
     }
 
+    @Test fun finishedSafCopiesAreStillLookedUpOnRestart() {
+        for (renamed in listOf(false, true)) {
+            val provider = Provider()
+            FileSystems.register(provider)
+            val sources = listOf("a", "b").map { Files.writeString(root.resolve(it), it).loc().toJson() }
+            val spec = JSONObject().put("sources", JSONArray(sources)).put("dest", dir.toJson()).put("move", false)
+            val first = FakeJobContext()
+            val cut = object : JobContext by first {
+                override fun commit(result: ItemResult, vararg paths: List<String>) {
+                    first.commit(result, *paths)
+                    throw CancellationException()
+                }
+            }
+            assertThrows(CancellationException::class.java) { runBlocking { TransferJob.run(spec, cut) } }
+            val receipt = first.state.getJSONObject("item0")
+            assertEquals(setOf("name", "phase", "final"), receipt.keys().asSequence().toSet())
+            assertEquals(setOf("location", "name", "type"), receipt.getJSONObject("final").keys().asSequence().toSet())
+            val next = FakeJobContext(recovered = true, state = JSONObject(first.state.toString()))
+            next.results.addAll(first.results)
+            if (renamed) {
+                provider.names[doc("a")] = "renamed"
+                val failure = assertThrows(FsException::class.java) { runBlocking { TransferJob.run(spec, next) } }
+                assertTrue(failure.cause is dev.muntedcrocodile.filexplorer.jobs.InvalidCheckpoint)
+                assertFalse(doc("b") in provider.bytes)
+            } else {
+                runBlocking { TransferJob.run(spec, next) }
+                assertEquals(setOf(doc("a"), doc("b")), provider.bytes.keys)
+                assertEquals(2, next.results.count { it.outcome == ItemOutcome.DONE })
+            }
+        }
+    }
+
     @Test fun safConflictInvalidatesOnlyTheStaleParentIndex() {
         val provider = Provider()
         val fs = DocumentTransfer(provider)
