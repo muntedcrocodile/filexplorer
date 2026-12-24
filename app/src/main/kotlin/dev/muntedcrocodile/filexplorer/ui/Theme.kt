@@ -21,6 +21,8 @@ object Fx {
     val fg = Color(0xFFE2E8EE)
     val muted = Color(0xFF83929E)
     val border = Color(0xFF28333D)
+    /** Edges of unchecked and unfocused controls, 3:1 on [bg], [panel] and [panel2]. [border] is for dividers. */
+    val outline = Color(0xFF576F85)
     val accent = Color(0xFF059669)
     /** [accent] as text, readable on every surface including the active tab. [accent] is for fills. */
     val accentText = Color(0xFF05A473)
@@ -39,7 +41,7 @@ internal val fxColorScheme = darkColorScheme(
     primary = Fx.accent, onPrimary = Color.White, secondary = Fx.focus, onSecondary = Fx.accentFg,
     background = Fx.bg, onBackground = Fx.fg, surface = Fx.panel, onSurface = Fx.fg,
     surfaceVariant = Fx.panel2, onSurfaceVariant = Fx.muted,
-    outline = Fx.border,
+    outline = Fx.outline,
     surfaceContainer = Fx.panel, surfaceContainerHigh = Fx.panel2, surfaceContainerHighest = Fx.panel2,
     surfaceContainerLow = Fx.panel, surfaceContainerLowest = Fx.bg,
     error = Fx.dangerText,
