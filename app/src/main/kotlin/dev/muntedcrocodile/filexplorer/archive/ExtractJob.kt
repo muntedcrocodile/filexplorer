@@ -135,6 +135,7 @@ object ExtractJob : JobKind {
                         conflict("Cannot confirm consent for this archive copy")
                     }
                     copiesUsed.put(container.toJson().toString(), version)
+                    state.put("copyUsed", version) // as older builds record it
                 }
                 state.put("containerVersion", version)
                 ctx.saveState()

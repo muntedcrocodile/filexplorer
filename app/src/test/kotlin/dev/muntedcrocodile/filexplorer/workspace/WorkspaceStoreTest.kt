@@ -283,10 +283,10 @@ class WorkspaceStoreTest {
             store.loadFile(file)
             assertEquals(listOf(b), store.state.value.tabs.single().back)
             assertTrue(store.notice.value!!.contains("1 saved workspace entry"))
-            val kept = dir.list()!!.filter { it.startsWith("workspace.json.unreadable-") }.sorted()
+            val kept = dir.list()!!.filter { it.startsWith("workspace.json.unreadable-") }.toSet()
             assertEquals(3, kept.size)
-            assertEquals(listOf("workspace.json.unreadable-3", "workspace.json.unreadable-4"), kept.take(2))
-            assertEquals(text, File(dir, kept.last()).readText())
+            assertTrue(kept.containsAll(setOf("workspace.json.unreadable-3", "workspace.json.unreadable-4")))
+            assertEquals(text, File(dir, (kept - setOf("workspace.json.unreadable-3", "workspace.json.unreadable-4")).single()).readText())
         } finally { scope.cancel(); dir.deleteRecursively() }
     }
 
