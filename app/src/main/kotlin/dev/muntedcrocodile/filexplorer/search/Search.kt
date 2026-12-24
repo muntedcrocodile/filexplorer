@@ -41,17 +41,23 @@ data class SearchQuery(
     val content: String? = null,
     val contentRegex: Boolean = false,
     /** Content search reads at most this many bytes per file. */
-    val contentByteLimit: Long = 8L * 1024 * 1024,
+    val contentByteLimit: Long = Search.CONTENT_LIMIT,
 )
 
 sealed interface SearchEvent {
     data class Match(val entry: Entry, val relative: String, val parent: Location, val line: String? = null) : SearchEvent
     data class Progress(val visited: Int, val current: String) : SearchEvent
     data class Problem(val location: Location, val message: String) : SearchEvent
+    /** Nothing was found in the part of [location] that was read, and there is more of it. */
+    data class CutShort(val location: Location) : SearchEvent
     data class Finished(val visited: Int, val matches: Int, val bytesRead: Long) : SearchEvent
 }
 
 object Search {
+    /** Bytes read of each file in a content search. [CONTENT_LIMIT_TEXT] is what the user is told. */
+    const val CONTENT_LIMIT = 8L * 1024 * 1024
+    const val CONTENT_LIMIT_TEXT = "8 MiB"
+
     /** Compiles the name matcher; throws IllegalArgumentException for an invalid pattern. */
     fun nameMatcher(q: SearchQuery): (String) -> Boolean {
         val match = nameMatch(q)
@@ -129,6 +135,7 @@ object Search {
                     bytesRead += result.read
                     // Skipped, never "no match": the summary counts it.
                     if (result.timedOut) emit(SearchEvent.Problem(e.location, TIMED_OUT))
+                    if (result.truncated) emit(SearchEvent.CutShort(e.location))
                     val hit = result.hit ?: continue
                     matches++
                     emit(SearchEvent.Match(e, childRel, dir, hit))
@@ -182,7 +189,8 @@ object Search {
      */
     internal const val NAME_BUDGET_NANOS = 5_000_000_000L
 
-    internal data class Grep(val hit: String?, val read: Long, val timedOut: Boolean = false)
+    /** [truncated] when nothing was found up to the limit and the file goes on. */
+    internal data class Grep(val hit: String?, val read: Long, val timedOut: Boolean = false, val truncated: Boolean = false)
 
     /** Stop and time limits for one file or name, checked before and, through [Checked], inside each match. */
     internal class Guard(val isActive: () -> Boolean = { true }, val budgetNanos: Long = REGEX_BUDGET_NANOS) {
@@ -301,7 +309,8 @@ object Search {
                 decoder.flush(chars)
                 feed()?.let { return Grep(it, read) }
                 if (line.isNotEmpty()) test(lineEnd = true)?.let { return Grep(it, read) }
-                return Grep(null, read)
+                // A file that ends exactly at the limit was read whole.
+                return Grep(null, read, truncated = !eof && stream.read(ByteArray(1), 0, 1) > 0)
             } catch (_: TimedOut) {
                 return Grep(null, read, timedOut = true)
             }

@@ -105,6 +105,7 @@ internal class SearchSession(
         private set
     var running by mutableStateOf(false)
         private set
+    private var cutShort = 0
     private var job: Job? = null
     private var generation = 0L
     /** The first [MAX_PROBLEMS] places that were not searched, or not completely. */
@@ -127,7 +128,7 @@ internal class SearchSession(
         generation++
         job?.cancel()
         running = false
-        status = "Stopped: ${results.size} found so far; the rest was not searched"
+        status = "Stopped: ${results.size} found so far" + cutShortText(cutShort) + "; the rest was not searched"
     }
 
     fun start(q: SearchQuery, s: dev.muntedcrocodile.filexplorer.workspace.ViewSettings) {
@@ -136,6 +137,7 @@ internal class SearchSession(
         results.clear()
         problems.clear()
         problemCount = 0
+        cutShort = 0
         failed = false
         running = true
         status = "Searching…"
@@ -151,6 +153,7 @@ internal class SearchSession(
                                 problemCount++
                                 if (problems.size < MAX_PROBLEMS) problems.add(ev)
                             }
+                            is SearchEvent.CutShort -> cutShort++
                             is SearchEvent.Finished -> {
                                 val rootProblem = nothingSearched(q.root, ev, problems)
                                 if (rootProblem != null) {
@@ -159,6 +162,7 @@ internal class SearchSession(
                                     fail(rootProblem)
                                 } else status = "Finished: ${ev.visited} checked, ${ev.matches} found" +
                                     (if (ev.bytesRead > 0) ", ${Format.size(ev.bytesRead, s.sizeFormat)} of content read" else "") +
+                                    cutShortText(cutShort) +
                                     (if (results.size >= 5000) " (showing first 5000)" else "")
                             }
                         }
@@ -190,6 +194,17 @@ internal class SearchSession(
 internal fun nothingSearched(root: Location, end: SearchEvent.Finished, problems: List<SearchEvent.Problem>): String? =
     problems.firstOrNull()?.takeIf { end.visited == 0 && it.location == root }
         ?.let { "Could not search \"${visibleName(root.name)}\". ${it.message}" }
+
+/** A file read only in part may still hold the text, so the status says how many there were. */
+internal fun cutShortText(files: Int): String = when (files) {
+    0 -> ""
+    1 -> ", 1 large file searched only in its first ${Search.CONTENT_LIMIT_TEXT}"
+    else -> ", $files large files searched only in their first ${Search.CONTENT_LIMIT_TEXT}"
+}
+
+internal fun contentHint(remote: Boolean): String =
+    (if (remote) "Content search downloads each candidate file (up to ${Search.CONTENT_LIMIT_TEXT} each) from this location. " else "") +
+        "Only the first ${Search.CONTENT_LIMIT_TEXT} of each file is searched."
 
 internal fun unsearchedPlaces(count: Int): String = if (count == 1) "1 place could not be searched" else "$count places could not be searched"
 
@@ -278,7 +293,7 @@ fun SearchScreen(route: Overlay.Search, onClose: () -> Unit) {
                     OutlinedTextField(days, { days = it.filter(Char::isDigit) }, singleLine = true, label = { Text("Modified within days") }, modifier = Modifier.fillMaxWidth(),
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
                     OutlinedTextField(content, { content = it }, singleLine = true, label = { Text("Containing text (optional)") }, modifier = Modifier.fillMaxWidth())
-                    if (content.isNotEmpty() && remote) Text("Content search downloads each candidate file (up to 8 MB each) from this location.", color = Fx.warn, fontSize = 10.sp)
+                    if (content.isNotEmpty()) Text(contentHint(remote), color = if (remote) Fx.warn else Fx.muted, fontSize = 10.sp)
                 }
             }
             items(session.results) { m ->

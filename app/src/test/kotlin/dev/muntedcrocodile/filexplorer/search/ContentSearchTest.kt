@@ -30,7 +30,17 @@ class ContentSearchTest {
 
     @Test fun binaryAndEmptyInputNeverMatch() {
         assertNull(grep("match\n\u0000", literal("match")).hit)
-        assertEquals(Search.Grep(null, 0L), grep("match", literal("match"), limit = 0))
+        assertEquals(Search.Grep(null, 0L, truncated = true), grep("match", literal("match"), limit = 0))
+    }
+
+    @Test fun textAfterTheLimitIsReportedAsNotSearched() {
+        val text = "x\n".repeat(50_000) + "needle\n"
+        assertEquals(Search.Grep(null, 100_000L, truncated = true), grep(text, literal("needle"), limit = 100_000))
+        // Found, or read to its end: nothing to report.
+        assertFalse(grep(text, literal("x"), limit = 100_000).truncated)
+        assertEquals(Search.Grep(null, 100_000L), grep("x\n".repeat(50_000), literal("needle"), limit = 100_000))
+        // Binary files are left out whatever their size.
+        assertFalse(grep("\u0000$text", literal("needle"), limit = 100_000).truncated)
     }
 
     @Test fun binaryIsDecidedByPrefixWhateverTheReadSizes() {
