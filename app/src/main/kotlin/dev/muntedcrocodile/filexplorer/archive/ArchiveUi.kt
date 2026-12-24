@@ -210,6 +210,10 @@ fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, o
     var copied by remember { mutableStateOf(0L) }
     var error by remember { mutableStateOf<String?>(null) }
     var job by remember { mutableStateOf<Job?>(null) }
+    // Cancel takes the place of the copy button while copying, and the next copy's button takes it back.
+    val asked = remember(current, copying) { Any() }
+    val answers = remember { PromptGuard<Any>() }
+    fun cancel() { answers.answer(asked) { job?.cancel(); onDismiss() } }
     val scope = rememberCoroutineScope()
 
     fun start() {
@@ -245,10 +249,11 @@ fun StagingConsentDialog(request: ArchiveStaging.Request, onReady: () -> Unit, o
 
     FxDialog(
         title = "Copy ${current.name} to open it?",
-        onDismiss = { job?.cancel(); onDismiss() },
-        confirm = { if (!copying) Action(if (error != null) "Try again" else "Copy and open") { start() } },
-        dismiss = { Action("Cancel") { job?.cancel(); onDismiss() } },
+        onDismiss = ::cancel,
+        confirm = { if (!copying) Action(if (error != null) "Try again" else "Copy and open") { answers.answer(asked) { start() } } },
+        dismiss = { Action("Cancel", onClick = ::cancel) },
     ) {
+        ReadInFront(answers, asked)
         Line("This archive can't be read where it is. FileXplorer needs to copy it into its own storage first.")
         Line("Size: ${current.sizeBytes?.let { formatBytes(it) } ?: "unknown"}")
         Muted("From: ${current.source}")
@@ -319,6 +324,9 @@ fun ExtractDialog(
     val showPassword = needsPassword || info?.encrypted == true || staging != null
     // A containing archive is copied here, after its own approval; only then can the next copy be named.
     val outerCopy = staging?.takeIf { it.container != container }
+    // The same button approves each copy in turn, then starts the extraction.
+    val asked = remember(staging) { Any() }
+    val answers = remember { PromptGuard<Any>() }
 
     fun copyOuter(request: ArchiveStaging.Request) {
         error = null
@@ -381,10 +389,11 @@ fun ExtractDialog(
         onDismiss = onDismiss,
         confirm = {
             Action(when { outerCopy != null -> "Copy " + outerCopy.name; staging != null -> "Copy and extract"; else -> "Extract" },
-                enabled = !loading && !busy && loadError == null) { start() }
+                enabled = !loading && !busy && loadError == null) { answers.answer(asked) { start() } }
         },
         dismiss = { Action("Cancel", onClick = onDismiss) },
     ) {
+        ReadInFront(answers, asked)
         when {
             loading -> Muted("Reading archive…")
             loadError != null -> Error(loadError!!)
