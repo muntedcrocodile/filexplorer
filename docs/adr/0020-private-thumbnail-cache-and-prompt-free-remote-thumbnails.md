@@ -55,6 +55,8 @@ stalled provider cannot hold up local thumbnails.
   generated thumbnail.
 - **Concurrency.** At most 2 fetches run app-wide, newest visible first. A
   fetch is cancelled when its tile leaves the screen or the folder changes.
+  Sign-ins run outside these 2 fetch slots (their own cap is below), so a
+  stalled sign-in on one connection does not block fetches on another.
 - **Jobs first.** While any QUEUED or RUNNING user job is bound to a
   connection (`JobSnapshot.remoteBindings`), no thumbnail fetch starts on it.
   In-flight fetches on it are cancelled and re-queued when the job ends.
@@ -70,10 +72,13 @@ stalled provider cannot hold up local thumbnails.
   network I/O. After a refusal (any failure once sign-in has started,
   including servers that disconnect or report a locked or expired account),
   thumbnails make no further login attempt for that connection until its
-  stored credentials or endpoint fingerprint change. There is no timer and
-  Refresh does not retry. Refusals are kept in memory, so this holds within
-  one app process: at most one thumbnail sign-in per connection per process
-  start, which is accepted. The disk cache is reconciled against the
+  stored credentials or endpoint fingerprint change (as captured when that
+  sign-in started). There is no timer and Refresh does not retry. At most one
+  thumbnail sign-in per connection is in flight at a time, and at most 2
+  app-wide. A sign-in that has sent the secret finishes even if its tile is
+  cancelled, so its outcome is recorded. Refusals are kept in memory, so a
+  new app process may make one new attempt per connection. One SSH sign-in
+  can cost the server two failed logins (password and keyboard-interactive). The disk cache is reconciled against the
   saved connections at start, so a wipe missed by a crash still happens.
   Thumbnail sessions close after 60 s idle. The cost is one extra login per
   browsed connection.
